@@ -64,6 +64,25 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 | `definitions/<op>.json` | `flashinfer-trace/v1` `Definition` | `name`, `op_type`, `local_kernel_key`, `axes` (`const`/`var`), `inputs`, `outputs`, `reference` PyTorch specification. |
 | `workloads/<op>.jsonl` | `flashinfer-trace/v1` `Workload` | `uuid`, `definition`, `local_kernel_key`, `axes` (concrete `var` values), `inputs` (synthetic descriptors; never raw prompt tokens), `observed_duration_us`, `call_count`. |
 
+### Runner budget
+
+The operator halves `spec.sandbox.activeDeadlineSeconds` and gives the runner at most that half.
+The other half stays reserved for `forge-verifier` (up to `300` seconds per candidate subprocess),
+the `forge-hold` container (up to `600` seconds), the ingest call (`120` seconds), and the Kueue
+queueing time the deadline already includes. With `int32` arithmetic:
+
+```text
+runnerBudget = deadlineSeconds / 2
+maxKeys = max(1, runnerBudget / 60)
+n = min(len(keys), maxKernelsPerGeneration, maxKeys)
+perKernelTimeoutSeconds = runnerBudget / n   (0 when n == 0)
+```
+
+`keys` are the probe-selected kernel keys for the generation. The `ForgeRequest` carries the first
+`n` keys and `perKernelTimeoutSeconds`, so `n × perKernelTimeoutSeconds` never exceeds the runner's
+half. The operator logs the trimmed count (`len(keys) - n`) as a `ForgeKeysTrimmed` event naming
+the role and generation. A verifier that overruns its half ends the generation as `SandboxTimeout`.
+
 ### Output manifest and report
 
 `initContainer: forge-runner` writes `solutions/<id>.json` (`Solution`), `kernels/<id>/*`,

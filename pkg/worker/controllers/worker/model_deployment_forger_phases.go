@@ -902,7 +902,26 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	thresholds := modelforger.DefaultVerificationThresholds()
 	thresholds.MinSpeedupRatio = minSpeedup
 
-	defs, workloads := buildSandboxDefinitionsAndWorkloads(payload, selectedKeys)
+	deadlineSeconds := int32(effectiveSandboxTimeoutSeconds(mdf))
+	forgeKeys, perKernelTimeoutSeconds := effectiveForgeKeys(
+		selectedKeys, int32(effectiveMaxKernelsPerGeneration(roleSpec)), deadlineSeconds,
+	)
+	if trimmed := len(selectedKeys) - len(forgeKeys); trimmed > 0 {
+		keptLatencies := make(map[string]float64, len(forgeKeys))
+		for _, key := range forgeKeys {
+			if latency, ok := baselineLatencies[key]; ok {
+				keptLatencies[key] = latency
+			}
+		}
+		baselineLatencies = keptLatencies
+		if r.Recorder != nil {
+			r.Recorder.Eventf(mdf, core.EventTypeNormal, "ForgeKeysTrimmed",
+				"trimmed %d forge keys for role %s generation %d: the runner budget holds %d keys at %d seconds each",
+				trimmed, roleSpec.Name, rs.ActiveGeneration, len(forgeKeys), perKernelTimeoutSeconds)
+		}
+	}
+
+	defs, workloads := buildSandboxDefinitionsAndWorkloads(payload, forgeKeys)
 	podName, cmName, err := newForgerSandboxObjectNames(mdf.Name, roleSpec.Name, rs.ActiveGeneration)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -914,16 +933,17 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		RoleName:   roleSpec.Name,
 		Generation: rs.ActiveGeneration,
 		Request: modelforger.ForgeRequest{
-			SchemaVersion:       modelforger.ForgeRequestSchemaVersion,
-			Engine:              md.Spec.Engine.Name,
-			EngineVersion:       normEngineVersion,
-			Manufacturer:        hw.Manufacturer,
-			Architecture:        hw.Arch,
-			TargetKernelKeys:    selectedKeys,
-			BaselineLatenciesUs: baselineLatencies,
-			MinSpeedupRatio:     thresholds.MinSpeedupRatio,
-			Atol:                thresholds.Atol,
-			Rtol:                thresholds.Rtol,
+			SchemaVersion:           modelforger.ForgeRequestSchemaVersion,
+			Engine:                  md.Spec.Engine.Name,
+			EngineVersion:           normEngineVersion,
+			Manufacturer:            hw.Manufacturer,
+			Architecture:            hw.Arch,
+			TargetKernelKeys:        forgeKeys,
+			BaselineLatenciesUs:     baselineLatencies,
+			PerKernelTimeoutSeconds: perKernelTimeoutSeconds,
+			MinSpeedupRatio:         thresholds.MinSpeedupRatio,
+			Atol:                    thresholds.Atol,
+			Rtol:                    thresholds.Rtol,
 		},
 		Definitions: defs,
 		Workloads:   workloads,
@@ -1084,6 +1104,22 @@ func buildSandboxDefinitionsAndWorkloads(
 		}
 	}
 	return defs, workloads
+}
+
+// forgeRunnerBudget halves the Pod deadline; the other half covers the verifier, hold, ingest, and queueing.
+func forgeRunnerBudget(deadlineSeconds int32) int32 {
+	return deadlineSeconds / 2
+}
+
+// effectiveForgeKeys returns the keys the runner may forge and the per-key timeout, so that n*perKey never exceeds the budget.
+func effectiveForgeKeys(keys []string, maxPerGeneration, deadlineSeconds int32) (kept []string, perKeySeconds int32) {
+	budget := forgeRunnerBudget(deadlineSeconds)
+	maxKeys := max(int32(1), budget/60)
+	n := min(int32(len(keys)), maxPerGeneration, maxKeys)
+	if n == 0 {
+		return nil, 0
+	}
+	return keys[:n], budget / n
 }
 
 func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(

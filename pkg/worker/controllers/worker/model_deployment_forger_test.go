@@ -5947,6 +5947,216 @@ func TestModelDeploymentForger_LaunchForgeSandboxPodSpecRendering(t *testing.T) 
 	}
 }
 
+func TestModelDeploymentForger_RunnerBudgetKeyTrimming(t *testing.T) {
+	maxPerGeneration := int32(forgerDefaultMaxKernels)
+	cases := []struct {
+		name              string
+		deadlineSeconds   int32
+		keyCount          int
+		wantKeptCount     int
+		wantPerKeySeconds int32
+	}{
+		{"deadline 60 keys 0 keeps none", 60, 0, 0, 0},
+		{"deadline 60 keys 1 floor holds one key", 60, 1, 1, 30},
+		{"deadline 60 keys 16 trims to the floor", 60, 16, 1, 30},
+		{"deadline 359 keys 0 keeps none", 359, 0, 0, 0},
+		{"deadline 359 keys 1 keeps one key", 359, 1, 1, 179},
+		{"deadline 359 keys 16 trims to 2", 359, 16, 2, 89},
+		{"deadline 360 keys 0 keeps none", 360, 0, 0, 0},
+		{"deadline 360 keys 1 keeps one key", 360, 1, 1, 180},
+		{"deadline 360 keys 16 trims to 3", 360, 16, 3, 60},
+		{"deadline 1800 keys 0 keeps none", 1800, 0, 0, 0},
+		{"deadline 1800 keys 1 keeps one key", 1800, 1, 1, 900},
+		{"deadline 1800 keys 16 caps at maxKernelsPerGeneration", 1800, 16, 4, 225},
+		{"deadline 14400 keys 0 keeps none", 14400, 0, 0, 0},
+		{"deadline 14400 keys 1 keeps one key", 14400, 1, 1, 7200},
+		{"deadline 14400 keys 16 caps at maxKernelsPerGeneration", 14400, 16, 4, 1800},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := make([]string, tc.keyCount)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("vllm/0.19/nvidia/sm_90a/rmsnorm/budget-key-%02d", i)
+			}
+			budget := forgeRunnerBudget(tc.deadlineSeconds)
+			maxKeys := max(int32(1), budget/60)
+			kept, perKeySeconds := effectiveForgeKeys(keys, maxPerGeneration, tc.deadlineSeconds)
+
+			assert.Equal(t, tc.deadlineSeconds/2, budget)
+			assert.Len(t, kept, tc.wantKeptCount)
+			assert.Equal(t, tc.wantPerKeySeconds, perKeySeconds)
+			if tc.wantKeptCount == 0 {
+				assert.Empty(t, kept)
+				assert.Equal(t, int32(0), perKeySeconds, "per-key timeout must be 0 when no keys fit")
+			} else {
+				assert.Equal(t, keys[:tc.wantKeptCount], kept, "kept keys must be the first keys in probe order")
+				assert.Equal(t, budget/int32(tc.wantKeptCount), perKeySeconds)
+			}
+
+			n := int32(len(kept))
+			assert.LessOrEqual(t, n*perKeySeconds, budget, "n * perKey must stay within the runner budget")
+			assert.LessOrEqual(t, n, maxKeys)
+			assert.LessOrEqual(t, n, int32(len(keys)))
+			assert.LessOrEqual(t, n, maxPerGeneration)
+		})
+	}
+}
+
+func TestModelDeploymentForger_ForgingPhaseTrimsKeysToRunnerBudget(t *testing.T) {
+	now := time.Date(2026, 11, 27, 19, 30, 0, 0, time.UTC)
+
+	// 16 distinct eligible bottlenecks in descending GPU-time-share order.
+	var keys []string
+	var definitions []runtimecontrol.ProbeDefinition
+	var bottlenecks []runtimecontrol.ProbeBottleneck
+	for i := 0; i < 16; i++ {
+		hidden := int64(4096 + i*64)
+		key := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, hidden)
+		keys = append(keys, key)
+		definitions = append(definitions, runtimecontrol.ProbeDefinition{
+			Name:           fmt.Sprintf("rmsnorm_h%d", hidden),
+			OpType:         modelkernelkey.OpFamilyRMSNorm,
+			LocalKernelKey: key,
+			Axes: map[string]runtimecontrol.ProbeAxisSpec{
+				"num_tokens":  {Type: "var"},
+				"hidden_size": {Type: "const", Value: ptr.To(hidden)},
+			},
+			Inputs: map[string]runtimecontrol.ProbeTensorSpec{
+				"x":      {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+				"weight": {Shape: []string{"hidden_size"}, Dtype: "bfloat16"},
+			},
+			Outputs: map[string]runtimecontrol.ProbeTensorSpec{
+				"out": {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+			},
+			Reference: "def run(x, weight): return x * weight",
+		})
+		bottlenecks = append(bottlenecks, runtimecontrol.ProbeBottleneck{
+			LocalKernelKey:      key,
+			OpFamily:            modelkernelkey.OpFamilyRMSNorm,
+			GPUTimeUs:           1000.0 - float64(i)*10,
+			GPUTimeSharePercent: 30.0 - float64(i),
+			CallCount:           8,
+		})
+	}
+	payload := &runtimecontrol.ProbePayload{
+		SchemaVersion: modelforger.FlashInferTraceSchemaVersion,
+		Engine:        "vLLM",
+		EngineVersion: "0.19.0",
+		Manufacturer:  nodefeature.ManufacturerNVIDIA,
+		Architecture:  "sm_90a",
+		Definitions:   definitions,
+		Bottlenecks:   bottlenecks,
+	}
+
+	// deadline 360 halves to a 180-second runner budget; max(1, 180/60) holds 3 keys, far below the
+	// per-generation cap of 16, so the budget alone trims 16 keys to 3 at 60 seconds each.
+	node0 := newForgerTestNode("node-0")
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+		f.Spec.Roles[0].MaxKernelsPerGeneration = 16
+		f.Spec.Sandbox.ActiveDeadlineSeconds = 360
+	})
+	leaderPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: md.Namespace,
+			Name:      "qwen-pd-decode-0",
+			UID:       "leader-budget-uid",
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:        modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:    md.Name,
+				modelDeploymentLabelKeyComponent:   "decode",
+				modelDeploymentReplicaOrdinalLabel: "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0", Containers: []core.Container{{Name: modelDeploymentMainContainerName}}},
+	}
+
+	cli := newForgerTestFakeClient(node0, md, mdf, leaderPod)
+	markServingPodReadyEligible(t, cli, leaderPod, "node-0", "10.0.0.10", 8000)
+
+	rec := ctrlrecord.NewFakeRecorder(32)
+	r := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      rec,
+		Now:           func() time.Time { return now },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ProbeClient: &stubProbeClient{
+			readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "b1"},
+			startResp: &runtimecontrol.ProbeResponse{State: runtimecontrol.ProbeStateCompleted, BootID: "b1", Payload: payload},
+		},
+	}
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	_, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	var got workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &got))
+	rs := findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.ActiveSandbox)
+	assert.Equal(t, int64(1), rs.ActiveGeneration)
+
+	var sbPod core.Pod
+	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{
+		Namespace: mdf.Namespace,
+		Name:      rs.ActiveSandbox.PodName,
+	}, &sbPod))
+	require.NotNil(t, sbPod.Spec.ActiveDeadlineSeconds)
+	assert.Equal(t, int64(360), *sbPod.Spec.ActiveDeadlineSeconds)
+
+	var cm core.ConfigMap
+	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{
+		Namespace: mdf.Namespace,
+		Name:      rs.ActiveSandbox.ConfigMapName,
+	}, &cm))
+	var freq modelforger.ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(cm.Data[modelforger.ForgeRequestFileName]), &freq))
+	assert.Equal(t, keys[:3], freq.TargetKernelKeys, "the request must carry only the keys the runner budget holds")
+	assert.Equal(t, int32(60), freq.PerKernelTimeoutSeconds)
+	assert.Len(t, freq.BaselineLatenciesUs, 3, "baseline latencies must follow the trimmed keys")
+	for _, key := range freq.TargetKernelKeys {
+		assert.Contains(t, freq.BaselineLatenciesUs, key)
+	}
+
+	// Definitions ride along only for the trimmed keys; every non-request entry maps back to a target key.
+	keptSet := make(map[string]struct{}, len(freq.TargetKernelKeys))
+	for _, key := range freq.TargetKernelKeys {
+		keptSet[key] = struct{}{}
+	}
+	for dataKey, raw := range cm.Data {
+		if dataKey == modelforger.ForgeRequestFileName {
+			continue
+		}
+		var def modelforger.Definition
+		require.NoError(t, json.Unmarshal([]byte(raw), &def), "non-request entry %q must be a definition", dataKey)
+		assert.Contains(t, keptSet, def.LocalKernelKey, "definition %q must belong to a kept key", dataKey)
+	}
+
+	// The trimmed count is logged on the generation.
+	var trimEvent string
+	collecting := true
+	for collecting {
+		select {
+		case ev := <-rec.Events:
+			if strings.Contains(ev, "ForgeKeysTrimmed") {
+				trimEvent = ev
+			}
+		default:
+			collecting = false
+		}
+	}
+	require.NotEmpty(t, trimEvent, "expected a ForgeKeysTrimmed event on the generation")
+	assert.Contains(t, trimEvent, "trimmed 13 forge keys")
+	assert.Contains(t, trimEvent, "role decode generation 1")
+	assert.Contains(t, trimEvent, "60 seconds each")
+}
+
 func TestModelDeploymentForger_RunnerFingerprintQuarantineReforge(t *testing.T) {
 	t.Run("forgerRunnerFingerprint is nil-safe and sensitive to image command args env and envFrom", func(t *testing.T) {
 		assert.Len(t, forgerRunnerFingerprint(nil), 16)

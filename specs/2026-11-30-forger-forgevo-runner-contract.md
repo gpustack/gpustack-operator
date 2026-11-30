@@ -1,6 +1,8 @@
 # Spec: ModelDeploymentForger: the forgevo runner contract, sandbox outputs, and registry export
 
-Status: Planned
+Status: Building
+Blocked on: tasks T1 to T11 of this spec. It reads `Built` when the last task commits, and
+`Shipped` when the pull request opens.
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-09-25-node-model-store.md](2026-09-25-node-model-store.md) · [2026-09-27-model-peer-sync.md](2026-09-27-model-peer-sync.md) · [2026-09-25-model-artifact.md](2026-09-25-model-artifact.md) · [2026-11-24-cpu-mock-device-manager-and-e2e-consolidation.md](2026-11-24-cpu-mock-device-manager-and-e2e-consolidation.md)
@@ -416,15 +418,16 @@ func effectiveForgeKeys(keys []string, maxPerGeneration, deadlineSeconds int32) 
 ### Implementation Plan
 
 Phase 1 is T1 to T4 and is independent of the Loopwright and forgevo work. Phase 2 is T5 to
-T11 and may land before forgevo writes a state output; it is inert until then. T1, T2, T3, and
-T5 have disjoint `Owns:` and start together.
+T11 and may land before forgevo writes a state output; it is inert until then. T1, T2, and
+T5 have disjoint `Owns:` and start together. T3 shares two files with T2, and T6 shares the
+generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
 
 - [ ] **T1 · Runner contract in the guide, checked by a docs-example test**
       Blocked by: None
       Owns: `docs/modules/model-deployment/forger.md`, `docs/reference/settings.md`, `docs/README.md`, `pkg/worker/webhooks/worker/model_deployment_forger_docs_test.go`
       Acceptance: the guide shows the forgevo image, command, credential shape, the operator-injected variables, the reserved prefix, the exit-code table, the termination-log rule, the fingerprint rule, and the Pod assumptions; the settings page shows the forgevo registry prefix; this spec is in the Model Deployment Specs list; a test in the webhook package extracts the guide's `kind: ModelDeploymentForger` block, decodes it, and passes it through `Default` and `ValidateCreate` with the allowed prefix enabled; `make lint docs` passes.
       Verify: `go test ./pkg/worker/webhooks/... && make lint docs`
-- [ ] **T2 · Per-kernel timeout and key trimming**
+- [x] **T2 · Per-kernel timeout and key trimming**
       Blocked by: None
       Owns: `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `pkg/worker/controllers/worker/model_deployment_forger_test.go`, `docs/reference/model-deployment-forger-internals.md`
       Acceptance: the request built in the Forging phase carries the trimmed keys and `perKernelTimeoutSeconds` from the F2 rule; the table test covers the F2 grid and asserts `n × perKey ≤ budget`; the trimmed count is logged on the generation; the internals page states the rule.
