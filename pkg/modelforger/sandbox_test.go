@@ -759,6 +759,204 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 	})
 }
 
+func TestBuildSandboxPod_StateOutput(t *testing.T) {
+	t.Parallel()
+
+	forger := sampleForger()
+	hw := sampleNodeHardware()
+	stateLimit := resource.MustParse("512Mi")
+
+	externalSpec := func(stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput) SandboxPodSpec {
+		return SandboxPodSpec{
+			Forger:             forger,
+			Name:               "sb-state",
+			RoleName:           "decode",
+			Generation:         1,
+			InputConfigMapName: "cm-1",
+			EntranceQueue:      "nvidia-h100-lq",
+			Hardware:           hw,
+			OperatorImage:      "gpustack/operator:v1.0.0",
+			EngineImage:        "vllm/vllm-openai:v0.8.5",
+			SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+				RunnerMode: workercore.ModelDeploymentForgerRunnerModeExternal,
+				Runner: &workercore.ModelDeploymentForgerSandboxRunner{
+					Image: "registry.local/forge-runner:v0.2.0",
+					Env:   []workercore.ModelDeploymentForgerSandboxEnvVar{{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"}},
+				},
+				StateOutput: stateOutput,
+			},
+		}
+	}
+	volumeByName := func(pod *core.Pod) map[string]core.Volume {
+		vols := make(map[string]core.Volume, len(pod.Spec.Volumes))
+		for i := range pod.Spec.Volumes {
+			vols[pod.Spec.Volumes[i].Name] = pod.Spec.Volumes[i]
+		}
+		return vols
+	}
+	mountByName := func(c core.Container) map[string]core.VolumeMount {
+		mounts := make(map[string]core.VolumeMount, len(c.VolumeMounts))
+		for i := range c.VolumeMounts {
+			mounts[c.VolumeMounts[i].Name] = c.VolumeMounts[i]
+		}
+		return mounts
+	}
+	envValues := func(c core.Container) map[string]string {
+		vals := make(map[string]string, len(c.Env))
+		for _, ev := range c.Env {
+			vals[ev.Name] = ev.Value
+		}
+		return vals
+	}
+
+	t.Run("enabled state output adds the volume, the runner-only mount, and the variable", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+			Enabled:   true,
+			SizeLimit: &stateLimit,
+		}))
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		stateVol, ok := volumeByName(pod)[StateVolumeName]
+		require.True(t, ok, "enabled stateOutput must add the %s volume", StateVolumeName)
+		require.NotNil(t, stateVol.EmptyDir)
+		require.Empty(t, stateVol.EmptyDir.Medium)
+		require.True(t, stateLimit.Equal(*stateVol.EmptyDir.SizeLimit))
+
+		runnerCtr := pod.Spec.InitContainers[0]
+		require.Equal(t, RunnerContainerName, runnerCtr.Name)
+		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
+		require.True(t, ok, "runner must mount the state volume")
+		require.Equal(t, StateMountPath, stateMount.MountPath)
+		require.False(t, stateMount.ReadOnly)
+
+		// Verifier, stage-sentinel, and hold containers never mount the state volume.
+		for _, ctr := range pod.Spec.InitContainers[1:] {
+			require.NotContains(t, mountByName(ctr), StateVolumeName)
+		}
+		for _, ctr := range pod.Spec.Containers {
+			require.NotContains(t, mountByName(ctr), StateVolumeName)
+		}
+
+		// The operator-injected variables stay ahead of the user env, as today.
+		require.Equal(t, []core.EnvVar{
+			{Name: envForgeInputDir, Value: InputMountPath},
+			{Name: envForgeOutputDir, Value: OutputMountPath},
+			{Name: envForgeStateDir, Value: StateMountPath},
+			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
+		}, runnerCtr.Env)
+	})
+
+	t.Run("enabled state output applies to the Mock mode runner too", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(SandboxPodSpec{
+			Forger:             forger,
+			Name:               "sb-state-mock",
+			RoleName:           "decode",
+			Generation:         1,
+			InputConfigMapName: "cm-1",
+			EntranceQueue:      "nvidia-h100-lq",
+			Hardware:           hw,
+			OperatorImage:      "gpustack/operator:v1.0.0",
+			SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+				RunnerMode:  workercore.ModelDeploymentForgerRunnerModeMock,
+				StateOutput: &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true},
+			},
+		})
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.Contains(t, volumeByName(pod), StateVolumeName)
+		runnerCtr := pod.Spec.InitContainers[0]
+		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
+		require.True(t, ok, "runner must mount the state volume")
+		require.Equal(t, StateMountPath, stateMount.MountPath)
+		require.False(t, stateMount.ReadOnly)
+		require.Equal(t, StateMountPath, envValues(runnerCtr)[envForgeStateDir])
+		require.NotContains(t, mountByName(pod.Spec.InitContainers[1]), StateVolumeName)
+	})
+
+	t.Run("enabled state output with missing or zero sizeLimit defaults to 256Mi", func(t *testing.T) {
+		t.Parallel()
+
+		zeroQty := resource.MustParse("0")
+		for name, sizeLimit := range map[string]*resource.Quantity{
+			"missing": nil,
+			"zero":    &zeroQty,
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				pod, err := BuildSandboxPod(externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled:   true,
+					SizeLimit: sizeLimit,
+				}))
+				require.NoError(t, err)
+				stateVol, ok := volumeByName(pod)[StateVolumeName]
+				require.True(t, ok, "enabled stateOutput must add the %s volume", StateVolumeName)
+				require.True(t, defaultStateOutputSizeLimitQty.Equal(*stateVol.EmptyDir.SizeLimit))
+			})
+		}
+	})
+
+	t.Run("disabled state output injects an empty variable and adds no volume", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+			Enabled:   false,
+			SizeLimit: &stateLimit,
+		}))
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.NotContains(t, volumeByName(pod), StateVolumeName)
+		runnerCtr := pod.Spec.InitContainers[0]
+		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
+		vals := envValues(runnerCtr)
+		require.Contains(t, vals, envForgeStateDir)
+		require.Empty(t, vals[envForgeStateDir])
+	})
+
+	t.Run("absent state output leaves the pod spec without volume and variable", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(externalSpec(nil))
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.NotContains(t, volumeByName(pod), StateVolumeName)
+		runnerCtr := pod.Spec.InitContainers[0]
+		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
+		require.NotContains(t, envValues(runnerCtr), envForgeStateDir)
+	})
+
+	t.Run("explicit state variable shadows an envFrom key of the same name", func(t *testing.T) {
+		t.Parallel()
+
+		spec := externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true})
+		spec.SandboxSpec.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+			Image: "registry.local/forge-runner:v0.2.0",
+			EnvFrom: []core.EnvFromSource{{
+				ConfigMapRef: &core.ConfigMapEnvSource{
+					LocalObjectReference: core.LocalObjectReference{Name: "runner-env-cm"},
+				},
+			}},
+		}
+		pod, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+
+		runnerCtr := pod.Spec.InitContainers[0]
+		// envFrom applies before env, so the explicit injected variable wins over any
+		// GPUSTACK_FORGE_STATE_DIR key the source carries.
+		require.Len(t, runnerCtr.EnvFrom, 1)
+		require.Equal(t, "runner-env-cm", runnerCtr.EnvFrom[0].ConfigMapRef.Name)
+		require.Equal(t, StateMountPath, envValues(runnerCtr)[envForgeStateDir])
+	})
+}
+
 func TestSandboxLabels_DefensivelyTruncateLongForgerAndRoleNames(t *testing.T) {
 	t.Parallel()
 

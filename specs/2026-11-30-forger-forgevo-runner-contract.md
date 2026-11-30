@@ -455,7 +455,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Gate: review
       Acceptance: `spec.registryExport.profiles[]` and `status.registryExports[]` exist with validation of the placeholder set and the required CA bundle; `make generate` is clean; webhook tests pass.
       Verify: `make generate && make lint && go test ./api/... ./pkg/worker/webhooks/...`
-- [ ] **T7 · Sandbox state output volume (phase 2)**
+- [x] **T7 · Sandbox state output volume (phase 2)**
       Blocked by: T5
       Owns: `pkg/modelforger/sandbox.go`, `pkg/modelforger/sandbox_test.go`
       Acceptance: an enabled `stateOutput` adds the second `emptyDir` with its limit, mounts it at `/var/run/gpustack/forge/state` writable for the runner only, and injects `GPUSTACK_FORGE_STATE_DIR`; a present but disabled `stateOutput` injects the variable with an empty value; an absent field yields the Pod spec of today.

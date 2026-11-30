@@ -34,6 +34,9 @@ const (
 	OutputMountPath = "/var/run/gpustack/forge/output"
 	// VerifiedMountPath is where the forge-verified emptyDir is mounted inside ForgeSandbox.
 	VerifiedMountPath = "/var/run/gpustack/forge/verified"
+	// StateMountPath is where the forge-state emptyDir is mounted inside ForgeSandbox when
+	// sandbox.stateOutput is enabled.
+	StateMountPath = "/var/run/gpustack/forge/state"
 	// SentinelMountPath is where the staged engine-sentinel Python package is mounted in External mode.
 	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
 	// OperatorSentinelSourceDir is where the unpacked engine-sentinel package lives in the operator image.
@@ -45,6 +48,9 @@ const (
 	OutputVolumeName = "forge-output"
 	// VerifiedVolumeName names the emptyDir volume where forge-verifier writes verification-report.json.
 	VerifiedVolumeName = "forge-verified"
+	// StateVolumeName names the campaign-state emptyDir written by the runner and ingested by the
+	// worker as a forgeState artifact.
+	StateVolumeName = "forge-state"
 	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
 	SentinelVolumeName = "forge-sentinel"
 
@@ -80,6 +86,7 @@ const (
 
 	envForgeInputDir          = "GPUSTACK_FORGE_INPUT_DIR"
 	envForgeOutputDir         = "GPUSTACK_FORGE_OUTPUT_DIR"
+	envForgeStateDir          = "GPUSTACK_FORGE_STATE_DIR"
 	reservedForgeEnvPrefix    = "GPUSTACK_FORGE_"
 	envEngineSentinelEnable   = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
 	envPythonPath             = "PYTHONPATH"
@@ -88,10 +95,11 @@ const (
 )
 
 var (
-	defaultOutputSizeLimitQty = resource.MustParse("2Gi")
-	verifiedSizeLimitQty      = resource.MustParse("16Mi")
-	sentinelSizeLimitQty      = resource.MustParse("16Mi")
-	safeConfigMapKeyCharRe    = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	defaultOutputSizeLimitQty      = resource.MustParse("2Gi")
+	defaultStateOutputSizeLimitQty = resource.MustParse("256Mi")
+	verifiedSizeLimitQty           = resource.MustParse("16Mi")
+	sentinelSizeLimitQty           = resource.MustParse("16Mi")
+	safeConfigMapKeyCharRe         = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 )
 
 // InputConfigMapSpec holds the inputs used to render a ForgeSandbox input ConfigMap.
@@ -416,6 +424,12 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	if spec.SandboxSpec.OutputSizeLimit != nil && spec.SandboxSpec.OutputSizeLimit.Sign() > 0 {
 		outputLimit = spec.SandboxSpec.OutputSizeLimit.DeepCopy()
 	}
+	stateOutput := spec.SandboxSpec.StateOutput
+	stateEnabled := stateOutput != nil && stateOutput.Enabled
+	stateLimit := defaultStateOutputSizeLimitQty.DeepCopy()
+	if stateEnabled && stateOutput.SizeLimit != nil && stateOutput.SizeLimit.Sign() > 0 {
+		stateLimit = stateOutput.SizeLimit.DeepCopy()
+	}
 	holdDuration := spec.HoldMaxDuration
 	if holdDuration <= 0 {
 		holdDuration = DefaultHoldMaxDuration
@@ -467,25 +481,34 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			},
 		},
 	}
+	if stateEnabled {
+		volumes = append(volumes, core.Volume{
+			Name: StateVolumeName,
+			VolumeSource: core.VolumeSource{
+				EmptyDir: &core.EmptyDirVolumeSource{
+					SizeLimit: &stateLimit,
+				},
+			},
+		})
+	}
 
 	var initContainers []core.Container
 	if runnerMode == workercore.ModelDeploymentForgerRunnerModeMock {
+		mockRunner := core.Container{
+			Name: RunnerContainerName,
+			// FallbackToLogsOnError keeps a reason in the termination message even when the
+			// runner never wrote the termination log.
+			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+			Image:                    operatorImage,
+			Command:                  []string{"gpustack-operator"},
+			Args:                     []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath},
+			Env:                      stateDirEnvVars(stateOutput),
+			Resources:                *gpuResources.DeepCopy(),
+			SecurityContext:          restrictedContainerSecurityContext(),
+			VolumeMounts:             runnerVolumeMounts(stateEnabled),
+		}
 		initContainers = []core.Container{
-			{
-				Name: RunnerContainerName,
-				// FallbackToLogsOnError keeps a reason in the termination message even when the
-				// runner never wrote the termination log.
-				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
-				Image:                    operatorImage,
-				Command:                  []string{"gpustack-operator"},
-				Args:                     []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath},
-				Resources:                *gpuResources.DeepCopy(),
-				SecurityContext:          restrictedContainerSecurityContext(),
-				VolumeMounts: []core.VolumeMount{
-					{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
-					{Name: OutputVolumeName, MountPath: OutputMountPath},
-				},
-			},
+			mockRunner,
 			{
 				Name:            VerifierContainerName,
 				Image:           operatorImage,
@@ -517,13 +540,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 			Image:                    strings.TrimSpace(runner.Image),
 			ImagePullPolicy:          runner.ImagePullPolicy,
-			Env:                      buildSandboxRunnerEnv(runner.Env),
+			Env:                      buildSandboxRunnerEnv(runner.Env, stateOutput),
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          restrictedContainerSecurityContext(),
-			VolumeMounts: []core.VolumeMount{
-				{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
-				{Name: OutputVolumeName, MountPath: OutputMountPath},
-			},
+			VolumeMounts:             runnerVolumeMounts(stateEnabled),
 		}
 		if len(runner.Command) > 0 {
 			runnerContainer.Command = slices.Clone(runner.Command)
@@ -609,12 +629,16 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	return pod, nil
 }
 
-func buildSandboxRunnerEnv(userEnv []workercore.ModelDeploymentForgerSandboxEnvVar) []core.EnvVar {
-	env := make([]core.EnvVar, 0, 2+len(userEnv))
+func buildSandboxRunnerEnv(
+	userEnv []workercore.ModelDeploymentForgerSandboxEnvVar,
+	stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput,
+) []core.EnvVar {
+	env := make([]core.EnvVar, 0, 3+len(userEnv))
 	env = append(env,
 		core.EnvVar{Name: envForgeInputDir, Value: InputMountPath},
 		core.EnvVar{Name: envForgeOutputDir, Value: OutputMountPath},
 	)
+	env = append(env, stateDirEnvVars(stateOutput)...)
 	for i := range userEnv {
 		ev := &userEnv[i]
 		name := strings.TrimSpace(ev.Name)
@@ -640,6 +664,34 @@ func buildSandboxRunnerEnv(userEnv []workercore.ModelDeploymentForgerSandboxEnvV
 		env = append(env, out)
 	}
 	return env
+}
+
+// runnerVolumeMounts mounts the input ConfigMap read-only and the output emptyDir writable on
+// the runner container. The state emptyDir joins them writable only when the sandbox enables it:
+// the verifier, stage, and hold containers never mount it.
+func runnerVolumeMounts(stateEnabled bool) []core.VolumeMount {
+	mounts := []core.VolumeMount{
+		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
+		{Name: OutputVolumeName, MountPath: OutputMountPath},
+	}
+	if stateEnabled {
+		mounts = append(mounts, core.VolumeMount{Name: StateVolumeName, MountPath: StateMountPath})
+	}
+	return mounts
+}
+
+// stateDirEnvVars renders the operator-injected GPUSTACK_FORGE_STATE_DIR for the runner container.
+// A present stateOutput always yields the variable, empty when disabled, so the explicit value
+// shadows any envFrom key of the same name. An absent stateOutput yields nothing.
+func stateDirEnvVars(stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput) []core.EnvVar {
+	if stateOutput == nil {
+		return nil
+	}
+	stateDir := ""
+	if stateOutput.Enabled {
+		stateDir = StateMountPath
+	}
+	return []core.EnvVar{{Name: envForgeStateDir, Value: stateDir}}
 }
 
 func mergeImagePullSecrets(
