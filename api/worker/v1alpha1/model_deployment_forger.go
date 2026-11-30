@@ -40,6 +40,10 @@ const (
 	// ModelDeploymentForgerConditionTypeReady reports the overall closed-loop lifecycle health of
 	// the forger.
 	ModelDeploymentForgerConditionTypeReady = "Ready"
+
+	// ModelDeploymentForgerConditionTypeRunnerMisconfigured reports that the sandbox runner
+	// exited with a setup error, and forging pauses until the runner fingerprint changes.
+	ModelDeploymentForgerConditionTypeRunnerMisconfigured = "RunnerMisconfigured"
 )
 
 // Condition and generation reasons carried by ModelDeploymentForger.
@@ -121,6 +125,14 @@ const (
 	// ModelDeploymentForgerReasonNoEligibleBottlenecks says probing found no unforged single-GPU
 	// non-GEMM operator bottlenecks above threshold.
 	ModelDeploymentForgerReasonNoEligibleBottlenecks = "NoEligibleBottlenecks"
+
+	// ModelDeploymentForgerReasonRunnerReconfigured says the runner fingerprint changed after a
+	// RunnerMisconfigured pause, so forging resumed.
+	ModelDeploymentForgerReasonRunnerReconfigured = "RunnerReconfigured"
+
+	// ModelDeploymentForgerReasonRunnerMisconfigured says the sandbox runner exited with a setup
+	// error, so the RunnerMisconfigured condition holds and forging pauses.
+	ModelDeploymentForgerReasonRunnerMisconfigured = "RunnerMisconfigured"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a

@@ -41,6 +41,15 @@ const (
 	forgerMaxKubeResourceNameLen         = 63
 	forgerRunnerFingerprintAnnotationKey = "forger.gpustack.ai/runner-fingerprint"
 	forgerTargetDeploymentAnnotationKey  = "forger.gpustack.ai/target-deployment"
+
+	// forgerReasonRunnerNoKernel is the generation reason for a runner that emitted no kernel.
+	forgerReasonRunnerNoKernel = "RunnerNoKernel"
+
+	// forgerTerminationMessageLimit bounds the runner reason kept on status fields.
+	forgerTerminationMessageLimit = 512
+
+	// forgerRunnerFingerprintHexLen is the hex length forgerRunnerFingerprint always returns.
+	forgerRunnerFingerprintHexLen = 16
 )
 
 type forgerRunnerEnvFingerprint struct {
@@ -495,6 +504,9 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	block *forgerBlockState,
 	now time.Time,
 ) (ctrl.Result, error) {
+	if r.forgerRunnerMisconfiguredHold(mdf, now) {
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
 	if err := r.sweepOrphanRoleSandboxes(ctx, mdf, roleSpec.Name, rs); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -885,6 +897,12 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	payload *runtimecontrol.ProbePayload,
 	now time.Time,
 ) (ctrl.Result, error) {
+	// Every sandbox launch path converges here, so a misconfigured runner pauses even a
+	// role whose probe completed while the pause landed.
+	if r.forgerRunnerMisconfiguredHold(mdf, now) {
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
 	accType, err := r.getAcceleratorType(ctx, mdRole.AcceleratorType)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -1181,12 +1199,24 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 	verifierState, hasVerifier := findInitContainerState(pod.Status.InitContainerStatuses, modelforger.VerifierContainerName)
 
 	if hasRunner && runnerState.Terminated != nil && runnerState.Terminated.ExitCode != 0 {
-		msg := fmt.Sprintf("forge-runner exited with code %d: %s",
-			runnerState.Terminated.ExitCode, strings.TrimSpace(runnerState.Terminated.Message))
+		exitCode := runnerState.Terminated.ExitCode
+		trimmed := forgerTrimTerminationMessage(runnerState.Terminated.Message)
+		msg := fmt.Sprintf("forge-runner exited with code %d: %s", exitCode, trimmed)
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
-		r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
+		switch exitCode {
+		case 1:
+			// A runner that emitted no kernel is a skip, not a failed attempt.
+			r.recordSkippedGeneration(mdf, rs, forgerReasonRunnerNoKernel, msg, startedAt, now)
+		case 2, 3:
+			r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
+			r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured, meta.ConditionTrue,
+				workercore.ModelDeploymentForgerReasonRunnerMisconfigured,
+				forgerRunnerMisconfiguredMessage(forgerRunnerFingerprint(mdf), exitCode, trimmed), now)
+		default:
+			r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
+		}
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
@@ -2427,6 +2457,102 @@ func (r *ModelDeploymentForgerReconciler) recordFailedGenerationWithArtifact(
 	if r.Recorder != nil {
 		r.Recorder.Eventf(mdf, core.EventTypeWarning, reason, "role %s generation %d failed: %s", rs.Name, gen, message)
 	}
+}
+
+// recordSkippedGeneration ends a generation without counting a failed attempt. The
+// role returns to Idle and waits out the probe cooldown like a pass that produced nothing.
+func (r *ModelDeploymentForgerReconciler) recordSkippedGeneration(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	reason, message string,
+	startedAt, now time.Time,
+) {
+	gen := rs.ActiveGeneration
+	if gen < 1 {
+		gen = 1
+		rs.ActiveGeneration = 1
+	}
+	if startedAt.IsZero() {
+		startedAt = now
+	}
+	startMeta := meta.NewTime(startedAt)
+	finMeta := meta.NewTime(now)
+	appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+		Generation: gen,
+		Outcome:    workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+		Reason:     reason,
+		Message:    message,
+		StartedAt:  &startMeta,
+		FinishedAt: &finMeta,
+	})
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(mdf, core.EventTypeNormal, reason, "role %s generation %d skipped: %s", rs.Name, gen, message)
+	}
+}
+
+// forgerTrimTerminationMessage keeps the first line of a runner termination message
+// and caps its length, so status fields never grow with log-fallback content.
+func forgerTrimTerminationMessage(message string) string {
+	trimmed := strings.TrimSpace(message)
+	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	}
+	runes := []rune(trimmed)
+	if len(runes) > forgerTerminationMessageLimit {
+		return string(runes[:forgerTerminationMessageLimit]) + "..."
+	}
+	return trimmed
+}
+
+// forgerRunnerMisconfiguredMessage records the runner fingerprint ahead of the exit
+// code and reason. Only this package writes the format, and the pause check parses
+// the fingerprint back from its fixed front.
+func forgerRunnerMisconfiguredMessage(fingerprint string, exitCode int32, reason string) string {
+	return fmt.Sprintf("runner %s exited with code %d: %s", fingerprint, exitCode, reason)
+}
+
+// forgerParseRunnerMisconfiguredFingerprint reads the fingerprint recorded in a
+// RunnerMisconfigured condition message. ok is false when the format does not match.
+func forgerParseRunnerMisconfiguredFingerprint(message string) (string, bool) {
+	rest, ok := strings.CutPrefix(message, "runner ")
+	if !ok || len(rest) < forgerRunnerFingerprintHexLen {
+		return "", false
+	}
+	fingerprint := rest[:forgerRunnerFingerprintHexLen]
+	if _, ok := strings.CutPrefix(rest[forgerRunnerFingerprintHexLen:], " exited with code "); !ok {
+		return "", false
+	}
+	return fingerprint, true
+}
+
+// forgerRunnerMisconfiguredHold reports whether roles must stay Idle because the
+// runner that last exited with a setup error is still configured. When the recorded
+// fingerprint no longer matches, it clears the condition and forging resumes; a
+// message that does not parse also releases, so a stale condition cannot pin the
+// forger forever.
+func (r *ModelDeploymentForgerReconciler) forgerRunnerMisconfiguredHold(
+	mdf *workercore.ModelDeploymentForger, now time.Time,
+) bool {
+	if mdf == nil {
+		return false
+	}
+	for i := range mdf.Status.Conditions {
+		cond := &mdf.Status.Conditions[i]
+		if cond.Type != workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured || cond.Status != meta.ConditionTrue {
+			continue
+		}
+		recorded, ok := forgerParseRunnerMisconfiguredFingerprint(cond.Message)
+		if ok && recorded == forgerRunnerFingerprint(mdf) {
+			return true
+		}
+		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured, meta.ConditionFalse,
+			workercore.ModelDeploymentForgerReasonRunnerReconfigured,
+			"runner fingerprint changed; forging resumed", now)
+		return false
+	}
+	return false
 }
 
 func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(

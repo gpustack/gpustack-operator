@@ -432,7 +432,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Owns: `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `pkg/worker/controllers/worker/model_deployment_forger_test.go`, `docs/reference/model-deployment-forger-internals.md`
       Acceptance: the request built in the Forging phase carries the trimmed keys and `perKernelTimeoutSeconds` from the F2 rule; the table test covers the F2 grid and asserts `n × perKey ≤ budget`; the trimmed count is logged on the generation; the internals page states the rule.
       Verify: `go test ./pkg/worker/controllers/worker/...`
-- [ ] **T3 · Exit-code semantics and the termination message**
+- [x] **T3 · Exit-code semantics and the termination message**
       Blocked by: None
       Owns: `pkg/modelforger/sandbox.go`, `pkg/modelforger/sandbox_test.go`, `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `pkg/worker/controllers/worker/model_deployment_forger_test.go`
       Gate: review

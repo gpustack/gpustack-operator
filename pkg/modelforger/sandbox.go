@@ -472,12 +472,15 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	if runnerMode == workercore.ModelDeploymentForgerRunnerModeMock {
 		initContainers = []core.Container{
 			{
-				Name:            RunnerContainerName,
-				Image:           operatorImage,
-				Command:         []string{"gpustack-operator"},
-				Args:            []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath},
-				Resources:       *gpuResources.DeepCopy(),
-				SecurityContext: restrictedContainerSecurityContext(),
+				Name: RunnerContainerName,
+				// FallbackToLogsOnError keeps a reason in the termination message even when the
+				// runner never wrote the termination log.
+				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+				Image:                    operatorImage,
+				Command:                  []string{"gpustack-operator"},
+				Args:                     []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath},
+				Resources:                *gpuResources.DeepCopy(),
+				SecurityContext:          restrictedContainerSecurityContext(),
 				VolumeMounts: []core.VolumeMount{
 					{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 					{Name: OutputVolumeName, MountPath: OutputMountPath},
@@ -508,12 +511,15 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		})
 		runner := spec.SandboxSpec.Runner
 		runnerContainer := core.Container{
-			Name:            RunnerContainerName,
-			Image:           strings.TrimSpace(runner.Image),
-			ImagePullPolicy: runner.ImagePullPolicy,
-			Env:             buildSandboxRunnerEnv(runner.Env),
-			Resources:       *gpuResources.DeepCopy(),
-			SecurityContext: restrictedContainerSecurityContext(),
+			Name: RunnerContainerName,
+			// FallbackToLogsOnError keeps a reason in the termination message even when the
+			// runner never wrote the termination log.
+			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+			Image:                    strings.TrimSpace(runner.Image),
+			ImagePullPolicy:          runner.ImagePullPolicy,
+			Env:                      buildSandboxRunnerEnv(runner.Env),
+			Resources:                *gpuResources.DeepCopy(),
+			SecurityContext:          restrictedContainerSecurityContext(),
 			VolumeMounts: []core.VolumeMount{
 				{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 				{Name: OutputVolumeName, MountPath: OutputMountPath},
