@@ -1260,3 +1260,46 @@ func TestResolveOutputSizeLimitAndWalkCustomCap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, totalBytes, resp.SizeBytes)
 }
+
+// TestIngestAcceptsForgevoOutputFixture runs the local ingest acceptance rules over the checked-in
+// golden forgevo output tree (pkg/modelforger/testdata/forgevo-output): the passing verification
+// report, the walk's single-link regular-file and path rules, the pre-scan's digest agreement
+// with the report, and the file and byte bounds.
+func TestIngestAcceptsForgevoOutputFixture(t *testing.T) {
+	fixtureOutput := filepath.Join("..", "..", "modelforger", "testdata", "forgevo-output", "forge-output")
+	fixtureVerified := filepath.Join("..", "..", "modelforger", "testdata", "forgevo-output", "forge-verified")
+
+	report, err := readAndValidateVerificationReport(fixtureVerified)
+	require.NoError(t, err)
+
+	var files []string
+	totalBytes, err := walkForgeOutput(context.Background(), fixtureOutput, MaxTotalBytes, nil,
+		func(relPath string, _ *os.File, _ int64) error {
+			files = append(files, relPath)
+			return nil
+		})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		dispatchManifestFileName,
+		"solutions/rmsnorm_v1.json",
+		"traces/rmsnorm_v1.json",
+		"kernels/rmsnorm_v1/kernel.py",
+	}, files)
+	assert.Less(t, len(files), MaxFiles)
+
+	manifestInfo, err := os.Stat(filepath.Join(fixtureOutput, dispatchManifestFileName))
+	require.NoError(t, err)
+	assert.Positive(t, manifestInfo.Size())
+	assert.LessOrEqual(t, manifestInfo.Size(), int64(maxJSONMetadataBytes))
+
+	preScanBytes, err := preScanForgeOutput(context.Background(), fixtureOutput,
+		report.DispatchManifestDigest, report.verifiedEntryCount(), MaxTotalBytes)
+	require.NoError(t, err)
+	assert.Equal(t, totalBytes, preScanBytes)
+
+	// The byte bound binds: a cap one byte below the tree's own size is rejected.
+	_, err = preScanForgeOutput(context.Background(), fixtureOutput,
+		report.DispatchManifestDigest, report.verifiedEntryCount(), totalBytes-1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "total size exceeds cap")
+}

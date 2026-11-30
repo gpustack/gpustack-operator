@@ -11,7 +11,7 @@
 #
 #   case-38.sh <NS>
 #
-# Prerequisites: nodes=1; gpu=none; cluster=any; inputs=E2E_C38_ACCELERATOR_TYPE,E2E_C38_ARTIFACT,E2E_C38_BOUND,E2E_C38_ENGINE_IMAGE,E2E_C38_ENGINE_VERSION,E2E_C38_MODEL,E2E_C38_MOCK_IMAGE,E2E_C38_PROBE_IMAGE,E2E_C38_READY_BOUND,E2E_C38_RUNNER_IMAGE,E2E_C38_SGLANG_IMAGE,E2E_C38_SKIP_LEG_A,E2E_C38_VLLM_IMAGE
+# Prerequisites: nodes=1; gpu=none; cluster=any; inputs=E2E_C38_ACCELERATOR_TYPE,E2E_C38_ARTIFACT,E2E_C38_BOUND,E2E_C38_ENGINE_IMAGE,E2E_C38_ENGINE_VERSION,E2E_C38_MODEL,E2E_C38_MOCK_IMAGE,E2E_C38_PROBE_IMAGE,E2E_C38_READY_BOUND,E2E_C38_RUNNER_ARGS,E2E_C38_RUNNER_COMMAND,E2E_C38_RUNNER_IMAGE,E2E_C38_RUNNER_LLM_BASE_URL,E2E_C38_RUNNER_MODEL,E2E_C38_RUNNER_TOKEN_SECRET,E2E_C38_SGLANG_IMAGE,E2E_C38_SKIP_LEG_A,E2E_C38_VLLM_IMAGE
 # Goal:        Verify the full kernel specialization and delivery pipeline end to end:
 #              - Leg A Part 1 (Admission & security refusals on every cluster):
 #                1. ModelKernelArtifact with spec.source.configMap fails strict decoding.
@@ -36,16 +36,24 @@
 #              - Leg B (Live GPU qualification; auto-skips without real NVIDIA/AMD/Ascend GPU,
 #                pre-warmed ModelArtifact, and engine/runner images):
 #                Runs real 4-step /gpustack/v1/probe on vLLM / SGLang under active streaming load,
-#                checks P99 ITL stability and zero /dev/shm/gpustack-probe residue, runs real GPU
-#                ForgeSandbox, promotes across 2 GPU nodes via Peer Sync, and confirms
-#                loaded_kernel_keys on /gpustack/v1/runtime_config.
+#                checks P99 ITL stability and zero /dev/shm/gpustack-probe residue, runs the
+#                external forgevo runner in a real GPU ForgeSandbox (capturing the sandbox input
+#                ConfigMap while the sandbox runs to assert perKernelTimeoutSeconds, the
+#                targetKernelKeys count, and the exact operator-injected GPUSTACK_FORGE_*
+#                variables on the runner container), promotes across 2 GPU nodes via Peer Sync,
+#                and confirms loaded_kernel_keys on /gpustack/v1/runtime_config.
 # Environment: Any cluster with ModelKernelArtifact, ModelDeploymentForger, and ModelDeployment CRDs.
 #              Leg A Part 2 requires >= 2 schedulable worker nodes, model.csi.gpustack.ai CSIDriver,
 #              an entrance LocalQueue in <NS>, and either CPU Mock Device Manager or >= 3 free
 #              accelerator units across the 2 workers. Leg B requires >= 3 real GPUs across >= 2
-#              GPU nodes, pre-warmed ModelArtifact (E2E_C38_ARTIFACT), E2E_C38_RUNNER_IMAGE (can
-#              be built from cases/_forge-runner.Dockerfile when no external Forge runner image is
-#              provided), and E2E_C38_VLLM_IMAGE / E2E_C38_SGLANG_IMAGE; auto-skips cleanly otherwise.
+#              GPU nodes, pre-warmed ModelArtifact (E2E_C38_ARTIFACT), and the external Forge
+#              runner image (expected: docker.io/gpustack/forgevo:v0.1.0 via E2E_C38_RUNNER_IMAGE, driven
+#              by E2E_C38_RUNNER_COMMAND default "forgevo", E2E_C38_RUNNER_ARGS default "forge",
+#              E2E_C38_RUNNER_MODEL, E2E_C38_RUNNER_LLM_BASE_URL, and E2E_C38_RUNNER_TOKEN_SECRET
+#              naming a Secret with key "token" in <NS>; cases/_forge-runner.Dockerfile remains
+#              a fallback runner image), plus E2E_C38_VLLM_IMAGE / E2E_C38_SGLANG_IMAGE;
+#              auto-skips cleanly otherwise, including when the image is set but the runner
+#              model or the token Secret is missing.
 # Inputs:      MOCKED (Leg A Part 2): lightweight pure-stdlib mock-sentinel SGLang Pod script,
 #              built-in gpustack-operator model-forger mock/verify/hold subcommands, Mock
 #              Device Manager presets (when active), and _model-hub.py for GC/cross-class fixtures.
@@ -106,6 +114,11 @@ PROBE_IMAGE="${E2E_C38_PROBE_IMAGE:-curlimages/curl:8.10.1}"
 LIVE_ARTIFACT="${E2E_C38_ARTIFACT:-qwen3-8b}"
 LIVE_MODEL="${E2E_C38_MODEL:-Qwen/Qwen3-8B}"
 LIVE_RUNNER_IMAGE="${E2E_C38_RUNNER_IMAGE:-}"
+LIVE_RUNNER_COMMAND="${E2E_C38_RUNNER_COMMAND:-forgevo}"
+LIVE_RUNNER_ARGS="${E2E_C38_RUNNER_ARGS:-forge}"
+LIVE_RUNNER_MODEL="${E2E_C38_RUNNER_MODEL:-}"
+LIVE_RUNNER_LLM_BASE_URL="${E2E_C38_RUNNER_LLM_BASE_URL:-}"
+LIVE_RUNNER_TOKEN_SECRET="${E2E_C38_RUNNER_TOKEN_SECRET:-}"
 LIVE_VLLM_IMAGE="${E2E_C38_VLLM_IMAGE:-}"
 LIVE_SGLANG_IMAGE="${E2E_C38_SGLANG_IMAGE:-}"
 
@@ -1478,10 +1491,105 @@ fi
 # ==============================================================================================
 echo "== Leg B: live GPU qualification =="
 
+# leg_b_assert_sandbox_contract asserts the runner contract observed on the live ForgeSandbox:
+# the input ConfigMap's perKernelTimeoutSeconds (half the Pod deadline, split over the requested
+# keys) and targetKernelKeys count, and the operator-injected GPUSTACK_FORGE_* variables on
+# initContainer: forge-runner. The injected names are GPUSTACK_FORGE_INPUT_DIR and
+# GPUSTACK_FORGE_OUTPUT_DIR, as pkg/modelforger/sandbox.go defines them.
+# $1 = sandbox activeDeadlineSeconds, $2 = maxKernelsPerGeneration, $3 = ConfigMap captured (0/1),
+# $4 = sandbox Pod captured (0/1)
+leg_b_assert_sandbox_contract() {
+  local deadline="$1" max_kernels="$2" cm_captured="$3" pod_captured="$4"
+  local runner_budget=$((deadline / 2))
+  local req_out="" per_verdict="" keys_verdict="" env_verdict=""
+
+  if [ "$cm_captured" -eq 1 ]; then
+    req_out="$(python3 - "${SCRATCH}/live-input-cm.json" "$runner_budget" "$max_kernels" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+doc = json.load(open(sys.argv[1]))
+budget = int(sys.argv[2])
+max_kernels = int(sys.argv[3])
+items = doc.get("items") or []
+if not items:
+    print("PER BAD no forge-input ConfigMap items in captured JSON")
+    print("KEYS BAD no forge-input ConfigMap items in captured JSON")
+    raise SystemExit(0)
+req = json.loads((items[0].get("data") or {}).get("forge-request.json") or "{}")
+keys = req.get("targetKernelKeys") or []
+n = len(keys)
+per = int(req.get("perKernelTimeoutSeconds") or 0)
+want = budget // n if n > 0 else 0
+if n > 0 and per == want:
+    print(f"PER OK n={n} perKernelTimeoutSeconds={per} runnerBudget={budget}")
+else:
+    print(f"PER BAD perKernelTimeoutSeconds={per} want runnerBudget {budget} / n={n} = {want}")
+if 1 <= n <= max_kernels:
+    print(f"KEYS OK n={n} maxKernelsPerGeneration={max_kernels}")
+else:
+    print(f"KEYS BAD targetKernelKeys n={n} outside 1..{max_kernels}")
+PY
+)"
+  else
+    req_out="PER BAD forge-input ConfigMap not observed within ${READY_BOUND}s"
+    req_out+=$'\n'"KEYS BAD forge-input ConfigMap not observed within ${READY_BOUND}s"
+  fi
+  per_verdict="$(printf '%s\n' "$req_out" | sed -n 's/^PER //p' | head -n 1)"
+  keys_verdict="$(printf '%s\n' "$req_out" | sed -n 's/^KEYS //p' | head -n 1)"
+  case "$per_verdict" in
+    OK*) record PASS "Leg B: sandbox forge-request perKernelTimeoutSeconds is runnerBudget/n" "${per_verdict#OK }" ;;
+    *) record FAIL "Leg B: sandbox forge-request perKernelTimeoutSeconds is runnerBudget/n" "${per_verdict:-no verdict}" ;;
+  esac
+  case "$keys_verdict" in
+    OK*) record PASS "Leg B: sandbox forge-request targetKernelKeys fits maxKernelsPerGeneration" "${keys_verdict#OK }" ;;
+    *) record FAIL "Leg B: sandbox forge-request targetKernelKeys fits maxKernelsPerGeneration" "${keys_verdict:-no verdict}" ;;
+  esac
+
+  if [ "$pod_captured" -eq 1 ]; then
+    env_verdict="$(python3 - "${SCRATCH}/live-sandbox-pods.json" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+expected = {"GPUSTACK_FORGE_INPUT_DIR", "GPUSTACK_FORGE_OUTPUT_DIR"}
+doc = json.load(open(sys.argv[1]))
+runners = [
+    c
+    for pod in doc.get("items") or []
+    for c in (pod.get("spec") or {}).get("initContainers") or []
+    if c.get("name") == "forge-runner"
+]
+if not runners:
+    print("BAD no initContainer forge-runner in captured Pods")
+    raise SystemExit(0)
+injected = {
+    ev.get("name", "")
+    for c in runners
+    for ev in c.get("env") or []
+    if ev.get("name", "").startswith("GPUSTACK_FORGE_")
+}
+if injected == expected:
+    print("OK " + " ".join(sorted(injected)))
+else:
+    print("BAD injected=" + ",".join(sorted(injected)) + " expected=" + ",".join(sorted(expected)))
+PY
+)"
+  else
+    env_verdict="BAD ForgeSandbox Pod not observed within ${READY_BOUND}s"
+  fi
+  case "$env_verdict" in
+    OK*) record PASS "Leg B: forge-runner env carries exactly the operator-injected GPUSTACK_FORGE_* variables" "${env_verdict#OK }" ;;
+    *) record FAIL "Leg B: forge-runner env carries exactly the operator-injected GPUSTACK_FORGE_* variables" "${env_verdict:-no verdict}" ;;
+  esac
+}
+
 run_leg_b_live_gpu() {
   local real_at="" real_manu="" real_res="" gpu_nodes=0 gpu_total=0
   local art_rev="" engine_name="" engine_img=""
   local probe_pod="${P}-live-probe" md_live="${P}-live-md" mdf_live="${P}-live-mdf"
+  # The live forger's sandbox deadline and per-generation key ceiling; the contract assertions
+  # below read both from the input ConfigMap, so they must stay the values applied here.
+  local mdf_deadline=1800 mdf_max_kernels=4
 
   # Select a non-mock accelerated AcceleratorType from nvidia, amd, or ascend.
   local mock_mfrs=""
@@ -1559,6 +1667,18 @@ print(f"{nodes} {total}")
 
   if [ -z "$LIVE_RUNNER_IMAGE" ]; then
     record SKIP "Leg B: live GPU qualification" "E2E_C38_RUNNER_IMAGE is unset"
+    return 0
+  fi
+
+  # The forgevo runner contract needs its model and provider credential; an image without
+  # them is an incomplete input, not a failure.
+  if [ -z "$LIVE_RUNNER_MODEL" ]; then
+    record SKIP "Leg B: live GPU qualification" "E2E_C38_RUNNER_MODEL is unset"
+    return 0
+  fi
+  if [ -z "$LIVE_RUNNER_TOKEN_SECRET" ] || ! kubectl -n "$NS" get secret "$LIVE_RUNNER_TOKEN_SECRET" >/dev/null 2>&1; then
+    record SKIP "Leg B: live GPU qualification" \
+      "E2E_C38_RUNNER_TOKEN_SECRET is unset or Secret ${NS}/${LIVE_RUNNER_TOKEN_SECRET} is missing"
     return 0
   fi
 
@@ -1699,6 +1819,15 @@ print(f"{vals[-1] * 1000.0 / 16.0:.3f}" if vals else "0")
   ) &
   LOAD_PID=$!
 
+  # The forgevo runner contract: command/args carry the forgevo CLI, the model and provider
+  # token are required, and the LLM base URL is optional (the runner defaults it when unset).
+  local runner_env_yaml=""
+  runner_env_yaml="        - name: LOOPWRIGHT_MODEL"$'\n'"          value: ${LIVE_RUNNER_MODEL}"
+  runner_env_yaml+=$'\n'"        - name: LOOPWRIGHT_PROVIDER_TOKEN"$'\n'"          valueFrom:"$'\n'"            secretKeyRef:"$'\n'"              name: ${LIVE_RUNNER_TOKEN_SECRET}"$'\n'"              key: token"
+  if [ -n "$LIVE_RUNNER_LLM_BASE_URL" ]; then
+    runner_env_yaml+=$'\n'"        - name: FORGEVO_LLM_BASE_URL"$'\n'"          value: ${LIVE_RUNNER_LLM_BASE_URL}"
+  fi
+
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: worker.gpustack.ai/v1alpha1
 kind: ModelDeploymentForger
@@ -1713,7 +1842,7 @@ spec:
   mode: Active
   roles:
     - name: server
-      maxKernelsPerGeneration: 4
+      maxKernelsPerGeneration: ${mdf_max_kernels}
       minSpeedupRatio: "1.05"
   probe:
     steps: 4
@@ -1723,15 +1852,37 @@ spec:
     runnerMode: External
     runner:
       image: ${LIVE_RUNNER_IMAGE}
-    activeDeadlineSeconds: 1800
+      command:
+        - ${LIVE_RUNNER_COMMAND}
+      args:
+        - ${LIVE_RUNNER_ARGS}
+      env:
+${runner_env_yaml}
+    activeDeadlineSeconds: ${mdf_deadline}
   rollout:
     maxRetainedGenerations: 2
     failureTimeoutSeconds: 600
 YAML
   CREATED_MDFS+=("$mdf_live")
 
-  local live_promoted=0
+  # The sandbox input ConfigMap and Pod are deleted at sandbox cleanup, so both are captured
+  # on first sighting while the generation runs, before any cleanup can remove them.
+  local live_promoted=0 cm_captured=0 pod_captured=0
   for _ in $(seq 1 $((READY_BOUND / 5))); do
+    if [ "$cm_captured" -eq 0 ]; then
+      if kubectl -n "$NS" get configmap -l "app.kubernetes.io/instance=${mdf_live},app.kubernetes.io/component=forge-sandbox" -o name 2>/dev/null | grep -q .; then
+        kubectl -n "$NS" get configmap -l "app.kubernetes.io/instance=${mdf_live},app.kubernetes.io/component=forge-sandbox" \
+          -o json >"${SCRATCH}/live-input-cm.json" 2>/dev/null || true
+        cm_captured=1
+      fi
+    fi
+    if [ "$pod_captured" -eq 0 ]; then
+      if kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=${mdf_live},app.kubernetes.io/component=forge-sandbox" -o name 2>/dev/null | grep -q .; then
+        kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=${mdf_live},app.kubernetes.io/component=forge-sandbox" \
+          -o json >"${SCRATCH}/live-sandbox-pods.json" 2>/dev/null || true
+        pod_captured=1
+      fi
+    fi
     local out=""
     out="$(kubectl -n "$NS" get "$MDF_RES" "$mdf_live" \
       -o jsonpath='{.status.roles[?(@.name=="server")].generations[0].outcome}' 2>/dev/null || true)"
@@ -1741,6 +1892,8 @@ YAML
     fi
     sleep 5
   done
+
+  leg_b_assert_sandbox_contract "$mdf_deadline" "$mdf_max_kernels" "$cm_captured" "$pod_captured"
 
   : >"${SCRATCH}/stop-load"
   wait "$LOAD_PID" 2>/dev/null || true

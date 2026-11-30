@@ -438,7 +438,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Gate: review
       Acceptance: the runner container sets `terminationMessagePolicy: FallbackToLogsOnError`; exit `1` records `Skipped` with `RunnerNoKernel`; exit `2` and `3` record `RunnerFailed` with the termination message and set `RunnerMisconfigured`, after which no sandbox is created until the runner fingerprint changes; exit `7` records `RunnerFailed` and the next pass retries after the cooldown; tests cover each exit and the pause release.
       Verify: `go test ./pkg/modelforger/... ./pkg/worker/controllers/worker/...`
-- [ ] **T4 · Golden output fixture and Leg B inputs**
+- [x] **T4 · Golden output fixture and Leg B inputs**
       Blocked by: T2
       Owns: `pkg/modelforger/testdata/forgevo-output/**`, `pkg/modelforger/forgevo_output_fixture_test.go`, `pkg/modelmanager/ingest/ingest_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
       Acceptance: the fixture with its provenance README passes the schema validators and the ingest acceptance rules; Leg B takes the F3 inputs, skips when the token Secret or model is missing, captures the input ConfigMap before cleanup, and asserts `perKernelTimeoutSeconds`, the key count, and the injected variables; `make lint agents-shell` passes.
@@ -449,7 +449,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Gate: review
       Acceptance: the CRD with its markers and OpenAPI comments; `spec.sandbox.stateOutput` and `spec.sandbox.registryExport`, `status.roles[].forgeStateRef`; `make generate` is clean; webhooks enforce the worker-only `nodeStore` source and immutable spec of the new object and the F4 limits; `api/` and webhook tests pass.
       Verify: `make generate && make lint && go test ./api/... ./pkg/worker/webhooks/...`
-- [ ] **T6 · API and webhooks: `NodeModelStore` registry export (phase 2)**
+- [x] **T6 · API and webhooks: `NodeModelStore` registry export (phase 2)**
       Blocked by: None
       Owns: `api/worker/v1alpha1/node_model_store.go`, `api/worker/v1/**`, `gen/**`, `pkg/worker/webhooks/worker/node_model_store*.go`
       Gate: review
