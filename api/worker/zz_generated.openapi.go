@@ -337,6 +337,10 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.NodeModelStoreModel{}.OpenAPIModelName():                              schema_gpustack_api_worker_v1alpha1_NodeModelStoreModel(ref),
 		v1alpha1.NodeModelStoreModelTransferGeneration{}.OpenAPIModelName():            schema_gpustack_api_worker_v1alpha1_NodeModelStoreModelTransferGeneration(ref),
 		v1alpha1.NodeModelStoreModelTransferStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_NodeModelStoreModelTransferStatus(ref),
+		v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExport(ref),
+		v1alpha1.NodeModelStoreRegistryExportKeyRef{}.OpenAPIModelName():               schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportKeyRef(ref),
+		v1alpha1.NodeModelStoreRegistryExportProfile{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportProfile(ref),
+		v1alpha1.NodeModelStoreRegistryExportStatus{}.OpenAPIModelName():               schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportStatus(ref),
 		v1alpha1.NodeModelStoreSpec{}.OpenAPIModelName():                               schema_gpustack_api_worker_v1alpha1_NodeModelStoreSpec(ref),
 		v1alpha1.NodeModelStoreStatus{}.OpenAPIModelName():                             schema_gpustack_api_worker_v1alpha1_NodeModelStoreStatus(ref),
 		v1alpha1.NodeModelStoreWatermarks{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1alpha1_NodeModelStoreWatermarks(ref),
@@ -18025,6 +18029,205 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreModelTransferStatus(ref c
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExport(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "NodeModelStoreRegistryExport is the node's registry export configuration: the profiles a forger's export request may name. An empty profiles list exports nothing, the same as an absent RegistryExport.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"profiles": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"id",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Profiles is the export profiles, at most one per id.",
+							MaxItems:    ptr.To[int64](8),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.NodeModelStoreRegistryExportProfile{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.NodeModelStoreRegistryExportProfile{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportKeyRef(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "NodeModelStoreRegistryExportKeyRef names one key of one Secret or ConfigMap in the operator's namespace. The name and the key travel rather than the content.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the Secret's or ConfigMap's name.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](253),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"key": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Key is the entry inside the named object.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](253),
+							Pattern:     "^[-._a-zA-Z0-9]+$",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name", "key"},
+			},
+		},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportProfile(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "NodeModelStoreRegistryExportProfile is one registry this node's published forge outputs can be replicated to. It is cluster infrastructure whose credential model-manager owns, and nothing in it names a tenant: the placeholders in repositoryPrefix carry a tenant's identity into the repository name at export time.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"id": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ID is the profile's identity, the one word a forger's registryExport names and an ingest request carries. It is a DNS label.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](63),
+							Pattern:     "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"endpoint": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Endpoint is the registry's base URL, an https URL. There is no option to skip TLS verification, so a registry whose certificate the node does not already trust supplies its CA bundle through caBundleConfigMap. It carries no credentials: the push credential lives in the Secret named by credentialSecretRef.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](1024),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"repositoryPrefix": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RepositoryPrefix is the repository name an export lands in, with the placeholders {namespace}, {forger}, {role} and {generation} resolved per exported generation. Any other placeholder is refused at admission, and so is a lone brace, because a resolved repository name can carry neither.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](512),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"credentialSecretRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CredentialSecretRef names, in the operator's namespace, the Secret key holding the push credential. model-manager reads the Secret itself, so no credential crosses an ingest request and none is logged or persisted outside the Secret.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v1alpha1.NodeModelStoreRegistryExportKeyRef{}.OpenAPIModelName()),
+						},
+					},
+					"caBundleConfigMap": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM certificates the export trusts beside the system pool. It is required: the export never turns TLS verification off.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v1alpha1.NodeModelStoreRegistryExportKeyRef{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"id", "endpoint", "repositoryPrefix", "credentialSecretRef", "caBundleConfigMap"},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.NodeModelStoreRegistryExportKeyRef{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "NodeModelStoreRegistryExportStatus is one export record: one published digest on its way to one registry repository. It names no profile and no credential; the repository is the resolved name, and a push rereads the profile it needs.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"digest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Digest is the manifest digest of the exported tree, its content address.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is the exported tree's kind: Kernel, a forged kernel bundle, or ForgeState, a forger's campaign state.\n\n\nPossible enum values:\n - `\"ForgeState\"` is a forger's campaign state.\n - `\"Kernel\"` is a forged kernel bundle.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"ForgeState", "Kernel"},
+						},
+					},
+					"repository": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Repository is the full repository name the export pushes to, repositoryPrefix with its placeholders resolved.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](1024),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"state": {
+						SchemaProps: spec.SchemaProps{
+							Description: "State is Pending while the push is queued, Pushed once the registry holds the digest, and Failed when the push's last attempt ended short of that.\n\n\nPossible enum values:\n - `\"Failed\"` ended its last attempt short of the registry.\n - `\"Pending\"` is queued for its first push.\n - `\"Pushed\"` is held by the registry at the record's digest.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"Failed", "Pending", "Pushed"},
+						},
+					},
+					"reason": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Reason classifies a Failed entry in words that name no tenant and carry no credential; the full error is in the plugin's log.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"pushedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PushedAt is when the registry first held the digest.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"digest", "kind", "repository", "state"},
+			},
+		},
+		Dependencies: []string{
+			metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_NodeModelStoreSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -18093,12 +18296,18 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreSpec(ref common.Reference
 							},
 						},
 					},
+					"registryExport": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RegistryExport is the node's registry export configuration, the profiles a forger may name to have a published forge output replicated to an OCI registry as an asynchronous replica. It is absent when the node exports nothing, and there is no default profile: a forger that names no profile triggers no export. The export never turns TLS verification off, so every profile carries the registry's CA bundle.\n\nThe worker writes it, as it writes every field here; the plugin rechecks a profile before its first push, since a hand edit holds only until the worker's next reading.",
+							Ref:         ref(v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"watermarks", "download", "hub"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.NodeModelStoreDownload{}.OpenAPIModelName(), v1alpha1.NodeModelStoreHub{}.OpenAPIModelName(), v1alpha1.NodeModelStoreKubelet{}.OpenAPIModelName(), v1alpha1.NodeModelStoreWatermarks{}.OpenAPIModelName()},
+			v1alpha1.NodeModelStoreDownload{}.OpenAPIModelName(), v1alpha1.NodeModelStoreHub{}.OpenAPIModelName(), v1alpha1.NodeModelStoreKubelet{}.OpenAPIModelName(), v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName(), v1alpha1.NodeModelStoreWatermarks{}.OpenAPIModelName()},
 	}
 }
 
@@ -18173,11 +18382,34 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreStatus(ref common.Referen
 							Ref:         ref(v1alpha1.NodeModelStoreModelTransferStatus{}.OpenAPIModelName()),
 						},
 					},
+					"registryExports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"digest",
+									"repository",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RegistryExports is the node's forge-output export state, one entry per digest per repository the node has been asked to replicate to. The plugin writes it, as it writes every status figure here; the forger and the kernel artifact write nothing about an export, so this object keeps its one writer. A failed export never fails a generation.",
+							MaxItems:    ptr.To[int64](256),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.NodeModelStoreRegistryExportStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			apiv1.Condition{}.OpenAPIModelName(), v1alpha1.NodeModelStoreCapacity{}.OpenAPIModelName(), v1alpha1.NodeModelStoreModel{}.OpenAPIModelName(), v1alpha1.NodeModelStoreModelTransferStatus{}.OpenAPIModelName()},
+			apiv1.Condition{}.OpenAPIModelName(), v1alpha1.NodeModelStoreCapacity{}.OpenAPIModelName(), v1alpha1.NodeModelStoreModel{}.OpenAPIModelName(), v1alpha1.NodeModelStoreModelTransferStatus{}.OpenAPIModelName(), v1alpha1.NodeModelStoreRegistryExportStatus{}.OpenAPIModelName()},
 	}
 }
 

@@ -99,6 +99,18 @@ type NodeModelStoreSpec struct {
 	// +listType=set
 	// +k8s:validation:maxItems=256
 	Pinned []string `json:"pinned,omitempty" protobuf:"bytes,6,rep,name=pinned"`
+
+	// RegistryExport is the node's registry export configuration, the profiles a forger may
+	// name to have a published forge output replicated to an OCI registry as an asynchronous
+	// replica. It is absent when the node exports nothing, and there is no default profile: a
+	// forger that names no profile triggers no export. The export never turns TLS verification
+	// off, so every profile carries the registry's CA bundle.
+	//
+	// The worker writes it, as it writes every field here; the plugin rechecks a profile before
+	// its first push, since a hand edit holds only until the worker's next reading.
+	//
+	// +optional
+	RegistryExport *NodeModelStoreRegistryExport `json:"registryExport,omitempty" protobuf:"bytes,8,opt,name=registryExport"`
 }
 
 // NodeModelStoreKubelet is the part of a node's effective kubelet configuration that bounds a cache
@@ -245,6 +257,18 @@ type NodeModelStoreStatus struct {
 	//
 	// +optional
 	ModelTransfer *NodeModelStoreModelTransferStatus `json:"modelTransfer,omitempty" protobuf:"bytes,5,opt,name=modelTransfer"`
+
+	// RegistryExports is the node's forge-output export state, one entry per digest per
+	// repository the node has been asked to replicate to. The plugin writes it, as it writes
+	// every status figure here; the forger and the kernel artifact write nothing about an
+	// export, so this object keeps its one writer. A failed export never fails a generation.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=digest
+	// +listMapKey=repository
+	// +k8s:validation:maxItems=256
+	RegistryExports []NodeModelStoreRegistryExportStatus `json:"registryExports,omitempty" protobuf:"bytes,6,rep,name=registryExports"` // nolint: lll
 }
 
 // NodeModelStoreModelTransferStatus is the node's source generations for remote weight loading.
@@ -453,6 +477,155 @@ const (
 	NodeModelStoreModelStateReady NodeModelStoreModelState = "Ready"
 	// NodeModelStoreModelStateFailed failed its last attempt and waits for RetryTime.
 	NodeModelStoreModelStateFailed NodeModelStoreModelState = "Failed"
+)
+
+// NodeModelStoreRegistryExport is the node's registry export configuration: the profiles a
+// forger's export request may name. An empty profiles list exports nothing, the same as an
+// absent RegistryExport.
+type NodeModelStoreRegistryExport struct {
+	// Profiles is the export profiles, at most one per id.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +k8s:validation:maxItems=8
+	Profiles []NodeModelStoreRegistryExportProfile `json:"profiles,omitempty" protobuf:"bytes,1,rep,name=profiles"` // nolint: lll
+}
+
+// NodeModelStoreRegistryExportProfile is one registry this node's published forge outputs can
+// be replicated to. It is cluster infrastructure whose credential model-manager owns, and
+// nothing in it names a tenant: the placeholders in repositoryPrefix carry a tenant's identity
+// into the repository name at export time.
+type NodeModelStoreRegistryExportProfile struct {
+	// ID is the profile's identity, the one word a forger's registryExport names and an ingest
+	// request carries. It is a DNS label.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=63
+	// +k8s:validation:pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	ID string `json:"id" protobuf:"bytes,1,opt,name=id"`
+
+	// Endpoint is the registry's base URL, an https URL. There is no option to skip TLS
+	// verification, so a registry whose certificate the node does not already trust supplies
+	// its CA bundle through caBundleConfigMap. It carries no credentials: the push credential
+	// lives in the Secret named by credentialSecretRef.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=1024
+	Endpoint string `json:"endpoint" protobuf:"bytes,2,opt,name=endpoint"`
+
+	// RepositoryPrefix is the repository name an export lands in, with the placeholders
+	// {namespace}, {forger}, {role} and {generation} resolved per exported generation. Any
+	// other placeholder is refused at admission, and so is a lone brace, because a resolved
+	// repository name can carry neither.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=512
+	RepositoryPrefix string `json:"repositoryPrefix" protobuf:"bytes,3,opt,name=repositoryPrefix"`
+
+	// CredentialSecretRef names, in the operator's namespace, the Secret key holding the push
+	// credential. model-manager reads the Secret itself, so no credential crosses an ingest
+	// request and none is logged or persisted outside the Secret.
+	//
+	// +required
+	CredentialSecretRef NodeModelStoreRegistryExportKeyRef `json:"credentialSecretRef" protobuf:"bytes,4,name=credentialSecretRef"` // nolint: lll
+
+	// CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM
+	// certificates the export trusts beside the system pool. It is required: the export never
+	// turns TLS verification off.
+	//
+	// +required
+	CABundleConfigMap NodeModelStoreRegistryExportKeyRef `json:"caBundleConfigMap" protobuf:"bytes,5,name=caBundleConfigMap"` // nolint: lll
+}
+
+// NodeModelStoreRegistryExportKeyRef names one key of one Secret or ConfigMap in the operator's
+// namespace. The name and the key travel rather than the content.
+type NodeModelStoreRegistryExportKeyRef struct {
+	// Name is the Secret's or ConfigMap's name.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=253
+	Name string `json:"name" protobuf:"bytes,1,opt,name=name"`
+
+	// Key is the entry inside the named object.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=253
+	// +k8s:validation:pattern="^[-._a-zA-Z0-9]+$"
+	Key string `json:"key" protobuf:"bytes,2,opt,name=key"`
+}
+
+// NodeModelStoreRegistryExportStatus is one export record: one published digest on its way to
+// one registry repository. It names no profile and no credential; the repository is the
+// resolved name, and a push rereads the profile it needs.
+type NodeModelStoreRegistryExportStatus struct {
+	// Digest is the manifest digest of the exported tree, its content address.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	Digest string `json:"digest" protobuf:"bytes,1,opt,name=digest"`
+
+	// Kind is the exported tree's kind: Kernel, a forged kernel bundle, or ForgeState, a
+	// forger's campaign state.
+	//
+	// +required
+	// +k8s:validation:enum=["Kernel","ForgeState"]
+	Kind NodeModelStoreRegistryExportKind `json:"kind" protobuf:"bytes,2,opt,name=kind,casttype=NodeModelStoreRegistryExportKind"` // nolint: lll
+
+	// Repository is the full repository name the export pushes to, repositoryPrefix with its
+	// placeholders resolved.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=1024
+	Repository string `json:"repository" protobuf:"bytes,3,opt,name=repository"`
+
+	// State is Pending while the push is queued, Pushed once the registry holds the digest, and
+	// Failed when the push's last attempt ended short of that.
+	//
+	// +required
+	// +k8s:validation:enum=["Pending","Pushed","Failed"]
+	State NodeModelStoreRegistryExportState `json:"state" protobuf:"bytes,4,opt,name=state,casttype=NodeModelStoreRegistryExportState"` // nolint: lll
+
+	// Reason classifies a Failed entry in words that name no tenant and carry no credential; the
+	// full error is in the plugin's log.
+	//
+	// +optional
+	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`
+
+	// PushedAt is when the registry first held the digest.
+	//
+	// +optional
+	PushedAt *meta.Time `json:"pushedAt,omitempty" protobuf:"bytes,6,opt,name=pushedAt"`
+}
+
+// NodeModelStoreRegistryExportKind is the kind of tree an export replicates.
+// +enum
+type NodeModelStoreRegistryExportKind string
+
+const (
+	// NodeModelStoreRegistryExportKindKernel is a forged kernel bundle.
+	NodeModelStoreRegistryExportKindKernel NodeModelStoreRegistryExportKind = "Kernel"
+	// NodeModelStoreRegistryExportKindForgeState is a forger's campaign state.
+	NodeModelStoreRegistryExportKindForgeState NodeModelStoreRegistryExportKind = "ForgeState"
+)
+
+// NodeModelStoreRegistryExportState is where one export stands.
+// +enum
+type NodeModelStoreRegistryExportState string
+
+const (
+	// NodeModelStoreRegistryExportStatePending is queued for its first push.
+	NodeModelStoreRegistryExportStatePending NodeModelStoreRegistryExportState = "Pending"
+	// NodeModelStoreRegistryExportStatePushed is held by the registry at the record's digest.
+	NodeModelStoreRegistryExportStatePushed NodeModelStoreRegistryExportState = "Pushed"
+	// NodeModelStoreRegistryExportStateFailed ended its last attempt short of the registry.
+	NodeModelStoreRegistryExportStateFailed NodeModelStoreRegistryExportState = "Failed"
 )
 
 // NodeModelStoreList holds the list of NodeModelStore.

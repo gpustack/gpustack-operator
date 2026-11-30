@@ -50,6 +50,16 @@ type NodeModelStoreSpecApplyConfiguration struct {
 	// overwrite each other's work on the same object.
 	//
 	Pinned []string `json:"pinned,omitempty"`
+	// RegistryExport is the node's registry export configuration, the profiles a forger may
+	// name to have a published forge output replicated to an OCI registry as an asynchronous
+	// replica. It is absent when the node exports nothing, and there is no default profile: a
+	// forger that names no profile triggers no export. The export never turns TLS verification
+	// off, so every profile carries the registry's CA bundle.
+	//
+	// The worker writes it, as it writes every field here; the plugin rechecks a profile before
+	// its first push, since a hand edit holds only until the worker's next reading.
+	//
+	RegistryExport *NodeModelStoreRegistryExportApplyConfiguration `json:"registryExport,omitempty"`
 }
 
 // NodeModelStoreSpecApplyConfiguration constructs a declarative configuration of the NodeModelStoreSpec type for use with
@@ -113,5 +123,13 @@ func (b *NodeModelStoreSpecApplyConfiguration) WithPinned(values ...string) *Nod
 	for i := range values {
 		b.Pinned = append(b.Pinned, values[i])
 	}
+	return b
+}
+
+// WithRegistryExport sets the RegistryExport field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RegistryExport field is set to the value of the last call.
+func (b *NodeModelStoreSpecApplyConfiguration) WithRegistryExport(value *NodeModelStoreRegistryExportApplyConfiguration) *NodeModelStoreSpecApplyConfiguration {
+	b.RegistryExport = value
 	return b
 }

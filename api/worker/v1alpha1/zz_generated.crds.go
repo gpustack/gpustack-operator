@@ -11739,6 +11739,102 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 											Nullable:  true,
 											XListType: ptr.To[string]("set"),
 										},
+										"registryExport": {
+											Description: "RegistryExport is the node's registry export configuration, the profiles a forger may\nname to have a published forge output replicated to an OCI registry as an asynchronous\nreplica. It is absent when the node exports nothing, and there is no default profile: a\nforger that names no profile triggers no export. The export never turns TLS verification\noff, so every profile carries the registry's CA bundle.\nThe worker writes it, as it writes every field here; the plugin rechecks a profile before\nits first push, since a hand edit holds only until the worker's next reading.",
+											Type:        "object",
+											Properties: map[string]v1.JSONSchemaProps{
+												"profiles": {
+													Description: "Profiles is the export profiles, at most one per id.",
+													Type:        "array",
+													MaxItems:    ptr.To[int64](8),
+													Items: &v1.JSONSchemaPropsOrArray{
+														Schema: &v1.JSONSchemaProps{
+															Type: "object",
+															Required: []string{
+																"id",
+																"endpoint",
+																"repositoryPrefix",
+																"credentialSecretRef",
+																"caBundleConfigMap",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"caBundleConfigMap": {
+																	Description: "CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM\ncertificates the export trusts beside the system pool. It is required: the export never\nturns TLS verification off.",
+																	Type:        "object",
+																	Required: []string{
+																		"name",
+																		"key",
+																	},
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"key": {
+																			Description: "Key is the entry inside the named object.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																			Pattern:     `^[-._a-zA-Z0-9]+$`,
+																		},
+																		"name": {
+																			Description: "Name is the Secret's or ConfigMap's name.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																	},
+																},
+																"credentialSecretRef": {
+																	Description: "CredentialSecretRef names, in the operator's namespace, the Secret key holding the push\ncredential. model-manager reads the Secret itself, so no credential crosses an ingest\nrequest and none is logged or persisted outside the Secret.",
+																	Type:        "object",
+																	Required: []string{
+																		"name",
+																		"key",
+																	},
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"key": {
+																			Description: "Key is the entry inside the named object.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																			Pattern:     `^[-._a-zA-Z0-9]+$`,
+																		},
+																		"name": {
+																			Description: "Name is the Secret's or ConfigMap's name.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																	},
+																},
+																"endpoint": {
+																	Description: "Endpoint is the registry's base URL, an https URL. There is no option to skip TLS\nverification, so a registry whose certificate the node does not already trust supplies\nits CA bundle through caBundleConfigMap. It carries no credentials: the push credential\nlives in the Secret named by credentialSecretRef.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](1024),
+																	MinLength:   ptr.To[int64](1),
+																},
+																"id": {
+																	Description: "ID is the profile's identity, the one word a forger's registryExport names and an ingest\nrequest carries. It is a DNS label.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](63),
+																	MinLength:   ptr.To[int64](1),
+																	Pattern:     `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`,
+																},
+																"repositoryPrefix": {
+																	Description: "RepositoryPrefix is the repository name an export lands in, with the placeholders\n{namespace}, {forger}, {role} and {generation} resolved per exported generation. Any\nother placeholder is refused at admission, and so is a lone brace, because a resolved\nrepository name can carry neither.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](512),
+																	MinLength:   ptr.To[int64](1),
+																},
+															},
+														},
+													},
+													Nullable: true,
+													XListMapKeys: []string{
+														"id",
+													},
+													XListType: ptr.To[string]("map"),
+												},
+											},
+											Nullable: true,
+										},
 										"store": {
 											Description: "Store names the ModelStore whose per-pool policy this node's effective configuration carries:\nthe alphabetically first store whose selector matches the node when two match, and empty when\nnone does, so the cluster defaults apply. The worker writes it; nothing else does.",
 											Type:        "string",
@@ -12051,6 +12147,78 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 											Description: "ObservedGeneration is the spec generation the plugin applies.",
 											Type:        "integer",
 											Format:      "int64",
+										},
+										"registryExports": {
+											Description: "RegistryExports is the node's forge-output export state, one entry per digest per\nrepository the node has been asked to replicate to. The plugin writes it, as it writes\nevery status figure here; the forger and the kernel artifact write nothing about an\nexport, so this object keeps its one writer. A failed export never fails a generation.",
+											Type:        "array",
+											MaxItems:    ptr.To[int64](256),
+											Items: &v1.JSONSchemaPropsOrArray{
+												Schema: &v1.JSONSchemaProps{
+													Type: "object",
+													Required: []string{
+														"digest",
+														"kind",
+														"repository",
+														"state",
+													},
+													Properties: map[string]v1.JSONSchemaProps{
+														"digest": {
+															Description: "Digest is the manifest digest of the exported tree, its content address.",
+															Type:        "string",
+															MinLength:   ptr.To[int64](1),
+														},
+														"kind": {
+															Description: "Kind is the exported tree's kind: Kernel, a forged kernel bundle, or ForgeState, a\nforger's campaign state.",
+															Type:        "string",
+															Enum: []v1.JSON{
+																{
+																	Raw: []byte(`"Kernel"`),
+																},
+																{
+																	Raw: []byte(`"ForgeState"`),
+																},
+															},
+														},
+														"pushedAt": {
+															Description: "PushedAt is when the registry first held the digest.",
+															Type:        "string",
+															Format:      "date-time",
+															Nullable:    true,
+														},
+														"reason": {
+															Description: "Reason classifies a Failed entry in words that name no tenant and carry no credential; the\nfull error is in the plugin's log.",
+															Type:        "string",
+														},
+														"repository": {
+															Description: "Repository is the full repository name the export pushes to, repositoryPrefix with its\nplaceholders resolved.",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](1024),
+															MinLength:   ptr.To[int64](1),
+														},
+														"state": {
+															Description: "State is Pending while the push is queued, Pushed once the registry holds the digest, and\nFailed when the push's last attempt ended short of that.",
+															Type:        "string",
+															Enum: []v1.JSON{
+																{
+																	Raw: []byte(`"Pending"`),
+																},
+																{
+																	Raw: []byte(`"Pushed"`),
+																},
+																{
+																	Raw: []byte(`"Failed"`),
+																},
+															},
+														},
+													},
+												},
+											},
+											Nullable: true,
+											XListMapKeys: []string{
+												"digest",
+												"repository",
+											},
+											XListType: ptr.To[string]("map"),
 										},
 									},
 								},

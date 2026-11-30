@@ -1236,6 +1236,26 @@ func (in NodeModelStoreModelTransferStatus) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExport) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExport"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExportKeyRef) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExportKeyRef"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExportProfile) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExportProfile"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExportStatus) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExportStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in NodeModelStoreSpec) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.NodeModelStoreSpec"
 }

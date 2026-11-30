@@ -1051,6 +1051,7 @@ func vwh_pkg_worker_webhooks_worker_NodeModelStoreWebhook(c v1.WebhookClientConf
 					Scope: ptr.To[v1.ScopeType]("Cluster"),
 				},
 				Operations: []v1.OperationType{
+					"CREATE",
 					"UPDATE",
 				},
 			},

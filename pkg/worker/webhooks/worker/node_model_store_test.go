@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -47,6 +48,13 @@ func podExtra(name, uid string) map[string]authn.ExtraValue {
 	return map[string]authn.ExtraValue{
 		"authentication.kubernetes.io/pod-name": {name},
 		"authentication.kubernetes.io/pod-uid":  {uid},
+	}
+}
+
+// nodeExtra is the token's node-name extra, the Kubernetes 1.30 identity.
+func nodeExtra(node string) map[string]authn.ExtraValue {
+	return map[string]authn.ExtraValue{
+		"authentication.kubernetes.io/node-name": {node},
 	}
 }
 
@@ -132,4 +140,313 @@ func TestNodeModelStoreStatusGuard(t *testing.T) {
 func TestNodeModelStoreStatusGuardHoldsDuringDeletion(t *testing.T) {
 	_, ok := any(new(NodeModelStoreWebhook)).(webhook.ReceiveDeletionUpdate)
 	assert.True(t, ok)
+}
+
+// validRegistryExportProfile is one profile that passes every rule, the baseline each case
+// breaks one field of.
+func validRegistryExportProfile() workercore.NodeModelStoreRegistryExportProfile {
+	return workercore.NodeModelStoreRegistryExportProfile{
+		ID:               "harbor",
+		Endpoint:         "https://registry.example.com",
+		RepositoryPrefix: "forge/{namespace}/{forger}/{role}/{generation}",
+		CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
+			Name: "registry-credential", Key: "token",
+		},
+		CABundleConfigMap: workercore.NodeModelStoreRegistryExportKeyRef{
+			Name: "registry-ca", Key: "ca.crt",
+		},
+	}
+}
+
+func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*workercore.NodeModelStore)
+		wantErr string
+	}{
+		{name: "no registryExport"},
+		{
+			name:   "an empty profiles list",
+			mutate: func(n *workercore.NodeModelStore) { n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{} },
+		},
+		{
+			name: "a valid profile",
+			mutate: func(n *workercore.NodeModelStore) {
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{validRegistryExportProfile()},
+				}
+			},
+		},
+		{
+			name: "a prefix without placeholders",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge/cluster"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+		},
+		{
+			name: "an unknown placeholder",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge/{cluster}"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: `Unsupported value: "{cluster}"`,
+		},
+		{
+			name: "a fullwidth lookalike brace",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge/\uff5bnamespace\uff5d"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "must be ASCII",
+		},
+		{
+			name: "a placeholder with an empty body",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge/{}"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: `Unsupported value: "{}"`,
+		},
+		{
+			name: "a lone open brace",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge/{namespace"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "repositoryPrefix",
+		},
+		{
+			name: "a lone closing brace",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge}"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "repositoryPrefix",
+		},
+		{
+			name: "an empty repository prefix",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = ""
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "Required value",
+		},
+		{
+			name: "an id that is not a DNS label",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.ID = "-harbor"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: `Invalid value: "-harbor"`,
+		},
+		{
+			name: "an uppercase id",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.ID = "Harbor"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: `Invalid value: "Harbor"`,
+		},
+		{
+			name: "an over-long id",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.ID = strings.Repeat("a", 64)
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: `Invalid value: "` + strings.Repeat("a", 64) + `"`,
+		},
+		{
+			name: "a missing ca bundle",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.CABundleConfigMap = workercore.NodeModelStoreRegistryExportKeyRef{}
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "caBundleConfigMap.name",
+		},
+		{
+			name: "a missing credential key",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.CredentialSecretRef.Key = ""
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "credentialSecretRef.key",
+		},
+		{
+			name: "an invalid secret name",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.CredentialSecretRef.Name = "-nope"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "credentialSecretRef.name",
+		},
+		{
+			name: "an invalid key",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.CABundleConfigMap.Key = "not a key"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "caBundleConfigMap.key",
+		},
+		{
+			name: "an http endpoint",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "http://registry.example.com"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "the endpoint must be an https URL with a host",
+		},
+		{
+			name: "an endpoint without a scheme",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "registry.example.com"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "the endpoint must be an https URL with a host",
+		},
+		{
+			name: "an endpoint with credentials in it",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "https://user:pass@registry.example.com"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "userinfo",
+		},
+		{
+			name: "an endpoint with a query",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "https://registry.example.com?token=1"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "no query or fragment",
+		},
+		{
+			name: "the second of two profiles",
+			mutate: func(n *workercore.NodeModelStore) {
+				bad := validRegistryExportProfile()
+				bad.Endpoint = "http://registry.example.com"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{validRegistryExportProfile(), bad},
+				}
+			},
+			wantErr: "profiles[1].endpoint",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			build := func() *workercore.NodeModelStore {
+				nms := &workercore.NodeModelStore{ObjectMeta: meta.ObjectMeta{Name: "node-1"}}
+				if c.mutate != nil {
+					c.mutate(nms)
+				}
+				return nms
+			}
+			wh := new(NodeModelStoreWebhook)
+			update := statusContext(testPluginUser, "", nil)
+			checks := map[string]func() error{
+				"create": func() error {
+					_, err := wh.ValidateCreate(context.Background(), build())
+					return err
+				},
+				"update": func() error {
+					_, err := wh.ValidateUpdate(update, build(), build())
+					return err
+				},
+			}
+			for how, check := range checks {
+				t.Run(how, func(t *testing.T) {
+					err := check()
+					if c.wantErr == "" {
+						require.NoError(t, err)
+						return
+					}
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), c.wantErr)
+				})
+			}
+		})
+	}
+}
+
+func TestNodeModelStoreStatusGuardCoversRegistryExports(t *testing.T) {
+	nms := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-1"},
+		Status: workercore.NodeModelStoreStatus{
+			RegistryExports: []workercore.NodeModelStoreRegistryExportStatus{{
+				Digest:     "sha256:" + strings.Repeat("a", 64),
+				Kind:       workercore.NodeModelStoreRegistryExportKindKernel,
+				Repository: "registry.example.com/forge/team-a/forger-a/server/1",
+				State:      workercore.NodeModelStoreRegistryExportStatePending,
+			}},
+		},
+	}
+	reader := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(
+		testPluginPod("mm-node-1", "uid-1", "node-1"),
+	).Build()
+	wh := &NodeModelStoreWebhook{Reader: reader, Namespace: testPluginNamespace, ServiceAccount: testPluginSA}
+
+	_, err := wh.ValidateUpdate(
+		statusContext("system:serviceaccount:team-a:default", "status", nil), nms.DeepCopy(), nms,
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), nodeModelStoreRuleIdentity)
+
+	_, err = wh.ValidateUpdate(
+		statusContext(testPluginUser, "status", nodeExtra("node-1")), nms.DeepCopy(), nms,
+	)
+	require.NoError(t, err)
 }

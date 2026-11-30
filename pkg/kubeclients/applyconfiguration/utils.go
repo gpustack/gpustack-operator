@@ -1776,6 +1776,14 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.NodeModelStoreModelTransferGenerationApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreModelTransferStatus"):
 		return &applyconfigurationworkerv1alpha1.NodeModelStoreModelTransferStatusApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreRegistryExport"):
+		return &applyconfigurationworkerv1alpha1.NodeModelStoreRegistryExportApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreRegistryExportKeyRef"):
+		return &applyconfigurationworkerv1alpha1.NodeModelStoreRegistryExportKeyRefApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreRegistryExportProfile"):
+		return &applyconfigurationworkerv1alpha1.NodeModelStoreRegistryExportProfileApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreRegistryExportStatus"):
+		return &applyconfigurationworkerv1alpha1.NodeModelStoreRegistryExportStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreSpec"):
 		return &applyconfigurationworkerv1alpha1.NodeModelStoreSpecApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("NodeModelStoreStatus"):
