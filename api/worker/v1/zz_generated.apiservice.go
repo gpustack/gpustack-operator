@@ -616,6 +616,40 @@ func (*ModelDeploymentForger) Categories() []string {
 	}
 }
 
+var _ rest.Scoper = (*ModelDeploymentForgerStateArtifact)(nil)
+
+func (*ModelDeploymentForgerStateArtifact) NamespaceScoped() bool {
+	return true
+}
+
+var _ rest.KindProvider = (*ModelDeploymentForgerStateArtifact)(nil)
+
+func (*ModelDeploymentForgerStateArtifact) Kind() string {
+	return "ModelDeploymentForgerStateArtifact"
+}
+
+var _ rest.SingularNameProvider = (*ModelDeploymentForgerStateArtifact)(nil)
+
+func (*ModelDeploymentForgerStateArtifact) GetSingularName() string {
+	return "modeldeploymentforgerstateartifact"
+}
+
+var _ rest.ShortNamesProvider = (*ModelDeploymentForgerStateArtifact)(nil)
+
+func (*ModelDeploymentForgerStateArtifact) ShortNames() []string {
+	return []string{
+		"mdfsa",
+	}
+}
+
+var _ rest.CategoriesProvider = (*ModelDeploymentForgerStateArtifact)(nil)
+
+func (*ModelDeploymentForgerStateArtifact) Categories() []string {
+	return []string{
+		"gpustack",
+	}
+}
+
 var _ rest.Scoper = (*ModelDeploymentScaler)(nil)
 
 func (*ModelDeploymentScaler) NamespaceScoped() bool {

@@ -3841,6 +3841,12 @@ message ModelDeploymentForgerRoleStatus {
   // +listType=atomic
   // +k8s:validation:maxItems=16
   repeated ModelDeploymentForgerGenerationStatus generations = 8;
+
+  // ForgeStateRef names the state artifact published for this role's most recent generation,
+  // recorded when the state ingest completes, whatever the kernel verdict turns out to be.
+  //
+  // +optional
+  optional ModelDeploymentForgerStateRef forgeStateRef = 9;
 }
 
 // ModelDeploymentForgerRolloutSpec configures artifact retention and canary rollback timing.
@@ -3898,6 +3904,22 @@ message ModelDeploymentForgerSandboxEnvVarSource {
   //
   // +optional
   optional .k8s.io.api.core.v1.SecretKeySelector secretKeyRef = 2;
+}
+
+// ModelDeploymentForgerSandboxRegistryExport selects the NodeModelStore registry export profile
+// through which a forger's published sandbox outputs are replicated to an OCI registry. The
+// profile's configuration and credential belong to the store, not to the forger: nothing the
+// forger names crosses the ingest channel.
+message ModelDeploymentForgerSandboxRegistryExport {
+  // Profile names a registryExport profile on the NodeModelStore serving the sandbox's node. It
+  // is a DNS label, the same shape as a profile id. Existence is resolved at publishing time,
+  // not at admission.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=63
+  // +k8s:validation:pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+  optional string profile = 1;
 }
 
 // ModelDeploymentForgerSandboxResources specifies host resources and optional accelerator slicing
@@ -4047,6 +4069,41 @@ message ModelDeploymentForgerSandboxSpec {
   // +listType=atomic
   // +k8s:validation:maxItems=32
   repeated .k8s.io.api.core.v1.LocalObjectReference imagePullSecrets = 7;
+
+  // StateOutput configures the campaign state output of the ForgeSandbox. When enabled, the
+  // sandbox gains a second emptyDir at /var/run/gpustack/forge/state, writable by the runner
+  // only, and the operator injects GPUSTACK_FORGE_STATE_DIR. When the field is present but
+  // disabled, the operator still injects the variable with an empty value, so an explicit
+  // variable always shadows any envFrom key of the same name. Absent means no state output at
+  // all: no volume and no injected variable.
+  //
+  // +optional
+  optional ModelDeploymentForgerSandboxStateOutput stateOutput = 8;
+
+  // RegistryExport opts this forger's published sandbox outputs into replication to an OCI
+  // registry through a NodeModelStore registryExport profile. Omitted means no export, and
+  // there is no default profile. Admission checks only the profile's syntax; publishing
+  // resolves it, and a profile that no longer exists skips the export with
+  // RegistryExportUnavailable while the generation succeeds.
+  //
+  // +optional
+  optional ModelDeploymentForgerSandboxRegistryExport registryExport = 9;
+}
+
+// ModelDeploymentForgerSandboxStateOutput configures the campaign state output of one
+// ForgeSandbox: the second output, beside the kernel tree, that the runner may publish.
+message ModelDeploymentForgerSandboxStateOutput {
+  // Enabled turns the state output on. It defaults to false: the sandbox gets no state volume.
+  //
+  // +optional
+  optional bool enabled = 1;
+
+  // SizeLimit bounds the state emptyDir staging volume (64Mi to 1Gi, default 256Mi). The bound
+  // applies when the output is enabled.
+  //
+  // +optional
+  // +k8s:validation:default="256Mi"
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity sizeLimit = 2;
 }
 
 // ModelDeploymentForgerSandboxStatus records the identity of an active worker-owned ForgeSandbox
@@ -4132,6 +4189,220 @@ message ModelDeploymentForgerSpec {
   // +optional
   // +k8s:validation:default={}
   optional ModelDeploymentForgerRolloutSpec rollout = 7;
+}
+
+// ModelDeploymentForgerStateArtifact declares an immutable, content-addressed campaign state
+// bundle published by one forge generation of a ModelDeploymentForger sandbox.
+//
+// Its whole spec is immutable after creation, enforced at admission, and only the operator worker
+// identity may create it, because spec.source.nodeStore is the only source. It is a sibling of
+// ModelKernelArtifact, not a variant of it: it carries no kernel keys and no dispatch manifest,
+// and a ModelDeployment cannot bind it as kernelArtifactRef because that reference resolves
+// against the ModelKernelArtifact resource.
+//
+// +genclient
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+// +k8s:crd-gen:resource:scope="Namespaced",categories=["gpustack"],shortName=["mdfsa"],subResources=["status"]
+// +k8s:crd-gen:printcolumn:name="Forger",type="string",jsonPath=".spec.forgerRef.name"
+// +k8s:crd-gen:printcolumn:name="Role",type="string",jsonPath=".spec.role"
+// +k8s:crd-gen:printcolumn:name="Generation",type="integer",jsonPath=".spec.generation"
+// +k8s:crd-gen:printcolumn:name="Engine",type="string",jsonPath=".spec.compatibility.engine"
+// +k8s:crd-gen:printcolumn:name="Arch",type="string",jsonPath=".spec.compatibility.architecture"
+// +k8s:crd-gen:printcolumn:name="Ready",type="integer",jsonPath=".status.nodes.ready"
+// +k8s:crd-gen:printcolumn:name="Resolved",type="string",jsonPath=".status.conditions[?(@.type=='Resolved')].status"
+// +k8s:crd-gen:printcolumn:name="Age",type="date",jsonPath=".metadata.creationTimestamp"
+message ModelDeploymentForgerStateArtifact {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta metadata = 1;
+
+  optional ModelDeploymentForgerStateArtifactSpec spec = 2;
+
+  optional ModelDeploymentForgerStateArtifactStatus status = 3;
+}
+
+// ModelDeploymentForgerStateArtifactCompatibility declares the runtime engine and hardware target
+// a state tree was produced for. It carries no kernel keys: the state is a campaign snapshot, not
+// a kernel bundle.
+message ModelDeploymentForgerStateArtifactCompatibility {
+  // Engine selects the inference engine family this state was produced for.
+  //
+  // +required
+  // +k8s:validation:enum=["vLLM","SGLang"]
+  optional string engine = 1;
+
+  // EngineVersion is the normalized inference engine release version this state was produced
+  // with.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=64
+  optional string engineVersion = 2;
+
+  // Manufacturer is the canonical lowercase accelerator vendor key, such as "nvidia", "amd", or
+  // "ascend".
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=63
+  optional string manufacturer = 3;
+
+  // Architecture is the canonical accelerator architecture identifier, such as "sm_90a",
+  // "gfx942", or "910b".
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=63
+  optional string architecture = 4;
+}
+
+// ModelDeploymentForgerStateArtifactForgerReference identifies the ModelDeploymentForger that
+// produced a state artifact.
+message ModelDeploymentForgerStateArtifactForgerReference {
+  // Name is the name of the owning ModelDeploymentForger in this namespace.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=253
+  optional string name = 1;
+
+  // UID is the Kubernetes UID of the owning ModelDeploymentForger at creation time.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=128
+  optional string uid = 2;
+}
+
+// ModelDeploymentForgerStateArtifactList holds a list of ModelDeploymentForgerStateArtifact
+// resources.
+//
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+message ModelDeploymentForgerStateArtifactList {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta metadata = 1;
+
+  repeated ModelDeploymentForgerStateArtifact items = 2;
+}
+
+// ModelDeploymentForgerStateArtifactNodeStoreSource identifies a published state tree in
+// NodeModelStore.
+message ModelDeploymentForgerStateArtifactNodeStoreSource {
+  // ManifestDigest is the content address of the published state tree ("sha256:" followed by 64
+  // lowercase hexadecimal characters).
+  //
+  // +required
+  // +k8s:validation:pattern="^sha256:[a-f0-9]{64}$"
+  // +k8s:validation:maxLength=71
+  optional string manifestDigest = 1;
+
+  // SeedNode names the Kubernetes Node whose model-manager daemon first ingested and published
+  // the state tree.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=253
+  optional string seedNode = 2;
+}
+
+// ModelDeploymentForgerStateArtifactSource names where a state tree is stored. NodeStore is the
+// only member, so the whole object is born worker-owned.
+message ModelDeploymentForgerStateArtifactSource {
+  // NodeStore references a state tree ingested into NodeModelStore on a seed node and replicated
+  // across peers. Only the operator worker identity may create artifacts with this source, and
+  // this is the only source, so only the worker may create state artifacts at all. Admission
+  // requires the member: the schema lists no other source to fall back to.
+  //
+  // +optional
+  optional ModelDeploymentForgerStateArtifactNodeStoreSource nodeStore = 1;
+}
+
+// ModelDeploymentForgerStateArtifactSpec defines the immutable source and identity contract of a
+// ModelDeploymentForgerStateArtifact.
+message ModelDeploymentForgerStateArtifactSpec {
+  // Source declares where the state tree comes from. NodeStore is the only source: a state
+  // artifact exists only as a sandbox output ingested into NodeModelStore.
+  //
+  // +required
+  optional ModelDeploymentForgerStateArtifactSource source = 1;
+
+  // ForgerRef identifies the owning ModelDeploymentForger in this namespace that produced the
+  // state tree.
+  //
+  // +required
+  optional ModelDeploymentForgerStateArtifactForgerReference forgerRef = 2;
+
+  // Role is the targeted role name on the owning ModelDeploymentForger that this state belongs
+  // to.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=253
+  optional string role = 3;
+
+  // Generation is the 1-based forge generation number of the owning role that produced this
+  // state.
+  //
+  // +required
+  // +k8s:validation:minimum=1
+  optional int64 generation = 4;
+
+  // Compatibility declares the engine and hardware target the state was produced for, copied
+  // from the forge request.
+  //
+  // +required
+  optional ModelDeploymentForgerStateArtifactCompatibility compatibility = 5;
+}
+
+// ModelDeploymentForgerStateArtifactStatus defines the observed state of
+// ModelDeploymentForgerStateArtifact.
+message ModelDeploymentForgerStateArtifactStatus {
+  // ObservedGeneration is the metadata generation this status reflects.
+  //
+  // +optional
+  optional int64 observedGeneration = 1;
+
+  // Resolved records the immutable content identity once resolution succeeds, reused from
+  // ModelArtifact. Absent before initial resolution completes.
+  //
+  // +optional
+  optional ModelArtifactResolved resolved = 2;
+
+  // Nodes summarizes how many NodeModelStore caches hold, download, or failed this artifact's
+  // manifest digest without exposing node names, reused from ModelArtifact.
+  //
+  // +optional
+  optional ModelArtifactNodes nodes = 3;
+
+  // Conditions reports Resolved, Degraded, and Pinned state for this state artifact.
+  //
+  // +optional
+  // +patchMergeKey=type
+  // +patchStrategy=merge
+  // +listType=map
+  // +listMapKey=type
+  repeated .gpustack.ai.gpustack.api.v1.Condition conditions = 4;
+}
+
+// ModelDeploymentForgerStateRef records the campaign state artifact of one forge generation.
+message ModelDeploymentForgerStateRef {
+  // Name is the ModelDeploymentForgerStateArtifact in this namespace that carries the state.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=253
+  optional string name = 1;
+
+  // Digest is the content address of the published state tree ("sha256:" followed by 64
+  // lowercase hexadecimal characters).
+  //
+  // +required
+  // +k8s:validation:pattern="^sha256:[a-f0-9]{64}$"
+  // +k8s:validation:maxLength=71
+  optional string digest = 2;
+
+  // Generation is the forge generation the state belongs to.
+  //
+  // +required
+  // +k8s:validation:minimum=1
+  optional int64 generation = 3;
 }
 
 // ModelDeploymentForgerStatus defines the observed closed-loop state of ModelDeploymentForger.

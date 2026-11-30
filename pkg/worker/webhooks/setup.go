@@ -23,6 +23,7 @@ var setups = []webhook.Setup{
 	new(worker.ModelArtifactWebhook),
 	new(worker.ModelDeploymentWebhook),
 	new(worker.ModelDeploymentForgerWebhook),
+	new(worker.ModelDeploymentForgerStateArtifactWebhook),
 	new(worker.ModelDeploymentScalerWebhook),
 	new(worker.ModelKernelArtifactWebhook),
 	new(worker.ModelPrefetchWebhook),

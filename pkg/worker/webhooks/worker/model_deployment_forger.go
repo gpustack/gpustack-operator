@@ -57,6 +57,8 @@ const (
 	modelDeploymentForgerMaxNameLen                         = 253
 	modelDeploymentForgerMinOutputSizeLimitByte             = 64 << 20
 	modelDeploymentForgerMaxOutputSizeLimitByte             = 16 << 30
+	modelDeploymentForgerMinStateOutputSizeLimitByte        = 64 << 20
+	modelDeploymentForgerMaxStateOutputSizeLimitByte        = 1 << 30
 	modelDeploymentForgerReservedEnvPrefix                  = "GPUSTACK_FORGE_"
 
 	modelDeploymentForgerDefaultMaxRetainedGenerations = 3
@@ -69,9 +71,10 @@ const (
 )
 
 var (
-	modelDeploymentForgerDecimalPattern   = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
-	modelDeploymentForgerMinSpeedupRat    = big.NewRat(101, 100)
-	modelDeploymentForgerDefaultOutputQty = resource.MustParse("2Gi")
+	modelDeploymentForgerDecimalPattern        = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
+	modelDeploymentForgerMinSpeedupRat         = big.NewRat(101, 100)
+	modelDeploymentForgerDefaultOutputQty      = resource.MustParse("2Gi")
+	modelDeploymentForgerDefaultStateOutputQty = resource.MustParse("256Mi")
 )
 
 // forgerAllowedRunnerImagePrefixesValue reads the optional cluster-level prefix allowlist for
@@ -228,6 +231,9 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 	}
 	if mdf.Spec.Sandbox.OutputSizeLimit == nil {
 		mdf.Spec.Sandbox.OutputSizeLimit = ptr.To(modelDeploymentForgerDefaultOutputQty.DeepCopy())
+	}
+	if stateOutput := mdf.Spec.Sandbox.StateOutput; stateOutput != nil && stateOutput.Enabled && stateOutput.SizeLimit == nil {
+		stateOutput.SizeLimit = ptr.To(modelDeploymentForgerDefaultStateOutputQty.DeepCopy())
 	}
 	if mdf.Spec.Rollout.MaxRetainedGenerations == 0 {
 		mdf.Spec.Rollout.MaxRetainedGenerations = modelDeploymentForgerDefaultMaxRetainedGenerations
@@ -472,6 +478,30 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandbox(
 			errs = append(errs, field.Invalid(sandboxPath.Child("outputSizeLimit"),
 				sandbox.OutputSizeLimit.String(),
 				"must be between 64Mi and 16Gi"))
+		}
+	}
+
+	if stateOutput := sandbox.StateOutput; stateOutput != nil && stateOutput.Enabled {
+		if stateOutput.SizeLimit == nil {
+			errs = append(errs, field.Required(sandboxPath.Child("stateOutput", "sizeLimit"),
+				"is required when stateOutput is enabled"))
+		} else {
+			limitBytes := stateOutput.SizeLimit.Value()
+			if limitBytes < modelDeploymentForgerMinStateOutputSizeLimitByte ||
+				limitBytes > modelDeploymentForgerMaxStateOutputSizeLimitByte {
+				errs = append(errs, field.Invalid(sandboxPath.Child("stateOutput", "sizeLimit"),
+					stateOutput.SizeLimit.String(),
+					"must be between 64Mi and 1Gi"))
+			}
+		}
+	}
+
+	if sandbox.RegistryExport != nil {
+		profilePath := sandboxPath.Child("registryExport", "profile")
+		if msgs := kvalidation.IsDNS1123Label(sandbox.RegistryExport.Profile); len(msgs) > 0 {
+			errs = append(errs, field.Invalid(profilePath, sandbox.RegistryExport.Profile,
+				fmt.Sprintf("must be a DNS-1123 label, the id of a NodeModelStore registryExport profile: %s",
+					strings.Join(msgs, "; "))))
 		}
 	}
 

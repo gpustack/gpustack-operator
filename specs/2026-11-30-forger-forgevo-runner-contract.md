@@ -251,8 +251,8 @@ as cluster infrastructure whose configuration and credentials model-manager owns
   `ai.gpustack.generation`; referenced by digest and tagged with the digest hex. An uncertain
   push is reconciled by fetching the manifest by digest before any retry. The credential is held
   only for the push and never logged.
-- **Reporting.** `NodeModelStore.status.registryExports[]` records `{ digest, kind, repository,
-  state: pending | pushed | failed, reason, pushedAt }`. The forger and the kernel artifact
+- **Reporting.** `NodeModelStore.status.registryExports[]` records `{ digest, kind: Kernel | ForgeState,
+  repository, state: Pending | Pushed | Failed, reason, pushedAt }`. The forger and the kernel artifact
   write nothing about the export, so each status keeps one writer. A failed export never fails a
   generation. Consumers that want a registry-backed artifact use the existing `image` source on a
   new `ModelKernelArtifact`; that source needs the ImageVolume feature (Kubernetes 1.35 and
@@ -443,9 +443,9 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Owns: `pkg/modelforger/testdata/forgevo-output/**`, `pkg/modelforger/forgevo_output_fixture_test.go`, `pkg/modelmanager/ingest/ingest_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
       Acceptance: the fixture with its provenance README passes the schema validators and the ingest acceptance rules; Leg B takes the F3 inputs, skips when the token Secret or model is missing, captures the input ConfigMap before cleanup, and asserts `perKernelTimeoutSeconds`, the key count, and the injected variables; `make lint agents-shell` passes.
       Verify: `go test ./pkg/modelforger/... ./pkg/modelmanager/... && make lint agents-shell`
-- [ ] **T5 · API and webhooks: `ModelDeploymentForgerStateArtifact`, forger fields (phase 2)**
+- [x] **T5 · API and webhooks: `ModelDeploymentForgerStateArtifact`, forger fields (phase 2)**
       Blocked by: None
-      Owns: `api/worker/v1alpha1/model_deployment_forger_state_artifact.go`, `api/worker/v1alpha1/model_deployment_forger.go`, `api/worker/v1/**`, `gen/**`, `pkg/worker/webhooks/worker/model_deployment_forger.go`, `pkg/worker/webhooks/worker/model_deployment_forger_test.go`, `pkg/worker/webhooks/worker/model_deployment_forger_state_artifact.go`, `pkg/worker/webhooks/worker/model_deployment_forger_state_artifact_test.go`
+      Owns: `api/worker/v1alpha1/model_deployment_forger_state_artifact.go`, `api/worker/v1alpha1/model_deployment_forger.go`, `api/worker/v1/**`, `gen/**`, `pkg/worker/webhooks/worker/model_deployment_forger.go`, `pkg/worker/webhooks/worker/model_deployment_forger_test.go`, `pkg/worker/webhooks/worker/model_deployment_forger_state_artifact.go`, `pkg/worker/webhooks/worker/model_deployment_forger_state_artifact_test.go`, `api/worker/v1alpha1/model_deployment_forger_state_artifact_test.go`, `pkg/worker/webhooks/setup.go` (one registration line), `pkg/worker/extensionapis/worker/model_deployment_forger_state_artifact.go`, `pkg/worker/extensionapis/worker/model_deployment_forger_state_artifact_test.go`, `pkg/worker/extensionapis/setup.go` (one registration line)
       Gate: review
       Acceptance: the CRD with its markers and OpenAPI comments; `spec.sandbox.stateOutput` and `spec.sandbox.registryExport`, `status.roles[].forgeStateRef`; `make generate` is clean; webhooks enforce the worker-only `nodeStore` source and immutable spec of the new object and the F4 limits; `api/` and webhook tests pass.
       Verify: `make generate && make lint && go test ./api/... ./pkg/worker/webhooks/...`

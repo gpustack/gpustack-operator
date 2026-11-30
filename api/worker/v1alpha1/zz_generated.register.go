@@ -87,6 +87,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&ModelDeployment{},
 		&ModelDeploymentForger{},
 		&ModelDeploymentForgerList{},
+		&ModelDeploymentForgerStateArtifact{},
+		&ModelDeploymentForgerStateArtifactList{},
 		&ModelDeploymentList{},
 		&ModelDeploymentScaler{},
 		&ModelDeploymentScalerCapacityPriorCatalog{},

@@ -1320,6 +1320,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1.ModelDeploymentApplyConfiguration{}
 	case workerv1.SchemeGroupVersion.WithKind("ModelDeploymentForger"):
 		return &applyconfigurationworkerv1.ModelDeploymentForgerApplyConfiguration{}
+	case workerv1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifact"):
+		return &applyconfigurationworkerv1.ModelDeploymentForgerStateArtifactApplyConfiguration{}
 	case workerv1.SchemeGroupVersion.WithKind("ModelDeploymentScaler"):
 		return &applyconfigurationworkerv1.ModelDeploymentScalerApplyConfiguration{}
 	case workerv1.SchemeGroupVersion.WithKind("ModelKernelArtifact"):
@@ -1558,16 +1560,36 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxEnvVarApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxEnvVarSource"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxEnvVarSourceApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxRegistryExport"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxRegistryExportApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxResources"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxResourcesApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxRunner"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxRunnerApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxStateOutput"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxStateOutputApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifact"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifactCompatibility"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactCompatibilityApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifactForgerReference"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactForgerReferenceApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifactNodeStoreSource"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactNodeStoreSourceApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifactSource"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactSourceApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifactSpec"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifactStatus"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateArtifactStatusApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateRef"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateRefApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentGroupMemberStatus"):

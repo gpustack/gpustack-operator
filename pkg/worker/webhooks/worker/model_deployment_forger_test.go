@@ -214,6 +214,70 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 			}),
 		},
 		{
+			name: "valid stateOutput enabled with in-bounds sizeLimit and registryExport profile",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled:   true,
+					SizeLimit: ptr.To(resource.MustParse("1Gi")),
+				}
+				m.Spec.Sandbox.RegistryExport = &workercore.ModelDeploymentForgerSandboxRegistryExport{
+					Profile: "harbor",
+				}
+			}),
+		},
+		{
+			name: "valid stateOutput enabled with the default sizeLimit applied",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled: true,
+				}
+			}),
+		},
+		{
+			name: "valid stateOutput present but disabled with no sizeLimit",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{}
+			}),
+		},
+		{
+			name: "rejects stateOutput sizeLimit below 64Mi",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled:   true,
+					SizeLimit: ptr.To(resource.MustParse("63Mi")),
+				}
+			}),
+			wantField: "spec.sandbox.stateOutput.sizeLimit",
+		},
+		{
+			name: "rejects stateOutput sizeLimit above 1Gi",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled:   true,
+					SizeLimit: ptr.To(resource.MustParse("2Gi")),
+				}
+			}),
+			wantField: "spec.sandbox.stateOutput.sizeLimit",
+		},
+		{
+			name: "rejects registryExport profile that is not a DNS-1123 label",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.RegistryExport = &workercore.ModelDeploymentForgerSandboxRegistryExport{
+					Profile: "Not A Label!",
+				}
+			}),
+			wantField: "spec.sandbox.registryExport.profile",
+		},
+		{
+			name: "rejects registryExport profile with uppercase letters",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.RegistryExport = &workercore.ModelDeploymentForgerSandboxRegistryExport{
+					Profile: "Harbor",
+				}
+			}),
+			wantField: "spec.sandbox.registryExport.profile",
+		},
+		{
 			name: "rejects empty targetRef name",
 			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
 				m.Spec.TargetRef.Name = ""
@@ -1622,6 +1686,20 @@ func TestModelDeploymentForgerWebhookDefaultAndObserveOnlyTransition(t *testing.
 	require.NoError(t, wh.Default(context.Background(), explicitZero))
 	require.NotNil(t, explicitZero.Spec.Probe.MinActiveRequests)
 	assert.Equal(t, int32(0), *explicitZero.Spec.Probe.MinActiveRequests)
+
+	// Enabled stateOutput with no sizeLimit defaults to 256Mi; disabled leaves it empty.
+	withState := omitted.DeepCopy()
+	withState.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+	require.NoError(t, wh.Default(context.Background(), withState))
+	require.NotNil(t, withState.Spec.Sandbox.StateOutput.SizeLimit)
+	wantStateLimit := resource.MustParse("256Mi")
+	assert.Equal(t, wantStateLimit.Value(), withState.Spec.Sandbox.StateOutput.SizeLimit.Value())
+
+	disabledState := omitted.DeepCopy()
+	disabledState.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{}
+	require.NoError(t, wh.Default(context.Background(), disabledState))
+	assert.Nil(t, disabledState.Spec.Sandbox.StateOutput.SizeLimit)
+	assert.Nil(t, disabledState.Spec.Sandbox.RegistryExport, "registryExport has no default")
 
 	// Transitioning ObserveOnly (without runner) to Shadow under External runnerMode must require runner.
 	promoted := omitted.DeepCopy()

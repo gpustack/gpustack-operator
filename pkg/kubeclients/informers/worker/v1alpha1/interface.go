@@ -35,6 +35,8 @@ type Interface interface {
 	ModelDeployments() ModelDeploymentInformer
 	// ModelDeploymentForgers returns a ModelDeploymentForgerInformer.
 	ModelDeploymentForgers() ModelDeploymentForgerInformer
+	// ModelDeploymentForgerStateArtifacts returns a ModelDeploymentForgerStateArtifactInformer.
+	ModelDeploymentForgerStateArtifacts() ModelDeploymentForgerStateArtifactInformer
 	// ModelDeploymentScalers returns a ModelDeploymentScalerInformer.
 	ModelDeploymentScalers() ModelDeploymentScalerInformer
 	// ModelKernelArtifacts returns a ModelKernelArtifactInformer.
@@ -115,6 +117,11 @@ func (v *version) ModelDeployments() ModelDeploymentInformer {
 // ModelDeploymentForgers returns a ModelDeploymentForgerInformer.
 func (v *version) ModelDeploymentForgers() ModelDeploymentForgerInformer {
 	return &modelDeploymentForgerInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// ModelDeploymentForgerStateArtifacts returns a ModelDeploymentForgerStateArtifactInformer.
+func (v *version) ModelDeploymentForgerStateArtifacts() ModelDeploymentForgerStateArtifactInformer {
+	return &modelDeploymentForgerStateArtifactInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // ModelDeploymentScalers returns a ModelDeploymentScalerInformer.

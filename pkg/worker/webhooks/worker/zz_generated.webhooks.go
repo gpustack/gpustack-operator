@@ -38,6 +38,7 @@ func GetValidatingWebhookConfiguration(n string, c v1.WebhookClientConfig) *v1.V
 			vwh_pkg_worker_webhooks_worker_KVCachePoolBindingWebhook(c),
 			vwh_pkg_worker_webhooks_worker_KVCachePoolWebhook(c),
 			vwh_pkg_worker_webhooks_worker_ModelArtifactWebhook(c),
+			vwh_pkg_worker_webhooks_worker_ModelDeploymentForgerStateArtifactWebhook(c),
 			vwh_pkg_worker_webhooks_worker_ModelDeploymentForgerWebhook(c),
 			vwh_pkg_worker_webhooks_worker_ModelDeploymentScalerWebhook(c),
 			vwh_pkg_worker_webhooks_worker_ModelDeploymentWebhook(c),
@@ -621,6 +622,54 @@ func mwh_pkg_worker_webhooks_worker_ModelArtifactWebhook(c v1.WebhookClientConfi
 					},
 					Resources: []string{
 						"modelartifacts",
+					},
+					Scope: ptr.To[v1.ScopeType]("Namespaced"),
+				},
+				Operations: []v1.OperationType{
+					"CREATE",
+					"UPDATE",
+				},
+			},
+		},
+		FailurePolicy:  ptr.To[v1.FailurePolicyType]("Fail"),
+		MatchPolicy:    ptr.To[v1.MatchPolicyType]("Equivalent"),
+		SideEffects:    ptr.To[v1.SideEffectClass]("None"),
+		TimeoutSeconds: ptr.To[int32](10),
+		AdmissionReviewVersions: []string{
+			"v1",
+		},
+	}
+}
+
+func (*ModelDeploymentForgerStateArtifactWebhook) ValidatePath() string {
+	return "/validate-worker-gpustack-ai-v1alpha1-modeldeploymentforgerstateartifact"
+}
+
+func vwh_pkg_worker_webhooks_worker_ModelDeploymentForgerStateArtifactWebhook(c v1.WebhookClientConfig) v1.ValidatingWebhook {
+	path := "/validate-worker-gpustack-ai-v1alpha1-modeldeploymentforgerstateartifact"
+
+	cc := c.DeepCopy()
+	if cc.Service != nil {
+		cc.Service.Path = &path
+	} else if c.URL != nil {
+		cc.URL = ptr.To(*c.URL + path)
+	}
+
+	return v1.ValidatingWebhook{
+		Name:         "validate.worker.gpustack.ai.v1alpha1.modeldeploymentforgerstateartifact",
+		ClientConfig: *cc,
+		Rules: []v1.RuleWithOperations{
+			{
+				Rule: v1.Rule{
+					APIGroups: []string{
+						"worker.gpustack.ai",
+					},
+					APIVersions: []string{
+						"v1alpha1",
+					},
+					Resources: []string{
+						"modeldeploymentforgerstateartifacts",
+						"modeldeploymentforgerstateartifacts/status",
 					},
 					Scope: ptr.To[v1.ScopeType]("Namespaced"),
 				},

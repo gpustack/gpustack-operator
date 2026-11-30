@@ -16,24 +16,25 @@ import (
 
 func GetCustomResourceDefinitions() map[string]*v1.CustomResourceDefinition {
 	return map[string]*v1.CustomResourceDefinition{
-		"AcceleratorType":            crd_gpustack_api_worker_v1alpha1_AcceleratorType(),
-		"Devices":                    crd_gpustack_api_worker_v1alpha1_Devices(),
-		"DevicesRDMASelectionPolicy": crd_gpustack_api_worker_v1alpha1_DevicesRDMASelectionPolicy(),
-		"Instance":                   crd_gpustack_api_worker_v1alpha1_Instance(),
-		"InstanceType":               crd_gpustack_api_worker_v1alpha1_InstanceType(),
-		"KVCacheBackend":             crd_gpustack_api_worker_v1alpha1_KVCacheBackend(),
-		"KVCachePool":                crd_gpustack_api_worker_v1alpha1_KVCachePool(),
-		"KVCachePoolBinding":         crd_gpustack_api_worker_v1alpha1_KVCachePoolBinding(),
-		"ModelArtifact":              crd_gpustack_api_worker_v1alpha1_ModelArtifact(),
-		"ModelDeployment":            crd_gpustack_api_worker_v1alpha1_ModelDeployment(),
-		"ModelDeploymentForger":      crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger(),
-		"ModelDeploymentScaler":      crd_gpustack_api_worker_v1alpha1_ModelDeploymentScaler(),
-		"ModelKernelArtifact":        crd_gpustack_api_worker_v1alpha1_ModelKernelArtifact(),
-		"ModelPrefetch":              crd_gpustack_api_worker_v1alpha1_ModelPrefetch(),
-		"ModelStore":                 crd_gpustack_api_worker_v1alpha1_ModelStore(),
-		"ModelStoreBinding":          crd_gpustack_api_worker_v1alpha1_ModelStoreBinding(),
-		"NodeModelStore":             crd_gpustack_api_worker_v1alpha1_NodeModelStore(),
-		"TopologySource":             crd_gpustack_api_worker_v1alpha1_TopologySource(),
+		"AcceleratorType":                    crd_gpustack_api_worker_v1alpha1_AcceleratorType(),
+		"Devices":                            crd_gpustack_api_worker_v1alpha1_Devices(),
+		"DevicesRDMASelectionPolicy":         crd_gpustack_api_worker_v1alpha1_DevicesRDMASelectionPolicy(),
+		"Instance":                           crd_gpustack_api_worker_v1alpha1_Instance(),
+		"InstanceType":                       crd_gpustack_api_worker_v1alpha1_InstanceType(),
+		"KVCacheBackend":                     crd_gpustack_api_worker_v1alpha1_KVCacheBackend(),
+		"KVCachePool":                        crd_gpustack_api_worker_v1alpha1_KVCachePool(),
+		"KVCachePoolBinding":                 crd_gpustack_api_worker_v1alpha1_KVCachePoolBinding(),
+		"ModelArtifact":                      crd_gpustack_api_worker_v1alpha1_ModelArtifact(),
+		"ModelDeployment":                    crd_gpustack_api_worker_v1alpha1_ModelDeployment(),
+		"ModelDeploymentForger":              crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger(),
+		"ModelDeploymentForgerStateArtifact": crd_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStateArtifact(),
+		"ModelDeploymentScaler":              crd_gpustack_api_worker_v1alpha1_ModelDeploymentScaler(),
+		"ModelKernelArtifact":                crd_gpustack_api_worker_v1alpha1_ModelKernelArtifact(),
+		"ModelPrefetch":                      crd_gpustack_api_worker_v1alpha1_ModelPrefetch(),
+		"ModelStore":                         crd_gpustack_api_worker_v1alpha1_ModelStore(),
+		"ModelStoreBinding":                  crd_gpustack_api_worker_v1alpha1_ModelStoreBinding(),
+		"NodeModelStore":                     crd_gpustack_api_worker_v1alpha1_NodeModelStore(),
+		"TopologySource":                     crd_gpustack_api_worker_v1alpha1_TopologySource(),
 	}
 }
 
@@ -7608,6 +7609,23 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 													Type:        "string",
 													MaxLength:   ptr.To[int64](253),
 												},
+												"registryExport": {
+													Description: "RegistryExport opts this forger's published sandbox outputs into replication to an OCI\nregistry through a NodeModelStore registryExport profile. Omitted means no export, and\nthere is no default profile. Admission checks only the profile's syntax; publishing\nresolves it, and a profile that no longer exists skips the export with\nRegistryExportUnavailable while the generation succeeds.",
+													Type:        "object",
+													Required: []string{
+														"profile",
+													},
+													Properties: map[string]v1.JSONSchemaProps{
+														"profile": {
+															Description: "Profile names a registryExport profile on the NodeModelStore serving the sandbox's node. It\nis a DNS label, the same shape as a profile id. Existence is resolved at publishing time,\nnot at admission.",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](63),
+															MinLength:   ptr.To[int64](1),
+															Pattern:     `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`,
+														},
+													},
+													Nullable: true,
+												},
 												"resources": {
 													Description: "Resources optionally specifies host CPU, memory, ephemeral storage, and accelerator slicing\nor partitioning mode for ForgeSandbox containers. When slicing and partitioning fields are\nomitted, the sandbox requests one exclusive whole accelerator card (recommended for\ndeterministic verification latency).",
 													Type:        "object",
@@ -7880,6 +7898,34 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 														},
 													},
 												},
+												"stateOutput": {
+													Description: "StateOutput configures the campaign state output of the ForgeSandbox. When enabled, the\nsandbox gains a second emptyDir at /var/run/gpustack/forge/state, writable by the runner\nonly, and the operator injects GPUSTACK_FORGE_STATE_DIR. When the field is present but\ndisabled, the operator still injects the variable with an empty value, so an explicit\nvariable always shadows any envFrom key of the same name. Absent means no state output at\nall: no volume and no injected variable.",
+													Type:        "object",
+													Properties: map[string]v1.JSONSchemaProps{
+														"enabled": {
+															Description: "Enabled turns the state output on. It defaults to false: the sandbox gets no state volume.",
+															Type:        "boolean",
+														},
+														"sizeLimit": {
+															Description: "SizeLimit bounds the state emptyDir staging volume (64Mi to 1Gi, default 256Mi). The bound\napplies when the output is enabled.",
+															Default: &v1.JSON{
+																Raw: []byte(`"256Mi"`),
+															},
+															Pattern: `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+															AnyOf: []v1.JSONSchemaProps{
+																{
+																	Type: "integer",
+																},
+																{
+																	Type: "string",
+																},
+															},
+															Nullable:     true,
+															XIntOrString: true,
+														},
+													},
+													Nullable: true,
+												},
 											},
 										},
 										"suspend": {
@@ -8045,6 +8091,36 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	Type:        "string",
 																	Format:      "date-time",
 																	Nullable:    true,
+																},
+															},
+															Nullable: true,
+														},
+														"forgeStateRef": {
+															Description: "ForgeStateRef names the state artifact published for this role's most recent generation,\nrecorded when the state ingest completes, whatever the kernel verdict turns out to be.",
+															Type:        "object",
+															Required: []string{
+																"name",
+																"digest",
+																"generation",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"digest": {
+																	Description: "Digest is the content address of the published state tree (\"sha256:\" followed by 64\nlowercase hexadecimal characters).",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](71),
+																	Pattern:     `^sha256:[a-f0-9]{64}$`,
+																},
+																"generation": {
+																	Description: "Generation is the forge generation the state belongs to.",
+																	Type:        "integer",
+																	Format:      "int64",
+																	Minimum:     ptr.To[float64](1),
+																},
+																"name": {
+																	Description: "Name is the ModelDeploymentForgerStateArtifact in this namespace that carries the state.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](253),
+																	MinLength:   ptr.To[int64](1),
 																},
 															},
 															Nullable: true,
@@ -8258,6 +8334,401 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 							Description: "",
 							Priority:    0,
 							JSONPath:    ".status.conditions[?(@.type=='Ready')].status",
+						},
+						{
+							Name:        "Age",
+							Type:        "date",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".metadata.creationTimestamp",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStateArtifact() *v1.CustomResourceDefinition {
+	return &v1.CustomResourceDefinition{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "apiextensions.k8s.io/v1",
+			Kind:       "CustomResourceDefinition",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "modeldeploymentforgerstateartifacts.worker.gpustack.ai",
+		},
+		Spec: v1.CustomResourceDefinitionSpec{
+			Group: "worker.gpustack.ai",
+			Names: v1.CustomResourceDefinitionNames{
+				Plural:   "modeldeploymentforgerstateartifacts",
+				Singular: "modeldeploymentforgerstateartifact",
+				ShortNames: []string{
+					"mdfsa",
+				},
+				Kind:     "ModelDeploymentForgerStateArtifact",
+				ListKind: "ModelDeploymentForgerStateArtifactList",
+				Categories: []string{
+					"gpustack",
+				},
+			},
+			Scope: "Namespaced",
+			Versions: []v1.CustomResourceDefinitionVersion{
+				{
+					Name:    "v1alpha1",
+					Served:  true,
+					Storage: true,
+					Schema: &v1.CustomResourceValidation{
+						OpenAPIV3Schema: &v1.JSONSchemaProps{
+							Description: "ModelDeploymentForgerStateArtifact declares an immutable, content-addressed campaign state\nbundle published by one forge generation of a ModelDeploymentForger sandbox.\nIts whole spec is immutable after creation, enforced at admission, and only the operator worker\nidentity may create it, because spec.source.nodeStore is the only source. It is a sibling of\nModelKernelArtifact, not a variant of it: it carries no kernel keys and no dispatch manifest,\nand a ModelDeployment cannot bind it as kernelArtifactRef because that reference resolves\nagainst the ModelKernelArtifact resource.",
+							Type:        "object",
+							Required: []string{
+								"spec",
+							},
+							Properties: map[string]v1.JSONSchemaProps{
+								"apiVersion": {
+									Type: "string",
+								},
+								"kind": {
+									Type: "string",
+								},
+								"metadata": {
+									Type: "object",
+								},
+								"spec": {
+									Type: "object",
+									Required: []string{
+										"source",
+										"forgerRef",
+										"role",
+										"generation",
+										"compatibility",
+									},
+									Properties: map[string]v1.JSONSchemaProps{
+										"compatibility": {
+											Description: "Compatibility declares the engine and hardware target the state was produced for, copied\nfrom the forge request.",
+											Type:        "object",
+											Required: []string{
+												"engine",
+												"engineVersion",
+												"manufacturer",
+												"architecture",
+											},
+											Properties: map[string]v1.JSONSchemaProps{
+												"architecture": {
+													Description: "Architecture is the canonical accelerator architecture identifier, such as \"sm_90a\",\n\"gfx942\", or \"910b\".",
+													Type:        "string",
+													MaxLength:   ptr.To[int64](63),
+													MinLength:   ptr.To[int64](1),
+												},
+												"engine": {
+													Description: "Engine selects the inference engine family this state was produced for.",
+													Type:        "string",
+													Enum: []v1.JSON{
+														{
+															Raw: []byte(`"vLLM"`),
+														},
+														{
+															Raw: []byte(`"SGLang"`),
+														},
+													},
+												},
+												"engineVersion": {
+													Description: "EngineVersion is the normalized inference engine release version this state was produced\nwith.",
+													Type:        "string",
+													MaxLength:   ptr.To[int64](64),
+													MinLength:   ptr.To[int64](1),
+												},
+												"manufacturer": {
+													Description: "Manufacturer is the canonical lowercase accelerator vendor key, such as \"nvidia\", \"amd\", or\n\"ascend\".",
+													Type:        "string",
+													MaxLength:   ptr.To[int64](63),
+													MinLength:   ptr.To[int64](1),
+												},
+											},
+										},
+										"forgerRef": {
+											Description: "ForgerRef identifies the owning ModelDeploymentForger in this namespace that produced the\nstate tree.",
+											Type:        "object",
+											Required: []string{
+												"name",
+												"uid",
+											},
+											Properties: map[string]v1.JSONSchemaProps{
+												"name": {
+													Description: "Name is the name of the owning ModelDeploymentForger in this namespace.",
+													Type:        "string",
+													MaxLength:   ptr.To[int64](253),
+													MinLength:   ptr.To[int64](1),
+												},
+												"uid": {
+													Description: "UID is the Kubernetes UID of the owning ModelDeploymentForger at creation time.",
+													Type:        "string",
+													MaxLength:   ptr.To[int64](128),
+													MinLength:   ptr.To[int64](1),
+												},
+											},
+										},
+										"generation": {
+											Description: "Generation is the 1-based forge generation number of the owning role that produced this\nstate.",
+											Type:        "integer",
+											Format:      "int64",
+											Minimum:     ptr.To[float64](1),
+										},
+										"role": {
+											Description: "Role is the targeted role name on the owning ModelDeploymentForger that this state belongs\nto.",
+											Type:        "string",
+											MaxLength:   ptr.To[int64](253),
+											MinLength:   ptr.To[int64](1),
+										},
+										"source": {
+											Description: "Source declares where the state tree comes from. NodeStore is the only source: a state\nartifact exists only as a sandbox output ingested into NodeModelStore.",
+											Type:        "object",
+											Properties: map[string]v1.JSONSchemaProps{
+												"nodeStore": {
+													Description: "NodeStore references a state tree ingested into NodeModelStore on a seed node and replicated\nacross peers. Only the operator worker identity may create artifacts with this source, and\nthis is the only source, so only the worker may create state artifacts at all. Admission\nrequires the member: the schema lists no other source to fall back to.",
+													Type:        "object",
+													Required: []string{
+														"manifestDigest",
+														"seedNode",
+													},
+													Properties: map[string]v1.JSONSchemaProps{
+														"manifestDigest": {
+															Description: "ManifestDigest is the content address of the published state tree (\"sha256:\" followed by 64\nlowercase hexadecimal characters).",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](71),
+															Pattern:     `^sha256:[a-f0-9]{64}$`,
+														},
+														"seedNode": {
+															Description: "SeedNode names the Kubernetes Node whose model-manager daemon first ingested and published\nthe state tree.",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](253),
+															MinLength:   ptr.To[int64](1),
+														},
+													},
+													Nullable: true,
+												},
+											},
+										},
+									},
+								},
+								"status": {
+									Type: "object",
+									Properties: map[string]v1.JSONSchemaProps{
+										"conditions": {
+											Description: "Conditions reports Resolved, Degraded, and Pinned state for this state artifact.",
+											Type:        "array",
+											Items: &v1.JSONSchemaPropsOrArray{
+												Schema: &v1.JSONSchemaProps{
+													Type: "object",
+													Required: []string{
+														"type",
+														"status",
+														"lastTransitionTime",
+													},
+													Properties: map[string]v1.JSONSchemaProps{
+														"lastTransitionTime": {
+															Description: "LastTransitionTime is the last time the condition transitioned from one status to another.\nThis should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.",
+															Type:        "string",
+															Format:      "datetime",
+														},
+														"message": {
+															Description: "Message is a human readable message indicating details about the transition.\nThis may be an empty string.",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](32768),
+														},
+														"observedGeneration": {
+															Description: "ObservedGeneration represents the .metadata.generation that the condition was set based upon.\nFor instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9,\nthe condition is out of date with respect to the current state of the instance.",
+															Type:        "integer",
+															Format:      "int64",
+															Minimum:     ptr.To[float64](0),
+														},
+														"reason": {
+															Description: "Reason contains a programmatic identifier indicating the reason for the condition's last transition.\nProducers of specific condition types may define expected values and meanings for this field,\nand whether the values are considered a guaranteed API.\nThe value should be a CamelCase string.",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](1024),
+															Pattern:     `^$|^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`,
+														},
+														"status": {
+															Description: "Status of the condition, one of True, False, Unknown.",
+															Type:        "string",
+															Enum: []v1.JSON{
+																{
+																	Raw: []byte(`"True"`),
+																},
+																{
+																	Raw: []byte(`"False"`),
+																},
+																{
+																	Raw: []byte(`"Unknown"`),
+																},
+															},
+														},
+														"type": {
+															Description: "Type of condition in CamelCase or in foo.example.com/CamelCase.",
+															Type:        "string",
+															MaxLength:   ptr.To[int64](316),
+															Pattern:     `^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`,
+														},
+													},
+												},
+											},
+											Nullable: true,
+											XListMapKeys: []string{
+												"type",
+											},
+											XListType: ptr.To[string]("map"),
+										},
+										"nodes": {
+											Description: "Nodes summarizes how many NodeModelStore caches hold, download, or failed this artifact's\nmanifest digest without exposing node names, reused from ModelArtifact.",
+											Type:        "object",
+											Required: []string{
+												"ready",
+												"downloading",
+												"failed",
+											},
+											Properties: map[string]v1.JSONSchemaProps{
+												"downloading": {
+													Description: "Downloading counts the nodes downloading it.",
+													Type:        "integer",
+													Format:      "int32",
+													Minimum:     ptr.To[float64](0),
+												},
+												"downloadingPercent": {
+													Description: "DownloadingPercent is the mean progress of the downloading nodes, each a whole copy, rounded\ndown to a multiple of 5. Ready nodes are counted, not averaged in. Absent while no node\ndownloads.",
+													Type:        "integer",
+													Format:      "int32",
+													Maximum:     ptr.To[float64](100),
+													Minimum:     ptr.To[float64](0),
+													Nullable:    true,
+												},
+												"failed": {
+													Description: "Failed counts the nodes whose last attempt failed and that wait to retry.",
+													Type:        "integer",
+													Format:      "int32",
+													Minimum:     ptr.To[float64](0),
+												},
+												"ready": {
+													Description: "Ready counts the nodes holding the content published.",
+													Type:        "integer",
+													Format:      "int32",
+													Minimum:     ptr.To[float64](0),
+												},
+											},
+											Nullable: true,
+										},
+										"observedGeneration": {
+											Description: "ObservedGeneration is the metadata generation this status reflects.",
+											Type:        "integer",
+											Format:      "int64",
+										},
+										"resolved": {
+											Description: "Resolved records the immutable content identity once resolution succeeds, reused from\nModelArtifact. Absent before initial resolution completes.",
+											Type:        "object",
+											Required: []string{
+												"resolvedTime",
+											},
+											Properties: map[string]v1.JSONSchemaProps{
+												"digestSource": {
+													Description: "DigestSource says where ManifestDigest came from: Hub, the hub's own listing, or Expected,\nthe spec's expectedDigest written after the hub's absence was confirmed. An Expected\nidentity carries no Revision, FileCount or SizeBytes and never contacts the hub again.",
+													Type:        "string",
+												},
+												"fileCount": {
+													Description: "FileCount and SizeBytes are the manifest's file count and total size. Absent for a claim.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"lastValidatedTime": {
+													Description: "LastValidatedTime is when access was last confirmed. Absent for a claim, which has no access\ncheck of its own.",
+													Type:        "string",
+													Format:      "date-time",
+													Nullable:    true,
+												},
+												"manifestDigest": {
+													Description: "ManifestDigest is the content address of a hub source: \"sha256:\" and the SHA-256 of the\ncanonical manifest of every file at Revision, in the format pkg/modelartifact defines.\nIT IS NEVER EVIDENCE OF AUTHORIZATION. It is a pure content address: a public and a private\nrepository holding the same files have the same digest, so knowing it proves nothing about\naccess. Absent for a claim.",
+													Type:        "string",
+												},
+												"resolvedTime": {
+													Description: "ResolvedTime is when the resolution succeeded.",
+													Type:        "string",
+													Format:      "date-time",
+												},
+												"revision": {
+													Description: "Revision is the full 40-character commit a hub source resolved to. Absent for a claim.",
+													Type:        "string",
+												},
+												"sizeBytes": {
+													Type:   "integer",
+													Format: "int64",
+												},
+											},
+											Nullable: true,
+										},
+									},
+								},
+							},
+						},
+					},
+					Subresources: &v1.CustomResourceSubresources{
+						Status: &v1.CustomResourceSubresourceStatus{},
+					},
+					AdditionalPrinterColumns: []v1.CustomResourceColumnDefinition{
+						{
+							Name:        "Forger",
+							Type:        "string",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".spec.forgerRef.name",
+						},
+						{
+							Name:        "Role",
+							Type:        "string",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".spec.role",
+						},
+						{
+							Name:        "Generation",
+							Type:        "integer",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".spec.generation",
+						},
+						{
+							Name:        "Engine",
+							Type:        "string",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".spec.compatibility.engine",
+						},
+						{
+							Name:        "Arch",
+							Type:        "string",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".spec.compatibility.architecture",
+						},
+						{
+							Name:        "Ready",
+							Type:        "integer",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".status.nodes.ready",
+						},
+						{
+							Name:        "Resolved",
+							Type:        "string",
+							Format:      "",
+							Description: "",
+							Priority:    0,
+							JSONPath:    ".status.conditions[?(@.type=='Resolved')].status",
 						},
 						{
 							Name:        "Age",

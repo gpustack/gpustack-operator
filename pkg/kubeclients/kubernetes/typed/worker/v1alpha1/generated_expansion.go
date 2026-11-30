@@ -29,6 +29,8 @@ type ModelDeploymentExpansion interface{}
 
 type ModelDeploymentForgerExpansion interface{}
 
+type ModelDeploymentForgerStateArtifactExpansion interface{}
+
 type ModelDeploymentScalerExpansion interface{}
 
 type ModelKernelArtifactExpansion interface{}
