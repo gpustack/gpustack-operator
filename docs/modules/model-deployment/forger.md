@@ -52,13 +52,12 @@ spec:
   sandbox:
     runnerMode: External  # External | Mock (default: External)
     runner:
-      image: gpustack/forge-runner:v0.1.0
+      image: docker.io/gpustack/forgevo:v0.1.0
       imagePullPolicy: IfNotPresent
       command:
-        - loopwright-forger
+        - forgevo
       args:
-        - --budget
-        - "4"
+        - forge
       env:
         - name: LOOPWRIGHT_MODEL
           value: gpt-5
@@ -67,6 +66,8 @@ spec:
             secretKeyRef:
               name: llm-creds
               key: token
+        - name: FORGEVO_LLM_BASE_URL
+          value: https://llm.example.com/v1
       envFrom:
         - configMapRef:
             name: forger-config
@@ -135,6 +136,31 @@ stages run inside the `Pod` in `External` mode (three in `Mock` mode):
    `Running` after all init containers exit `0` so the seed `Node`'s `model-manager` can ingest
    `forge-output` directly from kubelet's `emptyDir`.
 
+### Pod assumptions
+
+The runner must work within these `ForgeSandbox` assumptions:
+
+- **Restricted security context**: the runner container runs as non-root, with privilege escalation
+  disabled and Linux capabilities dropped.
+- **No Docker**: no container runtime is available inside the `Pod`; the runner never builds or
+  runs nested containers.
+- **Egress only to the model provider**: the only external endpoint the runner may use is the LLM
+  provider named by *`FORGEVO_LLM_BASE_URL`*; all other traffic stays inside the cluster.
+
+### Runner exit codes
+
+The runner reports its outcome through its exit code:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | At least one kernel emitted, and every emitted entry passed the runner's own check |
+| `1` | No kernel passed |
+| `2` | Invalid input |
+| `3` | Vendor mismatch |
+
+Before any non-zero exit, the runner writes a one-line reason to `/dev/termination-log`; the
+operator carries that reason into the generation status.
+
 ### Runner container isolation
 
 Configure synthesis container overrides under *`sandbox.runner`* (`image`, `imagePullPolicy`,
@@ -146,8 +172,12 @@ sandboxes, while `Mock` mode rejects *`sandbox.runner`*):
   `imagePullPolicy`) applies strictly to `initContainer: forge-runner` and is never exposed to
   `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`.
 - **Reserved operator prefix**: `GPUSTACK_FORGE_*` environment names and `envFrom` prefixes are
-  reserved and rejected; operator-injected `GPUSTACK_FORGE_INPUT_DIR` and
-  `GPUSTACK_FORGE_OUTPUT_DIR` always override `envFrom`.
+  reserved and rejected; operator-injected
+  `GPUSTACK_FORGE_INPUT_DIR=/var/run/gpustack/forge/input` and
+  `GPUSTACK_FORGE_OUTPUT_DIR=/var/run/gpustack/forge/output` always override `envFrom`.
+- **Runner fingerprint**: any change to *`sandbox.runner`* (`image`, `command`, `args`, `env`
+  names or values, `envFrom`) changes the runner fingerprint and reopens every kernel key the
+  previous runner covered, so changing the model name re-forges.
 - **Registry credentials and allowlists**: *`sandbox.imagePullSecrets`* merges after the target
   role's *`imagePullSecrets`* (deduplicated in order), and `forger-allowed-runner-image-prefixes`
   restricts allowed *`sandbox.runner.image`* prefixes.

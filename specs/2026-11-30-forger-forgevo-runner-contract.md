@@ -422,7 +422,7 @@ T11 and may land before forgevo writes a state output; it is inert until then. T
 T5 have disjoint `Owns:` and start together. T3 shares two files with T2, and T6 shares the
 generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
 
-- [ ] **T1 · Runner contract in the guide, checked by a docs-example test**
+- [x] **T1 · Runner contract in the guide, checked by a docs-example test**
       Blocked by: None
       Owns: `docs/modules/model-deployment/forger.md`, `docs/reference/settings.md`, `docs/README.md`, `pkg/worker/webhooks/worker/model_deployment_forger_docs_test.go`
       Acceptance: the guide shows the forgevo image, command, credential shape, the operator-injected variables, the reserved prefix, the exit-code table, the termination-log rule, the fingerprint rule, and the Pod assumptions; the settings page shows the forgevo registry prefix; this spec is in the Model Deployment Specs list; a test in the webhook package extracts the guide's `kind: ModelDeploymentForger` block, decodes it, and passes it through `Default` and `ValidateCreate` with the allowed prefix enabled; `make lint docs` passes.
