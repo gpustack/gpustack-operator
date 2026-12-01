@@ -179,7 +179,9 @@ func (l *Ledger) Enqueue(rec Record) (bool, error) {
 			return true, nil
 		}
 		updated := *held
-		if updated.Profile != rec.Profile {
+		if updated.Profile != rec.Profile || updated.Kind != rec.Kind ||
+			updated.Namespace != rec.Namespace || updated.Forger != rec.Forger ||
+			updated.Role != rec.Role || updated.Generation != rec.Generation {
 			updated.ImageDigest = ""
 		}
 		updated.Kind = rec.Kind

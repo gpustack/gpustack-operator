@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -156,7 +157,15 @@ func (p *Pusher) push(
 		return Attempt{AttemptError: terminal(ReasonSourceUnavailable,
 			fmt.Errorf("the tree %s is no longer published on this node", hex))}
 	}
-	img, err := buildImage(p.Store.PublishedTree(hex), filepath.Join(p.Store.Root(), "partial"), *rec)
+	exportTmpDir := filepath.Join(p.Store.Root(), "exports")
+	// One push runs at a time per node; sweep any stale temp layer left behind by a prior crash
+	// outside store's partial/ layout so Store.Partials() never encounters a regular file.
+	if stale, globErr := filepath.Glob(filepath.Join(exportTmpDir, ".registryexport-layer-*.tar.gz")); globErr == nil {
+		for _, f := range stale {
+			_ = os.Remove(f)
+		}
+	}
+	img, err := buildImage(p.Store.PublishedTree(hex), exportTmpDir, *rec)
 	if err != nil {
 		return Attempt{AttemptError: retryable(ReasonSourceUnavailable, err)}
 	}

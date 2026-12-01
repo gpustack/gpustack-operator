@@ -291,13 +291,10 @@ func TestLedgerEnqueueResetsAFailedRecord(t *testing.T) {
 		r.ImageDigest = "sha256:" + hexOf('f')
 	}))
 
-	// Re-enqueue updates metadata, resets state/backoff, preserves imageDigest for same profile,
-	// and moves the key to the tail of l.order.
+	// Re-enqueue with identical annotation metadata resets state/backoff, preserves imageDigest
+	// so the next attempt can reconcile an uncertain prior push, and moves the key to the tail
+	// of l.order.
 	again := pendingRecord(hexOf('a'), "registry.example/gpustack/team-a/qwen/decode/3")
-	again.Namespace = "team-b"
-	again.Forger = "updated-forger"
-	again.Role = "prefill"
-	again.Generation = 5
 	again.QueuedAt = ledgerNow.Add(time.Hour)
 	held, err := l.Enqueue(again)
 	require.NoError(t, err)
@@ -310,10 +307,6 @@ func TestLedgerEnqueueResetsAFailedRecord(t *testing.T) {
 	assert.Zero(t, got[0].Attempts)
 	assert.True(t, got[0].NextAttempt.IsZero())
 	assert.True(t, got[0].QueuedAt.Equal(again.QueuedAt))
-	assert.Equal(t, "team-b", got[0].Namespace)
-	assert.Equal(t, "updated-forger", got[0].Forger)
-	assert.Equal(t, "prefill", got[0].Role)
-	assert.Equal(t, int64(5), got[0].Generation)
 	assert.Equal(t, "sha256:"+hexOf('f'), got[0].ImageDigest)
 	assert.Equal(t, rec.key(), l.order[len(l.order)-1], "re-enqueued record moves to tail of order")
 
@@ -322,7 +315,7 @@ func TestLedgerEnqueueResetsAFailedRecord(t *testing.T) {
 	fresh, err := OpenLedger(path)
 	require.NoError(t, err)
 	assert.Equal(t, StatePending, fresh.List()[0].State)
-	assert.Equal(t, "updated-forger", fresh.List()[0].Forger)
+	assert.Equal(t, rec.Forger, fresh.List()[0].Forger)
 }
 
 func TestLedgerEnqueueLeavesARecordThatDidNotFail(t *testing.T) {
@@ -412,6 +405,33 @@ func TestLedgerSaveSyncsTheDirectoryAfterTheRename(t *testing.T) {
 	again, err := OpenLedger(path)
 	require.NoError(t, err)
 	assert.Len(t, again.List(), 3)
+}
+
+func TestLedgerReEnqueueClearsImageDigestWhenAnnotationFieldsChange(t *testing.T) {
+	l := openLedger(t)
+	rec := pendingRecord(hexOf('a'), "gpustack/team-a/qwen/decode/3")
+	held, err := l.Enqueue(rec)
+	require.NoError(t, err)
+	require.True(t, held)
+
+	oldDigest := "sha256:" + hexOf('9')
+	require.NoError(t, l.Update(rec.Digest, rec.Profile, rec.Repository, func(r *Record) {
+		r.State = StateFailed
+		r.Reason = ReasonRegistryUnavailable
+		r.ImageDigest = oldDigest
+	}))
+
+	updated := rec
+	updated.Generation = rec.Generation + 1
+	held, err = l.Enqueue(updated)
+	require.NoError(t, err)
+	require.True(t, held)
+
+	list := l.List()
+	require.Len(t, list, 1)
+	assert.Equal(t, StatePending, list[0].State)
+	assert.Equal(t, updated.Generation, list[0].Generation)
+	assert.Empty(t, list[0].ImageDigest, "annotation-affecting metadata change must invalidate cached ImageDigest")
 }
 
 func fileInfoMode(t *testing.T, path string) os.FileMode {

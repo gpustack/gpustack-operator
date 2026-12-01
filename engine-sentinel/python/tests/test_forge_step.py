@@ -233,3 +233,24 @@ def test_last_non_empty_line_crlf_and_blank_lines():
         last_non_empty_line("progress 50%\rRuntimeError: CUDA OOM\n")
         == "RuntimeError: CUDA OOM"
     )
+
+
+def test_forge_step_main_missing_command_writes_envelope(tmp_path: Path):
+    step_dir = tmp_path / "step"
+    term_log = tmp_path / "termination-log"
+    rc = main(
+        [
+            "--role",
+            "runner",
+            "--step-dir",
+            str(step_dir),
+            "--termination-log",
+            str(term_log),
+            "--",
+        ]
+    )
+    assert rc == 0
+    assert (step_dir / STEP_RUNNER_EXIT_CODE_FILE).read_text(encoding="utf-8") == "2\n"
+    content = term_log.read_text(encoding="utf-8")
+    assert content.startswith("gpustack-step-v1:2\n")
+    assert "missing child command" in content

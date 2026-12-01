@@ -9,6 +9,11 @@
       (printf "%s.%s" $name $namespace)
       $name }}
 {{- if $certmanager }}
+{{- /*
+  cert-manager mode: use a self-signed or CA-returning issuer so the rendered Secret carries ca.crt
+  for worker-to-model-manager ingest verification. External issuers that omit ca.crt do not block
+  worker startup because the worker's Secret projection is optional, but private CAs require ca.crt.
+*/}}
 {{- if not .Values.global.certmanager.issuer.name }}
 ---
 apiVersion: cert-manager.io/v1
@@ -57,15 +62,17 @@ spec:
     {{- end }}
 {{- else }}
 {{- /*
-  No cert-manager: the chart mints a stable 10-year self-signed serving key pair for
-  model-manager and preserves it across upgrades via lookup. The worker mounts only ca.crt
-  so it can verify model-manager's TLS certificate without exposing tls.key to the worker Pod.
+  No cert-manager: the chart mints a 10-year self-signed serving key pair for model-manager and
+  preserves it across plain helm upgrades via lookup. Offline GitOps renderers (such as Argo CD or
+  Flux running helm template without live cluster access) bypass lookup and would rotate the pair
+  on every sync; enable cert-manager for GitOps installs to keep a stable trust anchor. The worker
+  mounts only ca.crt so it verifies model-manager's TLS certificate without seeing tls.key.
 */}}
 {{- $srvSecret := lookup "v1" "Secret" $namespace $secretName }}
 {{- $tlsCrt := "" }}
 {{- $tlsKey := "" }}
 {{- $caCrt := "" }}
-{{- if $srvSecret }}
+{{- if and $srvSecret $srvSecret.data (index $srvSecret.data "tls.crt") (index $srvSecret.data "tls.key") }}
 {{- $tlsCrt = index $srvSecret.data "tls.crt" }}
 {{- $tlsKey = index $srvSecret.data "tls.key" }}
 {{- $caCrt = default $tlsCrt (index $srvSecret.data "ca.crt") }}

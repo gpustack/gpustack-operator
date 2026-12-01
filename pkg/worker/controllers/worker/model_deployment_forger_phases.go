@@ -1588,11 +1588,14 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 	}
 	if hasRunner && runnerState.Terminated != nil && (runnerTerm.ExitCode != 0 || runnerTerm.Skipped) {
 		exitCode := runnerTerm.ExitCode
+		trimmed := forgerTrimTerminationMessage(runnerTerm.Message)
+		var msg string
 		if exitCode == 0 && runnerTerm.Skipped {
 			exitCode = 1
+			msg = fmt.Sprintf("forge-runner skipped execution: %s", trimmed)
+		} else {
+			msg = fmt.Sprintf("forge-runner exited with code %d: %s", exitCode, trimmed)
 		}
-		trimmed := forgerTrimTerminationMessage(runnerTerm.Message)
-		msg := fmt.Sprintf("forge-runner exited with code %d: %s", exitCode, trimmed)
 		r.recordForgeStateSkipped(mdf, rs, "RunnerExited", msg)
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil

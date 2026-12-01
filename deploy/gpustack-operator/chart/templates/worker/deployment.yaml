@@ -230,6 +230,7 @@ spec:
         - name: gpustack-model-manager-certs
           secret:
             secretName: {{ include "gpustack-operator.modelManager.fullname" . }}-cert
+            optional: true
             items:
               - key: ca.crt
                 path: ca.crt

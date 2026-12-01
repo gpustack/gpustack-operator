@@ -121,14 +121,6 @@ func Merge(layers ...Layer) workercore.NodeModelStoreSpec {
 		overlay(&spec.Hub.CABundleConfigMap, l.CABundleConfigMap)
 		if l.RegistryExport != nil {
 			spec.RegistryExport = l.RegistryExport.DeepCopy()
-			for i := range spec.RegistryExport.Profiles {
-				spec.RegistryExport.Profiles[i].CABundleConfigMap = l.RegistryExport.Profiles[i].CABundleConfigMap.DeepCopy()
-				if l.RegistryExport.Profiles[i].AllowedAuthHosts != nil {
-					spec.RegistryExport.Profiles[i].AllowedAuthHosts = append(
-						[]string(nil), l.RegistryExport.Profiles[i].AllowedAuthHosts...,
-					)
-				}
-			}
 		}
 	}
 

@@ -304,7 +304,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(flag_args)
     if not cmd_args:
-        parser.error("missing child command after '--'")
+        msg = "missing child command after '--'"
+        print(msg, file=sys.stderr)
+        if args.role == "runner":
+            _write_atomic_text(Path(args.step_dir) / STEP_RUNNER_EXIT_CODE_FILE, "2\n")
+        _write_termination_log(
+            Path(args.termination_log), format_step_termination(2, msg)
+        )
+        return 0
     return run_step(
         role=args.role,
         command=cmd_args,

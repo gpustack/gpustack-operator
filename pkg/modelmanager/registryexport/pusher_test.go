@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -956,4 +958,31 @@ func TestPusherFollowsHTTPSRedirectsSafely(t *testing.T) {
 		patches := env.double.countRequests(http.MethodPatch, "/v2/"+env.rec.Repository+"/blobs/uploads/upload-1")
 		assert.Equal(t, 2, patches, "the layer is patched once into the redirect and once into its location")
 	})
+}
+
+func TestPusherTempLayerStaysOutsideStorePartials(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+
+	// Plant a stale temp file from a prior crash under exports/ to verify it gets swept.
+	exportDir := filepath.Join(env.pusher.Store.Root(), "exports")
+	require.NoError(t, os.MkdirAll(exportDir, 0o700))
+	stale := filepath.Join(exportDir, ".registryexport-layer-stale.tar.gz")
+	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0o600))
+
+	// Check Store.Partials() succeeds during onDigest (while the layer temp file is live on disk)
+	// and after the push ends.
+	var partialsErr error
+	res := env.pusher.Attempt(context.Background(), &env.rec, func(string) error {
+		_, partialsErr = env.pusher.Store.Partials()
+		return nil
+	})
+	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+	assert.True(t, res.Pushed)
+	assert.NoError(t, partialsErr, "Store.Partials() must not fail with ENOTDIR during an export push")
+
+	_, statErr := os.Stat(stale)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "stale layer temp file should be swept")
+	remaining, err := filepath.Glob(filepath.Join(exportDir, ".registryexport-layer-*.tar.gz"))
+	require.NoError(t, err)
+	assert.Empty(t, remaining, "active layer temp file is removed after push completes")
 }
