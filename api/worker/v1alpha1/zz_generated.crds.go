@@ -12211,7 +12211,7 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 											XListType: ptr.To[string]("set"),
 										},
 										"registryExport": {
-											Description: "RegistryExport is the node's registry export configuration, the profiles a forger may\nname to have a published forge output replicated to an OCI registry as an asynchronous\nreplica. It is absent when the node exports nothing, and there is no default profile: a\nforger that names no profile triggers no export. The export never turns TLS verification\noff, so every profile carries the registry's CA bundle.\nThe worker writes it, as it writes every field here; the plugin rechecks a profile before\nits first push, since a hand edit holds only until the worker's next reading.",
+											Description: "RegistryExport is the node's registry export configuration, the profiles a forger may\nname to have a published forge output replicated to an OCI registry as an asynchronous\nreplica. It is absent when the node exports nothing, and there is no default profile: a\nforger that names no profile triggers no export. The export never turns TLS verification\noff, so every profile carries the registry's CA bundle.\nThe administrator writes it and the worker carries it across its spec refresh, as it carries\nspec.pinned: the worker renders no profile itself. The plugin re-reads the profile before\neach push.",
 											Type:        "object",
 											Properties: map[string]v1.JSONSchemaProps{
 												"profiles": {

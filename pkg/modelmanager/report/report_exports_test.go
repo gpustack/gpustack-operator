@@ -2,6 +2,7 @@ package report
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -59,6 +60,56 @@ func TestReportCarriesRegistryExports(t *testing.T) {
 	assert.Equal(t, writes+1, env.writes.Load())
 	got = env.nms(t).Status.RegistryExports
 	assert.Equal(t, workercore.NodeModelStoreRegistryExportStatePushed, got[2].State)
+}
+
+func TestReportCutsThePushedExportsFirst(t *testing.T) {
+	env := newTestEnv(t, validSpec())
+	// The hook answers pushed exports first, the order a cut that simply truncated would read:
+	// everything an operator can still act on sits behind the cap.
+	mk := func(i int, state workercore.NodeModelStoreRegistryExportState) workercore.NodeModelStoreRegistryExportStatus {
+		return exportRecord(fmt.Sprintf("%064d", i), workercore.NodeModelStoreRegistryExportKindKernel,
+			fmt.Sprintf("registry.example/gpustack/team-a/qwen/decode/%d", i), state, "", nil)
+	}
+	records := make([]workercore.NodeModelStoreRegistryExportStatus, 0, 300)
+	for i := range 100 {
+		records = append(records, mk(i, workercore.NodeModelStoreRegistryExportStatePushed))
+	}
+	for i := 100; i < 250; i++ {
+		records = append(records, mk(i, workercore.NodeModelStoreRegistryExportStatePending))
+	}
+	for i := 250; i < 300; i++ {
+		records = append(records, mk(i, workercore.NodeModelStoreRegistryExportStateFailed))
+	}
+	env.r.RegistryExports = func() []workercore.NodeModelStoreRegistryExportStatus { return records }
+
+	res, err := env.r.Collector.Collect(context.Background())
+	require.NoError(t, err)
+	status, err := env.r.status(&workercore.NodeModelStore{}, res)
+	require.NoError(t, err)
+	got := status.RegistryExports
+	require.Len(t, got, MaxRegistryExports)
+
+	// The cut keeps every pending and failed export and drops pushed ones, each group in the
+	// hook's own order.
+	repos := func(ss []workercore.NodeModelStoreRegistryExportStatus) []string {
+		out := make([]string, 0, len(ss))
+		for _, s := range ss {
+			out = append(out, s.Repository)
+		}
+		return out
+	}
+	byState := func(state workercore.NodeModelStoreRegistryExportState) []string {
+		var out []string
+		for _, s := range got {
+			if s.State == state {
+				out = append(out, s.Repository)
+			}
+		}
+		return out
+	}
+	assert.Equal(t, repos(records[100:250]), byState(workercore.NodeModelStoreRegistryExportStatePending))
+	assert.Equal(t, repos(records[250:300]), byState(workercore.NodeModelStoreRegistryExportStateFailed))
+	assert.Equal(t, repos(records[:MaxRegistryExports-200]), byState(workercore.NodeModelStoreRegistryExportStatePushed))
 }
 
 func TestReportWithoutTheExportHookWritesNoExports(t *testing.T) {

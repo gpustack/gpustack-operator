@@ -159,6 +159,17 @@ func validRegistryExportProfile() workercore.NodeModelStoreRegistryExportProfile
 }
 
 func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
+	// A prefix whose characters around the placeholders are not repository-name characters:
+	// the same mutation with the prefix named.
+	withPrefix := func(prefix string) func(*workercore.NodeModelStore) {
+		return func(n *workercore.NodeModelStore) {
+			p := validRegistryExportProfile()
+			p.RepositoryPrefix = prefix
+			n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+				Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+			}
+		}
+	}
 	cases := []struct {
 		name    string
 		mutate  func(*workercore.NodeModelStore)
@@ -396,6 +407,13 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 			},
 			wantErr: "profiles[1].endpoint",
 		},
+		{name: "a space in the prefix", mutate: withPrefix("my repo"), wantErr: `Invalid value: "my repo"`},
+		{name: "a parent path segment", mutate: withPrefix("../{namespace}"), wantErr: `Invalid value: "../{namespace}"`},
+		{name: "uppercase around a placeholder", mutate: withPrefix("REPO/{forger}"), wantErr: `Invalid value: "REPO/{forger}"`},
+		{name: "a leading slash", mutate: withPrefix("/forge"), wantErr: `Invalid value: "/forge"`},
+		{name: "a trailing slash", mutate: withPrefix("forge/"), wantErr: `Invalid value: "forge/"`},
+		{name: "an empty path segment", mutate: withPrefix("forge//x"), wantErr: `Invalid value: "forge//x"`},
+		{name: "placeholders between repository words", mutate: withPrefix("forge/{namespace}/{forger}")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -18871,7 +18871,7 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreSpec(ref common.Reference
 					},
 					"registryExport": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RegistryExport is the node's registry export configuration, the profiles a forger may name to have a published forge output replicated to an OCI registry as an asynchronous replica. It is absent when the node exports nothing, and there is no default profile: a forger that names no profile triggers no export. The export never turns TLS verification off, so every profile carries the registry's CA bundle.\n\nThe worker writes it, as it writes every field here; the plugin rechecks a profile before its first push, since a hand edit holds only until the worker's next reading.",
+							Description: "RegistryExport is the node's registry export configuration, the profiles a forger may name to have a published forge output replicated to an OCI registry as an asynchronous replica. It is absent when the node exports nothing, and there is no default profile: a forger that names no profile triggers no export. The export never turns TLS verification off, so every profile carries the registry's CA bundle.\n\nThe administrator writes it and the worker carries it across its spec refresh, as it carries spec.pinned: the worker renders no profile itself. The plugin re-reads the profile before each push.",
 							Ref:         ref(v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName()),
 						},
 					},

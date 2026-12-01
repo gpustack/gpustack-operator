@@ -327,7 +327,8 @@ Add *`sandbox.registryExport`* to opt a forger's published outputs into replicat
 
 The push follows https redirects (at most five), never to http, and sends the credential only
 to the configured registry host; a registry that offloads uploads to object storage works
-through its pre-signed URLs.
+through its pre-signed URLs. The token realm must be the registry's own host; registries that
+authenticate on a separate host are not supported.
 
 The profile lives on the serving `Node`'s `NodeModelStore` configuration under
 *`spec.registryExport.profiles[]`* (at most 8 profiles, unique ids). The administrator edits that

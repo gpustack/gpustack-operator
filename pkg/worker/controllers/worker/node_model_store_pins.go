@@ -149,9 +149,8 @@ func (r *ModelPrefetchReconciler) recomputePinned(ctx context.Context) error {
 	}
 
 	// Tier 2 also holds the campaign state a forger references: only the referenced artifact, on
-	// its seed node, under the same ceiling as the kernels. No watch fires on the state artifact,
-	// so a seed pin whose artifact later resolves away lifts at the next recompute.
-	// shortcut: accept the lag; revisit when a state artifact's resolution must lift its pin at once.
+	// its seed node, under the same ceiling as the kernels. The modelprefetch controller watches
+	// the state artifact, so a seed pin lifts when the artifact resolves away or is deleted.
 	stateArtifacts := new(workercore.ModelDeploymentForgerStateArtifactList)
 	if err := reader.List(ctx, stateArtifacts); err != nil {
 		return err
@@ -530,6 +529,38 @@ var modelKernelArtifactPinChanged = ctrlpredicate.Funcs{
 			!o.DeletionTimestamp.Equal(n.DeletionTimestamp) ||
 			o.Status.Quarantined != n.Status.Quarantined ||
 			!kubemeta.DeepEqual(o.Status.Resolved, n.Status.Resolved)
+	},
+	GenericFunc: func(ctrlevent.GenericEvent) bool { return false },
+}
+
+// modelDeploymentForgerStateArtifactPinChanged mirrors modelKernelArtifactPinChanged for the
+// campaign state: the seed pin follows the artifact's resolution and node counts, so those
+// status writes, a deletion, and a recreated object all recompute the pinned union.
+var modelDeploymentForgerStateArtifactPinChanged = ctrlpredicate.Funcs{
+	CreateFunc: func(e ctrlevent.CreateEvent) bool {
+		sa, ok := e.Object.(*workercore.ModelDeploymentForgerStateArtifact)
+		return ok && sa.Spec.Source.NodeStore != nil
+	},
+	DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+		sa, ok := e.Object.(*workercore.ModelDeploymentForgerStateArtifact)
+		return ok && sa.Spec.Source.NodeStore != nil
+	},
+	UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+		o, ok := e.ObjectOld.(*workercore.ModelDeploymentForgerStateArtifact)
+		if !ok {
+			return false
+		}
+		n, ok := e.ObjectNew.(*workercore.ModelDeploymentForgerStateArtifact)
+		if !ok {
+			return false
+		}
+		if o.Spec.Source.NodeStore == nil && n.Spec.Source.NodeStore == nil {
+			return false
+		}
+		return o.Generation != n.Generation ||
+			!o.DeletionTimestamp.Equal(n.DeletionTimestamp) ||
+			!kubemeta.DeepEqual(o.Status.Resolved, n.Status.Resolved) ||
+			!kubemeta.DeepEqual(o.Status.Nodes, n.Status.Nodes)
 	},
 	GenericFunc: func(ctrlevent.GenericEvent) bool { return false },
 }

@@ -44,6 +44,18 @@ type client struct {
 // AccessDenied; nothing was sent.
 var errCredentialRefused = errors.New("the credential is not sent to the realm the challenge names")
 
+// errDigestMismatch marks a manifest put the registry answered with a digest other than the
+// manifest's own: the export fails rather than record a digest the bytes do not address.
+var errDigestMismatch = errors.New("DigestMismatch: the registry's answer for a manifest put is not the manifest's own digest")
+
+// manifestAccept is what a manifest request offers to consume: the OCI media type this client
+// pushes and the Docker schema 2 one a registry that predates OCI answers with.
+const manifestAccept = MediaTypeManifest + ", application/vnd.docker.distribution.manifest.v2+json"
+
+// codeDigestInvalid is the registry's error code for an upload that does not hash to the digest
+// its closing PUT claimed.
+const codeDigestInvalid = "DIGEST_INVALID"
+
 // httpError is a refusal the registry answered with. Code is the registry's own error code,
 // such as NAME_UNKNOWN, when its body carried one.
 type httpError struct {
@@ -81,10 +93,12 @@ var errRedirectInsecure = errors.New("RedirectInsecure: the registry pointed the
 // send sends one request, authenticating it, and repeats it once with the credentials a 401
 // challenge asks for. A body that can be sent again is rewound to its start for the repeat; a
 // body that cannot is not repeated, and the 401 stands as though the credential was refused.
+// length, when not negative, is the body's size and is sent as its Content-Length, so a body of
+// known size is not chunked; accept, when not empty, is the Accept the request carries.
 // replay, when the body is a stream, re-opens it so a 307 or 308 redirect can carry the same
 // bytes to the location the registry names; a body held in bytes already carries one.
 func (c *client) send(
-	ctx context.Context, method string, u *url.URL, body io.Reader, contentType string,
+	ctx context.Context, method string, u *url.URL, body io.Reader, contentType, accept string, length int64,
 	replay func() (io.ReadCloser, error),
 ) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
@@ -98,6 +112,12 @@ func (c *client) send(
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if length >= 0 {
+		req.ContentLength = length
 	}
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := c.do(req)
@@ -140,6 +160,7 @@ func (c *client) send(
 	}
 	req2.Header = req.Header.Clone()
 	req2.GetBody = req.GetBody
+	req2.ContentLength = req.ContentLength
 	resp, err = c.do(req2)
 	if err != nil {
 		return nil, err
@@ -206,7 +227,11 @@ func (c *client) fetchToken(ctx context.Context, challenge string) error {
 	case params["realm"] == "" || err != nil || realm.Scheme != "https" || realm.Host == "" || realm.User != nil:
 		return fmt.Errorf("%w: the challenge names no plain https realm", errCredentialRefused)
 	case realm.Host != c.host:
-		return fmt.Errorf("%w: the realm on %q is not the registry on %q", errCredentialRefused, realm.Host, c.host)
+		// The rule stands: the credential travels only to the configured registry host. The
+		// diagnosis is the topology, not a refusal: this registry authenticates on a host the
+		// profile cannot name.
+		return fmt.Errorf("%w: the registry on %q authenticates on the separate host %q, which this profile does not support",
+			errCredentialRefused, c.host, realm.Host)
 	}
 	scope := params["scope"]
 	if scope == "" {
@@ -263,7 +288,7 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 	// the bytes it may carry.
 	ctx, cancel := context.WithTimeout(ctx, pushRequestTimeout(desc.Size))
 	defer cancel()
-	resp, err := c.send(ctx, http.MethodPost, c.apiURL("blobs/uploads/"), nil, "", nil)
+	resp, err := c.send(ctx, http.MethodPost, c.apiURL("blobs/uploads/"), nil, "", "", -1, nil)
 	if err != nil {
 		return err
 	}
@@ -280,7 +305,9 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 		return opError("open the blob upload", errors.New("the registry opened no upload location"))
 	}
 
-	resp, err = c.send(ctx, http.MethodPatch, location, body, "application/octet-stream", reopen)
+	// The blob's size is on record, so the PATCH carries it as Content-Length rather than
+	// chunking a stream of unknown length.
+	resp, err = c.send(ctx, http.MethodPatch, location, body, "application/octet-stream", "", desc.Size, reopen)
 	if err != nil {
 		return opError("send the blob", err)
 	}
@@ -300,7 +327,7 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 	q := location.Query()
 	q.Set("digest", desc.Digest)
 	location.RawQuery = q.Encode()
-	resp, err = c.send(ctx, http.MethodPut, location, nil, "", nil)
+	resp, err = c.send(ctx, http.MethodPut, location, nil, "", "", -1, nil)
 	if err != nil {
 		return opError("close the blob upload", err)
 	}
@@ -309,12 +336,13 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 }
 
 // putManifest stores the manifest under the reference and returns the digest the registry
-// reports for it.
+// reports for it. An answer that names another digest than the manifest's own fails the put,
+// and an absent header falls back to the manifest's own digest.
 func (c *client) putManifest(ctx context.Context, reference string, img *Image) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, pushRequestTimeout(int64(len(img.Manifest.Body))))
 	defer cancel()
 	resp, err := c.send(ctx, http.MethodPut, c.apiURL("manifests/"+reference),
-		bytes.NewReader(img.Manifest.Body), img.Manifest.MediaType, nil)
+		bytes.NewReader(img.Manifest.Body), img.Manifest.MediaType, manifestAccept, -1, nil)
 	if err != nil {
 		return "", opError("put the manifest", err)
 	}
@@ -322,6 +350,10 @@ func (c *client) putManifest(ctx context.Context, reference string, img *Image) 
 		return "", opError("put the manifest", err)
 	}
 	digest := resp.Header.Get("Docker-Content-Digest")
+	if digest != "" && digest != img.Manifest.Digest {
+		return "", opError("put the manifest", fmt.Errorf("%w: the registry answered %q, the manifest's own digest is %q",
+			errDigestMismatch, digest, img.Manifest.Digest))
+	}
 	if digest == "" {
 		digest = img.Manifest.Digest
 	}
@@ -333,7 +365,7 @@ func (c *client) putManifest(ctx context.Context, reference string, img *Image) 
 func (c *client) hasManifest(ctx context.Context, digest string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, pushRequestTimeout(0))
 	defer cancel()
-	resp, err := c.send(ctx, http.MethodHead, c.apiURL("manifests/"+digest), nil, "", nil)
+	resp, err := c.send(ctx, http.MethodHead, c.apiURL("manifests/"+digest), nil, "", manifestAccept, -1, nil)
 	if err != nil {
 		return false, opError("ask for the manifest", err)
 	}

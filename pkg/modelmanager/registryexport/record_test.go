@@ -225,6 +225,95 @@ func TestLedgerCapEvictsTheOldestFinishedRecord(t *testing.T) {
 	assert.Len(t, l.List(), MaxRecords)
 }
 
+func TestLedgerEnqueueResetsAFailedRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	l, err := OpenLedger(path)
+	require.NoError(t, err)
+	rec := pendingRecord(hexOf('a'), "registry.example/gpustack/team-a/qwen/decode/3")
+	_, err = l.Enqueue(rec)
+	require.NoError(t, err)
+	require.NoError(t, l.Update(rec.Digest, rec.Repository, func(r *Record) {
+		r.State, r.Reason, r.Attempts = StateFailed, ReasonAccessDenied, 3
+		r.NextAttempt = ledgerNow.Add(time.Hour)
+		r.ImageDigest = "sha256:" + hexOf('f')
+	}))
+
+	// The same export asked for again retries a record that failed: the fields that classify
+	// and schedule the retry start over, the ask is queued fresh, and the image digest is kept
+	// for the reconciliation by digest.
+	again := pendingRecord(hexOf('a'), "registry.example/gpustack/team-a/qwen/decode/3")
+	again.QueuedAt = ledgerNow.Add(time.Hour)
+	held, err := l.Enqueue(again)
+	require.NoError(t, err)
+	assert.True(t, held)
+	got := l.List()
+	require.Len(t, got, 1)
+	assert.Equal(t, StatePending, got[0].State)
+	assert.Empty(t, got[0].Reason)
+	assert.Zero(t, got[0].Attempts)
+	assert.True(t, got[0].NextAttempt.IsZero())
+	assert.True(t, got[0].QueuedAt.Equal(again.QueuedAt))
+	assert.Equal(t, "sha256:"+hexOf('f'), got[0].ImageDigest)
+
+	// The reset record is due at once, and the reset is on the disk.
+	assert.Len(t, l.Due(ledgerNow.Add(time.Hour)), 1)
+	fresh, err := OpenLedger(path)
+	require.NoError(t, err)
+	assert.Equal(t, StatePending, fresh.List()[0].State)
+}
+
+func TestLedgerEnqueueLeavesARecordThatDidNotFail(t *testing.T) {
+	l := openLedger(t)
+	rec := pendingRecord(hexOf('a'), "registry.example/gpustack/team-a/qwen/decode/3")
+	_, err := l.Enqueue(rec)
+	require.NoError(t, err)
+
+	// A pending or pushed record is not restarted by a second ask: one export is one record.
+	for _, state := range []string{StatePending, StatePushed} {
+		require.NoError(t, l.Update(rec.Digest, rec.Repository, func(r *Record) { r.State = state }))
+		again := pendingRecord(hexOf('a'), "registry.example/gpustack/team-a/qwen/decode/3")
+		again.QueuedAt = ledgerNow.Add(time.Hour)
+		again.Attempts = 9
+		held, err := l.Enqueue(again)
+		require.NoError(t, err)
+		assert.True(t, held)
+		got := l.List()
+		require.Len(t, got, 1)
+		assert.Equal(t, state, got[0].State, "a %s record is not reset", state)
+		assert.Zero(t, got[0].Attempts)
+		assert.True(t, got[0].QueuedAt.Equal(rec.QueuedAt), "the original ask is kept")
+	}
+}
+
+func TestLedgerSaveSyncsTheDirectoryAfterTheRename(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions, so the open cannot be observed")
+	}
+	dir := filepath.Join(t.TempDir(), "exports")
+	path := filepath.Join(dir, "queue.json")
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	l, err := OpenLedger(path)
+	require.NoError(t, err)
+	_, err = l.Enqueue(pendingRecord(hexOf('a'), "registry.example/gpustack/team-a/qwen/decode/3"))
+	require.NoError(t, err)
+
+	// With the ledger's directory writable but unreadable, the rename lands and the save
+	// fails at the directory the rename wrote, so the entry is synced after it.
+	require.NoError(t, os.Chmod(dir, 0o300))
+	_, err = l.Enqueue(pendingRecord(hexOf('b'), "registry.example/gpustack/team-b/qwen/decode/3"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "sync the ledger's directory")
+
+	// The renamed file is on the disk with both records, and the next save, with the
+	// directory readable again, succeeds.
+	require.NoError(t, os.Chmod(dir, 0o700))
+	_, err = l.Enqueue(pendingRecord(hexOf('c'), "registry.example/gpustack/team-c/qwen/decode/3"))
+	require.NoError(t, err)
+	again, err := OpenLedger(path)
+	require.NoError(t, err)
+	assert.Len(t, again.List(), 3)
+}
+
 func fileInfoMode(t *testing.T, path string) os.FileMode {
 	t.Helper()
 	info, err := os.Stat(path)

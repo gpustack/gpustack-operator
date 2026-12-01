@@ -185,6 +185,31 @@ func testNodeStoreKernelArtifactForPins(ns, name, digest, seedNode string) *work
 	}
 }
 
+func testNodeStoreStateArtifactForPins(ns, name, digest, seedNode string) *workercore.ModelDeploymentForgerStateArtifact {
+	return &workercore.ModelDeploymentForgerStateArtifact{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace:  ns,
+			Name:       name,
+			UID:        types.UID("uid-" + ns + "-" + name),
+			Generation: 1,
+		},
+		Spec: workercore.ModelDeploymentForgerStateArtifactSpec{
+			Source: workercore.ModelDeploymentForgerStateArtifactSource{
+				NodeStore: &workercore.ModelDeploymentForgerStateArtifactNodeStoreSource{
+					ManifestDigest: digest,
+					SeedNode:       seedNode,
+				},
+			},
+			ForgerRef: workercore.ModelDeploymentForgerStateArtifactForgerReference{
+				Name: "forger-a",
+				UID:  "uid-forger-a",
+			},
+			Role:       "decode",
+			Generation: 1,
+		},
+	}
+}
+
 func testModelDeploymentPod(ns, mdName, roleName, podName, nodeName string, phase core.PodPhase) *core.Pod {
 	return &core.Pod{
 		ObjectMeta: meta.ObjectMeta{
@@ -545,6 +570,25 @@ func TestModelPrefetchPinnedWatchesAndPredicates(t *testing.T) {
 	assert.False(t, modelKernelArtifactPinChanged.Update(ctrlevent.UpdateEvent{ObjectOld: hfMKA, ObjectNew: hfMKA.DeepCopy()}))
 	assert.False(t, modelKernelArtifactPinChanged.Generic(ctrlevent.GenericEvent{Object: k1}))
 
+	// ModelDeploymentForgerStateArtifact predicate tracks nodeStore create/delete/resolved/nodes changes.
+	sa1 := testNodeStoreStateArtifactForPins("team-a", "sa-1", d1, "node-1")
+	sa1Copy := sa1.DeepCopy()
+	sa1Resolved := sa1.DeepCopy()
+	sa1Resolved.Status.Resolved = &workercore.ModelArtifactResolved{ManifestDigest: d1}
+	sa1Nodes := sa1.DeepCopy()
+	sa1Nodes.Status.Nodes = &workercore.ModelArtifactNodes{Ready: 1}
+	bareSA := &workercore.ModelDeploymentForgerStateArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "bare"},
+	}
+	assert.True(t, modelDeploymentForgerStateArtifactPinChanged.Create(ctrlevent.CreateEvent{Object: sa1}))
+	assert.False(t, modelDeploymentForgerStateArtifactPinChanged.Create(ctrlevent.CreateEvent{Object: bareSA}))
+	assert.True(t, modelDeploymentForgerStateArtifactPinChanged.Delete(ctrlevent.DeleteEvent{Object: sa1}))
+	assert.True(t, modelDeploymentForgerStateArtifactPinChanged.Update(ctrlevent.UpdateEvent{ObjectOld: sa1, ObjectNew: sa1Resolved}))
+	assert.True(t, modelDeploymentForgerStateArtifactPinChanged.Update(ctrlevent.UpdateEvent{ObjectOld: sa1, ObjectNew: sa1Nodes}))
+	assert.False(t, modelDeploymentForgerStateArtifactPinChanged.Update(ctrlevent.UpdateEvent{ObjectOld: sa1, ObjectNew: sa1Copy}))
+	assert.False(t, modelDeploymentForgerStateArtifactPinChanged.Update(ctrlevent.UpdateEvent{ObjectOld: bareSA, ObjectNew: bareSA.DeepCopy()}))
+	assert.False(t, modelDeploymentForgerStateArtifactPinChanged.Generic(ctrlevent.GenericEvent{Object: sa1}))
+
 	// ModelDeployment kernelArtifactRef predicate fires on ref changes and ignores unrelated changes.
 	mdOld := &workercore.ModelDeployment{
 		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "qwen"},
@@ -785,6 +829,73 @@ func TestRecomputePinnedQuarantinedKernelArtifactDropsSeedNodeKeepsLivePods(t *t
 	persistedMKA := new(workercore.ModelKernelArtifact)
 	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(mka), persistedMKA))
 	assert.True(t, persistedMKA.Status.Quarantined, "quarantined ModelKernelArtifact record must persist in API")
+}
+
+func TestRecomputePinnedStateArtifactLosesSeedPinWhenResolvedAwayOrDeleted(t *testing.T) {
+	digest := numberedDigest("66666666", 1)
+	now := meta.Now()
+
+	// sa-1 awaits its first resolution, so node-1 holds the pin the ingest window wrote.
+	sa := testNodeStoreStateArtifactForPins("team-a", "sa-1", digest, "node-1")
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "forger-a"},
+		Status: workercore.ModelDeploymentForgerStatus{Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:          "decode",
+			ForgeStateRef: &workercore.ModelDeploymentForgerStateRef{Name: sa.Name, Digest: digest, Generation: 1},
+		}}},
+	}
+	// node-1 is the seed but its report never landed; node-2 holds the only ready copy.
+	nms1 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-1"},
+		Spec:       workercore.NodeModelStoreSpec{Pinned: []string{digest}},
+	}
+	nms2 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-2"},
+		Status: workercore.NodeModelStoreStatus{Models: []workercore.NodeModelStoreModel{{
+			Digest: digest, State: workercore.NodeModelStoreModelStateReady,
+		}}},
+	}
+	r, cli := newTestModelPrefetchEnv(t, sa, mdf, nms1, nms2)
+
+	// 1. Before the first resolution the seed pin is held unconditionally.
+	require.NoError(t, r.recomputePinned(context.Background()))
+	got1 := new(workercore.NodeModelStore)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	assert.Equal(t, []string{digest}, got1.Spec.Pinned, "an unresolved state artifact holds its seed pin")
+
+	// 2. The artifact resolves while the seed node's report is still missing.
+	resolved := sa.DeepCopy()
+	resolved.Status.Resolved = &workercore.ModelArtifactResolved{
+		ManifestDigest: digest, ResolvedTime: now, LastValidatedTime: &now,
+	}
+	require.NoError(t, cli.Update(context.Background(), resolved))
+	assert.True(t, modelDeploymentForgerStateArtifactPinChanged.Update(ctrlevent.UpdateEvent{
+		ObjectOld: sa, ObjectNew: resolved,
+	}), "resolving a nodeStore state artifact must trigger pin recomputation")
+
+	// 3. The seed pin lifts: the artifact resolved away and the seed reports no ready copy.
+	require.NoError(t, r.recomputePinned(context.Background()))
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	assert.Empty(t, got1.Spec.Pinned, "a resolved state artifact with no seed report loses its seed pin")
+	got2 := new(workercore.NodeModelStore)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-2"}, got2))
+	assert.Empty(t, got2.Spec.Pinned, "only the seed node ever pins a state artifact")
+
+	// 4. The seed's report lands: the pin returns while the artifact stays referenced.
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	got1.Status.Models = []workercore.NodeModelStoreModel{{
+		Digest: digest, State: workercore.NodeModelStoreModelStateReady,
+	}}
+	require.NoError(t, cli.Update(context.Background(), got1))
+	require.NoError(t, r.recomputePinned(context.Background()))
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	assert.Equal(t, []string{digest}, got1.Spec.Pinned, "a resolved state artifact with a ready seed report keeps its seed pin")
+
+	// 5. The artifact is deleted: the pin lifts with it.
+	require.NoError(t, cli.Delete(context.Background(), resolved))
+	require.NoError(t, r.recomputePinned(context.Background()))
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	assert.Empty(t, got1.Spec.Pinned, "deleting the referenced state artifact lifts its seed pin")
 }
 
 func TestRecomputePinnedUsesLiveReaderForDeletedKernelArtifact(t *testing.T) {

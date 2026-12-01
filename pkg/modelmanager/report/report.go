@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -524,16 +525,33 @@ func (r *Reporter) status(nms *workercore.NodeModelStore, res gc.Result) (worker
 }
 
 // registryExports lists what the export hook answers, within the schema's cap. An absent hook
-// lists nothing.
+// lists nothing. When the answer is longer than the cap, pending and failed exports are ordered
+// ahead of pushed ones before the cut, so the records an operator can still act on are kept.
 func (r *Reporter) registryExports() []workercore.NodeModelStoreRegistryExportStatus {
 	if r.RegistryExports == nil {
 		return nil
 	}
 	exports := r.RegistryExports()
 	if len(exports) > MaxRegistryExports {
-		exports = exports[:MaxRegistryExports]
+		// The answer is the hook's own; the order the cut needs is written to a copy.
+		sorted := slices.Clone(exports)
+		slices.SortStableFunc(sorted, func(a, b workercore.NodeModelStoreRegistryExportStatus) int {
+			return exportStateRank(a.State) - exportStateRank(b.State)
+		})
+		exports = sorted[:MaxRegistryExports]
 	}
+
 	return exports
+}
+
+// exportStateRank is where a state stands when the cap cuts the list: pushed exports rank after
+// the pending and failed ones an operator can still act on.
+func exportStateRank(state workercore.NodeModelStoreRegistryExportState) int {
+	if state == workercore.NodeModelStoreRegistryExportStatePushed {
+		return 1
+	}
+
+	return 0
 }
 
 // modelTransfer reads the source broker's durable ledger and derives the ModelTransfer status

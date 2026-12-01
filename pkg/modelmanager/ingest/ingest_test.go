@@ -1944,7 +1944,7 @@ func TestIngestSkipsTheExportWhenTheRoleHasNoGeneration(t *testing.T) {
 	assert.Empty(t, queue.records)
 }
 
-func TestIngestExportQueueRefusalAndErrorLeaveThePublish(t *testing.T) {
+func TestIngestExportQueueRefusalEchoesAndAFailureWaits(t *testing.T) {
 	forger, pod := validForgerAndSandboxPod()
 	forger.Status.Roles[0].ActiveGeneration = 7
 	env := newIngestTestEnv(t, forger, pod)
@@ -1965,15 +1965,25 @@ func TestIngestExportQueueRefusalAndErrorLeaveThePublish(t *testing.T) {
 	assert.Empty(t, resp.RegistryExportProfile, "a full ledger refuses the export, and the answer says so")
 	assert.Equal(t, registryexport.ReasonRegistryExportQueueFull, resp.RegistryExportReason)
 
+	// A queue that fails outright answers 503, the same shape as a profile read that failed, so
+	// the worker's idempotent re-ingest retries the export rather than dropping it.
 	queue.held, queue.err = true, fmt.Errorf("disk full")
 	queue.refusal = ""
+	code, reason := refuseReason(t, doIngestRequest(t, env.handler, "worker-ingest-jwt", req))
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	assert.Equal(t, "ExportQueueFailed", reason)
+	require.Len(t, queue.records, 2, "the record was offered and the queue failed to take it")
+
+	// The tree is already published; the retry re-ingests it idempotently and queues the export.
+	queue.err = nil
 	rec = doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var retried modelstore.IngestTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &retried))
-	assert.Empty(t, retried.RegistryExportProfile)
-	assert.Empty(t, retried.RegistryExportReason)
+	assert.Equal(t, "hub", retried.RegistryExportProfile)
 	assert.NotEmpty(t, retried.ManifestDigest)
+	require.Len(t, queue.records, 3)
+	assert.Equal(t, retried.ManifestDigest, queue.records[2].Digest, "the re-ingest publishes the same tree")
 }
 
 func TestIngestEchoesWhyTheLedgerDidNotQueueTheExport(t *testing.T) {

@@ -2,6 +2,7 @@ package registryexport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,7 +11,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 )
@@ -217,6 +220,35 @@ func TestQueueNamesWhyAFullLedgerRefusedTheExport(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, held)
 	assert.Equal(t, ReasonRegistryExportQueueFull, refusal)
+}
+
+func TestQueueExhaustedBudgetKeepsTheLastReason(t *testing.T) {
+	env := newQueueEnv(t, testUser+":"+testPassword)
+	// Every attempt ends in a retryable failure whose reason is not the registry's: the Secret
+	// read fails without saying the Secret is gone.
+	env.pusher.Reader = interceptor.NewClient(env.cli.(ctrlcli.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+			if _, ok := obj.(*core.Secret); ok {
+				return errors.New("the API server is busy")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	_, _, err := env.queue.Enqueue(env.rec)
+	require.NoError(t, err)
+
+	for attempt := 1; attempt < DefaultMaxAttempts; attempt++ {
+		env.queue.RunDue(context.Background())
+		rec := env.record(t)
+		assert.Equal(t, StatePending, rec.State, "attempt %d", attempt)
+		env.now = rec.NextAttempt
+	}
+
+	env.queue.RunDue(context.Background())
+	rec := env.record(t)
+	assert.Equal(t, StateFailed, rec.State)
+	assert.Equal(t, ReasonAccessDenied, rec.Reason,
+		"the budget's end keeps the reason the last attempt named, not the registry being unreachable")
 }
 
 func TestQueueProfileRemovedWhilePendingIsFailedNotAPanic(t *testing.T) {

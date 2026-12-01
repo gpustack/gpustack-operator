@@ -28,6 +28,7 @@ import (
 	kmeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	kschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
@@ -7634,6 +7635,71 @@ func TestModelDeploymentForger_ForgeStateResumeAfterRestartIngestsOnce(t *testin
 		"the published Event is not repeated on resume")
 }
 
+func TestMountForgerPreviousStateGuardsRunnerContainer(t *testing.T) {
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	mdf := newTestModelDeploymentForger()
+	artifact := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", mdf, 1)
+	artifact.Status.Resolved = &workercore.ModelArtifactResolved{
+		ManifestDigest: forgerTestStateDigest, ResolvedTime: meta.NewTime(now),
+	}
+	wantMount := core.VolumeMount{
+		Name: forgerPreviousStateVolumeName, MountPath: forgerPreviousStateMountPath, ReadOnly: true,
+	}
+
+	// A Pod without the forge-runner init container mounts nothing at all: no dangling volume.
+	noRunner := &core.Pod{Spec: core.PodSpec{
+		InitContainers: []core.Container{{Name: modelforger.VerifierContainerName}},
+	}}
+	assert.False(t, mountForgerPreviousState(noRunner, artifact), "the mount reports the missing runner")
+	assert.Empty(t, noRunner.Spec.Volumes, "no volume is appended without the runner")
+	assert.NotContains(t, noRunner.Spec.InitContainers[0].VolumeMounts, wantMount)
+
+	// A Pod with the runner gets the volume and the runner-only mount.
+	runner := &core.Pod{Spec: core.PodSpec{
+		InitContainers: []core.Container{
+			{Name: modelforger.RunnerContainerName},
+			{Name: modelforger.VerifierContainerName},
+		},
+	}}
+	assert.True(t, mountForgerPreviousState(runner, artifact), "the mount reports success")
+	require.Len(t, runner.Spec.Volumes, 1)
+	assert.Equal(t, forgerPreviousStateVolumeName, runner.Spec.Volumes[0].Name)
+	assert.Contains(t, runner.Spec.InitContainers[0].VolumeMounts, wantMount, "the runner reads the previous state")
+	assert.NotContains(t, runner.Spec.InitContainers[1].VolumeMounts, wantMount, "the verifier never sees it")
+}
+
+func TestModelDeploymentForger_ForgeStatePublishNeedsNoRefetch(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	fx := newForgeStateSandbox(t, nil)
+	baseCli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+	var stateArtifactGets atomic.Int32
+	cli := interceptor.NewClient(baseCli.(ctrlcli.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+			if _, ok := obj.(*workercore.ModelDeploymentForgerStateArtifact); ok {
+				stateArtifactGets.Add(1)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	ing := &recordingIngestClient{}
+	ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+	r := newForgeStateReconciler(cli, ing, now)
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+
+	_, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(0), stateArtifactGets.Load(),
+		"Create returns the artifact, so a first publish never re-Gets it")
+	require.Len(t, listStateArtifacts(t, cli, "team-a"), 1)
+	var got workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &got))
+	rs := findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.ForgeStateRef, "the reference is written from the created artifact")
+	assert.Equal(t, forgerTestStateDigest, rs.ForgeStateRef.Digest)
+}
+
 func TestForgerStateArtifactNames(t *testing.T) {
 	assert.Equal(t, "qwen-decode-state-gen-3", forgerStateArtifactName("qwen", "decode", 3))
 	assert.Equal(t, "qwen-decode-gen-3", forgerArtifactName("qwen", "decode", 3))
@@ -7745,6 +7811,7 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 	cases := []struct {
 		name        string
 		stateOutput bool
+		dropRunner  bool
 		ref         *workercore.ModelDeploymentForgerStateRef
 		objects     []ctrlcli.Object
 		wantClause  string
@@ -7789,6 +7856,14 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 			wantClause: "[previousState=Unavailable reason=ArtifactNotResolved]",
 		},
 		{
+			name:        "a sandbox without the forge-runner init container withholds the mount",
+			stateOutput: true,
+			dropRunner:  true,
+			ref:         ref,
+			objects:     []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
+			wantClause:  "[previousState=Unavailable reason=RunnerMissing]",
+		},
+		{
 			name:        "a one-node pool serving the digest mounts with Peer Sync off",
 			stateOutput: true, ref: ref, wantMount: true,
 			objects: []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
@@ -7827,6 +7902,9 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 			r := newForgeStateReconciler(cli, &recordingIngestClient{}, now)
 			rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode", ActiveGeneration: 2, ForgeStateRef: tc.ref}
 			pod := newPod()
+			if tc.dropRunner {
+				pod.Spec.InitContainers = pod.Spec.InitContainers[1:]
+			}
 
 			clause := r.applyForgeStateMount(context.Background(), f, rs, pod, hw)
 			assert.Equal(t, tc.wantClause, clause)
@@ -7866,6 +7944,71 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 				"the previous state is not the runner's writable state output")
 		})
 	}
+}
+
+func TestModelDeploymentForger_ForgeStateMountScopesNodeListToPool(t *testing.T) {
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	stateDigest := forgerTestStateDigest
+
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+	})
+	artifact := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", mdf, 1)
+	artifact.UID = "sa-uid-1"
+	ModelDeploymentForgerStateArtifactConditionResolved.True(artifact,
+		workercore.ModelDeploymentForgerStateArtifactReasonResolved, "ready")
+	artifact.Status.Resolved = &workercore.ModelArtifactResolved{
+		ManifestDigest: stateDigest, ResolvedTime: meta.NewTime(now), LastValidatedTime: ptr.To(meta.NewTime(now)),
+	}
+
+	// The sandbox's nodeSelector is the hardware's selector, taken from the pool node's labels.
+	hw := modelkernelkey.ExtractNodeHardwareFromNode(newForgerTestNode("node-0"))[0]
+	// cpuNode carries no accelerator labels and its store holds neither the digest nor Peer Sync:
+	// a pool-wide Node List would withhold the mount on it.
+	cpuNode := &core.Node{ObjectMeta: meta.ObjectMeta{
+		Name: "cpu-node", Labels: map[string]string{"kubernetes.io/hostname": "cpu-node"},
+	}}
+	poolStore := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+		Status: workercore.NodeModelStoreStatus{Models: []workercore.NodeModelStoreModel{{
+			Digest: stateDigest, State: workercore.NodeModelStoreModelStateReady,
+			Source: workercore.NodeModelStoreModelSourceForge,
+		}}},
+	}
+	cpuStore := &workercore.NodeModelStore{ObjectMeta: meta.ObjectMeta{Name: "cpu-node"}}
+
+	var nodeSelector atomic.Value
+	baseCli := newForgerTestFakeClient(mdf, artifact, newForgerTestNode("node-0"), cpuNode, poolStore, cpuStore)
+	cli := interceptor.NewClient(baseCli.(ctrlcli.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlcli.WithWatch, list ctrlcli.ObjectList, opts ...ctrlcli.ListOption) error {
+			if _, ok := list.(*core.NodeList); ok {
+				var lo ctrlcli.ListOptions
+				for _, o := range opts {
+					o.ApplyToList(&lo)
+				}
+				if lo.LabelSelector != nil {
+					nodeSelector.Store(lo.LabelSelector)
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	r := newForgeStateReconciler(cli, &recordingIngestClient{}, now)
+	rs := &workercore.ModelDeploymentForgerRoleStatus{
+		Name: "decode", ActiveGeneration: 2,
+		ForgeStateRef: &workercore.ModelDeploymentForgerStateRef{Name: artifact.Name, Digest: stateDigest, Generation: 1},
+	}
+	pod := &core.Pod{Spec: core.PodSpec{
+		InitContainers: []core.Container{{Name: modelforger.RunnerContainerName}},
+	}}
+
+	clause := r.applyForgeStateMount(context.Background(), mdf, rs, pod, hw)
+	assert.Equal(t, "", clause, "a node outside the pool never withholds the mount")
+
+	sel, ok := nodeSelector.Load().(labels.Selector)
+	require.True(t, ok, "the Node List is scoped to the hardware selector instead of listing every Node")
+	assert.Equal(t, labels.SelectorFromSet(hw.SelectorLabels), sel,
+		"the Node List is scoped to the hardware selector instead of listing every Node")
 }
 
 func TestModelDeploymentForger_ForgeStatePins(t *testing.T) {

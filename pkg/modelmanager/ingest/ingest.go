@@ -1359,8 +1359,10 @@ func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest mo
 // export queues the published tree for the profile the request named. The publish stands whatever
 // happens here: a profile that is gone or does not resolve skips the export, and the answer says
 // so by leaving registryExportProfile empty. A read of the node's NodeModelStore that fails for
-// no reason the export can act on answers 503 instead, so the worker retries it; a ledger that
-// refuses the record echoes the refusal's reason. Nothing in this path reads a credential.
+// no reason the export can act on answers 503 instead, so the worker retries it, and a queue
+// that fails to take the record answers the same way, so the idempotent re-ingest offers it
+// again; a ledger that refuses the record echoes the refusal's reason. Nothing in this path
+// reads a credential.
 func (s *Server) export(ctx context.Context, req modelstore.IngestTreeRequest, resp *modelstore.IngestTreeResponse, scope ingestScope) *httpError {
 	if req.RegistryExportProfile == "" || s.Exports == nil {
 		return nil
@@ -1380,7 +1382,11 @@ func (s *Server) export(ctx context.Context, req modelstore.IngestTreeRequest, r
 	held, refusal, err := s.Exports.Enqueue(rec)
 	if err != nil {
 		klog.ErrorS(err, "queue the registry export", "digest", resp.ManifestDigest)
-		return nil
+		return &httpError{
+			code:   http.StatusServiceUnavailable,
+			reason: "ExportQueueFailed",
+			msg:    "published tree locally, but the export queue failed to take the record",
+		}
 	}
 	if held {
 		resp.RegistryExportProfile = req.RegistryExportProfile

@@ -279,10 +279,15 @@ type credential struct {
 // refusals of the request itself, a credential it will not take or a repository it does not
 // know, are terminal; its outages and every failure to reach it are not. A 404 while uploading
 // is an upload session the registry dropped, which a fresh attempt recreates; a 404 while
-// putting the manifest is a repository the registry does not have.
+// putting the manifest is a repository the registry does not have. A digest the registry
+// refuses on the PUT that closes a blob is waited out: the tree under published/ is read-only,
+// so the next attempt re-hashes the same bytes and pushes them again.
 func classify(err error, manifest bool) *AttemptError {
 	if errors.Is(err, errCredentialRefused) {
 		return terminal(ReasonAccessDenied, err)
+	}
+	if errors.Is(err, errDigestMismatch) {
+		return terminal(ReasonInvalidRequest, err)
 	}
 	// An answer that points the export at plain http is a registry the operator must fix, not an
 	// outage to wait out: the credential and the bytes would travel in the clear.
@@ -292,6 +297,10 @@ func classify(err error, manifest bool) *AttemptError {
 	var he *httpError
 	if !errors.As(err, &he) {
 		return retryable(ReasonRegistryUnavailable, err)
+	}
+	var oe *operationError
+	if errors.As(err, &oe) && oe.op == "close the blob upload" && he.Code == codeDigestInvalid {
+		return retryable(ReasonSourceUnavailable, err)
 	}
 	switch he.Status {
 	case http.StatusUnauthorized, http.StatusForbidden:

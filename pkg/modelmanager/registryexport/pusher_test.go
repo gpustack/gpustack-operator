@@ -275,6 +275,92 @@ func TestPusherStreamsThePublishedTreeBytes(t *testing.T) {
 	assert.Equal(t, []string{"campaign/", "campaign/db.sqlite", "snapshot-manifest.json"}, names)
 }
 
+func TestUploadBlobPatchesWithTheBlobsKnownLength(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	res := env.attempt(t, context.Background(), env.rec)
+	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+
+	// A blob's size is on record before it is streamed, so each PATCH carries it as
+	// Content-Length instead of chunking a body of unknown length.
+	_, body, ok := env.double.manifestByTag(store.HexOf(env.rec.Digest))
+	require.True(t, ok)
+	var mfst manifest
+	require.NoError(t, stdjson.Unmarshal(body, &mfst))
+	env.double.mu.Lock()
+	lengths := append([]int64(nil), env.double.patchLengths...)
+	chunked := env.double.chunkedPatches
+	env.double.mu.Unlock()
+	require.Len(t, lengths, 2, "the layer and the config are each patched once")
+	assert.Equal(t, mfst.Layers[0].Size, lengths[0])
+	assert.Equal(t, mfst.Config.Size, lengths[1])
+	assert.Zero(t, chunked, "a PATCH that names its length is not chunked")
+}
+
+func TestManifestRequestsOfferBothMediaTypes(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	first := env.attempt(t, context.Background(), env.rec)
+	require.Nil(t, first.AttemptError, "%v", first.AttemptError)
+
+	// A retry that reconciles by digest asks for the manifest with a HEAD: both it and the put
+	// that stored the manifest offer the OCI media type this client pushes and the Docker
+	// schema 2 one, the way a registry that only stores the second expects.
+	rec := env.rec
+	rec.ImageDigest = first.ImageDigest
+	second := env.attempt(t, context.Background(), rec)
+	require.Nil(t, second.AttemptError, "%v", second.AttemptError)
+
+	env.double.mu.Lock()
+	accepts := append([]string(nil), env.double.manifestAccepts...)
+	env.double.mu.Unlock()
+	require.Len(t, accepts, 2, "one manifest put and one manifest head")
+	for _, accept := range accepts {
+		assert.Equal(t, manifestAccept, accept)
+	}
+}
+
+func TestPusherWaitsOutADigestTheRegistryRefusesOnTheClosingPut(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	// The registry refuses the digest of the bytes it received, whatever they hash to.
+	env.double.digestRefused.Store(true)
+
+	res := env.attempt(t, context.Background(), env.rec)
+	require.NotNil(t, res.AttemptError)
+	assert.False(t, res.Pushed)
+	assert.Equal(t, ReasonSourceUnavailable, res.AttemptError.Reason)
+	assert.False(t, res.AttemptError.Terminal, "the next attempt re-hashes the tree and pushes it again")
+}
+
+func TestPusherRefusesAManifestDigestTheRegistryMisreports(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	wrong := "sha256:" + hexOf('z')
+	env.double.mu.Lock()
+	env.double.manifestDigestWrong = wrong
+	env.double.mu.Unlock()
+
+	res := env.attempt(t, context.Background(), env.rec)
+	require.NotNil(t, res.AttemptError)
+	assert.False(t, res.Pushed, "a digest the bytes do not address is not recorded as pushed")
+	assert.Equal(t, ReasonInvalidRequest, res.AttemptError.Reason)
+	assert.True(t, res.AttemptError.Terminal)
+	assert.Contains(t, res.AttemptError.Err.Error(), wrong, "the digest the registry answered")
+	assert.Contains(t, res.AttemptError.Err.Error(), res.ImageDigest, "the manifest's own digest")
+}
+
+func TestPusherRecordsTheManifestsOwnDigestWhenTheRegistryIsSilent(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	env.double.mu.Lock()
+	env.double.manifestDigestOmitted = true
+	env.double.mu.Unlock()
+
+	res := env.attempt(t, context.Background(), env.rec)
+	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+	assert.True(t, res.Pushed)
+	digest, body, ok := env.double.manifestByTag(store.HexOf(env.rec.Digest))
+	require.True(t, ok)
+	assert.Equal(t, blobDigest(body), digest)
+	assert.Equal(t, digest, res.ImageDigest, "an absent header falls back to the manifest's own digest")
+}
+
 func TestClassifyFailures(t *testing.T) {
 	cases := []struct {
 		err          error
@@ -289,6 +375,16 @@ func TestClassifyFailures(t *testing.T) {
 		{err: &httpError{Status: http.StatusNotFound}, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
 		{err: &httpError{Status: http.StatusServiceUnavailable}, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
 		{err: opError("send the blob", &httpError{Status: http.StatusForbidden}), wantReason: ReasonAccessDenied, wantTerminal: true},
+		{
+			// The tree under published/ is read-only, so a digest the registry refuses on the
+			// PUT that closes a blob is waited out, not read as the request's shape.
+			err:        opError("close the blob upload", &httpError{Status: http.StatusBadRequest, Code: codeDigestInvalid}),
+			wantReason: ReasonSourceUnavailable, wantTerminal: false,
+		},
+		{
+			err:        opError("send the blob", &httpError{Status: http.StatusBadRequest, Code: codeDigestInvalid}),
+			wantReason: ReasonInvalidRequest, wantTerminal: true,
+		},
 		{err: errors.New("dial tcp: connection refused"), wantReason: ReasonRegistryUnavailable, wantTerminal: false},
 	}
 	for _, c := range cases {
@@ -349,10 +445,17 @@ func TestPushRequestTimeoutScalesWithTheBody(t *testing.T) {
 // travel: to the configured endpoint's host over https, and nowhere a challenge names otherwise.
 func TestFetchTokenSendsTheCredentialOnlyToTheRegistrysOwnHost(t *testing.T) {
 	cases := []struct {
-		name  string
-		realm string
+		name    string
+		realm   string
+		wantMsg string
 	}{
-		{name: "another host", realm: "https://idp.example/token"},
+		{
+			name:  "another host",
+			realm: "https://idp.example/token",
+			// The refusal names the topology the profile cannot take, not a credential it
+			// refused: the registry authenticates somewhere else.
+			wantMsg: `the registry on "registry.example:8443" authenticates on the separate host "idp.example", which this profile does not support`,
+		},
 		{name: "plain http on the registry's host", realm: "http://registry.example:8443/token"},
 		{name: "userinfo in the realm", realm: "https://user:pw@registry.example:8443/token"},
 		{name: "no realm at all", realm: ""},
@@ -370,6 +473,9 @@ func TestFetchTokenSendsTheCredentialOnlyToTheRegistrysOwnHost(t *testing.T) {
 				fmt.Sprintf(`Bearer realm=%q,service="registry.example:8443",scope="repository:gpustack/x:pull,push"`, c.realm))
 			require.Error(t, err)
 			assert.True(t, errors.Is(err, errCredentialRefused), "%v", err)
+			if c.wantMsg != "" {
+				assert.Contains(t, err.Error(), c.wantMsg)
+			}
 			assert.Equal(t, 0, sent, "nothing is sent to a realm the credential may not reach")
 			assert.Empty(t, cl.token)
 
@@ -471,7 +577,7 @@ func TestSendDoesNotRepeatABodyItCannotReplay(t *testing.T) {
 	// A stream the client cannot rewind, the shape of a layer read from disk.
 	body := struct{ io.Reader }{strings.NewReader("manifest bytes")}
 
-	_, err := cl.send(context.Background(), http.MethodPut, u, body, MediaTypeManifest, nil)
+	_, err := cl.send(context.Background(), http.MethodPut, u, body, MediaTypeManifest, "", -1, nil)
 	require.Error(t, err)
 	var he *httpError
 	require.True(t, errors.As(err, &he), "%v", err)
@@ -537,7 +643,7 @@ func TestUploadBlobClosesTheResponseWhenTheLocationDoesNotParse(t *testing.T) {
 
 			// The answer the client could not use is closed, so its connection is free for the
 			// next request instead of left dangling until the process ends.
-			resp, err := cl.send(ctx, http.MethodHead, cl.apiURL("manifests/latest"), nil, "", nil)
+			resp, err := cl.send(ctx, http.MethodHead, cl.apiURL("manifests/latest"), nil, "", "", -1, nil)
 			require.NoError(t, err)
 			require.NoError(t, discard(resp))
 			assert.GreaterOrEqual(t, got.Load(), int32(2))

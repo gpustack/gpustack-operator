@@ -167,8 +167,14 @@ func (q *Queue) push(ctx context.Context, rec Record) error {
 			}
 		})
 	case attempts >= q.maxAttempts():
+		// The budget's end keeps the reason the last attempt named, so the status says why it
+		// ran out; the registry being unreachable is the fallback when nothing was named.
+		reason := ReasonRegistryUnavailable
+		if attempt.AttemptError.Reason != "" {
+			reason = attempt.AttemptError.Reason
+		}
 		return q.Ledger.Update(rec.Digest, rec.Repository, func(r *Record) {
-			r.State, r.Reason, r.Attempts, r.NextAttempt = StateFailed, ReasonRegistryUnavailable, attempts, time.Time{}
+			r.State, r.Reason, r.Attempts, r.NextAttempt = StateFailed, reason, attempts, time.Time{}
 			if attempt.ImageDigest != "" {
 				r.ImageDigest = attempt.ImageDigest
 			}

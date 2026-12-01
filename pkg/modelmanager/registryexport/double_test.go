@@ -70,6 +70,19 @@ type registryDouble struct {
 	// manifestRedirect, when set, is the absolute Location the first manifest put is answered
 	// with, as a 307, before one is stored.
 	manifestRedirect string
+	// manifestDigestWrong, when set, is the Docker-Content-Digest a manifest put answers with
+	// instead of the manifest's own; manifestDigestOmitted makes the put answer with none.
+	manifestDigestWrong   string
+	manifestDigestOmitted bool
+	// digestRefused makes the PUT that closes a blob upload answer DIGEST_INVALID, whatever the
+	// bytes hash to.
+	digestRefused atomic.Bool
+	// patchLengths and chunkedPatches record how the blob PATCHes arrived: the Content-Length
+	// each carried, and how many came chunked instead.
+	patchLengths   []int64
+	chunkedPatches int
+	// manifestAccepts records the Accept header of every manifest request, in arrival order.
+	manifestAccepts []string
 	// uploadRedirect, when positive, is how many upload PATCHes are answered with a 307 to an
 	// offloaded session under the same host, so a test can see a streamed body replayed.
 	uploadRedirect atomic.Int32
@@ -297,16 +310,24 @@ func (d *registryDouble) serveUpload(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTemporaryRedirect)
 			return
 		}
+		d.patchLengths = append(d.patchLengths, r.ContentLength)
+		if len(r.TransferEncoding) > 0 {
+			d.chunkedPatches++
+		}
 		d.uploads[uuid] = append(d.uploads[uuid], body...)
 		w.Header().Set("Location", "/v2/"+repo+"/blobs/uploads/"+uuid)
 		w.Header().Set("Range", "0-"+strconv.Itoa(len(d.uploads[uuid])-1))
 		w.WriteHeader(http.StatusAccepted)
 	case http.MethodPut:
 		d.uploads[uuid] = append(d.uploads[uuid], body...)
+		if d.digestRefused.Load() {
+			registryError(w, http.StatusBadRequest, codeDigestInvalid, "provided digest did not match uploaded content")
+			return
+		}
 		want := r.URL.Query().Get("digest")
 		got := blobDigest(d.uploads[uuid])
 		if want != got {
-			registryError(w, http.StatusBadRequest, "DIGEST_INVALID", "provided digest did not match uploaded content")
+			registryError(w, http.StatusBadRequest, codeDigestInvalid, "provided digest did not match uploaded content")
 			return
 		}
 		d.blobs[got] = d.uploads[uuid]
@@ -324,6 +345,7 @@ func (d *registryDouble) serveManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.manifestAccepts = append(d.manifestAccepts, r.Header.Get("Accept"))
 	switch r.Method {
 	case http.MethodPut:
 		body := readBody(r)
@@ -365,6 +387,12 @@ func (d *registryDouble) serveManifest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Docker-Content-Digest", digest)
+		if d.manifestDigestWrong != "" {
+			w.Header().Set("Docker-Content-Digest", d.manifestDigestWrong)
+		}
+		if d.manifestDigestOmitted {
+			w.Header().Del("Docker-Content-Digest")
+		}
 		w.Header().Set("Location", "/v2/"+repo+"/manifests/"+digest)
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodHead, http.MethodGet:

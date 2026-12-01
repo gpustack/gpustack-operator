@@ -159,9 +159,10 @@ func (l *Ledger) put(rec Record) {
 }
 
 // Enqueue adds rec and reports whether the ledger holds its export after the call: true for a new
-// record and for one already queued under the same digest and repository, which adds nothing.
-// A full ledger makes room by dropping its oldest finished record; when every record is pending
-// the new one is refused, and the caller sees that no export was queued.
+// record and for one already queued under the same digest and repository, which adds nothing; one
+// that failed is reset to pending, so the export is asked for again and retried. A full ledger
+// makes room by dropping its oldest finished record; when every record is pending the new one is
+// refused, and the caller sees that no export was queued.
 func (l *Ledger) Enqueue(rec Record) (bool, error) {
 	if err := rec.Validate(); err != nil {
 		return false, err
@@ -169,8 +170,16 @@ func (l *Ledger) Enqueue(rec Record) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	key := rec.key()
-	if _, ok := l.records[key]; ok {
-		return true, nil
+	if held, ok := l.records[key]; ok {
+		if held.State != StateFailed {
+			return true, nil
+		}
+		// The fields that classify and schedule the retry start over, the ask is queued fresh,
+		// and the image digest is kept for the reconciliation by digest.
+		held.State, held.Reason = StatePending, ""
+		held.Attempts, held.NextAttempt = 0, time.Time{}
+		held.QueuedAt = rec.QueuedAt
+		return true, l.saveLocked()
 	}
 	if len(l.order) >= MaxRecords && !l.evictOldestFinishedLocked() {
 		return false, nil
@@ -296,6 +305,23 @@ func (l *Ledger) saveLocked() error {
 	if err := os.Rename(tmp, l.path); err != nil {
 		return err
 	}
+	// The rename is durable only when the directory entry it wrote is on the disk too, so the
+	// ledger's directory is opened and synced before the caller hears back.
+	if err := syncDir(filepath.Dir(l.path)); err != nil {
+		return fmt.Errorf("sync the ledger's directory: %w", err)
+	}
 
 	return nil
+}
+
+// syncDir flushes a directory's entries, so a file renamed inside it is on the disk before the
+// caller hears back.
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	return f.Sync()
 }

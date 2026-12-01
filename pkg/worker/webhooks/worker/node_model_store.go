@@ -19,6 +19,7 @@ import (
 	ctrladmission "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/system"
 	"gpustack.ai/gpustack/pkg/systemname"
 	"gpustack.ai/gpustack/pkg/webhook"
@@ -268,6 +269,18 @@ func validateNodeModelStoreRegistryExportRepositoryPrefix(
 		return field.ErrorList{field.Invalid(
 			path, prefix,
 			"a lone brace is not a placeholder: repositoryPrefix allows only {namespace}, {forger}, {role} and {generation}",
+		)}
+	}
+	// The characters around the placeholders must be ones a repository name can carry: the
+	// placeholders stand for whole words, so anything else around them never resolves to a
+	// repository the push accepts. The push client's resolver owns the grammar; admission
+	// resolves the placeholders to plain words and asks it, so both check the same rule.
+	if _, err := registryexport.ResolveRepository(prefix, registryexport.Values{
+		Namespace: "team", Forger: "forger", Role: "role", Generation: 1,
+	}); err != nil {
+		return field.ErrorList{field.Invalid(
+			path, prefix,
+			"repositoryPrefix must be lowercase alphanumeric words separated by single '/', with the placeholders standing for words",
 		)}
 	}
 

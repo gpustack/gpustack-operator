@@ -18,7 +18,6 @@ import (
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -86,6 +85,7 @@ const (
 	forgerReasonArtifactReadError      = "ArtifactReadError"
 	forgerReasonNoNodeModelStore       = "NoNodeModelStore"
 	forgerReasonPeerSyncDisabled       = "PeerSyncDisabled"
+	forgerReasonRunnerMissing          = "RunnerMissing"
 )
 
 type forgerRunnerEnvFingerprint struct {
@@ -1194,16 +1194,19 @@ func buildSandboxDefinitionsAndWorkloads(
 }
 
 // mountForgerPreviousState attaches the previous-state volume to a sandbox Pod and to its
-// runner container alone: the verifier, the sentinel stager, and the hold container never see it.
-func mountForgerPreviousState(pod *core.Pod, artifact *workercore.ModelDeploymentForgerStateArtifact) {
-	volume, mount := forgerPreviousStateVolume(artifact)
-	pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
+// runner container alone: the verifier, the sentinel stager, and the hold container never see
+// it. It reports whether the runner container took the mount: a Pod without the forge-runner
+// init container gets no volume at all, so nothing is left dangling unmounted.
+func mountForgerPreviousState(pod *core.Pod, artifact *workercore.ModelDeploymentForgerStateArtifact) bool {
 	for i := range pod.Spec.InitContainers {
 		if pod.Spec.InitContainers[i].Name == modelforger.RunnerContainerName {
+			volume, mount := forgerPreviousStateVolume(artifact)
+			pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
 			pod.Spec.InitContainers[i].VolumeMounts = append(pod.Spec.InitContainers[i].VolumeMounts, mount)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 // applyForgeStateMount decides whether a sandbox may read the previous campaign state and, when
@@ -1262,8 +1265,10 @@ func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 	if err := r.apiReaderOrClient().List(ctx, stores); err != nil {
 		return unavailable("reason=" + forgerReasonArtifactReadError)
 	}
+	// The Pod's own nodeSelector is the hardware selector, so the List is scoped to the pool the
+	// sandbox can land on instead of filtering every Node in memory.
 	nodes := new(core.NodeList)
-	if err := r.apiReaderOrClient().List(ctx, nodes); err != nil {
+	if err := r.apiReaderOrClient().List(ctx, nodes, ctrlcli.MatchingLabels(hw.SelectorLabels)); err != nil {
 		return unavailable("reason=" + forgerReasonArtifactReadError)
 	}
 	storeByName := make(map[string]*workercore.NodeModelStore, len(stores.Items))
@@ -1271,10 +1276,9 @@ func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 		storeByName[stores.Items[i].Name] = &stores.Items[i]
 	}
 	entries := modelstore.NodeEntries(stores.Items, artifact.Status.Resolved.ManifestDigest)
-	selector := labels.SelectorFromSet(hw.SelectorLabels)
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		if node.Name == "" || !selector.Matches(labels.Set(node.Labels)) {
+		if node.Name == "" {
 			continue
 		}
 		if entry, ok := entries[node.Name]; ok && entry.State == workercore.NodeModelStoreModelStateReady {
@@ -1289,7 +1293,10 @@ func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 		}
 	}
 
-	mountForgerPreviousState(pod, artifact)
+	// sandbox.go always emits the runner, so this is a guard against a hand-built or drifted Pod.
+	if !mountForgerPreviousState(pod, artifact) {
+		return unavailable("reason=" + forgerReasonRunnerMissing)
+	}
 	return ""
 }
 
@@ -1834,9 +1841,9 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 		default:
 			return false, ctrl.Result{}, createErr, false
 		}
-	} else if getErr := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(artifact), artifact); getErr != nil {
-		return false, ctrl.Result{}, getErr, false
 	}
+	// Create returns the artifact with the server-assigned identity, so the created object is
+	// used as is; only the adoption branch above reads an existing one.
 
 	rs.ForgeStateRef = &workercore.ModelDeploymentForgerStateRef{
 		Name:       artifact.Name,

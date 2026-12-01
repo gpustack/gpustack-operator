@@ -56,8 +56,9 @@ type NodeModelStoreSpecApplyConfiguration struct {
 	// forger that names no profile triggers no export. The export never turns TLS verification
 	// off, so every profile carries the registry's CA bundle.
 	//
-	// The worker writes it, as it writes every field here; the plugin rechecks a profile before
-	// its first push, since a hand edit holds only until the worker's next reading.
+	// The administrator writes it and the worker carries it across its spec refresh, as it carries
+	// spec.pinned: the worker renders no profile itself. The plugin re-reads the profile before
+	// each push.
 	//
 	RegistryExport *NodeModelStoreRegistryExportApplyConfiguration `json:"registryExport,omitempty"`
 }
