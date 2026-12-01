@@ -89,7 +89,7 @@ layers:
    [hack/deps.sh](../hack/deps.sh), [hack/lib/helm.sh](../hack/lib/helm.sh),
    [pack/gpustack-operator/Dockerfile](../pack/gpustack-operator/Dockerfile), and [go.mod](../go.mod),
    governed by [upgrade-compat.sh](../hack/check/upgrade-compat.sh) and
-   [toolpins-selftest.sh](../hack/check/toolpins-selftest.sh).
+   `toolpins-selftest.sh`.
 
 Tracking and rebasing these six surfaces manually creates version drift (such as `Mooncake` moving to
 `0.3.14` or `vllm-router` moving to `0.1.17` in `gpustack/runner` before `gpustack-operator` updates
@@ -207,7 +207,7 @@ subcharts and Kubernetes `v0.36.x` / CLI toolchains on separate schedules and PR
 `crane manifest` on all `gpustack/mirrored-*` images, zero `.rej` patch rejects in
 [hack/deps.sh](../hack/deps.sh), and zero violations in
 [upgrade-compat.sh](../hack/check/upgrade-compat.sh) and
-[toolpins-selftest.sh](../hack/check/toolpins-selftest.sh), so that chart updates and Go module
+`toolpins-selftest.sh`, so that chart updates and Go module
 upgrades never block each other.
 
 ### Core Features & Acceptance Criteria

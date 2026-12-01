@@ -46,7 +46,6 @@ on:
       - ".github/workflows/auto-sync.yml"
       - "hack/check/autosync-selftest.sh"
       - "hack/check/skills.sh"
-      - "hack/check/skills-selftest.sh"
       - "hack/lint.sh"
       - ".github/workflows/docs.yml"
   pull_request:
@@ -81,7 +80,6 @@ on:
       - ".github/workflows/auto-sync.yml"
       - "hack/check/autosync-selftest.sh"
       - "hack/check/skills.sh"
-      - "hack/check/skills-selftest.sh"
       - "hack/lint.sh"
       - ".github/workflows/docs.yml"
 

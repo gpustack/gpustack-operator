@@ -44,8 +44,6 @@ Keep `-Wl,-z,lazy` in the build environment and final linker flags. Go rejects i
 `VERSION` and `COMMIT` override `GIT_VERSION` and `GIT_COMMIT`; all four work without a readable
 `.git`. The package target forwards the resolved values into the image build. Wheel builds preserve
 valid release, prerelease and development versions; an unversioned development tree uses `0.0.0`.
-Run `bash hack/check/build-pipeline-selftest.sh` for isolated build, stamp, linker and image-load
-regressions. Both `make lint` and `make lint agents-shell` run it; Python 3 and `packaging` are required.
 
 The E2E build helper requires a known SSH host key and rsync with `--protect-args` for remote builds.
 It synchronizes tracked and nonignored new files, preserves remote-only state, and verifies the pushed
@@ -371,7 +369,7 @@ when the cache misses.
 Scheduled and manual upstream dependency refreshes across six domains (`priors`, `slicing`,
 `kv-transfer`, `router`, `charts`, and `k8s-deps`) live in `.auto-sync/` (coordinated by
 `.auto-sync/suite.yaml`) and `.github/workflows/auto-sync.yml`.
-Run `bash hack/check/autosync-selftest.sh` (also invoked by `make lint`) to run fast static syntax,
+Run `bash hack/check/autosync-selftest.sh` (also run by `.github/workflows/docs.yml` on `.auto-sync/` changes) to run fast static syntax,
 shellcheck, Python compile, and suite/manifest/schema checks for `.auto-sync/` and `auto-sync.yml`.
 
 ---

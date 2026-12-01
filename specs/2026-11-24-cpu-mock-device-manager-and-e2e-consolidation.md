@@ -157,7 +157,7 @@ As a scheduling and stability engineer, I want a dedicated `gpustack-operator-e2
 3. **Contiguous auto-incrementing numbering & sync invariant**:
    - Every script in `.agents/skills/gpustack-operator-e2e/cases/` matches `case-<N>.sh` for exact `1..N` with zero gaps.
    - Update [`SKILL.md`](../.agents/skills/gpustack-operator-e2e/SKILL.md) (removing legacy absorbed-number columns), [`_env-audit.sh`](../.agents/skills/gpustack-operator-e2e/cases/_env-audit.sh), [`run-partition-block.sh`](../.agents/skills/gpustack-operator-e2e/cases/run-partition-block.sh), [`run-rdma-block.sh`](../.agents/skills/gpustack-operator-e2e/cases/run-rdma-block.sh), all `_*-lib.sh` helpers, and `references/*.md` to reference only `1..37`.
-   - Enforce contiguity and `SKILL.md` row alignment mechanically in [`hack/check/skills.sh`](../hack/check/skills.sh) (covered by [`hack/check/skills-selftest.sh`](../hack/check/skills-selftest.sh)).
+   - Enforce contiguity and `SKILL.md` row alignment mechanically in [`hack/check/skills.sh`](../hack/check/skills.sh) (originally covered by `hack/check/skills-selftest.sh`).
 
 #### Feature 6 — Explicit-Only `gpustack-operator-e2e-chaos` Skill
 
@@ -248,7 +248,7 @@ Existing touchpoints and proposed additions:
 - [`deploy/gpustack-operator/chart/values.yaml`](../deploy/gpustack-operator/chart/values.yaml), [`deploy/gpustack-operator/chart/templates/device-manager/daemonset.yaml`](../deploy/gpustack-operator/chart/templates/device-manager/daemonset.yaml) — optional `deviceManager.mock` values (disabled by default).
 - [`.agents/skills/gpustack-operator-e2e/`](../.agents/skills/gpustack-operator-e2e/SKILL.md) — consolidated `cases/case-1.sh .. case-37.sh`, `_mock-dm-lib.sh`, updated `SKILL.md`, `_env-audit.sh`, `run-partition-block.sh`, `run-rdma-block.sh`, `_*-lib.sh`, and `references/`.
 - `.agents/skills/gpustack-operator-e2e-chaos/` *(proposed)* — explicit-only chaos & scale-scheduling skill (`SKILL.md`, `agents/openai.yaml`, `scripts/gen-kind-mock.sh`, `scripts/gen-mock-configmap.sh`, `cases/chaos-1.sh .. chaos-4.sh`).
-- [`hack/check/skills.sh`](../hack/check/skills.sh), [`hack/check/skills-selftest.sh`](../hack/check/skills-selftest.sh) — automated E2E case contiguity and `SKILL.md` table sync gate.
+- [`hack/check/skills.sh`](../hack/check/skills.sh), `hack/check/skills-selftest.sh` — automated E2E case contiguity and `SKILL.md` table sync gate.
 - [`AGENTS.md`](../AGENTS.md), [`docs/README.md`](../docs/README.md), [`docs/reference/settings.md`](../docs/reference/settings.md) — skill trigger registration, module map sync, and `GPUSTACK_MOCK_DEVICES_FILE` reference entry.
 
 ### Code Style

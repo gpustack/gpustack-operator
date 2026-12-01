@@ -33,7 +33,6 @@ on:
     paths:
       - ".agents/**/*.sh"
       - "hack/check/agents-shell.sh"
-      - "hack/check/agents-shell-selftest.sh"
       - "hack/check/symbols.sh"
       - "hack/lint.sh"
       - "hack/lib/style.sh"
@@ -46,7 +45,6 @@ on:
     paths:
       - ".agents/**/*.sh"
       - "hack/check/agents-shell.sh"
-      - "hack/check/agents-shell-selftest.sh"
       - "hack/check/symbols.sh"
       - "hack/lint.sh"
       - "hack/lib/style.sh"

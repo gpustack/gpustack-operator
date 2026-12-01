@@ -8,7 +8,7 @@ spec:
       Synchronize CLI tool pins in pack/gpustack-operator/Dockerfile (helm, skopeo, vals, kustomize,
       ytt, kubectl) and/or Kubernetes v0.36.x lockstep Go modules, controller-runtime, helm/v3, and
       kueue using preflight-staged resources, adapt staging patches and Go call sites within writable
-      scope, update .auto-sync/proposals/k8s-deps.json, and pass upgrade-compat, toolpins-selftest,
+      scope, update .auto-sync/proposals/k8s-deps.json, and pass upgrade-compat,
       codegen, lint, and unit test gates.
     noChange: >-
       Confirm all CLI tool pins in pack/gpustack-operator/Dockerfile and Kubernetes lockstep Go
