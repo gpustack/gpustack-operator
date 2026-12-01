@@ -1,8 +1,6 @@
 # Spec: ModelDeploymentForger: the forgevo runner contract, sandbox outputs, and registry export
 
-Status: Built
-Blocked on: the end-of-build review and the pull request. It reads `Shipped` when the pull
-request opens.
+Status: Shipped
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-09-25-node-model-store.md](2026-09-25-node-model-store.md) · [2026-09-27-model-peer-sync.md](2026-09-27-model-peer-sync.md) · [2026-09-25-model-artifact.md](2026-09-25-model-artifact.md) · [2026-11-24-cpu-mock-device-manager-and-e2e-consolidation.md](2026-11-24-cpu-mock-device-manager-and-e2e-consolidation.md)
