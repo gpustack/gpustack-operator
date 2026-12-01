@@ -81,6 +81,25 @@ func reconcileNodeModelStore(t *testing.T, r *NodeModelStoreReconciler, node str
 	return res
 }
 
+// withRegistryExport adds one administrator-owned export profile to a spec, the field the worker
+// carries across its refresh like spec.pinned.
+func withRegistryExport(spec workercore.NodeModelStoreSpec) workercore.NodeModelStoreSpec {
+	spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+		Profiles: []workercore.NodeModelStoreRegistryExportProfile{{
+			ID:               "vendor-registry",
+			Endpoint:         "https://registry.example.com",
+			RepositoryPrefix: "forge/{namespace}/{forger}",
+			CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
+				Name: "vendor-registry-creds", Key: "token",
+			},
+			CABundleConfigMap: workercore.NodeModelStoreRegistryExportKeyRef{
+				Name: "vendor-registry-ca", Key: "ca.crt",
+			},
+		}},
+	}
+	return spec
+}
+
 func TestNodeModelStoreReconcile(t *testing.T) {
 	existing := func(spec workercore.NodeModelStoreSpec) *workercore.NodeModelStore {
 		return &workercore.NodeModelStore{ObjectMeta: meta.ObjectMeta{Name: "node-1"}, Spec: spec}
@@ -143,6 +162,15 @@ func TestNodeModelStoreReconcile(t *testing.T) {
 			objs:       []ctrlcli.Object{testModelCSIDriver(), testModelNode("node-1"), testCSINode("node-1", modelstore.DriverName), existing(edited)},
 			wantExists: true,
 			wantSpec:   defaultNodeModelStoreSpec(),
+		},
+		{
+			name: "an administrator's registryExport profile survives the spec refresh",
+			objs: []ctrlcli.Object{
+				testModelCSIDriver(), testModelNode("node-1"), testCSINode("node-1", modelstore.DriverName),
+				existing(withRegistryExport(defaultNodeModelStoreSpec())),
+			},
+			wantExists: true,
+			wantSpec:   withRegistryExport(defaultNodeModelStoreSpec()),
 		},
 		{
 			name: "without the CSIDriver the object is deleted",

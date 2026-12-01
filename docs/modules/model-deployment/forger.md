@@ -319,8 +319,9 @@ to the configured registry host; a registry that offloads uploads to object stor
 through its pre-signed URLs.
 
 The profile lives on the serving `Node`'s `NodeModelStore` configuration under
-*`spec.registryExport.profiles[]`* (at most 8 profiles, unique ids), which the worker maintains
-like the rest of the node's effective configuration. See [Model Store
+*`spec.registryExport.profiles[]`* (at most 8 profiles, unique ids). The administrator edits that
+field and the worker carries it across its spec refresh, the way it carries *`spec.pinned`*; every
+other field is the node's effective configuration, which the worker rewrites. See [Model Store
 Operations](../model-delivery/operations.md#configuration) for configuration ownership:
 
 ```diff

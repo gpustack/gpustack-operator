@@ -236,8 +236,9 @@ as cluster infrastructure whose configuration and credentials model-manager owns
   `endpoint`, `repositoryPrefix` (placeholders `{namespace}`, `{forger}`, `{role}`,
   `{generation}` only), `credentialSecretRef { name, key }`, and `caBundleConfigMap { name, key }`
   in the operator's namespace; proxy settings come from the store's existing layer fields. There
-  is no option to skip TLS verification; a private registry supplies its CA bundle. model-manager
-  reads the Secret and the CA bundle itself with `get` on Secrets and ConfigMaps in that
+  is no option to skip TLS verification; a private registry supplies its CA bundle. The
+  administrator owns the field and the worker carries it across its spec refresh, as it carries
+  `spec.pinned`. model-manager reads the Secret and the CA bundle itself with `get` on Secrets and ConfigMaps in that
   namespace, and the guide states that grant.
 - **Per-forger opt-in.** `ModelDeploymentForgerSandboxSpec.registryExport: { profile }`; omitted
   means no export and there is no default profile. The webhook validates the syntax; Publishing

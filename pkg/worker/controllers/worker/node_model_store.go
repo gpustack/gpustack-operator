@@ -140,6 +140,11 @@ func (r *NodeModelStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		// diff. A pinned write racing this one lands on a stale resourceVersion, fails, and is
 		// retried.
 		eNms.Spec.Pinned = aNms.Spec.Pinned
+		// spec.registryExport belongs to the administrator, who names the registry and its
+		// credential references; the worker renders no profile, so it carries the stored value the
+		// same way, or an edit would not survive one reconcile and the plugin would read no profile
+		// at push time. Admission validates the field on every write.
+		eNms.Spec.RegistryExport = aNms.Spec.RegistryExport
 		if !kubemeta.DeepEqual(aNms.Spec, eNms.Spec) {
 			aNms.Spec = eNms.Spec
 			skip = false
