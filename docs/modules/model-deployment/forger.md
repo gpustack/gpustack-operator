@@ -399,6 +399,11 @@ repository (at most 256):
 The forger and the kernel artifact write nothing about an export; the `reason` names no tenant
 and no credential, and the full error is in the plugin's log.
 
+A registry is never needed to publish or distribute a forged kernel. The seed node's
+`NodeModelStore` holds the verified tree, Peer Sync serves it to the other nodes over the plugin's
+peer port, and the CSI volume mounts it into every replica; that is the delivery path on any
+supported Kubernetes version. The export only adds a replica beside it.
+
 To consume a registry-backed copy, create a new `ModelKernelArtifact` with *`spec.source.image`*.
 Resolve the exported image's tag to its OCI digest (the tag names the tree's digest hex) and
 pin that digest in the reference (`registry/repository@sha256:...`).
