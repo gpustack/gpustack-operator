@@ -11,7 +11,7 @@
 #
 #   case-38.sh <NS>
 #
-# Prerequisites: nodes=1; gpu=none; cluster=any; inputs=E2E_C38_ACCELERATOR_TYPE,E2E_C38_ARTIFACT,E2E_C38_BOUND,E2E_C38_ENGINE_IMAGE,E2E_C38_ENGINE_VERSION,E2E_C38_MODEL,E2E_C38_MOCK_IMAGE,E2E_C38_PROBE_IMAGE,E2E_C38_READY_BOUND,E2E_C38_RUNNER_ARGS,E2E_C38_RUNNER_COMMAND,E2E_C38_RUNNER_IMAGE,E2E_C38_RUNNER_LLM_BASE_URL,E2E_C38_RUNNER_MODEL,E2E_C38_RUNNER_TOKEN_SECRET,E2E_C38_SGLANG_IMAGE,E2E_C38_SKIP_LEG_A,E2E_C38_VLLM_IMAGE
+# Prerequisites: nodes=1; gpu=none; cluster=any; inputs=E2E_C38_ACCELERATOR_TYPE,E2E_C38_ARTIFACT,E2E_C38_BOUND,E2E_C38_ENGINE_IMAGE,E2E_C38_ENGINE_VERSION,E2E_C38_MODEL,E2E_C38_MOCK_IMAGE,E2E_C38_PROBE_IMAGE,E2E_C38_READY_BOUND,E2E_C38_RUNNER_ARGS,E2E_C38_RUNNER_COMMAND,E2E_C38_RUNNER_IMAGE,E2E_C38_RUNNER_LLM_BASE_URL,E2E_C38_RUNNER_MODEL,E2E_C38_RUNNER_TOKEN_SECRET,E2E_C38_SGLANG_IMAGE,E2E_C38_SKIP_LEG_A,E2E_C38_STUB_IMAGE,E2E_C38_VLLM_IMAGE
 # Goal:        Verify the full kernel specialization and delivery pipeline end to end:
 #              - Leg A Part 1 (Admission & security refusals on every cluster):
 #                1. ModelKernelArtifact with spec.source.configMap fails strict decoding.
@@ -32,7 +32,14 @@
 #                dispatch-manifest.json CSI mount inside replaced Pods -> readiness-gated canary
 #                rolling replacement -> gen-2 promotion & gen-1 pruning/unpinning -> simulated
 #                gen-3 canary failure (unsupported_kernel_artifact) auto-rollback to gen-2 and
-#                persistent ModelKernelArtifact status.quarantined=true.
+#                persistent ModelKernelArtifact status.quarantined=true. Then the stub-runner
+#                legs drive External sandboxes: an exit-1 stub records a Skipped generation, an
+#                exit-2 stub sets RunnerMisconfigured and stops creating sandboxes until the
+#                runner spec changes (releasing the hold with the exit-3 stub), and a
+#                state-writing stub emits both a kernel tree and a state tree with
+#                snapshot-manifest.json, yielding a ModelKernelArtifact and a
+#                ModelDeploymentForgerStateArtifact with status.roles[].forgeStateRef while the
+#                canary promotion path stays unchanged.
 #              - Leg B (Live GPU qualification; auto-skips without real NVIDIA/AMD/Ascend GPU,
 #                pre-warmed ModelArtifact, and engine/runner images):
 #                Runs real 4-step /gpustack/v1/probe on vLLM / SGLang under active streaming load,
@@ -42,10 +49,16 @@
 #                targetKernelKeys count, and the exact operator-injected GPUSTACK_FORGE_*
 #                variables on the runner container), promotes across 2 GPU nodes via Peer Sync,
 #                and confirms loaded_kernel_keys on /gpustack/v1/runtime_config.
-# Environment: Any cluster with ModelKernelArtifact, ModelDeploymentForger, and ModelDeployment CRDs.
+# Environment: Any cluster with ModelKernelArtifact, ModelDeploymentForger,
+#              ModelDeploymentForgerStateArtifact, and ModelDeployment CRDs.
 #              Leg A Part 2 requires >= 2 schedulable worker nodes, model.csi.gpustack.ai CSIDriver,
 #              an entrance LocalQueue in <NS>, and either CPU Mock Device Manager or >= 3 free
-#              accelerator units across the 2 workers. Leg B requires >= 3 real GPUs across >= 2
+#              accelerator units across the 2 workers; the exit-code stub legs need nothing
+#              beyond that (no sandbox verification runs when the runner exits non-zero), while
+#              the state-writing stub leg also needs E2E_C38_STUB_IMAGE, a python image with
+#              torch (a CPU build suffices) serving as both the stub runner image and its
+#              target's engine image, because an External sandbox verifies through the engine
+#              image's forge-verifier; that leg AUTO-SKIPS without it. Leg B requires >= 3 real GPUs across >= 2
 #              GPU nodes, pre-warmed ModelArtifact (E2E_C38_ARTIFACT), and the external Forge
 #              runner image (expected: docker.io/gpustack/forgevo:v0.1.0 via E2E_C38_RUNNER_IMAGE, driven
 #              by E2E_C38_RUNNER_COMMAND default "forgevo", E2E_C38_RUNNER_ARGS default "forge",
@@ -55,13 +68,19 @@
 #              auto-skips cleanly otherwise, including when the image is set but the runner
 #              model or the token Secret is missing.
 # Inputs:      MOCKED (Leg A Part 2): lightweight pure-stdlib mock-sentinel SGLang Pod script,
-#              built-in gpustack-operator model-forger mock/verify/hold subcommands, Mock
+#              built-in gpustack-operator model-forger mock/verify/hold subcommands, stub
+#              ForgeSandbox runner scripts in a ConfigMap (exit 1/2/3 with a one-line
+#              termination message, and one that writes a kernel tree shaped like the golden
+#              forgevo output plus a state tree with snapshot-manifest.json), Mock
 #              Device Manager presets (when active), and _model-hub.py for GC/cross-class fixtures.
 #              REAL: CRD schemas, webhooks, Kueue admission, model-manager /ingest/v1/trees,
 #              NodeModelStore pin union & GC, /peer/v1/trees/{hex}, model.csi.gpustack.ai mounts,
 #              readiness-gated canary slot, rollback/quarantine, and (Leg B) real vLLM/SGLang.
 # Expected:    All admission refusals, CSI isolation denials, 2-node mock-Forge closed-loop
-#              generations (gen-1, gen-2, gen-3 rollback + quarantine), and (when real GPU inputs
+#              generations (gen-1, gen-2, gen-3 rollback + quarantine), the stub-runner exit-code
+#              outcomes (exit 1 -> Skipped, exit 2 -> RunnerMisconfigured with the sandbox pause
+#              and its spec-change release), the state-writing stub's two artifacts with
+#              forgeStateRef and its unchanged canary promotion, and (when real GPU inputs
 #              exist) Leg B live GPU checks PASS with zero unexpected resource leaks.
 # Cleanup:     EXIT trap deletes all ModelDeploymentForgers, ModelDeployments,
 #              ModelKernelArtifacts, ModelArtifacts, test Pods, ConfigMaps, Secrets, hubs, and
@@ -94,9 +113,11 @@ fi
 
 MKA_CRD="modelkernelartifacts.worker.gpustack.ai"
 MDF_CRD="modeldeploymentforgers.worker.gpustack.ai"
+MDFSA_CRD="modeldeploymentforgerstateartifacts.worker.gpustack.ai"
 MD_CRD="modeldeployments.worker.gpustack.ai"
 MKA_RES="modelkernelartifacts.v1alpha1.worker.gpustack.ai"
 MDF_RES="modeldeploymentforgers.v1alpha1.worker.gpustack.ai"
+MDFSA_RES="modeldeploymentforgerstateartifacts.v1alpha1.worker.gpustack.ai"
 MD_RES="modeldeployments.v1alpha1.worker.gpustack.ai"
 
 SFX="$(set +o pipefail; LC_ALL=C tr -dc 'a-z0-9' </dev/urandom 2>/dev/null | head -c 5)"
@@ -186,6 +207,7 @@ cleanup() {
   kubectl -n "$NS" delete pods -l "$LABEL" --ignore-not-found --wait=false --force --grace-period=0 >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "$LABEL" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "app.kubernetes.io/instance=${P}-mdf" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl -n "$NS" delete "$MKA_RES" -l "app.kubernetes.io/instance=${P}-mdf-state" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "app.kubernetes.io/instance=${P}-live-mdf" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   for _ in $(seq 1 15); do
     if ! kubectl -n "$NS" get "$MKA_RES" -l "app.kubernetes.io/instance=${P}-mdf" -o name 2>/dev/null | grep -q .; then
@@ -216,7 +238,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Ensure required CRDs exist before running admission checks.
-for crd in "$MKA_CRD" "$MDF_CRD" "$MD_CRD"; do
+for crd in "$MKA_CRD" "$MDF_CRD" "$MDFSA_CRD" "$MD_CRD"; do
   if ! kubectl get crd "$crd" >/dev/null 2>&1; then
     record SKIP "case-38 prerequisites" "missing CRD ${crd}"
     results
@@ -1465,6 +1487,425 @@ YAML
     record PASS "Leg A2: ModelKernelArtifact status.quarantined=true persists after forger deletion" "${gen3_name}"
   else
     record FAIL "Leg A2: ModelKernelArtifact status.quarantined=true persists after forger deletion" "got=${q_after:-<none>}"
+  fi
+
+  # ---- Stub-runner legs: the runner exit-code contract and the campaign-state output ----
+  # The closed loop has finished (rollback and quarantine asserted, its forger deleted), so its
+  # target deployment can go: the stub legs need the accelerator units for their own sandboxes.
+  kubectl -n "$NS" delete "$MD_RES" "$md_name" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  md_force_release "$NS" "$md_name" || true
+  for _ in $(seq 1 30); do
+    kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=${md_name}" -o name 2>/dev/null | grep -q . || break
+    sleep 2
+  done
+
+  # Stub runner scripts ride in a ConfigMap the sandbox runner reads through env: sandbox.runner
+  # has no volume mounts of its own, so the case keeps its stubs as ConfigMap keys. write-both
+  # emits a kernel tree shaped like the golden forgevo output plus a state tree whose
+  # snapshot-manifest.json lists every member; the others exit 1, 2 and 3 with a one-line
+  # termination message.
+  local stub_cm="${P}-forge-stubs" stub_md="${P}-stub-md"
+  cat >"${SCRATCH}/forge-stub-write-both.py" <<'PY'
+import hashlib
+import json
+import os
+
+IN = os.environ["GPUSTACK_FORGE_INPUT_DIR"]
+OUT = os.environ["GPUSTACK_FORGE_OUTPUT_DIR"]
+STATE = os.environ["GPUSTACK_FORGE_STATE_DIR"]
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def write(rel, body):
+    dest = os.path.join(OUT, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+with open(os.path.join(IN, "forge-request.json"), "r", encoding="utf-8") as fh:
+    req = json.load(fh)
+key = sorted(req["targetKernelKeys"])[0]
+op_family = key.split("/")[4]
+definition = ""
+droot = os.path.join(IN, "definitions")
+if os.path.isdir(droot):
+    for name in sorted(os.listdir(droot)):
+        with open(os.path.join(droot, name), "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if doc.get("local_kernel_key") == key:
+            definition = doc.get("name") or ""
+            break
+
+# One entry, its kernel source, solution and trace: the layout of the golden forgevo output.
+# The candidate computes the reference result with in-place multiplies, saving the reference's
+# out-of-place allocations, so it clears a CPU speedup threshold of 1.01.
+kernel_rel = "kernels/%s_stub/kernel.py" % op_family
+solution_rel = "solutions/%s_stub.json" % op_family
+trace_rel = "traces/%s_stub.json" % op_family
+kernel_src = (
+    "import torch\n\n\n"
+    "def run(x, weight, eps=1e-6):\n"
+    "    inv = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)\n"
+    "    return x.mul_(inv).mul_(weight)\n"
+)
+solution = {
+    "name": "%s_stub" % op_family,
+    "definition": definition,
+    "local_kernel_key": key,
+    "sources": [{"path": kernel_rel}],
+    "spec": {
+        "entry_point": "run",
+        "language": "python",
+        "dependencies": ["torch"],
+        "target_hardware": ["%s:%s" % (req["manufacturer"], req["architecture"])],
+    },
+}
+trace = {
+    "definition": definition,
+    "evaluation": {
+        "correctness": {"allclose_passed": True, "max_abs_error": 0.0, "max_relative_error": 0.0},
+        "performance": {"latency_ms": 0.08, "reference_latency_ms": 0.1, "speedup_factor": 1.25},
+        "status": "PASSED",
+    },
+    "solution": "%s_stub" % op_family,
+    "workload": {"definition": definition, "local_kernel_key": key},
+}
+write(kernel_rel, kernel_src)
+write(solution_rel, json.dumps(solution, indent=2) + "\n")
+write(trace_rel, json.dumps(trace, indent=2) + "\n")
+dispatch = {
+    "schemaVersion": "gpustack-forge-dispatch/v1",
+    "compatibility": {
+        "engine": req["engine"],
+        "engineVersion": req["engineVersion"],
+        "manufacturer": req["manufacturer"],
+        "architecture": req["architecture"],
+    },
+    "entries": [
+        {
+            "localKernelKey": key,
+            "definition": definition,
+            "entrypoint": "run",
+            "libraryPath": kernel_rel,
+            "solutionPath": solution_rel,
+            "tracePath": trace_rel,
+        }
+    ],
+    "checksums": {
+        kernel_rel: sha256_file(os.path.join(OUT, kernel_rel)),
+        solution_rel: sha256_file(os.path.join(OUT, solution_rel)),
+        trace_rel: sha256_file(os.path.join(OUT, trace_rel)),
+    },
+}
+write("dispatch-manifest.json", json.dumps(dispatch, indent=2) + "\n")
+
+# The campaign state: one member and the snapshot manifest that lists it. The manifest is not a
+# member of itself.
+state_member = json.dumps({"key": key, "engine": req["engine"]}).encode("utf-8")
+os.makedirs(os.path.join(STATE, "campaign"), exist_ok=True)
+with open(os.path.join(STATE, "campaign", "db.json"), "wb") as fh:
+    fh.write(state_member)
+snapshot = {
+    "schemaVersion": "gpustack-forge-snapshot/v1",
+    "entries": [
+        {
+            "path": "campaign/db.json",
+            "size": len(state_member),
+            "digest": "sha256:" + hashlib.sha256(state_member).hexdigest(),
+        }
+    ],
+}
+with open(os.path.join(STATE, "snapshot-manifest.json"), "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(snapshot) + "\n")
+PY
+
+  for stub_exit in 1 2 3; do
+    cat >"${SCRATCH}/forge-stub-exit-${stub_exit}.py" <<PY
+import pathlib
+pathlib.Path("/dev/termination-log").write_text("stub runner: exit ${stub_exit} by design", encoding="utf-8")
+raise SystemExit(${stub_exit})
+PY
+  done
+
+  kubectl -n "$NS" create configmap "$stub_cm" \
+    --from-file=write-both.py="${SCRATCH}/forge-stub-write-both.py" \
+    --from-file=exit-1.py="${SCRATCH}/forge-stub-exit-1.py" \
+    --from-file=exit-2.py="${SCRATCH}/forge-stub-exit-2.py" \
+    --from-file=exit-3.py="${SCRATCH}/forge-stub-exit-3.py" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n "$NS" label configmap "$stub_cm" "$LABEL" --overwrite >/dev/null
+
+  # A fresh 1-replica mock-sentinel target for the stub-runner forgers: a forger binding is
+  # never handed back, so a deployment the closed loop's forger once owned cannot be re-bound.
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: worker.gpustack.ai/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: ${stub_md}
+  namespace: ${NS}
+  labels:
+    e2e.gpustack.ai/case: "38"
+spec:
+  engine:
+    name: SGLang
+    version: "0.5.22"
+    image: ${MOCK_IMAGE}
+  model:
+    name: Qwen/Qwen2.5-0.5B-Instruct
+  roles:
+    - name: server
+      kind: Server
+      replicas: 1
+      acceleratorType: ${at_name}
+      image: ${MOCK_IMAGE}
+      resources:
+        accelerator: "1"
+      env:
+        - name: PYTHONPATH
+          value: /opt/mock-pkg
+      additionalVolumes:
+        - mountPath: /opt/mock-pkg/sglang
+          readOnly: true
+          configMap:
+            name: ${sentinel_cm}
+        - mountPath: /opt/mock-ctrl
+          readOnly: true
+          configMap:
+            name: ${ctrl_cm}
+YAML
+  CREATED_MDS+=("$stub_md")
+
+  local stub_phase=""
+  for _ in $(seq 1 $((BOUND / 3))); do
+    stub_phase="$(kubectl -n "$NS" get "$MD_RES" "$stub_md" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    [ "$stub_phase" = "Ready" ] && break
+    sleep 3
+  done
+  if [ "$stub_phase" != "Ready" ]; then
+    record FAIL "Leg A2: stub-runner target ModelDeployment reached Ready" "phase=${stub_phase:-<none>}"
+    return 0
+  fi
+
+  # apply_stub_forger creates an Active forger whose External runner executes one stub script
+  # from the stub ConfigMap: the runner container runs python3 -c over the script env var.
+  apply_stub_forger() {
+    local name="$1" stub_key="$2" image="$3" state_yaml="$4"
+    kubectl apply -f - >/dev/null <<YAML
+apiVersion: worker.gpustack.ai/v1alpha1
+kind: ModelDeploymentForger
+metadata:
+  name: ${name}
+  namespace: ${NS}
+  labels:
+    e2e.gpustack.ai/case: "38"
+spec:
+  targetRef:
+    name: ${stub_md}
+  mode: Active
+  roles:
+    - name: server
+      maxKernelsPerGeneration: 4
+      minSpeedupRatio: "1.01"
+  probe:
+    steps: 4
+    cooldownSeconds: 60
+    minActiveRequests: 1
+  sandbox:
+    runnerMode: External
+    activeDeadlineSeconds: 300
+    runner:
+      image: ${image}
+      command: ["python3", "-c"]
+      args: ["import os; exec(os.environ['FORGE_STUB'])"]
+      env:
+        - name: FORGE_STUB
+          valueFrom:
+            configMapKeyRef:
+              name: ${stub_cm}
+              key: ${stub_key}
+${state_yaml}
+  rollout:
+    maxRetainedGenerations: 1
+    failureTimeoutSeconds: 180
+YAML
+    CREATED_MDFS+=("$name")
+  }
+
+  # Exit 1: a runner that emitted no kernel records a Skipped generation, not a failed attempt.
+  local x1_mdf="${P}-mdf-x1" x1_out=""
+  apply_stub_forger "$x1_mdf" "exit-1.py" "${MOCK_IMAGE}" ""
+  for _ in $(seq 1 $((BOUND / 2))); do
+    x1_out="$(kubectl -n "$NS" get "$MDF_RES" "$x1_mdf" \
+      -o jsonpath='{.status.roles[?(@.name=="server")].generations[0].outcome}' 2>/dev/null || true)"
+    [ -n "$x1_out" ] && break
+    sleep 2
+  done
+  if [ "$x1_out" = "Skipped" ]; then
+    record PASS "Leg A2: stub runner exit 1 records a Skipped generation" "${NS}/${x1_mdf}"
+  else
+    record FAIL "Leg A2: stub runner exit 1 records a Skipped generation" "outcome=${x1_out:-<none>}"
+  fi
+  kubectl -n "$NS" delete "$MDF_RES" "$x1_mdf" --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1 || true
+
+  # Exit 2: a misconfigured runner fails the generation, sets RunnerMisconfigured, and no new
+  # sandbox is created while the runner fingerprint stays the same; changing the runner spec
+  # (the exit-3 stub) releases the hold and forges again.
+  local x2_mdf="${P}-mdf-x2" x2_cond="" x2_held="" x2_released=""
+  apply_stub_forger "$x2_mdf" "exit-2.py" "${MOCK_IMAGE}" ""
+  for _ in $(seq 1 $((BOUND / 2))); do
+    x2_cond="$(kubectl -n "$NS" get "$MDF_RES" "$x2_mdf" \
+      -o jsonpath='{.status.conditions[?(@.type=="RunnerMisconfigured")].status}' 2>/dev/null || true)"
+    [ "$x2_cond" = "True" ] && break
+    sleep 2
+  done
+  if [ "$x2_cond" != "True" ]; then
+    record FAIL "Leg A2: stub runner exit 2 sets RunnerMisconfigured and pauses sandboxes until the runner spec changes" \
+      "condition=${x2_cond:-<none>}"
+    return 0
+  fi
+
+  # Two probe cooldowns pass with the fingerprint unchanged: a held forger creates no sandbox.
+  sleep 130
+  x2_held="$(kubectl -n "$NS" get "$MDF_RES" "$x2_mdf" \
+    -o jsonpath='{.status.roles[?(@.name=="server")].generations[?(@.generation==2)].generation}' 2>/dev/null || true)"
+  if [ -n "$x2_held" ]; then
+    record FAIL "Leg A2: stub runner exit 2 sets RunnerMisconfigured and pauses sandboxes until the runner spec changes" \
+      "a second generation ran while the runner was misconfigured"
+    return 0
+  fi
+
+  kubectl -n "$NS" patch "$MDF_RES" "$x2_mdf" --type=json \
+    -p='[{"op":"replace","path":"/spec/sandbox/runner/env/0/valueFrom/configMapKeyRef/key","value":"exit-3.py"}]' >/dev/null
+  for _ in $(seq 1 $((BOUND / 2))); do
+    x2_released="$(kubectl -n "$NS" get "$MDF_RES" "$x2_mdf" \
+      -o jsonpath='{.status.roles[?(@.name=="server")].generations[?(@.generation==2)].generation}' 2>/dev/null || true)"
+    [ -n "$x2_released" ] && break
+    sleep 2
+  done
+  if [ -n "$x2_released" ]; then
+    record PASS "Leg A2: stub runner exit 2 sets RunnerMisconfigured and pauses sandboxes until the runner spec changes" \
+      "held for 2 cooldowns, forged again after the runner spec changed"
+  else
+    record FAIL "Leg A2: stub runner exit 2 sets RunnerMisconfigured and pauses sandboxes until the runner spec changes" \
+      "no second generation after the runner spec changed"
+  fi
+  kubectl -n "$NS" delete "$MDF_RES" "$x2_mdf" --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1 || true
+
+  # The state-writing stub: an External sandbox verifies through its engine image's
+  # forge-verifier, which needs python3 plus torch; the default mock image has no torch, so its
+  # verifier fails every kernel tree and the generation yields no ModelKernelArtifact. The leg
+  # deploys its own target with E2E_C38_STUB_IMAGE as both engine and runner image; without it
+  # the leg skips, in the same shape as Leg B's image inputs.
+  local stub_img="${E2E_C38_STUB_IMAGE:-}"
+  if [ -z "$stub_img" ]; then
+    record SKIP "Leg A2: state-writing stub runner yields two artifacts and the forge state reference" \
+      "E2E_C38_STUB_IMAGE is unset: the engine image cannot run the forge-verifier"
+  else
+    kubectl -n "$NS" delete "$MD_RES" "$stub_md" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    md_force_release "$NS" "$stub_md" || true
+    for _ in $(seq 1 30); do
+      kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=${stub_md}" -o name 2>/dev/null | grep -q . || break
+      sleep 2
+    done
+
+    local state_md="${P}-state-md" state_mdf="${P}-mdf-state" state_phase=""
+    kubectl apply -f - >/dev/null <<YAML
+apiVersion: worker.gpustack.ai/v1alpha1
+kind: ModelDeployment
+metadata:
+  name: ${state_md}
+  namespace: ${NS}
+  labels:
+    e2e.gpustack.ai/case: "38"
+spec:
+  engine:
+    name: SGLang
+    version: "0.5.22"
+    image: ${stub_img}
+  model:
+    name: Qwen/Qwen2.5-0.5B-Instruct
+  roles:
+    - name: server
+      kind: Server
+      replicas: 2
+      acceleratorType: ${at_name}
+      image: ${stub_img}
+      resources:
+        accelerator: "1"
+      env:
+        - name: PYTHONPATH
+          value: /opt/mock-pkg
+      additionalVolumes:
+        - mountPath: /opt/mock-pkg/sglang
+          readOnly: true
+          configMap:
+            name: ${sentinel_cm}
+        - mountPath: /opt/mock-ctrl
+          readOnly: true
+          configMap:
+            name: ${ctrl_cm}
+YAML
+    CREATED_MDS+=("$state_md")
+
+    for _ in $(seq 1 $((BOUND / 3))); do
+      state_phase="$(kubectl -n "$NS" get "$MD_RES" "$state_md" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+      [ "$state_phase" = "Ready" ] && break
+      sleep 3
+    done
+    if [ "$state_phase" != "Ready" ]; then
+      record FAIL "Leg A2: state-writing stub target ModelDeployment reached Ready" "phase=${state_phase:-<none>}"
+      return 0
+    fi
+
+    # point the stub forger at the state target
+    stub_md="$state_md"
+    apply_stub_forger "$state_mdf" "write-both.py" "$stub_img" "    stateOutput:
+      enabled: true"
+
+    local state_mka="${state_mdf}-server-gen-1" state_mdfsa="${state_mdf}-server-state-gen-1"
+    local fs_ref="" fs_dig="" mka_ok=0 mdfsa_ok=0 state_out=""
+    for _ in $(seq 1 $((READY_BOUND / 2))); do
+      fs_ref="$(kubectl -n "$NS" get "$MDF_RES" "$state_mdf" \
+        -o jsonpath='{.status.roles[?(@.name=="server")].forgeStateRef.name}' 2>/dev/null || true)"
+      fs_dig="$(kubectl -n "$NS" get "$MDF_RES" "$state_mdf" \
+        -o jsonpath='{.status.roles[?(@.name=="server")].forgeStateRef.digest}' 2>/dev/null || true)"
+      if kubectl -n "$NS" get "$MKA_RES" "$state_mka" >/dev/null 2>&1; then
+        mka_ok=1
+      fi
+      if kubectl -n "$NS" get "$MDFSA_RES" "$state_mdfsa" >/dev/null 2>&1; then
+        mdfsa_ok=1
+      fi
+      [ -n "$fs_ref" ] && [ "$mka_ok" -eq 1 ] && [ "$mdfsa_ok" -eq 1 ] && break
+      sleep 3
+    done
+    if [ -n "$fs_ref" ] && [ "$fs_ref" = "$state_mdfsa" ] && [ -n "$fs_dig" ] && [ "$mka_ok" -eq 1 ] && [ "$mdfsa_ok" -eq 1 ]; then
+      record PASS "Leg A2: state-writing stub runner yields two artifacts and the forge state reference" \
+        "${state_mka} + ${state_mdfsa} (digest=${fs_dig:0:19}...)"
+    else
+      record FAIL "Leg A2: state-writing stub runner yields two artifacts and the forge state reference" \
+        "forgeStateRef=${fs_ref:-<none>} mka=${mka_ok} mdfsa=${mdfsa_ok}"
+    fi
+
+    for _ in $(seq 1 $((BOUND / 2))); do
+      state_out="$(kubectl -n "$NS" get "$MDF_RES" "$state_mdf" \
+        -o jsonpath='{.status.roles[?(@.name=="server")].generations[0].outcome}' 2>/dev/null || true)"
+      [ "$state_out" = "Promoted" ] && break
+      sleep 3
+    done
+    if [ "$state_out" = "Promoted" ]; then
+      record PASS "Leg A2: state-writing stub generation promoted through the readiness-gated canary unchanged" "${NS}/${state_mdf}"
+    else
+      record FAIL "Leg A2: state-writing stub generation promoted through the readiness-gated canary unchanged" \
+        "outcome=${state_out:-<none>}"
+    fi
   fi
 
   # Clean up Leg A2 workloads before Leg B.

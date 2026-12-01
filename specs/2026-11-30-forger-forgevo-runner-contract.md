@@ -1,8 +1,8 @@
 # Spec: ModelDeploymentForger: the forgevo runner contract, sandbox outputs, and registry export
 
-Status: Building
-Blocked on: tasks T1 to T11 of this spec. It reads `Built` when the last task commits, and
-`Shipped` when the pull request opens.
+Status: Built
+Blocked on: the end-of-build review and the pull request. It reads `Shipped` when the pull
+request opens.
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-09-25-node-model-store.md](2026-09-25-node-model-store.md) · [2026-09-27-model-peer-sync.md](2026-09-27-model-peer-sync.md) · [2026-09-25-model-artifact.md](2026-09-25-model-artifact.md) · [2026-11-24-cpu-mock-device-manager-and-e2e-consolidation.md](2026-11-24-cpu-mock-device-manager-and-e2e-consolidation.md)
@@ -484,7 +484,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Owns: `docs/reference/settings.md`, `docs/modules/model-deployment/forger.md`
       Acceptance: the profile model, the RBAC grant, the CA bundle requirement, the per-forger opt-in, and the status fields are documented.
       Verify: `make lint docs`
-- [ ] **T11 · Phase 2 pipeline tests and e2e extension (phase 2)**
+- [x] **T11 · Phase 2 pipeline tests and e2e extension (phase 2)**
       Blocked by: T4, T8, T9
       Owns: `pkg/modelmanager/forger_pipeline_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
       Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync to node-b, the authorizer matrix, the mount decision, and the export against the registry double including one dropped response; Leg A Part 2 uses a stub runner that writes both outputs and asserts two artifacts, the status reference, and unchanged canary and rollback behavior.
@@ -544,10 +544,12 @@ threshold. Every new function and every new validation branch has a named test.
 
 #### e2e tests
 
-- `case-38.sh` Leg A Part 2 (Kind, CPU mock device manager, `runnerMode: Mock` plus the stub
-  runners): exit `1` records `Skipped`, exit `2` sets `RunnerMisconfigured` and stops creating
-  sandboxes until the spec changes, the state-writing stub yields two artifacts and the status
-  reference, and canary and rollback are unchanged.
+- `case-38.sh` Leg A Part 2 (Kind, CPU mock device manager, the stub runners): exit `1`
+  records `Skipped` and exit `2` sets `RunnerMisconfigured` and stops creating sandboxes until the
+  spec changes, on the default mock image. The state-writing stub needs `runnerMode: External`,
+  whose verifier runs the engine image's `forge_verifier` and needs torch, so that leg runs only
+  when `E2E_C38_STUB_IMAGE` names a python-and-torch image and records SKIP otherwise; it yields
+  two artifacts, the status reference, and unchanged canary and rollback.
 - `case-38.sh` Leg B (live GPU): the forgevo CUDA image with the F3 inputs, the ConfigMap and
   environment assertions, and the registry export when the cluster runs a local registry;
   skips as today when its inputs are absent.
