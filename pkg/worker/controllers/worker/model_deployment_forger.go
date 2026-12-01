@@ -82,6 +82,14 @@ type forgerPromotionAttempt struct {
 	StartedAt    time.Time
 }
 
+// forgerGenerationNote holds the status clauses one forge generation collected before its terminal
+// record: the mount decision at launch and the ingest answers. They have no typed field on the
+// generation, so they are prefixed to its message when the record is written.
+type forgerGenerationNote struct {
+	Generation int64
+	Clauses    []string
+}
+
 // ModelDeploymentForgerReconciler automates closed-loop short-window sentinel probing,
 // Kueue-admitted single-GPU ForgeSandbox synthesis and independent verification,
 // NodeModelStore publication, readiness-gated canary promotion, automatic rollback,
@@ -109,6 +117,7 @@ type ModelDeploymentForgerReconciler struct {
 	mu         sync.Mutex
 	probes     map[string]forgerProbeAttempt
 	promotions map[string]forgerPromotionAttempt
+	notes      map[string]forgerGenerationNote
 	defaultIC  ModelDeploymentForgerIngester
 }
 
@@ -488,6 +497,10 @@ func (r *ModelDeploymentForgerReconciler) cleanupRoleSandboxObjects(
 	}
 }
 
+// cleanupAllForgerSandboxes deletes every sandbox of a forger on a user-initiated abort: suspend,
+// a replaced target, a switch to ObserveOnly, or deletion. The campaign state is not ingested on
+// these paths. They record no generation outcome, so the resume reuses the generation number, and
+// a state artifact ingested here would collide with the next run of that number.
 func (r *ModelDeploymentForgerReconciler) cleanupAllForgerSandboxes(
 	ctx context.Context, mdf *workercore.ModelDeploymentForger,
 ) {
@@ -775,6 +788,64 @@ func (r *ModelDeploymentForgerReconciler) forgetPromotion(forgerUID types.UID, r
 	delete(r.promotions, forgerRoleStateKey(forgerUID, roleName))
 }
 
+// rememberGenerationClause adds one clause to a generation's note. A clause already present is
+// left alone, so a fact recorded twice reads once.
+func (r *ModelDeploymentForgerReconciler) rememberGenerationClause(
+	forgerUID types.UID, roleName string, generation int64, clause string,
+) {
+	if clause == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notes == nil {
+		r.notes = make(map[string]forgerGenerationNote)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		note = forgerGenerationNote{Generation: generation}
+	}
+	if !slices.Contains(note.Clauses, clause) {
+		note.Clauses = append(note.Clauses, clause)
+	}
+	r.notes[key] = note
+}
+
+// generationHasClause reports whether the generation's note carries a clause with the prefix.
+func (r *ModelDeploymentForgerReconciler) generationHasClause(
+	forgerUID types.UID, roleName string, generation int64, prefix string,
+) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	note, ok := r.notes[forgerRoleStateKey(forgerUID, roleName)]
+	if !ok || note.Generation != generation {
+		return false
+	}
+	for _, c := range note.Clauses {
+		if strings.HasPrefix(c, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// takeGenerationClauses returns the generation's clauses in the order they were recorded and
+// forgets them: the terminal record that reads them is written once.
+func (r *ModelDeploymentForgerReconciler) takeGenerationClauses(
+	forgerUID types.UID, roleName string, generation int64,
+) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		return nil
+	}
+	delete(r.notes, key)
+	return note.Clauses
+}
+
 func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID) {
 	prefix := string(forgerUID) + "/"
 	r.mu.Lock()
@@ -787,6 +858,11 @@ func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID)
 	for k := range r.promotions {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.promotions, k)
+		}
+	}
+	for k := range r.notes {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.notes, k)
 		}
 	}
 }

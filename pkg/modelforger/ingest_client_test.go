@@ -255,3 +255,88 @@ func TestIngestClient_ValidationMissingTokenAndRedirectRefusal(t *testing.T) {
 	require.Contains(t, (&IngestError{StatusCode: 500, Reason: "Internal"}).Error(), "Internal")
 	require.Contains(t, (&IngestError{StatusCode: 500}).Error(), "500")
 }
+
+func TestIngestClient_KindAndDigestRules(t *testing.T) {
+	t.Parallel()
+
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("tok-1"), 0o600))
+	manifestDigest := "sha256:" + strings.Repeat("a", 64)
+	dispatchDigest := "sha256:" + strings.Repeat("b", 64)
+
+	cases := []struct {
+		name        string
+		req         modelstore.IngestTreeRequest
+		resp        modelstore.IngestTreeResponse
+		wantErrText string
+		wantProfile string
+	}{
+		{
+			name: "forgeState accepts an empty dispatch digest and passes the profile echo through",
+			req:  modelstore.IngestTreeRequest{Kind: modelstore.IngestKindForgeState, RegistryExportProfile: "team"},
+			resp: modelstore.IngestTreeResponse{
+				RegistryExportProfile: "team", ManifestDigest: manifestDigest,
+			},
+			wantProfile: "team",
+		},
+		{
+			name: "forgeState carrying kernel keys is refused",
+			req:  modelstore.IngestTreeRequest{Kind: modelstore.IngestKindForgeState},
+			resp: modelstore.IngestTreeResponse{
+				ManifestDigest: manifestDigest, KernelKeys: []string{"rmsnorm"},
+			},
+			wantErrText: "kernelKeys",
+		},
+		{
+			name: "an omitted kind is a kernel tree and needs both digests",
+			req:  modelstore.IngestTreeRequest{RegistryExportProfile: "team"},
+			resp: modelstore.IngestTreeResponse{
+				ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+			},
+		},
+		{
+			name:        "a kernel tree without a dispatch digest is refused",
+			req:         modelstore.IngestTreeRequest{Kind: modelstore.IngestKindKernel},
+			resp:        modelstore.IngestTreeResponse{ManifestDigest: manifestDigest},
+			wantErrText: "dispatchManifestDigest",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var seenReq modelstore.IngestTreeRequest
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&seenReq))
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tc.resp)
+			}))
+			defer srv.Close()
+
+			// Verification stays on: the client trusts the server's own certificate as its CA.
+			caPath := filepath.Join(t.TempDir(), "ca.crt")
+			certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+			require.NoError(t, os.WriteFile(caPath, certPEM, 0o600))
+			client, err := NewIngestClient(WithIngestTokenFile(tokenPath), WithIngestCAFile(caPath))
+			require.NoError(t, err)
+
+			req := tc.req
+			req.Namespace, req.ForgerName, req.PodName, req.PodUID = "team-a", "qwen-forger", "sb-1", "uid-1"
+			host, port := hostPortFromServer(t, srv)
+			resp, err := client.IngestTree(context.Background(), host, port, req)
+
+			require.Equal(t, tc.req.Kind, seenReq.Kind, "the request's kind travels as the caller set it")
+			require.Equal(t, tc.req.RegistryExportProfile, seenReq.RegistryExportProfile)
+			if tc.wantErrText != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.wantErrText)
+				require.Nil(t, resp, "a refused answer records no digest")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, manifestDigest, resp.ManifestDigest)
+			require.Equal(t, tc.wantProfile, resp.RegistryExportProfile)
+		})
+	}
+}

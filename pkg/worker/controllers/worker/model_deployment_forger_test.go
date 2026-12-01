@@ -179,6 +179,7 @@ func newForgerTestFakeClient(objs ...ctrlcli.Object) ctrlcli.Client {
 			&workercore.ModelDeploymentForger{},
 			&workercore.ModelDeploymentScaler{},
 			&workercore.ModelKernelArtifact{},
+			&workercore.ModelDeploymentForgerStateArtifact{},
 			&workercore.ModelPrefetch{},
 			&workercore.NodeModelStore{},
 			&core.Pod{},
@@ -7216,4 +7217,1378 @@ func TestModelDeploymentForgerReconcileUsesLiveAPIReaderForFreshSandbox(t *testi
 	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
 	require.NotNil(t, rs.ActiveSandbox)
 	assert.Equal(t, sandboxName, rs.ActiveSandbox.PodName)
+}
+
+// forgeStateSandbox is a Shadow-mode forger with the state output on and a sandbox in flight on
+// node-0 whose verifier fails. A test mutates the fixture to choose the branch under test.
+type forgeStateSandbox struct {
+	md  *workercore.ModelDeployment
+	mdf *workercore.ModelDeploymentForger
+	cm  *core.ConfigMap
+	pod *core.Pod
+}
+
+var forgerTestStateDigest = "sha256:" + strings.Repeat("e", 64)
+
+func newForgeStateSandbox(t *testing.T, mutate func(*forgeStateSandbox)) *forgeStateSandbox {
+	t.Helper()
+	started := meta.NewTime(time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC).Add(-30 * time.Second))
+	fx := &forgeStateSandbox{md: newForgerTestDeployment()}
+	fx.mdf = newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Mode = workercore.ModelDeploymentForgerModeShadow
+		f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+	})
+	cm, _, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
+		Forger:     fx.mdf,
+		Name:       "qwen-decode-forger-decode-gen-1-input",
+		RoleName:   "decode",
+		Generation: 1,
+		Request: modelforger.ForgeRequest{
+			SchemaVersion:    modelforger.ForgeRequestSchemaVersion,
+			Engine:           "vLLM",
+			EngineVersion:    "0.19.0",
+			Manufacturer:     nodefeature.ManufacturerNVIDIA,
+			Architecture:     "sm_90a",
+			TargetKernelKeys: []string{buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)},
+			MinSpeedupRatio:  1.05,
+			Atol:             1e-2,
+			Rtol:             1e-2,
+		},
+	})
+	require.NoError(t, err)
+	fx.cm = cm
+	fx.pod = &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: "team-a",
+			Name:      "qwen-decode-forger-decode-gen-1-sandbox",
+			UID:       "sb-state-uid",
+		},
+		Spec: core.PodSpec{NodeName: "node-0"},
+		Status: core.PodStatus{
+			Phase: core.PodRunning,
+			InitContainerStatuses: []core.ContainerStatus{
+				{Name: modelforger.RunnerContainerName, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}}},
+				{Name: modelforger.VerifierContainerName, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 2, Message: "atol exceeded"}}},
+			},
+		},
+	}
+	fx.mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+		Name:             "decode",
+		Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+		ActiveGeneration: 1,
+		ActiveSandbox: &workercore.ModelDeploymentForgerSandboxStatus{
+			PodName:       fx.pod.Name,
+			PodUID:        string(fx.pod.UID),
+			NodeName:      "node-0",
+			ConfigMapName: cm.Name,
+			StartedAt:     &started,
+		},
+	}}
+	if mutate != nil {
+		mutate(fx)
+	}
+	return fx
+}
+
+func (fx *forgeStateSandbox) setRunner(exitCode int32) {
+	fx.pod.Status.InitContainerStatuses[0].State = core.ContainerState{
+		Terminated: &core.ContainerStateTerminated{ExitCode: exitCode, Message: "runner reason"},
+	}
+}
+
+func (fx *forgeStateSandbox) setVerifierRunning() {
+	fx.pod.Status.InitContainerStatuses[1].State = core.ContainerState{Running: &core.ContainerStateRunning{}}
+}
+
+// recordingIngestClient answers each ingest by request kind and logs every request it receives.
+type recordingIngestClient struct {
+	mu       sync.Mutex
+	requests []modelstore.IngestTreeRequest
+	answers  map[string]func(modelstore.IngestTreeRequest) (*modelstore.IngestTreeResponse, error)
+}
+
+func (c *recordingIngestClient) IngestTree(
+	_ context.Context, _ string, _ int, req modelstore.IngestTreeRequest,
+) (*modelstore.IngestTreeResponse, error) {
+	c.mu.Lock()
+	c.requests = append(c.requests, req)
+	answer := c.answers[req.Kind]
+	c.mu.Unlock()
+	if answer == nil {
+		return nil, errors.New("no answer for kind " + req.Kind)
+	}
+	return answer(req)
+}
+
+func (c *recordingIngestClient) answer(
+	kind string, resp *modelstore.IngestTreeResponse, err error,
+) {
+	if c.answers == nil {
+		c.answers = make(map[string]func(modelstore.IngestTreeRequest) (*modelstore.IngestTreeResponse, error))
+	}
+	c.answers[kind] = func(modelstore.IngestTreeRequest) (*modelstore.IngestTreeResponse, error) { return resp, err }
+}
+
+func (c *recordingIngestClient) callsOf(kind string) []modelstore.IngestTreeRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []modelstore.IngestTreeRequest
+	for i := range c.requests {
+		if c.requests[i].Kind == kind {
+			out = append(out, c.requests[i])
+		}
+	}
+	return out
+}
+
+func forgeStateAnswer(digest, profile string) *modelstore.IngestTreeResponse {
+	return &modelstore.IngestTreeResponse{
+		RegistryExportProfile: profile,
+		ManifestDigest:        digest,
+		SizeBytes:             4096,
+		FileCount:             3,
+		SeedNode:              "node-0",
+	}
+}
+
+func kernelAnswer(dispatchDigest string) *modelstore.IngestTreeResponse {
+	return &modelstore.IngestTreeResponse{
+		ManifestDigest:         "sha256:" + strings.Repeat("b", 64),
+		DispatchManifestDigest: dispatchDigest,
+		SizeBytes:              8192,
+		FileCount:              4,
+		SeedNode:               "node-0",
+	}
+}
+
+func newForgeStateReconciler(
+	cli ctrlcli.Client, ingester *recordingIngestClient, now time.Time,
+) *ModelDeploymentForgerReconciler {
+	return &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      ctrlrecord.NewFakeRecorder(64),
+		Now:           func() time.Time { return now },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		IngestClient:  ingester,
+		ResolveSeedEndpoint: func(context.Context, string) (string, int, error) {
+			return "10.0.0.1", modelstore.DefaultPluginSecurePort, nil
+		},
+	}
+}
+
+func drainFakeEvents(rec ctrlrecord.EventRecorder) []string {
+	fake, ok := rec.(*ctrlrecord.FakeRecorder)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for {
+		select {
+		case e := <-fake.Events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+func listStateArtifacts(t *testing.T, cli ctrlcli.Client, namespace string) []workercore.ModelDeploymentForgerStateArtifact {
+	t.Helper()
+	list := new(workercore.ModelDeploymentForgerStateArtifactList)
+	require.NoError(t, cli.List(context.Background(), list, ctrlcli.InNamespace(namespace)))
+	return list.Items
+}
+
+func TestModelDeploymentForger_ForgeStateIngestBeforeCleanup(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name          string
+		mutate        func(*forgeStateSandbox)
+		podPresent    bool
+		wantIngest    bool
+		wantPublished bool
+		wantSkipped   string
+		wantOutcome   workercore.ModelDeploymentForgerGenerationOutcome
+		wantReason    string
+	}{
+		{
+			name:        "Pod vanished skips the state",
+			podPresent:  false,
+			wantSkipped: "SandboxLost",
+			wantOutcome: workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:  "SandboxLost",
+		},
+		{
+			name: "Pod UID replaced skips the state",
+			mutate: func(fx *forgeStateSandbox) {
+				fx.pod.UID = "another-uid"
+			},
+			podPresent:  true,
+			wantSkipped: "SandboxUIDMismatch",
+			wantOutcome: workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:  "SandboxUIDMismatch",
+		},
+		{
+			name: "deadline passed after the runner terminated ingests first, then times out",
+			mutate: func(fx *forgeStateSandbox) {
+				fx.setVerifierRunning()
+				fx.mdf.Spec.Sandbox.ActiveDeadlineSeconds = 60
+				started := meta.NewTime(now.Add(-2 * time.Minute))
+				fx.mdf.Status.Roles[0].ActiveSandbox.StartedAt = &started
+			},
+			podPresent:    true,
+			wantIngest:    true,
+			wantPublished: true,
+			wantOutcome:   workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:    "SandboxTimeout",
+		},
+		{
+			name:          "runner exit 1 publishes the state before the skip",
+			mutate:        func(fx *forgeStateSandbox) { fx.setRunner(1) },
+			podPresent:    true,
+			wantIngest:    true,
+			wantPublished: true,
+			wantOutcome:   workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+			wantReason:    forgerReasonRunnerNoKernel,
+		},
+		{
+			name:          "runner exit 2 publishes the state before the misconfigured pause",
+			mutate:        func(fx *forgeStateSandbox) { fx.setRunner(2) },
+			podPresent:    true,
+			wantIngest:    true,
+			wantPublished: true,
+			wantOutcome:   workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:    "RunnerFailed",
+		},
+		{
+			name:          "verifier failure publishes the state and keeps the verdict",
+			podPresent:    true,
+			wantIngest:    true,
+			wantPublished: true,
+			wantOutcome:   workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:    "VerificationFailed",
+		},
+		{
+			name: "Pod failed before the runner terminated skips the state",
+			mutate: func(fx *forgeStateSandbox) {
+				fx.pod.Status.Phase = core.PodFailed
+				fx.pod.Status.Message = "ephemeral storage evicted"
+				fx.pod.Status.InitContainerStatuses = []core.ContainerStatus{
+					{Name: modelforger.RunnerContainerName, State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "PodInitializing"}}},
+				}
+			},
+			podPresent:  true,
+			wantSkipped: "SandboxFailed",
+			wantOutcome: workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:  "SandboxFailed",
+		},
+		{
+			name: "Pod failed after the runner terminated publishes the state first",
+			mutate: func(fx *forgeStateSandbox) {
+				fx.setVerifierRunning()
+				fx.pod.Status.Phase = core.PodFailed
+				fx.pod.Status.Message = "ephemeral storage evicted"
+			},
+			podPresent:    true,
+			wantIngest:    true,
+			wantPublished: true,
+			wantOutcome:   workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+			wantReason:    "SandboxFailed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newForgeStateSandbox(t, tc.mutate)
+			objs := []ctrlcli.Object{fx.md, fx.mdf, fx.cm}
+			if tc.podPresent {
+				objs = append(objs, fx.pod)
+			}
+			baseCli := newForgerTestFakeClient(objs...)
+			ing := &recordingIngestClient{}
+			ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+			ing.answer(modelstore.IngestKindKernel, kernelAnswer("sha256:"+strings.Repeat("d", 64)), nil)
+
+			var stateCallsAtPodDelete atomic.Int32
+			cli := interceptor.NewClient(baseCli.(ctrlcli.WithWatch), interceptor.Funcs{
+				Delete: func(ctx context.Context, c ctrlcli.WithWatch, obj ctrlcli.Object, opts ...ctrlcli.DeleteOption) error {
+					if pod, ok := obj.(*core.Pod); ok && pod.Name == fx.pod.Name {
+						stateCallsAtPodDelete.Store(int32(len(ing.callsOf(modelstore.IngestKindForgeState))))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+
+			r := newForgeStateReconciler(cli, ing, now)
+			req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+			_, err := r.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+
+			var got workercore.ModelDeploymentForger
+			require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &got))
+			rs := findForgerRoleStatus(&got, "decode")
+			require.NotNil(t, rs)
+			assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+			assert.Nil(t, rs.ActiveSandbox)
+			require.Len(t, rs.Generations, 1)
+			gen := rs.Generations[0]
+			assert.Equal(t, tc.wantOutcome, gen.Outcome)
+			assert.Equal(t, tc.wantReason, gen.Reason, "the kernel verdict is unchanged by the state ingest")
+			assert.True(t, kerrors.IsNotFound(cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{})),
+				"the sandbox Pod is released once the state outcome is on record")
+
+			stateCalls := ing.callsOf(modelstore.IngestKindForgeState)
+			artifacts := listStateArtifacts(t, cli, "team-a")
+			events := drainFakeEvents(r.Recorder)
+			switch {
+			case tc.wantPublished:
+				require.Len(t, stateCalls, 1)
+				assert.Equal(t, int32(1), stateCallsAtPodDelete.Load(), "the state ingest must precede the Pod delete")
+				sent := stateCalls[0]
+				assert.Equal(t, "team-a", sent.Namespace)
+				assert.Equal(t, fx.mdf.Name, sent.ForgerName)
+				assert.Equal(t, string(fx.mdf.UID), sent.ForgerUID)
+				assert.Equal(t, fx.pod.Name, sent.PodName)
+				assert.Equal(t, "sb-state-uid", sent.PodUID, "the Pod UID is the one model-manager verifies")
+				assert.Equal(t, modelstore.IngestKindForgeState, sent.Kind)
+				assert.Empty(t, sent.RegistryExportProfile)
+				require.Len(t, artifacts, 1)
+				require.NotNil(t, rs.ForgeStateRef)
+				assert.Equal(t, artifacts[0].Name, rs.ForgeStateRef.Name)
+				assert.Equal(t, forgerTestStateDigest, rs.ForgeStateRef.Digest)
+				assert.Equal(t, int64(1), rs.ForgeStateRef.Generation)
+				wantPrefix := "[forgeState=ForgeStatePublished artifact=" + artifacts[0].Name + "] "
+				assert.True(t, strings.HasPrefix(gen.Message, wantPrefix), "generation message %q", gen.Message)
+				assert.Contains(t, strings.Join(events, "\n"), "ForgeStatePublished")
+			case tc.wantSkipped != "":
+				assert.Empty(t, stateCalls)
+				assert.Empty(t, artifacts)
+				assert.Nil(t, rs.ForgeStateRef)
+				wantPrefix := "[forgeState=ForgeStateSkipped reason=" + tc.wantSkipped + "] "
+				assert.True(t, strings.HasPrefix(gen.Message, wantPrefix), "generation message %q", gen.Message)
+				assert.Contains(t, strings.Join(events, "\n"), "ForgeStateSkipped")
+			default:
+				t.Fatalf("the case must expect a published or a skipped state")
+			}
+			assert.Empty(t, ing.callsOf(modelstore.IngestKindKernel), "a failing generation never reaches the kernel ingest")
+		})
+	}
+}
+
+func TestModelDeploymentForger_ForgeStateResumeAfterRestartIngestsOnce(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	fx := newForgeStateSandbox(t, func(fx *forgeStateSandbox) {
+		fx.pod.Status.InitContainerStatuses[1].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}}
+	})
+	cli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+	ing := &recordingIngestClient{}
+	ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+	// The kernel ingest fails on the first pass, which stands in for a crash before it ran.
+	ing.answer(modelstore.IngestKindKernel, nil, &modelforger.IngestError{
+		StatusCode: http.StatusServiceUnavailable,
+		Reason:     "NotReady",
+		Err:        modelforger.ErrIngestServerError,
+	})
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+
+	r1 := newForgeStateReconciler(cli, ing, now)
+	_, err := r1.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	var after1 workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &after1))
+	rs1 := findForgerRoleStatus(&after1, "decode")
+	require.NotNil(t, rs1)
+	require.NotNil(t, rs1.ForgeStateRef, "the reference is on disk before the kernel ingest")
+	assert.Equal(t, forgerTestStateDigest, rs1.ForgeStateRef.Digest)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhasePublishing, rs1.Phase)
+	require.NotNil(t, rs1.ActiveSandbox, "the sandbox stays until the kernel ingest is tried")
+	require.Len(t, listStateArtifacts(t, cli, "team-a"), 1)
+	assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1)
+	assert.Contains(t, strings.Join(drainFakeEvents(r1.Recorder), "\n"), "ForgeStatePublished")
+
+	// The worker restarts: a fresh reconciler with no memory of the first pass resumes from status.
+	ing.answer(modelstore.IngestKindKernel, kernelAnswer("sha256:"+strings.Repeat("d", 64)), nil)
+	r2 := newForgeStateReconciler(cli, ing, now.Add(5*time.Second))
+	_, err = r2.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	var after2 workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &after2))
+	rs2 := findForgerRoleStatus(&after2, "decode")
+	require.NotNil(t, rs2)
+	assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1, "the resume must not ingest the state again")
+	assert.Len(t, ing.callsOf(modelstore.IngestKindKernel), 2)
+	assert.Len(t, listStateArtifacts(t, cli, "team-a"), 1, "the resume must not create a second artifact")
+	assert.Equal(t, rs1.ForgeStateRef, rs2.ForgeStateRef)
+	var mka workercore.ModelKernelArtifact
+	assert.NoError(t, cli.Get(context.Background(),
+		ctrlcli.ObjectKey{Namespace: "team-a", Name: "qwen-decode-forger-decode-gen-1"}, &mka),
+		"the kernel ingest proceeds after the resume")
+	assert.NotContains(t, strings.Join(drainFakeEvents(r2.Recorder), "\n"), "ForgeStatePublished",
+		"the published Event is not repeated on resume")
+}
+
+func TestForgerStateArtifactNames(t *testing.T) {
+	assert.Equal(t, "qwen-decode-state-gen-3", forgerStateArtifactName("qwen", "decode", 3))
+	assert.Equal(t, "qwen-decode-gen-3", forgerArtifactName("qwen", "decode", 3))
+
+	gen, ok := parseForgerStateArtifactGeneration("qwen", "decode", "qwen-decode-state-gen-3")
+	require.True(t, ok)
+	assert.Equal(t, int64(3), gen)
+	_, ok = parseForgerStateArtifactGeneration("qwen", "decode", "qwen-decode-gen-3")
+	assert.False(t, ok, "a kernel artifact name is not a state artifact name")
+	_, ok = parseForgerArtifactGeneration("qwen", "decode", "qwen-decode-state-gen-3")
+	assert.False(t, ok, "a state artifact name is not a kernel artifact name")
+
+	long := strings.Repeat("f", 200) + "-" + strings.Repeat("r", 60)
+	name := forgerStateArtifactName(long, strings.Repeat("x", 60), 12)
+	assert.LessOrEqual(t, len(name), 253)
+	gen, ok = parseForgerStateArtifactGeneration(long, strings.Repeat("x", 60), name)
+	require.True(t, ok)
+	assert.Equal(t, int64(12), gen)
+}
+
+func TestModelDeploymentForger_NextGenerationCountsStateArtifacts(t *testing.T) {
+	mdf := newTestModelDeploymentForger()
+	cli := newForgerTestFakeClient(
+		mdf,
+		newNodeStoreStateArtifact("qwen-decode-forger-decode-gen-4", mdf, 4),
+		newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-6", mdf, 6),
+		newNodeStoreStateArtifact("qwen-decode-forger-prefill-state-gen-9", mdf, 9),
+	)
+	r := &ModelDeploymentForgerReconciler{Client: cli, APIReader: cli}
+	gen, err := r.nextGenerationNumber(context.Background(), mdf, "decode", &workercore.ModelDeploymentForgerRoleStatus{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), gen, "a generation whose kernel failed verification still consumes its number")
+}
+
+func newNodeStoreStateArtifact(name string, mdf *workercore.ModelDeploymentForger, generation int64) *workercore.ModelDeploymentForgerStateArtifact {
+	role := "decode"
+	if strings.Contains(name, "-prefill-") {
+		role = "prefill"
+	}
+	return &workercore.ModelDeploymentForgerStateArtifact{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace:       mdf.Namespace,
+			Name:            name,
+			Generation:      1,
+			Labels:          forgerArtifactLabels(mdf.Name, role, generation),
+			OwnerReferences: []meta.OwnerReference{forgerControllerOwnerReference(mdf)},
+		},
+		Spec: workercore.ModelDeploymentForgerStateArtifactSpec{
+			Source: workercore.ModelDeploymentForgerStateArtifactSource{
+				NodeStore: &workercore.ModelDeploymentForgerStateArtifactNodeStoreSource{
+					ManifestDigest: "sha256:" + strings.Repeat("e", 64),
+					SeedNode:       "node-0",
+				},
+			},
+			ForgerRef: workercore.ModelDeploymentForgerStateArtifactForgerReference{
+				Name: mdf.Name,
+				UID:  string(mdf.UID),
+			},
+			Role:       role,
+			Generation: generation,
+			Compatibility: workercore.ModelDeploymentForgerStateArtifactCompatibility{
+				Engine: "vLLM", EngineVersion: "0.19.0", Manufacturer: "nvidia", Architecture: "sm_90a",
+			},
+		},
+	}
+}
+
+func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	stateDigest := forgerTestStateDigest
+
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+	})
+	artifact := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", mdf, 1)
+	artifact.UID = "sa-uid-1"
+	ModelDeploymentForgerStateArtifactConditionResolved.True(artifact,
+		workercore.ModelDeploymentForgerStateArtifactReasonResolved, "ready")
+	artifact.Status.Resolved = &workercore.ModelArtifactResolved{
+		ManifestDigest: stateDigest, ResolvedTime: meta.NewTime(now), LastValidatedTime: ptr.To(meta.NewTime(now)),
+	}
+
+	// The sandbox's nodeSelector is the hardware's selector, taken from the pool node's labels.
+	hw := modelkernelkey.ExtractNodeHardwareFromNode(newForgerTestNode("node-0"))[0]
+	outsideNode := &core.Node{ObjectMeta: meta.ObjectMeta{
+		Name: "cpu-node", Labels: map[string]string{"kubernetes.io/hostname": "cpu-node"},
+	}}
+	store := func(node string, peerSync bool, ready ...bool) *workercore.NodeModelStore {
+		nms := &workercore.NodeModelStore{
+			ObjectMeta: meta.ObjectMeta{Name: node},
+			Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(peerSync)},
+		}
+		if len(ready) > 0 && ready[0] {
+			nms.Status.Models = []workercore.NodeModelStoreModel{{
+				Digest: stateDigest, State: workercore.NodeModelStoreModelStateReady,
+				Source: workercore.NodeModelStoreModelSourceForge,
+			}}
+		}
+		return nms
+	}
+	newPod := func() *core.Pod {
+		return &core.Pod{Spec: core.PodSpec{
+			InitContainers: []core.Container{{Name: modelforger.RunnerContainerName}, {Name: modelforger.VerifierContainerName}},
+			Containers:     []core.Container{{Name: modelforger.HoldContainerName}},
+		}}
+	}
+	ref := &workercore.ModelDeploymentForgerStateRef{Name: artifact.Name, Digest: stateDigest, Generation: 1}
+
+	cases := []struct {
+		name        string
+		stateOutput bool
+		ref         *workercore.ModelDeploymentForgerStateRef
+		objects     []ctrlcli.Object
+		wantClause  string
+		wantMount   bool
+	}{
+		{
+			name:        "state output off still mounts a served reference",
+			stateOutput: false,
+			ref:         ref,
+			wantMount:   true,
+			objects:     []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
+		},
+		{
+			name:        "no reference is a cold start with the state output off too",
+			stateOutput: false,
+			objects:     []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
+			wantClause:  "[forgeState=ColdStart]",
+		},
+		{
+			name:        "no reference is a cold start",
+			stateOutput: true,
+			objects:     []ctrlcli.Object{newForgerTestNode("node-0"), store("node-0", false)},
+			wantClause:  "[forgeState=ColdStart]",
+		},
+		{
+			name:        "a missing artifact withholds the mount",
+			stateOutput: true,
+			ref:         ref,
+			objects:     []ctrlcli.Object{newForgerTestNode("node-0"), store("node-0", false, true)},
+			wantClause:  "[forgeState=ForgeStateUnavailable reason=ArtifactNotFound]",
+		},
+		{
+			name:        "an unresolved artifact withholds the mount",
+			stateOutput: true, ref: ref,
+			objects: []ctrlcli.Object{
+				func() *workercore.ModelDeploymentForgerStateArtifact {
+					a := newNodeStoreStateArtifact(artifact.Name, mdf, 1)
+					a.UID = artifact.UID
+					return a
+				}(),
+				newForgerTestNode("node-0"), store("node-0", false, true),
+			},
+			wantClause: "[forgeState=ForgeStateUnavailable reason=ArtifactNotResolved]",
+		},
+		{
+			name:        "a one-node pool serving the digest mounts with Peer Sync off",
+			stateOutput: true, ref: ref, wantMount: true,
+			objects: []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
+		},
+		{
+			name:        "a second pool node without the digest and Peer Sync off withholds",
+			stateOutput: true, ref: ref,
+			objects:    []ctrlcli.Object{artifact, newForgerTestNode("node-0"), newForgerTestNode("node-1"), store("node-0", false, true), store("node-1", false)},
+			wantClause: "[forgeState=ForgeStateUnavailable reason=PeerSyncDisabled node=node-1]",
+		},
+		{
+			name:        "a second pool node with Peer Sync on mounts",
+			stateOutput: true, ref: ref, wantMount: true,
+			objects: []ctrlcli.Object{artifact, newForgerTestNode("node-0"), newForgerTestNode("node-1"), store("node-0", false, true), store("node-1", true)},
+		},
+		{
+			name:        "a pool node without a NodeModelStore withholds",
+			stateOutput: true, ref: ref,
+			objects:    []ctrlcli.Object{artifact, newForgerTestNode("node-0"), newForgerTestNode("node-1"), store("node-0", false, true)},
+			wantClause: "[forgeState=ForgeStateUnavailable reason=NoNodeModelStore node=node-1]",
+		},
+		{
+			name:        "a node outside the pool does not withhold",
+			stateOutput: true, ref: ref, wantMount: true,
+			objects: []ctrlcli.Object{artifact, newForgerTestNode("node-0"), outsideNode, store("node-0", false, true)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := mdf.DeepCopy()
+			if !tc.stateOutput {
+				f.Spec.Sandbox.StateOutput.Enabled = false
+			}
+			cli := newForgerTestFakeClient(append([]ctrlcli.Object{f}, tc.objects...)...)
+			r := newForgeStateReconciler(cli, &recordingIngestClient{}, now)
+			rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode", ActiveGeneration: 2, ForgeStateRef: tc.ref}
+			pod := newPod()
+
+			clause := r.applyForgeStateMount(context.Background(), f, rs, pod, hw)
+			assert.Equal(t, tc.wantClause, clause)
+
+			var previous []core.Volume
+			for i := range pod.Spec.Volumes {
+				if pod.Spec.Volumes[i].Name == forgerPreviousStateVolumeName {
+					previous = append(previous, pod.Spec.Volumes[i])
+				}
+			}
+			if !tc.wantMount {
+				assert.Empty(t, previous)
+				for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+					assert.NotContains(t, c.VolumeMounts, core.VolumeMount{Name: forgerPreviousStateVolumeName})
+				}
+				return
+			}
+			require.Len(t, previous, 1)
+			csi := previous[0].CSI
+			require.NotNil(t, csi)
+			assert.Equal(t, modelstore.DriverName, csi.Driver)
+			require.NotNil(t, csi.ReadOnly)
+			assert.True(t, *csi.ReadOnly)
+			assert.Equal(t, map[string]string{
+				modelstore.VolumeAttrArtifactKind:   modelstore.ArtifactKindForgeState,
+				modelstore.VolumeAttrArtifact:       artifact.Name,
+				modelstore.VolumeAttrArtifactUID:    string(artifact.UID),
+				modelstore.VolumeAttrManifestDigest: stateDigest,
+			}, csi.VolumeAttributes)
+			wantMount := core.VolumeMount{
+				Name: forgerPreviousStateVolumeName, MountPath: forgerPreviousStateMountPath, ReadOnly: true,
+			}
+			assert.Contains(t, pod.Spec.InitContainers[0].VolumeMounts, wantMount, "the runner reads the previous state")
+			assert.NotContains(t, pod.Spec.InitContainers[1].VolumeMounts, wantMount, "the verifier never sees it")
+			assert.NotContains(t, pod.Spec.Containers[0].VolumeMounts, wantMount, "the hold container never sees it")
+			assert.NotEqual(t, modelforger.StateMountPath, forgerPreviousStateMountPath,
+				"the previous state is not the runner's writable state output")
+		})
+	}
+}
+
+func TestModelDeploymentForger_ForgeStatePins(t *testing.T) {
+	now := time.Date(2026, 11, 27, 15, 0, 0, 0, time.UTC)
+	mdf := newTestModelDeploymentForger()
+	referenced := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-2", mdf, 2)
+	referenced.Spec.Source.NodeStore.ManifestDigest = "sha256:" + strings.Repeat("f", 64)
+	unreferenced := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", mdf, 1)
+	referencedDigest := referenced.Spec.Source.NodeStore.ManifestDigest
+	mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+		Name: "decode",
+		ForgeStateRef: &workercore.ModelDeploymentForgerStateRef{
+			Name: referenced.Name, Digest: referencedDigest, Generation: 2,
+		},
+	}}
+	nms0 := &workercore.NodeModelStore{ObjectMeta: meta.ObjectMeta{Name: "node-0"}}
+	nms1 := &workercore.NodeModelStore{ObjectMeta: meta.ObjectMeta{Name: "node-1"}}
+	cli := newForgerTestFakeClient(mdf, referenced, unreferenced, nms0, nms1)
+	pf := &ModelPrefetchReconciler{Client: cli, Recorder: ctrlrecord.NewFakeRecorder(32), Now: func() time.Time { return now }}
+	ctx := context.Background()
+
+	require.NoError(t, pf.recomputePinned(ctx))
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(nms0), nms0))
+	assert.Equal(t, []string{referencedDigest}, nms0.Spec.Pinned,
+		"only the referenced state is pinned, on its seed node")
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(nms1), nms1))
+	assert.Empty(t, nms1.Spec.Pinned)
+
+	// A resolved artifact whose seed node lost the digest is not pinned; a ready copy restores it.
+	referenced.Status.Resolved = &workercore.ModelArtifactResolved{ManifestDigest: referencedDigest, ResolvedTime: meta.NewTime(now)}
+	require.NoError(t, cli.Status().Update(ctx, referenced))
+	require.NoError(t, pf.recomputePinned(ctx))
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(nms0), nms0))
+	assert.Empty(t, nms0.Spec.Pinned)
+
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(nms0), nms0))
+	nms0.Status.Models = []workercore.NodeModelStoreModel{{
+		Digest: referencedDigest, State: workercore.NodeModelStoreModelStateReady,
+		Source: workercore.NodeModelStoreModelSourceForge,
+	}}
+	require.NoError(t, cli.Status().Update(ctx, nms0))
+	require.NoError(t, pf.recomputePinned(ctx))
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(nms0), nms0))
+	assert.Equal(t, []string{referencedDigest}, nms0.Spec.Pinned)
+
+	// Dropping the reference lifts the pin at the next recompute.
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(mdf), mdf))
+	mdf.Status.Roles[0].ForgeStateRef = nil
+	require.NoError(t, cli.Status().Update(ctx, mdf))
+	require.NoError(t, pf.recomputePinned(ctx))
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(nms0), nms0))
+	assert.Empty(t, nms0.Spec.Pinned)
+}
+
+func TestModelDeploymentForger_ForgeStatePrune(t *testing.T) {
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Rollout.MaxRetainedGenerations = 2
+	})
+	md := newForgerTestDeployment()
+	kernel := func(gen int64) *workercore.ModelKernelArtifact {
+		return newNodeStoreKernelArtifact(
+			fmt.Sprintf("qwen-decode-forger-decode-gen-%d", gen), "team-a", strconv.FormatInt(gen, 10), strconv.FormatInt(gen, 10),
+			func(k *workercore.ModelKernelArtifact) {
+				k.Labels = forgerArtifactLabels(mdf.Name, "decode", gen)
+				k.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{
+					Name: mdf.Name, UID: string(mdf.UID),
+				}
+			},
+		)
+	}
+	state := func(gen int64) *workercore.ModelDeploymentForgerStateArtifact {
+		return newNodeStoreStateArtifact(fmt.Sprintf("qwen-decode-forger-decode-state-gen-%d", gen), mdf, gen)
+	}
+	refTo := func(sa *workercore.ModelDeploymentForgerStateArtifact) func(*workercore.ModelDeploymentForger) {
+		return func(f *workercore.ModelDeploymentForger) {
+			f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+				Name: "decode",
+				ForgeStateRef: &workercore.ModelDeploymentForgerStateRef{
+					Name: sa.Name, Digest: sa.Spec.Source.NodeStore.ManifestDigest, Generation: sa.Spec.Generation,
+				},
+			}}
+		}
+	}
+	remaining := func(t *testing.T, cli ctrlcli.Client) (kernels, states []string) {
+		t.Helper()
+		kl := new(workercore.ModelKernelArtifactList)
+		require.NoError(t, cli.List(context.Background(), kl, ctrlcli.InNamespace("team-a")))
+		for i := range kl.Items {
+			kernels = append(kernels, kl.Items[i].Name)
+		}
+		sl := new(workercore.ModelDeploymentForgerStateArtifactList)
+		require.NoError(t, cli.List(context.Background(), sl, ctrlcli.InNamespace("team-a")))
+		for i := range sl.Items {
+			states = append(states, sl.Items[i].Name)
+		}
+		slices.Sort(kernels)
+		slices.Sort(states)
+		return kernels, states
+	}
+
+	cases := []struct {
+		name        string
+		kernels     []int64
+		states      []int64
+		referenced  int64
+		wantKernels []string
+		wantStates  []string
+	}{
+		{
+			name:    "a state goes with its generation's kernel artifact unless referenced",
+			kernels: []int64{1, 2, 3}, states: []int64{1, 2, 3}, referenced: 3,
+			wantKernels: []string{"qwen-decode-forger-decode-gen-2", "qwen-decode-forger-decode-gen-3"},
+			wantStates:  []string{"qwen-decode-forger-decode-state-gen-2", "qwen-decode-forger-decode-state-gen-3"},
+		},
+		{
+			name:    "a failed-kernel generation keeps its state until newer ones supersede it",
+			kernels: []int64{2}, states: []int64{1, 2, 3},
+			wantKernels: []string{"qwen-decode-forger-decode-gen-2"},
+			wantStates:  []string{"qwen-decode-forger-decode-state-gen-2", "qwen-decode-forger-decode-state-gen-3"},
+		},
+		{
+			name:    "a state inside the retention window still goes when its generation's kernel is pruned",
+			kernels: []int64{1, 2, 3}, states: []int64{1, 2},
+			wantKernels: []string{"qwen-decode-forger-decode-gen-2", "qwen-decode-forger-decode-gen-3"},
+			wantStates:  []string{"qwen-decode-forger-decode-state-gen-2"},
+		},
+		{
+			name:    "state artifacts never change which kernels are pruned",
+			kernels: []int64{1, 2, 3}, states: []int64{1, 2, 3, 4, 5},
+			wantKernels: []string{"qwen-decode-forger-decode-gen-2", "qwen-decode-forger-decode-gen-3"},
+			wantStates:  []string{"qwen-decode-forger-decode-state-gen-4", "qwen-decode-forger-decode-state-gen-5"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := mdf.DeepCopy()
+			var objs []ctrlcli.Object
+			var referenced *workercore.ModelDeploymentForgerStateArtifact
+			for _, g := range tc.kernels {
+				objs = append(objs, kernel(g))
+			}
+			for _, g := range tc.states {
+				sa := state(g)
+				objs = append(objs, sa)
+				if g == tc.referenced {
+					referenced = sa
+				}
+			}
+			if referenced != nil {
+				refTo(referenced)(f)
+			}
+			otherRole := newNodeStoreStateArtifact("qwen-decode-forger-prefill-state-gen-1", f, 1)
+			otherForger := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-7", f, 7)
+			otherForger.Spec.ForgerRef.UID = "another-forger-uid"
+			cli := newForgerTestFakeClient(append([]ctrlcli.Object{f, md, otherRole, otherForger}, objs...)...)
+
+			r := &ModelDeploymentForgerReconciler{Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(32)}
+			require.NoError(t, r.pruneRetiredKernelArtifacts(context.Background(), f, md, "decode"))
+
+			kernels, states := remaining(t, cli)
+			assert.Equal(t, tc.wantKernels, kernels)
+			wantStates := append(slices.Clone(tc.wantStates), otherRole.Name, otherForger.Name)
+			slices.Sort(wantStates)
+			assert.Equal(t, wantStates, states, "another role's or forger's state is never pruned")
+		})
+	}
+}
+
+func TestModelDeploymentForger_StateArtifactCannotBindAsKernelArtifact(t *testing.T) {
+	mdf := newTestModelDeploymentForger()
+	sa := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", mdf, 1)
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: sa.Name}
+	})
+	cli := newForgerTestFakeClient(md, sa)
+	r := &ModelDeploymentReconciler{Client: cli, APIReader: cli}
+
+	kernels, err := r.resolveModelDeploymentKernels(context.Background(), md, nil)
+	require.NoError(t, err)
+	require.Contains(t, kernels.Roles, "decode")
+	role := kernels.Roles["decode"]
+	assert.True(t, role.Blocked, "the role is held while it names a state artifact as its kernel artifact")
+	assert.Equal(t, workercore.ModelDeploymentReasonKernelArtifactNotFound, role.Reason)
+	assert.Nil(t, role.Render, "nothing is rendered for a reference that is not a ModelKernelArtifact")
+
+	// The reference resolves against the typed resource, so a kernel artifact of the same name
+	// would bind; the state artifact never does.
+	assert.True(t, kerrors.IsNotFound(cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(sa), &workercore.ModelKernelArtifact{})))
+}
+
+func TestModelDeploymentForger_ForgeStateShadowPipeline(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	curNow := time.Date(2026, 11, 27, 20, 0, 0, 0, time.UTC)
+	stateDigest := forgerTestStateDigest
+	manifestDigest := "sha256:" + strings.Repeat("b", 64)
+	dispatchDigest := "sha256:" + strings.Repeat("c", 64)
+
+	node0 := newForgerTestNode("node-0")
+	nms0 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+		Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(false)},
+	}
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Mode = workercore.ModelDeploymentForgerModeShadow
+		f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+		f.Spec.Sandbox.RegistryExport = &workercore.ModelDeploymentForgerSandboxRegistryExport{Profile: "team"}
+	})
+	cli := newForgerTestFakeClient(node0, nms0, md, mdf)
+	ctx := context.Background()
+
+	mdRec := &ModelDeploymentReconciler{Client: cli, APIReader: cli}
+	_, err := mdRec.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(md)})
+	require.NoError(t, err)
+	var pods core.PodList
+	require.NoError(t, cli.List(ctx, &pods, ctrlcli.InNamespace(md.Namespace)))
+	require.Len(t, pods.Items, 1)
+	markServingPodReadyEligible(t, cli, pods.Items[0].DeepCopy(), "node-0", sentinel.Host, sentinel.Port)
+
+	// The model-manager double answers both kinds and reports the tree ready on the seed node's
+	// store before it answers, the way a publish does. Only the campaign state answer echoes the
+	// export profile, so the kernel answer records the export as unavailable.
+	var mmMu sync.Mutex
+	var seenKinds []string
+	mmTLS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ireq modelstore.IngestTreeRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&ireq))
+		mmMu.Lock()
+		seenKinds = append(seenKinds, ireq.Kind)
+		mmMu.Unlock()
+		assert.Equal(t, "team", ireq.RegistryExportProfile, "the profile id travels with every ingest")
+
+		digest := manifestDigest
+		answer := modelstore.IngestTreeResponse{
+			ManifestDigest: digest,
+			SizeBytes:      8192,
+			FileCount:      4,
+			SeedNode:       "node-0",
+		}
+		if ireq.Kind == modelstore.IngestKindForgeState {
+			// The state is ingested while the sandbox is still whole: the verifier is running.
+			var sb core.Pod
+			require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: ireq.Namespace, Name: ireq.PodName}, &sb))
+			assert.NotNil(t, sb.Status.InitContainerStatuses[1].State.Running, "the sandbox Pod outlives the state ingest")
+			digest = stateDigest
+			answer.ManifestDigest = digest
+			answer.RegistryExportProfile = "team"
+		} else {
+			answer.DispatchManifestDigest = dispatchDigest
+		}
+		store := &workercore.NodeModelStore{}
+		require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-0"}, store))
+		store.Status.Models = append(store.Status.Models, workercore.NodeModelStoreModel{
+			Digest: digest, State: workercore.NodeModelStoreModelStateReady, SizeBytes: 8192,
+			Source: workercore.NodeModelStoreModelSourceForge,
+		})
+		require.NoError(t, cli.Status().Update(ctx, store))
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(answer)
+	}))
+	defer mmTLS.Close()
+	mmHost, mmPortStr, err := net.SplitHostPort(strings.TrimPrefix(mmTLS.URL, "https://"))
+	require.NoError(t, err)
+	mmPort, err := strconv.Atoi(mmPortStr)
+	require.NoError(t, err)
+	tokenFile := filepath.Join(t.TempDir(), "ingest-token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("projected-ingest-jwt"), 0o600))
+	ingestCli, err := modelforger.NewIngestClient(
+		modelforger.WithIngestTokenFile(tokenFile),
+		modelforger.WithIngestInsecureSkipVerify(true),
+	)
+	require.NoError(t, err)
+
+	now := func() time.Time { return curNow }
+	recorder := ctrlrecord.NewFakeRecorder(64)
+	r := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      recorder,
+		Now:           now,
+		IngestClient:  ingestCli,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSeedEndpoint: func(context.Context, string) (string, int, error) {
+			return mmHost, mmPort, nil
+		},
+	}
+	mkaRec := &ModelKernelArtifactReconciler{Client: cli, Recorder: ctrlrecord.NewFakeRecorder(32), Now: now}
+	saRec := &ModelDeploymentForgerStateArtifactReconciler{Client: cli, Recorder: ctrlrecord.NewFakeRecorder(32), Now: now}
+	pfRec := &ModelPrefetchReconciler{Client: cli, Recorder: ctrlrecord.NewFakeRecorder(32), Now: now}
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// Finalizer -> Probing -> Forging.
+	for i := 0; i < 3; i++ {
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	var mid workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &mid))
+	rs := findForgerRoleStatus(&mid, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.ActiveSandbox)
+	assert.Nil(t, rs.ForgeStateRef, "a first generation is a cold start")
+	sbPodKey := ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.PodName}
+	sbCMKey := ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.ConfigMapName}
+
+	// The runner terminates while the verifier keeps running: the state is ingested now.
+	var sbPod core.Pod
+	require.NoError(t, cli.Get(ctx, sbPodKey, &sbPod))
+	sbPod.Spec.NodeName = "node-0"
+	require.NoError(t, cli.Update(ctx, &sbPod))
+	require.NoError(t, cli.Get(ctx, sbPodKey, &sbPod))
+	sbPod.Status.Phase = core.PodPending
+	sbPod.Status.InitContainerStatuses = []core.ContainerStatus{
+		{Name: modelforger.RunnerContainerName, State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}}},
+		{Name: modelforger.VerifierContainerName, State: core.ContainerState{Running: &core.ContainerStateRunning{}}},
+	}
+	require.NoError(t, cli.Status().Update(ctx, &sbPod))
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &mid))
+	rs = findForgerRoleStatus(&mid, "decode")
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseVerifying, rs.Phase)
+	require.NotNil(t, rs.ForgeStateRef)
+	assert.Equal(t, "qwen-decode-forger-decode-state-gen-1", rs.ForgeStateRef.Name)
+	assert.Equal(t, stateDigest, rs.ForgeStateRef.Digest)
+	assert.Equal(t, int64(1), rs.ForgeStateRef.Generation)
+	assert.Empty(t, rs.Generations, "a generation in flight has no terminal record")
+	assert.Equal(t, []string{modelstore.IngestKindForgeState}, seenKinds)
+	require.NoError(t, cli.Get(ctx, sbPodKey, &sbPod), "the sandbox Pod outlives the state ingest")
+
+	artifacts := listStateArtifacts(t, cli, md.Namespace)
+	require.Len(t, artifacts, 1)
+	sa := artifacts[0]
+	assert.Equal(t, "sha256:"+strings.Repeat("e", 64), sa.Spec.Source.NodeStore.ManifestDigest)
+	assert.Equal(t, "node-0", sa.Spec.Source.NodeStore.SeedNode)
+	assert.Equal(t, workercore.ModelDeploymentForgerStateArtifactForgerReference{Name: mdf.Name, UID: string(mdf.UID)}, sa.Spec.ForgerRef)
+	assert.Equal(t, "decode", sa.Spec.Role)
+	assert.Equal(t, int64(1), sa.Spec.Generation)
+	assert.Equal(t, workercore.ModelDeploymentForgerStateArtifactCompatibility{
+		Engine: "vLLM", EngineVersion: "0.19", Manufacturer: nodefeature.ManufacturerNVIDIA, Architecture: "sm_90a",
+	}, sa.Spec.Compatibility, "compatibility is copied from the forge request with the version normalized as admission requires")
+	assert.Equal(t, forgerArtifactLabels(mdf.Name, "decode", 1), sa.Labels)
+	require.Len(t, sa.OwnerReferences, 1)
+	assert.Equal(t, "ModelDeploymentForger", sa.OwnerReferences[0].Kind)
+	assert.Equal(t, mdf.Name, sa.OwnerReferences[0].Name)
+	require.NotNil(t, sa.OwnerReferences[0].Controller)
+	assert.True(t, *sa.OwnerReferences[0].Controller, "the artifact is deleted with its forger")
+
+	// The verifier terminates: the kernel is ingested and the sandbox is released.
+	require.NoError(t, cli.Get(ctx, sbPodKey, &sbPod))
+	sbPod.Status.Phase = core.PodRunning
+	sbPod.Status.InitContainerStatuses[1].State = core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}}
+	require.NoError(t, cli.Status().Update(ctx, &sbPod))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, []string{modelstore.IngestKindForgeState, modelstore.IngestKindKernel}, seenKinds)
+	var createdMKA workercore.ModelKernelArtifact
+	assert.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: "qwen-decode-forger-decode-gen-1"}, &createdMKA))
+	assert.True(t, kerrors.IsNotFound(cli.Get(ctx, sbPodKey, &core.Pod{})))
+	assert.True(t, kerrors.IsNotFound(cli.Get(ctx, sbCMKey, &core.ConfigMap{})))
+
+	// Pins, then both artifacts resolve; the referenced state is pinned on its seed node.
+	_, err = pfRec.Reconcile(ctx, ctrlreconcile.Request{NamespacedName: ctrlcli.ObjectKey{Name: nodeModelStorePinnedRequestName}})
+	require.NoError(t, err)
+	_, err = mkaRec.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(&createdMKA)})
+	require.NoError(t, err)
+	saKey := ctrlcli.ObjectKeyFromObject(&sa)
+	_, err = saRec.Reconcile(ctx, ctrl.Request{NamespacedName: saKey})
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, saKey, &sa))
+	assert.True(t, ModelDeploymentForgerStateArtifactConditionResolved.IsTrue(&sa))
+	require.NotNil(t, sa.Status.Nodes)
+	assert.Equal(t, int32(1), sa.Status.Nodes.Ready)
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-0"}, nms0))
+	assert.ElementsMatch(t, []string{stateDigest, manifestDigest}, nms0.Spec.Pinned)
+	_, err = saRec.Reconcile(ctx, ctrl.Request{NamespacedName: saKey})
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, saKey, &sa))
+	assert.True(t, ModelDeploymentForgerStateArtifactConditionPinned.IsTrue(&sa), "the referenced state is pinned on its seed node")
+
+	// The generation completes with its clauses, whatever the export did.
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &mid))
+	rs = findForgerRoleStatus(&mid, "decode")
+	require.Len(t, rs.Generations, 1)
+	gen := rs.Generations[0]
+	assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomePromoted, gen.Outcome)
+	assert.Equal(t, "ShadowPublished", gen.Reason)
+	assert.Equal(t,
+		"[forgeState=ColdStart] [forgeState=ForgeStatePublished artifact=qwen-decode-forger-decode-state-gen-1] "+
+			"[registryExport=RegistryExportUnavailable profile=team] "+
+			"verified kernel artifact published in Shadow mode without mutating target deployment",
+		gen.Message)
+	events := strings.Join(drainFakeEvents(recorder), "\n")
+	assert.NotContains(t, events, "ColdStart", "a cold start is a valid state and raises no Event")
+	assert.Contains(t, events, "ForgeStatePublished")
+	assert.Contains(t, events, "RegistryExportUnavailable")
+	assert.NotContains(t, events, "ForgeStateUnavailable")
+
+	// The next generation launches with a new bottleneck and mounts the previous state read-only.
+	curNow = curNow.Add(700 * time.Second)
+	key2 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 8192)
+	sentinel.SetProbeSingleKey(key2, modelkernelkey.OpFamilyRMSNorm, "rmsnorm_h8192")
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &mid))
+	rs = findForgerRoleStatus(&mid, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase, "a new bottleneck launches a new sandbox")
+	require.NotNil(t, rs.ActiveSandbox)
+	var sb2 core.Pod
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.PodName}, &sb2))
+	var previous *core.Volume
+	for i := range sb2.Spec.Volumes {
+		if sb2.Spec.Volumes[i].Name == forgerPreviousStateVolumeName {
+			previous = &sb2.Spec.Volumes[i]
+		}
+	}
+	require.NotNil(t, previous, "the next sandbox mounts the previous campaign state")
+	require.NotNil(t, previous.CSI)
+	assert.Equal(t, map[string]string{
+		modelstore.VolumeAttrArtifactKind:   modelstore.ArtifactKindForgeState,
+		modelstore.VolumeAttrArtifact:       sa.Name,
+		modelstore.VolumeAttrArtifactUID:    string(sa.UID),
+		modelstore.VolumeAttrManifestDigest: stateDigest,
+	}, previous.CSI.VolumeAttributes)
+	var runner core.Container
+	for _, c := range sb2.Spec.InitContainers {
+		if c.Name == modelforger.RunnerContainerName {
+			runner = c
+		}
+	}
+	assert.Contains(t, runner.VolumeMounts, core.VolumeMount{
+		Name: forgerPreviousStateVolumeName, MountPath: forgerPreviousStateMountPath, ReadOnly: true,
+	})
+	volumes := make([]string, 0, len(sb2.Spec.Volumes))
+	for _, v := range sb2.Spec.Volumes {
+		volumes = append(volumes, v.Name)
+	}
+	assert.Contains(t, volumes, modelforger.StateVolumeName, "the writable state output stays beside the read-only previous state")
+	assert.Equal(t, []string{modelstore.IngestKindForgeState, modelstore.IngestKindKernel}, seenKinds, "a launch ingests nothing")
+}
+
+func TestModelDeploymentForger_ForgeStateAdoptsArtifactAfterFailedStatusWrite(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	fx := newForgeStateSandbox(t, nil)
+	baseCli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+	var statusWriteFailed atomic.Bool
+	cli := interceptor.NewClient(baseCli.(ctrlcli.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c ctrlcli.Client, sub string, obj ctrlcli.Object, opts ...ctrlcli.SubResourceUpdateOption) error {
+			if f, ok := obj.(*workercore.ModelDeploymentForger); ok && !statusWriteFailed.Load() {
+				if rs := findForgerRoleStatus(f, "decode"); rs != nil && rs.ForgeStateRef != nil {
+					statusWriteFailed.Store(true)
+					return errors.New("injected status write failure")
+				}
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	ing := &recordingIngestClient{}
+	ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+	r := newForgeStateReconciler(cli, ing, now)
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+	ctx := context.Background()
+
+	// Pass 1: the artifact is created, the status write fails, and the sandbox is kept.
+	_, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	assert.True(t, statusWriteFailed.Load(), "the failure was injected on the write that carries the reference")
+	require.Len(t, listStateArtifacts(t, cli, "team-a"), 1)
+	var got workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+	rs := findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs)
+	assert.Nil(t, rs.ForgeStateRef, "the failed write left no reference on disk")
+	require.NotNil(t, rs.ActiveSandbox, "an open ingest keeps the sandbox")
+	assert.NotContains(t, strings.Join(drainFakeEvents(r.Recorder), "\n"), "ForgeStatePublished",
+		"a reference that is not on disk is not announced")
+
+	// Pass 2, same worker: the in-memory published clause must not pass for a settled state.
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 2, "the tree is ingested again, by digest")
+	artifacts := listStateArtifacts(t, cli, "team-a")
+	require.Len(t, artifacts, 1, "the artifact the first pass created is adopted, not duplicated")
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+	rs = findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs.ForgeStateRef, "the reference reaches the disk on the second pass")
+	assert.Equal(t, artifacts[0].Name, rs.ForgeStateRef.Name)
+	assert.Equal(t, forgerTestStateDigest, rs.ForgeStateRef.Digest)
+	assert.Nil(t, rs.ActiveSandbox)
+	require.Len(t, rs.Generations, 1)
+	assert.Equal(t, "VerificationFailed", rs.Generations[0].Reason)
+	assert.Equal(t, 1, strings.Count(rs.Generations[0].Message, "[forgeState=ForgeStatePublished "),
+		"generation message %q", rs.Generations[0].Message)
+	assert.Equal(t, 1, strings.Count(strings.Join(drainFakeEvents(r.Recorder), "\n"), "ForgeStatePublished"))
+}
+
+func TestModelDeploymentForger_ForgeStateArtifactAdoptionAndConflict(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name        string
+		digest      string
+		wantRef     bool
+		wantSkipped string
+	}{
+		{
+			name:    "an artifact of the same forger, role, generation, and digest is adopted",
+			digest:  forgerTestStateDigest,
+			wantRef: true,
+		},
+		{
+			name:        "an artifact of the same name with another digest is a conflict",
+			digest:      "sha256:" + strings.Repeat("9", 64),
+			wantSkipped: "ArtifactNameConflict",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newForgeStateSandbox(t, nil)
+			existing := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", fx.mdf, 1)
+			existing.UID = "preexisting-uid"
+			existing.Spec.Source.NodeStore.ManifestDigest = tc.digest
+			cli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod, existing)
+			ing := &recordingIngestClient{}
+			ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+			r := newForgeStateReconciler(cli, ing, now)
+			req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+			ctx := context.Background()
+
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+
+			assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1)
+			artifacts := listStateArtifacts(t, cli, "team-a")
+			require.Len(t, artifacts, 1, "an existing name is never recreated")
+			assert.Equal(t, types.UID("preexisting-uid"), artifacts[0].UID)
+			var got workercore.ModelDeploymentForger
+			require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+			rs := findForgerRoleStatus(&got, "decode")
+			require.NotNil(t, rs)
+			assert.Nil(t, rs.ActiveSandbox)
+			require.Len(t, rs.Generations, 1)
+			assert.Equal(t, "VerificationFailed", rs.Generations[0].Reason, "the kernel verdict is untouched")
+			switch {
+			case tc.wantRef:
+				require.NotNil(t, rs.ForgeStateRef)
+				assert.Equal(t, existing.Name, rs.ForgeStateRef.Name)
+				assert.Equal(t, tc.digest, rs.ForgeStateRef.Digest)
+				assert.True(t, strings.HasPrefix(rs.Generations[0].Message,
+					"[forgeState=ForgeStatePublished artifact="+existing.Name+"] forge-verifier exited with code 2"),
+					"generation message %q", rs.Generations[0].Message)
+			case tc.wantSkipped != "":
+				assert.Nil(t, rs.ForgeStateRef)
+				assert.True(t, strings.HasPrefix(rs.Generations[0].Message,
+					"[forgeState=ForgeStateSkipped reason="+tc.wantSkipped+"] forge-verifier exited with code 2"),
+					"generation message %q", rs.Generations[0].Message)
+				var untouched workercore.ModelDeploymentForgerStateArtifact
+				require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(existing), &untouched))
+				assert.Equal(t, tc.digest, untouched.Spec.Source.NodeStore.ManifestDigest, "the conflicting artifact is left alone")
+				assert.Empty(t, untouched.Status.Conditions)
+			}
+		})
+	}
+}
+
+func TestModelDeploymentForger_ForgeStateConfigMapRead(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+
+	t.Run("a transient ConfigMap read keeps the ingest open and records nothing yet", func(t *testing.T) {
+		fx := newForgeStateSandbox(t, nil)
+		baseCli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+		var failOnce atomic.Bool
+		failOnce.Store(true)
+		cli := interceptor.NewClient(baseCli.(ctrlcli.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+				if _, ok := obj.(*core.ConfigMap); ok && failOnce.Load() {
+					failOnce.Store(false)
+					return &kerrors.StatusError{ErrStatus: meta.Status{Code: http.StatusServiceUnavailable, Message: "api server busy"}}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		ing := &recordingIngestClient{}
+		ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+		r := newForgeStateReconciler(cli, ing, now)
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+		ctx := context.Background()
+
+		res, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, forgerIdleRetryInterval, res.RequeueAfter)
+		assert.Empty(t, ing.callsOf(modelstore.IngestKindForgeState), "nothing is ingested before the request is read")
+		assert.Empty(t, listStateArtifacts(t, cli, "team-a"))
+		var got workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+		rs := findForgerRoleStatus(&got, "decode")
+		require.NotNil(t, rs)
+		assert.Empty(t, rs.Generations)
+		assert.Nil(t, rs.ForgeStateRef)
+		require.NotNil(t, rs.ActiveSandbox, "the sandbox is kept while the read stays open")
+		assert.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{}))
+		assert.Empty(t, drainFakeEvents(r.Recorder))
+
+		// The next pass reads the ConfigMap and publishes.
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1)
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+		rs = findForgerRoleStatus(&got, "decode")
+		require.NotNil(t, rs.ForgeStateRef)
+		assert.Equal(t, forgerIdleRetryInterval, res.RequeueAfter)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*forgeStateSandbox)
+	}{
+		{
+			name:   "a missing ConfigMap is final",
+			mutate: func(fx *forgeStateSandbox) { fx.cm = nil },
+		},
+		{
+			name: "a ConfigMap without a forge request is final",
+			mutate: func(fx *forgeStateSandbox) {
+				fx.cm.Data = map[string]string{"forge-request.json": "{\"schemaVersion\":\"gpustack-forge-dispatch/v1\"}"}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newForgeStateSandbox(t, tc.mutate)
+			objs := []ctrlcli.Object{fx.md, fx.mdf, fx.pod}
+			if fx.cm != nil {
+				objs = append(objs, fx.cm)
+			}
+			cli := newForgerTestFakeClient(objs...)
+			ing := &recordingIngestClient{}
+			ing.answer(modelstore.IngestKindForgeState, forgeStateAnswer(forgerTestStateDigest, ""), nil)
+			r := newForgeStateReconciler(cli, ing, now)
+			req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+			ctx := context.Background()
+
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+
+			assert.Empty(t, ing.callsOf(modelstore.IngestKindForgeState), "an unreadable request ingests nothing")
+			assert.Empty(t, listStateArtifacts(t, cli, "team-a"))
+			var got workercore.ModelDeploymentForger
+			require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+			rs := findForgerRoleStatus(&got, "decode")
+			require.NotNil(t, rs)
+			assert.Nil(t, rs.ActiveSandbox)
+			assert.Nil(t, rs.ForgeStateRef)
+			require.Len(t, rs.Generations, 1)
+			assert.Equal(t, "VerificationFailed", rs.Generations[0].Reason)
+			assert.True(t, strings.HasPrefix(rs.Generations[0].Message,
+				"[forgeState=ForgeStateSkipped reason=InvalidSandboxInput] forge-verifier exited with code 2"),
+				"generation message %q", rs.Generations[0].Message)
+			assert.Contains(t, strings.Join(drainFakeEvents(r.Recorder), "\n"), "had no readable",
+				"the Event carries the detail; the clause carries the reason")
+			assert.True(t, kerrors.IsNotFound(cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{})))
+		})
+	}
+}
+
+func TestModelDeploymentForger_ForgeStateIngestGrace(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	started := meta.NewTime(now.Add(-30 * time.Second))
+	fx := newForgeStateSandbox(t, func(fx *forgeStateSandbox) {
+		fx.setVerifierRunning()
+		fx.mdf.Spec.Sandbox.ActiveDeadlineSeconds = 60
+		fx.mdf.Status.Roles[0].ActiveSandbox.StartedAt = &started
+	})
+	cli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+	ing := &recordingIngestClient{}
+	ing.answer(modelstore.IngestKindForgeState, nil, &modelforger.IngestError{
+		StatusCode: http.StatusServiceUnavailable,
+		Reason:     "NotReady",
+		Err:        modelforger.ErrIngestServerError,
+	})
+	r := newForgeStateReconciler(cli, ing, now)
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+	ctx := context.Background()
+
+	// Inside deadline plus grace the answer is waited for, with the sandbox untouched.
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, forgerIdleRetryInterval, res.RequeueAfter)
+	assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1)
+	var got workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+	rs := findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.ActiveSandbox)
+	assert.Empty(t, rs.Generations)
+	assert.Empty(t, drainFakeEvents(r.Recorder))
+	assert.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{}))
+
+	// Past it the state is given up, recorded, and the sandbox released.
+	pastGrace := started.Add(60*time.Second + forgerStateIngestGrace + time.Second)
+	r.Now = func() time.Time { return pastGrace }
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 2)
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+	rs = findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs)
+	assert.Nil(t, rs.ActiveSandbox)
+	assert.Nil(t, rs.ForgeStateRef)
+	require.Len(t, rs.Generations, 1)
+	assert.Equal(t, "SandboxTimeout", rs.Generations[0].Reason)
+	assert.True(t, strings.HasPrefix(rs.Generations[0].Message, "[forgeState=ForgeStateSkipped reason=IngestTimeout] "),
+		"generation message %q", rs.Generations[0].Message)
+	assert.True(t, kerrors.IsNotFound(cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{})))
+	assert.Contains(t, strings.Join(drainFakeEvents(r.Recorder), "\n"), "ForgeStateSkipped")
 }

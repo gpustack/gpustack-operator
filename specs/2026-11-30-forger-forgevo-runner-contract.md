@@ -190,13 +190,17 @@ state is a second, independent output with its own object kind.
   the state directory exists, before verification runs and whatever the kernel verdict will be.
   It creates or updates the `ModelDeploymentForgerStateArtifact` and records `status.roles[].forgeStateRef`
   (name, digest, generation) at that moment. No sandbox cleanup may run before the state ingest
-  has been attempted and its outcome recorded; the generation status carries
-  `ForgeStatePublished` or `ForgeStateSkipped` with a reason. The ingest is idempotent by digest,
+  has been attempted and its outcome recorded, except the user-initiated aborts (suspend, target
+  replaced, forger deletion, a switch to ObserveOnly), which abandon the generation. The outcome is
+  recorded as a bracketed clause at the head of the generation's message
+  (`[forgeState=ForgeStatePublished ...]`, `[forgeState=ForgeStateSkipped reason=...]`), in
+  `status.roles[].forgeStateRef` (the durable resume marker), and in an Event; no new field. The ingest is idempotent by digest,
   so a worker restart re-ingests the same tree without a second artifact.
 - **Mount**: the next sandbox mounts the referenced artifact read-only at
-  `/var/run/gpustack/forge/previous-state` through `model.csi.gpustack.ai` only when the
-  artifact's `status.nodes` reports the sandbox's node `Serving` or the store has Peer Sync
-  enabled; otherwise the mount is absent and the status records `ForgeStateUnavailable`. A cold
+  `/var/run/gpustack/forge/previous-state` through `model.csi.gpustack.ai` only when every
+  node the sandbox may land on (the hardware selector's pool, since the node is unknown at
+  launch) serves the digest, read from that node's `NodeModelStore.status.models[]` because
+  `ModelArtifactNodes` carries counts only, or has Peer Sync enabled; otherwise the mount is absent and the status records `ForgeStateUnavailable`. A cold
   start is a valid state.
 - **Store and driver**: `NodeModelStore` marker kinds gain `ForgeState`
   ([store.go](../pkg/modelmanager/store/store.go)); `ResolveArtifactKind` learns
@@ -469,7 +473,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Gate: review
       Acceptance: strict request decoding; `kind` with the kernel default; the `forgeState` branch verifies `snapshot-manifest.json` and publishes `Kind: "ForgeState"`; Peer Sync replicates it; the authorizer enforces the kind matrix; a `registryExportProfile` in the request records a pending export and the asynchronous push produces the OCI image with the F5 annotations, reconciles by digest, and updates `status.registryExports[]`; the credential appears in no log line and no persisted record.
       Verify: `go test ./pkg/modelstore/... ./pkg/modelmanager/...`
-- [ ] **T9 · worker: state ingest, artifact, pin, mount, and prune (phase 2)**
+- [x] **T9 · worker: state ingest, artifact, pin, mount, and prune (phase 2)**
       Blocked by: T5, T7, T8
       Owns: `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `pkg/worker/controllers/worker/model_deployment_forger.go`, `pkg/worker/controllers/worker/model_deployment_forger_test.go`, `pkg/worker/controllers/worker/model_deployment_artifact.go`, `pkg/worker/controllers/worker/model_deployment_forger_state_artifact.go`, `pkg/worker/controllers/worker/node_model_store_pins.go`
       Gate: review

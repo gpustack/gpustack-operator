@@ -250,11 +250,21 @@ func (c *IngestClient) IngestTree(
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode ingest response: %w", err)
 	}
+	// An omitted kind is a kernel tree. The answer carries no echo to check: the worker and the
+	// model-manager ship and upgrade together, so a request's kind is all the contract needs.
+	kind := req.Kind
+	if kind == "" {
+		kind = modelstore.IngestKindKernel
+	}
 	if err := ValidateSHA256Digest(out.ManifestDigest); err != nil {
 		return nil, fmt.Errorf("ingest response manifestDigest: %w", err)
 	}
-	if err := ValidateSHA256Digest(out.DispatchManifestDigest); err != nil {
-		return nil, fmt.Errorf("ingest response dispatchManifestDigest: %w", err)
+	if kind == modelstore.IngestKindKernel {
+		if err := ValidateSHA256Digest(out.DispatchManifestDigest); err != nil {
+			return nil, fmt.Errorf("ingest response dispatchManifestDigest: %w", err)
+		}
+	} else if len(out.KernelKeys) > 0 {
+		return nil, fmt.Errorf("ingest response kernelKeys: a %s tree carries no kernel keys", kind)
 	}
 	return &out, nil
 }

@@ -252,6 +252,42 @@ const (
 	modelArtifactVolumeAttrDigest      = modelstore.VolumeAttrManifestDigest
 )
 
+const (
+	// forgerPreviousStateVolumeName names the read-only CSI volume that delivers a forger's
+	// previous campaign state into a sandbox. It is not the runner's writable forge-state output.
+	forgerPreviousStateVolumeName = "forge-previous-state"
+
+	// forgerPreviousStateMountPath is where the previous campaign state is mounted, read-only,
+	// in the forge-runner container.
+	forgerPreviousStateMountPath = "/var/run/gpustack/forge/previous-state"
+)
+
+// forgerPreviousStateVolume renders the read-only CSI volume that delivers a campaign-state
+// artifact into a sandbox. The attributes are hints the node plugin checks against the artifact
+// before it mounts anything; the digest is the resolved one its authorizer reads.
+func forgerPreviousStateVolume(
+	artifact *workercore.ModelDeploymentForgerStateArtifact,
+) (core.Volume, core.VolumeMount) {
+	csi := &core.CSIVolumeSource{
+		Driver:   modelstore.DriverName,
+		ReadOnly: ptr.To(true),
+		VolumeAttributes: map[string]string{
+			modelstore.VolumeAttrArtifactKind:   modelstore.ArtifactKindForgeState,
+			modelstore.VolumeAttrArtifact:       artifact.Name,
+			modelstore.VolumeAttrArtifactUID:    string(artifact.UID),
+			modelstore.VolumeAttrManifestDigest: artifact.Status.Resolved.ManifestDigest,
+		},
+	}
+	return core.Volume{
+		Name:         forgerPreviousStateVolumeName,
+		VolumeSource: core.VolumeSource{CSI: csi},
+	}, core.VolumeMount{
+		Name:      forgerPreviousStateVolumeName,
+		MountPath: forgerPreviousStateMountPath,
+		ReadOnly:  true,
+	}
+}
+
 // cacheSize is an engine download's cache limit: the manifest's size and a headroom of a tenth,
 // at least modelDeploymentCacheHeadroomMin. The manifest is the whole commit, and an engine
 // downloads a subset of it, so this bounds any download from above.

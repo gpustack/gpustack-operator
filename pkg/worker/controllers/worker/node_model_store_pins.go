@@ -104,6 +104,7 @@ func (r *ModelPrefetchReconciler) recomputePinned(ctx context.Context) error {
 	tier2 := map[string]map[string]struct{}{}
 	tier3 := map[string]map[string]struct{}{}
 	kernelByNodeDigest := map[string]map[string][]*workercore.ModelKernelArtifact{}
+	stateByNodeDigest := map[string]map[string][]*workercore.ModelDeploymentForgerStateArtifact{}
 
 	addPin := func(tiers map[string]map[string]struct{}, node, digest string) {
 		if node == "" || digest == "" {
@@ -144,6 +145,43 @@ func (r *ModelPrefetchReconciler) recomputePinned(ctx context.Context) error {
 				kernelByNodeDigest[node] = map[string][]*workercore.ModelKernelArtifact{}
 			}
 			kernelByNodeDigest[node][digest] = append(kernelByNodeDigest[node][digest], mka)
+		}
+	}
+
+	// Tier 2 also holds the campaign state a forger references: only the referenced artifact, on
+	// its seed node, under the same ceiling as the kernels. No watch fires on the state artifact,
+	// so a seed pin whose artifact later resolves away lifts at the next recompute.
+	// shortcut: accept the lag; revisit when a state artifact's resolution must lift its pin at once.
+	stateArtifacts := new(workercore.ModelDeploymentForgerStateArtifactList)
+	if err := reader.List(ctx, stateArtifacts); err != nil {
+		return err
+	}
+	stateByKey := make(map[string]*workercore.ModelDeploymentForgerStateArtifact, len(stateArtifacts.Items))
+	for i := range stateArtifacts.Items {
+		sa := &stateArtifacts.Items[i]
+		stateByKey[sa.Namespace+"/"+sa.Name] = sa
+	}
+	for i := range forgers.Items {
+		mdf := &forgers.Items[i]
+		if !mdf.DeletionTimestamp.IsZero() {
+			continue
+		}
+		for j := range mdf.Status.Roles {
+			ref := mdf.Status.Roles[j].ForgeStateRef
+			if ref == nil || ref.Name == "" {
+				continue
+			}
+			sa := stateByKey[mdf.Namespace+"/"+ref.Name]
+			if !forgerStateArtifactSeedPinned(sa, stores.Items) {
+				continue
+			}
+			seed := sa.Spec.Source.NodeStore.SeedNode
+			digest := sa.Spec.Source.NodeStore.ManifestDigest
+			addPin(tier2, seed, digest)
+			if stateByNodeDigest[seed] == nil {
+				stateByNodeDigest[seed] = map[string][]*workercore.ModelDeploymentForgerStateArtifact{}
+			}
+			stateByNodeDigest[seed][digest] = append(stateByNodeDigest[seed][digest], sa)
 		}
 	}
 
@@ -190,15 +228,21 @@ func (r *ModelPrefetchReconciler) recomputePinned(ctx context.Context) error {
 	var errs []error
 	for i := range stores.Items {
 		nms := &stores.Items[i]
-		fresh, droppedKernel := selectNodePins(tier1[nms.Name], tier2[nms.Name], tier3[nms.Name], nodeModelStoreMaxPinned)
-		if len(droppedKernel) > 0 {
-			logger.Info("node model store reached pin cap; dropping kernel artifact digests",
-				"node", nms.Name, "cap", nodeModelStoreMaxPinned, "dropped", len(droppedKernel))
+		fresh, droppedTier2 := selectNodePins(tier1[nms.Name], tier2[nms.Name], tier3[nms.Name], nodeModelStoreMaxPinned)
+		if len(droppedTier2) > 0 {
+			logger.Info("node model store reached pin cap; dropping artifact digests",
+				"node", nms.Name, "cap", nodeModelStoreMaxPinned, "dropped", len(droppedTier2))
 			if r.Recorder != nil {
-				for _, digest := range droppedKernel {
+				for _, digest := range droppedTier2 {
 					for _, mka := range kernelByNodeDigest[nms.Name][digest] {
 						r.Recorder.Eventf(mka, core.EventTypeWarning,
 							workercore.ModelKernelArtifactReasonPinnedCapacityExceeded,
+							"NodeModelStore %q reached the %d-entry pin cap before admitting digest %s",
+							nms.Name, nodeModelStoreMaxPinned, digest)
+					}
+					for _, sa := range stateByNodeDigest[nms.Name][digest] {
+						r.Recorder.Eventf(sa, core.EventTypeWarning,
+							workercore.ModelDeploymentForgerStateArtifactReasonPinnedCapacityExceeded,
 							"NodeModelStore %q reached the %d-entry pin cap before admitting digest %s",
 							nms.Name, nodeModelStoreMaxPinned, digest)
 					}
@@ -364,6 +408,27 @@ func kernelArtifactRequiredNodes(
 	return sortedSetKeys(nodeSet)
 }
 
+// forgerStateArtifactSeedPinned reports whether a campaign-state artifact's digest is retained on
+// its seed node: the artifact exists, is not deleting, and either awaits its first resolution or
+// still has the seed reporting a ready copy, the rule the kernel seed pin follows.
+func forgerStateArtifactSeedPinned(
+	sa *workercore.ModelDeploymentForgerStateArtifact, stores []workercore.NodeModelStore,
+) bool {
+	if sa == nil || !sa.DeletionTimestamp.IsZero() || sa.Spec.Source.NodeStore == nil {
+		return false
+	}
+	digest := sa.Spec.Source.NodeStore.ManifestDigest
+	seed := sa.Spec.Source.NodeStore.SeedNode
+	if digest == "" || seed == "" {
+		return false
+	}
+	if sa.Status.Resolved == nil {
+		return true
+	}
+	entry, ok := modelstore.NodeEntries(stores, digest)[seed]
+	return ok && entry.State == workercore.NodeModelStoreModelStateReady
+}
+
 // isLiveModelDeploymentPod reports whether pod is scheduled onto a node and has not reached a
 // terminal phase.
 func isLiveModelDeploymentPod(pod *core.Pod) bool {
@@ -421,14 +486,20 @@ func modelDeploymentKernelArtifactRefs(md *workercore.ModelDeployment) map[strin
 	return refs
 }
 
-func modelDeploymentForgerPreviousKernelArtifacts(mdf *workercore.ModelDeploymentForger) map[string]string {
+// modelDeploymentForgerPinRefs maps each role to the artifact names whose pins depend on it: the
+// kernel artifact held for rollback and the campaign state it references.
+func modelDeploymentForgerPinRefs(mdf *workercore.ModelDeploymentForger) map[string]string {
 	refs := map[string]string{}
 	if mdf == nil {
 		return refs
 	}
 	for _, role := range mdf.Status.Roles {
-		if role.PreviousKernelArtifact != "" {
-			refs[role.Name] = role.PreviousKernelArtifact
+		stateName := ""
+		if role.ForgeStateRef != nil {
+			stateName = role.ForgeStateRef.Name
+		}
+		if role.PreviousKernelArtifact != "" || stateName != "" {
+			refs[role.Name] = role.PreviousKernelArtifact + "|" + stateName
 		}
 	}
 	return refs
@@ -490,11 +561,11 @@ var modelDeploymentKernelRefsChanged = ctrlpredicate.Funcs{
 var modelDeploymentForgerPinChanged = ctrlpredicate.Funcs{
 	CreateFunc: func(e ctrlevent.CreateEvent) bool {
 		mdf, ok := e.Object.(*workercore.ModelDeploymentForger)
-		return ok && len(modelDeploymentForgerPreviousKernelArtifacts(mdf)) > 0
+		return ok && len(modelDeploymentForgerPinRefs(mdf)) > 0
 	},
 	DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
 		mdf, ok := e.Object.(*workercore.ModelDeploymentForger)
-		return ok && len(modelDeploymentForgerPreviousKernelArtifacts(mdf)) > 0
+		return ok && len(modelDeploymentForgerPinRefs(mdf)) > 0
 	},
 	UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
 		o, ok := e.ObjectOld.(*workercore.ModelDeploymentForger)
@@ -505,7 +576,7 @@ var modelDeploymentForgerPinChanged = ctrlpredicate.Funcs{
 		if !ok {
 			return false
 		}
-		return !maps.Equal(modelDeploymentForgerPreviousKernelArtifacts(o), modelDeploymentForgerPreviousKernelArtifacts(n)) ||
+		return !maps.Equal(modelDeploymentForgerPinRefs(o), modelDeploymentForgerPinRefs(n)) ||
 			!o.DeletionTimestamp.Equal(n.DeletionTimestamp)
 	},
 	GenericFunc: func(ctrlevent.GenericEvent) bool { return false },
