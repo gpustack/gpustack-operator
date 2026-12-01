@@ -43,8 +43,8 @@ ARG RUST_VERSION=1.95-bookworm
 
 ARG LLMD_ROUTER_VERSION=v1.0.0
 ARG LLMD_ROUTER_COMMIT=3283d440334109fc785d4380355cc0375fc32755
-ARG VLLM_ROUTER_VERSION=v0.1.17
-ARG VLLM_ROUTER_COMMIT=c132dbc0cfdf5c642c3dca6caa71218f3c3035cb
+ARG VLLM_ROUTER_VERSION=v0.1.18
+ARG VLLM_ROUTER_COMMIT=""
 # FROZEN: upstream deleted sgl-model-gateway in sgl-project/sglang PR #50732 (commit 2588d80d062).
 # Keep gateway-v0.3.1 pinned until sglang-gateway is removed after its deprecation window.
 ARG SGLANG_GATEWAY_VERSION=gateway-v0.3.1
