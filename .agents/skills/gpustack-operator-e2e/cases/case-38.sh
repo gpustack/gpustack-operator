@@ -206,8 +206,11 @@ cleanup() {
   done
   kubectl -n "$NS" delete pods -l "$LABEL" --ignore-not-found --wait=false --force --grace-period=0 >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "$LABEL" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl -n "$NS" delete "$MDFSA_RES" -l "$LABEL" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "app.kubernetes.io/instance=${P}-mdf" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "app.kubernetes.io/instance=${P}-mdf-state" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl -n "$NS" delete "$MDFSA_RES" -l "app.kubernetes.io/instance=${P}-mdf-state" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  kubectl -n "$NS" delete "$MDFSA_RES" -l "app.kubernetes.io/instance=${P}-mdf-state-x1" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   kubectl -n "$NS" delete "$MKA_RES" -l "app.kubernetes.io/instance=${P}-live-mdf" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   for _ in $(seq 1 15); do
     if ! kubectl -n "$NS" get "$MKA_RES" -l "app.kubernetes.io/instance=${P}-mdf" -o name 2>/dev/null | grep -q .; then
@@ -1581,6 +1584,9 @@ trace = {
 write(kernel_rel, kernel_src)
 write(solution_rel, json.dumps(solution, indent=2) + "\n")
 write(trace_rel, json.dumps(trace, indent=2) + "\n")
+kernel_sha = sha256_file(os.path.join(OUT, kernel_rel))
+solution_sha = sha256_file(os.path.join(OUT, solution_rel))
+trace_sha = sha256_file(os.path.join(OUT, trace_rel))
 dispatch = {
     "schemaVersion": "gpustack-forge-dispatch/v1",
     "compatibility": {
@@ -1595,21 +1601,46 @@ dispatch = {
             "definition": definition,
             "entrypoint": "run",
             "libraryPath": kernel_rel,
+            "librarySha256": kernel_sha,
             "solutionPath": solution_rel,
+            "solutionSha256": solution_sha,
             "tracePath": trace_rel,
+            "traceSha256": trace_sha,
+            "baselineLatencyUs": 100.0,
+            "forgedLatencyUs": 80.0,
+            "speedupRatio": 1.25,
         }
     ],
     "checksums": {
-        kernel_rel: sha256_file(os.path.join(OUT, kernel_rel)),
-        solution_rel: sha256_file(os.path.join(OUT, solution_rel)),
-        trace_rel: sha256_file(os.path.join(OUT, trace_rel)),
+        kernel_rel: kernel_sha,
+        solution_rel: solution_sha,
+        trace_rel: trace_sha,
     },
 }
 write("dispatch-manifest.json", json.dumps(dispatch, indent=2) + "\n")
 
 # The campaign state: one member and the snapshot manifest that lists it. The manifest is not a
-# member of itself.
-state_member = json.dumps({"key": key, "engine": req["engine"]}).encode("utf-8")
+# member of itself. When previous-state is mounted, verify it is read-only and carry its
+# generation counter forward.
+prev_state = os.environ.get("GPUSTACK_FORGE_PREVIOUS_STATE_DIR", "")
+prev_gen = 0
+if prev_state:
+    prev_db = os.path.join(prev_state, "campaign", "db.json")
+    assert os.path.isfile(prev_db), f"missing previous state file {prev_db}"
+    with open(prev_db, "r", encoding="utf-8") as fh:
+        prev_doc = json.load(fh)
+    prev_gen = int(prev_doc.get("generation") or 0)
+    try:
+        open(os.path.join(prev_state, ".rw-probe"), "w").close()
+        raise AssertionError("GPUSTACK_FORGE_PREVIOUS_STATE_DIR must be read-only")
+    except OSError:
+        pass
+
+state_member = json.dumps({
+    "key": key,
+    "engine": req["engine"],
+    "generation": prev_gen + 1,
+}).encode("utf-8")
 os.makedirs(os.path.join(STATE, "campaign"), exist_ok=True)
 with open(os.path.join(STATE, "campaign", "db.json"), "wb") as fh:
     fh.write(state_member)
@@ -1627,6 +1658,33 @@ with open(os.path.join(STATE, "snapshot-manifest.json"), "w", encoding="utf-8") 
     fh.write(json.dumps(snapshot) + "\n")
 PY
 
+  cat >"${SCRATCH}/forge-stub-state-exit-1.py" <<'PY'
+import hashlib
+import json
+import os
+import pathlib
+
+state_dir = os.environ["GPUSTACK_FORGE_STATE_DIR"]
+member = json.dumps({"status": "no-kernel", "attempt": 1}).encode("utf-8")
+os.makedirs(os.path.join(state_dir, "campaign"), exist_ok=True)
+with open(os.path.join(state_dir, "campaign", "db.json"), "wb") as fh:
+    fh.write(member)
+snapshot = {
+    "schemaVersion": "gpustack-forge-snapshot/v1",
+    "entries": [
+        {
+            "path": "campaign/db.json",
+            "size": len(member),
+            "digest": "sha256:" + hashlib.sha256(member).hexdigest(),
+        }
+    ],
+}
+with open(os.path.join(state_dir, "snapshot-manifest.json"), "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(snapshot) + "\n")
+pathlib.Path("/dev/termination-log").write_text("stub runner: state saved, exit 1 by design", encoding="utf-8")
+raise SystemExit(1)
+PY
+
   for stub_exit in 1 2 3; do
     cat >"${SCRATCH}/forge-stub-exit-${stub_exit}.py" <<PY
 import pathlib
@@ -1637,6 +1695,7 @@ PY
 
   kubectl -n "$NS" create configmap "$stub_cm" \
     --from-file=write-both.py="${SCRATCH}/forge-stub-write-both.py" \
+    --from-file=state-exit-1.py="${SCRATCH}/forge-stub-state-exit-1.py" \
     --from-file=exit-1.py="${SCRATCH}/forge-stub-exit-1.py" \
     --from-file=exit-2.py="${SCRATCH}/forge-stub-exit-2.py" \
     --from-file=exit-3.py="${SCRATCH}/forge-stub-exit-3.py" \
@@ -1799,6 +1858,41 @@ YAML
   fi
   kubectl -n "$NS" delete "$MDF_RES" "$x2_mdf" --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1 || true
 
+  # Exit 1 with stateOutput.enabled=true: the gpustack-step-v1 step wrapper keeps forge-hold
+  # alive across the non-zero runner exit so model-manager still ingests forge-state, creates
+  # ModelDeploymentForgerStateArtifact, and records forgeStateRef before recording Skipped.
+  local sx1_mdf="${P}-mdf-state-x1" sx1_mdfsa="${P}-mdf-state-x1-server-state-gen-1" sx1_mka="${P}-mdf-state-x1-server-gen-1"
+  local sx1_out="" sx1_reason="" sx1_ref="" sx1_dig="" sx1_mdfsa_ok=0 sx1_mka_ok=0
+  apply_stub_forger "$sx1_mdf" "state-exit-1.py" "${MOCK_IMAGE}" "    stateOutput:
+      enabled: true"
+  for _ in $(seq 1 $((BOUND / 2))); do
+    sx1_out="$(kubectl -n "$NS" get "$MDF_RES" "$sx1_mdf" \
+      -o jsonpath='{.status.roles[?(@.name=="server")].generations[0].outcome}' 2>/dev/null || true)"
+    [ -n "$sx1_out" ] && break
+    sleep 2
+  done
+  sx1_reason="$(kubectl -n "$NS" get "$MDF_RES" "$sx1_mdf" \
+    -o jsonpath='{.status.roles[?(@.name=="server")].generations[0].reason}' 2>/dev/null || true)"
+  sx1_ref="$(kubectl -n "$NS" get "$MDF_RES" "$sx1_mdf" \
+    -o jsonpath='{.status.roles[?(@.name=="server")].forgeStateRef.name}' 2>/dev/null || true)"
+  sx1_dig="$(kubectl -n "$NS" get "$MDF_RES" "$sx1_mdf" \
+    -o jsonpath='{.status.roles[?(@.name=="server")].forgeStateRef.digest}' 2>/dev/null || true)"
+  if kubectl -n "$NS" get "$MDFSA_RES" "$sx1_mdfsa" >/dev/null 2>&1; then
+    sx1_mdfsa_ok=1
+  fi
+  if kubectl -n "$NS" get "$MKA_RES" "$sx1_mka" >/dev/null 2>&1; then
+    sx1_mka_ok=1
+  fi
+  if [ "$sx1_out" = "Skipped" ] && [ "$sx1_reason" = "RunnerNoKernel" ] && \
+     [ "$sx1_ref" = "$sx1_mdfsa" ] && [ -n "$sx1_dig" ] && [ "$sx1_mdfsa_ok" -eq 1 ] && [ "$sx1_mka_ok" -eq 0 ]; then
+    record PASS "Leg A2: state-enabled exit-1 stub preserves state artifact and forgeStateRef via step wrapper" \
+      "${sx1_mdfsa} (outcome=${sx1_out}, reason=${sx1_reason})"
+  else
+    record FAIL "Leg A2: state-enabled exit-1 stub preserves state artifact and forgeStateRef via step wrapper" \
+      "outcome=${sx1_out:-<none>} reason=${sx1_reason:-<none>} ref=${sx1_ref:-<none>} mdfsa=${sx1_mdfsa_ok} mka=${sx1_mka_ok}"
+  fi
+  kubectl -n "$NS" delete "$MDF_RES" "$sx1_mdf" --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1 || true
+
   # The state-writing stub: an External sandbox verifies through its engine image's
   # forge-verifier, which needs python3 plus torch; the default mock image has no torch, so its
   # verifier fails every kernel tree and the generation yields no ModelKernelArtifact. The leg
@@ -1902,6 +1996,84 @@ YAML
     done
     if [ "$state_out" = "Promoted" ]; then
       record PASS "Leg A2: state-writing stub generation promoted through the readiness-gated canary unchanged" "${NS}/${state_mdf}"
+
+      # Verify gen-2 continuation and previous-state CSI mount attributes when Peer Sync is active.
+      local gen2_pod_captured=0 gen2_state_ref="" gen2_mdfsa="${state_mdf}-server-state-gen-2"
+      local gen2_out="" gen2_msg="" peer_sync_setting=""
+      peer_sync_setting="$(kubectl -n "$SYSTEM_NS" get setting model-store-peer-sync -o jsonpath='{.spec.value}' 2>/dev/null || true)"
+      for _ in $(seq 1 $((BOUND / 2))); do
+        if [ "$gen2_pod_captured" -eq 0 ]; then
+          if kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=${state_mdf},app.kubernetes.io/component=forge-sandbox,forger.gpustack.ai/generation=2" -o name 2>/dev/null | grep -q .; then
+            kubectl -n "$NS" get pods -l "app.kubernetes.io/instance=${state_mdf},app.kubernetes.io/component=forge-sandbox,forger.gpustack.ai/generation=2" \
+              -o json >"${SCRATCH}/state-gen2-pods.json" 2>/dev/null || true
+            gen2_pod_captured=1
+          fi
+        fi
+        gen2_state_ref="$(kubectl -n "$NS" get "$MDF_RES" "$state_mdf" \
+          -o jsonpath='{.status.roles[?(@.name=="server")].forgeStateRef.name}' 2>/dev/null || true)"
+        gen2_out="$(kubectl -n "$NS" get "$MDF_RES" "$state_mdf" \
+          -o jsonpath='{.status.roles[?(@.name=="server")].generations[?(@.generation==2)].outcome}' 2>/dev/null || true)"
+        [ -n "$gen2_out" ] && [ "$gen2_state_ref" = "$gen2_mdfsa" ] && break
+        sleep 3
+      done
+      gen2_msg="$(kubectl -n "$NS" get "$MDF_RES" "$state_mdf" \
+        -o jsonpath='{.status.roles[?(@.name=="server")].generations[?(@.generation==2)].message}' 2>/dev/null || true)"
+      if [ "$peer_sync_setting" = "false" ] && printf '%s' "$gen2_msg" | grep -q '\[previousState=Unavailable reason=PeerSyncDisabled'; then
+        record SKIP "Leg A2: gen-2 previous-state CSI mount and continuation" "model-store-peer-sync=false on cluster"
+      elif [ "$gen2_pod_captured" -eq 1 ]; then
+        local prev_verdict=""
+        prev_verdict="$(python3 - "${SCRATCH}/state-gen2-pods.json" "$state_mdfsa" "$fs_dig" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+doc = json.load(open(sys.argv[1]))
+want_name, want_digest = sys.argv[2], sys.argv[3]
+items = doc.get("items") or []
+if not items:
+    print("BAD no gen-2 sandbox Pod in captured JSON")
+    raise SystemExit(0)
+pod = items[0]
+spec = pod.get("spec") or {}
+vols = {v.get("name"): v for v in spec.get("volumes") or []}
+pv = vols.get("forge-previous-state")
+if not pv:
+    print("BAD missing forge-previous-state volume on gen-2 sandbox Pod")
+    raise SystemExit(0)
+csi = pv.get("csi") or {}
+attrs = csi.get("volumeAttributes") or {}
+if csi.get("driver") != "model.csi.gpustack.ai" or csi.get("readOnly") is not True:
+    print(f"BAD unexpected CSI spec {csi}")
+    raise SystemExit(0)
+if attrs.get("artifactKind") != "ModelDeploymentForgerStateArtifact" or attrs.get("artifact") != want_name or attrs.get("manifestDigest") != want_digest:
+    print(f"BAD unexpected volumeAttributes {attrs}")
+    raise SystemExit(0)
+runners = [c for c in spec.get("initContainers") or [] if c.get("name") == "forge-runner"]
+if not runners:
+    print("BAD missing initContainer forge-runner")
+    raise SystemExit(0)
+mounts = {m.get("name"): m for m in runners[0].get("volumeMounts") or []}
+pm = mounts.get("forge-previous-state")
+if not pm or pm.get("mountPath") != "/var/run/gpustack/forge/previous-state" or pm.get("readOnly") is not True:
+    print(f"BAD unexpected forge-runner volumeMount {pm}")
+    raise SystemExit(0)
+envs = {e.get("name"): e.get("value", "") for e in runners[0].get("env") or []}
+if envs.get("GPUSTACK_FORGE_PREVIOUS_STATE_DIR") != "/var/run/gpustack/forge/previous-state":
+    print(f"BAD GPUSTACK_FORGE_PREVIOUS_STATE_DIR={envs.get('GPUSTACK_FORGE_PREVIOUS_STATE_DIR')!r}")
+    raise SystemExit(0)
+print("OK " + want_name)
+PY
+)"
+        if [ "${prev_verdict#OK }" != "$prev_verdict" ] && [ "$gen2_state_ref" = "$gen2_mdfsa" ] && [ "$gen2_out" = "Promoted" ]; then
+          record PASS "Leg A2: gen-2 sandbox mounted read-only previous-state CSI volume and continued campaign state" \
+            "${state_mdfsa} -> ${gen2_mdfsa}"
+        else
+          record FAIL "Leg A2: gen-2 sandbox mounted read-only previous-state CSI volume and continued campaign state" \
+            "pod=${prev_verdict:-empty} ref=${gen2_state_ref:-<none>} outcome=${gen2_out:-<none>}"
+        fi
+      else
+        record FAIL "Leg A2: gen-2 sandbox mounted read-only previous-state CSI volume and continued campaign state" \
+          "gen-2 sandbox Pod not captured; ref=${gen2_state_ref:-<none>} outcome=${gen2_out:-<none>}"
+      fi
     else
       record FAIL "Leg A2: state-writing stub generation promoted through the readiness-gated canary unchanged" \
         "outcome=${state_out:-<none>}"
@@ -1935,8 +2107,9 @@ echo "== Leg B: live GPU qualification =="
 # leg_b_assert_sandbox_contract asserts the runner contract observed on the live ForgeSandbox:
 # the input ConfigMap's perKernelTimeoutSeconds (half the Pod deadline, split over the requested
 # keys) and targetKernelKeys count, and the operator-injected GPUSTACK_FORGE_* variables on
-# initContainer: forge-runner. The injected names are GPUSTACK_FORGE_INPUT_DIR and
-# GPUSTACK_FORGE_OUTPUT_DIR, as pkg/modelforger/sandbox.go defines them.
+# initContainer: forge-runner. The injected names are GPUSTACK_FORGE_INPUT_DIR,
+# GPUSTACK_FORGE_OUTPUT_DIR, GPUSTACK_FORGE_STATE_DIR, and GPUSTACK_FORGE_PREVIOUS_STATE_DIR, as
+# pkg/modelforger/sandbox.go defines them.
 # $1 = sandbox activeDeadlineSeconds, $2 = maxKernelsPerGeneration, $3 = ConfigMap captured (0/1),
 # $4 = sandbox Pod captured (0/1)
 leg_b_assert_sandbox_contract() {
@@ -1992,7 +2165,12 @@ PY
 import json
 import sys
 
-expected = {"GPUSTACK_FORGE_INPUT_DIR", "GPUSTACK_FORGE_OUTPUT_DIR"}
+expected = {
+    "GPUSTACK_FORGE_INPUT_DIR",
+    "GPUSTACK_FORGE_OUTPUT_DIR",
+    "GPUSTACK_FORGE_STATE_DIR",
+    "GPUSTACK_FORGE_PREVIOUS_STATE_DIR",
+}
 doc = json.load(open(sys.argv[1]))
 runners = [
     c
@@ -2263,8 +2441,8 @@ print(f"{vals[-1] * 1000.0 / 16.0:.3f}" if vals else "0")
   # The runner contract: command/args carry the runner CLI, the model and provider
   # token are required, and the LLM base URL is optional (the runner defaults it when unset).
   local runner_env_yaml=""
-  runner_env_yaml="        - name: LOOPWRIGHT_MODEL"$'\n'"          value: ${LIVE_RUNNER_MODEL}"
-  runner_env_yaml+=$'\n'"        - name: LOOPWRIGHT_PROVIDER_TOKEN"$'\n'"          valueFrom:"$'\n'"            secretKeyRef:"$'\n'"              name: ${LIVE_RUNNER_TOKEN_SECRET}"$'\n'"              key: token"
+  runner_env_yaml="        - name: FORGE_MODEL"$'\n'"          value: ${LIVE_RUNNER_MODEL}"
+  runner_env_yaml+=$'\n'"        - name: FORGE_PROVIDER_TOKEN"$'\n'"          valueFrom:"$'\n'"            secretKeyRef:"$'\n'"              name: ${LIVE_RUNNER_TOKEN_SECRET}"$'\n'"              key: token"
   if [ -n "$LIVE_RUNNER_LLM_BASE_URL" ]; then
     runner_env_yaml+=$'\n'"        - name: FORGE_LLM_BASE_URL"$'\n'"          value: ${LIVE_RUNNER_LLM_BASE_URL}"
   fi

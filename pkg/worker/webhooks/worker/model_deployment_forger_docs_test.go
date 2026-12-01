@@ -41,12 +41,26 @@ func TestForgerGuideRunnerExamplePassesAdmission(t *testing.T) {
 	}
 }
 
+// TestForgerGuideModelStoreRegistryExportExamplePassesAdmission proves the ModelStore
+// registryExport example in the Model Deployment Forger guide decodes strictly into ModelStore
+// and passes ModelStoreWebhook admission.
+func TestForgerGuideModelStoreRegistryExportExamplePassesAdmission(t *testing.T) {
+	ms := decodeForgerGuideModelStoreExample(t)
+
+	wh := new(ModelStoreWebhook)
+	warnings, err := wh.ValidateCreate(context.Background(), ms)
+	require.NoError(t, err, "the guide's ModelStore registryExport example must pass webhook admission")
+	require.Empty(t, warnings, "the guide's ModelStore registryExport example must not emit admission warnings")
+	require.NotNil(t, ms.Spec.RegistryExport)
+	require.NotEmpty(t, ms.Spec.RegistryExport.Profiles)
+}
+
 // decodeForgerGuideExample locates the guide's fenced example block and decodes it strictly,
 // so guide drift from the CRD schema fails the test.
 func decodeForgerGuideExample(t *testing.T) *workercore.ModelDeploymentForger {
 	t.Helper()
 
-	block := forgerGuideYAMLBlock(t, readForgerGuide(t))
+	block := forgerGuideYAMLBlock(t, readForgerGuide(t), "kind: ModelDeploymentForger")
 
 	mdf := &workercore.ModelDeploymentForger{}
 	require.NoError(t, yaml.UnmarshalStrict(block, mdf),
@@ -54,6 +68,21 @@ func decodeForgerGuideExample(t *testing.T) *workercore.ModelDeploymentForger {
 	require.Equal(t, "ModelDeploymentForger", mdf.Kind,
 		"the decoded block must declare the ModelDeploymentForger kind")
 	return mdf
+}
+
+// decodeForgerGuideModelStoreExample locates the guide's fenced ModelStore block and decodes it
+// strictly into ModelStore, stripping diff prefixes if the fence is rendered as a diff block.
+func decodeForgerGuideModelStoreExample(t *testing.T) *workercore.ModelStore {
+	t.Helper()
+
+	block := forgerGuideYAMLBlock(t, readForgerGuide(t), "kind: ModelStore")
+
+	ms := &workercore.ModelStore{}
+	require.NoError(t, yaml.UnmarshalStrict(block, ms),
+		"decode the guide's ModelStore registryExport example into a ModelStore")
+	require.Equal(t, "ModelStore", ms.Kind,
+		"the decoded block must declare the ModelStore kind")
+	return ms
 }
 
 // readForgerGuide reads docs/modules/model-deployment/forger.md. go test runs from the package
@@ -77,9 +106,9 @@ func readForgerGuide(t *testing.T) string {
 	return ""
 }
 
-// forgerGuideYAMLBlock returns the fenced code block whose content declares a
-// ModelDeploymentForger resource.
-func forgerGuideYAMLBlock(t *testing.T, guide string) []byte {
+// forgerGuideYAMLBlock returns the fenced code block whose content matches marker, stripping
+// leading '+' or ' ' diff prefixes when rendered inside a diff fence.
+func forgerGuideYAMLBlock(t *testing.T, guide, marker string) []byte {
 	t.Helper()
 
 	lines := strings.Split(guide, "\n")
@@ -87,16 +116,32 @@ func forgerGuideYAMLBlock(t *testing.T, guide string) []byte {
 		if !strings.HasPrefix(lines[i], "```") {
 			continue
 		}
+		lang := strings.TrimSpace(strings.TrimPrefix(lines[i], "```"))
 		end := i + 1
 		for ; end < len(lines) && !strings.HasPrefix(lines[end], "```"); end++ {
 		}
 		require.Less(t, end, len(lines), "unterminated fenced block in the forger guide")
-		content := strings.Join(lines[i+1:end], "\n")
-		if strings.Contains(content, "kind: ModelDeploymentForger") {
+		rawLines := lines[i+1 : end]
+		if lang == "diff" {
+			cleaned := make([]string, 0, len(rawLines))
+			for _, line := range rawLines {
+				if strings.HasPrefix(line, "-") {
+					continue
+				}
+				if strings.HasPrefix(line, "+") || strings.HasPrefix(line, " ") {
+					cleaned = append(cleaned, line[1:])
+					continue
+				}
+				cleaned = append(cleaned, line)
+			}
+			rawLines = cleaned
+		}
+		content := strings.Join(rawLines, "\n")
+		if strings.Contains(content, marker) {
 			return []byte(content)
 		}
 		i = end
 	}
-	t.Fatal("the forger guide carries no fenced block declaring kind: ModelDeploymentForger")
+	t.Fatalf("the forger guide carries no fenced block containing %q", marker)
 	return nil
 }

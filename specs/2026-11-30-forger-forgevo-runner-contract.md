@@ -55,11 +55,17 @@ PVC-backed sandbox state, bucket dispatch in the kernel loader, and `CAP_PERFMON
 ## Proposal
 
 The operator keeps its role: decide **whether** and **which** kernel to forge from live
-profiling, schedule one accelerator, verify independently, publish, promote, roll back. The
-runner decides **how** to forge and carries the campaign. Anything the runner produces that must
-outlive the Pod is published the way kernels already are: ingested into the seed node's
-`NodeModelStore`, pinned, replicated by Peer Sync, mounted read-only by the next sandbox, and
-referenced from the Forger status. State is a sibling artifact kind with its own object, not a
+profiling, schedule one accelerator in a `restricted` Pod (with network isolation left to cluster
+NetworkPolicy), verify independently, publish, promote, roll back. Loopwright stays a generic
+managed execution and evolution engine (`command.v1` `direct` checks, `exec` role adapter,
+scope/overlay enforcement, portable `campaign-snapshot.v1` export/import), free of Kubernetes CRDs
+and kernel DSLs. A future runner adapter (such as `forgevo`) bridges the two inside the Pod: it
+consumes `GPUSTACK_FORGE_*` inputs, orchestrates Loopwright over `/tmp`, packs campaign snapshots
+into a single deterministic archive under `GPUSTACK_FORGE_STATE_DIR` with `snapshot-manifest.json`,
+and emits `gpustack-forge-dispatch/v1` under `GPUSTACK_FORGE_OUTPUT_DIR`. Anything the runner
+produces that must outlive the Pod is published the way kernels already are: ingested into the seed
+node's `NodeModelStore`, pinned, replicated by Peer Sync, mounted read-only by the next sandbox,
+and referenced from the Forger status. State is a sibling artifact kind with its own object, not a
 variant of the kernel artifact, so the kernel artifact's schema and lifecycle stay intact.
 
 ### User Stories
@@ -180,16 +186,24 @@ state is a second, independent output with its own object kind.
   and the kernel artifact's required fields, retention, and controller stay untouched.
 - **Sandbox**: `ModelDeploymentForgerSandboxSpec.stateOutput: { enabled, sizeLimit }` (default
   disabled, 64 MiB..1 GiB, default 256 MiB). When enabled, the Pod gets a second `emptyDir` at
-  `/var/run/gpustack/forge/state`, writable by the runner only, and the operator injects
-  `GPUSTACK_FORGE_STATE_DIR`. The variable is injected whenever the field is present, with an
-  empty value when disabled, so that an explicit variable always shadows any `envFrom` key of the
-  same name.
+  `/var/run/gpustack/forge/state`, writable by the runner only, and a small `forge-step` `emptyDir`
+  plus step wrappers around `forge-runner` and `forge-verifier` that record the real exit code and
+  last non-empty failure line into `/dev/termination-log` (`gpustack-step-v1:`) while exiting `0`
+  to kubelet so the 0-GPU `forge-hold` container always starts and keeps `forge-state` alive across
+  non-zero runner or verifier exits until the worker completes ingest and deletes the Pod. Both
+  `GPUSTACK_FORGE_STATE_DIR` and `GPUSTACK_FORGE_PREVIOUS_STATE_DIR` are always injected (empty
+  when disabled or unmounted) so `envFrom` can never spoof reserved `GPUSTACK_FORGE_*` variables.
+  `/tmp` remains on the container's writable overlayfs bounded by `spec.sandbox.resources.localStorage`
+  without `noexec`, so runners can unpack archives, execute scripts, and compile kernels there.
 - **Ingest**: `POST /ingest/v1/trees` gains `kind` (`kernel`, the default, or `forgeState`) and
   the request decoder rejects unknown fields. The response carries no version or kind echo: the
   worker and the model-manager ship and upgrade together, and the operator does not support a
-  skew between their releases (see Alternatives). A `forgeState` request accepts a tree of regular single-link files whose root
-  `snapshot-manifest.json` lists every member with digest and length; the server verifies it and
-  publishes with marker `Kind: "ForgeState"` in `gpustack-manifest v1`.
+  skew between their releases (see Alternatives). A `forgeState` request accepts a tree of regular
+  single-link files (streamed in 64 KiB chunks so a single 256 MiB..1 GiB archive uses constant
+  memory) whose root `snapshot-manifest.json` (`gpustack-forge-snapshot/v1`) lists every member
+  with digest and length; the server verifies it, fsyncs `manifest.json`, and publishes with marker
+  `Kind: "ForgeState"` in `gpustack-manifest v1`. The worker authenticates model-manager's ingest
+  TLS endpoint using model-manager's own certificate CA (`ca.crt`) and Service `ServerName`.
 - **Ordering**: the worker ingests the state tree as soon as the runner container terminates and
   the state directory exists, before verification runs and whatever the kernel verdict will be.
   It creates or updates the `ModelDeploymentForgerStateArtifact` and records `status.roles[].forgeStateRef`
@@ -237,39 +251,44 @@ clusters and pushes write credentials onto tenants. That constraint stands for t
 path. This feature is opt-in per forger, keeps the default path intact, and treats the registry
 as cluster infrastructure whose configuration and credentials model-manager owns.
 
-- **Configuration lives in `NodeModelStore`.** `spec.registryExport.profiles[]` holds `id`,
-  `endpoint`, `repositoryPrefix` (placeholders `{namespace}`, `{forger}`, `{role}`,
-  `{generation}` only), `credentialSecretRef { name, key }`, and `caBundleConfigMap { name, key }`
-  in the operator's namespace; proxy settings come from the store's existing layer fields. There
-  is no option to skip TLS verification; a private registry supplies its CA bundle. The
-  administrator owns the field and the worker carries it across its spec refresh, as it carries
-  `spec.pinned`. model-manager reads the Secret and the CA bundle itself with `get` on Secrets and ConfigMaps in that
-  namespace, and the guide states that grant.
+- **Configuration lives in `ModelStore`, rendered into `NodeModelStore`.** Administrators declare
+  `ModelStore.spec.registryExport.profiles[]` (writable on the public `worker.gpustack.ai/v1` API
+  and automatically propagated to matched nodes across scaling events by `NodeModelStoreReconciler`).
+  Each profile holds `id`, `endpoint`, `repositoryPrefix` (placeholders `{namespace}`, `{forger}`,
+  `{role}`, `{generation}` only), `credentialSecretRef { name, key }`, optional
+  `caBundleConfigMap { name, key }` (omitted trusts the system root CA pool only; there is never an
+  option to skip TLS verification), and optional `allowedAuthHosts[]` for registries whose Bearer
+  token realm runs on a separate HTTPS host (such as Docker Hub or GitLab). Proxy settings come
+  from the store's existing layer fields. model-manager reads only Secrets explicitly listed in the
+  chart's opt-in `modelManager.registryExport.secretNames` (enforced via RBAC `resourceNames`,
+  empty by default so control-plane Secrets stay unreachable from node plugins).
 - **Per-forger opt-in.** `ModelDeploymentForgerSandboxSpec.registryExport: { profile }`; omitted
   means no export and there is no default profile. The webhook validates the syntax; Publishing
   resolves the profile, and a profile that no longer exists skips the export with the status
   reason `RegistryExportUnavailable` while the generation succeeds.
 - **Transport.** `IngestTreeRequest` gains `registryExportProfile` (a non-secret id). The
   response echoes it, or carries `registryExportReason` (`RegistryExportQueueFull` or
-  `RegistryExportDisabled`) when the ledger could not queue it. No credential crosses the ingest channel, which is a cross-node Pod-IP
-  HTTPS call that can fall back to unverified TLS today
-  ([model_deployment_forger.go](../pkg/worker/controllers/worker/model_deployment_forger.go),
-  [ingest_client.go](../pkg/modelforger/ingest_client.go)).
-- **Push.** After the local publish, model-manager records a pending export in its store and
-  answers the ingest request immediately; the push runs outside the request. The image is OCI
-  1.1: one layer (the tree tar), a minimal config, the annotations `ai.gpustack.manifest.digest`,
-  `ai.gpustack.manifest.kind`, `ai.gpustack.forger`, `ai.gpustack.role`,
-  `ai.gpustack.generation`; referenced by digest and tagged with the digest hex. An uncertain
-  push is reconciled by fetching the manifest by digest before any retry. The push follows https
-  redirects (at most five) and never http; the credential is sent only to the configured registry
-  host, so a registry that offloads uploads to object storage works through its pre-signed URLs.
-  The credential is held only for the push and never logged.
+  `RegistryExportDisabled`) when the ledger could not queue it. No credential crosses the ingest
+  channel.
+- **Push.** After the local publish, model-manager records a pending export in its ledger (keyed by
+  digest, profile, and repository; protected from GC while `Pending`) and answers the ingest
+  request immediately; the push runs outside the request using
+  `github.com/google/go-containerregistry/pkg/v1/remote` behind a policy `http.RoundTripper`. The
+  image is standard OCI 1.1: one deterministic layer (zeroed tar mtime), a minimal config, and the
+  annotations `ai.gpustack.manifest.digest`, `ai.gpustack.manifest.kind`,
+  `ai.gpustack.namespace`, `ai.gpustack.forger`, `ai.gpustack.role`, `ai.gpustack.generation`, and
+  `org.opencontainers.image.created`; referenced by digest and tagged with the digest hex. An
+  uncertain push is reconciled by fetching the manifest by digest before any retry. The policy
+  transport enforces HTTPS-only (at most five redirects, never plain `http`), scopes credentials to
+  the configured registry host plus `allowedAuthHosts`, treats foreign-host 401/403 (expired
+  pre-signed URLs) as retryable `RegistryUnavailable`, and scrubs credentials and URL queries from
+  logs.
 - **Reporting.** `NodeModelStore.status.registryExports[]` records `{ digest, kind: Kernel | ForgeState,
-  repository, state: Pending | Pushed | Failed, reason, pushedAt }`. The forger and the kernel artifact
-  write nothing about the export, so each status keeps one writer. A failed export never fails a
-  generation. Consumers that want a registry-backed artifact use the existing `image` source on a
-  new `ModelKernelArtifact`; that source needs the ImageVolume feature (Kubernetes 1.35 and
-  later).
+  profile, repository, state: Pending | Pushed | Failed, reason, pushedAt }` (cluster-admin-scoped
+  status). The forger and the kernel artifact write nothing about the export, so each status keeps
+  one writer. A failed export never fails a generation. Consumers that want a registry-backed
+  artifact use the existing `image` source on a new `ModelKernelArtifact`; that source needs the
+  ImageVolume feature (Kubernetes 1.35 and later).
 - Acceptance: an integration test with a registry double covers the push, the annotations, the
   uncertain-push reconciliation, a missing profile, and a failed push that leaves the generation
   successful; a test proves that the ingest request and every log line contain no credential and
@@ -310,11 +329,14 @@ as cluster infrastructure whose configuration and credentials model-manager owns
 ### Notes / Constraints / Caveats
 
 - Known ceilings, each with a `shortcut:` marker in code: the export ledger holds 256 records
-  and evicts the oldest non-pending one; `status.models[]` prefers kernels when more than 256
-  trees compete, so a ready state tree can be omitted from the node's list and the mount falls
-  back to Peer Sync; a redirected layer upload does not close the replayed body readers; the
-  state-artifact reconciler duplicates the kernel artifact's pinned-condition logic until a third
-  caller justifies one helper.
+  and evicts the oldest `Pushed` record first (then `Failed`); `ForgeState` shares the 1024-file
+  cap (`MaxFiles`) with kernel trees, so multi-file campaign snapshots (such as Loopwright
+  `campaign-snapshot.v1`) are packed into one deterministic archive by the runner adapter;
+  `status.models[]` holds at most 256 trees and prioritizes `Kernel` and `ForgeState` above
+  unpinned `Model` trees; the export retry scanner ticks every `30s` and runs one push at a time
+  per node; in-memory generation-message prefix clauses do not survive a worker restart (Events and
+  `forgeStateRef` remain durable); and the state-artifact reconciler duplicates the kernel
+  artifact's pinned-condition logic until a third caller justifies one helper.
 - The runner image must match the request's manufacturer and architecture; the webhook cannot
   verify that, so the runner must (exit `3`), and F1 turns that into `RunnerMisconfigured`.
 - The runner emits only entries that passed its own check, because the verifier and ingest
@@ -602,6 +624,37 @@ threshold. Every new function and every new validation branch has a named test.
   layer count without bound. One artifact per generation with a `parentDigest` is enough.
 - **Shipping SQLite pages or write-ahead logs to object storage.** Raw pages couple to the
   SQLite version and bypass Loopwright's verified bundle format. Rejected.
+- **Editing `NodeModelStore.spec.registryExport` directly per node.** The public
+  `worker.gpustack.ai/v1` proxy for `NodeModelStore` is intentionally read-only plus delete-only
+  (for GC), and per-node manual edits drift across autoscaled pools. Rejected; profiles live on
+  `ModelStore.spec.registryExport` and propagate to matched `NodeModelStore` objects.
+- **Hand-written OCI Distribution HTTP push client.** `github.com/google/go-containerregistry` is
+  already a direct dependency; a hand-written client duplicated protocol edge cases (Bearer
+  `pull`-to-`pull,push` scope upgrades, `Content-Range`, presigned query preservation, OCI 1.1
+  manifest schema). Rejected; use `go-containerregistry/pkg/v1/remote` behind a policy
+  `http.RoundTripper`.
+- **Unscoped operator-namespace Secret `get` RBAC for `model-manager`.** Exposes control-plane TLS
+  private keys (`worker-cert`, `model-transfer-*-cert`) and Helm release Secrets to every
+  privileged node plugin even when registry export is unused. Rejected; gate behind the opt-in
+  `modelManager.registryExport.secretNames` values list rendered into RBAC `resourceNames`.
+- **Coupling operator `ingest` to Loopwright's `campaign-snapshot.v1` (`manifest.json`) or raising
+  `MaxFiles` for loose blob trees.** Keeps operator generic and prevents 1000+ small-file Peer
+  Sync listing amplification. Rejected; `gpustack-operator` keeps `snapshot-manifest.json`
+  (`gpustack-forge-snapshot/v1`) and `MaxFiles = 1024`, while the runner adapter packs loose
+  Loopwright snapshots into one deterministic archive streamed in 64 KiB chunks.
+- **Running `bubblewrap` / user namespaces (`native_os`) inside `ForgeSandbox`.** Verified blocked
+  by Kubernetes `restricted` Pod Security Admission (`RuntimeDefault` seccomp returns `EPERM` on
+  `CLONE_NEWUSER`). Rejected; in-Pod execution uses Loopwright's `command.v1 (direct)` + `exec`
+  role adapter inside the Pod boundary.
+- **Using Kubernetes native sidecars (`initContainer.restartPolicy: Always`) to keep `forge-state`
+  alive.** Unsupported on Kubernetes 1.23–1.27 in this operator's support matrix. Rejected in favor
+  of the `gpustack-step-v1` step wrapper plus 0-GPU `forge-hold`, which works across Kubernetes
+  1.23–1.36.
+- **Requiring a shared HMAC receipt secret for direct-mode state import.** When a runner uses
+  in-Pod `command.v1 (direct)` without external signed hardware receipts, content-addressed
+  `manifestDigest` plus read-only CSI mount already guarantees tamper-evident cross-generation
+  state continuity. Rejected as mandatory; HMAC secret injection stays opt-in via `runner.envFrom`
+  only if remote signed receipts are enabled.
 
 ## Open Questions
 
@@ -610,10 +663,8 @@ threshold. Every new function and every new validation branch has a named test.
    a registry, or a need to replicate model artifacts, not only forge outputs, across sites.
 2. The egress policy of the forger namespace: is the model provider reachable, and through which
    egress gateway?
-3. Is a 4 KiB `terminationMessagePath` summary of verifier failures worth adding to the status,
-   or do the runner's exit code and termination message suffice?
-4. Should vendor runner images be pinned per engine release in the guide, and if so, where does
+3. Should vendor runner images be pinned per engine release in the guide, and if so, where does
    the compatibility table live?
-5. Is the `get` grant on Secrets and ConfigMaps in the operator namespace acceptable for
-   model-manager, or should the credential be copied into a Secret with a fixed name per profile
-   so that RBAC can use `resourceNames`?
+4. When a future runner adapter (such as `forgevo`) orchestrates Loopwright campaigns, should it
+   compose Managed Controller `loopwright run` + `@loopwright/evolution` snapshot APIs directly, or
+   also bridge `loopwright evolve` CLI to Managed Controller?
