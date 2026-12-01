@@ -2,14 +2,18 @@
 
 Evidence: contract. Exact contracts for `LocalKernelKey`, FlashInfer Trace schemas,
 `gpustack-engine-sentinel` `/gpustack/v1/probe` and kernel loading, `/ingest/v1/trees` security,
-store-local `Kind: Kernel` isolation, and the 3-voice `NodeModelStore.spec.pinned` union.
+runner exit codes and the misconfigured hold, campaign state ingest ordering, registry export
+pushes, store-local `Kind: Kernel` isolation, and the 3-voice `NodeModelStore.spec.pinned` union.
 
 ## Contents
 
 - [LocalKernelKey contract](#localkernelkey-contract)
 - [FlashInfer Trace and manifests](#flashinfer-trace-and-manifests)
+- [Runner exit codes](#runner-exit-codes)
 - [Sentinel probe and loader](#sentinel-probe-and-loader)
 - [Local emptyDir ingestion](#local-emptydir-ingestion)
+- [State ingest ordering](#state-ingest-ordering)
+- [Registry export pipeline](#registry-export-pipeline)
 - [Content-class CSI isolation](#content-class-csi-isolation)
 - [Single-writer pin union](#single-writer-pin-union)
 - [Bindings and metrics](#bindings-and-metrics)
@@ -136,6 +140,38 @@ and `rtol` (`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
 | `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid env names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, exactly one of `configMapRef` or `secretRef`, optional valid `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`; operator `GPUSTACK_FORGE_INPUT_DIR` and `GPUSTACK_FORGE_OUTPUT_DIR` are always injected in `Env` so Kubernetes prioritizes them over `EnvFrom`. |
 | Host & accelerator `resources` | Positive `cpu`, `ram`, `localStorage` (`ephemeral-storage`); `acceleratorSlicedMemoryPercentage` (`0..100`), `acceleratorSlicedCoresPercentage` (`0..100`, requires `memory > 0`), `acceleratorPartitionedProfile` (`<= 64` chars, mutually exclusive with slicing) | Applied to sequential `initContainer`s `forge-runner` and `forge-verifier` (effective Pod request of `1` unit): `Exclusive` whole-card default (`<vendor>/<dev>: 1`, recommended for deterministic verification timing), `Partitioned` (`.partitioned: 1` + `.partitioned.<kind>-<profile>: 1` on a partition-offering pool), or `Sliced` (`.sliced: 1` + `.sliced.memory-percentage` + `.sliced.cores-percentage` on a sliceable pool). |
 
+## Runner exit codes
+
+`model_deployment_forger_phases.go` maps a terminated `forge-runner` to one of three outcomes in
+`reconcileSandboxRole`. The guide's [Runner exit codes](../modules/model-deployment/forger.md#runner-exit-codes)
+owns the table and what an operator does about each outcome; this page says why the three
+outcomes differ.
+
+Exit `1` is a finished search with nothing to verify, so it is a skip and not a failed attempt.
+Exit `2` and `3` are setup errors: the same spec reproduces them on every attempt, and an
+unbounded retry would burn one accelerator slot per cooldown for a verdict that cannot change.
+Every other exit is a one-off runner fault, so it retries on the ordinary cooldown.
+
+The hold keys on the runner fingerprint, recorded ahead of the exit code in the condition
+message. The fingerprint is a 16-hex-character SHA-256 over the effective runner spec: mode,
+image, command, args, each `env` name, value, and source, and `envFrom`.
+
+Storing it in the message survives worker restarts and adds no field; the pause check parses it
+back from the message's fixed front (`runner <fingerprint> exited with code ...`), which only
+this package writes. The termination reason rides the same message (`FallbackToLogsOnError` on
+the runner container feeds it), trimmed to `512` characters on status fields.
+
+A `secretKeyRef` contributes its reference, never the Secret's value. Reading values would put
+tenant credentials in the decision path, and rotating a token would reopen every key the runner
+covered and force a pointless re-forge. Releasing the hold therefore takes a change to
+`spec.sandbox.runner`, not a Secret edit. A message that does not parse also releases the hold
+(`RunnerReconfigured`), so a stale condition cannot pin a forger forever.
+
+The hold runs twice: at `reconcileIdleRole`, before a probe starts, and again at
+`launchForgeSandbox`, where every launch path converges. The second check closes the race of a
+role whose probe completed while the condition landed; without it, that role would still launch
+a sandbox.
+
 ## Sentinel probe and loader
 
 ### Probe HTTP wire contract
@@ -188,6 +224,111 @@ and `rtol` (`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
    `gc.Collector.Reserve`, hashes every byte in a single copy pass into `<root>/partial/`, builds
    `gpustack-manifest v1`, writes `manifest.json` (`0600`, `Kind: "Kernel"`), publishes
    `store.Marker{Source: "Forge", Kind: "Kernel"}`, and flushes `NodeModelStore.status`.
+
+## State ingest ordering
+
+The campaign state dies with the sandbox's `emptyDir`, so `publishForgeState` runs above every
+cleanup branch in `reconcileSandboxRole`: a settled ingest precedes the timeout, runner-exit,
+verifier-failure, and Pod-failure paths, whatever the kernel verdict will be.
+
+An open ingest keeps the sandbox untouched and retries until a grace of `10` minutes past the
+Pod deadline passes; by then the Pod is `Failed` and holds no accelerator, so the wait costs a
+Pod object only. The guide's
+[State ingestion and mounts](../modules/model-deployment/forger.md#state-ingestion-and-mounts)
+owns the user-facing contract.
+
+The server splits the init barrier by kind: a kernel tree requires `forge-runner` and
+`forge-verifier` both exited `0`; a state tree requires `forge-runner` terminated with any exit
+code, because the runner writes the state before it exits.
+
+`status.roles[].forgeStateRef` is the resume marker, and the worker writes it to the API before
+anything else happens. A failed status write keeps the ingest open, so the next pass re-ingests
+the same tree.
+
+That retry is idempotent by digest: the artifact name derives from forger, role, and
+generation, so the re-ingest reaches `AlreadyExists` under the same name, and that answer is an
+adoption when the forger UID, role, generation, and digest all match. Any other content under
+the name is an `ArtifactNameConflict` skip.
+
+The user-initiated aborts — suspend, a replaced target, forger deletion, a role removed from
+the spec, a switch to ObserveOnly — skip the gate on purpose. They record no generation
+outcome, so the resume reuses the generation number, and a state artifact ingested on those
+paths would collide with the next run of that number.
+
+A state tree has no verification report, so its own manifest is the record:
+`snapshot-manifest.json` (`gpustack-forge-snapshot/v1`, at most `4 MiB`) lists every member with
+digest and length.
+
+The pre-scan parses it, and its digest names the cache reservation because the tree's own
+digest is known only after staging. The copy then checks every staged member against it, so
+what is verified is what is published: an unlisted, changed, or missing member refuses the
+whole tree.
+
+The mount decision covers the selector pool, not one node: Kueue schedules the sandbox after
+the Pod is created, so the node is unknown at launch. Every node the hardware selector admits
+must report the digest `Ready` in its `NodeModelStore.status.models[]` (`ModelArtifactNodes`
+carries counts only) or allow Peer Sync.
+
+Otherwise the mount is withheld as `[previousState=Unavailable ...]` rather than risk a Pod
+stuck in `ContainerCreating`; a pool with no node yet withholds nothing, because no node
+contradicts the mount. The decision follows `forgeStateRef` alone: writing state and mounting
+an earlier one are independent, and a cold start is valid.
+
+The state outcome adds no status field. It rides as a bracketed clause at the head of the
+generation message, an Event, and `forgeStateRef` itself. The clause is per-worker memory: a
+restart between a fact and the terminal record drops it, while the Event and `forgeStateRef`
+survive. That ceiling is accepted until operators need the clauses durable.
+
+## Registry export pipeline
+
+The export replicates a published tree to a registry outside any request; the guide's
+[Export images and status](../modules/model-deployment/forger.md#export-images-and-status) owns
+the configuration and status contract. The ingest queues the push after the local publish and
+answers at once, so a slow registry never holds a generation.
+
+Only a profile read that fails for no actionable reason answers `503`, which the worker's
+idempotent re-ingest retries; every other refusal still publishes and names its reason on the
+response.
+
+The queue is one durable ledger file, `ledger/exports/queue.json`, rewritten whole under a lock
+(temporary file, sync, rename). `Enqueue` reaches the disk before the ingest answers, so an
+export asked for before a crash is found again after it; a file that does not parse starts
+empty rather than keep the plugin down.
+
+Records key on digest and repository, so the worker's idempotent re-ingest adds nothing; at
+`256` records the ledger evicts its oldest finished entry, and a ledger of only pending records
+refuses a new one (`RegistryExportQueueFull`).
+
+The image is OCI 1.1: one gzip-compressed tar layer, a minimal config, and a manifest with the
+five `ai.gpustack.*` annotations, tagged with the tree's digest hex. The build is deterministic
+(entries sorted, one fixed modification time, root ownership), so the same tree and record
+rebuild byte-identical blobs. That is what makes reconciliation safe: a push rebuilt after a
+restart names the same image digest.
+
+The push client scopes the credential to the configured https host and nowhere else. Redirects
+are followed for at most five hops and never to plain http; a bearer realm that is not the
+registry's own https host, or that carries userinfo, is refused before the credential is sent.
+An upload location on another https host carries no `Authorization`, so a registry offloading
+blobs to object storage works through its pre-signed URLs.
+
+Bodies replay. A refused credential re-reads the Secret and pushes once more, never a third
+time; the layer stream is re-opened, so a redirect mid-upload carries the same bytes. Each
+request carries its own deadline of `30` seconds plus one second per MiB, because the transport
+has no client-level timeout to cut a streamed PATCH, which cannot resume.
+
+Before any retry the attempt reconciles by digest: the image digest is recorded before the
+first byte leaves the node, and each later attempt asks the registry for that manifest first,
+so a push that timed out after the registry committed is not repeated.
+
+A record gets `5` attempts, waiting `1` minute, `5` minutes, `15` minutes, then `1` hour
+(repeated); terminal refusals — a bad request, a credential or profile the registry rejects —
+spend no further attempts. One push runs at a time per node.
+
+The reason vocabulary is closed: `InvalidRequest`, `AccessDenied`, `RegistryUnavailable`,
+`RegistryExportUnavailable`, and `SourceUnavailable`, plus the queue refusals
+`RegistryExportQueueFull` and `RegistryExportDisabled`. Every reason lands in
+`NodeModelStore.status.registryExports[]` and generation messages, so the set must stay
+auditable and name no tenant and no credential.
 
 ## Content-class CSI isolation
 
