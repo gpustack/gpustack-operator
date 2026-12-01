@@ -1,0 +1,293 @@
+// Package registryexport replicates a node's published forge outputs to an OCI registry: a durable
+// queue of the exports this node was asked for, the image each one pushes, and the worker that
+// pushes them outside any request.
+//
+// No credential is ever written down here. A record names a profile by id, and a push reads the
+// profile's Secret and CA bundle itself at push time; the credential lives in one stack frame.
+package registryexport
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	klog "k8s.io/klog/v2"
+
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelmanager/store"
+	"gpustack.ai/gpustack/pkg/utils/json"
+)
+
+// The states of an export, as status.registryExports[] spells them.
+const (
+	StatePending = "Pending"
+	StatePushed  = "Pushed"
+	StateFailed  = "Failed"
+)
+
+// The reasons a Failed export carries. They name no tenant and no credential; the detail is in
+// the plugin's log.
+const (
+	ReasonInvalidRequest            = "InvalidRequest"
+	ReasonAccessDenied              = "AccessDenied"
+	ReasonRegistryUnavailable       = "RegistryUnavailable"
+	ReasonRegistryExportUnavailable = "RegistryExportUnavailable"
+)
+
+// MaxRecords bounds the ledger, as the schema bounds status.registryExports.
+const MaxRecords = 256
+
+var profileIDPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// Record is one export: a published tree on its way to one registry repository. It is the unit
+// the ledger stores and the worker schedules; it never holds a credential.
+type Record struct {
+	// Digest is the tree's manifest digest, its content address.
+	Digest string `json:"digest"`
+	// Kind is the tree's marker kind, Kernel or ForgeState.
+	Kind string `json:"kind"`
+	// Repository is the resolved repository name, without the registry host.
+	Repository string `json:"repository"`
+	// Profile is the id of the NodeModelStore registryExport profile this export belongs to.
+	Profile string `json:"profile"`
+	// Forger, Role and Generation identify what the tree came from and annotate the image.
+	Forger     string `json:"forger"`
+	Role       string `json:"role"`
+	Generation int64  `json:"generation"`
+	// ImageDigest is the OCI manifest digest of the image this record pushes, recorded before the
+	// first attempt so a later attempt can ask the registry for it by digest.
+	ImageDigest string `json:"imageDigest,omitempty"`
+	// State is Pending, Pushed or Failed; Reason classifies a Failed record.
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	// Attempts counts the pushes that ended short of the registry.
+	Attempts    int        `json:"attempts"`
+	NextAttempt time.Time  `json:"nextAttempt,omitempty"`
+	QueuedAt    time.Time  `json:"queuedAt"`
+	PushedAt    *time.Time `json:"pushedAt,omitempty"`
+}
+
+func (r Record) key() string { return r.Digest + "\n" + r.Repository }
+
+// Validate refuses a record the ledger could not schedule or the status could not list, so the
+// ingest never hands one over.
+func (r Record) Validate() error {
+	var errs []error
+	if store.HexOf(r.Digest) == "" {
+		errs = append(errs, fmt.Errorf("digest %q is not a sha256 manifest digest", r.Digest))
+	}
+	switch r.Kind {
+	case store.MarkerKindKernel, store.MarkerKindForgeState:
+	default:
+		errs = append(errs, fmt.Errorf("kind %q is not %q or %q", r.Kind, store.MarkerKindKernel, store.MarkerKindForgeState))
+	}
+	if r.Repository == "" {
+		errs = append(errs, errors.New("repository is empty"))
+	}
+	if !profileIDPattern.MatchString(r.Profile) {
+		errs = append(errs, fmt.Errorf("profile %q is not a DNS label", r.Profile))
+	}
+	if r.Forger == "" || r.Role == "" {
+		errs = append(errs, errors.New("forger and role are required"))
+	}
+	if r.Generation < 1 {
+		errs = append(errs, fmt.Errorf("generation %d is below 1", r.Generation))
+	}
+	return errors.Join(errs...)
+}
+
+// Ledger is the durable queue: every record in one file, rewritten whole under a lock. A write
+// reaches the disk before the caller hears back, so an export asked for before a crash is found
+// again after it.
+type Ledger struct {
+	path string
+	mu   sync.Mutex
+	// records is keyed by digest and repository; order is the order of the file.
+	records map[string]*Record
+	order   []string
+}
+
+// OpenLedger reads the ledger at path, an empty one when the file does not exist. A file that
+// does not parse starts empty: the next write replaces it, and the exports it named are lost
+// rather than the plugin's start.
+func OpenLedger(path string) (*Ledger, error) {
+	l := &Ledger{path: path, records: map[string]*Record{}}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return l, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var records []Record
+	if err := json.Unmarshal(raw, &records); err != nil {
+		klog.ErrorS(err, "the registry export ledger does not parse; starting empty", "path", path)
+		return l, nil
+	}
+	for _, rec := range records {
+		if err := rec.Validate(); err != nil {
+			klog.ErrorS(err, "a registry export record is dropped", "digest", rec.Digest)
+			continue
+		}
+		l.put(rec)
+	}
+
+	return l, nil
+}
+
+func (l *Ledger) put(rec Record) {
+	key := rec.key()
+	if _, ok := l.records[key]; !ok {
+		l.order = append(l.order, key)
+	}
+	l.records[key] = &rec
+}
+
+// Enqueue adds rec and reports whether the ledger holds its export after the call: true for a new
+// record and for one already queued under the same digest and repository, which adds nothing.
+// A full ledger makes room by dropping its oldest finished record; when every record is pending
+// the new one is refused, and the caller sees that no export was queued.
+func (l *Ledger) Enqueue(rec Record) (bool, error) {
+	if err := rec.Validate(); err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := rec.key()
+	if _, ok := l.records[key]; ok {
+		return true, nil
+	}
+	if len(l.order) >= MaxRecords && !l.evictOldestFinishedLocked() {
+		return false, nil
+	}
+	l.put(rec)
+
+	return true, l.saveLocked()
+}
+
+// evictOldestFinishedLocked drops the record queued earliest among those that are not pending.
+func (l *Ledger) evictOldestFinishedLocked() bool {
+	oldest := ""
+	for _, key := range l.order {
+		if r := l.records[key]; r != nil && r.State != StatePending {
+			oldest = key
+			break
+		}
+	}
+	if oldest == "" {
+		return false
+	}
+	delete(l.records, oldest)
+	l.order = slices.DeleteFunc(l.order, func(k string) bool { return k == oldest })
+	return true
+}
+
+// Update changes one record under the lock and writes the ledger.
+func (l *Ledger) Update(digest, repository string, fn func(*Record)) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := Record{Digest: digest, Repository: repository}.key()
+	r, ok := l.records[key]
+	if !ok {
+		return fmt.Errorf("no export of %s to %s", digest, repository)
+	}
+	fn(r)
+	return l.saveLocked()
+}
+
+// Due lists the pending records whose backoff ended, the earliest queued first.
+func (l *Ledger) Due(now time.Time) []Record {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var due []Record
+	for _, key := range l.order {
+		r := l.records[key]
+		if r.State == StatePending && !now.Before(r.NextAttempt) {
+			due = append(due, *r)
+		}
+	}
+	slices.SortStableFunc(due, func(a, b Record) int { return a.QueuedAt.Compare(b.QueuedAt) })
+
+	return due
+}
+
+// List is every record, by digest then repository.
+func (l *Ledger) List() []Record {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]Record, 0, len(l.order))
+	for _, key := range l.order {
+		out = append(out, *l.records[key])
+	}
+	slices.SortFunc(out, func(a, b Record) int { return strings.Compare(a.key(), b.key()) })
+
+	return out
+}
+
+// Status is what NodeModelStore.status.registryExports lists: the record without the profile
+// and the forger, the way the schema wants it.
+func (l *Ledger) Status() []workercore.NodeModelStoreRegistryExportStatus {
+	out := l.List()
+	status := make([]workercore.NodeModelStoreRegistryExportStatus, 0, len(out))
+	for _, r := range out {
+		s := workercore.NodeModelStoreRegistryExportStatus{
+			Digest:     r.Digest,
+			Kind:       workercore.NodeModelStoreRegistryExportKind(r.Kind),
+			Repository: r.Repository,
+			State:      workercore.NodeModelStoreRegistryExportState(r.State),
+			Reason:     r.Reason,
+		}
+		if r.PushedAt != nil {
+			// A time read back from the API has seconds; one with nanoseconds would never
+			// compare equal and every report would write.
+			pushedAt := r.PushedAt.UTC().Truncate(time.Second)
+			s.PushedAt = &meta.Time{Time: pushedAt}
+		}
+		status = append(status, s)
+	}
+
+	return status
+}
+
+// saveLocked writes every record to a temporary file, syncs it, and renames it over the ledger.
+func (l *Ledger) saveLocked() error {
+	out := make([]Record, 0, len(l.order))
+	for _, key := range l.order {
+		out = append(out, *l.records[key])
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+		return err
+	}
+	tmp := l.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, l.path); err != nil {
+		return err
+	}
+
+	return nil
+}

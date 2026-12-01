@@ -40,8 +40,8 @@ const (
 
 // Source describes how an authorized artifact reaches its content.
 type Source struct {
-	// Kind is the content class this source materializes: store.MarkerKindModel (or empty) versus
-	// store.MarkerKindKernel.
+	// Kind is the content class this source materializes: store.MarkerKindModel (or empty),
+	// store.MarkerKindKernel, or store.MarkerKindForgeState.
 	Kind string
 	// ArtifactUID identifies the authorizing artifact object across concurrent mounts.
 	ArtifactUID string
@@ -106,6 +106,20 @@ func KernelArtifactSource(mka *workercore.ModelKernelArtifact) Source {
 	return Source{
 		Kind:        store.MarkerKindKernel,
 		ArtifactUID: string(mka.UID),
+		PeersOnly:   true,
+	}
+}
+
+// StateArtifactSource derives a typed Source descriptor from an authorized
+// ModelDeploymentForgerStateArtifact. A state tree has no hub: it reaches a node from its seed
+// node's plugin, or from the sandbox that wrote it.
+func StateArtifactSource(sa *workercore.ModelDeploymentForgerStateArtifact) Source {
+	if sa == nil {
+		return Source{Kind: store.MarkerKindForgeState, PeersOnly: true}
+	}
+	return Source{
+		Kind:        store.MarkerKindForgeState,
+		ArtifactUID: string(sa.UID),
 		PeersOnly:   true,
 	}
 }
@@ -264,6 +278,17 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 			return nil, status.Error(codes.PermissionDenied, msg)
 		}
 		reqSource = KernelArtifactSource(mka)
+	case modelstore.ArtifactKindForgeState:
+		sa, serr := d.stateArtifact(ctx, namespace, attrs.Artifact)
+		if serr != nil {
+			return nil, status.Errorf(codes.Unavailable, "read ModelDeploymentForgerStateArtifact %s/%s: %v", namespace, attrs.Artifact, serr)
+		}
+		if rule, msg := authorizeStateMount(namespace, attrs, sa); rule != "" {
+			metrics.Mounts.WithLabelValues(metrics.MountDenied).Inc()
+			klog.V(2).InfoS("mount refused", "rule", rule, "pod", namespace+"/"+vc[attrPodName], "volumeID", req.GetVolumeId())
+			return nil, status.Error(codes.PermissionDenied, msg)
+		}
+		reqSource = StateArtifactSource(sa)
 	default:
 		ma, merr := d.artifact(ctx, namespace, attrs.Artifact)
 		if merr != nil {
@@ -457,6 +482,23 @@ func (d *Driver) kernelArtifact(ctx context.Context, namespace, name string) (*w
 	}
 
 	return mka, nil
+}
+
+func (d *Driver) stateArtifact(
+	ctx context.Context, namespace, name string,
+) (*workercore.ModelDeploymentForgerStateArtifact, error) {
+	if namespace == "" || name == "" {
+		return nil, nil
+	}
+	sa := new(workercore.ModelDeploymentForgerStateArtifact)
+	if err := d.Artifacts.Get(ctx, ctrlcli.ObjectKey{Namespace: namespace, Name: name}, sa); err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	return sa, nil
 }
 
 // targetLock serializes the calls for one target, counting the calls that hold or wait for it.

@@ -38,6 +38,9 @@ const (
 const (
 	ArtifactKindModel  = "ModelArtifact"
 	ArtifactKindKernel = "ModelKernelArtifact"
+	// ArtifactKindForgeState is a forger's campaign state, authorized by a
+	// ModelDeploymentForgerStateArtifact and mounted read-only into the next sandbox.
+	ArtifactKindForgeState = "ModelDeploymentForgerStateArtifact"
 )
 
 // ResolveArtifactKind normalizes a VolumeAttrArtifactKind value to its canonical kind, rejecting
@@ -48,9 +51,11 @@ func ResolveArtifactKind(raw string) (string, error) {
 		return ArtifactKindModel, nil
 	case ArtifactKindKernel:
 		return ArtifactKindKernel, nil
+	case ArtifactKindForgeState:
+		return ArtifactKindForgeState, nil
 	default:
-		return "", fmt.Errorf("unknown %s %q: want %q or %q",
-			VolumeAttrArtifactKind, raw, ArtifactKindModel, ArtifactKindKernel)
+		return "", fmt.Errorf("unknown %s %q: want %q, %q or %q",
+			VolumeAttrArtifactKind, raw, ArtifactKindModel, ArtifactKindKernel, ArtifactKindForgeState)
 	}
 }
 
@@ -248,18 +253,35 @@ const (
 	IngestTokenFile = "/var/run/secrets/gpustack-model-ingest/token"
 )
 
-// IngestTreeRequest identifies the worker-owned ForgeSandbox Pod whose verified emptyDir output
-// tree the node's model-manager plugin should ingest and publish.
+// The kinds of tree IngestTreesPath ingests. An omitted kind is a kernel tree.
+const (
+	IngestKindKernel     = "kernel"
+	IngestKindForgeState = "forgeState"
+)
+
+// IngestTreeRequest identifies the worker-owned ForgeSandbox Pod whose emptyDir output tree the
+// node's model-manager plugin should ingest and publish.
 type IngestTreeRequest struct {
 	Namespace  string `json:"namespace"`
 	ForgerName string `json:"forgerName"`
 	ForgerUID  string `json:"forgerUID,omitempty"`
 	PodName    string `json:"podName"`
 	PodUID     string `json:"podUID"`
+	// Kind selects which tree: "kernel", also the default, for the verified kernel output, or
+	// "forgeState" for the campaign state.
+	Kind string `json:"kind,omitempty"`
+	// RegistryExportProfile names a registryExport profile of the node's NodeModelStore, so that the
+	// published tree is replicated to that registry. It is an id: no credential travels with it.
+	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
 }
 
-// IngestTreeResponse reports the content-addressed kernel tree published by IngestTreesPath.
+// IngestTreeResponse reports the content-addressed tree published by IngestTreesPath. The worker
+// and its model-manager ship and upgrade together, so the answer names no version and no kind:
+// it carries the tree's figures, and the profile when an export was queued.
 type IngestTreeResponse struct {
+	// RegistryExportProfile is the request's profile, set only when an export was queued.
+	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
+
 	ManifestDigest         string   `json:"manifestDigest"`
 	DispatchManifestDigest string   `json:"dispatchManifestDigest"`
 	SizeBytes              int64    `json:"sizeBytes"`

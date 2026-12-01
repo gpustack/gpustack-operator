@@ -326,10 +326,15 @@ func (p *Puller) fetchListing(ctx context.Context, src *Source, treeHex, wantKin
 	return manifest, nil
 }
 
+// validateListingKind refuses a listing whose content class is not the one the pull asked for.
+// A model pull admits a listing that carries no kind, as trees published before kinds carry none;
+// a kernel or state pull admits only its own kind, so a tree of the other class never stands in
+// for the content an artifact resolved to.
 func validateListingKind(got, want string) error {
-	if want == store.MarkerKindKernel {
-		if got != store.MarkerKindKernel {
-			return fmt.Errorf("the peer's listing has kind %q, want %q: refused", got, store.MarkerKindKernel)
+	switch want {
+	case store.MarkerKindKernel, store.MarkerKindForgeState:
+		if got != want {
+			return fmt.Errorf("the peer's listing has kind %q, want %q: refused", got, want)
 		}
 		return nil
 	}

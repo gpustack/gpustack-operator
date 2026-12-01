@@ -4,6 +4,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -50,7 +51,26 @@ func TestHelmChartRendersModelManagerIngestAndRBAC(t *testing.T) {
 		assert.Contains(t, doc, `resources: ["pods"]`)
 		assert.Contains(t, doc, `resources: ["tokenreviews"]`)
 		assert.Contains(t, doc, `"modelkernelartifacts"`)
+		assert.Contains(t, doc, `"modeldeploymentforgerstateartifacts"`)
 		assert.Contains(t, doc, `resources: ["modeldeploymentforgers"]`)
-		assert.NotContains(t, doc, "secrets")
+	})
+
+	t.Run("only the namespaced Role grants Secrets, for the registry export credential, with get alone", func(t *testing.T) {
+		doc := render(t,
+			"--set", "modelTransfer.enabled=false",
+			"--set", "modelManager.port=0",
+			"--show-only", "templates/model-manager/serviceaccount.yaml",
+		)
+		var clusterRole, role string
+		for _, object := range strings.Split(doc, "---") {
+			switch {
+			case strings.Contains(object, "kind: ClusterRole\nmetadata:"):
+				clusterRole = object
+			case strings.Contains(object, "kind: Role\nmetadata:"):
+				role = object
+			}
+		}
+		assert.NotContains(t, clusterRole, `"secrets"`, "no Secret is readable cluster-wide")
+		assert.Contains(t, role, "resources: [\"secrets\"]\n    verbs: [\"get\"]", "the namespaced Role grants Secrets, and get alone")
 	})
 }

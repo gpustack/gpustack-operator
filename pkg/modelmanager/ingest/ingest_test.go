@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -28,9 +29,11 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/modelartifact"
 	"gpustack.ai/gpustack/pkg/modelmanager/download"
 	"gpustack.ai/gpustack/pkg/modelmanager/gc"
 	"gpustack.ai/gpustack/pkg/modelmanager/peer"
+	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/modelmanager/report"
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 	"gpustack.ai/gpustack/pkg/modelstore"
@@ -1237,9 +1240,9 @@ func TestResolveOutputSizeLimitAndWalkCustomCap(t *testing.T) {
 	forger, pod := validForgerAndSandboxPod()
 	forger.Spec.Sandbox.OutputSizeLimit = ptr.To(resource.MustParse("4Gi"))
 	env := newIngestTestEnv(t, forger, pod)
-	gotLimit, code, _, _ := env.server.verifySandboxOwnership(context.Background(), defaultIngestRequest())
+	scope, code, _, _ := env.server.verifySandboxOwnership(context.Background(), defaultIngestRequest())
 	require.Zero(t, code)
-	assert.Equal(t, int64(4)<<30, gotLimit)
+	assert.Equal(t, int64(4)<<30, scope.maxBytes)
 
 	outDir, _, dDigest := writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
 	totalBytes, err := preScanForgeOutput(context.Background(), outDir, dDigest, 1, 8192)
@@ -1250,13 +1253,16 @@ func TestResolveOutputSizeLimitAndWalkCustomCap(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "total size exceeds cap")
 
+	kernelPlan := func(limit int64) publishPlan {
+		return publishPlan{kind: store.MarkerKindKernel, maxTotalBytes: limit, dispatchDigest: dDigest, verifiedEntries: 1}
+	}
 	var copied atomic.Int64
-	_, err = env.server.copyAndPublish(context.Background(), outDir, dDigest, 1, totalBytes-1, &copied)
+	_, err = env.server.copyAndPublish(context.Background(), outDir, kernelPlan(totalBytes-1), &copied)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "total size exceeds cap")
 
 	copied.Store(0)
-	resp, err := env.server.copyAndPublish(context.Background(), outDir, dDigest, 1, totalBytes, &copied)
+	resp, err := env.server.copyAndPublish(context.Background(), outDir, kernelPlan(totalBytes), &copied)
 	require.NoError(t, err)
 	assert.Equal(t, totalBytes, resp.SizeBytes)
 }
@@ -1302,4 +1308,694 @@ func TestIngestAcceptsForgevoOutputFixture(t *testing.T) {
 		report.DispatchManifestDigest, report.verifiedEntryCount(), totalBytes-1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "total size exceeds cap")
+}
+
+// ---------------------------------------------------------------------------
+// Kinds, strict decoding and the campaign state.
+
+// snapshotManifestOf lists every member of files but itself, with digest and length.
+func snapshotManifestOf(files map[string]string) string {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		if name != "snapshot-manifest.json" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	b.WriteString(`{"schemaVersion":"` + SnapshotSchemaVersion + `","entries":[`)
+	for i, name := range names {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"path":%q,"size":%d,"digest":"sha256:%s"}`, name, len(files[name]), stringx.SumBySHA256(files[name]))
+	}
+	b.WriteString(`]}`)
+
+	return b.String()
+}
+
+// writeStateSandboxFiles writes the forge-state emptyDir: the members, and a snapshot manifest
+// listing them. mutate edits the files before anything is written; it may replace the manifest.
+func writeStateSandboxFiles(t *testing.T, kubeletDir, podUID string, mutate func(files map[string]string)) string {
+	t.Helper()
+	files := map[string]string{
+		"campaign/db.sqlite":       "campaign-bytes",
+		"campaign/sessions/0.json": `{"turn":0}`,
+	}
+	// The manifest is generated first, so a mutate that deletes it, or changes a member, is
+	// what the server sees.
+	files["snapshot-manifest.json"] = snapshotManifestOf(files)
+	if mutate != nil {
+		mutate(files)
+	}
+	stateDir := filepath.Join(kubeletDir, "pods", podUID, "volumes", "kubernetes.io~empty-dir", "forge-state")
+	for name, body := range files {
+		if name == "" {
+			continue
+		}
+		dest := filepath.Join(stateDir, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(dest), 0o755))
+		if target, ok := strings.CutPrefix(body, "symlink:"); ok {
+			require.NoError(t, os.Symlink(target, dest))
+			continue
+		}
+		require.NoError(t, os.WriteFile(dest, []byte(body), 0o644))
+	}
+
+	return stateDir
+}
+
+func stateRequest() modelstore.IngestTreeRequest {
+	req := defaultIngestRequest()
+	req.Kind = modelstore.IngestKindForgeState
+	return req
+}
+
+func withStateOutput(forger *workercore.ModelDeploymentForger, limit *resource.Quantity) *workercore.ModelDeploymentForger {
+	forger.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true, SizeLimit: limit}
+	return forger
+}
+
+func refuseReason(t *testing.T, rec *httptest.ResponseRecorder) (int, string) {
+	t.Helper()
+	var body struct {
+		Reason string `json:"reason"`
+		Error  string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	return rec.Code, body.Reason
+}
+
+func TestIngestStrictDecodingAndKindDefault(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	env := newIngestTestEnv(t, forger, pod)
+	writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+
+	post := func(raw string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, modelstore.IngestTreesPath, strings.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer worker-ingest-jwt")
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		return rec
+	}
+	valid := `{"namespace":%q,"forgerName":%q,"podUID":%q,"podName":%q,"forgerUID":%q}`
+
+	t.Run("an unknown field is refused", func(t *testing.T) {
+		for _, raw := range []string{
+			`{"namespace":"a","forgerName":"b","podName":"c","podUID":"d","tenant":"x"}`,
+			`{"namespace":"a","forgerName":"b","podName":"c","podUID":"d","kind":"forgeState","extra":1}`,
+		} {
+			code, _ := refuseReason(t, post(raw))
+			assert.Equal(t, http.StatusBadRequest, code, raw)
+		}
+	})
+	t.Run("trailing content after the object is refused", func(t *testing.T) {
+		code, _ := refuseReason(t, post(fmt.Sprintf(valid, testNamespace, testForgerName, testPodUID, testPodName, testForgerUID)+" {}"))
+		assert.Equal(t, http.StatusBadRequest, code)
+	})
+	t.Run("an unknown kind is refused", func(t *testing.T) {
+		raw := strings.TrimSuffix(fmt.Sprintf(valid, testNamespace, testForgerName, testPodUID, testPodName, testForgerUID), "}") + `,"kind":"ForgeState"}`
+		code, _ := refuseReason(t, post(raw))
+		assert.Equal(t, http.StatusBadRequest, code)
+		raw = strings.TrimSuffix(fmt.Sprintf(valid, testNamespace, testForgerName, testPodUID, testPodName, testForgerUID), "}") + `,"kind":"state"}`
+		code, _ = refuseReason(t, post(raw))
+		assert.Equal(t, http.StatusBadRequest, code)
+	})
+	t.Run("a profile that is not a DNS label is refused", func(t *testing.T) {
+		req := defaultIngestRequest()
+		req.RegistryExportProfile = "Hub"
+		code, _ := refuseReason(t, doIngestRequest(t, env.handler, "worker-ingest-jwt", req))
+		assert.Equal(t, http.StatusBadRequest, code)
+	})
+	t.Run("the forger alias still decodes under strict rules", func(t *testing.T) {
+		rec := post(`{"namespace":"` + testNamespace + `","forger":"` + testForgerName + `","podName":"` + testPodName + `","podUID":"` + testPodUID + `"}`)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	})
+
+	cases := []struct {
+		name string
+		kind string
+	}{
+		{name: "an absent kind is the kernel default", kind: ""},
+		{name: "the kernel kind runs the kernel path", kind: modelstore.IngestKindKernel},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := defaultIngestRequest()
+			req.Kind = c.kind
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp modelstore.IngestTreeResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			// The kernel path ran: the dispatch manifest's digest is the proof, and the answer
+			// names no kind and no version.
+			assert.NotEmpty(t, resp.DispatchManifestDigest)
+			assert.NotEmpty(t, resp.ManifestDigest)
+			assert.Empty(t, resp.RegistryExportProfile)
+			for _, absent := range []string{`"kind"`, `"apiVersion"`} {
+				assert.NotContains(t, rec.Body.String(), absent)
+			}
+		})
+	}
+}
+
+func TestIngestForgeStatePublishesWithItsKind(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	withStateOutput(forger, nil)
+	forger.Status.Roles[0].ActiveGeneration = 7
+	env := newIngestTestEnv(t, forger, pod)
+	writeStateSandboxFiles(t, env.kubeletDir, testPodUID, nil)
+
+	// The runner may exit non-zero and the verifier need not have run: the state is written
+	// before either, and the ingest precedes verification.
+	pod.Status.InitContainerStatuses[0].State.Terminated.ExitCode = 1
+	pod.Status.InitContainerStatuses[1].State = core.ContainerState{Running: &core.ContainerStateRunning{}}
+	require.NoError(t, env.cli.Status().Update(context.Background(), pod))
+
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest())
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, int64(3), resp.FileCount, "the snapshot manifest is a member of the published tree")
+	for _, absent := range []string{`"kind"`, `"apiVersion"`} {
+		assert.NotContains(t, rec.Body.String(), absent, "the answer names no kind and no version")
+	}
+	members := map[string]string{"campaign/db.sqlite": "campaign-bytes", "campaign/sessions/0.json": `{"turn":0}`}
+	var wantBytes int64
+	for _, body := range members {
+		wantBytes += int64(len(body))
+	}
+	wantBytes += int64(len(snapshotManifestOf(members)))
+	assert.Equal(t, wantBytes, resp.SizeBytes)
+	assert.Empty(t, resp.DispatchManifestDigest, "a state tree has no dispatch manifest")
+	assert.Empty(t, resp.KernelKeys)
+	assert.Equal(t, testNodeName, resp.SeedNode)
+	assert.Equal(t, int32(1), env.reserveCalls.Load(), "capacity is reserved as for a kernel tree")
+
+	hex := store.HexOf(resp.ManifestDigest)
+	require.NotEmpty(t, hex)
+	require.True(t, env.store.IsPublished(hex))
+	marker, err := env.store.ReadMarker(hex)
+	require.NoError(t, err)
+	assert.Equal(t, store.MarkerKindForgeState, marker.Kind)
+	assert.Equal(t, store.SourceForge, marker.Source)
+	assert.Equal(t, modelartifact.ManifestHeader, marker.ManifestFormat)
+
+	var listing peer.Listing
+	rawListing, err := os.ReadFile(env.store.PublishedManifestPath(hex))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawListing, &listing))
+	assert.Equal(t, store.MarkerKindForgeState, listing.Kind)
+	assert.Len(t, listing.Entries, 3)
+
+	body, err := os.ReadFile(filepath.Join(env.store.PublishedTree(hex), "campaign", "db.sqlite"))
+	require.NoError(t, err)
+	assert.Equal(t, "campaign-bytes", string(body))
+
+	// The tree is listed on the node's status like any published tree.
+	nms := new(workercore.NodeModelStore)
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+	require.Len(t, nms.Status.Models, 1)
+	assert.Equal(t, resp.ManifestDigest, nms.Status.Models[0].Digest)
+	assert.Equal(t, workercore.NodeModelStoreModelStateReady, nms.Status.Models[0].State)
+	assert.Equal(t, workercore.NodeModelStoreModelSourceForge, nms.Status.Models[0].Source)
+
+	// A re-ingest of the same tree answers the same digest without a second publish.
+	again := doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest())
+	require.Equal(t, http.StatusOK, again.Code, again.Body.String())
+	var resp2 modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(again.Body.Bytes(), &resp2))
+	assert.Equal(t, resp, resp2)
+
+	// A kernel ingest of the same sandbox is refused by the kernel path's own barrier, which
+	// wants the runner's exit code 0, before it looks at any report.
+	kernel := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+	code, reason := refuseReason(t, kernel)
+	assert.Equal(t, http.StatusConflict, code, kernel.Body.String())
+	assert.Equal(t, "SandboxNotTerminated", reason)
+}
+
+func TestIngestForgeStateRefusals(t *testing.T) {
+	cases := []struct {
+		name        string
+		wantCode    int
+		wantReason  string
+		arrange     func(t *testing.T, forger *workercore.ModelDeploymentForger, pod *core.Pod) func(files map[string]string)
+		wantReserve int32
+	}{
+		{
+			name: "state output not enabled", wantCode: http.StatusUnprocessableEntity, wantReason: "StateOutputDisabled",
+			arrange:     func(*testing.T, *workercore.ModelDeploymentForger, *core.Pod) func(map[string]string) { return nil },
+			wantReserve: 0,
+		},
+		{
+			name: "state output present but disabled", wantCode: http.StatusUnprocessableEntity, wantReason: "StateOutputDisabled",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				forger.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{}
+				return nil
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "runner still running", wantCode: http.StatusConflict, wantReason: "SandboxNotTerminated",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, pod *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				pod.Status.InitContainerStatuses[0].State = core.ContainerState{Running: &core.ContainerStateRunning{}}
+				return nil
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "snapshot manifest missing", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSnapshot",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) { delete(files, "snapshot-manifest.json") }
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "snapshot manifest unreadable", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSnapshot",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) { files["snapshot-manifest.json"] = "{not json" }
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "snapshot manifest schema unknown", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSnapshot",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) {
+					files["snapshot-manifest.json"] = `{"schemaVersion":"other/v1","entries":[]}`
+				}
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "snapshot manifest lists itself", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSnapshot",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) {
+					files["snapshot-manifest.json"] = `{"schemaVersion":"` + SnapshotSchemaVersion + `","entries":[{"path":"snapshot-manifest.json","size":2,"digest":"sha256:` + strings.Repeat("a", 64) + `"}]}`
+				}
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "snapshot manifest over the metadata cap", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSnapshot",
+			// The manifest is read whole before it is parsed, so it is bounded like the kernel
+			// tree's JSON files: past the cap nothing of it is trusted.
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, ptr.To(resource.MustParse("256Mi")))
+				return func(files map[string]string) {
+					files["snapshot-manifest.json"] = `{"schemaVersion":"` + SnapshotSchemaVersion + `","entries":[],"pad":"` +
+						strings.Repeat("x", maxJSONMetadataBytes) + `"}`
+				}
+			},
+			wantReserve: 0,
+		},
+		// The members are checked against the manifest while the tree is copied, after the
+		// reservation, because only the copy measures their digests.
+		{
+			name: "a member is not listed", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSnapshot",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, ptr.To(resource.MustParse("256Mi")))
+				return func(files map[string]string) {
+					only := map[string]string{"campaign/db.sqlite": files["campaign/db.sqlite"]}
+					files["snapshot-manifest.json"] = snapshotManifestOf(only)
+				}
+			},
+			wantReserve: 1,
+		},
+		{
+			name: "a listed member is missing", wantCode: http.StatusUnprocessableEntity, wantReason: "SnapshotMismatch",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) { delete(files, "campaign/sessions/0.json") }
+			},
+			wantReserve: 1,
+		},
+		{
+			name: "a listed length differs", wantCode: http.StatusUnprocessableEntity, wantReason: "SnapshotMismatch",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) {
+					// "campaign-bytes" is 14 bytes; the manifest is made to claim 13.
+					files["snapshot-manifest.json"] = strings.Replace(files["snapshot-manifest.json"], `"size":14`, `"size":13`, 1)
+				}
+			},
+			wantReserve: 1,
+		},
+		{
+			name: "a listed digest differs", wantCode: http.StatusUnprocessableEntity, wantReason: "SnapshotMismatch",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) {
+					files["snapshot-manifest.json"] = strings.Replace(files["snapshot-manifest.json"], stringx.SumBySHA256("campaign-bytes"), strings.Repeat("b", 64), 1)
+				}
+			},
+			wantReserve: 1,
+		},
+		{
+			name: "the manifest lists a directory", wantCode: http.StatusUnprocessableEntity, wantReason: "SnapshotMismatch",
+			// A manifest lists files, never directories: a directory entry names nothing the copy
+			// measures, so the tree cannot match the manifest that lists it.
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) {
+					files["snapshot-manifest.json"] = strings.Replace(files["snapshot-manifest.json"],
+						`"entries":[`, `"entries":[{"path":"campaign","size":0,"digest":"sha256:`+strings.Repeat("0", 64)+`"},`, 1)
+				}
+			},
+			wantReserve: 1,
+		},
+		{
+			name: "a symlink among the members", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSandboxOutput",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, nil)
+				return func(files map[string]string) { files["campaign/link"] = "symlink:db.sqlite" }
+			},
+			wantReserve: 0,
+		},
+		{
+			name: "bytes over the state limit, clamped to 64Mi", wantCode: http.StatusUnprocessableEntity, wantReason: "InvalidSandboxOutput",
+			arrange: func(t *testing.T, forger *workercore.ModelDeploymentForger, _ *core.Pod) func(map[string]string) {
+				withStateOutput(forger, ptr.To(resource.MustParse("16Mi")))
+				return func(files map[string]string) { files["campaign/big.bin"] = strings.Repeat("x", int((int64(65) << 20))) }
+			},
+			wantReserve: 0,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			mutate := c.arrange(t, forger, pod)
+			env := newIngestTestEnv(t, forger, pod)
+			if c.wantReason != "StateOutputDisabled" {
+				writeStateSandboxFiles(t, env.kubeletDir, testPodUID, mutate)
+			}
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest())
+			code, reason := refuseReason(t, rec)
+			assert.Equal(t, c.wantCode, code, rec.Body.String())
+			assert.Equal(t, c.wantReason, reason)
+			assert.Equal(t, c.wantReserve, env.reserveCalls.Load(), "nothing is reserved for a refused tree")
+			published, perr := env.store.Published()
+			require.NoError(t, perr)
+			assert.Empty(t, published, "nothing is published")
+		})
+	}
+}
+
+func TestIngestForgeStateFileCapAndSparseBytes(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	withStateOutput(forger, nil)
+	env := newIngestTestEnv(t, forger, pod)
+	// 1025 files: the snapshot manifest lists them, and the walk refuses the count.
+	writeStateSandboxFiles(t, env.kubeletDir, testPodUID, func(files map[string]string) {
+		clear(files)
+		for i := range MaxFiles + 1 {
+			files[fmt.Sprintf("m/%04d.bin", i)] = "x"
+		}
+		files["snapshot-manifest.json"] = snapshotManifestOf(files)
+	})
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest())
+	code, _ := refuseReason(t, rec)
+	assert.Equal(t, http.StatusUnprocessableEntity, code)
+	assert.Equal(t, int32(0), env.reserveCalls.Load())
+
+	// A sparse member over the limit is refused by its length, before any byte is read.
+	forger2, pod2 := validForgerAndSandboxPod()
+	withStateOutput(forger2, ptr.To(resource.MustParse("128Mi")))
+	env2 := newIngestTestEnv(t, forger2, pod2)
+	stateDir := filepath.Join(env2.kubeletDir, "pods", testPodUID, "volumes", "kubernetes.io~empty-dir", "forge-state")
+	require.NoError(t, os.MkdirAll(stateDir, 0o755))
+	big := filepath.Join(stateDir, "big.bin")
+	f, err := os.OpenFile(big, os.O_CREATE|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(int64(129)<<20))
+	require.NoError(t, f.Close())
+	files := map[string]string{"big.bin": ""}
+	manifest := strings.Replace(snapshotManifestOf(files), `"size":0`, fmt.Sprintf(`"size":%d`, int64(129)<<20), 1)
+	manifest = strings.Replace(manifest, stringx.SumBySHA256(""), strings.Repeat("c", 64), 1)
+	require.NoError(t, os.WriteFile(filepath.Join(stateDir, "snapshot-manifest.json"), []byte(manifest), 0o644))
+	rec = doIngestRequest(t, env2.handler, "worker-ingest-jwt", stateRequest())
+	code, _ = refuseReason(t, rec)
+	assert.Equal(t, http.StatusUnprocessableEntity, code, rec.Body.String())
+	assert.Equal(t, int32(0), env2.reserveCalls.Load())
+}
+
+func TestResolveStateSizeLimit(t *testing.T) {
+	cases := []struct {
+		name  string
+		limit *resource.Quantity
+		want  int64
+	}{
+		{name: "unset is 256Mi", limit: nil, want: DefaultStateBytes},
+		{name: "zero is 256Mi", limit: ptr.To(resource.MustParse("0")), want: DefaultStateBytes},
+		{name: "below 64Mi clamps to 64Mi", limit: ptr.To(resource.MustParse("16Mi")), want: MinStateBytes},
+		{name: "exact 64Mi stays", limit: ptr.To(resource.MustParse("64Mi")), want: MinStateBytes},
+		{name: "256Mi stays", limit: ptr.To(resource.MustParse("256Mi")), want: DefaultStateBytes},
+		{name: "exact 1Gi stays", limit: ptr.To(resource.MustParse("1Gi")), want: MaxStateBytes},
+		{name: "above 1Gi clamps to 1Gi", limit: ptr.To(resource.MustParse("2Gi")), want: MaxStateBytes},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, resolveStateSizeLimit(c.limit))
+		})
+	}
+	forger, pod := validForgerAndSandboxPod()
+	withStateOutput(forger, ptr.To(resource.MustParse("512Mi")))
+	env := newIngestTestEnv(t, forger, pod)
+	scope, code, _, _ := env.server.verifySandboxOwnership(context.Background(), stateRequest())
+	require.Zero(t, code)
+	assert.Equal(t, int64(512)<<20, scope.maxBytes)
+}
+
+func TestIngestContentClassConflictAcrossKinds(t *testing.T) {
+	// One byte-identical tree that satisfies both contracts: a dispatch manifest the verifier
+	// passed, and a snapshot manifest listing the dispatch manifest and the kernel.
+	files := map[string]string{
+		"dispatch-manifest.json": `{"schemaVersion":"gpustack-forge-dispatch/v1","compatibility":{"engine":"vLLM","engineVersion":"0.8.5","manufacturer":"nvidia","architecture":"sm_90a"},"entries":[{"localKernelKey":` + fmt.Sprintf("%q", testKernelKey) + `,"libraryPath":"kernels/k.py"}]}`,
+		"kernels/k.py":           "def run(x): return x\n",
+	}
+	files["snapshot-manifest.json"] = snapshotManifestOf(files)
+	writeBoth := func(t *testing.T, env *ingestTestEnv) {
+		base := filepath.Join(env.kubeletDir, "pods", testPodUID, "volumes", "kubernetes.io~empty-dir")
+		for _, volume := range []string{"forge-output", "forge-state"} {
+			for name, body := range files {
+				require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(base, volume, name)), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(base, volume, name), []byte(body), 0o644))
+			}
+		}
+		require.NoError(t, os.MkdirAll(filepath.Join(base, "forge-verified"), 0o755))
+		report := fmt.Sprintf(`{"schemaVersion":"gpustack-forge-verification/v1","overallStatus":"PASSED","dispatchManifestDigest":"sha256:%s","passedCount":1,"failedCount":0}`, stringx.SumBySHA256(files["dispatch-manifest.json"]))
+		require.NoError(t, os.WriteFile(filepath.Join(base, "forge-verified", "verification-report.json"), []byte(report), 0o644))
+	}
+
+	t.Run("a state ingest of a tree published as a kernel is refused", func(t *testing.T) {
+		forger, pod := validForgerAndSandboxPod()
+		withStateOutput(forger, nil)
+		env := newIngestTestEnv(t, forger, pod)
+		writeBoth(t, env)
+		require.Equal(t, http.StatusOK, doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest()).Code)
+		code, reason := refuseReason(t, doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest()))
+		assert.Equal(t, http.StatusConflict, code)
+		assert.Equal(t, "ContentClassConflict", reason)
+	})
+	t.Run("a kernel ingest of a tree published as a state is refused", func(t *testing.T) {
+		forger, pod := validForgerAndSandboxPod()
+		withStateOutput(forger, nil)
+		env := newIngestTestEnv(t, forger, pod)
+		writeBoth(t, env)
+		require.Equal(t, http.StatusOK, doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest()).Code)
+		code, reason := refuseReason(t, doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest()))
+		assert.Equal(t, http.StatusConflict, code)
+		assert.Equal(t, "ContentClassConflict", reason)
+	})
+}
+
+// fakeExportQueue records what the ingest handed over.
+type fakeExportQueue struct {
+	records []registryexport.Record
+	held    bool
+	err     error
+}
+
+func (q *fakeExportQueue) Enqueue(rec registryexport.Record) (bool, error) {
+	q.records = append(q.records, rec)
+	return q.held, q.err
+}
+
+func withExportProfile(nms *workercore.NodeModelStore, prefix string) *workercore.NodeModelStore {
+	nms.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{Profiles: []workercore.NodeModelStoreRegistryExportProfile{{
+		ID:                  "hub",
+		Endpoint:            "https://registry.example",
+		RepositoryPrefix:    prefix,
+		CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{Name: "push-secret", Key: "password"},
+		CABundleConfigMap:   workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
+	}}}
+	return nms
+}
+
+func TestIngestQueuesTheExportBeforeItAnswers(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	forger.Status.Roles[0].ActiveGeneration = 7
+	env := newIngestTestEnv(t, forger, pod)
+	writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+	queue := &fakeExportQueue{held: true}
+	env.server.Exports = queue
+
+	nms := new(workercore.NodeModelStore)
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+	withExportProfile(nms, "gpustack/{namespace}/{forger}/{role}/{generation}")
+	require.NoError(t, env.cli.Update(context.Background(), nms))
+
+	req := defaultIngestRequest()
+	req.RegistryExportProfile = "hub"
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "hub", resp.RegistryExportProfile, "the profile is returned when an export was queued")
+
+	require.Len(t, queue.records, 1)
+	got := queue.records[0]
+	assert.Equal(t, resp.ManifestDigest, got.Digest)
+	assert.Equal(t, store.MarkerKindKernel, got.Kind)
+	assert.Equal(t, "gpustack/"+testNamespace+"/"+testForgerName+"/decode/7", got.Repository)
+	assert.Equal(t, "hub", got.Profile)
+	assert.Equal(t, testForgerName, got.Forger)
+	assert.Equal(t, "decode", got.Role)
+	assert.Equal(t, int64(7), got.Generation)
+	assert.Equal(t, registryexport.StatePending, got.State)
+	assert.Equal(t, testTime, got.QueuedAt)
+	assert.Equal(t, int32(1), env.reserveCalls.Load())
+
+	// A state ingest queues with the state kind.
+	req.Kind = modelstore.IngestKindForgeState
+	withStateOutput(forger, nil)
+	require.NoError(t, env.cli.Update(context.Background(), forger))
+	writeStateSandboxFiles(t, env.kubeletDir, testPodUID, nil)
+	rec = doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Len(t, queue.records, 2)
+	assert.Equal(t, store.MarkerKindForgeState, queue.records[1].Kind)
+	assert.Equal(t, "gpustack/"+testNamespace+"/"+testForgerName+"/decode/7", queue.records[1].Repository)
+}
+
+func TestIngestSkipsTheExportWhenTheProfileDoesNotResolve(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+	}{
+		{name: "the profile is not on the node", prefix: ""},
+		{name: "the prefix does not resolve to a repository", prefix: "gpustack/{tenant}"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			forger.Status.Roles[0].ActiveGeneration = 7
+			env := newIngestTestEnv(t, forger, pod)
+			writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+			queue := &fakeExportQueue{held: true}
+			env.server.Exports = queue
+			if c.prefix != "" {
+				nms := new(workercore.NodeModelStore)
+				require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+				withExportProfile(nms, c.prefix)
+				require.NoError(t, env.cli.Update(context.Background(), nms))
+			}
+
+			req := defaultIngestRequest()
+			req.RegistryExportProfile = "hub"
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+			require.Equal(t, http.StatusOK, rec.Code, "the publish stands; only the export is skipped")
+			var resp modelstore.IngestTreeResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.NotEmpty(t, resp.ManifestDigest)
+			assert.Empty(t, resp.RegistryExportProfile, "no profile: nothing was queued")
+			assert.Empty(t, queue.records)
+		})
+	}
+}
+
+func TestIngestSkipsTheExportWhenTheRoleHasNoGeneration(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	env := newIngestTestEnv(t, forger, pod)
+	writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+	queue := &fakeExportQueue{held: true}
+	env.server.Exports = queue
+	nms := new(workercore.NodeModelStore)
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+	withExportProfile(nms, "gpustack/{generation}")
+	require.NoError(t, env.cli.Update(context.Background(), nms))
+
+	req := defaultIngestRequest()
+	req.RegistryExportProfile = "hub"
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Empty(t, resp.RegistryExportProfile, "a record the ledger would refuse is not handed over")
+	assert.Empty(t, queue.records)
+}
+
+func TestIngestExportQueueRefusalAndErrorLeaveThePublish(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	forger.Status.Roles[0].ActiveGeneration = 7
+	env := newIngestTestEnv(t, forger, pod)
+	writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+	queue := &fakeExportQueue{held: false}
+	env.server.Exports = queue
+	nms := new(workercore.NodeModelStore)
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+	withExportProfile(nms, "gpustack/forge")
+	require.NoError(t, env.cli.Update(context.Background(), nms))
+
+	req := defaultIngestRequest()
+	req.RegistryExportProfile = "hub"
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Empty(t, resp.RegistryExportProfile, "a full ledger refuses the export, and the answer says so")
+
+	queue.held, queue.err = true, fmt.Errorf("disk full")
+	rec = doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Empty(t, resp.RegistryExportProfile)
+	assert.NotEmpty(t, resp.ManifestDigest)
+}
+
+// TestIngestReserveSeesTheRunningCopyTotal pins what the collector is told while a tree is
+// staged: the bytes written so far, so the reservation shrinks as the bytes land instead of
+// counting them twice against the high watermark.
+func TestIngestReserveSeesTheRunningCopyTotal(t *testing.T) {
+	for _, kind := range []string{modelstore.IngestKindKernel, modelstore.IngestKindForgeState} {
+		t.Run(kind, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			withStateOutput(forger, nil)
+			env := newIngestTestEnv(t, forger, pod)
+			writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+			writeStateSandboxFiles(t, env.kubeletDir, testPodUID, nil)
+
+			var written func() int64
+			inner := env.server.Reserve
+			env.server.Reserve = func(ctx context.Context, hex string, size int64, w func() int64) (func(), error) {
+				written = w
+				return inner(ctx, hex, size, w)
+			}
+
+			req := defaultIngestRequest()
+			req.Kind = kind
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp modelstore.IngestTreeResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.NotNil(t, written)
+			assert.Equal(t, resp.SizeBytes, written(), "the collector's written() is the running copy total")
+		})
+	}
 }

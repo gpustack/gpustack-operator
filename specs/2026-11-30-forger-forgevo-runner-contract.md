@@ -181,10 +181,9 @@ state is a second, independent output with its own object kind.
   empty value when disabled, so that an explicit variable always shadows any `envFrom` key of the
   same name.
 - **Ingest**: `POST /ingest/v1/trees` gains `kind` (`kernel`, the default, or `forgeState`) and
-  the request decoder rejects unknown fields. The response echoes `kind` and `apiVersion: 2`;
-  the worker refuses a response whose echo differs from the request (`IngestKindMismatch`) and
-  records no digest, so an older model-manager that silently ran the kernel path cannot pass for
-  a state ingest. A `forgeState` request accepts a tree of regular single-link files whose root
+  the request decoder rejects unknown fields. The response carries no version or kind echo: the
+  worker and the model-manager ship and upgrade together, and the operator does not support a
+  skew between their releases (see Alternatives). A `forgeState` request accepts a tree of regular single-link files whose root
   `snapshot-manifest.json` lists every member with digest and length; the server verifies it and
   publishes with marker `Kind: "ForgeState"` in `gpustack-manifest v1`.
 - **Ordering**: the worker ingests the state tree as soon as the runner container terminates and
@@ -213,7 +212,7 @@ state is a second, independent output with its own object kind.
   referenced. Kernel retention counts only kernel artifacts.
 - Phase 2 may land before forgevo writes a state output; it is inert until then. The Loopwright
   campaign snapshot export and import that forgevo needs are specified in the Loopwright spec.
-- Acceptance: the pipeline test runs node-a ingest of both kinds with the echo check, Peer Sync
+- Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync
   of the state artifact to node-b, the authorizer's kind matrix, and the mount decision; a
   reconciler test runs a generation whose runner writes state and whose kernel fails
   verification, and asserts that the state artifact exists, `forgeStateRef` is set, and the
@@ -286,6 +285,9 @@ as cluster infrastructure whose configuration and credentials model-manager owns
   NVIDIA hardware counters depend on a driver setting and `CAP_SYS_ADMIN`; AMD and Ascend use
   `roctracer` and `msprof` instead. The Probing phase already supplies per-call GPU time share
   for kernel selection ([probe.py](../engine-sentinel/python/gpustack_engine_sentinel/probe.py)).
+- **No version or kind echo on the ingest response.** An `apiVersion: 2` and kind echo existed
+  only to detect a worker and a model-manager of different releases, and the operator does not
+  support that skew: the request's `kind` and the strict decoder suffice. Rejected.
 - **No diagnostics channel in phase 1.** The verifier writes `verification-report.json` into an
   `emptyDir` that the worker deletes with the Pod; the worker reads the runner container's
   termination message, which F1 now makes meaningful. Reopen with a bounded summary in the
@@ -329,8 +331,9 @@ as cluster infrastructure whose configuration and credentials model-manager owns
   changes.
 - A worker crash between the state ingest and the kernel ingest → the state ingest is idempotent
   by digest and recorded before the kernel ingest; cleanup never precedes the state ingest.
-- A newer worker meets an older model-manager → the kind echo makes the mismatch visible and the
-  worker records no digest.
+- A newer worker meets an older model-manager → not handled: the two ship and upgrade together.
+  An older server that drops `kind` runs the kernel path on a state tree and fails at the
+  verification-report check, so the failure is visible as a refused ingest, not detected.
 - A registry push ends in an unknown outcome → reconcile by digest before any retry; the
   generation never depends on the push.
 - An `s3fs`-backed store corrupts a publish → rejected as a backing store; any object-store
@@ -371,7 +374,7 @@ pkg/worker/controllers/worker/model_deployment_forger_test.go
 pkg/modelforger/sandbox.go                                   # F1 termination message policy; F4 state volume
 pkg/modelforger/testdata/forgevo-output/                     # F3 golden fixture (+ README with provenance)
 pkg/modelforger/forgevo_output_fixture_test.go               # F3 schema validation
-pkg/modelmanager/ingest/ingest_test.go                       # F3 ingest acceptance of the fixture; F4 kind; F5 echo
+pkg/modelmanager/ingest/ingest_test.go                       # F3 ingest acceptance of the fixture; F4 kind; F5 export queueing
 .agents/skills/gpustack-operator-e2e/cases/case-38.sh        # F3 Leg B inputs and captures; T11 Leg A Part 2 extension
 api/worker/v1alpha1/model_deployment_forger_state_artifact.go                  # F4 new CRD
 api/worker/v1alpha1/model_deployment_forger.go               # F4 stateOutput, forgeStateRef; F5 registryExport
@@ -460,17 +463,17 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Owns: `pkg/modelforger/sandbox.go`, `pkg/modelforger/sandbox_test.go`
       Acceptance: an enabled `stateOutput` adds the second `emptyDir` with its limit, mounts it at `/var/run/gpustack/forge/state` writable for the runner only, and injects `GPUSTACK_FORGE_STATE_DIR`; a present but disabled `stateOutput` injects the variable with an empty value; an absent field yields the Pod spec of today.
       Verify: `go test ./pkg/modelforger/...`
-- [ ] **T8 · model-manager: kind, marker, replication, authorization, and export queue (phase 2)**
+- [x] **T8 · model-manager: kind, marker, replication, authorization, and export queue (phase 2)**
       Blocked by: T6
       Owns: `pkg/modelstore/config.go`, `pkg/modelmanager/ingest/ingest.go`, `pkg/modelmanager/ingest/ingest_test.go`, `pkg/modelmanager/store/store.go`, `pkg/modelmanager/driver/authorize.go`, `pkg/modelmanager/peer/server.go`, `pkg/modelmanager/registryexport/**`
       Gate: review
-      Acceptance: strict request decoding; `kind` with the kernel default; the `apiVersion: 2` and kind echo; the `forgeState` branch verifies `snapshot-manifest.json` and publishes `Kind: "ForgeState"`; Peer Sync replicates it; the authorizer enforces the kind matrix; a `registryExportProfile` in the request records a pending export and the asynchronous push produces the OCI image with the F5 annotations, reconciles by digest, and updates `status.registryExports[]`; the credential appears in no log line and no persisted record.
+      Acceptance: strict request decoding; `kind` with the kernel default; the `forgeState` branch verifies `snapshot-manifest.json` and publishes `Kind: "ForgeState"`; Peer Sync replicates it; the authorizer enforces the kind matrix; a `registryExportProfile` in the request records a pending export and the asynchronous push produces the OCI image with the F5 annotations, reconciles by digest, and updates `status.registryExports[]`; the credential appears in no log line and no persisted record.
       Verify: `go test ./pkg/modelstore/... ./pkg/modelmanager/...`
 - [ ] **T9 · worker: state ingest, artifact, pin, mount, and prune (phase 2)**
       Blocked by: T5, T7, T8
       Owns: `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `pkg/worker/controllers/worker/model_deployment_forger.go`, `pkg/worker/controllers/worker/model_deployment_forger_test.go`, `pkg/worker/controllers/worker/model_deployment_artifact.go`, `pkg/worker/controllers/worker/model_deployment_forger_state_artifact.go`, `pkg/worker/controllers/worker/node_model_store_pins.go`
       Gate: review
-      Acceptance: the state tree is ingested when the runner terminates, before verification and before any cleanup, with the echo check; `forgeStateRef` is recorded; the artifact status resolves; the referenced artifact is pinned and pruned by the F4 rules; the next sandbox gets the read-only mount only under the F4 node condition, otherwise `ForgeStateUnavailable`; `registryExportProfile` is passed and a missing profile records `RegistryExportUnavailable`; tests cover the crash-resume path, the kernel-fails-verdict path, pruning, pins, and the mount decision.
+      Acceptance: the state tree is ingested when the runner terminates, before verification and before any cleanup; `forgeStateRef` is recorded; the artifact status resolves; the referenced artifact is pinned and pruned by the F4 rules; the next sandbox gets the read-only mount only under the F4 node condition, otherwise `ForgeStateUnavailable`; `registryExportProfile` is passed and a missing profile records `RegistryExportUnavailable`; tests cover the crash-resume path, the kernel-fails-verdict path, pruning, pins, and the mount decision.
       Verify: `go test ./pkg/worker/controllers/worker/...`
 - [x] **T10 · Registry export guides (phase 2)**
       Blocked by: T6, T8
@@ -480,7 +483,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
 - [ ] **T11 · Phase 2 pipeline tests and e2e extension (phase 2)**
       Blocked by: T4, T8, T9
       Owns: `pkg/modelmanager/forger_pipeline_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
-      Acceptance: the pipeline test runs node-a ingest of both kinds with the echo check, Peer Sync to node-b, the authorizer matrix, the mount decision, and the export against the registry double including one dropped response; Leg A Part 2 uses a stub runner that writes both outputs and asserts two artifacts, the status reference, and unchanged canary and rollback behavior.
+      Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync to node-b, the authorizer matrix, the mount decision, and the export against the registry double including one dropped response; Leg A Part 2 uses a stub runner that writes both outputs and asserts two artifacts, the status reference, and unchanged canary and rollback behavior.
       Verify: `go test ./pkg/modelmanager/... && make lint agents-shell`
 
 ### Test Plan
@@ -510,12 +513,12 @@ threshold. Every new function and every new validation branch has a named test.
   `node_model_store` webhook tests (profile placeholders, CA bundle).
 - `pkg/worker/controllers/worker`: phase 1 - `model_deployment_forger_test.go` additions for
   the F2 table and the four exit codes with the `RunnerMisconfigured` pause and release; phase 2
-  - state ingest on runner termination with the echo check, `forgeStateRef`, crash-resume,
+  - state ingest on runner termination, `forgeStateRef`, crash-resume,
   kernel-fails-verdict, pin and prune rules, mount decision, `RegistryExportUnavailable`.
 - `pkg/modelforger`: phase 1 - `forgevo_output_fixture_test.go`, `sandbox_test.go` addition for
   the termination message policy; phase 2 - `sandbox_test.go` additions for the state volume and
   the always-injected state variable.
-- `pkg/modelmanager/ingest`: phase 2 - strict decode, kind default and echo, `forgeState`
+- `pkg/modelmanager/ingest`: phase 2 - strict decode, kind default, `forgeState`
   manifest verification and refusals, export queueing.
 - `pkg/modelmanager/registryexport`: phase 2 - image layout and annotations, push, digest
   reconciliation before retry, failed push reporting, credential never logged.
@@ -525,7 +528,7 @@ threshold. Every new function and every new validation branch has a named test.
 
 #### Integration tests
 
-- `forger_pipeline_test.go` (node-a and node-b): ingest both kinds on node-a with the echo check,
+- `forger_pipeline_test.go` (node-a and node-b): ingest both kinds on node-a,
   replicate the state artifact to node-b through Peer Sync, resolve the mount attributes through
   the authorizer, and export both trees to the registry double, including one push whose
   response is dropped after the write.
@@ -534,8 +537,6 @@ threshold. Every new function and every new validation branch has a named test.
   `forgeStateRef`; a worker restart between the state ingest and the kernel ingest resumes with
   one `ForgeStatePublished`; the next sandbox spec carries the read-only mount only under the
   node condition.
-- Upgrade skew: a model-manager double that ignores `kind` makes the worker refuse with
-  `IngestKindMismatch` and record no digest.
 
 #### e2e tests
 

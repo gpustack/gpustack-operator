@@ -32,6 +32,7 @@ import (
 	"gpustack.ai/gpustack/pkg/modelmanager/materialize"
 	"gpustack.ai/gpustack/pkg/modelmanager/metrics"
 	"gpustack.ai/gpustack/pkg/modelmanager/peer"
+	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/modelmanager/report"
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 	"gpustack.ai/gpustack/pkg/modelstore"
@@ -106,6 +107,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	materializer.Reserve = collector.Reserve
 	materializer.Changed = reporter.Trigger
+	// The registry export queue is the node's second writer of nothing: its records stay in its
+	// ledger and reach the status through the reporter, which stays the object's single writer.
+	exports := m.newExportQueue(cm, reporter)
+	reporter.RegistryExports = exports.Status
 
 	cm.GetWebhookServer().Register(modelstore.DownloadsPath, newDownloadsHandler(materializer.Progress))
 	ingestAdmit, err := ingest.NewTokenAdmit(
@@ -125,6 +130,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		Ready:       m.ready.Load,
 		Reserve:     collector.Reserve,
 		FlushReport: reporter.Flush,
+		Exports:     exports,
 		Now:         time.Now,
 	}
 	cm.GetWebhookServer().Register(modelstore.IngestTreesPath, ingestServer.Handler())
@@ -169,6 +175,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		if _, err := cm.GetCache().GetInformer(ctx, &workercore.ModelKernelArtifact{}, ctrlcache.BlockUntilSynced(true)); err != nil {
 			return fmt.Errorf("watch ModelKernelArtifacts: %w", err)
 		}
+		if _, err := cm.GetCache().GetInformer(ctx, &workercore.ModelDeploymentForgerStateArtifact{}, ctrlcache.BlockUntilSynced(true)); err != nil {
+			return fmt.Errorf("watch ModelDeploymentForgerStateArtifacts: %w", err)
+		}
 		// The node's object is created by the worker after this plugin registers, and its spec and
 		// the CA bundle change at runtime: each is a reason to apply and report again. The object's
 		// own status updates are not: they are this plugin's writes coming back.
@@ -203,8 +212,25 @@ func (m *Manager) Start(ctx context.Context) error {
 	gp.Go(func(ctx context.Context) error {
 		return serveCSI(ctx, m.CSISocket, d)
 	})
+	gp.Go(exports.Run)
 
 	return gp.Wait()
+}
+
+// newExportQueue opens the registry export ledger and builds the worker over it. A ledger that
+// cannot be opened disables the export on this node, logged, rather than the plugin: the exports
+// of the nodes around it and the mounts it serves do not depend on it.
+func (m *Manager) newExportQueue(cm manager.CtrlManager, reporter *report.Reporter) *registryexport.Queue {
+	ledger, err := registryexport.OpenLedger(m.Store.ExportsPath())
+	if err != nil {
+		klog.ErrorS(err, "open the registry export ledger; registry export is disabled on this node")
+		return registryexport.Disabled()
+	}
+	pusher := &registryexport.Pusher{
+		Store: m.Store, Reader: cm.GetAPIReader(), NodeName: m.NodeName, Namespace: systemname.NamespaceName,
+	}
+
+	return registryexport.NewQueue(ledger, pusher, func() { reporter.Trigger("") })
 }
 
 // newReporter builds the reporter over the node's own object. Its reads go to the API reader rather

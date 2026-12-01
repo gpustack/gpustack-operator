@@ -115,7 +115,8 @@ func (s *Server) serveTree(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	if l.Kind == "" && m.Kind == store.MarkerKindKernel {
+	// A listing stored before kinds were recorded carries none; the marker beside it does.
+	if l.Kind == "" && m.Kind != "" {
 		l.Kind = m.Kind
 	}
 	httpx.PureJSON(w, http.StatusOK, l)

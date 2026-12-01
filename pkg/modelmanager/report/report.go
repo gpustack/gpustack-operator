@@ -47,6 +47,8 @@ const (
 
 	// MaxModels bounds status.models, the schema's own bound.
 	MaxModels = 256
+	// MaxRegistryExports bounds status.registryExports, the schema's own bound.
+	MaxRegistryExports = 256
 	// caBundleKey is the key of the CA bundle ConfigMap, the ModelArtifact controller's convention.
 	caBundleKey = "ca.crt"
 )
@@ -97,8 +99,12 @@ type Reporter struct {
 	// KubeletCap is the cap on the high watermark from the node's kubelet thresholds when the cache
 	// shares kubelet's filesystem, nil when it does not.
 	KubeletCap func(k *workercore.NodeModelStoreKubelet, totalBytes uint64) *gc.Cap
-	Now        func() time.Time
-	Interval   time.Duration
+	// RegistryExports, when set, lists the node's registry export records for the status. The
+	// registry export queue owns the records and their ledger; the reporter stays this object's
+	// single writer, as it is for every status figure.
+	RegistryExports func() []workercore.NodeModelStoreRegistryExportStatus
+	Now             func() time.Time
+	Interval        time.Duration
 
 	mu        sync.Mutex
 	reportMu  sync.Mutex
@@ -510,10 +516,24 @@ func (r *Reporter) status(nms *workercore.NodeModelStore, res gc.Result) (worker
 			StoredBytes: stored,
 			UsedPercent: int32(math.Floor(res.Usage.Percent()/5) * 5),
 		},
-		Models:        models,
-		ModelTransfer: modelTransfer,
-		Conditions:    carryTransitions(nms.Status.Conditions, conditions, r.now()),
+		Models:          models,
+		ModelTransfer:   modelTransfer,
+		RegistryExports: r.registryExports(),
+		Conditions:      carryTransitions(nms.Status.Conditions, conditions, r.now()),
 	}, nil
+}
+
+// registryExports lists what the export hook answers, within the schema's cap. An absent hook
+// lists nothing.
+func (r *Reporter) registryExports() []workercore.NodeModelStoreRegistryExportStatus {
+	if r.RegistryExports == nil {
+		return nil
+	}
+	exports := r.RegistryExports()
+	if len(exports) > MaxRegistryExports {
+		exports = exports[:MaxRegistryExports]
+	}
+	return exports
 }
 
 // modelTransfer reads the source broker's durable ledger and derives the ModelTransfer status

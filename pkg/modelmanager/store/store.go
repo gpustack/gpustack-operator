@@ -10,6 +10,7 @@
 //	trash/                          published trees being removed, renamed out of published/ first
 //	ledger/refs/<volume>.json       which target mounts which digest, and for which Pod
 //	ledger/digests/<hex>.json       per digest: the last attempt number, last use and failure backoff
+//	ledger/exports/queue.json        the registry exports this node was asked for, pending and done
 //
 // A consumer is only ever mounted from published/, and a tree only enters published/ by one rename
 // after every byte was verified and the marker was synced, so no consumer can see a partial tree.
@@ -48,6 +49,8 @@ const (
 	ledgerDir    = "ledger"
 	refsDir      = "refs"
 	digestsDir   = "digests"
+	exportsDir   = "exports"
+	exportsFile  = "queue.json"
 )
 
 // The modes of published content: readable by any user a restricted Pod runs as, writable by none.
@@ -128,7 +131,7 @@ func Open(root string) (*Store, error) {
 
 	for _, d := range []string{
 		publishedDir, partialDir, trashDir, filepath.Join(ledgerDir, refsDir),
-		filepath.Join(ledgerDir, digestsDir),
+		filepath.Join(ledgerDir, digestsDir), filepath.Join(ledgerDir, exportsDir),
 	} {
 		if err := os.MkdirAll(filepath.Join(root, d), workingDirMode); err != nil {
 			return nil, err
@@ -158,6 +161,12 @@ func (s *Store) PublishedManifestPath(hex string) string {
 	return filepath.Join(s.root, publishedDir, hex, "manifest.json")
 }
 
+// ExportsPath is the registry export queue's ledger file: one JSON document holding every export
+// this node was asked for. The registryexport package owns its content.
+func (s *Store) ExportsPath() string {
+	return filepath.Join(s.root, ledgerDir, exportsDir, exportsFile)
+}
+
 // Marker is a published tree's record.
 type Marker struct {
 	// Digest is the manifest digest the tree was verified against.
@@ -175,7 +184,7 @@ type Marker struct {
 	// before it was recorded.
 	Source string `json:"source,omitempty"`
 	// Kind classifies the tree's content: Model (or empty for trees published before the field
-	// existed) versus Kernel.
+	// existed), Kernel, or ForgeState.
 	Kind string `json:"kind,omitempty"`
 }
 
@@ -192,6 +201,8 @@ const (
 	MarkerKindModel = "Model"
 	// MarkerKindKernel is a forged or imported GPU kernel bundle tree.
 	MarkerKindKernel = "Kernel"
+	// MarkerKindForgeState is a forger's campaign state tree, the sandbox's second output.
+	MarkerKindForgeState = "ForgeState"
 )
 
 // IsPublished reports whether hex has a published tree. It reads only the marker, so the check a
