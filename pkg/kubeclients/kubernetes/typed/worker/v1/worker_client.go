@@ -33,6 +33,7 @@ type WorkerV1Interface interface {
 	ModelArtifactsGetter
 	ModelDeploymentsGetter
 	ModelDeploymentForgersGetter
+	ModelDeploymentForgerStateArtifactsGetter
 	ModelDeploymentScalersGetter
 	ModelKernelArtifactsGetter
 	ModelPrefetchesGetter
@@ -109,6 +110,10 @@ func (c *WorkerV1Client) ModelDeployments(namespace string) ModelDeploymentInter
 
 func (c *WorkerV1Client) ModelDeploymentForgers(namespace string) ModelDeploymentForgerInterface {
 	return newModelDeploymentForgers(c, namespace)
+}
+
+func (c *WorkerV1Client) ModelDeploymentForgerStateArtifacts(namespace string) ModelDeploymentForgerStateArtifactInterface {
+	return newModelDeploymentForgerStateArtifacts(c, namespace)
 }
 
 func (c *WorkerV1Client) ModelDeploymentScalers(namespace string) ModelDeploymentScalerInterface {

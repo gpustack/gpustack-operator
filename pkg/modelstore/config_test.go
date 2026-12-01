@@ -1,6 +1,8 @@
 package modelstore
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,6 +28,23 @@ func clusterLayer() Layer {
 
 func validSpec() workercore.NodeModelStoreSpec {
 	return Merge(clusterLayer())
+}
+
+func validRegistryExportProfile() workercore.NodeModelStoreRegistryExportProfile {
+	return workercore.NodeModelStoreRegistryExportProfile{
+		ID:               "harbor",
+		Endpoint:         "https://registry.example.com",
+		RepositoryPrefix: "forge/{namespace}/{forger}/{role}/{generation}",
+		CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
+			Name: "registry-cred",
+			Key:  "token",
+		},
+		CABundleConfigMap: &workercore.NodeModelStoreRegistryExportKeyRef{
+			Name: "registry-ca",
+			Key:  "ca.crt",
+		},
+		AllowedAuthHosts: []string{"auth.docker.io", "auth.corp.local:8443"},
+	}
 }
 
 func TestMerge(t *testing.T) {
@@ -93,12 +112,49 @@ func TestMerge(t *testing.T) {
 				return s
 			}(),
 		},
+		{
+			name: "registry export rides a pool layer and survives a layer with nil registryExport",
+			layers: []Layer{
+				clusterLayer(),
+				{
+					RegistryExport: &workercore.NodeModelStoreRegistryExport{
+						Profiles: []workercore.NodeModelStoreRegistryExportProfile{validRegistryExportProfile()},
+					},
+				},
+				{HighWatermarkPercent: ptr.To[int32](85)},
+			},
+			want: func() workercore.NodeModelStoreSpec {
+				s := validSpec()
+				s.Watermarks.HighPercent = 85
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{validRegistryExportProfile()},
+				}
+				return s
+			}(),
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			assert.Equal(t, c.want, Merge(c.layers...))
 		})
 	}
+}
+
+func TestMergeDeepCopiesRegistryExport(t *testing.T) {
+	profile := validRegistryExportProfile()
+	src := &workercore.NodeModelStoreRegistryExport{
+		Profiles: []workercore.NodeModelStoreRegistryExportProfile{profile},
+	}
+	got := Merge(clusterLayer(), Layer{RegistryExport: src})
+	require.NotNil(t, got.RegistryExport)
+
+	src.Profiles[0].ID = "mutated"
+	src.Profiles[0].CABundleConfigMap.Name = "mutated-ca"
+	src.Profiles[0].AllowedAuthHosts[0] = "mutated.example.com"
+
+	assert.Equal(t, "harbor", got.RegistryExport.Profiles[0].ID)
+	assert.Equal(t, "registry-ca", got.RegistryExport.Profiles[0].CABundleConfigMap.Name)
+	assert.Equal(t, "auth.docker.io", got.RegistryExport.Profiles[0].AllowedAuthHosts[0])
 }
 
 func TestValidate(t *testing.T) {
@@ -165,6 +221,218 @@ func TestValidate(t *testing.T) {
 				s.Kubelet = &workercore.NodeModelStoreKubelet{ImageGCHighThresholdPercent: ptr.To[int32](101)}
 			},
 			wantErr: "imageGCHighThresholdPercent",
+		},
+		{
+			name: "valid registry export with caBundleConfigMap and allowedAuthHosts",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{validRegistryExportProfile()},
+				}
+			},
+		},
+		{
+			name: "valid registry export with nil caBundleConfigMap trusts system root CA pool",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.CABundleConfigMap = nil
+				p.AllowedAuthHosts = nil
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+		},
+		{
+			name: "registry export exceeding 8 profiles",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				profiles := make([]workercore.NodeModelStoreRegistryExportProfile, 9)
+				for i := range profiles {
+					p := validRegistryExportProfile()
+					p.ID = fmt.Sprintf("p-%d", i)
+					profiles[i] = p
+				}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{Profiles: profiles}
+			},
+			wantErr: "registryExport.profiles",
+		},
+		{
+			name: "registry export duplicate profile ids",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{
+						validRegistryExportProfile(),
+						validRegistryExportProfile(),
+					},
+				}
+			},
+			wantErr: "duplicate profile id",
+		},
+		{
+			name: "registry export invalid DNS-1123 label id",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.ID = "Bad_ID"
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "registryExport.profiles[0].id",
+		},
+		{
+			name: "registry export http endpoint rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "http://registry.example.com"
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "registryExport.profiles[0].endpoint",
+		},
+		{
+			name: "registry export endpoint with path rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "https://registry.example.com/v2"
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "no path",
+		},
+		{
+			name: "registry export endpoint with query rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "https://registry.example.com?x=1"
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "no query or fragment",
+		},
+		{
+			name: "registry export endpoint with userinfo rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "https://user:pass@registry.example.com"
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "no userinfo",
+		},
+		{
+			name: "registry export empty credentialSecretRef name rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.CredentialSecretRef.Name = ""
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "credentialSecretRef",
+		},
+		{
+			name: "registry export non-nil caBundleConfigMap with empty key rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.CABundleConfigMap.Key = ""
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "caBundleConfigMap",
+		},
+		{
+			name: "registry export allowedAuthHosts exceeding 8 entries rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = make([]string, 9)
+				for i := range p.AllowedAuthHosts {
+					p.AllowedAuthHosts[i] = fmt.Sprintf("auth-%d.example.com", i)
+				}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts",
+		},
+		{
+			name: "registry export allowedAuthHosts with scheme rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = []string{"https://auth.docker.io"}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts[0]",
+		},
+		{
+			name: "registry export allowedAuthHosts with path rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = []string{"auth.docker.io/token"}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts[0]",
+		},
+		{
+			name: "registry export allowedAuthHosts with userinfo rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = []string{"user@auth.docker.io"}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts[0]",
+		},
+		{
+			name: "registry export allowedAuthHosts with whitespace rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = []string{" auth.docker.io"}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts[0]",
+		},
+		{
+			name: "registry export allowedAuthHosts with invalid port rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = []string{"auth.docker.io:70000"}
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts[0]",
+		},
+		{
+			name: "registry export repositoryPrefix with unknown placeholder rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "forge/{cluster}/{forger}"
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "repositoryPrefix",
+		},
+		{
+			name: "registry export repositoryPrefix with uppercase rejected",
+			mutate: func(s *workercore.NodeModelStoreSpec) {
+				p := validRegistryExportProfile()
+				p.RepositoryPrefix = "Forge/" + strings.ToLower("team")
+				s.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "repositoryPrefix",
 		},
 	}
 	for _, c := range cases {

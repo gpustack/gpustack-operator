@@ -40,6 +40,10 @@ const (
 	// ModelDeploymentForgerConditionTypeReady reports the overall closed-loop lifecycle health of
 	// the forger.
 	ModelDeploymentForgerConditionTypeReady = "Ready"
+
+	// ModelDeploymentForgerConditionTypeRunnerMisconfigured reports that the sandbox runner
+	// exited with a setup error, and forging pauses until the runner fingerprint changes.
+	ModelDeploymentForgerConditionTypeRunnerMisconfigured = "RunnerMisconfigured"
 )
 
 // Condition and generation reasons carried by ModelDeploymentForger.
@@ -121,6 +125,14 @@ const (
 	// ModelDeploymentForgerReasonNoEligibleBottlenecks says probing found no unforged single-GPU
 	// non-GEMM operator bottlenecks above threshold.
 	ModelDeploymentForgerReasonNoEligibleBottlenecks = "NoEligibleBottlenecks"
+
+	// ModelDeploymentForgerReasonRunnerReconfigured says the runner fingerprint changed after a
+	// RunnerMisconfigured pause, so forging resumed.
+	ModelDeploymentForgerReasonRunnerReconfigured = "RunnerReconfigured"
+
+	// ModelDeploymentForgerReasonRunnerMisconfigured says the sandbox runner exited with a setup
+	// error, so the RunnerMisconfigured condition holds and forging pauses.
+	ModelDeploymentForgerReasonRunnerMisconfigured = "RunnerMisconfigured"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
@@ -362,6 +374,25 @@ type ModelDeploymentForgerSandboxSpec struct {
 	// +listType=atomic
 	// +k8s:validation:maxItems=32
 	ImagePullSecrets []core.LocalObjectReference `json:"imagePullSecrets,omitempty" protobuf:"bytes,7,rep,name=imagePullSecrets"` // nolint: lll
+
+	// StateOutput configures the campaign state output of the ForgeSandbox. When enabled, the
+	// sandbox gains a second emptyDir at /var/run/gpustack/forge/state, writable by the runner
+	// only, and the operator injects GPUSTACK_FORGE_STATE_DIR. When the field is present but
+	// disabled, the operator still injects the variable with an empty value, so an explicit
+	// variable always shadows any envFrom key of the same name. Absent means no state output at
+	// all: no volume and no injected variable.
+	//
+	// +optional
+	StateOutput *ModelDeploymentForgerSandboxStateOutput `json:"stateOutput,omitempty" protobuf:"bytes,8,opt,name=stateOutput"` // nolint: lll
+
+	// RegistryExport opts this forger's published sandbox outputs into replication to an OCI
+	// registry through a NodeModelStore registryExport profile. Omitted means no export, and
+	// there is no default profile. Admission checks only the profile's syntax; publishing
+	// resolves it, and a profile that no longer exists skips the export with
+	// RegistryExportUnavailable while the generation succeeds.
+	//
+	// +optional
+	RegistryExport *ModelDeploymentForgerSandboxRegistryExport `json:"registryExport,omitempty" protobuf:"bytes,9,opt,name=registryExport"` // nolint: lll
 }
 
 // ModelDeploymentForgerSandboxRunner configures the initContainer: forge-runner container in
@@ -508,6 +539,38 @@ type ModelDeploymentForgerSandboxResources struct {
 	AcceleratorPartitionedProfile string `json:"acceleratorPartitionedProfile,omitempty" protobuf:"bytes,6,opt,name=acceleratorPartitionedProfile"` // nolint: lll
 }
 
+// ModelDeploymentForgerSandboxStateOutput configures the campaign state output of one
+// ForgeSandbox: the second output, beside the kernel tree, that the runner may publish.
+type ModelDeploymentForgerSandboxStateOutput struct {
+	// Enabled turns the state output on. It defaults to false: the sandbox gets no state volume.
+	//
+	// +optional
+	Enabled bool `json:"enabled,omitempty" protobuf:"varint,1,opt,name=enabled"`
+
+	// SizeLimit bounds the state emptyDir staging volume (64Mi to 1Gi, default 256Mi). The bound
+	// applies when the output is enabled.
+	//
+	// +optional
+	// +k8s:validation:default="256Mi"
+	SizeLimit *resource.Quantity `json:"sizeLimit,omitempty" protobuf:"bytes,2,opt,name=sizeLimit"`
+}
+
+// ModelDeploymentForgerSandboxRegistryExport selects the NodeModelStore registry export profile
+// through which a forger's published sandbox outputs are replicated to an OCI registry. The
+// profile's configuration and credential belong to the store, not to the forger: nothing the
+// forger names crosses the ingest channel.
+type ModelDeploymentForgerSandboxRegistryExport struct {
+	// Profile names a registryExport profile on the NodeModelStore serving the sandbox's node. It
+	// is a DNS label, the same shape as a profile id. Existence is resolved at publishing time,
+	// not at admission.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=63
+	// +k8s:validation:pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Profile string `json:"profile" protobuf:"bytes,1,name=profile"`
+}
+
 // ModelDeploymentForgerRolloutSpec configures artifact retention and canary rollback timing.
 type ModelDeploymentForgerRolloutSpec struct {
 	// MaxRetainedGenerations is the number of recent ModelKernelArtifact generations retained per
@@ -629,6 +692,12 @@ type ModelDeploymentForgerRoleStatus struct {
 	// +listType=atomic
 	// +k8s:validation:maxItems=16
 	Generations []ModelDeploymentForgerGenerationStatus `json:"generations,omitempty" protobuf:"bytes,8,rep,name=generations"`
+
+	// ForgeStateRef names the state artifact published for this role's most recent generation,
+	// recorded when the state ingest completes, whatever the kernel verdict turns out to be.
+	//
+	// +optional
+	ForgeStateRef *ModelDeploymentForgerStateRef `json:"forgeStateRef,omitempty" protobuf:"bytes,9,opt,name=forgeStateRef"` // nolint: lll
 }
 
 // ModelDeploymentForgerRolePhase names the closed-loop phase of one targeted role.
@@ -691,6 +760,30 @@ type ModelDeploymentForgerSandboxStatus struct {
 	//
 	// +optional
 	StartedAt *meta.Time `json:"startedAt,omitempty" protobuf:"bytes,5,opt,name=startedAt"`
+}
+
+// ModelDeploymentForgerStateRef records the campaign state artifact of one forge generation.
+type ModelDeploymentForgerStateRef struct {
+	// Name is the ModelDeploymentForgerStateArtifact in this namespace that carries the state.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=253
+	Name string `json:"name" protobuf:"bytes,1,name=name"`
+
+	// Digest is the content address of the published state tree ("sha256:" followed by 64
+	// lowercase hexadecimal characters).
+	//
+	// +required
+	// +k8s:validation:pattern="^sha256:[a-f0-9]{64}$"
+	// +k8s:validation:maxLength=71
+	Digest string `json:"digest" protobuf:"bytes,2,name=digest"`
+
+	// Generation is the forge generation the state belongs to.
+	//
+	// +required
+	// +k8s:validation:minimum=1
+	Generation int64 `json:"generation" protobuf:"varint,3,name=generation"`
 }
 
 // ModelDeploymentForgerBottleneck summarizes one eligible single-GPU non-GEMM operator bottleneck

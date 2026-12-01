@@ -339,6 +339,7 @@ checkpoint a Require deployment refused to materialize was ever written.
 | modelManager.port | int | `32445` | TCP port the node's published trees are served to the other nodes' plugins on, for node-to-node sync, enabled by default; `0` is off. Plugins authenticate each other with a projected ServiceAccount token (audience `gpustack-model-peer`), and the networkPolicy below keeps tenant Pods off the port. |
 | modelManager.peerSync.maxServingStreams | int | `8` | How many peer file answers a node serves at once. |
 | modelManager.peerSync.streamsPerSource | int | `4` | How many requests a node opens to one peer at once. |
+| modelManager.registryExport.secretNames | list | `[]` | Operator-namespace Secret names model-manager may read for registry export profiles. Empty by default so model-manager receives no Secret get permission unless explicitly opted in, keeping control-plane Secrets (such as worker TLS keys and Helm releases) unreachable from nodes. |
 | modelManager.networkPolicy.enabled | bool | `true` | Deploy the NetworkPolicy that keeps tenant Pods off the peer port (and the secure port, except from the worker). It only takes effect on a CNI that enforces NetworkPolicy. |
 | modelManager.networkPolicy.scrapers | list | `[]` | Whoever scrapes /metrics. |
 | modelManager.networkPolicy.extraIngress | list | `[]` | Additional ingress rules, verbatim. |

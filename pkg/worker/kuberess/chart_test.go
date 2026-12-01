@@ -353,17 +353,20 @@ func TestChartCertManagerPathsAgree(t *testing.T) {
 				"Issuer/" + SystemNamespaceName + "/gpustack-operator-model-transfer-ascend-selfsigned-issuer",
 				"Certificate/" + SystemNamespaceName + "/gpustack-operator-model-transfer-nvidia-cert",
 				"Issuer/" + SystemNamespaceName + "/gpustack-operator-model-transfer-nvidia-selfsigned-issuer",
+				"Certificate/" + SystemNamespaceName + "/gpustack-operator-model-manager-cert",
+				"Issuer/" + SystemNamespaceName + "/gpustack-operator-model-manager-selfsigned-issuer",
 			} {
 				_, ok := objects[key]
 				assert.Equal(t, tc.certManager, ok, "%s is rendered only for cert-manager", key)
 			}
 
-			// The certificates Kueue and model-transfer generate themselves when cert-manager is off.
+			// The certificates Kueue, model-transfer, and model-manager generate themselves when cert-manager is off.
 			for _, key := range []string{
 				"Secret/" + SystemNamespaceName + "/kueue-webhook-server-cert",
 				"Secret/" + SystemNamespaceName + "/gpustack-operator-model-transfer-amd-cert",
 				"Secret/" + SystemNamespaceName + "/gpustack-operator-model-transfer-ascend-cert",
 				"Secret/" + SystemNamespaceName + "/gpustack-operator-model-transfer-nvidia-cert",
+				"Secret/" + SystemNamespaceName + "/gpustack-operator-model-manager-cert",
 			} {
 				_, ok := objects[key]
 				assert.Equal(t, !tc.certManager, ok, "%s self-managed certificate", key)
@@ -420,12 +423,12 @@ func TestChartDefaultsMatchImageModeOverlay(t *testing.T) {
 var tlsSecretDataFieldRE = regexp.MustCompile(`(?m)^(\s*(?:tls\.crt|tls\.key|ca\.crt):\s*).+$`)
 
 // normalizeRenderedManifest scrubs the per-render random key material genSelfSignedCert emits
-// on model-transfer fallback TLS Secrets during an offline render (where lookup returns nil),
-// after verifying that all three keys are present and non-empty.
+// on model-transfer and model-manager fallback TLS Secrets during an offline render (where
+// lookup returns nil), after verifying that all three keys are present and non-empty.
 func normalizeRenderedManifest(t *testing.T, key string, obj renderedObject) string {
 	t.Helper()
 
-	if obj.component != "model-transfer" || !strings.HasPrefix(key, "Secret/") {
+	if (obj.component != "model-transfer" && obj.component != "model-manager") || !strings.HasPrefix(key, "Secret/") {
 		return obj.manifest
 	}
 

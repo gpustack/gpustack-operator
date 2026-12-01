@@ -81,6 +81,10 @@ func (c *FakeWorkerV1) ModelDeploymentForgers(namespace string) v1.ModelDeployme
 	return newFakeModelDeploymentForgers(c, namespace)
 }
 
+func (c *FakeWorkerV1) ModelDeploymentForgerStateArtifacts(namespace string) v1.ModelDeploymentForgerStateArtifactInterface {
+	return newFakeModelDeploymentForgerStateArtifacts(c, namespace)
+}
+
 func (c *FakeWorkerV1) ModelDeploymentScalers(namespace string) v1.ModelDeploymentScalerInterface {
 	return newFakeModelDeploymentScalers(c, namespace)
 }

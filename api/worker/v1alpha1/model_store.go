@@ -57,6 +57,12 @@ type ModelStoreSpec struct {
 	//
 	// +optional
 	Download *ModelStoreDownload `json:"download,omitempty" protobuf:"bytes,3,opt,name=download"`
+
+	// RegistryExport configures OCI registry replication profiles applied to matched nodes'
+	// NodeModelStore objects. Nil leaves registry export disabled on the pool.
+	//
+	// +optional
+	RegistryExport *NodeModelStoreRegistryExport `json:"registryExport,omitempty" protobuf:"bytes,4,opt,name=registryExport"`
 }
 
 // ModelStoreDownload is the pool's download policy, stated field by field: a field left out

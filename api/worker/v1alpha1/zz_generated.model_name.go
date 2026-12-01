@@ -616,6 +616,11 @@ func (in ModelDeploymentForgerSandboxEnvVarSource) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerSandboxRegistryExport) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerSandboxRegistryExport"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerSandboxResources) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerSandboxResources"
 }
@@ -631,6 +636,11 @@ func (in ModelDeploymentForgerSandboxSpec) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerSandboxStateOutput) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerSandboxStateOutput"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerSandboxStatus) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerSandboxStatus"
 }
@@ -638,6 +648,51 @@ func (in ModelDeploymentForgerSandboxStatus) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerSpec) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifact) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifact"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactCompatibility) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactCompatibility"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactForgerReference) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactForgerReference"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactList) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactNodeStoreSource) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactNodeStoreSource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactSource) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactSource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactSpec) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateArtifactStatus) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateArtifactStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerStateRef) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStateRef"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -1233,6 +1288,26 @@ func (in NodeModelStoreModelTransferGeneration) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in NodeModelStoreModelTransferStatus) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.NodeModelStoreModelTransferStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExport) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExport"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExportKeyRef) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExportKeyRef"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExportProfile) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExportProfile"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in NodeModelStoreRegistryExportStatus) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.NodeModelStoreRegistryExportStatus"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

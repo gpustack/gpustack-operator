@@ -1,6 +1,9 @@
 package modelforger
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -343,8 +346,14 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 		require.Len(t, pod.Spec.InitContainers, 2)
 		require.Equal(t, RunnerContainerName, pod.Spec.InitContainers[0].Name)
 		require.Equal(t, []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath}, pod.Spec.InitContainers[0].Args)
+		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, pod.Spec.InitContainers[0].TerminationMessagePolicy)
 		require.Equal(t, VerifierContainerName, pod.Spec.InitContainers[1].Name)
 		require.Equal(t, []string{"model-forger", "verify"}, pod.Spec.InitContainers[1].Args[:2])
+		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, pod.Spec.InitContainers[1].TerminationMessagePolicy)
+		require.Equal(t, []core.EnvVar{
+			{Name: EnvForgeStateDir, Value: ""},
+			{Name: EnvForgePreviousStateDir, Value: ""},
+		}, pod.Spec.InitContainers[0].Env)
 		require.Len(t, pod.Spec.Containers, 1)
 		require.Equal(t, HoldContainerName, pod.Spec.Containers[0].Name)
 		require.Equal(t, []string{"model-forger", "hold", "--max-duration", "5m0s"}, pod.Spec.Containers[0].Args)
@@ -462,6 +471,7 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 
 		require.Equal(t, RunnerContainerName, runnerCtr.Name)
 		require.Equal(t, "registry.local/forge-runner:v0.2.0", runnerCtr.Image)
+		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, runnerCtr.TerminationMessagePolicy)
 		require.Equal(t, core.PullAlways, runnerCtr.ImagePullPolicy)
 		require.Equal(t, []string{"loopwright-forger"}, runnerCtr.Command)
 		require.Equal(t, []string{"--budget", "4"}, runnerCtr.Args)
@@ -473,6 +483,8 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 		require.Equal(t, []core.EnvVar{
 			{Name: envForgeInputDir, Value: InputMountPath},
 			{Name: envForgeOutputDir, Value: OutputMountPath},
+			{Name: envForgeStateDir, Value: ""},
+			{Name: EnvForgePreviousStateDir, Value: ""},
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
 			{
 				Name: "LOOPWRIGHT_CONFIG_KEY",
@@ -508,10 +520,12 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 		require.Empty(t, stageCtr.EnvFrom)
 		require.Empty(t, stageCtr.Args)
 		require.Empty(t, stageCtr.ImagePullPolicy)
+		require.Empty(t, stageCtr.TerminationMessagePolicy)
 
 		require.Equal(t, VerifierContainerName, verifierCtr.Name)
 		require.Equal(t, "vllm/vllm-openai:v0.8.5", verifierCtr.Image)
 		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}, verifierCtr.Command)
+		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, verifierCtr.TerminationMessagePolicy)
 		require.NotContains(t, verifierCtr.Args, "--budget")
 		require.Empty(t, verifierCtr.EnvFrom)
 		require.Empty(t, verifierCtr.ImagePullPolicy)
@@ -751,6 +765,517 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 		require.Nil(t, ConfigMapVolumeItems(nil))
 		require.Equal(t, "op", sanitizeConfigMapSegment("///"))
 		require.Len(t, sanitizeConfigMapSegment(strings.Repeat("a", 200)), 120)
+	})
+}
+
+func TestBuildSandboxPod_StateOutput(t *testing.T) {
+	t.Parallel()
+
+	forger := sampleForger()
+	hw := sampleNodeHardware()
+	stateLimit := resource.MustParse("512Mi")
+
+	externalSpec := func(stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput) SandboxPodSpec {
+		return SandboxPodSpec{
+			Forger:             forger,
+			Name:               "sb-state",
+			RoleName:           "decode",
+			Generation:         1,
+			InputConfigMapName: "cm-1",
+			EntranceQueue:      "nvidia-h100-lq",
+			Hardware:           hw,
+			OperatorImage:      "gpustack/operator:v1.0.0",
+			EngineImage:        "vllm/vllm-openai:v0.8.5",
+			SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+				RunnerMode: workercore.ModelDeploymentForgerRunnerModeExternal,
+				Runner: &workercore.ModelDeploymentForgerSandboxRunner{
+					Image:   "registry.local/forge-runner:v0.2.0",
+					Command: []string{"forge-runner"},
+					Args:    []string{"forge", "--budget", "4"},
+					Env:     []workercore.ModelDeploymentForgerSandboxEnvVar{{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"}},
+				},
+				StateOutput: stateOutput,
+			},
+		}
+	}
+	volumeByName := func(pod *core.Pod) map[string]core.Volume {
+		vols := make(map[string]core.Volume, len(pod.Spec.Volumes))
+		for i := range pod.Spec.Volumes {
+			vols[pod.Spec.Volumes[i].Name] = pod.Spec.Volumes[i]
+		}
+		return vols
+	}
+	mountByName := func(c core.Container) map[string]core.VolumeMount {
+		mounts := make(map[string]core.VolumeMount, len(c.VolumeMounts))
+		for i := range c.VolumeMounts {
+			mounts[c.VolumeMounts[i].Name] = c.VolumeMounts[i]
+		}
+		return mounts
+	}
+	envValues := func(c core.Container) map[string]string {
+		vals := make(map[string]string, len(c.Env))
+		for _, ev := range c.Env {
+			vals[ev.Name] = ev.Value
+		}
+		return vals
+	}
+
+	t.Run("enabled state output adds state and step volumes, wraps External runner and verifier, and injects symmetric env", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+			Enabled:   true,
+			SizeLimit: &stateLimit,
+		}))
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		vols := volumeByName(pod)
+		stateVol, ok := vols[StateVolumeName]
+		require.True(t, ok, "enabled stateOutput must add the %s volume", StateVolumeName)
+		require.NotNil(t, stateVol.EmptyDir)
+		require.Empty(t, stateVol.EmptyDir.Medium)
+		require.True(t, stateLimit.Equal(*stateVol.EmptyDir.SizeLimit))
+
+		stepVol, ok := vols[StepVolumeName]
+		require.True(t, ok, "enabled stateOutput must add the %s volume", StepVolumeName)
+		require.NotNil(t, stepVol.EmptyDir)
+		require.True(t, stepSizeLimitQty.Equal(*stepVol.EmptyDir.SizeLimit))
+
+		runnerCtr := pod.Spec.InitContainers[0]
+		stageCtr := pod.Spec.InitContainers[1]
+		verifierCtr := pod.Spec.InitContainers[2]
+		require.Equal(t, RunnerContainerName, runnerCtr.Name)
+		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
+		require.True(t, ok, "runner must mount the state volume")
+		require.Equal(t, StateMountPath, stateMount.MountPath)
+		require.False(t, stateMount.ReadOnly)
+
+		runnerStepMount, ok := mountByName(runnerCtr)[StepVolumeName]
+		require.True(t, ok, "runner must mount the step volume")
+		require.Equal(t, StepMountPath, runnerStepMount.MountPath)
+		require.False(t, runnerStepMount.ReadOnly)
+
+		// External runner is wrapped by /bin/sh -c externalRunnerStepScript -- <command> <args...>.
+		require.Equal(t, []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}, runnerCtr.Command)
+		require.Equal(t, []string{"forge-runner", "forge", "--budget", "4"}, runnerCtr.Args)
+
+		// External verifier mounts forge-step read-only and runs via gpustack_engine_sentinel.forge_step.
+		verifierStepMount, ok := mountByName(verifierCtr)[StepVolumeName]
+		require.True(t, ok, "verifier must mount the step volume")
+		require.Equal(t, StepMountPath, verifierStepMount.MountPath)
+		require.True(t, verifierStepMount.ReadOnly)
+		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_step"}, verifierCtr.Command)
+		require.Equal(t, []string{
+			"--role", StepRoleVerifier,
+			"--step-dir", StepMountPath,
+			"--skip-if-runner-failed",
+			"--",
+			"python3", "-m", "gpustack_engine_sentinel.forge_verifier",
+		}, verifierCtr.Args[:9])
+		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, verifierCtr.TerminationMessagePolicy)
+
+		// Verifier, stage-sentinel, and hold containers never mount the state volume; stage and hold never mount step.
+		for _, ctr := range pod.Spec.InitContainers[1:] {
+			require.NotContains(t, mountByName(ctr), StateVolumeName)
+		}
+		require.NotContains(t, mountByName(stageCtr), StepVolumeName)
+		for _, ctr := range pod.Spec.Containers {
+			require.NotContains(t, mountByName(ctr), StateVolumeName)
+			require.NotContains(t, mountByName(ctr), StepVolumeName)
+		}
+
+		// The operator-injected variables stay ahead of the user env and include GPUSTACK_FORGE_PREVIOUS_STATE_DIR="".
+		require.Equal(t, []core.EnvVar{
+			{Name: envForgeInputDir, Value: InputMountPath},
+			{Name: envForgeOutputDir, Value: OutputMountPath},
+			{Name: envForgeStateDir, Value: StateMountPath},
+			{Name: EnvForgePreviousStateDir, Value: ""},
+			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
+		}, runnerCtr.Env)
+	})
+
+	t.Run("enabled state output wraps Mock mode runner and verifier with model-forger run-step", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(SandboxPodSpec{
+			Forger:             forger,
+			Name:               "sb-state-mock",
+			RoleName:           "decode",
+			Generation:         1,
+			InputConfigMapName: "cm-1",
+			EntranceQueue:      "nvidia-h100-lq",
+			Hardware:           hw,
+			OperatorImage:      "gpustack/operator:v1.0.0",
+			SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+				RunnerMode:  workercore.ModelDeploymentForgerRunnerModeMock,
+				StateOutput: &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true},
+			},
+		})
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.Contains(t, volumeByName(pod), StateVolumeName)
+		require.Contains(t, volumeByName(pod), StepVolumeName)
+		runnerCtr := pod.Spec.InitContainers[0]
+		verifierCtr := pod.Spec.InitContainers[1]
+		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
+		require.True(t, ok, "runner must mount the state volume")
+		require.Equal(t, StateMountPath, stateMount.MountPath)
+		require.False(t, stateMount.ReadOnly)
+		require.False(t, mountByName(runnerCtr)[StepVolumeName].ReadOnly)
+		require.True(t, mountByName(verifierCtr)[StepVolumeName].ReadOnly)
+		require.Equal(t, StateMountPath, envValues(runnerCtr)[envForgeStateDir])
+		require.Empty(t, envValues(runnerCtr)[EnvForgePreviousStateDir])
+		require.Contains(t, envValues(runnerCtr), EnvForgePreviousStateDir)
+		require.NotContains(t, mountByName(verifierCtr), StateVolumeName)
+
+		require.Equal(t, []string{"gpustack-operator"}, runnerCtr.Command)
+		require.Equal(t, []string{
+			"model-forger", "run-step",
+			"--role", StepRoleRunner,
+			"--step-dir", StepMountPath,
+			"--",
+			"gpustack-operator", "model-forger", "mock",
+			"--input-dir", InputMountPath,
+			"--output-dir", OutputMountPath,
+		}, runnerCtr.Args)
+
+		require.Equal(t, []string{"gpustack-operator"}, verifierCtr.Command)
+		require.Equal(t, []string{
+			"model-forger", "run-step",
+			"--role", StepRoleVerifier,
+			"--step-dir", StepMountPath,
+			"--skip-if-runner-failed",
+			"--",
+			"gpustack-operator", "model-forger", "verify",
+		}, verifierCtr.Args[:11])
+		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, verifierCtr.TerminationMessagePolicy)
+	})
+
+	t.Run("enabled state output with missing or zero sizeLimit defaults to 256Mi", func(t *testing.T) {
+		t.Parallel()
+
+		zeroQty := resource.MustParse("0")
+		for name, sizeLimit := range map[string]*resource.Quantity{
+			"missing": nil,
+			"zero":    &zeroQty,
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				pod, err := BuildSandboxPod(externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled:   true,
+					SizeLimit: sizeLimit,
+				}))
+				require.NoError(t, err)
+				stateVol, ok := volumeByName(pod)[StateVolumeName]
+				require.True(t, ok, "enabled stateOutput must add the %s volume", StateVolumeName)
+				require.True(t, defaultStateOutputSizeLimitQty.Equal(*stateVol.EmptyDir.SizeLimit))
+			})
+		}
+	})
+
+	t.Run("disabled state output leaves containers unwrapped, adds no state or step volume, and injects empty state vars", func(t *testing.T) {
+		t.Parallel()
+
+		pod, err := BuildSandboxPod(externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+			Enabled:   false,
+			SizeLimit: &stateLimit,
+		}))
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.NotContains(t, volumeByName(pod), StateVolumeName)
+		require.NotContains(t, volumeByName(pod), StepVolumeName)
+		runnerCtr := pod.Spec.InitContainers[0]
+		verifierCtr := pod.Spec.InitContainers[2]
+		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
+		require.NotContains(t, mountByName(runnerCtr), StepVolumeName)
+		require.NotContains(t, mountByName(verifierCtr), StepVolumeName)
+		require.Equal(t, []string{"forge-runner"}, runnerCtr.Command)
+		require.Equal(t, []string{"forge", "--budget", "4"}, runnerCtr.Args)
+		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}, verifierCtr.Command)
+		vals := envValues(runnerCtr)
+		require.Contains(t, vals, envForgeStateDir)
+		require.Empty(t, vals[envForgeStateDir])
+		require.Contains(t, vals, EnvForgePreviousStateDir)
+		require.Empty(t, vals[EnvForgePreviousStateDir])
+	})
+
+	t.Run("absent state output leaves containers unwrapped, adds no volume, and still injects empty state vars to shadow envFrom", func(t *testing.T) {
+		t.Parallel()
+
+		spec := externalSpec(nil)
+		spec.SandboxSpec.Runner.EnvFrom = []core.EnvFromSource{{
+			ConfigMapRef: &core.ConfigMapEnvSource{
+				LocalObjectReference: core.LocalObjectReference{Name: "runner-env-cm"},
+			},
+		}}
+		pod, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.NotContains(t, volumeByName(pod), StateVolumeName)
+		require.NotContains(t, volumeByName(pod), StepVolumeName)
+		runnerCtr := pod.Spec.InitContainers[0]
+		verifierCtr := pod.Spec.InitContainers[2]
+		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
+		require.NotContains(t, mountByName(runnerCtr), StepVolumeName)
+		require.Equal(t, []string{"forge-runner"}, runnerCtr.Command)
+		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}, verifierCtr.Command)
+		vals := envValues(runnerCtr)
+		require.Contains(t, vals, envForgeStateDir)
+		require.Empty(t, vals[envForgeStateDir])
+		require.Contains(t, vals, EnvForgePreviousStateDir)
+		require.Empty(t, vals[EnvForgePreviousStateDir])
+	})
+
+	t.Run("explicit state variable shadows an envFrom key of the same name", func(t *testing.T) {
+		t.Parallel()
+
+		spec := externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true})
+		spec.SandboxSpec.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+			Image: "registry.local/forge-runner:v0.2.0",
+			EnvFrom: []core.EnvFromSource{{
+				ConfigMapRef: &core.ConfigMapEnvSource{
+					LocalObjectReference: core.LocalObjectReference{Name: "runner-env-cm"},
+				},
+			}},
+		}
+		pod, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+
+		runnerCtr := pod.Spec.InitContainers[0]
+		// envFrom applies before env, so the explicit injected variable wins over any
+		// GPUSTACK_FORGE_STATE_DIR or GPUSTACK_FORGE_PREVIOUS_STATE_DIR key the source carries.
+		require.Len(t, runnerCtr.EnvFrom, 1)
+		require.Equal(t, "runner-env-cm", runnerCtr.EnvFrom[0].ConfigMapRef.Name)
+		require.Equal(t, StateMountPath, envValues(runnerCtr)[envForgeStateDir])
+		require.Empty(t, envValues(runnerCtr)[EnvForgePreviousStateDir])
+	})
+}
+
+func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ParseStepTermination and LastNonEmptyLine table cases", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name  string
+			state *core.ContainerStateTerminated
+			want  StepTermination
+		}{
+			{
+				name:  "nil terminated state",
+				state: nil,
+				want:  StepTermination{},
+			},
+			{
+				name:  "unwrapped exit 0",
+				state: &core.ContainerStateTerminated{ExitCode: 0},
+				want:  StepTermination{ExitCode: 0},
+			},
+			{
+				name: "unwrapped FallbackToLogsOnError Python traceback extracts final exception line",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 1,
+					Message:  "Traceback (most recent call last):\r\n  File \"runner.py\", line 42\r\nRuntimeError: CUDA out of memory\r\n\r\n",
+				},
+				want: StepTermination{
+					ExitCode: 1,
+					Message:  "RuntimeError: CUDA out of memory",
+				},
+			},
+			{
+				name: "wrapped exit 0",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  "gpustack-step-v1:0\n",
+				},
+				want: StepTermination{ExitCode: 0},
+			},
+			{
+				name: "wrapped exit 1 with multi-line message extracts last non-empty line",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  "gpustack-step-v1:1\nsearched 12 candidates\nno kernel beat baseline\n\n",
+				},
+				want: StepTermination{
+					ExitCode: 1,
+					Message:  "no kernel beat baseline",
+				},
+			},
+			{
+				name: "wrapped skipped verifier",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  "gpustack-step-v1:skipped\n",
+				},
+				want: StepTermination{
+					ExitCode: 0,
+					Skipped:  true,
+				},
+			},
+			{
+				name: "non-zero container exit code overrides spoofed gpustack-step-v1:0 header",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 137,
+					Message:  "gpustack-step-v1:0\nOOMKilled",
+				},
+				want: StepTermination{
+					ExitCode: 137,
+					Message:  "OOMKilled",
+				},
+			},
+			{
+				name: "non-zero container exit code overrides gpustack-step-v1:skipped header",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 137,
+					Message:  "gpustack-step-v1:skipped\nkilled",
+				},
+				want: StepTermination{
+					ExitCode: 137,
+					Skipped:  false,
+					Message:  "killed",
+				},
+			},
+			{
+				name: "malformed gpustack-step-v1 header fails closed to exit 1",
+				state: &core.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  "gpustack-step-v1:not-a-number\nbad payload",
+				},
+				want: StepTermination{
+					ExitCode: 1,
+					Message:  "bad payload",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				require.Equal(t, tc.want, ParseStepTermination(tc.state))
+			})
+		}
+
+		// Verify 4096-byte cap on FormatStepTermination for multi-line and single-line inputs.
+		longMulti := strings.Repeat("trace line "+strings.Repeat("x", 100)+"\n", 60) + "AssertionError: final diagnostic\n"
+		formattedMulti := FormatStepTermination(1, longMulti)
+		require.LessOrEqual(t, len(formattedMulti), MaxStepTerminationBytes)
+		require.Equal(t, StepTermination{
+			ExitCode: 1,
+			Message:  "AssertionError: final diagnostic",
+		}, ParseStepTermination(&core.ContainerStateTerminated{ExitCode: 0, Message: formattedMulti}))
+
+		longSingle := "RuntimeError: " + strings.Repeat("é", 3000)
+		formattedSingle := FormatStepTermination(2, longSingle)
+		require.LessOrEqual(t, len(formattedSingle), MaxStepTerminationBytes)
+		parsedSingle := ParseStepTermination(&core.ContainerStateTerminated{ExitCode: 0, Message: formattedSingle})
+		require.Equal(t, int32(2), parsedSingle.ExitCode)
+		require.True(t, strings.HasPrefix(parsedSingle.Message, "RuntimeError: é"))
+	})
+
+	t.Run("POSIX /bin/sh externalRunnerStepScript live execution cases", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name         string
+			args         func(termLogPath string) []string
+			wantCodeFile string
+			wantParsed   StepTermination
+			wantOutSub   string
+		}{
+			{
+				name: "exit 0 writes 0 and clean header",
+				args: func(string) []string {
+					return []string{"/bin/sh", "-c", "printf 'step 1\\nstep 2\\n'"}
+				},
+				wantCodeFile: "0\n",
+				wantParsed:   StepTermination{ExitCode: 0},
+				wantOutSub:   "step 2",
+			},
+			{
+				name: "exit 1 with explicit termination-log prefers termination-log",
+				args: func(termLogPath string) []string {
+					return []string{
+						"/bin/sh", "-c",
+						`printf 'no candidate kernel improved latency\n' > "$1"; printf 'stderr noise\n' >&2; exit 1`,
+						"--", termLogPath,
+					}
+				},
+				wantCodeFile: "1\n",
+				wantParsed: StepTermination{
+					ExitCode: 1,
+					Message:  "no candidate kernel improved latency",
+				},
+				wantOutSub: "stderr noise",
+			},
+			{
+				name: "exit 2 with multi-line traceback captures last non-empty line and caps <= 4096 bytes",
+				args: func(string) []string {
+					return []string{
+						"/bin/sh", "-c",
+						"i=0; while [ $i -lt 80 ]; do printf 'frame %d %s\\n' \"$i\" 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done; printf 'ConfigError: missing FORGE_MODEL\\n\\n' >&2; exit 2",
+					}
+				},
+				wantCodeFile: "2\n",
+				wantParsed: StepTermination{
+					ExitCode: 2,
+					Message:  "ConfigError: missing FORGE_MODEL",
+				},
+				wantOutSub: "ConfigError: missing FORGE_MODEL",
+			},
+			{
+				name:         "empty command args records exit 2 misconfiguration",
+				args:         func(string) []string { return nil },
+				wantCodeFile: "2\n",
+				wantParsed: StepTermination{
+					ExitCode: 2,
+					Message:  "sandbox.runner.command is required when stateOutput is enabled",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				stepDir := filepath.Join(t.TempDir(), "step")
+				require.NoError(t, os.MkdirAll(stepDir, 0o750))
+				termLogPath := filepath.Join(t.TempDir(), "termination-log")
+				script := buildExternalRunnerStepScript(stepDir, termLogPath)
+
+				shArgs := append([]string{"-c", script, "--"}, tc.args(termLogPath)...)
+				out, err := exec.Command("/bin/sh", shArgs...).CombinedOutput()
+				require.NoError(t, err, "wrapped POSIX runner must exit 0; output=%s", string(out))
+				if tc.wantOutSub != "" {
+					require.Contains(t, string(out), tc.wantOutSub)
+				}
+
+				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
+				require.NoError(t, err)
+				require.Equal(t, tc.wantCodeFile, string(gotCode))
+
+				// Confirm temporary FIFO / last-line files do not linger in stepDir.
+				entries, err := os.ReadDir(stepDir)
+				require.NoError(t, err)
+				require.Len(t, entries, 1)
+				require.Equal(t, StepRunnerExitCodeFile, entries[0].Name())
+
+				rawTerm, err := os.ReadFile(termLogPath)
+				require.NoError(t, err)
+				require.LessOrEqual(t, len(rawTerm), MaxStepTerminationBytes)
+
+				parsed := ParseStepTermination(&core.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  string(rawTerm),
+				})
+				require.Equal(t, tc.wantParsed, parsed)
+			})
+		}
 	})
 }
 

@@ -1,6 +1,7 @@
 package modelforger
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
 
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/utils/json"
@@ -919,4 +921,192 @@ func TestForgeVerify_FailsClosedOnMissingChecksumAndPreservesThresholdDefaults(t
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "out of bounds")
 	})
+}
+
+func TestForgeRunStep_TableDrivenOutcomes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		role               string
+		skipIfRunnerFailed bool
+		presetRunnerCode   *string
+		presetTermLog      string
+		cmd                func(termLogPath string) []string
+		wantRunnerCodeFile string
+		wantParsed         StepTermination
+		wantStdoutSub      string
+		wantStderrSub      string
+	}{
+		{
+			name: "runner exit 0 writes runner-exit-code 0 and gpustack-step-v1:0",
+			role: StepRoleRunner,
+			cmd: func(string) []string {
+				return []string{"/bin/sh", "-c", "printf 'synthesizing...\\ndone\\n'"}
+			},
+			wantRunnerCodeFile: "0\n",
+			wantParsed:         StepTermination{ExitCode: 0, Skipped: false, Message: ""},
+			wantStdoutSub:      "synthesizing...",
+		},
+		{
+			name:          "runner exit 1 preserves explicit child termination-log over stderr",
+			role:          StepRoleRunner,
+			presetTermLog: "stale prior message\n",
+			cmd: func(termLogPath string) []string {
+				return []string{
+					"/bin/sh", "-c",
+					`printf 'no kernel beat baseline\n' > "$1"; printf 'noisy stderr tail\n' >&2; exit 1`,
+					"--", termLogPath,
+				}
+			},
+			wantRunnerCodeFile: "1\n",
+			wantParsed: StepTermination{
+				ExitCode: 1,
+				Skipped:  false,
+				Message:  "no kernel beat baseline",
+			},
+			wantStderrSub: "noisy stderr tail",
+		},
+		{
+			name: "runner exit 2 without termination-log falls back to last non-empty stderr line",
+			role: StepRoleRunner,
+			cmd: func(string) []string {
+				return []string{
+					"/bin/sh", "-c",
+					"printf 'Traceback (most recent call last):\\n  File \"run.py\", line 9\\nValueError: invalid --budget\\n\\n' >&2; exit 2",
+				}
+			},
+			wantRunnerCodeFile: "2\n",
+			wantParsed: StepTermination{
+				ExitCode: 2,
+				Skipped:  false,
+				Message:  "ValueError: invalid --budget",
+			},
+			wantStderrSub: "ValueError: invalid --budget",
+		},
+		{
+			name:               "verifier skipped when runner exited non-zero",
+			role:               StepRoleVerifier,
+			skipIfRunnerFailed: true,
+			presetRunnerCode:   strPtr("1\n"),
+			cmd: func(termLogPath string) []string {
+				return []string{"/bin/sh", "-c", `printf 'should-not-run' > "$1"; exit 9`, "--", termLogPath}
+			},
+			wantParsed: StepTermination{ExitCode: 0, Skipped: true, Message: ""},
+		},
+		{
+			name:               "verifier skipped when runner-exit-code file is missing",
+			role:               StepRoleVerifier,
+			skipIfRunnerFailed: true,
+			presetRunnerCode:   nil,
+			cmd: func(termLogPath string) []string {
+				return []string{"/bin/sh", "-c", `printf 'should-not-run' > "$1"; exit 9`, "--", termLogPath}
+			},
+			wantParsed: StepTermination{ExitCode: 0, Skipped: true, Message: ""},
+		},
+		{
+			name:               "verifier runs when runner exited 0 and captures verification failure line",
+			role:               StepRoleVerifier,
+			skipIfRunnerFailed: true,
+			presetRunnerCode:   strPtr("0\n"),
+			cmd: func(string) []string {
+				return []string{
+					"/bin/sh", "-c",
+					"printf 'checking candidate 0\\nError: speedup_factor 1.01 < required 1.05\\n' >&2; exit 1",
+				}
+			},
+			wantParsed: StepTermination{
+				ExitCode: 1,
+				Skipped:  false,
+				Message:  "Error: speedup_factor 1.01 < required 1.05",
+			},
+			wantStderrSub: "speedup_factor 1.01",
+		},
+		{
+			name: "missing executable records exit code 127 with diagnostic",
+			role: StepRoleRunner,
+			cmd: func(termLogPath string) []string {
+				return []string{filepath.Join(filepath.Dir(termLogPath), "missing-binary-xyz")}
+			},
+			wantRunnerCodeFile: "127\n",
+			wantParsed:         StepTermination{ExitCode: 127, Skipped: false},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			stepDir := filepath.Join(t.TempDir(), "step")
+			require.NoError(t, os.MkdirAll(stepDir, 0o750))
+			if tc.presetRunnerCode != nil {
+				require.NoError(t, os.WriteFile(filepath.Join(stepDir, StepRunnerExitCodeFile), []byte(*tc.presetRunnerCode), 0o600))
+			}
+			termLogPath := filepath.Join(t.TempDir(), "termination-log")
+			if tc.presetTermLog != "" {
+				require.NoError(t, os.WriteFile(termLogPath, []byte(tc.presetTermLog), 0o600))
+			}
+
+			var stdout, stderr bytes.Buffer
+			root := NewCommand()
+			root.SetOut(&stdout)
+			root.SetErr(&stderr)
+			cliArgs := []string{
+				"run-step",
+				"--role", tc.role,
+				"--step-dir", stepDir,
+				"--termination-log", termLogPath,
+			}
+			if tc.skipIfRunnerFailed {
+				cliArgs = append(cliArgs, "--skip-if-runner-failed")
+			}
+			cliArgs = append(cliArgs, "--")
+			cliArgs = append(cliArgs, tc.cmd(termLogPath)...)
+			root.SetArgs(cliArgs)
+
+			// Wrapper always exits 0 (nil error) so Kubelet starts forge-hold.
+			require.NoError(t, root.Execute())
+
+			if tc.wantRunnerCodeFile != "" {
+				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
+				require.NoError(t, err)
+				require.Equal(t, tc.wantRunnerCodeFile, string(gotCode))
+			}
+			if tc.wantStdoutSub != "" {
+				require.Contains(t, stdout.String(), tc.wantStdoutSub)
+			}
+			if tc.wantStderrSub != "" {
+				require.Contains(t, stderr.String(), tc.wantStderrSub)
+			}
+
+			rawTerm, err := os.ReadFile(termLogPath)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(rawTerm), MaxStepTerminationBytes)
+
+			parsed := ParseStepTermination(&core.ContainerStateTerminated{
+				ExitCode: 0,
+				Message:  string(rawTerm),
+			})
+			require.Equal(t, tc.wantParsed.ExitCode, parsed.ExitCode)
+			require.Equal(t, tc.wantParsed.Skipped, parsed.Skipped)
+			switch {
+			case tc.wantParsed.Message != "":
+				require.Equal(t, tc.wantParsed.Message, parsed.Message)
+			case tc.wantParsed.ExitCode == 127:
+				require.NotEmpty(t, parsed.Message)
+			default:
+				require.Empty(t, parsed.Message)
+			}
+		})
+	}
+
+	// Validation errors for invalid run-step CLI invocations.
+	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: "bogus", StepDir: t.TempDir(), TerminationLogPath: "t", Command: []string{"true"}}))
+	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: StepRoleRunner, StepDir: "", TerminationLogPath: "t", Command: []string{"true"}}))
+	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: StepRoleRunner, StepDir: t.TempDir(), TerminationLogPath: "", Command: []string{"true"}}))
+	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: StepRoleRunner, StepDir: t.TempDir(), TerminationLogPath: "t"}))
+}
+
+func strPtr(s string) *string {
+	return &s
 }

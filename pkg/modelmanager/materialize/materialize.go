@@ -58,6 +58,7 @@ const (
 	HubModelScope  = driver.HubKindModelScope
 
 	dispatchManifestFile = "dispatch-manifest.json"
+	snapshotManifestFile = "snapshot-manifest.json"
 )
 
 // HubKindOf names the hub an artifact's source resolves against, or "" when it names none.
@@ -148,10 +149,37 @@ type source struct {
 }
 
 func normalizeContentKind(raw string) string {
-	if raw == store.MarkerKindKernel {
-		return store.MarkerKindKernel
+	switch raw {
+	case store.MarkerKindKernel, store.MarkerKindForgeState:
+		return raw
 	}
 	return store.MarkerKindModel
+}
+
+// requiredContentFile is the file a tree of the content kind must hold, or "" when none is
+// required: a kernel tree carries its dispatch manifest, a campaign state its snapshot manifest.
+func requiredContentFile(contentKind string) string {
+	switch contentKind {
+	case store.MarkerKindKernel:
+		return dispatchManifestFile
+	case store.MarkerKindForgeState:
+		return snapshotManifestFile
+	}
+	return ""
+}
+
+// requireContentFile refuses a manifest of the content kind that lacks the file the kind is known
+// by, before a byte of it is fetched.
+func requireContentFile(j *job, manifest modelartifact.Manifest) error {
+	want := requiredContentFile(j.contentKind)
+	if want == "" || hasManifestPath(manifest, want) {
+		return nil
+	}
+	return &download.Error{
+		Reason:  download.ReasonIntegrityMismatch,
+		Message: fmt.Sprintf("%s manifest sha256:%s lacks %s", j.contentKind, j.hex, want),
+		Detail:  want + " is missing",
+	}
 }
 
 func (s *source) currentToken() string {
@@ -453,12 +481,8 @@ func (m *Materializer) fromPeersOnly(ctx context.Context, j *job, a *store.Attem
 
 		return errNoSourceForAnchored(j.hex)
 	}
-	if j.contentKind == store.MarkerKindKernel && !hasManifestPath(manifest, dispatchManifestFile) {
-		return &download.Error{
-			Reason:  download.ReasonIntegrityMismatch,
-			Message: fmt.Sprintf("kernel manifest sha256:%s lacks %s", j.hex, dispatchManifestFile),
-			Detail:  dispatchManifestFile + " is missing",
-		}
+	if err := requireContentFile(j, manifest); err != nil {
+		return err
 	}
 
 	return m.fetchTree(ctx, j, a, manifest, nil, nil, src)
@@ -488,12 +512,8 @@ func (m *Materializer) fromSource(
 			src.repository, src.commit, manifest.Digest, j.hex,
 		), Detail: "the hub lists " + manifest.Digest}
 	}
-	if j.contentKind == store.MarkerKindKernel && !hasManifestPath(manifest, dispatchManifestFile) {
-		return &download.Error{
-			Reason:  download.ReasonIntegrityMismatch,
-			Message: fmt.Sprintf("kernel manifest sha256:%s lacks %s", j.hex, dispatchManifestFile),
-			Detail:  dispatchManifestFile + " is missing",
-		}
+	if err := requireContentFile(j, manifest); err != nil {
+		return err
 	}
 
 	return m.fetchTree(ctx, j, a, manifest, hub, dl, src)
@@ -583,9 +603,10 @@ func (m *Materializer) fetchTree(
 		return err
 	}
 
-	markerKind := ""
-	if j.contentKind == store.MarkerKindKernel {
-		markerKind = store.MarkerKindKernel
+	// A model tree is published with no kind, as trees published before kinds carry none.
+	markerKind := j.contentKind
+	if markerKind == store.MarkerKindModel {
+		markerKind = ""
 	}
 	full := peer.Listing{Digest: manifest.Digest, Kind: markerKind}
 	for _, e := range manifest.Entries {

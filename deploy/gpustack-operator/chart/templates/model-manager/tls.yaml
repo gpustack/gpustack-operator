@@ -1,0 +1,103 @@
+{{- if .Values.modelManager.enabled }}
+{{- $certmanager := eq (include "gpustack-operator.certmanager.enabled" .) "true" }}
+{{- $name := include "gpustack-operator.modelManager.fullname" . }}
+{{- $namespace := include "gpustack-operator.namespace" . }}
+{{- $secretName := printf "%s-cert" $name }}
+{{- $dnsNames := list
+      (printf "%s.%s.svc.cluster.local" $name $namespace)
+      (printf "%s.%s.svc" $name $namespace)
+      (printf "%s.%s" $name $namespace)
+      $name }}
+{{- if $certmanager }}
+{{- /*
+  cert-manager mode: use a self-signed or CA-returning issuer so the rendered Secret carries ca.crt
+  for worker-to-model-manager ingest verification. External issuers that omit ca.crt do not block
+  worker startup because the worker's Secret projection is optional, but private CAs require ca.crt.
+*/}}
+{{- if not .Values.global.certmanager.issuer.name }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}-selfsigned-issuer
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selfSigned: {}
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secretName: {{ $secretName }}
+  secretTemplate:
+    labels:
+      app.kubernetes.io/component: model-manager
+  issuerRef:
+    {{- if .Values.global.certmanager.issuer.name }}
+    name: {{ .Values.global.certmanager.issuer.name }}
+    kind: {{ .Values.global.certmanager.issuer.kind }}
+    {{- else }}
+    name: {{ $name }}-selfsigned-issuer
+    kind: Issuer
+    {{- end }}
+  commonName: {{ printf "%s.%s.svc.cluster.local" $name $namespace | quote }}
+  dnsNames:
+    {{- range $dnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+{{- else }}
+{{- /*
+  No cert-manager: the chart mints a 10-year self-signed serving key pair for model-manager and
+  preserves it across plain helm upgrades via lookup. Offline GitOps renderers (such as Argo CD or
+  Flux running helm template without live cluster access) bypass lookup and would rotate the pair
+  on every sync; enable cert-manager for GitOps installs to keep a stable trust anchor. The worker
+  mounts only ca.crt so it verifies model-manager's TLS certificate without seeing tls.key.
+*/}}
+{{- $srvSecret := lookup "v1" "Secret" $namespace $secretName }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- $caCrt := "" }}
+{{- if and $srvSecret $srvSecret.data (index $srvSecret.data "tls.crt") (index $srvSecret.data "tls.key") }}
+{{- $tlsCrt = index $srvSecret.data "tls.crt" }}
+{{- $tlsKey = index $srvSecret.data "tls.key" }}
+{{- $caCrt = default $tlsCrt (index $srvSecret.data "ca.crt") }}
+{{- else }}
+{{- $leaf := genSelfSignedCert (printf "%s.%s.svc.cluster.local" $name $namespace) (list) $dnsNames 3650 }}
+{{- $tlsCrt = $leaf.Cert | b64enc }}
+{{- $tlsKey = $leaf.Key | b64enc }}
+{{- $caCrt = $tlsCrt }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+  ca.crt: {{ $caCrt }}
+{{- end }}
+{{- end }}

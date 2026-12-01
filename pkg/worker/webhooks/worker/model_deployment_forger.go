@@ -57,6 +57,8 @@ const (
 	modelDeploymentForgerMaxNameLen                         = 253
 	modelDeploymentForgerMinOutputSizeLimitByte             = 64 << 20
 	modelDeploymentForgerMaxOutputSizeLimitByte             = 16 << 30
+	modelDeploymentForgerMinStateOutputSizeLimitByte        = 64 << 20
+	modelDeploymentForgerMaxStateOutputSizeLimitByte        = 1 << 30
 	modelDeploymentForgerReservedEnvPrefix                  = "GPUSTACK_FORGE_"
 
 	modelDeploymentForgerDefaultMaxRetainedGenerations = 3
@@ -69,9 +71,10 @@ const (
 )
 
 var (
-	modelDeploymentForgerDecimalPattern   = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
-	modelDeploymentForgerMinSpeedupRat    = big.NewRat(101, 100)
-	modelDeploymentForgerDefaultOutputQty = resource.MustParse("2Gi")
+	modelDeploymentForgerDecimalPattern        = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
+	modelDeploymentForgerMinSpeedupRat         = big.NewRat(101, 100)
+	modelDeploymentForgerDefaultOutputQty      = resource.MustParse("2Gi")
+	modelDeploymentForgerDefaultStateOutputQty = resource.MustParse("256Mi")
 )
 
 // forgerAllowedRunnerImagePrefixesValue reads the optional cluster-level prefix allowlist for
@@ -228,6 +231,9 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 	}
 	if mdf.Spec.Sandbox.OutputSizeLimit == nil {
 		mdf.Spec.Sandbox.OutputSizeLimit = ptr.To(modelDeploymentForgerDefaultOutputQty.DeepCopy())
+	}
+	if stateOutput := mdf.Spec.Sandbox.StateOutput; stateOutput != nil && stateOutput.Enabled && stateOutput.SizeLimit == nil {
+		stateOutput.SizeLimit = ptr.To(modelDeploymentForgerDefaultStateOutputQty.DeepCopy())
 	}
 	if mdf.Spec.Rollout.MaxRetainedGenerations == 0 {
 		mdf.Spec.Rollout.MaxRetainedGenerations = modelDeploymentForgerDefaultMaxRetainedGenerations
@@ -475,6 +481,40 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandbox(
 		}
 	}
 
+	if stateOutput := sandbox.StateOutput; stateOutput != nil && stateOutput.Enabled {
+		if stateOutput.SizeLimit == nil {
+			errs = append(errs, field.Required(sandboxPath.Child("stateOutput", "sizeLimit"),
+				"is required when stateOutput is enabled"))
+		} else {
+			limitBytes := stateOutput.SizeLimit.Value()
+			if limitBytes < modelDeploymentForgerMinStateOutputSizeLimitByte ||
+				limitBytes > modelDeploymentForgerMaxStateOutputSizeLimitByte {
+				errs = append(errs, field.Invalid(sandboxPath.Child("stateOutput", "sizeLimit"),
+					stateOutput.SizeLimit.String(),
+					"must be between 64Mi and 1Gi"))
+			}
+		}
+		if sandbox.RunnerMode == workercore.ModelDeploymentForgerRunnerModeExternal &&
+			sandbox.Runner != nil && len(sandbox.Runner.Command) == 0 {
+			errs = append(errs, field.Required(
+				sandboxPath.Child("runner", "command"),
+				"command is required when stateOutput is enabled so the sandbox can preserve state across non-zero runner exits",
+			))
+		}
+	}
+
+	if sandbox.RegistryExport != nil {
+		profilePath := sandboxPath.Child("registryExport", "profile")
+		if msgs := kvalidation.IsDNS1123Label(sandbox.RegistryExport.Profile); len(msgs) > 0 {
+			errs = append(errs, field.Invalid(profilePath, sandbox.RegistryExport.Profile,
+				fmt.Sprintf(
+					"must be a DNS-1123 label shaped like a NodeModelStore registryExport profile id; "+
+						"the profile itself is resolved at publishing time: %s",
+					strings.Join(msgs, "; "),
+				)))
+		}
+	}
+
 	errs = append(errs, validateModelDeploymentForgerSandboxImagePullSecrets(
 		sandbox.ImagePullSecrets, sandboxPath.Child("imagePullSecrets"),
 	)...)
@@ -667,15 +707,17 @@ func validateModelDeploymentForgerRunnerEnvFrom(
 
 		if ef.Prefix != "" {
 			prefixPath := efPath.Child("prefix")
+			upperPrefix := strings.ToUpper(ef.Prefix)
 			if len(ef.Prefix) > modelDeploymentForgerMaxRunnerEnvNameLen {
 				errs = append(errs, field.Invalid(prefixPath, ef.Prefix,
 					fmt.Sprintf("must be at most %d characters", modelDeploymentForgerMaxRunnerEnvNameLen)))
 			} else if msgs := kvalidation.IsEnvVarName(ef.Prefix); len(msgs) > 0 {
 				errs = append(errs, field.Invalid(prefixPath, ef.Prefix,
 					fmt.Sprintf("must be a valid environment variable prefix: %s", strings.Join(msgs, "; "))))
-			} else if strings.HasPrefix(strings.ToUpper(ef.Prefix), modelDeploymentForgerReservedEnvPrefix) {
+			} else if strings.HasPrefix(upperPrefix, modelDeploymentForgerReservedEnvPrefix) ||
+				strings.HasPrefix(modelDeploymentForgerReservedEnvPrefix, upperPrefix) {
 				errs = append(errs, field.Forbidden(prefixPath,
-					"environment variable prefixes starting with GPUSTACK_FORGE_ are reserved by the operator"))
+					"environment variable prefixes starting with or forming GPUSTACK_FORGE_ are reserved by the operator"))
 			}
 		}
 	}

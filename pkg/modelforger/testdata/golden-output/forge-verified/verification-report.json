@@ -1,0 +1,34 @@
+{
+  "dispatchManifestDigest": "sha256:b32fbc03ac2f9cf9ec481e7bfd5ac63f96a9e69cddaa4c28c6637995435b181c",
+  "entries": [
+    {
+      "definition": "rmsnorm_hidden4096",
+      "evaluation": {
+        "correctness": {
+          "allclose_passed": true,
+          "max_abs_error": 0.0001,
+          "max_relative_error": 0.001
+        },
+        "performance": {
+          "latency_ms": 0.08,
+          "reference_latency_ms": 0.1,
+          "speedup_factor": 1.25
+        },
+        "status": "PASSED"
+      },
+      "index": 0,
+      "localKernelKey": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "passed": true,
+      "reason": "allclose within atol=0.01 rtol=0.01; speedup 1.25 >= 1.05"
+    }
+  ],
+  "failedCount": 0,
+  "overallStatus": "PASSED",
+  "passedCount": 1,
+  "schemaVersion": "gpustack-forge-verification/v1",
+  "thresholds": {
+    "atol": 0.01,
+    "minSpeedupRatio": 1.05,
+    "rtol": 0.01
+  }
+}

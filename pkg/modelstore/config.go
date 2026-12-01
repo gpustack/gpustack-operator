@@ -10,11 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/sets"
+	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/modelartifact"
@@ -38,6 +44,9 @@ const (
 const (
 	ArtifactKindModel  = "ModelArtifact"
 	ArtifactKindKernel = "ModelKernelArtifact"
+	// ArtifactKindForgeState is a forger's campaign state, authorized by a
+	// ModelDeploymentForgerStateArtifact and mounted read-only into the next sandbox.
+	ArtifactKindForgeState = "ModelDeploymentForgerStateArtifact"
 )
 
 // ResolveArtifactKind normalizes a VolumeAttrArtifactKind value to its canonical kind, rejecting
@@ -48,18 +57,34 @@ func ResolveArtifactKind(raw string) (string, error) {
 		return ArtifactKindModel, nil
 	case ArtifactKindKernel:
 		return ArtifactKindKernel, nil
+	case ArtifactKindForgeState:
+		return ArtifactKindForgeState, nil
 	default:
-		return "", fmt.Errorf("unknown %s %q: want %q or %q",
-			VolumeAttrArtifactKind, raw, ArtifactKindModel, ArtifactKindKernel)
+		return "", fmt.Errorf("unknown %s %q: want %q, %q or %q",
+			VolumeAttrArtifactKind, raw, ArtifactKindModel, ArtifactKindKernel, ArtifactKindForgeState)
 	}
 }
 
-// The bounds a spec's numbers must keep.
+// The bounds a spec's numbers and registry export lists must keep.
 const (
-	MaxHighWatermarkPercent = 95
-	MinLowWatermarkPercent  = 1
-	MinDownloadConcurrency  = 1
-	MaxDownloadConcurrency  = 64
+	MaxHighWatermarkPercent           = 95
+	MinLowWatermarkPercent            = 1
+	MinDownloadConcurrency            = 1
+	MaxDownloadConcurrency            = 64
+	MaxRegistryExportProfiles         = 8
+	MaxRegistryExportAllowedAuthHosts = 8
+	MaxRegistryExportRepositoryLen    = 512
+)
+
+var (
+	// registryExportPlaceholderPattern matches a single brace token in repositoryPrefix.
+	registryExportPlaceholderPattern = regexp.MustCompile(`\{[^{}]*\}`)
+	// registryExportPlaceholders is the allowed placeholder vocabulary in repositoryPrefix.
+	registryExportPlaceholders = sets.New("{namespace}", "{forger}", "{role}", "{generation}")
+	// registryExportRepositoryPattern is the OCI distribution repository name grammar.
+	registryExportRepositoryPattern = regexp.MustCompile(
+		`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*$`,
+	)
 )
 
 // Layer is one source of configuration. A nil field leaves in place what the layers below it set,
@@ -75,6 +100,7 @@ type Layer struct {
 	HTTPSProxy             *string
 	NoProxy                *string
 	CABundleConfigMap      *string
+	RegistryExport         *workercore.NodeModelStoreRegistryExport
 }
 
 // Merge overlays the layers in order, each over the ones before it, field by field.
@@ -93,6 +119,9 @@ func Merge(layers ...Layer) workercore.NodeModelStoreSpec {
 		overlay(&spec.Hub.HTTPSProxy, l.HTTPSProxy)
 		overlay(&spec.Hub.NoProxy, l.NoProxy)
 		overlay(&spec.Hub.CABundleConfigMap, l.CABundleConfigMap)
+		if l.RegistryExport != nil {
+			spec.RegistryExport = l.RegistryExport.DeepCopy()
+		}
 	}
 
 	return spec
@@ -160,7 +189,176 @@ func Validate(spec workercore.NodeModelStoreSpec) error {
 		}
 	}
 
+	if re := spec.RegistryExport; re != nil {
+		errs = append(errs, validateRegistryExport(re)...)
+	}
+
 	return errors.Join(errs...)
+}
+
+func validateRegistryExport(re *workercore.NodeModelStoreRegistryExport) []error {
+	var errs []error
+	if len(re.Profiles) > MaxRegistryExportProfiles {
+		errs = append(errs, fmt.Errorf("registryExport.profiles: want at most %d profiles, got %d",
+			MaxRegistryExportProfiles, len(re.Profiles)))
+	}
+	seenIDs := sets.New[string]()
+	for i := range re.Profiles {
+		p := &re.Profiles[i]
+		prefix := fmt.Sprintf("registryExport.profiles[%d]", i)
+		if msgs := kvalidation.IsDNS1123Label(p.ID); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("%s.id %q: %s", prefix, p.ID, strings.Join(msgs, "; ")))
+		} else if seenIDs.Has(p.ID) {
+			errs = append(errs, fmt.Errorf("%s.id: duplicate profile id %q", prefix, p.ID))
+		} else {
+			seenIDs.Insert(p.ID)
+		}
+		if err := validateRegistryExportEndpoint(p.Endpoint); err != nil {
+			errs = append(errs, fmt.Errorf("%s.endpoint: %w", prefix, err))
+		}
+		if err := validateRegistryExportRepositoryPrefix(p.RepositoryPrefix); err != nil {
+			errs = append(errs, fmt.Errorf("%s.repositoryPrefix: %w", prefix, err))
+		}
+		if err := validateRegistryExportKeyRef(p.CredentialSecretRef); err != nil {
+			errs = append(errs, fmt.Errorf("%s.credentialSecretRef: %w", prefix, err))
+		}
+		if p.CABundleConfigMap != nil {
+			if err := validateRegistryExportKeyRef(*p.CABundleConfigMap); err != nil {
+				errs = append(errs, fmt.Errorf("%s.caBundleConfigMap: %w", prefix, err))
+			}
+		}
+		if len(p.AllowedAuthHosts) > MaxRegistryExportAllowedAuthHosts {
+			errs = append(errs, fmt.Errorf("%s.allowedAuthHosts: want at most %d entries, got %d",
+				prefix, MaxRegistryExportAllowedAuthHosts, len(p.AllowedAuthHosts)))
+		}
+		for j, host := range p.AllowedAuthHosts {
+			if err := ValidateRegistryExportAuthHost(host); err != nil {
+				errs = append(errs, fmt.Errorf("%s.allowedAuthHosts[%d]: %w", prefix, j, err))
+			}
+		}
+	}
+
+	return errs
+}
+
+func validateRegistryExportEndpoint(raw string) error {
+	if strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return fmt.Errorf("%q must not contain whitespace or control characters", raw)
+	}
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil, u.Scheme != "https", u.Host == "", u.Hostname() == "":
+		return fmt.Errorf("%q is not an https URL with a host", raw)
+	case u.User != nil:
+		return fmt.Errorf("%q must carry no userinfo", raw)
+	case u.RawQuery != "" || u.Fragment != "":
+		return fmt.Errorf("%q must carry no query or fragment", raw)
+	case u.Path != "" && u.Path != "/":
+		return fmt.Errorf("%q must carry no path", raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, perr := strconv.Atoi(portStr)
+		if perr != nil || len(kvalidation.IsValidPortNum(portNum)) > 0 {
+			return fmt.Errorf("%q carries an invalid port", raw)
+		}
+	}
+
+	return nil
+}
+
+func validateRegistryExportRepositoryPrefix(prefix string) error {
+	if prefix == "" {
+		return errors.New("required")
+	}
+	if len(prefix) > MaxRegistryExportRepositoryLen {
+		return fmt.Errorf("want at most %d characters, got %d", MaxRegistryExportRepositoryLen, len(prefix))
+	}
+	if strings.IndexFunc(prefix, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0 {
+		return errors.New("must be ASCII")
+	}
+	tokens := registryExportPlaceholderPattern.FindAllString(prefix, -1)
+	for _, token := range tokens {
+		if !registryExportPlaceholders.Has(token) {
+			return fmt.Errorf("unsupported placeholder %q", token)
+		}
+	}
+	if rest := registryExportPlaceholderPattern.ReplaceAllString(prefix, ""); strings.ContainsAny(rest, "{}") {
+		return errors.New("contains a lone brace")
+	}
+
+	return ValidateRegistryExportRepositorySample(prefix)
+}
+
+// ValidateRegistryExportRepositorySample resolves the four allowed placeholders in prefix against
+// representative valid words and verifies the result matches the OCI distribution repository name
+// grammar with no leftover braces.
+func ValidateRegistryExportRepositorySample(prefix string) error {
+	sample := strings.NewReplacer(
+		"{namespace}", "team",
+		"{forger}", "forger",
+		"{role}", "role",
+		"{generation}", "1",
+	).Replace(prefix)
+	if strings.ContainsAny(sample, "{}") {
+		return errors.New("the resolved repository still carries a brace")
+	}
+	if !registryExportRepositoryPattern.MatchString(sample) {
+		return errors.New("must be lowercase alphanumeric words separated by single '/', with placeholders standing for words")
+	}
+
+	return nil
+}
+
+func validateRegistryExportKeyRef(ref workercore.NodeModelStoreRegistryExportKeyRef) error {
+	var errs []error
+	if msgs := kvalidation.IsDNS1123Subdomain(ref.Name); len(msgs) > 0 {
+		errs = append(errs, fmt.Errorf("name %q: %s", ref.Name, strings.Join(msgs, "; ")))
+	}
+	if msgs := kvalidation.IsConfigMapKey(ref.Key); len(msgs) > 0 {
+		errs = append(errs, fmt.Errorf("key %q: %s", ref.Key, strings.Join(msgs, "; ")))
+	}
+
+	return errors.Join(errs...)
+}
+
+// ValidateRegistryExportAuthHost checks one allowedAuthHosts entry: a non-empty plain host[:port]
+// with no scheme, userinfo, path, query, fragment, or whitespace.
+func ValidateRegistryExportAuthHost(raw string) error {
+	if raw == "" {
+		return errors.New("must not be empty")
+	}
+	if strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return fmt.Errorf("%q must not contain whitespace or control characters", raw)
+	}
+	if strings.Contains(raw, "://") || strings.ContainsAny(raw, "/?#@\\") {
+		return fmt.Errorf("%q must be a plain host[:port] with no scheme, userinfo, path, query, or fragment", raw)
+	}
+	u, err := url.Parse("https://" + raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host != raw {
+		return fmt.Errorf("%q is not a valid host[:port]", raw)
+	}
+	host := u.Hostname()
+	if strings.Contains(raw, ":") && !strings.HasSuffix(raw, "]") {
+		h, p, serr := net.SplitHostPort(raw)
+		if serr != nil || h == "" || p == "" {
+			return fmt.Errorf("%q is not a valid host:port", raw)
+		}
+		portNum, perr := strconv.Atoi(p)
+		if perr != nil || len(kvalidation.IsValidPortNum(portNum)) > 0 {
+			return fmt.Errorf("%q carries an invalid port", raw)
+		}
+		host = h
+	}
+	if host == "" {
+		return fmt.Errorf("%q is missing a host", raw)
+	}
+	if net.ParseIP(host) == nil {
+		if msgs := kvalidation.IsDNS1123Subdomain(host); len(msgs) > 0 {
+			return fmt.Errorf("%q is not a valid hostname: %s", raw, strings.Join(msgs, "; "))
+		}
+	}
+
+	return nil
 }
 
 // Threshold is a kubelet eviction threshold: a percentage of the filesystem, or a quantity of bytes.
@@ -248,18 +446,38 @@ const (
 	IngestTokenFile = "/var/run/secrets/gpustack-model-ingest/token"
 )
 
-// IngestTreeRequest identifies the worker-owned ForgeSandbox Pod whose verified emptyDir output
-// tree the node's model-manager plugin should ingest and publish.
+// The kinds of tree IngestTreesPath ingests. An omitted kind is a kernel tree.
+const (
+	IngestKindKernel     = "kernel"
+	IngestKindForgeState = "forgeState"
+)
+
+// IngestTreeRequest identifies the worker-owned ForgeSandbox Pod whose emptyDir output tree the
+// node's model-manager plugin should ingest and publish.
 type IngestTreeRequest struct {
 	Namespace  string `json:"namespace"`
 	ForgerName string `json:"forgerName"`
 	ForgerUID  string `json:"forgerUID,omitempty"`
 	PodName    string `json:"podName"`
 	PodUID     string `json:"podUID"`
+	// Kind selects which tree: "kernel", also the default, for the verified kernel output, or
+	// "forgeState" for the campaign state.
+	Kind string `json:"kind,omitempty"`
+	// RegistryExportProfile names a registryExport profile of the node's NodeModelStore, so that the
+	// published tree is replicated to that registry. It is an id: no credential travels with it.
+	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
 }
 
-// IngestTreeResponse reports the content-addressed kernel tree published by IngestTreesPath.
+// IngestTreeResponse reports the content-addressed tree published by IngestTreesPath. The worker
+// and its model-manager ship and upgrade together, so the answer names no version and no kind:
+// it carries the tree's figures, and the profile when an export was queued.
 type IngestTreeResponse struct {
+	// RegistryExportProfile is the request's profile, set only when an export was queued.
+	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
+	// RegistryExportReason is why an export was not queued when the request named a profile:
+	// RegistryExportQueueFull or RegistryExportDisabled, the refusal the ledger answered with.
+	RegistryExportReason string `json:"registryExportReason,omitempty"`
+
 	ManifestDigest         string   `json:"manifestDigest"`
 	DispatchManifestDigest string   `json:"dispatchManifestDigest"`
 	SizeBytes              int64    `json:"sizeBytes"`

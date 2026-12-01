@@ -81,6 +81,28 @@ func reconcileNodeModelStore(t *testing.T, r *NodeModelStoreReconciler, node str
 	return res
 }
 
+// testRegistryExport returns one registryExport profile for a ModelStore or NodeModelStore.
+func testRegistryExport() *workercore.NodeModelStoreRegistryExport {
+	return &workercore.NodeModelStoreRegistryExport{
+		Profiles: []workercore.NodeModelStoreRegistryExportProfile{{
+			ID:               "vendor-registry",
+			Endpoint:         "https://registry.example.com",
+			RepositoryPrefix: "forge/{namespace}/{forger}",
+			CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
+				Name: "vendor-registry-creds", Key: "token",
+			},
+			CABundleConfigMap: &workercore.NodeModelStoreRegistryExportKeyRef{
+				Name: "vendor-registry-ca", Key: "ca.crt",
+			},
+		}},
+	}
+}
+
+func withRegistryExport(spec workercore.NodeModelStoreSpec) workercore.NodeModelStoreSpec {
+	spec.RegistryExport = testRegistryExport()
+	return spec
+}
+
 func TestNodeModelStoreReconcile(t *testing.T) {
 	existing := func(spec workercore.NodeModelStoreSpec) *workercore.NodeModelStore {
 		return &workercore.NodeModelStore{ObjectMeta: meta.ObjectMeta{Name: "node-1"}, Spec: spec}
@@ -141,6 +163,32 @@ func TestNodeModelStoreReconcile(t *testing.T) {
 		{
 			name:       "a hand edit of the spec is overwritten",
 			objs:       []ctrlcli.Object{testModelCSIDriver(), testModelNode("node-1"), testCSINode("node-1", modelstore.DriverName), existing(edited)},
+			wantExists: true,
+			wantSpec:   defaultNodeModelStoreSpec(),
+		},
+		{
+			name: "a matched ModelStore propagates registryExport into the node spec",
+			objs: []ctrlcli.Object{
+				testModelCSIDriver(),
+				testModelNodeLabeled("node-1", map[string]string{"pool": "h100"}),
+				testCSINode("node-1", modelstore.DriverName),
+				testModelStore("h100", map[string]string{"pool": "h100"}, func(s *workercore.ModelStore) {
+					s.Spec.RegistryExport = testRegistryExport()
+				}),
+			},
+			wantExists: true,
+			wantSpec: func() workercore.NodeModelStoreSpec {
+				sp := withRegistryExport(defaultNodeModelStoreSpec())
+				sp.Store = "h100"
+				return sp
+			}(),
+		},
+		{
+			name: "an unbacked registryExport hand edit on NodeModelStore is cleared",
+			objs: []ctrlcli.Object{
+				testModelCSIDriver(), testModelNode("node-1"), testCSINode("node-1", modelstore.DriverName),
+				existing(withRegistryExport(defaultNodeModelStoreSpec())),
+			},
 			wantExists: true,
 			wantSpec:   defaultNodeModelStoreSpec(),
 		},
@@ -273,4 +321,43 @@ func TestNodeModelStoreEnqueuesEveryNode(t *testing.T) {
 		got = append(got, req.Name)
 	}
 	assert.ElementsMatch(t, []string{"node-1", "node-2", "node-3", "node-4"}, got)
+}
+
+func TestNodeModelStoreRegistryExportFollowsModelStoreAndAutoscaling(t *testing.T) {
+	ctx := context.Background()
+	store := testModelStore("h100", map[string]string{"pool": "h100"}, func(s *workercore.ModelStore) {
+		s.Spec.RegistryExport = testRegistryExport()
+	})
+	r, cli := newTestNodeModelStoreEnv(t,
+		testModelCSIDriver(),
+		testModelNodeLabeled("node-1", map[string]string{"pool": "h100"}),
+		testCSINode("node-1", modelstore.DriverName),
+		store,
+	)
+
+	reconcileNodeModelStore(t, r, "node-1")
+	nms1 := new(workercore.NodeModelStore)
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-1"}, nms1))
+	assert.Equal(t, testRegistryExport(), nms1.Spec.RegistryExport)
+	assert.Equal(t, "h100", nms1.Spec.Store)
+
+	// Newly autoscaled node matching the same ModelStore receives registryExport automatically.
+	require.NoError(t, cli.Create(ctx, testModelNodeLabeled("node-2", map[string]string{"pool": "h100"})))
+	require.NoError(t, cli.Create(ctx, testCSINode("node-2", modelstore.DriverName)))
+	reconcileNodeModelStore(t, r, "node-2")
+	nms2 := new(workercore.NodeModelStore)
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-2"}, nms2))
+	assert.Equal(t, testRegistryExport(), nms2.Spec.RegistryExport)
+	assert.Equal(t, "h100", nms2.Spec.Store)
+
+	// Removing registryExport from ModelStore clears it cleanly from matched nodes.
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "h100"}, store))
+	store.Spec.RegistryExport = nil
+	require.NoError(t, cli.Update(ctx, store))
+	reconcileNodeModelStore(t, r, "node-1")
+	reconcileNodeModelStore(t, r, "node-2")
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-1"}, nms1))
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-2"}, nms2))
+	assert.Nil(t, nms1.Spec.RegistryExport)
+	assert.Nil(t, nms2.Spec.RegistryExport)
 }

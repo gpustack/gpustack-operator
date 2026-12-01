@@ -43,6 +43,14 @@ type NodeModelStoreStatusApplyConfiguration struct {
 	// single-writer.
 	//
 	ModelTransfer *NodeModelStoreModelTransferStatusApplyConfiguration `json:"modelTransfer,omitempty"`
+	// RegistryExports is the node's cluster-admin-scoped forge-output export state, recording
+	// each exported digest, the profile that produced it, and the resolved target repository
+	// (which may carry expanded namespace and forger names from repositoryPrefix). Unlike
+	// status.models, which stays digest-only, this status is intended for cluster administrators
+	// rather than tenant readers. The plugin writes it as this object's sole status writer, and
+	// a failed export never fails a generation.
+	//
+	RegistryExports []NodeModelStoreRegistryExportStatusApplyConfiguration `json:"registryExports,omitempty"`
 }
 
 // NodeModelStoreStatusApplyConfiguration constructs a declarative configuration of the NodeModelStoreStatus type for use with
@@ -98,5 +106,18 @@ func (b *NodeModelStoreStatusApplyConfiguration) WithConditions(values ...*v1.Co
 // If called multiple times, the ModelTransfer field is set to the value of the last call.
 func (b *NodeModelStoreStatusApplyConfiguration) WithModelTransfer(value *NodeModelStoreModelTransferStatusApplyConfiguration) *NodeModelStoreStatusApplyConfiguration {
 	b.ModelTransfer = value
+	return b
+}
+
+// WithRegistryExports adds the given value to the RegistryExports field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the RegistryExports field.
+func (b *NodeModelStoreStatusApplyConfiguration) WithRegistryExports(values ...*NodeModelStoreRegistryExportStatusApplyConfiguration) *NodeModelStoreStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithRegistryExports")
+		}
+		b.RegistryExports = append(b.RegistryExports, *values[i])
+	}
 	return b
 }

@@ -18,8 +18,10 @@ import (
 // computes from the Settings, and the model-manager plugin on that node writes status, what the
 // node holds. status.models reports content the way Node.status.images reports images.
 //
-// NOTHING IN IT NAMES A TENANT. It is cluster-scoped, so a namespace, an artifact, a repository or a
-// Pod written here would leak across tenants; an entry is a digest and its sizes only.
+// NodeModelStore is cluster-admin-scoped infrastructure state, readable by the control plane and
+// cluster administrators rather than tenant roles. Model residency entries in status.models remain
+// digest-only (no namespace, artifact, or Pod name), while status.registryExports records the
+// resolved target repository for administrator-configured OCI replication profiles.
 //
 // The worker creates it once the node's CSINode lists the plugin's driver, which is kubelet's own
 // record that the plugin registered there, and never deletes it when the driver briefly leaves

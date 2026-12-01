@@ -1228,6 +1228,11 @@ func (r *ModelPrefetchReconciler) SetupController(ctx context.Context, opts cont
 			ctrlbuilder.WithPredicates(modelKernelArtifactPinChanged),
 		).
 		Watches(
+			&workercore.ModelDeploymentForgerStateArtifact{},
+			ctrlhandler.EnqueueRequestsFromMapFunc(r.enqueuePinned),
+			ctrlbuilder.WithPredicates(modelDeploymentForgerStateArtifactPinChanged),
+		).
+		Watches(
 			&workercore.ModelDeployment{},
 			ctrlhandler.EnqueueRequestsFromMapFunc(r.enqueuePinned),
 			ctrlbuilder.WithPredicates(modelDeploymentKernelRefsChanged),

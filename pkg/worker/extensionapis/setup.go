@@ -27,6 +27,7 @@ var setups = []extensionapi.Setup{
 	new(worker.ModelDeploymentHandler),
 	new(worker.ModelDeploymentScalerHandler),
 	new(worker.ModelDeploymentForgerHandler),
+	new(worker.ModelDeploymentForgerStateArtifactHandler),
 	new(worker.ModelArtifactHandler),
 	new(worker.ModelKernelArtifactHandler),
 	new(worker.ModelPrefetchHandler),

@@ -40,6 +40,10 @@ type ModelDeploymentForgerRoleStatusApplyConfiguration struct {
 	// Generations is a bounded history (up to 16 entries) of forge generations for this role.
 	//
 	Generations []ModelDeploymentForgerGenerationStatusApplyConfiguration `json:"generations,omitempty"`
+	// ForgeStateRef names the state artifact published for this role's most recent generation,
+	// recorded when the state ingest completes, whatever the kernel verdict turns out to be.
+	//
+	ForgeStateRef *ModelDeploymentForgerStateRefApplyConfiguration `json:"forgeStateRef,omitempty"`
 }
 
 // ModelDeploymentForgerRoleStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleStatus type for use with
@@ -119,5 +123,13 @@ func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithGenerations(valu
 		}
 		b.Generations = append(b.Generations, *values[i])
 	}
+	return b
+}
+
+// WithForgeStateRef sets the ForgeStateRef field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ForgeStateRef field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithForgeStateRef(value *ModelDeploymentForgerStateRefApplyConfiguration) *ModelDeploymentForgerRoleStatusApplyConfiguration {
+	b.ForgeStateRef = value
 	return b
 }

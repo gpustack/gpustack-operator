@@ -71,6 +71,14 @@ type ModelDeploymentForgerListerExpansion interface{}
 // ModelDeploymentForgerNamespaceLister.
 type ModelDeploymentForgerNamespaceListerExpansion interface{}
 
+// ModelDeploymentForgerStateArtifactListerExpansion allows custom methods to be added to
+// ModelDeploymentForgerStateArtifactLister.
+type ModelDeploymentForgerStateArtifactListerExpansion interface{}
+
+// ModelDeploymentForgerStateArtifactNamespaceListerExpansion allows custom methods to be added to
+// ModelDeploymentForgerStateArtifactNamespaceLister.
+type ModelDeploymentForgerStateArtifactNamespaceListerExpansion interface{}
+
 // ModelDeploymentScalerListerExpansion allows custom methods to be added to
 // ModelDeploymentScalerLister.
 type ModelDeploymentScalerListerExpansion interface{}

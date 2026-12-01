@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -47,6 +48,8 @@ const (
 
 	// MaxModels bounds status.models, the schema's own bound.
 	MaxModels = 256
+	// MaxRegistryExports bounds status.registryExports, the schema's own bound.
+	MaxRegistryExports = 256
 	// caBundleKey is the key of the CA bundle ConfigMap, the ModelArtifact controller's convention.
 	caBundleKey = "ca.crt"
 )
@@ -97,8 +100,12 @@ type Reporter struct {
 	// KubeletCap is the cap on the high watermark from the node's kubelet thresholds when the cache
 	// shares kubelet's filesystem, nil when it does not.
 	KubeletCap func(k *workercore.NodeModelStoreKubelet, totalBytes uint64) *gc.Cap
-	Now        func() time.Time
-	Interval   time.Duration
+	// RegistryExports, when set, lists the node's registry export records for the status. The
+	// registry export queue owns the records and their ledger; the reporter stays this object's
+	// single writer, as it is for every status figure.
+	RegistryExports func() []workercore.NodeModelStoreRegistryExportStatus
+	Now             func() time.Time
+	Interval        time.Duration
 
 	mu        sync.Mutex
 	reportMu  sync.Mutex
@@ -510,10 +517,41 @@ func (r *Reporter) status(nms *workercore.NodeModelStore, res gc.Result) (worker
 			StoredBytes: stored,
 			UsedPercent: int32(math.Floor(res.Usage.Percent()/5) * 5),
 		},
-		Models:        models,
-		ModelTransfer: modelTransfer,
-		Conditions:    carryTransitions(nms.Status.Conditions, conditions, r.now()),
+		Models:          models,
+		ModelTransfer:   modelTransfer,
+		RegistryExports: r.registryExports(),
+		Conditions:      carryTransitions(nms.Status.Conditions, conditions, r.now()),
 	}, nil
+}
+
+// registryExports lists what the export hook answers, within the schema's cap. An absent hook
+// lists nothing. When the answer is longer than the cap, pending and failed exports are ordered
+// ahead of pushed ones before the cut, so the records an operator can still act on are kept.
+func (r *Reporter) registryExports() []workercore.NodeModelStoreRegistryExportStatus {
+	if r.RegistryExports == nil {
+		return nil
+	}
+	exports := r.RegistryExports()
+	if len(exports) > MaxRegistryExports {
+		// The answer is the hook's own; the order the cut needs is written to a copy.
+		sorted := slices.Clone(exports)
+		slices.SortStableFunc(sorted, func(a, b workercore.NodeModelStoreRegistryExportStatus) int {
+			return exportStateRank(a.State) - exportStateRank(b.State)
+		})
+		exports = sorted[:MaxRegistryExports]
+	}
+
+	return exports
+}
+
+// exportStateRank is where a state stands when the cap cuts the list: pushed exports rank after
+// the pending and failed ones an operator can still act on.
+func exportStateRank(state workercore.NodeModelStoreRegistryExportState) int {
+	if state == workercore.NodeModelStoreRegistryExportStatePushed {
+		return 1
+	}
+
+	return 0
 }
 
 // modelTransfer reads the source broker's durable ledger and derives the ModelTransfer status
@@ -613,14 +651,14 @@ func (r *Reporter) models() ([]workercore.NodeModelStoreModel, int, int64, error
 
 	var stored int64
 	seen := map[string]bool{}
-	kernel := map[string]bool{}
+	forgeOutput := map[string]bool{}
 	pinned := r.Pinned()
 	var models []workercore.NodeModelStoreModel
 	for _, m := range markers {
 		hex := store.HexOf(m.Digest)
 		seen[hex] = true
-		if m.Kind == store.MarkerKindKernel {
-			kernel[hex] = true
+		if m.Kind == store.MarkerKindKernel || m.Kind == store.MarkerKindForgeState {
+			forgeOutput[hex] = true
 		}
 		stored += m.SizeBytes
 		models = append(models, workercore.NodeModelStoreModel{
@@ -666,8 +704,8 @@ func (r *Reporter) models() ([]workercore.NodeModelStoreModel, int, int64, error
 		if aPinned, bPinned := pinned[aHex], pinned[bHex]; aPinned != bPinned {
 			return aPinned
 		}
-		if aKernel, bKernel := kernel[aHex], kernel[bHex]; aKernel != bKernel {
-			return aKernel
+		if aForge, bForge := forgeOutput[aHex], forgeOutput[bHex]; aForge != bForge {
+			return aForge
 		}
 		at, bt := timeOf(a.LastUsedTime), timeOf(b.LastUsedTime)
 		if !at.Equal(bt) {

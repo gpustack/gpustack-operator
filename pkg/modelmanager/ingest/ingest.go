@@ -36,6 +36,7 @@ import (
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelmanager/download"
 	"gpustack.ai/gpustack/pkg/modelmanager/peer"
+	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/httpx"
@@ -47,6 +48,7 @@ import (
 // clamped to [MinOutputSizeBytes, MaxOutputSizeBytes].
 const (
 	MaxFiles           = 1024
+	MaxDirs            = 1024
 	MaxTotalBytes      = int64(2) << 30
 	MinOutputSizeBytes = int64(64) << 20
 	MaxOutputSizeBytes = int64(16) << 30
@@ -56,10 +58,26 @@ const (
 	VerificationReportSchemaVersion = "gpustack-forge-verification/v1"
 	DispatchManifestSchemaVersion   = "gpustack-forge-dispatch/v1"
 
+	// SnapshotSchemaVersion is the schemaVersion of a campaign state's snapshot manifest, the
+	// file through which the server verifies a forge-state tree.
+	SnapshotSchemaVersion = "gpustack-forge-snapshot/v1"
+
+	// The bounds of a campaign state tree. An unset sizeLimit is the default; a configured one is
+	// clamped to [MinStateBytes, MaxStateBytes], the range admission allows.
+	//
+	// shortcut: a campaign state is capped at MaxFiles, the kernel tree's 1024 files; revisit
+	// when a runner's snapshot bundle holds more.
+	MinStateBytes     = int64(64) << 20
+	MaxStateBytes     = int64(1) << 30
+	DefaultStateBytes = int64(256) << 20
+
 	dispatchManifestFileName   = "dispatch-manifest.json"
 	verificationReportFileName = "verification-report.json"
-	forgeOutputVolumeName      = "forge-output"
-	forgeVerifiedVolumeName    = "forge-verified"
+	// SnapshotManifestFileName is the root file of a campaign state tree that lists every member.
+	SnapshotManifestFileName = "snapshot-manifest.json"
+	forgeOutputVolumeName    = "forge-output"
+	forgeVerifiedVolumeName  = "forge-verified"
+	forgeStateVolumeName     = "forge-state"
 
 	initContainerRunner   = "forge-runner"
 	initContainerVerifier = "forge-verifier"
@@ -110,7 +128,19 @@ type Server struct {
 	FlushReport func(ctx context.Context) error
 	Now         func() time.Time
 
+	// Exports records the pending export of a published tree when the request names a profile.
+	// Nil exports nothing.
+	Exports ExportQueue
+
 	publishMu sync.Mutex
+}
+
+// ExportQueue records a pending export before the ingest answers. Enqueue reports whether the
+// ledger holds the export after the call; a refusal names its reason,
+// RegistryExportQueueFull or RegistryExportDisabled, and means no export was queued. An error
+// means the record itself was refused.
+type ExportQueue interface {
+	Enqueue(record registryexport.Record) (held bool, refusal string, err error)
 }
 
 type wireRequest struct {
@@ -120,6 +150,18 @@ type wireRequest struct {
 	ForgerUID  string `json:"forgerUID,omitempty"`
 	PodName    string `json:"podName"`
 	PodUID     string `json:"podUID"`
+	Kind       string `json:"kind,omitempty"`
+	// RegistryExportProfile names a registryExport profile of the node's NodeModelStore. It is an
+	// id: no credential travels with a request.
+	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
+}
+
+// ingestScope is what verifySandboxOwnership established for a request: the byte cap of its kind
+// and the role, with its generation, whose sandbox wrote the tree.
+type ingestScope struct {
+	maxBytes   int64
+	role       string
+	generation int64
 }
 
 type verificationReport struct {
@@ -208,60 +250,41 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	maxTotalBytes, code, reason, msg := s.verifySandboxOwnership(ctx, req)
+	scope, code, reason, msg := s.verifySandboxOwnership(ctx, req)
 	if code != 0 {
 		refuseJSON(w, code, reason, msg)
 		return
 	}
 
-	verifiedDir, outputDir, err := s.resolveSandboxDirs(req.PodUID)
-	if err != nil {
-		klog.V(1).InfoS("sandbox emptyDir paths failed validation", "node", s.NodeID, "error", err.Error())
-		refuseJSON(w, http.StatusUnprocessableEntity, "InvalidSandboxOutput", "sandbox staging directories are unavailable or invalid")
+	var (
+		resp modelstore.IngestTreeResponse
+		herr *httpError
+	)
+	switch req.Kind {
+	case modelstore.IngestKindForgeState:
+		resp, herr = s.ingestState(ctx, req.PodUID, scope)
+	default:
+		resp, herr = s.ingestKernel(ctx, req.PodUID, scope)
+	}
+	if herr != nil {
+		refuseJSON(w, herr.code, herr.reason, herr.msg)
 		return
 	}
 
-	vReport, err := readAndValidateVerificationReport(verifiedDir)
-	if err != nil {
-		klog.V(1).InfoS("sandbox verification report rejected", "node", s.NodeID, "error", err.Error())
-		refuseJSON(w, http.StatusUnprocessableEntity, "VerificationFailed", "sandbox verification report failed validation")
-		return
-	}
-	dispatchHex := store.HexOf(vReport.DispatchManifestDigest)
-	wantVerifiedEntries := vReport.verifiedEntryCount()
-
-	totalBytes, err := preScanForgeOutput(ctx, outputDir, vReport.DispatchManifestDigest, wantVerifiedEntries, maxTotalBytes)
-	if err != nil {
-		klog.V(1).InfoS("sandbox output pre-scan rejected", "node", s.NodeID, "error", err.Error())
-		refuseJSON(w, http.StatusUnprocessableEntity, "InvalidSandboxOutput", "sandbox output failed integrity or size checks")
+	// The export is the one step whose transient failure keeps the answer from the worker: the
+	// tree is already published, and a 503 makes the worker's idempotent re-ingest retry it.
+	if herr := s.export(ctx, req, &resp, scope); herr != nil {
+		refuseJSON(w, herr.code, herr.reason, herr.msg)
 		return
 	}
 
-	var copiedBytes atomic.Int64
-	if s.Reserve != nil {
-		release, err := s.Reserve(ctx, dispatchHex, totalBytes, copiedBytes.Load)
-		if err != nil {
-			if download.ReasonOf(err) == download.ReasonInsufficientCapacity {
-				refuseJSON(w, http.StatusInsufficientStorage, download.ReasonInsufficientCapacity, "the node cache has insufficient capacity")
-				return
-			}
-			klog.ErrorS(err, "reserve cache space for ingest")
-			refuseJSON(w, http.StatusServiceUnavailable, "ReserveFailed", "cache capacity reservation failed")
+	if s.FlushReport != nil {
+		if err := s.FlushReport(ctx); err != nil {
+			klog.ErrorS(err, "flush NodeModelStore status after ingest", "digest", resp.ManifestDigest)
+			refuseJSON(w, http.StatusServiceUnavailable, "ReportFlushFailed",
+				"published tree locally, waiting to flush NodeModelStore status")
 			return
 		}
-		defer release()
-	}
-
-	resp, err := s.copyAndPublish(ctx, outputDir, vReport.DispatchManifestDigest, wantVerifiedEntries, maxTotalBytes, &copiedBytes)
-	if err != nil {
-		var statusErr *httpError
-		if errors.As(err, &statusErr) {
-			refuseJSON(w, statusErr.code, statusErr.reason, statusErr.msg)
-			return
-		}
-		klog.ErrorS(err, "copy and publish ingested kernel tree")
-		refuseJSON(w, http.StatusInternalServerError, "PublishFailed", "publishing the kernel tree failed")
-		return
 	}
 
 	httpx.PureJSON(w, http.StatusOK, resp)
@@ -282,9 +305,16 @@ func decodeIngestRequest(body io.Reader) (modelstore.IngestTreeRequest, error) {
 	if len(raw) == 0 || len(raw) > maxRequestBytes {
 		return modelstore.IngestTreeRequest{}, errors.New("request body is empty or exceeds size limit")
 	}
+	// Strict: a field this server does not know is refused, so a request meant for a newer
+	// server never runs a path its writer did not choose.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
 	var w wireRequest
-	if err := json.Unmarshal(raw, &w); err != nil {
-		return modelstore.IngestTreeRequest{}, errors.New("request body is not valid JSON")
+	if err := dec.Decode(&w); err != nil {
+		return modelstore.IngestTreeRequest{}, errors.New("request body is not valid JSON or carries an unknown field")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return modelstore.IngestTreeRequest{}, errors.New("request body carries content after the object")
 	}
 	forgerName := strings.TrimSpace(w.ForgerName)
 	if forgerName == "" {
@@ -306,7 +336,35 @@ func decodeIngestRequest(body io.Reader) (modelstore.IngestTreeRequest, error) {
 	if req.ForgerUID != "" && !safeUIDPattern.MatchString(req.ForgerUID) {
 		return modelstore.IngestTreeRequest{}, errors.New("forgerUID is not a valid identifier")
 	}
+	switch w.Kind {
+	case "", modelstore.IngestKindKernel:
+		req.Kind = modelstore.IngestKindKernel
+	case modelstore.IngestKindForgeState:
+		req.Kind = modelstore.IngestKindForgeState
+	default:
+		return modelstore.IngestTreeRequest{}, errors.New("kind must be kernel or forgeState")
+	}
+	req.RegistryExportProfile = strings.TrimSpace(w.RegistryExportProfile)
+	if req.RegistryExportProfile != "" && !registryexport.ValidProfileID(req.RegistryExportProfile) {
+		return modelstore.IngestTreeRequest{}, errors.New("registryExportProfile must be a DNS label")
+	}
 	return req, nil
+}
+
+// resolveStateSizeLimit is the byte ceiling of a campaign state tree: the state output's
+// sizeLimit, clamped to the range admission allows, with the default when none is set.
+func resolveStateSizeLimit(limit *resource.Quantity) int64 {
+	if limit == nil || limit.Sign() <= 0 {
+		return DefaultStateBytes
+	}
+	size := limit.Value()
+	if size < MinStateBytes {
+		return MinStateBytes
+	}
+	if size > MaxStateBytes {
+		return MaxStateBytes
+	}
+	return size
 }
 
 func resolveOutputSizeLimit(limit *resource.Quantity) int64 {
@@ -324,21 +382,26 @@ func resolveOutputSizeLimit(limit *resource.Quantity) int64 {
 }
 
 // verifySandboxOwnership checks live API state before reading a single byte from kubelet's disk.
-func (s *Server) verifySandboxOwnership(ctx context.Context, req modelstore.IngestTreeRequest) (int64, int, string, string) {
+// The kind decides the barrier and the byte cap: a kernel tree waits for the verifier to have
+// passed, a campaign state waits for the runner alone, whatever its exit code, because the state
+// is written before the exit and ingested before verification.
+func (s *Server) verifySandboxOwnership(
+	ctx context.Context, req modelstore.IngestTreeRequest,
+) (scope ingestScope, code int, reason, msg string) {
 	if s.APIReader == nil {
-		return 0, http.StatusServiceUnavailable, "Unavailable", "live API reader is unavailable"
+		return scope, http.StatusServiceUnavailable, "Unavailable", "live API reader is unavailable"
 	}
 
 	forger := new(workercore.ModelDeploymentForger)
 	if err := s.APIReader.Get(ctx, ctrlcli.ObjectKey{Namespace: req.Namespace, Name: req.ForgerName}, forger); err != nil {
 		if kerrors.IsNotFound(err) {
-			return 0, http.StatusForbidden, "ForgerNotFound", "the owning ModelDeploymentForger does not exist"
+			return scope, http.StatusForbidden, "ForgerNotFound", "the owning ModelDeploymentForger does not exist"
 		}
 		klog.ErrorS(err, "read ModelDeploymentForger for ingest")
-		return 0, http.StatusServiceUnavailable, "Unavailable", "failed reading ModelDeploymentForger"
+		return scope, http.StatusServiceUnavailable, "Unavailable", "failed reading ModelDeploymentForger"
 	}
 	if forger.UID == "" || (req.ForgerUID != "" && string(forger.UID) != req.ForgerUID) {
-		return 0, http.StatusForbidden, "ForgerUIDMismatch", "the ModelDeploymentForger UID does not match"
+		return scope, http.StatusForbidden, "ForgerUIDMismatch", "the ModelDeploymentForger UID does not match"
 	}
 
 	sandboxMatched := false
@@ -348,81 +411,115 @@ func (s *Server) verifySandboxOwnership(ctx context.Context, req modelstore.Inge
 			continue
 		}
 		if sb.PodName != "" && sb.PodName != req.PodName {
-			return 0, http.StatusForbidden, "SandboxMismatch", "activeSandbox podName does not match request"
+			return scope, http.StatusForbidden, "SandboxMismatch", "activeSandbox podName does not match request"
 		}
 		if sb.NodeName != "" && sb.NodeName != s.NodeID {
-			return 0, http.StatusForbidden, "SandboxNodeMismatch", "activeSandbox nodeName does not match this node"
+			return scope, http.StatusForbidden, "SandboxNodeMismatch", "activeSandbox nodeName does not match this node"
 		}
+		scope.role, scope.generation = forger.Status.Roles[i].Name, forger.Status.Roles[i].ActiveGeneration
 		sandboxMatched = true
 		break
 	}
 	if !sandboxMatched {
-		return 0, http.StatusForbidden, "SandboxNotActive", "the Pod UID is not recorded as an activeSandbox on ModelDeploymentForger"
+		return scope, http.StatusForbidden, "SandboxNotActive", "the Pod UID is not recorded as an activeSandbox on ModelDeploymentForger"
 	}
 
 	pod := new(core.Pod)
 	if err := s.APIReader.Get(ctx, ctrlcli.ObjectKey{Namespace: req.Namespace, Name: req.PodName}, pod); err != nil {
 		if kerrors.IsNotFound(err) {
-			return 0, http.StatusForbidden, "PodNotFound", "the ForgeSandbox Pod does not exist"
+			return scope, http.StatusForbidden, "PodNotFound", "the ForgeSandbox Pod does not exist"
 		}
 		klog.ErrorS(err, "read ForgeSandbox Pod for ingest")
-		return 0, http.StatusServiceUnavailable, "Unavailable", "failed reading ForgeSandbox Pod"
+		return scope, http.StatusServiceUnavailable, "Unavailable", "failed reading ForgeSandbox Pod"
 	}
 	if string(pod.UID) != req.PodUID {
-		return 0, http.StatusForbidden, "PodUIDMismatch", "the ForgeSandbox Pod UID does not match"
+		return scope, http.StatusForbidden, "PodUIDMismatch", "the ForgeSandbox Pod UID does not match"
 	}
 	if s.NodeID == "" || pod.Spec.NodeName != s.NodeID {
-		return 0, http.StatusForbidden, "PodNodeMismatch", "the ForgeSandbox Pod is not scheduled on this node"
+		return scope, http.StatusForbidden, "PodNodeMismatch", "the ForgeSandbox Pod is not scheduled on this node"
 	}
 	owner := meta.GetControllerOf(pod)
 	if owner == nil || owner.UID != forger.UID || owner.Kind != "ModelDeploymentForger" || owner.Name != forger.Name {
-		return 0, http.StatusForbidden, "PodOwnerMismatch", "the ForgeSandbox Pod is not controlled by the owning ModelDeploymentForger"
+		return scope, http.StatusForbidden, "PodOwnerMismatch", "the ForgeSandbox Pod is not controlled by the owning ModelDeploymentForger"
 	}
 
+	if req.Kind == modelstore.IngestKindForgeState {
+		return verifyStateOutput(forger, pod, scope)
+	}
 	for _, initName := range []string{initContainerRunner, initContainerVerifier} {
-		if !initContainerSucceeded(pod.Status.InitContainerStatuses, initName) {
-			return 0, http.StatusConflict, "SandboxNotTerminated",
+		if !initContainerTerminated(pod.Status.InitContainerStatuses, initName, true) {
+			return scope, http.StatusConflict, "SandboxNotTerminated",
 				fmt.Sprintf("initContainer %s has not terminated with exit code 0", initName)
 		}
 	}
+	scope.maxBytes = resolveOutputSizeLimit(forger.Spec.Sandbox.OutputSizeLimit)
 
-	return resolveOutputSizeLimit(forger.Spec.Sandbox.OutputSizeLimit), 0, "", ""
+	return scope, 0, "", ""
 }
 
-func initContainerSucceeded(statuses []core.ContainerStatus, wantName string) bool {
+// verifyStateOutput applies the campaign state's own rules: the state output must be enabled,
+// since its volume exists only then, and the runner alone must have terminated.
+func verifyStateOutput(
+	forger *workercore.ModelDeploymentForger, pod *core.Pod, scope ingestScope,
+) (ingestScope, int, string, string) {
+	so := forger.Spec.Sandbox.StateOutput
+	if so == nil || !so.Enabled {
+		return scope, http.StatusUnprocessableEntity, "StateOutputDisabled", "the forger's sandbox has no campaign state output enabled"
+	}
+	if !initContainerTerminated(pod.Status.InitContainerStatuses, initContainerRunner, false) {
+		return scope, http.StatusConflict, "SandboxNotTerminated",
+			fmt.Sprintf("initContainer %s has not terminated", initContainerRunner)
+	}
+	scope.maxBytes = resolveStateSizeLimit(so.SizeLimit)
+
+	return scope, 0, "", ""
+}
+
+// initContainerTerminated reports whether the named init container stopped running and waiting.
+// wantExitZero also requires both raw container exit code 0 and a non-skipped logical exit code
+// 0 from the step termination record, so a step-wrapped failed runner or skipped verifier is
+// never accepted for kernel ingest; campaign state accepts any terminated runner.
+func initContainerTerminated(statuses []core.ContainerStatus, wantName string, wantExitZero bool) bool {
 	for i := range statuses {
 		cs := &statuses[i]
 		if cs.Name != wantName {
 			continue
 		}
-		return cs.State.Terminated != nil &&
-			cs.State.Terminated.ExitCode == 0 &&
-			cs.State.Running == nil &&
-			cs.State.Waiting == nil
+		if cs.State.Terminated == nil || cs.State.Running != nil || cs.State.Waiting != nil {
+			return false
+		}
+		if !wantExitZero {
+			return true
+		}
+		if cs.State.Terminated.ExitCode != 0 {
+			return false
+		}
+		term := modelstore.ParseStepTermination(cs.State.Terminated)
+		return !term.Skipped && term.ExitCode == 0
 	}
 	return false
 }
 
-func (s *Server) resolveSandboxDirs(podUID string) (verifiedDir, outputDir string, err error) {
+// resolveSandboxDirs returns the sandbox's emptyDir volumes by name, each checked to be a plain
+// directory chain under kubelet's pods root.
+func (s *Server) resolveSandboxDirs(podUID string, volumes ...string) ([]string, error) {
 	podsDir := filepath.Join(s.KubeletDir, "pods")
 	podsRoot, err := os.OpenRoot(podsDir)
 	if err != nil {
-		return "", "", fmt.Errorf("open kubelet pods root: %w", err)
+		return nil, fmt.Errorf("open kubelet pods root: %w", err)
 	}
 	defer func() { _ = podsRoot.Close() }()
 
-	relVerified := filepath.ToSlash(filepath.Join(podUID, "volumes", "kubernetes.io~empty-dir", forgeVerifiedVolumeName))
-	relOutput := filepath.ToSlash(filepath.Join(podUID, "volumes", "kubernetes.io~empty-dir", forgeOutputVolumeName))
-	if err := ensureDirWithinRoot(podsRoot, relVerified); err != nil {
-		return "", "", fmt.Errorf("verify forge-verified path: %w", err)
-	}
-	if err := ensureDirWithinRoot(podsRoot, relOutput); err != nil {
-		return "", "", fmt.Errorf("verify forge-output path: %w", err)
+	dirs := make([]string, 0, len(volumes))
+	for _, volume := range volumes {
+		rel := filepath.ToSlash(filepath.Join(podUID, "volumes", "kubernetes.io~empty-dir", volume))
+		if err := ensureDirWithinRoot(podsRoot, rel); err != nil {
+			return nil, fmt.Errorf("verify %s path: %w", volume, err)
+		}
+		dirs = append(dirs, filepath.Join(podsDir, filepath.FromSlash(rel)))
 	}
 
-	return filepath.Join(podsDir, filepath.FromSlash(relVerified)),
-		filepath.Join(podsDir, filepath.FromSlash(relOutput)),
-		nil
+	return dirs, nil
 }
 
 func ensureDirWithinRoot(root *os.Root, relSlash string) error {
@@ -446,6 +543,145 @@ func ensureDirWithinRoot(root *os.Root, relSlash string) error {
 		return fmt.Errorf("%q is not a plain directory", relSlash)
 	}
 	return nil
+}
+
+// ingestKernel publishes the verified kernel tree: the passing report, the pre-scan that binds
+// the dispatch manifest to it, the reservation, and the copy that publishes.
+func (s *Server) ingestKernel(
+	ctx context.Context, podUID string, scope ingestScope,
+) (modelstore.IngestTreeResponse, *httpError) {
+	dirs, err := s.resolveSandboxDirs(podUID, forgeVerifiedVolumeName, forgeOutputVolumeName)
+	if err != nil {
+		klog.V(1).InfoS("sandbox emptyDir paths failed validation", "node", s.NodeID, "error", err.Error())
+		return modelstore.IngestTreeResponse{}, invalidOutput("sandbox staging directories are unavailable or invalid")
+	}
+	verifiedDir, outputDir := dirs[0], dirs[1]
+
+	vReport, err := readAndValidateVerificationReport(verifiedDir)
+	if err != nil {
+		klog.V(1).InfoS("sandbox verification report rejected", "node", s.NodeID, "error", err.Error())
+		return modelstore.IngestTreeResponse{}, &httpError{
+			code: http.StatusUnprocessableEntity, reason: "VerificationFailed", msg: "sandbox verification report failed validation",
+		}
+	}
+	dispatchHex := store.HexOf(vReport.DispatchManifestDigest)
+	wantVerifiedEntries := vReport.verifiedEntryCount()
+
+	totalBytes, fileCount, err := preScanForgeOutput(ctx, outputDir, vReport.DispatchManifestDigest, wantVerifiedEntries, scope.maxBytes)
+	if err != nil {
+		klog.V(1).InfoS("sandbox output pre-scan rejected", "node", s.NodeID, "error", err.Error())
+		return modelstore.IngestTreeResponse{}, invalidOutput("sandbox output failed integrity or size checks")
+	}
+
+	plan := publishPlan{
+		kind: store.MarkerKindKernel, maxTotalBytes: scope.maxBytes,
+		dispatchDigest: vReport.DispatchManifestDigest, verifiedEntries: wantVerifiedEntries,
+	}
+	if resp, reused, rerr := s.tryReusePublished(ctx, outputDir, plan, totalBytes, fileCount); rerr != nil {
+		return modelstore.IngestTreeResponse{}, publishFailure(rerr, "kernel")
+	} else if reused {
+		return resp, nil
+	}
+
+	// The collector is told what the copy has written so far, so the reservation shrinks as
+	// the bytes land instead of counting them twice against the high watermark.
+	var copiedBytes atomic.Int64
+	release, herr := s.reserve(ctx, dispatchHex, totalBytes, copiedBytes.Load)
+	if herr != nil {
+		return modelstore.IngestTreeResponse{}, herr
+	}
+	defer release()
+
+	resp, err := s.copyAndPublish(ctx, outputDir, plan, &copiedBytes)
+	if err != nil {
+		return modelstore.IngestTreeResponse{}, publishFailure(err, "kernel")
+	}
+	return resp, nil
+}
+
+// ingestState publishes the campaign state tree: the pre-scan reads the snapshot manifest, the
+// reservation, and the copy that verifies every member against it and publishes.
+func (s *Server) ingestState(
+	ctx context.Context, podUID string, scope ingestScope,
+) (modelstore.IngestTreeResponse, *httpError) {
+	dirs, err := s.resolveSandboxDirs(podUID, forgeStateVolumeName)
+	if err != nil {
+		klog.V(1).InfoS("sandbox state directory failed validation", "node", s.NodeID, "error", err.Error())
+		return modelstore.IngestTreeResponse{}, invalidOutput("sandbox staging directories are unavailable or invalid")
+	}
+	stateDir := dirs[0]
+
+	totalBytes, fileCount, manifestHex, err := preScanForgeState(ctx, stateDir, scope.maxBytes)
+	if err != nil {
+		klog.V(1).InfoS("sandbox state pre-scan rejected", "node", s.NodeID, "error", err.Error())
+		return modelstore.IngestTreeResponse{}, asHTTPError(err, http.StatusUnprocessableEntity, "InvalidSandboxOutput",
+			"sandbox state failed integrity or size checks")
+	}
+
+	plan := publishPlan{kind: store.MarkerKindForgeState, maxTotalBytes: scope.maxBytes}
+	if resp, reused, rerr := s.tryReusePublished(ctx, stateDir, plan, totalBytes, fileCount); rerr != nil {
+		return modelstore.IngestTreeResponse{}, publishFailure(rerr, "state")
+	} else if reused {
+		return resp, nil
+	}
+
+	// The snapshot manifest's digest names the reservation, as the dispatch manifest's does for
+	// a kernel tree: the tree's own digest is known only once it is staged.
+	var copiedBytes atomic.Int64
+	release, herr := s.reserve(ctx, manifestHex, totalBytes, copiedBytes.Load)
+	if herr != nil {
+		return modelstore.IngestTreeResponse{}, herr
+	}
+	defer release()
+
+	resp, err := s.copyAndPublish(ctx, stateDir, plan, &copiedBytes)
+	if err != nil {
+		return modelstore.IngestTreeResponse{}, publishFailure(err, "state")
+	}
+	return resp, nil
+}
+
+// reserve holds cache space for the staged tree, or answers the refusal. written reports the
+// bytes the copy has landed so far, which the collector subtracts from what it holds.
+func (s *Server) reserve(ctx context.Context, hex string, totalBytes int64, written func() int64) (func(), *httpError) {
+	if s.Reserve == nil {
+		return func() {}, nil
+	}
+	release, err := s.Reserve(ctx, hex, totalBytes, written)
+	if err != nil {
+		if download.ReasonOf(err) == download.ReasonInsufficientCapacity {
+			return nil, &httpError{http.StatusInsufficientStorage, download.ReasonInsufficientCapacity, "the node cache has insufficient capacity"}
+		}
+		klog.ErrorS(err, "reserve cache space for ingest")
+		return nil, &httpError{http.StatusServiceUnavailable, "ReserveFailed", "cache capacity reservation failed"}
+	}
+
+	return release, nil
+}
+
+// publishFailure maps a staging or publish failure to its refusal; a tree fault is the tree's,
+// anything else is the plugin's.
+func publishFailure(err error, kind string) *httpError {
+	var statusErr *httpError
+	if errors.As(err, &statusErr) {
+		return statusErr
+	}
+	klog.ErrorS(err, "copy and publish ingested tree", "kind", kind)
+	return &httpError{http.StatusInternalServerError, "PublishFailed", "publishing the " + kind + " tree failed"}
+}
+
+// invalidOutput is the refusal of a tree that failed the staging rules.
+func invalidOutput(msg string) *httpError {
+	return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: msg}
+}
+
+// asHTTPError wraps err in an httpError unless it already is one.
+func asHTTPError(err error, code int, reason, msg string) *httpError {
+	var statusErr *httpError
+	if errors.As(err, &statusErr) {
+		return statusErr
+	}
+	return &httpError{code, reason, msg}
 }
 
 func readAndValidateVerificationReport(verifiedDir string) (verificationReport, error) {
@@ -598,31 +834,164 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) ([]string, er
 	return keys, nil
 }
 
+// snapshotManifest is a campaign state's root file on the wire: it lists every other member of
+// the tree with its digest and length, and the server verifies the tree against it.
+type snapshotManifest struct {
+	SchemaVersion string `json:"schemaVersion"`
+	Entries       []struct {
+		Path   string `json:"path"`
+		Size   int64  `json:"size"`
+		Digest string `json:"digest"`
+	} `json:"entries"`
+}
+
+// parseSnapshotManifest reads a snapshot manifest and refuses one the verification could not
+// trust: another schema, a digest that is not sha256, an entry naming the manifest itself, more
+// members than a tree may hold, or a path no manifest may carry.
+func parseSnapshotManifest(raw []byte) (snapshotManifest, error) {
+	var m snapshotManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return m, fmt.Errorf("parse snapshot-manifest.json: %w", err)
+	}
+	if m.SchemaVersion != SnapshotSchemaVersion {
+		return m, fmt.Errorf("unsupported snapshot-manifest schemaVersion %q", m.SchemaVersion)
+	}
+	entries := make([]modelartifact.ManifestEntry, 0, len(m.Entries))
+	for i, e := range m.Entries {
+		if e.Path == SnapshotManifestFileName {
+			return m, fmt.Errorf("entry %d lists %s itself", i, SnapshotManifestFileName)
+		}
+		if store.HexOf(e.Digest) == "" {
+			return m, fmt.Errorf("entry %d digest %q is not a sha256 digest", i, e.Digest)
+		}
+		entries = append(entries, modelartifact.ManifestEntry{Path: e.Path, Size: e.Size, Digest: e.Digest})
+	}
+	if len(entries) > MaxFiles-1 {
+		return m, fmt.Errorf("snapshot-manifest.json lists %d members, more than the %d member files a tree may hold", len(entries), MaxFiles-1)
+	}
+	if _, err := modelartifact.NewManifest(entries); err != nil {
+		return m, fmt.Errorf("snapshot-manifest.json entry: %w", err)
+	}
+
+	return m, nil
+}
+
+// verifySnapshotEntries checks a staged tree against the snapshot manifest staged with it: every
+// member is listed with the length and digest the copy measured, and nothing listed is missing.
+// The manifest is not a member of itself.
+func verifySnapshotEntries(raw []byte, entries []modelartifact.ManifestEntry) error {
+	m, err := parseSnapshotManifest(raw)
+	if err != nil {
+		return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSnapshot", msg: err.Error()}
+	}
+	listed := make(map[string]struct {
+		size   int64
+		digest string
+	}, len(m.Entries))
+	for _, e := range m.Entries {
+		listed[e.Path] = struct {
+			size   int64
+			digest string
+		}{e.Size, e.Digest}
+	}
+	seen := make(map[string]bool, len(listed))
+	for _, e := range entries {
+		if e.Path == SnapshotManifestFileName {
+			continue
+		}
+		want, ok := listed[e.Path]
+		if !ok {
+			return &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSnapshot",
+				msg:    fmt.Sprintf("%q is not listed in snapshot-manifest.json", e.Path),
+			}
+		}
+		if want.size != e.Size || want.digest != e.Digest {
+			return &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "SnapshotMismatch",
+				msg:    fmt.Sprintf("%q differs in length or digest from snapshot-manifest.json", e.Path),
+			}
+		}
+		seen[e.Path] = true
+	}
+	for path := range listed {
+		if !seen[path] {
+			return &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "SnapshotMismatch",
+				msg:    fmt.Sprintf("snapshot-manifest.json lists %q, which the tree does not hold", path),
+			}
+		}
+	}
+
+	return nil
+}
+
+// preScanForgeState validates the campaign state's caps, file types and snapshot manifest before
+// gc.Collector.Reserve is called, and returns the tree's byte total, file count, and the
+// manifest's digest hex, which names the reservation.
+func preScanForgeState(ctx context.Context, stateDir string, maxTotalBytes int64) (int64, int, string, error) {
+	var manifestHex string
+	totalBytes, fileCount, err := walkForgeOutput(ctx, stateDir, maxTotalBytes, nil, func(relPath string, f *os.File, size int64) error {
+		if relPath != SnapshotManifestFileName {
+			return nil
+		}
+		if size <= 0 || size > maxJSONMetadataBytes {
+			return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSnapshot", msg: "snapshot-manifest.json size is out of bounds"}
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(f, maxJSONMetadataBytes+1))
+		if rerr != nil || int64(len(raw)) != size {
+			return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSnapshot", msg: "read snapshot-manifest.json failed"}
+		}
+		if _, err := parseSnapshotManifest(raw); err != nil {
+			return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSnapshot", msg: err.Error()}
+		}
+		sum := sha256.Sum256(raw)
+		manifestHex = hex.EncodeToString(sum[:])
+		return nil
+	})
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if manifestHex == "" {
+		return 0, 0, "", &httpError{
+			code:   http.StatusUnprocessableEntity,
+			reason: "InvalidSnapshot",
+			msg:    "snapshot-manifest.json is missing from forge-state",
+		}
+	}
+
+	return totalBytes, fileCount, manifestHex, nil
+}
+
 // walkForgeOutput walks outputDir via os.OpenRoot and openat(O_NOFOLLOW|O_NONBLOCK), enforcing
-// single-link regular files and file/byte/depth/path caps at every step.
+// single-link regular files and file/directory/byte/depth/path caps at every step.
 func walkForgeOutput(
 	ctx context.Context,
 	outputDir string,
 	maxTotalBytes int64,
 	onDir func(relPath string) error,
 	onFile func(relPath string, f *os.File, size int64) error,
-) (int64, error) {
+) (int64, int, error) {
 	if maxTotalBytes <= 0 {
 		maxTotalBytes = MaxTotalBytes
 	}
 	root, err := os.OpenRoot(outputDir)
 	if err != nil {
-		return 0, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: err.Error()}
+		return 0, 0, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: err.Error()}
 	}
 	defer func() { _ = root.Close() }()
 
 	dirFile, err := openDirNoFollow(outputDir)
 	if err != nil {
-		return 0, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: err.Error()}
+		return 0, 0, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: err.Error()}
 	}
 	defer func() { _ = dirFile.Close() }()
 
 	var (
+		dirCount   int
 		fileCount  int
 		totalBytes int64
 	)
@@ -654,6 +1023,10 @@ func walkForgeOutput(
 				return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "symlinks are forbidden in forge-output"}
 			}
 			if info.IsDir() {
+				dirCount++
+				if dirCount > MaxDirs {
+					return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "directory count exceeds cap"}
+				}
 				if onDir != nil {
 					if err := onDir(relPath); err != nil {
 						return err
@@ -697,18 +1070,18 @@ func walkForgeOutput(
 	}
 
 	if err := walk(dirFile, "", 1); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return totalBytes, nil
+	return totalBytes, fileCount, nil
 }
 
 // preScanForgeOutput validates caps, file types, and verification-report digest agreement before
 // gc.Collector.Reserve is called.
 func preScanForgeOutput(
 	ctx context.Context, outputDir, wantDispatchDigest string, wantVerifiedEntries int, maxTotalBytes int64,
-) (int64, error) {
+) (int64, int, error) {
 	seenDispatch := false
-	totalBytes, err := walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, f *os.File, size int64) error {
+	totalBytes, fileCount, err := walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, f *os.File, size int64) error {
 		if relPath != dispatchManifestFileName {
 			return nil
 		}
@@ -732,28 +1105,220 @@ func preScanForgeOutput(
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !seenDispatch {
-		return 0, errors.New("dispatch-manifest.json is missing from forge-output")
+		return 0, 0, errors.New("dispatch-manifest.json is missing from forge-output")
 	}
-	return totalBytes, nil
+	return totalBytes, fileCount, nil
 }
 
-// copyAndPublish copies forge-output into a staging directory under <cacheRoot>/partial/ while
-// hashing every copied byte in a single pass, verifies dispatch-manifest.json against the
-// verification report, writes manifest.json (0600, Kind: "Kernel"), publishes atomically with
-// Source: "Forge" and Kind: "Kernel", stamps LastUsedTime, and flushes NodeModelStore status.
+// tryReusePublished checks whether a scanned tree is already published in the store with the
+// same manifest digest before reserving disk capacity or staging a copy. This keeps 503 retries
+// (for example after an export-queue or status-flush failure) idempotent even when disk is full.
+func (s *Server) tryReusePublished(
+	ctx context.Context, outputDir string, plan publishPlan, totalBytes int64, fileCount int,
+) (modelstore.IngestTreeResponse, bool, error) {
+	var zero modelstore.IngestTreeResponse
+	if s.Store == nil {
+		return zero, false, nil
+	}
+	markers, err := s.Store.Published()
+	if err != nil {
+		return zero, false, err
+	}
+	sizeMatch := false
+	for _, m := range markers {
+		if m.SizeBytes == totalBytes && m.FileCount == int64(fileCount) {
+			sizeMatch = true
+			break
+		}
+	}
+	if !sizeMatch {
+		return zero, false, nil
+	}
+
+	maxTotalBytes := plan.maxTotalBytes
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = MaxTotalBytes
+	}
+	recordFile := dispatchManifestFileName
+	if plan.kind == store.MarkerKindForgeState {
+		recordFile = SnapshotManifestFileName
+	}
+
+	var (
+		entries              []modelartifact.ManifestEntry
+		totalHashed          int64
+		hashedDispatchDigest string
+		hashedKernelKeys     []string
+		recordBuf            bytes.Buffer
+		buf                  = make([]byte, copyChunkBytes)
+	)
+	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, srcFile *os.File, expectedSize int64) error {
+		hasher := sha256.New()
+		var w io.Writer = hasher
+		isRecord := relPath == recordFile
+		if isRecord {
+			w = io.MultiWriter(hasher, &recordBuf)
+		}
+		var readFile int64
+		for {
+			n, rerr := srcFile.Read(buf)
+			if n > 0 {
+				if int64(n) > maxTotalBytes-totalHashed {
+					return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "total size exceeds cap"}
+				}
+				if isRecord && int64(recordBuf.Len()+n) > maxJSONMetadataBytes {
+					return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: recordFile + " exceeds size cap"}
+				}
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return werr
+				}
+				readFile += int64(n)
+				totalHashed += int64(n)
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				return rerr
+			}
+		}
+		if readFile != expectedSize {
+			return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "file size changed during copy"}
+		}
+		fileDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+		if isRecord && plan.kind == store.MarkerKindKernel {
+			if fileDigest != plan.dispatchDigest {
+				return &httpError{
+					code:   http.StatusUnprocessableEntity,
+					reason: "VerificationMismatch",
+					msg:    "copied dispatch-manifest.json digest does not match verification report",
+				}
+			}
+			verifiedKeys, verr := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
+			if verr != nil {
+				return &httpError{
+					code:   http.StatusUnprocessableEntity,
+					reason: "InvalidDispatchManifest",
+					msg:    "dispatch-manifest.json failed schema validation",
+				}
+			}
+			hashedDispatchDigest = fileDigest
+			hashedKernelKeys = verifiedKeys
+		}
+		entries = append(entries, modelartifact.ManifestEntry{
+			Path:   relPath,
+			Size:   readFile,
+			Digest: fileDigest,
+		})
+		return nil
+	})
+	if err != nil {
+		return zero, false, err
+	}
+
+	switch plan.kind {
+	case store.MarkerKindKernel:
+		if hashedDispatchDigest == "" {
+			return zero, false, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    "dispatch-manifest.json is missing from forge-output",
+			}
+		}
+	default:
+		if recordBuf.Len() == 0 {
+			return zero, false, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSnapshot",
+				msg:    SnapshotManifestFileName + " is missing from forge-state",
+			}
+		}
+		if err := verifySnapshotEntries(recordBuf.Bytes(), entries); err != nil {
+			return zero, false, err
+		}
+	}
+
+	manifest, err := modelartifact.NewManifest(entries)
+	if err != nil {
+		return zero, false, &httpError{
+			code:   http.StatusUnprocessableEntity,
+			reason: "InvalidManifest",
+			msg:    "failed encoding canonical manifest",
+		}
+	}
+	treeHex := store.HexOf(manifest.Digest)
+	if !s.Store.IsPublished(treeHex) {
+		return zero, false, nil
+	}
+	marker, err := s.Store.ReadMarker(treeHex)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return zero, false, nil
+		}
+		return zero, false, err
+	}
+	if marker.Kind != plan.kind {
+		return zero, false, &httpError{
+			code:   http.StatusConflict,
+			reason: "ContentClassConflict",
+			msg:    fmt.Sprintf("digest is already published with another content class (%q)", marker.Kind),
+		}
+	}
+
+	now := s.now()
+	if err := s.Store.UpdateDigest(treeHex, func(rec *store.DigestRecord) {
+		rec.Failures, rec.Reason, rec.Message, rec.RetryTime = 0, "", "", time.Time{}
+		rec.LastUsedTime = now
+	}); err != nil {
+		return zero, false, fmt.Errorf("record digest lastUsedTime: %w", err)
+	}
+
+	return modelstore.IngestTreeResponse{
+		ManifestDigest:         manifest.Digest,
+		DispatchManifestDigest: hashedDispatchDigest,
+		SizeBytes:              manifest.SizeBytes,
+		FileCount:              manifest.FileCount,
+		SeedNode:               s.NodeID,
+		KernelKeys:             hashedKernelKeys,
+	}, true, nil
+}
+
+// publishPlan is what one ingest established before it stages anything: the content class of
+// the tree, its byte cap, and for a kernel tree what its verification report bound it to.
+type publishPlan struct {
+	// kind is the marker kind the tree publishes with: store.MarkerKindKernel or
+	// store.MarkerKindForgeState.
+	kind          string
+	maxTotalBytes int64
+	// dispatchDigest and verifiedEntries are the kernel tree's, from its verification report.
+	dispatchDigest  string
+	verifiedEntries int
+}
+
+// copyAndPublish copies the tree into a staging directory under <cacheRoot>/partial/ while
+// hashing every copied byte in a single pass, verifies the tree's file of record against what
+// was checked before the copy (the dispatch manifest against the report, the snapshot manifest
+// against the members), writes manifest.json (0600) beside the marker, publishes atomically with
+// Source "Forge" and the plan's Kind, stamps LastUsedTime, and answers the tree's figures.
 func (s *Server) copyAndPublish(
 	ctx context.Context,
-	outputDir, wantDispatchDigest string,
-	wantVerifiedEntries int,
-	maxTotalBytes int64,
+	outputDir string,
+	plan publishPlan,
 	copiedBytes *atomic.Int64,
 ) (modelstore.IngestTreeResponse, error) {
 	var zero modelstore.IngestTreeResponse
+	maxTotalBytes := plan.maxTotalBytes
 	if maxTotalBytes <= 0 {
 		maxTotalBytes = MaxTotalBytes
+	}
+	// The tree's file of record is captured while it is copied, so what is verified is what is
+	// published: the dispatch manifest for a kernel tree, the snapshot manifest for a state.
+	recordFile := dispatchManifestFileName
+	if plan.kind == store.MarkerKindForgeState {
+		recordFile = SnapshotManifestFileName
 	}
 
 	partialParent := filepath.Join(s.Store.Root(), "partial")
@@ -773,9 +1338,10 @@ func (s *Server) copyAndPublish(
 		totalCopied          int64
 		copiedDispatchDigest string
 		copiedKernelKeys     []string
+		recordBuf            bytes.Buffer
 		buf                  = make([]byte, copyChunkBytes)
 	)
-	_, err = walkForgeOutput(ctx, outputDir, maxTotalBytes,
+	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes,
 		func(relPath string) error {
 			return os.MkdirAll(filepath.Join(stagedTreeDir, filepath.FromSlash(relPath)), 0o755)
 		},
@@ -790,10 +1356,11 @@ func (s *Server) copyAndPublish(
 			}
 
 			hasher := sha256.New()
-			var dispatchBuf bytes.Buffer
-			writers := []io.Writer{dstFile, hasher}
-			if relPath == dispatchManifestFileName {
-				writers = append(writers, &dispatchBuf)
+			var writers []io.Writer
+			writers = append(writers, dstFile, hasher)
+			isRecord := relPath == recordFile
+			if isRecord {
+				writers = append(writers, &recordBuf)
 			}
 			mw := io.MultiWriter(writers...)
 
@@ -805,9 +1372,9 @@ func (s *Server) copyAndPublish(
 						_ = dstFile.Close()
 						return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "total size exceeds cap"}
 					}
-					if relPath == dispatchManifestFileName && int64(dispatchBuf.Len()+n) > maxJSONMetadataBytes {
+					if isRecord && int64(recordBuf.Len()+n) > maxJSONMetadataBytes {
 						_ = dstFile.Close()
-						return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "dispatch-manifest.json exceeds size cap"}
+						return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: recordFile + " exceeds size cap"}
 					}
 					if _, werr := mw.Write(buf[:n]); werr != nil {
 						_ = dstFile.Close()
@@ -837,15 +1404,15 @@ func (s *Server) copyAndPublish(
 			}
 
 			fileDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
-			if relPath == dispatchManifestFileName {
-				if fileDigest != wantDispatchDigest {
+			if isRecord && plan.kind == store.MarkerKindKernel {
+				if fileDigest != plan.dispatchDigest {
 					return &httpError{
 						code:   http.StatusUnprocessableEntity,
 						reason: "VerificationMismatch",
 						msg:    "copied dispatch-manifest.json digest does not match verification report",
 					}
 				}
-				verifiedKeys, err := validateDispatchManifest(dispatchBuf.Bytes(), wantVerifiedEntries)
+				verifiedKeys, err := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
 				if err != nil {
 					return &httpError{
 						code:   http.StatusUnprocessableEntity,
@@ -868,11 +1435,25 @@ func (s *Server) copyAndPublish(
 	if err != nil {
 		return zero, err
 	}
-	if copiedDispatchDigest == "" {
-		return zero, &httpError{
-			code:   http.StatusUnprocessableEntity,
-			reason: "InvalidSandboxOutput",
-			msg:    "dispatch-manifest.json is missing from forge-output",
+	switch plan.kind {
+	case store.MarkerKindKernel:
+		if copiedDispatchDigest == "" {
+			return zero, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    "dispatch-manifest.json is missing from forge-output",
+			}
+		}
+	default:
+		if recordBuf.Len() == 0 {
+			return zero, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSnapshot",
+				msg:    SnapshotManifestFileName + " is missing from forge-state",
+			}
+		}
+		if err := verifySnapshotEntries(recordBuf.Bytes(), entries); err != nil {
+			return zero, err
 		}
 	}
 
@@ -888,7 +1469,7 @@ func (s *Server) copyAndPublish(
 	now := s.now()
 
 	s.publishMu.Lock()
-	err = s.publishAttemptLocked(treeHex, stagedTreeDir, manifest, now)
+	err = s.publishAttemptLocked(treeHex, stagedTreeDir, manifest, now, plan.kind)
 	s.publishMu.Unlock()
 	if err != nil {
 		return zero, err
@@ -901,17 +1482,6 @@ func (s *Server) copyAndPublish(
 		return zero, fmt.Errorf("record digest lastUsedTime: %w", err)
 	}
 
-	if s.FlushReport != nil {
-		if err := s.FlushReport(ctx); err != nil {
-			klog.ErrorS(err, "flush NodeModelStore status after ingest", "digest", manifest.Digest)
-			return zero, &httpError{
-				code:   http.StatusServiceUnavailable,
-				reason: "ReportFlushFailed",
-				msg:    "published tree locally, waiting to flush NodeModelStore status",
-			}
-		}
-	}
-
 	return modelstore.IngestTreeResponse{
 		ManifestDigest:         manifest.Digest,
 		DispatchManifestDigest: copiedDispatchDigest,
@@ -922,7 +1492,9 @@ func (s *Server) copyAndPublish(
 	}, nil
 }
 
-func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest modelartifact.Manifest, now time.Time) error {
+// publishAttemptLocked publishes the staged tree as treeHex's content with the kind's marker, or
+// answers the refusal when the digest is already published with another content class.
+func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest modelartifact.Manifest, now time.Time, kind string) error {
 	unlock, ok := s.Store.TryLockAttempt(treeHex)
 	if !ok {
 		return &httpError{
@@ -938,11 +1510,13 @@ func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest mo
 		if err != nil {
 			return err
 		}
-		if marker.Kind != store.MarkerKindKernel {
+		// The content class is a property of the bytes as published: the same digest can never
+		// stand for two classes, so a digest of another class is refused rather than shared.
+		if marker.Kind != kind {
 			return &httpError{
 				code:   http.StatusConflict,
 				reason: "ContentClassConflict",
-				msg:    "digest is already published with a non-kernel content class",
+				msg:    fmt.Sprintf("digest is already published with another content class (%q)", marker.Kind),
 			}
 		}
 		return nil
@@ -962,7 +1536,7 @@ func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest mo
 
 	listing := peer.Listing{
 		Digest:  manifest.Digest,
-		Kind:    store.MarkerKindKernel,
+		Kind:    kind,
 		Entries: make([]peer.ManifestFile, 0, len(manifest.Entries)),
 	}
 	for _, e := range manifest.Entries {
@@ -983,8 +1557,109 @@ func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest mo
 		FileCount:      manifest.FileCount,
 		PublishedTime:  now,
 		Source:         store.SourceForge,
-		Kind:           store.MarkerKindKernel,
+		Kind:           kind,
 	})
+}
+
+// export queues the published tree for the profile the request named. The publish stands whatever
+// happens here: a profile that is gone or does not resolve skips the export, and the answer says
+// so by leaving registryExportProfile empty. A read of the node's NodeModelStore that fails for
+// no reason the export can act on answers 503 instead, so the worker retries it, and a queue
+// that fails to take the record answers the same way, so the idempotent re-ingest offers it
+// again; a ledger that refuses the record echoes the refusal's reason. Nothing in this path
+// reads a credential.
+func (s *Server) export(ctx context.Context, req modelstore.IngestTreeRequest, resp *modelstore.IngestTreeResponse, scope ingestScope) *httpError {
+	if req.RegistryExportProfile == "" || s.Exports == nil {
+		return nil
+	}
+	rec, err := s.exportRecord(ctx, req, resp, scope)
+	if err != nil {
+		if errors.Is(err, errExportProfileRead) {
+			return &httpError{
+				code:   http.StatusServiceUnavailable,
+				reason: "ProfileReadFailed",
+				msg:    "published tree locally, waiting to read the node's registryExport profile",
+			}
+		}
+		if errors.Is(err, errExportProfileInvalid) {
+			resp.RegistryExportReason = "RegistryExportInvalid"
+		}
+		klog.V(1).InfoS("registry export not queued", "profile", req.RegistryExportProfile, "error", err.Error())
+		return nil
+	}
+	held, refusal, err := s.Exports.Enqueue(rec)
+	if err != nil {
+		klog.ErrorS(err, "queue the registry export", "digest", resp.ManifestDigest)
+		return &httpError{
+			code:   http.StatusServiceUnavailable,
+			reason: "ExportQueueFailed",
+			msg:    "published tree locally, but the export queue failed to take the record",
+		}
+	}
+	if held {
+		resp.RegistryExportProfile = req.RegistryExportProfile
+		return nil
+	}
+	resp.RegistryExportReason = refusal
+
+	return nil
+}
+
+// errExportProfileRead marks a read of the node's NodeModelStore that failed for no reason the
+// export can act on. The answer waits, and the worker's idempotent re-ingest retries it.
+var errExportProfileRead = errors.New("the node's NodeModelStore could not be read")
+
+// errExportProfileInvalid marks a profile that exists on the node's NodeModelStore but cannot
+// resolve a valid OCI repository or export record for this generation, distinct from a missing
+// profile (RegistryExportUnavailable).
+var errExportProfileInvalid = errors.New("the registry export profile is invalid for this generation")
+
+// exportRecord is the pending export of a published tree: the profile's repository resolved for
+// this generation, and what annotates the image. The record names the profile by id only.
+func (s *Server) exportRecord(
+	ctx context.Context, req modelstore.IngestTreeRequest, resp *modelstore.IngestTreeResponse, scope ingestScope,
+) (registryexport.Record, error) {
+	nms := new(workercore.NodeModelStore)
+	if err := s.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: s.NodeID}, nms); err != nil {
+		if kerrors.IsNotFound(err) {
+			return registryexport.Record{}, fmt.Errorf("profile %q is not on the node's NodeModelStore: %w", req.RegistryExportProfile, err)
+		}
+		return registryexport.Record{}, fmt.Errorf("%w: %w", errExportProfileRead, err)
+	}
+	var profile *workercore.NodeModelStoreRegistryExportProfile
+	if nms.Spec.RegistryExport != nil {
+		for i := range nms.Spec.RegistryExport.Profiles {
+			if nms.Spec.RegistryExport.Profiles[i].ID == req.RegistryExportProfile {
+				profile = &nms.Spec.RegistryExport.Profiles[i]
+				break
+			}
+		}
+	}
+	if profile == nil {
+		return registryexport.Record{}, fmt.Errorf("profile %q is not on the node's NodeModelStore", req.RegistryExportProfile)
+	}
+	repository, err := registryexport.ResolveRepository(profile.RepositoryPrefix, registryexport.Values{
+		Namespace: req.Namespace, Forger: req.ForgerName, Role: scope.role, Generation: scope.generation,
+	})
+	if err != nil {
+		return registryexport.Record{}, fmt.Errorf("%w: %w", errExportProfileInvalid, err)
+	}
+	kind := store.MarkerKindKernel
+	if req.Kind == modelstore.IngestKindForgeState {
+		kind = store.MarkerKindForgeState
+	}
+
+	rec := registryexport.Record{
+		Digest: resp.ManifestDigest, Kind: kind, Repository: repository, Profile: profile.ID,
+		Namespace: req.Namespace, Forger: req.ForgerName, Role: scope.role, Generation: scope.generation,
+		State: registryexport.StatePending, QueuedAt: s.now(),
+	}
+	// A role that recorded no generation yet, or any other record the ledger would refuse, is
+	// not handed over: the export is skipped, and the answer names no profile.
+	if err := rec.Validate(); err != nil {
+		return registryexport.Record{}, fmt.Errorf("%w: %w", errExportProfileInvalid, err)
+	}
+	return rec, nil
 }
 
 func writeManifestFile0600(dest string, listing peer.Listing) error {
@@ -993,14 +1668,35 @@ func writeManifestFile0600(dest string, listing peer.Listing) error {
 		return err
 	}
 	tmp := dest + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func validateRelativePath(relPath string, depth int) error {

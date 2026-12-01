@@ -70,6 +70,9 @@ func modelStoreLayer(store *workercore.ModelStore) modelstore.Layer {
 		layer.DownloadConcurrency = d.Concurrency
 		layer.DownloadBytesPerSecond = d.BytesPerSecond
 	}
+	if store.Spec.RegistryExport != nil {
+		layer.RegistryExport = store.Spec.RegistryExport.DeepCopy()
+	}
 
 	return layer
 }

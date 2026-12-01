@@ -45,6 +45,14 @@ const (
 	ruleKernelClassMismatch     = "the published tree is not a kernel artifact"
 	unauthorizedKernelTemplate  = "%s: ModelKernelArtifact %s/%s: %s"
 
+	ruleStateArtifactMissing   = "the Pod's namespace has no such ModelDeploymentForgerStateArtifact"
+	ruleStateUIDMismatch       = "the ModelDeploymentForgerStateArtifact is not the one the volume names"
+	ruleStateUnsupportedSource = "the ModelDeploymentForgerStateArtifact is not node-delivered"
+	ruleStateNotResolved       = "the ModelDeploymentForgerStateArtifact is not resolved"
+	ruleStateDigestMismatch    = "the ModelDeploymentForgerStateArtifact resolves to another digest"
+	ruleStateClassMismatch     = "the published tree is not a campaign state"
+	unauthorizedStateTemplate  = "%s: ModelDeploymentForgerStateArtifact %s/%s: %s"
+
 	resolvedCondition   = "Resolved"
 	conditionStatusTrue = "True"
 )
@@ -127,20 +135,60 @@ func authorizeKernelMount(
 	return "", ""
 }
 
-// authorizeMarkerKind enforces content-class isolation between published Kernel and Model trees.
+// authorizeStateMount decides whether a Pod in podNamespace may mount a forger's campaign state,
+// from the Pod's namespace as kubelet reports it and the ModelDeploymentForgerStateArtifact as the
+// API reports it.
+//
+// THE VOLUME'S ATTRIBUTES ARE HINTS. Every attribute must agree with a Resolved
+// ModelDeploymentForgerStateArtifact in the Pod's own namespace, so knowing a manifest digest never
+// grants cross-namespace access to a generation's state.
+func authorizeStateMount(
+	podNamespace string, attrs mountAttributes, sa *workercore.ModelDeploymentForgerStateArtifact,
+) (rule, message string) {
+	deny := func(rule, detail string) (string, string) {
+		return rule, fmt.Sprintf(unauthorizedStateTemplate, rule, podNamespace, attrs.Artifact, detail)
+	}
+	switch {
+	case sa == nil:
+		return deny(ruleStateArtifactMissing, "does not exist")
+	case string(sa.UID) != attrs.ArtifactUID:
+		return deny(ruleStateUIDMismatch, fmt.Sprintf("has UID %q, the volume names %q", sa.UID, attrs.ArtifactUID))
+	case sa.Spec.Source.NodeStore == nil:
+		return deny(ruleStateUnsupportedSource, "only a nodeStore state artifact is delivered by the node")
+	case !conditionTrue(sa.Status.Conditions, resolvedCondition) || sa.Status.Resolved == nil:
+		return deny(ruleStateNotResolved, "is not Resolved; new mounts wait until it is")
+	case store.HexOf(attrs.Digest) == "" || sa.Status.Resolved.ManifestDigest != attrs.Digest:
+		return deny(ruleStateDigestMismatch, fmt.Sprintf("resolves to %s, the volume asks for %s",
+			sa.Status.Resolved.ManifestDigest, attrs.Digest))
+	}
+
+	return "", ""
+}
+
+// authorizeMarkerKind enforces content-class isolation between published Model, Kernel and
+// ForgeState trees: an artifact kind mounts only the marker kind of its own class.
 func authorizeMarkerKind(artifactKind, podNamespace string, attrs mountAttributes, marker store.Marker) (rule, message string) {
-	if artifactKind == modelstore.ArtifactKindKernel {
-		if marker.Kind != store.MarkerKindKernel {
-			return ruleKernelClassMismatch, fmt.Sprintf(unauthorizedKernelTemplate,
-				ruleKernelClassMismatch, podNamespace, attrs.Artifact,
-				fmt.Sprintf("published marker kind is %q, want %q", marker.Kind, store.MarkerKindKernel))
+	var want string
+	switch artifactKind {
+	case modelstore.ArtifactKindKernel:
+		want, rule = store.MarkerKindKernel, ruleKernelClassMismatch
+	case modelstore.ArtifactKindForgeState:
+		want, rule = store.MarkerKindForgeState, ruleStateClassMismatch
+	default:
+		// A model tree's marker may predate kinds and carry none.
+		if marker.Kind != "" && marker.Kind != store.MarkerKindModel {
+			return ruleModelClassMismatch, fmt.Sprintf(unauthorizedModelTemplate,
+				ruleModelClassMismatch, podNamespace, attrs.Artifact,
+				fmt.Sprintf("published marker kind is %q", marker.Kind))
 		}
 		return "", ""
 	}
-	if marker.Kind != "" && marker.Kind != store.MarkerKindModel {
-		return ruleModelClassMismatch, fmt.Sprintf(unauthorizedModelTemplate,
-			ruleModelClassMismatch, podNamespace, attrs.Artifact,
-			fmt.Sprintf("published marker kind is %q", marker.Kind))
+	if marker.Kind != want {
+		detail := fmt.Sprintf("published marker kind is %q, want %q", marker.Kind, want)
+		if artifactKind == modelstore.ArtifactKindKernel {
+			return rule, fmt.Sprintf(unauthorizedKernelTemplate, rule, podNamespace, attrs.Artifact, detail)
+		}
+		return rule, fmt.Sprintf(unauthorizedStateTemplate, rule, podNamespace, attrs.Artifact, detail)
 	}
 	return "", ""
 }

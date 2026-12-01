@@ -509,6 +509,16 @@ modelManager:
     maxServingStreams: 8
     # -- How many requests a node opens to one peer at once.
     streamsPerSource: 4
+  registryExport:
+    # @schema
+    # type: array
+    # items:
+    #   type: string
+    # @schema
+    # -- Operator-namespace Secret names model-manager may read for registry export profiles.
+    # Empty by default so model-manager receives no Secret get permission unless explicitly opted in,
+    # keeping control-plane Secrets (such as worker TLS keys and Helm releases) unreachable from nodes.
+    secretNames: []
   networkPolicy:
     # -- Deploy the NetworkPolicy that keeps tenant Pods off the peer port (and the secure port,
     # except from the worker). It only takes effect on a CNI that enforces NetworkPolicy.

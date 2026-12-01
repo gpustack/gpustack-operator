@@ -882,6 +882,34 @@ message ModelDeploymentForgerList {
   repeated ModelDeploymentForger items = 2;
 }
 
+// ModelDeploymentForgerStateArtifact is the v1 view of a campaign state bundle published by one
+// forge generation of a ModelDeploymentForger.
+//
+// Main-resource operations proxy to the v1alpha1 resource. No writable status subresource is
+// served on v1 because the next sandbox's state mount decision trusts status, which is guarded to
+// the worker identity on v1alpha1; status is read through the main object.
+//
+// +genclient
+// +genclient:noStatus
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+// +k8s:apireg-gen:resource:scope="Namespaced",categories=["gpustack"],shortName=["mdfsa"]
+message ModelDeploymentForgerStateArtifact {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta metadata = 1;
+
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerStateArtifactSpec spec = 2;
+
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerStateArtifactStatus status = 3;
+}
+
+// ModelDeploymentForgerStateArtifactList holds the list of ModelDeploymentForgerStateArtifacts.
+//
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+message ModelDeploymentForgerStateArtifactList {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta metadata = 1;
+
+  repeated ModelDeploymentForgerStateArtifact items = 2;
+}
+
 // ModelDeploymentList holds the list of ModelDeployments.
 //
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

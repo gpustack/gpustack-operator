@@ -1,0 +1,23 @@
+{
+  "author": "gpustack-fixture",
+  "definition": "rmsnorm_hidden4096",
+  "description": "Synthetic golden fixture solution: fused RMSNorm, hidden_size=4096, sm_90a.",
+  "local_kernel_key": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+  "name": "rmsnorm_v1",
+  "sources": [
+    {
+      "path": "kernels/rmsnorm_v1/kernel.py"
+    }
+  ],
+  "spec": {
+    "dependencies": [
+      "torch",
+      "triton"
+    ],
+    "entry_point": "rmsnorm",
+    "language": "triton",
+    "target_hardware": [
+      "nvidia:sm_90a"
+    ]
+  }
+}

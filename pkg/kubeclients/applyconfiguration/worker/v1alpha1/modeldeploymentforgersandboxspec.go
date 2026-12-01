@@ -41,6 +41,21 @@ type ModelDeploymentForgerSandboxSpecApplyConfiguration struct {
 	// imagePullSecrets.
 	//
 	ImagePullSecrets []v1.LocalObjectReferenceApplyConfiguration `json:"imagePullSecrets,omitempty"`
+	// StateOutput configures the campaign state output of the ForgeSandbox. When enabled, the
+	// sandbox gains a second emptyDir at /var/run/gpustack/forge/state, writable by the runner
+	// only, and the operator injects GPUSTACK_FORGE_STATE_DIR. When the field is present but
+	// disabled, the operator still injects the variable with an empty value, so an explicit
+	// variable always shadows any envFrom key of the same name. Absent means no state output at
+	// all: no volume and no injected variable.
+	//
+	StateOutput *ModelDeploymentForgerSandboxStateOutputApplyConfiguration `json:"stateOutput,omitempty"`
+	// RegistryExport opts this forger's published sandbox outputs into replication to an OCI
+	// registry through a NodeModelStore registryExport profile. Omitted means no export, and
+	// there is no default profile. Admission checks only the profile's syntax; publishing
+	// resolves it, and a profile that no longer exists skips the export with
+	// RegistryExportUnavailable while the generation succeeds.
+	//
+	RegistryExport *ModelDeploymentForgerSandboxRegistryExportApplyConfiguration `json:"registryExport,omitempty"`
 }
 
 // ModelDeploymentForgerSandboxSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerSandboxSpec type for use with
@@ -107,5 +122,21 @@ func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithImagePullSecret
 		}
 		b.ImagePullSecrets = append(b.ImagePullSecrets, *values[i])
 	}
+	return b
+}
+
+// WithStateOutput sets the StateOutput field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the StateOutput field is set to the value of the last call.
+func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithStateOutput(value *ModelDeploymentForgerSandboxStateOutputApplyConfiguration) *ModelDeploymentForgerSandboxSpecApplyConfiguration {
+	b.StateOutput = value
+	return b
+}
+
+// WithRegistryExport sets the RegistryExport field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RegistryExport field is set to the value of the last call.
+func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithRegistryExport(value *ModelDeploymentForgerSandboxRegistryExportApplyConfiguration) *ModelDeploymentForgerSandboxSpecApplyConfiguration {
+	b.RegistryExport = value
 	return b
 }

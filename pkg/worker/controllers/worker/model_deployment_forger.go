@@ -30,6 +30,7 @@ import (
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
+	"gpustack.ai/gpustack/pkg/system"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/osx"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
@@ -37,8 +38,8 @@ import (
 )
 
 const (
-	forgerWorkerCertCAFile     = "/var/run/gpustack/certs/ca.crt"
-	forgerDefaultOperatorImage = "gpustack/gpustack-operator:latest"
+	forgerModelManagerCertCAFile = "/var/run/gpustack/model-manager-certs/ca.crt"
+	forgerDefaultOperatorImage   = "gpustack/gpustack-operator:latest"
 
 	forgerDefaultProbeSteps                   = 4
 	forgerDefaultCooldownSeconds              = 600
@@ -82,6 +83,14 @@ type forgerPromotionAttempt struct {
 	StartedAt    time.Time
 }
 
+// forgerGenerationNote holds the status clauses one forge generation collected before its terminal
+// record: the mount decision at launch and the ingest answers. They have no typed field on the
+// generation, so they are prefixed to its message when the record is written.
+type forgerGenerationNote struct {
+	Generation int64
+	Clauses    []string
+}
+
 // ModelDeploymentForgerReconciler automates closed-loop short-window sentinel probing,
 // Kueue-admitted single-GPU ForgeSandbox synthesis and independent verification,
 // NodeModelStore publication, readiness-gated canary promotion, automatic rollback,
@@ -106,10 +115,13 @@ type ModelDeploymentForgerReconciler struct {
 	) (runtimecontrol.Target, error)
 	ResolveSeedEndpoint func(ctx context.Context, seedNode string) (host string, port int, err error)
 
-	mu         sync.Mutex
-	probes     map[string]forgerProbeAttempt
-	promotions map[string]forgerPromotionAttempt
-	defaultIC  ModelDeploymentForgerIngester
+	mu                     sync.Mutex
+	probes                 map[string]forgerProbeAttempt
+	promotions             map[string]forgerPromotionAttempt
+	notes                  map[string]forgerGenerationNote
+	defaultIC              ModelDeploymentForgerIngester
+	modelManagerCertCAFile string
+	ingestTokenFile        string
 }
 
 var _ ctrlreconcile.Reconciler = (*ModelDeploymentForgerReconciler)(nil)
@@ -488,6 +500,10 @@ func (r *ModelDeploymentForgerReconciler) cleanupRoleSandboxObjects(
 	}
 }
 
+// cleanupAllForgerSandboxes deletes every sandbox of a forger on a user-initiated abort: suspend,
+// a replaced target, a switch to ObserveOnly, or deletion. The campaign state is not ingested on
+// these paths. They record no generation outcome, so the resume reuses the generation number, and
+// a state artifact ingested here would collide with the next run of that number.
 func (r *ModelDeploymentForgerReconciler) cleanupAllForgerSandboxes(
 	ctx context.Context, mdf *workercore.ModelDeploymentForger,
 ) {
@@ -551,13 +567,29 @@ func (r *ModelDeploymentForgerReconciler) ingestClient() (ModelDeploymentForgerI
 		return r.defaultIC, nil
 	}
 
+	caFile := forgerModelManagerCertCAFile
+	if strings.TrimSpace(r.modelManagerCertCAFile) != "" {
+		caFile = strings.TrimSpace(r.modelManagerCertCAFile)
+	}
 	var opts []modelforger.IngestClientOption
-	if _, statErr := os.Stat(forgerWorkerCertCAFile); statErr == nil {
-		opts = append(opts, modelforger.WithIngestCAFile(forgerWorkerCertCAFile))
+	if strings.TrimSpace(r.ingestTokenFile) != "" {
+		opts = append(opts, modelforger.WithIngestTokenFile(r.ingestTokenFile))
+	}
+	if _, statErr := os.Stat(caFile); statErr == nil {
+		serverName := fmt.Sprintf(
+			"%s.%s.svc.cluster.local",
+			system.ModelManagerServiceAccount.Get(),
+			kuberess.SystemNamespaceName,
+		)
+		opts = append(
+			opts,
+			modelforger.WithIngestCAFile(caFile),
+			modelforger.WithIngestServerName(serverName),
+		)
 	} else {
 		ctrl.Log.WithName("modeldeploymentforger").Info(
-			"worker CA bundle not found; falling back to insecure TLS verification for pod-IP ingest client",
-			"caFile", forgerWorkerCertCAFile, "err", statErr.Error(),
+			"model-manager CA bundle not found; falling back to insecure TLS verification for standalone/dev pod-IP ingest client",
+			"caFile", caFile, "err", statErr.Error(),
 		)
 		opts = append(opts, modelforger.WithIngestInsecureSkipVerify(true))
 	}
@@ -775,6 +807,122 @@ func (r *ModelDeploymentForgerReconciler) forgetPromotion(forgerUID types.UID, r
 	delete(r.promotions, forgerRoleStateKey(forgerUID, roleName))
 }
 
+// rememberGenerationClause adds one clause to a generation's note. A clause already present is
+// left alone, so a fact recorded twice reads once.
+func (r *ModelDeploymentForgerReconciler) rememberGenerationClause(
+	forgerUID types.UID, roleName string, generation int64, clause string,
+) {
+	if clause == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notes == nil {
+		r.notes = make(map[string]forgerGenerationNote)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		note = forgerGenerationNote{Generation: generation}
+	}
+	if !slices.Contains(note.Clauses, clause) {
+		note.Clauses = append(note.Clauses, clause)
+	}
+	r.notes[key] = note
+}
+
+// generationHasClause reports whether the generation's note carries a clause with the prefix.
+func (r *ModelDeploymentForgerReconciler) generationHasClause(
+	forgerUID types.UID, roleName string, generation int64, prefix string,
+) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	note, ok := r.notes[forgerRoleStateKey(forgerUID, roleName)]
+	if !ok || note.Generation != generation {
+		return false
+	}
+	for _, c := range note.Clauses {
+		if strings.HasPrefix(c, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// replaceGenerationClauseByPrefix replaces any existing clause matching prefix in place, or
+// appends clause when no matching prefix exists.
+func (r *ModelDeploymentForgerReconciler) replaceGenerationClauseByPrefix(
+	forgerUID types.UID, roleName string, generation int64, prefix, clause string,
+) {
+	if clause == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notes == nil {
+		r.notes = make(map[string]forgerGenerationNote)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		note = forgerGenerationNote{Generation: generation}
+	}
+	replaced := false
+	filtered := make([]string, 0, len(note.Clauses)+1)
+	for _, c := range note.Clauses {
+		if strings.HasPrefix(c, prefix) {
+			if !replaced {
+				filtered = append(filtered, clause)
+				replaced = true
+			}
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if !replaced {
+		filtered = append(filtered, clause)
+	}
+	note.Clauses = filtered
+	r.notes[key] = note
+}
+
+// clearGenerationClauseByPrefix removes any recorded clause matching prefix for the generation.
+func (r *ModelDeploymentForgerReconciler) clearGenerationClauseByPrefix(
+	forgerUID types.UID, roleName string, generation int64, prefix string,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		return
+	}
+	note.Clauses = slices.DeleteFunc(note.Clauses, func(c string) bool {
+		return strings.HasPrefix(c, prefix)
+	})
+	if len(note.Clauses) == 0 {
+		delete(r.notes, key)
+		return
+	}
+	r.notes[key] = note
+}
+
+// takeGenerationClauses returns the generation's clauses in the order they were recorded and
+// forgets them: the terminal record that reads them is written once.
+func (r *ModelDeploymentForgerReconciler) takeGenerationClauses(
+	forgerUID types.UID, roleName string, generation int64,
+) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		return nil
+	}
+	delete(r.notes, key)
+	return note.Clauses
+}
+
 func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID) {
 	prefix := string(forgerUID) + "/"
 	r.mu.Lock()
@@ -787,6 +935,11 @@ func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID)
 	for k := range r.promotions {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.promotions, k)
+		}
+	}
+	for k := range r.notes {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.notes, k)
 		}
 	}
 }

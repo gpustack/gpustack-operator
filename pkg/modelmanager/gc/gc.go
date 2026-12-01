@@ -62,6 +62,9 @@ type Collector struct {
 	// Nil means nothing is pinned. A view whose source digest is pinned is kept too: a source
 	// tree's files must stay restorable for the view's sessions while the generation is admitted.
 	Pinned func() map[string]bool
+	// PendingExports are the digests queued for or actively undergoing asynchronous registry export:
+	// never collection candidates until the export completes or fails. Nil means none are protected.
+	PendingExports func() map[string]bool
 	// ViewRoot is the directory of this node's metadata views,
 	// <store-root>/model-transfer/views, swept beside the published layout.
 	// Its terminal content-addressed view directories are reclaimed like
@@ -304,7 +307,7 @@ func (c *Collector) collect(ctx context.Context, incoming int64) (Result, error)
 		if fits(res.Usage, incoming, low) {
 			break
 		}
-		if c.Downloading()[cand.hex] || (c.Pinned != nil && c.Pinned()[cand.hex]) {
+		if c.Downloading()[cand.hex] || (c.Pinned != nil && c.Pinned()[cand.hex]) || c.pendingExports()[cand.hex] {
 			continue
 		}
 		rec, err := c.Store.ReadDigest(cand.hex)
@@ -358,9 +361,10 @@ func (c *Collector) pruneRecords(now time.Time) error {
 	for _, p := range partials {
 		onDisk[p.Hex] = true
 	}
+	pendingExports := c.pendingExports()
 	for hex, rec := range records {
 		if rec.Reason == "" || now.Sub(rec.RetryTime) < c.partialTTL() || onDisk[hex] || c.Store.IsPublished(hex) ||
-			c.Downloading()[hex] {
+			c.Downloading()[hex] || pendingExports[hex] {
 			continue
 		}
 		if err := c.Store.RemoveDigest(hex); err != nil {
@@ -409,6 +413,7 @@ func (c *Collector) reclaimViews(ctx context.Context, referenced map[string]bool
 	if c.Pinned != nil {
 		pinned = c.Pinned()
 	}
+	pendingExports := c.pendingExports()
 	anyGone := false
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
@@ -423,7 +428,7 @@ func (c *Collector) reclaimViews(ctx context.Context, referenced map[string]bool
 			continue
 		}
 		hex := store.HexOf(view.ArtifactDigest)
-		if hex == "" || referenced[hex] || (pinned != nil && pinned[hex]) {
+		if hex == "" || referenced[hex] || (pinned != nil && pinned[hex]) || pendingExports[hex] {
 			continue
 		}
 		rec, err := c.Store.ReadDigest(hex)
@@ -511,10 +516,11 @@ func (c *Collector) candidates(now time.Time, referenced map[string]bool) ([]can
 	if c.Pinned != nil {
 		pinned = c.Pinned()
 	}
+	pendingExports := c.pendingExports()
 	var out []candidate
 	for _, m := range markers {
 		hex := store.HexOf(m.Digest)
-		if hex == "" || referenced[hex] || downloading[hex] || pinned[hex] {
+		if hex == "" || referenced[hex] || downloading[hex] || pinned[hex] || pendingExports[hex] {
 			continue
 		}
 		rec, err := c.Store.ReadDigest(hex)
@@ -533,6 +539,13 @@ func (c *Collector) candidates(now time.Time, referenced map[string]bool) ([]can
 	sort.Slice(out, func(i, j int) bool { return out[i].lastUsed.Before(out[j].lastUsed) })
 
 	return out, nil
+}
+
+func (c *Collector) pendingExports() map[string]bool {
+	if c.PendingExports == nil {
+		return nil
+	}
+	return c.PendingExports()
 }
 
 func (c *Collector) grace() time.Duration {

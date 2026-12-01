@@ -20,6 +20,7 @@ var setups = []controller.Setup{
 	new(worker.ModelKernelArtifactReconciler),
 	new(worker.ModelDeploymentReconciler),
 	new(worker.ModelDeploymentForgerReconciler),
+	new(worker.ModelDeploymentForgerStateArtifactReconciler),
 	new(worker.ModelDeploymentScalerReconciler),
 	new(worker.ModelDeploymentJointAdmissionReconciler),
 	new(worker.ModelDeploymentJointAdmissionCheckReconciler),

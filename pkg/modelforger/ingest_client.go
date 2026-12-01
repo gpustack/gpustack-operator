@@ -21,11 +21,15 @@ import (
 )
 
 const (
-	// DefaultIngestTimeout bounds one POST /ingest/v1/trees call to model-manager.
+	// DefaultIngestTimeout bounds one POST /ingest/v1/trees call to model-manager when no per-call
+	// context deadline or byte-scaled budget is supplied.
 	DefaultIngestTimeout = 2 * time.Minute
+	// MaxIngestTimeout caps dynamic byte-scaled ingest timeouts.
+	MaxIngestTimeout = 15 * time.Minute
 	// DefaultIngestMaxResponseBytes bounds the JSON response read from model-manager.
-	DefaultIngestMaxResponseBytes int64 = 1 << 20
-	maxIngestTokenBytes           int64 = 64 << 10
+	DefaultIngestMaxResponseBytes      int64 = 1 << 20
+	maxIngestTokenBytes                int64 = 64 << 10
+	ingestAssumedThroughputBytesPerSec int64 = 50 << 20
 )
 
 var (
@@ -84,12 +88,39 @@ func WithIngestTokenFile(path string) IngestClientOption {
 	}
 }
 
+// IngestTimeoutForBytes returns a bounded request timeout for ingesting up to limitBytes from a
+// sandbox volume, scaling above DefaultIngestTimeout at 50 MiB/s up to MaxIngestTimeout so large
+// bundles (up to 16 GiB) are not cut short by the 2m baseline timeout.
+func IngestTimeoutForBytes(limitBytes int64) time.Duration {
+	if limitBytes <= 0 {
+		return DefaultIngestTimeout
+	}
+	extraSec := limitBytes / ingestAssumedThroughputBytesPerSec
+	if limitBytes%ingestAssumedThroughputBytesPerSec != 0 {
+		extraSec++
+	}
+	maxExtraSec := int64((MaxIngestTimeout - DefaultIngestTimeout) / time.Second)
+	if extraSec > maxExtraSec {
+		return MaxIngestTimeout
+	}
+	return DefaultIngestTimeout + time.Duration(extraSec)*time.Second
+}
+
 // WithIngestTimeout overrides the per-call HTTP timeout when positive.
 func WithIngestTimeout(d time.Duration) IngestClientOption {
 	return func(c *IngestClient) {
 		if d > 0 {
 			c.timeout = d
+			c.explicitTimeout = true
 		}
+	}
+}
+
+// WithIngestServerName sets the TLS ServerName verified on model-manager's certificate when
+// dialing by Pod IP (for example "<model-manager-fullname>.<namespace>.svc.cluster.local").
+func WithIngestServerName(serverName string) IngestClientOption {
+	return func(c *IngestClient) {
+		c.serverName = strings.TrimSpace(serverName)
 	}
 }
 
@@ -129,9 +160,11 @@ func WithIngestInsecureSkipVerify(insecure bool) IngestClientOption {
 type IngestClient struct {
 	tokenFile          string
 	timeout            time.Duration
+	explicitTimeout    bool
 	maxResponseBytes   int64
 	rootCAs            *x509.CertPool
 	caFile             string
+	serverName         string
 	insecureSkipVerify bool
 	httpClient         *http.Client
 }
@@ -151,6 +184,9 @@ func NewIngestClient(opts ...IngestClientOption) (*IngestClient, error) {
 
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
+	}
+	if c.serverName != "" {
+		tlsCfg.ServerName = c.serverName
 	}
 	if c.caFile != "" {
 		pemBytes, err := os.ReadFile(c.caFile)
@@ -212,8 +248,16 @@ func (c *IngestClient) IngestTree(
 		return nil, fmt.Errorf("encode ingest request: %w", err)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
+	callCtx := ctx
+	if c.explicitTimeout {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, c.timeout)
+		defer cancel()
+	}
 
 	endpoint := "https://" + net.JoinHostPort(host, strconv.Itoa(port)) + modelstore.IngestTreesPath
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -250,11 +294,21 @@ func (c *IngestClient) IngestTree(
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode ingest response: %w", err)
 	}
+	// An omitted kind is a kernel tree. The answer carries no echo to check: the worker and the
+	// model-manager ship and upgrade together, so a request's kind is all the contract needs.
+	kind := req.Kind
+	if kind == "" {
+		kind = modelstore.IngestKindKernel
+	}
 	if err := ValidateSHA256Digest(out.ManifestDigest); err != nil {
 		return nil, fmt.Errorf("ingest response manifestDigest: %w", err)
 	}
-	if err := ValidateSHA256Digest(out.DispatchManifestDigest); err != nil {
-		return nil, fmt.Errorf("ingest response dispatchManifestDigest: %w", err)
+	if kind == modelstore.IngestKindKernel {
+		if err := ValidateSHA256Digest(out.DispatchManifestDigest); err != nil {
+			return nil, fmt.Errorf("ingest response dispatchManifestDigest: %w", err)
+		}
+	} else if len(out.KernelKeys) > 0 {
+		return nil, fmt.Errorf("ingest response kernelKeys: a %s tree carries no kernel keys", kind)
 	}
 	return &out, nil
 }

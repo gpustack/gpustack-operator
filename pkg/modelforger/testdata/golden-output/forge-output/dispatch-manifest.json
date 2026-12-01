@@ -1,0 +1,30 @@
+{
+  "checksums": {
+    "kernels/rmsnorm_v1/kernel.py": "sha256:2f8a06781162ada458dc6c9ce01147a0be4db180ef1a99a4d5785678e2c6e924",
+    "solutions/rmsnorm_v1.json": "sha256:4be5fddb1b34bbbe45e6eb00e93701a7b08e1a302db69e596971967e3704c678",
+    "traces/rmsnorm_v1.json": "sha256:8098b326e206ff8e52441c518d44191285173c1d2d903c9fad2d0e478ed2a0f8"
+  },
+  "compatibility": {
+    "architecture": "sm_90a",
+    "engine": "vLLM",
+    "engineVersion": "0.8.5",
+    "manufacturer": "nvidia"
+  },
+  "entries": [
+    {
+      "baselineLatencyUs": 100.0,
+      "definition": "rmsnorm_hidden4096",
+      "entrypoint": "rmsnorm",
+      "forgedLatencyUs": 80.0,
+      "libraryPath": "kernels/rmsnorm_v1/kernel.py",
+      "librarySha256": "sha256:2f8a06781162ada458dc6c9ce01147a0be4db180ef1a99a4d5785678e2c6e924",
+      "localKernelKey": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "solutionPath": "solutions/rmsnorm_v1.json",
+      "solutionSha256": "sha256:4be5fddb1b34bbbe45e6eb00e93701a7b08e1a302db69e596971967e3704c678",
+      "speedupRatio": 1.25,
+      "tracePath": "traces/rmsnorm_v1.json",
+      "traceSha256": "sha256:8098b326e206ff8e52441c518d44191285173c1d2d903c9fad2d0e478ed2a0f8"
+    }
+  ],
+  "schemaVersion": "gpustack-forge-dispatch/v1"
+}
