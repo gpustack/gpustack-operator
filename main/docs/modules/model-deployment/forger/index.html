@@ -1215,6 +1215,8 @@
 running <code>ModelDeployment</code>. It runs 3–5 step sentinel probes, builds and verifies candidate kernels
 in a Kueue-admitted <code>ForgeSandbox</code> <code>Pod</code>, stores verified bundles in <code>NodeModelStore</code> as
 <code>ModelKernelArtifact</code> (<code>mkart</code>) objects, and rolls them out with readiness-gated canary checks.</p>
+<p>It can also publish the runner&rsquo;s campaign state as a <code>ModelDeploymentForgerStateArtifact</code>
+(<code>mdfsa</code>) and replicate published outputs to an OCI registry.</p>
 <h2 id="contents">Contents</h2>
 <ul>
 <li><a href="#workflow-and-modes">Workflow and modes</a>
@@ -1222,6 +1224,8 @@ in a Kueue-admitted <code>ForgeSandbox</code> <code>Pod</code>, stores verified 
 <li><a href="#scope-and-exclusions">Scope and exclusions</a>
 </li>
 <li><a href="#runner-and-verifier-contract">Runner and verifier contract</a>
+</li>
+<li><a href="#sandbox-outputs-and-exports">Sandbox outputs and exports</a>
 </li>
 <li><a href="#runtime-coexistence">Runtime coexistence</a>
 </li>
@@ -1266,6 +1270,11 @@ Select the autonomy level with <em><code>spec.mode</code></em>:</p>
 			</tr>
 	</tbody>
 </table>
+<p>The runner in the example below is a placeholder. No runner release exists yet, so the image, the
+command, and the settings names stand for whatever an external runner ships; substitute your own.
+The contract the operator relies on is narrow: the exit codes, the injected variables, and the
+directories in <a href="#runner-and-verifier-contract">Runner and verifier contract</a>
+.</p>
 <p>Start in <code>ObserveOnly</code> or <code>Shadow</code> to confirm bottleneck detection and sandbox verification before
 switching to <code>Active</code>:</p>
 <div class="code-block">
@@ -1291,21 +1300,22 @@ switching to <code>Active</code>:</p>
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">sandbox</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">runnerMode</span><span class="p">:</span><span class="w"> </span><span class="l">External </span><span class="w"> </span><span class="c"># External | Mock (default: External)</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">runner</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack/forge-runner:v0.1.0</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">registry.example.com/forge-runner:v0 </span><span class="w"> </span><span class="c"># placeholder: no runner release exists yet</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">imagePullPolicy</span><span class="p">:</span><span class="w"> </span><span class="l">IfNotPresent</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">command</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">loopwright-forger</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">forge-runner</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">args</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- --<span class="l">budget</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="s2">&#34;4&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">forge</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">env</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">LOOPWRIGHT_MODEL</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_MODEL</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l">gpt-5</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">LOOPWRIGHT_PROVIDER_TOKEN</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_PROVIDER_TOKEN</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">valueFrom</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">secretKeyRef</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">llm-creds</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">token</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_LLM_BASE_URL</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l">https://llm.example.com/v1</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">envFrom</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">configMapRef</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">forger-config</span><span class="w">
@@ -1389,6 +1399,50 @@ checksums, re-executes candidate kernels on the sandbox GPU against held-out wor
 <code>Running</code> after all init containers exit <code>0</code> so the seed <code>Node</code>&rsquo;s <code>model-manager</code> can ingest
 <code>forge-output</code> directly from kubelet&rsquo;s <code>emptyDir</code>.</li>
 </ol>
+<h3 id="pod-assumptions">Pod assumptions</h3>
+<p>The runner must work within these <code>ForgeSandbox</code> assumptions:</p>
+<ul>
+<li><strong>Restricted security context</strong>: the runner container runs as non-root, with privilege escalation
+disabled and Linux capabilities dropped.</li>
+<li><strong>No Docker</strong>: no container runtime is available inside the <code>Pod</code>; the runner never builds or
+runs nested containers.</li>
+<li><strong>Egress only to the model provider</strong>: the only external endpoint the runner may use is the
+model provider it is configured with (above, <em><code>FORGE_LLM_BASE_URL</code></em>); all other traffic stays
+inside the cluster.</li>
+</ul>
+<h3 id="runner-exit-codes">Runner exit codes</h3>
+<p>The runner reports its outcome through its exit code:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Exit code</th>
+					<th>Meaning</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>0</code></td>
+					<td>At least one kernel emitted, and every emitted entry passed the runner&rsquo;s own check</td>
+			</tr>
+			<tr>
+					<td><code>1</code></td>
+					<td>No kernel passed</td>
+			</tr>
+			<tr>
+					<td><code>2</code></td>
+					<td>Invalid input</td>
+			</tr>
+			<tr>
+					<td><code>3</code></td>
+					<td>Vendor mismatch</td>
+			</tr>
+	</tbody>
+</table>
+<p>Before any non-zero exit, the runner writes a one-line reason to <code>/dev/termination-log</code>; the
+operator carries that reason into the generation status. On the operator side, exit <code>1</code> records
+the generation as <code>Skipped</code> and waits for the probe cooldown. Exit <code>2</code> or <code>3</code> records
+<code>RunnerFailed</code>, sets the <code>RunnerMisconfigured</code> condition to <code>True</code>, and pauses every sandbox
+launch until the runner fingerprint changes (<code>RunnerReconfigured</code>).</p>
 <h3 id="runner-container-isolation">Runner container isolation</h3>
 <p>Configure synthesis container overrides under <em><code>sandbox.runner</code></em> (<code>image</code>, <code>imagePullPolicy</code>,
 <code>command</code>, <code>args</code>, <code>env</code>, and <code>envFrom</code>) when <em><code>sandbox.runnerMode</code></em> is <code>External</code> in <code>Shadow</code> or
@@ -1399,8 +1453,18 @@ sandboxes, while <code>Mock</code> mode rejects <em><code>sandbox.runner</code><
 <code>imagePullPolicy</code>) applies strictly to <code>initContainer: forge-runner</code> and is never exposed to
 <code>forge-stage-sentinel</code>, <code>forge-verifier</code>, or <code>forge-hold</code>.</li>
 <li><strong>Reserved operator prefix</strong>: <code>GPUSTACK_FORGE_*</code> environment names and <code>envFrom</code> prefixes are
-reserved and rejected; operator-injected <code>GPUSTACK_FORGE_INPUT_DIR</code> and
-<code>GPUSTACK_FORGE_OUTPUT_DIR</code> always override <code>envFrom</code>.</li>
+reserved and rejected. Operator-injected <code>GPUSTACK_FORGE_INPUT_DIR</code>, <code>GPUSTACK_FORGE_OUTPUT_DIR</code>,
+<code>GPUSTACK_FORGE_STATE_DIR</code>, and <code>GPUSTACK_FORGE_PREVIOUS_STATE_DIR</code> are always set on
+<code>forge-runner</code> (state variables empty when disabled or unmounted) and always override <code>envFrom</code>.</li>
+<li><strong>Runner fingerprint</strong>: any change to <em><code>sandbox.runner</code></em> (<code>image</code>, <code>command</code>, <code>args</code>, <code>env</code>
+names or values, <code>envFrom</code>) changes the runner fingerprint and reopens every kernel key the
+previous runner covered, so changing the model name re-forges. Editing a referenced <code>Secret</code> or
+<code>ConfigMap</code> does not change the fingerprint.</li>
+<li><strong>One parameter entry</strong>: the operator&rsquo;s own parameters reach the runner only through the
+operator-injected <em><code>GPUSTACK_FORGE_*</code></em> variables and the input directory. Everything else a runner
+needs (its model, provider token, provider URL) is the runner&rsquo;s own configuration, supplied through
+<em><code>sandbox.runner.env</code></em> or <em><code>envFrom</code></em>; the operator never reads it, and it counts toward the
+fingerprint.</li>
 <li><strong>Registry credentials and allowlists</strong>: <em><code>sandbox.imagePullSecrets</code></em> merges after the target
 role&rsquo;s <em><code>imagePullSecrets</code></em> (deduplicated in order), and <code>forger-allowed-runner-image-prefixes</code>
 restricts allowed <em><code>sandbox.runner.image</code></em> prefixes.</li>
@@ -1437,6 +1501,286 @@ without Python.</li>
 			</tr>
 	</tbody>
 </table>
+<h2 id="sandbox-outputs-and-exports">Sandbox outputs and exports</h2>
+<p>Two opt-in features extend what a generation produces. The campaign state output publishes a
+second artifact beside the kernel tree. Registry export replicates published outputs to an OCI
+registry. Neither changes the kernel path: an artifact keeps its <code>nodeStore</code> source, and a failed
+export never fails a generation.</p>
+<h3 id="campaign-state-output">Campaign state output</h3>
+<p>Enable the state output per forger under <em><code>sandbox.stateOutput</code></em>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   sandbox:
+</span></span><span class="line"><span class="cl"><span class="gi">+    stateOutput:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      enabled: true     # adds the forge-state volume and the injected variable
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      sizeLimit: 256Mi  # 64Mi..1Gi; default 256Mi
+</span></span></span></code></pre></div>
+</div>
+<ul>
+<li>Both <code>GPUSTACK_FORGE_STATE_DIR</code> and <code>GPUSTACK_FORGE_PREVIOUS_STATE_DIR</code> are always injected on
+<code>forge-runner</code> with an empty value when disabled or unmounted, shadowing any <code>envFrom</code> key of the
+same name.</li>
+<li><em><code>sandbox.runner.command</code></em> is required when <em><code>stateOutput.enabled</code></em> is <code>true</code> in <code>External</code> mode
+so the sandbox step wrapper preserves state across non-zero runner exits.</li>
+<li>Only the runner container mounts <code>forge-state</code> (writable) and <code>forge-previous-state</code> (read-only);
+the verifier, stage, and hold containers never mount them.</li>
+</ul>
+<p>When enabled, the sandbox gains the <code>forge-state</code> <code>emptyDir</code> at <code>/var/run/gpustack/forge/state</code>
+and sets <code>GPUSTACK_FORGE_STATE_DIR</code> to that path. The runner writes regular single-link files
+(symlinks are refused) and lists them in <code>snapshot-manifest.json</code> (<code>MaxFiles = 1024</code>; pack
+multi-file campaign snapshots into one deterministic archive):</p>
+<table>
+	<thead>
+			<tr>
+					<th>Field</th>
+					<th>Value</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>schemaVersion</code></td>
+					<td><code>gpustack-forge-snapshot/v1</code></td>
+			</tr>
+			<tr>
+					<td><code>entries[].path</code></td>
+					<td>Member path, relative to the state directory</td>
+			</tr>
+			<tr>
+					<td><code>entries[].size</code></td>
+					<td>Member size in bytes</td>
+			</tr>
+			<tr>
+					<td><code>entries[].digest</code></td>
+					<td><code>sha256:</code> plus 64 lowercase hex characters</td>
+			</tr>
+	</tbody>
+</table>
+<p>The manifest lists every other member exactly once and never itself. An empty <code>entries</code> list is a
+valid cold state. The feature is inert until the runner writes a state output: enable
+<em><code>stateOutput</code></em> only for runners that produce one.</p>
+<h3 id="state-ingestion-and-mounts">State ingestion and mounts</h3>
+<p>The worker ingests the state tree as soon as the runner container terminates, before
+verification runs and whatever the kernel verdict will be. The ingest is idempotent by digest, so
+a worker restart re-ingests the same tree without a second artifact.</p>
+<p>The ingest publishes a <code>ModelDeploymentForgerStateArtifact</code> (<code>mdfsa</code>), a sibling of
+<code>ModelKernelArtifact</code>:</p>
+<ul>
+<li>Only the operator worker identity creates one, its whole <code>spec</code> is immutable, and
+<em><code>spec.source.nodeStore</code></em> is its only source.</li>
+<li>It carries the owning forger (<code>forgerRef</code>), the role, the generation, and the engine and
+hardware compatibility copied from the forge request. It carries no kernel keys, and a
+<code>ModelDeployment</code> cannot bind it as <em><code>roles[].kernelArtifactRef</code></em>.</li>
+<li>The forger records <code>status.roles[].forgeStateRef</code> (name, digest, generation) at ingest time.
+This reference is the durable record of the published state.</li>
+<li>Only the artifact that <code>forgeStateRef</code> names is pinned on its seed node, counted against the
+node&rsquo;s pin ceiling. A generation&rsquo;s state artifact is pruned with that generation&rsquo;s kernel
+artifact unless referenced.</li>
+<li>The node plugin reads these artifacts: its <code>ClusterRole</code> carries <code>get</code>, <code>list</code>, and <code>watch</code> on
+<code>ModelDeploymentForgerStateArtifact</code>s.</li>
+</ul>
+<p>Generation messages carry at most one <code>previousState</code> clause and at most one <code>forgeState</code> clause:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Clause</th>
+					<th>Meaning</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>[previousState=ColdStart]</code></td>
+					<td>A generation with <em><code>sandbox.stateOutput</code></em> enabled has no previous state to mount</td>
+			</tr>
+			<tr>
+					<td><code>[previousState=Unavailable reason=&lt;r&gt;]</code></td>
+					<td>The next sandbox could not mount the previous state</td>
+			</tr>
+			<tr>
+					<td><code>[forgeState=ForgeStatePublished artifact=&lt;name&gt;]</code></td>
+					<td>The state tree was ingested and published</td>
+			</tr>
+			<tr>
+					<td><code>[forgeState=ForgeStateSkipped reason=&lt;r&gt;]</code></td>
+					<td>No ingest was attempted, or it was refused; a timeout reads <code>reason=IngestTimeout last=&lt;r&gt;</code> with the last error</td>
+			</tr>
+	</tbody>
+</table>
+<p>The clause is part of the generation message only; <code>forgeStateRef</code> survives it. A forger that
+never enables <em><code>sandbox.stateOutput</code></em> gets no <code>previousState</code> clause: the campaign state stays
+inert until the runner writes a state output.</p>
+<p>The next sandbox mounts the referenced artifact read-only at <code>/var/run/gpustack/forge/previous-state</code>
+through <code>model.csi.gpustack.ai</code> and sets <code>GPUSTACK_FORGE_PREVIOUS_STATE_DIR</code> to that path only
+when every <code>Node</code> the sandbox may land on reports the digest <code>Ready</code> in <code>NodeModelStore</code> or enables
+Peer Sync. Otherwise the mount stays absent (<code>GPUSTACK_FORGE_PREVIOUS_STATE_DIR</code> stays empty) and
+the generation message carries <code>[previousState=Unavailable ...]</code>. A cold start is a valid state.</p>
+<h3 id="registry-export-opt-in">Registry export opt-in</h3>
+<p>Add <em><code>sandbox.registryExport</code></em> to opt a forger&rsquo;s published outputs into replication:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   sandbox:
+</span></span><span class="line"><span class="cl"><span class="gi">+    registryExport:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      profile: vendor-registry  # id of a ModelStore registryExport profile
+</span></span></span></code></pre></div>
+</div>
+<ul>
+<li>Omitting the field means no export; there is no default profile.</li>
+<li>Admission checks only the profile id&rsquo;s syntax. The name resolves at publishing time, and a
+profile that no longer exists skips the export: the generation message carries
+<code>[registryExport=RegistryExportUnavailable profile=vendor-registry]</code> while the generation
+succeeds.</li>
+</ul>
+<p>The push follows <code>https</code> redirects (at most five), never to <code>http</code>, and sends the credential only
+to the configured registry host and any host listed in <em><code>allowedAuthHosts</code></em>. Registries that
+offload uploads to object storage work through pre-signed URLs without receiving credentials.</p>
+<p>Declare export profiles on a cluster-scoped <code>ModelStore</code> (<code>worker.gpustack.ai/v1</code>) under
+<em><code>spec.registryExport.profiles[]</code></em> (at most 8 profiles, unique ids). <code>NodeModelStoreReconciler</code>
+automatically renders matching profiles onto every matched <code>Node</code>&rsquo;s <code>NodeModelStore</code>
+<code>spec.registryExport</code>, including newly scaled <code>Node</code>s. See <a href="/gpustack-operator/main/docs/modules/model-delivery/operations/#modelstore-overrides">Model Store
+Operations</a>
+ for selector ownership:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">worker.gpustack.ai/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">ModelStore</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">gpu-pool-store</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">nodeSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;true&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">registryExport</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">profiles</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span>- <span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l">vendor-registry</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">endpoint</span><span class="p">:</span><span class="w"> </span><span class="l">https://registry.example.com</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">repositoryPrefix</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack/{namespace}/{forger}/{role}/{generation}</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">credentialSecretRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">registry-push</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">auth</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">caBundleConfigMap</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; omit to trust only the system root CA pool</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">registry-ca</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">ca.crt</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">allowedAuthHosts</span><span class="p">:</span><span class="w">   </span><span class="c"># optional; extra HTTPS hosts for separate Bearer token realms</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span>- <span class="l">auth.example.com</span></span></span></code></pre></div>
+</div>
+<table>
+	<thead>
+			<tr>
+					<th>Field</th>
+					<th>Rules</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>id</code></td>
+					<td>DNS label; the forger&rsquo;s <em><code>registryExport.profile</code></em> names it</td>
+			</tr>
+			<tr>
+					<td><code>endpoint</code></td>
+					<td>Plain <code>https</code> host; no path, userinfo, query, or other scheme</td>
+			</tr>
+			<tr>
+					<td><code>repositoryPrefix</code></td>
+					<td>Placeholders <code>{namespace}</code>, <code>{forger}</code>, <code>{role}</code>, <code>{generation}</code> only</td>
+			</tr>
+			<tr>
+					<td><code>credentialSecretRef</code></td>
+					<td><code>name</code> and <code>key</code> of a <code>Secret</code> in the operator&rsquo;s namespace</td>
+			</tr>
+			<tr>
+					<td><code>caBundleConfigMap</code></td>
+					<td>Optional <code>ConfigMap</code> key holding PEM certificates trusted beside the system pool</td>
+			</tr>
+			<tr>
+					<td><code>allowedAuthHosts</code></td>
+					<td>Optional list (at most 8) of plain <code>https</code> <code>host[:port]</code> entries for Bearer auth</td>
+			</tr>
+	</tbody>
+</table>
+<p>The endpoint&rsquo;s TLS verification is never skipped: omit <em><code>caBundleConfigMap</code></em> to trust only the
+system root CA pool, or supply it to trust additional PEM certificates.</p>
+<p>The push credential is the <code>Secret</code> key&rsquo;s value as <code>username:password</code>. By default, <code>model-manager</code>
+receives zero <code>Secret</code> <code>get</code> permissions so control-plane <code>Secret</code>s stay unreachable from nodes.
+Administrators opt in by listing push-credential <code>Secret</code> names in <code>modelManager.registryExport.secretNames</code>,
+enforced via RBAC <code>resourceNames</code> in the operator namespace.</p>
+<p>No credential crosses the ingest channel or appears in logs. The push uses the store&rsquo;s proxy
+settings (<code>model-artifact-https-proxy</code> and <code>model-artifact-no-proxy</code>).</p>
+<p>The export is asynchronous: the plugin queues the push and answers the ingest request
+immediately. A failed push never fails a generation.</p>
+<h3 id="export-images-and-status">Export images and status</h3>
+<p>Each export pushes one OCI 1.1 image to the resolved repository:</p>
+<ul>
+<li>One layer: the published tree as a gzip-compressed <code>tar</code>.</li>
+<li>A minimal image config.</li>
+<li>Manifest annotations: <code>ai.gpustack.manifest.digest</code>, <code>ai.gpustack.manifest.kind</code>,
+<code>ai.gpustack.namespace</code>, <code>ai.gpustack.forger</code>, <code>ai.gpustack.role</code>, <code>ai.gpustack.generation</code>, and
+<code>org.opencontainers.image.created</code>.</li>
+<li>The image is tagged with the tree&rsquo;s digest hex, and an attempt whose outcome is unknown asks
+the registry for the manifest by digest before it retries.</li>
+</ul>
+<p><code>NodeModelStore.status.registryExports[]</code> records the outcome, one entry per digest per
+repository (at most 256):</p>
+<table>
+	<thead>
+			<tr>
+					<th>Field</th>
+					<th>Value</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>digest</code></td>
+					<td>The tree&rsquo;s manifest digest</td>
+			</tr>
+			<tr>
+					<td><code>kind</code></td>
+					<td><code>Kernel</code> or <code>ForgeState</code></td>
+			</tr>
+			<tr>
+					<td><code>profile</code></td>
+					<td>Export profile id that produced this entry</td>
+			</tr>
+			<tr>
+					<td><code>repository</code></td>
+					<td>The resolved repository name</td>
+			</tr>
+			<tr>
+					<td><code>state</code></td>
+					<td><code>Pending</code>, <code>Pushed</code>, or <code>Failed</code></td>
+			</tr>
+			<tr>
+					<td><code>reason</code></td>
+					<td>On <code>Failed</code>: <code>InvalidRequest</code>, <code>AccessDenied</code>, <code>RegistryUnavailable</code>, <code>RegistryExportUnavailable</code>, or <code>SourceUnavailable</code> (the tree no longer exists on the node)</td>
+			</tr>
+			<tr>
+					<td><code>pushedAt</code></td>
+					<td>When the registry first held the digest</td>
+			</tr>
+	</tbody>
+</table>
+<p>The forger and the kernel artifact write nothing about an export; the <code>reason</code> names no tenant
+and no credential, and the full error is in the plugin&rsquo;s log.</p>
+<p>A registry is never needed to publish or distribute a forged kernel. The seed node&rsquo;s
+<code>NodeModelStore</code> holds the verified tree, Peer Sync serves it to the other nodes over the plugin&rsquo;s
+peer port, and the CSI volume mounts it into every replica; that is the delivery path on any
+supported Kubernetes version. The export only adds a replica beside it.</p>
+<p>To consume a registry-backed copy, create a new <code>ModelKernelArtifact</code> with <em><code>spec.source.image</code></em>.
+Resolve the exported image&rsquo;s tag to its OCI digest (the tag names the tree&rsquo;s digest hex) and
+pin that digest in the reference (<code>registry/repository@sha256:...</code>).</p>
+<p>The image source mounts through a Kubernetes image volume, which needs Kubernetes 1.35 or later
+(apiserver and kubelet) and containerd 2.1 or later. Never re-point the original artifact: it
+keeps its <code>nodeStore</code> source.</p>
 <h2 id="runtime-coexistence">Runtime coexistence</h2>
 <p><code>ModelDeploymentForger</code> and <code>ModelDeploymentScaler</code> can bind the same <code>ModelDeployment</code>
 simultaneously without conflict:</p>
@@ -1472,17 +1816,20 @@ promoted or newly mounted.</p>
 <p>Before downgrading to an operator version that predates <code>ModelDeploymentForger</code> and
 <code>ModelKernelArtifact</code>, complete these steps in order:</p>
 <ol>
-<li>Delete all <code>ModelDeploymentForger</code> resources across all namespaces.</li>
+<li>Delete all <code>ModelDeploymentForger</code> resources across all namespaces and confirm all
+<code>ModelDeploymentForgerStateArtifact</code> resources are cleaned up.</li>
 <li>Clear <em><code>spec.roles[*].kernelArtifactRef</code></em> on any <code>ModelDeployment</code> using forged kernels and wait
 for replicas to roll back to stock engine kernels.</li>
 <li>Delete all <code>ModelKernelArtifact</code> resources so <code>NodeModelStore.spec.pinned</code> releases forged
 digests for normal watermark collection.</li>
+<li>Clear <em><code>spec.registryExport</code></em> on any <code>ModelStore</code> resources and clear
+<code>modelManager.registryExport.secretNames</code> in Helm values if configured.</li>
 </ol>
 <h2 id="troubleshooting">Troubleshooting</h2>
 <p>Inspect the forger, its generated <code>ModelKernelArtifact</code>s, and the target <code>ModelDeployment</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get mdf,mkart
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get mdf,mkart,mdfsa
 </span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; describe mdf &lt;forger-name&gt;
 </span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get md &lt;deployment&gt; -o <span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{&#34;\n&#34;}{end}&#39;</span></span></span></code></pre></div>
 </div>
@@ -1509,6 +1856,27 @@ digests for normal watermark collection.</li>
 					<td>Multi-node rollout blocked</td>
 					<td><code>KernelsReady=False</code> (<code>PeerSyncDisabled</code>)</td>
 					<td>Enable <code>model-store-peer-sync</code> and set <code>modelManager.port: 32445</code> on consumer <code>Node</code>s.</td>
+			</tr>
+			<tr>
+					<td>Previous state not mounted</td>
+					<td>Generation message <code>[previousState=Unavailable reason=...]</code></td>
+					<td>Check the <code>mdfsa</code>&rsquo;s served nodes against every <code>Node</code> the sandbox may land on, or enable <code>model-store-peer-sync</code>.</td>
+			</tr>
+			<tr>
+					<td>Export not queued</td>
+					<td>Generation message <code>[registryExport=&lt;reason&gt; profile=&lt;p&gt;]</code></td>
+					<td>Add the named profile to a matching <code>ModelStore</code> <em><code>spec.registryExport</code></em>; see <a href="#registry-export-opt-in">Registry export opt-in</a>
+. A <code>RegistryExportQueueFull</code> or <code>RegistryExportDisabled</code> reason names the node&rsquo;s export ledger, not a missing profile.</td>
+			</tr>
+			<tr>
+					<td>Registry push failing</td>
+					<td><code>nms</code> <code>status.registryExports[]</code> entry <code>state: Failed</code></td>
+					<td>Read the entry&rsquo;s <code>reason</code>; for <code>AccessDenied</code>, verify <code>modelManager.registryExport.secretNames</code> includes the credential <code>Secret</code>, and check the node plugin&rsquo;s log for the full error.</td>
+			</tr>
+			<tr>
+					<td>No new sandbox is created</td>
+					<td><code>RunnerMisconfigured=True</code></td>
+					<td>Change <em><code>spec.sandbox.runner</code></em> (<code>image</code>, <code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>) to resume. Editing a referenced <code>Secret</code> or <code>ConfigMap</code> does not change the runner fingerprint.</td>
 			</tr>
 			<tr>
 					<td>Pin ceiling reached</td>
@@ -1552,8 +1920,18 @@ digests for normal watermark collection.</li>
     <li><a href="#scope-and-exclusions">Scope and exclusions</a></li>
     <li><a href="#runner-and-verifier-contract">Runner and verifier contract</a>
       <ul>
+        <li><a href="#pod-assumptions">Pod assumptions</a></li>
+        <li><a href="#runner-exit-codes">Runner exit codes</a></li>
         <li><a href="#runner-container-isolation">Runner container isolation</a></li>
         <li><a href="#sandbox-accelerator-allocation">Sandbox accelerator allocation</a></li>
+      </ul>
+    </li>
+    <li><a href="#sandbox-outputs-and-exports">Sandbox outputs and exports</a>
+      <ul>
+        <li><a href="#campaign-state-output">Campaign state output</a></li>
+        <li><a href="#state-ingestion-and-mounts">State ingestion and mounts</a></li>
+        <li><a href="#registry-export-opt-in">Registry export opt-in</a></li>
+        <li><a href="#export-images-and-status">Export images and status</a></li>
       </ul>
     </li>
     <li><a href="#runtime-coexistence">Runtime coexistence</a></li>
