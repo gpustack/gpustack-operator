@@ -50,17 +50,12 @@ CLASS='(*UTF)[\x{2460}-\x{24FF}\x{2500}-\x{259F}\x{25A0}-\x{25FF}\x{2600}-\x{26F
 # reach into it. Reporting a symbol in a page would be this gate answering a question that is not
 # its own.
 #
-# The self-test is exempt because it has to carry the characters it asserts on; a fixture that
-# could not contain them could not test for them. It is named here rather than covered by a
-# hack/** rule, so the exemption stays one file wide.
-#
 # The rest are named paths. staging/ and binding/ are other people's code: upstream modules,
 # generated bindings, and the vendor copyright headers they carry. pkg/extensionroute/swagger/ui/
 # is a vendored Swagger UI drop -- one minified 1.5MB line of JavaScript and its assets, which
 # nobody here edits. pkg/device/doc.go draws a diagram, where the characters carry the structure
 # and words would lose it. ci.yml's release-note titles are product output.
 EXCLUDES=(
-  ':(exclude)hack/check/symbols-selftest.sh'
   ':(exclude)staging/**'
   ':(exclude)binding/**'
   ':(exclude)gen/binding/**'

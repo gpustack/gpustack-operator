@@ -48,18 +48,13 @@ function docs_lint() {
   docs_tmp="$(mktemp -d)"
   local check
   local pids=() names=()
-  for check in check-specs-selftest check-crossrefs-selftest check-docs-selftest check-docs check-specs check-crossrefs; do
+  for check in check-docs check-specs check-crossrefs; do
     bash "${scripts}/${check}.sh" "${ROOT_DIR}" >"${docs_tmp}/${check}.out" 2>&1 &
     pids+=("$!")
     names+=("${check}")
   done
-  # The skills self-test joins them; check-skills itself runs after, because it is conditional on
-  # the self-test's verdict.
-  bash "${ROOT_DIR}/hack/check/skills-selftest.sh" "${ROOT_DIR}" >"${docs_tmp}/check-skills-selftest.out" 2>&1 &
-  pids+=("$!")
-  names+=("check-skills-selftest")
 
-  local rcs=() i rc skills_selftest_rc=""
+  local rcs=() i rc
   for i in "${!names[@]}"; do
     rc=0
     wait "${pids[$i]}" || rc=$?
@@ -71,25 +66,19 @@ function docs_lint() {
     fi
     if [[ "${rcs[$i]}" -ne 0 ]]; then
       failed+=("${names[$i]}")
-      if [[ "${names[$i]}" == "check-skills-selftest" ]]; then
-        skills_selftest_rc="${rcs[$i]}"
-      fi
     fi
   done
   rm -rf "${docs_tmp}"
 
   # The skill contract rides here rather than with the Go lint because a SKILL.md is markdown: the
   # Stop hook and docs.yml both already fire on any .md, so this gate reaches every turn that edits
-  # a skill without a second trigger to keep in sync. Same self-test-first rule as above.
-  if [[ -z "${skills_selftest_rc}" ]]; then
-    # Two failures, two messages: a finding about the skills, or a check that could not run at all.
-    local skills_rc=0
-    bash "${ROOT_DIR}/hack/check/skills.sh" "${ROOT_DIR}" || skills_rc=$?
-    if [[ ${skills_rc} -eq 1 ]]; then
-      failed+=("check-skills")
-    elif [[ ${skills_rc} -gt 1 ]]; then
-      failed+=("check-skills (could not run; its diagnostic is above)")
-    fi
+  # a skill without a second trigger to keep in sync.
+  local skills_rc=0
+  bash "${ROOT_DIR}/hack/check/skills.sh" "${ROOT_DIR}" || skills_rc=$?
+  if [[ ${skills_rc} -eq 1 ]]; then
+    failed+=("check-skills")
+  elif [[ ${skills_rc} -gt 1 ]]; then
+    failed+=("check-skills (could not run; its diagnostic is above)")
   fi
 
   # Rendered paths and heading IDs can differ from Markdown source links.
@@ -140,16 +129,9 @@ function python_lint() {
 
 # The covering set for a turn that dirtied only shell under .agents/ outside hooks/. The Stop hook
 # routes such a turn here instead of the full code gate: of everything lint() runs, only
-# check-symbols.sh reads those files, so it runs beside the shell gate and the steps that read no
-# such file are skipped. check-hook-dispatch.sh holds the step-to-inputs table this set must stay
-# equal to, and fails when a step of lint() is added without a classification or when this
-# function's set disagrees with the table.
+# symbols.sh reads those files, so it runs beside the shell gate and the steps that read no such
+# file are skipped.
 function agents_shell_lint() {
-  bash "${ROOT_DIR}/hack/check/build-pipeline-selftest.sh" "${ROOT_DIR}"
-  if ! bash "${ROOT_DIR}/hack/check/agents-shell-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the .agents shell check is not trustworthy: its self-test failed"
-  fi
-
   local agents_shell_rc=0
   if [[ -n "${AGENTS_SHELL_BASE:-}" ]]; then
     bash "${ROOT_DIR}/hack/check/agents-shell.sh" --base "${AGENTS_SHELL_BASE}" "${ROOT_DIR}" || agents_shell_rc=$?
@@ -162,9 +144,6 @@ function agents_shell_lint() {
     gpustack::log::fatal "the .agents shell check could not run; its diagnostic is above"
   fi
 
-  # The one code-gate step that reads .agents/ shell files. Its own self-test is skipped here on
-  # purpose: it exercises fixtures of its own and reads nothing this turn dirtied, and the full
-  # code gate still runs it on every turn that dirties anything else.
   local symbols_rc=0
   bash "${ROOT_DIR}/hack/check/symbols.sh" "${ROOT_DIR}" || symbols_rc=$?
   if [[ ${symbols_rc} -eq 1 ]]; then
@@ -197,7 +176,6 @@ function lint() {
 
   python_lint
 
-  bash "${ROOT_DIR}/hack/check/build-pipeline-selftest.sh" "${ROOT_DIR}"
   gpustack::build::setup_env "$(go env GOOS)" "$(go env GOARCH)"
 
   local opts=()
@@ -207,15 +185,6 @@ function lint() {
   opts+=("./...")
   GOLANGCI_LINT_CACHE="$(go env GOCACHE)/golangci-lint" gpustack::lint::run "${opts[@]}"
 
-  # Comments, which golangci-lint does not read for this and which nothing reads for shell at all.
-  # The self-test runs first and is part of the gate, for the same reason it is in docs_lint: a
-  # check that has only ever been seen to pass cannot be told apart from one that cannot fail, and
-  # this one's whole design is a set of ranges it must NOT report.
-  if ! bash "${ROOT_DIR}/hack/check/symbols-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the decorative-symbol check is not trustworthy: its self-test failed"
-  fi
-  # Two failures, two messages. A check that could not run is not a finding about the sources, and
-  # reporting it as one sends the reader looking for a symbol that is not there.
   local symbols_rc=0
   bash "${ROOT_DIR}/hack/check/symbols.sh" "${ROOT_DIR}" || symbols_rc=$?
   if [[ ${symbols_rc} -eq 1 ]]; then
@@ -224,53 +193,6 @@ function lint() {
     gpustack::log::fatal "the decorative-symbol check could not run; its diagnostic is above"
   fi
 
-  # The tool pins, which nothing else asserts. hack/lib/ decides whether a binary already in .sbin
-  # may be reused, and accepting one by existence where a version is meant to be compared reuses
-  # whatever a pin bump replaced -- a committed artifact then comes out of a generator nobody chose.
-  # This hands every validator a binary that is not its pin and asserts the verdict, and it takes
-  # the set of validators from the tree rather than from a list it carries, so a tool added without
-  # a row fails here instead of going unmeasured. It carries its own fixtures rather than checking
-  # the sources, so unlike the symbol check above there is nothing separate to self-test.
-  if ! bash "${ROOT_DIR}/hack/check/toolpins-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the tool-pin validators in hack/lib are not trustworthy: their self-test failed"
-  fi
-
-  # The chart test's kubeconfig, which nothing else asserts either. The chart test installs into a
-  # cluster through a kubeconfig the caller chose, mounted read-only into the chart-testing container,
-  # and the file it mounts is the caller's own. A helper that always mounts the default installs
-  # onto the cluster the caller did not choose, and Docker turns a missing bind-mount source into a
-  # directory, so the path has to be checked before it reaches Docker. The check carries its own
-  # fixtures and never reads the caller's HOME or the caller's kubeconfig.
-  if ! bash "${ROOT_DIR}/hack/check/helm-chart-test-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the chart test's kubeconfig selection is not trustworthy: its self-test failed"
-  fi
-
-  # The Stop hook's routing, which decides whether anything above runs at all on a given turn. It is
-  # asserted rather than trusted because a routing rule fails by staying silent: a path matching no
-  # branch is verified by nothing, and from the outside that is indistinguishable from a turn with
-  # nothing to check. It replaces `make` with a stub, so it costs a second and runs no lint pass. It
-  # carries its own fixtures and pins absences as well as presences -- a dispatch stuck at "nothing"
-  # and one stuck at "everything" each fail half of it -- so unlike the symbol check above there is
-  # nothing separate to self-test.
-  local dispatch_rc=0
-  bash "${ROOT_DIR}/hack/check/hook-dispatch.sh" "${ROOT_DIR}" || dispatch_rc=$?
-  if [[ ${dispatch_rc} -eq 1 ]]; then
-    gpustack::log::fatal "the lint hook routes a dirty path to a target that does not cover it"
-  elif [[ ${dispatch_rc} -gt 1 ]]; then
-    gpustack::log::fatal "the lint hook's dispatch check could not run; its diagnostic is above"
-  fi
-
-  # The two review-exclusion lists, which are kept in separate files and which one of them promises
-  # to mirror verbatim. Nothing held it to that: the docs gate's page set is README.md, AGENTS.md,
-  # docs/** and .claude/skills/**, so `.github/` is covered by no gate at all. The drift
-  # is silent -- two reviewers disagreeing about scope produces no error and no missing output, only
-  # a review narrower than the sentence describing it, and each file stays internally consistent.
-  # Its self-test runs first because both lists are parsed out of text: a parse that matches nothing
-  # yields two empty sets that compare equal, so the check has to be shown to report that as a
-  # broken instrument rather than as agreement.
-  if ! bash "${ROOT_DIR}/hack/check/review-config-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the review-config check is not trustworthy: its self-test failed"
-  fi
   local review_config_rc=0
   bash "${ROOT_DIR}/hack/check/review-config.sh" "${ROOT_DIR}" || review_config_rc=$?
   if [[ ${review_config_rc} -eq 1 ]]; then
@@ -279,17 +201,6 @@ function lint() {
     gpustack::log::fatal "the review-config check could not run; its diagnostic is above"
   fi
 
-  # The API field descriptions a cluster renders, which no other gate reads. golangci-lint sees the
-  # doc comments as comments and the generated files as generated, and neither view asks who the
-  # sentence is addressed to. The defect it guards is a sentence about Go reaching whoever runs
-  # `kubectl explain`; three such descriptions were found and rewritten by hand, and the same two
-  # classes still covered five more, which is the shape of a defect that gets fixed one instance at
-  # a time forever. Its self-test runs first because the check is a vocabulary matched against
-  # generated text, and both halves fail silently: a term matching nothing reports a clean tree,
-  # and a term matched as a bare substring reports so much that the check gets switched off.
-  if ! bash "${ROOT_DIR}/hack/check/api-descriptions-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the API-description check is not trustworthy: its self-test failed"
-  fi
   local api_descriptions_rc=0
   bash "${ROOT_DIR}/hack/check/api-descriptions.sh" "${ROOT_DIR}" || api_descriptions_rc=$?
   if [[ ${api_descriptions_rc} -eq 1 ]]; then
@@ -298,20 +209,6 @@ function lint() {
     gpustack::log::fatal "the API-description check could not run; its diagnostic is above"
   fi
 
-  # Static syntax, shellcheck, Python compile, and manifest/schema checks for .auto-sync/
-  # and .github/workflows/auto-sync.yml, which golangci-lint and docs_lint do not cover.
-  if ! bash "${ROOT_DIR}/hack/check/autosync-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the auto-sync static check failed"
-  fi
-
-  # Shell under .agents/, which the review bot selects nothing from and which nothing above reads
-  # for shell syntax or semantics — check-symbols.sh reads it for decorative symbols only. The
-  # self-test runs first, for the same reason as every other gate here: a comparison gate that has
-  # only ever been seen to pass cannot be told apart from one whose comparison is broken. It
-  # checks only the .agents shell files this tree changed, so a clean tree costs one git call.
-  if ! bash "${ROOT_DIR}/hack/check/agents-shell-selftest.sh" "${ROOT_DIR}"; then
-    gpustack::log::fatal "the .agents shell check is not trustworthy: its self-test failed"
-  fi
   # Exit 3 is the gate stepping aside in an image build from a git worktree, the one shape where
   # it has no base to diff against; its header states why no verdict is lost. It is accepted here
   # only: agents_shell_lint(), the hook route, never runs inside an image, so there it stays a

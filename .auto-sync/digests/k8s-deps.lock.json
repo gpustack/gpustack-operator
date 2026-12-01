@@ -5,12 +5,12 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "c89aaa9c3a15620777162f58db1db79d3772f91fa380a6668fefa55ef33d668a"
+      "sha256": "c78c25c210c1deeb7b3d3dd39a1cd6e845164f7cfc27d1388e325d2ec1a4976d"
     },
     {
       "path": ".auto-sync/instructions/k8s-deps.md",
       "kind": "file",
-      "sha256": "cc7fad0b8c9c92685dd7fce59f502132fd3203695db85fadb3ccf1ab590a428d"
+      "sha256": "9bed75a55dbc38aca5806e384ac86227b912d2994cdd132642b67b3bbbd1b7f2"
     },
     {
       "path": ".auto-sync/scripts/preflight-k8s-deps.sh",

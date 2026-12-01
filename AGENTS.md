@@ -74,7 +74,7 @@ one by name is your job. The change on the left is the trigger.
   `docs/modules/model-deployment/` → `gpustack-operator-benchmark`
 
 The report-only `gpustack-operator-lint` hook runs after the turn; run these targets yourself
-when needed. `hack/check/hook-dispatch.sh` tests its routing:
+when needed:
 
 - Markdown → `make lint docs`
 - the chart → `make lint chart`

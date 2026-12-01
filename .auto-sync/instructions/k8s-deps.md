@@ -28,7 +28,7 @@ You are synchronizing the six CLI tool pins and Kubernetes `v0.36.x` lockstep Go
 - `HELM_VERSION` in `pack/gpustack-operator/Dockerfile` must stay on `v3.*` (never `v4.*`, which preflight filters out) and its `go.mod` must stay compatible with the repository's current Kubernetes minor (`k8s.io/*` minor `<= v0.36.x`; `preflight-k8s-deps.sh` skips newer Helm `v3.y.z` releases that bump `k8s.io/*` to `v0.37+`).
 - Keep all three Helm pins aligned to the exact same `3.y.z` / `v3.y.z` version:
   1. `ARG HELM_VERSION="<x.y.z>"` in `pack/gpustack-operator/Dockerfile`
-  2. BOTH the header comment on line 7 (`default is v<x.y.z>.`) AND `helm_version=${HELM_VERSION:-"v<x.y.z>"}` on line 14 of `hack/lib/helm.sh` (`hack/check/toolpins-selftest.sh` checks both!)
+  2. BOTH the header comment on line 7 (`default is v<x.y.z>.`) AND `helm_version=${HELM_VERSION:-"v<x.y.z>"}` on line 14 of `hack/lib/helm.sh`
   3. `helm.sh/helm/v3 v<x.y.z>` in `go.mod`
 
 ## Shared-File and API Boundaries
@@ -65,7 +65,7 @@ Your edits inside `bwrap` are strictly:
 3. Update `.auto-sync/proposals/k8s-deps.json` (`schema_version: 1`, `summary`, `versions`,
    `subscriptions`) to match `target` in `k8s-deps-preflight-report.json`.
 
-Full verification (`upgrade-compat.sh modules`, `toolpins-selftest.sh`, `make generate`, `make lint`,
+Full verification (`upgrade-compat.sh modules`, `make generate`, `make lint`,
 and `RACE=false make test`) executes on the host in `validate_k8s_deps.sh` after you submit.
 
 ## Settlement

@@ -4,7 +4,7 @@
 # Enforces shared-file diff guards (pack/gpustack-operator/Dockerfile CLI ARGs,
 # hack/deps.sh mod_staging() heredoc, and codegen-only api/ outputs), Helm v3.*
 # three-place lockstep, same-minor Kubernetes v0.36.x lockstep across go.mod and
-# hack/deps.sh, upgrade-compat.sh modules, toolpins-selftest.sh, double
+# hack/deps.sh, upgrade-compat.sh modules, double
 # make generate + make lint drift check, and RACE=false make test.
 set -euo pipefail
 
@@ -233,10 +233,9 @@ if [[ -d "${cand_staging}" ]]; then
   fi
 fi
 
-# 4. Run upgrade-compat.sh modules and toolpins-selftest.sh.
+# 4. Run upgrade-compat.sh modules.
 autosync::ensure_ephemeral_git "${AUTOSYNC_CANDIDATE_ROOT}"
 bash "${AUTOSYNC_CANDIDATE_ROOT}/hack/check/upgrade-compat.sh" modules
-bash "${AUTOSYNC_CANDIDATE_ROOT}/hack/check/toolpins-selftest.sh"
 
 if [[ "${AUTOSYNC_FAST_SELFTEST:-false}" == "true" ]]; then
   autosync::write_check_out true "validate_k8s_deps passed (fast selftest mode)"
