@@ -30,6 +30,7 @@ import (
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
+	"gpustack.ai/gpustack/pkg/system"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/osx"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
@@ -37,8 +38,8 @@ import (
 )
 
 const (
-	forgerWorkerCertCAFile     = "/var/run/gpustack/certs/ca.crt"
-	forgerDefaultOperatorImage = "gpustack/gpustack-operator:latest"
+	forgerModelManagerCertCAFile = "/var/run/gpustack/model-manager-certs/ca.crt"
+	forgerDefaultOperatorImage   = "gpustack/gpustack-operator:latest"
 
 	forgerDefaultProbeSteps                   = 4
 	forgerDefaultCooldownSeconds              = 600
@@ -114,11 +115,13 @@ type ModelDeploymentForgerReconciler struct {
 	) (runtimecontrol.Target, error)
 	ResolveSeedEndpoint func(ctx context.Context, seedNode string) (host string, port int, err error)
 
-	mu         sync.Mutex
-	probes     map[string]forgerProbeAttempt
-	promotions map[string]forgerPromotionAttempt
-	notes      map[string]forgerGenerationNote
-	defaultIC  ModelDeploymentForgerIngester
+	mu                     sync.Mutex
+	probes                 map[string]forgerProbeAttempt
+	promotions             map[string]forgerPromotionAttempt
+	notes                  map[string]forgerGenerationNote
+	defaultIC              ModelDeploymentForgerIngester
+	modelManagerCertCAFile string
+	ingestTokenFile        string
 }
 
 var _ ctrlreconcile.Reconciler = (*ModelDeploymentForgerReconciler)(nil)
@@ -564,13 +567,29 @@ func (r *ModelDeploymentForgerReconciler) ingestClient() (ModelDeploymentForgerI
 		return r.defaultIC, nil
 	}
 
+	caFile := forgerModelManagerCertCAFile
+	if strings.TrimSpace(r.modelManagerCertCAFile) != "" {
+		caFile = strings.TrimSpace(r.modelManagerCertCAFile)
+	}
 	var opts []modelforger.IngestClientOption
-	if _, statErr := os.Stat(forgerWorkerCertCAFile); statErr == nil {
-		opts = append(opts, modelforger.WithIngestCAFile(forgerWorkerCertCAFile))
+	if strings.TrimSpace(r.ingestTokenFile) != "" {
+		opts = append(opts, modelforger.WithIngestTokenFile(r.ingestTokenFile))
+	}
+	if _, statErr := os.Stat(caFile); statErr == nil {
+		serverName := fmt.Sprintf(
+			"%s.%s.svc.cluster.local",
+			system.ModelManagerServiceAccount.Get(),
+			kuberess.SystemNamespaceName,
+		)
+		opts = append(
+			opts,
+			modelforger.WithIngestCAFile(caFile),
+			modelforger.WithIngestServerName(serverName),
+		)
 	} else {
 		ctrl.Log.WithName("modeldeploymentforger").Info(
-			"worker CA bundle not found; falling back to insecure TLS verification for pod-IP ingest client",
-			"caFile", forgerWorkerCertCAFile, "err", statErr.Error(),
+			"model-manager CA bundle not found; falling back to insecure TLS verification for standalone/dev pod-IP ingest client",
+			"caFile", caFile, "err", statErr.Error(),
 		)
 		opts = append(opts, modelforger.WithIngestInsecureSkipVerify(true))
 	}
@@ -828,6 +847,64 @@ func (r *ModelDeploymentForgerReconciler) generationHasClause(
 		}
 	}
 	return false
+}
+
+// replaceGenerationClauseByPrefix replaces any existing clause matching prefix in place, or
+// appends clause when no matching prefix exists.
+func (r *ModelDeploymentForgerReconciler) replaceGenerationClauseByPrefix(
+	forgerUID types.UID, roleName string, generation int64, prefix, clause string,
+) {
+	if clause == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.notes == nil {
+		r.notes = make(map[string]forgerGenerationNote)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		note = forgerGenerationNote{Generation: generation}
+	}
+	replaced := false
+	filtered := make([]string, 0, len(note.Clauses)+1)
+	for _, c := range note.Clauses {
+		if strings.HasPrefix(c, prefix) {
+			if !replaced {
+				filtered = append(filtered, clause)
+				replaced = true
+			}
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if !replaced {
+		filtered = append(filtered, clause)
+	}
+	note.Clauses = filtered
+	r.notes[key] = note
+}
+
+// clearGenerationClauseByPrefix removes any recorded clause matching prefix for the generation.
+func (r *ModelDeploymentForgerReconciler) clearGenerationClauseByPrefix(
+	forgerUID types.UID, roleName string, generation int64, prefix string,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := forgerRoleStateKey(forgerUID, roleName)
+	note, ok := r.notes[key]
+	if !ok || note.Generation != generation {
+		return
+	}
+	note.Clauses = slices.DeleteFunc(note.Clauses, func(c string) bool {
+		return strings.HasPrefix(c, prefix)
+	})
+	if len(note.Clauses) == 0 {
+		delete(r.notes, key)
+		return
+	}
+	r.notes[key] = note
 }
 
 // takeGenerationClauses returns the generation's clauses in the order they were recorded and

@@ -120,6 +120,7 @@ func TestNodeModelStoreAppliesTheStoreLayer(t *testing.T) {
 					concurrency := int32(16)
 					s.Spec.Watermarks = &workercore.NodeModelStoreWatermarks{HighPercent: 85, LowPercent: 75}
 					s.Spec.Download = &workercore.ModelStoreDownload{Concurrency: &concurrency}
+					s.Spec.RegistryExport = testRegistryExport()
 				}),
 			},
 			wantSpec: workercore.NodeModelStoreSpec{
@@ -131,6 +132,7 @@ func TestNodeModelStoreAppliesTheStoreLayer(t *testing.T) {
 				},
 				Store:           "h100",
 				PeerSyncEnabled: peerSyncTrue(),
+				RegistryExport:  testRegistryExport(),
 			},
 		},
 		{

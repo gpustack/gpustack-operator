@@ -224,6 +224,7 @@ func (r *ModelDeploymentForgerReconciler) evaluateClusterBlockSignals(
 		)
 	}
 
+	prunedForPinCap := false
 	list := new(workercore.ModelKernelArtifactList)
 	if err := r.Client.List(ctx, list, ctrlcli.InNamespace(mdf.Namespace)); err != nil {
 		return err
@@ -246,10 +247,60 @@ func (r *ModelDeploymentForgerReconciler) evaluateClusterBlockSignals(
 			for j := range mdf.Spec.Roles {
 				_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, mdf.Spec.Roles[j].Name)
 			}
+			prunedForPinCap = true
 			break
 		}
 	}
+
+	if !prunedForPinCap {
+		stateList := new(workercore.ModelDeploymentForgerStateArtifactList)
+		if err := r.Client.List(ctx, stateList, ctrlcli.InNamespace(mdf.Namespace)); err != nil {
+			return err
+		}
+		for i := range stateList.Items {
+			sa := &stateList.Items[i]
+			if sa.DeletionTimestamp != nil || !stateArtifactBelongsToForger(sa, mdf) {
+				continue
+			}
+			if ModelDeploymentForgerStateArtifactConditionPinned.IsFalse(sa) &&
+				ModelDeploymentForgerStateArtifactConditionPinned.GetReason(sa) ==
+					workercore.ModelDeploymentForgerStateArtifactReasonPinnedCapacityExceeded {
+				msg := ModelDeploymentForgerStateArtifactConditionPinned.GetMessage(sa)
+				if msg == "" {
+					msg = fmt.Sprintf("ModelDeploymentForgerStateArtifact %q exceeded NodeModelStore pin capacity", sa.Name)
+				}
+				block.record(workercore.ModelDeploymentForgerReasonPinnedCapacityExceeded, msg)
+				if prevBlockedReason != workercore.ModelDeploymentForgerReasonPinnedCapacityExceeded && r.Recorder != nil {
+					r.Recorder.Event(mdf, core.EventTypeWarning, workercore.ModelDeploymentForgerReasonPinnedCapacityExceeded, msg)
+				}
+				for j := range mdf.Spec.Roles {
+					_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, mdf.Spec.Roles[j].Name)
+				}
+				break
+			}
+		}
+	}
 	return nil
+}
+
+func stateArtifactBelongsToForger(
+	sa *workercore.ModelDeploymentForgerStateArtifact, mdf *workercore.ModelDeploymentForger,
+) bool {
+	if sa == nil || mdf == nil {
+		return false
+	}
+	if mdf.UID != "" && sa.Spec.ForgerRef.UID == string(mdf.UID) {
+		return true
+	}
+	if sa.Spec.ForgerRef.UID == "" && sa.Spec.ForgerRef.Name == mdf.Name {
+		return true
+	}
+	for i := range mdf.Status.Roles {
+		if ref := mdf.Status.Roles[i].ForgeStateRef; ref != nil && ref.Name == sa.Name {
+			return true
+		}
+	}
+	return false
 }
 
 func artifactBelongsToForger(mka *workercore.ModelKernelArtifact, mdf *workercore.ModelDeploymentForger) bool {
@@ -1068,7 +1119,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		r.recordFailedGeneration(mdf, rs, "InvalidSandboxSpec", err.Error(), now, now)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
-	if clause := r.applyForgeStateMount(ctx, mdf, rs, pod, hw); clause != "" {
+	if clause := r.applyForgeStateMount(ctx, mdf, md, mdRole, rs, pod, hw, normEngineVersion); clause != "" {
 		r.rememberGenerationClause(mdf.UID, roleSpec.Name, rs.ActiveGeneration, clause)
 	}
 
@@ -1193,50 +1244,112 @@ func buildSandboxDefinitionsAndWorkloads(
 	return defs, workloads
 }
 
-// mountForgerPreviousState attaches the previous-state volume to a sandbox Pod and to its
-// runner container alone: the verifier, the sentinel stager, and the hold container never see
-// it. It reports whether the runner container took the mount: a Pod without the forge-runner
-// init container gets no volume at all, so nothing is left dangling unmounted.
-func mountForgerPreviousState(pod *core.Pod, artifact *workercore.ModelDeploymentForgerStateArtifact) bool {
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name == modelforger.RunnerContainerName {
-			volume, mount := forgerPreviousStateVolume(artifact)
-			pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
-			pod.Spec.InitContainers[i].VolumeMounts = append(pod.Spec.InitContainers[i].VolumeMounts, mount)
-			return true
+func forgeStateArtifactCompatible(
+	artifact *workercore.ModelDeploymentForgerStateArtifact,
+	md *workercore.ModelDeployment,
+	normEngineVersion string,
+	hw modelkernelkey.NodeHardware,
+) bool {
+	if artifact == nil {
+		return false
+	}
+	compat := artifact.Spec.Compatibility
+	if md != nil && strings.TrimSpace(md.Spec.Engine.Name) != "" &&
+		compat.Engine != strings.TrimSpace(md.Spec.Engine.Name) {
+		return false
+	}
+	if strings.TrimSpace(normEngineVersion) != "" {
+		wantVer := strings.TrimSpace(normEngineVersion)
+		if nv, err := modelkernelkey.NormalizeEngineVersion(wantVer); err == nil {
+			wantVer = nv
+		}
+		gotVer := strings.TrimSpace(compat.EngineVersion)
+		if nv, err := modelkernelkey.NormalizeEngineVersion(gotVer); err == nil {
+			gotVer = nv
+		}
+		if gotVer != wantVer {
+			return false
 		}
 	}
-	return false
+	if strings.TrimSpace(hw.Manufacturer) != "" && compat.Manufacturer != strings.TrimSpace(hw.Manufacturer) {
+		return false
+	}
+	if strings.TrimSpace(hw.Arch) != "" && compat.Architecture != strings.TrimSpace(hw.Arch) {
+		return false
+	}
+	return true
+}
+
+func (r *ModelDeploymentForgerReconciler) poolNodesForRole(
+	ctx context.Context,
+	mdRole *workercore.ModelDeploymentRole,
+	nodes []core.Node,
+) ([]core.Node, error) {
+	if mdRole == nil || strings.TrimSpace(mdRole.AcceleratorType) == "" || len(nodes) == 0 {
+		return nodes, nil
+	}
+	pf := &workercore.ModelPrefetch{
+		Spec: workercore.ModelPrefetchSpec{
+			Placement: &workercore.ModelPrefetchPlacement{
+				AcceleratorTypes: []string{mdRole.AcceleratorType},
+			},
+		},
+	}
+	resolved, err := ResolveAcceleratorTypeFlavorNames(ctx, r.apiReaderOrClient(), pf, nil)
+	if err != nil {
+		return nil, err
+	}
+	flavors := resolved[mdRole.AcceleratorType]
+	if len(flavors) == 0 {
+		return nodes, nil
+	}
+	matched, err := modelstore.PrefetchTargetNodes(pf, nodes, nil, modelstore.AcceleratorTypeFlavorNames{
+		mdRole.AcceleratorType: flavors,
+	})
+	if err != nil {
+		return nil, err
+	}
+	matchedSet := make(map[string]struct{}, len(matched))
+	for _, name := range matched {
+		matchedSet[name] = struct{}{}
+	}
+	out := make([]core.Node, 0, len(matched))
+	for i := range nodes {
+		if _, ok := matchedSet[nodes[i].Name]; ok {
+			out = append(out, nodes[i])
+		}
+	}
+	return out, nil
 }
 
 // applyForgeStateMount decides whether a sandbox may read the previous campaign state and, when
 // it may, mounts it read-only into the runner. The decision follows the reference alone: a forger
 // may stop writing state and still mount what an earlier generation published, and may write
-// state without ever having any to mount. The sandbox is scheduled after this, so the decision
-// covers every node the Pod's own nodeSelector admits: each must already hold the digest or allow
-// peer pulling, because a mount on a node with neither keeps the Pod in ContainerCreating. A pool
-// with no node mounts.
-//
-// The returned clause is the mount verdict under the previousState key, kept apart from the
-// forgeState clauses the publish path records: a generation message carries at most one of each.
-// A withheld mount records Unavailable whatever the state output says, because a reference
-// exists and cannot be served. A cold start is recorded only for a forger whose state output is
-// enabled: one that never opted in has no campaign state to speak of, and nothing is recorded.
-// "" means the state is mounted, or there is nothing to record.
+// state without ever having any to mount. Candidate nodes are scoped to the role's Kueue Flavor
+// pool (excluding deleting or unregistered nodes), and incompatible engine/hardware transitions
+// cleanly cold-start without raising a warning. When eligible pool nodes disable Peer Sync while
+// seedNode holds Ready, the Pod's nodeSelector is pinned to seedNode to prevent autoscale TOCTOU
+// ContainerCreating deadlocks.
 func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	mdRole *workercore.ModelDeploymentRole,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	pod *core.Pod,
 	hw modelkernelkey.NodeHardware,
+	normEngineVersion string,
 ) string {
-	ref := rs.ForgeStateRef
-	if ref == nil || strings.TrimSpace(ref.Name) == "" {
+	coldStart := func() string {
 		if !forgerStateOutputEnabled(mdf) {
 			return ""
 		}
 		// A cold start is a valid state: it is recorded on the generation and raises no Event.
 		return forgerPreviousStateClause(forgerTokenColdStart, "")
+	}
+	ref := rs.ForgeStateRef
+	if ref == nil || strings.TrimSpace(ref.Name) == "" {
+		return coldStart()
 	}
 	unavailable := func(detail string) string {
 		if r.Recorder != nil {
@@ -1260,42 +1373,93 @@ func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 		artifact.Status.Resolved == nil || artifact.Status.Resolved.ManifestDigest == "" {
 		return unavailable("reason=" + forgerReasonArtifactNotResolved)
 	}
+	if !forgeStateArtifactCompatible(artifact, md, normEngineVersion, hw) {
+		return coldStart()
+	}
 
 	stores := new(workercore.NodeModelStoreList)
 	if err := r.apiReaderOrClient().List(ctx, stores); err != nil {
 		return unavailable("reason=" + forgerReasonArtifactReadError)
 	}
-	// The Pod's own nodeSelector is the hardware selector, so the List is scoped to the pool the
-	// sandbox can land on instead of filtering every Node in memory.
+	var nodeListOpts []ctrlcli.ListOption
+	if len(hw.SelectorLabels) > 0 {
+		nodeListOpts = append(nodeListOpts, ctrlcli.MatchingLabels(hw.SelectorLabels))
+	}
 	nodes := new(core.NodeList)
-	if err := r.apiReaderOrClient().List(ctx, nodes, ctrlcli.MatchingLabels(hw.SelectorLabels)); err != nil {
+	if err := r.apiReaderOrClient().List(ctx, nodes, nodeListOpts...); err != nil {
 		return unavailable("reason=" + forgerReasonArtifactReadError)
 	}
+
+	eligibleNodes := make([]core.Node, 0, len(nodes.Items))
+	for i := range nodes.Items {
+		node := &nodes.Items[i]
+		if node.Name == "" || node.DeletionTimestamp != nil || node.Labels[ModelManagerRegisteredLabel] != "true" {
+			continue
+		}
+		eligibleNodes = append(eligibleNodes, *node)
+	}
+	eligibleNodes, err := r.poolNodesForRole(ctx, mdRole, eligibleNodes)
+	if err != nil {
+		return unavailable("reason=" + forgerReasonArtifactReadError)
+	}
+	slices.SortFunc(eligibleNodes, func(a, b core.Node) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
 	storeByName := make(map[string]*workercore.NodeModelStore, len(stores.Items))
 	for i := range stores.Items {
 		storeByName[stores.Items[i].Name] = &stores.Items[i]
 	}
 	entries := modelstore.NodeEntries(stores.Items, artifact.Status.Resolved.ManifestDigest)
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		if node.Name == "" {
-			continue
-		}
-		if entry, ok := entries[node.Name]; ok && entry.State == workercore.NodeModelStoreModelStateReady {
-			continue
+
+	seedNode := ""
+	if artifact.Spec.Source.NodeStore != nil {
+		seedNode = strings.TrimSpace(artifact.Spec.Source.NodeStore.SeedNode)
+	}
+	seedReady := false
+	allLackPeerSync := len(eligibleNodes) > 0
+	var firstMissingStoreNode string
+	var firstPeerSyncDisabledUnreadyNode string
+
+	for i := range eligibleNodes {
+		node := &eligibleNodes[i]
+		entry, hasEntry := entries[node.Name]
+		ready := hasEntry && entry.State == workercore.NodeModelStoreModelStateReady
+		if node.Name == seedNode && ready {
+			seedReady = true
 		}
 		store := storeByName[node.Name]
 		if store == nil {
-			return unavailable("reason=" + forgerReasonNoNodeModelStore + " node=" + node.Name)
+			allLackPeerSync = false
+			if !ready && firstMissingStoreNode == "" {
+				firstMissingStoreNode = node.Name
+			}
+			continue
 		}
-		if !nodeModelStorePeerSyncEnabled(ctx, store) {
-			return unavailable("reason=" + forgerReasonPeerSyncDisabled + " node=" + node.Name)
+		if nodeModelStorePeerSyncEnabled(ctx, store) {
+			allLackPeerSync = false
+		} else if !ready && firstPeerSyncDisabledUnreadyNode == "" {
+			firstPeerSyncDisabledUnreadyNode = node.Name
 		}
+	}
+
+	if firstMissingStoreNode != "" {
+		return unavailable("reason=" + forgerReasonNoNodeModelStore + " node=" + firstMissingStoreNode)
+	}
+	pinSeed := (allLackPeerSync || firstPeerSyncDisabledUnreadyNode != "") && seedReady
+	if !pinSeed && firstPeerSyncDisabledUnreadyNode != "" {
+		return unavailable("reason=" + forgerReasonPeerSyncDisabled + " node=" + firstPeerSyncDisabledUnreadyNode)
 	}
 
 	// sandbox.go always emits the runner, so this is a guard against a hand-built or drifted Pod.
 	if !mountForgerPreviousState(pod, artifact) {
 		return unavailable("reason=" + forgerReasonRunnerMissing)
+	}
+	if pinSeed {
+		if pod.Spec.NodeSelector == nil {
+			pod.Spec.NodeSelector = make(map[string]string, 1)
+		}
+		pod.Spec.NodeSelector[core.LabelHostname] = seedNode
 	}
 	return ""
 }
@@ -1316,6 +1480,25 @@ func effectiveForgeKeys(keys []string, maxPerGeneration, deadlineSeconds int32) 
 	return keys[:n], budget / n
 }
 
+func sandboxBaseStartTime(
+	pod *core.Pod, sb *workercore.ModelDeploymentForgerSandboxStatus, fallback time.Time,
+) time.Time {
+	if pod != nil && pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
+		return pod.Status.StartTime.Time
+	}
+	if sb != nil && sb.StartedAt != nil && !sb.StartedAt.IsZero() {
+		return sb.StartedAt.Time
+	}
+	return fallback
+}
+
+func effectiveSandboxOutputSizeLimitBytes(mdf *workercore.ModelDeploymentForger) int64 {
+	if mdf != nil && mdf.Spec.Sandbox.OutputSizeLimit != nil && mdf.Spec.Sandbox.OutputSizeLimit.Sign() > 0 {
+		return mdf.Spec.Sandbox.OutputSizeLimit.Value()
+	}
+	return 2 << 30
+}
+
 func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 	ctx context.Context,
 	before, mdf *workercore.ModelDeploymentForger,
@@ -1329,6 +1512,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 	sb := rs.ActiveSandbox
 	if sb == nil || sb.PodName == "" {
 		r.recordFailedGeneration(mdf, rs, "SandboxMissing", "activeSandbox metadata was missing during sandbox execution", now, now)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
@@ -1347,6 +1531,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 			rs.ActiveSandbox = nil
 			recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
 			r.recordFailedGeneration(mdf, rs, "SandboxLost", "ForgeSandbox Pod disappeared before completion", startedAt, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 		}
 		return ctrl.Result{}, err
@@ -1357,6 +1542,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
 		r.recordFailedGeneration(mdf, rs, "SandboxUIDMismatch", "ForgeSandbox Pod UID changed unexpectedly", startedAt, now)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
@@ -1366,11 +1552,12 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 
 	runnerState, hasRunner := findInitContainerState(pod.Status.InitContainerStatuses, modelforger.RunnerContainerName)
 	verifierState, hasVerifier := findInitContainerState(pod.Status.InitContainerStatuses, modelforger.VerifierContainerName)
+	baseStart := sandboxBaseStartTime(pod, sb, startedAt)
 
 	// The campaign state dies with the Pod, so its ingest comes before every cleanup below,
 	// whatever the kernel verdict turns out to be. An open ingest keeps the sandbox untouched.
 	settled, gateResult, gateErr, wrote := r.publishForgeState(
-		ctx, before, mdf, md, roleSpec, mdRole, rs, pod, hasRunner, runnerState, startedAt, now,
+		ctx, before, mdf, md, roleSpec, mdRole, rs, pod, hasRunner, runnerState, baseStart, now,
 	)
 	if gateErr != nil || !settled {
 		return gateResult, gateErr
@@ -1385,18 +1572,26 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 	}
 
 	timeout := time.Duration(effectiveSandboxTimeoutSeconds(mdf)) * time.Second
-	if now.Sub(startedAt) > timeout {
+	if now.Sub(baseStart) > timeout {
 		r.recordForgeStateSkipped(mdf, rs, "SandboxTimeout", "ForgeSandbox exceeded sandbox.activeDeadlineSeconds")
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultTimeout)
 		r.recordFailedGeneration(mdf, rs, "SandboxTimeout", "ForgeSandbox exceeded sandbox.activeDeadlineSeconds", startedAt, now)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
-	if hasRunner && runnerState.Terminated != nil && runnerState.Terminated.ExitCode != 0 {
-		exitCode := runnerState.Terminated.ExitCode
-		trimmed := forgerTrimTerminationMessage(runnerState.Terminated.Message)
+	var runnerTerm modelforger.StepTermination
+	if hasRunner && runnerState.Terminated != nil {
+		runnerTerm = modelforger.ParseStepTermination(runnerState.Terminated)
+	}
+	if hasRunner && runnerState.Terminated != nil && (runnerTerm.ExitCode != 0 || runnerTerm.Skipped) {
+		exitCode := runnerTerm.ExitCode
+		if exitCode == 0 && runnerTerm.Skipped {
+			exitCode = 1
+		}
+		trimmed := forgerTrimTerminationMessage(runnerTerm.Message)
 		msg := fmt.Sprintf("forge-runner exited with code %d: %s", exitCode, trimmed)
 		r.recordForgeStateSkipped(mdf, rs, "RunnerExited", msg)
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
@@ -1414,22 +1609,37 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		default:
 			r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
 		}
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
-	if hasVerifier && verifierState.Terminated != nil && verifierState.Terminated.ExitCode != 0 {
-		msg := fmt.Sprintf("forge-verifier exited with code %d: %s",
-			verifierState.Terminated.ExitCode, strings.TrimSpace(verifierState.Terminated.Message))
+	var verifierTerm modelforger.StepTermination
+	if hasVerifier && verifierState.Terminated != nil {
+		verifierTerm = modelforger.ParseStepTermination(verifierState.Terminated)
+	}
+	if hasVerifier && verifierState.Terminated != nil && (verifierTerm.ExitCode != 0 || verifierTerm.Skipped) {
+		trimmed := forgerTrimTerminationMessage(verifierTerm.Message)
+		var msg string
+		if verifierTerm.Skipped && verifierTerm.ExitCode == 0 {
+			if trimmed != "" {
+				msg = fmt.Sprintf("forge-verifier skipped verification: %s", trimmed)
+			} else {
+				msg = "forge-verifier skipped verification"
+			}
+		} else {
+			msg = fmt.Sprintf("forge-verifier exited with code %d: %s", verifierTerm.ExitCode, trimmed)
+		}
 		r.recordForgeStateSkipped(mdf, rs, "VerificationFailed", msg)
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultVerificationFailed)
 		r.recordFailedGeneration(mdf, rs, "VerificationFailed", msg, startedAt, now)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
-	runnerDone := hasRunner && runnerState.Terminated != nil && runnerState.Terminated.ExitCode == 0
-	verifierDone := hasVerifier && verifierState.Terminated != nil && verifierState.Terminated.ExitCode == 0
+	runnerDone := hasRunner && runnerState.Terminated != nil && runnerTerm.ExitCode == 0 && !runnerTerm.Skipped
+	verifierDone := hasVerifier && verifierState.Terminated != nil && verifierTerm.ExitCode == 0 && !verifierTerm.Skipped
 
 	if pod.Status.Phase == core.PodFailed && (!runnerDone || !verifierDone) {
 		msg := strings.TrimSpace(pod.Status.Message)
@@ -1441,6 +1651,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
 		r.recordFailedGeneration(mdf, rs, "SandboxFailed", msg, startedAt, now)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
@@ -1602,7 +1813,11 @@ func (r *ModelDeploymentForgerReconciler) recordIngestExportClause(
 	echoedProfile, exportRefusal string,
 ) {
 	profile := forgerRegistryExportProfile(mdf)
-	if profile == "" || echoedProfile != "" || rs == nil || rs.ActiveGeneration < 1 {
+	if profile == "" || rs == nil || rs.ActiveGeneration < 1 {
+		return
+	}
+	if echoedProfile != "" {
+		r.clearGenerationClauseByPrefix(mdf.UID, rs.Name, rs.ActiveGeneration, "[registryExport=")
 		return
 	}
 	token := forgerTokenRegistryExportUnavailable
@@ -1613,7 +1828,7 @@ func (r *ModelDeploymentForgerReconciler) recordIngestExportClause(
 	if r.generationHasClause(mdf.UID, rs.Name, rs.ActiveGeneration, clause) {
 		return
 	}
-	r.rememberGenerationClause(mdf.UID, rs.Name, rs.ActiveGeneration, clause)
+	r.replaceGenerationClauseByPrefix(mdf.UID, rs.Name, rs.ActiveGeneration, "[registryExport=", clause)
 	if r.Recorder != nil {
 		if exportRefusal != "" {
 			r.Recorder.Eventf(mdf, core.EventTypeWarning, exportRefusal,
@@ -1743,6 +1958,47 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 		return true, ctrl.Result{}, nil, false
 	}
 	gen := rs.ActiveGeneration
+	name := forgerStateArtifactName(mdf.Name, roleSpec.Name, gen)
+
+	existing := new(workercore.ModelDeploymentForgerStateArtifact)
+	if getErr := r.apiReaderOrClient().Get(
+		ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: name}, existing,
+	); getErr == nil {
+		if existing.Spec.Source.NodeStore == nil ||
+			existing.Spec.Source.NodeStore.ManifestDigest == "" ||
+			existing.Spec.ForgerRef.UID != string(mdf.UID) ||
+			existing.Spec.Role != roleSpec.Name ||
+			existing.Spec.Generation != gen {
+			r.recordForgeStateSkipped(
+				mdf, rs, forgerReasonArtifactNameConflict,
+				fmt.Sprintf("ModelDeploymentForgerStateArtifact %q already exists with another owner, role, or generation", name),
+			)
+			return true, ctrl.Result{}, nil, false
+		}
+		digest := existing.Spec.Source.NodeStore.ManifestDigest
+		publishedSeed := strings.TrimSpace(existing.Spec.Source.NodeStore.SeedNode)
+		rs.ForgeStateRef = &workercore.ModelDeploymentForgerStateRef{
+			Name:       existing.Name,
+			Digest:     digest,
+			Generation: gen,
+		}
+		mdf.Status.ObservedGeneration = mdf.Generation
+		if err := r.updateStatus(ctx, before, mdf); err != nil {
+			return false, ctrl.Result{}, err, false
+		}
+		*before = *mdf.DeepCopy()
+		r.rememberGenerationClause(mdf.UID, roleSpec.Name, gen,
+			forgerStateClause(forgerTokenForgeStatePublished, "artifact="+existing.Name))
+		if r.Recorder != nil {
+			r.Recorder.Eventf(mdf, core.EventTypeNormal, forgerTokenForgeStatePublished,
+				"role %s generation %d: ingested campaign state %s from node %s as ModelDeploymentForgerStateArtifact %s",
+				roleSpec.Name, gen, digest, publishedSeed, existing.Name)
+		}
+		return true, ctrl.Result{}, nil, true
+	} else if !kerrors.IsNotFound(getErr) {
+		return false, ctrl.Result{}, getErr, false
+	}
+
 	sb := rs.ActiveSandbox
 	if sb == nil || sb.PodName == "" || sb.PodUID == "" {
 		r.recordForgeStateSkipped(mdf, rs, forgerReasonSandboxMissing, "cannot ingest forge state without activeSandbox")
@@ -1791,7 +2047,6 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	if publishedSeed == "" {
 		publishedSeed = seedNode
 	}
-	name := forgerStateArtifactName(mdf.Name, roleSpec.Name, gen)
 	artifact := &workercore.ModelDeploymentForgerStateArtifact{
 		ObjectMeta: meta.ObjectMeta{
 			Namespace:       mdf.Namespace,
@@ -1823,18 +2078,16 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	if createErr := r.Client.Create(ctx, artifact); createErr != nil {
 		switch {
 		case kerrors.IsAlreadyExists(createErr):
-			existing := new(workercore.ModelDeploymentForgerStateArtifact)
-			if getErr := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(artifact), existing); getErr != nil {
+			raced := new(workercore.ModelDeploymentForgerStateArtifact)
+			if getErr := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(artifact), raced); getErr != nil {
 				return false, ctrl.Result{}, getErr, false
 			}
-			// The same generation re-ingested after a crash publishes the same tree, so the same
-			// digest: that artifact is adopted. Any other content under the name is a conflict.
-			if !forgerStateArtifactMatches(existing, artifact) {
+			if !forgerStateArtifactMatches(raced, artifact) {
 				r.recordForgeStateSkipped(mdf, rs, forgerReasonArtifactNameConflict,
 					fmt.Sprintf("ModelDeploymentForgerStateArtifact %q already exists with another owner, role, generation, or digest", name))
 				return true, ctrl.Result{}, nil, false
 			}
-			artifact = existing
+			artifact = raced
 		case kerrors.IsInvalid(createErr), kerrors.IsForbidden(createErr):
 			r.recordForgeStateSkipped(mdf, rs, forgerReasonArtifactCreateRejected, createErr.Error())
 			return true, ctrl.Result{}, nil, false
@@ -1842,26 +2095,23 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 			return false, ctrl.Result{}, createErr, false
 		}
 	}
-	// Create returns the artifact with the server-assigned identity, so the created object is
-	// used as is; only the adoption branch above reads an existing one.
 
 	rs.ForgeStateRef = &workercore.ModelDeploymentForgerStateRef{
 		Name:       artifact.Name,
 		Digest:     resp.ManifestDigest,
 		Generation: gen,
 	}
-	r.rememberGenerationClause(mdf.UID, roleSpec.Name, gen,
-		forgerStateClause(forgerTokenForgeStatePublished, "artifact="+artifact.Name))
-	r.recordIngestExportClause(mdf, rs, resp.RegistryExportProfile, resp.RegistryExportReason)
 
-	// The reference is the resume marker, so it reaches the API before anything else happens. A
-	// failed write keeps the ingest open: the next pass re-ingests the same tree, adopts the
-	// artifact it already created, and tries the write again.
 	mdf.Status.ObservedGeneration = mdf.Generation
 	if err := r.updateStatus(ctx, before, mdf); err != nil {
 		return false, ctrl.Result{}, err, false
 	}
 	*before = *mdf.DeepCopy()
+	r.rememberGenerationClause(mdf.UID, roleSpec.Name, gen,
+		forgerStateClause(forgerTokenForgeStatePublished, "artifact="+artifact.Name))
+	if updatedRS := forgerRoleStatusPtr(mdf, roleSpec.Name); updatedRS != nil {
+		r.recordIngestExportClause(mdf, updatedRS, resp.RegistryExportProfile, resp.RegistryExportReason)
+	}
 	if r.Recorder != nil {
 		r.Recorder.Eventf(mdf, core.EventTypeNormal, forgerTokenForgeStatePublished,
 			"role %s generation %d: ingested campaign state %s from node %s as ModelDeploymentForgerStateArtifact %s",
@@ -1918,6 +2168,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			fmt.Sprintf("ModelKernelArtifact %q already exists and is not owned by this forger", artifactName),
 			startedAt, now,
 		)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		if nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs); genErr == nil {
 			rs.ActiveGeneration = nextGen
 		} else {
@@ -1930,6 +2181,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		sb := rs.ActiveSandbox
 		if sb == nil || sb.PodName == "" || sb.PodUID == "" {
 			r.recordFailedGeneration(mdf, rs, "SandboxMissing", "cannot publish kernel artifact without activeSandbox", now, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 		}
 		startedAt := now
@@ -1937,39 +2189,69 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			startedAt = sb.StartedAt.Time
 		}
 
+		pod, podErr := r.findPodByName(ctx, mdf.Namespace, sb.PodName)
+		if podErr != nil {
+			return ctrl.Result{}, podErr
+		}
+		baseStart := sandboxBaseStartTime(pod, sb, startedAt)
+		publishDeadline := time.Duration(effectiveSandboxTimeoutSeconds(mdf))*time.Second + modelforger.DefaultHoldMaxDuration
+
+		failIngestTimeout := func(lastErr error) (ctrl.Result, error) {
+			msg := "kernel artifact ingest exceeded sandbox deadline and hold window"
+			if lastErr != nil {
+				msg = fmt.Sprintf("%s (last=%s: %v)", msg, forgerStateIngestLastReason(lastErr), lastErr)
+			}
+			r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
+			rs.ActiveSandbox = nil
+			r.recordFailedGeneration(mdf, rs, forgerReasonIngestTimeout, msg, startedAt, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
+			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
+		}
+
 		seedNode := strings.TrimSpace(sb.NodeName)
-		if seedNode == "" {
-			pod, podErr := r.findPodByName(ctx, mdf.Namespace, sb.PodName)
-			if podErr != nil {
-				return ctrl.Result{}, podErr
-			}
-			if pod != nil {
-				seedNode = strings.TrimSpace(pod.Spec.NodeName)
-				sb.NodeName = seedNode
-			}
+		if seedNode == "" && pod != nil {
+			seedNode = strings.TrimSpace(pod.Spec.NodeName)
+			sb.NodeName = seedNode
 		}
 		if seedNode == "" {
+			if now.Sub(baseStart) > publishDeadline {
+				return failIngestTimeout(nil)
+			}
 			return ctrl.Result{RequeueAfter: forgerDefaultPollInterval}, nil
 		}
 
 		compat, compatErr := r.readSandboxInputCompatibility(ctx, mdf.Namespace, sb.ConfigMapName, md, mdRole, seedNode)
 		if compatErr != nil {
+			if errors.Is(compatErr, errForgerSandboxInputUnavailable) {
+				if now.Sub(baseStart) > publishDeadline {
+					return failIngestTimeout(compatErr)
+				}
+				return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+			}
 			r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 			rs.ActiveSandbox = nil
 			r.recordFailedGeneration(mdf, rs, "InvalidSandboxInput", compatErr.Error(), startedAt, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 		}
 
 		host, port, epErr := r.resolveSeedEndpoint(ctx, seedNode)
 		if epErr != nil {
-			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil //nolint:nilerr // retry while model-manager pod on seedNode becomes Ready.
+			if now.Sub(baseStart) > publishDeadline {
+				return failIngestTimeout(epErr)
+			}
+			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 		}
 
 		ingester, ingErr := r.ingestClient()
 		if ingErr != nil {
 			return ctrl.Result{}, ingErr
 		}
-		ingestResp, callErr := ingester.IngestTree(ctx, host, port, modelstore.IngestTreeRequest{
+		ingestCtx, cancel := context.WithTimeout(
+			ctx, modelforger.IngestTimeoutForBytes(effectiveSandboxOutputSizeLimitBytes(mdf)),
+		)
+		defer cancel()
+		ingestResp, callErr := ingester.IngestTree(ingestCtx, host, port, modelstore.IngestTreeRequest{
 			Namespace:             mdf.Namespace,
 			ForgerName:            mdf.Name,
 			ForgerUID:             string(mdf.UID),
@@ -1979,28 +2261,33 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			RegistryExportProfile: forgerRegistryExportProfile(mdf),
 		})
 		if callErr != nil {
-			if errors.Is(callErr, modelforger.ErrIngestInvalidOutput) ||
-				errors.Is(callErr, modelforger.ErrIngestBadRequest) ||
-				errors.Is(callErr, modelforger.ErrIngestForbidden) {
+			if forgerStateIngestPermanent(callErr) {
 				r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 				rs.ActiveSandbox = nil
 				r.recordFailedGeneration(mdf, rs, "IngestRejected", callErr.Error(), startedAt, now)
+				_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 				return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 			}
+			if now.Sub(baseStart) > publishDeadline {
+				return failIngestTimeout(callErr)
+			}
 			// Retry transient ingest errors while the sandbox hold window remains open.
-			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil //nolint:nilerr // transient seed endpoint errors retry on schedule.
+			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 		}
 
 		if ingestResp == nil {
+			if now.Sub(baseStart) > publishDeadline {
+				return failIngestTimeout(nil)
+			}
 			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 		}
-		r.recordIngestExportClause(mdf, rs, ingestResp.RegistryExportProfile, ingestResp.RegistryExportReason)
 		var keyErr error
 		compat, keyErr = applyIngestedKernelKeys(compat, ingestResp.KernelKeys)
 		if keyErr != nil {
 			r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 			rs.ActiveSandbox = nil
 			r.recordFailedGeneration(mdf, rs, "IngestRejected", keyErr.Error(), startedAt, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 		}
 
@@ -2055,6 +2342,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 					fmt.Sprintf("ModelKernelArtifact %q already exists with conflicting owner or manifest digest", artifactName),
 					startedAt, now,
 				)
+				_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 				if nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs); genErr == nil {
 					rs.ActiveGeneration = nextGen
 				} else {
@@ -2067,6 +2355,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			return ctrl.Result{}, getErr
 		}
 
+		r.recordIngestExportClause(mdf, rs, ingestResp.RegistryExportProfile, ingestResp.RegistryExportReason)
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 
@@ -2094,6 +2383,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			digest = mka.Spec.Source.NodeStore.ManifestDigest
 		}
 		r.recordFailedGenerationWithArtifact(mdf, rs, mka.Name, digest, reason, msg, mka.CreationTimestamp.Time, now)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
 
@@ -2171,6 +2461,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 				startTime = now
 			}
 			r.recordFailedGenerationWithArtifact(mdf, rs, mka.Name, manifestDigest, "PromotionRejected", err.Error(), startTime, now)
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
 			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 		}
 		return ctrl.Result{}, err
@@ -2781,6 +3072,7 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		return ctrl.Result{}, err
 	}
 	*before = *mdf.DeepCopy()
+	_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleName)
 
 	return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 }
@@ -2885,36 +3177,44 @@ func (r *ModelDeploymentForgerReconciler) pruneRetiredKernelArtifacts(
 	})
 
 	var errs []error
-	// Generations whose kernel artifact this pass deletes, so their campaign state goes with them.
 	prunedKernels := map[int64]struct{}{}
+	retainedKernels := map[int64]struct{}{}
 	for idx, item := range owned {
 		if idx < maxRetained {
+			retainedKernels[item.gen] = struct{}{}
 			continue
 		}
 		if _, isProtected := protected[item.mka.Name]; isProtected {
+			retainedKernels[item.gen] = struct{}{}
 			continue
 		}
 		if item.mka.Status.Quarantined {
+			retainedKernels[item.gen] = struct{}{}
 			continue
 		}
 		if delErr := r.Client.Delete(ctx, item.mka); ctrlcli.IgnoreNotFound(delErr) != nil {
 			errs = append(errs, delErr)
+			retainedKernels[item.gen] = struct{}{}
 			continue
 		}
 		prunedKernels[item.gen] = struct{}{}
 	}
-	return errors.Join(append(errs, r.pruneRetiredStateArtifacts(ctx, mdf, roleName, maxRetained, prunedKernels, protected))...)
+	return errors.Join(append(
+		errs,
+		r.pruneRetiredStateArtifacts(ctx, mdf, roleName, maxRetained, retainedKernels, prunedKernels, protected),
+	)...)
 }
 
-// pruneRetiredStateArtifacts deletes the role's unreferenced campaign states. A generation's
-// state goes with that generation's kernel artifact. A generation whose kernel failed verification
-// has no kernel artifact, so its state is counted among the state artifacts alone: the newest
-// maxRetained of them survive. Kernel retention never counts a state artifact.
+// pruneRetiredStateArtifacts deletes the role's unreferenced campaign states. Any state artifact
+// paired with a surviving kernel generation is retained; any unreferenced state artifact paired
+// with a pruned kernel generation is deleted; remaining state-only generations (no kernel
+// artifact) are counted independently and keep the newest maxRetained.
 func (r *ModelDeploymentForgerReconciler) pruneRetiredStateArtifacts(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
 	roleName string,
 	maxRetained int,
+	retainedKernels map[int64]struct{},
 	prunedKernels map[int64]struct{},
 	protected map[string]struct{},
 ) error {
@@ -2959,12 +3259,26 @@ func (r *ModelDeploymentForgerReconciler) pruneRetiredStateArtifacts(
 	})
 
 	var errs []error
-	for idx, item := range owned {
+	stateOnlyCount := 0
+	for _, item := range owned {
+		_, inRetained := retainedKernels[item.gen]
+		_, inPruned := prunedKernels[item.gen]
+		if !inRetained && !inPruned {
+			stateOnlyCount++
+		}
 		if _, isProtected := protected[item.sa.Name]; isProtected {
 			continue
 		}
-		_, kernelPruned := prunedKernels[item.gen]
-		if idx < maxRetained && !kernelPruned {
+		if inRetained {
+			continue
+		}
+		if inPruned {
+			if delErr := r.Client.Delete(ctx, item.sa); ctrlcli.IgnoreNotFound(delErr) != nil {
+				errs = append(errs, delErr)
+			}
+			continue
+		}
+		if stateOnlyCount <= maxRetained {
 			continue
 		}
 		if delErr := r.Client.Delete(ctx, item.sa); ctrlcli.IgnoreNotFound(delErr) != nil {
@@ -3171,13 +3485,10 @@ func (r *ModelDeploymentForgerReconciler) recordSkippedGeneration(
 	}
 }
 
-// forgerTrimTerminationMessage keeps the first line of a runner termination message
-// and caps its length, so status fields never grow with log-fallback content.
+// forgerTrimTerminationMessage keeps the last non-empty line of a container termination
+// message and caps its length, so log-fallback tracebacks yield the final failure line.
 func forgerTrimTerminationMessage(message string) string {
-	trimmed := strings.TrimSpace(message)
-	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
-		trimmed = strings.TrimSpace(trimmed[:idx])
-	}
+	trimmed := modelforger.LastNonEmptyLine(message)
 	runes := []rune(trimmed)
 	if len(runes) > forgerTerminationMessageLimit {
 		return string(runes[:forgerTerminationMessageLimit]) + "..."
