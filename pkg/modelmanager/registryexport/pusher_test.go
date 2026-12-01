@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	stdjson "encoding/json"
 	"errors"
@@ -13,12 +12,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httptrace"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
@@ -49,41 +50,63 @@ func TestPusherPushesTheImage(t *testing.T) {
 	assert.Equal(t, digest, env.onDigest[0])
 	assert.Empty(t, env.requestsWhenDigested, "nothing reached the registry before the digest was on record")
 
-	// Both blobs were uploaded and verified by digest; the registry asked for the credential.
+	// Both blobs were uploaded and verified by digest.
 	assert.Equal(t, 1, env.double.countRequests(http.MethodPut, "/v2/"+env.rec.Repository+"/manifests/"))
 	assert.Equal(t, 2, env.double.countRequests(http.MethodPost, "/v2/"+env.rec.Repository+"/blobs/uploads/"))
-	var held map[string][]byte
 	env.double.mu.Lock()
-	held = map[string][]byte{}
+	held := map[string][]byte{}
 	for d, b := range env.double.blobs {
 		held[d] = b
 	}
 	env.double.mu.Unlock()
 	require.Len(t, held, 2)
-	var mfst manifest
+
+	var mfst v1.Manifest
 	require.NoError(t, stdjson.Unmarshal(body, &mfst))
 	require.Len(t, mfst.Layers, 1)
-	assert.Equal(t, mfst.Layers[0].Digest, blobDigest(held[mfst.Layers[0].Digest]))
-	assert.Equal(t, mfst.Config.Digest, blobDigest(held[mfst.Config.Digest]))
+	assert.Equal(t, mfst.Layers[0].Digest.String(), blobDigest(held[mfst.Layers[0].Digest.String()]))
+	assert.Equal(t, mfst.Config.Digest.String(), blobDigest(held[mfst.Config.Digest.String()]))
 	assert.Equal(t, env.rec.Digest, mfst.Annotations[AnnotationManifestDigest])
 	assert.Equal(t, store.MarkerKindForgeState, mfst.Annotations[AnnotationManifestKind])
+	assert.Equal(t, env.rec.Namespace, mfst.Annotations[AnnotationNamespace])
 	assert.Equal(t, "qwen-decode-forger", mfst.Annotations[AnnotationForger])
 	assert.Equal(t, "decode", mfst.Annotations[AnnotationRole])
 	assert.Equal(t, "3", mfst.Annotations[AnnotationGeneration])
+	assert.NotEmpty(t, mfst.Annotations[AnnotationImageCreated])
 }
 
 func TestPusherAuthenticatesWithABearerHandshake(t *testing.T) {
 	env := newPusherEnv(t, testUser+":"+testPassword, true)
-	env.double.mu.Lock()
-	env.double.bearer = true
-	env.double.mu.Unlock()
 
 	res := env.attempt(t, context.Background(), env.rec)
 	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
 	assert.True(t, res.Pushed)
-	assert.Equal(t, int32(1), env.double.tokenHits.Load(), "one token served the whole push")
+	assert.Equal(t, int32(1), env.double.tokenHits.Load(), "one push-scoped token served the whole push")
 	_, _, ok := env.double.manifestByTag(store.HexOf(env.rec.Digest))
 	assert.True(t, ok)
+}
+
+func TestPusherStrictScopedBearerRetryUpgradesPullToPullPush(t *testing.T) {
+	// Regression test: when rec.ImageDigest is already recorded from a previous attempt that
+	// never reached the registry (HEAD returns 404), HEAD obtains a pull-only Bearer token and
+	// Write obtains a pull,push Bearer token so strict registries never reject the push.
+	env := newPusherEnv(t, testUser+":"+testPassword, true)
+	rec := env.rec
+	rec.ImageDigest = "sha256:" + hexOf('e')
+
+	res := env.attempt(t, context.Background(), rec)
+	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+	assert.True(t, res.Pushed)
+	assert.Equal(t, 1, env.double.countRequests(http.MethodHead, "/v2/"+env.rec.Repository+"/manifests/"+rec.ImageDigest))
+	assert.Equal(t, 1, env.double.countRequests(http.MethodPut, "/v2/"+env.rec.Repository+"/manifests/"))
+	assert.Equal(t, int32(2), env.double.tokenHits.Load(), "HEAD gets pull scope and Write gets pull,push scope")
+
+	env.double.mu.Lock()
+	scopes := append([][]string(nil), env.double.tokenScopes...)
+	env.double.mu.Unlock()
+	require.Len(t, scopes, 2)
+	assert.Equal(t, []string{"repository:" + env.rec.Repository + ":pull"}, scopes[0])
+	assert.Equal(t, []string{"repository:" + env.rec.Repository + ":push,pull"}, scopes[1])
 }
 
 func TestPusherReconcilesByDigestBeforeARetry(t *testing.T) {
@@ -111,6 +134,18 @@ func TestPusherReconcilesByDigestBeforeARetry(t *testing.T) {
 		"a push that landed is not pushed again")
 	assert.Equal(t, 2, env.double.countRequests(http.MethodPost, "/v2/"+env.rec.Repository+"/blobs/uploads/"),
 		"and no blob is uploaded again")
+}
+
+func TestPusherTrimsCredentialNewlines(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	s := &core.Secret{}
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: "gpustack-system", Name: "push-secret"}, s))
+	s.Data["password"] = []byte(testUser + ":" + testPassword + "\r\n")
+	require.NoError(t, env.cli.Update(context.Background(), s))
+
+	res := env.attempt(t, context.Background(), env.rec)
+	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+	assert.True(t, res.Pushed)
 }
 
 func TestPusherFailures(t *testing.T) {
@@ -182,10 +217,20 @@ func TestPusherFailures(t *testing.T) {
 			},
 		},
 		{
-			name: "a registry that refuses the repository", wantReason: ReasonInvalidRequest, wantTerminal: true,
+			name: "a registry that refuses the repository on manifest put", wantReason: ReasonInvalidRequest, wantTerminal: true,
 			arrange: func(t *testing.T, env *pusherEnv) Record {
 				env.double.mu.Lock()
 				env.double.manifestStatus = http.StatusNotFound
+				env.double.mu.Unlock()
+				return env.rec
+			},
+		},
+		{
+			name: "a registry returning 404 NAME_UNKNOWN on POST blobs/uploads", wantReason: ReasonInvalidRequest, wantTerminal: true,
+			arrange: func(t *testing.T, env *pusherEnv) Record {
+				env.double.mu.Lock()
+				env.double.uploadPostStatus = http.StatusNotFound
+				env.double.uploadPostCode = "NAME_UNKNOWN"
 				env.double.mu.Unlock()
 				return env.rec
 			},
@@ -239,9 +284,25 @@ func TestPusherFailures(t *testing.T) {
 	}
 }
 
+func TestPusherNilCABundleUsesSystemPoolOnly(t *testing.T) {
+	// With CABundleConfigMap nil, the client trusts the system root pool only and never skips
+	// TLS verification, so a self-signed test registry still fails TLS verification.
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	nms := &workercore.NodeModelStore{}
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, nms))
+	nms.Spec.RegistryExport.Profiles[0].CABundleConfigMap = nil
+	require.NoError(t, env.cli.Update(context.Background(), nms))
+
+	res := env.attempt(t, context.Background(), env.rec)
+	require.NotNil(t, res.AttemptError)
+	assert.Equal(t, ReasonRegistryUnavailable, res.AttemptError.Reason)
+	assert.False(t, res.AttemptError.Terminal)
+	assert.Contains(t, res.AttemptError.Err.Error(), "certificate")
+	assert.Empty(t, env.double.requestLog())
+}
+
 func TestPusherRefusesARegistryItsCABundleDoesNotName(t *testing.T) {
 	env := newPusherEnv(t, testUser+":"+testPassword, false)
-	// A second registry with a certificate the bundle does not carry, under the profile's name.
 	other := newRegistryDoubleWithCert(t, testUser+":"+testPassword, false, ptr.To(selfSignedCert(t)))
 	nms := &workercore.NodeModelStore{}
 	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, nms))
@@ -251,8 +312,8 @@ func TestPusherRefusesARegistryItsCABundleDoesNotName(t *testing.T) {
 	res := env.attempt(t, context.Background(), env.rec)
 	require.NotNil(t, res.AttemptError, "verification is never turned off, so an untrusted certificate fails the push")
 	assert.False(t, res.AttemptError.Terminal)
-	var he *httpError
-	assert.False(t, errors.As(res.AttemptError.Err, &he), "the failure is the TLS handshake, not an answer")
+	var te *transport.Error
+	assert.False(t, errors.As(res.AttemptError.Err, &te), "the failure is the TLS handshake, not an answer")
 	assert.Equal(t, 0, len(other.requestLog()), "no request reached the untrusted registry")
 }
 
@@ -261,13 +322,12 @@ func TestPusherStreamsThePublishedTreeBytes(t *testing.T) {
 	res := env.attempt(t, context.Background(), env.rec)
 	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
 
-	// The layer blob, once decompressed, holds the tree's files as the store holds them.
 	_, body, ok := env.double.manifestByTag(store.HexOf(env.rec.Digest))
 	require.True(t, ok)
-	var mfst manifest
+	var mfst v1.Manifest
 	require.NoError(t, stdjson.Unmarshal(body, &mfst))
 	env.double.mu.Lock()
-	layer := append([]byte(nil), env.double.blobs[mfst.Layers[0].Digest]...)
+	layer := append([]byte(nil), env.double.blobs[mfst.Layers[0].Digest.String()]...)
 	env.double.mu.Unlock()
 	require.NotEmpty(t, layer)
 	names, err := untarNames(layer)
@@ -280,11 +340,9 @@ func TestUploadBlobPatchesWithTheBlobsKnownLength(t *testing.T) {
 	res := env.attempt(t, context.Background(), env.rec)
 	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
 
-	// A blob's size is on record before it is streamed, so each PATCH carries it as
-	// Content-Length instead of chunking a body of unknown length.
 	_, body, ok := env.double.manifestByTag(store.HexOf(env.rec.Digest))
 	require.True(t, ok)
-	var mfst manifest
+	var mfst v1.Manifest
 	require.NoError(t, stdjson.Unmarshal(body, &mfst))
 	env.double.mu.Lock()
 	lengths := append([]int64(nil), env.double.patchLengths...)
@@ -296,31 +354,8 @@ func TestUploadBlobPatchesWithTheBlobsKnownLength(t *testing.T) {
 	assert.Zero(t, chunked, "a PATCH that names its length is not chunked")
 }
 
-func TestManifestRequestsOfferBothMediaTypes(t *testing.T) {
-	env := newPusherEnv(t, testUser+":"+testPassword, false)
-	first := env.attempt(t, context.Background(), env.rec)
-	require.Nil(t, first.AttemptError, "%v", first.AttemptError)
-
-	// A retry that reconciles by digest asks for the manifest with a HEAD: both it and the put
-	// that stored the manifest offer the OCI media type this client pushes and the Docker
-	// schema 2 one, the way a registry that only stores the second expects.
-	rec := env.rec
-	rec.ImageDigest = first.ImageDigest
-	second := env.attempt(t, context.Background(), rec)
-	require.Nil(t, second.AttemptError, "%v", second.AttemptError)
-
-	env.double.mu.Lock()
-	accepts := append([]string(nil), env.double.manifestAccepts...)
-	env.double.mu.Unlock()
-	require.Len(t, accepts, 2, "one manifest put and one manifest head")
-	for _, accept := range accepts {
-		assert.Equal(t, manifestAccept, accept)
-	}
-}
-
 func TestPusherWaitsOutADigestTheRegistryRefusesOnTheClosingPut(t *testing.T) {
 	env := newPusherEnv(t, testUser+":"+testPassword, false)
-	// The registry refuses the digest of the bytes it received, whatever they hash to.
 	env.double.digestRefused.Store(true)
 
 	res := env.attempt(t, context.Background(), env.rec)
@@ -362,35 +397,53 @@ func TestPusherRecordsTheManifestsOwnDigestWhenTheRegistryIsSilent(t *testing.T)
 }
 
 func TestClassifyFailures(t *testing.T) {
+	reqFor := func(method, path string) *http.Request {
+		return &http.Request{Method: method, URL: &url.URL{Scheme: "https", Host: "registry.example", Path: path}}
+	}
 	cases := []struct {
+		name         string
 		err          error
 		manifest     bool
 		wantReason   string
 		wantTerminal bool
 	}{
-		{err: &httpError{Status: http.StatusUnauthorized}, wantReason: ReasonAccessDenied, wantTerminal: true},
-		{err: &httpError{Status: http.StatusForbidden}, wantReason: ReasonAccessDenied, wantTerminal: true},
-		{err: &httpError{Status: http.StatusBadRequest}, manifest: true, wantReason: ReasonInvalidRequest, wantTerminal: true},
-		{err: &httpError{Status: http.StatusNotFound}, manifest: true, wantReason: ReasonInvalidRequest, wantTerminal: true},
-		{err: &httpError{Status: http.StatusNotFound}, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
-		{err: &httpError{Status: http.StatusServiceUnavailable}, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
-		{err: opError("send the blob", &httpError{Status: http.StatusForbidden}), wantReason: ReasonAccessDenied, wantTerminal: true},
+		{name: "401 unauthorized", err: &transport.Error{StatusCode: http.StatusUnauthorized}, wantReason: ReasonAccessDenied, wantTerminal: true},
+		{name: "403 forbidden", err: &transport.Error{StatusCode: http.StatusForbidden}, wantReason: ReasonAccessDenied, wantTerminal: true},
+		{name: "400 bad request", err: &transport.Error{StatusCode: http.StatusBadRequest}, manifest: true, wantReason: ReasonInvalidRequest, wantTerminal: true},
+		{name: "404 manifest put", err: &transport.Error{StatusCode: http.StatusNotFound, Request: reqFor(http.MethodPut, "/v2/r/manifests/t")}, wantReason: ReasonInvalidRequest, wantTerminal: true},
+		{name: "404 POST blobs/uploads", err: &transport.Error{StatusCode: http.StatusNotFound, Request: reqFor(http.MethodPost, "/v2/r/blobs/uploads/")}, wantReason: ReasonInvalidRequest, wantTerminal: true},
+		{name: "404 NAME_UNKNOWN", err: &transport.Error{StatusCode: http.StatusNotFound, Errors: []transport.Diagnostic{{Code: transport.NameUnknownErrorCode}}}, wantReason: ReasonInvalidRequest, wantTerminal: true},
+		{name: "404 dropped upload session", err: &transport.Error{StatusCode: http.StatusNotFound, Request: reqFor(http.MethodPatch, "/v2/r/blobs/uploads/u1")}, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
+		{name: "503 unavailable", err: &transport.Error{StatusCode: http.StatusServiceUnavailable}, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
 		{
-			// The tree under published/ is read-only, so a digest the registry refuses on the
-			// PUT that closes a blob is waited out, not read as the request's shape.
-			err:        opError("close the blob upload", &httpError{Status: http.StatusBadRequest, Code: codeDigestInvalid}),
+			name: "DIGEST_INVALID on blob close PUT",
+			err: &transport.Error{
+				StatusCode: http.StatusBadRequest,
+				Request:    reqFor(http.MethodPut, "/v2/r/blobs/uploads/u1"),
+				Errors:     []transport.Diagnostic{{Code: transport.DigestInvalidErrorCode}},
+			},
 			wantReason: ReasonSourceUnavailable, wantTerminal: false,
 		},
 		{
-			err:        opError("send the blob", &httpError{Status: http.StatusBadRequest, Code: codeDigestInvalid}),
+			name: "DIGEST_INVALID on PATCH",
+			err: &transport.Error{
+				StatusCode: http.StatusBadRequest,
+				Request:    reqFor(http.MethodPatch, "/v2/r/blobs/uploads/u1"),
+				Errors:     []transport.Diagnostic{{Code: transport.DigestInvalidErrorCode}},
+			},
 			wantReason: ReasonInvalidRequest, wantTerminal: true,
 		},
-		{err: errors.New("dial tcp: connection refused"), wantReason: ReasonRegistryUnavailable, wantTerminal: false},
+		{name: "errRedirectInsecure", err: errRedirectInsecure, wantReason: ReasonAccessDenied, wantTerminal: true},
+		{name: "errCredentialRefused", err: errCredentialRefused, wantReason: ReasonAccessDenied, wantTerminal: true},
+		{name: "errForeignAuthChallenge", err: errForeignAuthChallenge, wantReason: ReasonRegistryUnavailable, wantTerminal: false},
+		{name: "network dial error", err: errors.New("dial tcp: connection refused"), wantReason: ReasonRegistryUnavailable, wantTerminal: false},
 	}
 	for _, c := range cases {
-		f := classify(c.err, c.manifest)
-		assert.Equal(t, c.wantReason, f.Reason, "%v", c.err)
-		assert.Equal(t, c.wantTerminal, f.Terminal, "%v", c.err)
+		t.Run(c.name, func(t *testing.T) {
+			f := classify(c.err, c.manifest)
+			assert.Equal(t, c.wantReason, f.Reason, "%v", c.err)
+			assert.Equal(t, c.wantTerminal, f.Terminal, "%v", c.err)
+		})
 	}
 }
 
@@ -421,98 +474,163 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestPushRequestTimeoutScalesWithTheBody pins the per-request deadline: a fixed base plus one
-// second per MiB of body, so a slow uplink is never cut off mid-upload.
-func TestPushRequestTimeoutScalesWithTheBody(t *testing.T) {
+// TestPushRequestTimeoutScalesWithUncompressedAndCompressedSize verifies that high-compression
+// trees still get a generous attempt timeout.
+func TestPushRequestTimeoutScalesWithUncompressedAndCompressedSize(t *testing.T) {
 	cases := []struct {
-		name string
-		size int64
-		want time.Duration
+		name         string
+		uncompressed int64
+		compressed   int64
+		want         time.Duration
 	}{
-		{name: "no body", size: 0, want: modelartifact.DefaultRequestTimeout},
-		{name: "under a MiB", size: 1<<20 - 1, want: modelartifact.DefaultRequestTimeout},
-		{name: "a 512 MiB layer", size: 512 << 20, want: modelartifact.DefaultRequestTimeout + 512*time.Second},
-		{name: "a 1 GiB layer", size: 1 << 30, want: modelartifact.DefaultRequestTimeout + 1024*time.Second},
+		{name: "empty", uncompressed: 0, compressed: 0, want: modelartifact.DefaultRequestTimeout},
+		{name: "under a MiB", uncompressed: 512 << 10, compressed: 256 << 10, want: modelartifact.DefaultRequestTimeout},
+		{name: "1 GiB high-compression tree (10 MiB gz)", uncompressed: 1 << 30, compressed: 10 << 20, want: modelartifact.DefaultRequestTimeout + 1034*time.Second},
+		{name: "512 MiB incompressible", uncompressed: 512 << 20, compressed: 512 << 20, want: modelartifact.DefaultRequestTimeout + 1024*time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, pushRequestTimeout(tc.size))
+			assert.Equal(t, tc.want, pushRequestTimeout(tc.uncompressed, tc.compressed))
 		})
 	}
 }
 
-// TestFetchTokenSendsTheCredentialOnlyToTheRegistrysOwnHost pins where the credential may
-// travel: to the configured endpoint's host over https, and nowhere a challenge names otherwise.
-func TestFetchTokenSendsTheCredentialOnlyToTheRegistrysOwnHost(t *testing.T) {
+func TestSameHTTPSHostNormalization(t *testing.T) {
 	cases := []struct {
-		name    string
-		realm   string
-		wantMsg string
+		a, b string
+		want bool
+	}{
+		{"registry.example", "registry.example:443", true},
+		{"REGISTRY.EXAMPLE:443", "registry.example", true},
+		{"registry.example:8443", "registry.example", false},
+		{"[::1]", "[::1]:443", true},
+		{"[::1]:8443", "[::1]:443", false},
+		{"127.0.0.1:5000", "127.0.0.1:5000", true},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, sameHTTPSHost(c.a, c.b), "%q vs %q", c.a, c.b)
+	}
+}
+
+func TestPolicyTransportCredentialScoping(t *testing.T) {
+	cases := []struct {
+		name             string
+		rawURL           string
+		allowedAuthHosts []string
+		wantErr          error
+		wantMsg          string
 	}{
 		{
-			name:  "another host",
-			realm: "https://idp.example/token",
-			// The refusal names the topology the profile cannot take, not a credential it
-			// refused: the registry authenticates somewhere else.
-			wantMsg: `the registry on "registry.example:8443" authenticates on the separate host "idp.example", which this profile does not support`,
+			name:    "unlisted separate host refused with allowedAuthHosts hint",
+			rawURL:  "https://idp.example/token",
+			wantErr: errCredentialRefused,
+			wantMsg: `allowedAuthHosts`,
 		},
-		{name: "plain http on the registry's host", realm: "http://registry.example:8443/token"},
-		{name: "userinfo in the realm", realm: "https://user:pw@registry.example:8443/token"},
-		{name: "no realm at all", realm: ""},
+		{
+			name:             "listed separate host allowed with case and :443 normalization",
+			rawURL:           "https://IDP.EXAMPLE:443/token",
+			allowedAuthHosts: []string{"idp.example"},
+		},
+		{
+			name:    "plain http on registry host with auth refused",
+			rawURL:  "http://registry.example:8443/token",
+			wantErr: errCredentialRefused,
+		},
+		{
+			name:    "userinfo in URL refused",
+			rawURL:  "https://user:pw@registry.example:8443/token",
+			wantErr: errCredentialRefused,
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			sent := 0
-			httpClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				sent++
-				return nil, errors.New("nothing may be sent")
-			})}
-			cl := newClient(httpClient, "registry.example:8443", "gpustack/x", testUser, testPassword)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+			})
+			pt := newPolicyTransport(base, "registry.example:8443", c.allowedAuthHosts, "")
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, c.rawURL, nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Basic dXNlcjpwdw==")
 
-			err := cl.fetchToken(context.Background(),
-				fmt.Sprintf(`Bearer realm=%q,service="registry.example:8443",scope="repository:gpustack/x:pull,push"`, c.realm))
-			require.Error(t, err)
-			assert.True(t, errors.Is(err, errCredentialRefused), "%v", err)
-			if c.wantMsg != "" {
-				assert.Contains(t, err.Error(), c.wantMsg)
+			resp, err := pt.RoundTrip(req)
+			if c.wantErr != nil {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, c.wantErr)
+				if c.wantMsg != "" {
+					assert.Contains(t, err.Error(), c.wantMsg)
+				}
+				assert.Equal(t, 0, sent, "nothing is sent when policy refuses")
+				return
 			}
-			assert.Equal(t, 0, sent, "nothing is sent to a realm the credential may not reach")
-			assert.Empty(t, cl.token)
-
-			failure := classify(err, false)
-			assert.Equal(t, ReasonAccessDenied, failure.Reason)
-			assert.True(t, failure.Terminal)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, 1, sent)
 		})
 	}
 }
 
-func TestPusherRefusesACredentialForAForeignRealm(t *testing.T) {
-	env := newPusherEnv(t, testUser+":"+testPassword, true)
-	var foreignHits atomic.Int32
-	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		foreignHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"token":"stolen"}`))
-	}))
-	t.Cleanup(foreign.Close)
-	env.double.mu.Lock()
-	env.double.realmOverride = foreign.URL + "/token"
-	env.double.mu.Unlock()
+func TestPusherAllowedAuthHosts(t *testing.T) {
+	t.Run("foreign bearer realm refused when unlisted in allowedAuthHosts", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, true)
+		var foreignHits atomic.Int32
+		foreign := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			foreignHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"stolen"}`))
+		}))
+		t.Cleanup(foreign.Close)
+		env.double.mu.Lock()
+		env.double.realmOverride = foreign.URL + "/token"
+		env.double.mu.Unlock()
 
-	res := env.attempt(t, context.Background(), env.rec)
-	require.NotNil(t, res.AttemptError)
-	assert.False(t, res.Pushed)
-	assert.Equal(t, ReasonAccessDenied, res.AttemptError.Reason)
-	assert.True(t, res.AttemptError.Terminal)
-	assert.Equal(t, int32(0), foreignHits.Load(), "the credential never reaches a realm on another host")
-	assert.Equal(t, int32(0), env.double.tokenHits.Load())
-	_, _, held := env.double.manifestByTag(store.HexOf(env.rec.Digest))
-	assert.False(t, held)
+		res := env.attempt(t, context.Background(), env.rec)
+		require.NotNil(t, res.AttemptError)
+		assert.False(t, res.Pushed)
+		assert.Equal(t, ReasonAccessDenied, res.AttemptError.Reason)
+		assert.True(t, res.AttemptError.Terminal)
+		assert.Contains(t, res.AttemptError.Err.Error(), "allowedAuthHosts")
+		assert.Equal(t, int32(0), foreignHits.Load(), "the credential never reaches an unapproved realm host")
+		assert.Equal(t, int32(0), env.double.tokenHits.Load())
+		_, _, held := env.double.manifestByTag(store.HexOf(env.rec.Digest))
+		assert.False(t, held)
+	})
+
+	t.Run("separate HTTPS token host succeeds when listed in allowedAuthHosts", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, true)
+		var authHits atomic.Int32
+		authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHits.Add(1)
+			env.double.serveToken(w, r)
+		}))
+		t.Cleanup(authSrv.Close)
+
+		authHost := authSrv.Listener.Addr().String()
+		nms := &workercore.NodeModelStore{}
+		require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, nms))
+		nms.Spec.RegistryExport.Profiles[0].AllowedAuthHosts = []string{authHost}
+		require.NoError(t, env.cli.Update(context.Background(), nms))
+
+		cm := &core.ConfigMap{}
+		require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: "gpustack-system", Name: "registry-ca"}, cm))
+		cm.Data["ca.crt"] = env.double.pem(t) + string(pemEncode(t, authSrv.TLS.Certificates[0].Certificate[0]))
+		require.NoError(t, env.cli.Update(context.Background(), cm))
+
+		env.double.mu.Lock()
+		env.double.realmOverride = authSrv.URL + "/token"
+		env.double.mu.Unlock()
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+		assert.True(t, res.Pushed)
+		assert.Equal(t, int32(1), authHits.Load())
+	})
 }
 
-func TestPusherRereadsTheSecretOnceWhenTheTokenExpires(t *testing.T) {
+func TestPusherRefreshesExpiredBearerTokenMidUpload(t *testing.T) {
 	env := newPusherEnv(t, testUser+":"+testPassword, true)
-	// The first token admits three requests and expires under the upload; the next one lives.
 	env.double.mu.Lock()
 	env.double.tokenTTLs = []int32{3, 1 << 20}
 	env.double.mu.Unlock()
@@ -520,31 +638,69 @@ func TestPusherRereadsTheSecretOnceWhenTheTokenExpires(t *testing.T) {
 	res := env.attempt(t, context.Background(), env.rec)
 	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
 	assert.True(t, res.Pushed)
-	assert.Equal(t, int32(2), env.double.tokenHits.Load(), "one fresh handshake for the retried attempt")
-	assert.Equal(t, int32(2), env.secretReads.Load(), "the Secret is read once more, and only once")
+	assert.GreaterOrEqual(t, env.double.tokenHits.Load(), int32(2), "expired token refreshed transparently")
 }
 
-func TestPusherRetriesAnExpiredTokenOnlyOnce(t *testing.T) {
-	env := newPusherEnv(t, testUser+":"+testPassword, true)
-	// Every token expires under the upload: the retry ends the export, and nothing loops.
-	env.double.mu.Lock()
-	env.double.tokenTTLs = []int32{3}
-	env.double.mu.Unlock()
+func TestPusherRereadsSecretOnceOnRotationAndStopsOnRepeatedFailure(t *testing.T) {
+	t.Run("rotated Secret succeeds on the single retry", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":new-rotated-secret", false)
+		// First read returns the stale password; update Secret to the rotated password on the first read.
+		s := &core.Secret{}
+		require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: "gpustack-system", Name: "push-secret"}, s))
+		s.Data["password"] = []byte(testUser + ":stale-password")
+		require.NoError(t, env.cli.Update(context.Background(), s))
+		env.secretReads.Store(0)
 
-	res := env.attempt(t, context.Background(), env.rec)
-	require.NotNil(t, res.AttemptError)
-	assert.Equal(t, ReasonAccessDenied, res.AttemptError.Reason)
-	assert.True(t, res.AttemptError.Terminal)
-	assert.Equal(t, int32(2), env.double.tokenHits.Load(), "exactly one more handshake")
-	assert.Equal(t, int32(2), env.secretReads.Load())
-	assert.Equal(t, 6, env.double.countRequests(http.MethodPost, "/v2/"+env.rec.Repository+"/blobs/uploads/"),
-		"two attempts, three uploads each at most")
+		// Intercept: before the second Secret read (retry), update the Secret to the rotated password.
+		origReader := env.pusher.Reader
+		counter := &atomic.Int32{}
+		env.pusher.Reader = rotatingSecretReader{
+			Reader: origReader,
+			onRead: func(n int32) {
+				if n == 2 {
+					s.Data["password"] = []byte(testUser + ":new-rotated-secret")
+					_ = env.cli.Update(context.Background(), s)
+				}
+			},
+			counter: counter,
+		}
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+		assert.True(t, res.Pushed)
+		assert.Equal(t, int32(2), counter.Load(), "Secret re-read once for rotation retry")
+		assert.Equal(t, int32(2), env.secretReads.Load(), "Secret re-read once for rotation retry")
+	})
+
+	t.Run("persistently refused credential stops after one retry", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, true)
+		env.double.mu.Lock()
+		env.double.refuseCredential = true
+		env.double.mu.Unlock()
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.NotNil(t, res.AttemptError)
+		assert.Equal(t, ReasonAccessDenied, res.AttemptError.Reason)
+		assert.True(t, res.AttemptError.Terminal)
+		assert.Equal(t, int32(2), env.secretReads.Load(), "Secret read once initially and once on retry")
+	})
+}
+
+type rotatingSecretReader struct {
+	ctrlcli.Reader
+	onRead  func(int32)
+	counter *atomic.Int32
+}
+
+func (r rotatingSecretReader) Get(ctx context.Context, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+	if _, ok := obj.(*core.Secret); ok {
+		r.onRead(r.counter.Add(1))
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
 func TestPusherReplaysTheManifestBodyWhenAChallengeAnswersItsPut(t *testing.T) {
-	env := newPusherEnv(t, testUser+":"+testPassword, false)
-	// The registry takes basic auth for the blobs and challenges the first manifest put into a
-	// handshake: the repeated put must carry the manifest, not the body the first put consumed.
+	env := newPusherEnv(t, testUser+":"+testPassword, true)
 	env.double.manifestChallenges.Store(1)
 
 	res := env.attempt(t, context.Background(), env.rec)
@@ -554,106 +710,12 @@ func TestPusherReplaysTheManifestBodyWhenAChallengeAnswersItsPut(t *testing.T) {
 	env.double.mu.Lock()
 	puts := append([][]byte(nil), env.double.manifestPuts...)
 	env.double.mu.Unlock()
-	require.Len(t, puts, 2, "the challenged put is repeated with the token")
+	require.Len(t, puts, 2, "the challenged put is repeated with the refreshed token")
 	assert.NotEmpty(t, puts[0])
 	assert.Equal(t, puts[0], puts[1], "the repeated put carries the same manifest bytes as the first")
-	assert.Equal(t, int32(1), env.double.tokenHits.Load(), "the challenge was answered with one handshake")
-}
-
-func TestSendDoesNotRepeatABodyItCannotReplay(t *testing.T) {
-	var sent atomic.Int32
-	challenge := `Bearer realm="https://registry.example:8443/token",service="registry.example:8443",scope="repository:gpustack/x:pull,push"`
-	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		sent.Add(1)
-		return &http.Response{
-			StatusCode: http.StatusUnauthorized,
-			Header:     http.Header{"Www-Authenticate": []string{challenge}},
-			Body:       io.NopCloser(bytes.NewReader([]byte(`{"errors":[{"code":"UNAUTHORIZED"}]}`))),
-			Request:    r,
-		}, nil
-	})}
-	cl := newClient(httpClient, "registry.example:8443", "gpustack/x", testUser, testPassword)
-	u := cl.apiURL("manifests/latest")
-	// A stream the client cannot rewind, the shape of a layer read from disk.
-	body := struct{ io.Reader }{strings.NewReader("manifest bytes")}
-
-	_, err := cl.send(context.Background(), http.MethodPut, u, body, MediaTypeManifest, "", -1, nil)
-	require.Error(t, err)
-	var he *httpError
-	require.True(t, errors.As(err, &he), "%v", err)
-	assert.Equal(t, http.StatusUnauthorized, he.Status, "a stream that was sent once is not sent again")
-	assert.Equal(t, int32(1), sent.Load(), "the body is not offered twice")
-	assert.Empty(t, cl.token, "no handshake answers a request that cannot be repeated")
-}
-
-func TestUploadBlobClosesTheResponseWhenTheLocationDoesNotParse(t *testing.T) {
-	cases := []struct {
-		name     string
-		location func(r *http.Request) string
-		wantOp   string
-	}{
-		{
-			name: "the upload the POST opens",
-			location: func(*http.Request) string {
-				return "://not-a-location"
-			},
-			wantOp: "open the blob upload",
-		},
-		{
-			name: "the upload the PATCH continues",
-			location: func(r *http.Request) string {
-				if r.Method == http.MethodPost {
-					return "/v2/gpustack/x/blobs/uploads/u1"
-				}
-				return "://not-a-location"
-			},
-			wantOp: "send the blob",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Location", tc.location(r))
-				w.WriteHeader(http.StatusAccepted)
-				// A body, so closing the response is what frees the connection for reuse.
-				_, _ = w.Write([]byte(`{"errors":[{"code":"UNSUPPORTED"}]}`))
-			}))
-			srv.StartTLS()
-			t.Cleanup(srv.Close)
-
-			var got, reused atomic.Int32
-			httpClient := &http.Client{Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			}}
-			cl := newClient(httpClient, srv.Listener.Addr().String(), "gpustack/x", "", "")
-			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-				GotConn: func(info httptrace.GotConnInfo) {
-					got.Add(1)
-					if info.Reused {
-						reused.Add(1)
-					}
-				},
-			})
-
-			err := cl.uploadBlob(ctx, Descriptor{Digest: "sha256:" + strings.Repeat("a", 64)}, strings.NewReader("blob"), nil)
-			require.Error(t, err)
-			var oe *operationError
-			require.True(t, errors.As(err, &oe), "%v", err)
-			assert.Equal(t, tc.wantOp, oe.op)
-
-			// The answer the client could not use is closed, so its connection is free for the
-			// next request instead of left dangling until the process ends.
-			resp, err := cl.send(ctx, http.MethodHead, cl.apiURL("manifests/latest"), nil, "", "", -1, nil)
-			require.NoError(t, err)
-			require.NoError(t, discard(resp))
-			assert.GreaterOrEqual(t, got.Load(), int32(2))
-			assert.GreaterOrEqual(t, reused.Load(), int32(1), "the closed connection is reused, not leaked")
-		})
-	}
 }
 
 func TestPusherRefusesAnAnswerThatPointsAtPlainHTTP(t *testing.T) {
-	// A decoy on plain http answers whatever reaches it and records every Authorization it saw.
 	newDecoy := func(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
 		t.Helper()
 		var hits, authed atomic.Int32
@@ -667,11 +729,18 @@ func TestPusherRefusesAnAnswerThatPointsAtPlainHTTP(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv, &hits, &authed
 	}
-	// A registry that answers the first upload request by pointing at the decoy: once as a
-	// redirect to follow, once as an upload location to use.
 	newRedirecting := func(t *testing.T, status int, location string) *httptest.Server {
 		t.Helper()
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/" {
+				w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodHead && (strings.Contains(r.URL.Path, "/blobs/") || strings.Contains(r.URL.Path, "/manifests/")) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			w.Header().Set("Location", location)
 			w.WriteHeader(status)
 		}))
@@ -690,7 +759,7 @@ func TestPusherRefusesAnAnswerThatPointsAtPlainHTTP(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newPusherEnv(t, testUser+":"+testPassword, false)
 			decoy, hits, authed := newDecoy(t)
-			registry := newRedirecting(t, tc.status, decoy.URL+"/v2/gpustack/x/blobs/uploads/u1")
+			registry := newRedirecting(t, tc.status, decoy.URL+"/v2/gpustack/x/blobs/uploads/u1?sig=secret-presign")
 
 			nms := &workercore.NodeModelStore{}
 			require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, nms))
@@ -706,8 +775,9 @@ func TestPusherRefusesAnAnswerThatPointsAtPlainHTTP(t *testing.T) {
 			require.NotNil(t, res.AttemptError, "the export refuses to follow the answer")
 			assert.False(t, res.Pushed)
 			assert.Equal(t, ReasonAccessDenied, res.AttemptError.Reason)
-			assert.True(t, res.AttemptError.Terminal, "a registry that points at plain http is one to fix, not to wait out")
+			assert.True(t, res.AttemptError.Terminal)
 			assert.Contains(t, res.AttemptError.Err.Error(), "RedirectInsecure")
+			assert.NotContains(t, res.AttemptError.Err.Error(), "secret-presign", "query params must be scrubbed from errors")
 			assert.Equal(t, int32(0), hits.Load(), "nothing is sent to the plain http endpoint")
 			assert.Equal(t, int32(0), authed.Load(), "the credential never travels in the clear")
 		})
@@ -715,7 +785,6 @@ func TestPusherRefusesAnAnswerThatPointsAtPlainHTTP(t *testing.T) {
 }
 
 func TestPusherFollowsHTTPSRedirectsSafely(t *testing.T) {
-	// trust both the registry and the offload host
 	pointEnvAt := func(t *testing.T, env *pusherEnv, endpoint string, cas ...string) {
 		t.Helper()
 		nms := &workercore.NodeModelStore{}
@@ -776,12 +845,90 @@ func TestPusherFollowsHTTPSRedirectsSafely(t *testing.T) {
 		assert.Equal(t, "presigned-token", query.Load(), "the pre-signed query is preserved")
 	})
 
+	t.Run("a 401 from another https host is an expired pre-sign, retried and scrubbed", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, false)
+		var hits, authed atomic.Int32
+		foreign := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Header.Get("Authorization") != "" {
+				authed.Add(1)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		foreign.StartTLS()
+		t.Cleanup(foreign.Close)
+		pointEnvAt(t, env, env.double.URL,
+			string(pemEncode(t, env.double.TLS.Certificates[0].Certificate[0])),
+			string(pemEncode(t, foreign.TLS.Certificates[0].Certificate[0])))
+		env.double.mu.Lock()
+		env.double.manifestRedirect = foreign.URL + "/v2/" + env.rec.Repository + "/manifests/offloaded?X-Amz-Signature=deadbeef"
+		env.double.mu.Unlock()
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.NotNil(t, res.AttemptError, "the offloaded put was refused")
+		assert.Equal(t, ReasonRegistryUnavailable, res.AttemptError.Reason)
+		assert.False(t, res.AttemptError.Terminal, "an expired pre-signed URL is waited out, not a credential fault")
+		assert.NotContains(t, res.AttemptError.Err.Error(), "deadbeef", "pre-signed signature must not leak in errors")
+		assert.Equal(t, int32(1), hits.Load())
+		assert.Equal(t, int32(0), authed.Load(), "the credential never reaches another host")
+	})
+
+	t.Run("a 403 from a foreign upload location is retried without re-reading credentials", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, false)
+		var hits, authed atomic.Int32
+		foreign := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Header.Get("Authorization") != "" {
+				authed.Add(1)
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		foreign.StartTLS()
+		t.Cleanup(foreign.Close)
+		registry := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/" {
+				w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodHead && (strings.Contains(r.URL.Path, "/blobs/") || strings.Contains(r.URL.Path, "/manifests/")) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Location", foreign.URL+"/uploads/blob-1?sig=expired-secret")
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		registry.StartTLS()
+		t.Cleanup(registry.Close)
+		pointEnvAt(t, env, registry.URL,
+			string(pemEncode(t, registry.TLS.Certificates[0].Certificate[0])),
+			string(pemEncode(t, foreign.TLS.Certificates[0].Certificate[0])))
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.NotNil(t, res.AttemptError, "the foreign upload location refused the patch")
+		assert.Equal(t, ReasonRegistryUnavailable, res.AttemptError.Reason)
+		assert.False(t, res.AttemptError.Terminal, "an expired pre-signed upload location is waited out")
+		assert.NotContains(t, res.AttemptError.Err.Error(), "expired-secret")
+		assert.Equal(t, int32(1), hits.Load(), "attempt does not spend its credential-rotation retry on a foreign refusal")
+		assert.Equal(t, int32(0), authed.Load(), "the credential never reaches another host")
+		assert.Equal(t, int32(1), env.secretReads.Load())
+	})
+
 	t.Run("a chain of six redirects is refused past five", func(t *testing.T) {
 		env := newPusherEnv(t, testUser+":"+testPassword, false)
 		var hops atomic.Int32
 		registry := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/" {
+				w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodHead && strings.Contains(r.URL.Path, "/blobs/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			n := hops.Add(1)
-			w.Header().Set("Location", fmt.Sprintf("%s/v2/hop/%d", "https://"+r.Host, n))
+			w.Header().Set("Location", fmt.Sprintf("%s/v2/hop/%d?sig=secret-hop", "https://"+r.Host, n))
 			w.WriteHeader(http.StatusTemporaryRedirect)
 		}))
 		registry.StartTLS()
@@ -794,6 +941,7 @@ func TestPusherFollowsHTTPSRedirectsSafely(t *testing.T) {
 		assert.Equal(t, ReasonRegistryUnavailable, res.AttemptError.Reason)
 		assert.False(t, res.AttemptError.Terminal, "the cap reads as an outage, retried on the next attempt")
 		assert.Contains(t, res.AttemptError.Err.Error(), "past five redirects")
+		assert.NotContains(t, res.AttemptError.Err.Error(), "secret-hop", "query params must be scrubbed from redirect errors")
 		assert.Equal(t, int32(6), hops.Load(), "the original request and five follows, and no more")
 	})
 
@@ -808,24 +956,4 @@ func TestPusherFollowsHTTPSRedirectsSafely(t *testing.T) {
 		patches := env.double.countRequests(http.MethodPatch, "/v2/"+env.rec.Repository+"/blobs/uploads/upload-1")
 		assert.Equal(t, 2, patches, "the layer is patched once into the redirect and once into its location")
 	})
-}
-
-func TestLocationFollowsOnlyHTTPS(t *testing.T) {
-	cl := newClient(nil, "registry.example:8443", "gpustack/x", "", "")
-	resp := func(loc string) *http.Response {
-		return &http.Response{Header: http.Header{"Location": []string{loc}}}
-	}
-
-	ref, err := cl.location(resp("https://object.example/v2/x/blobs/uploads/u?sig=1"))
-	require.NoError(t, err)
-	assert.Equal(t, "https://object.example/v2/x/blobs/uploads/u?sig=1", ref.String(),
-		"a foreign https location is an object store the registry named")
-
-	ref, err = cl.location(resp("/v2/gpustack/x/blobs/uploads/u"))
-	require.NoError(t, err)
-	assert.Equal(t, "https://registry.example:8443/v2/gpustack/x/blobs/uploads/u", ref.String(),
-		"a relative location resolves against the registry")
-
-	_, err = cl.location(resp("http://registry.example:8443/v2/x"))
-	assert.ErrorIs(t, err, errRedirectInsecure)
 }

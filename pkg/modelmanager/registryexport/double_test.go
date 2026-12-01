@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,10 +44,15 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
+type issuedToken struct {
+	left   int32
+	scopes map[string]bool
+}
+
 // registryDouble is an in-process OCI Distribution registry: it answers the ping, the chunked
-// blob upload, the manifest put and the manifest lookup, by basic auth or by a bearer
-// handshake, and it can be told to drop a manifest's response after storing it, to answer 503
-// to a manifest put, or to refuse the credential offered.
+// blob upload, the manifest put and the manifest lookup, by basic auth or by a strict scoped
+// bearer handshake (HEAD issues pull-only tokens; POST/PATCH/PUT require pull,push), and it can
+// inject faults for tests.
 type registryDouble struct {
 	*httptest.Server
 	mu sync.Mutex
@@ -58,12 +64,15 @@ type registryDouble struct {
 	refuseCredential bool
 	// manifestStatus, when not 201, is what a manifest put answers after storing nothing.
 	manifestStatus int
+	// uploadPostStatus, when non-zero, overrides the status of POST /blobs/uploads/ with
+	// uploadPostCode as the registry error code.
+	uploadPostStatus int
+	uploadPostCode   string
 	// dropped is how many manifest puts are stored and then answered by dropping the connection.
 	dropped atomic.Int32
 	// manifestChallenges, when positive, is how many manifest puts are answered with a 401
 	// bearer challenge before one is stored. manifestPuts records every put's body in arrival
-	// order, and manifestAuths its Authorization header, so a test can compare a retried put
-	// with the one it replaced and see what a redirect carried.
+	// order, and manifestAuths its Authorization header.
 	manifestChallenges atomic.Int32
 	manifestPuts       [][]byte
 	manifestAuths      []string
@@ -93,15 +102,16 @@ type registryDouble struct {
 	tagDigest map[string]string
 	requests  []string
 	tokenHits atomic.Int32
+	// tokenScopes records the requested scopes for each token exchange in arrival order.
+	tokenScopes [][]string
 	// realmOverride, when set, is the realm the bearer challenge names, so a test can point
 	// it at another host or scheme.
 	realmOverride string
 	// tokenTTLs is how many authenticated requests each issued token admits, in issue order,
-	// the last repeating; zero or an empty list admits every request. A token past its budget
-	// is refused with a fresh challenge, as a registry refuses an expired token.
+	// the last repeating; zero or an empty list admits every request.
 	tokenTTLs []int32
-	// tokens maps an issued token to the requests it still admits.
-	tokens map[string]int32
+	// tokens maps an issued token to its remaining budget and granted scopes.
+	tokens map[string]*issuedToken
 	issued int
 }
 
@@ -125,7 +135,7 @@ func newRegistryDoubleWithCert(t *testing.T, auth string, bearer bool, cert *tls
 	d := &registryDouble{
 		auth: auth, bearer: bearer, manifestStatus: http.StatusCreated,
 		uploads: map[string][]byte{}, blobs: map[string][]byte{}, manifests: map[string][]byte{}, tagDigest: map[string]string{},
-		tokens: map[string]int32{},
+		tokens: map[string]*issuedToken{},
 	}
 	if cert == nil {
 		d.Server = httptest.NewTLSServer(d)
@@ -197,7 +207,7 @@ func (d *registryDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	switch {
 	case p == "/v2/":
-		if d.admit(w, r, "ping") {
+		if d.admit(w, r, "", "") {
 			w.Header().Set("Docker-Distribution-API-Version", "registry/2.0")
 			w.WriteHeader(http.StatusOK)
 		}
@@ -205,7 +215,7 @@ func (d *registryDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.serveUpload(w, r)
 	case strings.Contains(p, "/blobs/"):
 		repo, digest := splitV2(p, "/blobs/")
-		if !d.admit(w, r, repo) {
+		if !d.admit(w, r, repo, "pull") {
 			return
 		}
 		d.mu.Lock()
@@ -223,8 +233,26 @@ func (d *registryDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// admit checks the credential and answers the challenge on failure. False means it answered.
-func (d *registryDouble) admit(w http.ResponseWriter, r *http.Request, repo string) bool {
+// tokenHasScope reports whether the granted scopes permit action ("pull" or "push") on repo.
+func tokenHasScope(scopes map[string]bool, repo, action string) bool {
+	if action == "" {
+		return true
+	}
+	for s := range scopes {
+		parts := strings.SplitN(s, ":", 3)
+		if len(parts) != 3 || parts[0] != "repository" || parts[1] != repo {
+			continue
+		}
+		actions := strings.Split(parts[2], ",")
+		if slices.Contains(actions, action) {
+			return true
+		}
+	}
+	return false
+}
+
+// admit checks the credential and real Bearer scopes, answering with a challenge on failure.
+func (d *registryDouble) admit(w http.ResponseWriter, r *http.Request, repo, action string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.auth == "" {
@@ -232,11 +260,9 @@ func (d *registryDouble) admit(w http.ResponseWriter, r *http.Request, repo stri
 	}
 	offered := r.Header.Get("Authorization")
 	if d.bearer {
-		// A bearer token admits as many requests as its budget says, then expires.
-		token, ok := strings.CutPrefix(offered, "Bearer ")
-		if ok && !d.refuseCredential {
-			if left := d.tokens[token]; left > 0 {
-				d.tokens[token] = left - 1
+		if token, ok := strings.CutPrefix(offered, "Bearer "); ok && !d.refuseCredential {
+			if tok := d.tokens[token]; tok != nil && tok.left > 0 && tokenHasScope(tok.scopes, repo, action) {
+				tok.left--
 				return true
 			}
 		}
@@ -244,15 +270,23 @@ func (d *registryDouble) admit(w http.ResponseWriter, r *http.Request, repo stri
 		if d.realmOverride != "" {
 			realm = d.realmOverride
 		}
-		w.Header().Set("WWW-Authenticate", `Bearer realm="`+realm+`",service="`+d.Listener.Addr().String()+`",scope="repository:`+repo+`:pull,push"`)
+		challenge := `Bearer realm="` + realm + `",service="` + d.Listener.Addr().String() + `"`
+		if repo != "" {
+			wantScope := "pull"
+			if action == "push" {
+				wantScope = "pull,push"
+			}
+			challenge += `,scope="repository:` + repo + `:` + wantScope + `"`
+		}
+		w.Header().Set("WWW-Authenticate", challenge)
 		registryError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
 		return false
 	}
-	// In basic mode a token the double issued still admits the request, so a test can
-	// challenge one operation into a handshake while the rest of the push keeps basic auth.
-	if token, ok := strings.CutPrefix(offered, "Bearer "); ok && !d.refuseCredential && d.tokens[token] > 0 {
-		d.tokens[token]--
-		return true
+	if token, ok := strings.CutPrefix(offered, "Bearer "); ok && !d.refuseCredential {
+		if tok := d.tokens[token]; tok != nil && tok.left > 0 && tokenHasScope(tok.scopes, repo, action) {
+			tok.left--
+			return true
+		}
 	}
 	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(d.auth))
 	if offered == want && !d.refuseCredential {
@@ -266,13 +300,30 @@ func (d *registryDouble) admit(w http.ResponseWriter, r *http.Request, repo stri
 
 func (d *registryDouble) serveToken(w http.ResponseWriter, r *http.Request) {
 	d.tokenHits.Add(1)
-	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(d.auth))
-	if d.auth != "" && r.Header.Get("Authorization") != want {
+	d.mu.Lock()
+	auth := d.auth
+	refuse := d.refuseCredential
+	d.mu.Unlock()
+
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(auth))
+	if auth != "" && (r.Header.Get("Authorization") != want || refuse) {
 		registryError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
 		return
 	}
+
+	rawScopes := r.URL.Query()["scope"]
+	granted := map[string]bool{}
+	var recorded []string
+	for _, s := range rawScopes {
+		for field := range strings.FieldsSeq(s) {
+			granted[field] = true
+			recorded = append(recorded, field)
+		}
+	}
+
 	d.mu.Lock()
 	d.issued++
+	d.tokenScopes = append(d.tokenScopes, recorded)
 	ttl := int32(0)
 	if len(d.tokenTTLs) > 0 {
 		ttl = d.tokenTTLs[min(d.issued-1, len(d.tokenTTLs)-1)]
@@ -281,7 +332,7 @@ func (d *registryDouble) serveToken(w http.ResponseWriter, r *http.Request) {
 		ttl = 1 << 30
 	}
 	token := fmt.Sprintf("%s-%d", testToken, d.issued)
-	d.tokens[token] = ttl
+	d.tokens[token] = &issuedToken{left: ttl, scopes: granted}
 	d.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = stdjson.NewEncoder(w).Encode(map[string]string{"token": token})
@@ -289,7 +340,7 @@ func (d *registryDouble) serveToken(w http.ResponseWriter, r *http.Request) {
 
 func (d *registryDouble) serveUpload(w http.ResponseWriter, r *http.Request) {
 	repo, rest := splitV2(r.URL.Path, "/blobs/uploads/")
-	if !d.admit(w, r, repo) {
+	if !d.admit(w, r, repo, "push") {
 		return
 	}
 	body := readBody(r)
@@ -298,6 +349,14 @@ func (d *registryDouble) serveUpload(w http.ResponseWriter, r *http.Request) {
 	uuid := strings.TrimSuffix(rest, "/")
 	switch r.Method {
 	case http.MethodPost:
+		if d.uploadPostStatus != 0 {
+			code := d.uploadPostCode
+			if code == "" {
+				code = "NAME_UNKNOWN"
+			}
+			registryError(w, d.uploadPostStatus, code, "repository not found")
+			return
+		}
 		uuid = "upload-" + strconv.Itoa(len(d.uploads)+1)
 		d.uploads[uuid] = nil
 		w.Header().Set("Location", "/v2/"+repo+"/blobs/uploads/"+uuid)
@@ -321,13 +380,13 @@ func (d *registryDouble) serveUpload(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		d.uploads[uuid] = append(d.uploads[uuid], body...)
 		if d.digestRefused.Load() {
-			registryError(w, http.StatusBadRequest, codeDigestInvalid, "provided digest did not match uploaded content")
+			registryError(w, http.StatusBadRequest, "DIGEST_INVALID", "provided digest did not match uploaded content")
 			return
 		}
 		want := r.URL.Query().Get("digest")
 		got := blobDigest(d.uploads[uuid])
 		if want != got {
-			registryError(w, http.StatusBadRequest, codeDigestInvalid, "provided digest did not match uploaded content")
+			registryError(w, http.StatusBadRequest, "DIGEST_INVALID", "provided digest did not match uploaded content")
 			return
 		}
 		d.blobs[got] = d.uploads[uuid]
@@ -340,7 +399,11 @@ func (d *registryDouble) serveUpload(w http.ResponseWriter, r *http.Request) {
 
 func (d *registryDouble) serveManifest(w http.ResponseWriter, r *http.Request) {
 	repo, ref := splitV2(r.URL.Path, "/manifests/")
-	if !d.admit(w, r, repo) {
+	action := "pull"
+	if r.Method == http.MethodPut {
+		action = "push"
+	}
+	if !d.admit(w, r, repo, action) {
 		return
 	}
 	d.mu.Lock()
@@ -492,7 +555,7 @@ func newPusherEnv(t *testing.T, auth string, bearer bool) *pusherEnv {
 				Endpoint:            env.double.URL,
 				RepositoryPrefix:    "gpustack/{namespace}/{forger}/{role}/{generation}",
 				CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{Name: "push-secret", Key: "password"},
-				CABundleConfigMap:   workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
+				CABundleConfigMap:   &workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
 			},
 		}},
 	}}
@@ -544,7 +607,7 @@ func publishedStateTree(t *testing.T, root string) Record {
 	return Record{
 		Digest: "sha256:" + hex, Kind: store.MarkerKindForgeState,
 		Repository: "gpustack/team-a/qwen-decode-forger/decode/3", Profile: profileID,
-		Forger: "qwen-decode-forger", Role: "decode", Generation: 3,
+		Namespace: "team-a", Forger: "qwen-decode-forger", Role: "decode", Generation: 3,
 		State: StatePending, QueuedAt: ledgerNow,
 	}
 }
@@ -611,8 +674,7 @@ func pemEncode(t *testing.T, der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
-// blobDigest is the sha256 digest of the bytes, as a descriptor spells it. It is the tests'
-// oracle for what a registry holds, so it lives with them.
+// blobDigest is the sha256 digest of the bytes, as a descriptor spells it.
 func blobDigest(b []byte) string {
 	sum := sha256.Sum256(b)
 	return "sha256:" + hex.EncodeToString(sum[:])

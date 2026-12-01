@@ -1247,11 +1247,11 @@ func TestResolveOutputSizeLimitAndWalkCustomCap(t *testing.T) {
 	assert.Equal(t, int64(4)<<30, scope.maxBytes)
 
 	outDir, _, dDigest := writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
-	totalBytes, err := preScanForgeOutput(context.Background(), outDir, dDigest, 1, 8192)
+	totalBytes, _, err := preScanForgeOutput(context.Background(), outDir, dDigest, 1, 8192)
 	require.NoError(t, err)
 	assert.Greater(t, totalBytes, int64(0))
 
-	_, err = preScanForgeOutput(context.Background(), outDir, dDigest, 1, totalBytes-1)
+	_, _, err = preScanForgeOutput(context.Background(), outDir, dDigest, 1, totalBytes-1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "total size exceeds cap")
 
@@ -1281,7 +1281,7 @@ func TestIngestAcceptsGoldenOutputFixture(t *testing.T) {
 	require.NoError(t, err)
 
 	var files []string
-	totalBytes, err := walkForgeOutput(context.Background(), fixtureOutput, MaxTotalBytes, nil,
+	totalBytes, _, err := walkForgeOutput(context.Background(), fixtureOutput, MaxTotalBytes, nil,
 		func(relPath string, _ *os.File, _ int64) error {
 			files = append(files, relPath)
 			return nil
@@ -1300,13 +1300,13 @@ func TestIngestAcceptsGoldenOutputFixture(t *testing.T) {
 	assert.Positive(t, manifestInfo.Size())
 	assert.LessOrEqual(t, manifestInfo.Size(), int64(maxJSONMetadataBytes))
 
-	preScanBytes, err := preScanForgeOutput(context.Background(), fixtureOutput,
+	preScanBytes, _, err := preScanForgeOutput(context.Background(), fixtureOutput,
 		report.DispatchManifestDigest, report.verifiedEntryCount(), MaxTotalBytes)
 	require.NoError(t, err)
 	assert.Equal(t, totalBytes, preScanBytes)
 
 	// The byte bound binds: a cap one byte below the tree's own size is rejected.
-	_, err = preScanForgeOutput(context.Background(), fixtureOutput,
+	_, _, err = preScanForgeOutput(context.Background(), fixtureOutput,
 		report.DispatchManifestDigest, report.verifiedEntryCount(), totalBytes-1)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "total size exceeds cap")
@@ -1836,7 +1836,7 @@ func withExportProfile(nms *workercore.NodeModelStore, prefix string) *workercor
 		Endpoint:            "https://registry.example",
 		RepositoryPrefix:    prefix,
 		CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{Name: "push-secret", Key: "password"},
-		CABundleConfigMap:   workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
+		CABundleConfigMap:   &workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
 	}}}
 	return nms
 }
@@ -1868,6 +1868,7 @@ func TestIngestQueuesTheExportBeforeItAnswers(t *testing.T) {
 	assert.Equal(t, store.MarkerKindKernel, got.Kind)
 	assert.Equal(t, "gpustack/"+testNamespace+"/"+testForgerName+"/decode/7", got.Repository)
 	assert.Equal(t, "hub", got.Profile)
+	assert.Equal(t, testNamespace, got.Namespace)
 	assert.Equal(t, testForgerName, got.Forger)
 	assert.Equal(t, "decode", got.Role)
 	assert.Equal(t, int64(7), got.Generation)
@@ -2096,4 +2097,144 @@ func TestIngestReserveSeesTheRunningCopyTotal(t *testing.T) {
 			assert.Equal(t, resp.SizeBytes, written(), "the collector's written() is the running copy total")
 		})
 	}
+}
+
+func TestIngestKernelRejectsStepWrappedFailureAndSkippedVerifier(t *testing.T) {
+	cases := []struct {
+		name           string
+		runnerMsg      string
+		verifierMsg    string
+		wantKernelCode int
+		wantStateCode  int
+	}{
+		{
+			name:           "step-wrapped failed runner with raw exit 0",
+			runnerMsg:      "gpustack-step-v1:1\nrunner crashed",
+			verifierMsg:    "gpustack-step-v1:0\nok",
+			wantKernelCode: http.StatusConflict,
+			wantStateCode:  http.StatusOK,
+		},
+		{
+			name:           "step-wrapped skipped verifier with raw exit 0",
+			runnerMsg:      "gpustack-step-v1:0\nok",
+			verifierMsg:    "gpustack-step-v1:skipped\nrunner failed",
+			wantKernelCode: http.StatusConflict,
+			wantStateCode:  http.StatusOK,
+		},
+		{
+			name:           "step-wrapped passing runner and verifier with raw exit 0",
+			runnerMsg:      "gpustack-step-v1:0\nok",
+			verifierMsg:    "gpustack-step-v1:0\nok",
+			wantKernelCode: http.StatusOK,
+			wantStateCode:  http.StatusOK,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			withStateOutput(forger, nil)
+			pod.Status.InitContainerStatuses = []core.ContainerStatus{
+				{
+					Name: "forge-runner",
+					State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+						ExitCode: 0,
+						Message:  c.runnerMsg,
+					}},
+				},
+				{
+					Name: "forge-verifier",
+					State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+						ExitCode: 0,
+						Message:  c.verifierMsg,
+					}},
+				},
+			}
+			env := newIngestTestEnv(t, forger, pod)
+			writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+			writeStateSandboxFiles(t, env.kubeletDir, testPodUID, nil)
+
+			kRec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+			assert.Equal(t, c.wantKernelCode, kRec.Code, kRec.Body.String())
+			if c.wantKernelCode == http.StatusConflict {
+				_, reason := refuseReason(t, kRec)
+				assert.Equal(t, "SandboxNotTerminated", reason)
+			}
+
+			sRec := doIngestRequest(t, env.handler, "worker-ingest-jwt", stateRequest())
+			assert.Equal(t, c.wantStateCode, sRec.Code, sRec.Body.String())
+		})
+	}
+}
+
+func TestIngestRetryAfter503SkipsReserveWhenAlreadyPublished(t *testing.T) {
+	for _, kind := range []string{modelstore.IngestKindKernel, modelstore.IngestKindForgeState} {
+		t.Run(kind, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			forger.Status.Roles[0].ActiveGeneration = 7
+			withStateOutput(forger, nil)
+			env := newIngestTestEnv(t, forger, pod)
+			writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+			writeStateSandboxFiles(t, env.kubeletDir, testPodUID, nil)
+
+			queue := &fakeExportQueue{held: false, err: fmt.Errorf("transient ledger error")}
+			env.server.Exports = queue
+			nms := new(workercore.NodeModelStore)
+			require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+			withExportProfile(nms, "gpustack/forge")
+			require.NoError(t, env.cli.Update(context.Background(), nms))
+
+			req := defaultIngestRequest()
+			req.Kind = kind
+			req.RegistryExportProfile = "hub"
+
+			// First attempt publishes the tree, consumes 1 reserve call, and returns 503 on export queue error.
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			assert.Equal(t, int32(1), env.reserveCalls.Load())
+
+			// Simulate full disk on retry: Reserve would return 507 InsufficientCapacity if called again.
+			env.reserveErr = &download.Error{Reason: download.ReasonInsufficientCapacity, Message: "disk full", Detail: "disk full"}
+			queue.held, queue.err = true, nil
+
+			rec = doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			assert.Equal(t, int32(1), env.reserveCalls.Load(), "idempotent retry of published tree must not call Reserve again")
+			var resp modelstore.IngestTreeResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, "hub", resp.RegistryExportProfile)
+		})
+	}
+}
+
+func TestIngestBoundsAndStrictDecode(t *testing.T) {
+	t.Run("trailing JSON object after request body is rejected", func(t *testing.T) {
+		raw, err := json.Marshal(defaultIngestRequest())
+		require.NoError(t, err)
+		raw = append(raw, []byte(`{"extra":1}`)...)
+		_, err = decodeIngestRequest(bytes.NewReader(raw))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "after the object")
+	})
+
+	t.Run("directory count exceeding MaxDirs is rejected", func(t *testing.T) {
+		forger, pod := validForgerAndSandboxPod()
+		env := newIngestTestEnv(t, forger, pod)
+		outDir, _, _ := writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+		for i := range MaxDirs + 1 {
+			require.NoError(t, os.MkdirAll(filepath.Join(outDir, fmt.Sprintf("d%04d", i)), 0o755))
+		}
+		rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+		assert.Zero(t, env.reserveCalls.Load())
+	})
+
+	t.Run("snapshot-manifest listing MaxFiles members exceeds tree cap", func(t *testing.T) {
+		files := make(map[string]string, MaxFiles)
+		for i := range MaxFiles {
+			files[fmt.Sprintf("m/%04d.bin", i)] = "x"
+		}
+		_, err := parseSnapshotManifest([]byte(snapshotManifestOf(files)))
+		require.Error(t, err)
+	})
 }

@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,11 +14,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	digest "github.com/opencontainers/go-digest"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 )
@@ -29,17 +32,19 @@ import (
 const (
 	AnnotationManifestDigest = "ai.gpustack.manifest.digest"
 	AnnotationManifestKind   = "ai.gpustack.manifest.kind"
+	AnnotationNamespace      = "ai.gpustack.namespace"
 	AnnotationForger         = "ai.gpustack.forger"
 	AnnotationRole           = "ai.gpustack.role"
 	AnnotationGeneration     = "ai.gpustack.generation"
+	AnnotationImageCreated   = "org.opencontainers.image.created"
 )
 
 // The media types of the image: an OCI 1.1 manifest, a minimal image config, and one layer
 // holding the tree as a gzip-compressed tar.
 const (
-	MediaTypeManifest = "application/vnd.oci.image.manifest.v1+json"
-	MediaTypeConfig   = "application/vnd.oci.image.config.v1+json"
-	MediaTypeLayer    = "application/vnd.oci.image.layer.v1.tar+gzip"
+	MediaTypeManifest = string(types.OCIManifestSchema1)
+	MediaTypeConfig   = string(types.OCIConfigJSON)
+	MediaTypeLayer    = string(types.OCILayer)
 )
 
 // tarMode is how the layer writes the tree: readable by any user, writable by none, as the store
@@ -49,141 +54,197 @@ const (
 	tarFileMode int64 = 0o444
 )
 
-// Descriptor names one blob of the image by media type, digest and size.
-type Descriptor struct {
-	MediaType string `json:"mediaType"`
-	Digest    string `json:"digest"`
-	Size      int64  `json:"size"`
-}
+// zeroTarModTime is the deterministic timestamp written to every tar header so identical
+// published trees produce identical OCI layer digests across nodes and retries.
+var zeroTarModTime = time.Unix(0, 0).UTC()
 
-// Blob is a descriptor with the bytes it describes.
-type Blob struct {
-	MediaType string
-	Digest    string
-	Size      int64
-	Body      []byte
-}
-
-func (b Blob) descriptor() Descriptor {
-	return Descriptor{MediaType: b.MediaType, Digest: b.Digest, Size: b.Size}
-}
-
-// Image is the OCI 1.1 image of one published tree: one layer, a minimal config and the manifest
-// that binds them, each with the digest a push reports. The same tree and record build the same
-// image, so a push can be rebuilt and its digest asked for by name after a restart.
+// Image is the OCI 1.1 image of one published tree: one single-pass compressed tar layer backed
+// by a temporary file, a minimal OCI config, and the OCI manifest binding them. Callers must
+// call Close when finished to remove the temporary layer file.
 type Image struct {
-	// Tree is the published directory the layer is generated from, at ModTime.
-	Tree    string
-	ModTime time.Time
-	// Layer is the tree as a gzip-compressed tar; DiffID is the digest of the same tar uncompressed,
-	// which the config's rootFS lists.
-	Layer  Descriptor
-	DiffID string
-	// Config and Manifest are the small JSON documents, ready to send.
-	Config   Blob
-	Manifest Blob
+	v1.Image
+
+	layer            *fileLayer
+	manifestDigest   string
+	uncompressedSize int64
+	compressedSize   int64
 }
 
-// manifest is the OCI image manifest on the wire.
-type manifest struct {
-	SchemaVersion int               `json:"schemaVersion"`
-	MediaType     string            `json:"mediaType"`
-	Config        Descriptor        `json:"config"`
-	Layers        []Descriptor      `json:"layers"`
-	Annotations   map[string]string `json:"annotations,omitempty"`
-	Created       string            `json:"created,omitempty"`
+// Close removes the temporary compressed layer file backing this image.
+func (img *Image) Close() error {
+	if img == nil || img.layer == nil {
+		return nil
+	}
+	return img.layer.Close()
 }
 
-// imageConfig is the minimal OCI image config on the wire.
-type imageConfig struct {
-	Created      string `json:"created,omitempty"`
-	Architecture string `json:"architecture"`
-	OS           string `json:"os"`
-	RootFS       rootFS `json:"rootFS"`
+// ManifestDigest returns the OCI manifest's SHA-256 digest string.
+func (img *Image) ManifestDigest() string {
+	if img == nil {
+		return ""
+	}
+	return img.manifestDigest
 }
 
-type rootFS struct {
-	Type    string   `json:"type"`
-	DiffIDs []string `json:"diff_ids"`
+// fileLayer is a v1.Layer backed by a single-pass gzip-compressed tar stored on disk.
+type fileLayer struct {
+	path   string
+	digest v1.Hash
+	diffID v1.Hash
+	size   int64
 }
 
-// buildImage digests the layer, then builds the config and the manifest around it. The layer is
-// written to a hasher only; a push streams it again from the tree.
-//
-// shortcut: the layer is streamed twice per push, once to digest it here and once to upload it;
-// revisit when a push's CPU time shows in the plugin's profile.
-func buildImage(treeDir string, rec Record) (*Image, error) {
-	img := &Image{Tree: treeDir, ModTime: rec.QueuedAt.Truncate(time.Second)}
+var _ v1.Layer = (*fileLayer)(nil)
+
+func (l *fileLayer) Digest() (v1.Hash, error)            { return l.digest, nil }
+func (l *fileLayer) DiffID() (v1.Hash, error)            { return l.diffID, nil }
+func (l *fileLayer) Size() (int64, error)                { return l.size, nil }
+func (l *fileLayer) MediaType() (types.MediaType, error) { return types.OCILayer, nil }
+
+func (l *fileLayer) Compressed() (io.ReadCloser, error) {
+	return os.Open(l.path)
+}
+
+func (l *fileLayer) Uncompressed() (io.ReadCloser, error) {
+	f, err := os.Open(l.path)
+	if err != nil {
+		return nil, err
+	}
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &gzipFileReader{Reader: zr, f: f}, nil
+}
+
+func (l *fileLayer) Close() error {
+	if l == nil || l.path == "" {
+		return nil
+	}
+	err := os.Remove(l.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+type gzipFileReader struct {
+	*gzip.Reader
+	f *os.File
+}
+
+func (g *gzipFileReader) Close() error {
+	err := g.Reader.Close()
+	ferr := g.f.Close()
+	if err != nil {
+		return err
+	}
+	return ferr
+}
+
+// buildImage compresses the published tree once to a temporary file under tmpDir (or the system
+// temp directory when tmpDir is empty), computes both uncompressed and compressed digests in the
+// same pass, and assembles a standard OCI 1.1 v1.Image.
+func buildImage(treeDir, tmpDir string, rec Record) (*Image, error) {
 	if _, err := os.Stat(treeDir); err != nil {
 		return nil, fmt.Errorf("the published tree %s is unavailable: %w", store.HexOf(rec.Digest), err)
 	}
-
-	// One pass over the tar hashes it plain and compressed.
 	names, err := treeEntries(treeDir)
 	if err != nil {
 		return nil, err
 	}
-	plain, compressed := sha256.New(), sha256.New()
-	count := &countingWriter{}
-	gz := gzip.NewWriter(io.MultiWriter(compressed, count))
-	if err := writeTar(io.MultiWriter(plain, gz), treeDir, img.ModTime, names); err != nil {
+
+	if tmpDir != "" {
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			return nil, fmt.Errorf("prepare temp dir for image layer: %w", err)
+		}
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, ".registryexport-layer-*.tar.gz")
+	if err != nil {
+		return nil, fmt.Errorf("create temp layer file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	plainHash, compHash := sha256.New(), sha256.New()
+	plainCount, compCount := &countingWriter{}, &countingWriter{}
+	gz := gzip.NewWriter(io.MultiWriter(tmpFile, compHash, compCount))
+	if err := writeTar(io.MultiWriter(plainHash, plainCount, gz), treeDir, zeroTarModTime, names); err != nil {
+		_ = gz.Close()
+		_ = tmpFile.Close()
 		return nil, err
 	}
 	if err := gz.Close(); err != nil {
+		_ = tmpFile.Close()
 		return nil, err
 	}
-	img.Layer = Descriptor{
-		MediaType: MediaTypeLayer,
-		Digest:    "sha256:" + hex.EncodeToString(compressed.Sum(nil)),
-		Size:      count.n,
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
 	}
-	img.DiffID = "sha256:" + hex.EncodeToString(plain.Sum(nil))
 
-	created := img.ModTime.UTC().Format(time.RFC3339)
-	cfg := imageConfig{
-		Created:      created,
-		Architecture: runtime.GOARCH,
-		OS:           runtime.GOOS,
-		RootFS:       rootFS{Type: "layers", DiffIDs: []string{img.DiffID}},
+	layer := &fileLayer{
+		path:   tmpPath,
+		digest: v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(compHash.Sum(nil))},
+		diffID: v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(plainHash.Sum(nil))},
+		size:   compCount.n,
 	}
-	cfgBody, err := json.Marshal(cfg)
+
+	base := mutate.MediaType(empty.Image, types.OCIManifestSchema1)
+	base = mutate.ConfigMediaType(base, types.OCIConfigJSON)
+	base, err = mutate.AppendLayers(base, layer)
 	if err != nil {
-		return nil, err
-	}
-	img.Config = Blob{
-		MediaType: MediaTypeConfig, Digest: digest.FromBytes(cfgBody).String(),
-		Size: int64(len(cfgBody)), Body: cfgBody,
+		return nil, fmt.Errorf("append image layer: %w", err)
 	}
 
-	mfst := manifest{
-		SchemaVersion: 2,
-		MediaType:     MediaTypeManifest,
-		Config:        img.Config.descriptor(),
-		Layers:        []Descriptor{img.Layer},
-		Annotations: map[string]string{
-			AnnotationManifestDigest: rec.Digest,
-			AnnotationManifestKind:   rec.Kind,
-			AnnotationForger:         rec.Forger,
-			AnnotationRole:           rec.Role,
-			AnnotationGeneration:     fmt.Sprintf("%d", rec.Generation),
-		},
-		Created: created,
-	}
-	mfstBody, err := json.Marshal(mfst)
+	created := rec.QueuedAt.UTC().Truncate(time.Second)
+	cfg, err := base.ConfigFile()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read image config: %w", err)
 	}
-	img.Manifest = Blob{
-		MediaType: MediaTypeManifest, Digest: digest.FromBytes(mfstBody).String(),
-		Size: int64(len(mfstBody)), Body: mfstBody,
+	cfg = cfg.DeepCopy()
+	cfg.Created = v1.Time{Time: created}
+	cfg.Architecture = runtime.GOARCH
+	cfg.OS = runtime.GOOS
+	base, err = mutate.ConfigFile(base, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("update image config: %w", err)
 	}
 
-	return img, nil
-}
+	annotations := map[string]string{
+		AnnotationManifestDigest: rec.Digest,
+		AnnotationManifestKind:   rec.Kind,
+		AnnotationForger:         rec.Forger,
+		AnnotationRole:           rec.Role,
+		AnnotationGeneration:     strconv.FormatInt(rec.Generation, 10),
+		AnnotationImageCreated:   created.Format(time.RFC3339),
+	}
+	if rec.Namespace != "" {
+		annotations[AnnotationNamespace] = rec.Namespace
+	}
 
-// layerStream returns the gzip-compressed tar of the tree, the bytes the Layer descriptor names.
-func (img *Image) layerStream() (io.ReadCloser, error) {
-	return tarTree(img.Tree, img.ModTime)
+	annotated, ok := mutate.Annotations(base, annotations).(v1.Image)
+	if !ok {
+		return nil, errors.New("annotate image: unexpected image type")
+	}
+	manifestHash, err := annotated.Digest()
+	if err != nil {
+		return nil, fmt.Errorf("digest image manifest: %w", err)
+	}
+
+	cleanupTmp = false
+	return &Image{
+		Image:            annotated,
+		layer:            layer,
+		manifestDigest:   manifestHash.String(),
+		uncompressedSize: plainCount.n,
+		compressedSize:   compCount.n,
+	}, nil
 }
 
 // countingWriter counts the bytes written to it.
@@ -192,27 +253,6 @@ type countingWriter struct{ n int64 }
 func (c *countingWriter) Write(p []byte) (int, error) {
 	c.n += int64(len(p))
 	return len(p), nil
-}
-
-// tarTree returns the tree as a gzip-compressed tar: the entries sorted by path, every
-// modification time the given one, the owner root, so two tars of one tree are identical. It is
-// produced in a goroutine; a write error surfaces at the end of the read.
-func tarTree(treeDir string, mtime time.Time) (io.ReadCloser, error) {
-	names, err := treeEntries(treeDir)
-	if err != nil {
-		return nil, err
-	}
-	pr, pw := io.Pipe()
-	go func() {
-		gz := gzip.NewWriter(pw)
-		err := writeTar(gz, treeDir, mtime.Truncate(time.Second), names)
-		if cerr := gz.Close(); err == nil {
-			err = cerr
-		}
-		pw.CloseWithError(err)
-	}()
-
-	return pr, nil
 }
 
 // treeEntries lists the tree's directories and regular files by path, sorted.

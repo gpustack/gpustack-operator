@@ -72,6 +72,7 @@ func TestServerListingCarriesTheMarkersKind(t *testing.T) {
 		{name: "a ForgeState listing that agrees is served as is", markerKind: store.MarkerKindForgeState, listingKind: store.MarkerKindForgeState, want: store.MarkerKindForgeState},
 		{name: "a Kernel marker still fills an empty listing kind", markerKind: store.MarkerKindKernel, listingKind: "", want: store.MarkerKindKernel},
 		{name: "a Model marker fills an empty listing kind with Model", markerKind: store.MarkerKindModel, listingKind: "", want: store.MarkerKindModel},
+		{name: "a legacy model marker agrees with a Model listing kind", markerKind: "", listingKind: store.MarkerKindModel, want: store.MarkerKindModel},
 		{name: "a legacy model marker still carries no kind", markerKind: "", listingKind: "", want: ""},
 	}
 	for _, c := range cases {
@@ -94,16 +95,28 @@ func TestServerListingCarriesTheMarkersKind(t *testing.T) {
 }
 
 func TestServerListingRefusesAKindThatDisagreesWithItsMarker(t *testing.T) {
-	st, err := store.Open(t.TempDir())
-	require.NoError(t, err)
-	hex := publishTreeOfKind(t, st, map[string]string{"snapshot-manifest.json": "{}"},
-		store.MarkerKindForgeState, store.MarkerKindKernel)
-	ts := serve(t, &Server{Store: st})
+	cases := []struct {
+		name        string
+		markerKind  string
+		listingKind string
+	}{
+		{name: "ForgeState marker with Kernel listing", markerKind: store.MarkerKindForgeState, listingKind: store.MarkerKindKernel},
+		{name: "legacy empty marker (Model) with Kernel listing", markerKind: "", listingKind: store.MarkerKindKernel},
+		{name: "legacy empty marker (Model) with ForgeState listing", markerKind: "", listingKind: store.MarkerKindForgeState},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st, err := store.Open(t.TempDir())
+			require.NoError(t, err)
+			hex := publishTreeOfKind(t, st, map[string]string{"snapshot-manifest.json": "{}"}, c.markerKind, c.listingKind)
+			ts := serve(t, &Server{Store: st})
 
-	resp, err := ts.Client().Get(ts.URL + PathPrefix + "trees/" + hex)
-	require.NoError(t, err)
-	defer func() { _ = resp.Body.Close() }()
-	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			resp, err := ts.Client().Get(ts.URL + PathPrefix + "trees/" + hex)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		})
+	}
 }
 
 func TestServerServesForgeStateFiles(t *testing.T) {

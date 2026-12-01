@@ -1,14 +1,18 @@
 package registryexport
 
 import (
-	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,20 +56,20 @@ type AttemptError struct {
 func (f *AttemptError) Error() string { return f.Reason + ": " + f.Err.Error() }
 
 func terminal(reason string, err error) *AttemptError {
-	return &AttemptError{Reason: reason, Terminal: true, Err: err}
+	return &AttemptError{Reason: reason, Terminal: true, Err: scrubError(err)}
 }
 
 func retryable(reason string, err error) *AttemptError {
-	return &AttemptError{Reason: reason, Err: err}
+	return &AttemptError{Reason: reason, Err: scrubError(err)}
 }
 
 // Attempt pushes rec's tree to its repository. onDigest hears the image's manifest digest
 // before a byte leaves the node, so a crash mid-push leaves a digest the next start asks the
 // registry for. The credential exists only inside this call, in the client it builds.
 //
-// The push runs once, and once more when the registry refuses the credential it was offered
-// after a handshake: a token expires under a long upload, or the Secret rotated while the push
-// ran. The Secret is read again for that one retry, and never a third time.
+// The push runs once, and once more when the registry refuses the credential it was offered:
+// a token expires under a long upload, or the Secret rotated while the push ran. The Secret is
+// read again for that one retry, and never a third time.
 func (p *Pusher) Attempt(ctx context.Context, rec *Record, onDigest func(string) error) Attempt {
 	profile, hub, fail := p.profile(ctx, rec.Profile)
 	if fail != nil {
@@ -88,23 +92,24 @@ func (p *Pusher) Attempt(ctx context.Context, rec *Record, onDigest func(string)
 		return Attempt{AttemptError: fail}
 	}
 
-	res := p.push(ctx, rec, onDigest, host, tag, hub, ca, cred)
+	res := p.push(ctx, rec, onDigest, host, tag, hub, ca, cred, profile.AllowedAuthHosts)
 	if res.AttemptError != nil && credentialRefused(res.AttemptError.Err) {
 		cred, fail = p.credential(ctx, profile.CredentialSecretRef)
 		if fail != nil {
 			return Attempt{ImageDigest: res.ImageDigest, AttemptError: fail}
 		}
-		res = p.push(ctx, rec, onDigest, host, tag, hub, ca, cred)
+		res = p.push(ctx, rec, onDigest, host, tag, hub, ca, cred, profile.AllowedAuthHosts)
 	}
 
 	return res
 }
 
-// push is one pass over the registry: the reconciliation by digest, then the upload of the image
-// built from the published tree.
+// push is one pass over the registry: reconciliation by digest when ImageDigest is recorded,
+// then single-pass image construction and upload via go-containerregistry/pkg/v1/remote.
 func (p *Pusher) push(
 	ctx context.Context, rec *Record, onDigest func(string) error,
 	host string, tag name.Tag, hub workercore.NodeModelStoreHub, ca []byte, cred credential,
+	allowedAuthHosts []string,
 ) Attempt {
 	httpClient, err := modelartifact.NewHTTPClient(modelartifact.HTTPClientOptions{
 		HTTPSProxy: hub.HTTPSProxy, NoProxy: hub.NoProxy, CABundle: ca,
@@ -112,42 +117,37 @@ func (p *Pusher) push(
 	if err != nil {
 		return Attempt{AttemptError: terminal(ReasonInvalidRequest, err)}
 	}
-	// The push transport carries no client-level timeout: it would bound a whole streamed blob
-	// PATCH, which cannot resume. Each request carries its own deadline instead. Redirects are
-	// followed while they stay on https and never past five: the credential travels only to the
-	// endpoint the profile named, and a registry that offloads uploads to object storage works
-	// through its own pre-signed locations.
-	httpClient.Timeout = 0
-	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL.Scheme != "https" {
-			// Never to plain http: the answer is returned to the caller, which refuses it by name.
-			return http.ErrUseLastResponse
-		}
-		if len(via) > 5 {
-			return fmt.Errorf("the registry redirected %s %s past five redirects, which the export does not follow",
-				via[0].Method, via[0].URL.Path)
-		}
-		if !strings.EqualFold(req.URL.Host, host) {
-			// The credential is scoped to the configured registry: Go would copy it to a host
-			// it considers close enough, and a foreign location answers for itself.
-			req.Header.Del("Authorization")
-		}
-		return nil
-	}
-	c := newClient(httpClient, host, rec.Repository, cred.username, cred.password)
+	defer httpClient.CloseIdleConnections()
 
-	// An earlier attempt may have landed: the registry is asked for the image by digest first.
+	auth := authenticatorFor(cred)
+	noRetry := func(error) bool { return false }
+
+	// An earlier attempt may have landed: ask the registry for the image by digest first.
+	// Head obtains its own pull-scoped token, independent of Write's pull,push scope.
 	if rec.ImageDigest != "" {
 		ref, err := digestReference(host, *rec)
 		if err != nil {
 			return Attempt{AttemptError: terminal(ReasonInvalidRequest, err)}
 		}
-		held, err := c.hasManifest(ctx, ref.DigestStr())
-		if err != nil {
-			return Attempt{AttemptError: classify(err, false)}
-		}
-		if held {
+		headTransport := newPolicyTransport(httpClient.Transport, host, allowedAuthHosts, "")
+		headCtx, headCancel := context.WithTimeout(ctx, modelartifact.DefaultRequestTimeout)
+		_, err = remote.Head(ref,
+			remote.WithContext(headCtx),
+			remote.WithAuth(auth),
+			remote.WithTransport(headTransport),
+			remote.WithUserAgent(userAgent),
+			remote.WithRetryPredicate(noRetry),
+			remote.WithRetryStatusCodes(),
+		)
+		headCancel()
+		if err == nil {
 			return Attempt{Pushed: true, ImageDigest: rec.ImageDigest}
+		}
+		var te *transport.Error
+		isHeadNotFound := errors.As(err, &te) && te.StatusCode == http.StatusNotFound &&
+			(te.Request == nil || te.Request.Method == http.MethodHead)
+		if !isHeadNotFound {
+			return Attempt{AttemptError: classify(err, false)}
 		}
 	}
 
@@ -156,47 +156,62 @@ func (p *Pusher) push(
 		return Attempt{AttemptError: terminal(ReasonSourceUnavailable,
 			fmt.Errorf("the tree %s is no longer published on this node", hex))}
 	}
-	img, err := buildImage(p.Store.PublishedTree(hex), *rec)
+	img, err := buildImage(p.Store.PublishedTree(hex), filepath.Join(p.Store.Root(), "partial"), *rec)
 	if err != nil {
 		return Attempt{AttemptError: retryable(ReasonSourceUnavailable, err)}
 	}
+	defer func() { _ = img.Close() }()
+
+	manifestDigest := img.ManifestDigest()
 	// The digest is on record before any upload is opened, so nothing leaves the node unnamed.
-	if err := onDigest(img.Manifest.Digest); err != nil {
+	if err := onDigest(manifestDigest); err != nil {
 		return Attempt{AttemptError: retryable(ReasonRegistryExportUnavailable, err)}
 	}
 
-	stream, err := img.layerStream()
+	writeTransport := newPolicyTransport(httpClient.Transport, host, allowedAuthHosts, manifestDigest)
+	writeCtx, writeCancel := context.WithTimeout(ctx, pushRequestTimeout(img.uncompressedSize, img.compressedSize))
+	defer writeCancel()
+
+	err = remote.Write(tag, img,
+		remote.WithContext(writeCtx),
+		remote.WithAuth(auth),
+		remote.WithTransport(writeTransport),
+		remote.WithUserAgent(userAgent),
+		remote.WithJobs(1),
+		remote.WithRetryPredicate(noRetry),
+		remote.WithRetryStatusCodes(),
+	)
 	if err != nil {
-		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: retryable(ReasonSourceUnavailable, err)}
-	}
-	// img.layerStream re-opens the tree as the same gzip-compressed tar, so a redirect under the
-	// upload replays the layer byte for byte; a re-open that fails ends the attempt as retryable.
-	if err := c.uploadBlob(ctx, img.Layer, stream, img.layerStream); err != nil {
-		_ = stream.Close()
-		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: classify(err, false)}
-	}
-	_ = stream.Close()
-	if err := c.uploadBlob(ctx, img.Config.descriptor(), bytes.NewReader(img.Config.Body), nil); err != nil {
-		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: classify(err, false)}
-	}
-	reported, err := c.putManifest(ctx, tag.TagStr(), img)
-	if err != nil {
-		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: classify(err, true)}
+		return Attempt{ImageDigest: manifestDigest, AttemptError: classify(err, false)}
 	}
 
-	return Attempt{Pushed: true, ImageDigest: reported}
+	return Attempt{Pushed: true, ImageDigest: manifestDigest}
 }
 
-// credentialRefused says the registry declined the credential this pass offered: the 401 of an
-// expired token or a rotated Secret, or a 403. A credential the registry never took is one the
-// next pass reads again; a failure of any other kind is not a credential's.
+func authenticatorFor(cred credential) authn.Authenticator {
+	if cred.username == "" && cred.password == "" {
+		return authn.Anonymous
+	}
+	return authn.FromConfig(authn.AuthConfig{
+		Username: cred.username,
+		Password: cred.password,
+		Auth:     base64.StdEncoding.EncodeToString([]byte(cred.username + ":" + cred.password)),
+	})
+}
+
+// credentialRefused reports whether the registry declined the offered credential (401/403 from
+// the registry or an approved auth host), warranting one Secret re-read retry. Foreign-host
+// refusals and topology mismatches (errCredentialRefused) do not trigger a Secret retry.
 func credentialRefused(err error) bool {
-	var he *httpError
-	if errors.As(err, &he) {
-		return he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden
+	if errors.Is(err, errForeignAuthChallenge) || errors.Is(err, errCredentialRefused) || errors.Is(err, errRedirectInsecure) {
+		return false
+	}
+	var te *transport.Error
+	if errors.As(err, &te) {
+		return te.StatusCode == http.StatusUnauthorized || te.StatusCode == http.StatusForbidden
 	}
 
-	return errors.Is(err, errCredentialRefused)
+	return false
 }
 
 // profile is the export profile the record names, read from the node's live object.
@@ -226,8 +241,12 @@ func (p *Pusher) profile(
 		fmt.Errorf("profile %q is no longer on the node's NodeModelStore", id))
 }
 
-// caBundle is the PEM the export trusts beside the system pool.
-func (p *Pusher) caBundle(ctx context.Context, ref workercore.NodeModelStoreRegistryExportKeyRef) ([]byte, *AttemptError) {
+// caBundle is the PEM the export trusts beside the system pool. When ref is nil, nil is returned
+// so the client trusts the system root CA pool only and never skips TLS verification.
+func (p *Pusher) caBundle(ctx context.Context, ref *workercore.NodeModelStoreRegistryExportKeyRef) ([]byte, *AttemptError) {
+	if ref == nil {
+		return nil, nil
+	}
 	cm := new(core.ConfigMap)
 	if err := p.Reader.Get(ctx, ctrlcli.ObjectKey{Namespace: p.Namespace, Name: ref.Name}, cm); err != nil {
 		if kerrors.IsNotFound(err) {
@@ -245,7 +264,8 @@ func (p *Pusher) caBundle(ctx context.Context, ref workercore.NodeModelStoreRegi
 }
 
 // credential is the push credential of one attempt: the Secret key's value as
-// username:password, split at the first colon. It is returned to the attempt and written nowhere.
+// username:password, split at the first colon after trimming trailing CR/LF newlines. It is
+// returned to the attempt and written nowhere.
 func (p *Pusher) credential(
 	ctx context.Context, ref workercore.NodeModelStoreRegistryExportKeyRef,
 ) (credential, *AttemptError) {
@@ -256,7 +276,7 @@ func (p *Pusher) credential(
 		}
 		return credential{}, retryable(ReasonAccessDenied, err)
 	}
-	value := string(secret.Data[ref.Key])
+	value := strings.TrimRight(string(secret.Data[ref.Key]), "\r\n")
 	username, password, ok := strings.Cut(value, ":")
 	if !ok {
 		return credential{}, terminal(ReasonInvalidRequest,
@@ -275,34 +295,46 @@ type credential struct {
 	password string
 }
 
-// classify says whether the failure ends the export or waits for a retry. The registry's
-// refusals of the request itself, a credential it will not take or a repository it does not
-// know, are terminal; its outages and every failure to reach it are not. A 404 while uploading
-// is an upload session the registry dropped, which a fresh attempt recreates; a 404 while
-// putting the manifest is a repository the registry does not have. A digest the registry
-// refuses on the PUT that closes a blob is waited out: the tree under published/ is read-only,
-// so the next attempt re-hashes the same bytes and pushes them again.
+func hasTransportCode(te *transport.Error, code transport.ErrorCode) bool {
+	for _, d := range te.Errors {
+		if d.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// classify maps registry and transport errors to the closed-vocabulary export reasons and
+// terminal/retryable disposition.
 func classify(err error, manifest bool) *AttemptError {
+	err = scrubError(err)
 	if errors.Is(err, errCredentialRefused) {
 		return terminal(ReasonAccessDenied, err)
 	}
 	if errors.Is(err, errDigestMismatch) {
 		return terminal(ReasonInvalidRequest, err)
 	}
-	// An answer that points the export at plain http is a registry the operator must fix, not an
-	// outage to wait out: the credential and the bytes would travel in the clear.
 	if errors.Is(err, errRedirectInsecure) {
 		return terminal(ReasonAccessDenied, err)
 	}
-	var he *httpError
-	if !errors.As(err, &he) {
+	if errors.Is(err, errForeignAuthChallenge) {
 		return retryable(ReasonRegistryUnavailable, err)
 	}
-	var oe *operationError
-	if errors.As(err, &oe) && oe.op == "close the blob upload" && he.Code == codeDigestInvalid {
+
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return retryable(ReasonRegistryUnavailable, err)
+	}
+
+	isBlobClose := te.Request != nil &&
+		te.Request.Method == http.MethodPut &&
+		te.Request.URL != nil &&
+		strings.Contains(te.Request.URL.Path, "/blobs/uploads/")
+	if isBlobClose && hasTransportCode(te, transport.DigestInvalidErrorCode) {
 		return retryable(ReasonSourceUnavailable, err)
 	}
-	switch he.Status {
+
+	switch te.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return terminal(ReasonAccessDenied, err)
 	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusNotAcceptable,
@@ -310,9 +342,19 @@ func classify(err error, manifest bool) *AttemptError {
 		http.StatusUnprocessableEntity:
 		return terminal(ReasonInvalidRequest, err)
 	case http.StatusNotFound:
-		if manifest {
+		if manifest || hasTransportCode(te, transport.NameUnknownErrorCode) {
 			return terminal(ReasonInvalidRequest, err)
 		}
+		if te.Request != nil && te.Request.URL != nil {
+			p := te.Request.URL.Path
+			if te.Request.Method == http.MethodPut && strings.Contains(p, "/manifests/") {
+				return terminal(ReasonInvalidRequest, err)
+			}
+			if te.Request.Method == http.MethodPost && strings.Contains(p, "/blobs/uploads/") {
+				return terminal(ReasonInvalidRequest, err)
+			}
+		}
 	}
+
 	return retryable(ReasonRegistryUnavailable, err)
 }

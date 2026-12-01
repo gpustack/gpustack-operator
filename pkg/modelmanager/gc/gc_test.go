@@ -618,3 +618,44 @@ func TestCollectPrunesStaleFailureRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectProtectsPendingExports(t *testing.T) {
+	cache := newTestCache(t, 0)
+	pastGrace := testNow.Add(-DefaultGrace - time.Minute)
+	pendingHex := hexOf('a')
+	evictableHex := hexOf('b')
+
+	// Two unpinned, unreferenced trees past DefaultGrace pushing usage to 90% (above 80% high watermark).
+	cache.publish(t, pendingHex, 450, pastGrace)
+	cache.publish(t, evictableHex, 450, pastGrace.Add(time.Second))
+
+	pending := map[string]bool{pendingHex: true}
+	col := cache.collector(nil, nil)
+	col.PendingExports = func() map[string]bool { return pending }
+
+	// Under disk pressure, evictableHex is removed while pendingHex stays protected.
+	res, err := col.Collect(context.Background())
+	require.NoError(t, err)
+	assert.True(t, cache.store.IsPublished(pendingHex), "pending export must not be evicted under disk pressure")
+	assert.False(t, cache.store.IsPublished(evictableHex), "unprotected tree must be evicted")
+	assert.Equal(t, int64(450), res.RemovedBytes)
+
+	// Even when pendingHex alone drives usage above the high watermark, Collect and Reserve keep it.
+	cache.base = 400 // 400 + 450 = 850 (85% > 80%)
+	res, err = col.Collect(context.Background())
+	require.NoError(t, err)
+	assert.True(t, cache.store.IsPublished(pendingHex), "pending export stays even when capacity is low")
+	assert.True(t, res.CapacityLow)
+
+	_, err = col.Reserve(context.Background(), hexOf('c'), 200, func() int64 { return 0 })
+	require.Error(t, err)
+	assert.Equal(t, download.ReasonInsufficientCapacity, download.ReasonOf(err))
+	assert.True(t, cache.store.IsPublished(pendingHex), "Reserve must not evict a pending export")
+
+	// Once the export finishes and leaves PendingExports, Collect reclaims the tree.
+	delete(pending, pendingHex)
+	res, err = col.Collect(context.Background())
+	require.NoError(t, err)
+	assert.False(t, cache.store.IsPublished(pendingHex), "tree becomes evictable once export is no longer pending")
+	assert.False(t, res.CapacityLow)
+}

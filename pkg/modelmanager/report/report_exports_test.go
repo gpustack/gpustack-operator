@@ -136,3 +136,34 @@ func TestReportBoundsRegistryExports(t *testing.T) {
 	assert.Equal(t, 256, MaxRegistryExports, "the schema's list cap")
 	assert.Equal(t, "ForgeState", store.MarkerKindForgeState, "the status kind and the marker kind share one spelling")
 }
+
+func TestReportModelsTreatsForgeStateEqualToKernelAboveUnpinnedModels(t *testing.T) {
+	env := newTestEnv(t, validSpec())
+	publishKind := func(hex, kind string, lastUsed time.Time) {
+		a, err := env.store.NewAttempt(hex)
+		require.NoError(t, err)
+		require.NoError(t, a.Publish(store.Marker{
+			Digest: "sha256:" + hex, SizeBytes: 10, FileCount: 1,
+			Source: store.SourceForge, Kind: kind,
+		}))
+		require.NoError(t, env.store.WriteDigest(hex, store.DigestRecord{LastUsedTime: lastUsed}))
+	}
+
+	// Fill with 255 newer unpinned Models, 1 older Kernel, and 1 newer ForgeState:
+	// both Kernel and ForgeState must outrank unpinned Models, with newer ForgeState ordered ahead of older Kernel.
+	for i := range MaxModels - 1 {
+		hex := fmt.Sprintf("%064x", i+1)
+		publishKind(hex, store.MarkerKindModel, testNow)
+	}
+	olderKernelHex := fmt.Sprintf("%064x", 1000)
+	newerStateHex := fmt.Sprintf("%064x", 1001)
+	publishKind(olderKernelHex, store.MarkerKindKernel, testNow.Add(-3*time.Hour))
+	publishKind(newerStateHex, store.MarkerKindForgeState, testNow.Add(-1*time.Hour))
+
+	models, omitted, _, err := env.r.models()
+	require.NoError(t, err)
+	require.Len(t, models, MaxModels)
+	assert.Equal(t, 1, omitted)
+	assert.Equal(t, "sha256:"+newerStateHex, models[0].Digest, "newer ForgeState ranks ahead of older Kernel")
+	assert.Equal(t, "sha256:"+olderKernelHex, models[1].Digest, "Kernel and ForgeState both outrank unpinned Models")
+}

@@ -2,11 +2,13 @@ package registryexport
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	klog "k8s.io/klog/v2"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelmanager/store"
 )
 
 // DefaultTick is how often the worker looks for a due record when nothing woke it. An enqueue
@@ -35,6 +37,9 @@ type Queue struct {
 	wake chan struct{}
 	// disabled is set when the ledger could not be opened: the queue holds nothing and says so.
 	disabled bool
+
+	inFlightMu  sync.Mutex
+	inFlightHex string
 }
 
 // Disabled is a queue that holds nothing: every export is answered not queued, no record is
@@ -69,13 +74,32 @@ func (q *Queue) Enqueue(rec Record) (bool, string, error) {
 		return false, ReasonRegistryExportDisabled, nil
 	}
 	held, err := q.Ledger.Enqueue(rec)
-	if held {
+	if err == nil && held {
 		q.Wake()
 	}
 	if !held && err == nil {
 		return false, ReasonRegistryExportQueueFull, nil
 	}
 	return held, "", err
+}
+
+// PendingDigests returns the hex digests of every export currently pending in the ledger or
+// actively being pushed, so garbage collection does not evict a tree before its export completes.
+func (q *Queue) PendingDigests() map[string]bool {
+	if q == nil || q.disabled || q.Ledger == nil {
+		return nil
+	}
+	out := q.Ledger.PendingDigests()
+	q.inFlightMu.Lock()
+	inFlight := q.inFlightHex
+	q.inFlightMu.Unlock()
+	if inFlight != "" {
+		if out == nil {
+			out = make(map[string]bool, 1)
+		}
+		out[inFlight] = true
+	}
+	return out
 }
 
 // Status is what the NodeModelStore's status lists.
@@ -132,20 +156,39 @@ func (q *Queue) RunDue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := q.push(ctx, rec); err != nil {
+		changed, err := q.push(ctx, rec)
+		if err != nil {
 			klog.ErrorS(err, "record a registry export's outcome", "digest", rec.Digest, "repository", rec.Repository)
 		}
-		if q.Changed != nil {
+		if changed && q.Changed != nil {
 			q.Changed()
+		}
+		if ctx.Err() != nil {
+			return
 		}
 	}
 }
 
-// push attempts one record and records how it ended.
-func (q *Queue) push(ctx context.Context, rec Record) error {
+// push attempts one record and records how it ended. It returns changed=true when the ledger
+// record was transitioned; a push interrupted by context cancellation leaves the record untouched
+// so a graceful rollout does not burn retry budget or fail the export.
+func (q *Queue) push(ctx context.Context, rec Record) (bool, error) {
+	hex := store.HexOf(rec.Digest)
+	q.inFlightMu.Lock()
+	q.inFlightHex = hex
+	q.inFlightMu.Unlock()
+	defer func() {
+		q.inFlightMu.Lock()
+		q.inFlightHex = ""
+		q.inFlightMu.Unlock()
+	}()
+
 	attempt := q.Pusher.Attempt(ctx, &rec, func(digest string) error {
-		return q.Ledger.Update(rec.Digest, rec.Repository, func(r *Record) { r.ImageDigest = digest })
+		return q.Ledger.Update(rec.Digest, rec.Profile, rec.Repository, func(r *Record) { r.ImageDigest = digest })
 	})
+	if !attempt.Pushed && ctx.Err() != nil {
+		return false, nil
+	}
 	if attempt.AttemptError != nil {
 		klog.V(1).InfoS("registry export attempt ended", "digest", rec.Digest, "repository", rec.Repository,
 			"attempts", rec.Attempts+1, "reason", attempt.AttemptError.Reason, "error", attempt.AttemptError.Err.Error())
@@ -154,13 +197,13 @@ func (q *Queue) push(ctx context.Context, rec Record) error {
 	attempts := rec.Attempts + 1
 	switch {
 	case attempt.Pushed:
-		return q.Ledger.Update(rec.Digest, rec.Repository, func(r *Record) {
+		return true, q.Ledger.Update(rec.Digest, rec.Profile, rec.Repository, func(r *Record) {
 			r.State, r.Reason, r.PushedAt = StatePushed, "", &now
 			r.Attempts, r.NextAttempt = 0, time.Time{}
 			r.ImageDigest = attempt.ImageDigest
 		})
 	case attempt.AttemptError.Terminal:
-		return q.Ledger.Update(rec.Digest, rec.Repository, func(r *Record) {
+		return true, q.Ledger.Update(rec.Digest, rec.Profile, rec.Repository, func(r *Record) {
 			r.State, r.Reason, r.Attempts, r.NextAttempt = StateFailed, attempt.AttemptError.Reason, attempts, time.Time{}
 			if attempt.ImageDigest != "" {
 				r.ImageDigest = attempt.ImageDigest
@@ -173,7 +216,7 @@ func (q *Queue) push(ctx context.Context, rec Record) error {
 		if attempt.AttemptError.Reason != "" {
 			reason = attempt.AttemptError.Reason
 		}
-		return q.Ledger.Update(rec.Digest, rec.Repository, func(r *Record) {
+		return true, q.Ledger.Update(rec.Digest, rec.Profile, rec.Repository, func(r *Record) {
 			r.State, r.Reason, r.Attempts, r.NextAttempt = StateFailed, reason, attempts, time.Time{}
 			if attempt.ImageDigest != "" {
 				r.ImageDigest = attempt.ImageDigest
@@ -181,7 +224,7 @@ func (q *Queue) push(ctx context.Context, rec Record) error {
 		})
 	default:
 		next := now.Add(q.backoff(attempts))
-		return q.Ledger.Update(rec.Digest, rec.Repository, func(r *Record) {
+		return true, q.Ledger.Update(rec.Digest, rec.Profile, rec.Repository, func(r *Record) {
 			r.State, r.Reason, r.Attempts, r.NextAttempt = StatePending, attempt.AttemptError.Reason, attempts, next
 			if attempt.ImageDigest != "" {
 				r.ImageDigest = attempt.ImageDigest

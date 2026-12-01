@@ -651,14 +651,14 @@ func (r *Reporter) models() ([]workercore.NodeModelStoreModel, int, int64, error
 
 	var stored int64
 	seen := map[string]bool{}
-	kernel := map[string]bool{}
+	forgeOutput := map[string]bool{}
 	pinned := r.Pinned()
 	var models []workercore.NodeModelStoreModel
 	for _, m := range markers {
 		hex := store.HexOf(m.Digest)
 		seen[hex] = true
-		if m.Kind == store.MarkerKindKernel {
-			kernel[hex] = true
+		if m.Kind == store.MarkerKindKernel || m.Kind == store.MarkerKindForgeState {
+			forgeOutput[hex] = true
 		}
 		stored += m.SizeBytes
 		models = append(models, workercore.NodeModelStoreModel{
@@ -704,10 +704,8 @@ func (r *Reporter) models() ([]workercore.NodeModelStoreModel, int, int64, error
 		if aPinned, bPinned := pinned[aHex], pinned[bHex]; aPinned != bPinned {
 			return aPinned
 		}
-		// shortcut: kernels outrank state trees once status.models[] is full; revisit when a node holds
-		// more than 256 trees of both kinds and a ready state tree is left out.
-		if aKernel, bKernel := kernel[aHex], kernel[bHex]; aKernel != bKernel {
-			return aKernel
+		if aForge, bForge := forgeOutput[aHex], forgeOutput[bHex]; aForge != bForge {
+			return aForge
 		}
 		at, bt := timeOf(a.LastUsedTime), timeOf(b.LastUsedTime)
 		if !at.Equal(bt) {

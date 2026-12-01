@@ -108,8 +108,12 @@ func (s *Server) serveTree(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+	markerKind := m.Kind
+	if markerKind == "" {
+		markerKind = store.MarkerKindModel
+	}
 	var l Listing
-	if err := json.Unmarshal(b, &l); err != nil || l.Digest != m.Digest || (l.Kind != "" && m.Kind != "" && l.Kind != m.Kind) {
+	if err := json.Unmarshal(b, &l); err != nil || l.Digest != m.Digest || (l.Kind != "" && l.Kind != markerKind) {
 		klog.ErrorS(err, "a stored manifest does not parse or disagrees with its marker", "digest", m.Digest)
 		httpxRefused(w, http.StatusInternalServerError, "the stored manifest is unreadable")
 

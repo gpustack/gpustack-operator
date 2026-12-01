@@ -65,7 +65,8 @@ type Record struct {
 	Repository string `json:"repository"`
 	// Profile is the id of the NodeModelStore registryExport profile this export belongs to.
 	Profile string `json:"profile"`
-	// Forger, Role and Generation identify what the tree came from and annotate the image.
+	// Namespace, Forger, Role and Generation identify what the tree came from and annotate the image.
+	Namespace  string `json:"namespace,omitempty"`
 	Forger     string `json:"forger"`
 	Role       string `json:"role"`
 	Generation int64  `json:"generation"`
@@ -82,7 +83,7 @@ type Record struct {
 	PushedAt    *time.Time `json:"pushedAt,omitempty"`
 }
 
-func (r Record) key() string { return r.Digest + "\n" + r.Repository }
+func (r Record) key() string { return r.Digest + "\n" + r.Profile + "\n" + r.Repository }
 
 // Validate refuses a record the ledger could not schedule or the status could not list, so the
 // ingest never hands one over.
@@ -98,6 +99,8 @@ func (r Record) Validate() error {
 	}
 	if r.Repository == "" {
 		errs = append(errs, errors.New("repository is empty"))
+	} else if !repositoryPattern.MatchString(r.Repository) {
+		errs = append(errs, fmt.Errorf("repository %q is not an OCI repository name", r.Repository))
 	}
 	if !ValidProfileID(r.Profile) {
 		errs = append(errs, fmt.Errorf("profile %q is not a DNS label", r.Profile))
@@ -159,10 +162,11 @@ func (l *Ledger) put(rec Record) {
 }
 
 // Enqueue adds rec and reports whether the ledger holds its export after the call: true for a new
-// record and for one already queued under the same digest and repository, which adds nothing; one
-// that failed is reset to pending, so the export is asked for again and retried. A full ledger
-// makes room by dropping its oldest finished record; when every record is pending the new one is
-// refused, and the caller sees that no export was queued.
+// record and for one already queued under the same digest, profile and repository, which adds
+// nothing; one that failed is reset to pending, so the export is asked for again and retried. A
+// full ledger makes room by dropping its oldest pushed record first, or its oldest failed record
+// if none are pushed; when every record is pending the new one is refused, and the caller sees
+// that no export was queued.
 func (l *Ledger) Enqueue(rec Record) (bool, error) {
 	if err := rec.Validate(); err != nil {
 		return false, err
@@ -174,49 +178,164 @@ func (l *Ledger) Enqueue(rec Record) (bool, error) {
 		if held.State != StateFailed {
 			return true, nil
 		}
-		// The fields that classify and schedule the retry start over, the ask is queued fresh,
-		// and the image digest is kept for the reconciliation by digest.
-		held.State, held.Reason = StatePending, ""
-		held.Attempts, held.NextAttempt = 0, time.Time{}
-		held.QueuedAt = rec.QueuedAt
-		return true, l.saveLocked()
-	}
-	if len(l.order) >= MaxRecords && !l.evictOldestFinishedLocked() {
-		return false, nil
-	}
-	l.put(rec)
+		updated := *held
+		if updated.Profile != rec.Profile {
+			updated.ImageDigest = ""
+		}
+		updated.Kind = rec.Kind
+		updated.Profile = rec.Profile
+		updated.Namespace = rec.Namespace
+		updated.Forger = rec.Forger
+		updated.Role = rec.Role
+		updated.Generation = rec.Generation
+		updated.State, updated.Reason = StatePending, ""
+		updated.Attempts, updated.NextAttempt = 0, time.Time{}
+		updated.QueuedAt = rec.QueuedAt
 
-	return true, l.saveLocked()
-}
+		nextOrder := make([]string, 0, len(l.order))
+		for _, k := range l.order {
+			if k != key {
+				nextOrder = append(nextOrder, k)
+			}
+		}
+		nextOrder = append(nextOrder, key)
 
-// evictOldestFinishedLocked drops the record queued earliest among those that are not pending.
-func (l *Ledger) evictOldestFinishedLocked() bool {
-	oldest := ""
-	for _, key := range l.order {
-		if r := l.records[key]; r != nil && r.State != StatePending {
-			oldest = key
-			break
+		snapshot := l.buildSnapshotLocked(nextOrder, map[string]*Record{key: &updated})
+		renamed, err := l.saveSnapshotLocked(snapshot)
+		if renamed {
+			l.records[key] = &updated
+			l.order = nextOrder
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	evictKey := ""
+	if len(l.order) >= MaxRecords {
+		evictKey = l.oldestFinishedKeyLocked()
+		if evictKey == "" {
+			return false, nil
 		}
 	}
-	if oldest == "" {
-		return false
+
+	nextOrder := make([]string, 0, len(l.order)+1)
+	for _, k := range l.order {
+		if k != evictKey {
+			nextOrder = append(nextOrder, k)
+		}
 	}
-	delete(l.records, oldest)
-	l.order = slices.DeleteFunc(l.order, func(k string) bool { return k == oldest })
-	return true
+	nextOrder = append(nextOrder, key)
+	recCopy := rec
+	snapshot := l.buildSnapshotLocked(nextOrder, map[string]*Record{key: &recCopy})
+	renamed, err := l.saveSnapshotLocked(snapshot)
+	if renamed {
+		if evictKey != "" {
+			delete(l.records, evictKey)
+		}
+		l.records[key] = &recCopy
+		l.order = nextOrder
+	}
+	if err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
-// Update changes one record under the lock and writes the ledger.
-func (l *Ledger) Update(digest, repository string, fn func(*Record)) error {
+// oldestFinishedKeyLocked chooses the eviction victim: the oldest Pushed record (by PushedAt)
+// first, and only when no Pushed record exists, the oldest Failed record (by QueuedAt).
+func (l *Ledger) oldestFinishedKeyLocked() string {
+	var (
+		pushedKey  string
+		pushedTime time.Time
+		failedKey  string
+		failedTime time.Time
+	)
+	for _, key := range l.order {
+		r := l.records[key]
+		if r == nil {
+			continue
+		}
+		switch r.State {
+		case StatePushed:
+			var t time.Time
+			if r.PushedAt != nil {
+				t = *r.PushedAt
+			}
+			if pushedKey == "" || t.Before(pushedTime) {
+				pushedKey, pushedTime = key, t
+			}
+		case StateFailed:
+			if failedKey == "" || r.QueuedAt.Before(failedTime) {
+				failedKey, failedTime = key, r.QueuedAt
+			}
+		}
+	}
+	if pushedKey != "" {
+		return pushedKey
+	}
+	return failedKey
+}
+
+// buildSnapshotLocked materializes the ordered candidate records without mutating l.records or l.order.
+func (l *Ledger) buildSnapshotLocked(order []string, overrides map[string]*Record) []Record {
+	out := make([]Record, 0, len(order))
+	for _, key := range order {
+		if r, ok := overrides[key]; ok {
+			out = append(out, *r)
+			continue
+		}
+		if r := l.records[key]; r != nil {
+			out = append(out, *r)
+		}
+	}
+	return out
+}
+
+// Update changes one record under the lock, writes the ledger first, and commits in-memory state
+// only once the rename succeeds.
+func (l *Ledger) Update(digest, profile, repository string, fn func(*Record)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	key := Record{Digest: digest, Repository: repository}.key()
+	key := Record{Digest: digest, Profile: profile, Repository: repository}.key()
 	r, ok := l.records[key]
 	if !ok {
-		return fmt.Errorf("no export of %s to %s", digest, repository)
+		return fmt.Errorf("no export of %s to %s (%s)", digest, repository, profile)
 	}
-	fn(r)
-	return l.saveLocked()
+	updated := *r
+	if r.PushedAt != nil {
+		t := *r.PushedAt
+		updated.PushedAt = &t
+	}
+	fn(&updated)
+	snapshot := l.buildSnapshotLocked(l.order, map[string]*Record{key: &updated})
+	renamed, err := l.saveSnapshotLocked(snapshot)
+	if renamed {
+		l.records[key] = &updated
+	}
+	return err
+}
+
+// PendingDigests returns the hex digests of every currently pending export record.
+func (l *Ledger) PendingDigests() map[string]bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out map[string]bool
+	for _, key := range l.order {
+		r := l.records[key]
+		if r == nil || r.State != StatePending {
+			continue
+		}
+		if h := store.HexOf(r.Digest); h != "" {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[h] = true
+		}
+	}
+	return out
 }
 
 // Due lists the pending records whose backoff ended, the earliest queued first.
@@ -248,8 +367,8 @@ func (l *Ledger) List() []Record {
 	return out
 }
 
-// Status is what NodeModelStore.status.registryExports lists: the record without the profile
-// and the forger, the way the schema wants it.
+// Status is what NodeModelStore.status.registryExports lists: each record with its profile and
+// resolved repository, without tenant-specific forger metadata beyond what repositoryPrefix carries.
 func (l *Ledger) Status() []workercore.NodeModelStoreRegistryExportStatus {
 	out := l.List()
 	status := make([]workercore.NodeModelStoreRegistryExportStatus, 0, len(out))
@@ -258,6 +377,7 @@ func (l *Ledger) Status() []workercore.NodeModelStoreRegistryExportStatus {
 			Digest:     r.Digest,
 			Kind:       workercore.NodeModelStoreRegistryExportKind(r.Kind),
 			Repository: r.Repository,
+			Profile:    r.Profile,
 			State:      workercore.NodeModelStoreRegistryExportState(r.State),
 			Reason:     r.Reason,
 		}
@@ -273,45 +393,50 @@ func (l *Ledger) Status() []workercore.NodeModelStoreRegistryExportStatus {
 	return status
 }
 
-// saveLocked writes every record to a temporary file, syncs it, and renames it over the ledger.
-func (l *Ledger) saveLocked() error {
-	out := make([]Record, 0, len(l.order))
-	for _, key := range l.order {
-		out = append(out, *l.records[key])
-	}
+// saveSnapshotLocked writes out to a temporary file, syncs it, renames it over the ledger, and
+// syncs the parent directory. It returns renamed=true once os.Rename has replaced l.path on disk,
+// and cleans up any leftover .tmp file on failure before rename.
+func (l *Ledger) saveSnapshotLocked(out []Record) (bool, error) {
 	b, err := json.Marshal(out)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
-		return err
+		return false, err
 	}
 	tmp := l.path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmp, l.path); err != nil {
-		return err
+		return false, err
 	}
+	cleanupTmp = false
 	// The rename is durable only when the directory entry it wrote is on the disk too, so the
 	// ledger's directory is opened and synced before the caller hears back.
 	if err := syncDir(filepath.Dir(l.path)); err != nil {
-		return fmt.Errorf("sync the ledger's directory: %w", err)
+		return true, fmt.Errorf("sync the ledger's directory: %w", err)
 	}
 
-	return nil
+	return true, nil
 }
 
 // syncDir flushes a directory's entries, so a file renamed inside it is on the disk before the

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelmanager/store"
 )
 
 // queueEnv is a Queue over a pusher environment, with a movable clock.
@@ -31,8 +34,6 @@ func newQueueEnv(t *testing.T, auth string) *queueEnv {
 	t.Helper()
 	env := &pusherEnv{}
 	*env = *newPusherEnv(t, auth, false)
-	// The ledger lives under the cache root, where the store names it, so a walk of the root
-	// covers it.
 	var qe *queueEnv
 	ledger, err := OpenLedger(env.st.ExportsPath())
 	require.NoError(t, err)
@@ -59,6 +60,7 @@ func TestQueueRunDuePushesAndReports(t *testing.T) {
 	assert.True(t, ok)
 	assert.Empty(t, refusal, "a held record names no refusal")
 	assert.Equal(t, StatePending, env.record(t).State, "the record is pending before the worker runs")
+	assert.True(t, env.queue.PendingDigests()[store.HexOf(env.rec.Digest)], "pending export digest is protected")
 
 	env.queue.RunDue(context.Background())
 
@@ -69,13 +71,14 @@ func TestQueueRunDuePushesAndReports(t *testing.T) {
 	assert.True(t, rec.PushedAt.Equal(ledgerNow))
 	assert.NotEmpty(t, rec.ImageDigest)
 	assert.Equal(t, 1, env.changed, "the reporter is told a record moved")
+	assert.Empty(t, env.queue.PendingDigests(), "pushed export is no longer pending")
 
-	// The status names the digest, kind, repository and state, and nothing else.
 	status := env.queue.Status()
 	require.Len(t, status, 1)
 	assert.Equal(t, env.rec.Digest, status[0].Digest)
 	assert.Equal(t, "ForgeState", string(status[0].Kind))
 	assert.Equal(t, env.rec.Repository, status[0].Repository)
+	assert.Equal(t, env.rec.Profile, status[0].Profile)
 	assert.Equal(t, "Pushed", string(status[0].State))
 
 	// Nothing is due afterwards, so nothing more is reported.
@@ -161,6 +164,53 @@ func TestQueueRecoversADroppedResponseOnItsNextPass(t *testing.T) {
 		"the manifest that landed is not put again")
 }
 
+func TestQueueContextCancelDoesNotBurnAttemptsOrFail(t *testing.T) {
+	env := newQueueEnv(t, testUser+":"+testPassword)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Cancel context while the pusher is reading the NodeModelStore so Attempt returns an error with ctx canceled.
+	env.pusher.Reader = interceptor.NewClient(env.cli.(ctrlcli.WithWatch), interceptor.Funcs{
+		Get: func(gctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+			cancel()
+			return gctx.Err()
+		},
+	})
+	_, _, err := env.queue.Enqueue(env.rec)
+	require.NoError(t, err)
+
+	env.queue.RunDue(ctx)
+	rec := env.record(t)
+	assert.Equal(t, StatePending, rec.State, "canceled push must leave record Pending")
+	assert.Zero(t, rec.Attempts, "canceled push must not increment Attempts")
+	assert.True(t, rec.NextAttempt.IsZero(), "canceled push must not set backoff")
+	assert.Empty(t, rec.Reason, "canceled push must not record failure reason")
+	assert.Zero(t, env.changed, "canceled push should not trigger spurious status write")
+}
+
+func TestQueueEnqueueDoesNotWakeOnSaveError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "exports")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	l, err := OpenLedger(filepath.Join(dir, "queue.json"))
+	require.NoError(t, err)
+	q := NewQueue(l, nil, nil)
+
+	require.NoError(t, os.Chmod(dir, 0o500))
+	held, refusal, err := q.Enqueue(pendingRecord(hexOf('a'), "registry.example/x"))
+	require.Error(t, err)
+	assert.False(t, held)
+	assert.Empty(t, refusal)
+	select {
+	case <-q.wake:
+		t.Fatal("Queue.Enqueue must not wake worker when Ledger.Enqueue fails")
+	default:
+	}
+}
+
 func TestQueueRunWakesOnEnqueue(t *testing.T) {
 	env := newQueueEnv(t, testUser+":"+testPassword)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -201,13 +251,12 @@ func TestDisabledQueueHoldsNothing(t *testing.T) {
 	assert.False(t, ok)
 	assert.Equal(t, ReasonRegistryExportDisabled, refusal, "a disabled ledger names its refusal")
 	assert.Nil(t, q.Status())
+	assert.Nil(t, q.PendingDigests())
 	require.NoError(t, q.Run(context.Background()))
 	q.Wake()
 }
 
 func TestQueueNamesWhyAFullLedgerRefusedTheExport(t *testing.T) {
-	// A ledger of pending records alone has nothing to evict, so the queue names the refusal
-	// the ingest echoes to the worker.
 	l := openLedger(t)
 	for i := range MaxRecords {
 		r := pendingRecord(fmt.Sprintf("%064x", i), "registry.example/gpustack/team-a/qwen/decode/"+strconv.Itoa(i))
@@ -224,8 +273,6 @@ func TestQueueNamesWhyAFullLedgerRefusedTheExport(t *testing.T) {
 
 func TestQueueExhaustedBudgetKeepsTheLastReason(t *testing.T) {
 	env := newQueueEnv(t, testUser+":"+testPassword)
-	// Every attempt ends in a retryable failure whose reason is not the registry's: the Secret
-	// read fails without saying the Secret is gone.
 	env.pusher.Reader = interceptor.NewClient(env.cli.(ctrlcli.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
 			if _, ok := obj.(*core.Secret); ok {

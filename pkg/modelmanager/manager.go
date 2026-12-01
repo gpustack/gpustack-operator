@@ -110,6 +110,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	// The registry export queue is the node's second writer of nothing: its records stay in its
 	// ledger and reach the status through the reporter, which stays the object's single writer.
 	exports := m.newExportQueue(cm, reporter)
+	if exports != nil {
+		collector.PendingExports = exports.PendingDigests
+	}
 	reporter.RegistryExports = exports.Status
 
 	cm.GetWebhookServer().Register(modelstore.DownloadsPath, newDownloadsHandler(materializer.Progress))

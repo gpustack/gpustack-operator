@@ -260,6 +260,7 @@ func (e *pipelineEnv) buildNode(t *testing.T, name string, servePeer, exports bo
 		queue := registryexport.NewQueue(ledger, pusher, func() { rep.Trigger("") })
 		queue.Now = node.currentTime
 		node.exports, node.exportLedger = queue, ledger
+		col.PendingExports = queue.PendingDigests
 		rep.RegistryExports = queue.Status
 		exportQueue = queue
 	}
@@ -713,6 +714,7 @@ func (r *pipelineRegistry) serveUpload(w http.ResponseWriter, req *http.Request)
 	defer r.mu.Unlock()
 	switch req.Method {
 	case http.MethodPost:
+		uuid = "upload-" + strconv.Itoa(len(r.uploads)+1)
 		r.uploads[uuid] = nil
 		w.Header().Set("Location", "/v2/"+repoOf(req.URL.Path)+"/blobs/uploads/"+uuid)
 		w.Header().Set("Docker-Upload-UUID", uuid)
@@ -763,12 +765,14 @@ func (r *pipelineRegistry) serveManifest(w http.ResponseWriter, req *http.Reques
 		w.Header().Set("Location", "/v2/"+repoOf(req.URL.Path)+"/manifests/"+digest)
 		w.WriteHeader(http.StatusCreated)
 	case http.MethodHead:
-		if _, ok := r.manifests[ref]; !ok {
+		body, ok := r.manifests[ref]
+		if !ok {
 			registryRefuse(w, http.StatusNotFound, "MANIFEST_UNKNOWN", "manifest unknown to registry")
 			return
 		}
 		w.Header().Set("Docker-Content-Digest", ref)
 		w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(http.StatusOK)
 	default:
 		registryRefuse(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "not a manifest verb")
@@ -902,7 +906,7 @@ func TestTwoNodeForgerStateIngestPeerSyncAuthorizationAndExport(t *testing.T) {
 				Endpoint:            reg.URL,
 				RepositoryPrefix:    "gpustack/{namespace}/{forger}/{role}/{generation}",
 				CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{Name: "push-secret", Key: "password"},
-				CABundleConfigMap:   workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
+				CABundleConfigMap:   &workercore.NodeModelStoreRegistryExportKeyRef{Name: "registry-ca", Key: "ca.crt"},
 			}}}
 		}
 		return spec
@@ -1349,11 +1353,26 @@ func TestTwoNodeForgerStateIngestPeerSyncAuthorizationAndExport(t *testing.T) {
 
 	assert.Equal(t, 2, reg.countRequests("PUT", "/v2/"+exportRepo+"/manifests/"),
 		"each tree's manifest is put exactly once")
-	assert.Equal(t, 1, reg.countRequests("HEAD", "/v2/"+exportRepo+"/manifests/"),
+	assert.Equal(t, 1, reg.countRequests("HEAD", "/v2/"+exportRepo+"/manifests/sha256:"),
 		"the reconciliation asks for the manifest by digest once")
 	assert.Equal(t, 2, reg.manifestCount(), "both images are stored")
 
-	// The status report carries Pushed for both trees.
+	// Verify pushed OCI manifests carry ai.gpustack.namespace annotation.
+	reg.mu.Lock()
+	pushedManifests := make([][]byte, 0, len(reg.manifests))
+	for _, raw := range reg.manifests {
+		pushedManifests = append(pushedManifests, append([]byte(nil), raw...))
+	}
+	reg.mu.Unlock()
+	for _, raw := range pushedManifests {
+		var mfst struct {
+			Annotations map[string]string `json:"annotations"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &mfst))
+		assert.Equal(t, tenantNS, mfst.Annotations[registryexport.AnnotationNamespace])
+	}
+
+	// The status report carries Pushed and Profile for both trees.
 	require.NoError(t, nodeA.reporter.Report(ctx))
 	nmsA := new(workercore.NodeModelStore)
 	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-a"}, nmsA))
@@ -1371,6 +1390,7 @@ func TestTwoNodeForgerStateIngestPeerSyncAuthorizationAndExport(t *testing.T) {
 		assert.Equal(t, wantKind, entry.Kind)
 		assert.Equal(t, workercore.NodeModelStoreRegistryExportStatePushed, entry.State)
 		assert.Equal(t, exportRepo, entry.Repository)
+		assert.Equal(t, exportProfile, entry.Profile)
 		assert.Empty(t, entry.Reason)
 	}
 
