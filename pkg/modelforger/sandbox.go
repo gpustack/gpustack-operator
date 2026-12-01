@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -23,6 +24,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
@@ -37,6 +39,12 @@ const (
 	// StateMountPath is where the forge-state emptyDir is mounted inside ForgeSandbox when
 	// sandbox.stateOutput is enabled.
 	StateMountPath = "/var/run/gpustack/forge/state"
+	// PreviousStateMountPath is where a previous generation's campaign state CSI volume is mounted
+	// read-only inside forge-runner.
+	PreviousStateMountPath = "/var/run/gpustack/forge/previous-state"
+	// StepMountPath is where the forge-step emptyDir is mounted when state-preserving step wrapping
+	// is active.
+	StepMountPath = "/var/run/gpustack/forge/step"
 	// SentinelMountPath is where the staged engine-sentinel Python package is mounted in External mode.
 	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
 	// OperatorSentinelSourceDir is where the unpacked engine-sentinel package lives in the operator image.
@@ -51,8 +59,25 @@ const (
 	// StateVolumeName names the campaign-state emptyDir written by the runner and ingested by the
 	// worker as a forgeState artifact.
 	StateVolumeName = "forge-state"
+	// PreviousStateVolumeName names the read-only CSI volume carrying a prior campaign-state artifact.
+	PreviousStateVolumeName = "forge-previous-state"
+	// StepVolumeName names the emptyDir volume sharing step exit metadata between wrapped initContainers.
+	StepVolumeName = "forge-step"
 	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
 	SentinelVolumeName = "forge-sentinel"
+
+	// StepRunnerExitCodeFile names the file inside StepMountPath recording forge-runner's exit code.
+	StepRunnerExitCodeFile = "runner-exit-code"
+	// StepTerminationPrefix prefixes wrapped initContainer termination messages in /dev/termination-log.
+	StepTerminationPrefix = "gpustack-step-v1:"
+	// StepTerminationSkipped marks a wrapped step skipped because an upstream step failed.
+	StepTerminationSkipped = "skipped"
+	// StepRoleRunner identifies the forge-runner role in step-wrapper invocations.
+	StepRoleRunner = "runner"
+	// StepRoleVerifier identifies the forge-verifier role in step-wrapper invocations.
+	StepRoleVerifier = "verifier"
+	// MaxStepTerminationBytes is Kubelet's 4096-byte cap on /dev/termination-log payloads.
+	MaxStepTerminationBytes = 4096
 
 	// RunnerContainerName names the synthesis initContainer inside ForgeSandbox.
 	RunnerContainerName = "forge-runner"
@@ -81,12 +106,23 @@ const (
 	// SandboxLabelGeneration carries the 1-based forge generation number.
 	SandboxLabelGeneration = "forger.gpustack.ai/generation"
 
+	// EnvForgeInputDir names the injected input directory environment variable on forge-runner.
+	EnvForgeInputDir = "GPUSTACK_FORGE_INPUT_DIR"
+	// EnvForgeOutputDir names the injected output directory environment variable on forge-runner.
+	EnvForgeOutputDir = "GPUSTACK_FORGE_OUTPUT_DIR"
+	// EnvForgeStateDir names the injected state output directory environment variable on forge-runner.
+	EnvForgeStateDir = "GPUSTACK_FORGE_STATE_DIR"
+	// EnvForgePreviousStateDir names the injected previous-state directory environment variable on forge-runner.
+	EnvForgePreviousStateDir = "GPUSTACK_FORGE_PREVIOUS_STATE_DIR"
+
 	sandboxLabelValueName      = "model-deployment-forger"
 	sandboxLabelValueComponent = "forge-sandbox"
 
-	envForgeInputDir          = "GPUSTACK_FORGE_INPUT_DIR"
-	envForgeOutputDir         = "GPUSTACK_FORGE_OUTPUT_DIR"
-	envForgeStateDir          = "GPUSTACK_FORGE_STATE_DIR"
+	envForgeInputDir          = EnvForgeInputDir
+	envForgeOutputDir         = EnvForgeOutputDir
+	envForgeStateDir          = EnvForgeStateDir
+	envForgePreviousStateDir  = EnvForgePreviousStateDir
+	defaultTerminationLogPath = "/dev/termination-log"
 	reservedForgeEnvPrefix    = "GPUSTACK_FORGE_"
 	envEngineSentinelEnable   = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
 	envPythonPath             = "PYTHONPATH"
@@ -99,7 +135,9 @@ var (
 	defaultStateOutputSizeLimitQty = resource.MustParse("256Mi")
 	verifiedSizeLimitQty           = resource.MustParse("16Mi")
 	sentinelSizeLimitQty           = resource.MustParse("16Mi")
+	stepSizeLimitQty               = resource.MustParse("1Mi")
 	safeConfigMapKeyCharRe         = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	externalRunnerStepScript       = buildExternalRunnerStepScript(StepMountPath, defaultTerminationLogPath)
 )
 
 // InputConfigMapSpec holds the inputs used to render a ForgeSandbox input ConfigMap.
@@ -482,18 +520,47 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		},
 	}
 	if stateEnabled {
-		volumes = append(volumes, core.Volume{
-			Name: StateVolumeName,
-			VolumeSource: core.VolumeSource{
-				EmptyDir: &core.EmptyDirVolumeSource{
-					SizeLimit: &stateLimit,
+		volumes = append(volumes,
+			core.Volume{
+				Name: StateVolumeName,
+				VolumeSource: core.VolumeSource{
+					EmptyDir: &core.EmptyDirVolumeSource{
+						SizeLimit: &stateLimit,
+					},
 				},
 			},
-		})
+			core.Volume{
+				Name: StepVolumeName,
+				VolumeSource: core.VolumeSource{
+					EmptyDir: &core.EmptyDirVolumeSource{
+						SizeLimit: ptr.To(stepSizeLimitQty.DeepCopy()),
+					},
+				},
+			},
+		)
 	}
 
 	var initContainers []core.Container
 	if runnerMode == workercore.ModelDeploymentForgerRunnerModeMock {
+		mockRunnerArgs := []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath}
+		mockVerifierArgs := append([]string{"model-forger", "verify"}, verifierArgs(reportPath, spec.Thresholds)...)
+		if stateEnabled {
+			mockRunnerArgs = append([]string{
+				"model-forger", "run-step",
+				"--role", StepRoleRunner,
+				"--step-dir", StepMountPath,
+				"--",
+				"gpustack-operator",
+			}, mockRunnerArgs...)
+			mockVerifierArgs = append([]string{
+				"model-forger", "run-step",
+				"--role", StepRoleVerifier,
+				"--step-dir", StepMountPath,
+				"--skip-if-runner-failed",
+				"--",
+				"gpustack-operator",
+			}, mockVerifierArgs...)
+		}
 		mockRunner := core.Container{
 			Name: RunnerContainerName,
 			// FallbackToLogsOnError keeps a reason in the termination message even when the
@@ -501,7 +568,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 			Image:                    operatorImage,
 			Command:                  []string{"gpustack-operator"},
-			Args:                     []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath},
+			Args:                     mockRunnerArgs,
 			Env:                      stateDirEnvVars(stateOutput),
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          restrictedContainerSecurityContext(),
@@ -510,17 +577,14 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		initContainers = []core.Container{
 			mockRunner,
 			{
-				Name:            VerifierContainerName,
-				Image:           operatorImage,
-				Command:         []string{"gpustack-operator"},
-				Args:            append([]string{"model-forger", "verify"}, verifierArgs(reportPath, spec.Thresholds)...),
-				Resources:       *gpuResources.DeepCopy(),
-				SecurityContext: restrictedContainerSecurityContext(),
-				VolumeMounts: []core.VolumeMount{
-					{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
-					{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
-					{Name: VerifiedVolumeName, MountPath: VerifiedMountPath},
-				},
+				Name:                     VerifierContainerName,
+				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+				Image:                    operatorImage,
+				Command:                  []string{"gpustack-operator"},
+				Args:                     mockVerifierArgs,
+				Resources:                *gpuResources.DeepCopy(),
+				SecurityContext:          restrictedContainerSecurityContext(),
+				VolumeMounts:             verifierVolumeMounts(stateEnabled, false),
 			},
 		}
 	} else {
@@ -545,17 +609,40 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			SecurityContext:          restrictedContainerSecurityContext(),
 			VolumeMounts:             runnerVolumeMounts(stateEnabled),
 		}
-		if len(runner.Command) > 0 {
-			runnerContainer.Command = slices.Clone(runner.Command)
-		}
-		if len(runner.Args) > 0 {
-			runnerContainer.Args = slices.Clone(runner.Args)
+		if stateEnabled {
+			runnerContainer.Command = []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}
+			if n := len(runner.Command) + len(runner.Args); n > 0 {
+				mergedArgs := make([]string, 0, n)
+				mergedArgs = append(mergedArgs, runner.Command...)
+				mergedArgs = append(mergedArgs, runner.Args...)
+				runnerContainer.Args = mergedArgs
+			}
+		} else {
+			if len(runner.Command) > 0 {
+				runnerContainer.Command = slices.Clone(runner.Command)
+			}
+			if len(runner.Args) > 0 {
+				runnerContainer.Args = slices.Clone(runner.Args)
+			}
 		}
 		if len(runner.EnvFrom) > 0 {
 			runnerContainer.EnvFrom = make([]core.EnvFromSource, len(runner.EnvFrom))
 			for i := range runner.EnvFrom {
 				runner.EnvFrom[i].DeepCopyInto(&runnerContainer.EnvFrom[i])
 			}
+		}
+
+		extVerifierCommand := []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}
+		extVerifierArgs := verifierArgs(reportPath, spec.Thresholds)
+		if stateEnabled {
+			extVerifierCommand = []string{"python3", "-m", "gpustack_engine_sentinel.forge_step"}
+			extVerifierArgs = append([]string{
+				"--role", StepRoleVerifier,
+				"--step-dir", StepMountPath,
+				"--skip-if-runner-failed",
+				"--",
+				"python3", "-m", "gpustack_engine_sentinel.forge_verifier",
+			}, extVerifierArgs...)
 		}
 
 		initContainers = []core.Container{
@@ -570,10 +657,11 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 			},
 			{
-				Name:    VerifierContainerName,
-				Image:   strings.TrimSpace(spec.EngineImage),
-				Command: []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"},
-				Args:    verifierArgs(reportPath, spec.Thresholds),
+				Name:                     VerifierContainerName,
+				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+				Image:                    strings.TrimSpace(spec.EngineImage),
+				Command:                  extVerifierCommand,
+				Args:                     extVerifierArgs,
 				Env: []core.EnvVar{
 					{Name: envPythonPath, Value: SentinelMountPath},
 					{Name: envEngineSentinelEnable, Value: "0"},
@@ -585,12 +673,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 				Resources:       *gpuResources.DeepCopy(),
 				SecurityContext: restrictedContainerSecurityContext(),
-				VolumeMounts: []core.VolumeMount{
-					{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
-					{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
-					{Name: VerifiedVolumeName, MountPath: VerifiedMountPath},
-					{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true},
-				},
+				VolumeMounts:    verifierVolumeMounts(stateEnabled, true),
 			},
 		}
 	}
@@ -633,7 +716,7 @@ func buildSandboxRunnerEnv(
 	userEnv []workercore.ModelDeploymentForgerSandboxEnvVar,
 	stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput,
 ) []core.EnvVar {
-	env := make([]core.EnvVar, 0, 3+len(userEnv))
+	env := make([]core.EnvVar, 0, 4+len(userEnv))
 	env = append(env,
 		core.EnvVar{Name: envForgeInputDir, Value: InputMountPath},
 		core.EnvVar{Name: envForgeOutputDir, Value: OutputMountPath},
@@ -667,31 +750,246 @@ func buildSandboxRunnerEnv(
 }
 
 // runnerVolumeMounts mounts the input ConfigMap read-only and the output emptyDir writable on
-// the runner container. The state emptyDir joins them writable only when the sandbox enables it:
-// the verifier, stage, and hold containers never mount it.
+// the runner container. When stateOutput is enabled, both the campaign-state emptyDir and the
+// step-coordination emptyDir are mounted writable on forge-runner.
 func runnerVolumeMounts(stateEnabled bool) []core.VolumeMount {
 	mounts := []core.VolumeMount{
 		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		{Name: OutputVolumeName, MountPath: OutputMountPath},
 	}
 	if stateEnabled {
-		mounts = append(mounts, core.VolumeMount{Name: StateVolumeName, MountPath: StateMountPath})
+		mounts = append(mounts,
+			core.VolumeMount{Name: StateVolumeName, MountPath: StateMountPath},
+			core.VolumeMount{Name: StepVolumeName, MountPath: StepMountPath},
+		)
 	}
 	return mounts
 }
 
-// stateDirEnvVars renders the operator-injected GPUSTACK_FORGE_STATE_DIR for the runner container.
-// A present stateOutput always yields the variable, empty when disabled, so the explicit value
-// shadows any envFrom key of the same name. An absent stateOutput yields nothing.
-func stateDirEnvVars(stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput) []core.EnvVar {
-	if stateOutput == nil {
-		return nil
+// verifierVolumeMounts mounts input and output read-only, verified writable, sentinel read-only
+// in External mode, and forge-step read-only when state-preserving step wrapping is enabled.
+func verifierVolumeMounts(stateEnabled, mountSentinel bool) []core.VolumeMount {
+	mounts := []core.VolumeMount{
+		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
+		{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
+		{Name: VerifiedVolumeName, MountPath: VerifiedMountPath},
 	}
+	if mountSentinel {
+		mounts = append(mounts, core.VolumeMount{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true})
+	}
+	if stateEnabled {
+		mounts = append(mounts, core.VolumeMount{Name: StepVolumeName, MountPath: StepMountPath, ReadOnly: true})
+	}
+	return mounts
+}
+
+// stateDirEnvVars renders the operator-injected GPUSTACK_FORGE_STATE_DIR and
+// GPUSTACK_FORGE_PREVIOUS_STATE_DIR variables for forge-runner. Both are always injected (empty
+// when unmounted) so explicit Env entries shadow any envFrom key of the same name.
+func stateDirEnvVars(stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput) []core.EnvVar {
 	stateDir := ""
-	if stateOutput.Enabled {
+	if stateOutput != nil && stateOutput.Enabled {
 		stateDir = StateMountPath
 	}
-	return []core.EnvVar{{Name: envForgeStateDir, Value: stateDir}}
+	return []core.EnvVar{
+		{Name: EnvForgeStateDir, Value: stateDir},
+		{Name: EnvForgePreviousStateDir, Value: ""},
+	}
+}
+
+// StepTermination is the logical outcome of a ForgeSandbox init container, whether wrapped by
+// the state-preserving step runner or executed directly.
+type StepTermination = modelstore.StepTermination
+
+// ParseStepTermination extracts the logical exit code, skip flag, and concise last-line diagnostic
+// from a container's Terminated state.
+func ParseStepTermination(state *core.ContainerStateTerminated) StepTermination {
+	return modelstore.ParseStepTermination(state)
+}
+
+// LastNonEmptyLine returns the trimmed last non-empty line of message, normalizing CRLF and CR
+// line breaks so single-line messages and multi-line tracebacks both yield a concise diagnostic.
+func LastNonEmptyLine(message string) string {
+	return modelstore.LastNonEmptyLine(message)
+}
+
+// FormatStepSkipped formats the termination-log payload written when a wrapped step is skipped.
+func FormatStepSkipped() string {
+	return StepTerminationPrefix + StepTerminationSkipped + "\n"
+}
+
+// FormatStepTermination formats the gpustack-step-v1 termination-log payload capped at
+// MaxStepTerminationBytes (4096 bytes).
+func FormatStepTermination(exitCode int32, message string) string {
+	header := StepTerminationPrefix + strconv.FormatInt(int64(exitCode), 10) + "\n"
+	trimmed := strings.TrimRight(message, "\r\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return header
+	}
+	budget := MaxStepTerminationBytes - len(header)
+	if budget <= 0 {
+		return header[:MaxStepTerminationBytes]
+	}
+	if len(trimmed) <= budget {
+		if len(trimmed)+1 <= budget {
+			return header + trimmed + "\n"
+		}
+		return header + trimmed
+	}
+	lastLine := LastNonEmptyLine(trimmed)
+	if len(lastLine) > budget {
+		return header + truncateUTF8Prefix(lastLine, budget)
+	}
+	return header + truncateUTF8Suffix(trimmed, budget)
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for back := 0; back < 3 && cut > 0 && !utf8.ValidString(s[:cut]); back++ {
+		cut--
+	}
+	return s[:cut]
+}
+
+func truncateUTF8Suffix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for fwd := 0; fwd < 3 && start < len(s) && !utf8.RuneStart(s[start]); fwd++ {
+		start++
+	}
+	return s[start:]
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildExternalRunnerStepScript(stepDir, termLogPath string) string {
+	return fmt.Sprintf(`set +e
+step_dir=%s
+term_log=%s
+fifo="$step_dir/.out.fifo"
+last_file="$step_dir/.last-line"
+rm -f "$fifo" "$last_file" 2>/dev/null || true
+: > "$term_log" 2>/dev/null || true
+last_line=''
+have_awk=0
+if command -v awk >/dev/null 2>&1 && LC_ALL=C awk 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1; then
+  have_awk=1
+fi
+if [ "$#" -eq 0 ]; then
+  rc=2
+  last_line='sandbox.runner.command is required when stateOutput is enabled'
+  printf '%%s\n' "$last_line" >&2
+elif [ "$have_awk" -eq 1 ] && command -v mkfifo >/dev/null 2>&1 && mkfifo "$fifo" 2>/dev/null; then
+  LC_ALL=C awk -v last_file="$last_file" '
+    {
+      print $0
+      fflush()
+      line = $0
+      gsub(/\r/, "\n", line)
+      n = split(line, parts, "\n")
+      for (i = 1; i <= n; i++) {
+        s = parts[i]
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        if (s != "") {
+          last = substr(s, 1, 4000)
+        }
+      }
+    }
+    END {
+      if (last != "") {
+        printf "%%s", last > last_file
+      }
+    }
+  ' < "$fifo" &
+  awk_pid=$!
+  "$@" > "$fifo" 2>&1
+  rc=$?
+  wait "$awk_pid" 2>/dev/null || true
+  if [ -f "$last_file" ]; then
+    last_line=$(cat "$last_file" 2>/dev/null || true)
+  fi
+  rm -f "$fifo" "$last_file" 2>/dev/null || true
+else
+  rm -f "$fifo" "$last_file" 2>/dev/null || true
+  "$@"
+  rc=$?
+fi
+printf '%%s\n' "$rc" > "$step_dir/%s"
+msg=''
+if [ -s "$term_log" ]; then
+  if [ "$have_awk" -eq 1 ]; then
+    msg=$(LC_ALL=C awk '
+      {
+        lines[NR] = $0
+        s = $0
+        gsub(/\r/, "", s)
+        sub(/^[ \t]+/, "", s)
+        sub(/[ \t]+$/, "", s)
+        if (s != "") {
+          nonempty = NR
+        }
+      }
+      END {
+        if (nonempty > 0) {
+          for (i = 1; i <= nonempty; i++) {
+            if (i > 1) printf "\n"
+            printf "%%s", lines[i]
+          }
+        }
+      }
+    ' "$term_log" 2>/dev/null || true)
+  else
+    msg=$(cat "$term_log" 2>/dev/null || true)
+  fi
+fi
+if [ -z "$msg" ] && [ "$rc" -ne 0 ]; then
+  msg="$last_line"
+fi
+hdr="%s$rc"
+if [ -n "$msg" ]; then
+  if [ "$have_awk" -eq 1 ]; then
+    budget=$((%d - ${#hdr} - 1))
+    msg=$(printf '%%s' "$msg" | LC_ALL=C awk -v budget="$budget" '
+      {
+        if (NR > 1) buf = buf "\n" $0
+        else buf = $0
+        line = $0
+        gsub(/\r/, "\n", line)
+        n = split(line, parts, "\n")
+        for (i = 1; i <= n; i++) {
+          s = parts[i]
+          sub(/^[ \t]+/, "", s)
+          sub(/[ \t]+$/, "", s)
+          if (s != "") last = s
+        }
+      }
+      END {
+        if (length(buf) <= budget) {
+          printf "%%s", buf
+        } else if (length(last) > budget) {
+          printf "%%s", substr(last, 1, budget)
+        } else {
+          printf "%%s", substr(buf, length(buf) - budget + 1)
+        }
+      }
+    ' 2>/dev/null || printf '%%.4000s' "$msg")
+    printf '%%s\n%%s' "$hdr" "$msg" > "$term_log"
+  else
+    printf '%%s\n%%.4000s' "$hdr" "$msg" > "$term_log"
+  fi
+else
+  printf '%%s\n' "$hdr" > "$term_log"
+fi
+exit 0
+`, shellSingleQuote(stepDir), shellSingleQuote(termLogPath), StepRunnerExitCodeFile, StepTerminationPrefix, MaxStepTerminationBytes)
 }
 
 func mergeImagePullSecrets(

@@ -11,9 +11,12 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -42,6 +45,7 @@ func NewCommand() *cobra.Command {
 		NewForgeMockCommand(),
 		NewForgeVerifyCommand(),
 		NewForgeHoldCommand(),
+		NewForgeRunStepCommand(),
 	)
 	return c
 }
@@ -512,7 +516,14 @@ func NewForgeVerifyCommand() *cobra.Command {
 			if c.Flags().Changed("rtol") {
 				opts.Rtol = &rtol
 			}
-			_, err := RunForgeVerify(opts)
+			report, err := RunForgeVerify(opts)
+			if err != nil && report != nil {
+				for _, entry := range report.Entries {
+					if !entry.Passed && entry.Reason != "" && !strings.Contains(err.Error(), entry.Reason) {
+						return fmt.Errorf("%w: %s (%s)", err, entry.LocalKernelKey, entry.Reason)
+					}
+				}
+			}
 			return err
 		},
 	}
@@ -1026,6 +1037,258 @@ func RunForgeHold(ctx context.Context, maxDuration time.Duration) error {
 		return nil
 	case <-timer.C:
 		return nil
+	}
+}
+
+const (
+	maxCapturedStepLineBytes = 4096
+	maxRawTerminationLogRead = 64 << 10
+)
+
+// ForgeRunStepOptions configures gpustack-operator model-forger run-step execution.
+type ForgeRunStepOptions struct {
+	Role               string
+	StepDir            string
+	TerminationLogPath string
+	SkipIfRunnerFailed bool
+	Command            []string
+	Stdout             io.Writer
+	Stderr             io.Writer
+}
+
+// NewForgeRunStepCommand returns the cobra command that wraps a ForgeSandbox init container step,
+// recording its logical exit code and diagnostic message in /dev/termination-log while exiting 0
+// so Kubelet preserves emptyDir volumes until forge-hold terminates.
+func NewForgeRunStepCommand() *cobra.Command {
+	opts := ForgeRunStepOptions{
+		StepDir:            StepMountPath,
+		TerminationLogPath: defaultTerminationLogPath,
+	}
+	cmd := &cobra.Command{
+		Use:   "run-step [flags] -- <command> [args...]",
+		Short: "executes a ForgeSandbox step and records its gpustack-step-v1 outcome while exiting 0.",
+		RunE: func(c *cobra.Command, args []string) error {
+			runOpts := opts
+			runOpts.Command = args
+			runOpts.Stdout = c.OutOrStdout()
+			runOpts.Stderr = c.ErrOrStderr()
+			return RunForgeStep(c.Context(), runOpts)
+		},
+	}
+	cmd.Flags().StringVar(&opts.Role, "role", opts.Role,
+		"Step role inside ForgeSandbox (runner or verifier).")
+	cmd.Flags().StringVar(&opts.StepDir, "step-dir", opts.StepDir,
+		"Directory holding shared step exit metadata.")
+	cmd.Flags().StringVar(&opts.TerminationLogPath, "termination-log", opts.TerminationLogPath,
+		"Path to the container termination log file.")
+	cmd.Flags().BoolVar(&opts.SkipIfRunnerFailed, "skip-if-runner-failed", opts.SkipIfRunnerFailed,
+		"Skip execution and record gpustack-step-v1:skipped when runner-exit-code is non-zero or missing.")
+	return cmd
+}
+
+// RunForgeStep executes opts.Command, streaming stdout and stderr live while capturing the last
+// non-empty line, writes runner-exit-code when Role is runner, encodes gpustack-step-v1:<exitCode>
+// into TerminationLogPath, and returns nil so Kubelet starts subsequent containers.
+func RunForgeStep(ctx context.Context, opts ForgeRunStepOptions) error {
+	role := strings.TrimSpace(opts.Role)
+	if role != StepRoleRunner && role != StepRoleVerifier {
+		return fmt.Errorf("invalid --role %q: want %q or %q", opts.Role, StepRoleRunner, StepRoleVerifier)
+	}
+	stepDir := strings.TrimSpace(opts.StepDir)
+	if stepDir == "" {
+		return errors.New("step-dir must not be empty")
+	}
+	termLogPath := strings.TrimSpace(opts.TerminationLogPath)
+	if termLogPath == "" {
+		return errors.New("termination-log must not be empty")
+	}
+	if len(opts.Command) == 0 || strings.TrimSpace(opts.Command[0]) == "" {
+		return errors.New("step command must not be empty")
+	}
+
+	if opts.SkipIfRunnerFailed {
+		if !runnerExitedZero(stepDir) {
+			return writeStepTerminationFile(termLogPath, FormatStepSkipped())
+		}
+	}
+
+	stdout := opts.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
+	// Clear any prior bytes in the termination log so we read only what the child writes.
+	_ = os.Truncate(termLogPath, 0)
+
+	tracker := &sharedLastLineTracker{}
+	outWriter := newStepStreamWriter(stdout, tracker)
+	errWriter := newStepStreamWriter(stderr, tracker)
+
+	// #nosec G204 -- run-step intentionally executes the configured ForgeSandbox child command.
+	child := exec.CommandContext(ctx, opts.Command[0], opts.Command[1:]...)
+	child.Stdout = outWriter
+	child.Stderr = errWriter
+
+	runErr := child.Run()
+	outWriter.Flush()
+	errWriter.Flush()
+
+	exitCode := int32(0)
+	var execStartDiag string
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			code := exitErr.ExitCode()
+			if code < 0 {
+				if ws, ok := exitErr.Sys().(unix.WaitStatus); ok && ws.Signaled() {
+					code = 128 + int(ws.Signal())
+				} else {
+					code = 1
+				}
+			}
+			exitCode = int32(code)
+		} else {
+			exitCode = 127
+			execStartDiag = runErr.Error()
+			_, _ = fmt.Fprintln(stderr, execStartDiag)
+		}
+	}
+
+	if role == StepRoleRunner {
+		if err := os.MkdirAll(stepDir, 0o750); err != nil {
+			return fmt.Errorf("create step-dir %q: %w", stepDir, err)
+		}
+		codePath := filepath.Join(stepDir, StepRunnerExitCodeFile)
+		if err := writeFileAtomic(codePath, []byte(strconv.FormatInt(int64(exitCode), 10)+"\n"), 0o600); err != nil {
+			return fmt.Errorf("write %s: %w", codePath, err)
+		}
+	}
+
+	msg := readChildTerminationMessage(termLogPath)
+	if msg == "" && exitCode != 0 {
+		msg = tracker.LastLine()
+		if msg == "" {
+			msg = execStartDiag
+		}
+	}
+
+	return writeStepTerminationFile(termLogPath, FormatStepTermination(exitCode, msg))
+}
+
+func runnerExitedZero(stepDir string) bool {
+	codePath := filepath.Join(stepDir, StepRunnerExitCodeFile)
+	// #nosec G304 -- stepDir is an operator-controlled ForgeSandbox mount path.
+	raw, err := os.ReadFile(codePath)
+	if err != nil {
+		return false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	return err == nil && code == 0
+}
+
+func readChildTerminationMessage(termLogPath string) string {
+	// #nosec G304 -- termLogPath is the container termination log path.
+	f, err := os.Open(termLogPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxRawTerminationLogRead))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	trimmed := strings.TrimRight(string(raw), "\r\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return ""
+	}
+	return trimmed
+}
+
+func writeStepTerminationFile(termLogPath, payload string) error {
+	dir := filepath.Dir(termLogPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("create termination-log parent directory %q: %w", dir, err)
+		}
+	}
+	// Write in-place rather than rename because /dev/termination-log is a Kubelet bind-mounted file.
+	// #nosec G302,G304 -- /dev/termination-log is container-local and read by Kubelet.
+	f, err := os.OpenFile(termLogPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("open termination-log %q: %w", termLogPath, err)
+	}
+	_, writeErr := f.WriteString(payload)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("write termination-log %q: %w", termLogPath, writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close termination-log %q: %w", termLogPath, closeErr)
+	}
+	return nil
+}
+
+type sharedLastLineTracker struct {
+	mu   sync.Mutex
+	last string
+}
+
+func (t *sharedLastLineTracker) Record(line string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return
+	}
+	t.mu.Lock()
+	t.last = trimmed
+	t.mu.Unlock()
+}
+
+func (t *sharedLastLineTracker) LastLine() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.last
+}
+
+type stepStreamWriter struct {
+	dst     io.Writer
+	tracker *sharedLastLineTracker
+	buf     []byte
+}
+
+func newStepStreamWriter(dst io.Writer, tracker *sharedLastLineTracker) *stepStreamWriter {
+	return &stepStreamWriter{
+		dst:     dst,
+		tracker: tracker,
+		buf:     make([]byte, 0, 256),
+	}
+}
+
+func (w *stepStreamWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	for _, b := range p[:n] {
+		if b == '\n' || b == '\r' {
+			if len(w.buf) > 0 {
+				w.tracker.Record(string(w.buf))
+				w.buf = w.buf[:0]
+			}
+			continue
+		}
+		if len(w.buf) < maxCapturedStepLineBytes {
+			w.buf = append(w.buf, b)
+		}
+	}
+	return n, err
+}
+
+func (w *stepStreamWriter) Flush() {
+	if len(w.buf) > 0 {
+		w.tracker.Record(string(w.buf))
+		w.buf = w.buf[:0]
 	}
 }
 
