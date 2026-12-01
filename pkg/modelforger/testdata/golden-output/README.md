@@ -1,16 +1,16 @@
-# forgevo output fixture
+# runner output fixture
 
 One golden ForgeSandbox output tree, held as data for tests. Nothing in production code reads
-this directory; `pkg/modelforger/forgevo_output_fixture_test.go` validates it with
+this directory; `pkg/modelforger/golden_output_fixture_test.go` validates it with
 `ValidateDispatchManifest`, `ValidateSolution`, and `ValidateTrace`, and
 `pkg/modelmanager/ingest/ingest_test.go` runs the ingest acceptance rules (`walkForgeOutput`,
 `preScanForgeOutput`, the file and byte bounds, and the passing-report requirement) over it.
 
 ## Provenance
 
-This tree is **synthetic; produced by no forgevo release**. The forgevo repository has no release
-yet, so the fixture was written by hand to the shape its validators demand. When forgevo
-publishes a release, the forgevo repository refreshes this fixture from a real run and opens the
+This tree is **synthetic; produced by no runner release**. The runner project has no release
+yet, so the fixture was written by hand to the shape its validators demand. When a runner
+publishes a release, the runner project refreshes this fixture from a real run and opens the
 pull request that updates it; this synthetic tree is then replaced by that output.
 
 ## Schema versions
@@ -41,7 +41,7 @@ The tree is deterministic; this script rewrites it byte for byte (run it from th
 root):
 
 ```sh
-bash pkg/modelforger/testdata/forgevo-output/generate.sh
+bash pkg/modelforger/testdata/golden-output/generate.sh
 ```
 
 `generate.sh` (beside this README) is that script: it derives the LocalKernelKey signature hash

@@ -1,4 +1,4 @@
-# Spec: ModelDeploymentForger: the forgevo runner contract, sandbox outputs, and registry export
+# Spec: ModelDeploymentForger: the runner contract, sandbox outputs, and registry export
 
 Status: Shipped
 Type: Feature
@@ -7,8 +7,9 @@ Type: Feature
 
 ## Summary
 
-Adopt forgevo (the `gpustack/forgevo` project) as the External `ForgeSandbox` runner and close the
-gaps that the closed loop leaves for a real runner. In phase 1 the operator pins the runner
+Define the contract of the External `ForgeSandbox` runner and close the
+gaps that the closed loop leaves for a real one. No runner release exists yet, so the guide names a
+placeholder and the contract, not a product, is what the operator relies on. In phase 1 the operator pins the runner
 contract in its guides and tests, gives runner exit codes distinct meanings (no kernel, bad
 setup, vendor mismatch), carries the runner's reason into the generation status, fills
 `ForgeRequest.perKernelTimeoutSeconds` and trims the requested keys to fit the Pod deadline, and
@@ -25,8 +26,9 @@ PVC-backed sandbox state, bucket dispatch in the kernel loader, and `CAP_PERFMON
 
 ### Goals
 
-1. **G1 · A real runner in the guide.** The user guide names a forgevo image, command, and
-   credential shape that the forgevo project defines, and admission accepts the example.
+1. **G1 · A runner contract in the guide.** The user guide names a placeholder runner image,
+   command, and settings shape, states the one entry the operator's own parameters take, and
+   admission accepts the example.
 2. **G2 · Bounded kernels.** The operator tells the runner how long one kernel may take and asks
    for only as many kernels as the Pod deadline can hold.
 3. **G3 · Honest generation outcomes.** A generation that produced no kernel, a runner that is
@@ -64,14 +66,14 @@ variant of the kernel artifact, so the kernel artifact's schema and lifecycle st
 
 #### Story 1
 
-As a platform engineer, I want to publish a forgevo image per vendor and allow its prefix, so
+As a platform engineer, I want to publish a runner image per vendor and allow its prefix, so
 that inference operators can select it with one field.
 
 #### Story 2
 
 As an inference operator, I want the guide's example to work as written and a failed generation
 to tell me whether the runner produced nothing, was misconfigured, or crashed, so that I can
-act without reading forgevo's source.
+act without reading the runner's source.
 
 #### Story 3
 
@@ -88,9 +90,12 @@ whether or not the kernel passed, so that the search improves across generations
 #### F1. Runner contract in the guides, in admission, and in the generation outcome (phase 1)
 
 - `docs/modules/model-deployment/forger.md` replaces the `loopwright-forger` example with the
-  forgevo shape defined by the forgevo spec: `image: <a concrete forgevo image>`,
-  `command: [forgevo]`, `args: [forge]`, `env: LOOPWRIGHT_MODEL`, `LOOPWRIGHT_PROVIDER_TOKEN`
-  from a `secretKeyRef`, `FORGEVO_LLM_BASE_URL`. The guide states the runner contract: the
+  placeholder runner: `image: <a placeholder runner image>`, `command: [<runner>]`,
+  `args: [forge]`, and the runner's own settings through `env` and `envFrom` (a model name, a
+  provider token from a `secretKeyRef`, a provider URL). No runner release exists, so nothing in
+  the guide describes a real product, and the operator's own parameters enter the runner through
+  one entry only: the injected `GPUSTACK_FORGE_*` variables and the input directory. The guide
+  states the runner contract: the
   operator-injected `GPUSTACK_FORGE_INPUT_DIR` and `GPUSTACK_FORGE_OUTPUT_DIR`, the reserved
   `GPUSTACK_FORGE_` prefix, the input files, the output files, the exit codes (`0` at least one
   kernel emitted and every emitted entry passed the runner's own check, `1` no kernel passed,
@@ -110,7 +115,7 @@ whether or not the kernel passed, so that the search improves across generations
   changes; any other non-zero exit records `RunnerFailed` as today and the next pass retries
   after the probe cooldown. The condition carries the message.
 - The `forger-allowed-runner-image-prefixes` setting documentation
-  ([settings.md](../docs/reference/settings.md)) gains the forgevo registry prefix as its example.
+  ([settings.md](../docs/reference/settings.md)) gains the placeholder runner's registry prefix as its example.
 - This spec is listed in the Model Deployment Specs section of
   [docs/README.md](../docs/README.md).
 - Acceptance: a test in the webhook package (which may import the controllers; the reverse is
@@ -140,24 +145,24 @@ whether or not the kernel passed, so that the search improves across generations
 
 - `case-38.sh` Leg B never builds an image: it runs only when `E2E_C38_RUNNER_IMAGE` is set and
   records a SKIP otherwise ([case-38.sh](../.agents/skills/gpustack-operator-e2e/cases/case-38.sh)).
-  This spec keeps that switch and adds the inputs a forgevo image needs: `E2E_C38_RUNNER_COMMAND`
-  (default `[forgevo]`), `E2E_C38_RUNNER_ARGS` (default `[forge]`), `E2E_C38_RUNNER_MODEL`,
+  This spec keeps that switch and adds the inputs an external runner needs: `E2E_C38_RUNNER_COMMAND`
+  (default `[forge-runner]`, a placeholder), `E2E_C38_RUNNER_ARGS` (default `[forge]`), `E2E_C38_RUNNER_MODEL`,
   `E2E_C38_RUNNER_LLM_BASE_URL`, and `E2E_C38_RUNNER_TOKEN_SECRET`. If the image is set but the
   token Secret or the model is missing, Leg B records SKIP, not FAIL. The case header names the
-  forgevo image as the expected external runner and the new inputs in `E2E_C38_` form. While the
+  runner image input as the expected external runner and the new inputs in `E2E_C38_` form. While the
   sandbox Pod runs, the case captures the input ConfigMap before any cleanup and asserts
   `perKernelTimeoutSeconds` and the number of `targetKernelKeys`; it asserts exactly the
   operator-injected `GPUSTACK_FORGE_*` variables on the runner container.
-- A checked-in fixture `pkg/modelforger/testdata/forgevo-output/` holds one output tree. Until
-  forgevo publishes a release the tree is synthetic, written to the shape the validators demand,
-  and its README says so; the forgevo repository replaces it with a real run's output and a README
-  that records the forgevo commit, the vendor image, and the command. A test in [pkg/modelforger](../pkg/modelforger/schema.go) validates it with
+- A checked-in fixture `pkg/modelforger/testdata/golden-output/` holds one output tree. Until
+  a runner publishes a release the tree is synthetic, written to the shape the validators demand,
+  and its README says so; the runner project replaces it with a real run's output and a README
+  that records the runner commit, the vendor image, and the command. A test in [pkg/modelforger](../pkg/modelforger/schema.go) validates it with
   `ValidateDispatchManifest`, `ValidateSolution`, and `ValidateTrace`; a test in
   [pkg/modelmanager/ingest](../pkg/modelmanager/ingest/ingest.go) runs the ingest acceptance
   rules (`walkForgeOutput`, `preScanForgeOutput`, file and byte bounds) on the same tree. The
-  forgevo repository refreshes the fixture and opens the operator pull request that updates it.
-- Acceptance: both fixture tests pass; `make lint agents-shell` passes; Leg B passes with the
-  forgevo CUDA image and inputs on a GPU runner and skips otherwise.
+  runner project refreshes the fixture and opens the operator pull request that updates it.
+- Acceptance: both fixture tests pass; `make lint agents-shell` passes; Leg B passes with a
+  real runner's CUDA image and inputs on a GPU runner and skips otherwise.
 
 #### F4. The campaign state as a sibling artifact kind (phase 2)
 
@@ -214,8 +219,8 @@ state is a second, independent output with its own object kind.
   counted against the node's pin ceiling ([node_model_store_pins.go](../pkg/worker/controllers/worker/node_model_store_pins.go));
   a generation's state artifact is pruned with that generation's kernel artifact unless
   referenced. Kernel retention counts only kernel artifacts.
-- Phase 2 may land before forgevo writes a state output; it is inert until then. The Loopwright
-  campaign snapshot export and import that forgevo needs are specified in the Loopwright spec.
+- Phase 2 may land before a runner writes a state output; it is inert until then. The Loopwright
+  campaign snapshot export and import that a runner needs are specified in the Loopwright spec.
 - Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync
   of the state artifact to node-b, the authorizer's kind matrix, and the mount attributes; the
   mount decision over the node pool is a reconciler test; a
@@ -387,8 +392,8 @@ pkg/worker/webhooks/worker/model_deployment_forger_docs_test.go  # F1 reads the 
 pkg/worker/controllers/worker/model_deployment_forger_phases.go  # F1 exit-code outcomes, F2 timeout and trimming, F4 state ingest
 pkg/worker/controllers/worker/model_deployment_forger_test.go
 pkg/modelforger/sandbox.go                                   # F1 termination message policy; F4 state volume
-pkg/modelforger/testdata/forgevo-output/                     # F3 golden fixture (+ README with provenance)
-pkg/modelforger/forgevo_output_fixture_test.go               # F3 schema validation
+pkg/modelforger/testdata/golden-output/                      # F3 golden fixture (+ README with provenance)
+pkg/modelforger/golden_output_fixture_test.go                # F3 schema validation
 pkg/modelmanager/ingest/ingest_test.go                       # F3 ingest acceptance of the fixture; F4 kind; F5 export queueing
 .agents/skills/gpustack-operator-e2e/cases/case-38.sh        # F3 Leg B inputs and captures; T11 Leg A Part 2 extension
 api/worker/v1alpha1/model_deployment_forger_state_artifact.go                  # F4 new CRD
@@ -435,15 +440,15 @@ func effectiveForgeKeys(keys []string, maxPerGeneration, deadlineSeconds int32) 
 
 ### Implementation Plan
 
-Phase 1 is T1 to T4 and is independent of the Loopwright and forgevo work. Phase 2 is T5 to
-T11 and may land before forgevo writes a state output; it is inert until then. T1, T2, and
+Phase 1 is T1 to T4 and is independent of the Loopwright and runner work. Phase 2 is T5 to
+T11 and may land before a runner writes a state output; it is inert until then. T1, T2, and
 T5 have disjoint `Owns:` and start together. T3 shares two files with T2, and T6 shares the
 generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
 
 - [x] **T1 · Runner contract in the guide, checked by a docs-example test**
       Blocked by: None
       Owns: `docs/modules/model-deployment/forger.md`, `docs/reference/settings.md`, `docs/README.md`, `pkg/worker/webhooks/worker/model_deployment_forger_docs_test.go`
-      Acceptance: the guide shows the forgevo image, command, credential shape, the operator-injected variables, the reserved prefix, the exit-code table, the termination-log rule, the fingerprint rule, and the Pod assumptions; the settings page shows the forgevo registry prefix; this spec is in the Model Deployment Specs list; a test in the webhook package extracts the guide's `kind: ModelDeploymentForger` block, decodes it, and passes it through `Default` and `ValidateCreate` with the allowed prefix enabled; `make lint docs` passes.
+      Acceptance: the guide shows the placeholder runner image, command, settings shape, the operator-injected variables, the reserved prefix, the exit-code table, the termination-log rule, the fingerprint rule, and the Pod assumptions; the settings page shows the placeholder runner's registry prefix; this spec is in the Model Deployment Specs list; a test in the webhook package extracts the guide's `kind: ModelDeploymentForger` block, decodes it, and passes it through `Default` and `ValidateCreate` with the allowed prefix enabled; `make lint docs` passes.
       Verify: `go test ./pkg/worker/webhooks/... && make lint docs`
 - [x] **T2 · Per-kernel timeout and key trimming**
       Blocked by: None
@@ -458,7 +463,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Verify: `go test ./pkg/modelforger/... ./pkg/worker/controllers/worker/...`
 - [x] **T4 · Golden output fixture and Leg B inputs**
       Blocked by: T2
-      Owns: `pkg/modelforger/testdata/forgevo-output/**`, `pkg/modelforger/forgevo_output_fixture_test.go`, `pkg/modelmanager/ingest/ingest_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
+      Owns: `pkg/modelforger/testdata/golden-output/**`, `pkg/modelforger/golden_output_fixture_test.go`, `pkg/modelmanager/ingest/ingest_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
       Acceptance: the fixture with its provenance README passes the schema validators and the ingest acceptance rules; Leg B takes the F3 inputs, skips when the token Secret or model is missing, captures the input ConfigMap before cleanup, and asserts `perKernelTimeoutSeconds`, the key count, and the injected variables; `make lint agents-shell` passes.
       Verify: `go test ./pkg/modelforger/... ./pkg/modelmanager/... && make lint agents-shell`
 - [x] **T5 · API and webhooks: `ModelDeploymentForgerStateArtifact`, forger fields (phase 2)**
@@ -508,8 +513,8 @@ solid enough prior to committing the changes necessary to implement this enhance
 
 #### Prerequisite testing updates
 
-- A golden output fixture under `pkg/modelforger/testdata/forgevo-output/`, synthetic until
-  forgevo's first release (see F3), with a README that states its provenance.
+- A golden output fixture under `pkg/modelforger/testdata/golden-output/`, synthetic until
+  a runner's first release (see F3), with a README that states its provenance.
 - A stub ForgeSandbox runner script for the e2e Leg A Part 2 extension that writes a kernel tree
   and a state tree with `snapshot-manifest.json`, and a second one that exits `1`, `2`, and `3`.
 - An OCI distribution registry double for the model-manager tests (`httptest` server that
@@ -530,7 +535,7 @@ threshold. Every new function and every new validation branch has a named test.
   the F2 table and the four exit codes with the `RunnerMisconfigured` pause and release; phase 2
   - state ingest on runner termination, `forgeStateRef`, crash-resume,
   kernel-fails-verdict, pin and prune rules, mount decision, `RegistryExportUnavailable`.
-- `pkg/modelforger`: phase 1 - `forgevo_output_fixture_test.go`, `sandbox_test.go` addition for
+- `pkg/modelforger`: phase 1 - `golden_output_fixture_test.go`, `sandbox_test.go` addition for
   the termination message policy; phase 2 - `sandbox_test.go` additions for the state volume and
   the always-injected state variable.
 - `pkg/modelmanager/ingest`: phase 2 - strict decode, kind default, `forgeState`
@@ -562,7 +567,7 @@ threshold. Every new function and every new validation branch has a named test.
   when `E2E_C38_STUB_IMAGE` names a python-and-torch image and records SKIP otherwise; it yields
   two artifacts and the status reference; canary and rollback are unchanged because the existing
   rollback leg keeps passing on the same code paths.
-- `case-38.sh` Leg B (live GPU): the forgevo CUDA image with the F3 inputs and the ConfigMap and
+- `case-38.sh` Leg B (live GPU): a real runner's CUDA image with the F3 inputs and the ConfigMap and
   environment assertions; skips as today when its inputs are absent. The registry export against
   a cluster-local registry is not exercised by Leg B in this build; the export is covered by the
   Go pipeline test against a registry double, and a live check needs registry inputs the case

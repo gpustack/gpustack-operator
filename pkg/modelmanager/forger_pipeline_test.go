@@ -855,7 +855,7 @@ func snapshotManifestJSON(files map[string]string) string {
 
 // TestTwoNodeForgerStateIngestPeerSyncAuthorizationAndExport drives the phase 2 pipeline end to
 // end over the real handler, peer server, materializer, driver and export worker: node-a ingests
-// a kernel tree (the golden forgevo fixture) and a campaign state tree, both queued for a
+// a kernel tree (the golden output fixture) and a campaign state tree, both queued for a
 // registry export; node-b pulls the state tree through Peer Sync and mounts it with the CSI
 // attributes the previous-state volume renders; the authorizer's kind matrix refuses the two
 // cross-class mounts; and the export worker pushes both trees to the registry double, recovering
@@ -1018,10 +1018,10 @@ func TestTwoNodeForgerStateIngestPeerSyncAuthorizationAndExport(t *testing.T) {
 	nodeA := env.buildNode(t, "node-a", true, true)
 	nodeB := env.buildNode(t, "node-b", false, false)
 
-	// Stage the sandbox's three emptyDir outputs on node-a: the golden forgevo kernel tree, its
+	// Stage the sandbox's three emptyDir outputs on node-a: the golden output kernel tree, its
 	// verified report, and a campaign state tree with a valid snapshot manifest.
 	emptyDirRoot := filepath.Join(nodeA.kubeletDir, "pods", sandboxPodUID, "volumes", "kubernetes.io~empty-dir")
-	fixture := filepath.Join("..", "modelforger", "testdata", "forgevo-output")
+	fixture := filepath.Join("..", "modelforger", "testdata", "golden-output")
 	copyTree(t, filepath.Join(fixture, "forge-output"), filepath.Join(emptyDirRoot, "forge-output"))
 	copyTree(t, filepath.Join(fixture, "forge-verified"), filepath.Join(emptyDirRoot, "forge-verified"))
 

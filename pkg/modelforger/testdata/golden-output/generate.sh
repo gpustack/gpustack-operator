@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# generate.sh — regenerates the synthetic golden forgevo output fixture in this directory.
+# generate.sh — regenerates the synthetic golden runner output fixture in this directory.
 #
 # The fixture is data for tests, never a program: it exists so the schema validators in
 # pkg/modelforger and the ingest acceptance rules in pkg/modelmanager/ingest run against a
 # checked-in tree. Run it from anywhere; it writes only inside this directory.
 #
-# Usage: bash pkg/modelforger/testdata/forgevo-output/generate.sh
+# Usage: bash pkg/modelforger/testdata/golden-output/generate.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 

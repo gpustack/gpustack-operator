@@ -31,6 +31,11 @@ Select the autonomy level with *`spec.mode`*:
 | `Shadow` (default) | Runs 3–5 step probe | Builds, verifies, and pins | Unchanged |
 | `Active` | Runs 3–5 step probe | Builds, verifies, and pins | Promotes *`kernelArtifactRef`* |
 
+The runner in the example below is a placeholder. No runner release exists yet, so the image, the
+command, and the settings names stand for whatever an external runner ships; substitute your own.
+The contract the operator relies on is narrow: the exit codes, the injected variables, and the
+directories in [Runner and verifier contract](#runner-and-verifier-contract).
+
 Start in `ObserveOnly` or `Shadow` to confirm bottleneck detection and sandbox verification before
 switching to `Active`:
 
@@ -56,21 +61,21 @@ spec:
   sandbox:
     runnerMode: External  # External | Mock (default: External)
     runner:
-      image: docker.io/gpustack/forgevo:v0.1.0
+      image: registry.example.com/forge-runner:v0  # placeholder: no runner release exists yet
       imagePullPolicy: IfNotPresent
       command:
-        - forgevo
+        - forge-runner
       args:
         - forge
       env:
-        - name: LOOPWRIGHT_MODEL
+        - name: FORGE_MODEL
           value: gpt-5
-        - name: LOOPWRIGHT_PROVIDER_TOKEN
+        - name: FORGE_PROVIDER_TOKEN
           valueFrom:
             secretKeyRef:
               name: llm-creds
               key: token
-        - name: FORGEVO_LLM_BASE_URL
+        - name: FORGE_LLM_BASE_URL
           value: https://llm.example.com/v1
       envFrom:
         - configMapRef:
@@ -148,8 +153,9 @@ The runner must work within these `ForgeSandbox` assumptions:
   disabled and Linux capabilities dropped.
 - **No Docker**: no container runtime is available inside the `Pod`; the runner never builds or
   runs nested containers.
-- **Egress only to the model provider**: the only external endpoint the runner may use is the LLM
-  provider named by *`FORGEVO_LLM_BASE_URL`*; all other traffic stays inside the cluster.
+- **Egress only to the model provider**: the only external endpoint the runner may use is the
+  model provider it is configured with (above, *`FORGE_LLM_BASE_URL`*); all other traffic stays
+  inside the cluster.
 
 ### Runner exit codes
 
@@ -186,6 +192,11 @@ sandboxes, while `Mock` mode rejects *`sandbox.runner`*):
 - **Runner fingerprint**: any change to *`sandbox.runner`* (`image`, `command`, `args`, `env`
   names or values, `envFrom`) changes the runner fingerprint and reopens every kernel key the
   previous runner covered, so changing the model name re-forges.
+- **One parameter entry**: the operator's own parameters reach the runner only through the
+  operator-injected *`GPUSTACK_FORGE_*`* variables and the input directory. Everything else a runner
+  needs (its model, provider token, provider URL) is the runner's own configuration, supplied through
+  *`sandbox.runner.env`* or *`envFrom`*; the operator never reads it, and it counts toward the
+  fingerprint.
 - **Registry credentials and allowlists**: *`sandbox.imagePullSecrets`* merges after the target
   role's *`imagePullSecrets`* (deduplicated in order), and `forger-allowed-runner-image-prefixes`
   restricts allowed *`sandbox.runner.image`* prefixes.

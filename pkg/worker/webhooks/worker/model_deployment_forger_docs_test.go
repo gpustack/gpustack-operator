@@ -17,9 +17,9 @@ import (
 	"gpustack.ai/gpustack/pkg/setting"
 )
 
-// TestForgerGuideRunnerExamplePassesAdmission proves the forgevo runner example in the
+// TestForgerGuideRunnerExamplePassesAdmission proves the placeholder runner example in the
 // Model Deployment Forger guide decodes into the CRD and passes webhook admission with the
-// forger-allowed-runner-image-prefixes setting naming the forgevo registry prefix.
+// forger-allowed-runner-image-prefixes setting naming the placeholder runner's registry prefix.
 func TestForgerGuideRunnerExamplePassesAdmission(t *testing.T) {
 	mdf := decodeForgerGuideExample(t)
 
@@ -29,7 +29,7 @@ func TestForgerGuideRunnerExamplePassesAdmission(t *testing.T) {
 			Name:      setting.DelegatedSecretName,
 		},
 		Data: map[string][]byte{
-			forgerAllowedRunnerImagePrefixesSettingName: []byte("docker.io/gpustack/forgevo"),
+			forgerAllowedRunnerImagePrefixesSettingName: []byte("registry.example.com/forge-runner"),
 		},
 	}
 	wh := newTestForgerWebhook(prefixSecret)
@@ -37,7 +37,7 @@ func TestForgerGuideRunnerExamplePassesAdmission(t *testing.T) {
 	require.NoError(t, wh.Default(context.Background(), mdf))
 	_, err := wh.ValidateCreate(context.Background(), mdf)
 	if err != nil {
-		t.Fatalf("the guide's forgevo runner example must pass webhook admission: %v", err)
+		t.Fatalf("the guide's placeholder runner example must pass webhook admission: %v", err)
 	}
 }
 

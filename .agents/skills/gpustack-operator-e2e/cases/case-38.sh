@@ -44,7 +44,7 @@
 #                pre-warmed ModelArtifact, and engine/runner images):
 #                Runs real 4-step /gpustack/v1/probe on vLLM / SGLang under active streaming load,
 #                checks P99 ITL stability and zero /dev/shm/gpustack-probe residue, runs the
-#                external forgevo runner in a real GPU ForgeSandbox (capturing the sandbox input
+#                external runner in a real GPU ForgeSandbox (capturing the sandbox input
 #                ConfigMap while the sandbox runs to assert perKernelTimeoutSeconds, the
 #                targetKernelKeys count, and the exact operator-injected GPUSTACK_FORGE_*
 #                variables on the runner container), promotes across 2 GPU nodes via Peer Sync,
@@ -60,8 +60,8 @@
 #              target's engine image, because an External sandbox verifies through the engine
 #              image's forge-verifier; that leg AUTO-SKIPS without it. Leg B requires >= 3 real GPUs across >= 2
 #              GPU nodes, pre-warmed ModelArtifact (E2E_C38_ARTIFACT), and the external Forge
-#              runner image (expected: docker.io/gpustack/forgevo:v0.1.0 via E2E_C38_RUNNER_IMAGE, driven
-#              by E2E_C38_RUNNER_COMMAND default "forgevo", E2E_C38_RUNNER_ARGS default "forge",
+#              runner image (a real runner image via E2E_C38_RUNNER_IMAGE, driven
+#              by E2E_C38_RUNNER_COMMAND default "forge-runner" (placeholder), E2E_C38_RUNNER_ARGS default "forge",
 #              E2E_C38_RUNNER_MODEL, E2E_C38_RUNNER_LLM_BASE_URL, and E2E_C38_RUNNER_TOKEN_SECRET
 #              naming a Secret with key "token" in <NS>; cases/_forge-runner.Dockerfile remains
 #              a fallback runner image), plus E2E_C38_VLLM_IMAGE / E2E_C38_SGLANG_IMAGE;
@@ -71,7 +71,7 @@
 #              built-in gpustack-operator model-forger mock/verify/hold subcommands, stub
 #              ForgeSandbox runner scripts in a ConfigMap (exit 1/2/3 with a one-line
 #              termination message, and one that writes a kernel tree shaped like the golden
-#              forgevo output plus a state tree with snapshot-manifest.json), Mock
+#              golden output plus a state tree with snapshot-manifest.json), Mock
 #              Device Manager presets (when active), and _model-hub.py for GC/cross-class fixtures.
 #              REAL: CRD schemas, webhooks, Kueue admission, model-manager /ingest/v1/trees,
 #              NodeModelStore pin union & GC, /peer/v1/trees/{hex}, model.csi.gpustack.ai mounts,
@@ -135,7 +135,7 @@ PROBE_IMAGE="${E2E_C38_PROBE_IMAGE:-curlimages/curl:8.10.1}"
 LIVE_ARTIFACT="${E2E_C38_ARTIFACT:-qwen3-8b}"
 LIVE_MODEL="${E2E_C38_MODEL:-Qwen/Qwen3-8B}"
 LIVE_RUNNER_IMAGE="${E2E_C38_RUNNER_IMAGE:-}"
-LIVE_RUNNER_COMMAND="${E2E_C38_RUNNER_COMMAND:-forgevo}"
+LIVE_RUNNER_COMMAND="${E2E_C38_RUNNER_COMMAND:-forge-runner}"
 LIVE_RUNNER_ARGS="${E2E_C38_RUNNER_ARGS:-forge}"
 LIVE_RUNNER_MODEL="${E2E_C38_RUNNER_MODEL:-}"
 LIVE_RUNNER_LLM_BASE_URL="${E2E_C38_RUNNER_LLM_BASE_URL:-}"
@@ -1501,7 +1501,7 @@ YAML
 
   # Stub runner scripts ride in a ConfigMap the sandbox runner reads through env: sandbox.runner
   # has no volume mounts of its own, so the case keeps its stubs as ConfigMap keys. write-both
-  # emits a kernel tree shaped like the golden forgevo output plus a state tree whose
+  # emits a kernel tree shaped like the golden output plus a state tree whose
   # snapshot-manifest.json lists every member; the others exit 1, 2 and 3 with a one-line
   # termination message.
   local stub_cm="${P}-forge-stubs" stub_md="${P}-stub-md"
@@ -1544,7 +1544,7 @@ if os.path.isdir(droot):
             definition = doc.get("name") or ""
             break
 
-# One entry, its kernel source, solution and trace: the layout of the golden forgevo output.
+# One entry, its kernel source, solution and trace: the layout of the golden output.
 # The candidate computes the reference result with in-place multiplies, saving the reference's
 # out-of-place allocations, so it clears a CPU speedup threshold of 1.01.
 kernel_rel = "kernels/%s_stub/kernel.py" % op_family
@@ -2111,7 +2111,7 @@ print(f"{nodes} {total}")
     return 0
   fi
 
-  # The forgevo runner contract needs its model and provider credential; an image without
+  # The runner contract needs its model and provider credential; an image without
   # them is an incomplete input, not a failure.
   if [ -z "$LIVE_RUNNER_MODEL" ]; then
     record SKIP "Leg B: live GPU qualification" "E2E_C38_RUNNER_MODEL is unset"
@@ -2260,13 +2260,13 @@ print(f"{vals[-1] * 1000.0 / 16.0:.3f}" if vals else "0")
   ) &
   LOAD_PID=$!
 
-  # The forgevo runner contract: command/args carry the forgevo CLI, the model and provider
+  # The runner contract: command/args carry the runner CLI, the model and provider
   # token are required, and the LLM base URL is optional (the runner defaults it when unset).
   local runner_env_yaml=""
   runner_env_yaml="        - name: LOOPWRIGHT_MODEL"$'\n'"          value: ${LIVE_RUNNER_MODEL}"
   runner_env_yaml+=$'\n'"        - name: LOOPWRIGHT_PROVIDER_TOKEN"$'\n'"          valueFrom:"$'\n'"            secretKeyRef:"$'\n'"              name: ${LIVE_RUNNER_TOKEN_SECRET}"$'\n'"              key: token"
   if [ -n "$LIVE_RUNNER_LLM_BASE_URL" ]; then
-    runner_env_yaml+=$'\n'"        - name: FORGEVO_LLM_BASE_URL"$'\n'"          value: ${LIVE_RUNNER_LLM_BASE_URL}"
+    runner_env_yaml+=$'\n'"        - name: FORGE_LLM_BASE_URL"$'\n'"          value: ${LIVE_RUNNER_LLM_BASE_URL}"
   fi
 
   kubectl apply -f - >/dev/null <<YAML

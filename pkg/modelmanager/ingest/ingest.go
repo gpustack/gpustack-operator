@@ -65,7 +65,7 @@ const (
 	// clamped to [MinStateBytes, MaxStateBytes], the range admission allows.
 	//
 	// shortcut: a campaign state is capped at MaxFiles, the kernel tree's 1024 files; revisit
-	// when forgevo's snapshot bundle holds more.
+	// when a runner's snapshot bundle holds more.
 	MinStateBytes     = int64(64) << 20
 	MaxStateBytes     = int64(1) << 30
 	DefaultStateBytes = int64(256) << 20

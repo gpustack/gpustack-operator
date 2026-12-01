@@ -1269,13 +1269,13 @@ func TestResolveOutputSizeLimitAndWalkCustomCap(t *testing.T) {
 	assert.Equal(t, totalBytes, resp.SizeBytes)
 }
 
-// TestIngestAcceptsForgevoOutputFixture runs the local ingest acceptance rules over the checked-in
-// golden forgevo output tree (pkg/modelforger/testdata/forgevo-output): the passing verification
+// TestIngestAcceptsGoldenOutputFixture runs the local ingest acceptance rules over the checked-in
+// golden runner output tree (pkg/modelforger/testdata/golden-output): the passing verification
 // report, the walk's single-link regular-file and path rules, the pre-scan's digest agreement
 // with the report, and the file and byte bounds.
-func TestIngestAcceptsForgevoOutputFixture(t *testing.T) {
-	fixtureOutput := filepath.Join("..", "..", "modelforger", "testdata", "forgevo-output", "forge-output")
-	fixtureVerified := filepath.Join("..", "..", "modelforger", "testdata", "forgevo-output", "forge-verified")
+func TestIngestAcceptsGoldenOutputFixture(t *testing.T) {
+	fixtureOutput := filepath.Join("..", "..", "modelforger", "testdata", "golden-output", "forge-output")
+	fixtureVerified := filepath.Join("..", "..", "modelforger", "testdata", "golden-output", "forge-verified")
 
 	report, err := readAndValidateVerificationReport(fixtureVerified)
 	require.NoError(t, err)

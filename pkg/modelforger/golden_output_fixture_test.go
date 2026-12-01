@@ -13,25 +13,25 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 )
 
-// The checked-in golden forgevo output fixture, split the way the sandbox volumes split it:
+// The checked-in golden runner output fixture, split the way the sandbox volumes split it:
 // forge-output/ holds the runner's tree, forge-verified/ holds the verifier's report.
-// testdata/forgevo-output/README.md records the provenance and the regeneration command.
+// testdata/golden-output/README.md records the provenance and the regeneration command.
 const (
-	forgevoFixtureOutput   = "testdata/forgevo-output/forge-output"
-	forgevoFixtureVerified = "testdata/forgevo-output/forge-verified"
+	runnerFixtureOutput   = "testdata/golden-output/forge-output"
+	runnerFixtureVerified = "testdata/golden-output/forge-verified"
 )
 
-func TestForgevoOutputFixturePassesSchemaValidators(t *testing.T) {
+func TestGoldenOutputFixturePassesSchemaValidators(t *testing.T) {
 	t.Parallel()
 
-	manifest := loadForgevoFixtureManifest(t)
+	manifest := loadGoldenFixtureManifest(t)
 
-	reportRaw, err := os.ReadFile(filepath.Join(forgevoFixtureVerified, VerificationReportFileName))
+	reportRaw, err := os.ReadFile(filepath.Join(runnerFixtureVerified, VerificationReportFileName))
 	require.NoError(t, err)
 	var report VerificationReport
 	require.NoError(t, json.Unmarshal(reportRaw, &report))
 
-	require.NoError(t, ValidateVerificationReport(&report, fixtureDigest(readForgevoFixtureFile(t, DispatchManifestFileName))))
+	require.NoError(t, ValidateVerificationReport(&report, fixtureDigest(readGoldenFixtureFile(t, DispatchManifestFileName))))
 	require.NoError(t, ValidateDispatchManifest(&manifest, report.Thresholds.MinSpeedupRatio))
 
 	require.Len(t, report.Entries, len(manifest.Entries))
@@ -41,27 +41,27 @@ func TestForgevoOutputFixturePassesSchemaValidators(t *testing.T) {
 
 	require.NotEmpty(t, manifest.Entries)
 	for _, entry := range manifest.Entries {
-		solution := decodeForgevoFixtureJSON[Solution](t, entry.SolutionPath, entry.SolutionSHA256, manifest.Checksums)
+		solution := decodeGoldenFixtureJSON[Solution](t, entry.SolutionPath, entry.SolutionSHA256, manifest.Checksums)
 		require.NoError(t, ValidateSolution(&solution))
 		assert.Equal(t, entry.Definition, solution.Definition)
 		assert.Equal(t, entry.Entrypoint, solution.Spec.EntryPoint)
 
-		trace := decodeForgevoFixtureJSON[Trace](t, entry.TracePath, entry.TraceSHA256, manifest.Checksums)
+		trace := decodeGoldenFixtureJSON[Trace](t, entry.TracePath, entry.TraceSHA256, manifest.Checksums)
 		require.NoError(t, ValidateTrace(&trace, report.Thresholds))
 		assert.Equal(t, entry.Definition, trace.Definition)
 
-		libraryRaw := readForgevoFixtureFile(t, entry.LibraryPath)
+		libraryRaw := readGoldenFixtureFile(t, entry.LibraryPath)
 		assert.Equal(t, entry.LibrarySHA256, fixtureDigest(libraryRaw))
 		assert.Equal(t, entry.LibrarySHA256, manifest.Checksums[entry.LibraryPath])
 	}
 }
 
-// TestForgevoFixtureKernelKeyIsCanonical rebuilds the fixture's LocalKernelKey from its signature
+// TestGoldenFixtureKernelKeyIsCanonical rebuilds the fixture's LocalKernelKey from its signature
 // inputs, so a hash16 that merely parses cannot pass for one the operator would derive itself.
-func TestForgevoFixtureKernelKeyIsCanonical(t *testing.T) {
+func TestGoldenFixtureKernelKeyIsCanonical(t *testing.T) {
 	t.Parallel()
 
-	manifest := loadForgevoFixtureManifest(t)
+	manifest := loadGoldenFixtureManifest(t)
 	require.Len(t, manifest.Entries, 1)
 
 	key, err := modelkernelkey.Build(modelkernelkey.BuildSpec{
@@ -78,25 +78,25 @@ func TestForgevoFixtureKernelKeyIsCanonical(t *testing.T) {
 	assert.Equal(t, key.String(), manifest.Entries[0].LocalKernelKey)
 }
 
-func loadForgevoFixtureManifest(t *testing.T) DispatchManifest {
+func loadGoldenFixtureManifest(t *testing.T) DispatchManifest {
 	t.Helper()
 	var manifest DispatchManifest
-	require.NoError(t, json.Unmarshal(readForgevoFixtureFile(t, DispatchManifestFileName), &manifest))
+	require.NoError(t, json.Unmarshal(readGoldenFixtureFile(t, DispatchManifestFileName), &manifest))
 	return manifest
 }
 
-func readForgevoFixtureFile(t *testing.T, relPath string) []byte {
+func readGoldenFixtureFile(t *testing.T, relPath string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(forgevoFixtureOutput, filepath.FromSlash(relPath)))
+	raw, err := os.ReadFile(filepath.Join(runnerFixtureOutput, filepath.FromSlash(relPath)))
 	require.NoError(t, err)
 	return raw
 }
 
-// decodeForgevoFixtureJSON reads one fixture file and checks its digest against both the dispatch
+// decodeGoldenFixtureJSON reads one fixture file and checks its digest against both the dispatch
 // manifest entry and the manifest's checksums map, so the tree cannot drift from its manifest.
-func decodeForgevoFixtureJSON[T any](t *testing.T, relPath, wantDigest string, checksums map[string]string) T {
+func decodeGoldenFixtureJSON[T any](t *testing.T, relPath, wantDigest string, checksums map[string]string) T {
 	t.Helper()
-	raw := readForgevoFixtureFile(t, relPath)
+	raw := readGoldenFixtureFile(t, relPath)
 	assert.Equal(t, wantDigest, fixtureDigest(raw))
 	assert.Equal(t, wantDigest, checksums[relPath])
 	var out T
