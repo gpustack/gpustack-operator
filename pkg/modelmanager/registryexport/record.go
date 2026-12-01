@@ -42,9 +42,17 @@ const (
 )
 
 // MaxRecords bounds the ledger, as the schema bounds status.registryExports.
+//
+// shortcut: at MaxRecords the oldest non-pending record is evicted and an all-pending ledger refuses
+// new exports; revisit when a node exports to several registries at once.
 const MaxRecords = 256
 
 var profileIDPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// ValidProfileID reports whether id is a DNS label, the grammar a registryExport profile's
+// id carries. Admission checks the same grammar; the ingest and the ledger apply it to a
+// profile named on the wire.
+func ValidProfileID(id string) bool { return profileIDPattern.MatchString(id) }
 
 // Record is one export: a published tree on its way to one registry repository. It is the unit
 // the ledger stores and the worker schedules; it never holds a credential.
@@ -91,7 +99,7 @@ func (r Record) Validate() error {
 	if r.Repository == "" {
 		errs = append(errs, errors.New("repository is empty"))
 	}
-	if !profileIDPattern.MatchString(r.Profile) {
+	if !ValidProfileID(r.Profile) {
 		errs = append(errs, fmt.Errorf("profile %q is not a DNS label", r.Profile))
 	}
 	if r.Forger == "" || r.Role == "" {

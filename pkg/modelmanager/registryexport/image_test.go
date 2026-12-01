@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -86,6 +88,8 @@ func TestBuildImageLayoutAndAnnotations(t *testing.T) {
 	var cfg imageConfig
 	require.NoError(t, json.Unmarshal(img.Config.Body, &cfg))
 	assert.Equal(t, "2026-11-30T09:00:00Z", cfg.Created)
+	assert.Equal(t, runtime.GOARCH, cfg.Architecture, "the config names the node that produced the tree")
+	assert.Equal(t, runtime.GOOS, cfg.OS)
 	assert.Equal(t, []string{img.DiffID}, cfg.RootFS.DiffIDs, "the config's rootFS names the uncompressed layer")
 
 	// Every digest is the SHA-256 of the bytes it names.
@@ -161,16 +165,17 @@ func TestBuildImageRefusesAMissingTree(t *testing.T) {
 
 func sha256Of(b []byte) string {
 	sum := sha256.Sum256(b)
-	return "sha256:" + bytesToHex(sum[:])
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-func bytesToHex(b []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, 0, len(b)*2)
-	for _, x := range b {
-		out = append(out, digits[x>>4], digits[x&0x0f])
+// annotations are the manifest's annotations, as the registry will hold them.
+func (img *Image) annotations() (map[string]string, error) {
+	var m manifest
+	if err := json.Unmarshal(img.Manifest.Body, &m); err != nil {
+		return nil, err
 	}
-	return string(out)
+
+	return m.Annotations, nil
 }
 
 func TestImageReferences(t *testing.T) {

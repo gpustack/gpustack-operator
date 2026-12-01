@@ -47,7 +47,7 @@ func captureKlog(t *testing.T) *bytes.Buffer {
 func TestTheCredentialAppearsInNoLogOrRecord(t *testing.T) {
 	logs := captureKlog(t)
 	env := newQueueEnv(t, testUser+":"+testPassword)
-	_, err := env.queue.Enqueue(env.rec)
+	_, _, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 	env.queue.RunDue(context.Background())
 	require.Equal(t, StatePushed, env.record(t).State)
@@ -58,7 +58,7 @@ func TestTheCredentialAppearsInNoLogOrRecord(t *testing.T) {
 	env.double.mu.Unlock()
 	second := env.rec
 	second.Repository = "gpustack/team-a/qwen-decode-forger/decode/4"
-	_, err = env.queue.Enqueue(second)
+	_, _, err = env.queue.Enqueue(second)
 	require.NoError(t, err)
 	env.queue.RunDue(context.Background())
 	records := env.ledger.List()

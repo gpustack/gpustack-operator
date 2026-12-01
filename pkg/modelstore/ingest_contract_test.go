@@ -82,6 +82,15 @@ func TestIngestTreeResponseWireContract(t *testing.T) {
 		assert.NotContains(t, string(plain), absent)
 	}
 
+	refused, err := json.Marshal(IngestTreeResponse{
+		ManifestDigest:       "sha256:" + strings.Repeat("a", 64),
+		RegistryExportReason: "RegistryExportQueueFull",
+	})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"registryExportReason":"RegistryExportQueueFull","manifestDigest":"sha256:`+strings.Repeat("a", 64)+`",
+		"dispatchManifestDigest":"","sizeBytes":0,"fileCount":0,"seedNode":""}`, string(refused))
+	assert.NotContains(t, string(refused), `"registryExportProfile"`, "a refusal echoes no profile")
+
 	var decoded IngestTreeResponse
 	require.NoError(t, json.Unmarshal(queued, &decoded))
 	assert.Equal(t, "hub", decoded.RegistryExportProfile)

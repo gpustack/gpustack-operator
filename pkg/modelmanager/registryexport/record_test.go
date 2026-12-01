@@ -96,6 +96,25 @@ func TestLedgerEnqueueRefusesAMalformedRecord(t *testing.T) {
 	assert.Empty(t, l.List())
 }
 
+func TestValidProfileID(t *testing.T) {
+	cases := map[string]bool{
+		"hub":    true,
+		"a":      true,
+		"0":      true,
+		"team-a": true,
+		"Hub":    false,
+		"-hub":   false,
+		"hub-":   false,
+		"hub_":   false,
+		"":       false,
+	}
+	for id, want := range cases {
+		t.Run(id, func(t *testing.T) {
+			assert.Equal(t, want, ValidProfileID(id))
+		})
+	}
+}
+
 func TestLedgerReloadsWhatWasSaved(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.json")
 	l, err := OpenLedger(path)

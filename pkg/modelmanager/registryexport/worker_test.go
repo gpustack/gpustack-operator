@@ -2,7 +2,9 @@ package registryexport
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -49,9 +51,10 @@ func (e *queueEnv) record(t *testing.T) Record {
 func TestQueueRunDuePushesAndReports(t *testing.T) {
 	env := newQueueEnv(t, testUser+":"+testPassword)
 
-	ok, err := env.queue.Enqueue(env.rec)
+	ok, refusal, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 	assert.True(t, ok)
+	assert.Empty(t, refusal, "a held record names no refusal")
 	assert.Equal(t, StatePending, env.record(t).State, "the record is pending before the worker runs")
 
 	env.queue.RunDue(context.Background())
@@ -82,7 +85,7 @@ func TestQueueRetryBacksOffThenFails(t *testing.T) {
 	env.double.mu.Lock()
 	env.double.manifestStatus = 503
 	env.double.mu.Unlock()
-	_, err := env.queue.Enqueue(env.rec)
+	_, _, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 
 	// Each failed attempt waits for its backoff and counts; the record stays pending meanwhile.
@@ -121,7 +124,7 @@ func TestQueueTerminalFailureIsNotRetried(t *testing.T) {
 	env.double.mu.Lock()
 	env.double.refuseCredential = true
 	env.double.mu.Unlock()
-	_, err := env.queue.Enqueue(env.rec)
+	_, _, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 
 	env.queue.RunDue(context.Background())
@@ -139,7 +142,7 @@ func TestQueueTerminalFailureIsNotRetried(t *testing.T) {
 func TestQueueRecoversADroppedResponseOnItsNextPass(t *testing.T) {
 	env := newQueueEnv(t, testUser+":"+testPassword)
 	env.double.dropped.Store(1)
-	_, err := env.queue.Enqueue(env.rec)
+	_, _, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 
 	env.queue.RunDue(context.Background())
@@ -162,7 +165,7 @@ func TestQueueRunWakesOnEnqueue(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- env.queue.Run(ctx) }()
 
-	_, err := env.queue.Enqueue(env.rec)
+	_, _, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		status := env.queue.Status()
@@ -190,12 +193,30 @@ func TestQueueBackoffAndDefaults(t *testing.T) {
 
 func TestDisabledQueueHoldsNothing(t *testing.T) {
 	q := Disabled()
-	ok, err := q.Enqueue(pendingRecord(hexOf('a'), "registry.example/x"))
+	ok, refusal, err := q.Enqueue(pendingRecord(hexOf('a'), "registry.example/x"))
 	require.NoError(t, err)
 	assert.False(t, ok)
+	assert.Equal(t, ReasonRegistryExportDisabled, refusal, "a disabled ledger names its refusal")
 	assert.Nil(t, q.Status())
 	require.NoError(t, q.Run(context.Background()))
 	q.Wake()
+}
+
+func TestQueueNamesWhyAFullLedgerRefusedTheExport(t *testing.T) {
+	// A ledger of pending records alone has nothing to evict, so the queue names the refusal
+	// the ingest echoes to the worker.
+	l := openLedger(t)
+	for i := range MaxRecords {
+		r := pendingRecord(fmt.Sprintf("%064x", i), "registry.example/gpustack/team-a/qwen/decode/"+strconv.Itoa(i))
+		_, err := l.Enqueue(r)
+		require.NoError(t, err, i)
+	}
+	q := NewQueue(l, nil, nil)
+
+	held, refusal, err := q.Enqueue(pendingRecord(hexOf('f'), "registry.example/new"))
+	require.NoError(t, err)
+	assert.False(t, held)
+	assert.Equal(t, ReasonRegistryExportQueueFull, refusal)
 }
 
 func TestQueueProfileRemovedWhilePendingIsFailedNotAPanic(t *testing.T) {
@@ -203,7 +224,7 @@ func TestQueueProfileRemovedWhilePendingIsFailedNotAPanic(t *testing.T) {
 	env.double.mu.Lock()
 	env.double.manifestStatus = http.StatusServiceUnavailable
 	env.double.mu.Unlock()
-	_, err := env.queue.Enqueue(env.rec)
+	_, _, err := env.queue.Enqueue(env.rec)
 	require.NoError(t, err)
 	env.queue.RunDue(context.Background())
 	require.Equal(t, StatePending, env.record(t).State)

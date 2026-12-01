@@ -375,6 +375,17 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 			wantErr: "no query or fragment",
 		},
 		{
+			name: "an endpoint with a path",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.Endpoint = "https://registry.example.com/v2"
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "no path",
+		},
+		{
 			name: "the second of two profiles",
 			mutate: func(n *workercore.NodeModelStore) {
 				bad := validRegistryExportProfile()

@@ -112,6 +112,28 @@ func (p *Pusher) push(
 	if err != nil {
 		return Attempt{AttemptError: terminal(ReasonInvalidRequest, err)}
 	}
+	// The push transport carries no client-level timeout: it would bound a whole streamed blob
+	// PATCH, which cannot resume. Each request carries its own deadline instead. Redirects are
+	// followed while they stay on https and never past five: the credential travels only to the
+	// endpoint the profile named, and a registry that offloads uploads to object storage works
+	// through its own pre-signed locations.
+	httpClient.Timeout = 0
+	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			// Never to plain http: the answer is returned to the caller, which refuses it by name.
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 5 {
+			return fmt.Errorf("the registry redirected %s %s past five redirects, which the export does not follow",
+				via[0].Method, via[0].URL.Path)
+		}
+		if !strings.EqualFold(req.URL.Host, host) {
+			// The credential is scoped to the configured registry: Go would copy it to a host
+			// it considers close enough, and a foreign location answers for itself.
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
 	c := newClient(httpClient, host, rec.Repository, cred.username, cred.password)
 
 	// An earlier attempt may have landed: the registry is asked for the image by digest first.
@@ -147,12 +169,14 @@ func (p *Pusher) push(
 	if err != nil {
 		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: retryable(ReasonSourceUnavailable, err)}
 	}
-	if err := c.uploadBlob(ctx, img.Layer, stream); err != nil {
+	// img.layerStream re-opens the tree as the same gzip-compressed tar, so a redirect under the
+	// upload replays the layer byte for byte; a re-open that fails ends the attempt as retryable.
+	if err := c.uploadBlob(ctx, img.Layer, stream, img.layerStream); err != nil {
 		_ = stream.Close()
 		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: classify(err, false)}
 	}
 	_ = stream.Close()
-	if err := c.uploadBlob(ctx, img.Config.descriptor(), bytes.NewReader(img.Config.Body)); err != nil {
+	if err := c.uploadBlob(ctx, img.Config.descriptor(), bytes.NewReader(img.Config.Body), nil); err != nil {
 		return Attempt{ImageDigest: img.Manifest.Digest, AttemptError: classify(err, false)}
 	}
 	reported, err := c.putManifest(ctx, tag.TagStr(), img)
@@ -258,6 +282,11 @@ type credential struct {
 // putting the manifest is a repository the registry does not have.
 func classify(err error, manifest bool) *AttemptError {
 	if errors.Is(err, errCredentialRefused) {
+		return terminal(ReasonAccessDenied, err)
+	}
+	// An answer that points the export at plain http is a registry the operator must fix, not an
+	// outage to wait out: the credential and the bytes would travel in the clear.
+	if errors.Is(err, errRedirectInsecure) {
 		return terminal(ReasonAccessDenied, err)
 	}
 	var he *httpError

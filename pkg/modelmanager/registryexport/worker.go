@@ -44,6 +44,14 @@ func Disabled() *Queue {
 	return &Queue{disabled: true, wake: make(chan struct{}, 1)}
 }
 
+// ReasonRegistryExportQueueFull is the refusal an enqueue hears when the ledger holds only
+// pending records and has no room for another.
+const ReasonRegistryExportQueueFull = "RegistryExportQueueFull"
+
+// ReasonRegistryExportDisabled is the refusal an enqueue hears when the queue is disabled: the
+// ledger could not be opened, so the node serves its mounts and peers without exporting.
+const ReasonRegistryExportDisabled = "RegistryExportDisabled"
+
 // NewQueue builds a Queue over the ledger with default timing.
 func NewQueue(ledger *Ledger, pusher *Pusher, changed func()) *Queue {
 	return &Queue{
@@ -53,18 +61,21 @@ func NewQueue(ledger *Ledger, pusher *Pusher, changed func()) *Queue {
 	}
 }
 
-// Enqueue records a pending export and wakes the worker. False means the ledger had no room for
-// it, and no export was queued.
-func (q *Queue) Enqueue(rec Record) (bool, error) {
+// Enqueue records a pending export and wakes the worker. A refusal names its reason,
+// ReasonRegistryExportQueueFull or ReasonRegistryExportDisabled, and means no export was
+// queued. An error means the record itself was refused.
+func (q *Queue) Enqueue(rec Record) (bool, string, error) {
 	if q.disabled {
-		return false, nil
+		return false, ReasonRegistryExportDisabled, nil
 	}
 	held, err := q.Ledger.Enqueue(rec)
 	if held {
 		q.Wake()
 	}
-
-	return held, err
+	if !held && err == nil {
+		return false, ReasonRegistryExportQueueFull, nil
+	}
+	return held, "", err
 }
 
 // Status is what the NodeModelStore's status lists.

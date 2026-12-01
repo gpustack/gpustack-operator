@@ -89,8 +89,6 @@ const (
 var (
 	safeUIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 	safeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
-	// profileIDPattern is a registryExport profile id's grammar, admission's.
-	profileIDPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 )
 
 // TokenReviewer is the Kubernetes TokenReview API surface needed to authenticate ingest requests.
@@ -137,10 +135,11 @@ type Server struct {
 }
 
 // ExportQueue records a pending export before the ingest answers. Enqueue reports whether the
-// ledger holds the export after the call; false, with no error, means it had no room for it,
-// and an error means the record was refused.
+// ledger holds the export after the call; a refusal names its reason,
+// RegistryExportQueueFull or RegistryExportDisabled, and means no export was queued. An error
+// means the record itself was refused.
 type ExportQueue interface {
-	Enqueue(record registryexport.Record) (bool, error)
+	Enqueue(record registryexport.Record) (held bool, refusal string, err error)
 }
 
 type wireRequest struct {
@@ -271,7 +270,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.export(ctx, req, &resp, scope)
+	// The export is the one step whose transient failure keeps the answer from the worker: the
+	// tree is already published, and a 503 makes the worker's idempotent re-ingest retry it.
+	if herr := s.export(ctx, req, &resp, scope); herr != nil {
+		refuseJSON(w, herr.code, herr.reason, herr.msg)
+		return
+	}
 
 	if s.FlushReport != nil {
 		if err := s.FlushReport(ctx); err != nil {
@@ -340,7 +344,7 @@ func decodeIngestRequest(body io.Reader) (modelstore.IngestTreeRequest, error) {
 		return modelstore.IngestTreeRequest{}, errors.New("kind must be kernel or forgeState")
 	}
 	req.RegistryExportProfile = strings.TrimSpace(w.RegistryExportProfile)
-	if req.RegistryExportProfile != "" && !profileIDPattern.MatchString(req.RegistryExportProfile) {
+	if req.RegistryExportProfile != "" && !registryexport.ValidProfileID(req.RegistryExportProfile) {
 		return modelstore.IngestTreeRequest{}, errors.New("registryExportProfile must be a DNS label")
 	}
 	return req, nil
@@ -1354,25 +1358,42 @@ func (s *Server) publishAttemptLocked(treeHex, stagedTreeDir string, manifest mo
 
 // export queues the published tree for the profile the request named. The publish stands whatever
 // happens here: a profile that is gone or does not resolve skips the export, and the answer says
-// so by leaving registryExportProfile empty. Nothing in this path reads a credential.
-func (s *Server) export(ctx context.Context, req modelstore.IngestTreeRequest, resp *modelstore.IngestTreeResponse, scope ingestScope) {
+// so by leaving registryExportProfile empty. A read of the node's NodeModelStore that fails for
+// no reason the export can act on answers 503 instead, so the worker retries it; a ledger that
+// refuses the record echoes the refusal's reason. Nothing in this path reads a credential.
+func (s *Server) export(ctx context.Context, req modelstore.IngestTreeRequest, resp *modelstore.IngestTreeResponse, scope ingestScope) *httpError {
 	if req.RegistryExportProfile == "" || s.Exports == nil {
-		return
+		return nil
 	}
 	rec, err := s.exportRecord(ctx, req, resp, scope)
 	if err != nil {
+		if errors.Is(err, errExportProfileRead) {
+			return &httpError{
+				code:   http.StatusServiceUnavailable,
+				reason: "ProfileReadFailed",
+				msg:    "published tree locally, waiting to read the node's registryExport profile",
+			}
+		}
 		klog.V(1).InfoS("registry export not queued", "profile", req.RegistryExportProfile, "error", err.Error())
-		return
+		return nil
 	}
-	held, err := s.Exports.Enqueue(rec)
+	held, refusal, err := s.Exports.Enqueue(rec)
 	if err != nil {
 		klog.ErrorS(err, "queue the registry export", "digest", resp.ManifestDigest)
-		return
+		return nil
 	}
 	if held {
 		resp.RegistryExportProfile = req.RegistryExportProfile
+		return nil
 	}
+	resp.RegistryExportReason = refusal
+
+	return nil
 }
+
+// errExportProfileRead marks a read of the node's NodeModelStore that failed for no reason the
+// export can act on. The answer waits, and the worker's idempotent re-ingest retries it.
+var errExportProfileRead = errors.New("the node's NodeModelStore could not be read")
 
 // exportRecord is the pending export of a published tree: the profile's repository resolved for
 // this generation, and what annotates the image. The record names the profile by id only.
@@ -1381,7 +1402,10 @@ func (s *Server) exportRecord(
 ) (registryexport.Record, error) {
 	nms := new(workercore.NodeModelStore)
 	if err := s.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: s.NodeID}, nms); err != nil {
-		return registryexport.Record{}, fmt.Errorf("read the node's NodeModelStore: %w", err)
+		if kerrors.IsNotFound(err) {
+			return registryexport.Record{}, fmt.Errorf("profile %q is not on the node's NodeModelStore: %w", req.RegistryExportProfile, err)
+		}
+		return registryexport.Record{}, fmt.Errorf("%w: %w", errExportProfileRead, err)
 	}
 	var profile *workercore.NodeModelStoreRegistryExportProfile
 	if nms.Spec.RegistryExport != nil {

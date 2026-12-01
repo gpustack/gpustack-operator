@@ -212,8 +212,9 @@ func validateNodeModelStoreRegistryExportProfile(
 }
 
 // validateNodeModelStoreRegistryExportEndpoint refuses anything but a plain https address: no
-// other scheme, because the export never turns TLS verification off, and no userinfo, query or
-// fragment, because a credential pasted into the URL would persist in this spec.
+// other scheme, because the export never turns TLS verification off; no userinfo, because a
+// credential pasted into the URL would persist in this spec; and no path, query or fragment,
+// because the push client addresses the registry by host alone.
 func validateNodeModelStoreRegistryExportEndpoint(endpoint string, path *field.Path) field.ErrorList {
 	u, err := url.Parse(endpoint)
 	switch {
@@ -229,6 +230,10 @@ func validateNodeModelStoreRegistryExportEndpoint(endpoint string, path *field.P
 	case u.RawQuery != "" || u.Fragment != "":
 		return field.ErrorList{field.Invalid(
 			path, endpoint, "the endpoint must carry no query or fragment",
+		)}
+	case u.Path != "" && u.Path != "/":
+		return field.ErrorList{field.Invalid(
+			path, endpoint, "the endpoint must carry no path",
 		)}
 	}
 

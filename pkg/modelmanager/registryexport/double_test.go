@@ -5,10 +5,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	stdjson "encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -58,6 +60,19 @@ type registryDouble struct {
 	manifestStatus int
 	// dropped is how many manifest puts are stored and then answered by dropping the connection.
 	dropped atomic.Int32
+	// manifestChallenges, when positive, is how many manifest puts are answered with a 401
+	// bearer challenge before one is stored. manifestPuts records every put's body in arrival
+	// order, and manifestAuths its Authorization header, so a test can compare a retried put
+	// with the one it replaced and see what a redirect carried.
+	manifestChallenges atomic.Int32
+	manifestPuts       [][]byte
+	manifestAuths      []string
+	// manifestRedirect, when set, is the absolute Location the first manifest put is answered
+	// with, as a 307, before one is stored.
+	manifestRedirect string
+	// uploadRedirect, when positive, is how many upload PATCHes are answered with a 307 to an
+	// offloaded session under the same host, so a test can see a streamed body replayed.
+	uploadRedirect atomic.Int32
 
 	uploads   map[string][]byte
 	blobs     map[string][]byte
@@ -220,6 +235,12 @@ func (d *registryDouble) admit(w http.ResponseWriter, r *http.Request, repo stri
 		registryError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
 		return false
 	}
+	// In basic mode a token the double issued still admits the request, so a test can
+	// challenge one operation into a handshake while the rest of the push keeps basic auth.
+	if token, ok := strings.CutPrefix(offered, "Bearer "); ok && !d.refuseCredential && d.tokens[token] > 0 {
+		d.tokens[token]--
+		return true
+	}
 	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(d.auth))
 	if offered == want && !d.refuseCredential {
 		return true
@@ -270,6 +291,12 @@ func (d *registryDouble) serveUpload(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Docker-Upload-UUID", uuid)
 		w.WriteHeader(http.StatusAccepted)
 	case http.MethodPatch:
+		if n := d.uploadRedirect.Load(); n > 0 {
+			d.uploadRedirect.Store(n - 1)
+			w.Header().Set("Location", "/v2/"+repo+"/blobs/uploads/"+uuid+"-offloaded?sig=presigned")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
 		d.uploads[uuid] = append(d.uploads[uuid], body...)
 		w.Header().Set("Location", "/v2/"+repo+"/blobs/uploads/"+uuid)
 		w.Header().Set("Range", "0-"+strconv.Itoa(len(d.uploads[uuid])-1))
@@ -300,6 +327,21 @@ func (d *registryDouble) serveManifest(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPut:
 		body := readBody(r)
+		d.manifestPuts = append(d.manifestPuts, body)
+		d.manifestAuths = append(d.manifestAuths, r.Header.Get("Authorization"))
+		if loc := d.manifestRedirect; loc != "" {
+			d.manifestRedirect = ""
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		if n := d.manifestChallenges.Load(); n > 0 {
+			d.manifestChallenges.Store(n - 1)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="`+d.URL+`/token",service="`+
+				d.Listener.Addr().String()+`",scope="repository:`+repo+`:pull,push"`)
+			registryError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
+			return
+		}
 		if d.manifestStatus != http.StatusCreated {
 			registryError(w, d.manifestStatus, "UNAVAILABLE", "the registry is unavailable")
 			return
@@ -539,4 +581,11 @@ func writableAgain(root string) func() {
 func pemEncode(t *testing.T, der []byte) []byte {
 	t.Helper()
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// blobDigest is the sha256 digest of the bytes, as a descriptor spells it. It is the tests'
+// oracle for what a registry holds, so it lives with them.
+func blobDigest(b []byte) string {
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }

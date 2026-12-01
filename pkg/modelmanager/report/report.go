@@ -686,6 +686,8 @@ func (r *Reporter) models() ([]workercore.NodeModelStoreModel, int, int64, error
 		if aPinned, bPinned := pinned[aHex], pinned[bHex]; aPinned != bPinned {
 			return aPinned
 		}
+		// shortcut: kernels outrank state trees once status.models[] is full; revisit when a node holds
+		// more than 256 trees of both kinds and a ready state tree is left out.
 		if aKernel, bKernel := kernel[aHex], kernel[bHex]; aKernel != bKernel {
 			return aKernel
 		}

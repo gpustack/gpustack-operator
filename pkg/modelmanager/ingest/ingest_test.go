@@ -20,12 +20,14 @@ import (
 	"github.com/stretchr/testify/require"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	interceptor "sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
@@ -1819,12 +1821,13 @@ func TestIngestContentClassConflictAcrossKinds(t *testing.T) {
 type fakeExportQueue struct {
 	records []registryexport.Record
 	held    bool
+	refusal string
 	err     error
 }
 
-func (q *fakeExportQueue) Enqueue(rec registryexport.Record) (bool, error) {
+func (q *fakeExportQueue) Enqueue(rec registryexport.Record) (bool, string, error) {
 	q.records = append(q.records, rec)
-	return q.held, q.err
+	return q.held, q.refusal, q.err
 }
 
 func withExportProfile(nms *workercore.NodeModelStore, prefix string) *workercore.NodeModelStore {
@@ -1946,7 +1949,7 @@ func TestIngestExportQueueRefusalAndErrorLeaveThePublish(t *testing.T) {
 	forger.Status.Roles[0].ActiveGeneration = 7
 	env := newIngestTestEnv(t, forger, pod)
 	writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
-	queue := &fakeExportQueue{held: false}
+	queue := &fakeExportQueue{held: false, refusal: registryexport.ReasonRegistryExportQueueFull}
 	env.server.Exports = queue
 	nms := new(workercore.NodeModelStore)
 	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
@@ -1960,13 +1963,98 @@ func TestIngestExportQueueRefusalAndErrorLeaveThePublish(t *testing.T) {
 	var resp modelstore.IngestTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Empty(t, resp.RegistryExportProfile, "a full ledger refuses the export, and the answer says so")
+	assert.Equal(t, registryexport.ReasonRegistryExportQueueFull, resp.RegistryExportReason)
 
 	queue.held, queue.err = true, fmt.Errorf("disk full")
+	queue.refusal = ""
 	rec = doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var retried modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &retried))
+	assert.Empty(t, retried.RegistryExportProfile)
+	assert.Empty(t, retried.RegistryExportReason)
+	assert.NotEmpty(t, retried.ManifestDigest)
+}
+
+func TestIngestEchoesWhyTheLedgerDidNotQueueTheExport(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal string
+	}{
+		{name: "a full ledger", refusal: registryexport.ReasonRegistryExportQueueFull},
+		{name: "a disabled ledger", refusal: registryexport.ReasonRegistryExportDisabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			forger.Status.Roles[0].ActiveGeneration = 7
+			env := newIngestTestEnv(t, forger, pod)
+			writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+			queue := &fakeExportQueue{held: false, refusal: tc.refusal}
+			env.server.Exports = queue
+			nms := new(workercore.NodeModelStore)
+			require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+			withExportProfile(nms, "gpustack/forge")
+			require.NoError(t, env.cli.Update(context.Background(), nms))
+
+			req := defaultIngestRequest()
+			req.RegistryExportProfile = "hub"
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var resp modelstore.IngestTreeResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.NotEmpty(t, resp.ManifestDigest, "the publish stands whatever the ledger did")
+			assert.Empty(t, resp.RegistryExportProfile, "no export was queued")
+			assert.Equal(t, tc.refusal, resp.RegistryExportReason, "the refusal names its reason")
+			require.Len(t, queue.records, 1, "the record was offered and refused, not skipped")
+		})
+	}
+}
+
+func TestIngestWaitsForTheNodeModelStoreWhenItsReadFailsTransiently(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	forger.Status.Roles[0].ActiveGeneration = 7
+	env := newIngestTestEnv(t, forger, pod)
+	writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+	queue := &fakeExportQueue{held: true}
+	env.server.Exports = queue
+	nms := new(workercore.NodeModelStore)
+	require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: testNodeName}, nms))
+	withExportProfile(nms, "gpustack/forge")
+	require.NoError(t, env.cli.Update(context.Background(), nms))
+
+	// The profile read fails once, the way a live API read can under load.
+	var failed atomic.Bool
+	failed.Store(true)
+	env.server.APIReader = interceptor.NewClient(env.cli.(ctrlcli.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+			if _, ok := obj.(*workercore.NodeModelStore); ok && failed.Load() {
+				failed.Store(false)
+				return &kerrors.StatusError{ErrStatus: meta.Status{Code: http.StatusServiceUnavailable, Message: "api server busy"}}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	req := defaultIngestRequest()
+	req.RegistryExportProfile = "hub"
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	var refusal struct {
+		Reason string `json:"reason"`
+		Error  string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &refusal))
+	assert.Equal(t, "ProfileReadFailed", refusal.Reason)
+	assert.Empty(t, queue.records, "nothing is queued behind an answer that never came")
+
+	// The tree is already published; the retry idempotently re-ingests and queues the export.
+	rec = doIngestRequest(t, env.handler, "worker-ingest-jwt", req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp modelstore.IngestTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Empty(t, resp.RegistryExportProfile)
-	assert.NotEmpty(t, resp.ManifestDigest)
+	assert.Equal(t, "hub", resp.RegistryExportProfile)
+	require.Len(t, queue.records, 1)
+	assert.Equal(t, resp.ManifestDigest, queue.records[0].Digest, "the re-ingest publishes the same tree")
 }
 
 // TestIngestReserveSeesTheRunningCopyTotal pins what the collector is told while a tree is

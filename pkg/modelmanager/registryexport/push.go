@@ -3,9 +3,7 @@ package registryexport
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +12,9 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
+
+	"gpustack.ai/gpustack/pkg/modelartifact"
 )
 
 // userAgent names the plugin to the registry.
@@ -24,7 +25,8 @@ const maxErrorBody = 64 << 10
 
 // client is an OCI Distribution API client for one repository on one registry. It authenticates
 // every request with the credential it was built with, by basic auth or by the bearer token a
-// challenge asks for, and never follows a redirect: a registry that sends one is refused.
+// challenge asks for, and follows an https redirect the registry sends, at most five, while the
+// credential stays scoped to the registry the profile configured.
 //
 // The credential is the client's and the client's alone; nothing here logs it or hands it out.
 type client struct {
@@ -67,22 +69,32 @@ func newClient(httpClient *http.Client, host, repo, username, password string) *
 }
 
 // apiURL is a URL under the repository's path in the registry's API.
-func (c *client) apiURL(resource string, query url.Values) *url.URL {
-	u := &url.URL{Scheme: "https", Host: c.host, Path: "/v2/" + c.repo + "/" + resource}
-	if query != nil {
-		u.RawQuery = query.Encode()
-	}
-
-	return u
+func (c *client) apiURL(resource string) *url.URL {
+	return &url.URL{Scheme: "https", Host: c.host, Path: "/v2/" + c.repo + "/" + resource}
 }
 
+// errRedirectInsecure marks an answer that points the export at plain http: a redirect to
+// follow or an upload location to use. The bytes and the credential would travel in the clear,
+// so the export refuses it whatever it promises.
+var errRedirectInsecure = errors.New("RedirectInsecure: the registry pointed the export at plain http")
+
 // send sends one request, authenticating it, and repeats it once with the credentials a 401
-// challenge asks for. A request to another host, an upload location a registry moved to its
-// object store, carries no credential: that host was given its own grant.
-func (c *client) send(ctx context.Context, method string, u *url.URL, body io.Reader, contentType string) (*http.Response, error) {
+// challenge asks for. A body that can be sent again is rewound to its start for the repeat; a
+// body that cannot is not repeated, and the 401 stands as though the credential was refused.
+// replay, when the body is a stream, re-opens it so a 307 or 308 redirect can carry the same
+// bytes to the location the registry names; a body held in bytes already carries one.
+func (c *client) send(
+	ctx context.Context, method string, u *url.URL, body io.Reader, contentType string,
+	replay func() (io.ReadCloser, error),
+) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
+	}
+	if replay != nil {
+		// shortcut: a body replayed by GetBody is read to its end by the transport but not closed
+		// when a layer PATCH is redirected; revisit when a registry redirects blob uploads.
+		req.GetBody = replay
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -115,11 +127,19 @@ func (c *client) send(ctx context.Context, method string, u *url.URL, body io.Re
 	if err := c.fetchToken(ctx, challenge); err != nil {
 		return nil, err
 	}
+	// The first attempt consumed the body. A body that can be sent again is rewound, so the
+	// repeated request carries the same bytes and the same length, not an empty one.
+	if r, ok := body.(replayer); ok {
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("rewind the body of %s %s to resend it: %w", method, u.Path, err)
+		}
+	}
 	req2, err := http.NewRequestWithContext(ctx, method, u.String(), body)
 	if err != nil {
 		return nil, err
 	}
 	req2.Header = req.Header.Clone()
+	req2.GetBody = req.GetBody
 	resp, err = c.do(req2)
 	if err != nil {
 		return nil, err
@@ -128,9 +148,13 @@ func (c *client) send(ctx context.Context, method string, u *url.URL, body io.Re
 	return resp, nil
 }
 
-// do adds the credential to a request to the registry and sends it, refusing a redirect.
+// do adds the credential to a request and sends it. The credential travels to the configured
+// registry's own https endpoint alone: any other scheme or host, wherever a location or a
+// redirect points, carries none, so a foreign upload location answers for itself. A redirect
+// the client's policy returns here, one that leaves https or one past the cap, is refused: the
+// one that leaves https by name, the other as an answer the export does not follow.
 func (c *client) do(req *http.Request) (*http.Response, error) {
-	if req.URL.Host == c.host {
+	if req.URL.Scheme == "https" && strings.EqualFold(req.URL.Host, c.host) {
 		switch {
 		case c.token != "":
 			req.Header.Set("Authorization", "Bearer "+c.token)
@@ -143,12 +167,23 @@ func (c *client) do(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := resp.Header.Get("Location")
 		_ = resp.Body.Close()
+		if target, perr := req.URL.Parse(loc); perr == nil && target.Scheme != "" && target.Scheme != "https" {
+			return nil, fmt.Errorf("%w: %s %s redirects to %s", errRedirectInsecure, req.Method, req.URL.Path, loc)
+		}
 		return nil, fmt.Errorf("the registry redirected %s %s to %s, which the export does not follow",
-			req.Method, req.URL.Path, resp.Header.Get("Location"))
+			req.Method, req.URL.Path, loc)
 	}
 
 	return resp, nil
+}
+
+// pushRequestTimeout bounds one registry request by the bytes it may carry: the base covers
+// the round trips, and each MiB adds a second, so a slow link is not cut under a large tree.
+// The handshake keeps the base alone.
+func pushRequestTimeout(bodyBytes int64) time.Duration {
+	return modelartifact.DefaultRequestTimeout + time.Duration(bodyBytes>>20)*time.Second
 }
 
 var challengeParam = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9_]*)="([^"]*)"`)
@@ -156,6 +191,9 @@ var challengeParam = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9_]*)="([^"]*)"`)
 // fetchToken performs the bearer handshake: it asks the realm the challenge names for a token,
 // with the credential, and keeps the token for the requests that follow.
 func (c *client) fetchToken(ctx context.Context, challenge string) error {
+	// The handshake keeps a fixed deadline, whatever the sizes of the requests around it.
+	ctx, cancel := context.WithTimeout(ctx, modelartifact.DefaultRequestTimeout)
+	defer cancel()
 	params := map[string]string{}
 	for _, m := range challengeParam.FindAllStringSubmatch(challenge, -1) {
 		params[m[1]] = m[2]
@@ -219,13 +257,20 @@ func (c *client) fetchToken(ctx context.Context, challenge string) error {
 //
 // A body that is not a *bytes.Reader is sent with chunked transfer encoding, which is why the
 // PATCH is used rather than one PUT of an unknown length.
-func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader) error {
-	resp, err := c.send(ctx, http.MethodPost, c.apiURL("blobs/uploads/", nil), nil, "")
+func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader, reopen func() (io.ReadCloser, error)) error {
+	// The registry transport carries no client-level timeout, which would bound a whole
+	// streamed PATCH that cannot resume: this upload session gets one deadline, scaled from
+	// the bytes it may carry.
+	ctx, cancel := context.WithTimeout(ctx, pushRequestTimeout(desc.Size))
+	defer cancel()
+	resp, err := c.send(ctx, http.MethodPost, c.apiURL("blobs/uploads/"), nil, "", nil)
 	if err != nil {
 		return err
 	}
 	location, err := c.location(resp)
 	if err != nil {
+		// The answer cannot be used; its body is closed so the connection does not leak.
+		_ = resp.Body.Close()
 		return opError("open the blob upload", err)
 	}
 	if err := discard(resp); err != nil {
@@ -235,12 +280,14 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 		return opError("open the blob upload", errors.New("the registry opened no upload location"))
 	}
 
-	resp, err = c.send(ctx, http.MethodPatch, location, body, "application/octet-stream")
+	resp, err = c.send(ctx, http.MethodPatch, location, body, "application/octet-stream", reopen)
 	if err != nil {
 		return opError("send the blob", err)
 	}
 	next, err := c.location(resp)
 	if err != nil {
+		// The answer cannot be used; its body is closed so the connection does not leak.
+		_ = resp.Body.Close()
 		return opError("send the blob", err)
 	}
 	if next != nil {
@@ -253,7 +300,7 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 	q := location.Query()
 	q.Set("digest", desc.Digest)
 	location.RawQuery = q.Encode()
-	resp, err = c.send(ctx, http.MethodPut, location, nil, "")
+	resp, err = c.send(ctx, http.MethodPut, location, nil, "", nil)
 	if err != nil {
 		return opError("close the blob upload", err)
 	}
@@ -264,8 +311,10 @@ func (c *client) uploadBlob(ctx context.Context, desc Descriptor, body io.Reader
 // putManifest stores the manifest under the reference and returns the digest the registry
 // reports for it.
 func (c *client) putManifest(ctx context.Context, reference string, img *Image) (string, error) {
-	resp, err := c.send(ctx, http.MethodPut, c.apiURL("manifests/"+reference, nil),
-		bytesReader(img.Manifest.Body), img.Manifest.MediaType)
+	ctx, cancel := context.WithTimeout(ctx, pushRequestTimeout(int64(len(img.Manifest.Body))))
+	defer cancel()
+	resp, err := c.send(ctx, http.MethodPut, c.apiURL("manifests/"+reference),
+		bytes.NewReader(img.Manifest.Body), img.Manifest.MediaType, nil)
 	if err != nil {
 		return "", opError("put the manifest", err)
 	}
@@ -282,7 +331,9 @@ func (c *client) putManifest(ctx context.Context, reference string, img *Image) 
 
 // hasManifest asks whether the registry holds the manifest digest. A 404 is a plain false.
 func (c *client) hasManifest(ctx context.Context, digest string) (bool, error) {
-	resp, err := c.send(ctx, http.MethodHead, c.apiURL("manifests/"+digest, nil), nil, "")
+	ctx, cancel := context.WithTimeout(ctx, pushRequestTimeout(0))
+	defer cancel()
+	resp, err := c.send(ctx, http.MethodHead, c.apiURL("manifests/"+digest), nil, "", nil)
 	if err != nil {
 		return false, opError("ask for the manifest", err)
 	}
@@ -298,6 +349,10 @@ func (c *client) hasManifest(ctx context.Context, digest string) (bool, error) {
 }
 
 // location reads the upload location a response carries, relative to the request or absolute.
+// Only https is followed, relative or absolute: a location on another https host is one a
+// registry offloading its blobs to object storage names, and it answers for itself with its
+// own grant, so no credential travels with the upload. A location on plain http is refused
+// whatever it promises.
 func (c *client) location(resp *http.Response) (*url.URL, error) {
 	loc := resp.Header.Get("Location")
 	if loc == "" {
@@ -307,6 +362,9 @@ func (c *client) location(resp *http.Response) (*url.URL, error) {
 	ref, err := base.Parse(loc)
 	if err != nil {
 		return nil, fmt.Errorf("the upload location %q does not parse: %w", loc, err)
+	}
+	if ref.Scheme != "https" {
+		return nil, fmt.Errorf("%w: the upload location %q is not https", errRedirectInsecure, loc)
 	}
 
 	return ref, nil
@@ -364,11 +422,3 @@ func opError(op string, err error) error {
 	}
 	return &operationError{op: op, err: err}
 }
-
-// blobDigest is the sha256 digest of the bytes, as a descriptor spells it.
-func blobDigest(b []byte) string {
-	sum := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }

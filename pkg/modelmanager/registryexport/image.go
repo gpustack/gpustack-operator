@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -141,8 +142,8 @@ func buildImage(treeDir string, rec Record) (*Image, error) {
 	created := img.ModTime.UTC().Format(time.RFC3339)
 	cfg := imageConfig{
 		Created:      created,
-		Architecture: "amd64",
-		OS:           "linux",
+		Architecture: runtime.GOARCH,
+		OS:           runtime.GOOS,
 		RootFS:       rootFS{Type: "layers", DiffIDs: []string{img.DiffID}},
 	}
 	cfgBody, err := json.Marshal(cfg)
@@ -178,16 +179,6 @@ func buildImage(treeDir string, rec Record) (*Image, error) {
 	}
 
 	return img, nil
-}
-
-// annotations are the manifest's annotations, as the registry will hold them.
-func (img *Image) annotations() (map[string]string, error) {
-	var m manifest
-	if err := json.Unmarshal(img.Manifest.Body, &m); err != nil {
-		return nil, err
-	}
-
-	return m.Annotations, nil
 }
 
 // layerStream returns the gzip-compressed tar of the tree, the bytes the Layer descriptor names.

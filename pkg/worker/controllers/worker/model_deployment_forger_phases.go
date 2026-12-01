@@ -66,6 +66,7 @@ const (
 	forgerTokenForgeStatePublished       = "ForgeStatePublished"
 	forgerTokenForgeStateSkipped         = "ForgeStateSkipped"
 	forgerTokenForgeStateUnavailable     = "ForgeStateUnavailable"
+	forgerTokenPreviousStateUnavailable  = "Unavailable"
 	forgerTokenColdStart                 = "ColdStart"
 	forgerTokenRegistryExportUnavailable = "RegistryExportUnavailable"
 
@@ -74,6 +75,8 @@ const (
 	forgerReasonIngestBadRequest       = "IngestBadRequest"
 	forgerReasonIngestForbidden        = "IngestForbidden"
 	forgerReasonIngestConflict         = "IngestConflict"
+	forgerReasonIngestUnauthorized     = "IngestUnauthorized"
+	forgerReasonIngestRedirectRefused  = "IngestRedirectRefused"
 	forgerReasonIngestTimeout          = "IngestTimeout"
 	forgerReasonSandboxMissing         = "SandboxMissing"
 	forgerReasonArtifactNameConflict   = "ArtifactNameConflict"
@@ -1211,8 +1214,12 @@ func mountForgerPreviousState(pod *core.Pod, artifact *workercore.ModelDeploymen
 // peer pulling, because a mount on a node with neither keeps the Pod in ContainerCreating. A pool
 // with no node mounts.
 //
-// The returned clause records a withheld mount or a cold start for the generation message; ""
-// means the state is mounted and there is nothing to record.
+// The returned clause is the mount verdict under the previousState key, kept apart from the
+// forgeState clauses the publish path records: a generation message carries at most one of each.
+// A withheld mount records Unavailable whatever the state output says, because a reference
+// exists and cannot be served. A cold start is recorded only for a forger whose state output is
+// enabled: one that never opted in has no campaign state to speak of, and nothing is recorded.
+// "" means the state is mounted, or there is nothing to record.
 func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
@@ -1222,8 +1229,11 @@ func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 ) string {
 	ref := rs.ForgeStateRef
 	if ref == nil || strings.TrimSpace(ref.Name) == "" {
+		if !forgerStateOutputEnabled(mdf) {
+			return ""
+		}
 		// A cold start is a valid state: it is recorded on the generation and raises no Event.
-		return forgerStateClause(forgerTokenColdStart, "")
+		return forgerPreviousStateClause(forgerTokenColdStart, "")
 	}
 	unavailable := func(detail string) string {
 		if r.Recorder != nil {
@@ -1231,7 +1241,7 @@ func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
 				"role %s generation %d: previous campaign state %s is not mounted: %s",
 				rs.Name, rs.ActiveGeneration, ref.Name, detail)
 		}
-		return forgerStateClause(forgerTokenForgeStateUnavailable, detail)
+		return forgerPreviousStateClause(forgerTokenPreviousStateUnavailable, detail)
 	}
 
 	artifact := new(workercore.ModelDeploymentForgerStateArtifact)
@@ -1486,7 +1496,8 @@ func forgerRegistryExportProfile(mdf *workercore.ModelDeploymentForger) string {
 	return strings.TrimSpace(mdf.Spec.Sandbox.RegistryExport.Profile)
 }
 
-// forgerStateClause renders one campaign-state clause for a generation message.
+// forgerStateClause renders one forge-state clause for a generation message: the publish
+// verdict of the campaign state this generation wrote.
 func forgerStateClause(token, detail string) string {
 	if detail == "" {
 		return "[forgeState=" + token + "]"
@@ -1494,10 +1505,20 @@ func forgerStateClause(token, detail string) string {
 	return "[forgeState=" + token + " " + detail + "]"
 }
 
-// forgerExportUnavailableClause renders the clause of a registry export the model-manager did
-// not queue.
-func forgerExportUnavailableClause(profile string) string {
-	return "[registryExport=" + forgerTokenRegistryExportUnavailable + " profile=" + profile + "]"
+// forgerPreviousStateClause renders one previous-state clause for a generation message: the
+// mount verdict of the state an earlier generation published. Its key is kept apart from the
+// forgeState one, so a message never carries two clauses under the same key.
+func forgerPreviousStateClause(token, detail string) string {
+	if detail == "" {
+		return "[previousState=" + token + "]"
+	}
+	return "[previousState=" + token + " " + detail + "]"
+}
+
+// forgerExportClause renders one registry-export clause for a generation message: the token is
+// why the export was not queued, the profile the one that was asked for.
+func forgerExportClause(profile, token string) string {
+	return "[registryExport=" + token + " profile=" + profile + "]"
 }
 
 // forgerArtifactLabels are the labels every artifact of one generation carries, so a forger, a
@@ -1565,22 +1586,34 @@ func (r *ModelDeploymentForgerReconciler) recordForgeStateSkipped(
 }
 
 // recordIngestExportClause records a registry export the model-manager did not queue: the forger
-// asked for a profile and the answer did not echo it. The generation itself is unaffected.
+// asked for a profile and the answer did not echo it. A refusal the ledger named is carried
+// through as the clause's token, so a full or disabled ledger reads differently from a missing
+// profile. The generation itself is unaffected.
 func (r *ModelDeploymentForgerReconciler) recordIngestExportClause(
 	mdf *workercore.ModelDeploymentForger,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
-	echoedProfile string,
+	echoedProfile, exportRefusal string,
 ) {
 	profile := forgerRegistryExportProfile(mdf)
 	if profile == "" || echoedProfile != "" || rs == nil || rs.ActiveGeneration < 1 {
 		return
 	}
-	clause := forgerExportUnavailableClause(profile)
+	token := forgerTokenRegistryExportUnavailable
+	if exportRefusal != "" {
+		token = exportRefusal
+	}
+	clause := forgerExportClause(profile, token)
 	if r.generationHasClause(mdf.UID, rs.Name, rs.ActiveGeneration, clause) {
 		return
 	}
 	r.rememberGenerationClause(mdf.UID, rs.Name, rs.ActiveGeneration, clause)
 	if r.Recorder != nil {
+		if exportRefusal != "" {
+			r.Recorder.Eventf(mdf, core.EventTypeWarning, exportRefusal,
+				"role %s generation %d: the registry export of profile %q was not queued: %s",
+				rs.Name, rs.ActiveGeneration, profile, exportRefusal)
+			return
+		}
 		r.Recorder.Eventf(mdf, core.EventTypeWarning, forgerTokenRegistryExportUnavailable,
 			"role %s generation %d: NodeModelStore has no registryExport profile %q, so the published trees are not exported",
 			rs.Name, rs.ActiveGeneration, profile)
@@ -1604,13 +1637,16 @@ func (r *ModelDeploymentForgerReconciler) generationMessage(
 }
 
 // forgerStateIngestPermanent classifies an ingest error the gate cannot wait out: a refused
-// answer, a bad request, or a content-class conflict. Everything else, including a 409 whose
-// reason is the server's lagging view of the Pod, is retried.
+// answer, a bad request, a content-class conflict, or a redirect or credential the retry cannot
+// repair. Everything else, including a 409 whose reason is the server's lagging view of the Pod
+// and an ingest that ran out of node storage, is retried within the grace.
 func forgerStateIngestPermanent(err error) bool {
 	switch {
 	case errors.Is(err, modelforger.ErrIngestInvalidOutput),
 		errors.Is(err, modelforger.ErrIngestBadRequest),
-		errors.Is(err, modelforger.ErrIngestForbidden):
+		errors.Is(err, modelforger.ErrIngestForbidden),
+		errors.Is(err, modelforger.ErrIngestUnauthorized),
+		errors.Is(err, modelforger.ErrIngestRedirectRefused):
 		return true
 	case errors.Is(err, modelforger.ErrIngestConflict):
 		var ingestErr *modelforger.IngestError
@@ -1631,23 +1667,48 @@ func forgerStateIngestReason(err error) string {
 		return forgerReasonIngestBadRequest
 	case errors.Is(err, modelforger.ErrIngestForbidden):
 		return forgerReasonIngestForbidden
+	case errors.Is(err, modelforger.ErrIngestUnauthorized):
+		return forgerReasonIngestUnauthorized
+	case errors.Is(err, modelforger.ErrIngestRedirectRefused):
+		return forgerReasonIngestRedirectRefused
 	default:
 		return forgerReasonIngestConflict
 	}
 }
 
+// forgerStateIngestLastReason names the failure the ingest gate last waited out, so a timeout
+// that ends it says what never answered: the model-manager's refusal code when it answered, the
+// unread sandbox input when the request could not be built, and an unreachable node otherwise.
+func forgerStateIngestLastReason(err error) string {
+	var ingestErr *modelforger.IngestError
+	if errors.As(err, &ingestErr) && strings.TrimSpace(ingestErr.Reason) != "" {
+		return strings.TrimSpace(ingestErr.Reason)
+	}
+	if errors.Is(err, errForgerSandboxInputUnavailable) {
+		return "SandboxInputUnavailable"
+	}
+	return "IngestUnreachable"
+}
+
 // retryForgeState keeps a transient ingest open until the grace past the sandbox deadline passes,
-// then records the skip so the sandbox can be released.
+// then records the skip so the sandbox can be released. lastErr is the failure this pass waited
+// out; the timeout clause carries it, so ten minutes of retries leave more than the timeout on
+// record.
 func (r *ModelDeploymentForgerReconciler) retryForgeState(
 	mdf *workercore.ModelDeploymentForger,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	startedAt, now time.Time,
+	lastErr error,
 ) (settled bool, result ctrl.Result, err error, wrote bool) {
 	deadline := time.Duration(effectiveSandboxTimeoutSeconds(mdf))*time.Second + forgerStateIngestGrace
 	if now.Sub(startedAt) <= deadline {
 		return false, ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil, false
 	}
-	r.recordForgeStateSkipped(mdf, rs, forgerReasonIngestTimeout,
+	reason := forgerReasonIngestTimeout
+	if lastErr != nil {
+		reason += " last=" + forgerStateIngestLastReason(lastErr)
+	}
+	r.recordForgeStateSkipped(mdf, rs, reason,
 		"the campaign state ingest did not answer within the grace past the sandbox deadline")
 	return true, ctrl.Result{}, nil, false
 }
@@ -1689,14 +1750,14 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	if compatErr != nil {
 		if errors.Is(compatErr, errForgerSandboxInputUnavailable) {
 			// The ConfigMap says nothing yet; the state tree is still on disk, so the ingest waits.
-			return r.retryForgeState(mdf, rs, startedAt, now)
+			return r.retryForgeState(mdf, rs, startedAt, now, compatErr)
 		}
 		r.recordForgeStateSkipped(mdf, rs, "InvalidSandboxInput", compatErr.Error())
 		return true, ctrl.Result{}, nil, false
 	}
 	host, port, epErr := r.resolveSeedEndpoint(ctx, seedNode)
 	if epErr != nil {
-		return r.retryForgeState(mdf, rs, startedAt, now)
+		return r.retryForgeState(mdf, rs, startedAt, now, epErr)
 	}
 	ingester, ingErr := r.ingestClient()
 	if ingErr != nil {
@@ -1716,7 +1777,7 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 			r.recordForgeStateSkipped(mdf, rs, forgerStateIngestReason(callErr), callErr.Error())
 			return true, ctrl.Result{}, nil, false
 		}
-		return r.retryForgeState(mdf, rs, startedAt, now)
+		return r.retryForgeState(mdf, rs, startedAt, now, callErr)
 	}
 
 	publishedSeed := strings.TrimSpace(resp.SeedNode)
@@ -1784,7 +1845,7 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	}
 	r.rememberGenerationClause(mdf.UID, roleSpec.Name, gen,
 		forgerStateClause(forgerTokenForgeStatePublished, "artifact="+artifact.Name))
-	r.recordIngestExportClause(mdf, rs, resp.RegistryExportProfile)
+	r.recordIngestExportClause(mdf, rs, resp.RegistryExportProfile, resp.RegistryExportReason)
 
 	// The reference is the resume marker, so it reaches the API before anything else happens. A
 	// failed write keeps the ingest open: the next pass re-ingests the same tree, adopts the
@@ -1926,7 +1987,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		if ingestResp == nil {
 			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 		}
-		r.recordIngestExportClause(mdf, rs, ingestResp.RegistryExportProfile)
+		r.recordIngestExportClause(mdf, rs, ingestResp.RegistryExportProfile, ingestResp.RegistryExportReason)
 		var keyErr error
 		compat, keyErr = applyIngestedKernelKeys(compat, ingestResp.KernelKeys)
 		if keyErr != nil {
@@ -3117,11 +3178,12 @@ func forgerTrimTerminationMessage(message string) string {
 	return trimmed
 }
 
-// forgerRunnerMisconfiguredMessage records the runner fingerprint ahead of the exit
-// code and reason. Only this package writes the format, and the pause check parses
-// the fingerprint back from its fixed front.
+// forgerRunnerMisconfiguredMessage records the runner fingerprint ahead of the exit code and
+// reason, and the way out of the hold, since the fingerprint keys on spec.sandbox.runner alone.
+// Only this package writes the format, and the pause check parses the fingerprint back from its
+// fixed front.
 func forgerRunnerMisconfiguredMessage(fingerprint string, exitCode int32, reason string) string {
-	return fmt.Sprintf("runner %s exited with code %d: %s", fingerprint, exitCode, reason)
+	return fmt.Sprintf("runner %s exited with code %d: %s; change spec.sandbox.runner to resume", fingerprint, exitCode, reason)
 }
 
 // forgerParseRunnerMisconfiguredFingerprint reads the fingerprint recorded in a

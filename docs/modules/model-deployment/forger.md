@@ -163,7 +163,10 @@ The runner reports its outcome through its exit code:
 | `3` | Vendor mismatch |
 
 Before any non-zero exit, the runner writes a one-line reason to `/dev/termination-log`; the
-operator carries that reason into the generation status.
+operator carries that reason into the generation status. On the operator side, exit `1` records
+the generation as `Skipped` and waits for the probe cooldown. Exit `2` or `3` records
+`RunnerFailed`, sets the `RunnerMisconfigured` condition to `True`, and pauses every sandbox
+launch until the runner fingerprint changes (`RunnerReconfigured`).
 
 ### Runner container isolation
 
@@ -270,22 +273,24 @@ The ingest publishes a `ModelDeploymentForgerStateArtifact` (`mdfsa`), a sibling
 - The node plugin reads these artifacts: its `ClusterRole` carries `get`, `list`, and `watch` on
   `ModelDeploymentForgerStateArtifact`s.
 
-Generation messages carry one campaign-state clause:
+Generation messages carry at most one `previousState` clause and at most one `forgeState` clause:
 
 | Clause | Meaning |
 |---|---|
+| `[previousState=ColdStart]` | A generation with *`sandbox.stateOutput`* enabled has no previous state to mount |
+| `[previousState=Unavailable reason=<r>]` | The next sandbox could not mount the previous state |
 | `[forgeState=ForgeStatePublished artifact=<name>]` | The state tree was ingested and published |
-| `[forgeState=ForgeStateSkipped reason=<r>]` | No ingest was attempted, or it was refused |
-| `[forgeState=ForgeStateUnavailable reason=<r>]` | The next sandbox could not mount the previous state |
-| `[forgeState=ColdStart]` | This role's first generation has no previous state |
+| `[forgeState=ForgeStateSkipped reason=<r>]` | No ingest was attempted, or it was refused; a timeout reads `reason=IngestTimeout last=<r>` with the last error |
 
-The clause is part of the generation message only; `forgeStateRef` survives it.
+The clause is part of the generation message only; `forgeStateRef` survives it. A forger that
+never enables *`sandbox.stateOutput`* gets no `previousState` clause: the campaign state stays
+inert until the runner writes a state output.
 
 The next sandbox mounts the referenced artifact read-only at
 `/var/run/gpustack/forge/previous-state` through `model.csi.gpustack.ai` only when every node the
 sandbox may land on either reports the digest `Ready` in its `NodeModelStore` status or allows
 peer pulling (Peer Sync enabled). Otherwise the mount is absent and the generation message
-carries `[forgeState=ForgeStateUnavailable ...]`. A cold start is a valid state.
+carries `[previousState=Unavailable ...]`. A cold start is a valid state.
 
 ### Registry export opt-in
 
@@ -308,6 +313,10 @@ Add *`sandbox.registryExport`* to opt a forger's published outputs into replicat
   profile that no longer exists skips the export: the generation message carries
   `[registryExport=RegistryExportUnavailable profile=vendor-registry]` while the generation
   succeeds.
+
+The push follows https redirects (at most five), never to http, and sends the credential only
+to the configured registry host; a registry that offloads uploads to object storage works
+through its pre-signed URLs.
 
 The profile lives on the serving `Node`'s `NodeModelStore` configuration under
 *`spec.registryExport.profiles[]`* (at most 8 profiles, unique ids), which the worker maintains
@@ -372,7 +381,7 @@ repository (at most 256):
 | `kind` | `Kernel` or `ForgeState` |
 | `repository` | The resolved repository name |
 | `state` | `Pending`, `Pushed`, or `Failed` |
-| `reason` | On `Failed`: `InvalidRequest`, `AccessDenied`, `RegistryUnavailable`, or `RegistryExportUnavailable` |
+| `reason` | On `Failed`: `InvalidRequest`, `AccessDenied`, `RegistryUnavailable`, `RegistryExportUnavailable`, or `SourceUnavailable` (the tree no longer exists on the node) |
 | `pushedAt` | When the registry first held the digest |
 
 The forger and the kernel artifact write nothing about an export; the `reason` names no tenant
@@ -447,9 +456,10 @@ kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.
 | Probing or promotion paused | `Blocked=True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`) | Unpause the role, wait for `runtimeControl` sync, or wait for retirement to finish. |
 | `ForgeSandbox` stuck pending | `Blocked=True` (`SandboxQuotaPending`) | Free 1 accelerator unit (whole card, partition, or slice) in the target `ClusterQueue` or raise *`sandbox.priorityClassName`*. |
 | Multi-node rollout blocked | `KernelsReady=False` (`PeerSyncDisabled`) | Enable `model-store-peer-sync` and set `modelManager.port: 32445` on consumer `Node`s. |
-| Previous state not mounted | Generation message `[forgeState=ForgeStateUnavailable reason=...]` | Check the `mdfsa`'s served nodes against every `Node` the sandbox may land on, or enable `model-store-peer-sync`. |
-| Export not queued | Generation message `[registryExport=RegistryExportUnavailable profile=<p>]` | Add the named profile to the serving `Node`'s `NodeModelStore` configuration; see [Registry export opt-in](#registry-export-opt-in). |
+| Previous state not mounted | Generation message `[previousState=Unavailable reason=...]` | Check the `mdfsa`'s served nodes against every `Node` the sandbox may land on, or enable `model-store-peer-sync`. |
+| Export not queued | Generation message `[registryExport=<reason> profile=<p>]` | Add the named profile to the serving `Node`'s `NodeModelStore` configuration; see [Registry export opt-in](#registry-export-opt-in). A `RegistryExportQueueFull` or `RegistryExportDisabled` reason names the node's export ledger, not a missing profile. |
 | Registry push failing | `nms` `status.registryExports[]` entry `state: Failed` | Read the entry's `reason`; the detailed error is in the node plugin's log. |
+| No new sandbox is created | `RunnerMisconfigured=True` | Change *`sandbox.runner`* (`image`, `command`, `args`, `env`, `envFrom`). A `secretKeyRef` Secret's value is not part of the fingerprint, so fixing the Secret alone does not release the hold. |
 | Pin ceiling reached | `Blocked=True` (`PinnedCapacityExceeded`) | Delete unused `ModelPrefetch` pins or lower *`rollout.maxRetainedGenerations`*. |
 | Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` | Inspect `ForgeSandbox` verification traces and `Pod` startup logs before re-forging. |
 

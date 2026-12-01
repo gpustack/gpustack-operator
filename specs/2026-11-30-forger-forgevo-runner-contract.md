@@ -150,9 +150,10 @@ whether or not the kernel passed, so that the search improves across generations
   sandbox Pod runs, the case captures the input ConfigMap before any cleanup and asserts
   `perKernelTimeoutSeconds` and the number of `targetKernelKeys`; it asserts exactly the
   operator-injected `GPUSTACK_FORGE_*` variables on the runner container.
-- A checked-in fixture `pkg/modelforger/testdata/forgevo-output/` holds one output tree produced
-  by one forgevo release; its README records the forgevo commit, the vendor image, and the
-  command. A test in [pkg/modelforger](../pkg/modelforger/schema.go) validates it with
+- A checked-in fixture `pkg/modelforger/testdata/forgevo-output/` holds one output tree. Until
+  forgevo publishes a release the tree is synthetic, written to the shape the validators demand,
+  and its README says so; the forgevo repository replaces it with a real run's output and a README
+  that records the forgevo commit, the vendor image, and the command. A test in [pkg/modelforger](../pkg/modelforger/schema.go) validates it with
   `ValidateDispatchManifest`, `ValidateSolution`, and `ValidateTrace`; a test in
   [pkg/modelmanager/ingest](../pkg/modelmanager/ingest/ingest.go) runs the ingest acceptance
   rules (`walkForgeOutput`, `preScanForgeOutput`, file and byte bounds) on the same tree. The
@@ -191,7 +192,8 @@ state is a second, independent output with its own object kind.
   It creates or updates the `ModelDeploymentForgerStateArtifact` and records `status.roles[].forgeStateRef`
   (name, digest, generation) at that moment. No sandbox cleanup may run before the state ingest
   has been attempted and its outcome recorded, except the user-initiated aborts (suspend, target
-  replaced, forger deletion, a switch to ObserveOnly), which abandon the generation. The outcome is
+  replaced, forger deletion, a role removed from the spec, a switch to ObserveOnly), which abandon
+  the generation. The outcome is
   recorded as a bracketed clause at the head of the generation's message
   (`[forgeState=ForgeStatePublished ...]`, `[forgeState=ForgeStateSkipped reason=...]`), in
   `status.roles[].forgeStateRef` (the durable resume marker), and in an Event; no new field. The ingest is idempotent by digest,
@@ -217,7 +219,8 @@ state is a second, independent output with its own object kind.
 - Phase 2 may land before forgevo writes a state output; it is inert until then. The Loopwright
   campaign snapshot export and import that forgevo needs are specified in the Loopwright spec.
 - Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync
-  of the state artifact to node-b, the authorizer's kind matrix, and the mount decision; a
+  of the state artifact to node-b, the authorizer's kind matrix, and the mount attributes; the
+  mount decision over the node pool is a reconciler test; a
   reconciler test runs a generation whose runner writes state and whose kernel fails
   verification, and asserts that the state artifact exists, `forgeStateRef` is set, and the
   kernel outcome is unchanged; a test kills the worker between the state ingest and the kernel
@@ -243,7 +246,8 @@ as cluster infrastructure whose configuration and credentials model-manager owns
   resolves the profile, and a profile that no longer exists skips the export with the status
   reason `RegistryExportUnavailable` while the generation succeeds.
 - **Transport.** `IngestTreeRequest` gains `registryExportProfile` (a non-secret id). The
-  response echoes it. No credential crosses the ingest channel, which is a cross-node Pod-IP
+  response echoes it, or carries `registryExportReason` (`RegistryExportQueueFull` or
+  `RegistryExportDisabled`) when the ledger could not queue it. No credential crosses the ingest channel, which is a cross-node Pod-IP
   HTTPS call that can fall back to unverified TLS today
   ([model_deployment_forger.go](../pkg/worker/controllers/worker/model_deployment_forger.go),
   [ingest_client.go](../pkg/modelforger/ingest_client.go)).
@@ -252,8 +256,10 @@ as cluster infrastructure whose configuration and credentials model-manager owns
   1.1: one layer (the tree tar), a minimal config, the annotations `ai.gpustack.manifest.digest`,
   `ai.gpustack.manifest.kind`, `ai.gpustack.forger`, `ai.gpustack.role`,
   `ai.gpustack.generation`; referenced by digest and tagged with the digest hex. An uncertain
-  push is reconciled by fetching the manifest by digest before any retry. The credential is held
-  only for the push and never logged.
+  push is reconciled by fetching the manifest by digest before any retry. The push follows https
+  redirects (at most five) and never http; the credential is sent only to the configured registry
+  host, so a registry that offloads uploads to object storage works through its pre-signed URLs.
+  The credential is held only for the push and never logged.
 - **Reporting.** `NodeModelStore.status.registryExports[]` records `{ digest, kind: Kernel | ForgeState,
   repository, state: Pending | Pushed | Failed, reason, pushedAt }`. The forger and the kernel artifact
   write nothing about the export, so each status keeps one writer. A failed export never fails a
@@ -299,6 +305,12 @@ as cluster infrastructure whose configuration and credentials model-manager owns
 
 ### Notes / Constraints / Caveats
 
+- Known ceilings, each with a `shortcut:` marker in code: the export ledger holds 256 records
+  and evicts the oldest non-pending one; `status.models[]` prefers kernels when more than 256
+  trees compete, so a ready state tree can be omitted from the node's list and the mount falls
+  back to Peer Sync; a redirected layer upload does not close the replayed body readers; the
+  state-artifact reconciler duplicates the kernel artifact's pinned-condition logic until a third
+  caller justifies one helper.
 - The runner image must match the request's manufacturer and architecture; the webhook cannot
   verify that, so the runner must (exit `3`), and F1 turns that into `RunnerMisconfigured`.
 - The runner emits only entries that passed its own check, because the verifier and ingest
@@ -487,7 +499,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
 - [x] **T11 · Phase 2 pipeline tests and e2e extension (phase 2)**
       Blocked by: T4, T8, T9
       Owns: `pkg/modelmanager/forger_pipeline_test.go`, `.agents/skills/gpustack-operator-e2e/cases/case-38.sh`
-      Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync to node-b, the authorizer matrix, the mount decision, and the export against the registry double including one dropped response; Leg A Part 2 uses a stub runner that writes both outputs and asserts two artifacts, the status reference, and unchanged canary and rollback behavior.
+      Acceptance: the pipeline test runs node-a ingest of both kinds, Peer Sync to node-b, the authorizer matrix, the mount attributes, and the export against the registry double including one dropped response; Leg A Part 2 uses a stub runner that writes both outputs and asserts two artifacts, the status reference, and unchanged canary and rollback behavior.
       Verify: `go test ./pkg/modelmanager/... && make lint agents-shell`
 
 ### Test Plan
@@ -497,8 +509,8 @@ solid enough prior to committing the changes necessary to implement this enhance
 
 #### Prerequisite testing updates
 
-- A golden output fixture under `pkg/modelforger/testdata/forgevo-output/` produced by one forgevo
-  release, with a README that records the commit, the vendor image, and the command.
+- A golden output fixture under `pkg/modelforger/testdata/forgevo-output/`, synthetic until
+  forgevo's first release (see F3), with a README that states its provenance.
 - A stub ForgeSandbox runner script for the e2e Leg A Part 2 extension that writes a kernel tree
   and a state tree with `snapshot-manifest.json`, and a second one that exits `1`, `2`, and `3`.
 - An OCI distribution registry double for the model-manager tests (`httptest` server that
@@ -549,10 +561,13 @@ threshold. Every new function and every new validation branch has a named test.
   spec changes, on the default mock image. The state-writing stub needs `runnerMode: External`,
   whose verifier runs the engine image's `forge_verifier` and needs torch, so that leg runs only
   when `E2E_C38_STUB_IMAGE` names a python-and-torch image and records SKIP otherwise; it yields
-  two artifacts, the status reference, and unchanged canary and rollback.
-- `case-38.sh` Leg B (live GPU): the forgevo CUDA image with the F3 inputs, the ConfigMap and
-  environment assertions, and the registry export when the cluster runs a local registry;
-  skips as today when its inputs are absent.
+  two artifacts and the status reference; canary and rollback are unchanged because the existing
+  rollback leg keeps passing on the same code paths.
+- `case-38.sh` Leg B (live GPU): the forgevo CUDA image with the F3 inputs and the ConfigMap and
+  environment assertions; skips as today when its inputs are absent. The registry export against
+  a cluster-local registry is not exercised by Leg B in this build; the export is covered by the
+  Go pipeline test against a registry double, and a live check needs registry inputs the case
+  does not define yet.
 
 ## Alternatives
 

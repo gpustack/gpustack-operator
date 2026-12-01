@@ -53,6 +53,10 @@ type ModelDeploymentForgerStateArtifactReconciler struct {
 	Recorder ctrlrecord.EventRecorder
 	Now      func() time.Time
 
+	// nodesWritten remembers, per namespaced name, when an artifact's status.nodes was last
+	// written. The name, not the UID, is the key because this reconciler adds no finalizer: a
+	// deletion is usually seen as the object gone, where only the name is known, and the entry
+	// must go with it rather than grow forever.
 	nodesWritten sync.Map
 }
 
@@ -63,9 +67,13 @@ func (r *ModelDeploymentForgerStateArtifactReconciler) Reconcile(ctx context.Con
 
 	artifact := new(workercore.ModelDeploymentForgerStateArtifact)
 	if err := r.Client.Get(ctx, req.NamespacedName, artifact); err != nil {
+		// The artifact is gone: its write-window entry goes with it.
+		r.nodesWritten.Delete(req.String())
 		return ctrl.Result{}, ctrlcli.IgnoreNotFound(err)
 	}
 	if artifact.DeletionTimestamp != nil {
+		// Nothing is served to a deleting artifact, and its write-window entry goes with it.
+		r.nodesWritten.Delete(ctrlcli.ObjectKeyFromObject(artifact).String())
 		return ctrl.Result{}, nil
 	}
 
@@ -101,7 +109,7 @@ func (r *ModelDeploymentForgerStateArtifactReconciler) Reconcile(ctx context.Con
 		}
 	}
 	if !kubemeta.DeepEqual(before.Nodes, artifact.Status.Nodes) {
-		r.nodesWritten.Store(artifact.UID, r.now())
+		r.nodesWritten.Store(ctrlcli.ObjectKeyFromObject(artifact).String(), r.now())
 	}
 	return result, nil
 }
@@ -212,7 +220,7 @@ func (r *ModelDeploymentForgerStateArtifactReconciler) reconcileNodes(
 		return ctrl.Result{}
 	}
 	if !forceWrite {
-		if last, ok := r.nodesWritten.Load(artifact.UID); ok {
+		if last, ok := r.nodesWritten.Load(ctrlcli.ObjectKeyFromObject(artifact).String()); ok {
 			if wait := modelArtifactNodesWindow - r.now().Sub(last.(time.Time)); wait > 0 {
 				artifact.Status.Nodes = stored
 				return ctrl.Result{RequeueAfter: wait}
@@ -225,6 +233,9 @@ func (r *ModelDeploymentForgerStateArtifactReconciler) reconcileNodes(
 
 // reconcilePinnedCondition reports whether the digest is pinned on its seed node. Only a state a
 // forger still references is pinned; an unreferenced artifact reads Unpinned.
+//
+// shortcut: a near-copy of the kernel artifact's reconcilePinnedCondition; revisit when a third
+// caller justifies one shared helper.
 func (r *ModelDeploymentForgerStateArtifactReconciler) reconcilePinnedCondition(
 	ctx context.Context,
 	artifact *workercore.ModelDeploymentForgerStateArtifact,

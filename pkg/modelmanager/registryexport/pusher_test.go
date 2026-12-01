@@ -5,14 +5,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +27,7 @@ import (
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelartifact"
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 )
 
@@ -319,6 +325,26 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// TestPushRequestTimeoutScalesWithTheBody pins the per-request deadline: a fixed base plus one
+// second per MiB of body, so a slow uplink is never cut off mid-upload.
+func TestPushRequestTimeoutScalesWithTheBody(t *testing.T) {
+	cases := []struct {
+		name string
+		size int64
+		want time.Duration
+	}{
+		{name: "no body", size: 0, want: modelartifact.DefaultRequestTimeout},
+		{name: "under a MiB", size: 1<<20 - 1, want: modelartifact.DefaultRequestTimeout},
+		{name: "a 512 MiB layer", size: 512 << 20, want: modelartifact.DefaultRequestTimeout + 512*time.Second},
+		{name: "a 1 GiB layer", size: 1 << 30, want: modelartifact.DefaultRequestTimeout + 1024*time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, pushRequestTimeout(tc.size))
+		})
+	}
+}
+
 // TestFetchTokenSendsTheCredentialOnlyToTheRegistrysOwnHost pins where the credential may
 // travel: to the configured endpoint's host over https, and nowhere a challenge names otherwise.
 func TestFetchTokenSendsTheCredentialOnlyToTheRegistrysOwnHost(t *testing.T) {
@@ -407,4 +433,293 @@ func TestPusherRetriesAnExpiredTokenOnlyOnce(t *testing.T) {
 	assert.Equal(t, int32(2), env.secretReads.Load())
 	assert.Equal(t, 6, env.double.countRequests(http.MethodPost, "/v2/"+env.rec.Repository+"/blobs/uploads/"),
 		"two attempts, three uploads each at most")
+}
+
+func TestPusherReplaysTheManifestBodyWhenAChallengeAnswersItsPut(t *testing.T) {
+	env := newPusherEnv(t, testUser+":"+testPassword, false)
+	// The registry takes basic auth for the blobs and challenges the first manifest put into a
+	// handshake: the repeated put must carry the manifest, not the body the first put consumed.
+	env.double.manifestChallenges.Store(1)
+
+	res := env.attempt(t, context.Background(), env.rec)
+	require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+	assert.True(t, res.Pushed)
+
+	env.double.mu.Lock()
+	puts := append([][]byte(nil), env.double.manifestPuts...)
+	env.double.mu.Unlock()
+	require.Len(t, puts, 2, "the challenged put is repeated with the token")
+	assert.NotEmpty(t, puts[0])
+	assert.Equal(t, puts[0], puts[1], "the repeated put carries the same manifest bytes as the first")
+	assert.Equal(t, int32(1), env.double.tokenHits.Load(), "the challenge was answered with one handshake")
+}
+
+func TestSendDoesNotRepeatABodyItCannotReplay(t *testing.T) {
+	var sent atomic.Int32
+	challenge := `Bearer realm="https://registry.example:8443/token",service="registry.example:8443",scope="repository:gpustack/x:pull,push"`
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": []string{challenge}},
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"errors":[{"code":"UNAUTHORIZED"}]}`))),
+			Request:    r,
+		}, nil
+	})}
+	cl := newClient(httpClient, "registry.example:8443", "gpustack/x", testUser, testPassword)
+	u := cl.apiURL("manifests/latest")
+	// A stream the client cannot rewind, the shape of a layer read from disk.
+	body := struct{ io.Reader }{strings.NewReader("manifest bytes")}
+
+	_, err := cl.send(context.Background(), http.MethodPut, u, body, MediaTypeManifest, nil)
+	require.Error(t, err)
+	var he *httpError
+	require.True(t, errors.As(err, &he), "%v", err)
+	assert.Equal(t, http.StatusUnauthorized, he.Status, "a stream that was sent once is not sent again")
+	assert.Equal(t, int32(1), sent.Load(), "the body is not offered twice")
+	assert.Empty(t, cl.token, "no handshake answers a request that cannot be repeated")
+}
+
+func TestUploadBlobClosesTheResponseWhenTheLocationDoesNotParse(t *testing.T) {
+	cases := []struct {
+		name     string
+		location func(r *http.Request) string
+		wantOp   string
+	}{
+		{
+			name: "the upload the POST opens",
+			location: func(*http.Request) string {
+				return "://not-a-location"
+			},
+			wantOp: "open the blob upload",
+		},
+		{
+			name: "the upload the PATCH continues",
+			location: func(r *http.Request) string {
+				if r.Method == http.MethodPost {
+					return "/v2/gpustack/x/blobs/uploads/u1"
+				}
+				return "://not-a-location"
+			},
+			wantOp: "send the blob",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", tc.location(r))
+				w.WriteHeader(http.StatusAccepted)
+				// A body, so closing the response is what frees the connection for reuse.
+				_, _ = w.Write([]byte(`{"errors":[{"code":"UNSUPPORTED"}]}`))
+			}))
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+
+			var got, reused atomic.Int32
+			httpClient := &http.Client{Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			}}
+			cl := newClient(httpClient, srv.Listener.Addr().String(), "gpustack/x", "", "")
+			ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					got.Add(1)
+					if info.Reused {
+						reused.Add(1)
+					}
+				},
+			})
+
+			err := cl.uploadBlob(ctx, Descriptor{Digest: "sha256:" + strings.Repeat("a", 64)}, strings.NewReader("blob"), nil)
+			require.Error(t, err)
+			var oe *operationError
+			require.True(t, errors.As(err, &oe), "%v", err)
+			assert.Equal(t, tc.wantOp, oe.op)
+
+			// The answer the client could not use is closed, so its connection is free for the
+			// next request instead of left dangling until the process ends.
+			resp, err := cl.send(ctx, http.MethodHead, cl.apiURL("manifests/latest"), nil, "", nil)
+			require.NoError(t, err)
+			require.NoError(t, discard(resp))
+			assert.GreaterOrEqual(t, got.Load(), int32(2))
+			assert.GreaterOrEqual(t, reused.Load(), int32(1), "the closed connection is reused, not leaked")
+		})
+	}
+}
+
+func TestPusherRefusesAnAnswerThatPointsAtPlainHTTP(t *testing.T) {
+	// A decoy on plain http answers whatever reaches it and records every Authorization it saw.
+	newDecoy := func(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var hits, authed atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Header.Get("Authorization") != "" {
+				authed.Add(1)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits, &authed
+	}
+	// A registry that answers the first upload request by pointing at the decoy: once as a
+	// redirect to follow, once as an upload location to use.
+	newRedirecting := func(t *testing.T, status int, location string) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(status)
+		}))
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	cases := []struct {
+		name   string
+		status int
+	}{
+		{name: "a redirect to plain http on the registry's host", status: http.StatusFound},
+		{name: "an upload location on plain http", status: http.StatusAccepted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPusherEnv(t, testUser+":"+testPassword, false)
+			decoy, hits, authed := newDecoy(t)
+			registry := newRedirecting(t, tc.status, decoy.URL+"/v2/gpustack/x/blobs/uploads/u1")
+
+			nms := &workercore.NodeModelStore{}
+			require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, nms))
+			nms.Spec.RegistryExport.Profiles[0].Endpoint = registry.URL
+			require.NoError(t, env.cli.Update(context.Background(), nms))
+			cm := &core.ConfigMap{}
+			require.NoError(t, env.cli.Get(context.Background(),
+				ctrlcli.ObjectKey{Namespace: "gpustack-system", Name: "registry-ca"}, cm))
+			cm.Data["ca.crt"] = string(pemEncode(t, registry.TLS.Certificates[0].Certificate[0]))
+			require.NoError(t, env.cli.Update(context.Background(), cm))
+
+			res := env.attempt(t, context.Background(), env.rec)
+			require.NotNil(t, res.AttemptError, "the export refuses to follow the answer")
+			assert.False(t, res.Pushed)
+			assert.Equal(t, ReasonAccessDenied, res.AttemptError.Reason)
+			assert.True(t, res.AttemptError.Terminal, "a registry that points at plain http is one to fix, not to wait out")
+			assert.Contains(t, res.AttemptError.Err.Error(), "RedirectInsecure")
+			assert.Equal(t, int32(0), hits.Load(), "nothing is sent to the plain http endpoint")
+			assert.Equal(t, int32(0), authed.Load(), "the credential never travels in the clear")
+		})
+	}
+}
+
+func TestPusherFollowsHTTPSRedirectsSafely(t *testing.T) {
+	// trust both the registry and the offload host
+	pointEnvAt := func(t *testing.T, env *pusherEnv, endpoint string, cas ...string) {
+		t.Helper()
+		nms := &workercore.NodeModelStore{}
+		require.NoError(t, env.cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, nms))
+		nms.Spec.RegistryExport.Profiles[0].Endpoint = endpoint
+		require.NoError(t, env.cli.Update(context.Background(), nms))
+		cm := &core.ConfigMap{}
+		require.NoError(t, env.cli.Get(context.Background(),
+			ctrlcli.ObjectKey{Namespace: "gpustack-system", Name: "registry-ca"}, cm))
+		cm.Data["ca.crt"] = strings.Join(cas, "")
+		require.NoError(t, env.cli.Update(context.Background(), cm))
+	}
+
+	t.Run("a 307 to the registry's own https endpoint keeps the credential", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, false)
+		env.double.mu.Lock()
+		env.double.manifestRedirect = env.double.URL + "/v2/" + env.rec.Repository + "/manifests/" + store.HexOf(env.rec.Digest)
+		env.double.mu.Unlock()
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+		assert.True(t, res.Pushed)
+
+		env.double.mu.Lock()
+		auths := append([]string(nil), env.double.manifestAuths...)
+		env.double.mu.Unlock()
+		require.Len(t, auths, 2, "the redirected manifest put is repeated to the same host")
+		want := "Basic " + base64.StdEncoding.EncodeToString([]byte(testUser+":"+testPassword))
+		assert.Equal(t, []string{want, want}, auths, "the same-host redirect keeps the credential on both puts")
+	})
+
+	t.Run("a 307 to another https host sends no credential and keeps its query", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, false)
+		var hits, authed atomic.Int32
+		var query atomic.Value
+		foreign := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Header.Get("Authorization") != "" {
+				authed.Add(1)
+			}
+			query.Store(r.URL.Query().Get("sig"))
+			w.WriteHeader(http.StatusCreated)
+		}))
+		foreign.StartTLS()
+		t.Cleanup(foreign.Close)
+		pointEnvAt(t, env, env.double.URL,
+			string(pemEncode(t, env.double.TLS.Certificates[0].Certificate[0])),
+			string(pemEncode(t, foreign.TLS.Certificates[0].Certificate[0])))
+		env.double.mu.Lock()
+		env.double.manifestRedirect = foreign.URL + "/v2/" + env.rec.Repository + "/manifests/offloaded?sig=presigned-token"
+		env.double.mu.Unlock()
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+		assert.True(t, res.Pushed)
+		assert.Equal(t, int32(1), hits.Load(), "the offloaded manifest put is followed")
+		assert.Equal(t, int32(0), authed.Load(), "the credential never reaches another host")
+		assert.Equal(t, "presigned-token", query.Load(), "the pre-signed query is preserved")
+	})
+
+	t.Run("a chain of six redirects is refused past five", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, false)
+		var hops atomic.Int32
+		registry := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hops.Add(1)
+			w.Header().Set("Location", fmt.Sprintf("%s/v2/hop/%d", "https://"+r.Host, n))
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}))
+		registry.StartTLS()
+		t.Cleanup(registry.Close)
+		pointEnvAt(t, env, registry.URL, string(pemEncode(t, registry.TLS.Certificates[0].Certificate[0])))
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.NotNil(t, res.AttemptError, "a chain that never lands is not followed forever")
+		assert.False(t, res.Pushed)
+		assert.Equal(t, ReasonRegistryUnavailable, res.AttemptError.Reason)
+		assert.False(t, res.AttemptError.Terminal, "the cap reads as an outage, retried on the next attempt")
+		assert.Contains(t, res.AttemptError.Err.Error(), "past five redirects")
+		assert.Equal(t, int32(6), hops.Load(), "the original request and five follows, and no more")
+	})
+
+	t.Run("a 307 under the streamed layer replays the bytes", func(t *testing.T) {
+		env := newPusherEnv(t, testUser+":"+testPassword, false)
+		env.double.uploadRedirect.Store(1)
+
+		res := env.attempt(t, context.Background(), env.rec)
+		require.Nil(t, res.AttemptError, "%v", res.AttemptError)
+		assert.True(t, res.Pushed, "the registry's digest check on the closed upload saw the replayed bytes")
+
+		patches := env.double.countRequests(http.MethodPatch, "/v2/"+env.rec.Repository+"/blobs/uploads/upload-1")
+		assert.Equal(t, 2, patches, "the layer is patched once into the redirect and once into its location")
+	})
+}
+
+func TestLocationFollowsOnlyHTTPS(t *testing.T) {
+	cl := newClient(nil, "registry.example:8443", "gpustack/x", "", "")
+	resp := func(loc string) *http.Response {
+		return &http.Response{Header: http.Header{"Location": []string{loc}}}
+	}
+
+	ref, err := cl.location(resp("https://object.example/v2/x/blobs/uploads/u?sig=1"))
+	require.NoError(t, err)
+	assert.Equal(t, "https://object.example/v2/x/blobs/uploads/u?sig=1", ref.String(),
+		"a foreign https location is an object store the registry named")
+
+	ref, err = cl.location(resp("/v2/gpustack/x/blobs/uploads/u"))
+	require.NoError(t, err)
+	assert.Equal(t, "https://registry.example:8443/v2/gpustack/x/blobs/uploads/u", ref.String(),
+		"a relative location resolves against the registry")
+
+	_, err = cl.location(resp("http://registry.example:8443/v2/x"))
+	assert.ErrorIs(t, err, errRedirectInsecure)
 }

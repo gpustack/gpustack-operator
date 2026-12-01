@@ -281,6 +281,9 @@ type IngestTreeRequest struct {
 type IngestTreeResponse struct {
 	// RegistryExportProfile is the request's profile, set only when an export was queued.
 	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
+	// RegistryExportReason is why an export was not queued when the request named a profile:
+	// RegistryExportQueueFull or RegistryExportDisabled, the refusal the ledger answered with.
+	RegistryExportReason string `json:"registryExportReason,omitempty"`
 
 	ManifestDigest         string   `json:"manifestDigest"`
 	DispatchManifestDigest string   `json:"dispatchManifestDigest"`

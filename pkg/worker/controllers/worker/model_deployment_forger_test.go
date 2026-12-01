@@ -57,6 +57,7 @@ import (
 	"gpustack.ai/gpustack/pkg/manager"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
@@ -1554,7 +1555,8 @@ func TestModelDeploymentForger_RunnerExitCodeOutcomes(t *testing.T) {
 				assert.Equal(t, meta.ConditionTrue, cond.Status)
 				assert.Equal(t, workercore.ModelDeploymentForgerReasonRunnerMisconfigured, cond.Reason)
 				assert.Equal(t,
-					fmt.Sprintf("runner %s exited with code %d: %s", forgerRunnerFingerprint(mdf), tc.exitCode, terminationMessage),
+					fmt.Sprintf("runner %s exited with code %d: %s; change spec.sandbox.runner to resume",
+						forgerRunnerFingerprint(mdf), tc.exitCode, terminationMessage),
 					cond.Message)
 			} else {
 				assert.Nil(t, cond)
@@ -1592,7 +1594,7 @@ func TestForgerTerminationMessageAndConditionHelpers(t *testing.T) {
 
 	t.Run("forgerRunnerMisconfiguredMessage round-trips its fingerprint", func(t *testing.T) {
 		msg := forgerRunnerMisconfiguredMessage("0123456789abcdef", 3, "vendor mismatch")
-		assert.Equal(t, "runner 0123456789abcdef exited with code 3: vendor mismatch", msg)
+		assert.Equal(t, "runner 0123456789abcdef exited with code 3: vendor mismatch; change spec.sandbox.runner to resume", msg)
 
 		fp, ok := forgerParseRunnerMisconfiguredFingerprint(msg)
 		assert.True(t, ok)
@@ -2050,7 +2052,7 @@ func TestModelDeploymentForger_RunnerMisconfiguredUnparseableMessageReleases(t *
 	require.NotNil(t, cond)
 	assert.Equal(t, meta.ConditionTrue, cond.Status)
 	assert.Equal(t,
-		fmt.Sprintf("runner %s exited with code 2: invalid input: LOOPWRIGHT_MODEL unset", forgerRunnerFingerprint(mdf)),
+		fmt.Sprintf("runner %s exited with code 2: invalid input: LOOPWRIGHT_MODEL unset; change spec.sandbox.runner to resume", forgerRunnerFingerprint(mdf)),
 		cond.Message)
 }
 
@@ -7756,23 +7758,22 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 			objects:     []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
 		},
 		{
-			name:        "no reference is a cold start with the state output off too",
+			name:        "no reference and no state output records nothing",
 			stateOutput: false,
 			objects:     []ctrlcli.Object{artifact, newForgerTestNode("node-0"), store("node-0", false, true)},
-			wantClause:  "[forgeState=ColdStart]",
 		},
 		{
 			name:        "no reference is a cold start",
 			stateOutput: true,
 			objects:     []ctrlcli.Object{newForgerTestNode("node-0"), store("node-0", false)},
-			wantClause:  "[forgeState=ColdStart]",
+			wantClause:  "[previousState=ColdStart]",
 		},
 		{
 			name:        "a missing artifact withholds the mount",
 			stateOutput: true,
 			ref:         ref,
 			objects:     []ctrlcli.Object{newForgerTestNode("node-0"), store("node-0", false, true)},
-			wantClause:  "[forgeState=ForgeStateUnavailable reason=ArtifactNotFound]",
+			wantClause:  "[previousState=Unavailable reason=ArtifactNotFound]",
 		},
 		{
 			name:        "an unresolved artifact withholds the mount",
@@ -7785,7 +7786,7 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 				}(),
 				newForgerTestNode("node-0"), store("node-0", false, true),
 			},
-			wantClause: "[forgeState=ForgeStateUnavailable reason=ArtifactNotResolved]",
+			wantClause: "[previousState=Unavailable reason=ArtifactNotResolved]",
 		},
 		{
 			name:        "a one-node pool serving the digest mounts with Peer Sync off",
@@ -7796,7 +7797,7 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 			name:        "a second pool node without the digest and Peer Sync off withholds",
 			stateOutput: true, ref: ref,
 			objects:    []ctrlcli.Object{artifact, newForgerTestNode("node-0"), newForgerTestNode("node-1"), store("node-0", false, true), store("node-1", false)},
-			wantClause: "[forgeState=ForgeStateUnavailable reason=PeerSyncDisabled node=node-1]",
+			wantClause: "[previousState=Unavailable reason=PeerSyncDisabled node=node-1]",
 		},
 		{
 			name:        "a second pool node with Peer Sync on mounts",
@@ -7807,7 +7808,7 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 			name:        "a pool node without a NodeModelStore withholds",
 			stateOutput: true, ref: ref,
 			objects:    []ctrlcli.Object{artifact, newForgerTestNode("node-0"), newForgerTestNode("node-1"), store("node-0", false, true)},
-			wantClause: "[forgeState=ForgeStateUnavailable reason=NoNodeModelStore node=node-1]",
+			wantClause: "[previousState=Unavailable reason=NoNodeModelStore node=node-1]",
 		},
 		{
 			name:        "a node outside the pool does not withhold",
@@ -8261,7 +8262,7 @@ func TestModelDeploymentForger_ForgeStateShadowPipeline(t *testing.T) {
 	assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomePromoted, gen.Outcome)
 	assert.Equal(t, "ShadowPublished", gen.Reason)
 	assert.Equal(t,
-		"[forgeState=ColdStart] [forgeState=ForgeStatePublished artifact=qwen-decode-forger-decode-state-gen-1] "+
+		"[previousState=ColdStart] [forgeState=ForgeStatePublished artifact=qwen-decode-forger-decode-state-gen-1] "+
 			"[registryExport=RegistryExportUnavailable profile=team] "+
 			"verified kernel artifact published in Shadow mode without mutating target deployment",
 		gen.Message)
@@ -8587,8 +8588,149 @@ func TestModelDeploymentForger_ForgeStateIngestGrace(t *testing.T) {
 	assert.Nil(t, rs.ForgeStateRef)
 	require.Len(t, rs.Generations, 1)
 	assert.Equal(t, "SandboxTimeout", rs.Generations[0].Reason)
-	assert.True(t, strings.HasPrefix(rs.Generations[0].Message, "[forgeState=ForgeStateSkipped reason=IngestTimeout] "),
+	assert.True(t, strings.HasPrefix(rs.Generations[0].Message,
+		"[forgeState=ForgeStateSkipped reason=IngestTimeout last=NotReady] "),
 		"generation message %q", rs.Generations[0].Message)
 	assert.True(t, kerrors.IsNotFound(cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{})))
 	assert.Contains(t, strings.Join(drainFakeEvents(r.Recorder), "\n"), "ForgeStateSkipped")
+}
+
+func TestModelDeploymentForger_ForgeStateIngestRefusalsNotWaitedOut(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name       string
+		err        error
+		wantReason string
+	}{
+		{
+			name: "an unauthorized ingest is permanent",
+			err: &modelforger.IngestError{
+				StatusCode: http.StatusUnauthorized,
+				Reason:     "Unauthorized",
+				Err:        modelforger.ErrIngestUnauthorized,
+			},
+			wantReason: "IngestUnauthorized",
+		},
+		{
+			name:       "a refused redirect is permanent",
+			err:        fmt.Errorf("%w: status %d", modelforger.ErrIngestRedirectRefused, http.StatusFound),
+			wantReason: "IngestRedirectRefused",
+		},
+		{
+			name: "an ingest out of node storage stays retryable within the grace",
+			err: &modelforger.IngestError{
+				StatusCode: http.StatusInsufficientStorage,
+				Reason:     "ReserveFailed",
+				Err:        modelforger.ErrIngestInsufficientStorage,
+			},
+			wantReason: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// The verifier already failed: whatever the ingest does, the flow reaches its terminal
+			// record in the same pass, so a permanent refusal lands on the generation at once.
+			fx := newForgeStateSandbox(t, nil)
+			cli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+			ing := &recordingIngestClient{}
+			ing.answer(modelstore.IngestKindForgeState, nil, tc.err)
+			r := newForgeStateReconciler(cli, ing, now)
+			req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+			ctx := context.Background()
+
+			_, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			var got workercore.ModelDeploymentForger
+			require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+			rs := findForgerRoleStatus(&got, "decode")
+			require.NotNil(t, rs)
+			require.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1, "the refusal was offered once")
+
+			if tc.wantReason == "" {
+				// Storage is waited out like an outage: the sandbox is kept and the answer retried.
+				require.NotNil(t, rs.ActiveSandbox)
+				assert.Empty(t, rs.Generations)
+				assert.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{}))
+				assert.Empty(t, drainFakeEvents(r.Recorder))
+				return
+			}
+			assert.Nil(t, rs.ActiveSandbox)
+			require.Len(t, rs.Generations, 1)
+			assert.Equal(t, "VerificationFailed", rs.Generations[0].Reason)
+			assert.True(t, strings.HasPrefix(rs.Generations[0].Message,
+				"[forgeState=ForgeStateSkipped reason="+tc.wantReason+"] "),
+				"generation message %q", rs.Generations[0].Message)
+			assert.True(t, kerrors.IsNotFound(cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{})))
+			assert.Contains(t, strings.Join(drainFakeEvents(r.Recorder), "\n"), "campaign state not published",
+				"the skip Event carries the refusal")
+		})
+	}
+}
+
+func TestModelDeploymentForger_ForgeStateIngestTimeoutNamesTheLastError(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	started := meta.NewTime(now.Add(-30 * time.Second))
+	fx := newForgeStateSandbox(t, func(fx *forgeStateSandbox) {
+		fx.setVerifierRunning()
+		fx.mdf.Spec.Sandbox.ActiveDeadlineSeconds = 60
+		fx.mdf.Status.Roles[0].ActiveSandbox.StartedAt = &started
+	})
+	cli := newForgerTestFakeClient(fx.md, fx.mdf, fx.cm, fx.pod)
+	ing := &recordingIngestClient{}
+	ing.answer(modelstore.IngestKindForgeState, nil, &modelforger.IngestError{
+		StatusCode: http.StatusInsufficientStorage,
+		Reason:     "ReserveFailed",
+		Err:        modelforger.ErrIngestInsufficientStorage,
+	})
+	r := newForgeStateReconciler(cli, ing, now)
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(fx.mdf)}
+	ctx := context.Background()
+
+	// Inside the grace the answer is waited for, whatever it was.
+	res, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, forgerIdleRetryInterval, res.RequeueAfter)
+	assert.Len(t, ing.callsOf(modelstore.IngestKindForgeState), 1)
+
+	// Past it the skip names the failure that was being waited out, not only the timeout.
+	pastGrace := started.Add(60*time.Second + forgerStateIngestGrace + time.Second)
+	r.Now = func() time.Time { return pastGrace }
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var got workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &got))
+	rs := findForgerRoleStatus(&got, "decode")
+	require.NotNil(t, rs)
+	assert.Nil(t, rs.ActiveSandbox)
+	require.Len(t, rs.Generations, 1)
+	assert.Equal(t, "SandboxTimeout", rs.Generations[0].Reason)
+	assert.True(t, strings.HasPrefix(rs.Generations[0].Message,
+		"[forgeState=ForgeStateSkipped reason=IngestTimeout last=ReserveFailed] "),
+		"generation message %q", rs.Generations[0].Message)
+	assert.True(t, kerrors.IsNotFound(cli.Get(ctx, ctrlcli.ObjectKeyFromObject(fx.pod), &core.Pod{})))
+}
+
+func TestModelDeploymentForger_RecordsTheExportRefusalReason(t *testing.T) {
+	now := time.Date(2026, 11, 27, 14, 0, 0, 0, time.UTC)
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+		f.Spec.Sandbox.RegistryExport = &workercore.ModelDeploymentForgerSandboxRegistryExport{Profile: "team"}
+	})
+	rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode", ActiveGeneration: 3}
+
+	// A ledger that refused the export names its reason; the clause and the Event carry it.
+	r := newForgeStateReconciler(newForgerTestFakeClient(mdf), &recordingIngestClient{}, now)
+	r.recordIngestExportClause(mdf, rs, "", registryexport.ReasonRegistryExportQueueFull)
+	assert.Equal(t, "[registryExport=RegistryExportQueueFull profile=team] done",
+		r.generationMessage(mdf, "decode", 3, "done"))
+	events := strings.Join(drainFakeEvents(r.Recorder), "\n")
+	assert.Contains(t, events, "RegistryExportQueueFull")
+	assert.Contains(t, events, "not queued")
+
+	// An empty echo keeps the profile-missing clause the way it always read.
+	r = newForgeStateReconciler(newForgerTestFakeClient(mdf), &recordingIngestClient{}, now)
+	r.recordIngestExportClause(mdf, rs, "", "")
+	assert.Equal(t, "[registryExport=RegistryExportUnavailable profile=team] done",
+		r.generationMessage(mdf, "decode", 3, "done"))
+	assert.Contains(t, strings.Join(drainFakeEvents(r.Recorder), "\n"), "no registryExport profile")
 }

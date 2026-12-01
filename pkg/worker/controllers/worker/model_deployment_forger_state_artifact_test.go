@@ -189,6 +189,44 @@ func TestModelDeploymentForgerStateArtifact_InvalidSourceAndDeletion(t *testing.
 	assert.Equal(t, []string{"test/hold"}, got.Finalizers, "the reconciler adds no finalizer and strips none")
 }
 
+func TestModelDeploymentForgerStateArtifact_DeletionRemovesTheWriteWindowEntry(t *testing.T) {
+	now := time.Date(2026, 11, 27, 16, 0, 0, 0, time.UTC)
+	mdf := newTestModelDeploymentForger()
+	sa := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-1", mdf, 1)
+	digest := sa.Spec.Source.NodeStore.ManifestDigest
+	r, cli := newStateArtifactTestReconciler(now, mdf, sa, stateArtifactReadyStore("node-0", digest))
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(sa)}
+	ctx := context.Background()
+
+	// A first reconcile writes status.nodes and remembers its window under the artifact's name.
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	key := ctrlcli.ObjectKeyFromObject(sa).String()
+	_, remembered := r.nodesWritten.Load(key)
+	assert.True(t, remembered, "a nodes write remembers its window")
+
+	// The object gone from the API: the entry goes with it, and it cannot grow forever.
+	require.NoError(t, cli.Delete(ctx, sa))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, remembered = r.nodesWritten.Load(key)
+	assert.False(t, remembered, "an artifact the API no longer holds leaves no window entry")
+
+	// A deleting object held by a finalizer takes the same early return, and its entry goes too.
+	held := newNodeStoreStateArtifact("qwen-decode-forger-decode-state-gen-2", mdf, 2)
+	held.Finalizers = []string{"test/hold"}
+	require.NoError(t, cli.Create(ctx, held))
+	require.NoError(t, cli.Delete(ctx, held))
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(held), held))
+	require.NotNil(t, held.DeletionTimestamp)
+	heldKey := ctrlcli.ObjectKeyFromObject(held).String()
+	r.nodesWritten.Store(heldKey, now)
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(held)})
+	require.NoError(t, err)
+	_, remembered = r.nodesWritten.Load(heldKey)
+	assert.False(t, remembered, "a deleting artifact leaves no window entry")
+}
+
 func TestModelDeploymentForgerStateArtifact_NodesWriteWindow(t *testing.T) {
 	now := time.Date(2026, 11, 27, 16, 0, 0, 0, time.UTC)
 	mdf := newTestModelDeploymentForger()
