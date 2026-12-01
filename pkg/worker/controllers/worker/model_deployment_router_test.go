@@ -1680,7 +1680,7 @@ func TestRenderModelDeploymentRouterObjects_ImageSources(t *testing.T) {
 			name:      "picker defaults to the image that carries every router",
 			md:        routedModelDeployment(),
 			container: "epp",
-			want:      "gpustack/llm-router:v0.6.1",
+			want:      "gpustack/llm-router:v0.6.2",
 			why:       "the default names a release of this project's own build, not a moving upstream tag",
 		},
 		{
@@ -1689,7 +1689,7 @@ func TestRenderModelDeploymentRouterObjects_ImageSources(t *testing.T) {
 				md.Spec.Router.Name = workercore.ModelDeploymentRouterVLLM
 			}),
 			container: "router",
-			want:      "gpustack/llm-router:v0.6.1",
+			want:      "gpustack/llm-router:v0.6.2",
 			why:       "one setting says where the binaries come from; the command picks which one runs",
 		},
 		{
@@ -1739,14 +1739,14 @@ func TestRenderModelDeploymentRouterObjects_SerializedOutputIsPinnedToThePreSpli
 		// single-member Server, which keeps its existing behavior, does not move at all. They moved
 		// once more when the default router image advanced to v0.4.0, again at v0.5.0, again
 		// when Envoy replaced its catch-all route with the explicit inference allowlist, again
-		// when multimodal inference routes were added to that allowlist, again at v0.6.0, and
-		// again at v0.6.1 when endpoint-health-filter and --allow-experimental-plugins=true were
-		// added.
-		"a prefill and decode pair": "f129e8fcf01902ee01727b721473a13e394ca5997f777abdda2bedc2b5531135",
-		"a sole server role":        "22d85dffb749809d0820ff58c15459526b9352e540d752e8575467211ecb8046",
+		// when multimodal inference routes were added to that allowlist, again at v0.6.0, again at
+		// v0.6.1 when endpoint-health-filter and --allow-experimental-plugins=true were added, and
+		// again at v0.6.2.
+		"a prefill and decode pair": "ff78fcf77decd239f3355c329cca48013fa8b22e325163f891e7153011a19aa5",
+		"a sole server role":        "b205584aeb23ee567fa73adcfa0771f332e03549e3df259300b0055f7d0e66eb",
 		"a router declaring its own image, policy, replicas and extra arguments": "b3e7652694ded5bf77c6125e348edc2f7d59789cdde1a592111fa48269e71d50",
-		"a role whose command the user took over, so it publishes no events":     "0a5178f81aa487e0e58ff66491a0a3fbd7f6e323b221409ad508340c41947ed6",
-		"an sglang engine, whose metrics contract differs":                       "a4ccb8b53eae721a288b5ba343c47b667480da6131951cd7a65ba3f975619b90",
+		"a role whose command the user took over, so it publishes no events":     "fbec671cef8c59e35aa8bbf25eafcc367a8cfe43e2a0f3fc53b5dc04be786230",
+		"an sglang engine, whose metrics contract differs":                       "f2f2b18512479af5323cb3449a56943068db5da1c785eb12dcdfbc29768038f1",
 	}
 
 	soleServerRole := func() *workercore.ModelDeployment {
@@ -3090,7 +3090,7 @@ func TestRenderModelDeploymentRouterObjects_ArgvAllowlistSidecarOptIn(t *testing
 			engineName:    workercore.ModelDeploymentEngineVLLM,
 			binary:        "vllm-router",
 			requireProxy:  false,
-			wantImage:     "gpustack/llm-router:v0.6.1",
+			wantImage:     "gpustack/llm-router:v0.6.2",
 			wantConfigMap: false,
 		},
 		{
@@ -3111,7 +3111,7 @@ func TestRenderModelDeploymentRouterObjects_ArgvAllowlistSidecarOptIn(t *testing
 			engineName:    workercore.ModelDeploymentEngineSGLang,
 			binary:        "sgl-model-gateway",
 			requireProxy:  false,
-			wantImage:     "gpustack/llm-router:v0.6.1",
+			wantImage:     "gpustack/llm-router:v0.6.2",
 			wantConfigMap: false,
 		},
 		{
