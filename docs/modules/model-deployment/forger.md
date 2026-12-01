@@ -5,11 +5,15 @@ running `ModelDeployment`. It runs 3–5 step sentinel probes, builds and verifi
 in a Kueue-admitted `ForgeSandbox` `Pod`, stores verified bundles in `NodeModelStore` as
 `ModelKernelArtifact` (`mkart`) objects, and rolls them out with readiness-gated canary checks.
 
+It can also publish the runner's campaign state as a `ModelDeploymentForgerStateArtifact`
+(`mdfsa`) and replicate published outputs to an OCI registry.
+
 ## Contents
 
 - [Workflow and modes](#workflow-and-modes)
 - [Scope and exclusions](#scope-and-exclusions)
 - [Runner and verifier contract](#runner-and-verifier-contract)
+- [Sandbox outputs and exports](#sandbox-outputs-and-exports)
 - [Runtime coexistence](#runtime-coexistence)
 - [Canary rollout and rollback](#canary-rollout-and-rollback)
 - [Upgrade and downgrade](#upgrade-and-downgrade)
@@ -173,8 +177,9 @@ sandboxes, while `Mock` mode rejects *`sandbox.runner`*):
   `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`.
 - **Reserved operator prefix**: `GPUSTACK_FORGE_*` environment names and `envFrom` prefixes are
   reserved and rejected; operator-injected
-  `GPUSTACK_FORGE_INPUT_DIR=/var/run/gpustack/forge/input` and
-  `GPUSTACK_FORGE_OUTPUT_DIR=/var/run/gpustack/forge/output` always override `envFrom`.
+  `GPUSTACK_FORGE_INPUT_DIR=/var/run/gpustack/forge/input`,
+  `GPUSTACK_FORGE_OUTPUT_DIR=/var/run/gpustack/forge/output`, and, when *`sandbox.stateOutput`* is
+  present, `GPUSTACK_FORGE_STATE_DIR` always override `envFrom`.
 - **Runner fingerprint**: any change to *`sandbox.runner`* (`image`, `command`, `args`, `env`
   names or values, `envFrom`) changes the runner fingerprint and reopens every kernel key the
   previous runner covered, so changing the model name re-forges.
@@ -195,6 +200,191 @@ Both `forge-runner` and `forge-verifier` run as sequential `initContainer`s, so 
 | `Exclusive` (default) | Omit slicing and partitioning fields | Requests `1` whole card; recommended for deterministic verification timing. |
 | `Partitioned` | Set *`acceleratorPartitionedProfile`* (e.g., `"3g.40gb"`) | Requests `1` hardware partition on a partition-offering pool; mutually exclusive with slicing. |
 | `Sliced` | Set *`acceleratorSlicedMemoryPercentage`* (`1`–`100`) and optional *`acceleratorSlicedCoresPercentage`* (`0`–`100`) | Requests `1` software slice on a logically sliceable pool; subject to neighbor contention. |
+
+## Sandbox outputs and exports
+
+Two opt-in features extend what a generation produces. The campaign state output publishes a
+second artifact beside the kernel tree. Registry export replicates published outputs to an OCI
+registry. Neither changes the kernel path: an artifact keeps its `nodeStore` source, and a failed
+export never fails a generation.
+
+### Campaign state output
+
+Enable the state output per forger under *`sandbox.stateOutput`*:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   sandbox:
++    stateOutput:
++      enabled: true     # adds the forge-state volume and the injected variable
++      sizeLimit: 256Mi  # 64Mi..1Gi; default 256Mi
+```
+
+- An absent *`stateOutput`* means no state volume and no injected variable.
+- A present but disabled *`stateOutput`* still injects `GPUSTACK_FORGE_STATE_DIR` with an empty
+  value, so the explicit variable shadows any `envFrom` key of the same name.
+- Only the runner container mounts the volume, writable. The verifier, stage, and hold containers
+  never mount it.
+
+When enabled, the sandbox gains the `forge-state` `emptyDir` at
+`/var/run/gpustack/forge/state`, and the operator injects
+`GPUSTACK_FORGE_STATE_DIR=/var/run/gpustack/forge/state`. The runner writes its campaign into
+that directory as regular files, each with exactly one hard link (symlinks are refused), and
+lists them in a root `snapshot-manifest.json`:
+
+| Field | Value |
+|---|---|
+| `schemaVersion` | `gpustack-forge-snapshot/v1` |
+| `entries[].path` | Member path, relative to the state directory |
+| `entries[].size` | Member size in bytes |
+| `entries[].digest` | `sha256:` plus 64 lowercase hex characters |
+
+The manifest lists every other member exactly once and never itself. An empty `entries` list is a
+valid cold state. The feature is inert until the runner writes a state output: enable
+*`stateOutput`* only for runners that produce one.
+
+### State ingestion and mounts
+
+The worker ingests the state tree as soon as the runner container terminates, before
+verification runs and whatever the kernel verdict will be. The ingest is idempotent by digest, so
+a worker restart re-ingests the same tree without a second artifact.
+
+The ingest publishes a `ModelDeploymentForgerStateArtifact` (`mdfsa`), a sibling of
+`ModelKernelArtifact`:
+
+- Only the operator worker identity creates one, its whole `spec` is immutable, and
+  *`spec.source.nodeStore`* is its only source.
+- It carries the owning forger (`forgerRef`), the role, the generation, and the engine and
+  hardware compatibility copied from the forge request. It carries no kernel keys, and a
+  `ModelDeployment` cannot bind it as *`roles[].kernelArtifactRef`*.
+- The forger records `status.roles[].forgeStateRef` (name, digest, generation) at ingest time.
+  This reference is the durable record of the published state.
+- Only the artifact that `forgeStateRef` names is pinned on its seed node, counted against the
+  node's pin ceiling. A generation's state artifact is pruned with that generation's kernel
+  artifact unless referenced.
+- The node plugin reads these artifacts: its `ClusterRole` carries `get`, `list`, and `watch` on
+  `ModelDeploymentForgerStateArtifact`s.
+
+Generation messages carry one campaign-state clause:
+
+| Clause | Meaning |
+|---|---|
+| `[forgeState=ForgeStatePublished artifact=<name>]` | The state tree was ingested and published |
+| `[forgeState=ForgeStateSkipped reason=<r>]` | No ingest was attempted, or it was refused |
+| `[forgeState=ForgeStateUnavailable reason=<r>]` | The next sandbox could not mount the previous state |
+| `[forgeState=ColdStart]` | This role's first generation has no previous state |
+
+The clause is part of the generation message only; `forgeStateRef` survives it.
+
+The next sandbox mounts the referenced artifact read-only at
+`/var/run/gpustack/forge/previous-state` through `model.csi.gpustack.ai` only when every node the
+sandbox may land on either reports the digest `Ready` in its `NodeModelStore` status or allows
+peer pulling (Peer Sync enabled). Otherwise the mount is absent and the generation message
+carries `[forgeState=ForgeStateUnavailable ...]`. A cold start is a valid state.
+
+### Registry export opt-in
+
+Add *`sandbox.registryExport`* to opt a forger's published outputs into replication:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   sandbox:
++    registryExport:
++      profile: vendor-registry  # id of a NodeModelStore registryExport profile
+```
+
+- Omitting the field means no export; there is no default profile.
+- Admission checks only the profile id's syntax. The name resolves at publishing time, and a
+  profile that no longer exists skips the export: the generation message carries
+  `[registryExport=RegistryExportUnavailable profile=vendor-registry]` while the generation
+  succeeds.
+
+The profile lives on the serving `Node`'s `NodeModelStore` configuration under
+*`spec.registryExport.profiles[]`* (at most 8 profiles, unique ids), which the worker maintains
+like the rest of the node's effective configuration. See [Model Store
+Operations](../model-delivery/operations.md#configuration) for configuration ownership:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: NodeModelStore
+ metadata:
+   name: gpu-node-01
+ spec:
++  registryExport:
++    profiles:
++      - id: vendor-registry
++        endpoint: https://registry.example.com
++        repositoryPrefix: gpustack/{namespace}/{forger}/{role}/{generation}
++        credentialSecretRef:
++          name: registry-push
++          key: auth
++        caBundleConfigMap:
++          name: registry-ca
++          key: ca.crt
+```
+
+| Field | Rules |
+|---|---|
+| `id` | DNS label; the forger's *`registryExport.profile`* names it |
+| `endpoint` | Plain `https` host; no path, userinfo, query, or other scheme |
+| `repositoryPrefix` | Placeholders `{namespace}`, `{forger}`, `{role}`, `{generation}` only |
+| `credentialSecretRef` | `name` and `key` of a `Secret` in the operator's namespace |
+| `caBundleConfigMap` | Required `ConfigMap` key holding PEM certificates |
+
+The endpoint's TLS verification is never skipped: the CA bundle is required, and the plugin
+trusts its certificates beside the system pool.
+
+The push credential is the `Secret` key's value as `username:password`. The node plugin reads the
+`Secret` itself in the operator's namespace (its chart grants `get` on `Secret`s there), so no
+credential crosses the ingest channel, and none is logged or persisted outside the `Secret`. The
+push uses the store's existing proxy fields (*`hub.httpsProxy`*, *`hub.noProxy`*).
+
+The export is asynchronous: the plugin queues the push and answers the ingest request
+immediately. A failed push never fails a generation.
+
+### Export images and status
+
+Each export pushes one OCI 1.1 image to the resolved repository:
+
+- One layer: the published tree as a gzip-compressed `tar`.
+- A minimal image config.
+- Manifest annotations: `ai.gpustack.manifest.digest`, `ai.gpustack.manifest.kind`,
+  `ai.gpustack.forger`, `ai.gpustack.role`, and `ai.gpustack.generation`.
+- The image is tagged with the tree's digest hex, and an attempt whose outcome is unknown asks
+  the registry for the manifest by digest before it retries.
+
+`NodeModelStore.status.registryExports[]` records the outcome, one entry per digest per
+repository (at most 256):
+
+| Field | Value |
+|---|---|
+| `digest` | The tree's manifest digest |
+| `kind` | `Kernel` or `ForgeState` |
+| `repository` | The resolved repository name |
+| `state` | `Pending`, `Pushed`, or `Failed` |
+| `reason` | On `Failed`: `InvalidRequest`, `AccessDenied`, `RegistryUnavailable`, or `RegistryExportUnavailable` |
+| `pushedAt` | When the registry first held the digest |
+
+The forger and the kernel artifact write nothing about an export; the `reason` names no tenant
+and no credential, and the full error is in the plugin's log.
+
+To consume a registry-backed copy, create a new `ModelKernelArtifact` with *`spec.source.image`*.
+Resolve the exported image's tag to its OCI digest (the tag names the tree's digest hex) and
+pin that digest in the reference (`registry/repository@sha256:...`).
+
+The image source mounts through a Kubernetes image volume, which needs Kubernetes 1.35 or later
+(apiserver and kubelet) and containerd 2.1 or later. Never re-point the original artifact: it
+keeps its `nodeStore` source.
 
 ## Runtime coexistence
 
@@ -247,7 +437,7 @@ Before downgrading to an operator version that predates `ModelDeploymentForger` 
 Inspect the forger, its generated `ModelKernelArtifact`s, and the target `ModelDeployment`:
 
 ```bash
-kubectl -n <ns> get mdf,mkart
+kubectl -n <ns> get mdf,mkart,mdfsa
 kubectl -n <ns> describe mdf <forger-name>
 kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
 ```
@@ -257,6 +447,9 @@ kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.
 | Probing or promotion paused | `Blocked=True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`) | Unpause the role, wait for `runtimeControl` sync, or wait for retirement to finish. |
 | `ForgeSandbox` stuck pending | `Blocked=True` (`SandboxQuotaPending`) | Free 1 accelerator unit (whole card, partition, or slice) in the target `ClusterQueue` or raise *`sandbox.priorityClassName`*. |
 | Multi-node rollout blocked | `KernelsReady=False` (`PeerSyncDisabled`) | Enable `model-store-peer-sync` and set `modelManager.port: 32445` on consumer `Node`s. |
+| Previous state not mounted | Generation message `[forgeState=ForgeStateUnavailable reason=...]` | Check the `mdfsa`'s served nodes against every `Node` the sandbox may land on, or enable `model-store-peer-sync`. |
+| Export not queued | Generation message `[registryExport=RegistryExportUnavailable profile=<p>]` | Add the named profile to the serving `Node`'s `NodeModelStore` configuration; see [Registry export opt-in](#registry-export-opt-in). |
+| Registry push failing | `nms` `status.registryExports[]` entry `state: Failed` | Read the entry's `reason`; the detailed error is in the node plugin's log. |
 | Pin ceiling reached | `Blocked=True` (`PinnedCapacityExceeded`) | Delete unused `ModelPrefetch` pins or lower *`rollout.maxRetainedGenerations`*. |
 | Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` | Inspect `ForgeSandbox` verification traces and `Pod` startup logs before re-forging. |
 

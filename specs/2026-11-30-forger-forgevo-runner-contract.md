@@ -472,7 +472,7 @@ generated `api/` and `gen/` outputs with T5, so T3 follows T2 and T6 follows T5.
       Gate: review
       Acceptance: the state tree is ingested when the runner terminates, before verification and before any cleanup, with the echo check; `forgeStateRef` is recorded; the artifact status resolves; the referenced artifact is pinned and pruned by the F4 rules; the next sandbox gets the read-only mount only under the F4 node condition, otherwise `ForgeStateUnavailable`; `registryExportProfile` is passed and a missing profile records `RegistryExportUnavailable`; tests cover the crash-resume path, the kernel-fails-verdict path, pruning, pins, and the mount decision.
       Verify: `go test ./pkg/worker/controllers/worker/...`
-- [ ] **T10 · Registry export guides (phase 2)**
+- [x] **T10 · Registry export guides (phase 2)**
       Blocked by: T6, T8
       Owns: `docs/reference/settings.md`, `docs/modules/model-deployment/forger.md`
       Acceptance: the profile model, the RBAC grant, the CA bundle requirement, the per-forger opt-in, and the status fields are documented.
