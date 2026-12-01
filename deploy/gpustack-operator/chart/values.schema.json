@@ -1390,6 +1390,21 @@
           "title": "registrar",
           "type": "object"
         },
+        "registryExport": {
+          "properties": {
+            "secretNames": {
+              "description": "Operator-namespace Secret names model-manager may read for registry export profiles.\nEmpty by default so model-manager receives no Secret get permission unless explicitly opted in,\nkeeping control-plane Secrets (such as worker TLS keys and Helm releases) unreachable from nodes.",
+              "items": {
+                "type": "string"
+              },
+              "title": "secretNames",
+              "type": "array"
+            }
+          },
+          "required": [],
+          "title": "registryExport",
+          "type": "object"
+        },
         "resources": {
           "description": "Resource requests and limits for each model-manager container.",
           "properties": {

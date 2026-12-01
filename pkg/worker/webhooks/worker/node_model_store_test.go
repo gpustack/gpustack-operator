@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -152,7 +153,7 @@ func validRegistryExportProfile() workercore.NodeModelStoreRegistryExportProfile
 		CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
 			Name: "registry-credential", Key: "token",
 		},
-		CABundleConfigMap: workercore.NodeModelStoreRegistryExportKeyRef{
+		CABundleConfigMap: &workercore.NodeModelStoreRegistryExportKeyRef{
 			Name: "registry-ca", Key: "ca.crt",
 		},
 	}
@@ -171,9 +172,10 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name    string
-		mutate  func(*workercore.NodeModelStore)
-		wantErr string
+		name        string
+		mutate      func(*workercore.NodeModelStore)
+		wantErr     string
+		wantWarning string
 	}{
 		{name: "no registryExport"},
 		{
@@ -189,7 +191,18 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 			},
 		},
 		{
-			name: "a prefix without placeholders",
+			name: "a valid profile with nil caBundleConfigMap and allowedAuthHosts",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.CABundleConfigMap = nil
+				p.AllowedAuthHosts = []string{"auth.docker.io", "gitlab.com", "auth.corp.local:8443"}
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+		},
+		{
+			name: "a prefix without placeholders emits multi-tenancy warning",
 			mutate: func(n *workercore.NodeModelStore) {
 				p := validRegistryExportProfile()
 				p.RepositoryPrefix = "forge/cluster"
@@ -197,6 +210,7 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
 				}
 			},
+			wantWarning: "does not contain {namespace}",
 		},
 		{
 			name: "an unknown placeholder",
@@ -298,10 +312,10 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 			wantErr: `Invalid value: "` + strings.Repeat("a", 64) + `"`,
 		},
 		{
-			name: "a missing ca bundle",
+			name: "a non-nil ca bundle with empty fields",
 			mutate: func(n *workercore.NodeModelStore) {
 				p := validRegistryExportProfile()
-				p.CABundleConfigMap = workercore.NodeModelStoreRegistryExportKeyRef{}
+				p.CABundleConfigMap = &workercore.NodeModelStoreRegistryExportKeyRef{}
 				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
 					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
 				}
@@ -400,12 +414,63 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 			name: "the second of two profiles",
 			mutate: func(n *workercore.NodeModelStore) {
 				bad := validRegistryExportProfile()
+				bad.ID = "quay"
 				bad.Endpoint = "http://registry.example.com"
 				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
 					Profiles: []workercore.NodeModelStoreRegistryExportProfile{validRegistryExportProfile(), bad},
 				}
 			},
 			wantErr: "profiles[1].endpoint",
+		},
+		{
+			name: "duplicate profile id",
+			mutate: func(n *workercore.NodeModelStore) {
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{
+						validRegistryExportProfile(),
+						validRegistryExportProfile(),
+					},
+				}
+			},
+			wantErr: `profiles[1].id: Duplicate value: "harbor"`,
+		},
+		{
+			name: "more than 8 profiles",
+			mutate: func(n *workercore.NodeModelStore) {
+				profiles := make([]workercore.NodeModelStoreRegistryExportProfile, 9)
+				for i := range profiles {
+					p := validRegistryExportProfile()
+					p.ID = fmt.Sprintf("p-%d", i)
+					profiles[i] = p
+				}
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{Profiles: profiles}
+			},
+			wantErr: "spec.registryExport.profiles: Too many: 9: must have at most 8 items",
+		},
+		{
+			name: "allowedAuthHosts with a scheme",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = []string{"https://auth.docker.io"}
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts[0]",
+		},
+		{
+			name: "allowedAuthHosts exceeding 8 entries",
+			mutate: func(n *workercore.NodeModelStore) {
+				p := validRegistryExportProfile()
+				p.AllowedAuthHosts = make([]string, 9)
+				for i := range p.AllowedAuthHosts {
+					p.AllowedAuthHosts[i] = fmt.Sprintf("auth-%d.example.com", i)
+				}
+				n.Spec.RegistryExport = &workercore.NodeModelStoreRegistryExport{
+					Profiles: []workercore.NodeModelStoreRegistryExportProfile{p},
+				}
+			},
+			wantErr: "allowedAuthHosts: Too many: 9: must have at most 8 items",
 		},
 		{name: "a space in the prefix", mutate: withPrefix("my repo"), wantErr: `Invalid value: "my repo"`},
 		{name: "a parent path segment", mutate: withPrefix("../{namespace}"), wantErr: `Invalid value: "../{namespace}"`},
@@ -426,21 +491,25 @@ func TestNodeModelStoreRegistryExportAdmission(t *testing.T) {
 			}
 			wh := new(NodeModelStoreWebhook)
 			update := statusContext(testPluginUser, "", nil)
-			checks := map[string]func() error{
-				"create": func() error {
-					_, err := wh.ValidateCreate(context.Background(), build())
-					return err
+			checks := map[string]func() ([]string, error){
+				"create": func() ([]string, error) {
+					return wh.ValidateCreate(context.Background(), build())
 				},
-				"update": func() error {
-					_, err := wh.ValidateUpdate(update, build(), build())
-					return err
+				"update": func() ([]string, error) {
+					return wh.ValidateUpdate(update, build(), build())
 				},
 			}
 			for how, check := range checks {
 				t.Run(how, func(t *testing.T) {
-					err := check()
+					warnings, err := check()
 					if c.wantErr == "" {
 						require.NoError(t, err)
+						if c.wantWarning == "" {
+							assert.Empty(t, warnings)
+						} else {
+							require.NotEmpty(t, warnings)
+							assert.Contains(t, warnings[0], c.wantWarning)
+						}
 						return
 					}
 					require.Error(t, err)

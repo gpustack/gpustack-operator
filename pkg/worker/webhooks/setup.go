@@ -27,6 +27,7 @@ var setups = []webhook.Setup{
 	new(worker.ModelDeploymentScalerWebhook),
 	new(worker.ModelKernelArtifactWebhook),
 	new(worker.ModelPrefetchWebhook),
+	new(worker.ModelStoreWebhook),
 	new(worker.ModelStoreBindingWebhook),
 	new(worker.NodeModelStoreWebhook),
 	new(worker.TopologySourceWebhook),

@@ -31,11 +31,16 @@ type NodeModelStoreRegistryExportProfileApplyConfiguration struct {
 	// request and none is logged or persisted outside the Secret.
 	//
 	CredentialSecretRef *NodeModelStoreRegistryExportKeyRefApplyConfiguration `json:"credentialSecretRef,omitempty"`
-	// CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM
-	// certificates the export trusts beside the system pool. It is required: the export never
-	// turns TLS verification off.
+	// CABundleConfigMap optionally names, in the operator's namespace, the ConfigMap key holding
+	// the PEM certificates the export trusts beside the system root CA pool. When omitted, the
+	// export trusts the system root CA pool only; TLS verification is never skipped.
 	//
 	CABundleConfigMap *NodeModelStoreRegistryExportKeyRefApplyConfiguration `json:"caBundleConfigMap,omitempty"`
+	// AllowedAuthHosts lists additional plain HTTPS hostnames (such as "auth.docker.io",
+	// "gitlab.com", or "auth.corp.local:8443") to which the registry credential may also be sent
+	// during a Bearer token handshake when the registry authenticates on a separate host.
+	//
+	AllowedAuthHosts []string `json:"allowedAuthHosts,omitempty"`
 }
 
 // NodeModelStoreRegistryExportProfileApplyConfiguration constructs a declarative configuration of the NodeModelStoreRegistryExportProfile type for use with
@@ -81,5 +86,15 @@ func (b *NodeModelStoreRegistryExportProfileApplyConfiguration) WithCredentialSe
 // If called multiple times, the CABundleConfigMap field is set to the value of the last call.
 func (b *NodeModelStoreRegistryExportProfileApplyConfiguration) WithCABundleConfigMap(value *NodeModelStoreRegistryExportKeyRefApplyConfiguration) *NodeModelStoreRegistryExportProfileApplyConfiguration {
 	b.CABundleConfigMap = value
+	return b
+}
+
+// WithAllowedAuthHosts adds the given value to the AllowedAuthHosts field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the AllowedAuthHosts field.
+func (b *NodeModelStoreRegistryExportProfileApplyConfiguration) WithAllowedAuthHosts(values ...string) *NodeModelStoreRegistryExportProfileApplyConfiguration {
+	for i := range values {
+		b.AllowedAuthHosts = append(b.AllowedAuthHosts, values[i])
+	}
 	return b
 }

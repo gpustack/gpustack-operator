@@ -14,8 +14,10 @@ import (
 // computes from the Settings, and the model-manager plugin on that node writes status, what the
 // node holds. status.models reports content the way Node.status.images reports images.
 //
-// NOTHING IN IT NAMES A TENANT. It is cluster-scoped, so a namespace, an artifact, a repository or a
-// Pod written here would leak across tenants; an entry is a digest and its sizes only.
+// NodeModelStore is cluster-admin-scoped infrastructure state, readable by the control plane and
+// cluster administrators rather than tenant roles. Model residency entries in status.models remain
+// digest-only (no namespace, artifact, or Pod name), while status.registryExports records the
+// resolved target repository for administrator-configured OCI replication profiles.
 //
 // The worker creates it once the node's CSINode lists the plugin's driver, which is kubelet's own
 // record that the plugin registered there, and never deletes it when the driver briefly leaves
@@ -103,12 +105,12 @@ type NodeModelStoreSpec struct {
 	// RegistryExport is the node's registry export configuration, the profiles a forger may
 	// name to have a published forge output replicated to an OCI registry as an asynchronous
 	// replica. It is absent when the node exports nothing, and there is no default profile: a
-	// forger that names no profile triggers no export. The export never turns TLS verification
-	// off, so every profile carries the registry's CA bundle.
+	// forger that names no profile triggers no export. The export never skips TLS verification:
+	// each profile trusts either its configured CA bundle beside the system root CA pool or,
+	// when caBundleConfigMap is omitted, the system root CA pool alone.
 	//
-	// The administrator writes it and the worker carries it across its spec refresh, as it carries
-	// spec.pinned: the worker renders no profile itself. The plugin re-reads the profile before
-	// each push.
+	// The worker renders it from the matched ModelStore's registryExport policy, and the plugin
+	// re-reads the profile before each push.
 	//
 	// +optional
 	RegistryExport *NodeModelStoreRegistryExport `json:"registryExport,omitempty" protobuf:"bytes,8,opt,name=registryExport"`
@@ -259,10 +261,12 @@ type NodeModelStoreStatus struct {
 	// +optional
 	ModelTransfer *NodeModelStoreModelTransferStatus `json:"modelTransfer,omitempty" protobuf:"bytes,5,opt,name=modelTransfer"`
 
-	// RegistryExports is the node's forge-output export state, one entry per digest per
-	// repository the node has been asked to replicate to. The plugin writes it, as it writes
-	// every status figure here; the forger and the kernel artifact write nothing about an
-	// export, so this object keeps its one writer. A failed export never fails a generation.
+	// RegistryExports is the node's cluster-admin-scoped forge-output export state, recording
+	// each exported digest, the profile that produced it, and the resolved target repository
+	// (which may carry expanded namespace and forger names from repositoryPrefix). Unlike
+	// status.models, which stays digest-only, this status is intended for cluster administrators
+	// rather than tenant readers. The plugin writes it as this object's sole status writer, and
+	// a failed export never fails a generation.
 	//
 	// +optional
 	// +listType=map
@@ -534,12 +538,20 @@ type NodeModelStoreRegistryExportProfile struct {
 	// +required
 	CredentialSecretRef NodeModelStoreRegistryExportKeyRef `json:"credentialSecretRef" protobuf:"bytes,4,name=credentialSecretRef"` // nolint: lll
 
-	// CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM
-	// certificates the export trusts beside the system pool. It is required: the export never
-	// turns TLS verification off.
+	// CABundleConfigMap optionally names, in the operator's namespace, the ConfigMap key holding
+	// the PEM certificates the export trusts beside the system root CA pool. When omitted, the
+	// export trusts the system root CA pool only; TLS verification is never skipped.
 	//
-	// +required
-	CABundleConfigMap NodeModelStoreRegistryExportKeyRef `json:"caBundleConfigMap" protobuf:"bytes,5,name=caBundleConfigMap"` // nolint: lll
+	// +optional
+	CABundleConfigMap *NodeModelStoreRegistryExportKeyRef `json:"caBundleConfigMap,omitempty" protobuf:"bytes,5,opt,name=caBundleConfigMap"` // nolint: lll
+
+	// AllowedAuthHosts lists additional plain HTTPS hostnames (such as "auth.docker.io",
+	// "gitlab.com", or "auth.corp.local:8443") to which the registry credential may also be sent
+	// during a Bearer token handshake when the registry authenticates on a separate host.
+	//
+	// +optional
+	// +k8s:validation:maxItems=8
+	AllowedAuthHosts []string `json:"allowedAuthHosts,omitempty" protobuf:"bytes,6,rep,name=allowedAuthHosts"`
 }
 
 // NodeModelStoreRegistryExportKeyRef names one key of one Secret or ConfigMap in the operator's
@@ -562,8 +574,8 @@ type NodeModelStoreRegistryExportKeyRef struct {
 }
 
 // NodeModelStoreRegistryExportStatus is one export record: one published digest on its way to
-// one registry repository. It names no profile and no credential; the repository is the
-// resolved name, and a push rereads the profile it needs.
+// one registry repository. It records the profile and the resolved target repository, and never
+// carries a credential; a push re-reads the profile it needs.
 type NodeModelStoreRegistryExportStatus struct {
 	// Digest is the manifest digest of the exported tree, its content address.
 	//
@@ -603,6 +615,12 @@ type NodeModelStoreRegistryExportStatus struct {
 	//
 	// +optional
 	PushedAt *meta.Time `json:"pushedAt,omitempty" protobuf:"bytes,6,opt,name=pushedAt"`
+
+	// Profile identifies which registry export profile produced this export so multiple profiles
+	// sharing the same repositoryPrefix do not collide.
+	//
+	// +optional
+	Profile string `json:"profile,omitempty" protobuf:"bytes,7,opt,name=profile"`
 }
 
 // NodeModelStoreRegistryExportKind is the kind of tree an export replicates.

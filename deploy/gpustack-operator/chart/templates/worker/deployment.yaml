@@ -204,6 +204,11 @@ spec:
             - name: gpustack-model-ingest-token
               mountPath: /var/run/secrets/gpustack-model-ingest
               readOnly: true
+            {{- if .Values.modelManager.enabled }}
+            - name: gpustack-model-manager-certs
+              mountPath: /var/run/gpustack/model-manager-certs
+              readOnly: true
+            {{- end }}
             {{- if $certmanager }}
             - name: gpustack-cert-dir
               mountPath: /var/run/gpustack/certs
@@ -221,6 +226,14 @@ spec:
                   audience: gpustack-model-ingest
                   expirationSeconds: 3600
                   path: token
+        {{- if .Values.modelManager.enabled }}
+        - name: gpustack-model-manager-certs
+          secret:
+            secretName: {{ include "gpustack-operator.modelManager.fullname" . }}-cert
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
         {{- if $certmanager }}
         - name: gpustack-cert-dir
           secret:

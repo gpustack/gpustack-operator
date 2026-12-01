@@ -53,12 +53,12 @@ type NodeModelStoreSpecApplyConfiguration struct {
 	// RegistryExport is the node's registry export configuration, the profiles a forger may
 	// name to have a published forge output replicated to an OCI registry as an asynchronous
 	// replica. It is absent when the node exports nothing, and there is no default profile: a
-	// forger that names no profile triggers no export. The export never turns TLS verification
-	// off, so every profile carries the registry's CA bundle.
+	// forger that names no profile triggers no export. The export never skips TLS verification:
+	// each profile trusts either its configured CA bundle beside the system root CA pool or,
+	// when caBundleConfigMap is omitted, the system root CA pool alone.
 	//
-	// The administrator writes it and the worker carries it across its spec refresh, as it carries
-	// spec.pinned: the worker renders no profile itself. The plugin re-reads the profile before
-	// each push.
+	// The worker renders it from the matched ModelStore's registryExport policy, and the plugin
+	// re-reads the profile before each push.
 	//
 	RegistryExport *NodeModelStoreRegistryExportApplyConfiguration `json:"registryExport,omitempty"`
 }

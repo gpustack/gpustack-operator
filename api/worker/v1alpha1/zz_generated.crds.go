@@ -11590,6 +11590,113 @@ func crd_gpustack_api_worker_v1alpha1_ModelStore() *v1.CustomResourceDefinition 
 												},
 											},
 										},
+										"registryExport": {
+											Description: "RegistryExport configures OCI registry replication profiles applied to matched nodes'\nNodeModelStore objects. Nil leaves registry export disabled on the pool.",
+											Type:        "object",
+											Properties: map[string]v1.JSONSchemaProps{
+												"profiles": {
+													Description: "Profiles is the export profiles, at most one per id.",
+													Type:        "array",
+													MaxItems:    ptr.To[int64](8),
+													Items: &v1.JSONSchemaPropsOrArray{
+														Schema: &v1.JSONSchemaProps{
+															Type: "object",
+															Required: []string{
+																"id",
+																"endpoint",
+																"repositoryPrefix",
+																"credentialSecretRef",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"allowedAuthHosts": {
+																	Description: "AllowedAuthHosts lists additional plain HTTPS hostnames (such as \"auth.docker.io\",\n\"gitlab.com\", or \"auth.corp.local:8443\") to which the registry credential may also be sent\nduring a Bearer token handshake when the registry authenticates on a separate host.",
+																	Type:        "array",
+																	MaxItems:    ptr.To[int64](8),
+																	Items: &v1.JSONSchemaPropsOrArray{
+																		Schema: &v1.JSONSchemaProps{
+																			Type: "string",
+																		},
+																	},
+																	Nullable: true,
+																},
+																"caBundleConfigMap": {
+																	Description: "CABundleConfigMap optionally names, in the operator's namespace, the ConfigMap key holding\nthe PEM certificates the export trusts beside the system root CA pool. When omitted, the\nexport trusts the system root CA pool only; TLS verification is never skipped.",
+																	Type:        "object",
+																	Required: []string{
+																		"name",
+																		"key",
+																	},
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"key": {
+																			Description: "Key is the entry inside the named object.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																			Pattern:     `^[-._a-zA-Z0-9]+$`,
+																		},
+																		"name": {
+																			Description: "Name is the Secret's or ConfigMap's name.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																	},
+																	Nullable: true,
+																},
+																"credentialSecretRef": {
+																	Description: "CredentialSecretRef names, in the operator's namespace, the Secret key holding the push\ncredential. model-manager reads the Secret itself, so no credential crosses an ingest\nrequest and none is logged or persisted outside the Secret.",
+																	Type:        "object",
+																	Required: []string{
+																		"name",
+																		"key",
+																	},
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"key": {
+																			Description: "Key is the entry inside the named object.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																			Pattern:     `^[-._a-zA-Z0-9]+$`,
+																		},
+																		"name": {
+																			Description: "Name is the Secret's or ConfigMap's name.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](253),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																	},
+																},
+																"endpoint": {
+																	Description: "Endpoint is the registry's base URL, an https URL. There is no option to skip TLS\nverification, so a registry whose certificate the node does not already trust supplies\nits CA bundle through caBundleConfigMap. It carries no credentials: the push credential\nlives in the Secret named by credentialSecretRef.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](1024),
+																	MinLength:   ptr.To[int64](1),
+																},
+																"id": {
+																	Description: "ID is the profile's identity, the one word a forger's registryExport names and an ingest\nrequest carries. It is a DNS label.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](63),
+																	MinLength:   ptr.To[int64](1),
+																	Pattern:     `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`,
+																},
+																"repositoryPrefix": {
+																	Description: "RepositoryPrefix is the repository name an export lands in, with the placeholders\n{namespace}, {forger}, {role} and {generation} resolved per exported generation. Any\nother placeholder is refused at admission, and so is a lone brace, because a resolved\nrepository name can carry neither.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](512),
+																	MinLength:   ptr.To[int64](1),
+																},
+															},
+														},
+													},
+													Nullable: true,
+													XListMapKeys: []string{
+														"id",
+													},
+													XListType: ptr.To[string]("map"),
+												},
+											},
+											Nullable: true,
+										},
 										"watermarks": {
 											Description: "Watermarks bounds the matched nodes' cache filesystem usage. Nil keeps the cluster defaults.",
 											Type:        "object",
@@ -12095,7 +12202,7 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 					Storage: true,
 					Schema: &v1.CustomResourceValidation{
 						OpenAPIV3Schema: &v1.JSONSchemaProps{
-							Description: "NodeModelStore is the schema for worker.gpustack.ai.\nIt is ONE NODE'S MODEL CACHE, named after the Node and owned by it, and it carries both halves of\nthe node's contract the way a Node does: the worker writes spec, the effective configuration it\ncomputes from the Settings, and the model-manager plugin on that node writes status, what the\nnode holds. status.models reports content the way Node.status.images reports images.\nNOTHING IN IT NAMES A TENANT. It is cluster-scoped, so a namespace, an artifact, a repository or a\nPod written here would leak across tenants; an entry is a digest and its sizes only.\nThe worker creates it once the node's CSINode lists the plugin's driver, which is kubelet's own\nrecord that the plugin registered there, and never deletes it when the driver briefly leaves\nCSINode, as a restart or a rolling upgrade makes it do. Only the plugin Pod running on the named\nnode may write status, webhook-enforced.",
+							Description: "NodeModelStore is the schema for worker.gpustack.ai.\nIt is ONE NODE'S MODEL CACHE, named after the Node and owned by it, and it carries both halves of\nthe node's contract the way a Node does: the worker writes spec, the effective configuration it\ncomputes from the Settings, and the model-manager plugin on that node writes status, what the\nnode holds. status.models reports content the way Node.status.images reports images.\nNodeModelStore is cluster-admin-scoped infrastructure state, readable by the control plane and\ncluster administrators rather than tenant roles. Model residency entries in status.models remain\ndigest-only (no namespace, artifact, or Pod name), while status.registryExports records the\nresolved target repository for administrator-configured OCI replication profiles.\nThe worker creates it once the node's CSINode lists the plugin's driver, which is kubelet's own\nrecord that the plugin registered there, and never deletes it when the driver briefly leaves\nCSINode, as a restart or a rolling upgrade makes it do. Only the plugin Pod running on the named\nnode may write status, webhook-enforced.",
 							Type:        "object",
 							Required: []string{
 								"spec",
@@ -12211,7 +12318,7 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 											XListType: ptr.To[string]("set"),
 										},
 										"registryExport": {
-											Description: "RegistryExport is the node's registry export configuration, the profiles a forger may\nname to have a published forge output replicated to an OCI registry as an asynchronous\nreplica. It is absent when the node exports nothing, and there is no default profile: a\nforger that names no profile triggers no export. The export never turns TLS verification\noff, so every profile carries the registry's CA bundle.\nThe administrator writes it and the worker carries it across its spec refresh, as it carries\nspec.pinned: the worker renders no profile itself. The plugin re-reads the profile before\neach push.",
+											Description: "RegistryExport is the node's registry export configuration, the profiles a forger may\nname to have a published forge output replicated to an OCI registry as an asynchronous\nreplica. It is absent when the node exports nothing, and there is no default profile: a\nforger that names no profile triggers no export. The export never skips TLS verification:\neach profile trusts either its configured CA bundle beside the system root CA pool or,\nwhen caBundleConfigMap is omitted, the system root CA pool alone.\nThe worker renders it from the matched ModelStore's registryExport policy, and the plugin\nre-reads the profile before each push.",
 											Type:        "object",
 											Properties: map[string]v1.JSONSchemaProps{
 												"profiles": {
@@ -12226,11 +12333,21 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 																"endpoint",
 																"repositoryPrefix",
 																"credentialSecretRef",
-																"caBundleConfigMap",
 															},
 															Properties: map[string]v1.JSONSchemaProps{
+																"allowedAuthHosts": {
+																	Description: "AllowedAuthHosts lists additional plain HTTPS hostnames (such as \"auth.docker.io\",\n\"gitlab.com\", or \"auth.corp.local:8443\") to which the registry credential may also be sent\nduring a Bearer token handshake when the registry authenticates on a separate host.",
+																	Type:        "array",
+																	MaxItems:    ptr.To[int64](8),
+																	Items: &v1.JSONSchemaPropsOrArray{
+																		Schema: &v1.JSONSchemaProps{
+																			Type: "string",
+																		},
+																	},
+																	Nullable: true,
+																},
 																"caBundleConfigMap": {
-																	Description: "CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM\ncertificates the export trusts beside the system pool. It is required: the export never\nturns TLS verification off.",
+																	Description: "CABundleConfigMap optionally names, in the operator's namespace, the ConfigMap key holding\nthe PEM certificates the export trusts beside the system root CA pool. When omitted, the\nexport trusts the system root CA pool only; TLS verification is never skipped.",
 																	Type:        "object",
 																	Required: []string{
 																		"name",
@@ -12251,6 +12368,7 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 																			MinLength:   ptr.To[int64](1),
 																		},
 																	},
+																	Nullable: true,
 																},
 																"credentialSecretRef": {
 																	Description: "CredentialSecretRef names, in the operator's namespace, the Secret key holding the push\ncredential. model-manager reads the Secret itself, so no credential crosses an ingest\nrequest and none is logged or persisted outside the Secret.",
@@ -12620,7 +12738,7 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 											Format:      "int64",
 										},
 										"registryExports": {
-											Description: "RegistryExports is the node's forge-output export state, one entry per digest per\nrepository the node has been asked to replicate to. The plugin writes it, as it writes\nevery status figure here; the forger and the kernel artifact write nothing about an\nexport, so this object keeps its one writer. A failed export never fails a generation.",
+											Description: "RegistryExports is the node's cluster-admin-scoped forge-output export state, recording\neach exported digest, the profile that produced it, and the resolved target repository\n(which may carry expanded namespace and forger names from repositoryPrefix). Unlike\nstatus.models, which stays digest-only, this status is intended for cluster administrators\nrather than tenant readers. The plugin writes it as this object's sole status writer, and\na failed export never fails a generation.",
 											Type:        "array",
 											MaxItems:    ptr.To[int64](256),
 											Items: &v1.JSONSchemaPropsOrArray{
@@ -12649,6 +12767,10 @@ func crd_gpustack_api_worker_v1alpha1_NodeModelStore() *v1.CustomResourceDefinit
 																	Raw: []byte(`"ForgeState"`),
 																},
 															},
+														},
+														"profile": {
+															Description: "Profile identifies which registry export profile produced this export so multiple profiles\nsharing the same repositoryPrefix do not collide.",
+															Type:        "string",
 														},
 														"pushedAt": {
 															Description: "PushedAt is when the registry first held the digest.",

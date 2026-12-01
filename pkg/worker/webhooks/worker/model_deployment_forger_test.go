@@ -216,6 +216,7 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 		{
 			name: "valid stateOutput enabled with in-bounds sizeLimit and registryExport profile",
 			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.Command = []string{"forge-runner"}
 				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
 					Enabled:   true,
 					SizeLimit: ptr.To(resource.MustParse("1Gi")),
@@ -228,10 +229,25 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 		{
 			name: "valid stateOutput enabled with the default sizeLimit applied",
 			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.Command = []string{"forge-runner"}
 				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
 					Enabled: true,
 				}
 			}),
+		},
+		{
+			name: "valid Mock runnerMode with stateOutput enabled needs no runner command",
+			in: &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "qwen-mock-state"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "qwen-pd"},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+					Sandbox: workercore.ModelDeploymentForgerSandboxSpec{
+						RunnerMode:  workercore.ModelDeploymentForgerRunnerModeMock,
+						StateOutput: &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true},
+					},
+				},
+			},
 		},
 		{
 			name: "valid stateOutput present but disabled with no sizeLimit",
@@ -240,8 +256,18 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 			}),
 		},
 		{
+			name: "rejects External stateOutput enabled without runner.command",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
+					Enabled: true,
+				}
+			}),
+			wantField: "spec.sandbox.runner.command",
+		},
+		{
 			name: "rejects stateOutput sizeLimit below 64Mi",
 			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.Command = []string{"forge-runner"}
 				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
 					Enabled:   true,
 					SizeLimit: ptr.To(resource.MustParse("63Mi")),
@@ -252,6 +278,7 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 		{
 			name: "rejects stateOutput sizeLimit above 1Gi",
 			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.Command = []string{"forge-runner"}
 				m.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{
 					Enabled:   true,
 					SizeLimit: ptr.To(resource.MustParse("2Gi")),
@@ -581,6 +608,42 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 				m.Spec.Sandbox.Runner.EnvFrom = []core.EnvFromSource{
 					{
 						Prefix:       "gpustack_forge_",
+						ConfigMapRef: &core.ConfigMapEnvSource{LocalObjectReference: core.LocalObjectReference{Name: "cm"}},
+					},
+				}
+			}),
+			wantField: "spec.sandbox.runner.envFrom[0].prefix",
+		},
+		{
+			name: "rejects runner.envFrom partial GPUSTACK_ prefix that can assemble GPUSTACK_FORGE_*",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.EnvFrom = []core.EnvFromSource{
+					{
+						Prefix:       "GPUSTACK_",
+						ConfigMapRef: &core.ConfigMapEnvSource{LocalObjectReference: core.LocalObjectReference{Name: "cm"}},
+					},
+				}
+			}),
+			wantField: "spec.sandbox.runner.envFrom[0].prefix",
+		},
+		{
+			name: "rejects runner.envFrom lowercase partial gpustack_forge prefix",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.EnvFrom = []core.EnvFromSource{
+					{
+						Prefix:    "gpustack_forge",
+						SecretRef: &core.SecretEnvSource{LocalObjectReference: core.LocalObjectReference{Name: "sec"}},
+					},
+				}
+			}),
+			wantField: "spec.sandbox.runner.envFrom[0].prefix",
+		},
+		{
+			name: "rejects runner.envFrom single-character G prefix of GPUSTACK_FORGE_",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.EnvFrom = []core.EnvFromSource{
+					{
+						Prefix:       "G",
 						ConfigMapRef: &core.ConfigMapEnvSource{LocalObjectReference: core.LocalObjectReference{Name: "cm"}},
 					},
 				}

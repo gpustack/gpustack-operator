@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	core "k8s.io/api/core/v1"
@@ -19,7 +21,7 @@ import (
 	ctrladmission "sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
-	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
+	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/system"
 	"gpustack.ai/gpustack/pkg/systemname"
 	"gpustack.ai/gpustack/pkg/webhook"
@@ -80,15 +82,16 @@ func (r *NodeModelStoreWebhook) ValidateCreate(
 	_ context.Context, obj runtime.Object,
 ) (ctrladmission.Warnings, error) {
 	nms := obj.(*workercore.NodeModelStore)
-	if errs := validateNodeModelStoreRegistryExport(
+	warnings, errs := validateRegistryExport(
 		nms.Spec.RegistryExport, field.NewPath("spec", "registryExport"),
-	); len(errs) > 0 {
-		return nil, kerrors.NewInvalid(
+	)
+	if len(errs) > 0 {
+		return warnings, kerrors.NewInvalid(
 			workercore.SchemeGroupVersionKind("NodeModelStore").GroupKind(), nms.Name, errs,
 		)
 	}
 
-	return nil, nil
+	return warnings, nil
 }
 
 func (r *NodeModelStoreWebhook) ValidateUpdate(ctx context.Context, _, newObj runtime.Object) (ctrladmission.Warnings, error) {
@@ -105,15 +108,16 @@ func (r *NodeModelStoreWebhook) ValidateUpdate(ctx context.Context, _, newObj ru
 
 		return nil, nil
 	}
-	if errs := validateNodeModelStoreRegistryExport(
+	warnings, errs := validateRegistryExport(
 		nms.Spec.RegistryExport, field.NewPath("spec", "registryExport"),
-	); len(errs) > 0 {
-		return nil, kerrors.NewInvalid(
+	)
+	if len(errs) > 0 {
+		return warnings, kerrors.NewInvalid(
 			workercore.SchemeGroupVersionKind("NodeModelStore").GroupKind(), nms.Name, errs,
 		)
 	}
 
-	return nil, nil
+	return warnings, nil
 }
 
 // statusWriter returns the rule the request breaks and why, or "" when it is the plugin on node.
@@ -167,49 +171,91 @@ var nodeModelStoreRegistryExportPlaceholders = sets.New(
 	"{namespace}", "{forger}", "{role}", "{generation}",
 )
 
-// validateNodeModelStoreRegistryExport checks the export profiles' syntax. Admission checks
-// only what a bad value would mean everywhere: a placeholder that never resolves, an address a
-// credential would leak from, or a reference the push cannot read. The plugin checks the
-// referenced Secret and ConfigMap exist before a push; existence is not admission's, because a
-// missing object can be created after the profile.
-func validateNodeModelStoreRegistryExport(
-	export *workercore.NodeModelStoreRegistryExport, path *field.Path,
-) field.ErrorList {
-	if export == nil {
-		return nil
+// validateRegistryExport checks the export profiles' syntax on ModelStore and NodeModelStore
+// alike. Admission checks only what a bad value would mean everywhere: a placeholder that never
+// resolves, an address a credential would leak from, or a reference the push cannot read. The
+// plugin checks the referenced Secret and ConfigMap exist before a push; existence is not
+// admission's, because a missing object can be created after the profile. When repositoryPrefix
+// omits {namespace}, admission emits a warning advising that exports from different namespaces
+// may share a repository.
+func validateRegistryExport(
+	re *workercore.NodeModelStoreRegistryExport, fldPath *field.Path,
+) (ctrladmission.Warnings, field.ErrorList) {
+	if re == nil {
+		return nil, nil
 	}
-	var errs field.ErrorList
-	for i := range export.Profiles {
-		profile := &export.Profiles[i]
-		err2 := validateNodeModelStoreRegistryExportProfile(profile, path.Child("profiles").Index(i))
-		errs = append(errs, err2...)
+	var (
+		warnings ctrladmission.Warnings
+		errs     field.ErrorList
+	)
+	if len(re.Profiles) > modelstore.MaxRegistryExportProfiles {
+		errs = append(errs, field.TooMany(
+			fldPath.Child("profiles"), len(re.Profiles), modelstore.MaxRegistryExportProfiles,
+		))
+	}
+	seenIDs := sets.New[string]()
+	for i := range re.Profiles {
+		profile := &re.Profiles[i]
+		profilePath := fldPath.Child("profiles").Index(i)
+		pWarnings, pErrs := validateNodeModelStoreRegistryExportProfile(profile, profilePath, seenIDs)
+		warnings = append(warnings, pWarnings...)
+		errs = append(errs, pErrs...)
 	}
 
-	return errs
+	return warnings, errs
 }
 
 func validateNodeModelStoreRegistryExportProfile(
-	profile *workercore.NodeModelStoreRegistryExportProfile, path *field.Path,
-) field.ErrorList {
-	var errs field.ErrorList
+	profile *workercore.NodeModelStoreRegistryExportProfile,
+	path *field.Path,
+	seenIDs sets.Set[string],
+) (ctrladmission.Warnings, field.ErrorList) {
+	var (
+		warnings ctrladmission.Warnings
+		errs     field.ErrorList
+	)
 	if msgs := kvalidation.IsDNS1123Label(profile.ID); len(msgs) > 0 {
 		errs = append(errs, field.Invalid(path.Child("id"), profile.ID, strings.Join(msgs, "; ")))
+	} else if seenIDs.Has(profile.ID) {
+		errs = append(errs, field.Duplicate(path.Child("id"), profile.ID))
+	} else {
+		seenIDs.Insert(profile.ID)
 	}
-	refErrs := validateNodeModelStoreRegistryExportEndpoint(profile.Endpoint, path.Child("endpoint"))
-	errs = append(errs, refErrs...)
-	refErrs = validateNodeModelStoreRegistryExportRepositoryPrefix(
-		profile.RepositoryPrefix, path.Child("repositoryPrefix"),
-	)
-	errs = append(errs, refErrs...)
-	refErrs = validateNodeModelStoreRegistryExportKeyRef(
-		profile.CredentialSecretRef, path.Child("credentialSecretRef"),
-	)
-	errs = append(errs, refErrs...)
-	refErrs = validateNodeModelStoreRegistryExportKeyRef(
-		profile.CABundleConfigMap, path.Child("caBundleConfigMap"),
-	)
 
-	return append(errs, refErrs...)
+	errs = append(errs, validateNodeModelStoreRegistryExportEndpoint(profile.Endpoint, path.Child("endpoint"))...)
+
+	repoPath := path.Child("repositoryPrefix")
+	repoErrs := validateNodeModelStoreRegistryExportRepositoryPrefix(profile.RepositoryPrefix, repoPath)
+	errs = append(errs, repoErrs...)
+	if len(repoErrs) == 0 && !strings.Contains(profile.RepositoryPrefix, "{namespace}") {
+		warnings = append(warnings, fmt.Sprintf(
+			"%s: repositoryPrefix %q does not contain {namespace}; exports from different namespaces may target the same repository",
+			repoPath, profile.RepositoryPrefix,
+		))
+	}
+
+	errs = append(errs, validateNodeModelStoreRegistryExportKeyRef(
+		profile.CredentialSecretRef, path.Child("credentialSecretRef"),
+	)...)
+	if profile.CABundleConfigMap != nil {
+		errs = append(errs, validateNodeModelStoreRegistryExportKeyRef(
+			*profile.CABundleConfigMap, path.Child("caBundleConfigMap"),
+		)...)
+	}
+
+	hostsPath := path.Child("allowedAuthHosts")
+	if len(profile.AllowedAuthHosts) > modelstore.MaxRegistryExportAllowedAuthHosts {
+		errs = append(errs, field.TooMany(
+			hostsPath, len(profile.AllowedAuthHosts), modelstore.MaxRegistryExportAllowedAuthHosts,
+		))
+	}
+	for i, host := range profile.AllowedAuthHosts {
+		if err := modelstore.ValidateRegistryExportAuthHost(host); err != nil {
+			errs = append(errs, field.Invalid(hostsPath.Index(i), host, err.Error()))
+		}
+	}
+
+	return warnings, errs
 }
 
 // validateNodeModelStoreRegistryExportEndpoint refuses anything but a plain https address: no
@@ -217,9 +263,14 @@ func validateNodeModelStoreRegistryExportProfile(
 // credential pasted into the URL would persist in this spec; and no path, query or fragment,
 // because the push client addresses the registry by host alone.
 func validateNodeModelStoreRegistryExportEndpoint(endpoint string, path *field.Path) field.ErrorList {
+	if strings.ContainsFunc(endpoint, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return field.ErrorList{field.Invalid(
+			path, endpoint, "the endpoint must be an https URL with a host",
+		)}
+	}
 	u, err := url.Parse(endpoint)
 	switch {
-	case err != nil, u.Scheme != "https", u.Host == "":
+	case err != nil, u.Scheme != "https", u.Host == "", u.Hostname() == "":
 		return field.ErrorList{field.Invalid(
 			path, endpoint, "the endpoint must be an https URL with a host",
 		)}
@@ -237,6 +288,14 @@ func validateNodeModelStoreRegistryExportEndpoint(endpoint string, path *field.P
 			path, endpoint, "the endpoint must carry no path",
 		)}
 	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, perr := strconv.Atoi(portStr)
+		if perr != nil || len(kvalidation.IsValidPortNum(portNum)) > 0 {
+			return field.ErrorList{field.Invalid(
+				path, endpoint, "the endpoint carries an invalid port",
+			)}
+		}
+	}
 
 	return nil
 }
@@ -249,6 +308,11 @@ func validateNodeModelStoreRegistryExportRepositoryPrefix(
 ) field.ErrorList {
 	if prefix == "" {
 		return field.ErrorList{field.Required(path, "the repository prefix is required")}
+	}
+	if len(prefix) > modelstore.MaxRegistryExportRepositoryLen {
+		return field.ErrorList{field.Invalid(
+			path, prefix, fmt.Sprintf("must be at most %d characters", modelstore.MaxRegistryExportRepositoryLen),
+		)}
 	}
 	// A repository name is ASCII. Checking this first refuses a lookalike brace such as the
 	// fullwidth U+FF5B, which the placeholder pattern below would not see.
@@ -273,11 +337,8 @@ func validateNodeModelStoreRegistryExportRepositoryPrefix(
 	}
 	// The characters around the placeholders must be ones a repository name can carry: the
 	// placeholders stand for whole words, so anything else around them never resolves to a
-	// repository the push accepts. The push client's resolver owns the grammar; admission
-	// resolves the placeholders to plain words and asks it, so both check the same rule.
-	if _, err := registryexport.ResolveRepository(prefix, registryexport.Values{
-		Namespace: "team", Forger: "forger", Role: "role", Generation: 1,
-	}); err != nil {
+	// repository the push accepts.
+	if err := modelstore.ValidateRegistryExportRepositorySample(prefix); err != nil {
 		return field.ErrorList{field.Invalid(
 			path, prefix,
 			"repositoryPrefix must be lowercase alphanumeric words separated by single '/', with the placeholders standing for words",

@@ -14240,6 +14240,18 @@ func (m *ModelStoreSpec) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.RegistryExport != nil {
+		{
+			size, err := m.RegistryExport.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x22
+	}
 	if m.Download != nil {
 		{
 			size, err := m.Download.MarshalToSizedBuffer(dAtA[:i])
@@ -14864,16 +14876,27 @@ func (m *NodeModelStoreRegistryExportProfile) MarshalToSizedBuffer(dAtA []byte) 
 	_ = i
 	var l int
 	_ = l
-	{
-		size, err := m.CABundleConfigMap.MarshalToSizedBuffer(dAtA[:i])
-		if err != nil {
-			return 0, err
+	if len(m.AllowedAuthHosts) > 0 {
+		for iNdEx := len(m.AllowedAuthHosts) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.AllowedAuthHosts[iNdEx])
+			copy(dAtA[i:], m.AllowedAuthHosts[iNdEx])
+			i = encodeVarintGenerated(dAtA, i, uint64(len(m.AllowedAuthHosts[iNdEx])))
+			i--
+			dAtA[i] = 0x32
 		}
-		i -= size
-		i = encodeVarintGenerated(dAtA, i, uint64(size))
 	}
-	i--
-	dAtA[i] = 0x2a
+	if m.CABundleConfigMap != nil {
+		{
+			size, err := m.CABundleConfigMap.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x2a
+	}
 	{
 		size, err := m.CredentialSecretRef.MarshalToSizedBuffer(dAtA[:i])
 		if err != nil {
@@ -14922,6 +14945,11 @@ func (m *NodeModelStoreRegistryExportStatus) MarshalToSizedBuffer(dAtA []byte) (
 	_ = i
 	var l int
 	_ = l
+	i -= len(m.Profile)
+	copy(dAtA[i:], m.Profile)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.Profile)))
+	i--
+	dAtA[i] = 0x3a
 	if m.PushedAt != nil {
 		{
 			size, err := m.PushedAt.MarshalToSizedBuffer(dAtA[:i])
@@ -20596,6 +20624,10 @@ func (m *ModelStoreSpec) Size() (n int) {
 		l = m.Download.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	if m.RegistryExport != nil {
+		l = m.RegistryExport.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -20824,8 +20856,16 @@ func (m *NodeModelStoreRegistryExportProfile) Size() (n int) {
 	n += 1 + l + sovGenerated(uint64(l))
 	l = m.CredentialSecretRef.Size()
 	n += 1 + l + sovGenerated(uint64(l))
-	l = m.CABundleConfigMap.Size()
-	n += 1 + l + sovGenerated(uint64(l))
+	if m.CABundleConfigMap != nil {
+		l = m.CABundleConfigMap.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if len(m.AllowedAuthHosts) > 0 {
+		for _, s := range m.AllowedAuthHosts {
+			l = len(s)
+			n += 1 + l + sovGenerated(uint64(l))
+		}
+	}
 	return n
 }
 
@@ -20849,6 +20889,8 @@ func (m *NodeModelStoreRegistryExportStatus) Size() (n int) {
 		l = m.PushedAt.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	l = len(m.Profile)
+	n += 1 + l + sovGenerated(uint64(l))
 	return n
 }
 
@@ -24884,6 +24926,7 @@ func (this *ModelStoreSpec) String() string {
 		`NodeSelector:` + strings.Replace(strings.Replace(fmt.Sprintf("%v", this.NodeSelector), "LabelSelector", "v1.LabelSelector", 1), `&`, ``, 1) + `,`,
 		`Watermarks:` + strings.Replace(this.Watermarks.String(), "NodeModelStoreWatermarks", "NodeModelStoreWatermarks", 1) + `,`,
 		`Download:` + strings.Replace(this.Download.String(), "ModelStoreDownload", "ModelStoreDownload", 1) + `,`,
+		`RegistryExport:` + strings.Replace(this.RegistryExport.String(), "NodeModelStoreRegistryExport", "NodeModelStoreRegistryExport", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -25071,7 +25114,8 @@ func (this *NodeModelStoreRegistryExportProfile) String() string {
 		`Endpoint:` + fmt.Sprintf("%v", this.Endpoint) + `,`,
 		`RepositoryPrefix:` + fmt.Sprintf("%v", this.RepositoryPrefix) + `,`,
 		`CredentialSecretRef:` + strings.Replace(strings.Replace(this.CredentialSecretRef.String(), "NodeModelStoreRegistryExportKeyRef", "NodeModelStoreRegistryExportKeyRef", 1), `&`, ``, 1) + `,`,
-		`CABundleConfigMap:` + strings.Replace(strings.Replace(this.CABundleConfigMap.String(), "NodeModelStoreRegistryExportKeyRef", "NodeModelStoreRegistryExportKeyRef", 1), `&`, ``, 1) + `,`,
+		`CABundleConfigMap:` + strings.Replace(this.CABundleConfigMap.String(), "NodeModelStoreRegistryExportKeyRef", "NodeModelStoreRegistryExportKeyRef", 1) + `,`,
+		`AllowedAuthHosts:` + fmt.Sprintf("%v", this.AllowedAuthHosts) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -25087,6 +25131,7 @@ func (this *NodeModelStoreRegistryExportStatus) String() string {
 		`State:` + fmt.Sprintf("%v", this.State) + `,`,
 		`Reason:` + fmt.Sprintf("%v", this.Reason) + `,`,
 		`PushedAt:` + strings.Replace(fmt.Sprintf("%v", this.PushedAt), "Time", "v1.Time", 1) + `,`,
+		`Profile:` + fmt.Sprintf("%v", this.Profile) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -69282,6 +69327,42 @@ func (m *ModelStoreSpec) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field RegistryExport", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.RegistryExport == nil {
+				m.RegistryExport = &NodeModelStoreRegistryExport{}
+			}
+			if err := m.RegistryExport.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
@@ -71397,9 +71478,44 @@ func (m *NodeModelStoreRegistryExportProfile) Unmarshal(dAtA []byte) error {
 			if postIndex > l {
 				return io.ErrUnexpectedEOF
 			}
+			if m.CABundleConfigMap == nil {
+				m.CABundleConfigMap = &NodeModelStoreRegistryExportKeyRef{}
+			}
 			if err := m.CABundleConfigMap.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AllowedAuthHosts", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.AllowedAuthHosts = append(m.AllowedAuthHosts, string(dAtA[iNdEx:postIndex]))
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
@@ -71646,6 +71762,38 @@ func (m *NodeModelStoreRegistryExportStatus) Unmarshal(dAtA []byte) error {
 			if err := m.PushedAt.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Profile", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.Profile = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

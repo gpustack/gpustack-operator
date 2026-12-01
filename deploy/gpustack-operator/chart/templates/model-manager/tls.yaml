@@ -1,0 +1,96 @@
+{{- if .Values.modelManager.enabled }}
+{{- $certmanager := eq (include "gpustack-operator.certmanager.enabled" .) "true" }}
+{{- $name := include "gpustack-operator.modelManager.fullname" . }}
+{{- $namespace := include "gpustack-operator.namespace" . }}
+{{- $secretName := printf "%s-cert" $name }}
+{{- $dnsNames := list
+      (printf "%s.%s.svc.cluster.local" $name $namespace)
+      (printf "%s.%s.svc" $name $namespace)
+      (printf "%s.%s" $name $namespace)
+      $name }}
+{{- if $certmanager }}
+{{- if not .Values.global.certmanager.issuer.name }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $name }}-selfsigned-issuer
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  selfSigned: {}
+{{- end }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secretName: {{ $secretName }}
+  secretTemplate:
+    labels:
+      app.kubernetes.io/component: model-manager
+  issuerRef:
+    {{- if .Values.global.certmanager.issuer.name }}
+    name: {{ .Values.global.certmanager.issuer.name }}
+    kind: {{ .Values.global.certmanager.issuer.kind }}
+    {{- else }}
+    name: {{ $name }}-selfsigned-issuer
+    kind: Issuer
+    {{- end }}
+  commonName: {{ printf "%s.%s.svc.cluster.local" $name $namespace | quote }}
+  dnsNames:
+    {{- range $dnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+{{- else }}
+{{- /*
+  No cert-manager: the chart mints a stable 10-year self-signed serving key pair for
+  model-manager and preserves it across upgrades via lookup. The worker mounts only ca.crt
+  so it can verify model-manager's TLS certificate without exposing tls.key to the worker Pod.
+*/}}
+{{- $srvSecret := lookup "v1" "Secret" $namespace $secretName }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- $caCrt := "" }}
+{{- if $srvSecret }}
+{{- $tlsCrt = index $srvSecret.data "tls.crt" }}
+{{- $tlsKey = index $srvSecret.data "tls.key" }}
+{{- $caCrt = default $tlsCrt (index $srvSecret.data "ca.crt") }}
+{{- else }}
+{{- $leaf := genSelfSignedCert (printf "%s.%s.svc.cluster.local" $name $namespace) (list) $dnsNames 3650 }}
+{{- $tlsCrt = $leaf.Cert | b64enc }}
+{{- $tlsKey = $leaf.Key | b64enc }}
+{{- $caCrt = $tlsCrt }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "gpustack-operator.modelManager.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+  ca.crt: {{ $caCrt }}
+{{- end }}
+{{- end }}

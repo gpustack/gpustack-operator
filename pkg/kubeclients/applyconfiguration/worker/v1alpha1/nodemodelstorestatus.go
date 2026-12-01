@@ -43,10 +43,12 @@ type NodeModelStoreStatusApplyConfiguration struct {
 	// single-writer.
 	//
 	ModelTransfer *NodeModelStoreModelTransferStatusApplyConfiguration `json:"modelTransfer,omitempty"`
-	// RegistryExports is the node's forge-output export state, one entry per digest per
-	// repository the node has been asked to replicate to. The plugin writes it, as it writes
-	// every status figure here; the forger and the kernel artifact write nothing about an
-	// export, so this object keeps its one writer. A failed export never fails a generation.
+	// RegistryExports is the node's cluster-admin-scoped forge-output export state, recording
+	// each exported digest, the profile that produced it, and the resolved target repository
+	// (which may carry expanded namespace and forger names from repositoryPrefix). Unlike
+	// status.models, which stays digest-only, this status is intended for cluster administrators
+	// rather than tenant readers. The plugin writes it as this object's sole status writer, and
+	// a failed export never fails a generation.
 	//
 	RegistryExports []NodeModelStoreRegistryExportStatusApplyConfiguration `json:"registryExports,omitempty"`
 }

@@ -11,8 +11,8 @@ import (
 // with apply.
 //
 // NodeModelStoreRegistryExportStatus is one export record: one published digest on its way to
-// one registry repository. It names no profile and no credential; the repository is the
-// resolved name, and a push rereads the profile it needs.
+// one registry repository. It records the profile and the resolved target repository, and never
+// carries a credential; a push re-reads the profile it needs.
 type NodeModelStoreRegistryExportStatusApplyConfiguration struct {
 	// Digest is the manifest digest of the exported tree, its content address.
 	//
@@ -36,6 +36,10 @@ type NodeModelStoreRegistryExportStatusApplyConfiguration struct {
 	// PushedAt is when the registry first held the digest.
 	//
 	PushedAt *v1.Time `json:"pushedAt,omitempty"`
+	// Profile identifies which registry export profile produced this export so multiple profiles
+	// sharing the same repositoryPrefix do not collide.
+	//
+	Profile *string `json:"profile,omitempty"`
 }
 
 // NodeModelStoreRegistryExportStatusApplyConfiguration constructs a declarative configuration of the NodeModelStoreRegistryExportStatus type for use with
@@ -89,5 +93,13 @@ func (b *NodeModelStoreRegistryExportStatusApplyConfiguration) WithReason(value 
 // If called multiple times, the PushedAt field is set to the value of the last call.
 func (b *NodeModelStoreRegistryExportStatusApplyConfiguration) WithPushedAt(value v1.Time) *NodeModelStoreRegistryExportStatusApplyConfiguration {
 	b.PushedAt = &value
+	return b
+}
+
+// WithProfile sets the Profile field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Profile field is set to the value of the last call.
+func (b *NodeModelStoreRegistryExportStatusApplyConfiguration) WithProfile(value string) *NodeModelStoreRegistryExportStatusApplyConfiguration {
+	b.Profile = &value
 	return b
 }

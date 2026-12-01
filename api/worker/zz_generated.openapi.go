@@ -18065,12 +18065,18 @@ func schema_gpustack_api_worker_v1alpha1_ModelStoreSpec(ref common.ReferenceCall
 							Ref:         ref(v1alpha1.ModelStoreDownload{}.OpenAPIModelName()),
 						},
 					},
+					"registryExport": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RegistryExport configures OCI registry replication profiles applied to matched nodes' NodeModelStore objects. Nil leaves registry export disabled on the pool.",
+							Ref:         ref(v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"nodeSelector"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelStoreDownload{}.OpenAPIModelName(), v1alpha1.NodeModelStoreWatermarks{}.OpenAPIModelName(), metav1.LabelSelector{}.OpenAPIModelName()},
+			v1alpha1.ModelStoreDownload{}.OpenAPIModelName(), v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName(), v1alpha1.NodeModelStoreWatermarks{}.OpenAPIModelName(), metav1.LabelSelector{}.OpenAPIModelName()},
 	}
 }
 
@@ -18128,7 +18134,7 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStore(ref common.ReferenceCall
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "NodeModelStore is the schema for worker.gpustack.ai.\n\nIt is ONE NODE'S MODEL CACHE, named after the Node and owned by it, and it carries both halves of the node's contract the way a Node does: the worker writes spec, the effective configuration it computes from the Settings, and the model-manager plugin on that node writes status, what the node holds. status.models reports content the way Node.status.images reports images.\n\nNOTHING IN IT NAMES A TENANT. It is cluster-scoped, so a namespace, an artifact, a repository or a Pod written here would leak across tenants; an entry is a digest and its sizes only.\n\nThe worker creates it once the node's CSINode lists the plugin's driver, which is kubelet's own record that the plugin registered there, and never deletes it when the driver briefly leaves CSINode, as a restart or a rolling upgrade makes it do. Only the plugin Pod running on the named node may write status, webhook-enforced.",
+				Description: "NodeModelStore is the schema for worker.gpustack.ai.\n\nIt is ONE NODE'S MODEL CACHE, named after the Node and owned by it, and it carries both halves of the node's contract the way a Node does: the worker writes spec, the effective configuration it computes from the Settings, and the model-manager plugin on that node writes status, what the node holds. status.models reports content the way Node.status.images reports images.\n\nNodeModelStore is cluster-admin-scoped infrastructure state, readable by the control plane and cluster administrators rather than tenant roles. Model residency entries in status.models remain digest-only (no namespace, artifact, or Pod name), while status.registryExports records the resolved target repository for administrator-configured OCI replication profiles.\n\nThe worker creates it once the node's CSINode lists the plugin's driver, which is kubelet's own record that the plugin registered there, and never deletes it when the driver briefly leaves CSINode, as a restart or a rolling upgrade makes it do. Only the plugin Pod running on the named node may write status, webhook-enforced.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -18721,13 +18727,27 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportProfile(ref
 					},
 					"caBundleConfigMap": {
 						SchemaProps: spec.SchemaProps{
-							Description: "CABundleConfigMap names, in the operator's namespace, the ConfigMap key holding the PEM certificates the export trusts beside the system pool. It is required: the export never turns TLS verification off.",
-							Default:     map[string]interface{}{},
+							Description: "CABundleConfigMap optionally names, in the operator's namespace, the ConfigMap key holding the PEM certificates the export trusts beside the system root CA pool. When omitted, the export trusts the system root CA pool only; TLS verification is never skipped.",
 							Ref:         ref(v1alpha1.NodeModelStoreRegistryExportKeyRef{}.OpenAPIModelName()),
 						},
 					},
+					"allowedAuthHosts": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllowedAuthHosts lists additional plain HTTPS hostnames (such as \"auth.docker.io\", \"gitlab.com\", or \"auth.corp.local:8443\") to which the registry credential may also be sent during a Bearer token handshake when the registry authenticates on a separate host.",
+							MaxItems:    ptr.To[int64](8),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
 				},
-				Required: []string{"id", "endpoint", "repositoryPrefix", "credentialSecretRef", "caBundleConfigMap"},
+				Required: []string{"id", "endpoint", "repositoryPrefix", "credentialSecretRef"},
 			},
 		},
 		Dependencies: []string{
@@ -18739,7 +18759,7 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportStatus(ref 
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "NodeModelStoreRegistryExportStatus is one export record: one published digest on its way to one registry repository. It names no profile and no credential; the repository is the resolved name, and a push rereads the profile it needs.",
+				Description: "NodeModelStoreRegistryExportStatus is one export record: one published digest on its way to one registry repository. It records the profile and the resolved target repository, and never carries a credential; a push re-reads the profile it needs.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"digest": {
@@ -18790,6 +18810,13 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreRegistryExportStatus(ref 
 						SchemaProps: spec.SchemaProps{
 							Description: "PushedAt is when the registry first held the digest.",
 							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+					"profile": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Profile identifies which registry export profile produced this export so multiple profiles sharing the same repositoryPrefix do not collide.",
+							Type:        []string{"string"},
+							Format:      "",
 						},
 					},
 				},
@@ -18871,7 +18898,7 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreSpec(ref common.Reference
 					},
 					"registryExport": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RegistryExport is the node's registry export configuration, the profiles a forger may name to have a published forge output replicated to an OCI registry as an asynchronous replica. It is absent when the node exports nothing, and there is no default profile: a forger that names no profile triggers no export. The export never turns TLS verification off, so every profile carries the registry's CA bundle.\n\nThe administrator writes it and the worker carries it across its spec refresh, as it carries spec.pinned: the worker renders no profile itself. The plugin re-reads the profile before each push.",
+							Description: "RegistryExport is the node's registry export configuration, the profiles a forger may name to have a published forge output replicated to an OCI registry as an asynchronous replica. It is absent when the node exports nothing, and there is no default profile: a forger that names no profile triggers no export. The export never skips TLS verification: each profile trusts either its configured CA bundle beside the system root CA pool or, when caBundleConfigMap is omitted, the system root CA pool alone.\n\nThe worker renders it from the matched ModelStore's registryExport policy, and the plugin re-reads the profile before each push.",
 							Ref:         ref(v1alpha1.NodeModelStoreRegistryExport{}.OpenAPIModelName()),
 						},
 					},
@@ -18966,7 +18993,7 @@ func schema_gpustack_api_worker_v1alpha1_NodeModelStoreStatus(ref common.Referen
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "RegistryExports is the node's forge-output export state, one entry per digest per repository the node has been asked to replicate to. The plugin writes it, as it writes every status figure here; the forger and the kernel artifact write nothing about an export, so this object keeps its one writer. A failed export never fails a generation.",
+							Description: "RegistryExports is the node's cluster-admin-scoped forge-output export state, recording each exported digest, the profile that produced it, and the resolved target repository (which may carry expanded namespace and forger names from repositoryPrefix). Unlike status.models, which stays digest-only, this status is intended for cluster administrators rather than tenant readers. The plugin writes it as this object's sole status writer, and a failed export never fails a generation.",
 							MaxItems:    ptr.To[int64](256),
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{

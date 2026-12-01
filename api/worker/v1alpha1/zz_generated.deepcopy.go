@@ -6252,6 +6252,11 @@ func (in *ModelStoreSpec) DeepCopyInto(out *ModelStoreSpec) {
 		*out = new(ModelStoreDownload)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.RegistryExport != nil {
+		in, out := &in.RegistryExport, &out.RegistryExport
+		*out = new(NodeModelStoreRegistryExport)
+		(*in).DeepCopyInto(*out)
+	}
 	return
 }
 
@@ -6496,7 +6501,9 @@ func (in *NodeModelStoreRegistryExport) DeepCopyInto(out *NodeModelStoreRegistry
 	if in.Profiles != nil {
 		in, out := &in.Profiles, &out.Profiles
 		*out = make([]NodeModelStoreRegistryExportProfile, len(*in))
-		copy(*out, *in)
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
 	}
 	return
 }
@@ -6531,7 +6538,16 @@ func (in *NodeModelStoreRegistryExportKeyRef) DeepCopy() *NodeModelStoreRegistry
 func (in *NodeModelStoreRegistryExportProfile) DeepCopyInto(out *NodeModelStoreRegistryExportProfile) {
 	*out = *in
 	out.CredentialSecretRef = in.CredentialSecretRef
-	out.CABundleConfigMap = in.CABundleConfigMap
+	if in.CABundleConfigMap != nil {
+		in, out := &in.CABundleConfigMap, &out.CABundleConfigMap
+		*out = new(NodeModelStoreRegistryExportKeyRef)
+		**out = **in
+	}
+	if in.AllowedAuthHosts != nil {
+		in, out := &in.AllowedAuthHosts, &out.AllowedAuthHosts
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	return
 }
 

@@ -22,6 +22,10 @@ type ModelStoreSpecApplyConfiguration struct {
 	// Download limits the matched nodes' downloads. Nil keeps the cluster defaults.
 	//
 	Download *ModelStoreDownloadApplyConfiguration `json:"download,omitempty"`
+	// RegistryExport configures OCI registry replication profiles applied to matched nodes'
+	// NodeModelStore objects. Nil leaves registry export disabled on the pool.
+	//
+	RegistryExport *NodeModelStoreRegistryExportApplyConfiguration `json:"registryExport,omitempty"`
 }
 
 // ModelStoreSpecApplyConfiguration constructs a declarative configuration of the ModelStoreSpec type for use with
@@ -51,5 +55,13 @@ func (b *ModelStoreSpecApplyConfiguration) WithWatermarks(value *NodeModelStoreW
 // If called multiple times, the Download field is set to the value of the last call.
 func (b *ModelStoreSpecApplyConfiguration) WithDownload(value *ModelStoreDownloadApplyConfiguration) *ModelStoreSpecApplyConfiguration {
 	b.Download = value
+	return b
+}
+
+// WithRegistryExport sets the RegistryExport field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RegistryExport field is set to the value of the last call.
+func (b *ModelStoreSpecApplyConfiguration) WithRegistryExport(value *NodeModelStoreRegistryExportApplyConfiguration) *ModelStoreSpecApplyConfiguration {
+	b.RegistryExport = value
 	return b
 }

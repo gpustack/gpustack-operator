@@ -89,7 +89,10 @@ func (r *ModelDeploymentForgerStateArtifactWebhook) ValidateUpdate(
 	if isStatusRequest(ctx) {
 		return nil, r.validateModelDeploymentForgerStateArtifactStatus(ctx, artifact)
 	}
-	old, _ := oldObj.(*workercore.ModelDeploymentForgerStateArtifact)
+	old, ok := oldObj.(*workercore.ModelDeploymentForgerStateArtifact)
+	if !ok {
+		return nil, kerrors.NewInternalError(fmt.Errorf("unexpected old object type %T", oldObj))
+	}
 	if errs := r.validateModelDeploymentForgerStateArtifact(ctx, artifact, old); len(errs) > 0 {
 		return nil, kerrors.NewInvalid(
 			workercore.SchemeGroupVersionKind("ModelDeploymentForgerStateArtifact").GroupKind(), artifact.Name, errs,

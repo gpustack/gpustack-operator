@@ -494,14 +494,24 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandbox(
 					"must be between 64Mi and 1Gi"))
 			}
 		}
+		if sandbox.RunnerMode == workercore.ModelDeploymentForgerRunnerModeExternal &&
+			sandbox.Runner != nil && len(sandbox.Runner.Command) == 0 {
+			errs = append(errs, field.Required(
+				sandboxPath.Child("runner", "command"),
+				"command is required when stateOutput is enabled so the sandbox can preserve state across non-zero runner exits",
+			))
+		}
 	}
 
 	if sandbox.RegistryExport != nil {
 		profilePath := sandboxPath.Child("registryExport", "profile")
 		if msgs := kvalidation.IsDNS1123Label(sandbox.RegistryExport.Profile); len(msgs) > 0 {
 			errs = append(errs, field.Invalid(profilePath, sandbox.RegistryExport.Profile,
-				fmt.Sprintf("must be a DNS-1123 label, the id of a NodeModelStore registryExport profile: %s",
-					strings.Join(msgs, "; "))))
+				fmt.Sprintf(
+					"must be a DNS-1123 label shaped like a NodeModelStore registryExport profile id; "+
+						"the profile itself is resolved at publishing time: %s",
+					strings.Join(msgs, "; "),
+				)))
 		}
 	}
 
@@ -697,15 +707,17 @@ func validateModelDeploymentForgerRunnerEnvFrom(
 
 		if ef.Prefix != "" {
 			prefixPath := efPath.Child("prefix")
+			upperPrefix := strings.ToUpper(ef.Prefix)
 			if len(ef.Prefix) > modelDeploymentForgerMaxRunnerEnvNameLen {
 				errs = append(errs, field.Invalid(prefixPath, ef.Prefix,
 					fmt.Sprintf("must be at most %d characters", modelDeploymentForgerMaxRunnerEnvNameLen)))
 			} else if msgs := kvalidation.IsEnvVarName(ef.Prefix); len(msgs) > 0 {
 				errs = append(errs, field.Invalid(prefixPath, ef.Prefix,
 					fmt.Sprintf("must be a valid environment variable prefix: %s", strings.Join(msgs, "; "))))
-			} else if strings.HasPrefix(strings.ToUpper(ef.Prefix), modelDeploymentForgerReservedEnvPrefix) {
+			} else if strings.HasPrefix(upperPrefix, modelDeploymentForgerReservedEnvPrefix) ||
+				strings.HasPrefix(modelDeploymentForgerReservedEnvPrefix, upperPrefix) {
 				errs = append(errs, field.Forbidden(prefixPath,
-					"environment variable prefixes starting with GPUSTACK_FORGE_ are reserved by the operator"))
+					"environment variable prefixes starting with or forming GPUSTACK_FORGE_ are reserved by the operator"))
 			}
 		}
 	}

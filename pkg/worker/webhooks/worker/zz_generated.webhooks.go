@@ -45,6 +45,7 @@ func GetValidatingWebhookConfiguration(n string, c v1.WebhookClientConfig) *v1.V
 			vwh_pkg_worker_webhooks_worker_ModelKernelArtifactWebhook(c),
 			vwh_pkg_worker_webhooks_worker_ModelPrefetchWebhook(c),
 			vwh_pkg_worker_webhooks_worker_ModelStoreBindingWebhook(c),
+			vwh_pkg_worker_webhooks_worker_ModelStoreWebhook(c),
 			vwh_pkg_worker_webhooks_worker_NodeModelStoreWebhook(c),
 			vwh_pkg_worker_webhooks_worker_PodKVCacheWebhook(c),
 			vwh_pkg_worker_webhooks_worker_PodWebhook(c),
@@ -1050,6 +1051,53 @@ func vwh_pkg_worker_webhooks_worker_ModelStoreBindingWebhook(c v1.WebhookClientC
 						"modelstorebindings",
 					},
 					Scope: ptr.To[v1.ScopeType]("Namespaced"),
+				},
+				Operations: []v1.OperationType{
+					"CREATE",
+					"UPDATE",
+				},
+			},
+		},
+		FailurePolicy:  ptr.To[v1.FailurePolicyType]("Fail"),
+		MatchPolicy:    ptr.To[v1.MatchPolicyType]("Equivalent"),
+		SideEffects:    ptr.To[v1.SideEffectClass]("None"),
+		TimeoutSeconds: ptr.To[int32](10),
+		AdmissionReviewVersions: []string{
+			"v1",
+		},
+	}
+}
+
+func (*ModelStoreWebhook) ValidatePath() string {
+	return "/validate-worker-gpustack-ai-v1alpha1-modelstore"
+}
+
+func vwh_pkg_worker_webhooks_worker_ModelStoreWebhook(c v1.WebhookClientConfig) v1.ValidatingWebhook {
+	path := "/validate-worker-gpustack-ai-v1alpha1-modelstore"
+
+	cc := c.DeepCopy()
+	if cc.Service != nil {
+		cc.Service.Path = &path
+	} else if c.URL != nil {
+		cc.URL = ptr.To(*c.URL + path)
+	}
+
+	return v1.ValidatingWebhook{
+		Name:         "validate.worker.gpustack.ai.v1alpha1.modelstore",
+		ClientConfig: *cc,
+		Rules: []v1.RuleWithOperations{
+			{
+				Rule: v1.Rule{
+					APIGroups: []string{
+						"worker.gpustack.ai",
+					},
+					APIVersions: []string{
+						"v1alpha1",
+					},
+					Resources: []string{
+						"modelstores",
+					},
+					Scope: ptr.To[v1.ScopeType]("Cluster"),
 				},
 				Operations: []v1.OperationType{
 					"CREATE",

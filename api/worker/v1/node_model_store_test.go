@@ -34,9 +34,10 @@ func registryExportStoreFixture() *NodeModelStore {
 						CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
 							Name: "registry-credential", Key: "token",
 						},
-						CABundleConfigMap: workercore.NodeModelStoreRegistryExportKeyRef{
+						CABundleConfigMap: &workercore.NodeModelStoreRegistryExportKeyRef{
 							Name: "registry-ca", Key: "ca.crt",
 						},
+						AllowedAuthHosts: []string{"auth.example.com"},
 					},
 					{
 						ID:               "backup",
@@ -44,9 +45,6 @@ func registryExportStoreFixture() *NodeModelStore {
 						RepositoryPrefix: "forge/cluster",
 						CredentialSecretRef: workercore.NodeModelStoreRegistryExportKeyRef{
 							Name: "backup-credential", Key: "password",
-						},
-						CABundleConfigMap: workercore.NodeModelStoreRegistryExportKeyRef{
-							Name: "backup-ca", Key: "bundle.pem",
 						},
 					},
 				},
@@ -58,6 +56,7 @@ func registryExportStoreFixture() *NodeModelStore {
 				{
 					Digest:     "sha256:" + strings.Repeat("a", 64),
 					Kind:       workercore.NodeModelStoreRegistryExportKindKernel,
+					Profile:    "harbor",
 					Repository: "registry.example.com/forge/team-a/forger-a/server/1",
 					State:      workercore.NodeModelStoreRegistryExportStatePushed,
 					PushedAt:   &pushedAt,
@@ -65,6 +64,7 @@ func registryExportStoreFixture() *NodeModelStore {
 				{
 					Digest:     "sha256:" + strings.Repeat("b", 64),
 					Kind:       workercore.NodeModelStoreRegistryExportKindForgeState,
+					Profile:    "backup",
 					Repository: "backup.example.com:8443/forge/cluster",
 					State:      workercore.NodeModelStoreRegistryExportStateFailed,
 					Reason:     "RegistryExportUnavailable",

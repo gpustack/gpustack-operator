@@ -62,6 +62,7 @@ spec:
             - model-manager
             - -v=2
             - --secure-port={{ $securePort }}
+            - --cert-dir=/var/run/gpustack/certs
             - --node-name=$(KUBERNETES_NODE_NAME)
             - --kubelet-dir={{ $kubeletDir }}
             - --cache-root={{ $rootPath }}
@@ -157,6 +158,9 @@ spec:
             {{- end }}
             - name: tmp-dir
               mountPath: /tmp
+            - name: tls-certs
+              mountPath: /var/run/gpustack/certs
+              readOnly: true
             {{- if $peerSync }}
             - name: peer-token
               mountPath: /var/run/secrets/gpustack-model-peer
@@ -209,6 +213,9 @@ spec:
             type: Directory
         - name: tmp-dir
           emptyDir: {}
+        - name: tls-certs
+          secret:
+            secretName: {{ $name }}-cert
         {{- if $peerSync }}
         - name: peer-token
           projected:
