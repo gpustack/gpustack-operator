@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "stage": "recipe_sync",
-  "summary": "Stage A recipe sync: graduated vllm-router from v0.1.17+c132dbc to stable tag v0.1.18 (preflight ancestry proved pinned commit c132dbc0cfdf5c642c3dca6caa71218f3c3035cb is contained in v0.1.18) with the auto-rebased 0002-mooncake-lazy-bootstrap-lookup and 0003-observer-read-only-endpoint-view patches; llm-d-router v1.0.0+3283d44 and sgl-router router-v0.1.0+51c77c8 remain held back awaiting release tags containing their pinned commits; sglang-gateway stays frozen at gateway-v0.3.1. Base Image build dispatch: gh workflow run \"Base Image\" -f repository=llm-router -f tag=v0.6.2",
+  "stage": "aligned",
+  "summary": "Promoted gpustack/llm-router:v0.6.2 as the default router image alongside llm-d-router v1.0.0+3283d44, vllm-router v0.1.18, frozen sglang-gateway gateway-v0.3.1, and sgl-router router-v0.1.0+51c77c8.",
   "versions": {
     "llm-d-router": "v1.0.0+3283d44",
     "vllm-router": "v0.1.18",
@@ -14,14 +14,6 @@
     "sglang-gateway",
     "sgl-router"
   ],
-  "base_image_builds": [
-    {
-      "repository": "gpustack/llm-router",
-      "target": "",
-      "recommended_tag": "v0.6.2",
-      "reason": "Stage A recipe sync for pack/llm-router/Dockerfile (vllm-router=v0.1.18)",
-      "command": "gh workflow run \"Base Image\" -f repository=llm-router -f tag=v0.6.2"
-    }
-  ],
+  "base_image_builds": [],
   "sync_images": []
 }
