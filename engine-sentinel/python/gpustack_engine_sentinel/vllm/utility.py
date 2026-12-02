@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from gpustack_engine_sentinel.kernel_loader import (
+    KernelKeyDispatchStats,
     aggregate_kernel_reports,
+    get_process_kernel_registry,
     get_process_kernel_report,
 )
 from gpustack_engine_sentinel.probe import (
@@ -831,18 +833,60 @@ def vllm_worker_probe_abort(worker: Any, probe_id: str) -> dict[str, Any]:
     }
 
 
+def _enrich_worker_report(worker: Any, raw: dict[str, Any]) -> dict[str, Any]:
+    if not raw:
+        return {}
+    out = dict(raw)
+    tp_rank = _worker_tp_rank(worker)
+    out.setdefault("rank", tp_rank)
+    w_bid = str(out.get("worker_boot_id") or "").strip()
+    if not w_bid:
+        w_bid = str(getattr(worker, "_gpustack_worker_boot_id", "") or "").strip()
+    if not w_bid:
+        w_bid = str(uuid.uuid4())
+        with contextlib.suppress(Exception):
+            worker._gpustack_worker_boot_id = w_bid
+    out["worker_boot_id"] = w_bid
+    raw_stats = out.get("kernel_dispatch_stats")
+    stats_dict: dict[str, dict[str, int]] = {}
+    if isinstance(raw_stats, dict):
+        for k, v in raw_stats.items():
+            stats_dict[str(k)] = KernelKeyDispatchStats.from_dict(v).to_dict()
+    for k in out.get("loaded_kernel_keys") or ():
+        stats_dict.setdefault(str(k), KernelKeyDispatchStats().to_dict())
+    if stats_dict:
+        out["kernel_dispatch_stats"] = stats_dict
+    if "worker_ranks" not in out:
+        rank_entry: dict[str, Any] = {
+            "worker_boot_id": w_bid,
+            "rank": tp_rank,
+            "loaded_kernel_keys": list(out.get("loaded_kernel_keys") or ()),
+            "kernel_dispatch_stats": stats_dict,
+        }
+        if out.get("dispatch_manifest_digest"):
+            rank_entry["dispatch_manifest_digest"] = str(
+                out["dispatch_manifest_digest"]
+            )
+        out["worker_ranks"] = [rank_entry]
+    return out
+
+
 def vllm_worker_kernel_report(worker: Any) -> dict[str, Any]:
-    """GPU worker callback: report loaded forged kernel metadata if configured."""
+    """GPU worker callback: report loaded forged kernel metadata and dispatch stats."""
+    tp_rank = _worker_tp_rank(worker)
     worker_report_fn = getattr(worker, "_gpustack_kernel_report", None)
     if callable(worker_report_fn):
         res = worker_report_fn()
         if isinstance(res, dict):
-            return res
+            return _enrich_worker_report(worker, res)
     worker_reg = getattr(worker, "_gpustack_kernel_registry", None)
     if worker_reg is not None and hasattr(worker_reg, "status"):
+        if hasattr(worker_reg, "set_worker_identity"):
+            worker_reg.set_worker_identity(rank=tp_rank)
         st = worker_reg.status
-        return st.to_report() if st.configured else {}
-    return get_process_kernel_report(engine="vLLM")
+        return _enrich_worker_report(worker, st.to_report() if st.configured else {})
+    get_process_kernel_registry().set_worker_identity(rank=tp_rank)
+    return _enrich_worker_report(worker, get_process_kernel_report(engine="vLLM"))
 
 
 def _resolve_tp_size(engine_core: Any) -> int:
@@ -912,15 +956,14 @@ def _has_kernel_report_fields(report: Any) -> bool:
             "loaded_kernel_keys",
             "dispatch_manifest_digest",
             "kernel_load_error",
+            "kernel_dispatch_stats",
+            "worker_ranks",
         )
     )
 
 
 def _collect_rank_kernel_report(engine_core: Any) -> dict[str, Any]:
-    local_report = get_process_kernel_report(engine="vLLM")
-    reports: list[dict[str, Any]] = []
-    if _has_kernel_report_fields(local_report):
-        reports.append(local_report)
+    worker_reports: list[dict[str, Any]] = []
 
     model_executor = getattr(engine_core, "model_executor", None)
     if model_executor is not None:
@@ -940,9 +983,9 @@ def _collect_rank_kernel_report(engine_core: Any) -> dict[str, Any]:
             if isinstance(raw_res, (list, tuple)):
                 for item in raw_res:
                     if _has_kernel_report_fields(item):
-                        reports.append(item)
+                        worker_reports.append(item)
             elif _has_kernel_report_fields(raw_res):
-                reports.append(raw_res)
+                worker_reports.append(raw_res)
         elif _resolve_tp_size(engine_core) == 1:
             for container in (model_executor, engine_core):
                 if container is None:
@@ -955,15 +998,17 @@ def _collect_rank_kernel_report(engine_core: Any) -> dict[str, Any]:
                     ):
                         w_rep = vllm_worker_kernel_report(worker)
                         if _has_kernel_report_fields(w_rep):
-                            reports.append(w_rep)
+                            worker_reports.append(w_rep)
                         found_local = True
                         break
                 if found_local:
                     break
 
-    if reports:
-        return aggregate_kernel_reports(reports)
-    return local_report
+    if worker_reports:
+        return aggregate_kernel_reports(worker_reports)
+
+    local_report = get_process_kernel_report(engine="vLLM")
+    return local_report if _has_kernel_report_fields(local_report) else {}
 
 
 def execute_engine_core_rpc(

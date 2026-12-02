@@ -311,6 +311,39 @@ func mountForgerPreviousState(pod *core.Pod, artifact *workercore.ModelDeploymen
 	return false
 }
 
+// isHubModelArtifact reports whether artifact declares a HuggingFace or ModelScope hub source.
+func isHubModelArtifact(artifact *workercore.ModelArtifact) bool {
+	if artifact == nil {
+		return false
+	}
+	return artifact.Spec.Source.HuggingFace != nil || artifact.Spec.Source.ModelScope != nil
+}
+
+// forgerKnowledgePackVolumeSource renders the read-only CSI volume source delivering a resolved
+// hub-backed ModelArtifact into a ForgeSandbox knowledge-pack mount. It pins the artifact name,
+// UID, and resolved ManifestDigest as CSI VolumeAttributes verified by model-manager authorizeMount.
+func forgerKnowledgePackVolumeSource(artifact *workercore.ModelArtifact) core.VolumeSource {
+	csi := &core.CSIVolumeSource{
+		Driver:   modelstore.DriverName,
+		ReadOnly: ptr.To(true),
+		VolumeAttributes: map[string]string{
+			modelstore.VolumeAttrArtifact:       artifact.Name,
+			modelstore.VolumeAttrArtifactUID:    string(artifact.UID),
+			modelstore.VolumeAttrManifestDigest: artifact.Status.Resolved.ManifestDigest,
+		},
+	}
+	var secretRef *core.LocalObjectReference
+	if artifact.Spec.Source.HuggingFace != nil {
+		secretRef = artifact.Spec.Source.HuggingFace.SecretRef
+	} else if artifact.Spec.Source.ModelScope != nil {
+		secretRef = artifact.Spec.Source.ModelScope.SecretRef
+	}
+	if secretRef != nil && secretRef.Name != "" {
+		csi.NodePublishSecretRef = &core.LocalObjectReference{Name: secretRef.Name}
+	}
+	return core.VolumeSource{CSI: csi}
+}
+
 // cacheSize is an engine download's cache limit: the manifest's size and a headroom of a tenth,
 // at least modelDeploymentCacheHeadroomMin. The manifest is the whole commit, and an engine
 // downloads a subset of it, so this bounds any download from above.

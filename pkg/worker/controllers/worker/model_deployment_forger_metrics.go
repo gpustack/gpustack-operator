@@ -58,6 +58,24 @@ var (
 		Name: "gpustack_forger_rollbacks_total",
 		Help: "Total automatic kernel artifact rollbacks triggered by ModelDeploymentForger, by reason.",
 	}, []string{"reason"})
+
+	// ForgerKernelDispatchHitsTotal counts observed forged kernel execution deltas by mode.
+	ForgerKernelDispatchHitsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_kernel_dispatch_hits_total",
+		Help: "Total forged kernel execution hits observed across canary and active replicas, by dispatch mode.",
+	}, []string{"mode"})
+
+	// ForgerKernelCompileBypassesTotal counts observed torch.compile bypasses on forged kernels.
+	ForgerKernelCompileBypassesTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "gpustack_forger_kernel_compile_bypasses_total",
+		Help: "Total torch.compile bypasses observed on forged kernel wrappers.",
+	})
+
+	// ForgerCanarySLOVerdictsTotal counts replacement-slot canary SLO gate verdicts.
+	ForgerCanarySLOVerdictsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_canary_slo_verdicts_total",
+		Help: "Total replacement-slot canary SLO gate verdicts (pass, fail, inconclusive).",
+	}, []string{"verdict"})
 )
 
 // ForgerMetricCollectors returns all Prometheus collectors owned by ModelDeploymentForgerReconciler.
@@ -68,6 +86,9 @@ func ForgerMetricCollectors() []prometheus.Collector {
 		ForgerSandboxRunsTotal,
 		ForgerPromotionsTotal,
 		ForgerRollbacksTotal,
+		ForgerKernelDispatchHitsTotal,
+		ForgerKernelCompileBypassesTotal,
+		ForgerCanarySLOVerdictsTotal,
 	}
 }
 
@@ -117,4 +138,28 @@ func recordForgerRollbackMetric(reason string) {
 		reason = "Unknown"
 	}
 	ForgerRollbacksTotal.WithLabelValues(reason).Inc()
+}
+
+func recordForgerCanarySLOVerdictMetric(verdict string) {
+	ensureForgerMetricsRegistered()
+	if verdict == "" {
+		verdict = "inconclusive"
+	}
+	ForgerCanarySLOVerdictsTotal.WithLabelValues(verdict).Inc()
+}
+
+func recordForgerKernelDispatchDeltaMetrics(eagerDelta, compiledDelta, graphReplayDelta, bypassDelta int64) {
+	ensureForgerMetricsRegistered()
+	if eagerDelta > 0 {
+		ForgerKernelDispatchHitsTotal.WithLabelValues("eager").Add(float64(eagerDelta))
+	}
+	if compiledDelta > 0 {
+		ForgerKernelDispatchHitsTotal.WithLabelValues("compiled").Add(float64(compiledDelta))
+	}
+	if graphReplayDelta > 0 {
+		ForgerKernelDispatchHitsTotal.WithLabelValues("graph_replay").Add(float64(graphReplayDelta))
+	}
+	if bypassDelta > 0 {
+		ForgerKernelCompileBypassesTotal.Add(float64(bypassDelta))
+	}
 }

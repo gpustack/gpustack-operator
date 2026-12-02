@@ -3,6 +3,7 @@
 package v1alpha1
 
 import (
+	workerv1alpha1 "gpustack.ai/gpustack/api/worker/v1alpha1"
 	corev1 "gpustack.ai/gpustack/pkg/kubeclients/applyconfiguration/core/v1"
 	v1 "k8s.io/api/core/v1"
 )
@@ -35,6 +36,11 @@ type ModelDeploymentForgerSandboxRunnerApplyConfiguration struct {
 	// precedence.
 	//
 	EnvFrom []corev1.EnvFromSourceApplyConfiguration `json:"envFrom,omitempty"`
+	// ExecutionMode optionally declares the credential and code-execution isolation posture of the
+	// external runner ("BrokeredIsolatedWorker", "BrokeredTemplateParameterized", or "DevOnly").
+	// Sandboxes running in "DevOnly" mode are never eligible for Active promotion.
+	//
+	ExecutionMode *workerv1alpha1.ModelDeploymentForgerExecutionMode `json:"executionMode,omitempty"`
 }
 
 // ModelDeploymentForgerSandboxRunnerApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerSandboxRunner type for use with
@@ -102,5 +108,13 @@ func (b *ModelDeploymentForgerSandboxRunnerApplyConfiguration) WithEnvFrom(value
 		}
 		b.EnvFrom = append(b.EnvFrom, *values[i])
 	}
+	return b
+}
+
+// WithExecutionMode sets the ExecutionMode field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExecutionMode field is set to the value of the last call.
+func (b *ModelDeploymentForgerSandboxRunnerApplyConfiguration) WithExecutionMode(value workerv1alpha1.ModelDeploymentForgerExecutionMode) *ModelDeploymentForgerSandboxRunnerApplyConfiguration {
+	b.ExecutionMode = &value
 	return b
 }

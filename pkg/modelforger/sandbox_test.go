@@ -353,6 +353,8 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 		require.Equal(t, []core.EnvVar{
 			{Name: EnvForgeStateDir, Value: ""},
 			{Name: EnvForgePreviousStateDir, Value: ""},
+			{Name: EnvForgeEngineImage, Value: ""},
+			{Name: EnvForgeKBDir, Value: ""},
 		}, pod.Spec.InitContainers[0].Env)
 		require.Len(t, pod.Spec.Containers, 1)
 		require.Equal(t, HoldContainerName, pod.Spec.Containers[0].Name)
@@ -485,6 +487,8 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 			{Name: envForgeOutputDir, Value: OutputMountPath},
 			{Name: envForgeStateDir, Value: ""},
 			{Name: EnvForgePreviousStateDir, Value: ""},
+			{Name: EnvForgeEngineImage, Value: "vllm/vllm-openai:v0.8.5"},
+			{Name: EnvForgeKBDir, Value: ""},
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
 			{
 				Name: "LOOPWRIGHT_CONFIG_KEY",
@@ -891,6 +895,8 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 			{Name: envForgeOutputDir, Value: OutputMountPath},
 			{Name: envForgeStateDir, Value: StateMountPath},
 			{Name: EnvForgePreviousStateDir, Value: ""},
+			{Name: EnvForgeEngineImage, Value: "vllm/vllm-openai:v0.8.5"},
+			{Name: EnvForgeKBDir, Value: ""},
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
 		}, runnerCtr.Env)
 	})
@@ -1336,4 +1342,118 @@ func TestSandboxLabels_DefensivelyTruncateLongForgerAndRoleNames(t *testing.T) {
 	}
 	require.Equal(t, cm.Labels[SandboxLabelInstance], pod.Labels[SandboxLabelInstance])
 	require.Equal(t, cm.Labels[SandboxLabelRole], pod.Labels[SandboxLabelRole])
+}
+
+func TestBuildSandboxPod_KnowledgePacksAndEngineImageEnv(t *testing.T) {
+	t.Parallel()
+
+	forger := sampleForger()
+	hw := sampleNodeHardware()
+	digest := "sha256:" + strings.Repeat("a", 64)
+	engineImg := "vllm/vllm-openai@" + digest
+
+	pod, err := BuildSandboxPod(SandboxPodSpec{
+		Forger:             forger,
+		Name:               "sb-kb",
+		RoleName:           "decode",
+		Generation:         1,
+		InputConfigMapName: "cm-1",
+		EntranceQueue:      "nvidia-h100-lq",
+		Hardware:           hw,
+		OperatorImage:      "gpustack/operator:v1.0.0",
+		EngineImage:        engineImg,
+		SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+			RunnerMode: workercore.ModelDeploymentForgerRunnerModeExternal,
+			Runner: &workercore.ModelDeploymentForgerSandboxRunner{
+				Image: "registry.local/forge-runner:v0.2.0",
+			},
+			KnowledgePacks: []workercore.ModelDeploymentForgerKnowledgePack{
+				{
+					Name: "hopper-hub",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "hopper-art"},
+					},
+				},
+				{
+					Name: "model-oci",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						Image: &workercore.ModelArtifactImageSource{Reference: "registry.local/kb/model@" + digest},
+					},
+				},
+			},
+		},
+		KnowledgePackMounts: []SandboxKnowledgePackMount{
+			{
+				Name: "hopper-hub",
+				VolumeSource: core.VolumeSource{
+					CSI: &core.CSIVolumeSource{
+						Driver: "model.csi.gpustack.ai",
+						VolumeAttributes: map[string]string{
+							"artifact":       "hopper-art",
+							"artifactUID":    "art-uid-1",
+							"manifestDigest": digest,
+						},
+					},
+				},
+			},
+			{
+				Name: "model-oci",
+				VolumeSource: core.VolumeSource{
+					Image: &core.ImageVolumeSource{
+						Reference: "registry.local/kb/model@" + digest,
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	assertRestrictedPSACompliant(t, pod)
+
+	runnerCtr := pod.Spec.InitContainers[0]
+	envMap := make(map[string]string, len(runnerCtr.Env))
+	for _, ev := range runnerCtr.Env {
+		envMap[ev.Name] = ev.Value
+	}
+	require.Equal(t, engineImg, envMap[EnvForgeEngineImage])
+	require.Equal(t, KBMountBasePath, envMap[EnvForgeKBDir])
+
+	runnerMounts := make(map[string]core.VolumeMount, len(runnerCtr.VolumeMounts))
+	for _, vm := range runnerCtr.VolumeMounts {
+		runnerMounts[vm.MountPath] = vm
+	}
+	require.True(t, runnerMounts["/var/run/gpustack/forge/kb/hopper-hub"].ReadOnly)
+	require.True(t, runnerMounts["/var/run/gpustack/forge/kb/model-oci"].ReadOnly)
+
+	// Verifier, stage-sentinel, and hold containers must never mount knowledgePacks.
+	for _, ctr := range append(pod.Spec.InitContainers[1:], pod.Spec.Containers...) {
+		for _, vm := range ctr.VolumeMounts {
+			require.False(t, strings.HasPrefix(vm.MountPath, KBMountBasePath),
+				"container %q must not mount knowledge pack %q", ctr.Name, vm.MountPath)
+		}
+	}
+
+	// PVC and hostPath knowledgePack mounts are rejected fail-closed.
+	_, err = BuildSandboxPod(SandboxPodSpec{
+		Forger:             forger,
+		Name:               "sb-kb-pvc",
+		RoleName:           "decode",
+		Generation:         1,
+		InputConfigMapName: "cm-1",
+		EntranceQueue:      "nvidia-h100-lq",
+		Hardware:           hw,
+		OperatorImage:      "gpustack/operator:v1.0.0",
+		SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+			RunnerMode: workercore.ModelDeploymentForgerRunnerModeMock,
+		},
+		KnowledgePackMounts: []SandboxKnowledgePackMount{
+			{
+				Name: "bad-pvc",
+				VolumeSource: core.VolumeSource{
+					PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: "pvc-1"},
+				},
+			},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "PersistentVolumeClaim")
 }

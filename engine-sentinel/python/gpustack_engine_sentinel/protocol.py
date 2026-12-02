@@ -13,6 +13,7 @@ ACK_PATH = "/gpustack/v1/ack"
 PAUSE_PATH = "/gpustack/v1/pause"
 RUNTIME_CONFIG_PATH = "/gpustack/v1/runtime_config"
 PROBE_PATH = "/gpustack/v1/probe"
+GOODPUT_WINDOW_PATH = "/gpustack/v1/goodput_window"
 
 ENV_ENABLE = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
 ENV_REQUIRE_ACK = "GPUSTACK_ENGINE_SENTINEL_REQUIRE_ACK"
@@ -421,6 +422,9 @@ class RankReceipt:
     loaded_kernel_keys: list[str] | None = None
     dispatch_manifest_digest: str | None = None
     kernel_load_error: str | None = None
+    worker_boot_id: str | None = None
+    kernel_dispatch_stats: dict[str, dict[str, int]] | None = None
+    worker_ranks: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -436,6 +440,12 @@ class RankReceipt:
             out["dispatch_manifest_digest"] = self.dispatch_manifest_digest
         if self.kernel_load_error:
             out["kernel_load_error"] = self.kernel_load_error
+        if self.worker_boot_id:
+            out["worker_boot_id"] = self.worker_boot_id
+        if self.kernel_dispatch_stats is not None:
+            out["kernel_dispatch_stats"] = dict(self.kernel_dispatch_stats)
+        if self.worker_ranks is not None:
+            out["worker_ranks"] = list(self.worker_ranks)
         return out
 
 
@@ -533,6 +543,8 @@ class RuntimeConfigResponse:
     loaded_kernel_keys: list[str] | None = None
     dispatch_manifest_digest: str | None = None
     kernel_load_error: str | None = None
+    kernel_dispatch_stats: dict[str, dict[str, int]] | None = None
+    worker_ranks: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -556,6 +568,10 @@ class RuntimeConfigResponse:
             out["dispatch_manifest_digest"] = self.dispatch_manifest_digest
         if self.kernel_load_error:
             out["kernel_load_error"] = self.kernel_load_error
+        if self.kernel_dispatch_stats is not None:
+            out["kernel_dispatch_stats"] = dict(self.kernel_dispatch_stats)
+        if self.worker_ranks is not None:
+            out["worker_ranks"] = list(self.worker_ranks)
         return out
 
 

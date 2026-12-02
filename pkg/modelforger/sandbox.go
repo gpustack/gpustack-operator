@@ -42,6 +42,9 @@ const (
 	// PreviousStateMountPath is where a previous generation's campaign state CSI volume is mounted
 	// read-only inside forge-runner.
 	PreviousStateMountPath = "/var/run/gpustack/forge/previous-state"
+	// KBMountBasePath is the read-only parent directory where external knowledge packs are mounted
+	// inside forge-runner at /var/run/gpustack/forge/kb/<name>.
+	KBMountBasePath = "/var/run/gpustack/forge/kb"
 	// StepMountPath is where the forge-step emptyDir is mounted when state-preserving step wrapping
 	// is active.
 	StepMountPath = "/var/run/gpustack/forge/step"
@@ -61,6 +64,8 @@ const (
 	StateVolumeName = "forge-state"
 	// PreviousStateVolumeName names the read-only CSI volume carrying a prior campaign-state artifact.
 	PreviousStateVolumeName = "forge-previous-state"
+	// KBVolumeNamePrefix prefixes read-only external knowledge pack volume names on ForgeSandbox.
+	KBVolumeNamePrefix = "forge-kb-"
 	// StepVolumeName names the emptyDir volume sharing step exit metadata between wrapped initContainers.
 	StepVolumeName = "forge-step"
 	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
@@ -114,6 +119,10 @@ const (
 	EnvForgeStateDir = "GPUSTACK_FORGE_STATE_DIR"
 	// EnvForgePreviousStateDir names the injected previous-state directory environment variable on forge-runner.
 	EnvForgePreviousStateDir = "GPUSTACK_FORGE_PREVIOUS_STATE_DIR"
+	// EnvForgeEngineImage names the scalar serving engine image environment variable on forge-runner.
+	EnvForgeEngineImage = "GPUSTACK_FORGE_ENGINE_IMAGE"
+	// EnvForgeKBDir names the external knowledge-pack base directory environment variable on forge-runner.
+	EnvForgeKBDir = "GPUSTACK_FORGE_KB_DIR"
 
 	sandboxLabelValueName      = "model-deployment-forger"
 	sandboxLabelValueComponent = "forge-sandbox"
@@ -122,6 +131,8 @@ const (
 	envForgeOutputDir         = EnvForgeOutputDir
 	envForgeStateDir          = EnvForgeStateDir
 	envForgePreviousStateDir  = EnvForgePreviousStateDir
+	envForgeEngineImage       = EnvForgeEngineImage
+	envForgeKBDir             = EnvForgeKBDir
 	defaultTerminationLogPath = "/dev/termination-log"
 	reservedForgeEnvPrefix    = "GPUSTACK_FORGE_"
 	envEngineSentinelEnable   = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
@@ -381,6 +392,18 @@ func ConfigMapVolumeItems(cm *core.ConfigMap) []core.KeyToPath {
 	return items
 }
 
+// SandboxKnowledgePackMount describes one resolved read-only knowledge pack volume mounted into
+// initContainer: forge-runner at /var/run/gpustack/forge/kb/<Name>.
+type SandboxKnowledgePackMount struct {
+	Name         string
+	VolumeSource core.VolumeSource
+}
+
+// KBVolumeName returns the deterministic Pod volume name for a knowledge pack DNS-1123 label.
+func KBVolumeName(packName string) string {
+	return SafeLabelValue(KBVolumeNamePrefix + strings.TrimSpace(packName))
+}
+
 // SandboxPodSpec holds the inputs used to build a Kueue-admitted restricted-PSA ForgeSandbox Pod.
 type SandboxPodSpec struct {
 	Forger                  *workercore.ModelDeploymentForger
@@ -398,6 +421,7 @@ type SandboxPodSpec struct {
 	OperatorImage           string
 	EngineImage             string
 	SandboxSpec             workercore.ModelDeploymentForgerSandboxSpec
+	KnowledgePackMounts     []SandboxKnowledgePackMount
 	Thresholds              *VerificationThresholds
 	HoldMaxDuration         time.Duration
 	ImagePullSecrets        []core.LocalObjectReference
@@ -492,6 +516,16 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	}
 	reportPath := path.Join(VerifiedMountPath, VerificationReportFileName)
 
+	kbMounts, err := resolveSandboxKnowledgePackMounts(spec.SandboxSpec.KnowledgePacks, spec.KnowledgePackMounts)
+	if err != nil {
+		return nil, err
+	}
+	kbDirValue := ""
+	if len(kbMounts) > 0 {
+		kbDirValue = KBMountBasePath
+	}
+	engineImageValue := strings.TrimSpace(spec.EngineImage)
+
 	volumes := []core.Volume{
 		{
 			Name: InputVolumeName,
@@ -539,6 +573,12 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			},
 		)
 	}
+	for _, kb := range kbMounts {
+		volumes = append(volumes, core.Volume{
+			Name:         KBVolumeName(kb.Name),
+			VolumeSource: kb.VolumeSource,
+		})
+	}
 
 	var initContainers []core.Container
 	if runnerMode == workercore.ModelDeploymentForgerRunnerModeMock {
@@ -569,10 +609,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Image:                    operatorImage,
 			Command:                  []string{"gpustack-operator"},
 			Args:                     mockRunnerArgs,
-			Env:                      stateDirEnvVars(stateOutput),
+			Env:                      mockRunnerEnvVars(stateOutput, engineImageValue, kbDirValue),
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          restrictedContainerSecurityContext(),
-			VolumeMounts:             runnerVolumeMounts(stateEnabled),
+			VolumeMounts:             runnerVolumeMounts(stateEnabled, kbMounts),
 		}
 		initContainers = []core.Container{
 			mockRunner,
@@ -604,10 +644,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 			Image:                    strings.TrimSpace(runner.Image),
 			ImagePullPolicy:          runner.ImagePullPolicy,
-			Env:                      buildSandboxRunnerEnv(runner.Env, stateOutput),
+			Env:                      buildSandboxRunnerEnv(runner.Env, stateOutput, engineImageValue, kbDirValue),
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          restrictedContainerSecurityContext(),
-			VolumeMounts:             runnerVolumeMounts(stateEnabled),
+			VolumeMounts:             runnerVolumeMounts(stateEnabled, kbMounts),
 		}
 		if stateEnabled {
 			runnerContainer.Command = []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}
@@ -712,16 +752,107 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	return pod, nil
 }
 
+func resolveSandboxKnowledgePackMounts(
+	declared []workercore.ModelDeploymentForgerKnowledgePack,
+	resolved []SandboxKnowledgePackMount,
+) ([]SandboxKnowledgePackMount, error) {
+	if len(resolved) > 0 {
+		seen := make(map[string]struct{}, len(resolved))
+		out := make([]SandboxKnowledgePackMount, 0, len(resolved))
+		for i, m := range resolved {
+			name := strings.TrimSpace(m.Name)
+			if name == "" || len(kvalidation.IsDNS1123Label(name)) > 0 {
+				return nil, fmt.Errorf("knowledgePackMounts[%d].name %q must be a valid DNS-1123 label", i, m.Name)
+			}
+			if _, dup := seen[name]; dup {
+				return nil, fmt.Errorf("duplicate knowledgePackMount %q", name)
+			}
+			if m.VolumeSource.PersistentVolumeClaim != nil || m.VolumeSource.HostPath != nil {
+				return nil, fmt.Errorf("knowledgePackMount %q must not use PersistentVolumeClaim or HostPath", name)
+			}
+			if m.VolumeSource.CSI == nil && m.VolumeSource.Image == nil {
+				return nil, fmt.Errorf("knowledgePackMount %q must specify a CSI or Image volume source", name)
+			}
+			var vs core.VolumeSource
+			m.VolumeSource.DeepCopyInto(&vs)
+			if vs.CSI != nil {
+				vs.CSI.ReadOnly = ptr.To(true)
+			}
+			seen[name] = struct{}{}
+			out = append(out, SandboxKnowledgePackMount{
+				Name:         name,
+				VolumeSource: vs,
+			})
+		}
+		return out, nil
+	}
+	if len(declared) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(declared))
+	out := make([]SandboxKnowledgePackMount, 0, len(declared))
+	for i, kp := range declared {
+		name := strings.TrimSpace(kp.Name)
+		if name == "" || len(kvalidation.IsDNS1123Label(name)) > 0 {
+			return nil, fmt.Errorf("knowledgePacks[%d].name %q must be a valid DNS-1123 label", i, kp.Name)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("duplicate knowledgePack %q", name)
+		}
+		switch {
+		case kp.Source.Image != nil && kp.Source.ArtifactRef == nil:
+			ref := strings.TrimSpace(kp.Source.Image.Reference)
+			if ref == "" {
+				return nil, fmt.Errorf("knowledgePacks[%d].source.image.reference must not be empty", i)
+			}
+			seen[name] = struct{}{}
+			out = append(out, SandboxKnowledgePackMount{
+				Name: name,
+				VolumeSource: core.VolumeSource{
+					Image: &core.ImageVolumeSource{
+						Reference: ref,
+					},
+				},
+			})
+		case kp.Source.ArtifactRef != nil && kp.Source.Image == nil:
+			return nil, fmt.Errorf("knowledgePacks[%d] (%q) artifactRef requires resolved CSI KnowledgePackMounts", i, name)
+		default:
+			return nil, fmt.Errorf("knowledgePacks[%d] (%q) must specify exactly one of artifactRef or image", i, name)
+		}
+	}
+	return out, nil
+}
+
+func mockRunnerEnvVars(
+	stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput,
+	engineImage string,
+	kbDir string,
+) []core.EnvVar {
+	env := make([]core.EnvVar, 0, 4)
+	env = append(env, stateDirEnvVars(stateOutput)...)
+	env = append(env,
+		core.EnvVar{Name: envForgeEngineImage, Value: engineImage},
+		core.EnvVar{Name: envForgeKBDir, Value: kbDir},
+	)
+	return env
+}
+
 func buildSandboxRunnerEnv(
 	userEnv []workercore.ModelDeploymentForgerSandboxEnvVar,
 	stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput,
+	engineImage string,
+	kbDir string,
 ) []core.EnvVar {
-	env := make([]core.EnvVar, 0, 4+len(userEnv))
+	env := make([]core.EnvVar, 0, 6+len(userEnv))
 	env = append(env,
 		core.EnvVar{Name: envForgeInputDir, Value: InputMountPath},
 		core.EnvVar{Name: envForgeOutputDir, Value: OutputMountPath},
 	)
 	env = append(env, stateDirEnvVars(stateOutput)...)
+	env = append(env,
+		core.EnvVar{Name: envForgeEngineImage, Value: engineImage},
+		core.EnvVar{Name: envForgeKBDir, Value: kbDir},
+	)
 	for i := range userEnv {
 		ev := &userEnv[i]
 		name := strings.TrimSpace(ev.Name)
@@ -749,19 +880,28 @@ func buildSandboxRunnerEnv(
 	return env
 }
 
-// runnerVolumeMounts mounts the input ConfigMap read-only and the output emptyDir writable on
-// the runner container. When stateOutput is enabled, both the campaign-state emptyDir and the
-// step-coordination emptyDir are mounted writable on forge-runner.
-func runnerVolumeMounts(stateEnabled bool) []core.VolumeMount {
-	mounts := []core.VolumeMount{
-		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
-		{Name: OutputVolumeName, MountPath: OutputMountPath},
-	}
+// runnerVolumeMounts mounts the input ConfigMap read-only, the output emptyDir writable, and any
+// resolved knowledgePacks read-only under /var/run/gpustack/forge/kb/<name> on forge-runner only.
+// When stateOutput is enabled, both the campaign-state emptyDir and the step-coordination emptyDir
+// are mounted writable on forge-runner.
+func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount) []core.VolumeMount {
+	mounts := make([]core.VolumeMount, 0, 4+len(kbMounts))
+	mounts = append(mounts,
+		core.VolumeMount{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
+		core.VolumeMount{Name: OutputVolumeName, MountPath: OutputMountPath},
+	)
 	if stateEnabled {
 		mounts = append(mounts,
 			core.VolumeMount{Name: StateVolumeName, MountPath: StateMountPath},
 			core.VolumeMount{Name: StepVolumeName, MountPath: StepMountPath},
 		)
+	}
+	for _, kb := range kbMounts {
+		mounts = append(mounts, core.VolumeMount{
+			Name:      KBVolumeName(kb.Name),
+			MountPath: path.Join(KBMountBasePath, kb.Name),
+			ReadOnly:  true,
+		})
 	}
 	return mounts
 }

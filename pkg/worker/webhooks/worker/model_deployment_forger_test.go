@@ -19,6 +19,7 @@ import (
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/kubediscovery"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting"
 	"gpustack.ai/gpustack/pkg/webhook"
@@ -1770,4 +1771,370 @@ func TestModelDeploymentForgerWebhookDefaultAndObserveOnlyTransition(t *testing.
 	_, err := wh.ValidateUpdate(context.Background(), omitted, promoted)
 	require.Error(t, err)
 	assertInvalidField(t, err, "spec.sandbox.runner")
+}
+
+func TestModelDeploymentForgerWebhookKnowledgePacksAndSLO(t *testing.T) {
+	defaultVersion := modelArtifactClusterVersion
+	t.Cleanup(func() { modelArtifactClusterVersion = defaultVersion })
+	supported := func() kubediscovery.Version { return kubediscovery.Version{GitVersion: "v1.35.2"} }
+	unsupported := func() kubediscovery.Version { return kubediscovery.Version{GitVersion: "v1.32.9"} }
+
+	digest := "sha256:" + strings.Repeat("c", 64)
+	hfPack := &workercore.ModelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "hopper-kb"},
+		Spec: workercore.ModelArtifactSpec{
+			Source: workercore.ModelArtifactSource{
+				HuggingFace: &workercore.ModelArtifactHubSource{
+					Repository: "org/hopper-kb",
+					Revision:   "main",
+				},
+			},
+		},
+	}
+	msPack := &workercore.ModelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "ms-kb"},
+		Spec: workercore.ModelArtifactSpec{
+			Source: workercore.ModelArtifactSource{
+				ModelScope: &workercore.ModelArtifactHubSource{
+					Repository: "org/ms-kb",
+					Revision:   "v1.0.0",
+				},
+			},
+		},
+	}
+	pvcPack := &workercore.ModelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "pvc-kb"},
+		Spec: workercore.ModelArtifactSpec{
+			Source: workercore.ModelArtifactSource{
+				PersistentVolumeClaim: &workercore.ModelArtifactPersistentVolumeClaimSource{
+					ClaimName: "shared-pvc",
+				},
+			},
+		},
+	}
+	imageArtifactPack := &workercore.ModelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "image-ma-kb"},
+		Spec: workercore.ModelArtifactSpec{
+			Source: workercore.ModelArtifactSource{
+				Image: &workercore.ModelArtifactImageSource{
+					Reference: "ghcr.io/org/kb@" + digest,
+				},
+			},
+		},
+	}
+
+	t.Run("defaults role.slo and rollout.sloGate while preserving explicit zero values", func(t *testing.T) {
+		wh := newTestForgerWebhook()
+		mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("1200")),
+			}
+			m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+				Enabled: true,
+			}
+		})
+		require.NoError(t, wh.Default(context.Background(), mdf))
+		assert.Equal(t, workercore.ModelDeploymentForgerSLOScopeRole, mdf.Spec.Roles[0].SLO.Scope)
+		assert.Equal(t, int32(60), mdf.Spec.Roles[0].SLO.WindowSeconds)
+		assert.Equal(t, workercore.ModelDeploymentForgerSLOMetricGoodput, mdf.Spec.Roles[0].SLO.Metric)
+
+		gate := mdf.Spec.Rollout.SLOGate
+		require.NotNil(t, gate)
+		assert.Equal(t, int32(60), gate.ObservationWindowSeconds)
+		assert.Equal(t, int32(30), gate.MinSamples)
+		require.NotNil(t, gate.MaxGoodputRegressionPercent)
+		assert.Equal(t, "2", gate.MaxGoodputRegressionPercent.String())
+		require.NotNil(t, gate.RequireKernelDispatchHits)
+		assert.True(t, *gate.RequireKernelDispatchHits)
+		assert.Equal(t, int32(3), gate.MaxInconclusiveWindows)
+		require.NotNil(t, gate.MaxReopenAttempts)
+		assert.Equal(t, int32(3), *gate.MaxReopenAttempts)
+		assert.Equal(t, int32(86400), gate.ReopenWindowSeconds)
+
+		explicitZeroReopen := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+				Enabled:                   true,
+				RequireKernelDispatchHits: ptr.To(false),
+				MaxReopenAttempts:         ptr.To[int32](0),
+			}
+		})
+		require.NoError(t, wh.Default(context.Background(), explicitZeroReopen))
+		assert.False(t, *explicitZeroReopen.Spec.Rollout.SLOGate.RequireKernelDispatchHits)
+		assert.Equal(t, int32(0), *explicitZeroReopen.Spec.Rollout.SLOGate.MaxReopenAttempts)
+	})
+
+	cases := []struct {
+		name      string
+		version   func() kubediscovery.Version
+		objs      []ctrlcli.Object
+		mutate    func(*workercore.ModelDeploymentForger)
+		wantField string
+		wantMsg   string
+	}{
+		{
+			name:    "accepts hub HuggingFace and ModelScope knowledgePacks plus declarative missing artifact",
+			version: unsupported,
+			objs:    []ctrlcli.Object{hfPack, msPack},
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.ExecutionMode = workercore.ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{
+					{
+						Name: "hopper",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "hopper-kb"},
+						},
+					},
+					{
+						Name: "ms",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "ms-kb"},
+						},
+					},
+					{
+						Name: "declarative-later",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "future-hub-kb"},
+						},
+					},
+				}
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+					WindowSeconds:                   120,
+					Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+					TargetRequestsPerSecond:         ptr.To(resource.MustParse("12.5")),
+					TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("1500")),
+					TTFTTargetMilliseconds:          ptr.To(resource.MustParse("250")),
+					ITLTargetMilliseconds:           ptr.To(resource.MustParse("25")),
+					LatencyQuantile:                 ptr.To(resource.MustParse("0.95")),
+					MaxErrorRate:                    ptr.To(resource.MustParse("0.01")),
+				}
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                     true,
+					ObservationWindowSeconds:    120,
+					MinSamples:                  50,
+					MaxGoodputRegressionPercent: ptr.To(resource.MustParse("2.5")),
+					RequireKernelDispatchHits:   ptr.To(true),
+					MaxInconclusiveWindows:      3,
+					MaxReopenAttempts:           ptr.To[int32](3),
+					ReopenWindowSeconds:         86400,
+				}
+			},
+		},
+		{
+			name:    "rejects PersistentVolumeClaim ModelArtifact inside knowledgePacks artifactRef",
+			version: supported,
+			objs:    []ctrlcli.Object{pvcPack},
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "pvc-pack",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "pvc-kb"},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].source.artifactRef.name",
+			wantMsg:   "hub-backed",
+		},
+		{
+			name:    "rejects Image ModelArtifact inside knowledgePacks artifactRef",
+			version: supported,
+			objs:    []ctrlcli.Object{imageArtifactPack},
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "img-ma-pack",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "image-ma-kb"},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].source.artifactRef.name",
+			wantMsg:   "hub-backed",
+		},
+		{
+			name:    "accepts digest-pinned image knowledgePack on K8s >= 1.35 with matching prefix",
+			version: supported,
+			objs: []ctrlcli.Object{
+				&core.Secret{
+					ObjectMeta: meta.ObjectMeta{
+						Namespace: setting.DelegatedSecretNamespace,
+						Name:      setting.DelegatedSecretName,
+					},
+					Data: map[string][]byte{
+						forgerAllowedKnowledgePackImagePrefixesSettingName: []byte("ghcr.io/trusted-kb/"),
+					},
+				},
+			},
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "oci-kb",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						Image: &workercore.ModelArtifactImageSource{
+							Reference: "ghcr.io/trusted-kb/hopper@" + digest,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name:    "rejects image knowledgePack on K8s < 1.35 with UnsupportedKnowledgePackSource",
+			version: unsupported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "oci-kb",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						Image: &workercore.ModelArtifactImageSource{
+							Reference: "ghcr.io/trusted-kb/hopper@" + digest,
+						},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].source.image",
+			wantMsg:   workercore.ModelDeploymentForgerReasonUnsupportedKnowledgePackSource,
+		},
+		{
+			name:    "rejects mutable tag on image knowledgePack",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "oci-kb",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						Image: &workercore.ModelArtifactImageSource{
+							Reference: "ghcr.io/trusted-kb/hopper:v1",
+						},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].source.image.reference",
+		},
+		{
+			name:    "rejects image knowledgePack outside allowed prefix setting",
+			version: supported,
+			objs: []ctrlcli.Object{
+				&core.Secret{
+					ObjectMeta: meta.ObjectMeta{
+						Namespace: setting.DelegatedSecretNamespace,
+						Name:      setting.DelegatedSecretName,
+					},
+					Data: map[string][]byte{
+						forgerAllowedKnowledgePackImagePrefixesSettingName: []byte("ghcr.io/trusted-kb/"),
+					},
+				},
+			},
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "oci-kb",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						Image: &workercore.ModelArtifactImageSource{
+							Reference: "ghcr.io/untrusted/hopper@" + digest,
+						},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].source.image.reference",
+			wantMsg:   forgerAllowedKnowledgePackImagePrefixesSettingName,
+		},
+		{
+			name:    "rejects duplicate knowledgePack names",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{
+					{
+						Name: "dup",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "a"},
+						},
+					},
+					{
+						Name: "dup",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "b"},
+						},
+					},
+				}
+			},
+			wantField: "spec.sandbox.knowledgePacks[1].name",
+		},
+		{
+			name:    "rejects knowledgePack with both artifactRef and image set",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: "both",
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "a"},
+						Image:       &workercore.ModelArtifactImageSource{Reference: "ghcr.io/org/kb@" + digest},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].source",
+		},
+		{
+			name:    "rejects invalid runner.executionMode",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.Runner.ExecutionMode = "unrestricted-root"
+			},
+			wantField: "spec.sandbox.runner.executionMode",
+		},
+		{
+			name:    "rejects role.slo latencyQuantile == 0",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					LatencyQuantile: ptr.To(resource.MustParse("0")),
+				}
+			},
+			wantField: "spec.roles[0].slo.latencyQuantile",
+		},
+		{
+			name:    "rejects role.slo maxErrorRate > 1",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					MaxErrorRate: ptr.To(resource.MustParse("1.1")),
+				}
+			},
+			wantField: "spec.roles[0].slo.maxErrorRate",
+		},
+		{
+			name:    "rejects rollout.sloGate maxGoodputRegressionPercent > 100",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                     true,
+					MaxGoodputRegressionPercent: ptr.To(resource.MustParse("105")),
+				}
+			},
+			wantField: "spec.rollout.sloGate.maxGoodputRegressionPercent",
+		},
+		{
+			name:    "rejects rollout.sloGate reopenWindowSeconds < 60",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:             true,
+					ReopenWindowSeconds: 30,
+				}
+			},
+			wantField: "spec.rollout.sloGate.reopenWindowSeconds",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			modelArtifactClusterVersion = c.version
+			wh := newTestForgerWebhook(c.objs...)
+			in := newTestModelDeploymentForger(c.mutate)
+			_, err := wh.ValidateCreate(context.Background(), in)
+			if c.wantField == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assertInvalidField(t, err, c.wantField)
+			if c.wantMsg != "" {
+				assert.Contains(t, err.Error(), c.wantMsg)
+			}
+		})
+	}
 }

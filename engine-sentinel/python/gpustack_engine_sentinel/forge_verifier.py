@@ -40,6 +40,21 @@ from gpustack_engine_sentinel.probe import (
     parse_local_kernel_key,
 )
 from gpustack_engine_sentinel.protocol import DISPATCH_MANIFEST_SCHEMA_VERSION
+from gpustack_engine_sentinel.verifier_families import (
+    FP8_DTYPE_NAMES,
+    compare_family_outputs,
+    generate_family_inputs,
+    resolve_verifier_device,
+)
+from gpustack_engine_sentinel.verifier_families import (
+    INTEGER_DTYPE_NAMES as _FAMILY_INT_DTYPES,
+)
+from gpustack_engine_sentinel.verifier_families import (
+    LOWP_FLOAT_DTYPE_NAMES as _FAMILY_LOWP_DTYPES,
+)
+from gpustack_engine_sentinel.verifier_families import (
+    canonical_dtype_name as _family_canonical_dtype_name,
+)
 
 VERIFICATION_REPORT_SCHEMA_VERSION = "gpustack-forge-verification/v1"
 DEFAULT_INPUT_DIR = "/var/run/gpustack/forge/input"
@@ -352,23 +367,14 @@ def _resolve_iter_counts(
     return eff_warmup, eff_bench
 
 
-_INTEGER_DTYPE_NAMES: frozenset[str] = frozenset(
-    {"int64", "int32", "int16", "int8", "uint8", "long", "int"}
+_INTEGER_DTYPE_NAMES: frozenset[str] = _FAMILY_INT_DTYPES | frozenset({"long", "int"})
+_LOWP_FLOAT_DTYPE_NAMES: frozenset[str] = (
+    _FAMILY_LOWP_DTYPES | FP8_DTYPE_NAMES | frozenset({"half"})
 )
-_LOWP_FLOAT_DTYPE_NAMES: frozenset[str] = frozenset({"float16", "bfloat16", "half"})
 
 
 def _canonical_dtype_name(raw_dtype: Any) -> str:
-    if raw_dtype is None:
-        return ""
-    text = str(raw_dtype).strip().lower().removeprefix("torch.")
-    if text == "long":
-        return "int64"
-    if text == "int":
-        return "int32"
-    if text == "half":
-        return "float16"
-    return text
+    return _family_canonical_dtype_name(raw_dtype)
 
 
 def _is_real_torch_module(torch_mod: Any) -> bool:
@@ -481,7 +487,7 @@ def _encode_fake_tensor_tree(obj: Any) -> Any:
         dtype = _canonical_dtype_name(getattr(obj, "dtype", "float32")) or "float32"
         vals = (
             [int(v) for v in obj._vals]
-            if dtype in _INTEGER_DTYPE_NAMES
+            if dtype in _INTEGER_DTYPE_NAMES or dtype == "bool"
             else [float(v) for v in obj._vals]
         )
         return {
@@ -509,6 +515,7 @@ def _decode_fake_tensor_tree(torch_mod: Any, data: Any) -> Any:
             vals = (
                 [int(v) for v in raw_vals]
                 if _canonical_dtype_name(dtype) in _INTEGER_DTYPE_NAMES
+                or _canonical_dtype_name(dtype) == "bool"
                 else [float(v) for v in raw_vals]
             )
             shape = tuple(int(d) for d in data.get("shape", ()))
@@ -691,153 +698,22 @@ def _compare_outputs(
     cand_out: Any,
     ref_out: Any,
     *,
+    op_family: str = "",
     atol: float = DEFAULT_ATOL,
     rtol: float = DEFAULT_RTOL,
     expected_dtypes: Any = None,
     inputs: Sequence[Any] | None = None,
 ) -> tuple[bool, float, float]:
     """Validate shape/dtype/non-empty and compute (allclose_ok, max_abs_error, max_relative_error)."""
-    if isinstance(ref_out, (tuple, list)) or isinstance(cand_out, (tuple, list)):
-        if not (
-            isinstance(ref_out, (tuple, list))
-            and isinstance(cand_out, (tuple, list))
-            and len(cand_out) == len(ref_out)
-            and len(ref_out) > 0
-        ):
-            raise RuntimeError("Candidate and reference output structure mismatch")
-
-        exp_list = (
-            expected_dtypes
-            if isinstance(expected_dtypes, list)
-            and len(expected_dtypes) == len(ref_out)
-            else [None] * len(ref_out)
-        )
-
-        if len(ref_out) == 2:
-            dt0 = exp_list[0] or _canonical_dtype_name(
-                getattr(ref_out[0], "dtype", None)
-            )
-            dt1 = exp_list[1] or _canonical_dtype_name(
-                getattr(ref_out[1], "dtype", None)
-            )
-            shp0 = (
-                tuple(int(d) for d in ref_out[0].shape)
-                if getattr(ref_out[0], "shape", None) is not None
-                else None
-            )
-            shp1 = (
-                tuple(int(d) for d in ref_out[1].shape)
-                if getattr(ref_out[1], "shape", None) is not None
-                else None
-            )
-            if (
-                dt0
-                and dt0 not in _INTEGER_DTYPE_NAMES
-                and dt1 in _INTEGER_DTYPE_NAMES
-                and shp0 is not None
-                and shp0 == shp1
-            ):
-                val_ok, val_abs, val_rel = _compare_outputs(
-                    cand_out[0],
-                    ref_out[0],
-                    atol=atol,
-                    rtol=rtol,
-                    expected_dtypes=exp_list[0],
-                )
-                idx_ok = _compare_topk_indices(
-                    cand_out[1],
-                    ref_out[1],
-                    atol=atol,
-                    rtol=rtol,
-                    expected_dtype=exp_list[1],
-                    inputs=inputs,
-                )
-                return val_ok and idx_ok, val_abs, val_rel
-
-        all_ok = True
-        max_abs = 0.0
-        max_rel = 0.0
-        for cand_item, ref_item, exp_dt in zip(
-            cand_out, ref_out, exp_list, strict=True
-        ):
-            item_ok, item_abs, item_rel = _compare_outputs(
-                cand_item,
-                ref_item,
-                atol=atol,
-                rtol=rtol,
-                expected_dtypes=exp_dt,
-                inputs=inputs,
-            )
-            all_ok = all_ok and item_ok
-            max_abs = max(max_abs, item_abs)
-            max_rel = max(max_rel, item_rel)
-        return all_ok, max_abs, max_rel
-
-    exp_dt_str = expected_dtypes if isinstance(expected_dtypes, str) else None
-    _, cand_dtype = _validate_single_tensor_meta(
-        cand_out, ref_out, expected_dtype=exp_dt_str
+    return compare_family_outputs(
+        cand_out,
+        ref_out,
+        op_family=op_family,
+        atol=atol,
+        rtol=rtol,
+        expected_dtypes=expected_dtypes,
+        inputs=inputs,
     )
-
-    if cand_dtype in _INTEGER_DTYPE_NAMES:
-        cand_ints = _tensor_flat_ints(cand_out)
-        ref_ints = _tensor_flat_ints(ref_out)
-        if cand_ints == ref_ints:
-            return True, 0.0, 0.0
-        max_diff = float(
-            max(abs(cv - rv) for cv, rv in zip(cand_ints, ref_ints, strict=True))
-        )
-        return False, max_diff, max_diff
-
-    if hasattr(cand_out, "_vals") and hasattr(ref_out, "_vals"):
-        cand_vals = [float(v) for v in cand_out._vals]
-        ref_vals = [float(v) for v in ref_out._vals]
-        if len(cand_vals) != len(ref_vals) or not ref_vals:
-            raise RuntimeError("Empty or mismatched tensor element buffer")
-        all_ok = True
-        max_abs = 0.0
-        max_rel = 0.0
-        for cv, rv in zip(cand_vals, ref_vals, strict=True):
-            if not (math.isfinite(cv) and math.isfinite(rv)):
-                return False, float("inf"), float("inf")
-            diff = abs(cv - rv)
-            abs_ref = abs(rv)
-            if diff > max_abs:
-                max_abs = diff
-            if diff > atol + rtol * abs_ref:
-                all_ok = False
-            excess = diff - atol
-            if excess > 0.0:
-                rel = (excess / abs_ref) if abs_ref > 0.0 else float("inf")
-                if rel > max_rel:
-                    max_rel = rel
-        return all_ok, max_abs, max_rel
-
-    import torch
-
-    cand_f = cand_out.detach().float()
-    ref_f = ref_out.detach().float()
-    if not bool(torch.isfinite(cand_f).all().item()) or not bool(
-        torch.isfinite(ref_f).all().item()
-    ):
-        return False, float("inf"), float("inf")
-    diff = (cand_f - ref_f).abs()
-    abs_ref = ref_f.abs()
-    cur_abs = float(diff.max().item())
-    all_ok = bool((diff <= (atol + rtol * abs_ref)).all().item())
-    excess = torch.clamp(diff - atol, min=0.0)
-    over_atol = excess > 0.0
-    if bool(over_atol.any().item()):
-        nonzero_over = over_atol & (abs_ref > 0.0)
-        zero_over = over_atol & (abs_ref == 0.0)
-        if bool(zero_over.any().item()):
-            cur_rel = float("inf")
-        elif bool(nonzero_over.any().item()):
-            cur_rel = float((excess[nonzero_over] / abs_ref[nonzero_over]).max().item())
-        else:
-            cur_rel = 0.0
-    else:
-        cur_rel = 0.0
-    return all_ok, cur_abs, cur_rel
 
 
 def _is_writable_dir(path_str: str | None) -> bool:
@@ -911,48 +787,17 @@ def _generate_synthetic_inputs(
     workloads: list[dict[str, Any]],
     device: str,
     *,
+    op_family: str = "",
     ref_fn: Callable[..., Any] | None = None,
 ) -> list[list[Any]]:
-    dtype_map = {
-        "float16": getattr(torch_mod, "float16", "float16"),
-        "bfloat16": getattr(torch_mod, "bfloat16", "bfloat16"),
-        "float32": getattr(torch_mod, "float32", "float32"),
-        "float64": getattr(torch_mod, "float64", "float64"),
-        "int64": getattr(torch_mod, "int64", getattr(torch_mod, "long", "int64")),
-        "long": getattr(torch_mod, "int64", getattr(torch_mod, "long", "int64")),
-        "int32": getattr(torch_mod, "int32", "int32"),
-    }
-    axes_def = definition.get("axes") or {}
-    inputs_def = definition.get("inputs") or {}
-    ordered_names = _ordered_input_names(inputs_def, ref_fn)
-    active_workloads = workloads or [{"axes": {}}]
-
-    all_inputs: list[list[Any]] = []
-    for wl in active_workloads:
-        axis_vals: dict[str, int] = {}
-        for ax_name, ax_spec in axes_def.items():
-            if isinstance(ax_spec, dict) and ax_spec.get("type") == "const":
-                axis_vals[ax_name] = int(ax_spec["value"])
-        for ax_name, val in (wl.get("axes") or {}).items():
-            axis_vals[ax_name] = int(val)
-
-        tensors: list[Any] = []
-        for in_name in ordered_names:
-            in_spec = inputs_def[in_name]
-            shape = [
-                int(axis_vals.get(d, 1)) if isinstance(d, str) else int(d)
-                for d in in_spec.get("shape", ())
-            ]
-            raw_dt = str(in_spec.get("dtype", "float32")).lower()
-            dtype = dtype_map.get(raw_dt, dtype_map["float32"])
-            if raw_dt in ("int64", "long", "int32") and callable(
-                getattr(torch_mod, "zeros", None)
-            ):
-                tensors.append(torch_mod.zeros(shape, device=device, dtype=dtype))
-            else:
-                tensors.append(torch_mod.randn(shape, device=device, dtype=dtype))
-        all_inputs.append(tensors)
-    return all_inputs
+    return generate_family_inputs(
+        torch_mod,
+        definition,
+        workloads,
+        device,
+        op_family=op_family,
+        ref_fn=ref_fn,
+    )
 
 
 def _make_call_timer(
@@ -1336,7 +1181,7 @@ def _evaluate_entry_with_isolated_candidate(
 
     ref_fn = _resolve_trusted_reference_callable(torch, op_family, definition)
 
-    device = "cuda" if bool(torch.cuda.is_available()) else "cpu"
+    device = resolve_verifier_device(torch)
     cuda_sync = getattr(torch.cuda, "synchronize", None) if device == "cuda" else None
     time_call = _make_call_timer(torch, device)
 
@@ -1358,7 +1203,12 @@ def _evaluate_entry_with_isolated_candidate(
             wl_idx: int, w_iter: int
         ) -> tuple[Path, Callable[[], None]]:
             warm_in = _generate_synthetic_inputs(
-                torch, definition, [effective_workloads[wl_idx]], device, ref_fn=ref_fn
+                torch,
+                definition,
+                [effective_workloads[wl_idx]],
+                device,
+                op_family=op_family,
+                ref_fn=ref_fn,
             )[0]
             warm_path = io_dir / f"workload_{wl_idx}_warm_{w_iter}_in.bin"
             _save_tensor_payload(torch, warm_in, warm_path)
@@ -1378,7 +1228,12 @@ def _evaluate_entry_with_isolated_candidate(
             bench_paths: list[Path] = []
             for b_iter in range(bench_iters):
                 b_in = _generate_synthetic_inputs(
-                    torch, definition, wl_spec, device, ref_fn=ref_fn
+                    torch,
+                    definition,
+                    wl_spec,
+                    device,
+                    op_family=op_family,
+                    ref_fn=ref_fn,
                 )[0]
                 b_path = io_dir / f"workload_{wl_idx}_bench_{attempt}_{b_iter}_in.bin"
                 _save_tensor_payload(torch, b_in, b_path)
@@ -1397,7 +1252,12 @@ def _evaluate_entry_with_isolated_candidate(
 
         def _prepare_post_bench_verify(wl_idx: int) -> tuple[Path, Path]:
             unseen_in = _generate_synthetic_inputs(
-                torch, definition, [effective_workloads[wl_idx]], device, ref_fn=ref_fn
+                torch,
+                definition,
+                [effective_workloads[wl_idx]],
+                device,
+                op_family=op_family,
+                ref_fn=ref_fn,
             )[0]
             in_path = io_dir / f"workload_{wl_idx}_unseen_in.bin"
             out_path = io_dir / f"workload_{wl_idx}_unseen_out.bin"
@@ -1438,6 +1298,7 @@ def _evaluate_entry_with_isolated_candidate(
                 wl_ok, wl_abs, wl_rel = _compare_outputs(
                     cand_out,
                     ref_cpu,
+                    op_family=op_family,
                     atol=thresholds.atol,
                     rtol=thresholds.rtol,
                     expected_dtypes=exp_dt,
@@ -2165,7 +2026,7 @@ def _prepare_child_rpc_session(
     try:
         import torch
 
-        device = "cuda" if bool(torch.cuda.is_available()) else "cpu"
+        device = resolve_verifier_device(torch)
         timer = _make_call_timer(torch, device)
         cuda_sync = (
             getattr(torch.cuda, "synchronize", None) if device == "cuda" else None

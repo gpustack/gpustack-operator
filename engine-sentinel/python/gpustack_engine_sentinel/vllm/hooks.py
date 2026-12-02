@@ -65,8 +65,7 @@ class VLLMSentinelBackend:
                 ]
                 rank_reports = [r for r in rank_reports if r]
                 if rank_reports:
-                    candidates = [*rank_reports, local] if local else list(rank_reports)
-                    merged = aggregate_kernel_reports(candidates)
+                    merged = aggregate_kernel_reports(rank_reports)
                     if merged:
                         self._last_kernel_summary = dict(merged)
                         return merged
@@ -92,6 +91,12 @@ class VLLMSentinelBackend:
             out["dispatch_manifest_digest"] = str(res["dispatch_manifest_digest"])
         if res.get("kernel_load_error"):
             out["kernel_load_error"] = str(res["kernel_load_error"])
+        if res.get("worker_boot_id"):
+            out["worker_boot_id"] = str(res["worker_boot_id"])
+        if isinstance(res.get("kernel_dispatch_stats"), dict):
+            out["kernel_dispatch_stats"] = dict(res["kernel_dispatch_stats"])
+        if isinstance(res.get("worker_ranks"), list):
+            out["worker_ranks"] = list(res["worker_ranks"])
         return out
 
     async def _call_probe_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -286,6 +291,9 @@ class VLLMSentinelBackend:
                 loaded_kernel_keys=kfields.get("loaded_kernel_keys"),
                 dispatch_manifest_digest=kfields.get("dispatch_manifest_digest"),
                 kernel_load_error=kfields.get("kernel_load_error"),
+                worker_boot_id=kfields.get("worker_boot_id"),
+                kernel_dispatch_stats=kfields.get("kernel_dispatch_stats"),
+                worker_ranks=kfields.get("worker_ranks"),
             )
             ranks.append(receipt.to_dict())
         ranks.sort(key=lambda r: r["rank_id"])
@@ -409,6 +417,9 @@ class VLLMSentinelBackend:
                 loaded_kernel_keys=kfields.get("loaded_kernel_keys"),
                 dispatch_manifest_digest=kfields.get("dispatch_manifest_digest"),
                 kernel_load_error=kfields.get("kernel_load_error"),
+                worker_boot_id=kfields.get("worker_boot_id"),
+                kernel_dispatch_stats=kfields.get("kernel_dispatch_stats"),
+                worker_ranks=kfields.get("worker_ranks"),
             )
             ranks.append(receipt.to_dict())
         ranks.sort(key=lambda r: r["rank_id"])

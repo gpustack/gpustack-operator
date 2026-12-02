@@ -656,3 +656,47 @@ func TestForgerAllowedRunnerImagePrefixesSetting(t *testing.T) {
 		assert.Equal(t, "registry.example.com/approved/", got)
 	})
 }
+
+func TestForgerAllowedKnowledgePackImagePrefixesSetting(t *testing.T) {
+	const wantName = "forger-allowed-knowledge-pack-image-prefixes"
+	const wantEnv = "GPUSTACK_FORGER_ALLOWED_KNOWLEDGE_PACK_IMAGE_PREFIXES"
+
+	assert.Equal(t, wantName, ForgerAllowedKnowledgePackImagePrefixes.Name(), "name drives the GPUSTACK_ env mapping")
+	assert.Equal(t, "", ForgerAllowedKnowledgePackImagePrefixes.DefaultValue(), "boot default must be blank")
+	assert.True(t, ForgerAllowedKnowledgePackImagePrefixes.Editable(), "must stay editable for runtime adjustment")
+
+	indexed, ok := Indexer()(wantName)
+	require.True(t, ok, "settings.Indexer() must serve forger-allowed-knowledge-pack-image-prefixes")
+	assert.Equal(t, ForgerAllowedKnowledgePackImagePrefixes.Name(), indexed.Name())
+
+	_, envName, _ := setting.InitializeFromEnv()(ForgerAllowedKnowledgePackImagePrefixes.Name())
+	assert.Equal(t, wantEnv, envName)
+
+	t.Setenv(wantEnv, "registry.example.com/kb/,ghcr.io/org/kb-packs/")
+	val, _, declared := setting.InitializeFromEnv()(ForgerAllowedKnowledgePackImagePrefixes.Name())
+	assert.True(t, declared)
+	assert.Equal(t, "registry.example.com/kb/,ghcr.io/org/kb-packs/", val)
+
+	ctx := context.Background()
+	validateCases := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{name: "blank disables prefix restriction", value: "", wantErr: false},
+		{name: "single prefix", value: "registry.example.com/kb/", wantErr: false},
+		{name: "comma separated prefixes", value: "registry.example.com/kb/, ghcr.io/org/kb-packs/", wantErr: false},
+		{name: "prefix with whitespace", value: "registry.example.com/bad kb", wantErr: true},
+		{name: "comma only", value: " , ", wantErr: true},
+	}
+	for _, tc := range validateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ForgerAllowedKnowledgePackImagePrefixes.Validate(ctx, tc.value)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}

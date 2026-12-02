@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import inspect
@@ -12,6 +13,7 @@ import re
 import stat
 import sys
 import threading
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
@@ -48,9 +50,157 @@ _DISPATCH_METHOD_NAMES: tuple[str, ...] = (
     "forward_native",
 )
 _DISPATCH_GUARD = threading.local()
+_GRAPH_CAPTURE_TLS = threading.local()
 _REGISTERED_CUSTOM_OPS: dict[str, Any] = {}
 _CUSTOM_OP_LOCK = threading.Lock()
 _COMPILED_FALLBACK = object()
+
+DISPATCH_STAT_FIELDS: tuple[str, ...] = (
+    "applicable_invocations",
+    "eager_hits",
+    "compiled_hits",
+    "graph_captures",
+    "graph_bound_replays",
+    "compile_bypasses",
+    "shape_mismatches",
+    "runtime_fallbacks",
+)
+
+
+@dataclass
+class KernelKeyDispatchStats:
+    """Monotonic per-worker-rank execution and fallback counters for one LocalKernelKey."""
+
+    applicable_invocations: int = 0
+    eager_hits: int = 0
+    compiled_hits: int = 0
+    graph_captures: int = 0
+    graph_bound_replays: int = 0
+    compile_bypasses: int = 0
+    shape_mismatches: int = 0
+    runtime_fallbacks: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "applicable_invocations": int(self.applicable_invocations),
+            "eager_hits": int(self.eager_hits),
+            "compiled_hits": int(self.compiled_hits),
+            "graph_captures": int(self.graph_captures),
+            "graph_bound_replays": int(self.graph_bound_replays),
+            "compile_bypasses": int(self.compile_bypasses),
+            "shape_mismatches": int(self.shape_mismatches),
+            "runtime_fallbacks": int(self.runtime_fallbacks),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> KernelKeyDispatchStats:
+        if not isinstance(raw, dict):
+            return cls()
+        return cls(
+            applicable_invocations=max(
+                0, int(raw.get("applicable_invocations", 0) or 0)
+            ),
+            eager_hits=max(0, int(raw.get("eager_hits", 0) or 0)),
+            compiled_hits=max(0, int(raw.get("compiled_hits", 0) or 0)),
+            graph_captures=max(0, int(raw.get("graph_captures", 0) or 0)),
+            graph_bound_replays=max(0, int(raw.get("graph_bound_replays", 0) or 0)),
+            compile_bypasses=max(0, int(raw.get("compile_bypasses", 0) or 0)),
+            shape_mismatches=max(0, int(raw.get("shape_mismatches", 0) or 0)),
+            runtime_fallbacks=max(0, int(raw.get("runtime_fallbacks", 0) or 0)),
+        )
+
+
+def _get_capture_stack() -> list[Any]:
+    stack: list[Any] | None = getattr(_GRAPH_CAPTURE_TLS, "stack", None)
+    if stack is None:
+        stack = []
+        _GRAPH_CAPTURE_TLS.stack = stack
+    return stack
+
+
+def _is_stream_capturing(torch_mod: Any | None = None) -> tuple[bool, Any | None]:
+    stack = _get_capture_stack()
+    active_graph = stack[-1] if stack else None
+    if active_graph is not None:
+        return True, active_graph
+    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    if mod is None:
+        return False, None
+    cuda_mod = getattr(mod, "cuda", None)
+    fn = getattr(cuda_mod, "is_current_stream_capturing", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            if bool(fn()):
+                return True, None
+    return False, None
+
+
+def patch_torch_cuda_graph(torch_mod: Any | None = None) -> bool:
+    """Wrap torch.cuda.CUDAGraph capture_begin/capture_end/replay to bind forged kernel replays."""
+    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    if mod is None:
+        return False
+    cuda_mod = getattr(mod, "cuda", None)
+    if cuda_mod is None:
+        return False
+
+    candidates: list[type[Any]] = []
+    cg_cls = getattr(cuda_mod, "CUDAGraph", None)
+    if isinstance(cg_cls, type):
+        candidates.append(cg_cls)
+    graphs_mod = getattr(cuda_mod, "graphs", None)
+    cg_sub = getattr(graphs_mod, "CUDAGraph", None)
+    if isinstance(cg_sub, type) and cg_sub not in candidates:
+        candidates.append(cg_sub)
+
+    patched_any = False
+    for cls in candidates:
+        if getattr(cls, "_gpustack_cudagraph_patched", False):
+            patched_any = True
+            continue
+        orig_begin = getattr(cls, "capture_begin", None)
+        orig_end = getattr(cls, "capture_end", None)
+        orig_replay = getattr(cls, "replay", None)
+        if not (callable(orig_begin) and callable(orig_end) and callable(orig_replay)):
+            continue
+
+        @wraps(orig_begin)
+        def _wrapped_begin(
+            self: Any, *args: Any, _ob: Any = orig_begin, **kwargs: Any
+        ) -> Any:
+            self._gpustack_bound_kernels = []
+            res = _ob(self, *args, **kwargs)
+            _get_capture_stack().append(self)
+            return res
+
+        @wraps(orig_end)
+        def _wrapped_end(
+            self: Any, *args: Any, _oe: Any = orig_end, **kwargs: Any
+        ) -> Any:
+            stack = _get_capture_stack()
+            if stack and stack[-1] is self:
+                stack.pop()
+            elif self in stack:
+                stack.remove(self)
+            return _oe(self, *args, **kwargs)
+
+        @wraps(orig_replay)
+        def _wrapped_replay(
+            self: Any, *args: Any, _or: Any = orig_replay, **kwargs: Any
+        ) -> Any:
+            res = _or(self, *args, **kwargs)
+            bound = getattr(self, "_gpustack_bound_kernels", None)
+            if bound:
+                get_process_kernel_registry().record_graph_replay(bound)
+            return res
+
+        cls.capture_begin = _wrapped_begin  # type: ignore[attr-defined]
+        cls.capture_end = _wrapped_end  # type: ignore[attr-defined]
+        cls.replay = _wrapped_replay  # type: ignore[attr-defined]
+        cls._gpustack_cudagraph_patched = True  # type: ignore[attr-defined]
+        patched_any = True
+
+    return patched_any
 
 
 @dataclass(frozen=True)
@@ -96,6 +246,9 @@ class KernelLoadStatus:
     skipped_kernel_keys: list[str] = field(default_factory=list)
     kernel_load_error: str | None = None
     overrides: dict[str, LoadedKernelOverride] = field(default_factory=dict)
+    worker_boot_id: str = ""
+    rank: int | None = None
+    dispatch_stats: dict[str, KernelKeyDispatchStats] = field(default_factory=dict)
 
     def to_report(self) -> dict[str, Any]:
         """Return strictly additive wire fields when kernel loading is configured, else empty dict."""
@@ -108,6 +261,27 @@ class KernelLoadStatus:
             out["dispatch_manifest_digest"] = self.dispatch_manifest_digest
         if self.kernel_load_error:
             out["kernel_load_error"] = self.kernel_load_error
+        stats_dict = {k: v.to_dict() for k, v in sorted(self.dispatch_stats.items())}
+        if self.worker_boot_id:
+            out["worker_boot_id"] = self.worker_boot_id
+        if self.rank is not None:
+            out["rank"] = int(self.rank)
+        if stats_dict or self.loaded_kernel_keys:
+            for key in self.loaded_kernel_keys:
+                stats_dict.setdefault(key, KernelKeyDispatchStats().to_dict())
+            out["kernel_dispatch_stats"] = stats_dict
+            if self.worker_boot_id:
+                rank_entry: dict[str, Any] = {
+                    "worker_boot_id": self.worker_boot_id,
+                    "rank": int(self.rank) if self.rank is not None else 0,
+                    "loaded_kernel_keys": list(self.loaded_kernel_keys),
+                    "kernel_dispatch_stats": stats_dict,
+                }
+                if self.dispatch_manifest_digest:
+                    rank_entry["dispatch_manifest_digest"] = (
+                        self.dispatch_manifest_digest
+                    )
+                out["worker_ranks"] = [rank_entry]
         return out
 
 
@@ -460,9 +634,112 @@ class KernelDispatchRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._worker_boot_id = str(uuid.uuid4())
+        self._rank: int | None = None
         self._status = KernelLoadStatus(configured=False)
         self._registered_targets: set[str] = set()
         self._disabled_keys: set[str] = set()
+        self._stats: dict[str, KernelKeyDispatchStats] = {}
+
+    @property
+    def worker_boot_id(self) -> str:
+        with self._lock:
+            return self._worker_boot_id
+
+    def set_worker_identity(
+        self, *, rank: int | None = None, worker_boot_id: str | None = None
+    ) -> None:
+        with self._lock:
+            if rank is not None:
+                self._rank = int(rank)
+                self._status.rank = int(rank)
+            if worker_boot_id:
+                self._worker_boot_id = str(worker_boot_id)
+                self._status.worker_boot_id = str(worker_boot_id)
+
+    def _stats_for_unlocked(self, local_kernel_key: str) -> KernelKeyDispatchStats:
+        st = self._stats.get(local_kernel_key)
+        if st is None:
+            st = KernelKeyDispatchStats()
+            self._stats[local_kernel_key] = st
+            self._status.dispatch_stats[local_kernel_key] = st
+        return st
+
+    def record_execution_hit(
+        self,
+        local_kernel_key: str,
+        *,
+        compiled: bool = False,
+        torch_mod: Any | None = None,
+    ) -> None:
+        capturing, graph_obj = _is_stream_capturing(torch_mod)
+        with self._lock:
+            st = self._stats_for_unlocked(local_kernel_key)
+            digest = self._status.dispatch_manifest_digest
+            if capturing:
+                st.graph_captures += 1
+                if graph_obj is not None:
+                    bound = getattr(graph_obj, "_gpustack_bound_kernels", None)
+                    if isinstance(bound, list):
+                        bound.append((local_kernel_key, digest, True))
+            else:
+                st.applicable_invocations += 1
+                if compiled:
+                    st.compiled_hits += 1
+                else:
+                    st.eager_hits += 1
+
+    def record_compile_bypass(
+        self, local_kernel_key: str, *, torch_mod: Any | None = None
+    ) -> None:
+        capturing, graph_obj = _is_stream_capturing(torch_mod)
+        with self._lock:
+            st = self._stats_for_unlocked(local_kernel_key)
+            st.compile_bypasses += 1
+            digest = self._status.dispatch_manifest_digest
+            if capturing:
+                if graph_obj is not None:
+                    bound = getattr(graph_obj, "_gpustack_bound_kernels", None)
+                    if isinstance(bound, list):
+                        bound.append((local_kernel_key, digest, False))
+            else:
+                st.applicable_invocations += 1
+
+    def record_shape_mismatch(self, local_kernel_key: str) -> None:
+        with self._lock:
+            st = self._stats_for_unlocked(local_kernel_key)
+            st.shape_mismatches += 1
+
+    def record_runtime_fallback(
+        self, local_kernel_key: str, *, torch_mod: Any | None = None
+    ) -> None:
+        capturing, graph_obj = _is_stream_capturing(torch_mod)
+        with self._lock:
+            st = self._stats_for_unlocked(local_kernel_key)
+            st.runtime_fallbacks += 1
+            digest = self._status.dispatch_manifest_digest
+            if capturing:
+                if graph_obj is not None:
+                    bound = getattr(graph_obj, "_gpustack_bound_kernels", None)
+                    if isinstance(bound, list):
+                        bound.append((local_kernel_key, digest, False))
+            else:
+                st.applicable_invocations += 1
+
+    def record_graph_replay(
+        self, bound_entries: list[tuple[str, str | None, bool]]
+    ) -> None:
+        with self._lock:
+            if not self._status.configured:
+                return
+            cur_digest = self._status.dispatch_manifest_digest
+            for key, captured_digest, is_forged in bound_entries:
+                if captured_digest != cur_digest:
+                    continue
+                st = self._stats_for_unlocked(key)
+                st.applicable_invocations += 1
+                if is_forged and key not in self._disabled_keys:
+                    st.graph_bound_replays += 1
 
     @property
     def status(self) -> KernelLoadStatus:
@@ -514,7 +791,19 @@ class KernelDispatchRegistry:
             manufacturer=resolved_mfr,
             architecture=resolved_arch,
         )
+        patch_torch_cuda_graph()
         with self._lock:
+            prev_digest = self._status.dispatch_manifest_digest
+            if force or prev_digest != loaded.dispatch_manifest_digest:
+                self._stats = {
+                    k: KernelKeyDispatchStats() for k in loaded.loaded_kernel_keys
+                }
+            else:
+                for k in loaded.loaded_kernel_keys:
+                    self._stats.setdefault(k, KernelKeyDispatchStats())
+            loaded.worker_boot_id = self._worker_boot_id
+            loaded.rank = self._rank
+            loaded.dispatch_stats = self._stats
             self._status = loaded
             if force:
                 self._disabled_keys.clear()
@@ -559,9 +848,12 @@ class KernelDispatchRegistry:
 
     def reset(self) -> None:
         with self._lock:
+            self._worker_boot_id = str(uuid.uuid4())
+            self._rank = None
             self._status = KernelLoadStatus(configured=False)
             self._registered_targets.clear()
             self._disabled_keys.clear()
+            self._stats.clear()
 
 
 _PROCESS_REGISTRY = KernelDispatchRegistry()
@@ -613,6 +905,20 @@ def get_process_kernel_report(
     return status.to_report()
 
 
+def _merge_stats_monotonic(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+    return {
+        field_name: max(int(a.get(field_name, 0) or 0), int(b.get(field_name, 0) or 0))
+        for field_name in DISPATCH_STAT_FIELDS
+    }
+
+
+def _sum_stats(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
+    return {
+        field_name: int(a.get(field_name, 0) or 0) + int(b.get(field_name, 0) or 0)
+        for field_name in DISPATCH_STAT_FIELDS
+    }
+
+
 def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     """Aggregate per-rank kernel loader reports into a top-level summary."""
     present = [
@@ -623,6 +929,8 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             "loaded_kernel_keys" in r
             or "dispatch_manifest_digest" in r
             or "kernel_load_error" in r
+            or "kernel_dispatch_stats" in r
+            or "worker_ranks" in r
         )
     ]
     if not present:
@@ -644,6 +952,69 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         str(r["kernel_load_error"]) for r in present if r.get("kernel_load_error")
     ]
 
+    # Deduplicate worker-rank snapshots by worker_boot_id (taking monotonic max per boot_id)
+    # before summing across distinct GPU worker processes.
+    by_boot_id: dict[str, dict[str, Any]] = {}
+    anonymous_stats: list[dict[str, dict[str, int]]] = []
+
+    def _ingest_worker_entry(entry: dict[str, Any]) -> None:
+        w_bid = str(entry.get("worker_boot_id") or entry.get("boot_id") or "").strip()
+        raw_stats = entry.get("kernel_dispatch_stats")
+        parsed_stats: dict[str, dict[str, int]] = {}
+        if isinstance(raw_stats, dict):
+            for k, v in raw_stats.items():
+                parsed_stats[str(k)] = KernelKeyDispatchStats.from_dict(v).to_dict()
+        if not w_bid:
+            if parsed_stats:
+                anonymous_stats.append(parsed_stats)
+            return
+        rank_val = entry.get("rank", entry.get("rank_id", 0))
+        rank_int = (
+            int(rank_val)
+            if isinstance(rank_val, int) and not isinstance(rank_val, bool)
+            else 0
+        )
+        existing = by_boot_id.get(w_bid)
+        if existing is None:
+            rec: dict[str, Any] = {
+                "worker_boot_id": w_bid,
+                "rank": rank_int,
+                "loaded_kernel_keys": list(entry.get("loaded_kernel_keys") or ()),
+                "kernel_dispatch_stats": parsed_stats,
+            }
+            if entry.get("dispatch_manifest_digest"):
+                rec["dispatch_manifest_digest"] = str(entry["dispatch_manifest_digest"])
+            by_boot_id[w_bid] = rec
+        else:
+            merged_kstats = dict(existing["kernel_dispatch_stats"])
+            for k, v in parsed_stats.items():
+                if k in merged_kstats:
+                    merged_kstats[k] = _merge_stats_monotonic(merged_kstats[k], v)
+                else:
+                    merged_kstats[k] = dict(v)
+            existing["kernel_dispatch_stats"] = merged_kstats
+
+    for r in present:
+        nested = r.get("worker_ranks")
+        if isinstance(nested, list) and nested:
+            for item in nested:
+                if isinstance(item, dict):
+                    _ingest_worker_entry(item)
+        elif "kernel_dispatch_stats" in r or "worker_boot_id" in r:
+            _ingest_worker_entry(r)
+
+    summed_stats: dict[str, dict[str, int]] = {}
+    for w_entry in by_boot_id.values():
+        for k, v in w_entry["kernel_dispatch_stats"].items():
+            summed_stats[k] = (
+                _sum_stats(summed_stats[k], v) if k in summed_stats else dict(v)
+            )
+    for anon in anonymous_stats:
+        for k, v in anon.items():
+            summed_stats[k] = (
+                _sum_stats(summed_stats[k], v) if k in summed_stats else dict(v)
+            )
+
     out: dict[str, Any] = {"loaded_kernel_keys": common_keys}
     if digests:
         unique_digests = sorted(set(digests))
@@ -655,6 +1026,15 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 errors.append(UNSUPPORTED_KERNEL_ARTIFACT_ERROR)
     if errors:
         out["kernel_load_error"] = errors[0]
+    if summed_stats:
+        out["kernel_dispatch_stats"] = {
+            k: summed_stats[k] for k in sorted(summed_stats)
+        }
+    if by_boot_id:
+        out["worker_ranks"] = sorted(
+            by_boot_id.values(),
+            key=lambda item: (int(item["rank"]), str(item["worker_boot_id"])),
+        )
     return out
 
 
@@ -964,9 +1344,23 @@ def _ensure_torch_custom_op(
                     fn = _get_callable()
                     if fn is not None:
                         try:
-                            return fn(x, weight, eps)
+                            out = fn(x, weight, eps)
                         except Exception:
                             _record_failure()
+                            get_process_kernel_registry().record_runtime_fallback(
+                                override.local_kernel_key, torch_mod=torch_mod
+                            )
+                        else:
+                            get_process_kernel_registry().record_execution_hit(
+                                override.local_kernel_key,
+                                compiled=True,
+                                torch_mod=torch_mod,
+                            )
+                            return out
+                    else:
+                        get_process_kernel_registry().record_runtime_fallback(
+                            override.local_kernel_key, torch_mod=torch_mod
+                        )
                     xf = x.float()
                     return (
                         xf
@@ -993,9 +1387,23 @@ def _ensure_torch_custom_op(
                     fn = _get_callable()
                     if fn is not None:
                         try:
-                            return fn(x, weight, bias, eps)
+                            out = fn(x, weight, bias, eps)
                         except Exception:
                             _record_failure()
+                            get_process_kernel_registry().record_runtime_fallback(
+                                override.local_kernel_key, torch_mod=torch_mod
+                            )
+                        else:
+                            get_process_kernel_registry().record_execution_hit(
+                                override.local_kernel_key,
+                                compiled=True,
+                                torch_mod=torch_mod,
+                            )
+                            return out
+                    else:
+                        get_process_kernel_registry().record_runtime_fallback(
+                            override.local_kernel_key, torch_mod=torch_mod
+                        )
                     return torch_mod.nn.functional.layer_norm(
                         x, (x.shape[-1],), weight, bias, float(eps)
                     )
@@ -1019,9 +1427,23 @@ def _ensure_torch_custom_op(
                     fn = _get_callable()
                     if fn is not None:
                         try:
-                            return fn(x)
+                            out = fn(x)
                         except Exception:
                             _record_failure()
+                            get_process_kernel_registry().record_runtime_fallback(
+                                override.local_kernel_key, torch_mod=torch_mod
+                            )
+                        else:
+                            get_process_kernel_registry().record_execution_hit(
+                                override.local_kernel_key,
+                                compiled=True,
+                                torch_mod=torch_mod,
+                            )
+                            return out
+                    else:
+                        get_process_kernel_registry().record_runtime_fallback(
+                            override.local_kernel_key, torch_mod=torch_mod
+                        )
                     half = x.shape[-1] // 2
                     if half == 0:
                         return torch_mod.nn.functional.silu(x)
@@ -1162,6 +1584,7 @@ def _make_forged_method_wrapper(
     target_name: str,
 ) -> Callable[..., Any]:
     loaded_cache: dict[str, tuple[Callable[..., Any], inspect.Signature] | None] = {}
+    patch_torch_cuda_graph()
     is_compiling_fn = _get_torch_is_compiling()
     compiled_dispatch = (
         _build_compiled_dispatcher(op_family, overrides, target_name)
@@ -1169,18 +1592,33 @@ def _make_forged_method_wrapper(
         else None
     )
 
+    def _record_compile_fallback_stats(
+        instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> None:
+        registry = get_process_kernel_registry()
+        for override in overrides:
+            if not override.dispatchable:
+                continue
+            if _matches_const_axes(override, op_family, instance, args, kwargs):
+                registry.record_compile_bypass(override.local_kernel_key)
+            else:
+                registry.record_shape_mismatch(override.local_kernel_key)
+
     def _try_dispatch(
         instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[bool, Any]:
         if getattr(_DISPATCH_GUARD, "active", False):
             return False, None
+        patch_torch_cuda_graph()
         registry = get_process_kernel_registry()
         for override in overrides:
-            if not override.dispatchable or registry.is_override_disabled(
-                override.local_kernel_key
-            ):
+            if not override.dispatchable:
                 continue
             if not _matches_const_axes(override, op_family, instance, args, kwargs):
+                registry.record_shape_mismatch(override.local_kernel_key)
+                continue
+            if registry.is_override_disabled(override.local_kernel_key):
+                registry.record_runtime_fallback(override.local_kernel_key)
                 continue
             cached = loaded_cache.get(override.local_kernel_key)
             if override.local_kernel_key not in loaded_cache:
@@ -1202,6 +1640,7 @@ def _make_forged_method_wrapper(
                     cached = None
                 loaded_cache[override.local_kernel_key] = cached
             if cached is None:
+                registry.record_runtime_fallback(override.local_kernel_key)
                 continue
             fn, sig = cached
             _DISPATCH_GUARD.active = True
@@ -1215,6 +1654,7 @@ def _make_forged_method_wrapper(
                     override.local_kernel_key,
                     UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
                 )
+                registry.record_runtime_fallback(override.local_kernel_key)
                 if first_err:
                     LOGGER.warning(
                         "Forged kernel %s raised during %s forward call; disabling override and falling back to stock op",
@@ -1226,18 +1666,28 @@ def _make_forged_method_wrapper(
             finally:
                 _DISPATCH_GUARD.active = False
             if ok:
+                registry.record_execution_hit(override.local_kernel_key, compiled=False)
                 return True, result
+            registry.record_shape_mismatch(override.local_kernel_key)
         return False, None
 
     if is_static:
 
         @wraps(orig_fn)
         def _static_wrapper(*args: Any, **kwargs: Any) -> Any:
+            nonlocal is_compiling_fn, compiled_dispatch
+            if is_compiling_fn is None and "torch" in sys.modules:
+                is_compiling_fn = _get_torch_is_compiling()
+                if is_compiling_fn is not None and compiled_dispatch is None:
+                    compiled_dispatch = _build_compiled_dispatcher(
+                        op_family, overrides, target_name
+                    )
             if is_compiling_fn is not None and is_compiling_fn():
                 if compiled_dispatch is not None:
                     res = compiled_dispatch(None, args, kwargs)
                     if res is not _COMPILED_FALLBACK:
                         return res
+                _record_compile_fallback_stats(None, args, kwargs)
                 return orig_fn(*args, **kwargs)
             dispatched, result = _try_dispatch(None, args, kwargs)
             if dispatched:
@@ -1249,11 +1699,19 @@ def _make_forged_method_wrapper(
 
     @wraps(orig_fn)
     def _method_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal is_compiling_fn, compiled_dispatch
+        if is_compiling_fn is None and "torch" in sys.modules:
+            is_compiling_fn = _get_torch_is_compiling()
+            if is_compiling_fn is not None and compiled_dispatch is None:
+                compiled_dispatch = _build_compiled_dispatcher(
+                    op_family, overrides, target_name
+                )
         if is_compiling_fn is not None and is_compiling_fn():
             if compiled_dispatch is not None:
                 res = compiled_dispatch(self, args, kwargs)
                 if res is not _COMPILED_FALLBACK:
                     return res
+            _record_compile_fallback_stats(self, args, kwargs)
             return orig_fn(self, *args, **kwargs)
         dispatched, result = _try_dispatch(self, args, kwargs)
         if dispatched:
@@ -1562,8 +2020,10 @@ def patch_sglang_rotary_embedding_module(mod: Any) -> KernelLoadStatus:
 
 __all__ = [
     "DEFAULT_KERNEL_ARTIFACT_DIR",
+    "DISPATCH_STAT_FIELDS",
     "UNSUPPORTED_KERNEL_ARTIFACT_ERROR",
     "KernelDispatchRegistry",
+    "KernelKeyDispatchStats",
     "KernelLoadStatus",
     "LoadedKernelOverride",
     "aggregate_kernel_reports",
@@ -1576,6 +2036,7 @@ __all__ = [
     "patch_sglang_layernorm_module",
     "patch_sglang_model_runner_module",
     "patch_sglang_rotary_embedding_module",
+    "patch_torch_cuda_graph",
     "patch_vllm_activation_module",
     "patch_vllm_custom_op_module",
     "patch_vllm_gpu_model_runner_module",

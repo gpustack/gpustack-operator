@@ -2708,3 +2708,184 @@ func TestModelDeploymentScalerElasticEPFoldedParameter(t *testing.T) {
 		}
 	})
 }
+
+func TestModelDeploymentScalerForgerWindowSuppression(t *testing.T) {
+	baseNow := time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC)
+
+	newServingPod := func(md *workercore.ModelDeployment, role string, ordinal int32) *core.Pod {
+		controller := true
+		podName := fmt.Sprintf("%s-%s-%d", md.Name, role, ordinal)
+		pod := scalerSamplerPod(podName, role, types.UID(podName+"-uid"), int(ordinal))
+		pod.Namespace = md.Namespace
+		pod.Labels[modelDeploymentLabelKeyName] = modelDeploymentLabelValueName
+		pod.Labels[modelDeploymentLabelKeyInstance] = md.Name
+		pod.OwnerReferences = []meta.OwnerReference{{
+			APIVersion: workercore.SchemeGroupVersion.String(),
+			Kind:       "ModelDeployment",
+			Name:       md.Name,
+			UID:        md.UID,
+			Controller: &controller,
+		}}
+		return &pod
+	}
+
+	encodeWindow := func(t *testing.T, role, phase string, started, expires time.Time) string {
+		t.Helper()
+		raw, err := json.Marshal(workercore.ModelDeploymentForgerWindow{
+			Role:      role,
+			Phase:     phase,
+			OwnerUID:  "mdf-uid-1",
+			Term:      1,
+			StartedAt: meta.NewTime(started),
+			ExpiresAt: meta.NewTime(expires),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	newCompleteScrape := func(clockNow *time.Time, runningReqs *int) func(context.Context, *core.Pod) ([]byte, error) {
+		var mu sync.Mutex
+		counters := map[string]int64{}
+		lastAt := map[string]time.Time{}
+		return func(_ context.Context, pod *core.Pod) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			c, ok := counters[pod.Name]
+			if !ok {
+				c = 10
+				counters[pod.Name] = c
+				lastAt[pod.Name] = *clockNow
+			} else if clockNow.After(lastAt[pod.Name]) {
+				c += 10
+				counters[pod.Name] = c
+				lastAt[pod.Name] = *clockNow
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running %d\n", *runningReqs)
+			fmt.Fprintf(&b, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting 0\n")
+			fmt.Fprintf(&b, "# TYPE vllm:kv_cache_usage_perc gauge\nvllm:kv_cache_usage_perc 0.1\n")
+			fmt.Fprintf(&b, "# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total %d\n", c*100)
+			fmt.Fprintf(&b, "# TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total %d\n", c*50)
+			fmt.Fprintf(&b, "# TYPE vllm:prefix_cache_queries_total counter\nvllm:prefix_cache_queries_total %d\n", c*100)
+			fmt.Fprintf(&b, "# TYPE vllm:prefix_cache_hits_total counter\nvllm:prefix_cache_hits_total 0\n")
+			fmt.Fprintf(&b, "# TYPE vllm:time_to_first_token_seconds histogram\n")
+			fmt.Fprintf(&b, "vllm:time_to_first_token_seconds_bucket{le=\"0.1\"} %d\n", c)
+			fmt.Fprintf(&b, "vllm:time_to_first_token_seconds_bucket{le=\"0.5\"} %d\n", c)
+			fmt.Fprintf(&b, "vllm:time_to_first_token_seconds_bucket{le=\"+Inf\"} %d\n", c)
+			fmt.Fprintf(&b, "vllm:time_to_first_token_seconds_count %d\n", c)
+			fmt.Fprintf(&b, "vllm:time_to_first_token_seconds_sum %.1f\n", float64(c)*0.1)
+			fmt.Fprintf(&b, "# TYPE vllm:inter_token_latency_seconds histogram\n")
+			fmt.Fprintf(&b, "vllm:inter_token_latency_seconds_bucket{le=\"0.01\"} %d\n", c)
+			fmt.Fprintf(&b, "vllm:inter_token_latency_seconds_bucket{le=\"0.05\"} %d\n", c)
+			fmt.Fprintf(&b, "vllm:inter_token_latency_seconds_bucket{le=\"+Inf\"} %d\n", c)
+			fmt.Fprintf(&b, "vllm:inter_token_latency_seconds_count %d\n", c)
+			fmt.Fprintf(&b, "vllm:inter_token_latency_seconds_sum %.2f\n", float64(c)*0.01)
+			return []byte(b.String()), nil
+		}
+	}
+
+	t.Run("active forger-window holds voluntary scale-down while never blocking emergency scale-up", func(t *testing.T) {
+		clockNow := baseNow
+		runningReqs := 1
+
+		md := scalerTestDeployment("target", "target-uid", map[string]int32{"server": 3})
+		md.Spec.Engine = workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM}
+		md.Annotations = map[string]string{
+			workercore.ModelDeploymentForgerWindowAnnotationKey: encodeWindow(
+				t, "server", "Promoting", clockNow, clockNow.Add(10*time.Minute),
+			),
+		}
+
+		scaler := scalerTestScaler("scaler", "scaler-uid", workercore.ModelDeploymentScalerModeActive)
+		scaler.Spec.Algorithm.Proportional.RoleTargets[0].Target = resource.MustParse("10")
+		scaler.Spec.Sampling.IntervalSeconds = 5
+		scaler.Spec.Behavior.ScaleDown.StabilizationWindowSeconds = 10
+		scaler.Spec.Roles[0].MinReplicas = 1
+		scaler.Spec.Roles[0].MaxReplicas = 8
+
+		cli := scalerTestClient(
+			t, md, scaler,
+			newServingPod(md, "server", 0),
+			newServingPod(md, "server", 1),
+			newServingPod(md, "server", 2),
+		)
+		r := &ModelDeploymentScalerReconciler{
+			Client:  cli,
+			clock:   func() time.Time { return clockNow },
+			sampler: &modelDeploymentScalerSampler{Clock: func() time.Time { return clockNow }},
+		}
+		r.sampler.Scrape = newCompleteScrape(&clockNow, &runningReqs)
+
+		// Tick across scale-down stabilization window with CompleteCoverage == true and low demand
+		// (1 req/pod vs target 10 => RawRecommendedReplicas = 1 < current 3).
+		reconcileScaler(t, r, scaler.Name)
+		clockNow = clockNow.Add(5 * time.Second)
+		reconcileScaler(t, r, scaler.Name)
+		clockNow = clockNow.Add(10 * time.Second)
+		reconcileScaler(t, r, scaler.Name)
+
+		heldScaler := scalerTestGetScaler(t, cli, scaler.Name)
+		if len(heldScaler.Status.Roles) != 1 || heldScaler.Status.Roles[0].RawRecommendedReplicas != 1 {
+			t.Fatalf("expected CompleteCoverage RawRecommendedReplicas=1, got %+v", heldScaler.Status.Roles)
+		}
+		heldMD := scalerTestGetDeployment(t, cli)
+		if got := heldMD.Spec.Roles[0].Replicas; got != 3 {
+			t.Fatalf("voluntary scale-down mutated replicas to %d during active forger-window, want 3", got)
+		}
+
+		// Emergency spike (25 running requests per replica vs target 10 => rawRecommended = 8 > 3):
+		// active forger-window MUST NEVER block emergency scale-up!
+		runningReqs = 25
+		clockNow = clockNow.Add(5 * time.Second)
+		reconcileScaler(t, r, scaler.Name)
+
+		scaledUpMD := scalerTestGetDeployment(t, cli)
+		if got := scaledUpMD.Spec.Roles[0].Replicas; got <= 3 {
+			t.Fatalf("active forger-window blocked emergency scale-up: got replicas=%d, want > 3", got)
+		}
+	})
+
+	t.Run("expired forger-window is cleaned up and permits voluntary scale-down", func(t *testing.T) {
+		clockNow := baseNow
+		runningReqs := 1
+		md := scalerTestDeployment("target", "target-uid", map[string]int32{"server": 2})
+		md.Spec.Engine = workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM}
+		md.Annotations = map[string]string{
+			workercore.ModelDeploymentForgerWindowAnnotationKey: encodeWindow(
+				t, "server", "Probing", clockNow.Add(-2*time.Minute), clockNow.Add(-1*time.Minute),
+			),
+		}
+
+		scaler := scalerTestScaler("scaler", "scaler-uid", workercore.ModelDeploymentScalerModeActive)
+		scaler.Spec.Algorithm.Proportional.RoleTargets[0].Target = resource.MustParse("10")
+		scaler.Spec.Sampling.IntervalSeconds = 5
+		scaler.Spec.Behavior.ScaleDown.StabilizationWindowSeconds = 10
+		scaler.Spec.Roles[0].MinReplicas = 1
+		scaler.Spec.Roles[0].MaxReplicas = 6
+
+		cli := scalerTestClient(t, md, scaler, newServingPod(md, "server", 0), newServingPod(md, "server", 1))
+		r := &ModelDeploymentScalerReconciler{
+			Client:  cli,
+			clock:   func() time.Time { return clockNow },
+			sampler: &modelDeploymentScalerSampler{Clock: func() time.Time { return clockNow }},
+		}
+		r.sampler.Scrape = newCompleteScrape(&clockNow, &runningReqs)
+
+		reconcileScaler(t, r, scaler.Name)
+		cleanedMD := scalerTestGetDeployment(t, cli)
+		if got := cleanedMD.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey]; got != "" {
+			t.Fatalf("expired forger-window annotation was not cleaned up: %q", got)
+		}
+
+		clockNow = clockNow.Add(5 * time.Second)
+		reconcileScaler(t, r, scaler.Name)
+		clockNow = clockNow.Add(10 * time.Second)
+		reconcileScaler(t, r, scaler.Name)
+		scaledDownMD := scalerTestGetDeployment(t, cli)
+		if got := scaledDownMD.Spec.Roles[0].Replicas; got != 1 {
+			t.Fatalf("expired forger-window blocked voluntary scale-down: got %d, want 1", got)
+		}
+	})
+}

@@ -28,6 +28,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/controller"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
+	"gpustack.ai/gpustack/pkg/kubediscovery"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/system"
@@ -100,10 +101,12 @@ type ModelDeploymentForgerReconciler struct {
 	APIReader ctrlcli.Reader
 	Recorder  ctrlrecord.EventRecorder
 
-	Now          func() time.Time
-	ProbeClient  ModelDeploymentForgerProbeClient
-	DrainReader  *runtimecontrol.DrainReader
-	IngestClient ModelDeploymentForgerIngester
+	Now            func() time.Time
+	ProbeClient    ModelDeploymentForgerProbeClient
+	GoodputClient  ModelDeploymentForgerGoodputClient
+	DrainReader    *runtimecontrol.DrainReader
+	IngestClient   ModelDeploymentForgerIngester
+	ClusterVersion func() kubediscovery.Version
 
 	OperatorImage         string
 	ResolveOperatorImage  func(ctx context.Context) (string, error)
@@ -152,6 +155,14 @@ func (r *ModelDeploymentForgerReconciler) SetupController(_ context.Context, opt
 		Watches(
 			&workercore.ModelKernelArtifact{},
 			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapKernelArtifact),
+		).
+		Watches(
+			&workercore.ModelArtifact{},
+			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapModelArtifact),
+		).
+		Watches(
+			&workercore.ModelDeploymentScaler{},
+			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapModelDeploymentScaler),
 		).
 		Watches(
 			&kueue.Workload{},
@@ -1171,4 +1182,40 @@ func (r *ModelDeploymentForgerReconciler) mapWorkload(
 		return r.mapForgerInstanceLabel(ctx, obj, lbls[modelforger.SandboxLabelInstance])
 	}
 	return nil
+}
+
+func (r *ModelDeploymentForgerReconciler) mapModelArtifact(
+	ctx context.Context, obj ctrlcli.Object,
+) []ctrlreconcile.Request {
+	if obj == nil {
+		return nil
+	}
+	list := new(workercore.ModelDeploymentForgerList)
+	if err := r.Client.List(ctx, list, ctrlcli.InNamespace(obj.GetNamespace()), ctrlclix.WithoutQuorum); err != nil {
+		return nil
+	}
+	var reqs []ctrlreconcile.Request
+	for i := range list.Items {
+		mdf := &list.Items[i]
+		for j := range mdf.Spec.Sandbox.KnowledgePacks {
+			ref := mdf.Spec.Sandbox.KnowledgePacks[j].Source.ArtifactRef
+			if ref != nil && ref.Name == obj.GetName() {
+				reqs = append(reqs, ctrlreconcile.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)})
+				break
+			}
+		}
+	}
+	return reqs
+}
+
+func (r *ModelDeploymentForgerReconciler) mapModelDeploymentScaler(
+	ctx context.Context, obj ctrlcli.Object,
+) []ctrlreconcile.Request {
+	scaler, ok := obj.(*workercore.ModelDeploymentScaler)
+	if !ok || scaler.Spec.TargetRef.Name == "" {
+		return nil
+	}
+	return r.mapTargetDeployment(ctx, &meta.PartialObjectMetadata{
+		ObjectMeta: meta.ObjectMeta{Namespace: scaler.Namespace, Name: scaler.Spec.TargetRef.Name},
+	})
 }

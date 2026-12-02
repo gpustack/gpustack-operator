@@ -7,7 +7,13 @@ import json
 import logging
 import re
 from typing import Any, Protocol
+from urllib.parse import parse_qs
 
+from gpustack_engine_sentinel.goodput_observer import (
+    INFERENCE_PATHS,
+    GoodputObserver,
+    observe_inference_asgi_call,
+)
 from gpustack_engine_sentinel.kernel_loader import (
     aggregate_kernel_reports,
     get_process_kernel_report,
@@ -16,6 +22,7 @@ from gpustack_engine_sentinel.latch import BootLatch
 from gpustack_engine_sentinel.probe import ProbeManager
 from gpustack_engine_sentinel.protocol import (
     ACK_PATH,
+    GOODPUT_WINDOW_PATH,
     LIVE_PATH,
     PAUSE_PATH,
     PROBE_PATH,
@@ -32,6 +39,7 @@ from gpustack_engine_sentinel.protocol import (
     RuntimeConfigResponse,
     SentinelError,
     UnsupportedFieldsError,
+    parse_decimal_float,
 )
 
 MAX_REQUEST_BODY_BYTES = 1 << 20
@@ -148,6 +156,7 @@ class SentinelControlPlane:
         backend: EngineSentinelBackend,
         latch: BootLatch | None = None,
         probe_manager: ProbeManager | None = None,
+        goodput_observer: GoodputObserver | None = None,
     ) -> None:
         self.backend = backend
         self.latch = latch or BootLatch()
@@ -157,6 +166,7 @@ class SentinelControlPlane:
             latch=self.latch,
             sweep_on_init=True,
         )
+        self.goodput_observer = goodput_observer or GoodputObserver()
         self._last_kernel_summary: dict[str, Any] = {}
 
     @property
@@ -172,6 +182,8 @@ class SentinelControlPlane:
                 "loaded_kernel_keys",
                 "dispatch_manifest_digest",
                 "kernel_load_error",
+                "kernel_dispatch_stats",
+                "worker_ranks",
             )
         )
         if top_has:
@@ -186,6 +198,12 @@ class SentinelControlPlane:
                 )
             if state_dict.get("kernel_load_error"):
                 summary["kernel_load_error"] = str(state_dict["kernel_load_error"])
+            if isinstance(state_dict.get("kernel_dispatch_stats"), dict):
+                summary["kernel_dispatch_stats"] = dict(
+                    state_dict["kernel_dispatch_stats"]
+                )
+            if isinstance(state_dict.get("worker_ranks"), list):
+                summary["worker_ranks"] = list(state_dict["worker_ranks"])
             if summary:
                 self._last_kernel_summary = dict(summary)
             return summary
@@ -200,6 +218,8 @@ class SentinelControlPlane:
                     "loaded_kernel_keys",
                     "dispatch_manifest_digest",
                     "kernel_load_error",
+                    "kernel_dispatch_stats",
+                    "worker_ranks",
                 )
             )
         ]
@@ -410,6 +430,8 @@ class SentinelControlPlane:
             loaded_kernel_keys=kernel_summary.get("loaded_kernel_keys"),
             dispatch_manifest_digest=kernel_summary.get("dispatch_manifest_digest"),
             kernel_load_error=kernel_summary.get("kernel_load_error"),
+            kernel_dispatch_stats=kernel_summary.get("kernel_dispatch_stats"),
+            worker_ranks=kernel_summary.get("worker_ranks"),
         )
         return resp.to_dict()
 
@@ -482,6 +504,86 @@ class SentinelControlPlane:
     ) -> tuple[int, dict[str, Any]]:
         self.probe_manager.check_auth(headers)
         return await self.probe_manager.delete_probe()
+
+    async def handle_get_goodput_window(
+        self, query_params: dict[str, str] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        params = query_params or {}
+        window_seconds = (
+            parse_decimal_float(
+                params["window_seconds"],
+                "window_seconds",
+                minimum=1.0,
+                maximum=3600.0,
+            )
+            if "window_seconds" in params and params["window_seconds"] != ""
+            else 60.0
+        )
+        ttft_target_milliseconds = (
+            parse_decimal_float(
+                params["ttft_target_milliseconds"],
+                "ttft_target_milliseconds",
+                minimum=0.0,
+                exclusive_min=True,
+            )
+            if "ttft_target_milliseconds" in params
+            and params["ttft_target_milliseconds"] != ""
+            else None
+        )
+        itl_target_milliseconds = (
+            parse_decimal_float(
+                params["itl_target_milliseconds"],
+                "itl_target_milliseconds",
+                minimum=0.0,
+                exclusive_min=True,
+            )
+            if "itl_target_milliseconds" in params
+            and params["itl_target_milliseconds"] != ""
+            else None
+        )
+        latency_quantile = (
+            parse_decimal_float(
+                params["latency_quantile"],
+                "latency_quantile",
+                minimum=0.0,
+                maximum=1.0,
+                exclusive_min=True,
+            )
+            if "latency_quantile" in params and params["latency_quantile"] != ""
+            else 0.95
+        )
+        max_error_rate = (
+            parse_decimal_float(
+                params["max_error_rate"],
+                "max_error_rate",
+                minimum=0.0,
+                maximum=1.0,
+            )
+            if "max_error_rate" in params and params["max_error_rate"] != ""
+            else 0.01
+        )
+        start_ts = (
+            parse_decimal_float(params["start_ts"], "start_ts")
+            if "start_ts" in params and params["start_ts"] != ""
+            else None
+        )
+        end_ts = (
+            parse_decimal_float(params["end_ts"], "end_ts")
+            if "end_ts" in params and params["end_ts"] != ""
+            else None
+        )
+        snap = self.latch.snapshot()
+        payload = self.goodput_observer.compute_window(
+            window_seconds=window_seconds,
+            ttft_target_milliseconds=ttft_target_milliseconds,
+            itl_target_milliseconds=itl_target_milliseconds,
+            latency_quantile=latency_quantile,
+            max_error_rate=max_error_rate,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+        payload["boot_id"] = snap.boot_id
+        return 200, payload
 
     async def handle_asgi(
         self,
@@ -578,6 +680,23 @@ class SentinelControlPlane:
                     await send_json_response(send, status, payload)
                     return
                 await _method_not_allowed(b"GET, HEAD, POST, DELETE")
+                return
+
+            if path == GOODPUT_WINDOW_PATH:
+                if method not in ("GET", "HEAD"):
+                    await _method_not_allowed(b"GET, HEAD")
+                    return
+                raw_qs = scope.get("query_string") or b""
+                qs_str = (
+                    raw_qs.decode("latin1")
+                    if isinstance(raw_qs, (bytes, bytearray))
+                    else str(raw_qs)
+                )
+                parsed_qs = {
+                    k: vals[-1] for k, vals in parse_qs(qs_str).items() if vals
+                }
+                status, payload = await self.handle_get_goodput_window(parsed_qs)
+                await send_json_response(send, status, payload, head_only=head_only)
                 return
 
             await send_json_response(
@@ -768,6 +887,17 @@ class SentinelControlPlane:
                     )
                 return JSONResponse(content=data, status_code=code)
 
+            async def _goodput_window_ep(request: Request) -> JSONResponse:
+                try:
+                    code, data = await self.handle_get_goodput_window(
+                        dict(request.query_params)
+                    )
+                except SentinelError as exc:
+                    return JSONResponse(
+                        content=exc.to_dict(), status_code=exc.status_code
+                    )
+                return JSONResponse(content=data, status_code=code)
+
             add_api_route(READY_PATH, _ready_ep, methods=["GET", "HEAD"])
             add_api_route(LIVE_PATH, _live_ep, methods=["GET", "HEAD"])
             add_api_route(ACK_PATH, _ack_ep, methods=["POST"])
@@ -778,6 +908,9 @@ class SentinelControlPlane:
             add_api_route(PROBE_PATH, _probe_get_ep, methods=["GET", "HEAD"])
             add_api_route(PROBE_PATH, _probe_post_ep, methods=["POST"])
             add_api_route(PROBE_PATH, _probe_delete_ep, methods=["DELETE"])
+            add_api_route(
+                GOODPUT_WINDOW_PATH, _goodput_window_ep, methods=["GET", "HEAD"]
+            )
             return
 
         LOGGER.warning(
@@ -824,6 +957,20 @@ class SentinelASGIMiddleware:
                     "message": "role is paused and not accepting new requests",
                 },
                 head_only=(method == "HEAD"),
+            )
+            return
+
+        if (
+            scope_type == "http"
+            and norm_path in INFERENCE_PATHS
+            and str(scope.get("method") or "GET").upper() == "POST"
+        ):
+            await observe_inference_asgi_call(
+                self.control_plane.goodput_observer,
+                self.app,
+                scope,
+                receive,
+                send,
             )
             return
 

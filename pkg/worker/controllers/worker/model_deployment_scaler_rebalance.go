@@ -96,6 +96,9 @@ func (r *ModelDeploymentScalerReconciler) planRebalance(
 			receiver.AcceleratorType != donor.AcceleratorType {
 			continue
 		}
+		if forgerWindowHoldsScaleDown(md, donor.Name, now) {
+			continue
+		}
 		if policy == workercore.ModelDeploymentScalerRebalancePolicyOpposing &&
 			recommendations[donor.Name].DesiredReplicas >= current[donor.Name] {
 			continue

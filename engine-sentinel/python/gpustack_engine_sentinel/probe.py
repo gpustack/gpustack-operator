@@ -43,6 +43,7 @@ from gpustack_engine_sentinel.protocol import (
     UnauthorizedError,
     UnsupportedEngineVersionError,
 )
+from gpustack_engine_sentinel.verifier_families import get_op_hook_capability
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1153,6 +1154,17 @@ def _enforce_payload_budget(
     while len(definitions) > 1 and _size() > max_bytes:
         _drop_tail_definition()
 
+    # 3b. Drop optional auxiliary window_metrics / capabilities before losing hotspots or last workload.
+    if _size() > max_bytes and isinstance(payload.get("window_metrics"), dict):
+        wm = dict(payload["window_metrics"])
+        wm["stage_bucket_rows"] = []
+        wm["stock_spans"] = []
+        payload["window_metrics"] = wm
+    if _size() > max_bytes:
+        payload.pop("capabilities", None)
+    if _size() > max_bytes:
+        payload.pop("window_metrics", None)
+
     # 4. Trim cuda_graph_hotspots down to [].
     hotspots = list(diagnostics.get("cuda_graph_hotspots") or [])
     while hotspots and _size() > max_bytes:
@@ -1253,6 +1265,9 @@ def distill_trace_events(
         tuple[str, tuple[tuple[str, int], ...]], dict[str, Any]
     ] = {}
     total_gpu_us = 0.0
+    excluded_gpu_us = 0.0
+    unclassified_gpu_us = 0.0
+    used_synthetic_shapes = False
 
     norm_mfr = (manufacturer or "unknown").strip().lower() or "unknown"
     norm_arch = normalize_arch(norm_mfr, architecture) or "unknown"
@@ -1266,6 +1281,7 @@ def distill_trace_events(
 
         if is_excluded_operator(name):
             filtered_excluded_count += 1
+            excluded_gpu_us += ev["dur_us"]
             continue
 
         capped_name = name[:_MAX_HOTSPOT_KERNEL_NAME_LEN]
@@ -1284,6 +1300,7 @@ def distill_trace_events(
         op_family = classify_op_family(name)
         if op_family is None:
             unclassified_count += 1
+            unclassified_gpu_us += ev["dur_us"]
             continue
 
         eff_input_dims = ev["input_dims"]
@@ -1307,6 +1324,7 @@ def distill_trace_events(
             )
             if not synth_dims:
                 continue
+            used_synthetic_shapes = True
             eff_input_dims = synth_dims
             if synth_dtypes and not ev.get("has_explicit_dtypes"):
                 eff_input_dtypes = synth_dtypes
@@ -1362,6 +1380,7 @@ def distill_trace_events(
                     "dtype": eff_output_dtypes[idx],
                 }
 
+            hook_status = get_op_hook_capability(engine, engine_version, op_family)
             grouped_defs[local_key] = {
                 "definition": {
                     "name": def_name,
@@ -1372,9 +1391,11 @@ def distill_trace_events(
                     "outputs": outputs_spec,
                     "reference": _OP_REFERENCES.get(op_family, "def run(x): return x"),
                     "tags": [canonical_engine_name(engine), op_family],
+                    "hook_status": hook_status,
                 },
                 "local_kernel_key": local_key,
                 "op_family": op_family,
+                "hook_status": hook_status,
                 "gpu_time_us": 0.0,
                 "call_count": 0,
                 "input_names": list(inputs_spec.keys()),
@@ -1428,6 +1449,7 @@ def distill_trace_events(
                 "gpu_time_us": round(float(item["gpu_time_us"]), 3),
                 "gpu_time_share_percent": share,
                 "call_count": int(item["call_count"]),
+                "hook_status": item["hook_status"],
             }
         )
 
@@ -1445,15 +1467,96 @@ def distill_trace_events(
     for h in hotspots:
         h["total_duration_us"] = round(float(h["total_duration_us"]), 3)
 
+    norm_eng = canonical_engine_name(engine)
+    norm_ver = normalize_engine_version(engine_version)
+    eff_steps = max(0, int(steps_captured))
+    step_denom = max(1, eff_steps)
+    window_elapsed_us = round(max(0.0, float(wall_clock_seconds) * 1_000_000.0), 3)
+    eligible_gpu_us = max(0.0, total_gpu_us - excluded_gpu_us - unclassified_gpu_us)
+    drop_mass = (
+        round(
+            min(1.0, max(0.0, (excluded_gpu_us + unclassified_gpu_us) / total_gpu_us)),
+            6,
+        )
+        if total_gpu_us > 0.0
+        else 0.0
+    )
+    high_share = (
+        round(min(1.0, max(0.0, eligible_gpu_us / total_gpu_us)), 6)
+        if total_gpu_us > 0.0
+        else 0.0
+    )
+    low_denom = max(total_gpu_us, window_elapsed_us)
+    low_share = (
+        round(min(high_share, max(0.0, eligible_gpu_us / low_denom)), 6)
+        if low_denom > 0.0
+        else 0.0
+    )
+    stock_spans = [
+        {
+            "local_kernel_key": item["local_kernel_key"],
+            "op_family": item["op_family"],
+            "mean_us": round(
+                float(item["gpu_time_us"]) / max(1, int(item["call_count"])), 3
+            ),
+            "calls_per_step": round(int(item["call_count"]) / step_denom, 4),
+            "total_gpu_us": round(float(item["gpu_time_us"]), 3),
+        }
+        for item in ranked_groups[:_MAX_TOP_RANKED_DEFINITIONS]
+    ]
+    eff_total_step_us = window_elapsed_us if window_elapsed_us > 0.0 else total_gpu_us
+    stage_baselines = (
+        [
+            {
+                "stage_id": "step",
+                "mean_step_us": round(eff_total_step_us / step_denom, 3),
+                "step_count": eff_steps,
+            }
+        ]
+        if eff_steps > 0 or total_gpu_us > 0.0
+        else []
+    )
+    stage_bucket_rows = [
+        {
+            "stage_id": "step",
+            "bucket_id": str(w["uuid"]),
+            "local_kernel_key": str(w["local_kernel_key"]),
+            "calls_per_step": round(int(w.get("call_count", 1) or 1) / step_denom, 4),
+            "stock_latency_us": round(
+                float(w.get("observed_duration_us", 0.0))
+                / max(1, int(w.get("call_count", 1) or 1)),
+                3,
+            ),
+            "axes": dict(w.get("axes") or {}),
+        }
+        for w in workloads[:64]
+    ]
+
     payload: dict[str, Any] = {
         "schema_version": "flashinfer-trace/v1",
-        "engine": canonical_engine_name(engine),
-        "engine_version": normalize_engine_version(engine_version),
+        "engine": norm_eng,
+        "engine_version": norm_ver,
         "manufacturer": norm_mfr,
         "architecture": norm_arch,
         "definitions": definitions,
         "workloads": workloads,
         "bottlenecks": bottlenecks,
+        "capabilities": {
+            "op_hooks": {
+                fam: get_op_hook_capability(norm_eng, norm_ver, fam)
+                for fam in sorted(ALLOWED_OP_FAMILIES)
+            }
+        },
+        "window_metrics": {
+            "window_elapsed_us": window_elapsed_us,
+            "step_count": eff_steps,
+            "drop_mass": drop_mass,
+            "stock_spans": stock_spans,
+            "non_overlapped_share_interval": [low_share, high_share],
+            "stage_baselines": stage_baselines,
+            "stage_bucket_rows": stage_bucket_rows,
+            "has_synthetic_shapes": used_synthetic_shapes,
+        },
         "diagnostics": {
             "steps_captured": int(steps_captured),
             "filtered_excluded_count": int(filtered_excluded_count),
@@ -1461,6 +1564,7 @@ def distill_trace_events(
             "raw_bytes_staged": int(raw_bytes_staged),
             "wall_clock_seconds": round(float(wall_clock_seconds), 4),
             "cuda_graph_hotspots": hotspots,
+            "has_synthetic_shapes": used_synthetic_shapes,
             "truncated": False,
         },
     }

@@ -9,6 +9,7 @@ import (
 
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	resourcehelper "k8s.io/component-helpers/resource"
@@ -25,6 +26,7 @@ import (
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/json"
 	"gpustack.ai/gpustack/pkg/utils/strconvx"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 )
 
 // modelDeploymentReplacementSlotsAnnotation carries each role's active replacement slot.
@@ -82,6 +84,47 @@ type modelDeploymentReplacementSlot struct {
 	// DispatchManifestDigest is the expected SHA-256 digest of dispatch-manifest.json on sentinel
 	// /gpustack/v1/runtime_config when rolling onto a forged or hub-imported kernel bundle.
 	DispatchManifestDigest string `json:"dispatchManifestDigest,omitempty"`
+
+	// CanaryHold binds bounded Goodput and worker-rank kernel dispatch-hit observation to the first
+	// replacement slot of an SLO-gated kernel rollout before any second replacement slot may start.
+	CanaryHold *modelDeploymentCanaryHold `json:"canaryHold,omitempty"`
+}
+
+const (
+	modelDeploymentCanaryVerdictPass               = "Pass"
+	modelDeploymentCanaryVerdictFail               = "Fail"
+	modelDeploymentCanaryVerdictInconclusiveRevert = "InconclusiveRevert"
+)
+
+type modelDeploymentCanaryBaselineSnapshot struct {
+	GoodputRequestsPerSecond         float64  `json:"goodputRequestsPerSecond,omitempty"`
+	GoodputGenerationTokensPerSecond float64  `json:"goodputGenerationTokensPerSecond,omitempty"`
+	OfferedRequestsPerSecond         float64  `json:"offeredRequestsPerSecond,omitempty"`
+	SampleCount                      int64    `json:"sampleCount,omitempty"`
+	ISLP50                           *float64 `json:"islP50,omitempty"`
+	ISLP95                           *float64 `json:"islP95,omitempty"`
+	OSLP50                           *float64 `json:"oslP50,omitempty"`
+	OSLP95                           *float64 `json:"oslP95,omitempty"`
+}
+
+type modelDeploymentCanaryHold struct {
+	CanaryPodUIDs          []types.UID                                   `json:"canaryPodUIDs,omitempty"`
+	ArtifactName           string                                        `json:"artifactName,omitempty"`
+	ArtifactDigest         string                                        `json:"artifactDigest,omitempty"`
+	DispatchManifestDigest string                                        `json:"dispatchManifestDigest,omitempty"`
+	TargetKernelKeys       []string                                      `json:"targetKernelKeys,omitempty"`
+	Role                   string                                        `json:"role,omitempty"`
+	BindingTerm            int64                                         `json:"bindingTerm,omitempty"`
+	InitialReplicas        int32                                         `json:"initialReplicas,omitempty"`
+	BaselineSnapshot       *modelDeploymentCanaryBaselineSnapshot        `json:"baselineSnapshot,omitempty"`
+	BaselineDispatch       map[string]runtimecontrol.KernelDispatchStats `json:"baselineDispatch,omitempty"`
+	BaselineWorkerBoots    map[string]string                             `json:"baselineWorkerBoots,omitempty"`
+	WindowStartedAt        *meta.Time                                    `json:"windowStartedAt,omitempty"`
+	HoldDeadline           *meta.Time                                    `json:"holdDeadline,omitempty"`
+	InconclusiveWindows    int32                                         `json:"inconclusiveWindows,omitempty"`
+	Verdict                string                                        `json:"verdict,omitempty"`
+	Reason                 string                                        `json:"reason,omitempty"`
+	Message                string                                        `json:"message,omitempty"`
 }
 
 // modelDeploymentReplacementSlots is every role's slot, keyed by role name.
@@ -1251,6 +1294,7 @@ func (r *ModelDeploymentReconciler) resolveReplacementSlot(
 				MemberHashes:           replacementRenderHashes(want),
 				RequireReadiness:       slot.RequireReadiness,
 				DispatchManifestDigest: slot.DispatchManifestDigest,
+				CanaryHold:             slot.CanaryHold,
 			}
 			if err = r.advanceReplacementSlot(ctx, md, progress.slot); err != nil {
 				return progress, err
@@ -1263,6 +1307,9 @@ func (r *ModelDeploymentReconciler) resolveReplacementSlot(
 	admitted, reason, err := r.replacementAdmitted(ctx, md, slot, want)
 	if err != nil {
 		return progress, err
+	}
+	if updatedSlot, present := modelDeploymentReplacementSlotsOf(md).slotFor(slot.Role); present {
+		progress.slot = updatedSlot
 	}
 	if admitted {
 		progress.cleared = true

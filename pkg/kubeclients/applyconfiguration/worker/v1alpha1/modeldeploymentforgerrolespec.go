@@ -18,6 +18,10 @@ type ModelDeploymentForgerRoleSpecApplyConfiguration struct {
 	// forge-verifier requires over the reference implementation before admitting a kernel.
 	//
 	MinSpeedupRatio *string `json:"minSpeedupRatio,omitempty"`
+	// SLO optionally declares role-level service-level objective targets for kernel forging and
+	// canary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.
+	//
+	SLO *ModelDeploymentForgerRoleSLOSpecApplyConfiguration `json:"slo,omitempty"`
 }
 
 // ModelDeploymentForgerRoleSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleSpec type for use with
@@ -47,5 +51,13 @@ func (b *ModelDeploymentForgerRoleSpecApplyConfiguration) WithMaxKernelsPerGener
 // If called multiple times, the MinSpeedupRatio field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleSpecApplyConfiguration) WithMinSpeedupRatio(value string) *ModelDeploymentForgerRoleSpecApplyConfiguration {
 	b.MinSpeedupRatio = &value
+	return b
+}
+
+// WithSLO sets the SLO field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SLO field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleSpecApplyConfiguration) WithSLO(value *ModelDeploymentForgerRoleSLOSpecApplyConfiguration) *ModelDeploymentForgerRoleSpecApplyConfiguration {
+	b.SLO = value
 	return b
 }

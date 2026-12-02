@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1188,4 +1189,494 @@ func TestModelDeploymentKernel_ImageCanaryKernelLoadErrorHoldsSlot(t *testing.T)
 	nextSlot, nextHeld := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
 	require.True(t, nextHeld)
 	assert.Equal(t, 0, nextSlot.Ordinal, "once image canary confirms loaded_kernel_keys without error, ordinal 0 rolls next")
+}
+
+func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t *testing.T) {
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+
+	setupTwoSlotRollout := func(
+		t *testing.T,
+		maxIncWindows int32,
+		provideState func(pod *core.Pod, now time.Time) *ModelDeploymentKernelRuntimeState,
+	) (
+		ctrlcli.Client,
+		*ModelDeploymentReconciler,
+		*ModelDeploymentForgerReconciler,
+		*time.Time,
+		ctrl.Request,
+		ctrl.Request,
+		types.UID,
+		string,
+	) {
+		t.Helper()
+		clockNow := time.Date(2026, 12, 3, 3, 0, 0, 0, time.UTC)
+
+		mka := newNodeStoreKernelArtifact("qwen-decode-forger-decode-gen-1", "team-a", "a", "b", func(a *workercore.ModelKernelArtifact) {
+			a.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{
+				Name: "qwen-decode-forger",
+				UID:  "mdf-uid-1",
+			}
+			a.Spec.Compatibility.KernelKeys = []string{targetKey}
+		})
+		store := &workercore.NodeModelStore{
+			ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+			Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+			Status: workercore.NodeModelStoreStatus{
+				Models: []workercore.NodeModelStoreModel{{
+					Digest: mka.Status.Resolved.ManifestDigest,
+					State:  workercore.NodeModelStoreModelStateReady,
+					Source: workercore.NodeModelStoreModelSourceForge,
+				}},
+			},
+		}
+
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:  "team-a",
+				Name:       "qwen-decode-forger",
+				UID:        "mdf-uid-1",
+				Generation: 1,
+				Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles: []workercore.ModelDeploymentForgerRoleSpec{{
+					Name:                    "decode",
+					MaxKernelsPerGeneration: 4,
+					MinSpeedupRatio:         "1.05",
+				}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					MaxRetainedGenerations: 2,
+					FailureTimeoutSeconds:  600,
+					SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+						Enabled:                     true,
+						ObservationWindowSeconds:    60,
+						MinSamples:                  30,
+						MaxGoodputRegressionPercent: ptr.To(resource.MustParse("2")),
+						RequireKernelDispatchHits:   ptr.To(true),
+						MaxInconclusiveWindows:      maxIncWindows,
+					},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				ObservedGeneration: 1,
+				Binding: &workercore.ModelDeploymentForgerBindingStatus{
+					TargetUID:  "md-qwen-uid",
+					TargetName: "qwen",
+					Term:       1,
+				},
+				Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+					Name:                 "decode",
+					Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+					ActiveGeneration:     1,
+					ActiveKernelArtifact: mka.Name,
+				}},
+			},
+		}
+
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name,
+			ForgerUID:  string(mdf.UID),
+			Term:       1,
+		})
+		require.NoError(t, err)
+
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.Spec.Roles[0].Replicas = 2
+			d.Annotations = map[string]string{
+				workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON),
+			}
+		})
+		nd := newForgerTestNode("node-0")
+
+		cli := newForgerTestFakeClient(md, mka, mdf, store, nd)
+		mdRec := &ModelDeploymentReconciler{
+			Client:    cli,
+			APIReader: cli,
+			Recorder:  ctrlrecord.NewFakeRecorder(64),
+			clock:     func() time.Time { return clockNow },
+			runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 1}, nil
+			},
+			KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, p *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+				return provideState(p, clockNow), nil
+			},
+		}
+		forgerRec := &ModelDeploymentForgerReconciler{
+			Client:    cli,
+			APIReader: cli,
+			Recorder:  ctrlrecord.NewFakeRecorder(64),
+			Now:       func() time.Time { return clockNow },
+			ResolveSentinelTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 1}, nil
+			},
+		}
+
+		mdReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(md)}
+		mdfReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+		// Bring up both stock replicas (ordinal 0 and ordinal 1).
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var initialPods core.PodList
+		require.NoError(t, cli.List(context.Background(), &initialPods, ctrlcli.InNamespace(md.Namespace)))
+		require.Len(t, initialPods.Items, 2)
+
+		var stockOrd0UID types.UID
+		for i := range initialPods.Items {
+			pod := initialPods.Items[i].DeepCopy()
+			markKernelTestPodReady(t, cli, pod, "node-0", "127.0.0.1")
+			ord, ok := modelDeploymentPodOrdinal(pod)
+			require.True(t, ok)
+			if ord == 0 {
+				stockOrd0UID = pod.UID
+			}
+			require.NoError(t, cli.Create(context.Background(), admit(composeReplicaGroup(md, "decode", ord, []*core.Pod{pod}))))
+		}
+
+		// Promote MKA onto decode role -> starts replacement slot 1 (ordinal 1).
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		liveMD.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+		liveMD.Generation++
+		require.NoError(t, cli.Update(context.Background(), &liveMD))
+
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var pods core.PodList
+		require.NoError(t, cli.List(context.Background(), &pods, ctrlcli.InNamespace(md.Namespace)))
+		var canaryOrd1 *core.Pod
+		for i := range pods.Items {
+			if ord, _ := modelDeploymentPodOrdinal(&pods.Items[i]); ord == 1 && pods.Items[i].DeletionTimestamp == nil {
+				canaryOrd1 = pods.Items[i].DeepCopy()
+			}
+		}
+		require.NotNil(t, canaryOrd1)
+		markKernelTestPodReady(t, cli, canaryOrd1, "node-0", "127.0.0.1")
+		canaryWL := admit(composeReplicaGroup(&liveMD, "decode", 1, []*core.Pod{canaryOrd1}))
+		canaryWL.UID = types.UID("wl-slo-canary-ord-1")
+		require.NoError(t, cli.Create(context.Background(), canaryWL))
+
+		return cli, mdRec, forgerRec, &clockNow, mdReq, mdfReq, stockOrd0UID, mka.Status.Resolved.DispatchManifestDigest
+	}
+
+	baselineGW := &runtimecontrol.GoodputWindowResponse{
+		BootID:                                "boot-peer-0",
+		WindowSeconds:                         60,
+		TotalCompleted:                        50,
+		NGood:                                 49,
+		ArrivalRequestsPerSecond:              1.0,
+		GoodputRequestsPerSecond:              0.80,
+		GoodputRequestsPerSecondCILow:         0.78,
+		GoodputGenerationTokensPerSecond:      80.0,
+		GoodputGenerationTokensPerSecondCILow: 78.0,
+		ErrorRate:                             0.0,
+		ErrorCIHigh:                           0.01,
+		ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+		OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 100, P95: 150},
+	}
+
+	t.Run("Pass holds slot 1 during observation window then advances slot 2 to convergence", func(t *testing.T) {
+		var canaryPhase atomic.Int32 // 0 = t0 baseline capture, 1 = window completed with positive graph replay hits
+		var dispatchDigest string
+
+		cli, mdRec, _, clockNow, mdReq, _, stockOrd0UID, wantDigest := setupTwoSlotRollout(
+			t, 3,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				ord, _ := modelDeploymentPodOrdinal(p)
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				stats := runtimecontrol.KernelDispatchStats{GraphCaptures: 2}
+				if canaryPhase.Load() >= 1 {
+					stats.ApplicableInvocations = 64
+					stats.GraphBoundReplays = 64
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 fmt.Sprintf("boot-canary-%d", ord),
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           fmt.Sprintf("worker-boot-%d", ord),
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:                                fmt.Sprintf("boot-canary-%d", ord),
+						WindowSeconds:                         60,
+						TotalCompleted:                        52,
+						NGood:                                 51,
+						ArrivalRequestsPerSecond:              1.02,
+						GoodputRequestsPerSecond:              0.86,
+						GoodputRequestsPerSecondCILow:         0.82,
+						GoodputGenerationTokensPerSecond:      88.0,
+						GoodputGenerationTokensPerSecondCILow: 83.0,
+						ErrorRate:                             0.0,
+						ErrorCIHigh:                           0.008,
+						ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 260, P95: 520},
+						OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 102, P95: 152},
+					},
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		// Reconcile at t=0: initializes CanaryHold on slot 1 (ordinal 1); slot 2 (ordinal 0) MUST NOT start!
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held, "slot 1 must hold while CanaryHold observes Goodput")
+		assert.Equal(t, 1, slot.Ordinal)
+		require.NotNil(t, slot.CanaryHold)
+		assert.Empty(t, slot.CanaryHold.Verdict)
+
+		// Advance 30s (< 60s window): slot 1 STILL holds, stock ordinal 0 untouched!
+		*clockNow = clockNow.Add(30 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var pods core.PodList
+		require.NoError(t, cli.List(context.Background(), &pods, ctrlcli.InNamespace(liveMD.Namespace)))
+		require.True(t, slices.ContainsFunc(pods.Items, func(p core.Pod) bool {
+			return p.UID == stockOrd0UID && p.DeletionTimestamp == nil
+		}), "slot 2 (ordinal 0) must not advance while slot 1 is inside its canary observation window")
+
+		// Advance past 60s window with positive graph_bound_replays delta & passing Goodput CI:
+		// slot 1 settles Pass, clears, and immediately starts replacement slot 2 (ordinal 0)!
+		canaryPhase.Store(1)
+		*clockNow = clockNow.Add(35 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot2, held2 := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held2, "after slot 1 passes, replacement slot 2 (ordinal 0) must start")
+		assert.Equal(t, 0, slot2.Ordinal)
+	})
+
+	t.Run("Fail on KernelNotDispatched holds slot 1 and rolls back with MKA quarantine before slot 2 starts", func(t *testing.T) {
+		var canaryPhase atomic.Int32
+		var dispatchDigest string
+
+		cli, mdRec, forgerRec, clockNow, mdReq, mdfReq, _, wantDigest := setupTwoSlotRollout(
+			t, 3,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				stats := runtimecontrol.KernelDispatchStats{GraphCaptures: 1}
+				if canaryPhase.Load() >= 1 {
+					// Applicable invocations occurred via torch.compile bypass with 0 forged hits!
+					stats.ApplicableInvocations = 40
+					stats.CompileBypasses = 40
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-1",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "worker-boot-1",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+					}},
+					GoodputWindow: baselineGW,
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		canaryPhase.Store(1)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held, "failed canary must hold slot 1 so slot 2 never starts")
+		assert.Equal(t, 1, slot.Ordinal)
+		require.NotNil(t, slot.CanaryHold)
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, slot.CanaryHold.Verdict)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonKernelNotDispatched, slot.CanaryHold.Reason)
+
+		// Forger reconciles Promoting -> rolls back KernelArtifactRef and quarantines MKA!
+		_, err = forgerRec.Reconcile(context.Background(), mdfReq)
+		require.NoError(t, err)
+
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		assert.Nil(t, liveMD.Spec.Roles[0].KernelArtifactRef, "forger must revert kernelArtifactRef on KernelNotDispatched")
+
+		var mka workercore.ModelKernelArtifact
+		require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "qwen-decode-forger-decode-gen-1"}, &mka))
+		assert.True(t, mka.Status.Quarantined)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonKernelNotDispatched, mka.Status.QuarantineReason)
+	})
+
+	t.Run("Fail on CanarySLORegression rolls back slot 1 and quarantines MKA", func(t *testing.T) {
+		var canaryPhase atomic.Int32
+		var dispatchDigest string
+
+		cli, mdRec, forgerRec, clockNow, mdReq, mdfReq, _, wantDigest := setupTwoSlotRollout(
+			t, 3,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				stats := runtimecontrol.KernelDispatchStats{}
+				if canaryPhase.Load() >= 1 {
+					stats.ApplicableInvocations = 50
+					stats.EagerHits = 50
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-1",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "worker-boot-1",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:                                "boot-canary-1",
+						WindowSeconds:                         60,
+						TotalCompleted:                        50,
+						NGood:                                 30,
+						ArrivalRequestsPerSecond:              1.0,
+						GoodputRequestsPerSecond:              0.50,
+						GoodputRequestsPerSecondCILow:         0.44, // < 0.80 * 0.98 = 0.784 -> regression!
+						GoodputGenerationTokensPerSecond:      50.0,
+						GoodputGenerationTokensPerSecondCILow: 44.0,
+						ErrorRate:                             0.0,
+						ErrorCIHigh:                           0.01,
+						ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+						OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 100, P95: 150},
+					},
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		canaryPhase.Store(1)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		_, err = forgerRec.Reconcile(context.Background(), mdfReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		assert.Nil(t, liveMD.Spec.Roles[0].KernelArtifactRef)
+
+		var mka workercore.ModelKernelArtifact
+		require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "qwen-decode-forger-decode-gen-1"}, &mka))
+		assert.True(t, mka.Status.Quarantined)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonCanarySLORegression, mka.Status.QuarantineReason)
+	})
+
+	t.Run("InconclusiveRevert reverts slot 1 without quarantining MKA after maxInconclusiveWindows", func(t *testing.T) {
+		var workerEpoch atomic.Int32
+		var dispatchDigest string
+
+		cli, mdRec, forgerRec, clockNow, mdReq, mdfReq, _, wantDigest := setupTwoSlotRollout(
+			t, 2,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-1",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           fmt.Sprintf("worker-boot-epoch-%d", workerEpoch.Load()),
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:         "boot-canary-1",
+						WindowSeconds:  60,
+						TotalCompleted: 5, // < minSamples (30) and worker restart
+					},
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		// Window 1: worker_boot_id changed mid-window -> Inconclusive (1/2)
+		workerEpoch.Store(1)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		// Window 2: < minSamples -> InconclusiveRevert (2/2)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held)
+		require.NotNil(t, slot.CanaryHold)
+		assert.Equal(t, modelDeploymentCanaryVerdictInconclusiveRevert, slot.CanaryHold.Verdict)
+
+		// Forger reverts without quarantining MKA!
+		_, err = forgerRec.Reconcile(context.Background(), mdfReq)
+		require.NoError(t, err)
+
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		assert.Nil(t, liveMD.Spec.Roles[0].KernelArtifactRef)
+
+		var mka workercore.ModelKernelArtifact
+		require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "qwen-decode-forger-decode-gen-1"}, &mka))
+		assert.False(t, mka.Status.Quarantined, "InconclusiveRevert must NEVER quarantine ModelKernelArtifact")
+	})
 }

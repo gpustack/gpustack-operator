@@ -643,3 +643,99 @@ func TestClient_AdditiveKernelLoaderFields(t *testing.T) {
 	require.Equal(t, dispatchDigest, rcResp.Ranks[0].DispatchManifestDigest)
 	require.Equal(t, "unsupported_kernel_artifact", rcResp.Ranks[0].KernelLoadError)
 }
+
+func TestClient_GoodputWindowAndWorkerRankDispatchStats(t *testing.T) {
+	t.Parallel()
+
+	const (
+		kernelKey      = "vllm/0.8.5/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+		dispatchDigest = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == PathGoodputWindow:
+			require.Equal(t, "60", r.URL.Query().Get("window_seconds"))
+			require.Equal(t, "250", r.URL.Query().Get("ttft_target_milliseconds"))
+			require.Equal(t, "25", r.URL.Query().Get("itl_target_milliseconds"))
+			require.Equal(t, "0.95", r.URL.Query().Get("latency_quantile"))
+			_ = json.NewEncoder(w).Encode(GoodputWindowResponse{
+				BootID:                                "boot-gw-1",
+				WindowSeconds:                         60,
+				NGood:                                 48,
+				SumGoodGenerationTokens:               2400,
+				TotalCompleted:                        50,
+				ErrorOrTimeoutCount:                   1,
+				GoodputRequestsPerSecond:              0.8,
+				GoodputRequestsPerSecondCILow:         0.6,
+				GoodputGenerationTokensPerSecond:      40.0,
+				GoodputGenerationTokensPerSecondCILow: 32.5,
+				TTFTMilliseconds:                      180.0,
+				TTFTMillisecondsCIHigh:                210.0,
+				ITLMilliseconds:                       18.0,
+				ITLMillisecondsCIHigh:                 21.0,
+				ErrorRate:                             0.02,
+				ErrorCIHigh:                           0.08,
+				ISLQuantiles:                          QuantilesSummary{P50: 128, P90: 256, P95: 512, P99: 1024},
+				OSLQuantiles:                          QuantilesSummary{P50: 32, P90: 64, P95: 96, P99: 128},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == PathRuntimeConfig:
+			_ = json.NewEncoder(w).Encode(RuntimeConfigState{
+				Engine:                 "vllm",
+				BootID:                 "boot-gw-1",
+				MembershipEpoch:        1,
+				Ready:                  true,
+				LoadedKernelKeys:       []string{kernelKey},
+				DispatchManifestDigest: dispatchDigest,
+				KernelDispatchStats: map[string]KernelDispatchStats{
+					kernelKey: {
+						ApplicableInvocations: 120,
+						EagerHits:             10,
+						CompiledHits:          20,
+						GraphCaptures:         2,
+						GraphBoundReplays:     90,
+					},
+				},
+				WorkerRanks: []WorkerRankKernelState{
+					{
+						WorkerBootID:           "worker-r0",
+						Rank:                   0,
+						LoadedKernelKeys:       []string{kernelKey},
+						DispatchManifestDigest: dispatchDigest,
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	target := targetFromServer(t, srv)
+	ctx := context.Background()
+
+	ttft := 250.0
+	itl := 25.0
+	q := 0.95
+	gw, err := client.GetGoodputWindow(ctx, target, GoodputWindowQuery{
+		WindowSeconds:          60,
+		TTFTTargetMilliseconds: &ttft,
+		ITLTargetMilliseconds:  &itl,
+		LatencyQuantile:        &q,
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(48), gw.NGood)
+	require.Equal(t, int64(2400), gw.SumGoodGenerationTokens)
+	require.InDelta(t, 40.0, gw.GoodputGenerationTokensPerSecond, 1e-6)
+	require.Equal(t, 512.0, gw.ISLQuantiles.P95)
+
+	rc, err := client.GetRuntimeConfig(ctx, target)
+	require.NoError(t, err)
+	stats := rc.KernelDispatchStats[kernelKey]
+	require.Equal(t, int64(120), stats.ApplicableInvocations)
+	require.Equal(t, int64(120), stats.ForgedExecutions())
+	require.Len(t, rc.WorkerRanks, 1)
+	require.Equal(t, "worker-r0", rc.WorkerRanks[0].WorkerBootID)
+}

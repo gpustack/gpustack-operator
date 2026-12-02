@@ -46,6 +46,7 @@ _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
         "sglang.srt.layers.layernorm",
         "sglang.srt.layers.rotary_embedding",
         "sglang.srt.layers.rotary_embedding.base",
+        "torch.cuda.graphs",
         "uvicorn.config",
     }
 )
@@ -138,6 +139,10 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
         )
 
         patch_sglang_rotary_embedding_module(module)
+    elif fullname == "torch.cuda.graphs":
+        from gpustack_engine_sentinel.kernel_loader import patch_torch_cuda_graph
+
+        patch_torch_cuda_graph(sys.modules.get("torch"))
     elif fullname == "uvicorn.config":
         from gpustack_engine_sentinel.uvicorn_hook import patch_uvicorn_config_module
 

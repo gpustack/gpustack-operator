@@ -103,6 +103,13 @@ func (r *ModelDeploymentForgerReconciler) releaseOwnedBinding(
 		delete(fresh.Annotations, workercore.ModelDeploymentForgerBindingAnnotationKey)
 		changed = true
 	}
+	if rawWin := fresh.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey]; rawWin != "" {
+		win, winOK := readForgerWindow(fresh)
+		if !winOK || win.OwnerUID == string(mdf.UID) || !r.now().Before(win.ExpiresAt.Time) {
+			delete(fresh.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
+			changed = true
+		}
+	}
 	if !mdf.DeletionTimestamp.IsZero() {
 		if decision, hasDec, decErr := readForgerDecision(fresh); decErr == nil && hasDec {
 			owned, _, _ := parseForgerDecisionID(decision.DecisionID, string(mdf.UID))

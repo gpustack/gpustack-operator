@@ -34,6 +34,50 @@ func readScalerBinding(md *workercore.ModelDeployment) (workercore.ModelDeployme
 	return binding, true, nil
 }
 
+func readForgerWindow(md *workercore.ModelDeployment) (*workercore.ModelDeploymentForgerWindow, bool) {
+	if md == nil {
+		return nil, false
+	}
+	raw := md.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey]
+	if raw == "" {
+		return nil, false
+	}
+	var window workercore.ModelDeploymentForgerWindow
+	if err := json.Unmarshal([]byte(raw), &window); err != nil {
+		return nil, false
+	}
+	if window.Role == "" || window.ExpiresAt.IsZero() {
+		return nil, false
+	}
+	return &window, true
+}
+
+func forgerWindowHoldsScaleDown(md *workercore.ModelDeployment, roleName string, now time.Time) bool {
+	window, ok := readForgerWindow(md)
+	if !ok {
+		return false
+	}
+	if !now.Before(window.ExpiresAt.Time) {
+		return false
+	}
+	return window.Role == roleName
+}
+
+func forgerWindowExpired(md *workercore.ModelDeployment, now time.Time) bool {
+	if md == nil {
+		return false
+	}
+	raw := md.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey]
+	if raw == "" {
+		return false
+	}
+	window, ok := readForgerWindow(md)
+	if !ok {
+		return true
+	}
+	return !now.Before(window.ExpiresAt.Time)
+}
+
 func (r *ModelDeploymentScalerReconciler) releaseOwnedBinding(
 	ctx context.Context, scaler *workercore.ModelDeploymentScaler, md *workercore.ModelDeployment,
 ) error {
@@ -129,6 +173,9 @@ func (r *ModelDeploymentScalerReconciler) writeVector(
 	}
 	if md.Annotations == nil {
 		md.Annotations = make(map[string]string)
+	}
+	if forgerWindowExpired(md, now) {
+		delete(md.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
 	}
 	md.Annotations[workercore.ModelDeploymentScalerDecisionAnnotationKey] = string(decision)
 	if err := r.Client.Update(ctx, md); err != nil {

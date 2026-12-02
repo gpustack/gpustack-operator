@@ -3,13 +3,19 @@ package worker
 import (
 	"context"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
@@ -131,27 +137,65 @@ func applyModelDeploymentKernelArtifactToContainer(
 // ModelDeploymentKernelRuntimeRankState captures per-rank kernel loader fields from sentinel
 // /gpustack/v1/runtime_config.
 type ModelDeploymentKernelRuntimeRankState struct {
-	RankID                 int      `json:"rank_id"`
-	DispatchManifestDigest string   `json:"dispatch_manifest_digest,omitempty"`
-	LoadedKernelKeys       []string `json:"loaded_kernel_keys,omitempty"`
-	KernelLoadError        string   `json:"kernel_load_error,omitempty"`
+	RankID                 int                                           `json:"rank_id"`
+	DispatchManifestDigest string                                        `json:"dispatch_manifest_digest,omitempty"`
+	LoadedKernelKeys       []string                                      `json:"loaded_kernel_keys,omitempty"`
+	KernelLoadError        string                                        `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats    map[string]runtimecontrol.KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks            []runtimecontrol.WorkerRankKernelState        `json:"worker_ranks,omitempty"`
 }
 
 // ModelDeploymentKernelRuntimeState captures sentinel /gpustack/v1/runtime_config kernel loader
 // state on a serving Pod.
 type ModelDeploymentKernelRuntimeState struct {
-	BootID                 string                                  `json:"boot_id,omitempty"`
-	Ready                  bool                                    `json:"ready,omitempty"`
-	Paused                 bool                                    `json:"paused,omitempty"`
-	DispatchManifestDigest string                                  `json:"dispatch_manifest_digest,omitempty"`
-	LoadedKernelKeys       []string                                `json:"loaded_kernel_keys,omitempty"`
-	KernelLoadError        string                                  `json:"kernel_load_error,omitempty"`
-	Ranks                  []ModelDeploymentKernelRuntimeRankState `json:"ranks,omitempty"`
+	BootID                 string                                        `json:"boot_id,omitempty"`
+	Ready                  bool                                          `json:"ready,omitempty"`
+	Paused                 bool                                          `json:"paused,omitempty"`
+	DispatchManifestDigest string                                        `json:"dispatch_manifest_digest,omitempty"`
+	LoadedKernelKeys       []string                                      `json:"loaded_kernel_keys,omitempty"`
+	KernelLoadError        string                                        `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats    map[string]runtimecontrol.KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks            []runtimecontrol.WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+	Ranks                  []ModelDeploymentKernelRuntimeRankState       `json:"ranks,omitempty"`
+	GoodputWindow          *runtimecontrol.GoodputWindowResponse         `json:"goodput_window,omitempty"`
 }
 
 func (s *ModelDeploymentKernelRuntimeState) normalize() {
 	if s == nil {
 		return
+	}
+	if len(s.WorkerRanks) == 0 && len(s.Ranks) > 0 {
+		seenBoot := map[string]int{}
+		for i := range s.Ranks {
+			for _, wr := range s.Ranks[i].WorkerRanks {
+				bid := strings.TrimSpace(wr.WorkerBootID)
+				if bid == "" {
+					s.WorkerRanks = append(s.WorkerRanks, wr)
+					continue
+				}
+				if idx, exists := seenBoot[bid]; exists {
+					s.WorkerRanks[idx] = mergeWorkerRankKernelStates(s.WorkerRanks[idx], wr)
+				} else {
+					seenBoot[bid] = len(s.WorkerRanks)
+					s.WorkerRanks = append(s.WorkerRanks, wr)
+				}
+			}
+		}
+	}
+	if len(s.KernelDispatchStats) == 0 {
+		if len(s.WorkerRanks) > 0 {
+			s.KernelDispatchStats = sumWorkerRankDispatchStats(s.WorkerRanks)
+		} else if len(s.Ranks) > 0 {
+			agg := map[string]runtimecontrol.KernelDispatchStats{}
+			for i := range s.Ranks {
+				for key, st := range s.Ranks[i].KernelDispatchStats {
+					agg[key] = addKernelDispatchStats(agg[key], st)
+				}
+			}
+			if len(agg) > 0 {
+				s.KernelDispatchStats = agg
+			}
+		}
 	}
 	if s.DispatchManifestDigest != "" || len(s.LoadedKernelKeys) > 0 || s.KernelLoadError != "" {
 		return
@@ -789,6 +833,8 @@ func kernelRuntimeStateFromRuntimeConfig(rc *runtimecontrol.RuntimeConfigState) 
 		DispatchManifestDigest: rc.DispatchManifestDigest,
 		LoadedKernelKeys:       slices.Clone(rc.LoadedKernelKeys),
 		KernelLoadError:        rc.KernelLoadError,
+		KernelDispatchStats:    maps.Clone(rc.KernelDispatchStats),
+		WorkerRanks:            cloneWorkerRankStates(rc.WorkerRanks),
 	}
 	if len(rc.Ranks) > 0 {
 		st.Ranks = make([]ModelDeploymentKernelRuntimeRankState, len(rc.Ranks))
@@ -799,6 +845,8 @@ func kernelRuntimeStateFromRuntimeConfig(rc *runtimecontrol.RuntimeConfigState) 
 				DispatchManifestDigest: rk.DispatchManifestDigest,
 				LoadedKernelKeys:       slices.Clone(rk.LoadedKernelKeys),
 				KernelLoadError:        rk.KernelLoadError,
+				KernelDispatchStats:    maps.Clone(rk.KernelDispatchStats),
+				WorkerRanks:            cloneWorkerRankStates(rk.WorkerRanks),
 			}
 		}
 	}
@@ -969,7 +1017,9 @@ func (r *ModelDeploymentReconciler) verifyCanaryReplacementKernels(
 		return ""
 	}
 
-	for _, member := range answeringMembersOfStanding(md, role, standing) {
+	answering := answeringMembersOfStanding(md, role, standing)
+	answeringStates := make([]*ModelDeploymentKernelRuntimeState, 0, len(answering))
+	for _, member := range answering {
 		state, err := r.readPodKernelRuntimeState(ctx, md, role, member)
 		if err != nil {
 			return fmt.Sprintf("canary member %s sentinel runtime_config is not readable yet: %v", member.Name, err)
@@ -989,8 +1039,717 @@ func (r *ModelDeploymentReconciler) verifyCanaryReplacementKernels(
 		if len(state.LoadedKernelKeys) == 0 {
 			return fmt.Sprintf("canary member %s has not confirmed loaded_kernel_keys yet", member.Name)
 		}
+		answeringStates = append(answeringStates, state)
 	}
 
+	return r.evaluateReplacementSlotCanarySLOGate(ctx, md, role, slot, standing, answering, answeringStates)
+}
+
+const (
+	defaultSLOGateObservationWindowSeconds int32 = 60
+	defaultSLOGateMinSamples               int32 = 30
+	defaultSLOGateMaxInconclusiveWindows   int32 = 3
+	defaultSLOGateMaxRegressionPercent           = 2.0
+	canaryCohortMaxArrivalDrift                  = 0.30
+	canaryCohortMaxLengthDrift                   = 0.25
+)
+
+func cloneWorkerRankStates(in []runtimecontrol.WorkerRankKernelState) []runtimecontrol.WorkerRankKernelState {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]runtimecontrol.WorkerRankKernelState, len(in))
+	for i := range in {
+		out[i] = runtimecontrol.WorkerRankKernelState{
+			WorkerBootID:           in[i].WorkerBootID,
+			Rank:                   in[i].Rank,
+			DispatchManifestDigest: in[i].DispatchManifestDigest,
+			LoadedKernelKeys:       slices.Clone(in[i].LoadedKernelKeys),
+			KernelDispatchStats:    maps.Clone(in[i].KernelDispatchStats),
+		}
+	}
+	return out
+}
+
+func maxKernelDispatchStats(a, b runtimecontrol.KernelDispatchStats) runtimecontrol.KernelDispatchStats {
+	return runtimecontrol.KernelDispatchStats{
+		ApplicableInvocations: max(a.ApplicableInvocations, b.ApplicableInvocations),
+		EagerHits:             max(a.EagerHits, b.EagerHits),
+		CompiledHits:          max(a.CompiledHits, b.CompiledHits),
+		GraphCaptures:         max(a.GraphCaptures, b.GraphCaptures),
+		GraphBoundReplays:     max(a.GraphBoundReplays, b.GraphBoundReplays),
+		CompileBypasses:       max(a.CompileBypasses, b.CompileBypasses),
+		ShapeMismatches:       max(a.ShapeMismatches, b.ShapeMismatches),
+		RuntimeFallbacks:      max(a.RuntimeFallbacks, b.RuntimeFallbacks),
+	}
+}
+
+func addKernelDispatchStats(a, b runtimecontrol.KernelDispatchStats) runtimecontrol.KernelDispatchStats {
+	return runtimecontrol.KernelDispatchStats{
+		ApplicableInvocations: a.ApplicableInvocations + b.ApplicableInvocations,
+		EagerHits:             a.EagerHits + b.EagerHits,
+		CompiledHits:          a.CompiledHits + b.CompiledHits,
+		GraphCaptures:         a.GraphCaptures + b.GraphCaptures,
+		GraphBoundReplays:     a.GraphBoundReplays + b.GraphBoundReplays,
+		CompileBypasses:       a.CompileBypasses + b.CompileBypasses,
+		ShapeMismatches:       a.ShapeMismatches + b.ShapeMismatches,
+		RuntimeFallbacks:      a.RuntimeFallbacks + b.RuntimeFallbacks,
+	}
+}
+
+func mergeWorkerRankKernelStates(a, b runtimecontrol.WorkerRankKernelState) runtimecontrol.WorkerRankKernelState {
+	out := cloneWorkerRankStates([]runtimecontrol.WorkerRankKernelState{a})[0]
+	if out.DispatchManifestDigest == "" {
+		out.DispatchManifestDigest = b.DispatchManifestDigest
+	}
+	for _, k := range b.LoadedKernelKeys {
+		if !slices.Contains(out.LoadedKernelKeys, k) {
+			out.LoadedKernelKeys = append(out.LoadedKernelKeys, k)
+		}
+	}
+	if len(b.KernelDispatchStats) > 0 {
+		if out.KernelDispatchStats == nil {
+			out.KernelDispatchStats = make(map[string]runtimecontrol.KernelDispatchStats, len(b.KernelDispatchStats))
+		}
+		for key, st := range b.KernelDispatchStats {
+			out.KernelDispatchStats[key] = maxKernelDispatchStats(out.KernelDispatchStats[key], st)
+		}
+	}
+	return out
+}
+
+func sumWorkerRankDispatchStats(ranks []runtimecontrol.WorkerRankKernelState) map[string]runtimecontrol.KernelDispatchStats {
+	if len(ranks) == 0 {
+		return nil
+	}
+	out := map[string]runtimecontrol.KernelDispatchStats{}
+	for i := range ranks {
+		for key, st := range ranks[i].KernelDispatchStats {
+			out[key] = addKernelDispatchStats(out[key], st)
+		}
+	}
+	return out
+}
+
+func (r *ModelDeploymentReconciler) deploymentClockNow() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
+}
+
+func (r *ModelDeploymentReconciler) deploymentReader() ctrlcli.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func effectiveSLOGateWindowSeconds(gate *workercore.ModelDeploymentForgerSLOGateSpec) int32 {
+	if gate == nil || gate.ObservationWindowSeconds <= 0 {
+		return defaultSLOGateObservationWindowSeconds
+	}
+	return gate.ObservationWindowSeconds
+}
+
+func effectiveSLOGateMinSamples(gate *workercore.ModelDeploymentForgerSLOGateSpec) int32 {
+	if gate == nil || gate.MinSamples <= 0 {
+		return defaultSLOGateMinSamples
+	}
+	return gate.MinSamples
+}
+
+func effectiveSLOGateMaxInconclusiveWindows(gate *workercore.ModelDeploymentForgerSLOGateSpec) int32 {
+	if gate == nil || gate.MaxInconclusiveWindows <= 0 {
+		return defaultSLOGateMaxInconclusiveWindows
+	}
+	return gate.MaxInconclusiveWindows
+}
+
+func effectiveSLOGateMaxRegressionFraction(gate *workercore.ModelDeploymentForgerSLOGateSpec) float64 {
+	pct := defaultSLOGateMaxRegressionPercent
+	if gate != nil && gate.MaxGoodputRegressionPercent != nil {
+		parsed := gate.MaxGoodputRegressionPercent.AsApproximateFloat64()
+		if !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed >= 0 && parsed <= 100 {
+			pct = parsed
+		}
+	}
+	return pct / 100.0
+}
+
+func effectiveSLOGateRequireDispatchHits(gate *workercore.ModelDeploymentForgerSLOGateSpec) bool {
+	if gate == nil || gate.RequireKernelDispatchHits == nil {
+		return true
+	}
+	return *gate.RequireKernelDispatchHits
+}
+
+func collectAnsweringDispatchAndBoots(
+	answering []*core.Pod, states []*ModelDeploymentKernelRuntimeState,
+) (map[string]runtimecontrol.KernelDispatchStats, map[string]string) {
+	dispatch := map[string]runtimecontrol.KernelDispatchStats{}
+	boots := map[string]string{}
+	for idx, st := range states {
+		if st == nil {
+			continue
+		}
+		podKey := strconv.Itoa(idx)
+		if idx < len(answering) && answering[idx] != nil {
+			podKey = answering[idx].Name
+		}
+		for key, kst := range st.KernelDispatchStats {
+			dispatch[key] = addKernelDispatchStats(dispatch[key], kst)
+		}
+		if len(st.WorkerRanks) > 0 {
+			for _, wr := range st.WorkerRanks {
+				rankKey := fmt.Sprintf("%s/rank-%d", podKey, wr.Rank)
+				boots[rankKey] = strings.TrimSpace(wr.WorkerBootID)
+			}
+		} else if strings.TrimSpace(st.BootID) != "" {
+			boots[podKey] = strings.TrimSpace(st.BootID)
+		}
+	}
+	return dispatch, boots
+}
+
+func workerBootsChanged(baseline, current map[string]string) bool {
+	if len(baseline) == 0 && len(current) == 0 {
+		return false
+	}
+	if len(baseline) != len(current) {
+		return true
+	}
+	for k, v := range baseline {
+		if cur, ok := current[k]; !ok || cur != v || v == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ModelDeploymentReconciler) readPodCanaryGoodputWindow(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	role *workercore.ModelDeploymentRole,
+	pod *core.Pod,
+	cachedState *ModelDeploymentKernelRuntimeState,
+	query runtimecontrol.GoodputWindowQuery,
+) (*runtimecontrol.GoodputWindowResponse, error) {
+	if cachedState != nil && cachedState.GoodputWindow != nil {
+		return cachedState.GoodputWindow, nil
+	}
+	if r.KernelRuntimeReader != nil {
+		target, err := r.resolveRuntimeControlTarget(ctx, md, role, pod)
+		if err != nil {
+			return nil, err
+		}
+		st, readErr := r.KernelRuntimeReader(ctx, md, role, pod, target)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if st != nil && st.GoodputWindow != nil {
+			return st.GoodputWindow, nil
+		}
+		return nil, fmt.Errorf("pod %s returned no goodput_window snapshot", pod.Name)
+	}
+
+	target, err := r.resolveRuntimeControlTarget(ctx, md, role, pod)
+	if err != nil {
+		return nil, err
+	}
+	host := strings.TrimSpace(target.Host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	target.Host = host
+	if target.Host == "" {
+		return nil, fmt.Errorf("pod %s has no IP address for sentinel goodput_window check", pod.Name)
+	}
+	return defaultKernelRuntimeClient.GetGoodputWindow(ctx, target, query)
+}
+
+func baselineSnapshotFromGoodputWindow(gw *runtimecontrol.GoodputWindowResponse) *modelDeploymentCanaryBaselineSnapshot {
+	if gw == nil || gw.TotalCompleted <= 0 {
+		return nil
+	}
+	snap := &modelDeploymentCanaryBaselineSnapshot{
+		GoodputRequestsPerSecond:         gw.GoodputRequestsPerSecond,
+		GoodputGenerationTokensPerSecond: gw.GoodputGenerationTokensPerSecond,
+		OfferedRequestsPerSecond:         gw.ArrivalRequestsPerSecond,
+		SampleCount:                      gw.TotalCompleted,
+	}
+	if gw.ArrivalRequestsPerSecond <= 0 && gw.WindowSeconds > 0 {
+		snap.OfferedRequestsPerSecond = float64(gw.TotalCompleted) / gw.WindowSeconds
+	}
+	if gw.ISLQuantiles.P50 > 0 || gw.ISLQuantiles.P95 > 0 {
+		snap.ISLP50 = ptr.To(gw.ISLQuantiles.P50)
+		snap.ISLP95 = ptr.To(gw.ISLQuantiles.P95)
+	}
+	if gw.OSLQuantiles.P50 > 0 || gw.OSLQuantiles.P95 > 0 {
+		snap.OSLP50 = ptr.To(gw.OSLQuantiles.P50)
+		snap.OSLP95 = ptr.To(gw.OSLQuantiles.P95)
+	}
+	return snap
+}
+
+func baselineSnapshotFromPromotedStatus(
+	base *workercore.ModelDeploymentForgerGoodputBaseline,
+) *modelDeploymentCanaryBaselineSnapshot {
+	if base == nil {
+		return nil
+	}
+	var rps, tps float64
+	if base.GoodputRequestsPerSecond != nil {
+		rps = base.GoodputRequestsPerSecond.AsApproximateFloat64()
+	}
+	if base.GoodputGenerationTokensPerSecond != nil {
+		tps = base.GoodputGenerationTokensPerSecond.AsApproximateFloat64()
+	}
+	if rps <= 0 && tps <= 0 && base.SampleCount <= 0 {
+		return nil
+	}
+	return &modelDeploymentCanaryBaselineSnapshot{
+		GoodputRequestsPerSecond:         max(0.0, rps),
+		GoodputGenerationTokensPerSecond: max(0.0, tps),
+		SampleCount:                      base.SampleCount,
+	}
+}
+
+func canaryCohortComparable(
+	base *modelDeploymentCanaryBaselineSnapshot, gw *runtimecontrol.GoodputWindowResponse,
+) (bool, string) {
+	if base == nil || base.SampleCount <= 0 || gw == nil {
+		return true, ""
+	}
+	offered := gw.ArrivalRequestsPerSecond
+	if offered <= 0 && gw.WindowSeconds > 0 {
+		offered = float64(gw.TotalCompleted) / gw.WindowSeconds
+	}
+	if base.OfferedRequestsPerSecond > 0 && offered > 0 {
+		drift := math.Abs(offered-base.OfferedRequestsPerSecond) / base.OfferedRequestsPerSecond
+		if drift > canaryCohortMaxArrivalDrift {
+			return false, fmt.Sprintf("offered arrival rate %.3f requests/s drifted %.1f%% from baseline %.3f requests/s",
+				offered, drift*100.0, base.OfferedRequestsPerSecond)
+		}
+	}
+	checkLen := func(label string, baseVal *float64, curVal float64) (bool, string) {
+		if baseVal == nil || *baseVal <= 0 || curVal <= 0 {
+			return true, ""
+		}
+		drift := math.Abs(curVal-*baseVal) / (*baseVal)
+		if drift > canaryCohortMaxLengthDrift {
+			return false, fmt.Sprintf("%s %.1f drifted %.1f%% from baseline %.1f", label, curVal, drift*100.0, *baseVal)
+		}
+		return true, ""
+	}
+	if ok, why := checkLen("ISL p50", base.ISLP50, gw.ISLQuantiles.P50); !ok {
+		return false, why
+	}
+	if ok, why := checkLen("ISL p95", base.ISLP95, gw.ISLQuantiles.P95); !ok {
+		return false, why
+	}
+	if ok, why := checkLen("OSL p50", base.OSLP50, gw.OSLQuantiles.P50); !ok {
+		return false, why
+	}
+	if ok, why := checkLen("OSL p95", base.OSLP95, gw.OSLQuantiles.P95); !ok {
+		return false, why
+	}
+	return true, ""
+}
+
+func (r *ModelDeploymentReconciler) sampleCoRunningBaselineSnapshot(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	role *workercore.ModelDeploymentRole,
+	excludeOrdinal int,
+	candidateRender *ModelDeploymentKernelRender,
+	query runtimecontrol.GoodputWindowQuery,
+) *modelDeploymentCanaryBaselineSnapshot {
+	podList := new(core.PodList)
+	if err := r.deploymentReader().List(
+		ctx,
+		podList,
+		ctrlcli.InNamespace(md.Namespace),
+		ctrlcli.MatchingLabels{
+			modelDeploymentLabelKeyName:     modelDeploymentLabelValueName,
+			modelDeploymentLabelKeyInstance: md.Name,
+		},
+	); err != nil {
+		return nil
+	}
+	var peerPods []core.Pod
+	for i := range podList.Items {
+		p := &podList.Items[i]
+		if p.DeletionTimestamp != nil || modelDeploymentPodRole(p) != role.Name || !podIsReady(p) {
+			continue
+		}
+		ord, ok := modelDeploymentPodOrdinal(p)
+		if !ok || ord == excludeOrdinal {
+			continue
+		}
+		if candidateRender != nil && podMountsKernelRender(p, candidateRender) {
+			continue
+		}
+		peerPods = append(peerPods, *p)
+	}
+	if len(peerPods) == 0 {
+		return nil
+	}
+	views := modelDeploymentGroupPodsByReplica(peerPods)
+	for _, v := range views {
+		if !v.Seated || len(v.Members) == 0 {
+			continue
+		}
+		for _, ans := range answeringMembersOfStanding(md, role, v.Members) {
+			gw, err := r.readPodCanaryGoodputWindow(ctx, md, role, ans, nil, query)
+			if err == nil && gw != nil && gw.TotalCompleted > 0 {
+				return baselineSnapshotFromGoodputWindow(gw)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *ModelDeploymentReconciler) roleHasConvergedPeerOnRender(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	roleName string,
+	excludeOrdinal int,
+	render *ModelDeploymentKernelRender,
+) bool {
+	if render == nil {
+		return false
+	}
+	podList := new(core.PodList)
+	if err := r.deploymentReader().List(
+		ctx,
+		podList,
+		ctrlcli.InNamespace(md.Namespace),
+		ctrlcli.MatchingLabels{
+			modelDeploymentLabelKeyName:     modelDeploymentLabelValueName,
+			modelDeploymentLabelKeyInstance: md.Name,
+		},
+	); err != nil {
+		return false
+	}
+	for i := range podList.Items {
+		p := &podList.Items[i]
+		if p.DeletionTimestamp != nil || modelDeploymentPodRole(p) != roleName || !podIsReady(p) {
+			continue
+		}
+		ord, ok := modelDeploymentPodOrdinal(p)
+		if !ok || ord == excludeOrdinal {
+			continue
+		}
+		if podMountsKernelRender(p, render) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	role *workercore.ModelDeploymentRole,
+	slot modelDeploymentReplacementSlot,
+	standing []*core.Pod,
+	answering []*core.Pod,
+	answeringStates []*ModelDeploymentKernelRuntimeState,
+) string {
+	if role.KernelArtifactRef == nil || strings.TrimSpace(role.KernelArtifactRef.Name) == "" {
+		return ""
+	}
+	binding, hasBinding, bindErr := readForgerBinding(md)
+	if bindErr != nil || !hasBinding || binding.ForgerName == "" {
+		return ""
+	}
+	mdf := new(workercore.ModelDeploymentForger)
+	if err := r.deploymentReader().Get(
+		ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: binding.ForgerName}, mdf,
+	); err != nil {
+		return ""
+	}
+	if string(mdf.UID) != binding.ForgerUID || mdf.Spec.Suspend ||
+		effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeActive ||
+		mdf.Spec.Rollout.SLOGate == nil || !mdf.Spec.Rollout.SLOGate.Enabled {
+		return ""
+	}
+	gate := mdf.Spec.Rollout.SLOGate
+
+	mkaName := strings.TrimSpace(role.KernelArtifactRef.Name)
+	rs := forgerRoleStatusPtr(mdf, role.Name)
+	if rs != nil {
+		if rs.ActiveKernelArtifact != "" && rs.ActiveKernelArtifact != mkaName {
+			return ""
+		}
+		if hasTerminalGenerationOutcome(mdf.Name, rs, mkaName) {
+			return ""
+		}
+	}
+
+	mka := new(workercore.ModelKernelArtifact)
+	if err := r.deploymentReader().Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: mkaName}, mka); err != nil {
+		return fmt.Sprintf("canary kernel artifact %s is not readable yet: %v", mkaName, err)
+	}
+	render := buildModelDeploymentKernelRender(mka, kernelArtifactDeliveryKind(mka))
+	if render == nil {
+		return ""
+	}
+
+	hold := slot.CanaryHold
+	if hold != nil && hold.ArtifactName == mka.Name {
+		switch hold.Verdict {
+		case modelDeploymentCanaryVerdictPass:
+			return ""
+		case modelDeploymentCanaryVerdictFail:
+			return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+		case modelDeploymentCanaryVerdictInconclusiveRevert:
+			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+		}
+	} else {
+		hold = nil
+	}
+
+	// Only replacement slot 1 runs the canary SLO hold; once slot 1 passes and converges onto the
+	// new render, subsequent slots verify readiness and runtime_config without repeating the window.
+	if hold == nil && r.roleHasConvergedPeerOnRender(ctx, md, role.Name, slot.Ordinal, render) {
+		return ""
+	}
+
+	now := r.deploymentClockNow()
+	windowSeconds := float64(effectiveSLOGateWindowSeconds(gate))
+	windowDur := time.Duration(effectiveSLOGateWindowSeconds(gate)) * time.Second
+	curDispatch, curBoots := collectAnsweringDispatchAndBoots(answering, answeringStates)
+
+	if hold == nil {
+		canaryUIDs := make([]types.UID, 0, len(standing))
+		for _, m := range standing {
+			canaryUIDs = append(canaryUIDs, m.UID)
+		}
+		slices.Sort(canaryUIDs)
+		targetKeys := slices.Clone(mka.Spec.Compatibility.KernelKeys)
+		if len(targetKeys) == 0 && len(answeringStates) > 0 {
+			targetKeys = slices.Clone(answeringStates[0].LoadedKernelKeys)
+		}
+		sort.Strings(targetKeys)
+
+		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, nil, nil)
+		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
+		if baseSnap == nil && rs != nil && rs.SLOState != nil {
+			baseSnap = baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+		}
+
+		nowMeta := meta.NewTime(now)
+		deadlineMeta := meta.NewTime(now.Add(time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second))
+		slot.CanaryHold = &modelDeploymentCanaryHold{
+			CanaryPodUIDs:          canaryUIDs,
+			ArtifactName:           mka.Name,
+			ArtifactDigest:         render.ManifestDigest,
+			DispatchManifestDigest: slot.DispatchManifestDigest,
+			TargetKernelKeys:       targetKeys,
+			Role:                   role.Name,
+			BindingTerm:            binding.Term,
+			InitialReplicas:        role.Replicas,
+			BaselineSnapshot:       baseSnap,
+			BaselineDispatch:       curDispatch,
+			BaselineWorkerBoots:    curBoots,
+			WindowStartedAt:        &nowMeta,
+			HoldDeadline:           &deadlineMeta,
+		}
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
+	}
+
+	for _, key := range hold.TargetKernelKeys {
+		if curDispatch[key].RuntimeFallbacks > hold.BaselineDispatch[key].RuntimeFallbacks {
+			hold.Verdict = modelDeploymentCanaryVerdictFail
+			hold.Reason = "KernelLoadError"
+			hold.Message = fmt.Sprintf("forged kernel %q triggered a runtime fallback during canary observation", key)
+			slot.CanaryHold = hold
+			recordForgerCanarySLOVerdictMetric("fail")
+			_ = r.advanceReplacementSlot(ctx, md, slot)
+			return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+		}
+	}
+
+	startedAt := now
+	if hold.WindowStartedAt != nil && !hold.WindowStartedAt.IsZero() {
+		startedAt = hold.WindowStartedAt.Time
+	}
+	if now.Sub(startedAt) < windowDur {
+		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
+			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
+			hold.Reason = "CanarySLOInconclusive"
+			hold.Message = "canary observation deadline expired before a comparable window settled"
+			slot.CanaryHold = hold
+			recordForgerCanarySLOVerdictMetric("inconclusive")
+			_ = r.advanceReplacementSlot(ctx, md, slot)
+			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+		}
+		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
+	}
+
+	markInconclusive := func(detail string) string {
+		hold.InconclusiveWindows++
+		recordForgerCanarySLOVerdictMetric("inconclusive")
+		maxInc := effectiveSLOGateMaxInconclusiveWindows(gate)
+		expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
+		if hold.InconclusiveWindows >= maxInc || expired {
+			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
+			hold.Reason = "CanarySLOInconclusive"
+			hold.Message = fmt.Sprintf("canary SLO observation remained inconclusive (%d/%d windows): %s",
+				hold.InconclusiveWindows, maxInc, detail)
+			slot.CanaryHold = hold
+			_ = r.advanceReplacementSlot(ctx, md, slot)
+			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+		}
+		nowMeta := meta.NewTime(now)
+		hold.WindowStartedAt = &nowMeta
+		hold.InitialReplicas = role.Replicas
+		hold.BaselineDispatch = curDispatch
+		hold.BaselineWorkerBoots = curBoots
+		slot.CanaryHold = hold
+		_ = r.advanceReplacementSlot(ctx, md, slot)
+		return fmt.Sprintf("canary replacement slot 1 restarting observation after inconclusive window (%s)", detail)
+	}
+
+	if role.Replicas != hold.InitialReplicas {
+		return markInconclusive(fmt.Sprintf("role replicas shifted from %d to %d", hold.InitialReplicas, role.Replicas))
+	}
+	if workerBootsChanged(hold.BaselineWorkerBoots, curBoots) {
+		return markInconclusive("worker_boot_id changed mid-window")
+	}
+
+	startEpoch := float64(startedAt.UnixNano()) / 1e9
+	endEpoch := float64(now.UnixNano()) / 1e9
+	query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, &startEpoch, &endEpoch)
+
+	var gw *runtimecontrol.GoodputWindowResponse
+	if len(answering) > 0 {
+		ans := answering[0]
+		var cached *ModelDeploymentKernelRuntimeState
+		if len(answeringStates) > 0 {
+			cached = answeringStates[0]
+		}
+		readGW, gwErr := r.readPodCanaryGoodputWindow(ctx, md, role, ans, cached, query)
+		if gwErr != nil || readGW == nil {
+			return markInconclusive(fmt.Sprintf("goodput_window unavailable on %s", ans.Name))
+		}
+		gw = readGW
+	}
+	if gw == nil {
+		return markInconclusive("no answering canary member returned goodput_window")
+	}
+	if strings.TrimSpace(gw.InconclusiveReason) != "" {
+		return markInconclusive(gw.InconclusiveReason)
+	}
+	minSamples := int64(effectiveSLOGateMinSamples(gate))
+	if gw.TotalCompleted < minSamples {
+		return markInconclusive(fmt.Sprintf("completed requests %d < minSamples %d", gw.TotalCompleted, minSamples))
+	}
+
+	baseSnap := hold.BaselineSnapshot
+	if baseSnap == nil {
+		baseSnap = r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
+		if baseSnap != nil {
+			hold.BaselineSnapshot = baseSnap
+		}
+	}
+	if cohortComparable, why := canaryCohortComparable(baseSnap, gw); !cohortComparable {
+		return markInconclusive(why)
+	}
+
+	var deltaApplicable, deltaEager, deltaCompiled, deltaReplay, deltaBypass int64
+	for _, key := range hold.TargetKernelKeys {
+		cur := curDispatch[key]
+		base := hold.BaselineDispatch[key]
+		deltaApplicable += max(int64(0), cur.ApplicableInvocations-base.ApplicableInvocations)
+		deltaEager += max(int64(0), cur.EagerHits-base.EagerHits)
+		deltaCompiled += max(int64(0), cur.CompiledHits-base.CompiledHits)
+		deltaReplay += max(int64(0), cur.GraphBoundReplays-base.GraphBoundReplays)
+		deltaBypass += max(int64(0), cur.CompileBypasses-base.CompileBypasses)
+	}
+	deltaForgedHits := deltaEager + deltaCompiled + deltaReplay
+	recordForgerKernelDispatchDeltaMetrics(deltaEager, deltaCompiled, deltaReplay, deltaBypass)
+
+	if effectiveSLOGateRequireDispatchHits(gate) {
+		if len(curDispatch) == 0 && len(curBoots) == 0 {
+			return markInconclusive("missing worker-rank kernel dispatch telemetry")
+		}
+		if deltaApplicable <= 0 {
+			return markInconclusive("applicable_invocations delta was 0 during canary window")
+		}
+		if deltaForgedHits <= 0 {
+			hold.Verdict = modelDeploymentCanaryVerdictFail
+			hold.Reason = workercore.ModelDeploymentForgerReasonKernelNotDispatched
+			hold.Message = fmt.Sprintf(
+				"canary observed %d applicable invocations on target kernel keys with 0 forged execution hits (compile_bypasses_delta=%d)",
+				deltaApplicable, deltaBypass,
+			)
+			slot.CanaryHold = hold
+			recordForgerCanarySLOVerdictMetric("fail")
+			_ = r.advanceReplacementSlot(ctx, md, slot)
+			return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+		}
+	}
+
+	regFrac := effectiveSLOGateMaxRegressionFraction(gate)
+	if baseSnap != nil {
+		if baseSnap.GoodputRequestsPerSecond > 0 {
+			minRps := baseSnap.GoodputRequestsPerSecond * (1.0 - regFrac)
+			if gw.GoodputRequestsPerSecondCILow < minRps {
+				hold.Verdict = modelDeploymentCanaryVerdictFail
+				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+				hold.Message = fmt.Sprintf(
+					"canary goodput_requests_per_second_ci_low %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
+					gw.GoodputRequestsPerSecondCILow, minRps, baseSnap.GoodputRequestsPerSecond, regFrac*100.0,
+				)
+				slot.CanaryHold = hold
+				recordForgerCanarySLOVerdictMetric("fail")
+				_ = r.advanceReplacementSlot(ctx, md, slot)
+				return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+			}
+		}
+		if baseSnap.GoodputGenerationTokensPerSecond > 0 {
+			minTps := baseSnap.GoodputGenerationTokensPerSecond * (1.0 - regFrac)
+			if gw.GoodputGenerationTokensPerSecondCILow < minTps {
+				hold.Verdict = modelDeploymentCanaryVerdictFail
+				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+				hold.Message = fmt.Sprintf(
+					"canary goodput_generation_tokens_per_second_ci_low %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
+					gw.GoodputGenerationTokensPerSecondCILow, minTps, baseSnap.GoodputGenerationTokensPerSecond, regFrac*100.0,
+				)
+				slot.CanaryHold = hold
+				recordForgerCanarySLOVerdictMetric("fail")
+				_ = r.advanceReplacementSlot(ctx, md, slot)
+				return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+			}
+		}
+	}
+	if query.MaxErrorRate != nil && gw.ErrorCIHigh > *query.MaxErrorRate {
+		hold.Verdict = modelDeploymentCanaryVerdictFail
+		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+		hold.Message = fmt.Sprintf(
+			"canary error_ci_high %.4f exceeded maxErrorRate %.4f",
+			gw.ErrorCIHigh, *query.MaxErrorRate,
+		)
+		slot.CanaryHold = hold
+		recordForgerCanarySLOVerdictMetric("fail")
+		_ = r.advanceReplacementSlot(ctx, md, slot)
+		return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+	}
+
+	hold.Verdict = modelDeploymentCanaryVerdictPass
+	hold.Reason = "CanarySLOPassed"
+	hold.Message = "canary replacement slot passed Goodput and kernel dispatch verification"
+	slot.CanaryHold = hold
+	recordForgerCanarySLOVerdictMetric("pass")
+	if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+		return fmt.Sprintf("persist passing canary hold on %s: %v", replacementDescription(slot), err)
+	}
 	return ""
 }
 
