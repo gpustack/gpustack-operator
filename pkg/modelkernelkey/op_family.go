@@ -20,6 +20,8 @@ const (
 	OpFamilySpeculativeVerify       = "speculative_verify"
 	OpFamilySamplingLogits          = "sampling_logits"
 	OpFamilyCustomElementwiseFusion = "custom_elementwise_fusion"
+	OpFamilyMoEGroupedGEMM          = "moe_grouped_gemm"
+	OpFamilyFP8BlockScaledGEMM      = "fp8_block_scaled_gemm"
 )
 
 var allowedOpFamilies = []string{
@@ -35,6 +37,18 @@ var allowedOpFamilies = []string{
 	OpFamilySpeculativeVerify,
 	OpFamilySamplingLogits,
 	OpFamilyCustomElementwiseFusion,
+	OpFamilyMoEGroupedGEMM,
+}
+
+var fp8BlockScaledGEMMArchs = map[string]map[string]struct{}{
+	"nvidia": {
+		"sm_90a":  {},
+		"sm_100a": {},
+	},
+	"amd": {
+		"gfx942": {},
+		"gfx950": {},
+	},
 }
 
 var allowedOpFamilySet = func() map[string]struct{} {
@@ -77,23 +91,114 @@ func (c OpClassification) Excluded() bool {
 		c.Category == OpCategoryExcludedCollective
 }
 
-// AllowedOpFamilies returns a copy of all supported single-GPU OpFamily names.
+// OpCapabilities describes target hardware and runtime capability advertisement
+// required to unlock capability-gated single-GPU operator families.
+type OpCapabilities struct {
+	Manufacturer       string
+	Arch               string
+	FP8BlockScaledGEMM bool
+	OpHooks            map[string]string
+}
+
+// SupportsFP8BlockScaledGEMMArch reports whether manufacturer and arch support
+// capability-gated fp8_block_scaled_gemm (sm_90a, sm_100a, gfx942, gfx950 only).
+// Unsupported or missing architectures fail closed.
+func SupportsFP8BlockScaledGEMMArch(manufacturer, arch string) bool {
+	manu, err := NormalizeManufacturer(manufacturer)
+	if err != nil {
+		return false
+	}
+	normArch, err := NormalizeArch(manu, arch)
+	if err != nil {
+		return false
+	}
+	archSet, ok := fp8BlockScaledGEMMArchs[manu]
+	if !ok {
+		return false
+	}
+	_, allowed := archSet[normArch]
+	return allowed
+}
+
+func isHookCapabilityEnabled(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "serving_hooked", "true", "enabled":
+		return true
+	default:
+		return false
+	}
+}
+
+// HasFP8BlockScaledGEMMCapability reports whether c explicitly advertises
+// fp8_block_scaled_gemm support.
+func (c OpCapabilities) HasFP8BlockScaledGEMMCapability() bool {
+	if c.FP8BlockScaledGEMM {
+		return true
+	}
+	if len(c.OpHooks) == 0 {
+		return false
+	}
+	return isHookCapabilityEnabled(c.OpHooks[OpFamilyFP8BlockScaledGEMM])
+}
+
+// AllowsFP8BlockScaledGEMM reports whether c both advertises fp8_block_scaled_gemm
+// capability and targets a supported architecture (sm_90a, sm_100a, gfx942, gfx950).
+func (c OpCapabilities) AllowsFP8BlockScaledGEMM() bool {
+	if !c.HasFP8BlockScaledGEMMCapability() {
+		return false
+	}
+	return SupportsFP8BlockScaledGEMMArch(c.Manufacturer, c.Arch)
+}
+
+// IsCapabilityGatedOpFamily reports whether opFamily requires explicit hardware
+// and probe capability gating.
+func IsCapabilityGatedOpFamily(opFamily string) bool {
+	return strings.ToLower(strings.TrimSpace(opFamily)) == OpFamilyFP8BlockScaledGEMM
+}
+
+// AllowedOpFamilies returns a copy of all unconditionally supported single-GPU OpFamily names.
 func AllowedOpFamilies() []string {
 	return slices.Clone(allowedOpFamilies)
 }
 
-// IsAllowedOpFamily reports whether opFamily is in the canonical single-GPU allowlist.
+// AllowedOpFamiliesWithCapabilities returns all allowed single-GPU OpFamily names
+// for caps, adding fp8_block_scaled_gemm only when capability and arch gates pass.
+func AllowedOpFamiliesWithCapabilities(caps OpCapabilities) []string {
+	out := slices.Clone(allowedOpFamilies)
+	if caps.AllowsFP8BlockScaledGEMM() {
+		out = append(out, OpFamilyFP8BlockScaledGEMM)
+	}
+	return out
+}
+
+// IsAllowedOpFamily reports whether opFamily is in the unconditional single-GPU allowlist.
 func IsAllowedOpFamily(opFamily string) bool {
 	_, ok := allowedOpFamilySet[opFamily]
 	return ok
 }
 
+// IsAllowedOpFamilyWithCapabilities reports whether opFamily is allowed under caps.
+func IsAllowedOpFamilyWithCapabilities(opFamily string, caps OpCapabilities) bool {
+	if IsAllowedOpFamily(opFamily) {
+		return true
+	}
+	return opFamily == OpFamilyFP8BlockScaledGEMM && caps.AllowsFP8BlockScaledGEMM()
+}
+
 // ClassifyOp classifies an operator name, OpFamily, or kernel symbol into allowed,
-// excluded (collective, block-scaled GEMM, dense GEMM), or unknown.
+// excluded (collective, block-scaled GEMM, dense GEMM), or unknown when no optional
+// capability flags are advertised.
 //
-// Collectives and block-scaled GEMMs are checked before dense GEMMs and allowed names
-// so hybrid names such as "fused_all_reduce_rmsnorm" or "nvfp4_gemm" never bypass exclusion.
+// Collectives are checked first so hybrid names such as "fused_all_reduce_rmsnorm"
+// or "alltoall_moe_grouped_gemm" never bypass exclusion. Mandatory M2 moe_grouped_gemm
+// is allowed, while fp8_block_scaled_gemm fails closed unless capability and arch
+// gates are satisfied via ClassifyOpWithCapabilities.
 func ClassifyOp(name string) OpClassification {
+	return ClassifyOpWithCapabilities(name, OpCapabilities{})
+}
+
+// ClassifyOpWithCapabilities classifies name under explicit hardware and capability gates.
+func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassification {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return OpClassification{Name: name, Category: OpCategoryUnknown, Reason: "empty operator name"}
@@ -109,6 +214,44 @@ func ClassifyOp(name string) OpClassification {
 			Reason:   reason,
 		}
 	}
+
+	if lower == OpFamilyMoEGroupedGEMM {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryAllowed,
+			OpFamily: OpFamilyMoEGroupedGEMM,
+		}
+	}
+	if strings.HasPrefix(lower, OpFamilyMoEGroupedGEMM+"_") {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryUnknown,
+			Reason:   fmt.Sprintf("operator %q is a derived moe_grouped_gemm identifier, not a canonical opFamily", name),
+		}
+	}
+
+	if lower == OpFamilyFP8BlockScaledGEMM {
+		if caps.AllowsFP8BlockScaledGEMM() {
+			return OpClassification{
+				Name:     name,
+				Category: OpCategoryAllowed,
+				OpFamily: OpFamilyFP8BlockScaledGEMM,
+			}
+		}
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryExcludedBlockScaledGEMM,
+			Reason:   fp8BlockScaledGateReason(caps),
+		}
+	}
+	if strings.HasPrefix(lower, OpFamilyFP8BlockScaledGEMM+"_") && caps.AllowsFP8BlockScaledGEMM() {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryUnknown,
+			Reason:   fmt.Sprintf("operator %q is a derived fp8_block_scaled_gemm identifier, not a canonical opFamily", name),
+		}
+	}
+
 	if reason, ok := matchBlockScaledGEMMExclusion(lower, tokens); ok {
 		return OpClassification{
 			Name:     name,
@@ -139,24 +282,48 @@ func ClassifyOp(name string) OpClassification {
 	}
 }
 
+func fp8BlockScaledGateReason(caps OpCapabilities) string {
+	if !caps.HasFP8BlockScaledGEMMCapability() {
+		return "block-scaled GEMM kernel (fp8_block_scaled_gemm capability not advertised)"
+	}
+	if strings.TrimSpace(caps.Arch) == "" {
+		return "block-scaled GEMM kernel (fp8_block_scaled_gemm target architecture absent)"
+	}
+	return fmt.Sprintf(
+		"block-scaled GEMM kernel (fp8_block_scaled_gemm unsupported on %s/%s; requires sm_90a, sm_100a, gfx942, or gfx950)",
+		strings.TrimSpace(caps.Manufacturer),
+		strings.TrimSpace(caps.Arch),
+	)
+}
+
 // IsExcluded reports whether name matches any hard-excluded GEMM or collective pattern,
 // returning a human-readable exclusion category reason when true.
 func IsExcluded(name string) (bool, string) {
-	cls := ClassifyOp(name)
+	return IsExcludedWithCapabilities(name, OpCapabilities{})
+}
+
+// IsExcludedWithCapabilities reports whether name is excluded under caps.
+func IsExcludedWithCapabilities(name string, caps OpCapabilities) (bool, string) {
+	cls := ClassifyOpWithCapabilities(name, caps)
 	if cls.Excluded() {
 		return true, cls.Reason
 	}
 	return false, ""
 }
 
-// ValidateOpFamily ensures opFamily is strictly in the canonical single-GPU allowlist
+// ValidateOpFamily ensures opFamily is strictly in the unconditional single-GPU allowlist
 // and returns a descriptive error for excluded GEMM/collective ops or unknown families.
 func ValidateOpFamily(opFamily string) error {
+	return ValidateOpFamilyWithCapabilities(opFamily, OpCapabilities{})
+}
+
+// ValidateOpFamilyWithCapabilities validates opFamily against canonical formatting and caps.
+func ValidateOpFamilyWithCapabilities(opFamily string, caps OpCapabilities) error {
 	trimmed := strings.TrimSpace(opFamily)
 	if trimmed == "" {
 		return fmt.Errorf("opFamily must not be empty")
 	}
-	cls := ClassifyOp(trimmed)
+	cls := ClassifyOpWithCapabilities(trimmed, caps)
 	if cls.Excluded() {
 		return fmt.Errorf("opFamily %q is excluded (%s)", opFamily, cls.Reason)
 	}
@@ -236,14 +403,18 @@ func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 		}
 	}
 
-	exactDenseOps := []string{"aten::mm", "aten::addmm", "aten::bmm", "aten::matmul", "torch.mm", "torch.addmm", "torch.bmm", "torch.matmul"}
+	exactDenseOps := []string{
+		"aten::mm", "aten::addmm", "aten::bmm", "aten::matmul", "aten::linear",
+		"torch.mm", "torch.addmm", "torch.bmm", "torch.matmul", "torch.nn.functional.linear", "nn.linear",
+	}
 	for _, op := range exactDenseOps {
 		if lower == op || strings.Contains(lower, op) {
 			return "regular dense GEMM operator (" + op + ")", true
 		}
 	}
 
-	if hasToken(tokens, "gemm") || hasToken(tokens, "matmul") || hasToken(tokens, "bmm") || hasToken(tokens, "addmm") {
+	if hasToken(tokens, "gemm") || hasToken(tokens, "matmul") || hasToken(tokens, "bmm") ||
+		hasToken(tokens, "addmm") || hasToken(tokens, "linear") {
 		return "regular dense GEMM kernel", true
 	}
 	// Bare "mm" is matched only as a standalone token so names like "rmsnorm" are never matched.

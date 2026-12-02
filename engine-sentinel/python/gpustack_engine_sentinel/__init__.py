@@ -38,6 +38,9 @@ _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
         "vllm.model_executor.layers.rotary_embedding",
         "vllm.model_executor.layers.rotary_embedding.base",
         "vllm.model_executor.layers.activation",
+        "vllm.model_executor.layers.fused_moe",
+        "vllm.model_executor.layers.fused_moe.fused_moe",
+        "vllm.model_executor.layers.fused_moe.layer",
         "vllm.v1.worker.gpu_model_runner",
         "sglang.srt.managers.scheduler",
         "sglang.srt.managers.scheduler_components.internal_state",
@@ -46,6 +49,10 @@ _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
         "sglang.srt.layers.layernorm",
         "sglang.srt.layers.rotary_embedding",
         "sglang.srt.layers.rotary_embedding.base",
+        "sglang.srt.layers.moe.fused_moe_triton",
+        "sglang.srt.layers.moe.fused_moe_triton.fused_moe",
+        "sglang.srt.layers.moe.ep_moe.layer",
+        "sglang.srt.layers.moe.fused_moe_native",
         "torch.cuda.graphs",
         "uvicorn.config",
     }
@@ -139,6 +146,18 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
         )
 
         patch_sglang_rotary_embedding_module(module)
+    elif fullname in (
+        "vllm.model_executor.layers.fused_moe",
+        "vllm.model_executor.layers.fused_moe.fused_moe",
+        "vllm.model_executor.layers.fused_moe.layer",
+        "sglang.srt.layers.moe.fused_moe_triton",
+        "sglang.srt.layers.moe.fused_moe_triton.fused_moe",
+        "sglang.srt.layers.moe.ep_moe.layer",
+        "sglang.srt.layers.moe.fused_moe_native",
+    ):
+        from gpustack_engine_sentinel.moe_dispatch import apply_moe_target_hook
+
+        apply_moe_target_hook(fullname, module)
     elif fullname == "torch.cuda.graphs":
         from gpustack_engine_sentinel.kernel_loader import patch_torch_cuda_graph
 

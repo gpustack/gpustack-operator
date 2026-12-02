@@ -553,3 +553,155 @@ func TestBuildAndValidateEdgeErrors(t *testing.T) {
 		t.Fatal("ComputeSignatureHash empty constant expected error")
 	}
 }
+
+func TestM2MoEGroupedAndFP8BlockScaledKernelKeys(t *testing.T) {
+	moeSpec := BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.34.0",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_80",
+		OpFamily:      OpFamilyMoEGroupedGEMM,
+		ConstAxes: map[string]int64{
+			"hidden_size":             4096,
+			"intermediate_size_local": 14336,
+			"num_experts_local":       8,
+		},
+		VarAxes: map[string]int64{
+			"num_tokens": 128,
+		},
+		InputDtypes:  []string{"bfloat16", "bfloat16", "int32"},
+		OutputDtypes: []string{"bfloat16"},
+	}
+	moeKey, err := Build(moeSpec)
+	if err != nil {
+		t.Fatalf("Build(moe_grouped_gemm) unexpected error: %v", err)
+	}
+	moeRaw, err := moeKey.Format()
+	if err != nil {
+		t.Fatalf("moeKey.Format() unexpected error: %v", err)
+	}
+	parsedMoE, err := Parse(moeRaw)
+	if err != nil {
+		t.Fatalf("Parse(%q) unexpected error: %v", moeRaw, err)
+	}
+	if parsedMoE.OpFamily != OpFamilyMoEGroupedGEMM {
+		t.Fatalf("parsedMoE.OpFamily = %q, want %q", parsedMoE.OpFamily, OpFamilyMoEGroupedGEMM)
+	}
+
+	acceptedArchs := []struct {
+		manufacturer string
+		arch         string
+	}{
+		{manufacturer: "nvidia", arch: "sm_90a"},
+		{manufacturer: "nvidia", arch: "sm_100a"},
+		{manufacturer: "amd", arch: "gfx942"},
+		{manufacturer: "amd", arch: "gfx950"},
+	}
+
+	for _, tc := range acceptedArchs {
+		t.Run("accepted_"+tc.manufacturer+"_"+tc.arch, func(t *testing.T) {
+			caps := OpCapabilities{
+				Manufacturer:       tc.manufacturer,
+				Arch:               tc.arch,
+				FP8BlockScaledGEMM: true,
+			}
+			spec := BuildSpec{
+				Engine:        "SGLang",
+				EngineVersion: "0.5.23",
+				Manufacturer:  tc.manufacturer,
+				Arch:          tc.arch,
+				OpFamily:      OpFamilyFP8BlockScaledGEMM,
+				ConstAxes: map[string]int64{
+					"hidden_size": 4096,
+					"out_dim":     4096,
+					"block_n":     128,
+					"block_k":     128,
+				},
+				InputDtypes:  []string{"float8_e4m3fn", "float8_e4m3fn", "float32", "float32"},
+				OutputDtypes: []string{"bfloat16"},
+			}
+
+			// Without capabilities, Build fails closed.
+			if _, noCapErr := Build(spec); noCapErr == nil {
+				t.Fatalf("Build(%s/%s) without capabilities expected fail-closed error", tc.manufacturer, tc.arch)
+			}
+
+			// With capabilities, BuildWithCapabilities and Build(spec with Capabilities) succeed.
+			built, buildErr := BuildWithCapabilities(spec, caps)
+			if buildErr != nil {
+				t.Fatalf("BuildWithCapabilities(%s/%s) unexpected error: %v", tc.manufacturer, tc.arch, buildErr)
+			}
+			specWithCaps := spec
+			specWithCaps.Capabilities = &caps
+			builtViaSpec, viaSpecErr := Build(specWithCaps)
+			if viaSpecErr != nil || builtViaSpec.String() != built.String() {
+				t.Fatalf("Build(specWithCaps) = (%q, %v), want %q", builtViaSpec.String(), viaSpecErr, built.String())
+			}
+
+			raw, fmtErr := FormatWithCapabilities(built, caps)
+			if fmtErr != nil {
+				t.Fatalf("FormatWithCapabilities unexpected error: %v", fmtErr)
+			}
+			if _, parseNoCapErr := Parse(raw); parseNoCapErr == nil {
+				t.Fatalf("Parse(%q) without capabilities expected fail-closed error", raw)
+			}
+			if err := ValidateKeyWithCapabilities(raw, caps); err != nil {
+				t.Fatalf("ValidateKeyWithCapabilities(%q) unexpected error: %v", raw, err)
+			}
+			target := CompatibilityTarget{
+				Engine:        "sglang",
+				EngineVersion: "0.5.23",
+				Manufacturer:  tc.manufacturer,
+				Arch:          tc.arch,
+			}
+			if err := built.MatchesTargetWithCapabilities(target, caps); err != nil {
+				t.Fatalf("MatchesTargetWithCapabilities unexpected error: %v", err)
+			}
+		})
+	}
+
+	rejectedArchs := []struct {
+		manufacturer string
+		arch         string
+	}{
+		{manufacturer: "nvidia", arch: "sm_80"},
+		{manufacturer: "nvidia", arch: "sm_89"},
+		{manufacturer: "nvidia", arch: "sm_90"},
+		{manufacturer: "amd", arch: "gfx90a"},
+		{manufacturer: "ascend", arch: "910b"},
+	}
+
+	for _, tc := range rejectedArchs {
+		t.Run("rejected_"+tc.manufacturer+"_"+tc.arch, func(t *testing.T) {
+			caps := OpCapabilities{
+				Manufacturer:       tc.manufacturer,
+				Arch:               tc.arch,
+				FP8BlockScaledGEMM: true,
+			}
+			spec := BuildSpec{
+				Engine:        "vLLM",
+				EngineVersion: "0.34.0",
+				Manufacturer:  tc.manufacturer,
+				Arch:          tc.arch,
+				OpFamily:      OpFamilyFP8BlockScaledGEMM,
+				ConstAxes:     map[string]int64{"hidden_size": 4096},
+				InputDtypes:   []string{"float8_e4m3fn"},
+				OutputDtypes:  []string{"bfloat16"},
+			}
+			if _, err := BuildWithCapabilities(spec, caps); err == nil {
+				t.Fatalf("BuildWithCapabilities(%s/%s) expected fail-closed error, got nil", tc.manufacturer, tc.arch)
+			}
+
+			// Even if caller passes sm_90a in caps, a raw key encoding sm_80/gfx90a must still fail closed.
+			spoofedCaps := OpCapabilities{
+				Manufacturer:       "nvidia",
+				Arch:               "sm_90a",
+				FP8BlockScaledGEMM: true,
+			}
+			raw := "vllm/0.34/" + tc.manufacturer + "/" + tc.arch + "/fp8_block_scaled_gemm/0123456789abcdef"
+			if _, err := ParseWithCapabilities(raw, spoofedCaps); err == nil {
+				t.Fatalf("ParseWithCapabilities(%q) expected fail-closed error, got nil", raw)
+			}
+		})
+	}
+}

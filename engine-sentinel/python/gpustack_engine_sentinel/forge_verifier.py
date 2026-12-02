@@ -55,6 +55,18 @@ from gpustack_engine_sentinel.verifier_families import (
 from gpustack_engine_sentinel.verifier_families import (
     canonical_dtype_name as _family_canonical_dtype_name,
 )
+from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    M2_OP_FAMILIES,
+    M2_OP_REFERENCES,
+    OP_FP8_BLOCK_SCALED_GEMM,
+    OP_MOE_GROUPED_GEMM,
+    allocate_guarded_output_buffer,
+    generate_m2_inputs,
+    invoke_m2_candidate,
+    supports_fp8_block_scaled_gemm,
+    validate_destination_passing_style,
+    validate_m2_definition_legality,
+)
 
 VERIFICATION_REPORT_SCHEMA_VERSION = "gpustack-forge-verification/v1"
 DEFAULT_INPUT_DIR = "/var/run/gpustack/forge/input"
@@ -790,6 +802,15 @@ def _generate_synthetic_inputs(
     op_family: str = "",
     ref_fn: Callable[..., Any] | None = None,
 ) -> list[list[Any]]:
+    if op_family.strip().lower() in M2_OP_FAMILIES:
+        return generate_m2_inputs(
+            torch_mod,
+            definition,
+            workloads,
+            device,
+            op_family=op_family,
+            ref_fn=ref_fn,
+        )
     return generate_family_inputs(
         torch_mod,
         definition,
@@ -855,6 +876,9 @@ def _run_isolated_candidate_subprocess(
     prepare_post_bench_verify: Callable[[int], tuple[Path, Path]],
     cuda_sync: Callable[[], Any] | None = None,
     timeout_seconds: float = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+    destination_passing_style: bool = False,
+    op_family: str = "",
+    out_dtype: str = "bfloat16",
 ) -> tuple[list[list[float]], list[list[float]]]:
     """Run candidate callable in an isolated session with stdout=/dev/null and SIGKILL cleanup."""
     child_env = _build_isolated_child_env(cache_root=child_cache_dir)
@@ -926,6 +950,9 @@ def _run_isolated_candidate_subprocess(
             {
                 "library_path": str(lib_path),
                 "entrypoint": entrypoint,
+                "destination_passing_style": bool(destination_passing_style),
+                "op_family": op_family,
+                "out_dtype": out_dtype,
             }
         )
         if init_resp.get("event") != "loaded":
@@ -1108,12 +1135,33 @@ def _run_isolated_candidate_subprocess(
                     proc.stderr.close()
 
 
+def _extract_destination_passing_style(
+    entry: dict[str, Any],
+    solution: dict[str, Any] | None,
+) -> bool:
+    if (
+        entry.get("destinationPassingStyle") is True
+        or entry.get("destination_passing_style") is True
+    ):
+        return True
+    if isinstance(solution, dict):
+        if solution.get("destination_passing_style") is True:
+            return True
+        spec_obj = solution.get("spec")
+        if (
+            isinstance(spec_obj, dict)
+            and spec_obj.get("destination_passing_style") is True
+        ):
+            return True
+    return False
+
+
 def _resolve_trusted_reference_callable(
     torch_mod: Any,
     op_family: str,
     definition: dict[str, Any],
 ) -> Callable[..., Any]:
-    ref_code = _OP_REFERENCES.get(op_family)
+    ref_code = _OP_REFERENCES.get(op_family) or M2_OP_REFERENCES.get(op_family)
     if not ref_code:
         raise RuntimeError(
             f"Unsupported op_family {op_family!r} in built-in reference table"
@@ -1175,11 +1223,22 @@ def _evaluate_entry_with_isolated_candidate(
     thresholds: VerificationThresholds,
     warmup_iters: int,
     bench_iters: int,
+    destination_passing_style: bool = False,
 ) -> dict[str, Any]:
     """Generate inputs & reference outputs in trusted process, run child, and verify outputs."""
     import torch
 
+    validate_destination_passing_style(op_family, destination_passing_style)
     ref_fn = _resolve_trusted_reference_callable(torch, op_family, definition)
+    outputs_def = definition.get("outputs") or {}
+    first_out = (
+        next(iter(outputs_def.values()), {}) if isinstance(outputs_def, dict) else {}
+    )
+    out_dtype = (
+        str(first_out.get("dtype") or "bfloat16")
+        if isinstance(first_out, dict)
+        else "bfloat16"
+    )
 
     device = resolve_verifier_device(torch)
     cuda_sync = getattr(torch.cuda, "synchronize", None) if device == "cuda" else None
@@ -1277,6 +1336,9 @@ def _evaluate_entry_with_isolated_candidate(
             prepare_bench_attempt=_prepare_bench_attempt,
             prepare_post_bench_verify=_prepare_post_bench_verify,
             cuda_sync=cuda_sync,
+            destination_passing_style=destination_passing_style,
+            op_family=op_family,
+            out_dtype=out_dtype,
         )
 
         all_ok = True
@@ -1419,10 +1481,22 @@ def _default_live_gpu_executor(
     bench_iters: int | None = None,
 ) -> dict[str, Any]:
     """Execute untrusted candidate inside an isolated child subprocess and verify in parent."""
-    del solution
-    parsed_key = parse_local_kernel_key(str(entry.get("localKernelKey") or ""))
+    dps = _extract_destination_passing_style(entry, solution)
+    parsed_key = parse_local_kernel_key(
+        str(entry.get("localKernelKey") or ""),
+        allow_fp8_block_scaled=True,
+    )
     op_family = parsed_key["op_family"]
-    if op_family not in _OP_REFERENCES:
+    validate_destination_passing_style(op_family, dps)
+    if op_family in M2_OP_FAMILIES:
+        validate_m2_definition_legality(
+            op_family,
+            definition,
+            arch=parsed_key["architecture"],
+            manufacturer=parsed_key["manufacturer"],
+            destination_passing_style=dps,
+        )
+    elif op_family not in _OP_REFERENCES:
         raise ValueError(
             f"Unsupported opFamily {op_family!r} in trusted reference registry"
         )
@@ -1441,6 +1515,7 @@ def _default_live_gpu_executor(
             thresholds=eff_thresholds,
             warmup_iters=eff_warmup,
             bench_iters=eff_bench,
+            destination_passing_style=dps,
         )
 
     return _run_trusted_driver_subprocess(
@@ -1450,6 +1525,7 @@ def _default_live_gpu_executor(
             "op_family": op_family,
             "definition": definition,
             "workloads": workloads,
+            "destination_passing_style": dps,
             "thresholds": {
                 "min_speedup_ratio": eff_thresholds.min_speedup_ratio,
                 "atol": eff_thresholds.atol,
@@ -1836,13 +1912,28 @@ def verify_forge_output(
             raw_key = str(entry.get("localKernelKey") or "").strip()
             def_name = str(entry.get("definition") or "").strip()
             try:
-                parsed_key = parse_local_kernel_key(raw_key)
+                parsed_key = parse_local_kernel_key(
+                    raw_key, allow_fp8_block_scaled=True
+                )
+                op_fam = parsed_key["op_family"]
+                is_valid_m2 = op_fam == OP_MOE_GROUPED_GEMM or (
+                    op_fam == OP_FP8_BLOCK_SCALED_GEMM
+                    and supports_fp8_block_scaled_gemm(
+                        parsed_key["architecture"],
+                        manufacturer=parsed_key["manufacturer"],
+                    )
+                )
                 if (
-                    parsed_key["op_family"] not in ALLOWED_OP_FAMILIES
-                    or parsed_key["op_family"] not in _OP_REFERENCES
-                    or is_excluded_operator(parsed_key["op_family"])
+                    (op_fam not in ALLOWED_OP_FAMILIES and not is_valid_m2)
+                    or (op_fam not in _OP_REFERENCES and op_fam not in M2_OP_REFERENCES)
+                    or is_excluded_operator(
+                        op_fam,
+                        arch=parsed_key["architecture"],
+                        manufacturer=parsed_key["manufacturer"],
+                        allow_fp8_block_scaled=is_valid_m2,
+                    )
                 ):
-                    raise ValueError(f"Excluded opFamily: {parsed_key['op_family']}")
+                    raise ValueError(f"Excluded opFamily: {op_fam}")
 
                 _validate_key_against_compatibility(parsed_key, manifest_compat)
 
@@ -1865,6 +1956,8 @@ def verify_forge_output(
                     entry.get("solutionSha256") or manifest_checksums.get(sol_rel),
                 )
                 solution_obj = _load_json_file(sol_file)
+                dps_flag = _extract_destination_passing_style(entry, solution_obj)
+                validate_destination_passing_style(parsed_key["op_family"], dps_flag)
 
                 trace_rel = str(entry.get("tracePath") or "")
                 if trace_rel:
@@ -1894,6 +1987,15 @@ def verify_forge_output(
                         raise ValueError(
                             f"Definition op_type {def_op!r} does not match entry op_family {parsed_key['op_family']!r}"
                         )
+
+                if parsed_key["op_family"] in M2_OP_FAMILIES and definition_obj:
+                    validate_m2_definition_legality(
+                        parsed_key["op_family"],
+                        definition_obj,
+                        arch=parsed_key["architecture"],
+                        manufacturer=parsed_key["manufacturer"],
+                        destination_passing_style=dps_flag,
+                    )
 
                 held_out = (
                     workloads_by_def.get(def_name)
@@ -2039,11 +2141,40 @@ def _prepare_child_rpc_session(
         init_req_id = str(init_spec["req_id"])
         lib_path = Path(str(init_spec["library_path"]))
         entrypoint = str(init_spec.get("entrypoint") or "run").strip() or "run"
+        dps_mode = bool(init_spec.get("destination_passing_style", False))
+        child_op_family = str(init_spec.get("op_family") or "")
+        child_out_dtype = str(init_spec.get("out_dtype") or "bfloat16")
+        validate_destination_passing_style(child_op_family, dps_mode)
     except BaseException:
         _close_pipes()
         raise
 
-    def _run_loop(cand_fn: Callable[..., Any]) -> None:
+    def _run_loop(raw_cand_fn: Callable[..., Any]) -> None:
+        if dps_mode:
+
+            def cand_fn(*call_args: Any) -> Any:
+                m_dim = int(call_args[0].shape[0])
+                w_shp = call_args[1].shape
+                n_dim = int(w_shp[1]) if len(w_shp) == 3 else int(w_shp[0])
+                out_view, check_guards = allocate_guarded_output_buffer(
+                    (m_dim, n_dim),
+                    dtype=child_out_dtype,
+                    device=device,
+                    torch_mod=torch,
+                )
+                res = invoke_m2_candidate(
+                    raw_cand_fn,
+                    call_args,
+                    op_family=child_op_family,
+                    destination_passing_style=True,
+                    out_buffer=out_view,
+                )
+                check_guards()
+                return res
+
+        else:
+            cand_fn = raw_cand_fn
+
         with contextlib.redirect_stdout(sys.stderr):
             _write_json_line(
                 out_fd,
@@ -2197,6 +2328,9 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             thresholds=thresholds,
             warmup_iters=int(spec.get("warmup_iters", DEFAULT_WARMUP_ITERS)),
             bench_iters=int(spec.get("bench_iters", DEFAULT_BENCH_ITERS)),
+            destination_passing_style=bool(
+                spec.get("destination_passing_style", False)
+            ),
         )
         _write_json_line(res_fd, evaluation)
         return 0

@@ -34,6 +34,12 @@ from gpustack_engine_sentinel.protocol import (
     DISPATCH_MANIFEST_SCHEMA_VERSION,
     ENV_KERNEL_ARTIFACT_DIR,
 )
+from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    M2_OP_FAMILIES,
+    OP_FP8_BLOCK_SCALED_GEMM,
+    OP_MOE_GROUPED_GEMM,
+    supports_fp8_block_scaled_gemm,
+)
 
 LOGGER = logging.getLogger(__name__)
 UNSUPPORTED_KERNEL_ARTIFACT_ERROR = "unsupported_kernel_artifact"
@@ -216,6 +222,7 @@ class LoadedKernelOverride:
     trace_path: Path | None = None
     const_axes: dict[str, int] = field(default_factory=dict)
     dispatchable: bool = True
+    destination_passing_style: bool = False
 
     def load_callable(self) -> Callable[..., Any]:
         """Lazily import and return the override callable inside worker execution only."""
@@ -469,6 +476,8 @@ def _extract_const_axes_for_entry(
                 "activation_quant",
                 "moe_permute_unpermute",
                 "custom_elementwise_fusion",
+                OP_MOE_GROUPED_GEMM,
+                OP_FP8_BLOCK_SCALED_GEMM,
             ):
                 return {"hidden_size": dim_val}
             if op_family in (
@@ -546,6 +555,12 @@ def load_kernel_dispatch_manifest(
         status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
         return status
 
+    eff_mfr = (
+        str(manufacturer or compat.get("manufacturer") or "").strip().lower() or None
+    )
+    eff_arch = str(architecture or compat.get("architecture") or "").strip() or None
+    fp8_arch_supported = supports_fp8_block_scaled_gemm(eff_arch, manufacturer=eff_mfr)
+
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -553,13 +568,28 @@ def load_kernel_dispatch_manifest(
         if not isinstance(raw_key, str) or not raw_key.strip():
             continue
         try:
-            parsed = parse_local_kernel_key(raw_key)
+            parsed = parse_local_kernel_key(
+                raw_key, allow_fp8_block_scaled=fp8_arch_supported
+            )
         except ValueError:
             status.skipped_kernel_keys.append(str(raw_key))
             continue
 
-        if parsed["op_family"] not in ALLOWED_OP_FAMILIES or is_excluded_operator(
-            parsed["op_family"]
+        op_fam = parsed["op_family"]
+        is_valid_m2 = op_fam == OP_MOE_GROUPED_GEMM or (
+            op_fam == OP_FP8_BLOCK_SCALED_GEMM
+            and fp8_arch_supported
+            and supports_fp8_block_scaled_gemm(
+                parsed["architecture"], manufacturer=parsed["manufacturer"]
+            )
+        )
+        if (
+            op_fam not in ALLOWED_OP_FAMILIES and not is_valid_m2
+        ) or is_excluded_operator(
+            op_fam,
+            arch=parsed["architecture"],
+            manufacturer=parsed["manufacturer"],
+            allow_fp8_block_scaled=fp8_arch_supported,
         ):
             status.skipped_kernel_keys.append(raw_key)
             continue
@@ -606,6 +636,16 @@ def load_kernel_dispatch_manifest(
         entrypoint = str(entry.get("entrypoint") or "run").strip() or "run"
         definition_name = str(entry.get("definition") or parsed["op_family"])
         sol_obj = _load_solution_json(sol_file)
+        dps = bool(
+            entry.get("destinationPassingStyle")
+            or entry.get("destination_passing_style")
+            or (sol_obj or {}).get("destination_passing_style")
+            or ((sol_obj or {}).get("spec") or {}).get("destination_passing_style")
+        )
+        if dps and parsed["op_family"] not in M2_OP_FAMILIES:
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+            status.skipped_kernel_keys.append(raw_key)
+            continue
         const_axes = _extract_const_axes_for_entry(
             entry, sol_obj, parsed["op_family"], definition_name
         )
@@ -620,6 +660,7 @@ def load_kernel_dispatch_manifest(
             trace_path=trace_file,
             const_axes=const_axes,
             dispatchable=dispatchable,
+            destination_passing_style=dps,
         )
         status.overrides[raw_key.strip()] = override
         status.loaded_kernel_keys.append(raw_key.strip())

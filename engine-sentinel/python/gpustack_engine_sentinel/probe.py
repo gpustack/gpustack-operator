@@ -44,6 +44,14 @@ from gpustack_engine_sentinel.protocol import (
     UnsupportedEngineVersionError,
 )
 from gpustack_engine_sentinel.verifier_families import get_op_hook_capability
+from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    M2_OP_FAMILIES,
+    M2_OP_REFERENCES,
+    OP_FP8_BLOCK_SCALED_GEMM,
+    OP_MOE_GROUPED_GEMM,
+    get_m2_op_hook_capability,
+    supports_fp8_block_scaled_gemm,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -414,13 +422,52 @@ _SENSITIVE_ARG_KEYS: frozenset[str] = frozenset(
 )
 
 
-def is_excluded_operator(name: str) -> bool:
-    """Return True if operator name matches regular GEMM, block-scaled GEMM, or multi-GPU collectives."""
+_COLLECTIVE_SUBSTRINGS: tuple[str, ...] = (
+    "nccl",
+    "rccl",
+    "hccl",
+    "nvshmem",
+    "rocshmem",
+    "msccl",
+    "fused_all_reduce",
+    "all_reduce",
+    "all_gather",
+    "reduce_scatter",
+    "all_to_all",
+    "allreduce",
+    "allgather",
+    "reducescatter",
+    "alltoall",
+    "c10d::",
+    "dist::",
+)
+
+
+def is_excluded_operator(
+    name: str,
+    *,
+    arch: str | None = None,
+    manufacturer: str | None = None,
+    allow_fp8_block_scaled: bool = False,
+) -> bool:
+    """Return True if operator name matches regular GEMM, gated-off block-scaled GEMM, or collectives."""
     if not isinstance(name, str):
         return True
     lower = name.strip().lower()
     if not lower:
         return True
+    for col in _COLLECTIVE_SUBSTRINGS:
+        if col in lower:
+            return True
+    if lower == OP_MOE_GROUPED_GEMM or lower.startswith(f"{OP_MOE_GROUPED_GEMM}_"):
+        return False
+    if lower == OP_FP8_BLOCK_SCALED_GEMM or lower.startswith(
+        f"{OP_FP8_BLOCK_SCALED_GEMM}_"
+    ):
+        return not (
+            allow_fp8_block_scaled
+            and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
+        )
     if lower in _EXACT_EXCLUDED_OPS:
         return True
     for needle in _EXCLUDED_SUBSTRINGS:
@@ -429,15 +476,34 @@ def is_excluded_operator(name: str) -> bool:
     return bool(_EXCLUDED_TOKEN_RE.search(lower))
 
 
-def classify_op_family(name: str) -> str | None:
+def classify_op_family(
+    name: str,
+    *,
+    arch: str | None = None,
+    manufacturer: str | None = None,
+    allow_fp8_block_scaled: bool = False,
+) -> str | None:
     """Map a profiler operator name to an allowed single-GPU OpFamily, or None if excluded/unknown."""
     if not isinstance(name, str) or not name.strip():
         return None
-    if is_excluded_operator(name):
+    if is_excluded_operator(
+        name,
+        arch=arch,
+        manufacturer=manufacturer,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
+    ):
         return None
     lower = name.strip().lower()
-    if lower in ALLOWED_OP_FAMILIES:
+    if lower in ALLOWED_OP_FAMILIES or lower == OP_MOE_GROUPED_GEMM:
         return lower
+    if (
+        lower == OP_FP8_BLOCK_SCALED_GEMM
+        and allow_fp8_block_scaled
+        and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
+    ):
+        return OP_FP8_BLOCK_SCALED_GEMM
+    if any(pat in lower for pat in ("moe_grouped_gemm", "fused_moe", "fused_experts")):
+        return OP_MOE_GROUPED_GEMM
     for family, patterns in _OP_FAMILY_PATTERNS:
         for pat in patterns:
             if pat in lower:
@@ -591,10 +657,9 @@ def format_local_kernel_key(
     input_dtypes: list[str] | tuple[str, ...],
     output_dtypes: list[str] | tuple[str, ...],
     constants: dict[str, Any] | None = None,
+    allow_fp8_block_scaled: bool = False,
 ) -> str:
     """Format canonical LocalKernelKey: <engine>/<engineVersion>/<manufacturer>/<arch>/<opFamily>/<signatureHash16>."""
-    if op_family not in ALLOWED_OP_FAMILIES or is_excluded_operator(op_family):
-        raise ValueError(f"Unsupported or excluded opFamily: {op_family!r}")
     eng = canonical_engine_name(engine)
     ver = normalize_engine_version(engine_version)
     mfr = (manufacturer or "unknown").strip().lower() or "unknown"
@@ -603,11 +668,29 @@ def format_local_kernel_key(
         architecture
     ):
         raise ValueError(f"Invalid arch {arch!r} for manufacturer {mfr!r}")
+    is_allowed_m2 = op_family == OP_MOE_GROUPED_GEMM or (
+        op_family == OP_FP8_BLOCK_SCALED_GEMM
+        and allow_fp8_block_scaled
+        and supports_fp8_block_scaled_gemm(architecture, manufacturer=mfr)
+    )
+    if (
+        op_family not in ALLOWED_OP_FAMILIES and not is_allowed_m2
+    ) or is_excluded_operator(
+        op_family,
+        arch=architecture,
+        manufacturer=mfr,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
+    ):
+        raise ValueError(f"Unsupported or excluded opFamily: {op_family!r}")
     sig = compute_signature_hash16(const_axes, input_dtypes, output_dtypes, constants)
     return f"{eng}/{ver}/{mfr}/{architecture}/{op_family}/{sig}"
 
 
-def parse_local_kernel_key(key: str) -> dict[str, str]:
+def parse_local_kernel_key(
+    key: str,
+    *,
+    allow_fp8_block_scaled: bool = False,
+) -> dict[str, str]:
     """Parse and validate a canonical LocalKernelKey string."""
     if not isinstance(key, str) or not key.strip():
         raise ValueError("LocalKernelKey must be a non-empty string")
@@ -616,7 +699,19 @@ def parse_local_kernel_key(key: str) -> dict[str, str]:
         raise ValueError(f"Invalid LocalKernelKey format: {key!r}")
     engine, engine_version, manufacturer, arch, op_family, sig = parts
     normalize_engine_version(engine_version)
-    if op_family not in ALLOWED_OP_FAMILIES or is_excluded_operator(op_family):
+    is_allowed_m2 = op_family == OP_MOE_GROUPED_GEMM or (
+        op_family == OP_FP8_BLOCK_SCALED_GEMM
+        and allow_fp8_block_scaled
+        and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
+    )
+    if (
+        op_family not in ALLOWED_OP_FAMILIES and not is_allowed_m2
+    ) or is_excluded_operator(
+        op_family,
+        arch=arch,
+        manufacturer=manufacturer,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
+    ):
         raise ValueError(
             f"Excluded or invalid opFamily in LocalKernelKey: {op_family!r}"
         )
@@ -1380,7 +1475,17 @@ def distill_trace_events(
                     "dtype": eff_output_dtypes[idx],
                 }
 
-            hook_status = get_op_hook_capability(engine, engine_version, op_family)
+            hook_status = (
+                get_m2_op_hook_capability(
+                    engine,
+                    engine_version,
+                    op_family,
+                    manufacturer=norm_mfr,
+                    architecture=norm_arch,
+                )
+                if op_family in M2_OP_FAMILIES
+                else get_op_hook_capability(engine, engine_version, op_family)
+            )
             grouped_defs[local_key] = {
                 "definition": {
                     "name": def_name,
@@ -1389,7 +1494,8 @@ def distill_trace_events(
                     "axes": axes_spec,
                     "inputs": inputs_spec,
                     "outputs": outputs_spec,
-                    "reference": _OP_REFERENCES.get(op_family, "def run(x): return x"),
+                    "reference": _OP_REFERENCES.get(op_family)
+                    or M2_OP_REFERENCES.get(op_family, "def run(x): return x"),
                     "tags": [canonical_engine_name(engine), op_family],
                     "hook_status": hook_status,
                 },
@@ -1543,8 +1649,20 @@ def distill_trace_events(
         "bottlenecks": bottlenecks,
         "capabilities": {
             "op_hooks": {
-                fam: get_op_hook_capability(norm_eng, norm_ver, fam)
-                for fam in sorted(ALLOWED_OP_FAMILIES)
+                **{
+                    fam: get_op_hook_capability(norm_eng, norm_ver, fam)
+                    for fam in sorted(ALLOWED_OP_FAMILIES)
+                },
+                **{
+                    fam: get_m2_op_hook_capability(
+                        norm_eng,
+                        norm_ver,
+                        fam,
+                        manufacturer=norm_mfr,
+                        architecture=norm_arch,
+                    )
+                    for fam in sorted(M2_OP_FAMILIES)
+                },
             }
         },
         "window_metrics": {

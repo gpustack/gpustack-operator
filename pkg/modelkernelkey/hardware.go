@@ -228,7 +228,17 @@ func MatchNodeLabels(manufacturer, arch string, labels map[string]string) (NodeH
 // MatchCompatibility verifies that key is valid and matches target across
 // engine, normalized engineVersion, manufacturer, and architecture.
 func MatchCompatibility(key LocalKernelKey, target CompatibilityTarget) error {
-	if err := key.Validate(); err != nil {
+	return MatchCompatibilityWithCapabilities(key, target, OpCapabilities{})
+}
+
+// MatchCompatibilityWithCapabilities verifies key and target compatibility under
+// explicit hardware and capability gates.
+func MatchCompatibilityWithCapabilities(
+	key LocalKernelKey,
+	target CompatibilityTarget,
+	caps OpCapabilities,
+) error {
+	if err := key.ValidateWithCapabilities(caps); err != nil {
 		return fmt.Errorf("invalid kernel key: %w", err)
 	}
 
