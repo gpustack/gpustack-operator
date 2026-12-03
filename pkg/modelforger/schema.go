@@ -1,14 +1,21 @@
 package modelforger
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
 const (
@@ -46,6 +53,21 @@ const (
 	MaxRelativePathLength = 256
 	// MaxRelativePathDepth caps directory depth inside forge output trees.
 	MaxRelativePathDepth = 16
+	// MaxTrafficSnapshotBytes bounds serialized trafficSnapshot payloads inside forge-request.json.
+	MaxTrafficSnapshotBytes = 16 * 1024
+
+	// VerifiedExecutionModeBrokeredIsolatedWorker identifies brokered credentials with an isolated
+	// untrusted evaluation worker domain.
+	VerifiedExecutionModeBrokeredIsolatedWorker = string(workercore.ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker)
+	// VerifiedExecutionModeBrokeredTemplateParameterized identifies brokered credentials with
+	// audited parameter-only template instantiation.
+	VerifiedExecutionModeBrokeredTemplateParameterized = string(
+		workercore.ModelDeploymentForgerExecutionModeBrokeredTemplateParameterized,
+	)
+	// VerifiedExecutionModeDevOnly identifies non-production exploration mode.
+	VerifiedExecutionModeDevOnly = string(workercore.ModelDeploymentForgerExecutionModeDevOnly)
+	// VerifiedExecutionModeUnverified identifies an unattested or policy-noncompliant execution.
+	VerifiedExecutionModeUnverified = "Unverified"
 )
 
 var sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -66,6 +88,180 @@ func DefaultVerificationThresholds() VerificationThresholds {
 	}
 }
 
+// ForgeTopologyContext carries the target role's replica count and observed declared parallelism
+// copied verbatim from ModelDeployment.status.roles[].parallelism.
+type ForgeTopologyContext struct {
+	RoleName    string                                          `json:"roleName"`
+	Replicas    int32                                           `json:"replicas"`
+	Parallelism workercore.ModelDeploymentRoleParallelismStatus `json:"parallelism"`
+}
+
+// ForgeSLOBaselineSnapshot carries observed Goodput, latency quantiles, and error rate for the
+// baseline window without participating in the stable SLO fingerprint.
+type ForgeSLOBaselineSnapshot struct {
+	ObservedRequestsPerSecond         *float64 `json:"observedRequestsPerSecond,omitempty"`
+	ObservedGenerationTokensPerSecond *float64 `json:"observedGenerationTokensPerSecond,omitempty"`
+	ObservedPromptTokensPerSecond     *float64 `json:"observedPromptTokensPerSecond,omitempty"`
+	ObservedTTFTMilliseconds          *float64 `json:"observedTtftMilliseconds,omitempty"`
+	ObservedITLMilliseconds           *float64 `json:"observedItlMilliseconds,omitempty"`
+	ObservedErrorRate                 *float64 `json:"observedErrorRate,omitempty"`
+	WindowStartTimestamp              string   `json:"windowStartTimestamp,omitempty"`
+	WindowEndTimestamp                string   `json:"windowEndTimestamp,omitempty"`
+	SampleCount                       *int64   `json:"sampleCount,omitempty"`
+}
+
+// ForgeSLOContext carries normalized service-level objective targets, optional observed baseline
+// metrics, and the stable SHA-256 sloFingerprint over target and declared-topology fields only.
+type ForgeSLOContext struct {
+	Source                          string                    `json:"source"`
+	Scope                           string                    `json:"scope"`
+	WindowSeconds                   float64                   `json:"windowSeconds"`
+	Metric                          string                    `json:"metric"`
+	TargetRequestsPerSecond         *float64                  `json:"targetRequestsPerSecond,omitempty"`
+	TargetGenerationTokensPerSecond *float64                  `json:"targetGenerationTokensPerSecond,omitempty"`
+	TargetPromptTokensPerSecond     *float64                  `json:"targetPromptTokensPerSecond,omitempty"`
+	TTFTTargetMilliseconds          *float64                  `json:"ttftTargetMilliseconds,omitempty"`
+	ITLTargetMilliseconds           *float64                  `json:"itlTargetMilliseconds,omitempty"`
+	LatencyQuantile                 *float64                  `json:"latencyQuantile,omitempty"`
+	MaxErrorRate                    *float64                  `json:"maxErrorRate,omitempty"`
+	Baseline                        *ForgeSLOBaselineSnapshot `json:"baseline,omitempty"`
+	SLOFingerprint                  string                    `json:"sloFingerprint"`
+}
+
+// ForgeStageBaseline summarizes same-window per-(stage, rank) step timing denominators.
+type ForgeStageBaseline struct {
+	StageID               string  `json:"stageId"`
+	RankID                int32   `json:"rankId"`
+	StepCount             int64   `json:"stepCount"`
+	StageElapsedUsPerStep float64 `json:"stageElapsedUsPerStep"`
+	FixedUsPerStep        float64 `json:"fixedUsPerStep"`
+}
+
+// ForgeStageBucketRow summarizes per-(stage, rank, key, bucket) call rates and stock latencies.
+type ForgeStageBucketRow struct {
+	StageID               string   `json:"stageId"`
+	RankID                int32    `json:"rankId"`
+	LocalKernelKey        string   `json:"localKernelKey"`
+	BucketID              string   `json:"bucketId"`
+	CallsPerStep          float64  `json:"callsPerStep"`
+	StockLatencyUsPerCall *float64 `json:"stockLatencyUsPerCall"`
+	IsOverflow            bool     `json:"isOverflow"`
+}
+
+// ForgeTimelineSpan records a merged device timeline interval in microseconds.
+type ForgeTimelineSpan struct {
+	LocalKernelKey string  `json:"localKernelKey,omitempty"`
+	StartUs        float64 `json:"startUs"`
+	EndUs          float64 `json:"endUs"`
+}
+
+// ForgeQuantileSummary holds p50, p95, and optional p99 quantiles for token lengths.
+type ForgeQuantileSummary struct {
+	P50 float64  `json:"p50"`
+	P95 float64  `json:"p95"`
+	P99 *float64 `json:"p99,omitempty"`
+}
+
+// ForgeShareInterval represents nonOverlappedShareInterval as either a single [low, high] pair or
+// a map from LocalKernelKey to [low, high] pairs.
+type ForgeShareInterval struct {
+	Tuple *[2]float64
+	ByKey map[string][2]float64
+}
+
+// MarshalJSON encodes ForgeShareInterval as a 2-element array when Tuple is set or as a JSON
+// object otherwise.
+func (s ForgeShareInterval) MarshalJSON() ([]byte, error) {
+	if s.Tuple != nil {
+		return json.Marshal(*s.Tuple)
+	}
+	if s.ByKey == nil {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(s.ByKey)
+}
+
+// UnmarshalJSON decodes ForgeShareInterval from either a 2-element array or a key-to-pair object.
+func (s *ForgeShareInterval) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("nonOverlappedShareInterval must be a [low, high] array or object")
+	}
+	switch trimmed[0] {
+	case '[':
+		var slice []float64
+		if err := json.Unmarshal(trimmed, &slice); err != nil {
+			return err
+		}
+		if len(slice) != 2 {
+			return fmt.Errorf("nonOverlappedShareInterval tuple must have 2 elements, got %d", len(slice))
+		}
+		pair := [2]float64{slice[0], slice[1]}
+		s.Tuple = &pair
+		s.ByKey = nil
+		return nil
+	case '{':
+		var raw map[string][]float64
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return err
+		}
+		byKey := make(map[string][2]float64, len(raw))
+		for k, v := range raw {
+			if len(v) != 2 {
+				return fmt.Errorf("nonOverlappedShareInterval[%q] must have 2 elements, got %d", k, len(v))
+			}
+			byKey[k] = [2]float64{v[0], v[1]}
+		}
+		s.Tuple = nil
+		s.ByKey = byKey
+		return nil
+	default:
+		return errors.New("nonOverlappedShareInterval must be a JSON array or object")
+	}
+}
+
+// ForgeTrafficSnapshot carries sanitized same-window serving and profiler denominators (<= 16 KiB,
+// zero prompts or PII).
+type ForgeTrafficSnapshot struct {
+	WindowSeconds              float64               `json:"windowSeconds"`
+	Role                       string                `json:"role"`
+	Phase                      string                `json:"phase"`
+	RankGroup                  string                `json:"rankGroup"`
+	IsSaturated                bool                  `json:"isSaturated"`
+	WindowElapsedUs            float64               `json:"windowElapsedUs"`
+	StepCount                  int64                 `json:"stepCount"`
+	CommittedOutputTokens      int64                 `json:"committedOutputTokens"`
+	CommittedPromptTokens      int64                 `json:"committedPromptTokens"`
+	CompletedRequests          int64                 `json:"completedRequests"`
+	WaitingRequestsP95         float64               `json:"waitingRequestsP95"`
+	TTFTQuantileMs             *float64              `json:"ttftQuantileMs,omitempty"`
+	PrefillComputeQuantileMs   *float64              `json:"prefillComputeQuantileMs,omitempty"`
+	StageBaselines             []ForgeStageBaseline  `json:"stageBaselines"`
+	StageBucketRows            []ForgeStageBucketRow `json:"stageBucketRows"`
+	DropMass                   float64               `json:"dropMass"`
+	StockSpans                 []ForgeTimelineSpan   `json:"stockSpans"`
+	NonOverlappedShareInterval ForgeShareInterval    `json:"nonOverlappedShareInterval"`
+	ISLQuantiles               *ForgeQuantileSummary `json:"islQuantiles,omitempty"`
+	OSLQuantiles               *ForgeQuantileSummary `json:"oslQuantiles,omitempty"`
+	HasSyntheticShapes         bool                  `json:"hasSyntheticShapes"`
+	Truncated                  *bool                 `json:"truncated,omitempty"`
+}
+
+// PreviousStateAttestation records operator-verified producer metadata bound to an ingested
+// ModelDeploymentForgerStateArtifact and delivered read-only in the next forge-request.json.
+type PreviousStateAttestation struct {
+	ManifestDigest        string            `json:"manifestDigest"`
+	ProducerPodUID        string            `json:"producerPodUID"`
+	VerifiedExecutionMode string            `json:"verifiedExecutionMode"`
+	SLOFingerprint        string            `json:"sloFingerprint"`
+	TopologyDigest        string            `json:"topologyDigest"`
+	ActivePackSetDigests  map[string]string `json:"activePackSetDigests"`
+	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
+	// digest-pinned, or sha256(trimmed EngineImage reference) as an equality attestation token
+	// when the role uses a tag reference.
+	EngineImageDigest string `json:"engineImageDigest"`
+}
+
 // ForgeRequest matches forge-request.json mounted into /var/run/gpustack/forge/input/.
 type ForgeRequest struct {
 	SchemaVersion           string             `json:"schemaVersion,omitempty"`
@@ -80,6 +276,14 @@ type ForgeRequest struct {
 	Atol                    float64            `json:"atol"`
 	Rtol                    float64            `json:"rtol"`
 	EvictedWorkloads        int                `json:"evictedWorkloads,omitempty"`
+	EngineImage             string             `json:"engineImage,omitempty"`
+	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
+	// digest-pinned, or sha256(trimmed EngineImage reference) for state-attestation equality checks.
+	EngineImageDigest        string                    `json:"engineImageDigest,omitempty"`
+	Topology                 *ForgeTopologyContext     `json:"topology,omitempty"`
+	SLO                      *ForgeSLOContext          `json:"slo,omitempty"`
+	TrafficSnapshot          *ForgeTrafficSnapshot     `json:"trafficSnapshot,omitempty"`
+	PreviousStateAttestation *PreviousStateAttestation `json:"previousStateAttestation,omitempty"`
 }
 
 // AxisSpec describes one FlashInfer Trace Definition axis ("const" or "var").
@@ -323,16 +527,17 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if len(req.TargetKernelKeys) == 0 {
 		return errors.New("forge request targetKernelKeys must not be empty")
 	}
+	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
 	seen := make(map[string]struct{}, len(req.TargetKernelKeys))
 	for i, rawKey := range req.TargetKernelKeys {
-		parsed, err := modelkernelkey.Parse(rawKey)
+		parsed, err := modelkernelkey.ParseWithCapabilities(rawKey, targetCaps)
 		if err != nil {
 			return fmt.Errorf("targetKernelKeys[%d]: %w", i, err)
 		}
-		if excluded, reason := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
 			return fmt.Errorf("targetKernelKeys[%d]: excluded operator (%s)", i, reason)
 		}
-		if err := modelkernelkey.MatchCompatibility(parsed, target); err != nil {
+		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 			return fmt.Errorf("targetKernelKeys[%d]: %w", i, err)
 		}
 		if _, dup := seen[rawKey]; dup {
@@ -348,11 +553,758 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if req.PerKernelTimeoutSeconds < 0 {
 		return fmt.Errorf("perKernelTimeoutSeconds %d must not be negative", req.PerKernelTimeoutSeconds)
 	}
-	return ValidateThresholds(VerificationThresholds{
+	if err := ValidateThresholds(VerificationThresholds{
 		MinSpeedupRatio: req.MinSpeedupRatio,
 		Atol:            req.Atol,
 		Rtol:            req.Rtol,
-	})
+	}); err != nil {
+		return err
+	}
+	if req.EngineImage != "" && strings.TrimSpace(req.EngineImage) == "" {
+		return errors.New("engineImage must not be whitespace only")
+	}
+	if req.EngineImageDigest != "" {
+		if err := ValidateSHA256Digest(req.EngineImageDigest); err != nil {
+			return fmt.Errorf("engineImageDigest: %w", err)
+		}
+	}
+	if req.Topology != nil {
+		if _, err := ComputeTopologyDigest(req.Topology); err != nil {
+			return fmt.Errorf("topology: %w", err)
+		}
+	}
+	if req.SLO != nil {
+		if err := ValidateForgeSLOContext(req.SLO, req.Topology); err != nil {
+			return fmt.Errorf("slo: %w", err)
+		}
+	}
+	if req.TrafficSnapshot != nil {
+		if err := ValidateForgeTrafficSnapshot(req.TrafficSnapshot); err != nil {
+			return fmt.Errorf("trafficSnapshot: %w", err)
+		}
+	}
+	if req.PreviousStateAttestation != nil {
+		if err := ValidatePreviousStateAttestation(req.PreviousStateAttestation); err != nil {
+			return fmt.Errorf("previousStateAttestation: %w", err)
+		}
+	}
+	return nil
+}
+
+// ComputeTopologyDigest validates topology and returns "sha256:<64 hex>" over its canonical JSON
+// representation, preserving nil vs explicit 0 across all 10 declared parallelism fields.
+func ComputeTopologyDigest(topology *ForgeTopologyContext) (string, error) {
+	norm, err := normalizeTopologyMap(topology)
+	if err != nil {
+		return "", err
+	}
+	canon, err := CanonicalJSON(norm)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(canon))
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// ComputeStableSLOFingerprint computes "sha256:<64 hex>" over canonical normalized SLO target and
+// declared-topology fields only, strictly excluding volatile baseline observations and timestamps.
+func ComputeStableSLOFingerprint(slo *ForgeSLOContext, topology *ForgeTopologyContext) (string, error) {
+	if slo == nil {
+		return "", errors.New("slo context must not be nil")
+	}
+	source := strings.TrimSpace(slo.Source)
+	if source == "" {
+		return "", errors.New("source must not be empty")
+	}
+	scope := strings.TrimSpace(slo.Scope)
+	switch workercore.ModelDeploymentForgerSLOScope(scope) {
+	case workercore.ModelDeploymentForgerSLOScopeRole,
+		workercore.ModelDeploymentForgerSLOScopeDeployment:
+	default:
+		return "", fmt.Errorf("unsupported scope %q", slo.Scope)
+	}
+	if err := validatePositiveFinite(slo.WindowSeconds, "windowSeconds"); err != nil {
+		return "", err
+	}
+	metric := strings.TrimSpace(slo.Metric)
+	switch workercore.ModelDeploymentForgerSLOMetric(metric) {
+	case workercore.ModelDeploymentForgerSLOMetricGoodput,
+		workercore.ModelDeploymentForgerSLOMetricGenerationTokensPerSecond,
+		workercore.ModelDeploymentForgerSLOMetricPromptTokensPerSecond,
+		workercore.ModelDeploymentForgerSLOMetricTotalTokensPerSecond,
+		workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond:
+	default:
+		return "", fmt.Errorf("unsupported metric %q", slo.Metric)
+	}
+
+	payload := map[string]any{
+		"source":        source,
+		"scope":         scope,
+		"windowSeconds": slo.WindowSeconds,
+		"metric":        metric,
+	}
+	for _, opt := range []struct {
+		key string
+		val *float64
+	}{
+		{"targetRequestsPerSecond", slo.TargetRequestsPerSecond},
+		{"targetGenerationTokensPerSecond", slo.TargetGenerationTokensPerSecond},
+		{"targetPromptTokensPerSecond", slo.TargetPromptTokensPerSecond},
+		{"ttftTargetMilliseconds", slo.TTFTTargetMilliseconds},
+		{"itlTargetMilliseconds", slo.ITLTargetMilliseconds},
+	} {
+		if opt.val != nil {
+			if err := validatePositiveFinite(*opt.val, opt.key); err != nil {
+				return "", err
+			}
+			payload[opt.key] = *opt.val
+		}
+	}
+	if slo.LatencyQuantile != nil {
+		q := *slo.LatencyQuantile
+		if math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 || q > 1 {
+			return "", fmt.Errorf("latencyQuantile %v must be in (0, 1]", q)
+		}
+		payload["latencyQuantile"] = q
+	}
+	if slo.MaxErrorRate != nil {
+		er := *slo.MaxErrorRate
+		if math.IsNaN(er) || math.IsInf(er, 0) || er < 0 || er > 1 {
+			return "", fmt.Errorf("maxErrorRate %v must be in [0, 1]", er)
+		}
+		payload["maxErrorRate"] = er
+	}
+
+	if topology != nil {
+		normTop, err := normalizeTopologyMap(topology)
+		if err != nil {
+			return "", err
+		}
+		parMap := normTop["parallelism"].(map[string]any)
+		declTop := map[string]any{
+			"roleName":    normTop["roleName"],
+			"replicas":    normTop["replicas"],
+			"declared":    parMap["declared"],
+			"loadBalance": parMap["loadBalance"],
+		}
+		if modes, ok := parMap["modes"]; ok {
+			declTop["modes"] = modes
+		}
+		payload["declaredTopology"] = declTop
+	}
+
+	canon, err := CanonicalJSON(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(canon))
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// ValidateForgeSLOContext validates SLO target fields, optional baseline metrics, and verifies
+// that sloFingerprint matches ComputeStableSLOFingerprint.
+func ValidateForgeSLOContext(slo *ForgeSLOContext, topology *ForgeTopologyContext) error {
+	expected, err := ComputeStableSLOFingerprint(slo, topology)
+	if err != nil {
+		return err
+	}
+	if err := ValidateSHA256Digest(slo.SLOFingerprint); err != nil {
+		return fmt.Errorf("sloFingerprint: %w", err)
+	}
+	if slo.SLOFingerprint != expected {
+		return fmt.Errorf("sloFingerprint %q does not match computed stable fingerprint %q", slo.SLOFingerprint, expected)
+	}
+	if b := slo.Baseline; b != nil {
+		for _, opt := range []struct {
+			key string
+			val *float64
+		}{
+			{"baseline.observedRequestsPerSecond", b.ObservedRequestsPerSecond},
+			{"baseline.observedGenerationTokensPerSecond", b.ObservedGenerationTokensPerSecond},
+			{"baseline.observedPromptTokensPerSecond", b.ObservedPromptTokensPerSecond},
+			{"baseline.observedTtftMilliseconds", b.ObservedTTFTMilliseconds},
+			{"baseline.observedItlMilliseconds", b.ObservedITLMilliseconds},
+		} {
+			if opt.val != nil {
+				if err := validateNonNegativeFinite(*opt.val, opt.key); err != nil {
+					return err
+				}
+			}
+		}
+		if b.ObservedErrorRate != nil {
+			er := *b.ObservedErrorRate
+			if math.IsNaN(er) || math.IsInf(er, 0) || er < 0 || er > 1 {
+				return fmt.Errorf("baseline.observedErrorRate %v must be in [0, 1]", er)
+			}
+		}
+		if b.SampleCount != nil && *b.SampleCount < 0 {
+			return fmt.Errorf("baseline.sampleCount %d must be >= 0", *b.SampleCount)
+		}
+	}
+	return nil
+}
+
+// CapForgeTrafficSnapshot normalizes slice fields and trims variable-length spans/rows if needed
+// so the serialized snapshot never exceeds MaxTrafficSnapshotBytes (16 KiB).
+func CapForgeTrafficSnapshot(snap *ForgeTrafficSnapshot) (*ForgeTrafficSnapshot, error) {
+	if snap == nil {
+		return nil, nil
+	}
+	cp := *snap
+	if cp.StageBaselines == nil {
+		cp.StageBaselines = []ForgeStageBaseline{}
+	} else {
+		cp.StageBaselines = slices.Clone(cp.StageBaselines)
+	}
+	if cp.StageBucketRows == nil {
+		cp.StageBucketRows = []ForgeStageBucketRow{}
+	} else {
+		cp.StageBucketRows = slices.Clone(cp.StageBucketRows)
+	}
+	if cp.StockSpans == nil {
+		cp.StockSpans = []ForgeTimelineSpan{}
+	} else {
+		cp.StockSpans = slices.Clone(cp.StockSpans)
+	}
+	if cp.NonOverlappedShareInterval.Tuple == nil && cp.NonOverlappedShareInterval.ByKey == nil {
+		cp.NonOverlappedShareInterval.ByKey = map[string][2]float64{}
+	}
+
+	encodedSize := func(s *ForgeTrafficSnapshot) (int, error) {
+		raw, err := json.Marshal(s)
+		if err != nil {
+			return 0, err
+		}
+		return len(raw), nil
+	}
+
+	sz, err := encodedSize(&cp)
+	if err != nil {
+		return nil, err
+	}
+	if sz <= MaxTrafficSnapshotBytes {
+		return &cp, nil
+	}
+
+	truncated := true
+	cp.Truncated = &truncated
+	for len(cp.StockSpans) > 0 {
+		cp.StockSpans = cp.StockSpans[:len(cp.StockSpans)-1]
+		sz, err = encodedSize(&cp)
+		if err != nil {
+			return nil, err
+		}
+		if sz <= MaxTrafficSnapshotBytes {
+			return &cp, nil
+		}
+	}
+	for len(cp.StageBucketRows) > 0 {
+		cp.StageBucketRows = cp.StageBucketRows[:len(cp.StageBucketRows)-1]
+		sz, err = encodedSize(&cp)
+		if err != nil {
+			return nil, err
+		}
+		if sz <= MaxTrafficSnapshotBytes {
+			return &cp, nil
+		}
+	}
+	for len(cp.StageBaselines) > 0 {
+		cp.StageBaselines = cp.StageBaselines[:len(cp.StageBaselines)-1]
+		sz, err = encodedSize(&cp)
+		if err != nil {
+			return nil, err
+		}
+		if sz <= MaxTrafficSnapshotBytes {
+			return &cp, nil
+		}
+	}
+	if sz > MaxTrafficSnapshotBytes {
+		return nil, fmt.Errorf("trafficSnapshot size %d bytes exceeds %d byte cap", sz, MaxTrafficSnapshotBytes)
+	}
+	return &cp, nil
+}
+
+// ValidateForgeTrafficSnapshot validates trafficSnapshot bounds and the 16 KiB byte ceiling.
+func ValidateForgeTrafficSnapshot(snap *ForgeTrafficSnapshot) error {
+	if snap == nil {
+		return errors.New("trafficSnapshot must not be nil")
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	if len(raw) > MaxTrafficSnapshotBytes {
+		return fmt.Errorf("serialized size %d bytes exceeds %d byte cap", len(raw), MaxTrafficSnapshotBytes)
+	}
+	if err := validatePositiveFinite(snap.WindowSeconds, "windowSeconds"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(snap.Role) == "" {
+		return errors.New("role must not be empty")
+	}
+	switch snap.Phase {
+	case "prefill", "decode", "mixed":
+	default:
+		return fmt.Errorf("phase %q must be prefill, decode, or mixed", snap.Phase)
+	}
+	if strings.TrimSpace(snap.RankGroup) == "" {
+		return errors.New("rankGroup must not be empty")
+	}
+	if err := validateNonNegativeFinite(snap.WindowElapsedUs, "windowElapsedUs"); err != nil {
+		return err
+	}
+	if snap.StepCount < 0 {
+		return fmt.Errorf("stepCount %d must be >= 0", snap.StepCount)
+	}
+	if snap.CommittedOutputTokens < 0 {
+		return fmt.Errorf("committedOutputTokens %d must be >= 0", snap.CommittedOutputTokens)
+	}
+	if snap.CommittedPromptTokens < 0 {
+		return fmt.Errorf("committedPromptTokens %d must be >= 0", snap.CommittedPromptTokens)
+	}
+	if snap.CompletedRequests < 0 {
+		return fmt.Errorf("completedRequests %d must be >= 0", snap.CompletedRequests)
+	}
+	if err := validateNonNegativeFinite(snap.WaitingRequestsP95, "waitingRequestsP95"); err != nil {
+		return err
+	}
+	if snap.TTFTQuantileMs != nil {
+		if err := validateNonNegativeFinite(*snap.TTFTQuantileMs, "ttftQuantileMs"); err != nil {
+			return err
+		}
+	}
+	if snap.PrefillComputeQuantileMs != nil {
+		if err := validateNonNegativeFinite(*snap.PrefillComputeQuantileMs, "prefillComputeQuantileMs"); err != nil {
+			return err
+		}
+	}
+	if snap.StageBaselines == nil {
+		return errors.New("stageBaselines must not be null")
+	}
+	for i, row := range snap.StageBaselines {
+		if strings.TrimSpace(row.StageID) == "" || row.RankID < 0 || row.StepCount < 0 {
+			return fmt.Errorf("stageBaselines[%d] has invalid identifiers or counts", i)
+		}
+		if err := validateNonNegativeFinite(row.StageElapsedUsPerStep, "stageElapsedUsPerStep"); err != nil {
+			return err
+		}
+		if err := validateNonNegativeFinite(row.FixedUsPerStep, "fixedUsPerStep"); err != nil {
+			return err
+		}
+	}
+	if snap.StageBucketRows == nil {
+		return errors.New("stageBucketRows must not be null")
+	}
+	for i, row := range snap.StageBucketRows {
+		if strings.TrimSpace(row.StageID) == "" || row.RankID < 0 ||
+			strings.TrimSpace(row.LocalKernelKey) == "" || strings.TrimSpace(row.BucketID) == "" {
+			return fmt.Errorf("stageBucketRows[%d] has empty required fields", i)
+		}
+		if err := validateNonNegativeFinite(row.CallsPerStep, "callsPerStep"); err != nil {
+			return err
+		}
+		if row.StockLatencyUsPerCall != nil {
+			if err := validateNonNegativeFinite(*row.StockLatencyUsPerCall, "stockLatencyUsPerCall"); err != nil {
+				return err
+			}
+		}
+	}
+	if math.IsNaN(snap.DropMass) || math.IsInf(snap.DropMass, 0) || snap.DropMass < 0 || snap.DropMass > 1 {
+		return fmt.Errorf("dropMass %v must be in [0, 1]", snap.DropMass)
+	}
+	if snap.StockSpans == nil {
+		return errors.New("stockSpans must not be null")
+	}
+	for i, sp := range snap.StockSpans {
+		if err := validateNonNegativeFinite(sp.StartUs, "startUs"); err != nil {
+			return err
+		}
+		if err := validateNonNegativeFinite(sp.EndUs, "endUs"); err != nil {
+			return err
+		}
+		if sp.EndUs < sp.StartUs {
+			return fmt.Errorf("stockSpans[%d].endUs (%v) < startUs (%v)", i, sp.EndUs, sp.StartUs)
+		}
+	}
+	if snap.NonOverlappedShareInterval.Tuple != nil {
+		if err := validateSharePair(*snap.NonOverlappedShareInterval.Tuple, "nonOverlappedShareInterval"); err != nil {
+			return err
+		}
+	} else {
+		if snap.NonOverlappedShareInterval.ByKey == nil {
+			return errors.New("nonOverlappedShareInterval must not be null")
+		}
+		for k, pair := range snap.NonOverlappedShareInterval.ByKey {
+			if err := validateSharePair(pair, fmt.Sprintf("nonOverlappedShareInterval[%q]", k)); err != nil {
+				return err
+			}
+		}
+	}
+	if snap.ISLQuantiles != nil {
+		if err := validateQuantileSummary(snap.ISLQuantiles, "islQuantiles"); err != nil {
+			return err
+		}
+	}
+	if snap.OSLQuantiles != nil {
+		if err := validateQuantileSummary(snap.OSLQuantiles, "oslQuantiles"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidatePreviousStateAttestation validates operator-verified state attestation fields.
+func ValidatePreviousStateAttestation(att *PreviousStateAttestation) error {
+	if att == nil {
+		return errors.New("previousStateAttestation must not be nil")
+	}
+	if err := ValidateSHA256Digest(att.ManifestDigest); err != nil {
+		return fmt.Errorf("manifestDigest: %w", err)
+	}
+	if strings.TrimSpace(att.ProducerPodUID) == "" {
+		return errors.New("producerPodUID must not be empty")
+	}
+	switch att.VerifiedExecutionMode {
+	case VerifiedExecutionModeBrokeredIsolatedWorker,
+		VerifiedExecutionModeBrokeredTemplateParameterized,
+		VerifiedExecutionModeDevOnly,
+		VerifiedExecutionModeUnverified:
+	default:
+		return fmt.Errorf("unsupported verifiedExecutionMode %q", att.VerifiedExecutionMode)
+	}
+	if att.SLOFingerprint != "" {
+		if err := ValidateSHA256Digest(att.SLOFingerprint); err != nil {
+			return fmt.Errorf("sloFingerprint: %w", err)
+		}
+	}
+	if att.TopologyDigest != "" {
+		if err := ValidateSHA256Digest(att.TopologyDigest); err != nil {
+			return fmt.Errorf("topologyDigest: %w", err)
+		}
+	}
+	if err := ValidateSHA256Digest(att.EngineImageDigest); err != nil {
+		return fmt.Errorf("engineImageDigest: %w", err)
+	}
+	if att.ActivePackSetDigests == nil {
+		return errors.New("activePackSetDigests must not be null")
+	}
+	for packID, digest := range att.ActivePackSetDigests {
+		if strings.TrimSpace(packID) == "" {
+			return errors.New("activePackSetDigests contains empty pack key")
+		}
+		if err := ValidateSHA256Digest(digest); err != nil {
+			return fmt.Errorf("activePackSetDigests[%q]: %w", packID, err)
+		}
+	}
+	return nil
+}
+
+func normalizeTopologyMap(topology *ForgeTopologyContext) (map[string]any, error) {
+	if topology == nil {
+		return nil, errors.New("topology must not be nil")
+	}
+	roleName := strings.TrimSpace(topology.RoleName)
+	if roleName == "" {
+		return nil, errors.New("roleName must not be empty")
+	}
+	if topology.Replicas < 0 {
+		return nil, fmt.Errorf("replicas %d must be >= 0", topology.Replicas)
+	}
+
+	lb := string(topology.Parallelism.LoadBalance)
+	switch lb {
+	case "Internal", "External", "Hybrid", "MultiPort", "Unknown":
+	default:
+		return nil, fmt.Errorf("unsupported loadBalance %q", lb)
+	}
+
+	srcKind := string(topology.Parallelism.Source.Kind)
+	switch srcKind {
+	case "ExtraArgs", "Command", "UnmanagedCommand", "Unknown":
+	default:
+		return nil, fmt.Errorf("unsupported parallelism.source.kind %q", srcKind)
+	}
+
+	decl := topology.Parallelism.Declared
+	declaredMap := make(map[string]any, 10)
+	for _, fieldSpec := range []struct {
+		key string
+		val *int32
+	}{
+		{"tensorParallel", decl.TensorParallel},
+		{"pipelineParallel", decl.PipelineParallel},
+		{"dataParallel", decl.DataParallel},
+		{"dataParallelLocal", decl.DataParallelLocal},
+		{"prefillContextParallel", decl.PrefillContextParallel},
+		{"decodeContextParallel", decl.DecodeContextParallel},
+		{"expertParallel", decl.ExpertParallel},
+		{"attentionContextParallel", decl.AttentionContextParallel},
+		{"moeDpSize", decl.MoEDPSize},
+		{"dwdpSize", decl.DWDPSize},
+	} {
+		if fieldSpec.val != nil {
+			if *fieldSpec.val < 0 {
+				return nil, fmt.Errorf("parallelism.declared.%s (%d) must be >= 0", fieldSpec.key, *fieldSpec.val)
+			}
+			declaredMap[fieldSpec.key] = float64(*fieldSpec.val)
+		}
+	}
+
+	srcMap := map[string]any{
+		"kind":     srcKind,
+		"complete": topology.Parallelism.Source.Complete,
+	}
+	if reason := topology.Parallelism.Source.UnreadableReason; strings.TrimSpace(reason) != "" {
+		srcMap["unreadableReason"] = reason
+	}
+
+	parMap := map[string]any{
+		"declared":    declaredMap,
+		"loadBalance": lb,
+		"source":      srcMap,
+	}
+	if len(topology.Parallelism.Modes) > 0 {
+		modesMap := make(map[string]any, len(topology.Parallelism.Modes))
+		for k, v := range topology.Parallelism.Modes {
+			if strings.TrimSpace(k) == "" {
+				return nil, errors.New("parallelism.modes contains empty key")
+			}
+			modesMap[k] = v
+		}
+		parMap["modes"] = modesMap
+	}
+
+	return map[string]any{
+		"roleName":    roleName,
+		"replicas":    float64(topology.Replicas),
+		"parallelism": parMap,
+	}, nil
+}
+
+// CanonicalJSON serializes plain JSON values with UTF-16 code-unit sorted object keys and
+// ECMAScript-compatible finite number formatting for cross-language SHA-256 digest parity.
+func CanonicalJSON(val any) (string, error) {
+	var buf bytes.Buffer
+	if err := writeCanonicalJSON(&buf, val); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+func writeCanonicalJSON(buf *bytes.Buffer, val any) error {
+	if val == nil {
+		buf.WriteString("null")
+		return nil
+	}
+	switch v := val.(type) {
+	case bool:
+		if v {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case int:
+		return writeCanonicalFloat(buf, float64(v))
+	case int32:
+		return writeCanonicalFloat(buf, float64(v))
+	case int64:
+		return writeCanonicalFloat(buf, float64(v))
+	case float64:
+		return writeCanonicalFloat(buf, v)
+	case string:
+		if !utf8.ValidString(v) {
+			return errors.New("canonical JSON rejects invalid UTF-8 string")
+		}
+		return writeCanonicalString(buf, v)
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonicalJSON(buf, item); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, compareUTF16)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonicalString(buf, k); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeCanonicalJSON(buf, v[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		return fmt.Errorf("unsupported canonical JSON value type %T", val)
+	}
+}
+
+func writeCanonicalFloat(buf *bytes.Buffer, f float64) error {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("canonical JSON rejects non-finite float %v", f)
+	}
+	if f == 0 {
+		buf.WriteByte('0')
+		return nil
+	}
+	abs := math.Abs(f)
+	if math.Trunc(f) == f && abs < 1e21 {
+		buf.WriteString(strconv.FormatFloat(f, 'f', 0, 64))
+		return nil
+	}
+	if abs >= 1e-6 && abs < 1e21 {
+		buf.WriteString(strconv.FormatFloat(f, 'f', -1, 64))
+		return nil
+	}
+	s := strconv.FormatFloat(f, 'e', -1, 64)
+	s = strings.ReplaceAll(s, "e+0", "e+")
+	s = strings.ReplaceAll(s, "e-0", "e-")
+	buf.WriteString(s)
+	return nil
+}
+
+func writeCanonicalString(buf *bytes.Buffer, s string) error {
+	buf.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			if r < 0x20 {
+				fmt.Fprintf(buf, `\u%04x`, r)
+			} else {
+				buf.WriteRune(r)
+			}
+		}
+	}
+	buf.WriteByte('"')
+	return nil
+}
+
+func compareUTF16(a, b string) int {
+	if a == b {
+		return 0
+	}
+	ia, ib := 0, 0
+	var qa, qb [2]uint16
+	na, nb := 0, 0
+	nextUnit := func(s string, idx *int, queue *[2]uint16, qlen *int) (uint16, bool) {
+		if *qlen > 0 {
+			u := queue[0]
+			queue[0] = queue[1]
+			*qlen--
+			return u, true
+		}
+		if *idx >= len(s) {
+			return 0, false
+		}
+		r, width := utf8.DecodeRuneInString(s[*idx:])
+		*idx += width
+		if r <= 0xFFFF {
+			return uint16(r), true
+		}
+		r -= 0x10000
+		high := uint16(0xD800 + (r >> 10))
+		low := uint16(0xDC00 + (r & 0x3FF))
+		queue[0] = low
+		*qlen = 1
+		return high, true
+	}
+	for {
+		ua, oka := nextUnit(a, &ia, &qa, &na)
+		ub, okb := nextUnit(b, &ib, &qb, &nb)
+		if !oka && !okb {
+			return 0
+		}
+		if !oka {
+			return -1
+		}
+		if !okb {
+			return 1
+		}
+		if ua < ub {
+			return -1
+		}
+		if ua > ub {
+			return 1
+		}
+	}
+}
+
+func validatePositiveFinite(v float64, name string) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return fmt.Errorf("%s %v must be finite and > 0", name, v)
+	}
+	return nil
+}
+
+func validateNonNegativeFinite(v float64, name string) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%s %v must be finite and >= 0", name, v)
+	}
+	return nil
+}
+
+func validateSharePair(pair [2]float64, label string) error {
+	if math.IsNaN(pair[0]) || math.IsInf(pair[0], 0) || pair[0] < 0 || pair[0] > 1 {
+		return fmt.Errorf("%s[0] (%v) must be in [0, 1]", label, pair[0])
+	}
+	if math.IsNaN(pair[1]) || math.IsInf(pair[1], 0) || pair[1] < 0 || pair[1] > 1 {
+		return fmt.Errorf("%s[1] (%v) must be in [0, 1]", label, pair[1])
+	}
+	if pair[0] > pair[1] {
+		return fmt.Errorf("%s low (%v) > high (%v)", label, pair[0], pair[1])
+	}
+	return nil
+}
+
+func validateQuantileSummary(q *ForgeQuantileSummary, label string) error {
+	if err := validateNonNegativeFinite(q.P50, label+".p50"); err != nil {
+		return err
+	}
+	if err := validateNonNegativeFinite(q.P95, label+".p95"); err != nil {
+		return err
+	}
+	if q.P95 < q.P50 {
+		return fmt.Errorf("%s.p95 (%v) < p50 (%v)", label, q.P95, q.P50)
+	}
+	if q.P99 != nil {
+		if err := validateNonNegativeFinite(*q.P99, label+".p99"); err != nil {
+			return err
+		}
+		if *q.P99 < q.P95 {
+			return fmt.Errorf("%s.p99 (%v) < p95 (%v)", label, *q.P99, q.P95)
+		}
+	}
+	return nil
 }
 
 // ValidateDefinition validates a FlashInfer Trace Definition against single-GPU non-GEMM rules.
@@ -363,14 +1315,15 @@ func ValidateDefinition(def *Definition) error {
 	if strings.TrimSpace(def.Name) == "" {
 		return errors.New("definition name must not be empty")
 	}
-	if excluded, reason := modelkernelkey.IsExcluded(def.Name); excluded {
+	defCaps := modelkernelkey.CapabilitiesFromRawKeyArch(def.LocalKernelKey)
+	if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(def.Name, defCaps); excluded {
 		return fmt.Errorf("definition name %q is excluded (%s)", def.Name, reason)
 	}
-	if err := modelkernelkey.ValidateOpFamily(def.OpType); err != nil {
+	if err := modelkernelkey.ValidateOpFamilyWithCapabilities(def.OpType, defCaps); err != nil {
 		return fmt.Errorf("definition op_type: %w", err)
 	}
 	if def.LocalKernelKey != "" {
-		parsed, err := modelkernelkey.Parse(def.LocalKernelKey)
+		parsed, err := modelkernelkey.ParseWithCapabilities(def.LocalKernelKey, defCaps)
 		if err != nil {
 			return fmt.Errorf("definition local_kernel_key: %w", err)
 		}
@@ -446,7 +1399,8 @@ func ValidateWorkload(wl *Workload) error {
 		return errors.New("workload uuid must not be empty")
 	}
 	if wl.LocalKernelKey != "" {
-		if err := modelkernelkey.ValidateKey(wl.LocalKernelKey); err != nil {
+		wlCaps := modelkernelkey.CapabilitiesFromRawKeyArch(wl.LocalKernelKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(wl.LocalKernelKey, wlCaps); err != nil {
 			return fmt.Errorf("workload local_kernel_key: %w", err)
 		}
 	}
@@ -490,7 +1444,8 @@ func ValidateSolution(sol *Solution) error {
 		return errors.New("solution definition must not be empty")
 	}
 	if sol.LocalKernelKey != "" {
-		if err := modelkernelkey.ValidateKey(sol.LocalKernelKey); err != nil {
+		solCaps := modelkernelkey.CapabilitiesFromRawKeyArch(sol.LocalKernelKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(sol.LocalKernelKey, solCaps); err != nil {
 			return fmt.Errorf("solution local_kernel_key: %w", err)
 		}
 	}
@@ -637,14 +1592,15 @@ func ValidateDispatchManifest(manifest *DispatchManifest, minSpeedupRatio float6
 func validateDispatchManifestEntry(
 	index int, entry DispatchManifestEntry, target modelkernelkey.CompatibilityTarget, minSpeedupRatio float64,
 ) error {
-	parsed, err := modelkernelkey.Parse(entry.LocalKernelKey)
+	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
+	parsed, err := modelkernelkey.ParseWithCapabilities(entry.LocalKernelKey, targetCaps)
 	if err != nil {
 		return fmt.Errorf("entries[%d].localKernelKey: %w", index, err)
 	}
-	if excluded, reason := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+	if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
 		return fmt.Errorf("entries[%d].localKernelKey: excluded operator (%s)", index, reason)
 	}
-	if err := modelkernelkey.MatchCompatibility(parsed, target); err != nil {
+	if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 		return fmt.Errorf("entries[%d].localKernelKey: %w", index, err)
 	}
 	if strings.TrimSpace(entry.Definition) == "" {
@@ -729,7 +1685,8 @@ func ValidateVerificationReport(report *VerificationReport, wantDispatchDigest s
 		if !entry.Passed {
 			return fmt.Errorf("verification report entries[%d] did not pass", i)
 		}
-		if err := modelkernelkey.ValidateKey(entry.LocalKernelKey); err != nil {
+		entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(entry.LocalKernelKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(entry.LocalKernelKey, entryCaps); err != nil {
 			return fmt.Errorf("verification report entries[%d].localKernelKey: %w", i, err)
 		}
 		if entry.Evaluation != nil {

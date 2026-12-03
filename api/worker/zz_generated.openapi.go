@@ -208,11 +208,18 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref),
 		v1alpha1.ModelDeploymentForgerDecision{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref),
 		v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName():             schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(ref),
+		v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGoodputBaseline(ref),
+		v1alpha1.ModelDeploymentForgerKnowledgePack{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePack(ref),
+		v1alpha1.ModelDeploymentForgerKnowledgePackArtifactRef{}.OpenAPIModelName():     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackArtifactRef(ref),
+		v1alpha1.ModelDeploymentForgerKnowledgePackSource{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackSource(ref),
 		v1alpha1.ModelDeploymentForgerList{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref),
 		v1alpha1.ModelDeploymentForgerProbeSpec{}.OpenAPIModelName():                    schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerProbeSpec(ref),
+		v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOSpec(ref),
+		v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref),
 		v1alpha1.ModelDeploymentForgerRoleSpec{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSpec(ref),
 		v1alpha1.ModelDeploymentForgerRoleStatus{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleStatus(ref),
 		v1alpha1.ModelDeploymentForgerRolloutSpec{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRolloutSpec(ref),
+		v1alpha1.ModelDeploymentForgerSLOGateSpec{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSLOGateSpec(ref),
 		v1alpha1.ModelDeploymentForgerSandboxEnvVar{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxEnvVar(ref),
 		v1alpha1.ModelDeploymentForgerSandboxEnvVarSource{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxEnvVarSource(ref),
 		v1alpha1.ModelDeploymentForgerSandboxRegistryExport{}.OpenAPIModelName():        schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxRegistryExport(ref),
@@ -232,6 +239,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerStateArtifactStatus{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStateArtifactStatus(ref),
 		v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStateRef(ref),
 		v1alpha1.ModelDeploymentForgerStatus{}.OpenAPIModelName():                       schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStatus(ref),
+		v1alpha1.ModelDeploymentForgerWindow{}.OpenAPIModelName():                       schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerWindow(ref),
 		v1alpha1.ModelDeploymentGroupMemberStatus{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentGroupMemberStatus(ref),
 		v1alpha1.ModelDeploymentGroupStatus{}.OpenAPIModelName():                        schema_gpustack_api_worker_v1alpha1_ModelDeploymentGroupStatus(ref),
 		v1alpha1.ModelDeploymentKVCache{}.OpenAPIModelName():                            schema_gpustack_api_worker_v1alpha1_ModelDeploymentKVCache(ref),
@@ -10817,6 +10825,185 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(r
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGoodputBaseline(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerGoodputBaseline summarizes the sanitized Goodput and latency baseline recorded at promotion convergence for one role.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"goodputRequestsPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GoodputRequestsPerSecond is the observed per-replica Goodput request rate in requests per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"goodputGenerationTokensPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GoodputGenerationTokensPerSecond is the observed per-replica eligible generation token rate in generation tokens per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"ttftMilliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TTFTMilliseconds is the observed time to first token in milliseconds at LatencyQuantile.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"itlMilliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ITLMilliseconds is the observed inter-token latency in milliseconds at LatencyQuantile.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"errorRate": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ErrorRate is the observed server error or timeout fraction.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"sampleCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SampleCount is the number of completed requests observed in the baseline window.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"servingSLOMet": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServingSLOMet indicates whether an explicit service-level objective target was configured and jointly satisfied on promotion convergence.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"observedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ObservedAt records when the baseline window completed.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+					"promotedManifestDigest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PromotedManifestDigest records the manifest digest of the ModelKernelArtifact active when this baseline was established.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"promotedTopologyDigest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PromotedTopologyDigest records the canonical role topology digest active when this baseline was established.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"deficitWindows": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell below the configured target.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"latencyQuantile": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LatencyQuantile is the tail quantile at which TTFTMilliseconds and ITLMilliseconds were evaluated, formatted as a decimal string.",
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePack(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerKnowledgePack declares one read-only external knowledge pack mounted into initContainer: forge-runner at /var/run/gpustack/forge/kb/<name>.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the unique DNS-1123 label directory name under /var/run/gpustack/forge/kb/<name>.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](63),
+							Pattern:     "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"source": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Source selects where the read-only knowledge pack content comes from.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v1alpha1.ModelDeploymentForgerKnowledgePackSource{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"name", "source"},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerKnowledgePackSource{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackArtifactRef(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerKnowledgePackArtifactRef names a hub-backed ModelArtifact in the same namespace.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the name of the hub-backed ModelArtifact in this namespace.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](253),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackSource(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerKnowledgePackSource is a tagged union selecting either a same-namespace hub-backed ModelArtifact or a digest-pinned OCI image volume. Exactly one member must be set.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"artifactRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ArtifactRef references a same-namespace ModelArtifact backed by a resolved HuggingFace or ModelScope hub source and delivered read-only via model.csi.gpustack.ai.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerKnowledgePackArtifactRef{}.OpenAPIModelName()),
+						},
+					},
+					"image": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Image references a digest-pinned OCI image (\"registry/repository@sha256:<64 lowercase hex>\") mounted read-only via a Kubernetes image volume on clusters running Kubernetes 1.35 or newer and containerd 2.1 or newer.",
+							Ref:         ref(v1alpha1.ModelArtifactImageSource{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelArtifactImageSource{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerKnowledgePackArtifactRef{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -10903,6 +11090,129 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerProbeSpec(ref comm
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerRoleSLOSpec declares explicit service-level objective targets for one targeted role.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"scope": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Scope selects whether throughput targets are expressed per role (\"Role\") or across the deployment (\"Deployment\").\n\n\nPossible enum values:\n - `\"Deployment\"` evaluates throughput targets across the deployment.\n - `\"Role\"` evaluates throughput targets per role.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"Deployment", "Role"},
+						},
+					},
+					"windowSeconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "WindowSeconds is the observation window duration in seconds over which Goodput and tail latency quantiles are evaluated (10 to 3600, default 60).",
+							Minimum:     ptr.To[float64](10),
+							Maximum:     ptr.To[float64](3600),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"metric": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Metric names the primary objective metric evaluated over WindowSeconds (default \"Goodput\").\n\n\nPossible enum values:\n - `\"GenerationTokensPerSecond\"` evaluates generation tokens per second.\n - `\"Goodput\"` evaluates joint latency-compliant request and generation-token throughput.\n - `\"PromptTokensPerSecond\"` evaluates prompt tokens per second.\n - `\"RequestsPerSecond\"` evaluates requests per second.\n - `\"TotalTokensPerSecond\"` evaluates combined prompt and generation tokens per second.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"GenerationTokensPerSecond", "Goodput", "PromptTokensPerSecond", "RequestsPerSecond", "TotalTokensPerSecond"},
+						},
+					},
+					"targetRequestsPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetRequestsPerSecond optionally sets the target request Goodput rate in requests per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"targetGenerationTokensPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetGenerationTokensPerSecond optionally sets the target generation token Goodput rate in generation tokens per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"targetPromptTokensPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetPromptTokensPerSecond optionally sets the target prompt token processing rate in prompt tokens per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"ttftTargetMilliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TTFTTargetMilliseconds optionally sets the maximum time to first token in milliseconds at LatencyQuantile.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"itlTargetMilliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ITLTargetMilliseconds optionally sets the maximum inter-token latency in milliseconds at LatencyQuantile.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"latencyQuantile": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LatencyQuantile is the tail quantile in (0, 1] at which TTFT and ITL ceilings are evaluated (default \"0.95\" when omitted).",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"maxErrorRate": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxErrorRate optionally sets the maximum allowed server error or timeout fraction in [0, 1] (default \"0.01\" when omitted).",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerRoleSLOStatus records the active service-level objective fingerprint, promoted Goodput baseline, and reopen budget usage for one role.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"sloFingerprint": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SLOFingerprint is the SHA-256 digest over canonical normalized SLO target and declared topology fields, excluding volatile observed baseline rates or timestamps.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"promotedGoodputBaseline": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PromotedGoodputBaseline records the Goodput and tail-latency baseline observed when the active kernel artifact converged.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName()),
+						},
+					},
+					"reopenAttempts": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets to 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"lastReopenTime": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LastReopenTime records when covered kernel keys were most recently reopened for this role.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -10938,10 +11248,18 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSpec(ref commo
 							Format:      "",
 						},
 					},
+					"slo": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SLO optionally declares role-level service-level objective targets for kernel forging and canary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"name"},
 			},
 		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName()},
 	}
 }
 
@@ -11041,12 +11359,18 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleStatus(ref com
 							Ref:         ref(v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()),
 						},
 					},
+					"sloState": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SLOState records the stable SLO fingerprint, promoted Goodput baseline, and covered-key reopen state for this role.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"name"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
 	}
 }
 
@@ -11074,9 +11398,97 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRolloutSpec(ref co
 							Format:      "int32",
 						},
 					},
+					"sloGate": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SLOGate optionally configures replacement-slot canary Goodput and kernel dispatch-hit verification plus covered-key reopen budgets.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerSLOGateSpec{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerSLOGateSpec{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSLOGateSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerSLOGateSpec configures canary Goodput non-regression gating, worker-rank dispatch-hit verification, and covered-key reopen budgets.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"enabled": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Enabled turns replacement-slot canary Goodput and dispatch-hit gating on.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"observationWindowSeconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ObservationWindowSeconds is the canary Goodput observation window duration in seconds (10 to 3600, default 60).",
+							Minimum:     ptr.To[float64](10),
+							Maximum:     ptr.To[float64](3600),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"minSamples": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MinSamples is the minimum completed request count required inside one canary observation window before rendering a Pass or Fail verdict (default 30).",
+							Minimum:     ptr.To[float64](1),
+							Maximum:     ptr.To[float64](1e+06),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"maxGoodputRegressionPercent": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxGoodputRegressionPercent is the maximum tolerated relative drop in Goodput lower confidence bound against the baseline window in [0, 100] (default \"2\").",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"requireKernelDispatchHits": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RequireKernelDispatchHits requires positive forged execution deltas across eager, compiled, or CUDA/HIP graph-bound replays whenever applicable invocations occur (default true).",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"maxInconclusiveWindows": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxInconclusiveWindows caps consecutive non-comparable or low-sample observation windows before reverting the canary replacement slot without quarantining the artifact (default 3).",
+							Minimum:     ptr.To[float64](1),
+							Maximum:     ptr.To[float64](32),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"maxReopenAttempts": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxReopenAttempts caps how many times covered kernel keys may be reopened due to sustained Goodput deficit within ReopenWindowSeconds (0 to 32, default 3).",
+							Minimum:     ptr.To[float64](0),
+							Maximum:     ptr.To[float64](32),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"reopenWindowSeconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ReopenWindowSeconds is the rolling window in seconds over which MaxReopenAttempts is counted (60 to 604800, default 86400).",
+							Minimum:     ptr.To[float64](60),
+							Maximum:     ptr.To[float64](604800),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName()},
 	}
 }
 
@@ -11338,6 +11750,14 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxRunner(ref 
 							},
 						},
 					},
+					"executionMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExecutionMode optionally declares the credential and code-execution isolation posture of the external runner (\"BrokeredIsolatedWorker\", \"BrokeredTemplateParameterized\", or \"DevOnly\"). Sandboxes running in \"DevOnly\" mode are never eligible for Active promotion.\n\n\nPossible enum values:\n - `\"BrokeredIsolatedWorker\"` indicates brokered LLM credentials paired with an isolated untrusted evaluation worker domain.\n - `\"BrokeredTemplateParameterized\"` indicates brokered LLM credentials paired with declarative parameter-only template instantiation.\n - `\"DevOnly\"` indicates non-production exploration mode, which the operator blocks from Active promotion onto serving deployments.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"BrokeredIsolatedWorker", "BrokeredTemplateParameterized", "DevOnly"},
+						},
+					},
 				},
 				Required: []string{"image"},
 			},
@@ -11428,11 +11848,33 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxSpec(ref co
 							Ref:         ref(v1alpha1.ModelDeploymentForgerSandboxRegistryExport{}.OpenAPIModelName()),
 						},
 					},
+					"knowledgePacks": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "KnowledgePacks optionally mounts up to 16 read-only plain-text knowledge packs into initContainer: forge-runner at /var/run/gpustack/forge/kb/<name> and sets GPUSTACK_FORGE_KB_DIR to /var/run/gpustack/forge/kb.",
+							MaxItems:    ptr.To[int64](16),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerKnowledgePack{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerSandboxRegistryExport{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxResources{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxRunner{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStateOutput{}.OpenAPIModelName(), corev1.LocalObjectReference{}.OpenAPIModelName(), resource.Quantity{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerKnowledgePack{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxRegistryExport{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxResources{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxRunner{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStateOutput{}.OpenAPIModelName(), corev1.LocalObjectReference{}.OpenAPIModelName(), resource.Quantity{}.OpenAPIModelName()},
 	}
 }
 
@@ -12063,6 +12505,66 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStatus(ref common.
 		},
 		Dependencies: []string{
 			apiv1.Condition{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBindingStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleStatus{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerWindow(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerWindow is the JSON payload stored in the forger-window annotation on a target ModelDeployment while short-window probing or canary SLO observation is active.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"role": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Role names the target role currently under probing or canary observation.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase names the active forger phase (\"Probing\" or \"Promoting\").",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"ownerUID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OwnerUID is the UID of the bound ModelDeploymentForger that wrote this window.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"term": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Term is the binding term under which this window was written.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"startedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StartedAt records when the active observation window started.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+					"expiresAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExpiresAt bounds how long the window remains valid without renewal.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"role", "phase", "ownerUID", "term", "startedAt", "expiresAt"},
+			},
+		},
+		Dependencies: []string{
+			metav1.Time{}.OpenAPIModelName()},
 	}
 }
 

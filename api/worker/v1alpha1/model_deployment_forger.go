@@ -18,6 +18,16 @@ const (
 	// recording the last kernel artifact decision committed by the bound forger.
 	ModelDeploymentForgerDecisionAnnotationKey = "modeldeployment.gpustack.ai/forger-decision"
 
+	// ModelDeploymentForgerWindowAnnotationKey names the TTL-bounded annotation on a target
+	// ModelDeployment written during active probing or canary observation windows so a bound scaler
+	// holds voluntary scale-downs without blocking emergency scale-ups.
+	ModelDeploymentForgerWindowAnnotationKey = "modeldeployment.gpustack.ai/forger-window"
+
+	// ModelDeploymentForgerStateAttestationAnnotationKey names the immutable worker-written
+	// annotation on a ModelDeploymentForgerStateArtifact recording verified producer identity,
+	// execution mode, and input context digests captured at ingestion time.
+	ModelDeploymentForgerStateAttestationAnnotationKey = "worker.gpustack.ai/forger-state-attestation"
+
 	// ModelDeploymentForgerFinalizerKey names the finalizer a ModelDeploymentForger holds on itself
 	// while bound to a target or managing sandbox and artifact cleanup.
 	ModelDeploymentForgerFinalizerKey = "worker.gpustack.ai/model-deployment-forger-protection"
@@ -133,6 +143,34 @@ const (
 	// ModelDeploymentForgerReasonRunnerMisconfigured says the sandbox runner exited with a setup
 	// error, so the RunnerMisconfigured condition holds and forging pauses.
 	ModelDeploymentForgerReasonRunnerMisconfigured = "RunnerMisconfigured"
+
+	// ModelDeploymentForgerReasonUnsupportedKnowledgePackSource says a configured knowledge pack
+	// uses an image volume source on a cluster or node runtime that lacks image volume support.
+	ModelDeploymentForgerReasonUnsupportedKnowledgePackSource = "UnsupportedKnowledgePackSource"
+
+	// ModelDeploymentForgerReasonKnowledgePackNotReady says a referenced hub ModelArtifact for a
+	// knowledge pack is missing, unresolved, or not yet ready on candidate nodes.
+	ModelDeploymentForgerReasonKnowledgePackNotReady = "KnowledgePackNotReady"
+
+	// ModelDeploymentForgerReasonUnverifiedRunnerPromotionBlocked says Active promotion was refused
+	// because the sandbox executed in DevOnly or Unverified isolation mode.
+	ModelDeploymentForgerReasonUnverifiedRunnerPromotionBlocked = "UnverifiedRunnerPromotionBlocked"
+
+	// ModelDeploymentForgerReasonCanarySLORegression says the canary replacement slot regressed on
+	// joint Goodput, tail latency, or error rate against a comparable baseline cohort.
+	ModelDeploymentForgerReasonCanarySLORegression = "CanarySLORegression"
+
+	// ModelDeploymentForgerReasonKernelNotDispatched says applicable serving invocations occurred on
+	// the canary replacement slot without positive forged kernel execution hits.
+	ModelDeploymentForgerReasonKernelNotDispatched = "KernelNotDispatched"
+
+	// ModelDeploymentForgerReasonSLOGapUnreachableByKernel says certified hardware bounds prove
+	// single-GPU kernel specialization cannot close the remaining service-level objective gap.
+	ModelDeploymentForgerReasonSLOGapUnreachableByKernel = "SLOGapUnreachableByKernel"
+
+	// ModelDeploymentForgerReasonReopenBudgetExhausted says the role exhausted its configured
+	// covered-key reopen budget within the reopen window.
+	ModelDeploymentForgerReasonReopenBudgetExhausted = "ReopenBudgetExhausted"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
@@ -160,6 +198,28 @@ type ModelDeploymentForgerDecision struct {
 	// KernelArtifacts maps each managed role name to the ModelKernelArtifact name committed by
 	// this decision, or empty string when rolled back to stock engine kernels.
 	KernelArtifacts map[string]string `json:"kernelArtifacts,omitempty" protobuf:"bytes,3,rep,name=kernelArtifacts"`
+}
+
+// ModelDeploymentForgerWindow is the JSON payload stored in the forger-window annotation on a
+// target ModelDeployment while short-window probing or canary SLO observation is active.
+type ModelDeploymentForgerWindow struct {
+	// Role names the target role currently under probing or canary observation.
+	Role string `json:"role" protobuf:"bytes,1,opt,name=role"`
+
+	// Phase names the active forger phase ("Probing" or "Promoting").
+	Phase string `json:"phase" protobuf:"bytes,2,opt,name=phase"`
+
+	// OwnerUID is the UID of the bound ModelDeploymentForger that wrote this window.
+	OwnerUID string `json:"ownerUID" protobuf:"bytes,3,opt,name=ownerUID"`
+
+	// Term is the binding term under which this window was written.
+	Term int64 `json:"term" protobuf:"varint,4,opt,name=term"`
+
+	// StartedAt records when the active observation window started.
+	StartedAt meta.Time `json:"startedAt" protobuf:"bytes,5,opt,name=startedAt"`
+
+	// ExpiresAt bounds how long the window remains valid without renewal.
+	ExpiresAt meta.Time `json:"expiresAt" protobuf:"bytes,6,opt,name=expiresAt"`
 }
 
 // ModelDeploymentForger automates closed-loop short-window kernel probing, Kueue-scheduled
@@ -293,6 +353,120 @@ type ModelDeploymentForgerRoleSpec struct {
 	// +k8s:validation:minLength=1
 	// +k8s:validation:maxLength=32
 	MinSpeedupRatio string `json:"minSpeedupRatio,omitempty" protobuf:"bytes,3,opt,name=minSpeedupRatio"`
+
+	// SLO optionally declares role-level service-level objective targets for kernel forging and
+	// canary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.
+	//
+	// +optional
+	SLO *ModelDeploymentForgerRoleSLOSpec `json:"slo,omitempty" protobuf:"bytes,4,opt,name=slo"`
+}
+
+// ModelDeploymentForgerSLOScope selects whether service-level objective throughput targets are
+// expressed per role or across the deployment.
+// +enum
+type ModelDeploymentForgerSLOScope string
+
+const (
+	// ModelDeploymentForgerSLOScopeRole evaluates throughput targets per role.
+	ModelDeploymentForgerSLOScopeRole ModelDeploymentForgerSLOScope = "Role"
+
+	// ModelDeploymentForgerSLOScopeDeployment evaluates throughput targets across the deployment.
+	ModelDeploymentForgerSLOScopeDeployment ModelDeploymentForgerSLOScope = "Deployment"
+)
+
+// ModelDeploymentForgerSLOMetric names the primary service-level objective metric evaluated over
+// WindowSeconds.
+// +enum
+type ModelDeploymentForgerSLOMetric string
+
+const (
+	// ModelDeploymentForgerSLOMetricGoodput evaluates joint latency-compliant request and
+	// generation-token throughput.
+	ModelDeploymentForgerSLOMetricGoodput ModelDeploymentForgerSLOMetric = "Goodput"
+
+	// ModelDeploymentForgerSLOMetricGenerationTokensPerSecond evaluates generation tokens per
+	// second.
+	ModelDeploymentForgerSLOMetricGenerationTokensPerSecond ModelDeploymentForgerSLOMetric = "GenerationTokensPerSecond"
+
+	// ModelDeploymentForgerSLOMetricPromptTokensPerSecond evaluates prompt tokens per second.
+	ModelDeploymentForgerSLOMetricPromptTokensPerSecond ModelDeploymentForgerSLOMetric = "PromptTokensPerSecond"
+
+	// ModelDeploymentForgerSLOMetricTotalTokensPerSecond evaluates combined prompt and generation
+	// tokens per second.
+	ModelDeploymentForgerSLOMetricTotalTokensPerSecond ModelDeploymentForgerSLOMetric = "TotalTokensPerSecond"
+
+	// ModelDeploymentForgerSLOMetricRequestsPerSecond evaluates requests per second.
+	ModelDeploymentForgerSLOMetricRequestsPerSecond ModelDeploymentForgerSLOMetric = "RequestsPerSecond"
+)
+
+// ModelDeploymentForgerRoleSLOSpec declares explicit service-level objective targets for one
+// targeted role.
+type ModelDeploymentForgerRoleSLOSpec struct {
+	// Scope selects whether throughput targets are expressed per role ("Role") or across the
+	// deployment ("Deployment").
+	//
+	// +optional
+	// +k8s:validation:enum=["Role","Deployment"]
+	// +k8s:validation:default="Role"
+	Scope ModelDeploymentForgerSLOScope `json:"scope,omitempty" protobuf:"bytes,1,opt,name=scope,casttype=ModelDeploymentForgerSLOScope"`
+
+	// WindowSeconds is the observation window duration in seconds over which Goodput and tail
+	// latency quantiles are evaluated (10 to 3600, default 60).
+	//
+	// +optional
+	// +k8s:validation:default=60
+	// +k8s:validation:minimum=10
+	// +k8s:validation:maximum=3600
+	WindowSeconds int32 `json:"windowSeconds,omitempty" protobuf:"varint,2,opt,name=windowSeconds"`
+
+	// Metric names the primary objective metric evaluated over WindowSeconds (default "Goodput").
+	//
+	// +optional
+	// +k8s:validation:enum=["Goodput","GenerationTokensPerSecond","PromptTokensPerSecond","TotalTokensPerSecond","RequestsPerSecond"]
+	// +k8s:validation:default="Goodput"
+	Metric ModelDeploymentForgerSLOMetric `json:"metric,omitempty" protobuf:"bytes,3,opt,name=metric,casttype=ModelDeploymentForgerSLOMetric"` // nolint: lll
+
+	// TargetRequestsPerSecond optionally sets the target request Goodput rate in requests per
+	// second.
+	//
+	// +optional
+	TargetRequestsPerSecond *resource.Quantity `json:"targetRequestsPerSecond,omitempty" protobuf:"bytes,4,opt,name=targetRequestsPerSecond"` // nolint: lll
+
+	// TargetGenerationTokensPerSecond optionally sets the target generation token Goodput rate in
+	// generation tokens per second.
+	//
+	// +optional
+	TargetGenerationTokensPerSecond *resource.Quantity `json:"targetGenerationTokensPerSecond,omitempty" protobuf:"bytes,5,opt,name=targetGenerationTokensPerSecond"` // nolint: lll
+
+	// TargetPromptTokensPerSecond optionally sets the target prompt token processing rate in prompt
+	// tokens per second.
+	//
+	// +optional
+	TargetPromptTokensPerSecond *resource.Quantity `json:"targetPromptTokensPerSecond,omitempty" protobuf:"bytes,6,opt,name=targetPromptTokensPerSecond"` // nolint: lll
+
+	// TTFTTargetMilliseconds optionally sets the maximum time to first token in milliseconds at
+	// LatencyQuantile.
+	//
+	// +optional
+	TTFTTargetMilliseconds *resource.Quantity `json:"ttftTargetMilliseconds,omitempty" protobuf:"bytes,7,opt,name=ttftTargetMilliseconds"` // nolint: lll
+
+	// ITLTargetMilliseconds optionally sets the maximum inter-token latency in milliseconds at
+	// LatencyQuantile.
+	//
+	// +optional
+	ITLTargetMilliseconds *resource.Quantity `json:"itlTargetMilliseconds,omitempty" protobuf:"bytes,8,opt,name=itlTargetMilliseconds"` // nolint: lll
+
+	// LatencyQuantile is the tail quantile in (0, 1] at which TTFT and ITL ceilings are evaluated
+	// (default "0.95" when omitted).
+	//
+	// +optional
+	LatencyQuantile *resource.Quantity `json:"latencyQuantile,omitempty" protobuf:"bytes,9,opt,name=latencyQuantile"`
+
+	// MaxErrorRate optionally sets the maximum allowed server error or timeout fraction in [0, 1]
+	// (default "0.01" when omitted).
+	//
+	// +optional
+	MaxErrorRate *resource.Quantity `json:"maxErrorRate,omitempty" protobuf:"bytes,10,opt,name=maxErrorRate"`
 }
 
 // ModelDeploymentForgerProbeSpec configures bounded short-window sentinel profiling.
@@ -393,6 +567,16 @@ type ModelDeploymentForgerSandboxSpec struct {
 	//
 	// +optional
 	RegistryExport *ModelDeploymentForgerSandboxRegistryExport `json:"registryExport,omitempty" protobuf:"bytes,9,opt,name=registryExport"` // nolint: lll
+
+	// KnowledgePacks optionally mounts up to 16 read-only plain-text knowledge packs into
+	// initContainer: forge-runner at /var/run/gpustack/forge/kb/<name> and sets
+	// GPUSTACK_FORGE_KB_DIR to /var/run/gpustack/forge/kb.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +k8s:validation:maxItems=16
+	KnowledgePacks []ModelDeploymentForgerKnowledgePack `json:"knowledgePacks,omitempty" protobuf:"bytes,10,rep,name=knowledgePacks"` // nolint: lll
 }
 
 // ModelDeploymentForgerSandboxRunner configures the initContainer: forge-runner container in
@@ -444,7 +628,34 @@ type ModelDeploymentForgerSandboxRunner struct {
 	// +listType=atomic
 	// +k8s:validation:maxItems=16
 	EnvFrom []core.EnvFromSource `json:"envFrom,omitempty" protobuf:"bytes,6,rep,name=envFrom"`
+
+	// ExecutionMode optionally declares the credential and code-execution isolation posture of the
+	// external runner ("BrokeredIsolatedWorker", "BrokeredTemplateParameterized", or "DevOnly").
+	// Sandboxes running in "DevOnly" mode are never eligible for Active promotion.
+	//
+	// +optional
+	// +k8s:validation:enum=["BrokeredIsolatedWorker","BrokeredTemplateParameterized","DevOnly"]
+	ExecutionMode ModelDeploymentForgerExecutionMode `json:"executionMode,omitempty" protobuf:"bytes,7,opt,name=executionMode,casttype=ModelDeploymentForgerExecutionMode"` // nolint: lll
 }
+
+// ModelDeploymentForgerExecutionMode classifies the operator-verified isolation posture of a
+// ForgeSandbox execution.
+// +enum
+type ModelDeploymentForgerExecutionMode string
+
+const (
+	// ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker indicates brokered LLM credentials
+	// paired with an isolated untrusted evaluation worker domain.
+	ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker ModelDeploymentForgerExecutionMode = "BrokeredIsolatedWorker" // nolint: lll
+
+	// ModelDeploymentForgerExecutionModeBrokeredTemplateParameterized indicates brokered LLM
+	// credentials paired with declarative parameter-only template instantiation.
+	ModelDeploymentForgerExecutionModeBrokeredTemplateParameterized ModelDeploymentForgerExecutionMode = "BrokeredTemplateParameterized" // nolint: lll
+
+	// ModelDeploymentForgerExecutionModeDevOnly indicates non-production exploration mode, which
+	// the operator blocks from Active promotion onto serving deployments.
+	ModelDeploymentForgerExecutionModeDevOnly ModelDeploymentForgerExecutionMode = "DevOnly"
+)
 
 // ModelDeploymentForgerSandboxEnvVar represents one environment variable injected into
 // initContainer: forge-runner.
@@ -571,6 +782,51 @@ type ModelDeploymentForgerSandboxRegistryExport struct {
 	Profile string `json:"profile" protobuf:"bytes,1,name=profile"`
 }
 
+// ModelDeploymentForgerKnowledgePack declares one read-only external knowledge pack mounted into
+// initContainer: forge-runner at /var/run/gpustack/forge/kb/<name>.
+type ModelDeploymentForgerKnowledgePack struct {
+	// Name is the unique DNS-1123 label directory name under /var/run/gpustack/forge/kb/<name>.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=63
+	// +k8s:validation:pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Name string `json:"name" protobuf:"bytes,1,name=name"`
+
+	// Source selects where the read-only knowledge pack content comes from.
+	//
+	// +required
+	Source ModelDeploymentForgerKnowledgePackSource `json:"source" protobuf:"bytes,2,name=source"`
+}
+
+// ModelDeploymentForgerKnowledgePackSource is a tagged union selecting either a same-namespace
+// hub-backed ModelArtifact or a digest-pinned OCI image volume. Exactly one member must be set.
+type ModelDeploymentForgerKnowledgePackSource struct {
+	// ArtifactRef references a same-namespace ModelArtifact backed by a resolved HuggingFace or
+	// ModelScope hub source and delivered read-only via model.csi.gpustack.ai.
+	//
+	// +optional
+	ArtifactRef *ModelDeploymentForgerKnowledgePackArtifactRef `json:"artifactRef,omitempty" protobuf:"bytes,1,opt,name=artifactRef"` // nolint: lll
+
+	// Image references a digest-pinned OCI image ("registry/repository@sha256:<64 lowercase hex>")
+	// mounted read-only via a Kubernetes image volume on clusters running Kubernetes 1.35 or newer
+	// and containerd 2.1 or newer.
+	//
+	// +optional
+	Image *ModelArtifactImageSource `json:"image,omitempty" protobuf:"bytes,2,opt,name=image"`
+}
+
+// ModelDeploymentForgerKnowledgePackArtifactRef names a hub-backed ModelArtifact in the same
+// namespace.
+type ModelDeploymentForgerKnowledgePackArtifactRef struct {
+	// Name is the name of the hub-backed ModelArtifact in this namespace.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=253
+	Name string `json:"name" protobuf:"bytes,1,name=name"`
+}
+
 // ModelDeploymentForgerRolloutSpec configures artifact retention and canary rollback timing.
 type ModelDeploymentForgerRolloutSpec struct {
 	// MaxRetainedGenerations is the number of recent ModelKernelArtifact generations retained per
@@ -589,6 +845,80 @@ type ModelDeploymentForgerRolloutSpec struct {
 	// +k8s:validation:default=600
 	// +k8s:validation:minimum=1
 	FailureTimeoutSeconds int32 `json:"failureTimeoutSeconds,omitempty" protobuf:"varint,2,opt,name=failureTimeoutSeconds"`
+
+	// SLOGate optionally configures replacement-slot canary Goodput and kernel dispatch-hit
+	// verification plus covered-key reopen budgets.
+	//
+	// +optional
+	SLOGate *ModelDeploymentForgerSLOGateSpec `json:"sloGate,omitempty" protobuf:"bytes,3,opt,name=sloGate"`
+}
+
+// ModelDeploymentForgerSLOGateSpec configures canary Goodput non-regression gating, worker-rank
+// dispatch-hit verification, and covered-key reopen budgets.
+type ModelDeploymentForgerSLOGateSpec struct {
+	// Enabled turns replacement-slot canary Goodput and dispatch-hit gating on.
+	//
+	// +optional
+	Enabled bool `json:"enabled,omitempty" protobuf:"varint,1,opt,name=enabled"`
+
+	// ObservationWindowSeconds is the canary Goodput observation window duration in seconds (10 to
+	// 3600, default 60).
+	//
+	// +optional
+	// +k8s:validation:default=60
+	// +k8s:validation:minimum=10
+	// +k8s:validation:maximum=3600
+	ObservationWindowSeconds int32 `json:"observationWindowSeconds,omitempty" protobuf:"varint,2,opt,name=observationWindowSeconds"` // nolint: lll
+
+	// MinSamples is the minimum completed request count required inside one canary observation
+	// window before rendering a Pass or Fail verdict (default 30).
+	//
+	// +optional
+	// +k8s:validation:default=30
+	// +k8s:validation:minimum=1
+	// +k8s:validation:maximum=1000000
+	MinSamples int32 `json:"minSamples,omitempty" protobuf:"varint,3,opt,name=minSamples"`
+
+	// MaxGoodputRegressionPercent is the maximum tolerated relative drop in Goodput lower
+	// confidence bound against the baseline window in [0, 100] (default "2").
+	//
+	// +optional
+	// +k8s:validation:default="2"
+	MaxGoodputRegressionPercent *resource.Quantity `json:"maxGoodputRegressionPercent,omitempty" protobuf:"bytes,4,opt,name=maxGoodputRegressionPercent"` // nolint: lll
+
+	// RequireKernelDispatchHits requires positive forged execution deltas across eager, compiled,
+	// or CUDA/HIP graph-bound replays whenever applicable invocations occur (default true).
+	//
+	// +optional
+	// +k8s:validation:default=true
+	RequireKernelDispatchHits *bool `json:"requireKernelDispatchHits,omitempty" protobuf:"varint,5,opt,name=requireKernelDispatchHits"` // nolint: lll
+
+	// MaxInconclusiveWindows caps consecutive non-comparable or low-sample observation windows
+	// before reverting the canary replacement slot without quarantining the artifact (default 3).
+	//
+	// +optional
+	// +k8s:validation:default=3
+	// +k8s:validation:minimum=1
+	// +k8s:validation:maximum=32
+	MaxInconclusiveWindows int32 `json:"maxInconclusiveWindows,omitempty" protobuf:"varint,6,opt,name=maxInconclusiveWindows"` // nolint: lll
+
+	// MaxReopenAttempts caps how many times covered kernel keys may be reopened due to sustained
+	// Goodput deficit within ReopenWindowSeconds (0 to 32, default 3).
+	//
+	// +optional
+	// +k8s:validation:default=3
+	// +k8s:validation:minimum=0
+	// +k8s:validation:maximum=32
+	MaxReopenAttempts *int32 `json:"maxReopenAttempts,omitempty" protobuf:"varint,7,opt,name=maxReopenAttempts"`
+
+	// ReopenWindowSeconds is the rolling window in seconds over which MaxReopenAttempts is counted
+	// (60 to 604800, default 86400).
+	//
+	// +optional
+	// +k8s:validation:default=86400
+	// +k8s:validation:minimum=60
+	// +k8s:validation:maximum=604800
+	ReopenWindowSeconds int32 `json:"reopenWindowSeconds,omitempty" protobuf:"varint,8,opt,name=reopenWindowSeconds"`
 }
 
 // ModelDeploymentForgerStatus defines the observed closed-loop state of ModelDeploymentForger.
@@ -698,6 +1028,111 @@ type ModelDeploymentForgerRoleStatus struct {
 	//
 	// +optional
 	ForgeStateRef *ModelDeploymentForgerStateRef `json:"forgeStateRef,omitempty" protobuf:"bytes,9,opt,name=forgeStateRef"` // nolint: lll
+
+	// SLOState records the stable SLO fingerprint, promoted Goodput baseline, and covered-key
+	// reopen state for this role.
+	//
+	// +optional
+	SLOState *ModelDeploymentForgerRoleSLOStatus `json:"sloState,omitempty" protobuf:"bytes,10,opt,name=sloState"`
+}
+
+// ModelDeploymentForgerRoleSLOStatus records the active service-level objective fingerprint,
+// promoted Goodput baseline, and reopen budget usage for one role.
+type ModelDeploymentForgerRoleSLOStatus struct {
+	// SLOFingerprint is the SHA-256 digest over canonical normalized SLO target and declared
+	// topology fields, excluding volatile observed baseline rates or timestamps.
+	//
+	// +optional
+	SLOFingerprint string `json:"sloFingerprint,omitempty" protobuf:"bytes,1,opt,name=sloFingerprint"`
+
+	// PromotedGoodputBaseline records the Goodput and tail-latency baseline observed when the
+	// active kernel artifact converged.
+	//
+	// +optional
+	PromotedGoodputBaseline *ModelDeploymentForgerGoodputBaseline `json:"promotedGoodputBaseline,omitempty" protobuf:"bytes,2,opt,name=promotedGoodputBaseline"` // nolint: lll
+
+	// ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets
+	// to 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.
+	//
+	// +optional
+	ReopenAttempts int32 `json:"reopenAttempts,omitempty" protobuf:"varint,3,opt,name=reopenAttempts"`
+
+	// LastReopenTime records when covered kernel keys were most recently reopened for this role.
+	//
+	// +optional
+	LastReopenTime *meta.Time `json:"lastReopenTime,omitempty" protobuf:"bytes,4,opt,name=lastReopenTime"`
+}
+
+// ModelDeploymentForgerGoodputBaseline summarizes the sanitized Goodput and latency baseline
+// recorded at promotion convergence for one role.
+type ModelDeploymentForgerGoodputBaseline struct {
+	// GoodputRequestsPerSecond is the observed per-replica Goodput request rate in requests per
+	// second.
+	//
+	// +optional
+	GoodputRequestsPerSecond *resource.Quantity `json:"goodputRequestsPerSecond,omitempty" protobuf:"bytes,1,opt,name=goodputRequestsPerSecond"` // nolint: lll
+
+	// GoodputGenerationTokensPerSecond is the observed per-replica eligible generation token rate in
+	// generation tokens per second.
+	//
+	// +optional
+	GoodputGenerationTokensPerSecond *resource.Quantity `json:"goodputGenerationTokensPerSecond,omitempty" protobuf:"bytes,2,opt,name=goodputGenerationTokensPerSecond"` // nolint: lll
+
+	// TTFTMilliseconds is the observed time to first token in milliseconds at LatencyQuantile.
+	//
+	// +optional
+	TTFTMilliseconds *resource.Quantity `json:"ttftMilliseconds,omitempty" protobuf:"bytes,3,opt,name=ttftMilliseconds"` // nolint: lll
+
+	// ITLMilliseconds is the observed inter-token latency in milliseconds at LatencyQuantile.
+	//
+	// +optional
+	ITLMilliseconds *resource.Quantity `json:"itlMilliseconds,omitempty" protobuf:"bytes,4,opt,name=itlMilliseconds"` // nolint: lll
+
+	// ErrorRate is the observed server error or timeout fraction.
+	//
+	// +optional
+	ErrorRate *resource.Quantity `json:"errorRate,omitempty" protobuf:"bytes,5,opt,name=errorRate"`
+
+	// SampleCount is the number of completed requests observed in the baseline window.
+	//
+	// +optional
+	SampleCount int64 `json:"sampleCount,omitempty" protobuf:"varint,6,opt,name=sampleCount"`
+
+	// ServingSLOMet indicates whether an explicit service-level objective target was configured and
+	// jointly satisfied on promotion convergence.
+	//
+	// +optional
+	ServingSLOMet bool `json:"servingSLOMet,omitempty" protobuf:"varint,7,opt,name=servingSLOMet"`
+
+	// ObservedAt records when the baseline window completed.
+	//
+	// +optional
+	ObservedAt *meta.Time `json:"observedAt,omitempty" protobuf:"bytes,8,opt,name=observedAt"`
+
+	// PromotedManifestDigest records the manifest digest of the ModelKernelArtifact active when
+	// this baseline was established.
+	//
+	// +optional
+	PromotedManifestDigest string `json:"promotedManifestDigest,omitempty" protobuf:"bytes,9,opt,name=promotedManifestDigest"` // nolint: lll
+
+	// PromotedTopologyDigest records the canonical role topology digest active when this baseline
+	// was established.
+	//
+	// +optional
+	PromotedTopologyDigest string `json:"promotedTopologyDigest,omitempty" protobuf:"bytes,10,opt,name=promotedTopologyDigest"` // nolint: lll
+
+	// DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell
+	// below the configured target.
+	//
+	// +optional
+	DeficitWindows int32 `json:"deficitWindows,omitempty" protobuf:"varint,11,opt,name=deficitWindows"`
+
+	// LatencyQuantile is the tail quantile at which TTFTMilliseconds and ITLMilliseconds were
+	// evaluated, formatted as a decimal string.
+	//
+	// +optional
+	// +k8s:validation:maxLength=64
+	LatencyQuantile string `json:"latencyQuantile,omitempty" protobuf:"bytes,12,opt,name=latencyQuantile"`
 }
 
 // ModelDeploymentForgerRolePhase names the closed-loop phase of one targeted role.

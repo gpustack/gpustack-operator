@@ -23,6 +23,7 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting"
 	"gpustack.ai/gpustack/pkg/webhook"
@@ -67,20 +68,45 @@ const (
 	modelDeploymentForgerDefaultFailureTimeoutSeconds  = 600
 	modelDeploymentForgerMinFailureTimeoutSeconds      = 1
 
-	forgerAllowedRunnerImagePrefixesSettingName = "forger-allowed-runner-image-prefixes"
+	modelDeploymentForgerMaxKnowledgePacks = 16
+
+	modelDeploymentForgerDefaultSLOScope                   = workercore.ModelDeploymentForgerSLOScopeRole
+	modelDeploymentForgerDefaultSLOMetric                  = workercore.ModelDeploymentForgerSLOMetricGoodput
+	modelDeploymentForgerDefaultSLOWindowSeconds     int32 = 60
+	modelDeploymentForgerMinSLOWindowSeconds         int32 = 10
+	modelDeploymentForgerMaxSLOWindowSeconds         int32 = 3600
+	modelDeploymentForgerDefaultSLOGateWindowSeconds int32 = 60
+	modelDeploymentForgerDefaultSLOGateMinSamples    int32 = 30
+	modelDeploymentForgerMaxSLOGateMinSamples        int32 = 1000000
+	modelDeploymentForgerDefaultInconclusiveWindows  int32 = 3
+	modelDeploymentForgerMinInconclusiveWindows      int32 = 1
+	modelDeploymentForgerMaxInconclusiveWindows      int32 = 32
+	modelDeploymentForgerDefaultMaxReopenAttempts    int32 = 3
+	modelDeploymentForgerMinReopenAttempts           int32 = 0
+	modelDeploymentForgerMaxReopenAttempts           int32 = 32
+	modelDeploymentForgerDefaultReopenWindowSeconds  int32 = 86400
+	modelDeploymentForgerMinReopenWindowSeconds      int32 = 60
+	modelDeploymentForgerMaxReopenWindowSeconds      int32 = 604800
+
+	forgerAllowedRunnerImagePrefixesSettingName        = "forger-allowed-runner-image-prefixes"
+	forgerAllowedKnowledgePackImagePrefixesSettingName = "forger-allowed-knowledge-pack-image-prefixes"
 )
 
 var (
-	modelDeploymentForgerDecimalPattern        = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
-	modelDeploymentForgerMinSpeedupRat         = big.NewRat(101, 100)
-	modelDeploymentForgerDefaultOutputQty      = resource.MustParse("2Gi")
-	modelDeploymentForgerDefaultStateOutputQty = resource.MustParse("256Mi")
+	modelDeploymentForgerDecimalPattern              = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
+	modelDeploymentForgerMinSpeedupRat               = big.NewRat(101, 100)
+	modelDeploymentForgerDefaultOutputQty            = resource.MustParse("2Gi")
+	modelDeploymentForgerDefaultStateOutputQty       = resource.MustParse("256Mi")
+	modelDeploymentForgerDefaultGoodputRegressionQty = resource.MustParse("2")
+	modelDeploymentForgerZeroQty                     = resource.MustParse("0")
+	modelDeploymentForgerOneQty                      = resource.MustParse("1")
+	modelDeploymentForgerOneHundredQty               = resource.MustParse("100")
 )
 
-// forgerAllowedRunnerImagePrefixesValue reads the optional cluster-level prefix allowlist for
-// External forge-runner images. It is a variable so tests can inject custom values or read errors.
-var forgerAllowedRunnerImagePrefixesValue = func(ctx context.Context, reader ctrlcli.Reader) (string, error) {
-	if s, ok := settings.Indexer()(forgerAllowedRunnerImagePrefixesSettingName); ok {
+func readForgerDelegatedSettingValue(
+	ctx context.Context, reader ctrlcli.Reader, settingName string,
+) (string, error) {
+	if s, ok := settings.Indexer()(settingName); ok {
 		val, err := s.Value(ctx)
 		if err == nil {
 			if val != "" || reader == nil {
@@ -107,7 +133,19 @@ var forgerAllowedRunnerImagePrefixesValue = func(ctx context.Context, reader ctr
 	if sec.Data == nil {
 		return "", nil
 	}
-	return string(sec.Data[forgerAllowedRunnerImagePrefixesSettingName]), nil
+	return string(sec.Data[settingName]), nil
+}
+
+// forgerAllowedRunnerImagePrefixesValue reads the optional cluster-level prefix allowlist for
+// External forge-runner images. It is a variable so tests can inject custom values or read errors.
+var forgerAllowedRunnerImagePrefixesValue = func(ctx context.Context, reader ctrlcli.Reader) (string, error) {
+	return readForgerDelegatedSettingValue(ctx, reader, forgerAllowedRunnerImagePrefixesSettingName)
+}
+
+// forgerAllowedKnowledgePackImagePrefixesValue reads the optional cluster-level prefix allowlist
+// for knowledge pack image volumes. It is a variable so tests can inject custom values or errors.
+var forgerAllowedKnowledgePackImagePrefixesValue = func(ctx context.Context, reader ctrlcli.Reader) (string, error) {
+	return readForgerDelegatedSettingValue(ctx, reader, forgerAllowedKnowledgePackImagePrefixesSettingName)
 }
 
 // ModelDeploymentForgerWebhook validates ModelDeploymentForger specs and guards status updates.
@@ -213,6 +251,17 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 		if mdf.Spec.Roles[i].MinSpeedupRatio == "" {
 			mdf.Spec.Roles[i].MinSpeedupRatio = modelDeploymentForgerDefaultMinSpeedupRatio
 		}
+		if slo := mdf.Spec.Roles[i].SLO; slo != nil {
+			if slo.Scope == "" {
+				slo.Scope = modelDeploymentForgerDefaultSLOScope
+			}
+			if slo.WindowSeconds == 0 {
+				slo.WindowSeconds = modelDeploymentForgerDefaultSLOWindowSeconds
+			}
+			if slo.Metric == "" {
+				slo.Metric = modelDeploymentForgerDefaultSLOMetric
+			}
+		}
 	}
 	if mdf.Spec.Probe.Steps == 0 {
 		mdf.Spec.Probe.Steps = modelDeploymentForgerDefaultProbeSteps
@@ -241,6 +290,29 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 	if mdf.Spec.Rollout.FailureTimeoutSeconds == 0 {
 		mdf.Spec.Rollout.FailureTimeoutSeconds = modelDeploymentForgerDefaultFailureTimeoutSeconds
 	}
+	if gate := mdf.Spec.Rollout.SLOGate; gate != nil {
+		if gate.ObservationWindowSeconds == 0 {
+			gate.ObservationWindowSeconds = modelDeploymentForgerDefaultSLOGateWindowSeconds
+		}
+		if gate.MinSamples == 0 {
+			gate.MinSamples = modelDeploymentForgerDefaultSLOGateMinSamples
+		}
+		if gate.MaxGoodputRegressionPercent == nil {
+			gate.MaxGoodputRegressionPercent = ptr.To(modelDeploymentForgerDefaultGoodputRegressionQty.DeepCopy())
+		}
+		if gate.RequireKernelDispatchHits == nil {
+			gate.RequireKernelDispatchHits = ptr.To(true)
+		}
+		if gate.MaxInconclusiveWindows == 0 {
+			gate.MaxInconclusiveWindows = modelDeploymentForgerDefaultInconclusiveWindows
+		}
+		if gate.MaxReopenAttempts == nil {
+			gate.MaxReopenAttempts = ptr.To(modelDeploymentForgerDefaultMaxReopenAttempts)
+		}
+		if gate.ReopenWindowSeconds == 0 {
+			gate.ReopenWindowSeconds = modelDeploymentForgerDefaultReopenWindowSeconds
+		}
+	}
 }
 
 func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForger(
@@ -256,7 +328,9 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForger(
 	errs = append(errs, validateModelDeploymentForgerMode(effective)...)
 	errs = append(errs, validateModelDeploymentForgerRoles(effective)...)
 	errs = append(errs, validateModelDeploymentForgerProbe(&effective.Spec.Probe)...)
-	errs = append(errs, r.validateModelDeploymentForgerSandbox(ctx, effective.Spec.Mode, &effective.Spec.Sandbox)...)
+	errs = append(errs, r.validateModelDeploymentForgerSandbox(
+		ctx, effective.Namespace, effective.Spec.Mode, &effective.Spec.Sandbox,
+	)...)
 	errs = append(errs, validateModelDeploymentForgerRollout(&effective.Spec.Rollout)...)
 
 	if len(errs) > 0 {
@@ -396,6 +470,90 @@ func validateModelDeploymentForgerRoles(mdf *workercore.ModelDeploymentForger) f
 				rolePath.Child("minSpeedupRatio"), role.MinSpeedupRatio, err.Error(),
 			))
 		}
+		if role.SLO != nil {
+			errs = append(errs, validateModelDeploymentForgerRoleSLO(role.SLO, rolePath.Child("slo"))...)
+		}
+	}
+
+	return errs
+}
+
+func validateModelDeploymentForgerRoleSLO(
+	slo *workercore.ModelDeploymentForgerRoleSLOSpec, sloPath *field.Path,
+) field.ErrorList {
+	var errs field.ErrorList
+
+	switch slo.Scope {
+	case workercore.ModelDeploymentForgerSLOScopeRole,
+		workercore.ModelDeploymentForgerSLOScopeDeployment:
+	default:
+		errs = append(errs, field.NotSupported(sloPath.Child("scope"), slo.Scope, []string{
+			string(workercore.ModelDeploymentForgerSLOScopeRole),
+			string(workercore.ModelDeploymentForgerSLOScopeDeployment),
+		}))
+	}
+
+	if slo.WindowSeconds < modelDeploymentForgerMinSLOWindowSeconds ||
+		slo.WindowSeconds > modelDeploymentForgerMaxSLOWindowSeconds {
+		errs = append(errs, field.Invalid(
+			sloPath.Child("windowSeconds"), slo.WindowSeconds,
+			fmt.Sprintf("must be between %d and %d seconds",
+				modelDeploymentForgerMinSLOWindowSeconds, modelDeploymentForgerMaxSLOWindowSeconds),
+		))
+	}
+
+	switch slo.Metric {
+	case workercore.ModelDeploymentForgerSLOMetricGoodput,
+		workercore.ModelDeploymentForgerSLOMetricGenerationTokensPerSecond,
+		workercore.ModelDeploymentForgerSLOMetricPromptTokensPerSecond,
+		workercore.ModelDeploymentForgerSLOMetricTotalTokensPerSecond,
+		workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond:
+	default:
+		errs = append(errs, field.NotSupported(
+			sloPath.Child("metric"), slo.Metric,
+			[]string{
+				string(workercore.ModelDeploymentForgerSLOMetricGoodput),
+				string(workercore.ModelDeploymentForgerSLOMetricGenerationTokensPerSecond),
+				string(workercore.ModelDeploymentForgerSLOMetricPromptTokensPerSecond),
+				string(workercore.ModelDeploymentForgerSLOMetricTotalTokensPerSecond),
+				string(workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond),
+			},
+		))
+	}
+
+	positiveQuantities := []struct {
+		name string
+		qty  *resource.Quantity
+	}{
+		{name: "targetRequestsPerSecond", qty: slo.TargetRequestsPerSecond},
+		{name: "targetGenerationTokensPerSecond", qty: slo.TargetGenerationTokensPerSecond},
+		{name: "targetPromptTokensPerSecond", qty: slo.TargetPromptTokensPerSecond},
+		{name: "ttftTargetMilliseconds", qty: slo.TTFTTargetMilliseconds},
+		{name: "itlTargetMilliseconds", qty: slo.ITLTargetMilliseconds},
+	}
+	for _, entry := range positiveQuantities {
+		if entry.qty != nil && entry.qty.Sign() <= 0 {
+			errs = append(errs, field.Invalid(sloPath.Child(entry.name), entry.qty.String(),
+				"must be greater than zero"))
+		}
+	}
+
+	if slo.LatencyQuantile != nil &&
+		(slo.LatencyQuantile.Cmp(modelDeploymentForgerZeroQty) <= 0 ||
+			slo.LatencyQuantile.Cmp(modelDeploymentForgerOneQty) > 0) {
+		errs = append(errs, field.Invalid(
+			sloPath.Child("latencyQuantile"), slo.LatencyQuantile.String(),
+			"must be greater than 0 and at most 1",
+		))
+	}
+
+	if slo.MaxErrorRate != nil &&
+		(slo.MaxErrorRate.Cmp(modelDeploymentForgerZeroQty) < 0 ||
+			slo.MaxErrorRate.Cmp(modelDeploymentForgerOneQty) > 0) {
+		errs = append(errs, field.Invalid(
+			sloPath.Child("maxErrorRate"), slo.MaxErrorRate.String(),
+			"must be between 0 and 1",
+		))
 	}
 
 	return errs
@@ -438,6 +596,7 @@ func validateModelDeploymentForgerProbe(probe *workercore.ModelDeploymentForgerP
 
 func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandbox(
 	ctx context.Context,
+	namespace string,
 	mode workercore.ModelDeploymentForgerMode,
 	sandbox *workercore.ModelDeploymentForgerSandboxSpec,
 ) field.ErrorList {
@@ -525,6 +684,12 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandbox(
 		)...)
 	}
 
+	if len(sandbox.KnowledgePacks) > 0 {
+		errs = append(errs, r.validateModelDeploymentForgerKnowledgePacks(
+			ctx, namespace, sandbox.KnowledgePacks, sandboxPath.Child("knowledgePacks"),
+		)...)
+	}
+
 	return errs
 }
 
@@ -559,6 +724,20 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandboxRunne
 		default:
 			errs = append(errs, field.NotSupported(runnerPath.Child("imagePullPolicy"), runner.ImagePullPolicy,
 				[]string{string(core.PullAlways), string(core.PullNever), string(core.PullIfNotPresent)}))
+		}
+	}
+
+	if runner.ExecutionMode != "" {
+		switch runner.ExecutionMode {
+		case workercore.ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker,
+			workercore.ModelDeploymentForgerExecutionModeBrokeredTemplateParameterized,
+			workercore.ModelDeploymentForgerExecutionModeDevOnly:
+		default:
+			errs = append(errs, field.NotSupported(runnerPath.Child("executionMode"), runner.ExecutionMode, []string{
+				string(workercore.ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker),
+				string(workercore.ModelDeploymentForgerExecutionModeBrokeredTemplateParameterized),
+				string(workercore.ModelDeploymentForgerExecutionModeDevOnly),
+			}))
 		}
 	}
 
@@ -967,6 +1146,177 @@ func runnerImageMatchesPrefix(image, prefix string) bool {
 	}
 }
 
+func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerKnowledgePacks(
+	ctx context.Context,
+	namespace string,
+	packs []workercore.ModelDeploymentForgerKnowledgePack,
+	packsPath *field.Path,
+) field.ErrorList {
+	var errs field.ErrorList
+	if len(packs) > modelDeploymentForgerMaxKnowledgePacks {
+		errs = append(errs, field.TooMany(packsPath, len(packs), modelDeploymentForgerMaxKnowledgePacks))
+	}
+
+	seen := sets.New[string]()
+	for i := range packs {
+		kp := &packs[i]
+		kpPath := packsPath.Index(i)
+		namePath := kpPath.Child("name")
+
+		switch {
+		case kp.Name == "":
+			errs = append(errs, field.Required(namePath, "must be a valid DNS-1123 label"))
+		case len(kp.Name) > modelforger.MaxKnowledgePackNameLen:
+			errs = append(errs, field.Invalid(namePath, kp.Name,
+				fmt.Sprintf("must be at most %d characters", modelforger.MaxKnowledgePackNameLen)))
+		default:
+			if msgs := kvalidation.IsDNS1123Label(kp.Name); len(msgs) > 0 {
+				errs = append(errs, field.Invalid(namePath, kp.Name, strings.Join(msgs, "; ")))
+			} else if seen.Has(kp.Name) {
+				errs = append(errs, field.Duplicate(namePath, kp.Name))
+			} else {
+				seen.Insert(kp.Name)
+			}
+		}
+
+		sourcePath := kpPath.Child("source")
+		switch {
+		case kp.Source.ArtifactRef == nil && kp.Source.Image == nil:
+			errs = append(errs, field.Required(sourcePath,
+				"must specify exactly one of artifactRef or image"))
+		case kp.Source.ArtifactRef != nil && kp.Source.Image != nil:
+			errs = append(errs, field.Invalid(sourcePath, kp.Source,
+				"may not specify more than one of artifactRef or image"))
+		case kp.Source.ArtifactRef != nil:
+			errs = append(errs, r.validateModelDeploymentForgerKnowledgePackArtifactRef(
+				ctx, namespace, kp.Source.ArtifactRef, sourcePath.Child("artifactRef"),
+			)...)
+		case kp.Source.Image != nil:
+			imgPath := sourcePath.Child("image")
+			imgErrs := validateModelArtifactImage(kp.Source.Image, imgPath)
+			if len(imgErrs) > 0 {
+				errs = append(errs, imgErrs...)
+				continue
+			}
+			refPath := imgPath.Child("reference")
+			if err := validateRunnerImageReference(kp.Source.Image.Reference); err != nil {
+				errs = append(errs, field.Invalid(refPath, kp.Source.Image.Reference, err.Error()))
+				continue
+			}
+			if capErrs := validateModelArtifactImageVolume(imgPath); len(capErrs) > 0 {
+				for _, capErr := range capErrs {
+					errs = append(errs, field.Forbidden(imgPath, fmt.Sprintf(
+						"%s: %s",
+						workercore.ModelDeploymentForgerReasonUnsupportedKnowledgePackSource,
+						capErr.Detail,
+					)))
+				}
+				continue
+			}
+			if prefixErr := r.validateModelDeploymentForgerKnowledgePackImagePrefix(
+				ctx, kp.Source.Image.Reference, refPath,
+			); prefixErr != nil {
+				errs = append(errs, prefixErr)
+			}
+		}
+	}
+
+	return errs
+}
+
+func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerKnowledgePackArtifactRef(
+	ctx context.Context,
+	namespace string,
+	ref *workercore.ModelDeploymentForgerKnowledgePackArtifactRef,
+	refPath *field.Path,
+) field.ErrorList {
+	namePath := refPath.Child("name")
+	if strings.TrimSpace(ref.Name) == "" {
+		return field.ErrorList{field.Required(namePath, "must name a hub-backed ModelArtifact in this namespace")}
+	}
+	if len(ref.Name) > modelDeploymentForgerMaxNameLen || strings.TrimSpace(ref.Name) != ref.Name {
+		return field.ErrorList{field.Invalid(namePath, ref.Name,
+			fmt.Sprintf("must be at most %d characters without surrounding whitespace", modelDeploymentForgerMaxNameLen))}
+	}
+	if msgs := kvalidation.IsDNS1123Subdomain(ref.Name); len(msgs) > 0 {
+		return field.ErrorList{field.Invalid(namePath, ref.Name, strings.Join(msgs, "; "))}
+	}
+	if r.APIReader == nil {
+		return nil
+	}
+
+	ma, err := r.readForgerKnowledgePackArtifact(ctx, namespace, ref.Name)
+	if err != nil {
+		return field.ErrorList{field.InternalError(namePath, err)}
+	}
+	if ma == nil {
+		return nil
+	}
+	if ma.Spec.Source.HuggingFace == nil && ma.Spec.Source.ModelScope == nil {
+		return field.ErrorList{field.Forbidden(namePath,
+			"knowledgePacks artifactRef accepts only hub-backed (huggingFace or modelScope) ModelArtifacts; "+
+				"persistentVolumeClaim and image ModelArtifact sources are forbidden")}
+	}
+	return nil
+}
+
+func (r *ModelDeploymentForgerWebhook) readForgerKnowledgePackArtifact(
+	ctx context.Context, namespace, name string,
+) (*workercore.ModelArtifact, error) {
+	key := ctrlcli.ObjectKey{Namespace: namespace, Name: name}
+
+	ma := new(workercore.ModelArtifact)
+	if err := r.APIReader.Get(ctx, key, ma); err == nil {
+		return ma, nil
+	} else if !kerrors.IsNotFound(err) {
+		return nil, fmt.Errorf("read ModelArtifact %q: %w", name, err)
+	}
+
+	v1MA := new(worker.ModelArtifact)
+	if err := r.APIReader.Get(ctx, key, v1MA); err == nil {
+		return &workercore.ModelArtifact{
+			ObjectMeta: v1MA.ObjectMeta,
+			Spec:       v1MA.Spec,
+			Status:     v1MA.Status,
+		}, nil
+	} else if !kerrors.IsNotFound(err) {
+		return nil, fmt.Errorf("read ModelArtifact %q: %w", name, err)
+	}
+
+	return nil, nil
+}
+
+func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerKnowledgePackImagePrefix(
+	ctx context.Context, image string, imgPath *field.Path,
+) *field.Error {
+	raw, err := forgerAllowedKnowledgePackImagePrefixesValue(ctx, r.APIReader)
+	if err != nil {
+		return field.InternalError(imgPath, fmt.Errorf("read setting %q: %w",
+			forgerAllowedKnowledgePackImagePrefixesSettingName, err))
+	}
+
+	var prefixes []string
+	for _, entry := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(entry); p != "" {
+			prefixes = append(prefixes, p)
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+
+	for _, prefix := range prefixes {
+		if runnerImageMatchesPrefix(image, prefix) {
+			return nil
+		}
+	}
+
+	return field.Forbidden(imgPath, fmt.Sprintf(
+		"knowledge pack image %q does not match any allowed prefix configured in setting %q",
+		image, forgerAllowedKnowledgePackImagePrefixesSettingName,
+	))
+}
+
 func validateModelDeploymentForgerRollout(rollout *workercore.ModelDeploymentForgerRolloutSpec) field.ErrorList {
 	rolloutPath := field.NewPath("spec", "rollout")
 	var errs field.ErrorList
@@ -983,6 +1333,65 @@ func validateModelDeploymentForgerRollout(rollout *workercore.ModelDeploymentFor
 		errs = append(errs, field.Invalid(
 			rolloutPath.Child("failureTimeoutSeconds"), rollout.FailureTimeoutSeconds,
 			fmt.Sprintf("must be at least %d second", modelDeploymentForgerMinFailureTimeoutSeconds),
+		))
+	}
+	if rollout.SLOGate != nil {
+		errs = append(errs, validateModelDeploymentForgerSLOGate(rollout.SLOGate, rolloutPath.Child("sloGate"))...)
+	}
+
+	return errs
+}
+
+func validateModelDeploymentForgerSLOGate(
+	gate *workercore.ModelDeploymentForgerSLOGateSpec, gatePath *field.Path,
+) field.ErrorList {
+	var errs field.ErrorList
+
+	if gate.ObservationWindowSeconds < modelDeploymentForgerMinSLOWindowSeconds ||
+		gate.ObservationWindowSeconds > modelDeploymentForgerMaxSLOWindowSeconds {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("observationWindowSeconds"), gate.ObservationWindowSeconds,
+			fmt.Sprintf("must be between %d and %d seconds",
+				modelDeploymentForgerMinSLOWindowSeconds, modelDeploymentForgerMaxSLOWindowSeconds),
+		))
+	}
+	if gate.MinSamples < 1 || gate.MinSamples > modelDeploymentForgerMaxSLOGateMinSamples {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("minSamples"), gate.MinSamples,
+			fmt.Sprintf("must be between 1 and %d", modelDeploymentForgerMaxSLOGateMinSamples),
+		))
+	}
+	if gate.MaxGoodputRegressionPercent != nil &&
+		(gate.MaxGoodputRegressionPercent.Cmp(modelDeploymentForgerZeroQty) < 0 ||
+			gate.MaxGoodputRegressionPercent.Cmp(modelDeploymentForgerOneHundredQty) > 0) {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("maxGoodputRegressionPercent"), gate.MaxGoodputRegressionPercent.String(),
+			"must be between 0 and 100",
+		))
+	}
+	if gate.MaxInconclusiveWindows < modelDeploymentForgerMinInconclusiveWindows ||
+		gate.MaxInconclusiveWindows > modelDeploymentForgerMaxInconclusiveWindows {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("maxInconclusiveWindows"), gate.MaxInconclusiveWindows,
+			fmt.Sprintf("must be between %d and %d",
+				modelDeploymentForgerMinInconclusiveWindows, modelDeploymentForgerMaxInconclusiveWindows),
+		))
+	}
+	if gate.MaxReopenAttempts != nil &&
+		(*gate.MaxReopenAttempts < modelDeploymentForgerMinReopenAttempts ||
+			*gate.MaxReopenAttempts > modelDeploymentForgerMaxReopenAttempts) {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("maxReopenAttempts"), *gate.MaxReopenAttempts,
+			fmt.Sprintf("must be between %d and %d",
+				modelDeploymentForgerMinReopenAttempts, modelDeploymentForgerMaxReopenAttempts),
+		))
+	}
+	if gate.ReopenWindowSeconds < modelDeploymentForgerMinReopenWindowSeconds ||
+		gate.ReopenWindowSeconds > modelDeploymentForgerMaxReopenWindowSeconds {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("reopenWindowSeconds"), gate.ReopenWindowSeconds,
+			fmt.Sprintf("must be between %d and %d seconds",
+				modelDeploymentForgerMinReopenWindowSeconds, modelDeploymentForgerMaxReopenWindowSeconds),
 		))
 	}
 

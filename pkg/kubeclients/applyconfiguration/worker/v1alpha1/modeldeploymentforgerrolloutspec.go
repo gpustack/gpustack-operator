@@ -15,6 +15,10 @@ type ModelDeploymentForgerRolloutSpecApplyConfiguration struct {
 	// and loaded-kernel confirmation before automatic rollback and quarantine (default 600).
 	//
 	FailureTimeoutSeconds *int32 `json:"failureTimeoutSeconds,omitempty"`
+	// SLOGate optionally configures replacement-slot canary Goodput and kernel dispatch-hit
+	// verification plus covered-key reopen budgets.
+	//
+	SLOGate *ModelDeploymentForgerSLOGateSpecApplyConfiguration `json:"sloGate,omitempty"`
 }
 
 // ModelDeploymentForgerRolloutSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRolloutSpec type for use with
@@ -36,5 +40,13 @@ func (b *ModelDeploymentForgerRolloutSpecApplyConfiguration) WithMaxRetainedGene
 // If called multiple times, the FailureTimeoutSeconds field is set to the value of the last call.
 func (b *ModelDeploymentForgerRolloutSpecApplyConfiguration) WithFailureTimeoutSeconds(value int32) *ModelDeploymentForgerRolloutSpecApplyConfiguration {
 	b.FailureTimeoutSeconds = &value
+	return b
+}
+
+// WithSLOGate sets the SLOGate field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the SLOGate field is set to the value of the last call.
+func (b *ModelDeploymentForgerRolloutSpecApplyConfiguration) WithSLOGate(value *ModelDeploymentForgerSLOGateSpecApplyConfiguration) *ModelDeploymentForgerRolloutSpecApplyConfiguration {
+	b.SLOGate = value
 	return b
 }

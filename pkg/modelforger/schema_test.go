@@ -9,6 +9,7 @@ import (
 
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelmanager/ingest"
+	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
 func sampleValidKernelKey(t *testing.T, opFamily string) string {
@@ -502,4 +503,234 @@ func TestValidateDispatchManifestAndVerificationReport(t *testing.T) {
 		mutate(&dmCopy.Entries[0])
 		require.Error(t, ValidateDispatchManifest(&dmCopy, 1.05))
 	}
+}
+
+func TestForgeRequestAdditiveWireRoundTripAndFingerprints(t *testing.T) {
+	t.Parallel()
+
+	const goldenRaw = `{
+  "schemaVersion": "gpustack-forge-request/v1",
+  "engine": "vLLM",
+  "engineVersion": "0.8.5",
+  "manufacturer": "nvidia",
+  "architecture": "sm_90a",
+  "targetKernelKeys": [
+    "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f"
+  ],
+  "baselineLatenciesUs": {
+    "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f": 100.0
+  },
+  "perKernelTimeoutSeconds": 180,
+  "minSpeedupRatio": 1.05,
+  "atol": 0.01,
+  "rtol": 0.01,
+  "evictedWorkloads": 0,
+  "engineImage": "vllm/vllm-openai@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "engineImageDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "topology": {
+    "roleName": "decode",
+    "replicas": 2,
+    "parallelism": {
+      "declared": {
+        "tensorParallel": 4,
+        "expertParallel": 2,
+        "dataParallelLocal": 0
+      },
+      "modes": {
+        "enable_dp_attention": false
+      },
+      "loadBalance": "Internal",
+      "source": {
+        "kind": "ExtraArgs",
+        "complete": true
+      }
+    }
+  },
+  "slo": {
+    "source": "roleOverride",
+    "scope": "Role",
+    "windowSeconds": 60,
+    "metric": "Goodput",
+    "targetRequestsPerSecond": 15,
+    "targetGenerationTokensPerSecond": 2000,
+    "ttftTargetMilliseconds": 300,
+    "itlTargetMilliseconds": 25,
+    "latencyQuantile": 0.95,
+    "maxErrorRate": 0.01,
+    "baseline": {
+      "observedRequestsPerSecond": 11.5,
+      "observedGenerationTokensPerSecond": 1520,
+      "observedTtftMilliseconds": 265,
+      "observedItlMilliseconds": 29,
+      "observedErrorRate": 0.002,
+      "windowStartTimestamp": "2026-12-02T00:00:00Z",
+      "windowEndTimestamp": "2026-12-02T00:01:00Z",
+      "sampleCount": 690
+    },
+    "sloFingerprint": "sha256:eeeae965efaae965bc32d8a5c65fedc9f6fb2afcbda25f881a9496299cf490de"
+  },
+  "trafficSnapshot": {
+    "windowSeconds": 60,
+    "role": "decode",
+    "phase": "decode",
+    "rankGroup": "tp-group-0",
+    "isSaturated": true,
+    "windowElapsedUs": 60000000,
+    "stepCount": 1500,
+    "committedOutputTokens": 48000,
+    "committedPromptTokens": 0,
+    "completedRequests": 690,
+    "waitingRequestsP95": 7,
+    "ttftQuantileMs": 265,
+    "prefillComputeQuantileMs": 180,
+    "stageBaselines": [
+      {
+        "stageId": "decode-transformer-layers",
+        "rankId": 0,
+        "stepCount": 1500,
+        "stageElapsedUsPerStep": 40000,
+        "fixedUsPerStep": 33600
+      }
+    ],
+    "stageBucketRows": [
+      {
+        "stageId": "decode-transformer-layers",
+        "rankId": 0,
+        "localKernelKey": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+        "bucketId": "tokens_64",
+        "callsPerStep": 64,
+        "stockLatencyUsPerCall": 100.0,
+        "isOverflow": false
+      }
+    ],
+    "dropMass": 0.015,
+    "stockSpans": [
+      {
+        "localKernelKey": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+        "startUs": 0,
+        "endUs": 6400
+      }
+    ],
+    "nonOverlappedShareInterval": {
+      "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f": [0.14, 0.16]
+    },
+    "islQuantiles": {
+      "p50": 512,
+      "p95": 2048
+    },
+    "oslQuantiles": {
+      "p50": 128,
+      "p95": 512
+    },
+    "hasSyntheticShapes": false
+  },
+  "previousStateAttestation": {
+    "manifestDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "producerPodUID": "forge-sandbox-gen1-uid",
+    "verifiedExecutionMode": "BrokeredIsolatedWorker",
+    "sloFingerprint": "sha256:eeeae965efaae965bc32d8a5c65fedc9f6fb2afcbda25f881a9496299cf490de",
+    "topologyDigest": "sha256:c8fee3d9a933074a89bf1c35d2af366a2c34fb91af671f1eedc37409af66212f",
+    "activePackSetDigests": {
+      "core-shared": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "platform-cuda-core": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    },
+    "engineImageDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+  }
+}`
+
+	var req ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(goldenRaw), &req))
+	require.NoError(t, ValidateForgeRequest(&req))
+
+	// Explicit 0 vs nil declared parallelism fields must be preserved across round-trip.
+	require.NotNil(t, req.Topology.Parallelism.Declared.TensorParallel)
+	require.Equal(t, int32(4), *req.Topology.Parallelism.Declared.TensorParallel)
+	require.NotNil(t, req.Topology.Parallelism.Declared.DataParallelLocal)
+	require.Equal(t, int32(0), *req.Topology.Parallelism.Declared.DataParallelLocal)
+	require.Nil(t, req.Topology.Parallelism.Declared.PipelineParallel)
+
+	topDigest, err := ComputeTopologyDigest(req.Topology)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:c8fee3d9a933074a89bf1c35d2af366a2c34fb91af671f1eedc37409af66212f", topDigest)
+
+	sloFP, err := ComputeStableSLOFingerprint(req.SLO, req.Topology)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:eeeae965efaae965bc32d8a5c65fedc9f6fb2afcbda25f881a9496299cf490de", sloFP)
+
+	// Volatile baseline jitter or timestamps must never alter the stable sloFingerprint.
+	jitterSLO := *req.SLO
+	newRps := 8.2
+	newSamples := int64(999)
+	jitterSLO.Baseline = &ForgeSLOBaselineSnapshot{
+		ObservedRequestsPerSecond: &newRps,
+		WindowStartTimestamp:      "2026-12-03T10:00:00Z",
+		WindowEndTimestamp:        "2026-12-03T10:01:00Z",
+		SampleCount:               &newSamples,
+	}
+	jitterFP, err := ComputeStableSLOFingerprint(&jitterSLO, req.Topology)
+	require.NoError(t, err)
+	require.Equal(t, sloFP, jitterFP)
+
+	// Re-encode and decode round-trip.
+	reEncoded, err := json.Marshal(&req)
+	require.NoError(t, err)
+	require.Contains(t, string(reEncoded), `"dataParallelLocal":0`)
+	require.NotContains(t, string(reEncoded), `"pipelineParallel"`)
+	var roundTrip ForgeRequest
+	require.NoError(t, json.Unmarshal(reEncoded, &roundTrip))
+	require.NoError(t, ValidateForgeRequest(&roundTrip))
+
+	// CapForgeTrafficSnapshot trims oversized spans to stay within 16 KiB and sets truncated=true.
+	oversized := *req.TrafficSnapshot
+	spans := make([]ForgeTimelineSpan, 0, 500)
+	for i := range 500 {
+		spans = append(spans, ForgeTimelineSpan{
+			LocalKernelKey: req.TargetKernelKeys[0],
+			StartUs:        float64(i * 10),
+			EndUs:          float64(i*10 + 5),
+		})
+	}
+	oversized.StockSpans = spans
+	require.Error(t, ValidateForgeTrafficSnapshot(&oversized))
+
+	capped, err := CapForgeTrafficSnapshot(&oversized)
+	require.NoError(t, err)
+	require.NotNil(t, capped.Truncated)
+	require.True(t, *capped.Truncated)
+	require.NoError(t, ValidateForgeTrafficSnapshot(capped))
+
+	// FP8 block-scaled GEMM keys round-trip through ValidateForgeRequest on sm_90a and fail closed on sm_80.
+	fp8Key, err := modelkernelkey.BuildWithCapabilities(modelkernelkey.BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      modelkernelkey.OpFamilyFP8BlockScaledGEMM,
+		ConstAxes:     map[string]int64{"hidden_size": 4096, "out_dim": 4096},
+		InputDtypes:   []string{"float8_e4m3fn", "float8_e4m3fn", "float32", "float32"},
+		OutputDtypes:  []string{"bfloat16"},
+	}, modelkernelkey.OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true})
+	require.NoError(t, err)
+	fp8Raw, err := modelkernelkey.FormatWithCapabilities(
+		fp8Key, modelkernelkey.OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true},
+	)
+	require.NoError(t, err)
+
+	fp8Req := ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.8.5",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_90a",
+		TargetKernelKeys: []string{fp8Raw},
+		MinSpeedupRatio:  1.05,
+		Atol:             1e-2,
+		Rtol:             1e-2,
+	}
+	require.NoError(t, ValidateForgeRequest(&fp8Req))
+
+	fp8Unsupported := fp8Req
+	fp8Unsupported.Architecture = "sm_80"
+	fp8Unsupported.TargetKernelKeys = []string{"vllm/0.8/nvidia/sm_80/fp8_block_scaled_gemm/" + fp8Key.SignatureHash16}
+	require.Error(t, ValidateForgeRequest(&fp8Unsupported))
 }

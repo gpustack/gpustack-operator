@@ -54,6 +54,13 @@ spec:
     - name: decode  # target role: Server, Prefill, or Decode
       maxKernelsPerGeneration: 4  # 1..16; top non-GEMM bottlenecks
       minSpeedupRatio: "1.05"     # >= 1.01 required by forge-verifier
+      slo:
+        scope: Role
+        windowSeconds: 60
+        metric: Goodput
+        targetGenerationTokensPerSecond: "120"
+        ttftTargetMilliseconds: "500"
+        itlTargetMilliseconds: "40"
   probe:
     steps: 4              # 3..5 steps (default: 4)
     cooldownSeconds: 600  # minimum 60 s between passes
@@ -63,6 +70,7 @@ spec:
     runner:
       image: registry.example.com/forge-runner:v0  # placeholder: no runner release exists yet
       imagePullPolicy: IfNotPresent
+      executionMode: BrokeredIsolatedWorker
       command:
         - forge-runner
       args:
@@ -92,6 +100,15 @@ spec:
   rollout:
     maxRetainedGenerations: 3   # 1..16; prunes older unreferenced mkart
     failureTimeoutSeconds: 600  # auto-rollback deadline on canary failure
+    sloGate:
+      enabled: true
+      observationWindowSeconds: 120
+      minSamples: 32
+      maxGoodputRegressionPercent: "3"
+      requireKernelDispatchHits: true
+      maxInconclusiveWindows: 2
+      maxReopenAttempts: 3
+      reopenWindowSeconds: 86400
 ```
 
 Set *`spec.suspend`* to `true` to pause probing, sandbox creation, and promotion while releasing
@@ -186,12 +203,18 @@ sandboxes, while `Mock` mode rejects *`sandbox.runner`*):
   `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`.
 - **Reserved operator prefix**: `GPUSTACK_FORGE_*` environment names and `envFrom` prefixes are
   reserved and rejected. Operator-injected `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`,
-  `GPUSTACK_FORGE_STATE_DIR`, and `GPUSTACK_FORGE_PREVIOUS_STATE_DIR` are always set on
-  `forge-runner` (state variables empty when disabled or unmounted) and always override `envFrom`.
-- **Runner fingerprint**: any change to *`sandbox.runner`* (`image`, `command`, `args`, `env`
-  names or values, `envFrom`) changes the runner fingerprint and reopens every kernel key the
-  previous runner covered, so changing the model name re-forges. Editing a referenced `Secret` or
-  `ConfigMap` does not change the fingerprint.
+  `GPUSTACK_FORGE_STATE_DIR`, `GPUSTACK_FORGE_PREVIOUS_STATE_DIR`, `GPUSTACK_FORGE_ENGINE_IMAGE`,
+  and `GPUSTACK_FORGE_KB_DIR` are always set on `forge-runner` (empty when unmounted or unset) and
+  always override `envFrom`.
+- **Execution mode gating**: *`sandbox.runner.executionMode`* declares `BrokeredIsolatedWorker`
+  (default), `BrokeredTemplateParameterized`, or `DevOnly`. The operator derives promotion
+  eligibility from admission policy and the realized sandbox `Pod` spec, blocking `Active`
+  promotion on `DevOnly` or `Unverified` sandboxes (`UnverifiedRunnerPromotionBlocked`) regardless
+  of any runner output claims.
+- **Runner fingerprint**: any change to *`sandbox.runner`* (`image`, `executionMode`, `command`,
+  `args`, `env` names or values, `envFrom`) or resolved *`sandbox.knowledgePacks[]`* digests changes
+  the runner fingerprint and reopens every kernel key the previous runner covered. Editing a
+  referenced `Secret` or `ConfigMap` does not change the fingerprint.
 - **One parameter entry**: the operator's own parameters reach the runner only through the
   operator-injected *`GPUSTACK_FORGE_*`* variables and the input directory. Everything else a runner
   needs (its model, provider token, provider URL) is the runner's own configuration, supplied through
@@ -203,6 +226,83 @@ sandboxes, while `Mock` mode rejects *`sandbox.runner`*):
 - **Deterministic mock mode**: Set *`sandbox.runnerMode`* to `Mock` (with *`sandbox.runner`* omitted)
   to run the built-in Go `gpustack-operator model-forger mock` and `model-forger verify` helpers
   without Python.
+
+### Knowledge pack mounts
+
+Mount up to 16 read-only knowledge packs into `forge-runner` at `/var/run/gpustack/forge/kb/<name>`
+under *`sandbox.knowledgePacks[]`* (setting `GPUSTACK_FORGE_KB_DIR` to `/var/run/gpustack/forge/kb`):
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   sandbox:
++    knowledgePacks:
++      - name: cuda-reference
++        source:
++          artifactRef:
++            name: cuda-kb-artifact
++      - name: triton-patterns
++        source:
++          image:
++            reference: registry.example.com/kb/triton@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+```
+
+- **`source.artifactRef`**: references a same-namespace resolved hub `ModelArtifact` (`HuggingFace`
+  or `ModelScope` only) mounted read-only via `model.csi.gpustack.ai`. Non-hub `ModelArtifact`s are
+  rejected, and unresolved or unready node caches hold sandbox launch with `KnowledgePackNotReady`.
+- **`source.image`**: mounts a digest-pinned OCI image (`repo@sha256:<64hex>`) via a Kubernetes
+  `ImageVolume`. Requires Kubernetes 1.35+ and containerd 2.1+ on candidate pool `Node`s
+  (`UnsupportedKnowledgePackSource` otherwise) and obeys `forger-allowed-knowledge-pack-image-prefixes`.
+- **Runner-only scope**: knowledge packs mount strictly on `initContainer: forge-runner` and are
+  never mounted on `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`.
+
+### Sandbox network egress
+
+Lock down `ForgeSandbox` `Pod`s (`app.kubernetes.io/component: forge-sandbox`) with a default-deny
+egress `NetworkPolicy` that permits only cluster DNS (`53/UDP`, `53/TCP`) and an explicit egress
+gateway or `HTTPS_PROXY` (or a CNI FQDN rule such as Cilium `toFQDNs`):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: forge-sandbox-egress
+  namespace: team-a
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: model-deployment-forger
+      app.kubernetes.io/component: forge-sandbox
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: egress-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: https-proxy
+      ports:
+        - protocol: TCP
+          port: 3128
+```
 
 ### Sandbox accelerator allocation
 
@@ -284,6 +384,11 @@ The ingest publishes a `ModelDeploymentForgerStateArtifact` (`mdfsa`), a sibling
   artifact unless referenced.
 - The node plugin reads these artifacts: its `ClusterRole` carries `get`, `list`, and `watch` on
   `ModelDeploymentForgerStateArtifact`s.
+- At ingest time, the worker records an immutable `worker.gpustack.ai/forger-state-attestation`
+  annotation (`manifestDigest`, `producerPodUID`, `verifiedExecutionMode`, `sloFingerprint`,
+  `topologyDigest`, `activePackSetDigests`, `engineImageDigest`) on the `mdfsa` and injects it into
+  the next `forge-request.json` as `previousStateAttestation` alongside `topology`, `slo`,
+  `trafficSnapshot`, and `engineImage`.
 
 Generation messages carry at most one `previousState` clause and at most one `forgeState` clause:
 
@@ -435,6 +540,10 @@ simultaneously without conflict:
   *`pause: true`*, unsynced *`runtimeControl`*, or an active replica retirement (`status.retirement`).
 - **Node cache pinning**: Active and rollback-protected `ModelKernelArtifact` digests stay pinned in
   `NodeModelStore.spec.pinned` so watermark collection never evicts them before promotion converges.
+- **Scale-down hold window**: During `Probing` and `Promoting`, the forger maintains a TTL-bounded
+  `modeldeployment.gpustack.ai/forger-window` annotation on the target `ModelDeployment`.
+  `ModelDeploymentScaler` holds voluntary scale-downs while the window is active, never blocks
+  emergency scale-ups, and cleans up expired annotations automatically.
 
 ## Canary rollout and rollback
 
@@ -455,6 +564,34 @@ When `Active` mode promotes a new `ModelKernelArtifact` onto *`spec.roles[*].ker
 
 Quarantine persists across `ModelDeploymentForger` recreation, and quarantined artifacts are never
 promoted or newly mounted.
+
+### SLO canary gate
+
+Enable *`rollout.sloGate`* (paired with *`roles[].slo`* or targets derived from a bound
+`ModelDeploymentScaler`) to hold replacement slot 1 before advancing remaining replicas:
+
+- **Slot-1 observation**: Replacement slot 1 holds for *`sloGate.observationWindowSeconds`* until
+  at least *`sloGate.minSamples`* completed requests settle on `/gpustack/v1/goodput_window` and,
+  when *`requireKernelDispatchHits`* is `true`, worker-rank dispatch counters confirm live forged
+  kernel execution (including `CUDAGraph` replay hits).
+- **Verdict handling**: Only a `Pass` verdict lets replacement slot 2 start. A `Fail` verdict
+  (`CanarySLORegression` or `KernelNotDispatched`) rolls back slot 1 and quarantines the
+  `ModelKernelArtifact`. Exceeding *`maxInconclusiveWindows`* or *`failureTimeoutSeconds`* without a
+  comparable sample reverts slot 1 without quarantining the artifact.
+
+### Covered key reopen
+
+Each role tracks `status.roles[].sloState` (`sloFingerprint`, `promotedGoodputBaseline`,
+`reopenAttempts`, `lastReopenTime`):
+
+- **Stable fingerprint**: `sloFingerprint` hashes only normalized SLO target and declared-topology
+  fields (`roles[].parallelism.declared`, `modes`, `loadBalance`), so live baseline throughput or
+  latency jitter never triggers probe churn during cooldown.
+- **Bounded reopen**: Changing `sloFingerprint` or observing two consecutive Goodput-deficit windows
+  reopens previously covered kernel keys within *`maxReopenAttempts`* (default `3`) per
+  *`reopenWindowSeconds`* (default `86400`), resetting `reopenAttempts` to `0` on a newly promoted
+  artifact digest or topology change. Unreachable gaps record `SLOGapUnreachableByKernel`, and
+  exhausted budgets record `ReopenBudgetExhausted`.
 
 ## Upgrade and downgrade
 
@@ -493,7 +630,10 @@ kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.
 | Registry push failing | `nms` `status.registryExports[]` entry `state: Failed` | Read the entry's `reason`; for `AccessDenied`, verify `modelManager.registryExport.secretNames` includes the credential `Secret`, and check the node plugin's log for the full error. |
 | No new sandbox is created | `RunnerMisconfigured=True` | Change *`spec.sandbox.runner`* (`image`, `command`, `args`, `env`, `envFrom`) to resume. Editing a referenced `Secret` or `ConfigMap` does not change the runner fingerprint. |
 | Pin ceiling reached | `Blocked=True` (`PinnedCapacityExceeded`) | Delete unused `ModelPrefetch` pins or lower *`rollout.maxRetainedGenerations`*. |
-| Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` | Inspect `ForgeSandbox` verification traces and `Pod` startup logs before re-forging. |
+| Knowledge pack blocked | `Blocked=True` (`KnowledgePackNotReady`, `UnsupportedKnowledgePackSource`) | Wait for the hub `ModelArtifact` to resolve in `NodeModelStore`, or use `artifactRef` on clusters below Kubernetes 1.35 / containerd 2.1. |
+| Promotion refused | `Blocked=True` (`UnverifiedRunnerPromotionBlocked`) | Set *`sandbox.runner.executionMode`* to `BrokeredIsolatedWorker` or `BrokeredTemplateParameterized` and remove `DevOnly` runner flags before promoting in `Active` mode. |
+| Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` (`CanarySLORegression`, `KernelNotDispatched`) | Inspect `/gpustack/v1/goodput_window`, worker-rank kernel dispatch counters, and `ForgeSandbox` verification traces before re-forging. |
+| Reopen skipped | Generation `Skipped` (`SLOGapUnreachableByKernel`, `ReopenBudgetExhausted`) | Scale replicas or parallelism when non-overlapped kernel share cannot close the Goodput gap, or wait for *`reopenWindowSeconds`* / promote a new kernel digest. |
 
 ---
 

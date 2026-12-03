@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,8 @@ const (
 	PathRuntimeConfig = "/gpustack/v1/runtime_config"
 	// PathProbe is the engine sentinel short-window profiler probe route.
 	PathProbe = "/gpustack/v1/probe"
+	// PathGoodputWindow is the engine sentinel sanitized Goodput observation window route.
+	PathGoodputWindow = "/gpustack/v1/goodput_window"
 )
 
 var (
@@ -174,36 +177,121 @@ type PauseResponse struct {
 	BootID string `json:"boot_id"`
 }
 
+// KernelDispatchStats records monotonic per-key kernel execution and fallback counters reported by
+// GPU worker processes.
+type KernelDispatchStats struct {
+	ApplicableInvocations int64 `json:"applicable_invocations"`
+	EagerHits             int64 `json:"eager_hits"`
+	CompiledHits          int64 `json:"compiled_hits"`
+	GraphCaptures         int64 `json:"graph_captures"`
+	GraphBoundReplays     int64 `json:"graph_bound_replays"`
+	CompileBypasses       int64 `json:"compile_bypasses"`
+	ShapeMismatches       int64 `json:"shape_mismatches"`
+	RuntimeFallbacks      int64 `json:"runtime_fallbacks"`
+}
+
+// ForgedExecutions returns total serving executions handled by forged kernels across eager,
+// compiled, and CUDA/HIP graph-bound replay paths.
+func (s KernelDispatchStats) ForgedExecutions() int64 {
+	return s.EagerHits + s.CompiledHits + s.GraphBoundReplays
+}
+
+// WorkerRankKernelState captures one GPU worker process's boot identity and monotonic kernel
+// dispatch counters.
+type WorkerRankKernelState struct {
+	WorkerBootID           string                         `json:"worker_boot_id"`
+	Rank                   int                            `json:"rank"`
+	LoadedKernelKeys       []string                       `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest string                         `json:"dispatch_manifest_digest,omitempty"`
+	KernelDispatchStats    map[string]KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+}
+
 // RankReceipt captures per-rank convergence metadata returned by /gpustack/v1/runtime_config.
 type RankReceipt struct {
-	RankID                 int            `json:"rank_id"`
-	BootID                 string         `json:"boot_id"`
-	MembershipEpoch        int64          `json:"membership_epoch"`
-	AppliedDigest          string         `json:"applied_digest"`
-	Values                 map[string]any `json:"values,omitempty"`
-	LoadedKernelKeys       []string       `json:"loaded_kernel_keys,omitempty"`
-	DispatchManifestDigest string         `json:"dispatch_manifest_digest,omitempty"`
-	KernelLoadError        string         `json:"kernel_load_error,omitempty"`
+	RankID                 int                            `json:"rank_id"`
+	BootID                 string                         `json:"boot_id"`
+	MembershipEpoch        int64                          `json:"membership_epoch"`
+	AppliedDigest          string                         `json:"applied_digest"`
+	Values                 map[string]any                 `json:"values,omitempty"`
+	LoadedKernelKeys       []string                       `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest string                         `json:"dispatch_manifest_digest,omitempty"`
+	KernelLoadError        string                         `json:"kernel_load_error,omitempty"`
+	WorkerBootID           string                         `json:"worker_boot_id,omitempty"`
+	KernelDispatchStats    map[string]KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks            []WorkerRankKernelState        `json:"worker_ranks,omitempty"`
 }
 
 // RuntimeConfigState matches GET and POST /gpustack/v1/runtime_config responses.
 type RuntimeConfigState struct {
-	Engine                 string         `json:"engine"`
-	BootID                 string         `json:"boot_id"`
-	MembershipEpoch        int64          `json:"membership_epoch"`
-	ObservedGeneration     *int64         `json:"observed_generation"`
-	AppliedConfigDigest    string         `json:"applied_config_digest"`
-	LastOperationID        string         `json:"last_operation_id"`
-	Ready                  bool           `json:"ready"`
-	Paused                 bool           `json:"paused"`
-	SupportedFields        []string       `json:"supported_fields"`
-	UnsupportedFields      []string       `json:"unsupported_fields"`
-	BootDefaults           map[string]any `json:"boot_defaults"`
-	Ranks                  []RankReceipt  `json:"ranks"`
-	Values                 map[string]any `json:"values"`
-	LoadedKernelKeys       []string       `json:"loaded_kernel_keys,omitempty"`
-	DispatchManifestDigest string         `json:"dispatch_manifest_digest,omitempty"`
-	KernelLoadError        string         `json:"kernel_load_error,omitempty"`
+	Engine                 string                         `json:"engine"`
+	BootID                 string                         `json:"boot_id"`
+	MembershipEpoch        int64                          `json:"membership_epoch"`
+	ObservedGeneration     *int64                         `json:"observed_generation"`
+	AppliedConfigDigest    string                         `json:"applied_config_digest"`
+	LastOperationID        string                         `json:"last_operation_id"`
+	Ready                  bool                           `json:"ready"`
+	Paused                 bool                           `json:"paused"`
+	SupportedFields        []string                       `json:"supported_fields"`
+	UnsupportedFields      []string                       `json:"unsupported_fields"`
+	BootDefaults           map[string]any                 `json:"boot_defaults"`
+	Ranks                  []RankReceipt                  `json:"ranks"`
+	Values                 map[string]any                 `json:"values"`
+	LoadedKernelKeys       []string                       `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest string                         `json:"dispatch_manifest_digest,omitempty"`
+	KernelLoadError        string                         `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats    map[string]KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks            []WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+}
+
+// QuantilesSummary holds p50/p90/p95/p99 token length quantiles for Goodput cohort comparison.
+type QuantilesSummary struct {
+	P50 float64 `json:"p50"`
+	P90 float64 `json:"p90"`
+	P95 float64 `json:"p95"`
+	P99 float64 `json:"p99"`
+}
+
+// GoodputWindowQuery specifies optional query parameters for GET /gpustack/v1/goodput_window.
+type GoodputWindowQuery struct {
+	WindowSeconds          float64
+	TTFTTargetMilliseconds *float64
+	ITLTargetMilliseconds  *float64
+	LatencyQuantile        *float64
+	MaxErrorRate           *float64
+	StartTS                *float64
+	EndTS                  *float64
+}
+
+// GoodputWindowResponse matches GET /gpustack/v1/goodput_window responses.
+type GoodputWindowResponse struct {
+	BootID                                string           `json:"boot_id"`
+	WindowSeconds                         float64          `json:"window_seconds"`
+	WindowStartTS                         float64          `json:"window_start_ts"`
+	WindowEndTS                           float64          `json:"window_end_ts"`
+	LatencyQuantile                       float64          `json:"latency_quantile"`
+	MaxErrorRate                          float64          `json:"max_error_rate"`
+	NGood                                 int64            `json:"n_good"`
+	SumGoodGenerationTokens               int64            `json:"sum_good_generation_tokens"`
+	TotalCompleted                        int64            `json:"total_completed"`
+	ErrorOrTimeoutCount                   int64            `json:"error_or_timeout_count"`
+	ClientCancelledCount                  int64            `json:"client_cancelled_count"`
+	ClientCancelRate                      float64          `json:"client_cancel_rate"`
+	InFlightAtWindowEnd                   int64            `json:"in_flight_at_window_end"`
+	ArrivalRequestsPerSecond              float64          `json:"arrival_requests_per_second"`
+	GoodputRequestsPerSecond              float64          `json:"goodput_requests_per_second"`
+	GoodputRequestsPerSecondCILow         float64          `json:"goodput_requests_per_second_ci_low"`
+	GoodputGenerationTokensPerSecond      float64          `json:"goodput_generation_tokens_per_second"`
+	GoodputGenerationTokensPerSecondCILow float64          `json:"goodput_generation_tokens_per_second_ci_low"`
+	TTFTMilliseconds                      float64          `json:"ttft_milliseconds"`
+	TTFTMillisecondsCIHigh                float64          `json:"ttft_milliseconds_ci_high"`
+	PrefillComputeMilliseconds            float64          `json:"prefill_compute_milliseconds"`
+	ITLMilliseconds                       float64          `json:"itl_milliseconds"`
+	ITLMillisecondsCIHigh                 float64          `json:"itl_milliseconds_ci_high"`
+	ErrorRate                             float64          `json:"error_rate"`
+	ErrorCIHigh                           float64          `json:"error_ci_high"`
+	ISLQuantiles                          QuantilesSummary `json:"isl_quantiles"`
+	OSLQuantiles                          QuantilesSummary `json:"osl_quantiles"`
+	InconclusiveReason                    string           `json:"inconclusive_reason,omitempty"`
 }
 
 // ApplyRuntimeConfigRequest matches POST /gpustack/v1/runtime_config request bodies.
@@ -455,6 +543,52 @@ func (c *Client) GetReady(ctx context.Context, target Target) (*ReadyResponse, e
 	var out ReadyResponse
 	if err := json.Unmarshal(resp.Body, &out); err != nil {
 		return nil, fmt.Errorf("decode %s response: %w", PathReady, err)
+	}
+	return &out, nil
+}
+
+// GetGoodputWindow queries GET /gpustack/v1/goodput_window for sanitized per-request Goodput
+// observation metrics.
+func (c *Client) GetGoodputWindow(
+	ctx context.Context, target Target, query GoodputWindowQuery,
+) (*GoodputWindowResponse, error) {
+	vals := url.Values{}
+	if query.WindowSeconds > 0 {
+		vals.Set("window_seconds", strconv.FormatFloat(query.WindowSeconds, 'f', -1, 64))
+	}
+	if query.TTFTTargetMilliseconds != nil {
+		vals.Set("ttft_target_milliseconds", strconv.FormatFloat(*query.TTFTTargetMilliseconds, 'f', -1, 64))
+	}
+	if query.ITLTargetMilliseconds != nil {
+		vals.Set("itl_target_milliseconds", strconv.FormatFloat(*query.ITLTargetMilliseconds, 'f', -1, 64))
+	}
+	if query.LatencyQuantile != nil {
+		vals.Set("latency_quantile", strconv.FormatFloat(*query.LatencyQuantile, 'f', -1, 64))
+	}
+	if query.MaxErrorRate != nil {
+		vals.Set("max_error_rate", strconv.FormatFloat(*query.MaxErrorRate, 'f', -1, 64))
+	}
+	if query.StartTS != nil {
+		vals.Set("start_ts", strconv.FormatFloat(*query.StartTS, 'f', -1, 64))
+	}
+	if query.EndTS != nil {
+		vals.Set("end_ts", strconv.FormatFloat(*query.EndTS, 'f', -1, 64))
+	}
+
+	pathWithQuery := PathGoodputWindow
+	if encoded := vals.Encode(); encoded != "" {
+		pathWithQuery += "?" + encoded
+	}
+	resp, err := c.do(ctx, target, http.MethodGet, pathWithQuery, nil, false, "")
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, decodeAPIError(http.MethodGet, PathGoodputWindow, resp)
+	}
+	var out GoodputWindowResponse
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		return nil, fmt.Errorf("decode %s response: %w", PathGoodputWindow, err)
 	}
 	return &out, nil
 }

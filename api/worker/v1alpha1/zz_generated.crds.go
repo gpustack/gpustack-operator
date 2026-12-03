@@ -7512,6 +7512,160 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															MaxLength:   ptr.To[int64](253),
 															MinLength:   ptr.To[int64](1),
 														},
+														"slo": {
+															Description: "SLO optionally declares role-level service-level objective targets for kernel forging and\ncanary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.",
+															Type:        "object",
+															Properties: map[string]v1.JSONSchemaProps{
+																"itlTargetMilliseconds": {
+																	Description: "ITLTargetMilliseconds optionally sets the maximum inter-token latency in milliseconds at\nLatencyQuantile.",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"latencyQuantile": {
+																	Description: "LatencyQuantile is the tail quantile in (0, 1] at which TTFT and ITL ceilings are evaluated\n(default \"0.95\" when omitted).",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"maxErrorRate": {
+																	Description: "MaxErrorRate optionally sets the maximum allowed server error or timeout fraction in [0, 1]\n(default \"0.01\" when omitted).",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"metric": {
+																	Description: "Metric names the primary objective metric evaluated over WindowSeconds (default \"Goodput\").",
+																	Type:        "string",
+																	Default: &v1.JSON{
+																		Raw: []byte(`"Goodput"`),
+																	},
+																	Enum: []v1.JSON{
+																		{
+																			Raw: []byte(`"Goodput"`),
+																		},
+																		{
+																			Raw: []byte(`"GenerationTokensPerSecond"`),
+																		},
+																		{
+																			Raw: []byte(`"PromptTokensPerSecond"`),
+																		},
+																		{
+																			Raw: []byte(`"TotalTokensPerSecond"`),
+																		},
+																		{
+																			Raw: []byte(`"RequestsPerSecond"`),
+																		},
+																	},
+																},
+																"scope": {
+																	Description: "Scope selects whether throughput targets are expressed per role (\"Role\") or across the\ndeployment (\"Deployment\").",
+																	Type:        "string",
+																	Default: &v1.JSON{
+																		Raw: []byte(`"Role"`),
+																	},
+																	Enum: []v1.JSON{
+																		{
+																			Raw: []byte(`"Role"`),
+																		},
+																		{
+																			Raw: []byte(`"Deployment"`),
+																		},
+																	},
+																},
+																"targetGenerationTokensPerSecond": {
+																	Description: "TargetGenerationTokensPerSecond optionally sets the target generation token Goodput rate in\ngeneration tokens per second.",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"targetPromptTokensPerSecond": {
+																	Description: "TargetPromptTokensPerSecond optionally sets the target prompt token processing rate in prompt\ntokens per second.",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"targetRequestsPerSecond": {
+																	Description: "TargetRequestsPerSecond optionally sets the target request Goodput rate in requests per\nsecond.",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"ttftTargetMilliseconds": {
+																	Description: "TTFTTargetMilliseconds optionally sets the maximum time to first token in milliseconds at\nLatencyQuantile.",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
+																"windowSeconds": {
+																	Description: "WindowSeconds is the observation window duration in seconds over which Goodput and tail\nlatency quantiles are evaluated (10 to 3600, default 60).",
+																	Type:        "integer",
+																	Format:      "int32",
+																	Default: &v1.JSON{
+																		Raw: []byte(`60`),
+																	},
+																	Maximum: ptr.To[float64](3600),
+																	Minimum: ptr.To[float64](10),
+																},
+															},
+															Nullable: true,
+														},
 													},
 												},
 											},
@@ -7546,6 +7700,93 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 													},
 													Maximum: ptr.To[float64](16),
 													Minimum: ptr.To[float64](1),
+												},
+												"sloGate": {
+													Description: "SLOGate optionally configures replacement-slot canary Goodput and kernel dispatch-hit\nverification plus covered-key reopen budgets.",
+													Type:        "object",
+													Properties: map[string]v1.JSONSchemaProps{
+														"enabled": {
+															Description: "Enabled turns replacement-slot canary Goodput and dispatch-hit gating on.",
+															Type:        "boolean",
+														},
+														"maxGoodputRegressionPercent": {
+															Description: "MaxGoodputRegressionPercent is the maximum tolerated relative drop in Goodput lower\nconfidence bound against the baseline window in [0, 100] (default \"2\").",
+															Default: &v1.JSON{
+																Raw: []byte(`"2"`),
+															},
+															Pattern: `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+															AnyOf: []v1.JSONSchemaProps{
+																{
+																	Type: "integer",
+																},
+																{
+																	Type: "string",
+																},
+															},
+															Nullable:     true,
+															XIntOrString: true,
+														},
+														"maxInconclusiveWindows": {
+															Description: "MaxInconclusiveWindows caps consecutive non-comparable or low-sample observation windows\nbefore reverting the canary replacement slot without quarantining the artifact (default 3).",
+															Type:        "integer",
+															Format:      "int32",
+															Default: &v1.JSON{
+																Raw: []byte(`3`),
+															},
+															Maximum: ptr.To[float64](32),
+															Minimum: ptr.To[float64](1),
+														},
+														"maxReopenAttempts": {
+															Description: "MaxReopenAttempts caps how many times covered kernel keys may be reopened due to sustained\nGoodput deficit within ReopenWindowSeconds (0 to 32, default 3).",
+															Type:        "integer",
+															Format:      "int32",
+															Default: &v1.JSON{
+																Raw: []byte(`3`),
+															},
+															Maximum:  ptr.To[float64](32),
+															Minimum:  ptr.To[float64](0),
+															Nullable: true,
+														},
+														"minSamples": {
+															Description: "MinSamples is the minimum completed request count required inside one canary observation\nwindow before rendering a Pass or Fail verdict (default 30).",
+															Type:        "integer",
+															Format:      "int32",
+															Default: &v1.JSON{
+																Raw: []byte(`30`),
+															},
+															Maximum: ptr.To[float64](1e+06),
+															Minimum: ptr.To[float64](1),
+														},
+														"observationWindowSeconds": {
+															Description: "ObservationWindowSeconds is the canary Goodput observation window duration in seconds (10 to\n3600, default 60).",
+															Type:        "integer",
+															Format:      "int32",
+															Default: &v1.JSON{
+																Raw: []byte(`60`),
+															},
+															Maximum: ptr.To[float64](3600),
+															Minimum: ptr.To[float64](10),
+														},
+														"reopenWindowSeconds": {
+															Description: "ReopenWindowSeconds is the rolling window in seconds over which MaxReopenAttempts is counted\n(60 to 604800, default 86400).",
+															Type:        "integer",
+															Format:      "int32",
+															Default: &v1.JSON{
+																Raw: []byte(`86400`),
+															},
+															Maximum: ptr.To[float64](604800),
+															Minimum: ptr.To[float64](60),
+														},
+														"requireKernelDispatchHits": {
+															Description: "RequireKernelDispatchHits requires positive forged execution deltas across eager, compiled,\nor CUDA/HIP graph-bound replays whenever applicable invocations occur (default true).",
+															Type:        "boolean",
+															Default: &v1.JSON{
+																Raw: []byte(`true`),
+															},
+															Nullable: true,
+														},
+													},
+													Nullable: true,
 												},
 											},
 										},
@@ -7586,6 +7827,72 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 													},
 													Nullable:  true,
 													XListType: ptr.To[string]("atomic"),
+												},
+												"knowledgePacks": {
+													Description: "KnowledgePacks optionally mounts up to 16 read-only plain-text knowledge packs into\ninitContainer: forge-runner at /var/run/gpustack/forge/kb/<name> and sets\nGPUSTACK_FORGE_KB_DIR to /var/run/gpustack/forge/kb.",
+													Type:        "array",
+													MaxItems:    ptr.To[int64](16),
+													Items: &v1.JSONSchemaPropsOrArray{
+														Schema: &v1.JSONSchemaProps{
+															Type: "object",
+															Required: []string{
+																"name",
+																"source",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"name": {
+																	Description: "Name is the unique DNS-1123 label directory name under /var/run/gpustack/forge/kb/<name>.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](63),
+																	MinLength:   ptr.To[int64](1),
+																	Pattern:     `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`,
+																},
+																"source": {
+																	Description: "Source selects where the read-only knowledge pack content comes from.",
+																	Type:        "object",
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"artifactRef": {
+																			Description: "ArtifactRef references a same-namespace ModelArtifact backed by a resolved HuggingFace or\nModelScope hub source and delivered read-only via model.csi.gpustack.ai.",
+																			Type:        "object",
+																			Required: []string{
+																				"name",
+																			},
+																			Properties: map[string]v1.JSONSchemaProps{
+																				"name": {
+																					Description: "Name is the name of the hub-backed ModelArtifact in this namespace.",
+																					Type:        "string",
+																					MaxLength:   ptr.To[int64](253),
+																					MinLength:   ptr.To[int64](1),
+																				},
+																			},
+																			Nullable: true,
+																		},
+																		"image": {
+																			Description: "Image references a digest-pinned OCI image (\"registry/repository@sha256:<64 lowercase hex>\")\nmounted read-only via a Kubernetes image volume on clusters running Kubernetes 1.35 or newer\nand containerd 2.1 or newer.",
+																			Type:        "object",
+																			Required: []string{
+																				"reference",
+																			},
+																			Properties: map[string]v1.JSONSchemaProps{
+																				"reference": {
+																					Description: "Reference is the image reference, pinned to a digest:\n\"registry/repository@sha256:<64 lowercase hex>\". The digest is the artifact's whole\nidentity; status.resolved stays empty for an image source, as for a claim, and the\nreference in this immutable spec is the only record of what the artifact delivers.",
+																					Type:        "string",
+																					MaxLength:   ptr.To[int64](1024),
+																					MinLength:   ptr.To[int64](1),
+																				},
+																			},
+																			Nullable: true,
+																		},
+																	},
+																},
+															},
+														},
+													},
+													Nullable: true,
+													XListMapKeys: []string{
+														"name",
+													},
+													XListType: ptr.To[string]("map"),
 												},
 												"outputSizeLimit": {
 													Description: "OutputSizeLimit bounds the forge-output emptyDir staging volume (64Mi to 16Gi, default 2Gi).",
@@ -7869,6 +8176,21 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															},
 															Nullable:  true,
 															XListType: ptr.To[string]("atomic"),
+														},
+														"executionMode": {
+															Description: "ExecutionMode optionally declares the credential and code-execution isolation posture of the\nexternal runner (\"BrokeredIsolatedWorker\", \"BrokeredTemplateParameterized\", or \"DevOnly\").\nSandboxes running in \"DevOnly\" mode are never eligible for Active promotion.",
+															Type:        "string",
+															Enum: []v1.JSON{
+																{
+																	Raw: []byte(`"BrokeredIsolatedWorker"`),
+																},
+																{
+																	Raw: []byte(`"BrokeredTemplateParameterized"`),
+																},
+																{
+																	Raw: []byte(`"DevOnly"`),
+																},
+															},
 														},
 														"image": {
 															Description: "Image is the container image executed by initContainer: forge-runner.",
@@ -8268,6 +8590,138 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 														"previousKernelArtifact": {
 															Description: "PreviousKernelArtifact names the prior ModelKernelArtifact retained and pinned for automatic\nrollback while a promotion is in flight; empty when stock engine kernels were running.",
 															Type:        "string",
+														},
+														"sloState": {
+															Description: "SLOState records the stable SLO fingerprint, promoted Goodput baseline, and covered-key\nreopen state for this role.",
+															Type:        "object",
+															Properties: map[string]v1.JSONSchemaProps{
+																"lastReopenTime": {
+																	Description: "LastReopenTime records when covered kernel keys were most recently reopened for this role.",
+																	Type:        "string",
+																	Format:      "date-time",
+																	Nullable:    true,
+																},
+																"promotedGoodputBaseline": {
+																	Description: "PromotedGoodputBaseline records the Goodput and tail-latency baseline observed when the\nactive kernel artifact converged.",
+																	Type:        "object",
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"deficitWindows": {
+																			Description: "DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell\nbelow the configured target.",
+																			Type:        "integer",
+																			Format:      "int32",
+																		},
+																		"errorRate": {
+																			Description: "ErrorRate is the observed server error or timeout fraction.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"goodputGenerationTokensPerSecond": {
+																			Description: "GoodputGenerationTokensPerSecond is the observed per-replica eligible generation token rate in\ngeneration tokens per second.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"goodputRequestsPerSecond": {
+																			Description: "GoodputRequestsPerSecond is the observed per-replica Goodput request rate in requests per\nsecond.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"itlMilliseconds": {
+																			Description: "ITLMilliseconds is the observed inter-token latency in milliseconds at LatencyQuantile.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"latencyQuantile": {
+																			Description: "LatencyQuantile is the tail quantile at which TTFTMilliseconds and ITLMilliseconds were\nevaluated, formatted as a decimal string.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](64),
+																		},
+																		"observedAt": {
+																			Description: "ObservedAt records when the baseline window completed.",
+																			Type:        "string",
+																			Format:      "date-time",
+																			Nullable:    true,
+																		},
+																		"promotedManifestDigest": {
+																			Description: "PromotedManifestDigest records the manifest digest of the ModelKernelArtifact active when\nthis baseline was established.",
+																			Type:        "string",
+																		},
+																		"promotedTopologyDigest": {
+																			Description: "PromotedTopologyDigest records the canonical role topology digest active when this baseline\nwas established.",
+																			Type:        "string",
+																		},
+																		"sampleCount": {
+																			Description: "SampleCount is the number of completed requests observed in the baseline window.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"servingSLOMet": {
+																			Description: "ServingSLOMet indicates whether an explicit service-level objective target was configured and\njointly satisfied on promotion convergence.",
+																			Type:        "boolean",
+																		},
+																		"ttftMilliseconds": {
+																			Description: "TTFTMilliseconds is the observed time to first token in milliseconds at LatencyQuantile.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																	},
+																	Nullable: true,
+																},
+																"reopenAttempts": {
+																	Description: "ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets\nto 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.",
+																	Type:        "integer",
+																	Format:      "int32",
+																},
+																"sloFingerprint": {
+																	Description: "SLOFingerprint is the SHA-256 digest over canonical normalized SLO target and declared\ntopology fields, excluding volatile observed baseline rates or timestamps.",
+																	Type:        "string",
+																},
+															},
+															Nullable: true,
 														},
 													},
 												},

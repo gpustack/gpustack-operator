@@ -29,6 +29,7 @@ type BuildSpec struct {
 	InputDtypes   []string
 	OutputDtypes  []string
 	Constants     map[string]any
+	Capabilities  *OpCapabilities
 }
 
 // LocalKernelKey identifies a compiled single-GPU operator specialization in
@@ -58,6 +59,16 @@ type canonicalSignaturePayload struct {
 // Build canonicalizes spec, filters dynamic var axes out of ConstAxes, computes
 // SignatureHash16, validates the result, and returns a canonical LocalKernelKey.
 func Build(spec BuildSpec) (LocalKernelKey, error) {
+	var caps OpCapabilities
+	if spec.Capabilities != nil {
+		caps = *spec.Capabilities
+	}
+	return BuildWithCapabilities(spec, caps)
+}
+
+// BuildWithCapabilities canonicalizes spec and validates capability-gated families
+// such as fp8_block_scaled_gemm against both spec's architecture and caps.
+func BuildWithCapabilities(spec BuildSpec, caps OpCapabilities) (LocalKernelKey, error) {
 	engine, err := NormalizeEngine(spec.Engine)
 	if err != nil {
 		return LocalKernelKey{}, err
@@ -74,8 +85,9 @@ func Build(spec BuildSpec) (LocalKernelKey, error) {
 	if err != nil {
 		return LocalKernelKey{}, err
 	}
+	effCaps := resolveKeyCapabilities(manufacturer, arch, caps)
 	opFamily := strings.ToLower(strings.TrimSpace(spec.OpFamily))
-	if err := ValidateOpFamily(opFamily); err != nil {
+	if err := ValidateOpFamilyWithCapabilities(opFamily, effCaps); err != nil {
 		return LocalKernelKey{}, err
 	}
 
@@ -113,7 +125,7 @@ func Build(spec BuildSpec) (LocalKernelKey, error) {
 		Constants:       constants,
 		SignatureHash16: hash16,
 	}
-	if err := key.Validate(); err != nil {
+	if err := key.ValidateWithCapabilities(effCaps); err != nil {
 		return LocalKernelKey{}, err
 	}
 	return key, nil
@@ -125,6 +137,12 @@ func Build(spec BuildSpec) (LocalKernelKey, error) {
 // Parse requires every segment to already be in canonical normalized form so
 // Format(Parse(raw)) == raw holds on every accepted input.
 func Parse(raw string) (LocalKernelKey, error) {
+	return ParseWithCapabilities(raw, OpCapabilities{})
+}
+
+// ParseWithCapabilities parses and validates a canonical 6-segment LocalKernelKey string
+// under explicit hardware and capability gates.
+func ParseWithCapabilities(raw string, caps OpCapabilities) (LocalKernelKey, error) {
 	if raw == "" {
 		return LocalKernelKey{}, fmt.Errorf("local kernel key must not be empty")
 	}
@@ -143,10 +161,35 @@ func Parse(raw string) (LocalKernelKey, error) {
 		OpFamily:        parts[4],
 		SignatureHash16: parts[5],
 	}
-	if err := key.Validate(); err != nil {
+	if err := key.ValidateWithCapabilities(caps); err != nil {
 		return LocalKernelKey{}, err
 	}
 	return key, nil
+}
+
+// CapabilitiesFromTargetArch builds OpCapabilities derived from target's manufacturer and
+// architecture, enabling arch-gated families when target's hardware supports them.
+func CapabilitiesFromTargetArch(target CompatibilityTarget) OpCapabilities {
+	return OpCapabilities{
+		Manufacturer:       target.Manufacturer,
+		Arch:               target.Arch,
+		FP8BlockScaledGEMM: SupportsFP8BlockScaledGEMMArch(target.Manufacturer, target.Arch),
+	}
+}
+
+// CapabilitiesFromRawKeyArch inspects the manufacturer and arch segments of a raw 6-segment
+// LocalKernelKey string so artifact/manifest validators can verify arch-gated families while
+// still failing closed on unsupported architectures.
+func CapabilitiesFromRawKeyArch(raw string) OpCapabilities {
+	parts := strings.Split(raw, "/")
+	if len(parts) != 6 {
+		return OpCapabilities{}
+	}
+	return OpCapabilities{
+		Manufacturer:       parts[2],
+		Arch:               parts[3],
+		FP8BlockScaledGEMM: SupportsFP8BlockScaledGEMMArch(parts[2], parts[3]),
+	}
 }
 
 // ValidateKey parses and validates a canonical LocalKernelKey string.
@@ -155,9 +198,23 @@ func ValidateKey(raw string) error {
 	return err
 }
 
+// ValidateKeyWithCapabilities parses and validates raw under explicit capability gates.
+func ValidateKeyWithCapabilities(raw string, caps OpCapabilities) error {
+	_, err := ParseWithCapabilities(raw, caps)
+	return err
+}
+
 // Format validates key and returns its canonical slash-separated representation.
 func Format(key LocalKernelKey) (string, error) {
 	return key.Format()
+}
+
+// FormatWithCapabilities validates key under caps and returns its canonical representation.
+func FormatWithCapabilities(key LocalKernelKey, caps OpCapabilities) (string, error) {
+	if err := key.ValidateWithCapabilities(caps); err != nil {
+		return "", err
+	}
+	return key.formatUnchecked(), nil
 }
 
 // Format validates k and formats it as
@@ -190,11 +247,27 @@ func (k LocalKernelKey) formatUnchecked() string {
 	}, "/")
 }
 
+func resolveKeyCapabilities(manufacturer, arch string, caps OpCapabilities) OpCapabilities {
+	eff := caps
+	if strings.TrimSpace(eff.Manufacturer) == "" {
+		eff.Manufacturer = manufacturer
+	}
+	if strings.TrimSpace(eff.Arch) == "" {
+		eff.Arch = arch
+	}
+	return eff
+}
+
 // Validate verifies that k carries canonical normalized segments, an allowed
 // single-GPU OpFamily, valid 16-char lowercase hex SignatureHash16, no dynamic
 // var axes inside ConstAxes, and (when signature inputs are present) a matching
 // SignatureHash16.
 func (k LocalKernelKey) Validate() error {
+	return k.ValidateWithCapabilities(OpCapabilities{})
+}
+
+// ValidateWithCapabilities validates k under explicit hardware and capability gates.
+func (k LocalKernelKey) ValidateWithCapabilities(caps OpCapabilities) error {
 	normEngine, err := NormalizeEngine(k.Engine)
 	if err != nil {
 		return err
@@ -227,7 +300,15 @@ func (k LocalKernelKey) Validate() error {
 		return fmt.Errorf("arch %q must be canonical %q", k.Arch, normArch)
 	}
 
-	if err := ValidateOpFamily(k.OpFamily); err != nil {
+	if k.OpFamily == OpFamilyFP8BlockScaledGEMM && !SupportsFP8BlockScaledGEMMArch(k.Manufacturer, k.Arch) {
+		return fmt.Errorf(
+			"opFamily %q is unsupported on %s/%s (requires sm_90a, sm_100a, gfx942, or gfx950)",
+			k.OpFamily, k.Manufacturer, k.Arch,
+		)
+	}
+
+	effCaps := resolveKeyCapabilities(k.Manufacturer, k.Arch, caps)
+	if err := ValidateOpFamilyWithCapabilities(k.OpFamily, effCaps); err != nil {
 		return err
 	}
 
@@ -271,6 +352,14 @@ func (k LocalKernelKey) ComputeSignatureHash() (string, error) {
 // MatchesTarget checks whether k is compatible with target.
 func (k LocalKernelKey) MatchesTarget(target CompatibilityTarget) error {
 	return MatchCompatibility(k, target)
+}
+
+// MatchesTargetWithCapabilities checks whether k is compatible with target under caps.
+func (k LocalKernelKey) MatchesTargetWithCapabilities(
+	target CompatibilityTarget,
+	caps OpCapabilities,
+) error {
+	return MatchCompatibilityWithCapabilities(k, target, caps)
 }
 
 // ComputeSignatureHash returns the first 16 lowercase hex characters of SHA-256

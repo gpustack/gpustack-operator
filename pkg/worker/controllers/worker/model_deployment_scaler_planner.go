@@ -10,6 +10,7 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -285,7 +286,7 @@ func (r *ModelDeploymentScalerReconciler) planWithPriors(
 			states = append(states, ModelDeploymentScalerRoleState{
 				Name: role.Name, Kind: observation.Kind, CurrentReplicas: role.Replicas,
 				RawRecommendedReplicas:       recommendation.DesiredReplicas,
-				HoldScaleDown:                recommendation.HoldScaleDown,
+				HoldScaleDown:                recommendation.HoldScaleDown || forgerWindowHoldsScaleDown(md, role.Name, now),
 				CompleteCoverage:             observation.CompleteCoverage || recommendation.Reason == algorithm.ReasonRatioCoupled,
 				HasPendingUnadmittedWorkload: pendingByRole[role.Name] || scaler.Status.PendingCohort != nil,
 				LastScaleUpTime:              scalerRoleLastScaleUpTime(scaler.Status.Roles, role.Name),
@@ -409,6 +410,14 @@ func (r *ModelDeploymentScalerReconciler) planWithPriors(
 		}
 		if r.Recorder != nil {
 			r.Recorder.Eventf(scaler, core.EventTypeNormal, "ReplicaVectorCommitted", "committed replica vector %v", vector)
+		}
+	} else if active && rolesUnpaused && forgerWindowExpired(md, now) {
+		fresh := new(workercore.ModelDeployment)
+		if getErr := r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(md), fresh); getErr == nil && forgerWindowExpired(fresh, now) {
+			delete(fresh.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
+			if updErr := r.Client.Update(ctx, fresh); updErr != nil && !kerrors.IsConflict(updErr) {
+				ctrl.LoggerFrom(ctx).V(1).Info("best-effort expired forger-window cleanup deferred", "target", md.Name, "err", updErr)
+			}
 		}
 	}
 	scaler.Status.ObservedGeneration = scaler.Generation
@@ -1028,6 +1037,13 @@ func (r *ModelDeploymentScalerReconciler) planWholeUnitStates(
 	predictorByRole := map[string]*algorithm.PredictorState{uPrior.DecodeRole: unitNext}
 	states := make([]ModelDeploymentScalerRoleState, 0, len(md.Spec.Roles))
 	roleStatuses := make([]workercore.ModelDeploymentScalerRoleStatus, 0, len(md.Spec.Roles))
+	unitHoldScaleDown := unitRec.HoldScaleDown
+	for i := range md.Spec.Roles {
+		if forgerWindowHoldsScaleDown(md, md.Spec.Roles[i].Name, now) {
+			unitHoldScaleDown = true
+			break
+		}
+	}
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
 		obs := roleObs[role.Name]
@@ -1040,7 +1056,7 @@ func (r *ModelDeploymentScalerReconciler) planWholeUnitStates(
 		rec := algorithm.RoleRecommendation{
 			DesiredReplicas: rawReplicas,
 			Reason:          roleReason,
-			HoldScaleDown:   unitRec.HoldScaleDown,
+			HoldScaleDown:   unitHoldScaleDown,
 			InPanic:         unitRec.InPanic,
 		}
 		algorithmByRole[role.Name] = rec
@@ -1055,7 +1071,7 @@ func (r *ModelDeploymentScalerReconciler) planWholeUnitStates(
 		states = append(states, ModelDeploymentScalerRoleState{
 			Name: role.Name, Kind: obs.Kind, CurrentReplicas: role.Replicas,
 			RawRecommendedReplicas:       rawReplicas,
-			HoldScaleDown:                unitRec.HoldScaleDown,
+			HoldScaleDown:                unitHoldScaleDown,
 			CompleteCoverage:             unitObs.CompleteCoverage,
 			HasPendingUnadmittedWorkload: pendingByRole[role.Name] || scaler.Status.PendingCohort != nil,
 			LastScaleUpTime:              scalerRoleLastScaleUpTime(scaler.Status.Roles, role.Name),

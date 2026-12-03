@@ -39,6 +39,14 @@ func TestForgerGuideRunnerExamplePassesAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the guide's placeholder runner example must pass webhook admission: %v", err)
 	}
+	require.NotNil(t, mdf.Spec.Rollout.SLOGate)
+	require.NotNil(t, mdf.Spec.Roles[0].SLO)
+
+	kbBlock := forgerGuideYAMLBlock(t, readForgerGuide(t), "knowledgePacks:")
+	kbMDF := &workercore.ModelDeploymentForger{}
+	require.NoError(t, yaml.UnmarshalStrict(kbBlock, kbMDF),
+		"decode the guide's knowledgePacks diff block strictly into ModelDeploymentForger")
+	require.Len(t, kbMDF.Spec.Sandbox.KnowledgePacks, 2)
 }
 
 // TestForgerGuideModelStoreRegistryExportExamplePassesAdmission proves the ModelStore

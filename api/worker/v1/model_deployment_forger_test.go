@@ -104,6 +104,17 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 					Name:                    "decode",
 					MaxKernelsPerGeneration: 4,
 					MinSpeedupRatio:         "1.05",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+						Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+						WindowSeconds:                   60,
+						Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+						TargetRequestsPerSecond:         ptr.To(resource.MustParse("15")),
+						TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("2000")),
+						TTFTTargetMilliseconds:          ptr.To(resource.MustParse("300")),
+						ITLTargetMilliseconds:           ptr.To(resource.MustParse("25")),
+						LatencyQuantile:                 ptr.To(resource.MustParse("0.95")),
+						MaxErrorRate:                    ptr.To(resource.MustParse("0.01")),
+					},
 				},
 			},
 			Probe: workercore.ModelDeploymentForgerProbeSpec{
@@ -137,6 +148,7 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 							},
 						},
 					},
+					ExecutionMode: workercore.ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker,
 				},
 				PriorityClassName:     "system-cluster-critical",
 				ActiveDeadlineSeconds: 1800,
@@ -151,10 +163,38 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 					AcceleratorSlicedMemoryPercentage: 50,
 					AcceleratorSlicedCoresPercentage:  50,
 				},
+				KnowledgePacks: []workercore.ModelDeploymentForgerKnowledgePack{
+					{
+						Name: "cuda-hopper",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{
+								Name: "hopper-kb-pack",
+							},
+						},
+					},
+					{
+						Name: "model-moe",
+						Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+							Image: &workercore.ModelArtifactImageSource{
+								Reference: "registry.example.com/kb/model-moe@" + digestA,
+							},
+						},
+					},
+				},
 			},
 			Rollout: workercore.ModelDeploymentForgerRolloutSpec{
 				MaxRetainedGenerations: 3,
 				FailureTimeoutSeconds:  600,
+				SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                     true,
+					ObservationWindowSeconds:    60,
+					MinSamples:                  30,
+					MaxGoodputRegressionPercent: ptr.To(resource.MustParse("2")),
+					RequireKernelDispatchHits:   ptr.To(true),
+					MaxInconclusiveWindows:      3,
+					MaxReopenAttempts:           ptr.To[int32](3),
+					ReopenWindowSeconds:         86400,
+				},
 			},
 		},
 		Status: workercore.ModelDeploymentForgerStatus{
@@ -197,6 +237,25 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 							StartedAt:      &now,
 							FinishedAt:     &now,
 						},
+					},
+					SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+						SLOFingerprint: digestA,
+						PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+							GoodputRequestsPerSecond:         ptr.To(resource.MustParse("14.8")),
+							GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("1980.5")),
+							TTFTMilliseconds:                 ptr.To(resource.MustParse("240.2")),
+							ITLMilliseconds:                  ptr.To(resource.MustParse("21.4")),
+							ErrorRate:                        ptr.To(resource.MustParse("0.001")),
+							SampleCount:                      640,
+							ServingSLOMet:                    true,
+							ObservedAt:                       &now,
+							PromotedManifestDigest:           digestA,
+							PromotedTopologyDigest:           digestA,
+							DeficitWindows:                   0,
+							LatencyQuantile:                  "0.95",
+						},
+						ReopenAttempts: 1,
+						LastReopenTime: &now,
 					},
 				},
 			},

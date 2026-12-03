@@ -251,3 +251,119 @@ func TestNodePublishForwardsTheTypedStateSource(t *testing.T) {
 		PeersOnly:   true,
 	}, env.materializer.requests[0].Source)
 }
+
+func TestNodePublishKnowledgePackHubModelArtifactAuthorization(t *testing.T) {
+	modelScopeArtifact := func(namespace, name, uid, digest string, resolved bool) *workercore.ModelArtifact {
+		condStatus := meta.ConditionTrue
+		if !resolved {
+			condStatus = meta.ConditionFalse
+		}
+		return &workercore.ModelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name, UID: types.UID(uid)},
+			Spec: workercore.ModelArtifactSpec{
+				Source: workercore.ModelArtifactSource{
+					ModelScope: &workercore.ModelArtifactHubSource{
+						Repository: "org/kb-pack",
+						Revision:   "master",
+					},
+				},
+			},
+			Status: workercore.ModelArtifactStatus{
+				Resolved:   &workercore.ModelArtifactResolved{ManifestDigest: digest},
+				Conditions: []gpustack.Condition{{Type: "Resolved", Status: condStatus}},
+			},
+		}
+	}
+	imageModelArtifact := func(namespace, name, uid, digest string) *workercore.ModelArtifact {
+		return &workercore.ModelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: namespace, Name: name, UID: types.UID(uid)},
+			Spec: workercore.ModelArtifactSpec{
+				Source: workercore.ModelArtifactSource{
+					Image: &workercore.ModelArtifactImageSource{
+						Reference: "registry.example.com/kb/pack@" + digest,
+					},
+				},
+			},
+			Status: workercore.ModelArtifactStatus{
+				Resolved:   &workercore.ModelArtifactResolved{ManifestDigest: digest},
+				Conditions: []gpustack.Condition{{Type: "Resolved", Status: meta.ConditionTrue}},
+			},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		objs      []ctrlcli.Object
+		attrs     map[string]string
+		namespace string
+		wantRule  string
+	}{
+		{
+			name:      "resolved HuggingFace ModelArtifact in same namespace mounts cleanly",
+			objs:      []ctrlcli.Object{testArtifact("team-a", "hopper-kb", "uid-kb1", testDigest, true)},
+			attrs:     hints("hopper-kb", "uid-kb1", testDigest),
+			namespace: "team-a",
+		},
+		{
+			name:      "resolved ModelScope ModelArtifact in same namespace mounts cleanly",
+			objs:      []ctrlcli.Object{modelScopeArtifact("team-a", "ms-kb", "uid-kb2", testDigest, true)},
+			attrs:     hints("ms-kb", "uid-kb2", testDigest),
+			namespace: "team-a",
+		},
+		{
+			name:      "cross-namespace ModelArtifact is denied",
+			objs:      []ctrlcli.Object{testArtifact("team-a", "hopper-kb", "uid-kb1", testDigest, true)},
+			attrs:     hints("hopper-kb", "uid-kb1", testDigest),
+			namespace: "team-b",
+			wantRule:  ruleArtifactMissing,
+		},
+		{
+			name:      "mismatched UID is denied",
+			objs:      []ctrlcli.Object{testArtifact("team-a", "hopper-kb", "uid-new", testDigest, true)},
+			attrs:     hints("hopper-kb", "uid-old", testDigest),
+			namespace: "team-a",
+			wantRule:  ruleUIDMismatch,
+		},
+		{
+			name:      "non-hub Image ModelArtifact is denied on CSI mount",
+			objs:      []ctrlcli.Object{imageModelArtifact("team-a", "img-kb", "uid-img", testDigest)},
+			attrs:     hints("img-kb", "uid-img", testDigest),
+			namespace: "team-a",
+			wantRule:  ruleNotHub,
+		},
+		{
+			name:      "unresolved hub ModelArtifact is denied",
+			objs:      []ctrlcli.Object{testArtifact("team-a", "hopper-kb", "uid-kb1", testDigest, false)},
+			attrs:     hints("hopper-kb", "uid-kb1", testDigest),
+			namespace: "team-a",
+			wantRule:  ruleNotResolved,
+		},
+		{
+			name:      "mismatched ManifestDigest is denied",
+			objs:      []ctrlcli.Object{testArtifact("team-a", "hopper-kb", "uid-kb1", "sha256:"+otherHex, true)},
+			attrs:     hints("hopper-kb", "uid-kb1", testDigest),
+			namespace: "team-a",
+			wantRule:  ruleDigestMismatch,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := newTestEnv(t, c.objs...)
+			env.publishWithKind(t, testHex, store.MarkerKindModel)
+			target := env.target("uid-sandbox")
+
+			_, err := env.d.NodePublishVolume(context.Background(),
+				publishRequest(target, kubeletVolumeContext(c.attrs, c.namespace)))
+			if c.wantRule == "" {
+				require.NoError(t, err)
+				assert.Equal(t, env.d.Store.PublishedTree(testHex), env.mounter.mounted[target])
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, codes.PermissionDenied, status.Code(err))
+			assert.Contains(t, err.Error(), c.wantRule)
+			assert.Empty(t, env.mounter.mounted)
+		})
+	}
+}

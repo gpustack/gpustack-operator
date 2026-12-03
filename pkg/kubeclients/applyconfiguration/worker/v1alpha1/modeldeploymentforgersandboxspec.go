@@ -56,6 +56,11 @@ type ModelDeploymentForgerSandboxSpecApplyConfiguration struct {
 	// RegistryExportUnavailable while the generation succeeds.
 	//
 	RegistryExport *ModelDeploymentForgerSandboxRegistryExportApplyConfiguration `json:"registryExport,omitempty"`
+	// KnowledgePacks optionally mounts up to 16 read-only plain-text knowledge packs into
+	// initContainer: forge-runner at /var/run/gpustack/forge/kb/<name> and sets
+	// GPUSTACK_FORGE_KB_DIR to /var/run/gpustack/forge/kb.
+	//
+	KnowledgePacks []ModelDeploymentForgerKnowledgePackApplyConfiguration `json:"knowledgePacks,omitempty"`
 }
 
 // ModelDeploymentForgerSandboxSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerSandboxSpec type for use with
@@ -138,5 +143,18 @@ func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithStateOutput(val
 // If called multiple times, the RegistryExport field is set to the value of the last call.
 func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithRegistryExport(value *ModelDeploymentForgerSandboxRegistryExportApplyConfiguration) *ModelDeploymentForgerSandboxSpecApplyConfiguration {
 	b.RegistryExport = value
+	return b
+}
+
+// WithKnowledgePacks adds the given value to the KnowledgePacks field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the KnowledgePacks field.
+func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithKnowledgePacks(values ...*ModelDeploymentForgerKnowledgePackApplyConfiguration) *ModelDeploymentForgerSandboxSpecApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithKnowledgePacks")
+		}
+		b.KnowledgePacks = append(b.KnowledgePacks, *values[i])
+	}
 	return b
 }

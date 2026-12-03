@@ -607,6 +607,20 @@ var (
 		allowRunnerImagePrefixes(),
 	)
 
+	// ForgerAllowedKnowledgePackImagePrefixes restricts OCI image knowledge-pack references admitted
+	// on ModelDeploymentForger spec.sandbox.knowledgePacks[*].source.image to a comma-separated list
+	// of allowed prefixes. Blank (default) permits any digest-pinned image reference within the
+	// namespace's trust domain.
+	ForgerAllowedKnowledgePackImagePrefixes = settings.NewEditable(
+		"forger-allowed-knowledge-pack-image-prefixes",
+		"Indicates the comma-separated allowed image prefixes for ModelDeploymentForger "+
+			"spec.sandbox.knowledgePacks[*].source.image references. Blank (default) allows any "+
+			"digest-pinned image reference.",
+		setting.InitializeFromEnv(),
+		setting.AllowBlank(),
+		allowRunnerImagePrefixes(),
+	)
+
 	// Model prefetch.
 
 	// ModelPrefetchWarmupImage is the image a ModelPrefetch's warm-up Pod runs on each target

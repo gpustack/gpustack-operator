@@ -43,6 +43,15 @@ from gpustack_engine_sentinel.protocol import (
     UnauthorizedError,
     UnsupportedEngineVersionError,
 )
+from gpustack_engine_sentinel.verifier_families import get_op_hook_capability
+from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    M2_OP_FAMILIES,
+    M2_OP_REFERENCES,
+    OP_FP8_BLOCK_SCALED_GEMM,
+    OP_MOE_GROUPED_GEMM,
+    get_m2_op_hook_capability,
+    supports_fp8_block_scaled_gemm,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +90,9 @@ _EXACT_EXCLUDED_OPS: frozenset[str] = frozenset(
         "aten::matmul",
         "aten::linear",
         "aten::baddbmm",
+        "linear",
+        "nn.linear",
+        "torch.nn.functional.linear",
         "fp8_blockwise_gemm",
         "mxfp8_gemm",
         "nvfp4_gemm",
@@ -132,6 +144,8 @@ _EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "aten::bmm",
     "aten::matmul",
     "aten::linear",
+    "nn.linear",
+    "torch.nn.functional.linear",
 )
 
 _EXCLUDED_TOKEN_RE = re.compile(
@@ -413,13 +427,52 @@ _SENSITIVE_ARG_KEYS: frozenset[str] = frozenset(
 )
 
 
-def is_excluded_operator(name: str) -> bool:
-    """Return True if operator name matches regular GEMM, block-scaled GEMM, or multi-GPU collectives."""
+_COLLECTIVE_SUBSTRINGS: tuple[str, ...] = (
+    "nccl",
+    "rccl",
+    "hccl",
+    "nvshmem",
+    "rocshmem",
+    "msccl",
+    "fused_all_reduce",
+    "all_reduce",
+    "all_gather",
+    "reduce_scatter",
+    "all_to_all",
+    "allreduce",
+    "allgather",
+    "reducescatter",
+    "alltoall",
+    "c10d::",
+    "dist::",
+)
+
+
+def is_excluded_operator(
+    name: str,
+    *,
+    arch: str | None = None,
+    manufacturer: str | None = None,
+    allow_fp8_block_scaled: bool = False,
+) -> bool:
+    """Return True if operator name matches regular GEMM, gated-off block-scaled GEMM, or collectives."""
     if not isinstance(name, str):
         return True
     lower = name.strip().lower()
     if not lower:
         return True
+    for col in _COLLECTIVE_SUBSTRINGS:
+        if col in lower:
+            return True
+    if lower == OP_MOE_GROUPED_GEMM or lower.startswith(f"{OP_MOE_GROUPED_GEMM}_"):
+        return False
+    if lower == OP_FP8_BLOCK_SCALED_GEMM or lower.startswith(
+        f"{OP_FP8_BLOCK_SCALED_GEMM}_"
+    ):
+        return not (
+            allow_fp8_block_scaled
+            and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
+        )
     if lower in _EXACT_EXCLUDED_OPS:
         return True
     for needle in _EXCLUDED_SUBSTRINGS:
@@ -428,15 +481,34 @@ def is_excluded_operator(name: str) -> bool:
     return bool(_EXCLUDED_TOKEN_RE.search(lower))
 
 
-def classify_op_family(name: str) -> str | None:
+def classify_op_family(
+    name: str,
+    *,
+    arch: str | None = None,
+    manufacturer: str | None = None,
+    allow_fp8_block_scaled: bool = False,
+) -> str | None:
     """Map a profiler operator name to an allowed single-GPU OpFamily, or None if excluded/unknown."""
     if not isinstance(name, str) or not name.strip():
         return None
-    if is_excluded_operator(name):
+    if is_excluded_operator(
+        name,
+        arch=arch,
+        manufacturer=manufacturer,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
+    ):
         return None
     lower = name.strip().lower()
-    if lower in ALLOWED_OP_FAMILIES:
+    if lower in ALLOWED_OP_FAMILIES or lower == OP_MOE_GROUPED_GEMM:
         return lower
+    if (
+        lower == OP_FP8_BLOCK_SCALED_GEMM
+        and allow_fp8_block_scaled
+        and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
+    ):
+        return OP_FP8_BLOCK_SCALED_GEMM
+    if any(pat in lower for pat in ("moe_grouped_gemm", "fused_moe", "fused_experts")):
+        return OP_MOE_GROUPED_GEMM
     for family, patterns in _OP_FAMILY_PATTERNS:
         for pat in patterns:
             if pat in lower:
@@ -590,10 +662,9 @@ def format_local_kernel_key(
     input_dtypes: list[str] | tuple[str, ...],
     output_dtypes: list[str] | tuple[str, ...],
     constants: dict[str, Any] | None = None,
+    allow_fp8_block_scaled: bool = False,
 ) -> str:
     """Format canonical LocalKernelKey: <engine>/<engineVersion>/<manufacturer>/<arch>/<opFamily>/<signatureHash16>."""
-    if op_family not in ALLOWED_OP_FAMILIES or is_excluded_operator(op_family):
-        raise ValueError(f"Unsupported or excluded opFamily: {op_family!r}")
     eng = canonical_engine_name(engine)
     ver = normalize_engine_version(engine_version)
     mfr = (manufacturer or "unknown").strip().lower() or "unknown"
@@ -602,11 +673,29 @@ def format_local_kernel_key(
         architecture
     ):
         raise ValueError(f"Invalid arch {arch!r} for manufacturer {mfr!r}")
+    is_allowed_m2 = op_family == OP_MOE_GROUPED_GEMM or (
+        op_family == OP_FP8_BLOCK_SCALED_GEMM
+        and allow_fp8_block_scaled
+        and supports_fp8_block_scaled_gemm(architecture, manufacturer=mfr)
+    )
+    if (
+        op_family not in ALLOWED_OP_FAMILIES and not is_allowed_m2
+    ) or is_excluded_operator(
+        op_family,
+        arch=architecture,
+        manufacturer=mfr,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
+    ):
+        raise ValueError(f"Unsupported or excluded opFamily: {op_family!r}")
     sig = compute_signature_hash16(const_axes, input_dtypes, output_dtypes, constants)
     return f"{eng}/{ver}/{mfr}/{architecture}/{op_family}/{sig}"
 
 
-def parse_local_kernel_key(key: str) -> dict[str, str]:
+def parse_local_kernel_key(
+    key: str,
+    *,
+    allow_fp8_block_scaled: bool = False,
+) -> dict[str, str]:
     """Parse and validate a canonical LocalKernelKey string."""
     if not isinstance(key, str) or not key.strip():
         raise ValueError("LocalKernelKey must be a non-empty string")
@@ -615,7 +704,19 @@ def parse_local_kernel_key(key: str) -> dict[str, str]:
         raise ValueError(f"Invalid LocalKernelKey format: {key!r}")
     engine, engine_version, manufacturer, arch, op_family, sig = parts
     normalize_engine_version(engine_version)
-    if op_family not in ALLOWED_OP_FAMILIES or is_excluded_operator(op_family):
+    is_allowed_m2 = op_family == OP_MOE_GROUPED_GEMM or (
+        op_family == OP_FP8_BLOCK_SCALED_GEMM
+        and allow_fp8_block_scaled
+        and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
+    )
+    if (
+        op_family not in ALLOWED_OP_FAMILIES and not is_allowed_m2
+    ) or is_excluded_operator(
+        op_family,
+        arch=arch,
+        manufacturer=manufacturer,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
+    ):
         raise ValueError(
             f"Excluded or invalid opFamily in LocalKernelKey: {op_family!r}"
         )
@@ -1153,6 +1254,17 @@ def _enforce_payload_budget(
     while len(definitions) > 1 and _size() > max_bytes:
         _drop_tail_definition()
 
+    # 3b. Drop optional auxiliary window_metrics / capabilities before losing hotspots or last workload.
+    if _size() > max_bytes and isinstance(payload.get("window_metrics"), dict):
+        wm = dict(payload["window_metrics"])
+        wm["stage_bucket_rows"] = []
+        wm["stock_spans"] = []
+        payload["window_metrics"] = wm
+    if _size() > max_bytes:
+        payload.pop("capabilities", None)
+    if _size() > max_bytes:
+        payload.pop("window_metrics", None)
+
     # 4. Trim cuda_graph_hotspots down to [].
     hotspots = list(diagnostics.get("cuda_graph_hotspots") or [])
     while hotspots and _size() > max_bytes:
@@ -1243,6 +1355,7 @@ def distill_trace_events(
     wall_clock_seconds: float = 0.0,
     max_payload_bytes: int = PROBE_MAX_PAYLOAD_BYTES,
     model_dims: dict[str, Any] | None = None,
+    allow_fp8_block_scaled: bool | None = None,
 ) -> dict[str, Any]:
     """Distill profiler events into privacy-safe FlashInfer Trace Definition + Workload JSON."""
     filtered_excluded_count = 0
@@ -1253,9 +1366,17 @@ def distill_trace_events(
         tuple[str, tuple[tuple[str, int], ...]], dict[str, Any]
     ] = {}
     total_gpu_us = 0.0
+    excluded_gpu_us = 0.0
+    unclassified_gpu_us = 0.0
+    used_synthetic_shapes = False
 
     norm_mfr = (manufacturer or "unknown").strip().lower() or "unknown"
     norm_arch = normalize_arch(norm_mfr, architecture) or "unknown"
+    eff_allow_fp8 = (
+        supports_fp8_block_scaled_gemm(norm_arch, manufacturer=norm_mfr)
+        if allow_fp8_block_scaled is None
+        else bool(allow_fp8_block_scaled)
+    )
 
     for raw in events:
         ev = _normalize_trace_event(raw)
@@ -1264,8 +1385,14 @@ def distill_trace_events(
         total_gpu_us += ev["dur_us"]
         name = ev["name"]
 
-        if is_excluded_operator(name):
+        if is_excluded_operator(
+            name,
+            arch=norm_arch,
+            manufacturer=norm_mfr,
+            allow_fp8_block_scaled=eff_allow_fp8,
+        ):
             filtered_excluded_count += 1
+            excluded_gpu_us += ev["dur_us"]
             continue
 
         capped_name = name[:_MAX_HOTSPOT_KERNEL_NAME_LEN]
@@ -1281,9 +1408,15 @@ def distill_trace_events(
             hs["total_duration_us"] += ev["dur_us"]
             hs["call_count"] += ev["call_count"]
 
-        op_family = classify_op_family(name)
+        op_family = classify_op_family(
+            name,
+            arch=norm_arch,
+            manufacturer=norm_mfr,
+            allow_fp8_block_scaled=eff_allow_fp8,
+        )
         if op_family is None:
             unclassified_count += 1
+            unclassified_gpu_us += ev["dur_us"]
             continue
 
         eff_input_dims = ev["input_dims"]
@@ -1307,6 +1440,7 @@ def distill_trace_events(
             )
             if not synth_dims:
                 continue
+            used_synthetic_shapes = True
             eff_input_dims = synth_dims
             if synth_dtypes and not ev.get("has_explicit_dtypes"):
                 eff_input_dtypes = synth_dtypes
@@ -1334,6 +1468,7 @@ def distill_trace_events(
             input_dtypes=eff_input_dtypes,
             output_dtypes=eff_output_dtypes,
             constants=ev["constants"],
+            allow_fp8_block_scaled=eff_allow_fp8,
         )
         sig16 = local_key.rsplit("/", 1)[-1]
         def_name = f"{op_family}_{sig16}"
@@ -1362,6 +1497,17 @@ def distill_trace_events(
                     "dtype": eff_output_dtypes[idx],
                 }
 
+            hook_status = (
+                get_m2_op_hook_capability(
+                    engine,
+                    engine_version,
+                    op_family,
+                    manufacturer=norm_mfr,
+                    architecture=norm_arch,
+                )
+                if op_family in M2_OP_FAMILIES
+                else get_op_hook_capability(engine, engine_version, op_family)
+            )
             grouped_defs[local_key] = {
                 "definition": {
                     "name": def_name,
@@ -1370,11 +1516,14 @@ def distill_trace_events(
                     "axes": axes_spec,
                     "inputs": inputs_spec,
                     "outputs": outputs_spec,
-                    "reference": _OP_REFERENCES.get(op_family, "def run(x): return x"),
+                    "reference": _OP_REFERENCES.get(op_family)
+                    or M2_OP_REFERENCES.get(op_family, "def run(x): return x"),
                     "tags": [canonical_engine_name(engine), op_family],
+                    "hook_status": hook_status,
                 },
                 "local_kernel_key": local_key,
                 "op_family": op_family,
+                "hook_status": hook_status,
                 "gpu_time_us": 0.0,
                 "call_count": 0,
                 "input_names": list(inputs_spec.keys()),
@@ -1428,6 +1577,7 @@ def distill_trace_events(
                 "gpu_time_us": round(float(item["gpu_time_us"]), 3),
                 "gpu_time_share_percent": share,
                 "call_count": int(item["call_count"]),
+                "hook_status": item["hook_status"],
             }
         )
 
@@ -1445,15 +1595,108 @@ def distill_trace_events(
     for h in hotspots:
         h["total_duration_us"] = round(float(h["total_duration_us"]), 3)
 
+    norm_eng = canonical_engine_name(engine)
+    norm_ver = normalize_engine_version(engine_version)
+    eff_steps = max(0, int(steps_captured))
+    step_denom = max(1, eff_steps)
+    window_elapsed_us = round(max(0.0, float(wall_clock_seconds) * 1_000_000.0), 3)
+    eligible_gpu_us = max(0.0, total_gpu_us - excluded_gpu_us - unclassified_gpu_us)
+    drop_mass = (
+        round(
+            min(1.0, max(0.0, (excluded_gpu_us + unclassified_gpu_us) / total_gpu_us)),
+            6,
+        )
+        if total_gpu_us > 0.0
+        else 0.0
+    )
+    high_share = (
+        round(min(1.0, max(0.0, eligible_gpu_us / total_gpu_us)), 6)
+        if total_gpu_us > 0.0
+        else 0.0
+    )
+    low_denom = max(total_gpu_us, window_elapsed_us)
+    low_share = (
+        round(min(high_share, max(0.0, eligible_gpu_us / low_denom)), 6)
+        if low_denom > 0.0
+        else 0.0
+    )
+    stock_spans = [
+        {
+            "local_kernel_key": item["local_kernel_key"],
+            "op_family": item["op_family"],
+            "mean_us": round(
+                float(item["gpu_time_us"]) / max(1, int(item["call_count"])), 3
+            ),
+            "calls_per_step": round(int(item["call_count"]) / step_denom, 4),
+            "total_gpu_us": round(float(item["gpu_time_us"]), 3),
+        }
+        for item in ranked_groups[:_MAX_TOP_RANKED_DEFINITIONS]
+    ]
+    eff_total_step_us = window_elapsed_us if window_elapsed_us > 0.0 else total_gpu_us
+    stage_baselines = (
+        [
+            {
+                "stage_id": "step",
+                "mean_step_us": round(eff_total_step_us / step_denom, 3),
+                "step_count": eff_steps,
+            }
+        ]
+        if eff_steps > 0 or total_gpu_us > 0.0
+        else []
+    )
+    stage_bucket_rows = [
+        {
+            "stage_id": "step",
+            "bucket_id": str(w["uuid"]),
+            "local_kernel_key": str(w["local_kernel_key"]),
+            "calls_per_step": round(int(w.get("call_count", 1) or 1) / step_denom, 4),
+            "stock_latency_us": round(
+                float(w.get("observed_duration_us", 0.0))
+                / max(1, int(w.get("call_count", 1) or 1)),
+                3,
+            ),
+            "axes": dict(w.get("axes") or {}),
+        }
+        for w in workloads[:64]
+    ]
+
     payload: dict[str, Any] = {
         "schema_version": "flashinfer-trace/v1",
-        "engine": canonical_engine_name(engine),
-        "engine_version": normalize_engine_version(engine_version),
+        "engine": norm_eng,
+        "engine_version": norm_ver,
         "manufacturer": norm_mfr,
         "architecture": norm_arch,
         "definitions": definitions,
         "workloads": workloads,
         "bottlenecks": bottlenecks,
+        "capabilities": {
+            "op_hooks": {
+                **{
+                    fam: get_op_hook_capability(norm_eng, norm_ver, fam)
+                    for fam in sorted(ALLOWED_OP_FAMILIES)
+                },
+                **{
+                    fam: get_m2_op_hook_capability(
+                        norm_eng,
+                        norm_ver,
+                        fam,
+                        manufacturer=norm_mfr,
+                        architecture=norm_arch,
+                    )
+                    for fam in sorted(M2_OP_FAMILIES)
+                },
+            }
+        },
+        "window_metrics": {
+            "window_elapsed_us": window_elapsed_us,
+            "step_count": eff_steps,
+            "drop_mass": drop_mass,
+            "stock_spans": stock_spans,
+            "non_overlapped_share_interval": [low_share, high_share],
+            "stage_baselines": stage_baselines,
+            "stage_bucket_rows": stage_bucket_rows,
+            "has_synthetic_shapes": used_synthetic_shapes,
+        },
         "diagnostics": {
             "steps_captured": int(steps_captured),
             "filtered_excluded_count": int(filtered_excluded_count),
@@ -1461,6 +1704,7 @@ def distill_trace_events(
             "raw_bytes_staged": int(raw_bytes_staged),
             "wall_clock_seconds": round(float(wall_clock_seconds), 4),
             "cuda_graph_hotspots": hotspots,
+            "has_synthetic_shapes": used_synthetic_shapes,
             "truncated": False,
         },
     }
@@ -1519,6 +1763,7 @@ def distill_probe_directory(
     wall_clock_seconds: float = 0.0,
     max_payload_bytes: int = PROBE_MAX_PAYLOAD_BYTES,
     model_dims: dict[str, Any] | None = None,
+    allow_fp8_block_scaled: bool | None = None,
 ) -> dict[str, Any]:
     """Distill rank-0 trace file from probe_dir into FlashInfer Trace JSON."""
     raw_bytes = directory_size_bytes(probe_dir)
@@ -1535,6 +1780,7 @@ def distill_probe_directory(
         wall_clock_seconds=wall_clock_seconds,
         max_payload_bytes=max_payload_bytes,
         model_dims=model_dims,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
     )
 
 

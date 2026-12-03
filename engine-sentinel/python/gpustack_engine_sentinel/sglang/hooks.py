@@ -19,6 +19,7 @@ from typing import Any
 
 from gpustack_engine_sentinel.kernel_loader import (
     aggregate_kernel_reports,
+    get_process_kernel_registry,
     get_process_kernel_report,
 )
 from gpustack_engine_sentinel.latch import BootLatch
@@ -1030,8 +1031,9 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
 
         internal_dict = getattr(output, "internal_state", None)
         if isinstance(internal_dict, dict):
+            rank_id = _sglang_rank_id(scheduler)
             sentinel_state: dict[str, Any] = {
-                "rank_id": _sglang_rank_id(scheduler),
+                "rank_id": rank_id,
                 "boot_id": st.boot_id,
                 "membership_epoch": st.membership_epoch,
                 "applied_digest": st.applied_digest,
@@ -1047,6 +1049,9 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
                 "last_error_message": st.last_error_message,
                 "last_unsupported_fields": list(st.last_unsupported_fields),
             }
+            get_process_kernel_registry().set_worker_identity(
+                rank=rank_id, worker_boot_id=st.boot_id
+            )
             kernel_report = get_process_kernel_report(engine="SGLang")
             if kernel_report:
                 sentinel_state.update(kernel_report)
@@ -1109,6 +1114,12 @@ class SGLangSentinelBackend:
             out["dispatch_manifest_digest"] = str(rc["dispatch_manifest_digest"])
         if rc.get("kernel_load_error"):
             out["kernel_load_error"] = str(rc["kernel_load_error"])
+        if rc.get("worker_boot_id"):
+            out["worker_boot_id"] = str(rc["worker_boot_id"])
+        if isinstance(rc.get("kernel_dispatch_stats"), dict):
+            out["kernel_dispatch_stats"] = dict(rc["kernel_dispatch_stats"])
+        if isinstance(rc.get("worker_ranks"), list):
+            out["worker_ranks"] = list(rc["worker_ranks"])
         return out
 
     async def get_kernel_summary(self) -> dict[str, Any]:
@@ -1135,11 +1146,7 @@ class SGLangSentinelBackend:
                     rank_summary = aggregate_kernel_reports(rank_reports)
                     if rank_summary:
                         self._last_kernel_summary = dict(rank_summary)
-                    candidates = [*rank_reports, local] if local else list(rank_reports)
-                    merged = aggregate_kernel_reports(candidates)
-                    if merged:
-                        self._last_kernel_summary = dict(merged)
-                        return merged
+                        return rank_summary
             except Exception:
                 LOGGER.debug(
                     "SGLang get_internal_state in get_kernel_summary failed",
@@ -1147,6 +1154,11 @@ class SGLangSentinelBackend:
                 )
 
         if self._last_kernel_summary and local:
+            prev_dig = self._last_kernel_summary.get("dispatch_manifest_digest")
+            cur_dig = local.get("dispatch_manifest_digest")
+            if prev_dig and cur_dig and prev_dig != cur_dig:
+                self._last_kernel_summary = dict(local)
+                return local
             merged = aggregate_kernel_reports([self._last_kernel_summary, local])
             self._last_kernel_summary = dict(merged)
             return merged
@@ -1559,6 +1571,21 @@ class SGLangSentinelBackend:
             k_error = (
                 str(rc["kernel_load_error"]) if rc.get("kernel_load_error") else None
             )
+            w_boot = (
+                str(rc["worker_boot_id"])
+                if rc.get("worker_boot_id")
+                else (bid if k_keys is not None else None)
+            )
+            k_stats = (
+                dict(rc["kernel_dispatch_stats"])
+                if isinstance(rc.get("kernel_dispatch_stats"), dict)
+                else None
+            )
+            w_ranks = (
+                list(rc["worker_ranks"])
+                if isinstance(rc.get("worker_ranks"), list)
+                else None
+            )
             receipt = RankReceipt(
                 rank_id=rid,
                 boot_id=bid,
@@ -1568,6 +1595,9 @@ class SGLangSentinelBackend:
                 loaded_kernel_keys=k_keys,
                 dispatch_manifest_digest=k_digest,
                 kernel_load_error=k_error,
+                worker_boot_id=w_boot,
+                kernel_dispatch_stats=k_stats,
+                worker_ranks=w_ranks,
             )
             ranks.append(receipt.to_dict())
 

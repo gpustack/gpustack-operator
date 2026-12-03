@@ -4,8 +4,8 @@ import "testing"
 
 func TestAllowedOpFamilies(t *testing.T) {
 	allowed := AllowedOpFamilies()
-	if len(allowed) != 12 {
-		t.Fatalf("AllowedOpFamilies() len = %d, want 12", len(allowed))
+	if len(allowed) != 13 {
+		t.Fatalf("AllowedOpFamilies() len = %d, want 13", len(allowed))
 	}
 
 	for _, op := range allowed {
@@ -19,6 +19,16 @@ func TestAllowedOpFamilies(t *testing.T) {
 		if !cls.Allowed() || cls.Excluded() || cls.Category != OpCategoryAllowed || cls.OpFamily != op {
 			t.Fatalf("ClassifyOp(%q) = %+v, want allowed", op, cls)
 		}
+	}
+
+	if IsAllowedOpFamily(OpFamilyFP8BlockScaledGEMM) {
+		t.Fatalf("IsAllowedOpFamily(%q) = true without capabilities, want false", OpFamilyFP8BlockScaledGEMM)
+	}
+	if !IsCapabilityGatedOpFamily(OpFamilyFP8BlockScaledGEMM) {
+		t.Fatalf("IsCapabilityGatedOpFamily(%q) = false, want true", OpFamilyFP8BlockScaledGEMM)
+	}
+	if IsCapabilityGatedOpFamily(OpFamilyMoEGroupedGEMM) {
+		t.Fatalf("IsCapabilityGatedOpFamily(%q) = true, want false", OpFamilyMoEGroupedGEMM)
 	}
 }
 
@@ -43,9 +53,13 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 		{name: "speculative_verify", op: "speculative_verify", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "sampling_logits", op: "sampling_logits", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "custom_elementwise_fusion", op: "custom_elementwise_fusion", wantCategory: OpCategoryAllowed, wantAllowed: true},
+		{name: "moe_grouped_gemm mandatory M2", op: "moe_grouped_gemm", wantCategory: OpCategoryAllowed, wantAllowed: true},
 
 		// Regular dense GEMM exclusions
 		{name: "dense gemm", op: "gemm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
+		{name: "linear", op: "linear", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
+		{name: "aten linear", op: "aten::linear", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
+		{name: "torch functional linear", op: "torch.nn.functional.linear", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
 		{name: "matmul", op: "matmul", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
 		{name: "bmm", op: "bmm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
 		{name: "addmm", op: "addmm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
@@ -58,7 +72,8 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 		{name: "aten bmm", op: "aten::bmm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
 		{name: "cutlass dense gemm", op: "cutlass::gemm::device::Gemm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
 
-		// Block-scaled GEMM exclusions
+		// Block-scaled GEMM exclusions (including fp8_block_scaled_gemm when capability is absent)
+		{name: "fp8_block_scaled_gemm without capability fails closed", op: "fp8_block_scaled_gemm", wantCategory: OpCategoryExcludedBlockScaledGEMM, wantExcluded: true},
 		{name: "fp8_blockwise_gemm", op: "fp8_blockwise_gemm", wantCategory: OpCategoryExcludedBlockScaledGEMM, wantExcluded: true},
 		{name: "blockwise generic gemm", op: "w8a8_blockwise_scaled_gemm", wantCategory: OpCategoryExcludedBlockScaledGEMM, wantExcluded: true},
 		{name: "mxfp8_gemm", op: "mxfp8_gemm", wantCategory: OpCategoryExcludedBlockScaledGEMM, wantExcluded: true},
@@ -78,6 +93,10 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 		{name: "all_to_all", op: "all_to_all", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
 		{name: "fused_all_reduce", op: "fused_all_reduce", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
 		{name: "fused_all_reduce_rmsnorm must be excluded as collective", op: "flashinfer::fused_all_reduce_rmsnorm", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
+		{name: "alltoall hybrid with moe_grouped_gemm must be excluded as collective", op: "alltoall_moe_grouped_gemm", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
+		{name: "allreduce compact", op: "allreduce", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
+		{name: "allgather compact", op: "allgather", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
+		{name: "alltoall compact", op: "alltoall", wantCategory: OpCategoryExcludedCollective, wantExcluded: true},
 
 		// Additional dense GEMM token forms
 		{name: "standalone mm token", op: "custom_mm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
@@ -85,6 +104,8 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 
 		// Unknown / non-canonical names (neither allowed OpFamily nor excluded)
 		{name: "unknown op", op: "gamma_scale_kernel", wantCategory: OpCategoryUnknown},
+		{name: "fused linear token is not excluded as dense gemm", op: "fused_linear_rmsnorm", wantCategory: OpCategoryUnknown},
+		{name: "derived moe_grouped_gemm definition name", op: "moe_grouped_gemm_0123456789abcdef", wantCategory: OpCategoryUnknown},
 		{name: "unregistered alias", op: "rms_norm", wantCategory: OpCategoryUnknown},
 		{name: "empty", op: "", wantCategory: OpCategoryUnknown},
 	}
@@ -163,5 +184,156 @@ func TestFilterConstAxes(t *testing.T) {
 	}
 	if err := ValidateOpFamily(" rmsnorm "); err == nil {
 		t.Fatal("ValidateOpFamily whitespace expected error, got nil")
+	}
+}
+
+func TestFP8BlockScaledGEMMCapabilityAndArchGating(t *testing.T) {
+	cases := []struct {
+		name         string
+		caps         OpCapabilities
+		wantArchOK   bool
+		wantAllowed  bool
+		wantFamilyCt int
+	}{
+		{
+			name:         "nvidia sm_90a with boolean capability",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true},
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 14,
+		},
+		{
+			name:         "nvidia sm_100a with hook capability map",
+			caps:         OpCapabilities{Manufacturer: "NVIDIA", Arch: "SM_100A", OpHooks: map[string]string{"fp8_block_scaled_gemm": "serving_hooked"}},
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 14,
+		},
+		{
+			name:         "amd gfx942 with target features and capability",
+			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx942:sramecc+:xnack-", FP8BlockScaledGEMM: true},
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 14,
+		},
+		{
+			name:         "amd gfx950 with capability",
+			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx950", FP8BlockScaledGEMM: true},
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 14,
+		},
+		{
+			name:         "supported arch sm_90a but capability absent fails closed",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a"},
+			wantArchOK:   true,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "supported arch gfx942 but hook is no-production-hook fails closed",
+			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx942", OpHooks: map[string]string{"fp8_block_scaled_gemm": "no-production-hook"}},
+			wantArchOK:   true,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "unsupported arch sm_80 fails closed even with capability",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_80", FP8BlockScaledGEMM: true},
+			wantArchOK:   false,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "unsupported arch sm_89 fails closed even with capability",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_89", FP8BlockScaledGEMM: true},
+			wantArchOK:   false,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "bare sm_90 without variant suffix fails closed",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90", FP8BlockScaledGEMM: true},
+			wantArchOK:   false,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "unsupported arch gfx90a fails closed even with capability",
+			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx90a", FP8BlockScaledGEMM: true},
+			wantArchOK:   false,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "mismatched manufacturer amd with sm_90a fails closed",
+			caps:         OpCapabilities{Manufacturer: "amd", Arch: "sm_90a", FP8BlockScaledGEMM: true},
+			wantArchOK:   false,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+		{
+			name:         "missing arch with capability fails closed",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "", FP8BlockScaledGEMM: true},
+			wantArchOK:   false,
+			wantAllowed:  false,
+			wantFamilyCt: 13,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if gotArch := SupportsFP8BlockScaledGEMMArch(tc.caps.Manufacturer, tc.caps.Arch); gotArch != tc.wantArchOK {
+				t.Fatalf("SupportsFP8BlockScaledGEMMArch(%q, %q) = %v, want %v",
+					tc.caps.Manufacturer, tc.caps.Arch, gotArch, tc.wantArchOK)
+			}
+			if gotAllow := tc.caps.AllowsFP8BlockScaledGEMM(); gotAllow != tc.wantAllowed {
+				t.Fatalf("caps.AllowsFP8BlockScaledGEMM() = %v, want %v", gotAllow, tc.wantAllowed)
+			}
+			families := AllowedOpFamiliesWithCapabilities(tc.caps)
+			if len(families) != tc.wantFamilyCt {
+				t.Fatalf("AllowedOpFamiliesWithCapabilities len = %d, want %d", len(families), tc.wantFamilyCt)
+			}
+			if got := IsAllowedOpFamilyWithCapabilities(OpFamilyFP8BlockScaledGEMM, tc.caps); got != tc.wantAllowed {
+				t.Fatalf("IsAllowedOpFamilyWithCapabilities = %v, want %v", got, tc.wantAllowed)
+			}
+
+			cls := ClassifyOpWithCapabilities(OpFamilyFP8BlockScaledGEMM, tc.caps)
+			if cls.Allowed() != tc.wantAllowed {
+				t.Fatalf("ClassifyOpWithCapabilities.Allowed() = %v, want %v (cls=%+v)", cls.Allowed(), tc.wantAllowed, cls)
+			}
+			if cls.Excluded() == tc.wantAllowed {
+				t.Fatalf("ClassifyOpWithCapabilities.Excluded() = %v, want %v (cls=%+v)", cls.Excluded(), !tc.wantAllowed, cls)
+			}
+
+			excluded, reason := IsExcludedWithCapabilities(OpFamilyFP8BlockScaledGEMM, tc.caps)
+			if excluded == tc.wantAllowed {
+				t.Fatalf("IsExcludedWithCapabilities = %v, want %v", excluded, !tc.wantAllowed)
+			}
+			if excluded && reason == "" {
+				t.Fatal("expected non-empty exclusion reason when gated off")
+			}
+
+			err := ValidateOpFamilyWithCapabilities(OpFamilyFP8BlockScaledGEMM, tc.caps)
+			if tc.wantAllowed && err != nil {
+				t.Fatalf("ValidateOpFamilyWithCapabilities unexpected error: %v", err)
+			}
+			if !tc.wantAllowed && err == nil {
+				t.Fatal("ValidateOpFamilyWithCapabilities expected error, got nil")
+			}
+
+			// Dense GEMMs, non-allowlisted block-scaled GEMMs, and collectives must stay excluded even when capabilities are enabled.
+			for _, stillExcluded := range []string{
+				"gemm", "matmul", "linear", "aten::linear", "cublasLtMatmul",
+				"fp8_blockwise_gemm", "mxfp8_gemm", "nvfp4_gemm", "deep_gemm_fp8_nt", "block_scaled_gemm",
+				"all_reduce", "allreduce", "all_gather", "allgather", "all_to_all", "alltoall",
+				"nccl_fp8_block_scaled_gemm",
+			} {
+				ex, _ := IsExcludedWithCapabilities(stillExcluded, tc.caps)
+				if !ex {
+					t.Fatalf("expected %q to remain excluded under caps %+v", stillExcluded, tc.caps)
+				}
+			}
+		})
 	}
 }

@@ -1548,8 +1548,20 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerBottleneckApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGenerationStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerGenerationStatusApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGoodputBaseline"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerGoodputBaselineApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerKnowledgePack"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerKnowledgePackApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerKnowledgePackArtifactRef"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerKnowledgePackArtifactRefApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerKnowledgePackSource"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerKnowledgePackSourceApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerProbeSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerProbeSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleSLOSpec"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerRoleSLOSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleSLOStatus"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerRoleSLOStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerRoleSpecApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleStatus"):
@@ -1572,6 +1584,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxStateOutputApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSandboxStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSandboxStatusApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSLOGateSpec"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSLOGateSpecApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerSpecApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStateArtifact"):

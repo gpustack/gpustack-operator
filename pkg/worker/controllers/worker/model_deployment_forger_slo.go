@@ -1,0 +1,1559 @@
+package worker
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/kubediscovery"
+	"gpustack.ai/gpustack/pkg/modelforger"
+	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/system"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+	"gpustack.ai/gpustack/pkg/worker/scaling/priors"
+	"gpustack.ai/gpustack/pkg/worker/settings"
+)
+
+const (
+	forgerVerifiedExecutionModeAnnotationKey = "forger.gpustack.ai/verified-execution-mode"
+	forgerSLOFingerprintAnnotationKey        = "forger.gpustack.ai/slo-fingerprint"
+
+	defaultForgerSLOWindowSeconds       = 60.0
+	defaultForgerSLOLatencyQuantile     = 0.95
+	defaultForgerSLOMaxErrorRate        = 0.01
+	defaultForgerMaxReopenAttempts      = int32(3)
+	defaultForgerReopenWindowSeconds    = int32(86400)
+	defaultForgerProbingWindowTTL       = 60 * time.Second
+	forgerSustainedDeficitWindowsNeeded = int32(2)
+)
+
+var forgerPinnedImageDigestRe = regexp.MustCompile(`^([^\s@]+)@(sha256:[a-f0-9]{64})$`)
+
+// ModelDeploymentForgerGoodputClient is an optional sentinel HTTP surface for reading sanitized
+// per-request Goodput observation windows.
+type ModelDeploymentForgerGoodputClient interface {
+	GetGoodputWindow(
+		ctx context.Context, target runtimecontrol.Target, query runtimecontrol.GoodputWindowQuery,
+	) (*runtimecontrol.GoodputWindowResponse, error)
+}
+
+func (r *ModelDeploymentForgerReconciler) clusterVersion() kubediscovery.Version {
+	if r.ClusterVersion != nil {
+		return r.ClusterVersion()
+	}
+	return system.LoopbackKubeVersion.Get()
+}
+
+func (r *ModelDeploymentForgerReconciler) readPodGoodputWindow(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	mdRole *workercore.ModelDeploymentRole,
+	pod *core.Pod,
+	query runtimecontrol.GoodputWindowQuery,
+) (*runtimecontrol.GoodputWindowResponse, error) {
+	if pod == nil {
+		return nil, nil
+	}
+	var gc ModelDeploymentForgerGoodputClient
+	if r.GoodputClient != nil {
+		gc = r.GoodputClient
+	} else if cast, ok := r.probeClient().(ModelDeploymentForgerGoodputClient); ok {
+		gc = cast
+	}
+	if gc == nil {
+		return nil, nil
+	}
+	target, err := r.resolveSentinelTarget(ctx, md, mdRole, pod)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(target.Host) == "" && r.ResolveSentinelTarget == nil {
+		return nil, nil
+	}
+	return gc.GetGoodputWindow(ctx, target, query)
+}
+
+type forgerKnowledgePackFingerprint struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+	UID    string `json:"uid,omitempty"`
+	Digest string `json:"digest"`
+}
+
+type forgerModelArtifactCacheKey struct{}
+
+type forgerModelArtifactCacheEntry struct {
+	artifact *workercore.ModelArtifact
+	err      error
+}
+
+type forgerModelArtifactCache struct {
+	entries map[ctrlcli.ObjectKey]forgerModelArtifactCacheEntry
+}
+
+func withForgerModelArtifactCache(ctx context.Context) context.Context {
+	if ctx.Value(forgerModelArtifactCacheKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, forgerModelArtifactCacheKey{}, &forgerModelArtifactCache{
+		entries: map[ctrlcli.ObjectKey]forgerModelArtifactCacheEntry{},
+	})
+}
+
+func (r *ModelDeploymentForgerReconciler) getCachedModelArtifact(
+	ctx context.Context, key ctrlcli.ObjectKey,
+) (*workercore.ModelArtifact, error) {
+	if cache, ok := ctx.Value(forgerModelArtifactCacheKey{}).(*forgerModelArtifactCache); ok && cache != nil {
+		if hit, found := cache.entries[key]; found {
+			return hit.artifact, hit.err
+		}
+		ma := new(workercore.ModelArtifact)
+		err := r.apiReaderOrClient().Get(ctx, key, ma)
+		if err != nil {
+			cache.entries[key] = forgerModelArtifactCacheEntry{err: err}
+			return nil, err
+		}
+		cache.entries[key] = forgerModelArtifactCacheEntry{artifact: ma}
+		return ma, nil
+	}
+	ma := new(workercore.ModelArtifact)
+	if err := r.apiReaderOrClient().Get(ctx, key, ma); err != nil {
+		return nil, err
+	}
+	return ma, nil
+}
+
+func (r *ModelDeploymentForgerReconciler) forgerRunnerFingerprintWithKnowledgePacks(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger,
+) string {
+	fp, _ := r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
+	return fp
+}
+
+func (r *ModelDeploymentForgerReconciler) tryForgerRunnerFingerprintWithKnowledgePacks(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger,
+) (string, error) {
+	if mdf == nil {
+		return forgerRunnerFingerprint(mdf), nil
+	}
+	hasM1RunnerExtras := (mdf.Spec.Sandbox.Runner != nil && mdf.Spec.Sandbox.Runner.ExecutionMode != "") ||
+		len(mdf.Spec.Sandbox.KnowledgePacks) > 0
+	if !hasM1RunnerExtras {
+		return forgerRunnerFingerprint(mdf), nil
+	}
+
+	type extendedFingerprintInput struct {
+		RunnerMode     workercore.ModelDeploymentForgerRunnerMode    `json:"runnerMode"`
+		ExecutionMode  workercore.ModelDeploymentForgerExecutionMode `json:"executionMode,omitempty"`
+		Image          string                                        `json:"image,omitempty"`
+		Command        []string                                      `json:"command,omitempty"`
+		Args           []string                                      `json:"args,omitempty"`
+		Env            []forgerRunnerEnvFingerprint                  `json:"env,omitempty"`
+		EnvFrom        []core.EnvFromSource                          `json:"envFrom,omitempty"`
+		KnowledgePacks []forgerKnowledgePackFingerprint              `json:"knowledgePacks,omitempty"`
+	}
+
+	input := extendedFingerprintInput{
+		RunnerMode: effectiveRunnerMode(mdf),
+	}
+	if mdf.Spec.Sandbox.Runner != nil {
+		runner := mdf.Spec.Sandbox.Runner
+		input.ExecutionMode = runner.ExecutionMode
+		input.Image = strings.TrimSpace(runner.Image)
+		input.Command = runner.Command
+		input.Args = runner.Args
+		if len(runner.Env) > 0 {
+			input.Env = make([]forgerRunnerEnvFingerprint, 0, len(runner.Env))
+			for i := range runner.Env {
+				e := &runner.Env[i]
+				input.Env = append(input.Env, forgerRunnerEnvFingerprint{
+					Name:      e.Name,
+					Value:     e.Value,
+					ValueFrom: e.ValueFrom,
+				})
+			}
+		}
+		input.EnvFrom = runner.EnvFrom
+	}
+	var transientErr error
+	if len(mdf.Spec.Sandbox.KnowledgePacks) > 0 {
+		packs := make([]forgerKnowledgePackFingerprint, 0, len(mdf.Spec.Sandbox.KnowledgePacks))
+		for i := range mdf.Spec.Sandbox.KnowledgePacks {
+			kp := &mdf.Spec.Sandbox.KnowledgePacks[i]
+			fp := forgerKnowledgePackFingerprint{Name: kp.Name}
+			switch {
+			case kp.Source.ArtifactRef != nil:
+				refName := strings.TrimSpace(kp.Source.ArtifactRef.Name)
+				fp.Source = "artifactRef:" + refName
+				if r.Client != nil || r.APIReader != nil {
+					ma, getErr := r.getCachedModelArtifact(
+						ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName},
+					)
+					if getErr == nil && ma != nil {
+						fp.UID = string(ma.UID)
+						if ma.Status.Resolved != nil {
+							fp.Digest = ma.Status.Resolved.ManifestDigest
+						}
+					} else if getErr != nil && !kerrors.IsNotFound(getErr) && transientErr == nil {
+						transientErr = getErr
+					}
+				}
+			case kp.Source.Image != nil:
+				fp.Source = "image"
+				fp.Digest = strings.TrimSpace(kp.Source.Image.Reference)
+			}
+			packs = append(packs, fp)
+		}
+		slices.SortFunc(packs, func(a, b forgerKnowledgePackFingerprint) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		input.KnowledgePacks = packs
+	}
+
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return forgerRunnerFingerprint(mdf), transientErr
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:forgerRunnerFingerprintHexLen], transientErr
+}
+
+func forgerKnowledgePackImagePrefixAllowed(reference, rawAllowlist string) bool {
+	trimmedList := strings.TrimSpace(rawAllowlist)
+	if trimmedList == "" {
+		return false
+	}
+	repoPart, _, ok := strings.Cut(reference, "@")
+	if !ok || repoPart == "" {
+		return false
+	}
+	for entry := range strings.SplitSeq(trimmedList, ",") {
+		prefix := strings.TrimSpace(entry)
+		if prefix == "" {
+			continue
+		}
+		if strings.HasSuffix(prefix, "/") {
+			if strings.HasPrefix(repoPart, prefix) && len(repoPart) > len(prefix) {
+				return true
+			}
+			continue
+		}
+		if repoPart == prefix || strings.HasPrefix(repoPart, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+type resolvedKnowledgePacksResult struct {
+	Mounts               []modelforger.SandboxKnowledgePackMount
+	ActivePackSetDigests map[string]string
+	ExtraNodeSelector    map[string]string
+	HoldReason           string
+	HoldMessage          string
+}
+
+func (r *ModelDeploymentForgerReconciler) resolveForgerKnowledgePacks(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	mdRole *workercore.ModelDeploymentRole,
+	hw modelkernelkey.NodeHardware,
+) (*resolvedKnowledgePacksResult, error) {
+	res := &resolvedKnowledgePacksResult{
+		ActivePackSetDigests: map[string]string{},
+	}
+	if mdf == nil || len(mdf.Spec.Sandbox.KnowledgePacks) == 0 {
+		return res, nil
+	}
+
+	var cachedNodes []core.Node
+	nodesLoaded := false
+	loadEligiblePoolNodes := func() ([]core.Node, error) {
+		if nodesLoaded {
+			return cachedNodes, nil
+		}
+		var opts []ctrlcli.ListOption
+		if len(hw.SelectorLabels) > 0 {
+			opts = append(opts, ctrlcli.MatchingLabels(hw.SelectorLabels))
+		}
+		nodeList := new(core.NodeList)
+		if err := r.apiReaderOrClient().List(ctx, nodeList, opts...); err != nil {
+			return nil, err
+		}
+		eligible := make([]core.Node, 0, len(nodeList.Items))
+		for i := range nodeList.Items {
+			nd := &nodeList.Items[i]
+			if nd.Name == "" || nd.DeletionTimestamp != nil {
+				continue
+			}
+			eligible = append(eligible, *nd)
+		}
+		pooled, err := r.poolNodesForRole(ctx, mdRole, eligible)
+		if err != nil {
+			return nil, err
+		}
+		slices.SortFunc(pooled, func(a, b core.Node) int { return strings.Compare(a.Name, b.Name) })
+		cachedNodes = pooled
+		nodesLoaded = true
+		return cachedNodes, nil
+	}
+
+	for i := range mdf.Spec.Sandbox.KnowledgePacks {
+		kp := &mdf.Spec.Sandbox.KnowledgePacks[i]
+		switch {
+		case kp.Source.ArtifactRef != nil:
+			refName := strings.TrimSpace(kp.Source.ArtifactRef.Name)
+			ma, err := r.getCachedModelArtifact(
+				ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName},
+			)
+			if err != nil {
+				if kerrors.IsNotFound(err) {
+					res.HoldReason = workercore.ModelDeploymentForgerReasonKnowledgePackNotReady
+					res.HoldMessage = fmt.Sprintf("knowledgePack %q ModelArtifact %q does not exist yet", kp.Name, refName)
+					return res, nil
+				}
+				return nil, err
+			}
+			if !isHubModelArtifact(ma) {
+				return nil, fmt.Errorf(
+					"knowledgePack %q ModelArtifact %q must use a hub source (huggingFace or modelScope)",
+					kp.Name, refName,
+				)
+			}
+			if !ModelArtifactConditionResolved.IsTrue(ma) || ma.Status.Resolved == nil ||
+				strings.TrimSpace(ma.Status.Resolved.ManifestDigest) == "" {
+				res.HoldReason = workercore.ModelDeploymentForgerReasonKnowledgePackNotReady
+				res.HoldMessage = fmt.Sprintf("knowledgePack %q ModelArtifact %q is not Resolved yet", kp.Name, refName)
+				return res, nil
+			}
+			if ma.Status.Nodes == nil || ma.Status.Nodes.Ready < 1 {
+				res.HoldReason = workercore.ModelDeploymentForgerReasonKnowledgePackNotReady
+				res.HoldMessage = fmt.Sprintf(
+					"knowledgePack %q ModelArtifact %q has 0 Ready node copies", kp.Name, refName,
+				)
+				return res, nil
+			}
+			vs := forgerKnowledgePackVolumeSource(ma)
+			res.Mounts = append(res.Mounts, modelforger.SandboxKnowledgePackMount{
+				Name:         kp.Name,
+				VolumeSource: vs,
+			})
+			res.ActivePackSetDigests[kp.Name] = ma.Status.Resolved.ManifestDigest
+
+		case kp.Source.Image != nil:
+			ver := r.clusterVersion()
+			if !kubediscovery.SupportsFeature(&ver, kubediscovery.FeatureImageVolume) {
+				res.HoldReason = workercore.ModelDeploymentForgerReasonUnsupportedKnowledgePackSource
+				res.HoldMessage = fmt.Sprintf(
+					"cluster Kubernetes version %q does not support ImageVolume knowledge packs (requires Kubernetes >= 1.35)",
+					ver.GitVersion,
+				)
+				return res, nil
+			}
+			imgRef := strings.TrimSpace(kp.Source.Image.Reference)
+			m := forgerPinnedImageDigestRe.FindStringSubmatch(imgRef)
+			if m == nil {
+				return nil, fmt.Errorf("knowledgePack %q image reference %q must pin @sha256:<64 hex>", kp.Name, imgRef)
+			}
+			allowlist := settings.ForgerAllowedKnowledgePackImagePrefixes.ShouldValue(ctx)
+			if !forgerKnowledgePackImagePrefixAllowed(imgRef, allowlist) {
+				return nil, fmt.Errorf(
+					"knowledgePack %q image %q is not permitted by %s",
+					kp.Name, imgRef, settings.ForgerAllowedKnowledgePackImagePrefixes.Name(),
+				)
+			}
+			poolNodes, err := loadEligiblePoolNodes()
+			if err != nil {
+				return nil, err
+			}
+			checkedRuntime := 0
+			supportedRuntimeNodes := 0
+			var firstUnsupportedMsg string
+			for idx := range poolNodes {
+				info := poolNodes[idx].Status.NodeInfo
+				if strings.TrimSpace(info.KubeletVersion) == "" && strings.TrimSpace(info.ContainerRuntimeVersion) == "" {
+					continue
+				}
+				checkedRuntime++
+				if why := modelImageRuntimeUnsupported(info.KubeletVersion, info.ContainerRuntimeVersion); why != "" {
+					if firstUnsupportedMsg == "" {
+						firstUnsupportedMsg = fmt.Sprintf("node %s: %s", poolNodes[idx].Name, why)
+					}
+				} else {
+					supportedRuntimeNodes++
+				}
+			}
+			if checkedRuntime > 0 && supportedRuntimeNodes == 0 {
+				res.HoldReason = workercore.ModelDeploymentForgerReasonUnsupportedKnowledgePackSource
+				res.HoldMessage = fmt.Sprintf(
+					"no candidate pool node supports ImageVolume for knowledgePack %q (%s)",
+					kp.Name, firstUnsupportedMsg,
+				)
+				return res, nil
+			}
+			res.Mounts = append(res.Mounts, modelforger.SandboxKnowledgePackMount{
+				Name: kp.Name,
+				VolumeSource: core.VolumeSource{
+					Image: &core.ImageVolumeSource{
+						Reference:  imgRef,
+						PullPolicy: core.PullIfNotPresent,
+					},
+				},
+			})
+			res.ActivePackSetDigests[kp.Name] = m[2]
+		}
+	}
+
+	return res, nil
+}
+
+func sandboxPodSecurityIntact(pod *core.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.HostPath != nil || v.PersistentVolumeClaim != nil {
+			return false
+		}
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if c.SecurityContext != nil && c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
+			return false
+		}
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.SecurityContext != nil && c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
+			return false
+		}
+	}
+	return true
+}
+
+func envSignalsDevOnlyMode(name, value string) bool {
+	upperName := strings.ToUpper(strings.TrimSpace(name))
+	lowerVal := strings.ToLower(strings.TrimSpace(value))
+	normVal := strings.NewReplacer("-", "", "_", "").Replace(lowerVal)
+	switch normVal {
+	case "devonly", "unisolateddevonly", "inpoddevonly":
+		return true
+	}
+	if strings.HasSuffix(upperName, "_ALLOW_IN_POD_TOKEN") && lowerVal != "" && lowerVal != "0" && lowerVal != "false" {
+		return true
+	}
+	if strings.HasSuffix(upperName, "_EXECUTION_ISOLATION") && strings.Contains(normVal, "devonly") {
+		return true
+	}
+	if strings.HasSuffix(upperName, "_CREDENTIAL_MODE") && strings.Contains(normVal, "inpod") {
+		return true
+	}
+	return false
+}
+
+func deriveForgerSpecVerifiedExecutionMode(mdf *workercore.ModelDeploymentForger) string {
+	if mdf == nil {
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+	if effectiveRunnerMode(mdf) == workercore.ModelDeploymentForgerRunnerModeMock {
+		return modelforger.VerifiedExecutionModeBrokeredIsolatedWorker
+	}
+	runner := mdf.Spec.Sandbox.Runner
+	if runner == nil {
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+	for i := range runner.Env {
+		if envSignalsDevOnlyMode(runner.Env[i].Name, runner.Env[i].Value) {
+			return modelforger.VerifiedExecutionModeDevOnly
+		}
+	}
+	switch runner.ExecutionMode {
+	case workercore.ModelDeploymentForgerExecutionModeDevOnly:
+		return modelforger.VerifiedExecutionModeDevOnly
+	case workercore.ModelDeploymentForgerExecutionModeBrokeredTemplateParameterized:
+		return modelforger.VerifiedExecutionModeBrokeredTemplateParameterized
+	case "", workercore.ModelDeploymentForgerExecutionModeBrokeredIsolatedWorker:
+		return modelforger.VerifiedExecutionModeBrokeredIsolatedWorker
+	default:
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+}
+
+// resolveSandboxVerifiedExecutionMode derives the operator-verified execution mode solely from
+// admission policy and the realized ForgeSandbox Pod spec, ignoring any runner self-claims.
+func resolveSandboxVerifiedExecutionMode(
+	mdf *workercore.ModelDeploymentForger,
+	pod *core.Pod,
+	sb *workercore.ModelDeploymentForgerSandboxStatus,
+) string {
+	if mdf == nil || pod == nil || sb == nil || sb.PodUID == "" || string(pod.UID) != sb.PodUID {
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+	if !sandboxPodSecurityIntact(pod) {
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+	specMode := deriveForgerSpecVerifiedExecutionMode(mdf)
+	if specMode != modelforger.VerifiedExecutionModeBrokeredIsolatedWorker &&
+		specMode != modelforger.VerifiedExecutionModeBrokeredTemplateParameterized {
+		return specMode
+	}
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name != modelforger.RunnerContainerName {
+			continue
+		}
+		for _, env := range pod.Spec.InitContainers[i].Env {
+			if envSignalsDevOnlyMode(env.Name, env.Value) {
+				return modelforger.VerifiedExecutionModeDevOnly
+			}
+		}
+	}
+	return specMode
+}
+
+func isVerifiedExecutionModeEligibleForActivePromotion(mode string) bool {
+	return mode == modelforger.VerifiedExecutionModeBrokeredIsolatedWorker ||
+		mode == modelforger.VerifiedExecutionModeBrokeredTemplateParameterized
+}
+
+// extractImageDigest returns the pinned @sha256:<64 hex> image digest when present, or hashes
+// the normalized image reference string into sha256:<64 hex> as a deterministic equality token
+// for state attestation when the role uses a tag reference.
+func extractImageDigest(imageRef string) string {
+	_, digest, ok := strings.Cut(strings.TrimSpace(imageRef), "@")
+	if ok && modelforger.ValidateSHA256Digest(digest) == nil {
+		return digest
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(imageRef)))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func buildForgeTopologyContext(
+	md *workercore.ModelDeployment, mdRole *workercore.ModelDeploymentRole,
+) (*modelforger.ForgeTopologyContext, string) {
+	if md == nil || mdRole == nil {
+		return nil, ""
+	}
+	var par workercore.ModelDeploymentRoleParallelismStatus
+	for i := range md.Status.Roles {
+		if md.Status.Roles[i].Name == mdRole.Name {
+			par = *md.Status.Roles[i].Parallelism.DeepCopy()
+			break
+		}
+	}
+	if strings.TrimSpace(string(par.LoadBalance)) == "" {
+		par.LoadBalance = workercore.ModelDeploymentLoadBalanceInternal
+	}
+	if strings.TrimSpace(string(par.Source.Kind)) == "" {
+		par.Source.Kind = workercore.ModelDeploymentParallelismSourceKindUnknown
+		par.Source.Complete = true
+	}
+	replicas := max(int32(1), mdRole.Replicas)
+	topo := &modelforger.ForgeTopologyContext{
+		RoleName:    mdRole.Name,
+		Replicas:    replicas,
+		Parallelism: par,
+	}
+	digest, err := modelforger.ComputeTopologyDigest(topo)
+	if err != nil {
+		return nil, ""
+	}
+	return topo, digest
+}
+
+func resolveRoleGoodputWindowQuery(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleName string,
+	windowSeconds float64,
+	startTS, endTS *float64,
+) runtimecontrol.GoodputWindowQuery {
+	sloCtx := resolveForgeSLOContext(
+		ctx, reader, md, findForgerSpecRole(mdf, roleName), findModelDeploymentSpecRole(md, roleName), nil, nil,
+	)
+	q := runtimecontrol.GoodputWindowQuery{
+		WindowSeconds: windowSeconds,
+		StartTS:       startTS,
+		EndTS:         endTS,
+	}
+	if sloCtx != nil {
+		if q.WindowSeconds <= 0 && sloCtx.WindowSeconds > 0 {
+			q.WindowSeconds = sloCtx.WindowSeconds
+		}
+		q.TTFTTargetMilliseconds = sloCtx.TTFTTargetMilliseconds
+		q.ITLTargetMilliseconds = sloCtx.ITLTargetMilliseconds
+		q.LatencyQuantile = sloCtx.LatencyQuantile
+		q.MaxErrorRate = sloCtx.MaxErrorRate
+	}
+	return q
+}
+
+func findForgerSpecRole(
+	mdf *workercore.ModelDeploymentForger, roleName string,
+) *workercore.ModelDeploymentForgerRoleSpec {
+	if mdf == nil {
+		return nil
+	}
+	for i := range mdf.Spec.Roles {
+		if mdf.Spec.Roles[i].Name == roleName {
+			return &mdf.Spec.Roles[i]
+		}
+	}
+	return nil
+}
+
+func resolveForgeSLOContext(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	topology *modelforger.ForgeTopologyContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+) *modelforger.ForgeSLOContext {
+	var out *modelforger.ForgeSLOContext
+
+	if roleSpec != nil && roleSpec.SLO != nil {
+		spec := roleSpec.SLO
+		scope := strings.TrimSpace(string(spec.Scope))
+		if scope == "" {
+			scope = string(workercore.ModelDeploymentForgerSLOScopeRole)
+		}
+		winSec := defaultForgerSLOWindowSeconds
+		if spec.WindowSeconds > 0 {
+			winSec = float64(spec.WindowSeconds)
+		}
+		metric := strings.TrimSpace(string(spec.Metric))
+		if metric == "" {
+			metric = string(workercore.ModelDeploymentForgerSLOMetricGoodput)
+		}
+		quant := defaultForgerSLOLatencyQuantile
+		if spec.LatencyQuantile != nil {
+			if q := spec.LatencyQuantile.AsApproximateFloat64(); q > 0 && q <= 1 {
+				quant = q
+			}
+		}
+		maxErr := defaultForgerSLOMaxErrorRate
+		if spec.MaxErrorRate != nil {
+			if e := spec.MaxErrorRate.AsApproximateFloat64(); e >= 0 && e <= 1 {
+				maxErr = e
+			}
+		}
+		cand := &modelforger.ForgeSLOContext{
+			Source:          "forger_role_override",
+			Scope:           scope,
+			WindowSeconds:   winSec,
+			Metric:          metric,
+			LatencyQuantile: &quant,
+			MaxErrorRate:    &maxErr,
+		}
+		if spec.TargetRequestsPerSecond != nil {
+			if v := spec.TargetRequestsPerSecond.AsApproximateFloat64(); v > 0 {
+				cand.TargetRequestsPerSecond = &v
+			}
+		}
+		if spec.TargetGenerationTokensPerSecond != nil {
+			if v := spec.TargetGenerationTokensPerSecond.AsApproximateFloat64(); v > 0 {
+				cand.TargetGenerationTokensPerSecond = &v
+			}
+		}
+		if spec.TargetPromptTokensPerSecond != nil {
+			if v := spec.TargetPromptTokensPerSecond.AsApproximateFloat64(); v > 0 {
+				cand.TargetPromptTokensPerSecond = &v
+			}
+		}
+		if spec.TTFTTargetMilliseconds != nil {
+			if v := spec.TTFTTargetMilliseconds.AsApproximateFloat64(); v > 0 {
+				cand.TTFTTargetMilliseconds = &v
+			}
+		}
+		if spec.ITLTargetMilliseconds != nil {
+			if v := spec.ITLTargetMilliseconds.AsApproximateFloat64(); v > 0 {
+				cand.ITLTargetMilliseconds = &v
+			}
+		}
+		out = cand
+	} else if reader != nil && md != nil && mdRole != nil {
+		if scalerBinding, hasScaler, err := readScalerBinding(md); err == nil && hasScaler && scalerBinding.ScalerName != "" {
+			scaler := new(workercore.ModelDeploymentScaler)
+			if getErr := reader.Get(
+				ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: scalerBinding.ScalerName}, scaler,
+			); getErr == nil && string(scaler.UID) == scalerBinding.ScalerUID && !scaler.Spec.Suspend {
+				out = buildForgeSLOFromScaler(scaler, mdRole)
+			}
+		}
+	}
+
+	if out == nil {
+		return nil
+	}
+	if gw != nil && gw.TotalCompleted > 0 {
+		out.Baseline = &modelforger.ForgeSLOBaselineSnapshot{
+			ObservedRequestsPerSecond:         ptr.To(gw.GoodputRequestsPerSecond),
+			ObservedGenerationTokensPerSecond: ptr.To(gw.GoodputGenerationTokensPerSecond),
+			ObservedTTFTMilliseconds:          ptr.To(gw.TTFTMilliseconds),
+			ObservedITLMilliseconds:           ptr.To(gw.ITLMilliseconds),
+			ObservedErrorRate:                 ptr.To(gw.ErrorRate),
+			SampleCount:                       ptr.To(gw.TotalCompleted),
+		}
+	}
+	fp, err := modelforger.ComputeStableSLOFingerprint(out, topology)
+	if err != nil {
+		return nil
+	}
+	out.SLOFingerprint = fp
+	return out
+}
+
+func buildForgeSLOFromScaler(
+	scaler *workercore.ModelDeploymentScaler, mdRole *workercore.ModelDeploymentRole,
+) *modelforger.ForgeSLOContext {
+	if scaler == nil || mdRole == nil {
+		return nil
+	}
+	var tt *workercore.ModelDeploymentScalerTokenThroughputSpec
+	switch scaler.Spec.Algorithm.Type {
+	case workercore.ModelDeploymentScalerAlgorithmTypeTokenThroughput:
+		tt = scaler.Spec.Algorithm.TokenThroughput
+	case workercore.ModelDeploymentScalerAlgorithmTypePredictive:
+		if scaler.Spec.Algorithm.Predictive != nil {
+			tt = &scaler.Spec.Algorithm.Predictive.TokenThroughput
+		}
+	}
+	if tt == nil {
+		return nil
+	}
+	winSec := defaultForgerSLOWindowSeconds
+	if tt.StableWindowSeconds > 0 {
+		winSec = float64(tt.StableWindowSeconds)
+	}
+	quant := defaultForgerSLOLatencyQuantile
+	if q, qErr := ModelDeploymentScalerLatencyQuantile(&scaler.Spec.Algorithm); qErr == nil && q > 0 && q <= 1 {
+		quant = q
+	}
+	maxErr := defaultForgerSLOMaxErrorRate
+	cand := &modelforger.ForgeSLOContext{
+		Source:          "model_deployment_scaler",
+		Scope:           string(workercore.ModelDeploymentForgerSLOScopeRole),
+		WindowSeconds:   winSec,
+		Metric:          string(workercore.ModelDeploymentForgerSLOMetricGoodput),
+		LatencyQuantile: &quant,
+		MaxErrorRate:    &maxErr,
+	}
+	hasAny := false
+	roleKind := ModelDeploymentEffectiveRoleKind(mdRole)
+	switch roleKind {
+	case workercore.ModelDeploymentRoleKindPrefill:
+		if tt.PrefillTargetTokensPerSecond != nil {
+			if v := tt.PrefillTargetTokensPerSecond.AsApproximateFloat64(); v > 0 {
+				cand.TargetPromptTokensPerSecond = &v
+				hasAny = true
+			}
+		}
+	case workercore.ModelDeploymentRoleKindDecode:
+		if tt.DecodeTargetTokensPerSecond != nil {
+			if v := tt.DecodeTargetTokensPerSecond.AsApproximateFloat64(); v > 0 {
+				cand.TargetGenerationTokensPerSecond = &v
+				hasAny = true
+			}
+		}
+	default:
+		if tt.ServerTargetTokensPerSecond != nil {
+			if v := tt.ServerTargetTokensPerSecond.AsApproximateFloat64(); v > 0 {
+				cand.TargetGenerationTokensPerSecond = &v
+				hasAny = true
+			}
+		}
+	}
+	if tt.TTFTTargetMilliseconds != nil {
+		if v := tt.TTFTTargetMilliseconds.AsApproximateFloat64(); v > 0 {
+			cand.TTFTTargetMilliseconds = &v
+			hasAny = true
+		}
+	}
+	if tt.ITLTargetMilliseconds != nil {
+		if v := tt.ITLTargetMilliseconds.AsApproximateFloat64(); v > 0 {
+			cand.ITLTargetMilliseconds = &v
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return cand
+}
+
+func rolePhaseForSnapshot(mdRole *workercore.ModelDeploymentRole) string {
+	if mdRole == nil {
+		return "mixed"
+	}
+	switch ModelDeploymentEffectiveRoleKind(mdRole) {
+	case workercore.ModelDeploymentRoleKindPrefill:
+		return "prefill"
+	case workercore.ModelDeploymentRoleKindDecode:
+		return "decode"
+	default:
+		return "mixed"
+	}
+}
+
+func buildForgeTrafficSnapshot(
+	mdRole *workercore.ModelDeploymentRole,
+	payload *runtimecontrol.ProbePayload,
+	gw *runtimecontrol.GoodputWindowResponse,
+) *modelforger.ForgeTrafficSnapshot {
+	if payload == nil || payload.WindowMetrics == nil {
+		return nil
+	}
+	wm := payload.WindowMetrics
+	winSec := wm.WindowElapsedUs / 1e6
+	if winSec <= 0 {
+		if gw != nil && gw.WindowSeconds > 0 {
+			winSec = gw.WindowSeconds
+		} else {
+			winSec = 1.0
+		}
+	}
+	phase := rolePhaseForSnapshot(mdRole)
+	rankGroup := "rank-0"
+
+	stageBaselines := make([]modelforger.ForgeStageBaseline, 0, len(wm.StageBaselines))
+	for _, sb := range wm.StageBaselines {
+		stageID := strings.TrimSpace(sb.StageID)
+		if stageID == "" {
+			stageID = "step"
+		}
+		stageElapsed := max(0.0, sb.MeanStepUs)
+		stageBaselines = append(stageBaselines, modelforger.ForgeStageBaseline{
+			StageID:               stageID,
+			RankID:                0,
+			StepCount:             max(int64(0), sb.StepCount),
+			StageElapsedUsPerStep: stageElapsed,
+			FixedUsPerStep:        0.0,
+		})
+	}
+	stageBucketRows := make([]modelforger.ForgeStageBucketRow, 0, len(wm.StageBucketRows))
+	for _, r := range wm.StageBucketRows {
+		rowCaps := modelkernelkey.CapabilitiesFromRawKeyArch(r.LocalKernelKey)
+		if modelkernelkey.ValidateKeyWithCapabilities(r.LocalKernelKey, rowCaps) != nil {
+			continue
+		}
+		stageID := strings.TrimSpace(r.StageID)
+		if stageID == "" {
+			stageID = "step"
+		}
+		bucketID := strings.TrimSpace(r.BucketID)
+		if bucketID == "" {
+			bucketID = "default"
+		}
+		stockLat := max(0.0, r.StockLatencyUs)
+		stageBucketRows = append(stageBucketRows, modelforger.ForgeStageBucketRow{
+			StageID:               stageID,
+			RankID:                0,
+			LocalKernelKey:        r.LocalKernelKey,
+			BucketID:              bucketID,
+			CallsPerStep:          max(0.0, r.CallsPerStep),
+			StockLatencyUsPerCall: &stockLat,
+			IsOverflow:            false,
+		})
+	}
+	stockSpans := make([]modelforger.ForgeTimelineSpan, 0, len(wm.StockSpans))
+	cursorUs := 0.0
+	for _, sp := range wm.StockSpans {
+		if sp.TotalGPUTimeUs < 0 {
+			continue
+		}
+		if sp.LocalKernelKey != "" {
+			spCaps := modelkernelkey.CapabilitiesFromRawKeyArch(sp.LocalKernelKey)
+			if modelkernelkey.ValidateKeyWithCapabilities(sp.LocalKernelKey, spCaps) != nil {
+				continue
+			}
+		}
+		endUs := cursorUs + sp.TotalGPUTimeUs
+		stockSpans = append(stockSpans, modelforger.ForgeTimelineSpan{
+			LocalKernelKey: sp.LocalKernelKey,
+			StartUs:        cursorUs,
+			EndUs:          endUs,
+		})
+		cursorUs = endUs
+	}
+
+	var shareInterval modelforger.ForgeShareInterval
+	if len(wm.NonOverlappedShareInterval) == 2 {
+		low := min(1.0, max(0.0, wm.NonOverlappedShareInterval[0]))
+		high := min(1.0, max(low, wm.NonOverlappedShareInterval[1]))
+		pair := [2]float64{low, high}
+		shareInterval.Tuple = &pair
+	} else {
+		pair := [2]float64{0.0, 0.0}
+		shareInterval.Tuple = &pair
+	}
+
+	isSaturated := wm.IsSaturated || wm.WaitingRequestsP95 > 0
+	if gw != nil && gw.InFlightAtWindowEnd > 0 {
+		isSaturated = true
+	}
+
+	snap := &modelforger.ForgeTrafficSnapshot{
+		WindowSeconds:              winSec,
+		Role:                       mdRole.Name,
+		Phase:                      phase,
+		RankGroup:                  rankGroup,
+		IsSaturated:                isSaturated,
+		WindowElapsedUs:            max(0.0, wm.WindowElapsedUs),
+		StepCount:                  max(int64(0), wm.StepCount),
+		CommittedOutputTokens:      0,
+		CommittedPromptTokens:      0,
+		CompletedRequests:          0,
+		WaitingRequestsP95:         max(0.0, wm.WaitingRequestsP95),
+		StageBaselines:             stageBaselines,
+		StageBucketRows:            stageBucketRows,
+		DropMass:                   min(1.0, max(0.0, wm.DropMass)),
+		StockSpans:                 stockSpans,
+		NonOverlappedShareInterval: shareInterval,
+		HasSyntheticShapes:         wm.HasSyntheticShapes,
+	}
+	if gw != nil {
+		if gw.TTFTMilliseconds >= 0 {
+			snap.TTFTQuantileMs = ptr.To(gw.TTFTMilliseconds)
+		}
+		if gw.PrefillComputeMilliseconds >= 0 {
+			snap.PrefillComputeQuantileMs = ptr.To(gw.PrefillComputeMilliseconds)
+		}
+		if gw.TotalCompleted > 0 {
+			snap.CompletedRequests = gw.TotalCompleted
+		}
+		if gw.SumGoodGenerationTokens > 0 {
+			snap.CommittedOutputTokens = gw.SumGoodGenerationTokens
+		}
+		if gw.ISLQuantiles.P95 >= gw.ISLQuantiles.P50 && (gw.ISLQuantiles.P50 > 0 || gw.ISLQuantiles.P95 > 0) {
+			snap.ISLQuantiles = &modelforger.ForgeQuantileSummary{
+				P50: max(0.0, gw.ISLQuantiles.P50),
+				P95: max(0.0, gw.ISLQuantiles.P95),
+				P99: ptr.To(max(gw.ISLQuantiles.P95, gw.ISLQuantiles.P99)),
+			}
+		}
+		if gw.OSLQuantiles.P95 >= gw.OSLQuantiles.P50 && (gw.OSLQuantiles.P50 > 0 || gw.OSLQuantiles.P95 > 0) {
+			snap.OSLQuantiles = &modelforger.ForgeQuantileSummary{
+				P50: max(0.0, gw.OSLQuantiles.P50),
+				P95: max(0.0, gw.OSLQuantiles.P95),
+				P99: ptr.To(max(gw.OSLQuantiles.P95, gw.OSLQuantiles.P99)),
+			}
+		}
+	}
+
+	capped, err := modelforger.CapForgeTrafficSnapshot(snap)
+	if err != nil {
+		return nil
+	}
+	if modelforger.ValidateForgeTrafficSnapshot(capped) != nil {
+		return nil
+	}
+	return capped
+}
+
+func buildStateAttestationAnnotation(
+	ctx context.Context,
+	r *ModelDeploymentForgerReconciler,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	mdRole *workercore.ModelDeploymentRole,
+	pod *core.Pod,
+	sb *workercore.ModelDeploymentForgerSandboxStatus,
+	manifestDigest string,
+) string {
+	if mdf == nil || pod == nil || sb == nil || sb.PodUID == "" || modelforger.ValidateSHA256Digest(manifestDigest) != nil {
+		return ""
+	}
+	verifiedMode := resolveSandboxVerifiedExecutionMode(mdf, pod, sb)
+
+	var (
+		sloFP             string
+		topoDigest        string
+		engineImgDigest   string
+		activePackDigests = map[string]string{}
+	)
+	if sb.ConfigMapName != "" {
+		cm := new(core.ConfigMap)
+		if err := r.apiReaderOrClient().Get(
+			ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: sb.ConfigMapName}, cm,
+		); err == nil {
+			if rawReq := cm.Data[modelforger.ForgeRequestFileName]; rawReq != "" {
+				var freq modelforger.ForgeRequest
+				if json.Unmarshal([]byte(rawReq), &freq) == nil {
+					if freq.SLO != nil {
+						sloFP = freq.SLO.SLOFingerprint
+					}
+					if freq.Topology != nil {
+						if td, tdErr := modelforger.ComputeTopologyDigest(freq.Topology); tdErr == nil {
+							topoDigest = td
+						}
+					}
+					engineImgDigest = freq.EngineImageDigest
+				}
+			}
+		}
+	}
+	if topoDigest == "" {
+		_, topoDigest = buildForgeTopologyContext(md, mdRole)
+	}
+	if engineImgDigest == "" && md != nil && mdRole != nil {
+		engineImg := strings.TrimSpace(mdRole.Image)
+		if engineImg == "" {
+			engineImg = strings.TrimSpace(md.Spec.Engine.Image)
+		}
+		engineImgDigest = extractImageDigest(engineImg)
+	}
+	for i := range mdf.Spec.Sandbox.KnowledgePacks {
+		kp := &mdf.Spec.Sandbox.KnowledgePacks[i]
+		switch {
+		case kp.Source.ArtifactRef != nil:
+			ma, err := r.getCachedModelArtifact(
+				ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: kp.Source.ArtifactRef.Name},
+			)
+			if err == nil && ma != nil && ma.Status.Resolved != nil && modelforger.ValidateSHA256Digest(ma.Status.Resolved.ManifestDigest) == nil {
+				activePackDigests[kp.Name] = ma.Status.Resolved.ManifestDigest
+			}
+		case kp.Source.Image != nil:
+			if m := forgerPinnedImageDigestRe.FindStringSubmatch(strings.TrimSpace(kp.Source.Image.Reference)); m != nil {
+				activePackDigests[kp.Name] = m[2]
+			}
+		}
+	}
+
+	att := modelforger.PreviousStateAttestation{
+		ManifestDigest:        manifestDigest,
+		ProducerPodUID:        sb.PodUID,
+		VerifiedExecutionMode: verifiedMode,
+		SLOFingerprint:        sloFP,
+		TopologyDigest:        topoDigest,
+		ActivePackSetDigests:  activePackDigests,
+		EngineImageDigest:     engineImgDigest,
+	}
+	if modelforger.ValidatePreviousStateAttestation(&att) != nil {
+		return ""
+	}
+	rawBytes, err := json.Marshal(att)
+	if err != nil {
+		return ""
+	}
+	var generic map[string]any
+	if err := json.Unmarshal(rawBytes, &generic); err != nil {
+		return ""
+	}
+	encoded, err := modelforger.CanonicalJSON(generic)
+	if err != nil {
+		return ""
+	}
+	return encoded
+}
+
+func (r *ModelDeploymentForgerReconciler) readPreviousStateAttestationForLaunch(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	hw modelkernelkey.NodeHardware,
+	normEngineVersion string,
+) *modelforger.PreviousStateAttestation {
+	if mdf == nil || rs == nil || rs.ForgeStateRef == nil || strings.TrimSpace(rs.ForgeStateRef.Name) == "" {
+		return nil
+	}
+	artifact := new(workercore.ModelDeploymentForgerStateArtifact)
+	if err := r.apiReaderOrClient().Get(
+		ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: rs.ForgeStateRef.Name}, artifact,
+	); err != nil {
+		return nil
+	}
+	if !ModelDeploymentForgerStateArtifactConditionResolved.IsTrue(artifact) ||
+		artifact.Status.Resolved == nil || artifact.Status.Resolved.ManifestDigest == "" {
+		return nil
+	}
+	if !forgeStateArtifactCompatible(artifact, md, normEngineVersion, hw) {
+		return nil
+	}
+	rawAtt := strings.TrimSpace(artifact.Annotations[workercore.ModelDeploymentForgerStateAttestationAnnotationKey])
+	if rawAtt == "" {
+		return nil
+	}
+	var att modelforger.PreviousStateAttestation
+	if err := json.Unmarshal([]byte(rawAtt), &att); err != nil {
+		return nil
+	}
+	if att.ManifestDigest != artifact.Status.Resolved.ManifestDigest {
+		return nil
+	}
+	if att.ActivePackSetDigests == nil {
+		att.ActivePackSetDigests = map[string]string{}
+	}
+	if modelforger.ValidatePreviousStateAttestation(&att) != nil {
+		return nil
+	}
+	return &att
+}
+
+func effectiveMaxReopenAttempts(mdf *workercore.ModelDeploymentForger) int32 {
+	if mdf == nil || mdf.Spec.Rollout.SLOGate == nil || mdf.Spec.Rollout.SLOGate.MaxReopenAttempts == nil {
+		return defaultForgerMaxReopenAttempts
+	}
+	return max(int32(0), *mdf.Spec.Rollout.SLOGate.MaxReopenAttempts)
+}
+
+func effectiveReopenWindowDuration(mdf *workercore.ModelDeploymentForger) time.Duration {
+	secs := defaultForgerReopenWindowSeconds
+	if mdf != nil && mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.ReopenWindowSeconds > 0 {
+		secs = mdf.Spec.Rollout.SLOGate.ReopenWindowSeconds
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func goodputWindowMeetsExplicitSLO(
+	sloCtx *modelforger.ForgeSLOContext, gw *runtimecontrol.GoodputWindowResponse,
+) (hasTarget, met bool, deficitRatio float64) {
+	if sloCtx == nil || gw == nil || gw.TotalCompleted <= 0 {
+		return false, false, 1.0
+	}
+	metAll := true
+	worstRatio := 1.0
+
+	if sloCtx.TargetRequestsPerSecond != nil && *sloCtx.TargetRequestsPerSecond > 0 {
+		hasTarget = true
+		if gw.GoodputRequestsPerSecondCILow < *sloCtx.TargetRequestsPerSecond {
+			metAll = false
+		}
+		obs := max(1e-6, gw.GoodputRequestsPerSecond)
+		if r := *sloCtx.TargetRequestsPerSecond / obs; r > worstRatio {
+			worstRatio = r
+		}
+	}
+	if sloCtx.TargetGenerationTokensPerSecond != nil && *sloCtx.TargetGenerationTokensPerSecond > 0 {
+		hasTarget = true
+		if gw.GoodputGenerationTokensPerSecondCILow < *sloCtx.TargetGenerationTokensPerSecond {
+			metAll = false
+		}
+		obs := max(1e-6, gw.GoodputGenerationTokensPerSecond)
+		if r := *sloCtx.TargetGenerationTokensPerSecond / obs; r > worstRatio {
+			worstRatio = r
+		}
+	}
+	if sloCtx.TTFTTargetMilliseconds != nil && *sloCtx.TTFTTargetMilliseconds > 0 {
+		hasTarget = true
+		if gw.TTFTMillisecondsCIHigh > *sloCtx.TTFTTargetMilliseconds {
+			metAll = false
+		}
+	}
+	if sloCtx.ITLTargetMilliseconds != nil && *sloCtx.ITLTargetMilliseconds > 0 {
+		hasTarget = true
+		if gw.ITLMillisecondsCIHigh > *sloCtx.ITLTargetMilliseconds {
+			metAll = false
+		}
+	}
+	if sloCtx.MaxErrorRate != nil && *sloCtx.MaxErrorRate >= 0 {
+		hasTarget = true
+		if gw.ErrorCIHigh > *sloCtx.MaxErrorRate {
+			metAll = false
+		}
+	}
+	if !hasTarget {
+		return false, false, 1.0
+	}
+	return true, metAll, worstRatio
+}
+
+func sloContractChangedIgnoringRoleReplicas(
+	curSLO *modelforger.ForgeSLOContext,
+	topo *modelforger.ForgeTopologyContext,
+	prevSLOFingerprint string,
+) bool {
+	if curSLO == nil || prevSLOFingerprint == "" || curSLO.SLOFingerprint == prevSLOFingerprint {
+		return false
+	}
+	if topo == nil || curSLO.Scope != string(workercore.ModelDeploymentForgerSLOScopeRole) {
+		return true
+	}
+	// When scope is Role, horizontal autoscaling of mdRole.Replicas does not alter per-replica
+	// kernel shapes or per-role SLO targets; check whether prevSLOFingerprint matches the exact
+	// same SLO + parallelism under another replica count in [1, 128].
+	probeTopo := *topo
+	for rep := int32(1); rep <= 128; rep++ {
+		if rep == topo.Replicas {
+			continue
+		}
+		probeTopo.Replicas = rep
+		if fp, err := modelforger.ComputeStableSLOFingerprint(curSLO, &probeTopo); err == nil && fp == prevSLOFingerprint {
+			return false
+		}
+	}
+	return true
+}
+
+func kernelAmdahlGapUnreachable(
+	snap *modelforger.ForgeTrafficSnapshot, requiredFactor float64,
+) (bool, string) {
+	if snap == nil || !snap.IsSaturated || requiredFactor <= 1.0 {
+		return false, ""
+	}
+	var sHigh float64
+	hasBound := false
+	if snap.NonOverlappedShareInterval.Tuple != nil {
+		sHigh = snap.NonOverlappedShareInterval.Tuple[1]
+		hasBound = true
+	} else if len(snap.NonOverlappedShareInterval.ByKey) > 0 {
+		for _, iv := range snap.NonOverlappedShareInterval.ByKey {
+			sHigh += max(0.0, iv[1])
+		}
+		sHigh = min(1.0, sHigh)
+		hasBound = true
+	}
+	if !hasBound || sHigh >= 1.0 {
+		return false, ""
+	}
+	maxSpeedup := 1.0 / max(1e-6, 1.0-sHigh)
+	if maxSpeedup+1e-9 < requiredFactor {
+		return true, fmt.Sprintf(
+			"certified non-overlapped kernel share upper bound %.3f caps maximum achievable speedup at %.3fx, below required %.3fx to close SLO gap",
+			sHigh, maxSpeedup, requiredFactor,
+		)
+	}
+	return false, ""
+}
+
+func forgerDecimalQuantity(value float64) *resource.Quantity {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil
+	}
+	rounded := math.Round(value*1e6) / 1e6
+	if qty, err := resource.ParseQuantity(strconv.FormatFloat(rounded, 'f', -1, 64)); err == nil {
+		return &qty
+	}
+	return quantityPointerFloat(value)
+}
+
+func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	manifestDigest string,
+	now time.Time,
+) {
+	if rs == nil {
+		return
+	}
+	topo, topoDigest := buildForgeTopologyContext(md, mdRole)
+	var gw *runtimecontrol.GoodputWindowResponse
+	if leader, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); err == nil && leader != nil {
+		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
+		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
+		if gwErr != nil {
+			ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
+		} else {
+			gw = readGW
+		}
+	}
+	sloCtx := resolveForgeSLOContext(ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, gw)
+
+	if rs.SLOState == nil && sloCtx == nil && gw == nil && mdf.Spec.Rollout.SLOGate == nil {
+		return
+	}
+
+	prevDigest := ""
+	prevTopo := ""
+	reopenAttempts := int32(0)
+	var lastReopen *meta.Time
+	if rs.SLOState != nil {
+		reopenAttempts = rs.SLOState.ReopenAttempts
+		lastReopen = rs.SLOState.LastReopenTime
+		if rs.SLOState.PromotedGoodputBaseline != nil {
+			prevDigest = rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest
+			prevTopo = rs.SLOState.PromotedGoodputBaseline.PromotedTopologyDigest
+		}
+	}
+	if (manifestDigest != "" && manifestDigest != prevDigest) || (topoDigest != "" && topoDigest != prevTopo) {
+		reopenAttempts = 0
+		lastReopen = nil
+	}
+
+	var sloFP string
+	if sloCtx != nil {
+		sloFP = sloCtx.SLOFingerprint
+	} else if rs.SLOState != nil {
+		sloFP = rs.SLOState.SLOFingerprint
+	}
+
+	obsQuantile := defaultForgerSLOLatencyQuantile
+	if gw != nil && gw.LatencyQuantile > 0 && gw.LatencyQuantile <= 1 {
+		obsQuantile = gw.LatencyQuantile
+	} else if sloCtx != nil && sloCtx.LatencyQuantile != nil && *sloCtx.LatencyQuantile > 0 && *sloCtx.LatencyQuantile <= 1 {
+		obsQuantile = *sloCtx.LatencyQuantile
+	}
+
+	nowMeta := meta.NewTime(now)
+	baseline := &workercore.ModelDeploymentForgerGoodputBaseline{
+		ObservedAt:             &nowMeta,
+		PromotedManifestDigest: manifestDigest,
+		PromotedTopologyDigest: topoDigest,
+		DeficitWindows:         0,
+		LatencyQuantile:        priors.FormatLatencyQuantile(obsQuantile),
+	}
+	if gw != nil {
+		baseline.GoodputRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond)
+		baseline.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
+		if gw.TTFTMilliseconds > 0 {
+			baseline.TTFTMilliseconds = forgerDecimalQuantity(gw.TTFTMilliseconds)
+		}
+		if gw.ITLMilliseconds > 0 {
+			baseline.ITLMilliseconds = forgerDecimalQuantity(gw.ITLMilliseconds)
+		}
+		baseline.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
+		baseline.SampleCount = gw.TotalCompleted
+		if hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloCtx, gw); hasTarget && met {
+			baseline.ServingSLOMet = true
+		}
+	}
+
+	rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
+		SLOFingerprint:          sloFP,
+		PromotedGoodputBaseline: baseline,
+		ReopenAttempts:          reopenAttempts,
+		LastReopenTime:          lastReopen,
+	}
+}
+
+func (r *ModelDeploymentForgerReconciler) syncTargetForgerWindow(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	now time.Time,
+) error {
+	if mdf == nil || md == nil {
+		return nil
+	}
+	var desired *workercore.ModelDeploymentForgerWindow
+	if !mdf.Spec.Suspend && effectiveForgerMode(mdf) == workercore.ModelDeploymentForgerModeActive {
+		term := forgerTerm(mdf)
+		if term < modelDeploymentForgerInitialTerm {
+			term = modelDeploymentForgerInitialTerm
+		}
+		failTTL := time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second
+		for i := range mdf.Status.Roles {
+			rs := &mdf.Status.Roles[i]
+			switch rs.Phase {
+			case workercore.ModelDeploymentForgerRolePhaseProbing:
+				probeTTL := min(failTTL, defaultForgerProbingWindowTTL)
+				desired = &workercore.ModelDeploymentForgerWindow{
+					Role:      rs.Name,
+					Phase:     string(workercore.ModelDeploymentForgerRolePhaseProbing),
+					OwnerUID:  string(mdf.UID),
+					Term:      term,
+					StartedAt: meta.NewTime(now),
+					ExpiresAt: meta.NewTime(now.Add(probeTTL)),
+				}
+			case workercore.ModelDeploymentForgerRolePhasePromoting:
+				desired = &workercore.ModelDeploymentForgerWindow{
+					Role:      rs.Name,
+					Phase:     string(workercore.ModelDeploymentForgerRolePhasePromoting),
+					OwnerUID:  string(mdf.UID),
+					Term:      term,
+					StartedAt: meta.NewTime(now),
+					ExpiresAt: meta.NewTime(now.Add(failTTL)),
+				}
+			}
+			if desired != nil {
+				break
+			}
+		}
+	}
+
+	existing, hasExisting := readForgerWindow(md)
+	rawExisting := md.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey]
+
+	if desired == nil {
+		shouldDelete := false
+		if rawExisting != "" {
+			if !hasExisting || !now.Before(existing.ExpiresAt.Time) || existing.OwnerUID == string(mdf.UID) {
+				shouldDelete = true
+			}
+		}
+		if !shouldDelete {
+			return nil
+		}
+		fresh := new(workercore.ModelDeployment)
+		if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(md), fresh); err != nil {
+			return ctrlcli.IgnoreNotFound(err)
+		}
+		curWin, curOK := readForgerWindow(fresh)
+		if fresh.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey] == "" {
+			return nil
+		}
+		if curOK && now.Before(curWin.ExpiresAt.Time) && curWin.OwnerUID != string(mdf.UID) {
+			return nil
+		}
+		delete(fresh.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
+		if err := r.Client.Update(ctx, fresh); err != nil {
+			return err
+		}
+		*md = *fresh
+		return nil
+	}
+
+	if hasExisting && existing.OwnerUID == desired.OwnerUID &&
+		existing.Role == desired.Role && existing.Phase == desired.Phase && existing.Term == desired.Term {
+		remaining := existing.ExpiresAt.Sub(now)
+		totalTTL := desired.ExpiresAt.Sub(now)
+		if remaining > totalTTL/2 {
+			return nil
+		}
+		desired.StartedAt = existing.StartedAt
+	}
+
+	fresh := new(workercore.ModelDeployment)
+	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(md), fresh); err != nil {
+		return err
+	}
+	if curBind, hasBind, bindErr := readForgerBinding(fresh); bindErr == nil &&
+		hasBind && curBind.ForgerUID != string(mdf.UID) {
+		return nil
+	}
+	if curWin, curOK := readForgerWindow(fresh); curOK &&
+		curWin.OwnerUID != "" && curWin.OwnerUID != string(mdf.UID) && now.Before(curWin.ExpiresAt.Time) {
+		return nil
+	}
+	encoded, err := json.Marshal(desired)
+	if err != nil {
+		return err
+	}
+	if fresh.Annotations == nil {
+		fresh.Annotations = make(map[string]string)
+	}
+	fresh.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey] = string(encoded)
+	if err := r.Client.Update(ctx, fresh); err != nil {
+		return err
+	}
+	*md = *fresh
+	return nil
+}
+
+func (r *ModelDeploymentForgerReconciler) revertInconclusivePromotion(
+	ctx context.Context,
+	before, mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleName string,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	mka *workercore.ModelKernelArtifact,
+	reason, message string,
+	now time.Time,
+) (ctrl.Result, error) {
+	artifactName := rs.ActiveKernelArtifact
+	var manifestDigest string
+	startedAt := now
+	if tracked, ok := r.loadPromotion(mdf.UID, roleName); ok && !tracked.StartedAt.IsZero() {
+		startedAt = tracked.StartedAt
+	}
+	if mka != nil {
+		artifactName = mka.Name
+		if mka.Status.Resolved != nil {
+			manifestDigest = mka.Status.Resolved.ManifestDigest
+		} else if mka.Spec.Source.NodeStore != nil {
+			manifestDigest = mka.Spec.Source.NodeStore.ManifestDigest
+		}
+	}
+	if reason == "" {
+		reason = "CanarySLOInconclusive"
+	}
+
+	revertTarget := strings.TrimSpace(rs.PreviousKernelArtifact)
+	if err := r.commitRoleKernelArtifact(ctx, mdf, md, roleName, revertTarget, now); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.forgetPromotion(mdf.UID, roleName)
+
+	gen := rs.ActiveGeneration
+	if gen < 1 {
+		if parsed, ok := parseForgerArtifactGeneration(mdf.Name, roleName, artifactName); ok {
+			gen = parsed
+		} else {
+			gen = 1
+		}
+	}
+	startMeta := meta.NewTime(startedAt)
+	finMeta := meta.NewTime(now)
+	appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+		Generation:     gen,
+		ArtifactName:   artifactName,
+		ManifestDigest: manifestDigest,
+		Outcome:        workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
+		Reason:         reason,
+		Message:        r.generationMessage(mdf, roleName, gen, message),
+		StartedAt:      &startMeta,
+		FinishedAt:     &finMeta,
+	})
+
+	rs.ActiveKernelArtifact = revertTarget
+	rs.PreviousKernelArtifact = ""
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
+
+	if r.Recorder != nil {
+		r.Recorder.Eventf(mdf, core.EventTypeWarning, reason,
+			"reverted inconclusive canary rollout on role %s from %q to %q without quarantining artifact: %s",
+			roleName, artifactName, revertTarget, message)
+	}
+
+	mdf.Status.ObservedGeneration = mdf.Generation
+	r.updateSummaryReadyCondition(mdf, now)
+	if err := r.updateStatus(ctx, before, mdf); err != nil {
+		return ctrl.Result{}, err
+	}
+	*before = *mdf.DeepCopy()
+	_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleName)
+	return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
+}
+
+func bottleneckIsUnhookedForActiveServing(
+	b runtimecontrol.ProbeBottleneck,
+	parsed modelkernelkey.LocalKernelKey,
+	capabilities map[string]string,
+) bool {
+	if parsed.OpFamily == "custom_elementwise_fusion" || b.OpFamily == "custom_elementwise_fusion" {
+		return true
+	}
+	if status, ok := capabilities[parsed.OpFamily]; ok && status == "no-production-hook" {
+		return true
+	}
+	if b.OpFamily != "" {
+		if status, ok := capabilities[b.OpFamily]; ok && status == "no-production-hook" {
+			return true
+		}
+	}
+	return false
+}
+
+func probeOpHookStatusMap(payload *runtimecontrol.ProbePayload) map[string]string {
+	if payload == nil || payload.Capabilities == nil || len(payload.Capabilities.OpHooks) == 0 {
+		return nil
+	}
+	return maps.Clone(payload.Capabilities.OpHooks)
+}

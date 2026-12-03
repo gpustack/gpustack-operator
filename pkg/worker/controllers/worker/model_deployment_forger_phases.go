@@ -477,6 +477,10 @@ func (r *ModelDeploymentForgerReconciler) reconcileTargetRoles(
 		combined = earliestResult(combined, res)
 	}
 
+	if err := r.syncTargetForgerWindow(ctx, mdf, md, now); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if block.Blocked {
 		r.setCondition(
 			mdf,
@@ -621,7 +625,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	block *forgerBlockState,
 	now time.Time,
 ) (ctrl.Result, error) {
-	if r.forgerRunnerMisconfiguredHold(mdf, now) {
+	if r.forgerRunnerMisconfiguredHold(ctx, mdf, now) {
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
 	if err := r.sweepOrphanRoleSandboxes(ctx, mdf, roleSpec.Name, rs); err != nil {
@@ -631,8 +635,17 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	sloChanged := false
+	if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
+		topo, _ := buildForgeTopologyContext(md, mdRole)
+		if curSLO := resolveForgeSLOContext(
+			ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, nil,
+		); sloContractChangedIgnoringRoleReplicas(curSLO, topo, rs.SLOState.SLOFingerprint) {
+			sloChanged = true
+		}
+	}
 	cooldown := effectiveProbeCooldown(mdf)
-	if !sourceLost {
+	if !sourceLost && !sloChanged {
 		if last := lastPassTimestamp(rs); !last.IsZero() {
 			if elapsed := now.Sub(last); elapsed < cooldown {
 				return ctrl.Result{RequeueAfter: cooldown - elapsed}, nil
@@ -734,7 +747,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseProbing
 
 	if startResp != nil && startResp.State == runtimecontrol.ProbeStateCompleted && startResp.Payload != nil {
-		return r.finishCompletedProbe(ctx, before, mdf, md, roleSpec, mdRole, rs, leaderPod.Spec.NodeName, startResp, now, now)
+		return r.finishCompletedProbe(ctx, before, mdf, md, roleSpec, mdRole, rs, block, leaderPod.Spec.NodeName, startResp, now, now)
 	}
 	return ctrl.Result{RequeueAfter: forgerDefaultPollInterval}, nil
 }
@@ -830,7 +843,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileProbingRole(
 			r.recordFailedGeneration(mdf, rs, "EmptyProbePayload", "completed probe returned nil payload", startedAt, now)
 			return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 		}
-		return r.finishCompletedProbe(ctx, before, mdf, md, roleSpec, mdRole, rs, targetPod.Spec.NodeName, probeResp, startedAt, now)
+		return r.finishCompletedProbe(ctx, before, mdf, md, roleSpec, mdRole, rs, block, targetPod.Spec.NodeName, probeResp, startedAt, now)
 
 	case runtimecontrol.ProbeStateFailed, runtimecontrol.ProbeStateAborted:
 		recordForgerProbeMetric(engineLabel, forgerProbeResultError, 0)
@@ -856,6 +869,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
 	mdRole *workercore.ModelDeploymentRole,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
+	block *forgerBlockState,
 	probedNodeName string,
 	probeResp *runtimecontrol.ProbeResponse,
 	startedAt, now time.Time,
@@ -873,11 +887,129 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
 
+	runnerFP := r.forgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
 	coveredKeys, quarantinedKeys, err := r.collectCoveredAndQuarantinedKeys(
-		ctx, mdf, roleSpec.Name, forgerRunnerFingerprint(mdf), mdRole, rs,
+		ctx, mdf, roleSpec.Name, runnerFP, mdRole, rs,
 	)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	topo, _ := buildForgeTopologyContext(md, mdRole)
+	var gw *runtimecontrol.GoodputWindowResponse
+	gwReadFailed := false
+	if leaderPod, lErr := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); lErr == nil && leaderPod != nil {
+		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
+		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
+		if gwErr != nil {
+			gwReadFailed = true
+			ctrl.LoggerFrom(ctx).V(1).Info("goodput window read failed after completed probe", "pod", leaderPod.Name, "err", gwErr)
+		} else {
+			gw = readGW
+		}
+	} else if lErr != nil {
+		gwReadFailed = true
+	}
+	sloCtx := resolveForgeSLOContext(ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, gw)
+	trafficSnap := buildForgeTrafficSnapshot(mdRole, probeResp.Payload, gw)
+
+	hasTarget, sloMet, deficitRatio := goodputWindowMeetsExplicitSLO(sloCtx, gw)
+	if hasTarget {
+		if rs.SLOState == nil {
+			rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+		}
+		if rs.SLOState.PromotedGoodputBaseline == nil {
+			rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{}
+		}
+		if sloMet {
+			rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
+			rs.SLOState.PromotedGoodputBaseline.ServingSLOMet = true
+		} else {
+			rs.SLOState.PromotedGoodputBaseline.DeficitWindows++
+			rs.SLOState.PromotedGoodputBaseline.ServingSLOMet = false
+		}
+	}
+
+	mode := effectiveForgerMode(mdf)
+	cooldown := effectiveProbeCooldown(mdf)
+
+	if mode != workercore.ModelDeploymentForgerModeObserveOnly {
+		sloChanged := false
+		if sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
+			sloCtx.SLOFingerprint != rs.SLOState.SLOFingerprint {
+			if sloContractChangedIgnoringRoleReplicas(sloCtx, topo, rs.SLOState.SLOFingerprint) {
+				sloChanged = true
+			} else if !gwReadFailed {
+				rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+			}
+		}
+		sustainedDeficit := rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
+			rs.SLOState.PromotedGoodputBaseline.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
+
+		if len(coveredKeys) > 0 && (sloChanged || sustainedDeficit) {
+			if rs.SLOState == nil {
+				rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+			}
+			if rs.SLOState.LastReopenTime != nil &&
+				now.Sub(rs.SLOState.LastReopenTime.Time) >= effectiveReopenWindowDuration(mdf) {
+				rs.SLOState.ReopenAttempts = 0
+			}
+			if hasTarget && !sloMet {
+				if unreachable, why := kernelAmdahlGapUnreachable(trafficSnap, deficitRatio); unreachable {
+					if sloCtx != nil {
+						rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+					}
+					if rs.ActiveGeneration < 1 {
+						if nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs); genErr == nil {
+							rs.ActiveGeneration = nextGen
+						}
+					}
+					r.recordSkippedGeneration(
+						mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, why, startedAt, now,
+					)
+					return ctrl.Result{RequeueAfter: cooldown}, nil
+				}
+			}
+			maxReopen := effectiveMaxReopenAttempts(mdf)
+			if rs.SLOState.ReopenAttempts >= maxReopen {
+				if sloCtx != nil {
+					rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+				}
+				if rs.ActiveGeneration < 1 {
+					if nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs); genErr == nil {
+						rs.ActiveGeneration = nextGen
+					}
+				}
+				r.recordSkippedGeneration(
+					mdf,
+					rs,
+					workercore.ModelDeploymentForgerReasonReopenBudgetExhausted,
+					fmt.Sprintf("covered-key reopen attempts %d reached maxReopenAttempts %d within reopenWindowSeconds",
+						rs.SLOState.ReopenAttempts, maxReopen),
+					startedAt,
+					now,
+				)
+				return ctrl.Result{RequeueAfter: cooldown}, nil
+			}
+			coveredKeys = map[string]struct{}{}
+			nowMeta := meta.NewTime(now)
+			rs.SLOState.ReopenAttempts++
+			rs.SLOState.LastReopenTime = &nowMeta
+			if rs.SLOState.PromotedGoodputBaseline != nil {
+				rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
+			}
+			if sloCtx != nil {
+				rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+			}
+		} else if sloCtx != nil && !gwReadFailed {
+			if rs.SLOState == nil {
+				rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
+					SLOFingerprint: sloCtx.SLOFingerprint,
+				}
+			} else if rs.SLOState.SLOFingerprint == "" {
+				rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+			}
+		}
 	}
 
 	targetCompat := modelkernelkey.CompatibilityTarget{
@@ -897,25 +1029,33 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	maxKernels := effectiveMaxKernelsPerGeneration(roleSpec)
 	observedNow := meta.NewTime(now)
+	hookCapabilities := probeOpHookStatusMap(probeResp.Payload)
+	probeCaps := modelkernelkey.OpCapabilities{
+		Manufacturer: hw.Manufacturer,
+		Arch:         hw.Arch,
+		OpHooks:      hookCapabilities,
+		FP8BlockScaledGEMM: mode != workercore.ModelDeploymentForgerModeActive &&
+			modelkernelkey.SupportsFP8BlockScaledGEMMArch(hw.Manufacturer, hw.Arch),
+	}
 	var observed []workercore.ModelDeploymentForgerBottleneck
 	var selectedKeys []string
 	baselineLatencies := map[string]float64{}
 	seenObserved := map[string]struct{}{}
 
 	for _, b := range sortedBottlenecks {
-		parsed, parseErr := modelkernelkey.Parse(b.LocalKernelKey)
+		parsed, parseErr := modelkernelkey.ParseWithCapabilities(b.LocalKernelKey, probeCaps)
 		if parseErr != nil {
 			continue
 		}
-		if excluded, _ := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+		if excluded, _ := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, probeCaps); excluded {
 			continue
 		}
 		if b.OpFamily != "" {
-			if excluded, _ := modelkernelkey.IsExcluded(b.OpFamily); excluded {
+			if excluded, _ := modelkernelkey.IsExcludedWithCapabilities(b.OpFamily, probeCaps); excluded {
 				continue
 			}
 		}
-		if matchErr := modelkernelkey.MatchCompatibility(parsed, targetCompat); matchErr != nil {
+		if matchErr := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, targetCompat, probeCaps); matchErr != nil {
 			continue
 		}
 		if _, dup := seenObserved[b.LocalKernelKey]; dup {
@@ -936,6 +1076,10 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			})
 		}
 
+		if mode == workercore.ModelDeploymentForgerModeActive &&
+			bottleneckIsUnhookedForActiveServing(b, parsed, hookCapabilities) {
+			continue
+		}
 		if _, covered := coveredKeys[b.LocalKernelKey]; covered {
 			continue
 		}
@@ -961,9 +1105,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			len(observed), roleSpec.Name, len(selectedKeys))
 	}
 
-	mode := effectiveForgerMode(mdf)
-	cooldown := effectiveProbeCooldown(mdf)
-
 	if mode == workercore.ModelDeploymentForgerModeObserveOnly {
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		return ctrl.Result{RequeueAfter: cooldown}, nil
@@ -975,6 +1116,15 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			return ctrl.Result{}, genErr
 		}
 		rs.ActiveGeneration = nextGen
+	}
+
+	if hasTarget && !sloMet {
+		if unreachable, why := kernelAmdahlGapUnreachable(trafficSnap, deficitRatio); unreachable {
+			r.recordSkippedGeneration(
+				mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, why, startedAt, now,
+			)
+			return ctrl.Result{RequeueAfter: cooldown}, nil
+		}
 	}
 
 	if len(selectedKeys) == 0 {
@@ -997,7 +1147,11 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		return ctrl.Result{RequeueAfter: cooldown}, nil
 	}
 
-	return r.launchForgeSandbox(ctx, before, mdf, md, roleSpec, mdRole, rs, hw, normVer, selectedKeys, baselineLatencies, probeResp.Payload, now)
+	return r.launchForgeSandbox(
+		ctx, before, mdf, md, roleSpec, mdRole, rs, block,
+		hw, normVer, selectedKeys, baselineLatencies, probeResp.Payload,
+		topo, sloCtx, trafficSnap, now,
+	)
 }
 
 func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
@@ -1007,16 +1161,20 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
 	mdRole *workercore.ModelDeploymentRole,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
+	block *forgerBlockState,
 	hw modelkernelkey.NodeHardware,
 	normEngineVersion string,
 	selectedKeys []string,
 	baselineLatencies map[string]float64,
 	payload *runtimecontrol.ProbePayload,
+	topo *modelforger.ForgeTopologyContext,
+	sloCtx *modelforger.ForgeSLOContext,
+	trafficSnap *modelforger.ForgeTrafficSnapshot,
 	now time.Time,
 ) (ctrl.Result, error) {
 	// Every sandbox launch path converges here, so a misconfigured runner pauses even a
 	// role whose probe completed while the pause landed.
-	if r.forgerRunnerMisconfiguredHold(mdf, now) {
+	if r.forgerRunnerMisconfiguredHold(ctx, mdf, now) {
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
@@ -1025,6 +1183,19 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		return ctrl.Result{}, err
 	}
 	if accType == nil || strings.TrimSpace(accType.Status.Entrance) == "" {
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+
+	kpRes, kpErr := r.resolveForgerKnowledgePacks(ctx, mdf, mdRole, hw)
+	if kpErr != nil {
+		r.recordFailedGeneration(mdf, rs, "InvalidKnowledgePack", kpErr.Error(), now, now)
+		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
+	}
+	if kpRes.HoldReason != "" {
+		if block != nil {
+			block.record(kpRes.HoldReason, kpRes.HoldMessage)
+		}
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
 
@@ -1062,23 +1233,39 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		return ctrl.Result{}, err
 	}
 
+	engineImg := strings.TrimSpace(mdRole.Image)
+	if engineImg == "" {
+		engineImg = strings.TrimSpace(md.Spec.Engine.Image)
+	}
+	var engineImgDigest string
+	if engineImg != "" {
+		engineImgDigest = extractImageDigest(engineImg)
+	}
+	prevStateAtt := r.readPreviousStateAttestationForLaunch(ctx, mdf, md, rs, hw, normEngineVersion)
+
 	cm, items, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
 		Forger:     mdf,
 		Name:       cmName,
 		RoleName:   roleSpec.Name,
 		Generation: rs.ActiveGeneration,
 		Request: modelforger.ForgeRequest{
-			SchemaVersion:           modelforger.ForgeRequestSchemaVersion,
-			Engine:                  md.Spec.Engine.Name,
-			EngineVersion:           normEngineVersion,
-			Manufacturer:            hw.Manufacturer,
-			Architecture:            hw.Arch,
-			TargetKernelKeys:        forgeKeys,
-			BaselineLatenciesUs:     baselineLatencies,
-			PerKernelTimeoutSeconds: perKernelTimeoutSeconds,
-			MinSpeedupRatio:         thresholds.MinSpeedupRatio,
-			Atol:                    thresholds.Atol,
-			Rtol:                    thresholds.Rtol,
+			SchemaVersion:            modelforger.ForgeRequestSchemaVersion,
+			Engine:                   md.Spec.Engine.Name,
+			EngineVersion:            normEngineVersion,
+			Manufacturer:             hw.Manufacturer,
+			Architecture:             hw.Arch,
+			TargetKernelKeys:         forgeKeys,
+			BaselineLatenciesUs:      baselineLatencies,
+			PerKernelTimeoutSeconds:  perKernelTimeoutSeconds,
+			MinSpeedupRatio:          thresholds.MinSpeedupRatio,
+			Atol:                     thresholds.Atol,
+			Rtol:                     thresholds.Rtol,
+			EngineImage:              engineImg,
+			EngineImageDigest:        engineImgDigest,
+			Topology:                 topo,
+			SLO:                      sloCtx,
+			TrafficSnapshot:          trafficSnap,
+			PreviousStateAttestation: prevStateAtt,
 		},
 		Definitions: defs,
 		Workloads:   workloads,
@@ -1092,11 +1279,6 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		return ctrl.Result{}, err
 	}
 
-	engineImg := strings.TrimSpace(mdRole.Image)
-	if engineImg == "" {
-		engineImg = strings.TrimSpace(md.Spec.Engine.Image)
-	}
-
 	pod, err := modelforger.BuildSandboxPod(modelforger.SandboxPodSpec{
 		Forger:              mdf,
 		Name:                podName,
@@ -1108,9 +1290,11 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		AcceleratorType:     acceleratorTypeAsInstanceType(accType),
 		Manufacturer:        hw.Manufacturer,
 		Hardware:            hw,
+		ExtraNodeSelector:   kpRes.ExtraNodeSelector,
 		OperatorImage:       operatorImg,
 		EngineImage:         engineImg,
 		SandboxSpec:         mdf.Spec.Sandbox,
+		KnowledgePackMounts: kpRes.Mounts,
 		Thresholds:          &thresholds,
 		ImagePullSecrets:    mdRole.ImagePullSecrets,
 	})
@@ -1608,7 +1792,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 			r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
 			r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured, meta.ConditionTrue,
 				workercore.ModelDeploymentForgerReasonRunnerMisconfigured,
-				forgerRunnerMisconfiguredMessage(forgerRunnerFingerprint(mdf), exitCode, trimmed), now)
+				forgerRunnerMisconfiguredMessage(r.forgerRunnerFingerprintWithKnowledgePacks(ctx, mdf), exitCode, trimmed), now)
 		default:
 			r.recordFailedGeneration(mdf, rs, "RunnerFailed", msg, startedAt, now)
 		}
@@ -2050,11 +2234,20 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	if publishedSeed == "" {
 		publishedSeed = seedNode
 	}
+	var stateAnnotations map[string]string
+	if attJSON := buildStateAttestationAnnotation(
+		ctx, r, mdf, md, mdRole, pod, sb, resp.ManifestDigest,
+	); attJSON != "" {
+		stateAnnotations = map[string]string{
+			workercore.ModelDeploymentForgerStateAttestationAnnotationKey: attJSON,
+		}
+	}
 	artifact := &workercore.ModelDeploymentForgerStateArtifact{
 		ObjectMeta: meta.ObjectMeta{
 			Namespace:       mdf.Namespace,
 			Name:            name,
 			Labels:          forgerArtifactLabels(mdf.Name, roleSpec.Name, gen),
+			Annotations:     stateAnnotations,
 			OwnerReferences: []meta.OwnerReference{forgerControllerOwnerReference(mdf)},
 		},
 		Spec: workercore.ModelDeploymentForgerStateArtifactSpec{
@@ -2299,15 +2492,22 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			publishedSeed = seedNode
 		}
 
+		verifiedExecMode := resolveSandboxVerifiedExecutionMode(mdf, pod, sb)
+		mkaAnnotations := map[string]string{
+			forgerRunnerFingerprintAnnotationKey:     r.forgerRunnerFingerprintWithKnowledgePacks(ctx, mdf),
+			forgerTargetDeploymentAnnotationKey:      mdf.Spec.TargetRef.Name,
+			forgerVerifiedExecutionModeAnnotationKey: verifiedExecMode,
+		}
+		if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
+			mkaAnnotations[forgerSLOFingerprintAnnotationKey] = rs.SLOState.SLOFingerprint
+		}
+
 		mka = &workercore.ModelKernelArtifact{
 			ObjectMeta: meta.ObjectMeta{
-				Namespace: mdf.Namespace,
-				Name:      artifactName,
-				Labels:    forgerArtifactLabels(mdf.Name, roleSpec.Name, gen),
-				Annotations: map[string]string{
-					forgerRunnerFingerprintAnnotationKey: forgerRunnerFingerprint(mdf),
-					forgerTargetDeploymentAnnotationKey:  mdf.Spec.TargetRef.Name,
-				},
+				Namespace:   mdf.Namespace,
+				Name:        artifactName,
+				Labels:      forgerArtifactLabels(mdf.Name, roleSpec.Name, gen),
+				Annotations: mkaAnnotations,
 			},
 			Spec: workercore.ModelKernelArtifactSpec{
 				Source: workercore.ModelKernelArtifactSource{
@@ -2450,6 +2650,30 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 	if reason, msg, held := evaluateRoleRuntimeHold(md, roleSpec.Name); held {
 		block.record(reason, msg)
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+
+	verifiedMode := strings.TrimSpace(mka.Annotations[forgerVerifiedExecutionModeAnnotationKey])
+	if verifiedMode == "" {
+		verifiedMode = deriveForgerSpecVerifiedExecutionMode(mdf)
+	}
+	if !isVerifiedExecutionModeEligibleForActivePromotion(verifiedMode) {
+		msg := fmt.Sprintf(
+			"Active promotion refused for ModelKernelArtifact %q: sandbox verifiedExecutionMode is %q "+
+				"(DevOnly or Unverified runners cannot promote regardless of runner output claims)",
+			mka.Name, verifiedMode,
+		)
+		block.record(workercore.ModelDeploymentForgerReasonUnverifiedRunnerPromotionBlocked, msg)
+		startTime := mka.CreationTimestamp.Time
+		if startTime.IsZero() {
+			startTime = now
+		}
+		r.recordFailedGenerationWithArtifact(
+			mdf, rs, mka.Name, manifestDigest,
+			workercore.ModelDeploymentForgerReasonUnverifiedRunnerPromotionBlocked,
+			msg, startTime, now,
+		)
+		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
+		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
 
 	prevRef := ""
@@ -2644,6 +2868,32 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 
 	promotedAt := r.resolvePromotionTracking(mdf, md, roleSpec.Name, mka, now)
 
+	if slot, slotHeld := modelDeploymentReplacementSlotsOf(md).slotFor(roleSpec.Name); slotHeld &&
+		slot.CanaryHold != nil && slot.CanaryHold.ArtifactName == mka.Name {
+		switch slot.CanaryHold.Verdict {
+		case modelDeploymentCanaryVerdictFail:
+			failReason := strings.TrimSpace(slot.CanaryHold.Reason)
+			if failReason == "" {
+				failReason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+			}
+			failMsg := strings.TrimSpace(slot.CanaryHold.Message)
+			if failMsg == "" {
+				failMsg = fmt.Sprintf("canary replacement slot failed SLO gate (%s)", failReason)
+			}
+			return r.rollbackPromotion(ctx, before, mdf, md, roleSpec.Name, rs, mka, failReason, failMsg, now)
+		case modelDeploymentCanaryVerdictInconclusiveRevert:
+			incReason := strings.TrimSpace(slot.CanaryHold.Reason)
+			if incReason == "" {
+				incReason = "CanarySLOInconclusive"
+			}
+			incMsg := strings.TrimSpace(slot.CanaryHold.Message)
+			if incMsg == "" {
+				incMsg = "canary replacement slot reverted without quarantine after inconclusive windows"
+			}
+			return r.revertInconclusivePromotion(ctx, before, mdf, md, roleSpec.Name, rs, mka, incReason, incMsg, now)
+		}
+	}
+
 	converged, loadErrReason, loadErrMsg, checkErr := r.evaluateRoleRolloutConvergence(ctx, md, mdRole, mka)
 	if checkErr != nil {
 		return ctrl.Result{}, checkErr
@@ -2686,6 +2936,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		})
 		r.forgetPromotion(mdf.UID, roleSpec.Name)
 		recordForgerPromotionMetric(forgerPromotionOutcomePromoted)
+		r.updateRoleSLOStateOnPromotion(ctx, mdf, md, roleSpec, mdRole, rs, manifestDigest, now)
 
 		if r.Recorder != nil {
 			r.Recorder.Eventf(mdf, core.EventTypeNormal, "GenerationPromoted",
@@ -3527,7 +3778,7 @@ func forgerParseRunnerMisconfiguredFingerprint(message string) (string, bool) {
 // message that does not parse also releases, so a stale condition cannot pin the
 // forger forever.
 func (r *ModelDeploymentForgerReconciler) forgerRunnerMisconfiguredHold(
-	mdf *workercore.ModelDeploymentForger, now time.Time,
+	ctx context.Context, mdf *workercore.ModelDeploymentForger, now time.Time,
 ) bool {
 	if mdf == nil {
 		return false
@@ -3538,8 +3789,11 @@ func (r *ModelDeploymentForgerReconciler) forgerRunnerMisconfiguredHold(
 			continue
 		}
 		recorded, ok := forgerParseRunnerMisconfiguredFingerprint(cond.Message)
-		if ok && recorded == forgerRunnerFingerprint(mdf) {
-			return true
+		if ok {
+			curFP, fpErr := r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
+			if fpErr != nil || recorded == curFP {
+				return true
+			}
 		}
 		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured, meta.ConditionFalse,
 			workercore.ModelDeploymentForgerReasonRunnerReconfigured,

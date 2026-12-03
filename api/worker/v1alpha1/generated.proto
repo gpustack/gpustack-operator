@@ -3724,6 +3724,123 @@ message ModelDeploymentForgerGenerationStatus {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time finishedAt = 8;
 }
 
+// ModelDeploymentForgerGoodputBaseline summarizes the sanitized Goodput and latency baseline
+// recorded at promotion convergence for one role.
+message ModelDeploymentForgerGoodputBaseline {
+  // GoodputRequestsPerSecond is the observed per-replica Goodput request rate in requests per
+  // second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity goodputRequestsPerSecond = 1;
+
+  // GoodputGenerationTokensPerSecond is the observed per-replica eligible generation token rate in
+  // generation tokens per second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity goodputGenerationTokensPerSecond = 2;
+
+  // TTFTMilliseconds is the observed time to first token in milliseconds at LatencyQuantile.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity ttftMilliseconds = 3;
+
+  // ITLMilliseconds is the observed inter-token latency in milliseconds at LatencyQuantile.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity itlMilliseconds = 4;
+
+  // ErrorRate is the observed server error or timeout fraction.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity errorRate = 5;
+
+  // SampleCount is the number of completed requests observed in the baseline window.
+  //
+  // +optional
+  optional int64 sampleCount = 6;
+
+  // ServingSLOMet indicates whether an explicit service-level objective target was configured and
+  // jointly satisfied on promotion convergence.
+  //
+  // +optional
+  optional bool servingSLOMet = 7;
+
+  // ObservedAt records when the baseline window completed.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time observedAt = 8;
+
+  // PromotedManifestDigest records the manifest digest of the ModelKernelArtifact active when
+  // this baseline was established.
+  //
+  // +optional
+  optional string promotedManifestDigest = 9;
+
+  // PromotedTopologyDigest records the canonical role topology digest active when this baseline
+  // was established.
+  //
+  // +optional
+  optional string promotedTopologyDigest = 10;
+
+  // DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell
+  // below the configured target.
+  //
+  // +optional
+  optional int32 deficitWindows = 11;
+
+  // LatencyQuantile is the tail quantile at which TTFTMilliseconds and ITLMilliseconds were
+  // evaluated, formatted as a decimal string.
+  //
+  // +optional
+  // +k8s:validation:maxLength=64
+  optional string latencyQuantile = 12;
+}
+
+// ModelDeploymentForgerKnowledgePack declares one read-only external knowledge pack mounted into
+// initContainer: forge-runner at /var/run/gpustack/forge/kb/<name>.
+message ModelDeploymentForgerKnowledgePack {
+  // Name is the unique DNS-1123 label directory name under /var/run/gpustack/forge/kb/<name>.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=63
+  // +k8s:validation:pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+  optional string name = 1;
+
+  // Source selects where the read-only knowledge pack content comes from.
+  //
+  // +required
+  optional ModelDeploymentForgerKnowledgePackSource source = 2;
+}
+
+// ModelDeploymentForgerKnowledgePackArtifactRef names a hub-backed ModelArtifact in the same
+// namespace.
+message ModelDeploymentForgerKnowledgePackArtifactRef {
+  // Name is the name of the hub-backed ModelArtifact in this namespace.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=253
+  optional string name = 1;
+}
+
+// ModelDeploymentForgerKnowledgePackSource is a tagged union selecting either a same-namespace
+// hub-backed ModelArtifact or a digest-pinned OCI image volume. Exactly one member must be set.
+message ModelDeploymentForgerKnowledgePackSource {
+  // ArtifactRef references a same-namespace ModelArtifact backed by a resolved HuggingFace or
+  // ModelScope hub source and delivered read-only via model.csi.gpustack.ai.
+  //
+  // +optional
+  optional ModelDeploymentForgerKnowledgePackArtifactRef artifactRef = 1;
+
+  // Image references a digest-pinned OCI image ("registry/repository@sha256:<64 lowercase hex>")
+  // mounted read-only via a Kubernetes image volume on clusters running Kubernetes 1.35 or newer
+  // and containerd 2.1 or newer.
+  //
+  // +optional
+  optional ModelArtifactImageSource image = 2;
+}
+
 // ModelDeploymentForgerList holds a list of ModelDeploymentForger resources.
 //
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -3760,6 +3877,103 @@ message ModelDeploymentForgerProbeSpec {
   optional int32 minActiveRequests = 3;
 }
 
+// ModelDeploymentForgerRoleSLOSpec declares explicit service-level objective targets for one
+// targeted role.
+message ModelDeploymentForgerRoleSLOSpec {
+  // Scope selects whether throughput targets are expressed per role ("Role") or across the
+  // deployment ("Deployment").
+  //
+  // +optional
+  // +k8s:validation:enum=["Role","Deployment"]
+  // +k8s:validation:default="Role"
+  optional string scope = 1;
+
+  // WindowSeconds is the observation window duration in seconds over which Goodput and tail
+  // latency quantiles are evaluated (10 to 3600, default 60).
+  //
+  // +optional
+  // +k8s:validation:default=60
+  // +k8s:validation:minimum=10
+  // +k8s:validation:maximum=3600
+  optional int32 windowSeconds = 2;
+
+  // Metric names the primary objective metric evaluated over WindowSeconds (default "Goodput").
+  //
+  // +optional
+  // +k8s:validation:enum=["Goodput","GenerationTokensPerSecond","PromptTokensPerSecond","TotalTokensPerSecond","RequestsPerSecond"]
+  // +k8s:validation:default="Goodput"
+  optional string metric = 3;
+
+  // TargetRequestsPerSecond optionally sets the target request Goodput rate in requests per
+  // second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity targetRequestsPerSecond = 4;
+
+  // TargetGenerationTokensPerSecond optionally sets the target generation token Goodput rate in
+  // generation tokens per second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity targetGenerationTokensPerSecond = 5;
+
+  // TargetPromptTokensPerSecond optionally sets the target prompt token processing rate in prompt
+  // tokens per second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity targetPromptTokensPerSecond = 6;
+
+  // TTFTTargetMilliseconds optionally sets the maximum time to first token in milliseconds at
+  // LatencyQuantile.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity ttftTargetMilliseconds = 7;
+
+  // ITLTargetMilliseconds optionally sets the maximum inter-token latency in milliseconds at
+  // LatencyQuantile.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity itlTargetMilliseconds = 8;
+
+  // LatencyQuantile is the tail quantile in (0, 1] at which TTFT and ITL ceilings are evaluated
+  // (default "0.95" when omitted).
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity latencyQuantile = 9;
+
+  // MaxErrorRate optionally sets the maximum allowed server error or timeout fraction in [0, 1]
+  // (default "0.01" when omitted).
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity maxErrorRate = 10;
+}
+
+// ModelDeploymentForgerRoleSLOStatus records the active service-level objective fingerprint,
+// promoted Goodput baseline, and reopen budget usage for one role.
+message ModelDeploymentForgerRoleSLOStatus {
+  // SLOFingerprint is the SHA-256 digest over canonical normalized SLO target and declared
+  // topology fields, excluding volatile observed baseline rates or timestamps.
+  //
+  // +optional
+  optional string sloFingerprint = 1;
+
+  // PromotedGoodputBaseline records the Goodput and tail-latency baseline observed when the
+  // active kernel artifact converged.
+  //
+  // +optional
+  optional ModelDeploymentForgerGoodputBaseline promotedGoodputBaseline = 2;
+
+  // ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets
+  // to 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.
+  //
+  // +optional
+  optional int32 reopenAttempts = 3;
+
+  // LastReopenTime records when covered kernel keys were most recently reopened for this role.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time lastReopenTime = 4;
+}
+
 // ModelDeploymentForgerRoleSpec configures kernel forging thresholds for one target role.
 message ModelDeploymentForgerRoleSpec {
   // Name is the target role name in ModelDeployment.spec.roles (Server, Prefill, or Decode).
@@ -3786,6 +4000,12 @@ message ModelDeploymentForgerRoleSpec {
   // +k8s:validation:minLength=1
   // +k8s:validation:maxLength=32
   optional string minSpeedupRatio = 3;
+
+  // SLO optionally declares role-level service-level objective targets for kernel forging and
+  // canary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.
+  //
+  // +optional
+  optional ModelDeploymentForgerRoleSLOSpec slo = 4;
 }
 
 // ModelDeploymentForgerRoleStatus reports closed-loop state for one targeted role.
@@ -3847,6 +4067,12 @@ message ModelDeploymentForgerRoleStatus {
   //
   // +optional
   optional ModelDeploymentForgerStateRef forgeStateRef = 9;
+
+  // SLOState records the stable SLO fingerprint, promoted Goodput baseline, and covered-key
+  // reopen state for this role.
+  //
+  // +optional
+  optional ModelDeploymentForgerRoleSLOStatus sloState = 10;
 }
 
 // ModelDeploymentForgerRolloutSpec configures artifact retention and canary rollback timing.
@@ -3867,6 +4093,80 @@ message ModelDeploymentForgerRolloutSpec {
   // +k8s:validation:default=600
   // +k8s:validation:minimum=1
   optional int32 failureTimeoutSeconds = 2;
+
+  // SLOGate optionally configures replacement-slot canary Goodput and kernel dispatch-hit
+  // verification plus covered-key reopen budgets.
+  //
+  // +optional
+  optional ModelDeploymentForgerSLOGateSpec sloGate = 3;
+}
+
+// ModelDeploymentForgerSLOGateSpec configures canary Goodput non-regression gating, worker-rank
+// dispatch-hit verification, and covered-key reopen budgets.
+message ModelDeploymentForgerSLOGateSpec {
+  // Enabled turns replacement-slot canary Goodput and dispatch-hit gating on.
+  //
+  // +optional
+  optional bool enabled = 1;
+
+  // ObservationWindowSeconds is the canary Goodput observation window duration in seconds (10 to
+  // 3600, default 60).
+  //
+  // +optional
+  // +k8s:validation:default=60
+  // +k8s:validation:minimum=10
+  // +k8s:validation:maximum=3600
+  optional int32 observationWindowSeconds = 2;
+
+  // MinSamples is the minimum completed request count required inside one canary observation
+  // window before rendering a Pass or Fail verdict (default 30).
+  //
+  // +optional
+  // +k8s:validation:default=30
+  // +k8s:validation:minimum=1
+  // +k8s:validation:maximum=1000000
+  optional int32 minSamples = 3;
+
+  // MaxGoodputRegressionPercent is the maximum tolerated relative drop in Goodput lower
+  // confidence bound against the baseline window in [0, 100] (default "2").
+  //
+  // +optional
+  // +k8s:validation:default="2"
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity maxGoodputRegressionPercent = 4;
+
+  // RequireKernelDispatchHits requires positive forged execution deltas across eager, compiled,
+  // or CUDA/HIP graph-bound replays whenever applicable invocations occur (default true).
+  //
+  // +optional
+  // +k8s:validation:default=true
+  optional bool requireKernelDispatchHits = 5;
+
+  // MaxInconclusiveWindows caps consecutive non-comparable or low-sample observation windows
+  // before reverting the canary replacement slot without quarantining the artifact (default 3).
+  //
+  // +optional
+  // +k8s:validation:default=3
+  // +k8s:validation:minimum=1
+  // +k8s:validation:maximum=32
+  optional int32 maxInconclusiveWindows = 6;
+
+  // MaxReopenAttempts caps how many times covered kernel keys may be reopened due to sustained
+  // Goodput deficit within ReopenWindowSeconds (0 to 32, default 3).
+  //
+  // +optional
+  // +k8s:validation:default=3
+  // +k8s:validation:minimum=0
+  // +k8s:validation:maximum=32
+  optional int32 maxReopenAttempts = 7;
+
+  // ReopenWindowSeconds is the rolling window in seconds over which MaxReopenAttempts is counted
+  // (60 to 604800, default 86400).
+  //
+  // +optional
+  // +k8s:validation:default=86400
+  // +k8s:validation:minimum=60
+  // +k8s:validation:maximum=604800
+  optional int32 reopenWindowSeconds = 8;
 }
 
 // ModelDeploymentForgerSandboxEnvVar represents one environment variable injected into
@@ -4015,6 +4315,14 @@ message ModelDeploymentForgerSandboxRunner {
   // +listType=atomic
   // +k8s:validation:maxItems=16
   repeated .k8s.io.api.core.v1.EnvFromSource envFrom = 6;
+
+  // ExecutionMode optionally declares the credential and code-execution isolation posture of the
+  // external runner ("BrokeredIsolatedWorker", "BrokeredTemplateParameterized", or "DevOnly").
+  // Sandboxes running in "DevOnly" mode are never eligible for Active promotion.
+  //
+  // +optional
+  // +k8s:validation:enum=["BrokeredIsolatedWorker","BrokeredTemplateParameterized","DevOnly"]
+  optional string executionMode = 7;
 }
 
 // ModelDeploymentForgerSandboxSpec configures Kueue-admitted single-GPU ForgeSandbox execution.
@@ -4088,6 +4396,16 @@ message ModelDeploymentForgerSandboxSpec {
   //
   // +optional
   optional ModelDeploymentForgerSandboxRegistryExport registryExport = 9;
+
+  // KnowledgePacks optionally mounts up to 16 read-only plain-text knowledge packs into
+  // initContainer: forge-runner at /var/run/gpustack/forge/kb/<name> and sets
+  // GPUSTACK_FORGE_KB_DIR to /var/run/gpustack/forge/kb.
+  //
+  // +optional
+  // +listType=map
+  // +listMapKey=name
+  // +k8s:validation:maxItems=16
+  repeated ModelDeploymentForgerKnowledgePack knowledgePacks = 10;
 }
 
 // ModelDeploymentForgerSandboxStateOutput configures the campaign state output of one
@@ -4433,6 +4751,28 @@ message ModelDeploymentForgerStatus {
   // +listType=map
   // +listMapKey=type
   repeated .gpustack.ai.gpustack.api.v1.Condition conditions = 4;
+}
+
+// ModelDeploymentForgerWindow is the JSON payload stored in the forger-window annotation on a
+// target ModelDeployment while short-window probing or canary SLO observation is active.
+message ModelDeploymentForgerWindow {
+  // Role names the target role currently under probing or canary observation.
+  optional string role = 1;
+
+  // Phase names the active forger phase ("Probing" or "Promoting").
+  optional string phase = 2;
+
+  // OwnerUID is the UID of the bound ModelDeploymentForger that wrote this window.
+  optional string ownerUID = 3;
+
+  // Term is the binding term under which this window was written.
+  optional int64 term = 4;
+
+  // StartedAt records when the active observation window started.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time startedAt = 5;
+
+  // ExpiresAt bounds how long the window remains valid without renewal.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time expiresAt = 6;
 }
 
 // ModelDeploymentGroupMemberStatus is one member of a group, as it currently stands.

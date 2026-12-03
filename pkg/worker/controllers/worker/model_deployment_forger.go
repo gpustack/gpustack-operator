@@ -28,6 +28,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/controller"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
+	"gpustack.ai/gpustack/pkg/kubediscovery"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/system"
@@ -100,10 +101,12 @@ type ModelDeploymentForgerReconciler struct {
 	APIReader ctrlcli.Reader
 	Recorder  ctrlrecord.EventRecorder
 
-	Now          func() time.Time
-	ProbeClient  ModelDeploymentForgerProbeClient
-	DrainReader  *runtimecontrol.DrainReader
-	IngestClient ModelDeploymentForgerIngester
+	Now            func() time.Time
+	ProbeClient    ModelDeploymentForgerProbeClient
+	GoodputClient  ModelDeploymentForgerGoodputClient
+	DrainReader    *runtimecontrol.DrainReader
+	IngestClient   ModelDeploymentForgerIngester
+	ClusterVersion func() kubediscovery.Version
 
 	OperatorImage         string
 	ResolveOperatorImage  func(ctx context.Context) (string, error)
@@ -154,6 +157,16 @@ func (r *ModelDeploymentForgerReconciler) SetupController(_ context.Context, opt
 			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapKernelArtifact),
 		).
 		Watches(
+			&workercore.ModelArtifact{},
+			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapModelArtifact),
+			ctrlbuilder.WithPredicates(modelDeploymentForgerModelArtifactPredicate()),
+		).
+		Watches(
+			&workercore.ModelDeploymentScaler{},
+			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapModelDeploymentScaler),
+			ctrlbuilder.WithPredicates(modelDeploymentForgerScalerPredicate()),
+		).
+		Watches(
 			&kueue.Workload{},
 			ctrlhandler.EnqueueRequestsFromMapFunc(r.mapWorkload),
 			ctrlbuilder.WithPredicates(modelDeploymentForgerWorkloadPredicate()),
@@ -165,6 +178,7 @@ func (r *ModelDeploymentForgerReconciler) SetupController(_ context.Context, opt
 func (r *ModelDeploymentForgerReconciler) Reconcile(
 	ctx context.Context, req ctrl.Request,
 ) (ctrl.Result, error) {
+	ctx = withForgerModelArtifactCache(ctx)
 	// Read the live Forger object directly so cross-resource Pod/Workload watches triggered
 	// immediately after a status update cannot observe stale pre-transition phase/ActiveSandbox
 	// state and mistakenly sweep a freshly created ForgeSandbox Pod.
@@ -1059,6 +1073,64 @@ func modelDeploymentForgerWorkloadPredicate() ctrlpredicate.Predicate {
 	})
 }
 
+func modelArtifactReadyForKnowledgePack(ma *workercore.ModelArtifact) (string, bool) {
+	if ma == nil || !ModelArtifactConditionResolved.IsTrue(ma) || ma.Status.Resolved == nil {
+		return "", false
+	}
+	ready := ma.Status.Nodes != nil && ma.Status.Nodes.Ready >= 1
+	return strings.TrimSpace(ma.Status.Resolved.ManifestDigest), ready
+}
+
+func modelDeploymentForgerModelArtifactPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.Funcs{
+		CreateFunc: func(e ctrlevent.CreateEvent) bool {
+			ma, ok := e.Object.(*workercore.ModelArtifact)
+			return ok && isHubModelArtifact(ma)
+		},
+		DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
+			ma, ok := e.Object.(*workercore.ModelArtifact)
+			return !ok || isHubModelArtifact(ma)
+		},
+		GenericFunc: func(e ctrlevent.GenericEvent) bool {
+			ma, ok := e.Object.(*workercore.ModelArtifact)
+			return ok && isHubModelArtifact(ma)
+		},
+		UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+			oldMA, okOld := e.ObjectOld.(*workercore.ModelArtifact)
+			newMA, okNew := e.ObjectNew.(*workercore.ModelArtifact)
+			if !okOld || !okNew {
+				return true
+			}
+			if !isHubModelArtifact(oldMA) && !isHubModelArtifact(newMA) {
+				return false
+			}
+			if oldMA.GetGeneration() != newMA.GetGeneration() {
+				return true
+			}
+			oldDig, oldReady := modelArtifactReadyForKnowledgePack(oldMA)
+			newDig, newReady := modelArtifactReadyForKnowledgePack(newMA)
+			return oldDig != newDig || oldReady != newReady
+		},
+	}
+}
+
+func modelDeploymentForgerScalerPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.Funcs{
+		CreateFunc:  func(ctrlevent.CreateEvent) bool { return true },
+		DeleteFunc:  func(ctrlevent.DeleteEvent) bool { return true },
+		GenericFunc: func(ctrlevent.GenericEvent) bool { return true },
+		UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			return e.ObjectOld.GetDeletionTimestamp().IsZero() != e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
+}
+
 func (r *ModelDeploymentForgerReconciler) mapTargetDeployment(
 	ctx context.Context, obj ctrlcli.Object,
 ) []ctrlreconcile.Request {
@@ -1171,4 +1243,43 @@ func (r *ModelDeploymentForgerReconciler) mapWorkload(
 		return r.mapForgerInstanceLabel(ctx, obj, lbls[modelforger.SandboxLabelInstance])
 	}
 	return nil
+}
+
+func (r *ModelDeploymentForgerReconciler) mapModelArtifact(
+	ctx context.Context, obj ctrlcli.Object,
+) []ctrlreconcile.Request {
+	if obj == nil {
+		return nil
+	}
+	if ma, ok := obj.(*workercore.ModelArtifact); ok && !isHubModelArtifact(ma) {
+		return nil
+	}
+	list := new(workercore.ModelDeploymentForgerList)
+	if err := r.Client.List(ctx, list, ctrlcli.InNamespace(obj.GetNamespace()), ctrlclix.WithoutQuorum); err != nil || len(list.Items) == 0 {
+		return nil
+	}
+	var reqs []ctrlreconcile.Request
+	for i := range list.Items {
+		mdf := &list.Items[i]
+		for j := range mdf.Spec.Sandbox.KnowledgePacks {
+			ref := mdf.Spec.Sandbox.KnowledgePacks[j].Source.ArtifactRef
+			if ref != nil && ref.Name == obj.GetName() {
+				reqs = append(reqs, ctrlreconcile.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)})
+				break
+			}
+		}
+	}
+	return reqs
+}
+
+func (r *ModelDeploymentForgerReconciler) mapModelDeploymentScaler(
+	ctx context.Context, obj ctrlcli.Object,
+) []ctrlreconcile.Request {
+	scaler, ok := obj.(*workercore.ModelDeploymentScaler)
+	if !ok || scaler.Spec.TargetRef.Name == "" {
+		return nil
+	}
+	return r.mapTargetDeployment(ctx, &meta.PartialObjectMetadata{
+		ObjectMeta: meta.ObjectMeta{Namespace: scaler.Namespace, Name: scaler.Spec.TargetRef.Name},
+	})
 }

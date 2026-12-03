@@ -137,6 +137,7 @@ type ProbeDefinition struct {
 	Outputs        map[string]ProbeTensorSpec `json:"outputs"`
 	Reference      string                     `json:"reference"`
 	Tags           []string                   `json:"tags,omitempty"`
+	HookStatus     string                     `json:"hook_status,omitempty"`
 }
 
 // ProbeWorkloadInput describes one input generator entry in a distilled ProbeWorkload.
@@ -163,6 +164,7 @@ type ProbeBottleneck struct {
 	GPUTimeUs           float64 `json:"gpu_time_us"`
 	GPUTimeSharePercent float64 `json:"gpu_time_share_percent"`
 	CallCount           int64   `json:"call_count"`
+	HookStatus          string  `json:"hook_status,omitempty"`
 }
 
 // ProbeHotspot records one CUDA-graph kernel launch hotspot observed during probing.
@@ -182,20 +184,68 @@ type ProbeDiagnostics struct {
 	MaxShmBytes           int64          `json:"max_shm_bytes,omitempty"`
 	WallClockCapSeconds   float64        `json:"wall_clock_cap_seconds,omitempty"`
 	CUDAGraphHotspots     []ProbeHotspot `json:"cuda_graph_hotspots,omitempty"`
+	HasSyntheticShapes    bool           `json:"has_synthetic_shapes,omitempty"`
 	Truncated             bool           `json:"truncated,omitempty"`
+}
+
+// ProbeCapabilities describes serving dispatch hook availability per operator family.
+type ProbeCapabilities struct {
+	OpHooks map[string]string `json:"op_hooks,omitempty"`
+}
+
+// ProbeStockSpan summarizes one operator's stock execution span inside the probe window.
+type ProbeStockSpan struct {
+	LocalKernelKey string  `json:"local_kernel_key"`
+	OpFamily       string  `json:"op_family"`
+	MeanUs         float64 `json:"mean_us"`
+	CallsPerStep   float64 `json:"calls_per_step"`
+	TotalGPUTimeUs float64 `json:"total_gpu_us"`
+}
+
+// ProbeStageBaseline records observed step-time baseline for one execution stage.
+type ProbeStageBaseline struct {
+	StageID    string  `json:"stage_id"`
+	MeanStepUs float64 `json:"mean_step_us"`
+	StepCount  int64   `json:"step_count"`
+}
+
+// ProbeStageBucketRow records per-bucket stock latency and call frequency inside one stage.
+type ProbeStageBucketRow struct {
+	StageID        string           `json:"stage_id"`
+	BucketID       string           `json:"bucket_id"`
+	LocalKernelKey string           `json:"local_kernel_key"`
+	CallsPerStep   float64          `json:"calls_per_step"`
+	StockLatencyUs float64          `json:"stock_latency_us"`
+	Axes           map[string]int64 `json:"axes,omitempty"`
+}
+
+// ProbeWindowMetrics carries same-window denominators emitted alongside distilled trace payloads.
+type ProbeWindowMetrics struct {
+	WindowElapsedUs            float64               `json:"window_elapsed_us"`
+	StepCount                  int64                 `json:"step_count"`
+	IsSaturated                bool                  `json:"is_saturated,omitempty"`
+	WaitingRequestsP95         float64               `json:"waiting_requests_p95,omitempty"`
+	DropMass                   float64               `json:"drop_mass"`
+	StockSpans                 []ProbeStockSpan      `json:"stock_spans,omitempty"`
+	NonOverlappedShareInterval []float64             `json:"non_overlapped_share_interval,omitempty"`
+	StageBaselines             []ProbeStageBaseline  `json:"stage_baselines,omitempty"`
+	StageBucketRows            []ProbeStageBucketRow `json:"stage_bucket_rows,omitempty"`
+	HasSyntheticShapes         bool                  `json:"has_synthetic_shapes,omitempty"`
 }
 
 // ProbePayload carries the distilled FlashInfer Trace definitions, workloads, and bottlenecks.
 type ProbePayload struct {
-	SchemaVersion string            `json:"schema_version"`
-	Engine        string            `json:"engine"`
-	EngineVersion string            `json:"engine_version"`
-	Manufacturer  string            `json:"manufacturer"`
-	Architecture  string            `json:"architecture"`
-	Definitions   []ProbeDefinition `json:"definitions"`
-	Workloads     []ProbeWorkload   `json:"workloads"`
-	Bottlenecks   []ProbeBottleneck `json:"bottlenecks"`
-	Diagnostics   ProbeDiagnostics  `json:"diagnostics"`
+	SchemaVersion string              `json:"schema_version"`
+	Engine        string              `json:"engine"`
+	EngineVersion string              `json:"engine_version"`
+	Manufacturer  string              `json:"manufacturer"`
+	Architecture  string              `json:"architecture"`
+	Definitions   []ProbeDefinition   `json:"definitions"`
+	Workloads     []ProbeWorkload     `json:"workloads"`
+	Bottlenecks   []ProbeBottleneck   `json:"bottlenecks"`
+	Capabilities  *ProbeCapabilities  `json:"capabilities,omitempty"`
+	WindowMetrics *ProbeWindowMetrics `json:"window_metrics,omitempty"`
+	Diagnostics   ProbeDiagnostics    `json:"diagnostics"`
 }
 
 // ProbeResponse matches GET, POST, and DELETE /gpustack/v1/probe responses.
