@@ -336,6 +336,11 @@ Uncorrectable ECC or hardware faults (`status.unhealthy: true`) keep `detection`
 while healthy cards run full checks. Each faulty card emits `capability: device-health`
 (`state: unavailable`, non-zero exit) because the device plugin withholds unhealthy cards.
 
+If a card cannot answer a driver query, its `device-health` check names the failed operation and driver error.
+The report identifies the card by its device ID, or by its slot if no ID is available.
+For example, `RESET_REQUIRED` on one NVIDIA GPU does not prevent checks on the other visible GPUs.
+If the container runtime fails before `preflight` starts, there is no report.
+
 ---
 
 **See also** — [Vendor Prerequisites](/gpustack-operator/main/docs/getting-started/vendor-prerequisites/index.md) (host drivers and runtimes per vendor) · [Accelerator Requests](/gpustack-operator/main/docs/modules/devices/requests/index.md) (resource keys and admission rules) · [RDMA Operations](/gpustack-operator/main/docs/modules/rdma/operations/index.md) (kubelet `TopologyManager` setup and NIC inspection)

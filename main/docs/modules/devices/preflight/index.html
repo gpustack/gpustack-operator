@@ -1791,6 +1791,10 @@ via <code>gpustack.ai/preflight=true</code> or <code>gpustack-preflight</code>).
 <p>Uncorrectable ECC or hardware faults (<code>status.unhealthy: true</code>) keep <code>detection</code> <code>ok</code> (<code>NVIDIA A100 x8 (1 unhealthy)</code>)
 while healthy cards run full checks. Each faulty card emits <code>capability: device-health</code>
 (<code>state: unavailable</code>, non-zero exit) because the device plugin withholds unhealthy cards.</p>
+<p>If a card cannot answer a driver query, its <code>device-health</code> check names the failed operation and driver error.
+The report identifies the card by its device ID, or by its slot if no ID is available.
+For example, <code>RESET_REQUIRED</code> on one NVIDIA GPU does not prevent checks on the other visible GPUs.
+If the container runtime fails before <code>preflight</code> starts, there is no report.</p>
 <nav class="reading-footer" aria-label="Further reading">
     <section>
       <h2>See also</h2>
