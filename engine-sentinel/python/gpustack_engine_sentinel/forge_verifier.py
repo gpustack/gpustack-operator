@@ -60,6 +60,7 @@ from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
     M2_OP_REFERENCES,
     OP_FP8_BLOCK_SCALED_GEMM,
     OP_MOE_GROUPED_GEMM,
+    _ordered_m2_input_names,
     allocate_guarded_output_buffer,
     generate_m2_inputs,
     invoke_m2_candidate,
@@ -881,6 +882,7 @@ def _run_isolated_candidate_subprocess(
     op_family: str = "",
     out_dtype: str = "bfloat16",
     definition: dict[str, Any] | None = None,
+    ordered_input_names: list[str] | None = None,
 ) -> tuple[list[list[float]], list[list[float]]]:
     """Run candidate callable in an isolated session with stdout=/dev/null and SIGKILL cleanup."""
     child_env = _build_isolated_child_env(cache_root=child_cache_dir)
@@ -956,6 +958,7 @@ def _run_isolated_candidate_subprocess(
                 "op_family": op_family,
                 "out_dtype": out_dtype,
                 "definition": definition or {},
+                "ordered_input_names": list(ordered_input_names or ()),
             }
         )
         if init_resp.get("event") != "loaded":
@@ -1327,6 +1330,17 @@ def _evaluate_entry_with_isolated_candidate(
             unseen_verify_checks[wl_idx] = (out_path, unseen_in)
             return in_path, out_path
 
+        m2_ordered_names = (
+            _ordered_m2_input_names(
+                op_family.strip().lower(),
+                definition.get("inputs") or {},
+                ref_fn=ref_fn,
+            )
+            if op_family.strip().lower() in M2_OP_FAMILIES
+            and isinstance(definition.get("inputs"), dict)
+            else None
+        )
+
         ref_samples_by_wl, cand_samples_by_wl = _run_isolated_candidate_subprocess(
             lib_path=lib_path,
             entrypoint=entrypoint,
@@ -1343,6 +1357,7 @@ def _evaluate_entry_with_isolated_candidate(
             op_family=op_family,
             out_dtype=out_dtype,
             definition=definition,
+            ordered_input_names=m2_ordered_names,
         )
 
         all_ok = True
@@ -2150,6 +2165,10 @@ def _prepare_child_rpc_session(
         child_out_dtype = str(init_spec.get("out_dtype") or "bfloat16")
         raw_child_def = init_spec.get("definition")
         child_definition = raw_child_def if isinstance(raw_child_def, dict) else None
+        raw_ordered = init_spec.get("ordered_input_names")
+        child_ordered_names = (
+            [str(x) for x in raw_ordered] if isinstance(raw_ordered, list) else None
+        )
         validate_destination_passing_style(child_op_family, dps_mode)
     except BaseException:
         _close_pipes()
@@ -2163,6 +2182,7 @@ def _prepare_child_rpc_session(
                     child_op_family,
                     call_args,
                     definition=child_definition,
+                    ordered_input_names=child_ordered_names,
                 )
                 out_view, check_guards = allocate_guarded_output_buffer(
                     out_shape,

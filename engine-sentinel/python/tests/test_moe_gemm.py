@@ -1427,6 +1427,16 @@ def test_m2_round1_review_regressions(
     )
     assert _infer_moe_output_shape(mismatch_ov, t_a, t_b, {}) is None
     assert _allocate_runtime_dps_out(mismatch_ov, t_a, t_b, {}, mock_torch) is None
+    # 3-D [E, K, N] weight where w_shape[1] == K also enforces declared out_dim cross-check.
+    t_w3d_ekn = _MiniMoETensor((2, 16, 32), dtype="float8_e4m3fn")
+    assert _infer_moe_output_shape(mismatch_ov, t_a, t_w3d_ekn, {}) is None
+    # Reversed reference parameter order (b, a) preserves exact axis binding via ordered_input_names/ref_fn.
+    assert resolve_m2_dps_output_shape(
+        OP_FP8_BLOCK_SCALED_GEMM,
+        [t_b, t_a],
+        definition=fp8_def,
+        ordered_input_names=["b", "a"],
+    ) == (4, 32)
 
     # 5. _run_compiled supports 5-arg custom_op calls and fake tensor shape/dtype parity.
     bundle = tmp_path / "compiled_5arg"

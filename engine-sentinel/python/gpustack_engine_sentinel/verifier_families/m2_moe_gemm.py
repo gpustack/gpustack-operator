@@ -1436,6 +1436,8 @@ def resolve_m2_dps_output_shape(
     inputs: Sequence[Any],
     *,
     definition: dict[str, Any] | None = None,
+    ordered_input_names: Sequence[str] | None = None,
+    ref_fn: Callable[..., Any] | None = None,
 ) -> tuple[int, ...]:
     """Resolve expected output shape for M2 destination-passing-style buffers from definition or inputs."""
     fam = op_family.strip().lower()
@@ -1456,7 +1458,11 @@ def resolve_m2_dps_output_shape(
         for ax_name, ax_spec in axes_def.items():
             if isinstance(ax_spec, dict) and ax_spec.get("type") == "const":
                 axis_vals[ax_name] = int(ax_spec["value"])
-        ordered = _ordered_m2_input_names(fam, inputs_def)
+        ordered = (
+            [str(n) for n in ordered_input_names if str(n) in inputs_def]
+            if ordered_input_names
+            else _ordered_m2_input_names(fam, inputs_def, ref_fn=ref_fn)
+        )
         for idx, in_name in enumerate(ordered):
             if idx >= len(inputs):
                 break

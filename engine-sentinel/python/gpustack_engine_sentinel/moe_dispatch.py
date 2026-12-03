@@ -338,9 +338,12 @@ def _infer_moe_output_shape(
             n_dim = w_shape[0]
         elif len(w_shape) == 3:
             if w_shape[2] != act_shape[-1] and w_shape[1] == act_shape[-1]:
-                return (*act_shape[:-1], act_shape[-1])
-            has_w2 = kwargs.get("w2") is not None
-            n_dim = act_shape[-1] if has_w2 else w_shape[1]
+                n_dim = act_shape[-1]
+            else:
+                if w_shape[2] != act_shape[-1]:
+                    return None
+                has_w2 = kwargs.get("w2") is not None
+                n_dim = act_shape[-1] if has_w2 else w_shape[1]
         else:
             if declared_n is None:
                 return None
