@@ -60,10 +60,10 @@ from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
     M2_OP_REFERENCES,
     OP_FP8_BLOCK_SCALED_GEMM,
     OP_MOE_GROUPED_GEMM,
-    _ordered_m2_input_names,
     allocate_guarded_output_buffer,
     generate_m2_inputs,
     invoke_m2_candidate,
+    ordered_m2_input_names,
     resolve_m2_dps_output_shape,
     supports_fp8_block_scaled_gemm,
     validate_destination_passing_style,
@@ -1331,7 +1331,7 @@ def _evaluate_entry_with_isolated_candidate(
             return in_path, out_path
 
         m2_ordered_names = (
-            _ordered_m2_input_names(
+            ordered_m2_input_names(
                 op_family.strip().lower(),
                 definition.get("inputs") or {},
                 ref_fn=ref_fn,

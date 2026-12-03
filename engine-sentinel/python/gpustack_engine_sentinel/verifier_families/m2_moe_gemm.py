@@ -1048,6 +1048,15 @@ def _ordered_m2_input_names(
     return head + tail
 
 
+def ordered_m2_input_names(
+    op_family: str,
+    inputs_def: dict[str, Any],
+    ref_fn: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Return canonical positional input names for an M2 operator family definition."""
+    return _ordered_m2_input_names(op_family, inputs_def, ref_fn=ref_fn)
+
+
 def generate_m2_inputs(
     torch_mod: Any | None,
     definition: dict[str, Any],
@@ -1767,6 +1776,7 @@ __all__ = [
     "legal_fp8_dtypes_for_arch",
     "moe_grouped_gemm_oracle",
     "normalize_m2_arch",
+    "ordered_m2_input_names",
     "resolve_m2_dps_output_shape",
     "supports_fp8_block_scaled_gemm",
     "synthesize_moe_routing",

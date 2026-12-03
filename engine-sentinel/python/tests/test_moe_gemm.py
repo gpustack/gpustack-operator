@@ -52,6 +52,7 @@ from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
     invoke_m2_candidate,
     legal_fp8_dtypes_for_arch,
     moe_grouped_gemm_oracle,
+    ordered_m2_input_names,
     supports_fp8_block_scaled_gemm,
     synthesize_moe_routing,
     validate_destination_passing_style,
@@ -1431,11 +1432,20 @@ def test_m2_round1_review_regressions(
     t_w3d_ekn = _MiniMoETensor((2, 16, 32), dtype="float8_e4m3fn")
     assert _infer_moe_output_shape(mismatch_ov, t_a, t_w3d_ekn, {}) is None
     # Reversed reference parameter order (b, a) preserves exact axis binding via ordered_input_names/ref_fn.
+    import gpustack_engine_sentinel.verifier_families.m2_moe_gemm as m2_moe_gemm_mod
+
+    assert "ordered_m2_input_names" in m2_moe_gemm_mod.__all__
+    reversed_names = ordered_m2_input_names(
+        OP_FP8_BLOCK_SCALED_GEMM,
+        fp8_def["inputs"],
+        ref_fn=lambda b, a: b,
+    )
+    assert reversed_names == ["b", "a"]
     assert resolve_m2_dps_output_shape(
         OP_FP8_BLOCK_SCALED_GEMM,
         [t_b, t_a],
         definition=fp8_def,
-        ordered_input_names=["b", "a"],
+        ordered_input_names=reversed_names,
     ) == (4, 32)
 
     # 5. _run_compiled supports 5-arg custom_op calls and fake tensor shape/dtype parity.
