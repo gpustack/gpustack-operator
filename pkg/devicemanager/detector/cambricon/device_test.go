@@ -201,7 +201,15 @@ func compileCNDevFixture(t *testing.T) string {
 
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_CNDEV_MODE"); mode != "" {
-		d := New(device.DetectorOptions{Logger: klog.Background()})
+		var faultIDs []string
+		d := New(device.DetectorOptions{
+			Logger: klog.Background(),
+			ReportCardFault: func(manufacturer, id string, err error) {
+				assert.Equal(t, Manufacturer, manufacturer)
+				assert.ErrorIs(t, err, cndev.ERROR_IN_PROBLEM)
+				faultIDs = append(faultIDs, id)
+			},
+		})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -213,20 +221,32 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			assert.Equal(t, "MLU-0002", groups[0].Accelerators[1].ID)
 			assert.Equal(t, uint32(2), groups[0].Accelerators[1].Index)
 
+			assert.Equal(t, []string{"index:1"}, faultIDs)
+			faultIDs = nil
+
 			metrics, err := d.MonitorAccelerator(true)
 			require.NoError(t, err)
 			require.Len(t, metrics, 1)
 			require.Len(t, metrics[0].Accelerators, 2)
 			assert.Equal(t, "MLU-0000", metrics[0].Accelerators[0].ID)
 			assert.Equal(t, "MLU-0002", metrics[0].Accelerators[1].ID)
+			assert.Empty(t, faultIDs)
 		case "fatal_per_card", "all_unqueryable", "count_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, groups)
 
+			if mode == "all_unqueryable" {
+				assert.Equal(t, []string{"MLU-0000", "MLU-0001"}, faultIDs)
+			} else {
+				assert.Empty(t, faultIDs)
+			}
+			faultIDs = nil
+
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			assert.Empty(t, faultIDs)
 		case "init_no_devices":
 			groups, err := d.DetectAccelerator(true)
 			require.NoError(t, err)
@@ -296,6 +316,8 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			assert.Equal(t, "MLU-0002", groups[0].Accelerators[2].ID)
 			assert.Equal(t, uint32(2), groups[0].Accelerators[2].Index)
 			assert.False(t, groups[0].Accelerators[2].Status.Unhealthy)
+
+			assert.Equal(t, []string{"MLU-0001"}, faultIDs)
 
 			// Pass 3: card 1 remains unqueryable and is still retained as unhealthy.
 			groups, err = d.DetectAccelerator(true)
@@ -458,7 +480,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 		runCase(t,
 			"GPUSTACK_TEST_CNDEV_MODE=all_unqueryable",
 			"GPUSTACK_TEST_CNDEV_COUNT=2",
-			"GPUSTACK_TEST_CNDEV_FAIL_STAGE=handle",
+			"GPUSTACK_TEST_CNDEV_FAIL_STAGE=memory",
 			"GPUSTACK_TEST_CNDEV_FAIL_INDEX=all",
 			"GPUSTACK_TEST_CNDEV_FAIL_ERR="+strconv.Itoa(int(cndev.ERROR_IN_PROBLEM)),
 		)

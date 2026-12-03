@@ -683,9 +683,22 @@ func compileDCMIFixture(t *testing.T) string {
 	return dir
 }
 
+func newFaultRecordingDetector(t *testing.T, faultIDs *[]string) device.Detector {
+	t.Helper()
+	return New(device.DetectorOptions{
+		Logger: klog.Background(),
+		ReportCardFault: func(manufacturer, id string, err error) {
+			assert.Equal(t, Manufacturer, manufacturer)
+			assert.ErrorIs(t, err, dcmi.Return(dcmi.ERROR_DEVICE_NOT_EXIST))
+			*faultIDs = append(*faultIDs, id)
+		},
+	})
+}
+
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_DCMI_MODE"); mode != "" {
-		d := New(device.DetectorOptions{Logger: klog.Background()})
+		var faultIDs []string
+		d := newFaultRecordingDetector(t, &faultIDs)
 		switch mode {
 		case "multi_card_skip_one":
 			groups, err := d.DetectAccelerator(true)
@@ -696,10 +709,14 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			assert.Equal(t, uint32(2), groups[0].Accelerators[1].Index)
 			assert.Equal(t, uint32(3), groups[0].Accelerators[2].Index)
 
+			assert.Equal(t, []string{"card:0/device:1"}, faultIDs)
+			faultIDs = nil
+
 			metrics, err := d.MonitorAccelerator(true)
 			require.NoError(t, err)
 			require.Len(t, metrics, 1)
 			require.Len(t, metrics[0].Accelerators, 3)
+			assert.Empty(t, faultIDs)
 		case "intentional_skip_non_npu":
 			groups, err := d.DetectAccelerator(true)
 			require.NoError(t, err)
@@ -708,14 +725,25 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.NoError(t, err)
 			assert.Nil(t, metrics)
-		case "fatal_per_card", "all_unqueryable", "count_error":
+		case "fatal_per_card", "all_unqueryable", "all_cards_unqueryable", "count_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, groups)
 
+			switch mode {
+			case "all_unqueryable":
+				assert.Equal(t, []string{"card:0/device:0", "card:1/device:0"}, faultIDs)
+			case "all_cards_unqueryable":
+				assert.Equal(t, []string{"card:0", "card:1"}, faultIDs)
+			default:
+				assert.Empty(t, faultIDs)
+			}
+			faultIDs = nil
+
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			assert.Empty(t, faultIDs)
 		case "transient_init_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -790,6 +818,17 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 		)
 	})
 
+	t.Run("unknown device counts report only card locators", func(t *testing.T) {
+		runCase(t,
+			"GPUSTACK_TEST_DCMI_MODE=all_cards_unqueryable",
+			"GPUSTACK_TEST_DCMI_CARDS=2",
+			"GPUSTACK_TEST_DCMI_DEVS_PER_CARD=1",
+			"GPUSTACK_TEST_DCMI_FAIL_STAGE=card_dev_num",
+			"GPUSTACK_TEST_DCMI_FAIL_PHY=all",
+			"GPUSTACK_TEST_DCMI_FAIL_ERR="+strconv.Itoa(int(dcmi.ERROR_DEVICE_NOT_EXIST)),
+		)
+	})
+
 	t.Run("GetCardList OPER_NOT_PERMITTED returns error", func(t *testing.T) {
 		runCase(t,
 			"GPUSTACK_TEST_DCMI_MODE=count_error",
@@ -814,7 +853,8 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 // and clean shrink / non-NPU cache pruning.
 func TestRetainDroppedKnownCards(t *testing.T) {
 	if scenario := os.Getenv("GPUSTACK_TEST_DCMI_RETAIN_SCENARIO"); scenario != "" {
-		d := New(device.DetectorOptions{Logger: klog.Background()})
+		var faultIDs []string
+		d := newFaultRecordingDetector(t, &faultIDs)
 		switch scenario {
 		case "drop_repeat_recover":
 			// Pass 1: 2 cards x 1 dev healthy (also seeds monitor cache).
@@ -910,6 +950,8 @@ func TestRetainDroppedKnownCards(t *testing.T) {
 				require.NoError(t, err, "pass %d detect", pass)
 				require.Len(t, groups, 1)
 				require.Len(t, groups[0].Accelerators, 4)
+				assert.Equal(t, wantIDs[2:], faultIDs)
+				faultIDs = nil
 				for i := 0; i < 4; i++ {
 					assert.Equal(t, wantIDs[i], groups[0].Accelerators[i].ID)
 					assert.Equal(t, uint32(i), groups[0].Accelerators[i].Index)
@@ -1172,7 +1214,7 @@ func TestHandleCardQueryError(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			var lastErr error
-			err := handleCardQueryError(klog.Background(), 1, "get device vdie info", tc.ret, &lastErr)
+			err := handleCardQueryError(klog.Background(), "card:1/device:0", "get device vdie info", tc.ret, &lastErr)
 			if tc.wantFatalErr {
 				require.Error(t, err)
 				assert.ErrorIs(t, err, tc.ret)

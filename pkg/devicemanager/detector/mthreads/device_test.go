@@ -239,7 +239,15 @@ func compileMTMLFixture(t *testing.T) string {
 
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_MTML_MODE"); mode != "" {
-		d := New(device.DetectorOptions{})
+		var faultIDs []string
+		d := New(device.DetectorOptions{
+			Logger: klog.Background(),
+			ReportCardFault: func(manufacturer, id string, err error) {
+				assert.Equal(t, Manufacturer, manufacturer)
+				assert.ErrorIs(t, err, mtml.ERROR_DRIVER_FAILURE)
+				faultIDs = append(faultIDs, id)
+			},
+		})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -251,12 +259,16 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			assert.Equal(t, "MTT-2", groups[0].Accelerators[1].ID)
 			assert.Equal(t, uint32(2), groups[0].Accelerators[1].Index)
 
+			assert.Equal(t, []string{"index:1"}, faultIDs)
+			faultIDs = nil
+
 			metrics, err := d.MonitorAccelerator(true)
 			require.NoError(t, err)
 			require.Len(t, metrics, 1)
 			require.Len(t, metrics[0].Accelerators, 2)
 			assert.Equal(t, "MTT-0", metrics[0].Accelerators[0].ID)
 			assert.Equal(t, "MTT-2", metrics[0].Accelerators[1].ID)
+			assert.Empty(t, faultIDs)
 		case "intentional_skip_guest_vf":
 			groups, err := d.DetectAccelerator(true)
 			require.NoError(t, err)
@@ -270,9 +282,17 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			require.Error(t, err)
 			assert.Nil(t, groups)
 
+			if mode == "all_unqueryable" {
+				assert.Equal(t, []string{"MTT-0", "MTT-1"}, faultIDs)
+			} else {
+				assert.Empty(t, faultIDs)
+			}
+			faultIDs = nil
+
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			assert.Empty(t, faultIDs)
 		case "optional_gpu_handler_error":
 			metrics, err := d.MonitorAccelerator(true)
 			require.NoError(t, err)
@@ -323,6 +343,8 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, groups, 1)
 				require.Len(t, groups[0].Accelerators, 3)
+				assert.Equal(t, []string{"MTT-1"}, faultIDs)
+				faultIDs = nil
 				assert.Equal(t, "MTT-0", groups[0].Accelerators[0].ID)
 				assert.Equal(t, uint32(0), groups[0].Accelerators[0].Index)
 				assert.False(t, groups[0].Accelerators[0].Status.Unhealthy)

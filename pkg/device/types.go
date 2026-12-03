@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -289,8 +290,13 @@ type (
 type (
 	// DetectorOptions represents the options for configuring the detector.
 	DetectorOptions struct {
-		Logger klog.Logger
+		Logger          klog.Logger
+		ReportCardFault CardFaultReporter
 	}
+
+	// CardFaultReporter receives classified per-device faults during detection, not monitoring.
+	// The accelerator is a known device ID or a vendor slot locator, never an allocation token.
+	CardFaultReporter func(manufacturer, accelerator string, err error)
 
 	// Detector is an interface for detecting devices on the system.
 	//
@@ -600,4 +606,15 @@ func PreflightModeOf(mode workercore.DeviceAllocationMode) string {
 		return PreflightModeUnnamed
 	}
 	return strings.ToLower(mode.String())
+}
+
+// Report sends a fault to an optional diagnostic consumer. A missing ID falls back to the slot.
+func (r CardFaultReporter) Report(manufacturer string, slot int, id string, err error) {
+	if r == nil {
+		return
+	}
+	if id == "" {
+		id = "index:" + strconv.Itoa(slot)
+	}
+	r(manufacturer, id, err)
 }

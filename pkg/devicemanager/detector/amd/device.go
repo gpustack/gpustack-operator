@@ -56,9 +56,10 @@ type amd struct {
 	// (measured on ROCm 7.2.0 / AMD SMI 26.2.1), and without membership a row cannot be told from
 	// another card's — while ROCm SMI answers the same question per device, which is the shape the
 	// figure needs. It is the route rocm-smi itself takes on this stack.
-	rsmi   *rsmi.RSMI
-	hsa    *hsa.HSA
-	logger klog.Logger
+	rsmi            *rsmi.RSMI
+	hsa             *hsa.HSA
+	logger          klog.Logger
+	reportCardFault device.CardFaultReporter
 
 	cacheMu         sync.Mutex
 	cachedDetected  map[int]cachedAccelerator
@@ -69,11 +70,12 @@ type amd struct {
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &amd{
-		amdgpu: amdgpu.New(binding.WithLogger(logger)),
-		amdsmi: amdsmi.New(binding.WithLogger(logger)),
-		rsmi:   rsmi.New(binding.WithLogger(logger)),
-		hsa:    hsa.New(binding.WithLogger(logger)),
-		logger: logger,
+		amdgpu:          amdgpu.New(binding.WithLogger(logger)),
+		amdsmi:          amdsmi.New(binding.WithLogger(logger)),
+		rsmi:            rsmi.New(binding.WithLogger(logger)),
+		hsa:             hsa.New(binding.WithLogger(logger)),
+		logger:          logger,
+		reportCardFault: opts.ReportCardFault,
 	}
 }
 
@@ -141,7 +143,7 @@ func (in *amd) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, er
 			if err := handleCardQueryError(logger, i, "get device ASIC info", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, "", lastUnqueryableErr)
 			continue
 		}
 
@@ -154,7 +156,7 @@ func (in *amd) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, er
 				if err := handleCardQueryError(logger, i, "get device PCI ID", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 			pciBusId = bdf.String()
@@ -175,7 +177,7 @@ func (in *amd) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, er
 				if err := handleCardQueryError(logger, i, "get device VRAM usage", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 			memory = uint64(mem.Total)
@@ -548,9 +550,14 @@ func (in *amd) retainUnqueryableDetected(
 	grpList *device.DevicesGroupList,
 	unqueryableSlots map[int]struct{},
 	slot int,
+	id string, err error,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

@@ -236,7 +236,15 @@ func compileHGMLFixture(t *testing.T) string {
 // preservation, error propagation, all-cards-failed handling, and retryable initialization.
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_HGML_MODE"); mode != "" {
-		d := New(device.DetectorOptions{})
+		var reported []string
+		d := New(device.DetectorOptions{ReportCardFault: func(manufacturer, accelerator string, err error) {
+			assert.Equal(t, Manufacturer, manufacturer)
+			code, parseErr := strconv.Atoi(os.Getenv("GPUSTACK_TEST_HGML_FAIL_ERR"))
+			require.NoError(t, parseErr)
+			assert.ErrorIs(t, err, hgml.Return(code))
+			assert.ErrorContains(t, err, "at index ")
+			reported = append(reported, accelerator)
+		}})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -254,6 +262,11 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			require.Len(t, metrics[0].Accelerators, 2)
 			assert.Equal(t, "PPU-0", metrics[0].Accelerators[0].ID)
 			assert.Equal(t, "PPU-2", metrics[0].Accelerators[1].ID)
+			wantID := "PPU-1"
+			if stage := os.Getenv("GPUSTACK_TEST_HGML_FAIL_STAGE"); stage == "handle" || stage == "uuid" {
+				wantID = "index:1"
+			}
+			assert.Equal(t, []string{wantID}, reported)
 		case "fatal_per_card":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -262,6 +275,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			assert.Empty(t, reported)
 		case "all_unqueryable":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -270,6 +284,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			assert.Equal(t, []string{"index:0", "index:1"}, reported)
 		case "transient_init_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -302,15 +317,17 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 		require.NoError(t, err, "%s", output)
 	}
 
-	t.Run("skip PPU-1 with GPU_NOT_FOUND and preserve index 2", func(t *testing.T) {
-		runCase(t,
-			"GPUSTACK_TEST_HGML_MODE=skip_single",
-			"GPUSTACK_TEST_HGML_COUNT=3",
-			"GPUSTACK_TEST_HGML_FAIL_STAGE=handle",
-			"GPUSTACK_TEST_HGML_FAIL_INDEX=1",
-			"GPUSTACK_TEST_HGML_FAIL_ERR="+strconv.Itoa(int(hgml.ERROR_GPU_NOT_FOUND)),
-		)
-	})
+	for _, stage := range []string{"handle", "memory"} {
+		t.Run("skip PPU-1 on "+stage, func(t *testing.T) {
+			runCase(t,
+				"GPUSTACK_TEST_HGML_MODE=skip_single",
+				"GPUSTACK_TEST_HGML_COUNT=3",
+				"GPUSTACK_TEST_HGML_FAIL_STAGE="+stage,
+				"GPUSTACK_TEST_HGML_FAIL_INDEX=1",
+				"GPUSTACK_TEST_HGML_FAIL_ERR="+strconv.Itoa(int(hgml.ERROR_GPU_NOT_FOUND)),
+			)
+		})
+	}
 
 	t.Run("NO_PERMISSION on handle fails detect and monitor", func(t *testing.T) {
 		runCase(t,
@@ -349,7 +366,10 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 // after a clean device count shrink.
 func TestRetainDroppedKnownCards(t *testing.T) {
 	if scenario := os.Getenv("GPUSTACK_TEST_HGML_RETAIN_SCENARIO"); scenario != "" {
-		d := New(device.DetectorOptions{})
+		var reported []string
+		d := New(device.DetectorOptions{ReportCardFault: func(_, accelerator string, _ error) {
+			reported = append(reported, accelerator)
+		}})
 		switch scenario {
 		case "drop_repeat_recover":
 			// Pass 1: 3 healthy cards detected live (also seeds monitor cache).
@@ -419,6 +439,7 @@ func TestRetainDroppedKnownCards(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				assert.False(t, metrics[0].Accelerators[i].Unhealthy)
 			}
+			assert.Equal(t, []string{"PPU-1", "PPU-1"}, reported)
 
 		case "all_unqueryable_after_cache":
 			groups, err := d.DetectAccelerator(true)
@@ -741,7 +762,7 @@ func TestSnapshotLiveDetectedExcludesWithheldDivergentProfiles(t *testing.T) {
 	det.commitDetectedCache(snapshotLiveDetected(grpList, liveSlots), map[int]cachedMetrics{}, map[int]struct{}{})
 
 	var nextGrpList device.DevicesGroupList
-	det.restoreCachedDetected(1, map[int]struct{}{}, &nextGrpList)
+	det.restoreCachedDetected(1, "", hgml.ERROR_GPU_IS_LOST, map[int]struct{}{}, &nextGrpList)
 	require.Len(t, nextGrpList, 1)
 	require.Len(t, nextGrpList[0].Accelerators, 1)
 

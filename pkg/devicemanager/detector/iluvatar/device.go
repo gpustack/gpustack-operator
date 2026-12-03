@@ -38,6 +38,7 @@ type cachedMetrics struct {
 }
 
 type iluvatar struct {
+	reportCardFault device.CardFaultReporter
 	initMu          sync.Mutex
 	initialized     bool
 	cacheMu         sync.Mutex
@@ -51,8 +52,9 @@ type iluvatar struct {
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &iluvatar{
-		ixml:   ixml.New(binding.WithLogger(logger)),
-		logger: logger,
+		reportCardFault: opts.ReportCardFault,
+		ixml:            ixml.New(binding.WithLogger(logger)),
+		logger:          logger,
 	}
 }
 
@@ -117,7 +119,7 @@ func (in *iluvatar) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 			if err := handleCardQueryError(logger, i, "get device handle", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainCachedDetected(i, unqueryableSlots, &grpList)
+			in.retainCachedDetected(i, "", lastUnqueryableErr, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -126,7 +128,7 @@ func (in *iluvatar) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 			if err := handleCardQueryError(logger, i, "get device UUID", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainCachedDetected(i, unqueryableSlots, &grpList)
+			in.retainCachedDetected(i, "", lastUnqueryableErr, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -137,7 +139,7 @@ func (in *iluvatar) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 				if err := handleCardQueryError(logger, i, "get device PCI info", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainCachedDetected(i, unqueryableSlots, &grpList)
+				in.retainCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 				continue
 			}
 			pciBusId = pciInfo.GetBusId()
@@ -149,7 +151,7 @@ func (in *iluvatar) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 			if err := handleCardQueryError(logger, i, "get device name", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainCachedDetected(i, unqueryableSlots, &grpList)
+			in.retainCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -168,7 +170,7 @@ func (in *iluvatar) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 					if err := handleCardQueryError(logger, i, "get device memory info", ret, &lastUnqueryableErr); err != nil {
 						return nil, err
 					}
-					in.retainCachedDetected(i, unqueryableSlots, &grpList)
+					in.retainCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 					continue
 				}
 			}
@@ -461,10 +463,14 @@ func (in *iluvatar) getCachedMonitored(slot int) (cachedMetrics, bool) {
 }
 
 func (in *iluvatar) retainCachedDetected(
-	slot int, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
+	slot int, id string, err error, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

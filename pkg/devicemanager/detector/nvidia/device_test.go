@@ -453,7 +453,15 @@ func TestAcceleratorUnhealthy(t *testing.T) {
 // retryable library initialization.
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_NVML_MODE"); mode != "" {
-		d := New(device.DetectorOptions{})
+		var reported []string
+		d := New(device.DetectorOptions{ReportCardFault: func(manufacturer, accelerator string, err error) {
+			assert.Equal(t, Manufacturer, manufacturer)
+			code, parseErr := strconv.Atoi(os.Getenv("GPUSTACK_TEST_NVML_FAIL_ERR"))
+			require.NoError(t, parseErr)
+			assert.ErrorIs(t, err, nvml.Return(code))
+			assert.ErrorContains(t, err, "at index ")
+			reported = append(reported, accelerator)
+		}})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -479,6 +487,11 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 				assert.Equal(t, "GPU-0", metrics[0].Accelerators[0].ID)
 				assert.Equal(t, "GPU-2", metrics[0].Accelerators[1].ID)
 			}
+			wantID := "GPU-1"
+			if stage := os.Getenv("GPUSTACK_TEST_NVML_FAIL_STAGE"); stage == "handle" || stage == "uuid" {
+				wantID = "index:1"
+			}
+			assert.Equal(t, []string{wantID}, reported)
 		case "fatal_per_card":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -489,6 +502,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 				require.Error(t, err)
 				assert.Nil(t, metrics)
 			}
+			assert.Empty(t, reported)
 		case "all_unqueryable":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -497,6 +511,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			assert.Equal(t, []string{"index:0", "index:1"}, reported)
 		case "count_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -673,7 +688,10 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 // after a clean device count shrink.
 func TestRetainDroppedKnownCards(t *testing.T) {
 	if scenario := os.Getenv("GPUSTACK_TEST_NVML_RETAIN_SCENARIO"); scenario != "" {
-		d := New(device.DetectorOptions{})
+		var reported []string
+		d := New(device.DetectorOptions{ReportCardFault: func(_, accelerator string, _ error) {
+			reported = append(reported, accelerator)
+		}})
 		switch scenario {
 		case "drop_repeat_recover":
 			// Pass 1: 3 healthy cards detected live (also seeds monitor cache).
@@ -743,6 +761,7 @@ func TestRetainDroppedKnownCards(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				assert.False(t, metrics[0].Accelerators[i].Unhealthy)
 			}
+			assert.Equal(t, []string{"GPU-1", "GPU-1"}, reported)
 
 		case "all_unqueryable_after_cache":
 			groups, err := d.DetectAccelerator(true)
