@@ -23,6 +23,7 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting"
 	"gpustack.ai/gpustack/pkg/webhook"
@@ -1165,9 +1166,9 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerKnowledgePac
 		switch {
 		case kp.Name == "":
 			errs = append(errs, field.Required(namePath, "must be a valid DNS-1123 label"))
-		case len(kp.Name) > kvalidation.DNS1123LabelMaxLength:
+		case len(kp.Name) > modelforger.MaxKnowledgePackNameLen:
 			errs = append(errs, field.Invalid(namePath, kp.Name,
-				fmt.Sprintf("must be at most %d characters", kvalidation.DNS1123LabelMaxLength)))
+				fmt.Sprintf("must be at most %d characters", modelforger.MaxKnowledgePackNameLen)))
 		default:
 			if msgs := kvalidation.IsDNS1123Label(kp.Name); len(msgs) > 0 {
 				errs = append(errs, field.Invalid(namePath, kp.Name, strings.Join(msgs, "; ")))

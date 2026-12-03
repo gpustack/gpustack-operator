@@ -698,4 +698,39 @@ func TestForgeRequestAdditiveWireRoundTripAndFingerprints(t *testing.T) {
 	require.NotNil(t, capped.Truncated)
 	require.True(t, *capped.Truncated)
 	require.NoError(t, ValidateForgeTrafficSnapshot(capped))
+
+	// FP8 block-scaled GEMM keys round-trip through ValidateForgeRequest on sm_90a and fail closed on sm_80.
+	fp8Key, err := modelkernelkey.BuildWithCapabilities(modelkernelkey.BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      modelkernelkey.OpFamilyFP8BlockScaledGEMM,
+		ConstAxes:     map[string]int64{"hidden_size": 4096, "out_dim": 4096},
+		InputDtypes:   []string{"float8_e4m3fn", "float8_e4m3fn", "float32", "float32"},
+		OutputDtypes:  []string{"bfloat16"},
+	}, modelkernelkey.OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true})
+	require.NoError(t, err)
+	fp8Raw, err := modelkernelkey.FormatWithCapabilities(
+		fp8Key, modelkernelkey.OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true},
+	)
+	require.NoError(t, err)
+
+	fp8Req := ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.8.5",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_90a",
+		TargetKernelKeys: []string{fp8Raw},
+		MinSpeedupRatio:  1.05,
+		Atol:             1e-2,
+		Rtol:             1e-2,
+	}
+	require.NoError(t, ValidateForgeRequest(&fp8Req))
+
+	fp8Unsupported := fp8Req
+	fp8Unsupported.Architecture = "sm_80"
+	fp8Unsupported.TargetKernelKeys = []string{"vllm/0.8/nvidia/sm_80/fp8_block_scaled_gemm/" + fp8Key.SignatureHash16}
+	require.Error(t, ValidateForgeRequest(&fp8Unsupported))
 }

@@ -90,6 +90,9 @@ _EXACT_EXCLUDED_OPS: frozenset[str] = frozenset(
         "aten::matmul",
         "aten::linear",
         "aten::baddbmm",
+        "linear",
+        "nn.linear",
+        "torch.nn.functional.linear",
         "fp8_blockwise_gemm",
         "mxfp8_gemm",
         "nvfp4_gemm",
@@ -141,6 +144,8 @@ _EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
     "aten::bmm",
     "aten::matmul",
     "aten::linear",
+    "nn.linear",
+    "torch.nn.functional.linear",
 )
 
 _EXCLUDED_TOKEN_RE = re.compile(
@@ -1350,6 +1355,7 @@ def distill_trace_events(
     wall_clock_seconds: float = 0.0,
     max_payload_bytes: int = PROBE_MAX_PAYLOAD_BYTES,
     model_dims: dict[str, Any] | None = None,
+    allow_fp8_block_scaled: bool | None = None,
 ) -> dict[str, Any]:
     """Distill profiler events into privacy-safe FlashInfer Trace Definition + Workload JSON."""
     filtered_excluded_count = 0
@@ -1366,6 +1372,11 @@ def distill_trace_events(
 
     norm_mfr = (manufacturer or "unknown").strip().lower() or "unknown"
     norm_arch = normalize_arch(norm_mfr, architecture) or "unknown"
+    eff_allow_fp8 = (
+        supports_fp8_block_scaled_gemm(norm_arch, manufacturer=norm_mfr)
+        if allow_fp8_block_scaled is None
+        else bool(allow_fp8_block_scaled)
+    )
 
     for raw in events:
         ev = _normalize_trace_event(raw)
@@ -1374,7 +1385,12 @@ def distill_trace_events(
         total_gpu_us += ev["dur_us"]
         name = ev["name"]
 
-        if is_excluded_operator(name):
+        if is_excluded_operator(
+            name,
+            arch=norm_arch,
+            manufacturer=norm_mfr,
+            allow_fp8_block_scaled=eff_allow_fp8,
+        ):
             filtered_excluded_count += 1
             excluded_gpu_us += ev["dur_us"]
             continue
@@ -1392,7 +1408,12 @@ def distill_trace_events(
             hs["total_duration_us"] += ev["dur_us"]
             hs["call_count"] += ev["call_count"]
 
-        op_family = classify_op_family(name)
+        op_family = classify_op_family(
+            name,
+            arch=norm_arch,
+            manufacturer=norm_mfr,
+            allow_fp8_block_scaled=eff_allow_fp8,
+        )
         if op_family is None:
             unclassified_count += 1
             unclassified_gpu_us += ev["dur_us"]
@@ -1447,6 +1468,7 @@ def distill_trace_events(
             input_dtypes=eff_input_dtypes,
             output_dtypes=eff_output_dtypes,
             constants=ev["constants"],
+            allow_fp8_block_scaled=eff_allow_fp8,
         )
         sig16 = local_key.rsplit("/", 1)[-1]
         def_name = f"{op_family}_{sig16}"
@@ -1741,6 +1763,7 @@ def distill_probe_directory(
     wall_clock_seconds: float = 0.0,
     max_payload_bytes: int = PROBE_MAX_PAYLOAD_BYTES,
     model_dims: dict[str, Any] | None = None,
+    allow_fp8_block_scaled: bool | None = None,
 ) -> dict[str, Any]:
     """Distill rank-0 trace file from probe_dir into FlashInfer Trace JSON."""
     raw_bytes = directory_size_bytes(probe_dir)
@@ -1757,6 +1780,7 @@ def distill_probe_directory(
         wall_clock_seconds=wall_clock_seconds,
         max_payload_bytes=max_payload_bytes,
         model_dims=model_dims,
+        allow_fp8_block_scaled=allow_fp8_block_scaled,
     )
 
 

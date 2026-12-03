@@ -167,6 +167,31 @@ func ParseWithCapabilities(raw string, caps OpCapabilities) (LocalKernelKey, err
 	return key, nil
 }
 
+// CapabilitiesFromTargetArch builds OpCapabilities derived from target's manufacturer and
+// architecture, enabling arch-gated families when target's hardware supports them.
+func CapabilitiesFromTargetArch(target CompatibilityTarget) OpCapabilities {
+	return OpCapabilities{
+		Manufacturer:       target.Manufacturer,
+		Arch:               target.Arch,
+		FP8BlockScaledGEMM: SupportsFP8BlockScaledGEMMArch(target.Manufacturer, target.Arch),
+	}
+}
+
+// CapabilitiesFromRawKeyArch inspects the manufacturer and arch segments of a raw 6-segment
+// LocalKernelKey string so artifact/manifest validators can verify arch-gated families while
+// still failing closed on unsupported architectures.
+func CapabilitiesFromRawKeyArch(raw string) OpCapabilities {
+	parts := strings.Split(raw, "/")
+	if len(parts) != 6 {
+		return OpCapabilities{}
+	}
+	return OpCapabilities{
+		Manufacturer:       parts[2],
+		Arch:               parts[3],
+		FP8BlockScaledGEMM: SupportsFP8BlockScaledGEMMArch(parts[2], parts[3]),
+	}
+}
+
 // ValidateKey parses and validates a canonical LocalKernelKey string.
 func ValidateKey(raw string) error {
 	_, err := Parse(raw)

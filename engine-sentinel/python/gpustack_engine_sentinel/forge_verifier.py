@@ -63,6 +63,7 @@ from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
     allocate_guarded_output_buffer,
     generate_m2_inputs,
     invoke_m2_candidate,
+    resolve_m2_dps_output_shape,
     supports_fp8_block_scaled_gemm,
     validate_destination_passing_style,
     validate_m2_definition_legality,
@@ -879,6 +880,7 @@ def _run_isolated_candidate_subprocess(
     destination_passing_style: bool = False,
     op_family: str = "",
     out_dtype: str = "bfloat16",
+    definition: dict[str, Any] | None = None,
 ) -> tuple[list[list[float]], list[list[float]]]:
     """Run candidate callable in an isolated session with stdout=/dev/null and SIGKILL cleanup."""
     child_env = _build_isolated_child_env(cache_root=child_cache_dir)
@@ -953,6 +955,7 @@ def _run_isolated_candidate_subprocess(
                 "destination_passing_style": bool(destination_passing_style),
                 "op_family": op_family,
                 "out_dtype": out_dtype,
+                "definition": definition or {},
             }
         )
         if init_resp.get("event") != "loaded":
@@ -1339,6 +1342,7 @@ def _evaluate_entry_with_isolated_candidate(
             destination_passing_style=destination_passing_style,
             op_family=op_family,
             out_dtype=out_dtype,
+            definition=definition,
         )
 
         all_ok = True
@@ -2144,6 +2148,8 @@ def _prepare_child_rpc_session(
         dps_mode = bool(init_spec.get("destination_passing_style", False))
         child_op_family = str(init_spec.get("op_family") or "")
         child_out_dtype = str(init_spec.get("out_dtype") or "bfloat16")
+        raw_child_def = init_spec.get("definition")
+        child_definition = raw_child_def if isinstance(raw_child_def, dict) else None
         validate_destination_passing_style(child_op_family, dps_mode)
     except BaseException:
         _close_pipes()
@@ -2153,11 +2159,13 @@ def _prepare_child_rpc_session(
         if dps_mode:
 
             def cand_fn(*call_args: Any) -> Any:
-                m_dim = int(call_args[0].shape[0])
-                w_shp = call_args[1].shape
-                n_dim = int(w_shp[1]) if len(w_shp) == 3 else int(w_shp[0])
+                out_shape = resolve_m2_dps_output_shape(
+                    child_op_family,
+                    call_args,
+                    definition=child_definition,
+                )
                 out_view, check_guards = allocate_guarded_output_buffer(
-                    (m_dim, n_dim),
+                    out_shape,
                     dtype=child_out_dtype,
                     device=device,
                     torch_mod=torch,

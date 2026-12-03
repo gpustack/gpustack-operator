@@ -439,8 +439,16 @@ def generate_family_inputs(
             shape: list[int] = []
             for dim_ref in in_spec.get("shape", ()):
                 if isinstance(dim_ref, str):
-                    default_dim = 4 if "seqlens" in in_name.lower() else 2
-                    dim_val = int(axis_vals.get(dim_ref, default_dim))
+                    if dim_ref in axis_vals:
+                        dim_val = int(axis_vals[dim_ref])
+                    elif not axes_def or dim_ref in axes_def:
+                        default_dim = 4 if "seqlens" in in_name.lower() else 2
+                        dim_val = default_dim
+                    else:
+                        raise ValueError(
+                            f"Input {in_name!r} references undeclared symbolic axis {dim_ref!r} "
+                            f"(declared axes: {sorted(axes_def)})"
+                        )
                 else:
                     dim_val = int(dim_ref)
                 if dim_val <= 0:

@@ -1227,6 +1227,31 @@ func workerBootsChanged(baseline, current map[string]string) bool {
 	return false
 }
 
+func cachedGoodputMatchesQuery(
+	gw *runtimecontrol.GoodputWindowResponse, query runtimecontrol.GoodputWindowQuery,
+) bool {
+	if gw == nil {
+		return false
+	}
+	if query.StartTS == nil && query.EndTS == nil {
+		return true
+	}
+	if gw.WindowStartTS <= 0 && gw.WindowEndTS <= 0 {
+		return false
+	}
+	const eps = 1.0
+	if query.StartTS != nil && gw.WindowEndTS < *query.StartTS {
+		return false
+	}
+	if query.EndTS != nil && gw.WindowStartTS > *query.EndTS {
+		return false
+	}
+	if query.StartTS != nil && math.Abs(gw.WindowStartTS-*query.StartTS) > eps {
+		return false
+	}
+	return true
+}
+
 func (r *ModelDeploymentReconciler) readPodCanaryGoodputWindow(
 	ctx context.Context,
 	md *workercore.ModelDeployment,
@@ -1235,7 +1260,8 @@ func (r *ModelDeploymentReconciler) readPodCanaryGoodputWindow(
 	cachedState *ModelDeploymentKernelRuntimeState,
 	query runtimecontrol.GoodputWindowQuery,
 ) (*runtimecontrol.GoodputWindowResponse, error) {
-	if cachedState != nil && cachedState.GoodputWindow != nil {
+	if cachedState != nil && cachedState.GoodputWindow != nil &&
+		(r.KernelRuntimeReader != nil || cachedGoodputMatchesQuery(cachedState.GoodputWindow, query)) {
 		return cachedState.GoodputWindow, nil
 	}
 	if r.KernelRuntimeReader != nil {
@@ -1460,14 +1486,26 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	if role.KernelArtifactRef == nil || strings.TrimSpace(role.KernelArtifactRef.Name) == "" {
 		return ""
 	}
+	hasActiveHold := slot.CanaryHold != nil &&
+		slot.CanaryHold.Verdict == "" &&
+		slot.CanaryHold.ArtifactName == strings.TrimSpace(role.KernelArtifactRef.Name)
 	binding, hasBinding, bindErr := readForgerBinding(md)
-	if bindErr != nil || !hasBinding || binding.ForgerName == "" {
+	if bindErr != nil {
+		if hasActiveHold {
+			return fmt.Sprintf("canary SLO gate forger binding is unreadable: %v", bindErr)
+		}
+		return ""
+	}
+	if !hasBinding || binding.ForgerName == "" {
 		return ""
 	}
 	mdf := new(workercore.ModelDeploymentForger)
 	if err := r.deploymentReader().Get(
 		ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: binding.ForgerName}, mdf,
 	); err != nil {
+		if !kerrors.IsNotFound(err) {
+			return fmt.Sprintf("canary SLO gate forger %s is not readable yet: %v", binding.ForgerName, err)
+		}
 		return ""
 	}
 	if string(mdf.UID) != binding.ForgerUID || mdf.Spec.Suspend ||
@@ -1569,8 +1607,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			hold.Reason = "KernelLoadError"
 			hold.Message = fmt.Sprintf("forged kernel %q triggered a runtime fallback during canary observation", key)
 			slot.CanaryHold = hold
+			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+			}
 			recordForgerCanarySLOVerdictMetric("fail")
-			_ = r.advanceReplacementSlot(ctx, md, slot)
 			return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 		}
 	}
@@ -1585,8 +1625,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			hold.Reason = "CanarySLOInconclusive"
 			hold.Message = "canary observation deadline expired before a comparable window settled"
 			slot.CanaryHold = hold
+			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+			}
 			recordForgerCanarySLOVerdictMetric("inconclusive")
-			_ = r.advanceReplacementSlot(ctx, md, slot)
 			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
 		}
 		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
@@ -1594,7 +1636,6 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 
 	markInconclusive := func(detail string) string {
 		hold.InconclusiveWindows++
-		recordForgerCanarySLOVerdictMetric("inconclusive")
 		maxInc := effectiveSLOGateMaxInconclusiveWindows(gate)
 		expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
 		if hold.InconclusiveWindows >= maxInc || expired {
@@ -1603,16 +1644,23 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			hold.Message = fmt.Sprintf("canary SLO observation remained inconclusive (%d/%d windows): %s",
 				hold.InconclusiveWindows, maxInc, detail)
 			slot.CanaryHold = hold
-			_ = r.advanceReplacementSlot(ctx, md, slot)
+			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+			}
+			recordForgerCanarySLOVerdictMetric("inconclusive")
 			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
 		}
 		nowMeta := meta.NewTime(now)
 		hold.WindowStartedAt = &nowMeta
 		hold.InitialReplicas = role.Replicas
+		hold.BaselineSnapshot = nil
 		hold.BaselineDispatch = curDispatch
 		hold.BaselineWorkerBoots = curBoots
 		slot.CanaryHold = hold
-		_ = r.advanceReplacementSlot(ctx, md, slot)
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		recordForgerCanarySLOVerdictMetric("inconclusive")
 		return fmt.Sprintf("canary replacement slot 1 restarting observation after inconclusive window (%s)", detail)
 	}
 
@@ -1654,6 +1702,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	baseSnap := hold.BaselineSnapshot
 	if baseSnap == nil {
 		baseSnap = r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
+		if baseSnap == nil && rs != nil && rs.SLOState != nil {
+			baseSnap = baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+		}
 		if baseSnap != nil {
 			hold.BaselineSnapshot = baseSnap
 		}
@@ -1690,8 +1741,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 				deltaApplicable, deltaBypass,
 			)
 			slot.CanaryHold = hold
+			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+			}
 			recordForgerCanarySLOVerdictMetric("fail")
-			_ = r.advanceReplacementSlot(ctx, md, slot)
 			return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 		}
 	}
@@ -1708,8 +1761,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 					gw.GoodputRequestsPerSecondCILow, minRps, baseSnap.GoodputRequestsPerSecond, regFrac*100.0,
 				)
 				slot.CanaryHold = hold
+				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+					return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+				}
 				recordForgerCanarySLOVerdictMetric("fail")
-				_ = r.advanceReplacementSlot(ctx, md, slot)
 				return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 			}
 		}
@@ -1723,8 +1778,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 					gw.GoodputGenerationTokensPerSecondCILow, minTps, baseSnap.GoodputGenerationTokensPerSecond, regFrac*100.0,
 				)
 				slot.CanaryHold = hold
+				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+					return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+				}
 				recordForgerCanarySLOVerdictMetric("fail")
-				_ = r.advanceReplacementSlot(ctx, md, slot)
 				return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 			}
 		}
@@ -1737,8 +1794,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			gw.ErrorCIHigh, *query.MaxErrorRate,
 		)
 		slot.CanaryHold = hold
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
 		recordForgerCanarySLOVerdictMetric("fail")
-		_ = r.advanceReplacementSlot(ctx, md, slot)
 		return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 	}
 

@@ -258,11 +258,12 @@ func selectTopEligibleKey(keys []string) (string, modelkernelkey.LocalKernelKey,
 		haveAny  bool
 	)
 	for _, raw := range keys {
-		parsed, err := modelkernelkey.Parse(raw)
+		caps := modelkernelkey.CapabilitiesFromRawKeyArch(raw)
+		parsed, err := modelkernelkey.ParseWithCapabilities(raw, caps)
 		if err != nil {
 			continue
 		}
-		if excluded, _ := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+		if excluded, _ := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, caps); excluded {
 			continue
 		}
 		if parsed.OpFamily == modelkernelkey.OpFamilyRMSNorm {
@@ -821,18 +822,20 @@ func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
 	}
 
 	trimmedKey := strings.TrimSpace(entry.LocalKernelKey)
-	parsedKey, err := modelkernelkey.Parse(trimmedKey)
+	manifestCaps := modelkernelkey.CapabilitiesFromTargetArch(vctx.manifestCompat)
+	parsedKey, err := modelkernelkey.ParseWithCapabilities(trimmedKey, manifestCaps)
 	if err != nil {
 		return fail(fmt.Sprintf("invalid localKernelKey: %v", err), nil)
 	}
-	if excluded, reason := modelkernelkey.IsExcluded(parsedKey.OpFamily); excluded {
+	if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsedKey.OpFamily, manifestCaps); excluded {
 		return fail(fmt.Sprintf("excluded opFamily %q: %s", parsedKey.OpFamily, reason), nil)
 	}
-	if err := modelkernelkey.MatchCompatibility(parsedKey, vctx.manifestCompat); err != nil {
+	if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsedKey, vctx.manifestCompat, manifestCaps); err != nil {
 		return fail(fmt.Sprintf("compatibility mismatch: %v", err), nil)
 	}
 	if vctx.reqCompat != nil {
-		if err := modelkernelkey.MatchCompatibility(parsedKey, *vctx.reqCompat); err != nil {
+		reqCaps := modelkernelkey.CapabilitiesFromTargetArch(*vctx.reqCompat)
+		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsedKey, *vctx.reqCompat, reqCaps); err != nil {
 			return fail(fmt.Sprintf("request compatibility mismatch: %v", err), nil)
 		}
 	}

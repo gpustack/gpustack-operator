@@ -312,7 +312,58 @@ def _matches_moe_const_axes(
     return True
 
 
+def _infer_moe_output_shape(
+    override: LoadedKernelOverride | None,
+    act: Any,
+    weight: Any,
+    kwargs: dict[str, Any],
+) -> tuple[int, ...] | None:
+    act_shape = _shape_tuple(act)
+    if act_shape is None or not act_shape:
+        return None
+    w_shape = _shape_tuple(weight)
+
+    const_axes = getattr(override, "const_axes", None) or {}
+    declared_n: int | None = None
+    for axis_key in ("out_dim", "n"):
+        if axis_key in const_axes:
+            declared_n = int(const_axes[axis_key])
+            break
+
+    n_dim: int | None = None
+    if w_shape is not None:
+        if len(w_shape) == 2:
+            if w_shape[1] != act_shape[-1]:
+                return None
+            n_dim = w_shape[0]
+        elif len(w_shape) == 3:
+            if w_shape[2] != act_shape[-1] and w_shape[1] == act_shape[-1]:
+                return (*act_shape[:-1], act_shape[-1])
+            has_w2 = kwargs.get("w2") is not None
+            n_dim = act_shape[-1] if has_w2 else w_shape[1]
+        else:
+            if declared_n is None:
+                return None
+            n_dim = declared_n
+    else:
+        n_dim = declared_n if declared_n is not None else act_shape[-1]
+
+    if declared_n is not None and n_dim != declared_n:
+        return None
+    if n_dim is None or n_dim <= 0:
+        return None
+    return (*act_shape[:-1], n_dim)
+
+
+def _infer_moe_output_dtype(act: Any, torch_mod: Any | None) -> Any:
+    out_dt = getattr(act, "dtype", None)
+    if torch_mod is not None and _dtype_name(act) in FP8_DTYPE_NAMES:
+        out_dt = getattr(torch_mod, "bfloat16", out_dt)
+    return out_dt
+
+
 def _allocate_runtime_dps_out(
+    override: LoadedKernelOverride | None,
     act: Any,
     weight: Any,
     kwargs: dict[str, Any],
@@ -323,24 +374,11 @@ def _allocate_runtime_dps_out(
         return supplied
 
     act_shape = _shape_tuple(act)
-    w_shape = _shape_tuple(weight)
-    if act_shape is None or not act_shape:
+    out_shape = _infer_moe_output_shape(override, act, weight, kwargs)
+    if out_shape is None or act_shape is None:
         return None
-    n_dim = act_shape[-1]
-    if w_shape is not None:
-        if len(w_shape) == 2:
-            n_dim = w_shape[0]
-        elif len(w_shape) == 3 and act_shape[-1] != w_shape[1]:
-            # Grouped GEMM [M, K] x [E, N, K] -> [M, N]; full fused_moe (w1 + w2) keeps hidden_size.
-            has_w2 = kwargs.get("w2") is not None
-            if not has_w2:
-                n_dim = w_shape[1]
-
-    out_shape = (*act_shape[:-1], n_dim)
     if torch_mod is not None and callable(getattr(torch_mod, "empty", None)):
-        out_dt = getattr(act, "dtype", None)
-        if _dtype_name(act) in FP8_DTYPE_NAMES:
-            out_dt = getattr(torch_mod, "bfloat16", out_dt)
+        out_dt = _infer_moe_output_dtype(act, torch_mod)
         return torch_mod.empty(
             out_shape,
             device=getattr(act, "device", "cuda"),
@@ -372,7 +410,9 @@ def _invoke_moe_override(
     out_buf = None
     if dps:
         act, weight = _extract_moe_tensors(instance, args, call_kwargs)
-        out_buf = _allocate_runtime_dps_out(act, weight, call_kwargs, torch_mod)
+        out_buf = _allocate_runtime_dps_out(
+            override, act, weight, call_kwargs, torch_mod
+        )
         if out_buf is None:
             return False, None
         for item in args:
@@ -417,8 +457,12 @@ def _ensure_moe_torch_custom_op(
     override: LoadedKernelOverride,
     orig_fn: Callable[..., Any],
     target_name: str,
+    *,
+    arity: int = 3,
 ) -> Callable[..., Any] | None:
     """Register a Dynamo/fullgraph-safe torch.library.custom_op for M2 MoE/FP8 GEMM overrides."""
+    if arity < 2 or arity > 12:
+        return None
     torch_mod = sys.modules.get("torch")
     if torch_mod is None:
         return None
@@ -428,9 +472,9 @@ def _ensure_moe_torch_custom_op(
         return None
 
     key_hash = hashlib.sha256(
-        f"{override.local_kernel_key}:{target_name}".encode()
+        f"{override.local_kernel_key}:{target_name}:{arity}".encode()
     ).hexdigest()[:16]
-    qualname = f"gpustack_forged::moe_{override.op_family}_{key_hash}"
+    qualname = f"gpustack_forged::moe_{override.op_family}_{key_hash}_a{arity}"
 
     with _MOE_CUSTOM_OP_LOCK:
         existing = _MOE_CUSTOM_OPS.get(qualname)
@@ -498,14 +542,25 @@ def _ensure_moe_torch_custom_op(
                     )
                 return orig_fn(*t_args)
 
+            schema_args = ", ".join(f"Tensor arg{idx}" for idx in range(arity))
             op = custom_op_fn(
                 qualname,
                 _impl,
                 mutates_args=(),
-                schema="(Tensor x, Tensor w, Tensor aux1, Tensor? aux2=None) -> Tensor",
+                schema=f"({schema_args}) -> Tensor",
             )
 
-            def _fake_moe(x: Any, *_rest: Any) -> Any:
+            def _fake_moe(*fake_args: Any) -> Any:
+                x = fake_args[0]
+                w = fake_args[1] if len(fake_args) > 1 else None
+                out_shape = _infer_moe_output_shape(override, x, w, {})
+                empty_fn = getattr(torch_mod, "empty", None)
+                if out_shape is not None and callable(empty_fn):
+                    return empty_fn(
+                        out_shape,
+                        dtype=_infer_moe_output_dtype(x, torch_mod),
+                        device=getattr(x, "device", "meta"),
+                    )
                 empty_like = getattr(torch_mod, "empty_like", None)
                 return empty_like(x) if callable(empty_like) else x
 
@@ -573,20 +628,26 @@ def make_moe_dispatch_wrapper(
             args=args,
             kwargs=kwargs,
         )
+        tensor_cls = (
+            getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+        )
+        all_tensors = (
+            all(isinstance(a, tensor_cls) for a in args)
+            if isinstance(tensor_cls, type)
+            else all(_shape_tuple(a) is not None for a in args)
+        )
         for ov in candidates:
             if not _matches_moe_const_axes(ov, instance, args, kwargs):
                 registry.record_shape_mismatch(ov.local_kernel_key)
                 continue
-            if (
-                instance is None
-                and not kwargs
-                and all(_shape_tuple(a) is not None for a in args)
-            ):
-                custom_op = _ensure_moe_torch_custom_op(ov, orig_fn, target_name)
+            if instance is None and not kwargs and 2 <= len(args) <= 12 and all_tensors:
+                custom_op = _ensure_moe_torch_custom_op(
+                    ov, orig_fn, target_name, arity=len(args)
+                )
                 if custom_op is not None:
                     return custom_op(*args)
             registry.record_compile_bypass(ov.local_kernel_key, torch_mod=torch_mod)
-            return _MOE_COMPILED_FALLBACK
+            continue
         return _MOE_COMPILED_FALLBACK
 
     def _run_eager_or_capture(
@@ -597,7 +658,7 @@ def make_moe_dispatch_wrapper(
         if getattr(_MOE_DISPATCH_GUARD, "active", False):
             return False, None
         torch_mod = sys.modules.get("torch")
-        patch_torch_cuda_graph(torch_mod)
+        patch_torch_cuda_graph()
         registry = get_process_kernel_registry()
         candidates = _select_candidate_overrides(
             overrides_by_family,

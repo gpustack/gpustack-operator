@@ -124,6 +124,9 @@ def _get_capture_stack() -> list[Any]:
     return stack
 
 
+_LAST_PATCHED_CUDAGRAPH_CLS: type[Any] | None = None
+
+
 def _is_stream_capturing(torch_mod: Any | None = None) -> tuple[bool, Any | None]:
     stack = _get_capture_stack()
     active_graph = stack[-1] if stack else None
@@ -133,6 +136,13 @@ def _is_stream_capturing(torch_mod: Any | None = None) -> tuple[bool, Any | None
     if mod is None:
         return False, None
     cuda_mod = getattr(mod, "cuda", None)
+    if cuda_mod is None:
+        return False, None
+    is_init = getattr(cuda_mod, "is_initialized", None)
+    if callable(is_init):
+        with contextlib.suppress(Exception):
+            if not bool(is_init()):
+                return False, None
     fn = getattr(cuda_mod, "is_current_stream_capturing", None)
     if callable(fn):
         with contextlib.suppress(Exception):
@@ -141,23 +151,41 @@ def _is_stream_capturing(torch_mod: Any | None = None) -> tuple[bool, Any | None
     return False, None
 
 
-def patch_torch_cuda_graph(torch_mod: Any | None = None) -> bool:
+def patch_torch_cuda_graph(
+    torch_mod: Any | None = None, *, graphs_mod: Any | None = None
+) -> bool:
     """Wrap torch.cuda.CUDAGraph capture_begin/capture_end/replay to bind forged kernel replays."""
-    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
-    if mod is None:
-        return False
-    cuda_mod = getattr(mod, "cuda", None)
-    if cuda_mod is None:
-        return False
+    global _LAST_PATCHED_CUDAGRAPH_CLS
+    if (
+        torch_mod is None
+        and graphs_mod is None
+        and _LAST_PATCHED_CUDAGRAPH_CLS is not None
+        and getattr(_LAST_PATCHED_CUDAGRAPH_CLS, "_gpustack_cudagraph_patched", False)
+    ):
+        cur_mod = sys.modules.get("torch")
+        cur_cuda = getattr(cur_mod, "cuda", None) if cur_mod is not None else None
+        if getattr(cur_cuda, "CUDAGraph", None) is _LAST_PATCHED_CUDAGRAPH_CLS:
+            return True
 
     candidates: list[type[Any]] = []
-    cg_cls = getattr(cuda_mod, "CUDAGraph", None)
-    if isinstance(cg_cls, type):
-        candidates.append(cg_cls)
-    graphs_mod = getattr(cuda_mod, "graphs", None)
-    cg_sub = getattr(graphs_mod, "CUDAGraph", None)
-    if isinstance(cg_sub, type) and cg_sub not in candidates:
-        candidates.append(cg_sub)
+    if graphs_mod is not None:
+        cg_direct = getattr(graphs_mod, "CUDAGraph", None)
+        if isinstance(cg_direct, type):
+            candidates.append(cg_direct)
+
+    mod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    cuda_mod = getattr(mod, "cuda", None) if mod is not None else None
+    if cuda_mod is not None:
+        cg_cls = getattr(cuda_mod, "CUDAGraph", None)
+        if isinstance(cg_cls, type) and cg_cls not in candidates:
+            candidates.append(cg_cls)
+        sub_graphs = getattr(cuda_mod, "graphs", None)
+        cg_sub = getattr(sub_graphs, "CUDAGraph", None)
+        if isinstance(cg_sub, type) and cg_sub not in candidates:
+            candidates.append(cg_sub)
+
+    if not candidates:
+        return False
 
     patched_any = False
     for cls in candidates:
@@ -204,6 +232,7 @@ def patch_torch_cuda_graph(torch_mod: Any | None = None) -> bool:
         cls.capture_end = _wrapped_end  # type: ignore[attr-defined]
         cls.replay = _wrapped_replay  # type: ignore[attr-defined]
         cls._gpustack_cudagraph_patched = True  # type: ignore[attr-defined]
+        _LAST_PATCHED_CUDAGRAPH_CLS = cls
         patched_any = True
 
     return patched_any
@@ -268,7 +297,9 @@ class KernelLoadStatus:
             out["dispatch_manifest_digest"] = self.dispatch_manifest_digest
         if self.kernel_load_error:
             out["kernel_load_error"] = self.kernel_load_error
-        stats_dict = {k: v.to_dict() for k, v in sorted(self.dispatch_stats.items())}
+        with get_process_kernel_registry()._lock:
+            raw_stats_items = [(k, v.to_dict()) for k, v in self.dispatch_stats.items()]
+        stats_dict = dict(sorted(raw_stats_items, key=lambda kv: kv[0]))
         if self.worker_boot_id:
             out["worker_boot_id"] = self.worker_boot_id
         if self.rank is not None:
@@ -1015,6 +1046,7 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             if isinstance(rank_val, int) and not isinstance(rank_val, bool)
             else 0
         )
+        entry_digest = str(entry.get("dispatch_manifest_digest") or "").strip()
         existing = by_boot_id.get(w_bid)
         if existing is None:
             rec: dict[str, Any] = {
@@ -1023,17 +1055,29 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 "loaded_kernel_keys": list(entry.get("loaded_kernel_keys") or ()),
                 "kernel_dispatch_stats": parsed_stats,
             }
-            if entry.get("dispatch_manifest_digest"):
-                rec["dispatch_manifest_digest"] = str(entry["dispatch_manifest_digest"])
+            if entry_digest:
+                rec["dispatch_manifest_digest"] = entry_digest
             by_boot_id[w_bid] = rec
         else:
-            merged_kstats = dict(existing["kernel_dispatch_stats"])
-            for k, v in parsed_stats.items():
-                if k in merged_kstats:
-                    merged_kstats[k] = _merge_stats_monotonic(merged_kstats[k], v)
-                else:
-                    merged_kstats[k] = dict(v)
-            existing["kernel_dispatch_stats"] = merged_kstats
+            prev_digest = str(existing.get("dispatch_manifest_digest") or "").strip()
+            if entry_digest and prev_digest and entry_digest != prev_digest:
+                # Manifest digest rotated in-process; replace pre-rotation counters cleanly.
+                existing["rank"] = rank_int
+                existing["loaded_kernel_keys"] = list(
+                    entry.get("loaded_kernel_keys") or ()
+                )
+                existing["dispatch_manifest_digest"] = entry_digest
+                existing["kernel_dispatch_stats"] = parsed_stats
+            else:
+                if entry_digest and not prev_digest:
+                    existing["dispatch_manifest_digest"] = entry_digest
+                merged_kstats = dict(existing["kernel_dispatch_stats"])
+                for k, v in parsed_stats.items():
+                    if k in merged_kstats:
+                        merged_kstats[k] = _merge_stats_monotonic(merged_kstats[k], v)
+                    else:
+                        merged_kstats[k] = dict(v)
+                existing["kernel_dispatch_stats"] = merged_kstats
 
     for r in present:
         nested = r.get("worker_ranks")

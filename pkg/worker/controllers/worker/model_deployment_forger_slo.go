@@ -98,16 +98,66 @@ type forgerKnowledgePackFingerprint struct {
 	Digest string `json:"digest"`
 }
 
+type forgerModelArtifactCacheKey struct{}
+
+type forgerModelArtifactCacheEntry struct {
+	artifact *workercore.ModelArtifact
+	err      error
+}
+
+type forgerModelArtifactCache struct {
+	entries map[ctrlcli.ObjectKey]forgerModelArtifactCacheEntry
+}
+
+func withForgerModelArtifactCache(ctx context.Context) context.Context {
+	if ctx.Value(forgerModelArtifactCacheKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, forgerModelArtifactCacheKey{}, &forgerModelArtifactCache{
+		entries: map[ctrlcli.ObjectKey]forgerModelArtifactCacheEntry{},
+	})
+}
+
+func (r *ModelDeploymentForgerReconciler) getCachedModelArtifact(
+	ctx context.Context, key ctrlcli.ObjectKey,
+) (*workercore.ModelArtifact, error) {
+	if cache, ok := ctx.Value(forgerModelArtifactCacheKey{}).(*forgerModelArtifactCache); ok && cache != nil {
+		if hit, found := cache.entries[key]; found {
+			return hit.artifact, hit.err
+		}
+		ma := new(workercore.ModelArtifact)
+		err := r.apiReaderOrClient().Get(ctx, key, ma)
+		if err != nil {
+			cache.entries[key] = forgerModelArtifactCacheEntry{err: err}
+			return nil, err
+		}
+		cache.entries[key] = forgerModelArtifactCacheEntry{artifact: ma}
+		return ma, nil
+	}
+	ma := new(workercore.ModelArtifact)
+	if err := r.apiReaderOrClient().Get(ctx, key, ma); err != nil {
+		return nil, err
+	}
+	return ma, nil
+}
+
 func (r *ModelDeploymentForgerReconciler) forgerRunnerFingerprintWithKnowledgePacks(
 	ctx context.Context, mdf *workercore.ModelDeploymentForger,
 ) string {
+	fp, _ := r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
+	return fp
+}
+
+func (r *ModelDeploymentForgerReconciler) tryForgerRunnerFingerprintWithKnowledgePacks(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger,
+) (string, error) {
 	if mdf == nil {
-		return forgerRunnerFingerprint(mdf)
+		return forgerRunnerFingerprint(mdf), nil
 	}
 	hasM1RunnerExtras := (mdf.Spec.Sandbox.Runner != nil && mdf.Spec.Sandbox.Runner.ExecutionMode != "") ||
 		len(mdf.Spec.Sandbox.KnowledgePacks) > 0
 	if !hasM1RunnerExtras {
-		return forgerRunnerFingerprint(mdf)
+		return forgerRunnerFingerprint(mdf), nil
 	}
 
 	type extendedFingerprintInput struct {
@@ -143,6 +193,7 @@ func (r *ModelDeploymentForgerReconciler) forgerRunnerFingerprintWithKnowledgePa
 		}
 		input.EnvFrom = runner.EnvFrom
 	}
+	var transientErr error
 	if len(mdf.Spec.Sandbox.KnowledgePacks) > 0 {
 		packs := make([]forgerKnowledgePackFingerprint, 0, len(mdf.Spec.Sandbox.KnowledgePacks))
 		for i := range mdf.Spec.Sandbox.KnowledgePacks {
@@ -153,14 +204,16 @@ func (r *ModelDeploymentForgerReconciler) forgerRunnerFingerprintWithKnowledgePa
 				refName := strings.TrimSpace(kp.Source.ArtifactRef.Name)
 				fp.Source = "artifactRef:" + refName
 				if r.Client != nil || r.APIReader != nil {
-					ma := new(workercore.ModelArtifact)
-					if err := r.apiReaderOrClient().Get(
-						ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName}, ma,
-					); err == nil {
+					ma, getErr := r.getCachedModelArtifact(
+						ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName},
+					)
+					if getErr == nil && ma != nil {
 						fp.UID = string(ma.UID)
 						if ma.Status.Resolved != nil {
 							fp.Digest = ma.Status.Resolved.ManifestDigest
 						}
+					} else if getErr != nil && !kerrors.IsNotFound(getErr) && transientErr == nil {
+						transientErr = getErr
 					}
 				}
 			case kp.Source.Image != nil:
@@ -177,10 +230,10 @@ func (r *ModelDeploymentForgerReconciler) forgerRunnerFingerprintWithKnowledgePa
 
 	raw, err := json.Marshal(input)
 	if err != nil {
-		return forgerRunnerFingerprint(mdf)
+		return forgerRunnerFingerprint(mdf), transientErr
 	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])[:forgerRunnerFingerprintHexLen]
+	return hex.EncodeToString(sum[:])[:forgerRunnerFingerprintHexLen], transientErr
 }
 
 func forgerKnowledgePackImagePrefixAllowed(reference, rawAllowlist string) bool {
@@ -268,10 +321,10 @@ func (r *ModelDeploymentForgerReconciler) resolveForgerKnowledgePacks(
 		switch {
 		case kp.Source.ArtifactRef != nil:
 			refName := strings.TrimSpace(kp.Source.ArtifactRef.Name)
-			ma := new(workercore.ModelArtifact)
-			if err := r.apiReaderOrClient().Get(
-				ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName}, ma,
-			); err != nil {
+			ma, err := r.getCachedModelArtifact(
+				ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName},
+			)
+			if err != nil {
 				if kerrors.IsNotFound(err) {
 					res.HoldReason = workercore.ModelDeploymentForgerReasonKnowledgePackNotReady
 					res.HoldMessage = fmt.Sprintf("knowledgePack %q ModelArtifact %q does not exist yet", kp.Name, refName)
@@ -291,8 +344,7 @@ func (r *ModelDeploymentForgerReconciler) resolveForgerKnowledgePacks(
 				res.HoldMessage = fmt.Sprintf("knowledgePack %q ModelArtifact %q is not Resolved yet", kp.Name, refName)
 				return res, nil
 			}
-			if ma.Status.Nodes != nil && ma.Status.Nodes.Ready < 1 &&
-				(ma.Status.Nodes.Downloading > 0 || ma.Status.Nodes.Failed > 0) {
+			if ma.Status.Nodes == nil || ma.Status.Nodes.Ready < 1 {
 				res.HoldReason = workercore.ModelDeploymentForgerReasonKnowledgePackNotReady
 				res.HoldMessage = fmt.Sprintf(
 					"knowledgePack %q ModelArtifact %q has 0 Ready node copies", kp.Name, refName,
@@ -418,17 +470,8 @@ func envSignalsDevOnlyMode(name, value string) bool {
 	return false
 }
 
-// resolveSandboxVerifiedExecutionMode derives the operator-verified execution mode solely from
-// admission policy and the realized ForgeSandbox Pod spec, ignoring any runner self-claims.
-func resolveSandboxVerifiedExecutionMode(
-	mdf *workercore.ModelDeploymentForger,
-	pod *core.Pod,
-	sb *workercore.ModelDeploymentForgerSandboxStatus,
-) string {
-	if mdf == nil || pod == nil || sb == nil || sb.PodUID == "" || string(pod.UID) != sb.PodUID {
-		return modelforger.VerifiedExecutionModeUnverified
-	}
-	if !sandboxPodSecurityIntact(pod) {
+func deriveForgerSpecVerifiedExecutionMode(mdf *workercore.ModelDeploymentForger) string {
+	if mdf == nil {
 		return modelforger.VerifiedExecutionModeUnverified
 	}
 	if effectiveRunnerMode(mdf) == workercore.ModelDeploymentForgerRunnerModeMock {
@@ -443,16 +486,6 @@ func resolveSandboxVerifiedExecutionMode(
 			return modelforger.VerifiedExecutionModeDevOnly
 		}
 	}
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name != modelforger.RunnerContainerName {
-			continue
-		}
-		for _, env := range pod.Spec.InitContainers[i].Env {
-			if envSignalsDevOnlyMode(env.Name, env.Value) {
-				return modelforger.VerifiedExecutionModeDevOnly
-			}
-		}
-	}
 	switch runner.ExecutionMode {
 	case workercore.ModelDeploymentForgerExecutionModeDevOnly:
 		return modelforger.VerifiedExecutionModeDevOnly
@@ -465,11 +498,45 @@ func resolveSandboxVerifiedExecutionMode(
 	}
 }
 
+// resolveSandboxVerifiedExecutionMode derives the operator-verified execution mode solely from
+// admission policy and the realized ForgeSandbox Pod spec, ignoring any runner self-claims.
+func resolveSandboxVerifiedExecutionMode(
+	mdf *workercore.ModelDeploymentForger,
+	pod *core.Pod,
+	sb *workercore.ModelDeploymentForgerSandboxStatus,
+) string {
+	if mdf == nil || pod == nil || sb == nil || sb.PodUID == "" || string(pod.UID) != sb.PodUID {
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+	if !sandboxPodSecurityIntact(pod) {
+		return modelforger.VerifiedExecutionModeUnverified
+	}
+	specMode := deriveForgerSpecVerifiedExecutionMode(mdf)
+	if specMode != modelforger.VerifiedExecutionModeBrokeredIsolatedWorker &&
+		specMode != modelforger.VerifiedExecutionModeBrokeredTemplateParameterized {
+		return specMode
+	}
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name != modelforger.RunnerContainerName {
+			continue
+		}
+		for _, env := range pod.Spec.InitContainers[i].Env {
+			if envSignalsDevOnlyMode(env.Name, env.Value) {
+				return modelforger.VerifiedExecutionModeDevOnly
+			}
+		}
+	}
+	return specMode
+}
+
 func isVerifiedExecutionModeEligibleForActivePromotion(mode string) bool {
 	return mode == modelforger.VerifiedExecutionModeBrokeredIsolatedWorker ||
 		mode == modelforger.VerifiedExecutionModeBrokeredTemplateParameterized
 }
 
+// extractImageDigest returns the pinned @sha256:<64 hex> image digest when present, or hashes
+// the normalized image reference string into sha256:<64 hex> as a deterministic equality token
+// for state attestation when the role uses a tag reference.
 func extractImageDigest(imageRef string) string {
 	_, digest, ok := strings.Cut(strings.TrimSpace(imageRef), "@")
 	if ok && modelforger.ValidateSHA256Digest(digest) == nil {
@@ -787,7 +854,8 @@ func buildForgeTrafficSnapshot(
 	}
 	stageBucketRows := make([]modelforger.ForgeStageBucketRow, 0, len(wm.StageBucketRows))
 	for _, r := range wm.StageBucketRows {
-		if modelkernelkey.ValidateKey(r.LocalKernelKey) != nil {
+		rowCaps := modelkernelkey.CapabilitiesFromRawKeyArch(r.LocalKernelKey)
+		if modelkernelkey.ValidateKeyWithCapabilities(r.LocalKernelKey, rowCaps) != nil {
 			continue
 		}
 		stageID := strings.TrimSpace(r.StageID)
@@ -815,8 +883,11 @@ func buildForgeTrafficSnapshot(
 		if sp.TotalGPUTimeUs < 0 {
 			continue
 		}
-		if sp.LocalKernelKey != "" && modelkernelkey.ValidateKey(sp.LocalKernelKey) != nil {
-			continue
+		if sp.LocalKernelKey != "" {
+			spCaps := modelkernelkey.CapabilitiesFromRawKeyArch(sp.LocalKernelKey)
+			if modelkernelkey.ValidateKeyWithCapabilities(sp.LocalKernelKey, spCaps) != nil {
+				continue
+			}
 		}
 		endUs := cursorUs + sp.TotalGPUTimeUs
 		stockSpans = append(stockSpans, modelforger.ForgeTimelineSpan{
@@ -957,10 +1028,10 @@ func buildStateAttestationAnnotation(
 		kp := &mdf.Spec.Sandbox.KnowledgePacks[i]
 		switch {
 		case kp.Source.ArtifactRef != nil:
-			ma := new(workercore.ModelArtifact)
-			if err := r.apiReaderOrClient().Get(
-				ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: kp.Source.ArtifactRef.Name}, ma,
-			); err == nil && ma.Status.Resolved != nil && modelforger.ValidateSHA256Digest(ma.Status.Resolved.ManifestDigest) == nil {
+			ma, err := r.getCachedModelArtifact(
+				ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: kp.Source.ArtifactRef.Name},
+			)
+			if err == nil && ma != nil && ma.Status.Resolved != nil && modelforger.ValidateSHA256Digest(ma.Status.Resolved.ManifestDigest) == nil {
 				activePackDigests[kp.Name] = ma.Status.Resolved.ManifestDigest
 			}
 		case kp.Source.Image != nil:
@@ -1098,6 +1169,7 @@ func goodputWindowMeetsExplicitSLO(
 		}
 	}
 	if sloCtx.MaxErrorRate != nil && *sloCtx.MaxErrorRate >= 0 {
+		hasTarget = true
 		if gw.ErrorCIHigh > *sloCtx.MaxErrorRate {
 			metAll = false
 		}
@@ -1106,6 +1178,33 @@ func goodputWindowMeetsExplicitSLO(
 		return false, false, 1.0
 	}
 	return true, metAll, worstRatio
+}
+
+func sloContractChangedIgnoringRoleReplicas(
+	curSLO *modelforger.ForgeSLOContext,
+	topo *modelforger.ForgeTopologyContext,
+	prevSLOFingerprint string,
+) bool {
+	if curSLO == nil || prevSLOFingerprint == "" || curSLO.SLOFingerprint == prevSLOFingerprint {
+		return false
+	}
+	if topo == nil || curSLO.Scope != string(workercore.ModelDeploymentForgerSLOScopeRole) {
+		return true
+	}
+	// When scope is Role, horizontal autoscaling of mdRole.Replicas does not alter per-replica
+	// kernel shapes or per-role SLO targets; check whether prevSLOFingerprint matches the exact
+	// same SLO + parallelism under another replica count in [1, 128].
+	probeTopo := *topo
+	for rep := int32(1); rep <= 128; rep++ {
+		if rep == topo.Replicas {
+			continue
+		}
+		probeTopo.Replicas = rep
+		if fp, err := modelforger.ComputeStableSLOFingerprint(curSLO, &probeTopo); err == nil && fp == prevSLOFingerprint {
+			return false
+		}
+	}
+	return true
 }
 
 func kernelAmdahlGapUnreachable(
@@ -1167,7 +1266,12 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 	var gw *runtimecontrol.GoodputWindowResponse
 	if leader, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); err == nil && leader != nil {
 		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
-		gw, _ = r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
+		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
+		if gwErr != nil {
+			ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
+		} else {
+			gw = readGW
+		}
 	}
 	sloCtx := resolveForgeSLOContext(ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, gw)
 
@@ -1331,6 +1435,10 @@ func (r *ModelDeploymentForgerReconciler) syncTargetForgerWindow(
 	}
 	if curBind, hasBind, bindErr := readForgerBinding(fresh); bindErr == nil &&
 		hasBind && curBind.ForgerUID != string(mdf.UID) {
+		return nil
+	}
+	if curWin, curOK := readForgerWindow(fresh); curOK &&
+		curWin.OwnerUID != "" && curWin.OwnerUID != string(mdf.UID) && now.Before(curWin.ExpiresAt.Time) {
 		return nil
 	}
 	encoded, err := json.Marshal(desired)

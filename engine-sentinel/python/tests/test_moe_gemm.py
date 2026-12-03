@@ -1319,3 +1319,158 @@ def test_bootstrap_post_import_hook_patches_vllm_and_sglang_fused_moe_in_subproc
     assert data["caps"][OP_MOE_GROUPED_GEMM] == HOOK_STATUS_SERVING_HOOKED
     assert data["caps"][OP_FP8_BLOCK_SCALED_GEMM] == HOOK_STATUS_SERVING_HOOKED
     assert data["stats"][keys[OP_MOE_GROUPED_GEMM]]["eager_hits"] == 1
+
+
+def test_m2_round1_review_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel.moe_dispatch import (
+        _allocate_runtime_dps_out,
+        _infer_moe_output_shape,
+        make_moe_dispatch_wrapper,
+    )
+    from gpustack_engine_sentinel.probe import (
+        distill_trace_events,
+        is_excluded_operator,
+    )
+    from gpustack_engine_sentinel.verifier_families import generate_family_inputs
+    from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+        resolve_m2_dps_output_shape,
+    )
+
+    reset_process_kernel_registry()
+    mock_torch = _install_mock_torch_for_moe(monkeypatch)
+
+    # 1. Undeclared typo'd symbolic axis fails closed with ValueError.
+    bad_axis_def = {
+        "op_type": "rmsnorm",
+        "axes": {
+            "hidden_size": {"type": "const", "value": 16},
+            "num_tokens": {"type": "var"},
+        },
+        "inputs": {"x": {"shape": ["num_tokens", "hidden_szie"], "dtype": "bfloat16"}},
+        "outputs": {
+            "out": {"shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"}
+        },
+    }
+    with pytest.raises(ValueError, match="undeclared symbolic axis"):
+        generate_family_inputs(
+            mock_torch, bad_axis_def, [{"axes": {"num_tokens": 4}}], "cpu"
+        )
+
+    # 2. distill_trace_events distills fp8_block_scaled_gemm on sm_90a and excludes on sm_80;
+    #    exact "linear" is excluded while "fused_linear_rmsnorm" is not excluded as dense GEMM.
+    assert is_excluded_operator("linear") is True
+    assert is_excluded_operator("fused_linear_rmsnorm") is False
+    fp8_events = [
+        {
+            "ph": "X",
+            "cat": "cpu_op",
+            "name": OP_FP8_BLOCK_SCALED_GEMM,
+            "dur": 250.0,
+            "args": {
+                "Input Dims": [[8, 128], [256, 128], [8, 1], [2, 1]],
+                "Input type": ["float8_e4m3fn", "float8_e4m3fn", "float32", "float32"],
+            },
+        }
+    ]
+    distilled_h100 = distill_trace_events(
+        fp8_events,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert any(
+        b["op_family"] == OP_FP8_BLOCK_SCALED_GEMM
+        for b in distilled_h100["bottlenecks"]
+    )
+    distilled_a100 = distill_trace_events(
+        fp8_events,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_80",
+    )
+    assert distilled_a100["bottlenecks"] == []
+
+    # 3. resolve_m2_dps_output_shape uses declared definition output shape.
+    fp8_def = {
+        "axes": {
+            "m": {"type": "var"},
+            "k": {"type": "const", "value": 16},
+            "out_dim": {"type": "const", "value": 32},
+        },
+        "inputs": {
+            "a": {"shape": ["m", "k"], "dtype": "float8_e4m3fn"},
+            "b": {"shape": ["out_dim", "k"], "dtype": "float8_e4m3fn"},
+        },
+        "outputs": {"out": {"shape": ["m", "out_dim"], "dtype": "bfloat16"}},
+    }
+    t_a = _MiniMoETensor((4, 16), dtype="float8_e4m3fn")
+    t_b = _MiniMoETensor((32, 16), dtype="float8_e4m3fn")
+    assert resolve_m2_dps_output_shape(
+        OP_FP8_BLOCK_SCALED_GEMM, [t_a, t_b], definition=fp8_def
+    ) == (4, 32)
+
+    # 4. _allocate_runtime_dps_out rejects weight/const_axes out_dim disagreement.
+    from gpustack_engine_sentinel.kernel_loader import LoadedKernelOverride
+
+    mismatch_ov = LoadedKernelOverride(
+        local_kernel_key="vllm/0.8/nvidia/sm_90a/fp8_block_scaled_gemm/0123456789abcdef",
+        op_family=OP_FP8_BLOCK_SCALED_GEMM,
+        definition="fp8_def",
+        library_path=tmp_path / "noop.py",
+        entrypoint="run",
+        const_axes={"out_dim": 64},
+        destination_passing_style=True,
+    )
+    assert _infer_moe_output_shape(mismatch_ov, t_a, t_b, {}) is None
+    assert _allocate_runtime_dps_out(mismatch_ov, t_a, t_b, {}, mock_torch) is None
+
+    # 5. _run_compiled supports 5-arg custom_op calls and fake tensor shape/dtype parity.
+    bundle = tmp_path / "compiled_5arg"
+    keys, _ = _write_moe_bundle(
+        bundle,
+        engine="vLLM",
+        engine_version="0.34.0",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        entries_spec=[
+            {
+                "op_family": OP_FP8_BLOCK_SCALED_GEMM,
+                "const_axes": {"hidden_size": 16, "out_dim": 32},
+                "source": ("def run(a, b, a_s, b_s, bias):\n    return bias\n"),
+            }
+        ],
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(bundle))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.34.0")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_MANUFACTURER", "nvidia")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_ARCHITECTURE", "sm_90a")
+    loaded = get_process_kernel_registry().load_from_env(force=True)
+    ov = loaded.overrides[keys[OP_FP8_BLOCK_SCALED_GEMM]]
+
+    wrapped = make_moe_dispatch_wrapper(
+        lambda *a: a[-1],
+        overrides_by_family={OP_FP8_BLOCK_SCALED_GEMM: [ov]},
+        preferred_family=OP_FP8_BLOCK_SCALED_GEMM,
+        is_method=False,
+        target_name="fused_fp8_5arg",
+    )
+    mock_torch._set_compiling(True)
+    bias_out = _MiniMoETensor((4, 32), dtype="bfloat16")
+    res = wrapped(
+        t_a,
+        t_b,
+        _MiniMoETensor((4, 1), dtype="float32"),
+        _MiniMoETensor((2, 1), dtype="float32"),
+        bias_out,
+    )
+    mock_torch._set_compiling(False)
+    assert res is bias_out
+    stats = get_process_kernel_report(engine="vLLM")["kernel_dispatch_stats"][
+        keys[OP_FP8_BLOCK_SCALED_GEMM]
+    ]
+    assert stats["compiled_hits"] == 1
+    reset_process_kernel_registry()

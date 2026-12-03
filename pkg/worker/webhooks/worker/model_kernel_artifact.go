@@ -343,13 +343,15 @@ func validateModelKernelArtifactCompatibility(
 		}
 		seen.Insert(raw)
 
-		parsed, err := modelkernelkey.Parse(raw)
+		rawCaps := modelkernelkey.CapabilitiesFromRawKeyArch(raw)
+		parsed, err := modelkernelkey.ParseWithCapabilities(raw, rawCaps)
 		if err != nil {
 			errs = append(errs, field.Invalid(keyPath, raw, err.Error()))
 			continue
 		}
 		if headerValid {
-			if err := parsed.MatchesTarget(target); err != nil {
+			targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
+			if err := parsed.MatchesTargetWithCapabilities(target, targetCaps); err != nil {
 				errs = append(errs, field.Invalid(keyPath, raw, err.Error()))
 			}
 		}

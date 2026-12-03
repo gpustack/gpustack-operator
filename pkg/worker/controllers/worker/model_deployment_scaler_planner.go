@@ -10,6 +10,7 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -414,7 +415,9 @@ func (r *ModelDeploymentScalerReconciler) planWithPriors(
 		fresh := new(workercore.ModelDeployment)
 		if getErr := r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(md), fresh); getErr == nil && forgerWindowExpired(fresh, now) {
 			delete(fresh.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
-			_ = r.Client.Update(ctx, fresh)
+			if updErr := r.Client.Update(ctx, fresh); updErr != nil && !kerrors.IsConflict(updErr) {
+				ctrl.LoggerFrom(ctx).V(1).Info("best-effort expired forger-window cleanup deferred", "target", md.Name, "err", updErr)
+			}
 		}
 	}
 	scaler.Status.ObservedGeneration = scaler.Generation

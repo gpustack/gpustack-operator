@@ -403,6 +403,9 @@ func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 		}
 	}
 
+	if lower == "linear" {
+		return "regular dense GEMM operator (linear)", true
+	}
 	exactDenseOps := []string{
 		"aten::mm", "aten::addmm", "aten::bmm", "aten::matmul", "aten::linear",
 		"torch.mm", "torch.addmm", "torch.bmm", "torch.matmul", "torch.nn.functional.linear", "nn.linear",
@@ -414,7 +417,7 @@ func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 	}
 
 	if hasToken(tokens, "gemm") || hasToken(tokens, "matmul") || hasToken(tokens, "bmm") ||
-		hasToken(tokens, "addmm") || hasToken(tokens, "linear") {
+		hasToken(tokens, "addmm") {
 		return "regular dense GEMM kernel", true
 	}
 	// Bare "mm" is matched only as a standalone token so names like "rmsnorm" are never matched.

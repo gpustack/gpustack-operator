@@ -843,9 +843,7 @@ def _enrich_worker_report(worker: Any, raw: dict[str, Any]) -> dict[str, Any]:
     if not w_bid:
         w_bid = str(getattr(worker, "_gpustack_worker_boot_id", "") or "").strip()
     if not w_bid:
-        w_bid = str(uuid.uuid4())
-        with contextlib.suppress(Exception):
-            worker._gpustack_worker_boot_id = w_bid
+        w_bid = get_process_kernel_registry().worker_boot_id
     out["worker_boot_id"] = w_bid
     raw_stats = out.get("kernel_dispatch_stats")
     stats_dict: dict[str, dict[str, int]] = {}

@@ -1456,4 +1456,49 @@ func TestBuildSandboxPod_KnowledgePacksAndEngineImageEnv(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "PersistentVolumeClaim")
+
+	// Pack names longer than MaxKnowledgePackNameLen (54) and unpinned fallback images fail closed.
+	_, err = BuildSandboxPod(SandboxPodSpec{
+		Forger:             forger,
+		Name:               "sb-kb-too-long",
+		RoleName:           "decode",
+		Generation:         1,
+		InputConfigMapName: "cm-1",
+		EntranceQueue:      "nvidia-h100-lq",
+		Hardware:           hw,
+		OperatorImage:      "gpustack/operator:v1.0.0",
+		SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+			RunnerMode: workercore.ModelDeploymentForgerRunnerModeMock,
+			KnowledgePacks: []workercore.ModelDeploymentForgerKnowledgePack{{
+				Name: strings.Repeat("k", MaxKnowledgePackNameLen+1),
+				Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+					Image: &workercore.ModelArtifactImageSource{Reference: "registry.local/kb/model@" + digest},
+				},
+			}},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds")
+
+	_, err = BuildSandboxPod(SandboxPodSpec{
+		Forger:             forger,
+		Name:               "sb-kb-unpinned",
+		RoleName:           "decode",
+		Generation:         1,
+		InputConfigMapName: "cm-1",
+		EntranceQueue:      "nvidia-h100-lq",
+		Hardware:           hw,
+		OperatorImage:      "gpustack/operator:v1.0.0",
+		SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+			RunnerMode: workercore.ModelDeploymentForgerRunnerModeMock,
+			KnowledgePacks: []workercore.ModelDeploymentForgerKnowledgePack{{
+				Name: "unpinned-oci",
+				Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+					Image: &workercore.ModelArtifactImageSource{Reference: "registry.local/kb/model:latest"},
+				},
+			}},
+		},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "@sha256:")
 }

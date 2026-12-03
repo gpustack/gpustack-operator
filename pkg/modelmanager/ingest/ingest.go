@@ -808,18 +808,19 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) ([]string, er
 		return nil, fmt.Errorf("compatibility.architecture: %w", err)
 	}
 
+	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
 	seen := make(map[string]struct{}, len(dm.Entries))
 	keys := make([]string, 0, len(dm.Entries))
 	for i, e := range dm.Entries {
 		rawKey := strings.TrimSpace(e.LocalKernelKey)
-		parsed, err := modelkernelkey.Parse(rawKey)
+		parsed, err := modelkernelkey.ParseWithCapabilities(rawKey, targetCaps)
 		if err != nil {
 			return nil, fmt.Errorf("entry %d localKernelKey: %w", i, err)
 		}
-		if excluded, reason := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
 			return nil, fmt.Errorf("entry %d localKernelKey excluded (%s)", i, reason)
 		}
-		if err := modelkernelkey.MatchCompatibility(parsed, target); err != nil {
+		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 			return nil, fmt.Errorf("entry %d localKernelKey compatibility: %w", i, err)
 		}
 		if strings.TrimSpace(e.LibraryPath) == "" {

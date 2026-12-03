@@ -399,6 +399,10 @@ type SandboxKnowledgePackMount struct {
 	VolumeSource core.VolumeSource
 }
 
+// MaxKnowledgePackNameLen caps knowledgePack names so KBVolumeNamePrefix + name never exceeds the
+// 63-character DNS-1123 Pod volume name limit without truncation collisions.
+const MaxKnowledgePackNameLen = kvalidation.DNS1123LabelMaxLength - len(KBVolumeNamePrefix)
+
 // KBVolumeName returns the deterministic Pod volume name for a knowledge pack DNS-1123 label.
 func KBVolumeName(packName string) string {
 	return SafeLabelValue(KBVolumeNamePrefix + strings.TrimSpace(packName))
@@ -764,6 +768,9 @@ func resolveSandboxKnowledgePackMounts(
 			if name == "" || len(kvalidation.IsDNS1123Label(name)) > 0 {
 				return nil, fmt.Errorf("knowledgePackMounts[%d].name %q must be a valid DNS-1123 label", i, m.Name)
 			}
+			if len(name) > MaxKnowledgePackNameLen {
+				return nil, fmt.Errorf("knowledgePackMounts[%d].name %q exceeds %d characters", i, name, MaxKnowledgePackNameLen)
+			}
 			if _, dup := seen[name]; dup {
 				return nil, fmt.Errorf("duplicate knowledgePackMount %q", name)
 			}
@@ -796,6 +803,9 @@ func resolveSandboxKnowledgePackMounts(
 		if name == "" || len(kvalidation.IsDNS1123Label(name)) > 0 {
 			return nil, fmt.Errorf("knowledgePacks[%d].name %q must be a valid DNS-1123 label", i, kp.Name)
 		}
+		if len(name) > MaxKnowledgePackNameLen {
+			return nil, fmt.Errorf("knowledgePacks[%d].name %q exceeds %d characters", i, name, MaxKnowledgePackNameLen)
+		}
 		if _, dup := seen[name]; dup {
 			return nil, fmt.Errorf("duplicate knowledgePack %q", name)
 		}
@@ -805,12 +815,17 @@ func resolveSandboxKnowledgePackMounts(
 			if ref == "" {
 				return nil, fmt.Errorf("knowledgePacks[%d].source.image.reference must not be empty", i)
 			}
+			repoPart, digestPart, hasAt := strings.Cut(ref, "@")
+			if !hasAt || strings.TrimSpace(repoPart) == "" || ValidateSHA256Digest(digestPart) != nil {
+				return nil, fmt.Errorf("knowledgePacks[%d].source.image.reference %q must pin @sha256:<64 hex>", i, ref)
+			}
 			seen[name] = struct{}{}
 			out = append(out, SandboxKnowledgePackMount{
 				Name: name,
 				VolumeSource: core.VolumeSource{
 					Image: &core.ImageVolumeSource{
-						Reference: ref,
+						Reference:  ref,
+						PullPolicy: core.PullIfNotPresent,
 					},
 				},
 			})

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -1678,5 +1679,65 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 		var mka workercore.ModelKernelArtifact
 		require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "qwen-decode-forger-decode-gen-1"}, &mka))
 		assert.False(t, mka.Status.Quarantined, "InconclusiveRevert must NEVER quarantine ModelKernelArtifact")
+	})
+
+	t.Run("cachedGoodputMatchesQuery validates window bounds and transient Forger Get error fails closed", func(t *testing.T) {
+		start := 1000.0
+		end := 1060.0
+		q := runtimecontrol.GoodputWindowQuery{StartTS: &start, EndTS: &end}
+		assert.False(t, cachedGoodputMatchesQuery(&runtimecontrol.GoodputWindowResponse{
+			WindowStartTS: 900.0,
+			WindowEndTS:   960.0,
+		}, q))
+		assert.True(t, cachedGoodputMatchesQuery(&runtimecontrol.GoodputWindowResponse{
+			WindowStartTS: 1000.2,
+			WindowEndTS:   1060.0,
+		}, q))
+
+		rawBind, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: "qwen-decode-forger",
+			ForgerUID:  "mdf-uid-1",
+			Term:       1,
+		})
+		require.NoError(t, err)
+		md := &workercore.ModelDeployment{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "team-a",
+				Name:      "qwen-pd",
+				Annotations: map[string]string{
+					workercore.ModelDeploymentForgerBindingAnnotationKey: string(rawBind),
+				},
+			},
+			Spec: workercore.ModelDeploymentSpec{
+				Roles: []workercore.ModelDeploymentRole{{
+					Name:              "decode",
+					Replicas:          1,
+					KernelArtifactRef: &core.LocalObjectReference{Name: "mka-1"},
+				}},
+			},
+		}
+		errReader := ctrlfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(context.Context, ctrlcli.WithWatch, ctrlcli.ObjectKey, ctrlcli.Object, ...ctrlcli.GetOption) error {
+					return errors.New("apiserver timeout")
+				},
+			}).
+			Build()
+		rec := &ModelDeploymentReconciler{Client: errReader, APIReader: errReader}
+		holdMsg := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(),
+			md,
+			&md.Spec.Roles[0],
+			modelDeploymentReplacementSlot{
+				Role:       "decode",
+				Ordinal:    1,
+				CanaryHold: &modelDeploymentCanaryHold{ArtifactName: "mka-1"},
+			},
+			nil,
+			nil,
+			nil,
+		)
+		assert.Contains(t, holdMsg, "not readable yet")
 	})
 }

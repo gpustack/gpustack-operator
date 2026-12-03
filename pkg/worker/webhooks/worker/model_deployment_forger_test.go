@@ -2118,6 +2118,20 @@ func TestModelDeploymentForgerWebhookKnowledgePacksAndSLO(t *testing.T) {
 			},
 			wantField: "spec.rollout.sloGate.reopenWindowSeconds",
 		},
+		{
+			name:    "rejects knowledgePacks name exceeding 54 characters",
+			version: supported,
+			objs:    []ctrlcli.Object{hfPack},
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+					Name: strings.Repeat("a", 55),
+					Source: workercore.ModelDeploymentForgerKnowledgePackSource{
+						ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: "hopper-kb"},
+					},
+				}}
+			},
+			wantField: "spec.sandbox.knowledgePacks[0].name",
+		},
 	}
 
 	for _, c := range cases {

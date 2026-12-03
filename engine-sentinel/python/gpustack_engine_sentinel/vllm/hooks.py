@@ -73,6 +73,11 @@ class VLLMSentinelBackend:
                 pass
 
         if self._last_kernel_summary and local:
+            prev_dig = self._last_kernel_summary.get("dispatch_manifest_digest")
+            cur_dig = local.get("dispatch_manifest_digest")
+            if prev_dig and cur_dig and prev_dig != cur_dig:
+                self._last_kernel_summary = dict(local)
+                return local
             merged = aggregate_kernel_reports([self._last_kernel_summary, local])
             self._last_kernel_summary = dict(merged)
             return merged

@@ -10575,3 +10575,105 @@ func TestModelDeploymentForger_PreviousStateAttestationAndCoveredKeyReopen(t *te
 	require.NotNil(t, rs)
 	assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, rs.Generations[len(rs.Generations)-1].Reason)
 }
+
+func TestModelDeploymentForgerRound1ReviewRegressions(t *testing.T) {
+	now := time.Date(2026, 12, 3, 6, 0, 0, 0, time.UTC)
+
+	// 1. maxErrorRate-only role SLO sets hasTarget=true and evaluates ErrorCIHigh.
+	maxErr := 0.01
+	sloOnlyErr := &modelforger.ForgeSLOContext{
+		Source:        "forger_role_override",
+		Scope:         string(workercore.ModelDeploymentForgerSLOScopeRole),
+		WindowSeconds: 60,
+		Metric:        string(workercore.ModelDeploymentForgerSLOMetricGoodput),
+		MaxErrorRate:  &maxErr,
+	}
+	hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloOnlyErr, &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted: 100,
+		ErrorCIHigh:    0.05,
+	})
+	assert.True(t, hasTarget)
+	assert.False(t, met)
+
+	// 2. Role-scoped SLO ignores horizontal Replicas-only change, while Deployment-scoped triggers.
+	topo2 := &modelforger.ForgeTopologyContext{
+		RoleName: "decode",
+		Replicas: 2,
+		Parallelism: workercore.ModelDeploymentRoleParallelismStatus{
+			LoadBalance: workercore.ModelDeploymentLoadBalanceInternal,
+			Source:      workercore.ModelDeploymentParallelismSourceStatus{Kind: workercore.ModelDeploymentParallelismSourceKindUnknown, Complete: true},
+		},
+	}
+	fp2, err := modelforger.ComputeStableSLOFingerprint(sloOnlyErr, topo2)
+	require.NoError(t, err)
+	topo5 := *topo2
+	topo5.Replicas = 5
+	slo5 := *sloOnlyErr
+	fp5, err := modelforger.ComputeStableSLOFingerprint(&slo5, &topo5)
+	require.NoError(t, err)
+	slo5.SLOFingerprint = fp5
+	assert.False(t, sloContractChangedIgnoringRoleReplicas(&slo5, &topo5, fp2))
+
+	depSLO := *sloOnlyErr
+	depSLO.Scope = string(workercore.ModelDeploymentForgerSLOScopeDeployment)
+	fpDep2, err := modelforger.ComputeStableSLOFingerprint(&depSLO, topo2)
+	require.NoError(t, err)
+	fpDep5, err := modelforger.ComputeStableSLOFingerprint(&depSLO, &topo5)
+	require.NoError(t, err)
+	depSLO.SLOFingerprint = fpDep5
+	assert.True(t, sloContractChangedIgnoringRoleReplicas(&depSLO, &topo5, fpDep2))
+
+	// 3. ModelArtifact with Nodes == nil or Ready == 0 (Downloading == 0) holds with KnowledgePackNotReady.
+	zeroReadyMA := &workercore.ModelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "zero-ready-kb", UID: "uid-zero"},
+		Spec: workercore.ModelArtifactSpec{
+			Source: workercore.ModelArtifactSource{
+				HuggingFace: &workercore.ModelArtifactHubSource{Repository: "org/kb"},
+			},
+		},
+		Status: workercore.ModelArtifactStatus{
+			Resolved: &workercore.ModelArtifactResolved{ManifestDigest: "sha256:" + strings.Repeat("9", 64)},
+			Nodes:    &workercore.ModelArtifactNodes{Ready: 0, Downloading: 0, Failed: 0},
+		},
+	}
+	ModelArtifactConditionResolved.True(zeroReadyMA, "Resolved", "resolved")
+	md := newForgerTestDeployment()
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Sandbox.KnowledgePacks = []workercore.ModelDeploymentForgerKnowledgePack{{
+			Name:   "pack-zero",
+			Source: workercore.ModelDeploymentForgerKnowledgePackSource{ArtifactRef: &workercore.ModelDeploymentForgerKnowledgePackArtifactRef{Name: zeroReadyMA.Name}},
+		}}
+	})
+	cli := newForgerTestFakeClient(zeroReadyMA, md, mdf)
+	rec := newForgeStateReconciler(cli, &recordingIngestClient{}, now)
+	res, err := rec.resolveForgerKnowledgePacks(context.Background(), mdf, &md.Spec.Roles[0], modelkernelkey.NodeHardware{Manufacturer: "nvidia", Arch: "sm_90a"})
+	require.NoError(t, err)
+	assert.Equal(t, workercore.ModelDeploymentForgerReasonKnowledgePackNotReady, res.HoldReason)
+
+	// 4. syncTargetForgerWindow write path preserves unexpired window owned by another Forger UID.
+	foreignWin, err := json.Marshal(workercore.ModelDeploymentForgerWindow{
+		Role:      "decode",
+		Phase:     string(workercore.ModelDeploymentForgerRolePhaseProbing),
+		OwnerUID:  "foreign-forger-uid",
+		Term:      1,
+		StartedAt: meta.NewTime(now),
+		ExpiresAt: meta.NewTime(now.Add(60 * time.Second)),
+	})
+	require.NoError(t, err)
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	liveMD.Annotations = map[string]string{
+		workercore.ModelDeploymentForgerWindowAnnotationKey: string(foreignWin),
+	}
+	require.NoError(t, cli.Update(context.Background(), &liveMD))
+
+	mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+		Name:  "decode",
+		Phase: workercore.ModelDeploymentForgerRolePhaseProbing,
+	}}
+	require.NoError(t, rec.syncTargetForgerWindow(context.Background(), mdf, &liveMD, now))
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	winAfter, ok := readForgerWindow(&liveMD)
+	require.True(t, ok)
+	assert.Equal(t, "foreign-forger-uid", winAfter.OwnerUID)
+}

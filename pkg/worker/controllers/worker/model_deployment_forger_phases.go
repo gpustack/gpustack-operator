@@ -640,7 +640,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 		topo, _ := buildForgeTopologyContext(md, mdRole)
 		if curSLO := resolveForgeSLOContext(
 			ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, nil,
-		); curSLO != nil && curSLO.SLOFingerprint != rs.SLOState.SLOFingerprint {
+		); sloContractChangedIgnoringRoleReplicas(curSLO, topo, rs.SLOState.SLOFingerprint) {
 			sloChanged = true
 		}
 	}
@@ -897,9 +897,18 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	topo, _ := buildForgeTopologyContext(md, mdRole)
 	var gw *runtimecontrol.GoodputWindowResponse
+	gwReadFailed := false
 	if leaderPod, lErr := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); lErr == nil && leaderPod != nil {
 		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
-		gw, _ = r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
+		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
+		if gwErr != nil {
+			gwReadFailed = true
+			ctrl.LoggerFrom(ctx).V(1).Info("goodput window read failed after completed probe", "pod", leaderPod.Name, "err", gwErr)
+		} else {
+			gw = readGW
+		}
+	} else if lErr != nil {
+		gwReadFailed = true
 	}
 	sloCtx := resolveForgeSLOContext(ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, gw)
 	trafficSnap := buildForgeTrafficSnapshot(mdRole, probeResp.Payload, gw)
@@ -925,8 +934,15 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	cooldown := effectiveProbeCooldown(mdf)
 
 	if mode != workercore.ModelDeploymentForgerModeObserveOnly {
-		sloChanged := sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
-			sloCtx.SLOFingerprint != rs.SLOState.SLOFingerprint
+		sloChanged := false
+		if sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
+			sloCtx.SLOFingerprint != rs.SLOState.SLOFingerprint {
+			if sloContractChangedIgnoringRoleReplicas(sloCtx, topo, rs.SLOState.SLOFingerprint) {
+				sloChanged = true
+			} else if !gwReadFailed {
+				rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+			}
+		}
 		sustainedDeficit := rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
 			rs.SLOState.PromotedGoodputBaseline.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
 
@@ -985,7 +1001,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			if sloCtx != nil {
 				rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
 			}
-		} else if sloCtx != nil {
+		} else if sloCtx != nil && !gwReadFailed {
 			if rs.SLOState == nil {
 				rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
 					SLOFingerprint: sloCtx.SLOFingerprint,
@@ -1014,25 +1030,32 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	maxKernels := effectiveMaxKernelsPerGeneration(roleSpec)
 	observedNow := meta.NewTime(now)
 	hookCapabilities := probeOpHookStatusMap(probeResp.Payload)
+	probeCaps := modelkernelkey.OpCapabilities{
+		Manufacturer: hw.Manufacturer,
+		Arch:         hw.Arch,
+		OpHooks:      hookCapabilities,
+		FP8BlockScaledGEMM: mode != workercore.ModelDeploymentForgerModeActive &&
+			modelkernelkey.SupportsFP8BlockScaledGEMMArch(hw.Manufacturer, hw.Arch),
+	}
 	var observed []workercore.ModelDeploymentForgerBottleneck
 	var selectedKeys []string
 	baselineLatencies := map[string]float64{}
 	seenObserved := map[string]struct{}{}
 
 	for _, b := range sortedBottlenecks {
-		parsed, parseErr := modelkernelkey.Parse(b.LocalKernelKey)
+		parsed, parseErr := modelkernelkey.ParseWithCapabilities(b.LocalKernelKey, probeCaps)
 		if parseErr != nil {
 			continue
 		}
-		if excluded, _ := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+		if excluded, _ := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, probeCaps); excluded {
 			continue
 		}
 		if b.OpFamily != "" {
-			if excluded, _ := modelkernelkey.IsExcluded(b.OpFamily); excluded {
+			if excluded, _ := modelkernelkey.IsExcludedWithCapabilities(b.OpFamily, probeCaps); excluded {
 				continue
 			}
 		}
-		if matchErr := modelkernelkey.MatchCompatibility(parsed, targetCompat); matchErr != nil {
+		if matchErr := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, targetCompat, probeCaps); matchErr != nil {
 			continue
 		}
 		if _, dup := seenObserved[b.LocalKernelKey]; dup {
@@ -2631,25 +2654,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 
 	verifiedMode := strings.TrimSpace(mka.Annotations[forgerVerifiedExecutionModeAnnotationKey])
 	if verifiedMode == "" {
-		if effectiveRunnerMode(mdf) == workercore.ModelDeploymentForgerRunnerModeMock {
-			verifiedMode = modelforger.VerifiedExecutionModeBrokeredIsolatedWorker
-		} else if runner := mdf.Spec.Sandbox.Runner; runner != nil {
-			if runner.ExecutionMode == workercore.ModelDeploymentForgerExecutionModeDevOnly {
-				verifiedMode = modelforger.VerifiedExecutionModeDevOnly
-			} else {
-				for i := range runner.Env {
-					if envSignalsDevOnlyMode(runner.Env[i].Name, runner.Env[i].Value) {
-						verifiedMode = modelforger.VerifiedExecutionModeDevOnly
-						break
-					}
-				}
-				if verifiedMode == "" {
-					verifiedMode = modelforger.VerifiedExecutionModeBrokeredIsolatedWorker
-				}
-			}
-		} else {
-			verifiedMode = modelforger.VerifiedExecutionModeUnverified
-		}
+		verifiedMode = deriveForgerSpecVerifiedExecutionMode(mdf)
 	}
 	if !isVerifiedExecutionModeEligibleForActivePromotion(verifiedMode) {
 		msg := fmt.Sprintf(
@@ -3784,8 +3789,11 @@ func (r *ModelDeploymentForgerReconciler) forgerRunnerMisconfiguredHold(
 			continue
 		}
 		recorded, ok := forgerParseRunnerMisconfiguredFingerprint(cond.Message)
-		if ok && recorded == r.forgerRunnerFingerprintWithKnowledgePacks(ctx, mdf) {
-			return true
+		if ok {
+			curFP, fpErr := r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
+			if fpErr != nil || recorded == curFP {
+				return true
+			}
 		}
 		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured, meta.ConditionFalse,
 			workercore.ModelDeploymentForgerReasonRunnerReconfigured,

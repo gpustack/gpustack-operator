@@ -256,24 +256,29 @@ type PreviousStateAttestation struct {
 	SLOFingerprint        string            `json:"sloFingerprint"`
 	TopologyDigest        string            `json:"topologyDigest"`
 	ActivePackSetDigests  map[string]string `json:"activePackSetDigests"`
-	EngineImageDigest     string            `json:"engineImageDigest"`
+	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
+	// digest-pinned, or sha256(trimmed EngineImage reference) as an equality attestation token
+	// when the role uses a tag reference.
+	EngineImageDigest string `json:"engineImageDigest"`
 }
 
 // ForgeRequest matches forge-request.json mounted into /var/run/gpustack/forge/input/.
 type ForgeRequest struct {
-	SchemaVersion            string                    `json:"schemaVersion,omitempty"`
-	Engine                   string                    `json:"engine"`
-	EngineVersion            string                    `json:"engineVersion"`
-	Manufacturer             string                    `json:"manufacturer"`
-	Architecture             string                    `json:"architecture"`
-	TargetKernelKeys         []string                  `json:"targetKernelKeys"`
-	BaselineLatenciesUs      map[string]float64        `json:"baselineLatenciesUs,omitempty"`
-	PerKernelTimeoutSeconds  int32                     `json:"perKernelTimeoutSeconds,omitempty"`
-	MinSpeedupRatio          float64                   `json:"minSpeedupRatio"`
-	Atol                     float64                   `json:"atol"`
-	Rtol                     float64                   `json:"rtol"`
-	EvictedWorkloads         int                       `json:"evictedWorkloads,omitempty"`
-	EngineImage              string                    `json:"engineImage,omitempty"`
+	SchemaVersion           string             `json:"schemaVersion,omitempty"`
+	Engine                  string             `json:"engine"`
+	EngineVersion           string             `json:"engineVersion"`
+	Manufacturer            string             `json:"manufacturer"`
+	Architecture            string             `json:"architecture"`
+	TargetKernelKeys        []string           `json:"targetKernelKeys"`
+	BaselineLatenciesUs     map[string]float64 `json:"baselineLatenciesUs,omitempty"`
+	PerKernelTimeoutSeconds int32              `json:"perKernelTimeoutSeconds,omitempty"`
+	MinSpeedupRatio         float64            `json:"minSpeedupRatio"`
+	Atol                    float64            `json:"atol"`
+	Rtol                    float64            `json:"rtol"`
+	EvictedWorkloads        int                `json:"evictedWorkloads,omitempty"`
+	EngineImage             string             `json:"engineImage,omitempty"`
+	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
+	// digest-pinned, or sha256(trimmed EngineImage reference) for state-attestation equality checks.
 	EngineImageDigest        string                    `json:"engineImageDigest,omitempty"`
 	Topology                 *ForgeTopologyContext     `json:"topology,omitempty"`
 	SLO                      *ForgeSLOContext          `json:"slo,omitempty"`
@@ -522,16 +527,17 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if len(req.TargetKernelKeys) == 0 {
 		return errors.New("forge request targetKernelKeys must not be empty")
 	}
+	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
 	seen := make(map[string]struct{}, len(req.TargetKernelKeys))
 	for i, rawKey := range req.TargetKernelKeys {
-		parsed, err := modelkernelkey.Parse(rawKey)
+		parsed, err := modelkernelkey.ParseWithCapabilities(rawKey, targetCaps)
 		if err != nil {
 			return fmt.Errorf("targetKernelKeys[%d]: %w", i, err)
 		}
-		if excluded, reason := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
 			return fmt.Errorf("targetKernelKeys[%d]: excluded operator (%s)", i, reason)
 		}
-		if err := modelkernelkey.MatchCompatibility(parsed, target); err != nil {
+		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 			return fmt.Errorf("targetKernelKeys[%d]: %w", i, err)
 		}
 		if _, dup := seen[rawKey]; dup {
@@ -1309,14 +1315,15 @@ func ValidateDefinition(def *Definition) error {
 	if strings.TrimSpace(def.Name) == "" {
 		return errors.New("definition name must not be empty")
 	}
-	if excluded, reason := modelkernelkey.IsExcluded(def.Name); excluded {
+	defCaps := modelkernelkey.CapabilitiesFromRawKeyArch(def.LocalKernelKey)
+	if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(def.Name, defCaps); excluded {
 		return fmt.Errorf("definition name %q is excluded (%s)", def.Name, reason)
 	}
-	if err := modelkernelkey.ValidateOpFamily(def.OpType); err != nil {
+	if err := modelkernelkey.ValidateOpFamilyWithCapabilities(def.OpType, defCaps); err != nil {
 		return fmt.Errorf("definition op_type: %w", err)
 	}
 	if def.LocalKernelKey != "" {
-		parsed, err := modelkernelkey.Parse(def.LocalKernelKey)
+		parsed, err := modelkernelkey.ParseWithCapabilities(def.LocalKernelKey, defCaps)
 		if err != nil {
 			return fmt.Errorf("definition local_kernel_key: %w", err)
 		}
@@ -1392,7 +1399,8 @@ func ValidateWorkload(wl *Workload) error {
 		return errors.New("workload uuid must not be empty")
 	}
 	if wl.LocalKernelKey != "" {
-		if err := modelkernelkey.ValidateKey(wl.LocalKernelKey); err != nil {
+		wlCaps := modelkernelkey.CapabilitiesFromRawKeyArch(wl.LocalKernelKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(wl.LocalKernelKey, wlCaps); err != nil {
 			return fmt.Errorf("workload local_kernel_key: %w", err)
 		}
 	}
@@ -1436,7 +1444,8 @@ func ValidateSolution(sol *Solution) error {
 		return errors.New("solution definition must not be empty")
 	}
 	if sol.LocalKernelKey != "" {
-		if err := modelkernelkey.ValidateKey(sol.LocalKernelKey); err != nil {
+		solCaps := modelkernelkey.CapabilitiesFromRawKeyArch(sol.LocalKernelKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(sol.LocalKernelKey, solCaps); err != nil {
 			return fmt.Errorf("solution local_kernel_key: %w", err)
 		}
 	}
@@ -1583,14 +1592,15 @@ func ValidateDispatchManifest(manifest *DispatchManifest, minSpeedupRatio float6
 func validateDispatchManifestEntry(
 	index int, entry DispatchManifestEntry, target modelkernelkey.CompatibilityTarget, minSpeedupRatio float64,
 ) error {
-	parsed, err := modelkernelkey.Parse(entry.LocalKernelKey)
+	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
+	parsed, err := modelkernelkey.ParseWithCapabilities(entry.LocalKernelKey, targetCaps)
 	if err != nil {
 		return fmt.Errorf("entries[%d].localKernelKey: %w", index, err)
 	}
-	if excluded, reason := modelkernelkey.IsExcluded(parsed.OpFamily); excluded {
+	if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
 		return fmt.Errorf("entries[%d].localKernelKey: excluded operator (%s)", index, reason)
 	}
-	if err := modelkernelkey.MatchCompatibility(parsed, target); err != nil {
+	if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 		return fmt.Errorf("entries[%d].localKernelKey: %w", index, err)
 	}
 	if strings.TrimSpace(entry.Definition) == "" {
@@ -1675,7 +1685,8 @@ func ValidateVerificationReport(report *VerificationReport, wantDispatchDigest s
 		if !entry.Passed {
 			return fmt.Errorf("verification report entries[%d] did not pass", i)
 		}
-		if err := modelkernelkey.ValidateKey(entry.LocalKernelKey); err != nil {
+		entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(entry.LocalKernelKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(entry.LocalKernelKey, entryCaps); err != nil {
 			return fmt.Errorf("verification report entries[%d].localKernelKey: %w", i, err)
 		}
 		if entry.Evaluation != nil {

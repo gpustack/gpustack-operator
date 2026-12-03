@@ -104,6 +104,7 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 
 		// Unknown / non-canonical names (neither allowed OpFamily nor excluded)
 		{name: "unknown op", op: "gamma_scale_kernel", wantCategory: OpCategoryUnknown},
+		{name: "fused linear token is not excluded as dense gemm", op: "fused_linear_rmsnorm", wantCategory: OpCategoryUnknown},
 		{name: "derived moe_grouped_gemm definition name", op: "moe_grouped_gemm_0123456789abcdef", wantCategory: OpCategoryUnknown},
 		{name: "unregistered alias", op: "rms_norm", wantCategory: OpCategoryUnknown},
 		{name: "empty", op: "", wantCategory: OpCategoryUnknown},

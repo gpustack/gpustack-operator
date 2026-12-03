@@ -1431,6 +1431,76 @@ def invoke_m2_candidate(
     return out_buffer
 
 
+def resolve_m2_dps_output_shape(
+    op_family: str,
+    inputs: Sequence[Any],
+    *,
+    definition: dict[str, Any] | None = None,
+) -> tuple[int, ...]:
+    """Resolve expected output shape for M2 destination-passing-style buffers from definition or inputs."""
+    fam = op_family.strip().lower()
+    if fam not in M2_OP_FAMILIES:
+        raise ValueError(
+            f"destination_passing_style output shape resolution is only valid for M2 families, got {op_family!r}"
+        )
+
+    if (
+        isinstance(definition, dict)
+        and definition.get("outputs")
+        and definition.get("inputs")
+    ):
+        axes_def = definition.get("axes") or {}
+        inputs_def = definition.get("inputs") or {}
+        outputs_def = definition.get("outputs") or {}
+        axis_vals: dict[str, int] = {}
+        for ax_name, ax_spec in axes_def.items():
+            if isinstance(ax_spec, dict) and ax_spec.get("type") == "const":
+                axis_vals[ax_name] = int(ax_spec["value"])
+        ordered = _ordered_m2_input_names(fam, inputs_def)
+        for idx, in_name in enumerate(ordered):
+            if idx >= len(inputs):
+                break
+            in_spec = inputs_def.get(in_name) or {}
+            decl_dims = in_spec.get("shape") or ()
+            actual_shp = _tensor_shape(inputs[idx])
+            if len(decl_dims) == len(actual_shp):
+                for dim_ref, actual_dim in zip(decl_dims, actual_shp, strict=True):
+                    if isinstance(dim_ref, str):
+                        axis_vals[dim_ref] = int(actual_dim)
+        first_out = next(iter(outputs_def.values()), None)
+        if isinstance(first_out, dict) and first_out.get("shape"):
+            resolved: list[int] = []
+            all_found = True
+            for dim_ref in first_out["shape"]:
+                if isinstance(dim_ref, str):
+                    if dim_ref not in axis_vals:
+                        all_found = False
+                        break
+                    resolved.append(int(axis_vals[dim_ref]))
+                else:
+                    resolved.append(int(dim_ref))
+            if all_found and resolved and all(d > 0 for d in resolved):
+                return tuple(resolved)
+
+    if len(inputs) < 2:
+        raise ValueError(
+            f"{fam} destination_passing_style requires at least 2 input tensors, got {len(inputs)}"
+        )
+    act_shp = _tensor_shape(inputs[0])
+    w_shp = _tensor_shape(inputs[1])
+    if len(act_shp) < 1:
+        raise ValueError(f"{fam} activation tensor must be at least 1-D, got {act_shp}")
+    if len(w_shp) == 2:
+        n_dim = int(w_shp[0])
+    elif len(w_shp) == 3:
+        n_dim = int(w_shp[1])
+    else:
+        raise ValueError(
+            f"{fam} weight tensor must be 2-D [N, K] or 3-D [E, N, K] when output axes are omitted, got {w_shp}"
+        )
+    return (*act_shp[:-1], n_dim)
+
+
 def evaluate_m2_oracle_fp32(
     op_family: str,
     inputs: Sequence[Any],
@@ -1691,6 +1761,7 @@ __all__ = [
     "legal_fp8_dtypes_for_arch",
     "moe_grouped_gemm_oracle",
     "normalize_m2_arch",
+    "resolve_m2_dps_output_shape",
     "supports_fp8_block_scaled_gemm",
     "synthesize_moe_routing",
     "tensors_alias_or_overlap",
