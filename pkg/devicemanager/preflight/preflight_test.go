@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -604,6 +605,63 @@ func TestPreflight_UnhealthyAccelerators(t *testing.T) {
 			assert.Equal(t, tc.wantNote, grp.Note, "note")
 			assert.Len(t, tc.groups[0].Accelerators, tc.wantDetected,
 				"the caller's groups are filtered into a copy, not in place")
+		})
+	}
+}
+
+func TestUnqueryableCards(t *testing.T) {
+	const vendor = nodefeature.ManufacturerNVIDIA
+	reset := errors.New("get device MIG mode at index 0: RESET_REQUIRED")
+	for _, tc := range []struct {
+		name               string
+		cached, unmeasured bool
+		faults             map[string]error
+		hostCount, count   int
+		wantState          device.PreflightState
+		wantProbe          bool
+	}{
+		{"cold cache", false, false, map[string]error{"GPU-0": reset}, 2, 2, device.PreflightStateOK, true},
+		{"cached unhealthy card", true, false, map[string]error{"GPU-0": reset}, 2, 2, device.PreflightStateOK, true},
+		{"additional invisible slot", false, false, map[string]error{"GPU-0": reset}, 3, 2, device.PreflightStateUnavailable, false},
+		{"all slots failed", false, true, map[string]error{"GPU-0": reset, "index:1": errors.New("get handle at index 1: GPU_IS_LOST")}, 2, 2, device.PreflightStateUnavailable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &fakePreflighter{}
+			withRegistry(t, map[string]func(device.PreflighterOptions) device.AcceleratorPreflighter{
+				vendor: func(device.PreflighterOptions) device.AcceleratorPreflighter { return recorder },
+			})
+			var groups device.DevicesGroupList
+			if !tc.unmeasured {
+				groups = device.DevicesGroupList{{Name: "GPU", Manufacturer: vendor, Accelerators: []device.Accelerator{{ID: "GPU-1", Index: 1}}}}
+				if tc.cached {
+					groups[0].Accelerators = append(groups[0].Accelerators, device.Accelerator{ID: "GPU-0", Status: device.AcceleratorStatus{Unhealthy: true}})
+				}
+			}
+			host, _ := answeringHost(fakeHostRoot(t), strings.Repeat("(UUID: GPU-test)\n", tc.hostCount), nil)
+			p := &Preflighter{dryRun: true, host: host, cardFaults: map[string]map[string]error{vendor: tc.faults}}
+			grp := p.preflightSurviving(context.Background(), vendor, groups, tc.unmeasured)
+			assert.Equal(t, tc.wantState, grp.Detection.State)
+			assert.Equal(t, tc.count, grp.Detection.Accelerators)
+			assert.Equal(t, tc.hostCount > tc.count, len(grp.Detection.Host.MissingMounts) > 0)
+			var health []string
+			for _, row := range grp.Checks {
+				if row.Capability == capDeviceHealth {
+					health = append(health, row.Accelerator)
+					require.Contains(t, tc.faults, row.Accelerator)
+					assert.Contains(t, row.Reason, tc.faults[row.Accelerator].Error())
+					assert.Equal(t, device.PreflightStateUnavailable, row.State)
+				}
+			}
+			assert.Len(t, health, len(tc.faults))
+			for id := range tc.faults {
+				assert.Contains(t, health, id)
+			}
+			if tc.wantProbe {
+				assert.Equal(t, []string{"GPU-1"}, acceleratorIDs(recorder.groups))
+			} else {
+				assert.Empty(t, recorder.groups)
+			}
+			assert.NotEmpty(t, Failed(device.PreflightGroupList{grp}))
 		})
 	}
 }

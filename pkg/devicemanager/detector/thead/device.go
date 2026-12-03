@@ -38,10 +38,11 @@ type cachedMetrics struct {
 }
 
 type thead struct {
-	initMu      sync.Mutex
-	initialized bool
-	hgml        *hgml.HGML
-	logger      klog.Logger
+	reportCardFault device.CardFaultReporter
+	initMu          sync.Mutex
+	initialized     bool
+	hgml            *hgml.HGML
+	logger          klog.Logger
 
 	cacheMu         sync.Mutex
 	cachedDetected  map[int]cachedAccelerator
@@ -52,6 +53,7 @@ type thead struct {
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &thead{
+		reportCardFault: opts.ReportCardFault,
 		hgml:            hgml.New(binding.WithLogger(logger)),
 		logger:          logger,
 		cachedDetected:  make(map[int]cachedAccelerator),
@@ -120,7 +122,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			if err := handleCardQueryError(logger, i, "get device handle", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+			in.restoreCachedDetected(i, "", lastUnqueryableErr, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -129,7 +131,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			if err := handleCardQueryError(logger, i, "get device UUID", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+			in.restoreCachedDetected(i, "", lastUnqueryableErr, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -145,7 +147,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 					if err := handleCardQueryError(logger, i, "get device PCI info", ret, &lastUnqueryableErr); err != nil {
 						return nil, err
 					}
-					in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+					in.restoreCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 					continue
 				}
 			}
@@ -158,7 +160,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			if err := handleCardQueryError(logger, i, "get device name", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+			in.restoreCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -177,7 +179,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 					if err := handleCardQueryError(logger, i, "get device memory info", ret, &lastUnqueryableErr); err != nil {
 						return nil, err
 					}
-					in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+					in.restoreCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 					continue
 				}
 			}
@@ -198,7 +200,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				if err := handleCardQueryError(logger, i, "get device MIG mode", migRet, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+				in.restoreCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 				continue
 			}
 			if migRet.IsSuccess() && migCurrent == hgml.DEVICE_MIG_ENABLE {
@@ -207,7 +209,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 					if err := handleCardQueryError(logger, i, "detect device MIG profiles", profileRet, &lastUnqueryableErr); err != nil {
 						return nil, err
 					}
-					in.restoreCachedDetected(i, unqueryableSlots, &grpList)
+					in.restoreCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 					continue
 				}
 				status.PhysicalSliced = physicalSliced(profiles)
@@ -516,10 +518,14 @@ func (in *thead) getCachedMonitored(slot int) (cachedMetrics, bool) {
 }
 
 func (in *thead) restoreCachedDetected(
-	slot int, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
+	slot int, id string, err error, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

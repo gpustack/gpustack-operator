@@ -167,7 +167,8 @@ func New(c *Config) (*Detector, error) {
 		manufacturers = getAllowedManufacturers(c.Manufacturers)
 		creators := getAllowedDetectorCreators(manufacturers)
 		createOpts := device.DetectorOptions{
-			Logger: logger.V(3),
+			Logger:          logger.V(3),
+			ReportCardFault: c.ReportCardFault,
 		}
 		detectors = make([]device.Detector, 0, len(creators))
 		for i := range creators {

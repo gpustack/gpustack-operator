@@ -17,7 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,6 +84,7 @@ type Preflighter struct {
 	probeImage    string
 	wantRuntime   string
 	detector      *detector.Detector
+	cardFaults    map[string]map[string]error
 	host          *hostExec
 	// hostRoot is where the host's root filesystem is bind-mounted, handed to each manufacturer's
 	// preflighter so that the host paths it reads resolve to the host's copy rather than ours.
@@ -112,7 +115,14 @@ type Preflighter struct {
 // which accelerators are here and how each manufacturer addresses them. The detector's looping
 // options are left unset: this drives one DetectAccelerator pass and never Start.
 func New(c *Config) (*Preflighter, error) {
+	faults := make(map[string]map[string]error)
 	d, err := detector.New(&detector.Config{
+		ReportCardFault: func(manufacturer, id string, err error) {
+			if faults[manufacturer] == nil {
+				faults[manufacturer] = make(map[string]error)
+			}
+			faults[manufacturer][id] = err
+		},
 		NoPCICheck:    c.NoPCICheck,
 		Manufacturers: c.Manufacturers,
 	})
@@ -125,6 +135,7 @@ func New(c *Config) (*Preflighter, error) {
 		probeImage:    c.ProbeImage,
 		wantRuntime:   c.Runtime,
 		detector:      d,
+		cardFaults:    faults,
 		host:          newHostExec(c.HostRoot),
 		hostRoot:      c.HostRoot,
 	}, nil
@@ -198,6 +209,7 @@ func (p *Preflighter) PreflightAccelerator(ctx context.Context) device.Preflight
 	// occupancy, under a Pod UID no kubelet ever scheduled.
 	defer p.sweepRenderedArtifacts()
 
+	clear(p.cardFaults)
 	grpList, unmeasured := p.detector.DetectAccelerator(ctx)
 
 	detected := make(map[string]device.DevicesGroupList, len(grpList))
@@ -273,6 +285,37 @@ func (p *Preflighter) preflightSurviving(
 	// Neither call is what the recovery is for: one reads what the detect pass already returned, the
 	// other runs the host's own CLI through a chroot. The vendor cgo is all below.
 	det := detection(groups, unmeasured)
+	faults := p.cardFaults[manufacturer]
+	if len(faults) != 0 {
+		// Cached unhealthy devices already contribute to a completed pass's count.
+		// An unmeasured pass may carry stale groups; only its current faults count.
+		missing := len(faults)
+		if !unmeasured {
+			for _, group := range groups {
+				for _, a := range group.Accelerators {
+					if _, ok := faults[a.ID]; ok {
+						missing--
+					}
+				}
+			}
+		} else {
+			det.Reason = "detection did not complete; see the device-health checks for observed faults"
+		}
+		if missing > 0 {
+			det.Accelerators += missing
+			det.Detail = strings.TrimPrefix(fmt.Sprintf("%s, %d unqueryable", det.Detail, missing), ", ")
+		}
+		// Keep the observations even if a later check fails or panics.
+		defer func() {
+			for _, id := range slices.Sorted(maps.Keys(faults)) {
+				grp.Checks = append(grp.Checks, device.PreflightCheck{
+					Accelerator: id, Capability: capDeviceHealth, Mode: device.PreflightModeUnnamed,
+					State: device.PreflightStateUnavailable, Depth: device.PreflightDepthDeclared,
+					Reason: "unhealthy: " + faults[id].Error(),
+				})
+			}
+		}()
+	}
 	if p.host != nil {
 		crossCheckHost(ctx, p.host, manufacturer, &det)
 	}
@@ -426,7 +469,7 @@ func unhealthyCount(accels []device.Accelerator) int {
 // A group left with no healthy accelerator is dropped rather than carried empty: it has nothing to
 // be asked, and an empty group in the list is one a reader has to work out what it means.
 func partitionHealthyGroups(
-	groups device.DevicesGroupList,
+	groups device.DevicesGroupList, faults map[string]error,
 ) (device.DevicesGroupList, []device.PreflightCheck) {
 	reason := "the detect pass reported this accelerator unhealthy, so the device plugin withholds " +
 		"it from allocations and preflight skipped its capability checks"
@@ -439,6 +482,9 @@ func partitionHealthyGroups(
 		healthy := make([]device.Accelerator, 0, len(groups[i].Accelerators))
 		for j := range groups[i].Accelerators {
 			accel := groups[i].Accelerators[j]
+			if _, reported := faults[accel.ID]; reported {
+				continue
+			}
 			if accel.Status.Unhealthy {
 				checks = append(checks, device.PreflightCheck{
 					Accelerator: accel.ID,
@@ -497,7 +543,7 @@ func (p *Preflighter) preflight(
 	// The unhealthy accelerators are separated out before anything is asked of the manufacturer:
 	// the device plugin withholds them from every allocation mode, so they are never driven, never
 	// toggled and never probed. The healthy cards beside them are measured as usual.
-	healthyGroups, healthChecks := partitionHealthyGroups(groups)
+	healthyGroups, healthChecks := partitionHealthyGroups(groups, p.cardFaults[manufacturer])
 
 	if len(healthyGroups) > 0 {
 		// The manufacturer's library is loaded here rather than at construction, so a host carrying

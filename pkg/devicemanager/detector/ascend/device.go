@@ -49,6 +49,14 @@ type ascendSlotKey struct {
 	dev  int32
 }
 
+func cardLocator(card int32) string {
+	return fmt.Sprintf("card:%d", card)
+}
+
+func (slot ascendSlotKey) locator() string {
+	return fmt.Sprintf("card:%d/device:%d", slot.card, slot.dev)
+}
+
 type cachedAccelerator struct {
 	group device.DevicesGroup
 	accel device.Accelerator
@@ -66,8 +74,9 @@ type ascend struct {
 	// product is the A5 shape this node is, shared with the allocator's own copy of the rule. It is
 	// read once per process rather than once per pass: a node cannot change shape while the device
 	// manager runs.
-	product *productascend.Resolver
-	logger  klog.Logger
+	product         *productascend.Resolver
+	logger          klog.Logger
+	reportCardFault device.CardFaultReporter
 
 	// superPodsMu guards superPods. A detect pass is the only writer, and the preflight command
 	// reaches the same detector, so the two are serialized rather than assumed not to overlap.
@@ -89,6 +98,7 @@ func New(opts device.DetectorOptions) device.Detector {
 		dcmi:            lib,
 		product:         productascend.NewResolver(productDriver{lib: lib}),
 		logger:          logger,
+		reportCardFault: opts.ReportCardFault,
 		superPods:       make(map[superPodKey]dcmi.SpodInfo),
 		cachedDetected:  make(map[ascendSlotKey]cachedAccelerator),
 		cachedMonitored: make(map[ascendSlotKey]cachedMetrics),
@@ -154,10 +164,10 @@ func (in *ascend) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 
 		cnt, ret := in.dcmi.GetDeviceNumInCard(card)
 		if !ret.IsSuccess() {
-			if err := handleCardQueryError(logger, int(card), "get device count in card", ret, &lastUnqueryableErr); err != nil {
+			if err := handleCardQueryError(logger, cardLocator(card), "get device count in card", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.restoreCachedDetectedCard(card, unqueryableCards, unqueryableSlots, &grpList)
+			in.restoreCachedDetectedCard(card, lastUnqueryableErr, unqueryableCards, unqueryableSlots, &grpList)
 			continue
 		}
 
@@ -175,10 +185,10 @@ func (in *ascend) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 
 			uuid, ret := deviceUUID(dev)
 			if !ret.IsSuccess() {
-				if err := handleCardQueryError(logger, int(card), "get device vdie info", ret, &lastUnqueryableErr); err != nil {
+				if err := handleCardQueryError(logger, slot.locator(), "get device vdie info", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.restoreCachedDetected(slot, unqueryableSlots, &grpList)
+				in.restoreCachedDetected(slot, "", lastUnqueryableErr, unqueryableSlots, &grpList)
 				continue
 			}
 
@@ -201,10 +211,10 @@ func (in *ascend) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 					chipInfo, v1Ret = infoHandler.V1()
 					ret = selectVersionedReturn(ret, v1Ret)
 					if !ret.IsSuccess() {
-						if err := handleCardQueryError(logger, int(card), "get device chip info", ret, &lastUnqueryableErr); err != nil {
+						if err := handleCardQueryError(logger, slot.locator(), "get device chip info", ret, &lastUnqueryableErr); err != nil {
 							return nil, err
 						}
-						in.restoreCachedDetected(slot, unqueryableSlots, &grpList)
+						in.restoreCachedDetected(slot, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 						continue
 					}
 				}
@@ -236,10 +246,10 @@ func (in *ascend) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 						if !hbmRet.IsSuccess() {
 							memRet = selectVersionedReturn(hbmRet, ddrRet)
 						}
-						if err := handleCardQueryError(logger, int(card), "get device memory info", memRet, &lastUnqueryableErr); err != nil {
+						if err := handleCardQueryError(logger, slot.locator(), "get device memory info", memRet, &lastUnqueryableErr); err != nil {
 							return nil, err
 						}
-						in.restoreCachedDetected(slot, unqueryableSlots, &grpList)
+						in.restoreCachedDetected(slot, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 						continue
 					}
 				}
@@ -247,10 +257,10 @@ func (in *ascend) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 
 			phyId, ret := dev.GetPhysicalID()
 			if !ret.IsSuccess() {
-				if err := handleCardQueryError(logger, int(card), "get device physical ID", ret, &lastUnqueryableErr); err != nil {
+				if err := handleCardQueryError(logger, slot.locator(), "get device physical ID", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.restoreCachedDetected(slot, unqueryableSlots, &grpList)
+				in.restoreCachedDetected(slot, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 				continue
 			}
 			// dcmi's own addressing for this accelerator, in the slot order every consumer reads
@@ -407,7 +417,7 @@ func (in *ascend) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 
 		cnt, ret := in.dcmi.GetDeviceNumInCard(card)
 		if !ret.IsSuccess() {
-			if err := handleCardQueryError(logger, int(card), "get device count in card", ret, &lastUnqueryableErr); err != nil {
+			if err := handleCardQueryError(logger, cardLocator(card), "get device count in card", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
 			in.restoreCachedMonitoredCard(card, unqueryableCards, unqueryableSlots, &metricsGrp.Accelerators)
@@ -428,7 +438,7 @@ func (in *ascend) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 
 			uuid, ret := deviceUUID(dev)
 			if !ret.IsSuccess() {
-				if err := handleCardQueryError(logger, int(card), "get device vdie info", ret, &lastUnqueryableErr); err != nil {
+				if err := handleCardQueryError(logger, slot.locator(), "get device vdie info", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
 				in.restoreCachedMonitored(slot, unqueryableSlots, &metricsGrp.Accelerators)
@@ -467,7 +477,7 @@ func (in *ascend) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 						if !hbmRet.IsSuccess() {
 							memRet = selectVersionedReturn(hbmRet, ddrRet)
 						}
-						if err := handleCardQueryError(logger, int(card), "get device memory info", memRet, &lastUnqueryableErr); err != nil {
+						if err := handleCardQueryError(logger, slot.locator(), "get device memory info", memRet, &lastUnqueryableErr); err != nil {
 							return nil, err
 						}
 						in.restoreCachedMonitored(slot, unqueryableSlots, &metricsGrp.Accelerators)
@@ -621,22 +631,29 @@ func (in *ascend) getCachedMonitoredForCard(card int32) []cachedMonitoredEntry {
 }
 
 func (in *ascend) restoreCachedDetected(
-	slot ascendSlotKey, unqueryableSlots map[ascendSlotKey]struct{}, grpList *device.DevicesGroupList,
+	slot ascendSlotKey, id string, err error, unqueryableSlots map[ascendSlotKey]struct{}, grpList *device.DevicesGroupList,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	if cached, ok := in.getCachedDetected(slot); ok {
 		appendCachedAccelerator(grpList, cached)
+		id = cmp.Or(cached.accel.ID, id)
 	}
+	in.reportCardFault.Report(Manufacturer, int(slot.card), cmp.Or(id, slot.locator()), err)
 }
 
 func (in *ascend) restoreCachedDetectedCard(
-	card int32,
+	card int32, err error,
 	unqueryableCards map[int32]struct{},
 	unqueryableSlots map[ascendSlotKey]struct{},
 	grpList *device.DevicesGroupList,
 ) {
 	unqueryableCards[card] = struct{}{}
-	for _, entry := range in.getCachedDetectedForCard(card) {
+	entries := in.getCachedDetectedForCard(card)
+	if len(entries) == 0 {
+		in.reportCardFault.Report(Manufacturer, int(card), cardLocator(card), err)
+	}
+	for _, entry := range entries {
+		in.reportCardFault.Report(Manufacturer, int(card), cmp.Or(entry.cached.accel.ID, entry.key.locator()), err)
 		unqueryableSlots[entry.key] = struct{}{}
 		appendCachedAccelerator(grpList, entry.cached)
 	}
@@ -823,9 +840,9 @@ func selectVersionedReturn(v2Ret, v1Ret dcmi.Return) dcmi.Return {
 // handleCardQueryError classifies a fatal per-card query error. Card-specific unqueryable errors
 // are logged, recorded in lastUnqueryableErr, and skipped; other errors fail the pass immediately.
 func handleCardQueryError(
-	logger klog.Logger, card int, op string, ret dcmi.Return, lastUnqueryableErr *error,
+	logger klog.Logger, locator, op string, ret dcmi.Return, lastUnqueryableErr *error,
 ) error {
-	err := fmt.Errorf("failed to %s on card %d: %w", op, card, ret)
+	err := fmt.Errorf("failed to %s on %s: %w", op, locator, ret)
 	if isUnqueryableDeviceError(ret) {
 		logger.Error(ret, "skipping unqueryable device", "operation", op)
 		*lastUnqueryableErr = err

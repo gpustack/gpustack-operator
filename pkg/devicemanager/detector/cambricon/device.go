@@ -39,10 +39,11 @@ type cachedMetrics struct {
 }
 
 type cambricon struct {
-	initMu      sync.Mutex
-	initialized bool
-	cndev       *cndev.CNDev
-	logger      klog.Logger
+	initMu          sync.Mutex
+	initialized     bool
+	cndev           *cndev.CNDev
+	logger          klog.Logger
+	reportCardFault device.CardFaultReporter
 
 	cacheMu         sync.Mutex
 	cachedDetected  map[int]cachedAccelerator
@@ -53,8 +54,9 @@ type cambricon struct {
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &cambricon{
-		cndev:  cndev.New(binding.WithLogger(logger)),
-		logger: logger,
+		cndev:           cndev.New(binding.WithLogger(logger)),
+		logger:          logger,
+		reportCardFault: opts.ReportCardFault,
 	}
 }
 
@@ -117,7 +119,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 			if err := handleCardQueryError(logger, i, "get device handle by index", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, "", lastUnqueryableErr)
 			continue
 		}
 
@@ -126,7 +128,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 			if err := handleCardQueryError(logger, i, "get device UUID", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, "", lastUnqueryableErr)
 			continue
 		}
 
@@ -138,7 +140,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 				if err := handleCardQueryError(logger, i, "get device PCI info", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 			pciBusId = pciInfo.GetBusId()
@@ -150,7 +152,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 			if err := handleCardQueryError(logger, i, "get device name", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 			continue
 		}
 
@@ -165,7 +167,7 @@ func (in *cambricon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLi
 				if err := handleCardQueryError(logger, i, "get device memory total", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 			memory = uint64(memInfo.PhysicalMemoryTotal)
@@ -477,10 +479,14 @@ func (in *cambricon) updateMonitoredCache(
 func (in *cambricon) retainUnqueryableDetected(
 	grpList *device.DevicesGroupList,
 	unqueryableSlots map[int]struct{},
-	slot int,
+	slot int, id string, err error,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

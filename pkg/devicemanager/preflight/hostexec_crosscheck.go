@@ -148,8 +148,8 @@ func crossCheckHost(
 	// cannot serve them.
 	detection.State = device.PreflightStateUnavailable
 	detection.Reason = fmt.Sprintf(
-		"the host's own %s reports %d accelerator(s) where this container detected %d, so what is "+
-			"missing is this container's access to them rather than the hardware",
+		"the host's own %s reports %d accelerator(s) where this container detected %d; "+
+			"check device visibility and driver mounts for the remaining accelerators",
 		cli.name, view.Accelerators, detection.Accelerators,
 	)
 }

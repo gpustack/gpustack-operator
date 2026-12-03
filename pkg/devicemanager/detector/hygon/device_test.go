@@ -165,7 +165,13 @@ func compileRSMIFixture(t *testing.T) string {
 
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_RSMI_MODE"); mode != "" {
-		d := New(device.DetectorOptions{})
+		var faultIDs []string
+		var faultErrs []error
+		d := New(device.DetectorOptions{ReportCardFault: func(manufacturer, accelerator string, err error) {
+			assert.Equal(t, Manufacturer, manufacturer)
+			faultIDs = append(faultIDs, accelerator)
+			faultErrs = append(faultErrs, err)
+		}})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -183,6 +189,9 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			require.Len(t, metrics[0].Accelerators, 2)
 			assert.Equal(t, "GPU-1", metrics[0].Accelerators[0].ID)
 			assert.Equal(t, "GPU-3", metrics[0].Accelerators[1].ID)
+			require.Equal(t, []string{"index:1"}, faultIDs)
+			assert.ErrorContains(t, faultErrs[0], "get device UUID at index 1")
+			assert.ErrorIs(t, faultErrs[0], rsmi.STATUS_FILE_ERROR)
 		case "fatal_per_card", "all_unqueryable", "count_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -191,6 +200,11 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			if mode == "all_unqueryable" {
+				assert.Equal(t, []string{"GPU-1", "GPU-2"}, faultIDs)
+			} else {
+				assert.Empty(t, faultIDs)
+			}
 		case "transient_init_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -288,6 +302,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			for i := range metrics[0].Accelerators {
 				assert.False(t, metrics[0].Accelerators[i].Unhealthy)
 			}
+			assert.Equal(t, []string{"GPU-2", "GPU-2"}, faultIDs)
 		case "cached_then_all_unqueryable":
 			// Pass 1: populate cache with 3 healthy cards.
 			groups, err := d.DetectAccelerator(true)
@@ -590,7 +605,11 @@ func TestSnapshotLiveDetectedExcludesWithheldDivergentProfiles(t *testing.T) {
 	rejected := rejectDivergentGroupProfiles(&grpList[0])
 	require.Len(t, rejected, 1)
 
+	var faultIDs []string
 	det := &hygon{
+		reportCardFault: func(_, accelerator string, _ error) {
+			faultIDs = append(faultIDs, accelerator)
+		},
 		cachedDetected:  make(map[int]cachedAccelerator),
 		cachedMonitored: make(map[int]cachedMetrics),
 	}
@@ -598,7 +617,8 @@ func TestSnapshotLiveDetectedExcludesWithheldDivergentProfiles(t *testing.T) {
 	det.updateDetectedCache(snapshotLiveDetected(grpList, liveSlots), map[int]cachedMetrics{}, map[int]struct{}{})
 
 	var nextGrpList device.DevicesGroupList
-	det.retainUnqueryableDetected(&nextGrpList, map[int]struct{}{}, 1)
+	det.retainUnqueryableDetected(&nextGrpList, map[int]struct{}{}, 1, "different-live-id", dmi.ERROR_RESET_REQUIRED)
+	assert.Equal(t, []string{"DCU-1"}, faultIDs)
 	require.Len(t, nextGrpList, 1)
 	require.Len(t, nextGrpList[0].Accelerators, 1)
 

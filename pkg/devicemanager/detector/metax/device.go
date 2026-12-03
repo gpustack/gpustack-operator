@@ -49,14 +49,16 @@ type metax struct {
 	cachedMonitored map[int]cachedMetrics
 	mxsml           *mxsml.MXSML
 	logger          klog.Logger
+	reportCardFault device.CardFaultReporter
 }
 
 // New creates a new metax device interface and initializes the MXSML library.
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &metax{
-		mxsml:  mxsml.New(binding.WithLogger(logger)),
-		logger: logger,
+		mxsml:           mxsml.New(binding.WithLogger(logger)),
+		logger:          logger,
+		reportCardFault: opts.ReportCardFault,
 	}
 }
 
@@ -115,7 +117,7 @@ func (in *metax) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			if err := handleCardQueryError(logger, i, "get device info", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainCachedDetected(i, unqueryableSlots, &grpList)
+			in.retainCachedDetected(i, unqueryableSlots, &grpList, "", lastUnqueryableErr)
 			continue
 		}
 		if mxsml.DeviceVirtualizationMode(info.Mode) == mxsml.Virtualization_Mode_Vf {
@@ -140,7 +142,7 @@ func (in *metax) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				if err := handleCardQueryError(logger, i, "get device memory info", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainCachedDetected(i, unqueryableSlots, &grpList)
+				in.retainCachedDetected(i, unqueryableSlots, &grpList, uuid, lastUnqueryableErr)
 				continue
 			}
 			memory = device.ConvertKiBToMiB(memInfo.VramTotal)
@@ -387,9 +389,14 @@ func (in *metax) getCachedMonitored(slot int) (cachedMetrics, bool) {
 
 func (in *metax) retainCachedDetected(
 	slot int, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
+	id string, err error,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

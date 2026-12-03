@@ -44,14 +44,16 @@ type mthreads struct {
 	cachedMonitored map[int]cachedMetrics
 	mtml            *mtml.MTML
 	logger          klog.Logger
+	reportCardFault device.CardFaultReporter
 }
 
 // New creates a new mthreads device interface and initializes the MTML library.
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &mthreads{
-		mtml:   mtml.New(binding.WithLogger(logger)),
-		logger: logger,
+		mtml:            mtml.New(binding.WithLogger(logger)),
+		logger:          logger,
+		reportCardFault: opts.ReportCardFault,
 	}
 }
 
@@ -110,17 +112,17 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 	for i := 0; i < cnt; i++ {
 		logger := in.logger.WithValues("index", i)
 
-		onQueryErr := func(op string, ret mtml.Return) error {
+		onQueryErr := func(id, op string, ret mtml.Return) error {
 			if err := handleCardQueryError(logger, i, op, ret, &lastUnqueryableErr); err != nil {
 				return err
 			}
-			in.retainCachedDetected(i, unqueryableSlots, &grpList)
+			in.retainCachedDetected(i, id, lastUnqueryableErr, unqueryableSlots, &grpList)
 			return nil
 		}
 
 		dev, ret := in.mtml.InitDeviceByIndex(i)
 		if !ret.IsSuccess() {
-			if err := onQueryErr("get device handle", ret); err != nil {
+			if err := onQueryErr("", "get device handle", ret); err != nil {
 				return nil, err
 			}
 			continue
@@ -133,7 +135,7 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 
 			prop, ret := dev.GetProperty()
 			if !ret.IsSuccess() {
-				return onQueryErr("get device property", ret)
+				return onQueryErr("", "get device property", ret)
 			}
 			if mtml.VirtRole(prop.VirtCap) == mtml.VIRT_ROLE_GUEST_VIRTDEVICE {
 				logger.Info("skipping virtual device")
@@ -142,14 +144,14 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 
 			uuid, ret := dev.GetUUID()
 			if !ret.IsSuccess() {
-				return onQueryErr("get device UUID", ret)
+				return onQueryErr("", "get device UUID", ret)
 			}
 
 			var pciBusId string
 			{
 				pciInfo, ret := dev.GetPciInfo()
 				if !ret.IsSuccess() {
-					return onQueryErr("get device PCI info", ret)
+					return onQueryErr(uuid, "get device PCI info", ret)
 				}
 				pciBusId = pciInfo.GetBusId()
 			}
@@ -157,7 +159,7 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 
 			name, ret := dev.GetName()
 			if !ret.IsSuccess() {
-				return onQueryErr("get device name", ret)
+				return onQueryErr(uuid, "get device name", ret)
 			}
 
 			var (
@@ -167,7 +169,7 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 			{
 				memHandler, ret := dev.InitMemory()
 				if !ret.IsSuccess() {
-					return onQueryErr("initialize memory handler", ret)
+					return onQueryErr(uuid, "initialize memory handler", ret)
 				}
 				defer func() {
 					_ = memHandler.Free()
@@ -175,7 +177,7 @@ func (in *mthreads) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupLis
 
 				memTotal, ret := memHandler.GetTotal()
 				if !ret.IsSuccess() {
-					return onQueryErr("get device memory total", ret)
+					return onQueryErr(uuid, "get device memory total", ret)
 				}
 				memory = device.ConvertBytesToMiB(memTotal)
 				memoryUnhealthy = isDeviceUnhealthy(memHandler)
@@ -464,10 +466,14 @@ func (in *mthreads) getCachedMonitored(slot int) (cachedMetrics, bool) {
 }
 
 func (in *mthreads) retainCachedDetected(
-	slot int, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
+	slot int, id string, err error, unqueryableSlots map[int]struct{}, grpList *device.DevicesGroupList,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

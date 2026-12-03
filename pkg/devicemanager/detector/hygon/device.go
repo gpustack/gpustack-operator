@@ -43,16 +43,17 @@ type cachedMetrics struct {
 }
 
 type hygon struct {
-	initMu     sync.Mutex
-	amdgpuInit bool
-	rsmiInit   bool
-	hsaInit    bool
-	dmiInit    bool
-	amdgpu     *amdgpu.AMDGPU
-	rsmi       *rsmi.RSMI
-	hsa        *hsa.HSA
-	dmi        *dmi.DMI
-	logger     klog.Logger
+	initMu          sync.Mutex
+	amdgpuInit      bool
+	rsmiInit        bool
+	hsaInit         bool
+	dmiInit         bool
+	amdgpu          *amdgpu.AMDGPU
+	rsmi            *rsmi.RSMI
+	hsa             *hsa.HSA
+	dmi             *dmi.DMI
+	logger          klog.Logger
+	reportCardFault device.CardFaultReporter
 
 	cacheMu         sync.Mutex
 	cachedDetected  map[int]cachedAccelerator
@@ -63,11 +64,12 @@ type hygon struct {
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &hygon{
-		amdgpu: amdgpu.New(binding.WithLogger(logger)),
-		rsmi:   rsmi.New(binding.WithLogger(logger)),
-		hsa:    hsa.New(binding.WithLogger(logger)),
-		dmi:    dmi.New(binding.WithLogger(logger)),
-		logger: logger,
+		amdgpu:          amdgpu.New(binding.WithLogger(logger)),
+		rsmi:            rsmi.New(binding.WithLogger(logger)),
+		hsa:             hsa.New(binding.WithLogger(logger)),
+		dmi:             dmi.New(binding.WithLogger(logger)),
+		logger:          logger,
+		reportCardFault: opts.ReportCardFault,
 	}
 }
 
@@ -145,7 +147,7 @@ func (in *hygon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			if err := handleCardQueryError(logger, i, "get device UUID", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
-			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+			in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, "", lastUnqueryableErr)
 			continue
 		}
 
@@ -156,7 +158,7 @@ func (in *hygon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				if err := handleCardQueryError(logger, i, "get device PCI ID", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 		}
@@ -176,7 +178,7 @@ func (in *hygon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				if err := handleCardQueryError(logger, i, "get device memory total", ret, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 			memory = device.ConvertBytesToMiB(memTotal)
@@ -195,7 +197,7 @@ func (in *hygon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				if err := handleDMICardQueryError(logger, i, "detect device MIG profiles", migRet, &lastUnqueryableErr); err != nil {
 					return nil, err
 				}
-				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i)
+				in.retainUnqueryableDetected(&grpList, unqueryableSlots, i, uuid, lastUnqueryableErr)
 				continue
 			}
 		}
@@ -583,9 +585,14 @@ func (in *hygon) retainUnqueryableDetected(
 	grpList *device.DevicesGroupList,
 	unqueryableSlots map[int]struct{},
 	slot int,
+	id string, err error,
 ) {
 	unqueryableSlots[slot] = struct{}{}
 	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
 	if !ok {
 		return
 	}

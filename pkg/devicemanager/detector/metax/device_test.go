@@ -159,7 +159,13 @@ func compileMXSMLFixture(t *testing.T) string {
 
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_MXSML_MODE"); mode != "" {
-		d := New(device.DetectorOptions{})
+		var faultIDs []string
+		var faultErrs []error
+		d := New(device.DetectorOptions{ReportCardFault: func(manufacturer, accelerator string, err error) {
+			assert.Equal(t, Manufacturer, manufacturer)
+			faultIDs = append(faultIDs, accelerator)
+			faultErrs = append(faultErrs, err)
+		}})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -177,6 +183,9 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			require.Len(t, metrics[0].Accelerators, 2)
 			assert.Equal(t, "GPU-MX-0", metrics[0].Accelerators[0].ID)
 			assert.Equal(t, "GPU-MX-2", metrics[0].Accelerators[1].ID)
+			require.Equal(t, []string{"index:1"}, faultIDs)
+			assert.ErrorContains(t, faultErrs[0], "get device info at index 1")
+			assert.ErrorIs(t, faultErrs[0], mxsml.FlrNotReady)
 		case "intentional_skip_vf", "init_no_device":
 			groups, err := d.DetectAccelerator(true)
 			require.NoError(t, err)
@@ -193,6 +202,11 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			if mode == "all_unqueryable" {
+				assert.Equal(t, []string{"GPU-MX-0", "GPU-MX-1"}, faultIDs)
+			} else {
+				assert.Empty(t, faultIDs)
+			}
 		case "transient_init_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -268,6 +282,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			for _, m := range metrics[0].Accelerators {
 				assert.False(t, m.Unhealthy)
 			}
+			assert.Equal(t, []string{"GPU-MX-1", "GPU-MX-1"}, faultIDs)
 		case "all_unqueryable_after_cache":
 			groups, err := d.DetectAccelerator(true)
 			require.NoError(t, err)

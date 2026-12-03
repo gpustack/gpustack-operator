@@ -203,7 +203,15 @@ func compileIXMLFixture(t *testing.T) string {
 
 func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 	if mode := os.Getenv("GPUSTACK_TEST_IXML_MODE"); mode != "" {
-		d := New(device.DetectorOptions{})
+		var reported []string
+		d := New(device.DetectorOptions{ReportCardFault: func(manufacturer, accelerator string, err error) {
+			assert.Equal(t, Manufacturer, manufacturer)
+			code, parseErr := strconv.Atoi(os.Getenv("GPUSTACK_TEST_IXML_FAIL_ERR"))
+			require.NoError(t, parseErr)
+			assert.ErrorIs(t, err, ixml.Return(code))
+			assert.ErrorContains(t, err, "at index ")
+			reported = append(reported, accelerator)
+		}})
 		switch mode {
 		case "skip_single":
 			groups, err := d.DetectAccelerator(true)
@@ -221,6 +229,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			require.Len(t, metrics[0].Accelerators, 2)
 			assert.Equal(t, "IX-GPU-0", metrics[0].Accelerators[0].ID)
 			assert.Equal(t, "IX-GPU-2", metrics[0].Accelerators[1].ID)
+			assert.Equal(t, []string{"index:1"}, reported)
 		case "fatal_per_card", "all_unqueryable", "count_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -229,6 +238,11 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			metrics, err := d.MonitorAccelerator(true)
 			require.Error(t, err)
 			assert.Nil(t, metrics)
+			if mode == "all_unqueryable" {
+				assert.Equal(t, []string{"IX-GPU-0", "IX-GPU-1"}, reported)
+			} else {
+				assert.Empty(t, reported)
+			}
 		case "transient_init_error":
 			groups, err := d.DetectAccelerator(true)
 			require.Error(t, err)
@@ -304,6 +318,7 @@ func TestUnqueryableCardAndErrorHandling(t *testing.T) {
 			for _, m := range metrics[0].Accelerators {
 				assert.False(t, m.Unhealthy)
 			}
+			assert.Equal(t, []string{"IX-GPU-1", "IX-GPU-1"}, reported)
 		case "all_unqueryable_after_cache":
 			groups, err := d.DetectAccelerator(true)
 			require.NoError(t, err)
