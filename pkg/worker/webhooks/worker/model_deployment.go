@@ -483,6 +483,9 @@ func (r *ModelDeploymentWebhook) validateModelDeploymentPoolTransport(
 	seen := make(map[string]struct{}, len(md.Spec.Roles))
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
+		if workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
+			continue
+		}
 		if !judgeAll {
 			if was := stored[role.Name]; was != nil && was.AcceleratorType == role.AcceleratorType {
 				continue
@@ -839,7 +842,8 @@ func (r *ModelDeploymentWebhook) validateModelDeploymentInterfaceRequests(
 			family = accType.Status.Detail.Family
 		}
 		roleProtocols := protocols
-		if len(role.Command) > 0 {
+		if len(role.Command) > 0 ||
+			workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
 			roleProtocols = nil
 		}
 		rolePath := field.NewPath("spec", "roles").Index(i).Child("resources", "interface")
@@ -2362,10 +2366,11 @@ func validateModelDeploymentRoleArtifactKeys(
 // flag, a role argument naming --kv-cache-dtype: the operator renders the Binding's dtype there, and
 // a later value would silently replace it while status echoes the Binding's.
 //
-// A role that replaced its command line gets no cache render, so it is not judged. Neither is a
-// deployment being deleted: this rule is newer than objects already stored with the flag, and the
-// update that clears their finalizer must not be refused. Such an object keeps its own value, which
-// wins because it comes later on the command line, until an update of it is refused here.
+// A role that replaced its command line or carries no KV cache (Encode) gets no cache render, so
+// it is not judged. Neither is a deployment being deleted: this rule is newer than objects already
+// stored with the flag, and the update that clears their finalizer must not be refused. Such an
+// object keeps its own value, which wins because it comes later on the command line, until an
+// update of it is refused here.
 func validateModelDeploymentKVCacheDtype(md *workercore.ModelDeployment, owned bool) field.ErrorList {
 	if !owned || md.Spec.KVCache == nil || md.DeletionTimestamp != nil {
 		return nil
@@ -2376,7 +2381,8 @@ func validateModelDeploymentKVCacheDtype(md *workercore.ModelDeployment, owned b
 	var errs field.ErrorList
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
-		if len(role.Command) > 0 {
+		if len(role.Command) > 0 ||
+			workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
 			continue
 		}
 		rolePath := rolesPath.Index(i)

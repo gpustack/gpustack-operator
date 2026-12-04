@@ -86,6 +86,58 @@ func TestValidateModelDeploymentKVCacheDtype(t *testing.T) {
 			md:      withArgs(workercore.ModelDeploymentEngineVLLM, "--kv-cache-dtype=fp8"),
 			unowned: true,
 		},
+		{
+			name: "encode role is skipped while prefill/decode remain enforced",
+			md: func() *workercore.ModelDeployment {
+				return modelDeployment(workercore.ModelDeploymentEngineVLLM,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "encode"
+						r.Kind = workercore.ModelDeploymentRoleKindEncode
+						r.ExtraArgs = []string{"--kv-cache-dtype=fp8"}
+					}),
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "prefill"
+						r.Kind = workercore.ModelDeploymentRoleKindPrefill
+					}),
+				)
+			}(),
+		},
+		{
+			name: "prefill beside encode is still enforced",
+			md: func() *workercore.ModelDeployment {
+				return modelDeployment(workercore.ModelDeploymentEngineVLLM,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "encode"
+						r.Kind = workercore.ModelDeploymentRoleKindEncode
+					}),
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "prefill"
+						r.Kind = workercore.ModelDeploymentRoleKindPrefill
+						r.ExtraArgs = []string{"--kv-cache-dtype=fp8"}
+					}),
+				)
+			}(),
+			wantField: "spec.roles[1].extraArgs[0]",
+			wantValue: "--kv-cache-dtype=fp8",
+		},
+		{
+			name: "decode beside encode is still enforced",
+			md: func() *workercore.ModelDeployment {
+				return modelDeployment(workercore.ModelDeploymentEngineVLLM,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "encode"
+						r.Kind = workercore.ModelDeploymentRoleKindEncode
+					}),
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "decode"
+						r.Kind = workercore.ModelDeploymentRoleKindDecode
+						r.ExtraArgs = []string{"--kv-cache-dtype=fp8"}
+					}),
+				)
+			}(),
+			wantField: "spec.roles[1].extraArgs[0]",
+			wantValue: "--kv-cache-dtype=fp8",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
