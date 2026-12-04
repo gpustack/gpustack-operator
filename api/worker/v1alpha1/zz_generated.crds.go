@@ -5592,7 +5592,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeployment() *v1.CustomResourceDefini
 											},
 										},
 										"kvCache": {
-											Description: "KVCache optionally attaches the deployment to a shared KV cache pool. A managed vLLM\nprefill/decode deployment without it still uses its router's point-to-point connector; it does\nnot render the shared-store connector or its client configuration.",
+											Description: "KVCache optionally attaches KV-bearing managed roles (Server, Prefill, and SGLang Decode)\nto a shared KV cache pool. It is omitted on disaggregated vLLM/vLLM-Ascend Decode roles\n(which receive prompt blocks from Prefill) and never injected into Encode roles, and it\ncaches language-model KV blocks only rather than multimodal encoder embeddings. A managed\nvLLM prefill/decode deployment without it still uses its router's point-to-point\nconnector; it does not render the shared-store connector or its client configuration.",
 											Type:        "object",
 											Required: []string{
 												"poolRef",

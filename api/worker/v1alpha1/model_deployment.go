@@ -52,9 +52,12 @@ type ModelDeploymentSpec struct {
 	// +required
 	Engine ModelDeploymentEngine `json:"engine" protobuf:"bytes,2,name=engine"`
 
-	// KVCache optionally attaches the deployment to a shared KV cache pool. A managed vLLM
-	// prefill/decode deployment without it still uses its router's point-to-point connector; it does
-	// not render the shared-store connector or its client configuration.
+	// KVCache optionally attaches KV-bearing managed roles (Server, Prefill, and SGLang Decode)
+	// to a shared KV cache pool. It is omitted on disaggregated vLLM/vLLM-Ascend Decode roles
+	// (which receive prompt blocks from Prefill) and never injected into Encode roles, and it
+	// caches language-model KV blocks only rather than multimodal encoder embeddings. A managed
+	// vLLM prefill/decode deployment without it still uses its router's point-to-point
+	// connector; it does not render the shared-store connector or its client configuration.
 	//
 	// +optional
 	KVCache *ModelDeploymentKVCache `json:"kvCache,omitempty" protobuf:"bytes,3,opt,name=kvCache"`
@@ -205,7 +208,7 @@ type ModelDeploymentEngine struct {
 	Version string `json:"version,omitempty" protobuf:"bytes,3,opt,name=version"`
 }
 
-// ModelDeploymentKVCache attaches the deployment to a KV cache pool.
+// ModelDeploymentKVCache attaches KV-bearing roles of the deployment to a KV cache pool.
 //
 // THE REUSE DOMAIN IS NOT DECLARED HERE, AND THAT IS A SECURITY PROPERTY. The storage layer's tenant
 // IS the reuse domain, so every distinct domain is a tenant with its own quota ledger: a workload
