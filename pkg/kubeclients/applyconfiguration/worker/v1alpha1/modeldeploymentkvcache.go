@@ -9,7 +9,7 @@ import (
 // ModelDeploymentKVCacheApplyConfiguration represents a declarative configuration of the ModelDeploymentKVCache type for use
 // with apply.
 //
-// ModelDeploymentKVCache attaches the deployment to a KV cache pool.
+// ModelDeploymentKVCache attaches KV-bearing roles of the deployment to a KV cache pool.
 //
 // THE REUSE DOMAIN IS NOT DECLARED HERE, AND THAT IS A SECURITY PROPERTY. The storage layer's tenant
 // IS the reuse domain, so every distinct domain is a tenant with its own quota ledger: a workload

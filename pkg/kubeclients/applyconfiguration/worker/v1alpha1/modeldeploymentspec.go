@@ -19,9 +19,12 @@ type ModelDeploymentSpecApplyConfiguration struct {
 	// engine get different ones.
 	//
 	Engine *ModelDeploymentEngineApplyConfiguration `json:"engine,omitempty"`
-	// KVCache optionally attaches the deployment to a shared KV cache pool. A managed vLLM
-	// prefill/decode deployment without it still uses its router's point-to-point connector; it does
-	// not render the shared-store connector or its client configuration.
+	// KVCache optionally attaches KV-bearing managed roles (Server, Prefill, and SGLang Decode)
+	// to a shared KV cache pool. It is omitted on disaggregated vLLM/vLLM-Ascend Decode roles
+	// (which receive prompt blocks from Prefill) and never injected into Encode roles, and it
+	// caches language-model KV blocks only rather than multimodal encoder embeddings. A managed
+	// vLLM prefill/decode deployment without it still uses its router's point-to-point
+	// connector; it does not render the shared-store connector or its client configuration.
 	//
 	KVCache *ModelDeploymentKVCacheApplyConfiguration `json:"kvCache,omitempty"`
 	// Roles are the engine roles this deployment runs. A single-role deployment names one; a

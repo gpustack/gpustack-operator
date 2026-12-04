@@ -66,6 +66,11 @@ sidecar where needed. On vLLM *Encode*, the operator defaults `--mm-encoder-only
 enabled. See [EPD Walkthrough](../../walkthroughs/model-deployment/encode-prefill-decode.md) for
 deployment steps and multimodal checks.
 
+If *`spec.kvCache`* is set, the operator attaches only KV-bearing roles (*Prefill*, and *Decode* on
+SGLang) to share language-model KV blocks. *Encode* receives no store configuration, multimodal
+encoder embeddings are not cached in the pool, and combining *EPD* with *`spec.kvCache`* remains
+unverified on hardware.
+
 ### Admission constraints
 
 Admission enforces every rule below except the image version floor:
@@ -73,7 +78,6 @@ Admission enforces every rule below except the image version floor:
 - **Role triad**: An *Encode* role requires one *Prefill* role, one *Decode* role, at most one role
   per kind, and no *Server* role.
 - **Router required**: Set *`spec.router`*; omitting it fails admission.
-- **No shared KV pool**: *`spec.kvCache`* is refused because *Encode* keeps no KV cache.
 - **Managed roles only**: *`roles[].command`* is refused on all three roles.
 - **Uniform platform**: All three roles must resolve to the same accelerator manufacturer from
   their `AcceleratorType`; mixed or unknown platforms are refused.

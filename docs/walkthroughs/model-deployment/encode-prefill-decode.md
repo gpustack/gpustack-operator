@@ -320,7 +320,7 @@ kubectl get pods,services -n gpustack-bench -l app.kubernetes.io/instance=epd-ar
 
 | Symptom | Signal | Resolution |
 |---|---|---|
-| Apply rejected on role structure | Webhook refusal on `ModelDeployment` | *Encode* requires both *Prefill* and *Decode* (one role per kind, no *Server*, no *`spec.kvCache`*, and no role *`command`*; see [Admission constraints](../../modules/model-deployment/encode-prefill-decode.md#admission-constraints)). |
+| Apply rejected on role structure | Webhook refusal on `ModelDeployment` | *Encode* requires both *Prefill* and *Decode* (one role per kind, no *Server*, and no role *`command`*; see [Admission constraints](../../modules/model-deployment/encode-prefill-decode.md#admission-constraints)). |
 | Apply rejected on engine, router, or platform | Webhook refusal on `ModelDeployment` | All three roles must share one accelerator platform and match [Supported serving configurations](../../modules/model-deployment/encode-prefill-decode.md#supported-serving-configurations) (`vllm-router` is rejected on Ascend). |
 | Encoder container exits on unknown flag | Container startup failure | Upgrade the runner image to meet the floor (`vLLM >= 0.30.0`, `vllm-ascend >= 0.30.0rc1`, `SGLang >= 0.5.10`; see [Engine Compatibility](../../modules/model-deployment/engine-versions.md)). |
 | Requests bypass *Prefill* | Router routes directly to *Decode* | Check vLLM token-counting support and `--enable-scale-out` rules ([Router token counting](../../modules/model-deployment/prefill-decode.md#router-token-counting)). |

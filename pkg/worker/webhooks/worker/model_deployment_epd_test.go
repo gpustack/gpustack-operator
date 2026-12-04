@@ -339,13 +339,13 @@ func TestModelDeploymentWebhook_EncoderAdmission(t *testing.T) {
 			wantRefuse: "an Encode role requires a router",
 		},
 		{
-			name: "a deployment-wide cache pool is refused",
+			name: "an EPD deployment with a shared KV cache pool is admitted",
 			mutate: func(md *workercore.ModelDeployment) {
 				md.Spec.KVCache = &workercore.ModelDeploymentKVCache{
 					PoolRef: core.LocalObjectReference{Name: "shared-kv"},
 				}
 			},
-			wantRefuse: "spec.kvCache is refused on a deployment with an \"Encode\" role",
+			selfStored: true,
 		},
 		{
 			name: "a command on the encoder is refused",
@@ -898,4 +898,28 @@ func TestModelDeploymentWebhook_EncoderKeysAreOwnedOnEveryRoleThatRendersThem(t 
 				"the fixture must be valid for every rule except the one under test")
 		})
 	}
+}
+
+func TestModelDeploymentWebhook_EncodeInterfaceIgnoresKVCachePoolFabric(t *testing.T) {
+	objs := append(kvCacheFixture(), epdAcceleratorType("nvidia-8x", nodefeature.ManufacturerNVIDIA))
+	objs[2].(*workercore.KVCacheBackend).Spec.Transport.Protocol = "RDMA"
+	w := newModelDeploymentWebhookWith(objs)
+
+	base := epdNetworkRowDeployment(func(md *workercore.ModelDeployment) {
+		for i := range md.Spec.Roles {
+			md.Spec.Roles[i].AcceleratorType = "nvidia-8x"
+		}
+		md.Spec.KVCache = &workercore.ModelDeploymentKVCache{
+			PoolRef: core.LocalObjectReference{Name: "chat"},
+		}
+	})
+
+	_, err := w.ValidateCreate(context.Background(), base.DeepCopy())
+	require.NoError(t, err, "EPD with RDMA KVCachePool is admitted when Encode requests no interface")
+
+	withEncodeInterface := base.DeepCopy()
+	withEncodeInterface.Spec.Roles[0].Resources.Interface = resource.NewQuantity(1, resource.DecimalSI)
+	_, err = w.ValidateCreate(context.Background(), withEncodeInterface)
+	require.ErrorContains(t, err, "no effective RDMA or EFA")
+	require.ErrorContains(t, err, "spec.roles[0].resources.interface")
 }

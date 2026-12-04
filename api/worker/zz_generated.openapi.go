@@ -12712,7 +12712,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentKVCache(ref common.Refer
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ModelDeploymentKVCache attaches the deployment to a KV cache pool.\n\nTHE REUSE DOMAIN IS NOT DECLARED HERE, AND THAT IS A SECURITY PROPERTY. The storage layer's tenant IS the reuse domain, so every distinct domain is a tenant with its own quota ledger: a workload free to name arbitrary domains could mint unlimited tenants in its namespace and escape the namespace quota ceiling entirely. Domain naming therefore lives on the KVCachePoolBinding, which an admin owns.",
+				Description: "ModelDeploymentKVCache attaches KV-bearing roles of the deployment to a KV cache pool.\n\nTHE REUSE DOMAIN IS NOT DECLARED HERE, AND THAT IS A SECURITY PROPERTY. The storage layer's tenant IS the reuse domain, so every distinct domain is a tenant with its own quota ledger: a workload free to name arbitrary domains could mint unlimited tenants in its namespace and escape the namespace quota ceiling entirely. Domain naming therefore lives on the KVCachePoolBinding, which an admin owns.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"poolRef": {
@@ -16869,7 +16869,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentSpec(ref common.Referenc
 					},
 					"kvCache": {
 						SchemaProps: spec.SchemaProps{
-							Description: "KVCache optionally attaches the deployment to a shared KV cache pool. A managed vLLM prefill/decode deployment without it still uses its router's point-to-point connector; it does not render the shared-store connector or its client configuration.",
+							Description: "KVCache optionally attaches KV-bearing managed roles (Server, Prefill, and SGLang Decode) to a shared KV cache pool. It is omitted on disaggregated vLLM/vLLM-Ascend Decode roles (which receive prompt blocks from Prefill) and never injected into Encode roles, and it caches language-model KV blocks only rather than multimodal encoder embeddings. A managed vLLM prefill/decode deployment without it still uses its router's point-to-point connector; it does not render the shared-store connector or its client configuration.",
 							Ref:         ref(v1alpha1.ModelDeploymentKVCache{}.OpenAPIModelName()),
 						},
 					},

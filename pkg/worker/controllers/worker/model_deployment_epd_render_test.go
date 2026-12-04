@@ -949,3 +949,112 @@ func TestModelDeploymentRouterObjects_TheEncoderListReachesTheVLLMRouterAlone(t 
 		})
 	}
 }
+
+func TestModelDeploymentEncoderStage_KVCacheSkipsEncodeAndAttachesKVHalves(t *testing.T) {
+	cases := []struct {
+		name              string
+		engine            string
+		image             string
+		encodeAbsentFlags []string
+		encodeAbsentEnv   string
+		prefillFlags      []string
+		prefillEnv        string
+		prefillConnector  string
+		decodeConnector   string
+		decodeHasStore    bool
+	}{
+		{
+			name:              "vLLM attaches Prefill MultiConnector and skips Encode",
+			engine:            workercore.ModelDeploymentEngineVLLM,
+			image:             "vllm/vllm-openai:v0.30.0",
+			encodeAbsentFlags: []string{"--kv-transfer-config", "--kv-cache-dtype"},
+			encodeAbsentEnv:   "MOONCAKE_CONFIG_PATH",
+			prefillFlags:      []string{"--kv-transfer-config", "--ec-transfer-config", "--kv-cache-dtype"},
+			prefillEnv:        "MOONCAKE_CONFIG_PATH",
+			prefillConnector:  "MultiConnector",
+			decodeConnector:   "MooncakeConnector",
+		},
+		{
+			name:              "SGLang attaches Prefill/Decode store and skips Encode",
+			engine:            workercore.ModelDeploymentEngineSGLang,
+			image:             "lmsysorg/sglang:v0.5.18",
+			encodeAbsentFlags: []string{"--hicache-storage-backend", "--kv-cache-dtype"},
+			encodeAbsentEnv:   "MOONCAKE_MASTER",
+			prefillFlags:      []string{"--hicache-storage-backend", "--kv-cache-dtype"},
+			prefillEnv:        "MOONCAKE_MASTER",
+			decodeHasStore:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := epdDeployment(t, []workercore.ModelDeploymentRoleKind{
+				workercore.ModelDeploymentRoleKindEncode,
+				workercore.ModelDeploymentRoleKindPrefill,
+				workercore.ModelDeploymentRoleKindDecode,
+			})
+			md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
+			md.Spec.Engine = workercore.ModelDeploymentEngine{Name: tc.engine, Image: tc.image}
+			md.Spec.KVCache = &workercore.ModelDeploymentKVCache{
+				PoolRef: core.LocalObjectReference{Name: "shared-kv"},
+			}
+			for i := range md.Spec.Roles {
+				md.Spec.Roles[i].Replicas = 1
+				md.Spec.Roles[i].Ports = []workercore.ModelDeploymentPort{{Port: 8000, Protocol: core.ProtocolTCP}}
+				md.Spec.Roles[i].ExtraArgs = nil
+			}
+
+			cli := newModelDeploymentClient(md, newRenderAcceleratorType(
+				func(it *worker.AcceleratorType) { it.Status.Detail.Manufacturer = nodefeature.ManufacturerNVIDIA },
+			), newRenderBinding(), newRenderPool(), newRenderBackend())
+			_, err := reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+
+			pods := map[string]*core.Pod{}
+			for _, pod := range replicaPods(t, cli) {
+				pods[modelDeploymentPodRole(&pod)] = pod.DeepCopy()
+			}
+			require.Len(t, pods, 3)
+
+			encodePod := pods["encode"]
+			encode := encodePod.Spec.Containers[0]
+			for _, flag := range tc.encodeAbsentFlags {
+				assert.NotContains(t, encode.Command, flag)
+			}
+			assert.False(t, hasEnv(encode.Env, tc.encodeAbsentEnv))
+			for _, vol := range encodePod.Spec.Volumes {
+				assert.NotEqual(t, inject.ConfigVolumeName, vol.Name)
+			}
+			for _, mount := range encode.VolumeMounts {
+				assert.NotEqual(t, inject.ConfigMountPath, mount.MountPath)
+			}
+
+			prefill := pods["prefill"].Spec.Containers[0]
+			for _, flag := range tc.prefillFlags {
+				assert.Contains(t, prefill.Command, flag)
+			}
+			assert.True(t, hasEnv(prefill.Env, tc.prefillEnv))
+
+			var kvDoc struct {
+				KVConnector string `json:"kv_connector"`
+			}
+			if tc.prefillConnector != "" {
+				require.NoError(t, json.Unmarshal([]byte(commandValue(prefill.Command, "--kv-transfer-config")), &kvDoc))
+				assert.Equal(t, tc.prefillConnector, kvDoc.KVConnector)
+			}
+
+			decode := pods["decode"].Spec.Containers[0]
+			if tc.decodeConnector != "" {
+				assert.False(t, hasEnv(decode.Env, tc.prefillEnv))
+				require.NoError(t, json.Unmarshal([]byte(commandValue(decode.Command, "--kv-transfer-config")), &kvDoc))
+				assert.Equal(t, tc.decodeConnector, kvDoc.KVConnector)
+			}
+			if tc.decodeHasStore {
+				for _, flag := range tc.prefillFlags {
+					assert.Contains(t, decode.Command, flag)
+				}
+				assert.True(t, hasEnv(decode.Env, tc.prefillEnv))
+			}
+		})
+	}
+}

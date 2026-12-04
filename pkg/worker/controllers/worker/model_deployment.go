@@ -2613,7 +2613,8 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			in.Artifact.Delivery == workercore.ModelDeploymentModelDeliveryRemote
 		kvDirectProtocol := modelDeploymentAscendKVDirectProtocol(md, role, manufacturer, family)
 		var protocols []string
-		if len(role.Command) == 0 {
+		if len(role.Command) == 0 &&
+			ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindEncode {
 			protocols = interfaceProtocols
 		}
 		rdmaStoreCovered := len(protocols) > 0 &&

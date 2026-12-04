@@ -154,15 +154,6 @@ func validateModelDeploymentEPDShape(md *workercore.ModelDeployment) field.Error
 				"operator does not render an unpaired shape"))
 	}
 
-	if md.Spec.KVCache != nil {
-		errs = append(errs, field.Forbidden(field.NewPath("spec", "kvCache"), fmt.Sprintf(
-			"spec.kvCache is refused on a deployment with an %q role: the field is deployment-wide "+
-				"and would attach every role to one pool, but the encoder keeps no KV cache at all, "+
-				"so it has nothing to place in that pool",
-			workercore.ModelDeploymentRoleKindEncode,
-		)))
-	}
-
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
 		if len(role.Command) > 0 {
