@@ -123,8 +123,9 @@ Binding's quota ([Cache reuse domains](../kv-cache/pool.md#cache-reuse-domains))
 
 - `ModelDeployment`s that share a Binding share KV. Separate Bindings get separate tenant identifiers.
 - *`status.kvCache`* echoes the attached `binding`, `pool` and domain block.
-- The operator renders the tenant identifier on managed roles. Select a compatible engine image to
-  enforce isolation ([KV Cache Pools and Bindings](../kv-cache/pool.md#limitations)).
+- The operator renders the tenant identifier on KV-bearing managed roles (excluding *Encode* and
+  disaggregated vLLM *Decode*). Select a compatible engine image to enforce isolation
+  ([KV Cache Pools and Bindings](../kv-cache/pool.md#limitations)).
 
 ### Role images
 
