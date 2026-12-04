@@ -86,10 +86,14 @@ conditions and existing workloads. Ownership is scoped per `(engine, key)` and a
 
 ## Shared cache parameters
 
-`KVCache` (*`spec.kvCache`*) attaches a deployment to a shared `KVCachePoolBinding`. It is orthogonal
-to `KVTransfer`: when both are active on `vLLM`, *Prefill* composes both inside `MultiConnector`
-(direct leg first, store connector second with `kv_role: "kv_both"`), while *Decode* renders only the
-direct `KVTransfer` connector while keeping pool dtype and TCP block-size alignment.
+`KVCache` (*`spec.kvCache`*) attaches KV-bearing managed roles to a shared `KVCachePoolBinding`.
+*Encode* carries no KV cache and is skipped; the pool stores language-model KV blocks only, not
+multimodal encoder embeddings.
+
+It is orthogonal to `KVTransfer`: when both are active on `vLLM`, *Prefill* composes both inside
+`MultiConnector` (direct leg first, store connector second with `kv_role: "kv_both"`), while
+*Decode* renders only the direct `KVTransfer` connector while keeping pool dtype and TCP block-size
+alignment.
 
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|

@@ -123,8 +123,9 @@ Binding's quota ([Cache reuse domains](/gpustack-operator/main/docs/modules/kv-c
 
 - `ModelDeployment`s that share a Binding share KV. Separate Bindings get separate tenant identifiers.
 - *`status.kvCache`* echoes the attached `binding`, `pool` and domain block.
-- The operator renders the tenant identifier on managed roles. Select a compatible engine image to
-  enforce isolation ([KV Cache Pools and Bindings](/gpustack-operator/main/docs/modules/kv-cache/pool/index.md#limitations)).
+- The operator renders the tenant identifier on KV-bearing managed roles (excluding *Encode* and
+  disaggregated vLLM *Decode*). Select a compatible engine image to enforce isolation
+  ([KV Cache Pools and Bindings](/gpustack-operator/main/docs/modules/kv-cache/pool/index.md#limitations)).
 
 ### Role images
 

@@ -1279,13 +1279,16 @@ sidecar where needed. On vLLM <em>Encode</em>, the operator defaults <code>--mm-
 enabled. See <a href="/gpustack-operator/main/docs/walkthroughs/model-deployment/encode-prefill-decode/">EPD Walkthrough</a>
  for
 deployment steps and multimodal checks.</p>
+<p>If <em><code>spec.kvCache</code></em> is set, the operator attaches only KV-bearing roles (<em>Prefill</em>, and <em>Decode</em> on
+SGLang) to share language-model KV blocks. <em>Encode</em> receives no store configuration, multimodal
+encoder embeddings are not cached in the pool, and combining <em>EPD</em> with <em><code>spec.kvCache</code></em> remains
+unverified on hardware.</p>
 <h3 id="admission-constraints">Admission constraints</h3>
 <p>Admission enforces every rule below except the image version floor:</p>
 <ul>
 <li><strong>Role triad</strong>: An <em>Encode</em> role requires one <em>Prefill</em> role, one <em>Decode</em> role, at most one role
 per kind, and no <em>Server</em> role.</li>
 <li><strong>Router required</strong>: Set <em><code>spec.router</code></em>; omitting it fails admission.</li>
-<li><strong>No shared KV pool</strong>: <em><code>spec.kvCache</code></em> is refused because <em>Encode</em> keeps no KV cache.</li>
 <li><strong>Managed roles only</strong>: <em><code>roles[].command</code></em> is refused on all three roles.</li>
 <li><strong>Uniform platform</strong>: All three roles must resolve to the same accelerator manufacturer from
 their <code>AcceleratorType</code>; mixed or unknown platforms are refused.</li>
