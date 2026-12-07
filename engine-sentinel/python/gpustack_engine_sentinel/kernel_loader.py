@@ -14,12 +14,21 @@ import stat
 import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from gpustack_engine_sentinel.device_launcher import (
+    ALLOWED_SOURCE_DSLS,
+    DeviceLauncher,
+    DriverBackend,
+    LaunchTable,
+    LaunchTableError,
+    get_max_kernel_workspace_bytes,
+    preallocate_device_workspace,
+)
 from gpustack_engine_sentinel.probe import (
     ALLOWED_OP_FAMILIES,
     canonical_engine_name,
@@ -30,9 +39,16 @@ from gpustack_engine_sentinel.probe import (
     parse_local_kernel_key,
 )
 from gpustack_engine_sentinel.protocol import (
+    ARTIFACT_FORMAT_DEVICE_AOT,
+    ARTIFACT_FORMAT_PYTHON_SOURCE,
     DEFAULT_KERNEL_ARTIFACT_DIR,
+    DEFAULT_MAX_DISPATCH_FILE_BYTES,
+    DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     DISPATCH_MANIFEST_SCHEMA_VERSION,
+    DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
     ENV_KERNEL_ARTIFACT_DIR,
+    ENV_KERNEL_ENABLE_DEVICE_AOT,
+    ENV_KERNEL_MAX_WORKSPACE_BYTES,
 )
 from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
     M2_OP_FAMILIES,
@@ -60,6 +76,128 @@ _GRAPH_CAPTURE_TLS = threading.local()
 _REGISTERED_CUSTOM_OPS: dict[str, Any] = {}
 _CUSTOM_OP_LOCK = threading.Lock()
 _COMPILED_FALLBACK = object()
+_ELF_MAGIC = b"\x7fELF"
+_SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
+CUSTOM_OP_SUPPORTED_FAMILIES: frozenset[str] = ALLOWED_OP_FAMILIES | M2_OP_FAMILIES
+
+
+class _DeviceAotShapeMismatch(Exception):
+    """Raised internally when a device_aot launch falls back due to predicate/shape mismatch."""
+
+
+class _DeviceAotRuntimeFallback(Exception):
+    """Raised internally when a device_aot launch falls back due to workspace/driver failure."""
+
+
+def is_device_aot_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Honor ``GPUSTACK_KERNEL_ENABLE_DEVICE_AOT`` (default ``True``; fail-closed on disable)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(ENV_KERNEL_ENABLE_DEVICE_AOT, "") or "").strip().lower()
+    if not raw:
+        return True
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return False
+
+
+def _has_elf_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == _ELF_MAGIC
+    except OSError:
+        return True
+
+
+def _validate_python_source_file(path: Path) -> bool:
+    """Require strict ``.py`` suffix and reject ELF / ``.so`` files before import."""
+    if not path.name.lower().endswith(".py"):
+        return False
+    return not _has_elf_magic(path)
+
+
+def _sha256_file_bounded(
+    path: Path, *, max_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES
+) -> str | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return None
+    h = hashlib.sha256()
+    read_total = 0
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                read_total += len(chunk)
+                if read_total > max_bytes:
+                    return None
+                h.update(chunk)
+    except OSError:
+        return None
+    return f"sha256:{h.hexdigest()}"
+
+
+def _dlpack_to_torch_dtype(torch_mod: Any, dlpack_dtype: str) -> Any:
+    mapping = {
+        "fp16": "float16",
+        "bf16": "bfloat16",
+        "fp32": "float32",
+        "fp64": "float64",
+        "fp8_e4m3fn": "float8_e4m3fn",
+        "fp8_e4m3fnuz": "float8_e4m3fnuz",
+        "fp8_e5m2": "float8_e5m2",
+        "fp8_e5m2fnuz": "float8_e5m2fnuz",
+        "int8": "int8",
+        "int16": "int16",
+        "int32": "int32",
+        "int64": "int64",
+        "uint8": "uint8",
+        "bool": "bool",
+    }
+    attr = mapping.get(dlpack_dtype)
+    return getattr(torch_mod, attr, None) if attr and torch_mod is not None else None
+
+
+def _allocate_device_aot_output(
+    op_family: str,
+    primary_input: Any,
+    out_dtype: str,
+    *,
+    scalars: Mapping[str, int | float],
+    torch_mod: Any | None,
+) -> Any:
+    shape = _tensor_shape_tuple(primary_input)
+    if shape is None:
+        raise _DeviceAotShapeMismatch(
+            "Missing primary input shape for output allocation"
+        )
+    if op_family == "activation_quant" and shape:
+        half = shape[-1] // 2
+        out_shape = (*shape[:-1], half if half > 0 else shape[-1])
+    elif op_family == "moe_router_topk" and shape:
+        k = max(1, min(int(scalars.get("top_k", 8)), shape[-1]))
+        out_shape = (*shape[:-1], k)
+    else:
+        out_shape = shape
+
+    tmod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    if tmod is not None and callable(getattr(tmod, "empty", None)):
+        dt = _dlpack_to_torch_dtype(tmod, out_dtype) or getattr(
+            primary_input, "dtype", None
+        )
+        dev = getattr(primary_input, "device", "cpu")
+        return tmod.empty(out_shape, device=dev, dtype=dt)
+    empty_like_fn = getattr(primary_input, "new_empty", None)
+    if callable(empty_like_fn):
+        return empty_like_fn(out_shape)
+    raise _DeviceAotRuntimeFallback("Cannot allocate output tensor without torch")
+
 
 DISPATCH_STAT_FIELDS: tuple[str, ...] = (
     "applicable_invocations",
@@ -265,9 +403,14 @@ class LoadedKernelOverride:
     const_axes: dict[str, int] = field(default_factory=dict)
     dispatchable: bool = True
     destination_passing_style: bool = False
+    artifact_format: str = ARTIFACT_FORMAT_PYTHON_SOURCE
 
     def load_callable(self) -> Callable[..., Any]:
         """Lazily import and return the override callable inside worker execution only."""
+        if not _validate_python_source_file(self.library_path):
+            raise ImportError(
+                f"Refusing to load non-Python or ELF artifact {self.library_path}"
+            )
         mod_name = f"_gpustack_forged_kernel_{hashlib.sha256(str(self.library_path).encode('utf-8')).hexdigest()[:16]}"
         spec = importlib.util.spec_from_file_location(mod_name, str(self.library_path))
         if spec is None or spec.loader is None:
@@ -284,6 +427,175 @@ class LoadedKernelOverride:
         return fn
 
 
+@dataclass(frozen=True)
+class DeviceAotKernelOverride(LoadedKernelOverride):
+    """Verified pure-device AOT kernel override backed by ``DeviceLauncher``."""
+
+    artifact_format: str = ARTIFACT_FORMAT_DEVICE_AOT
+    device_binary_path: Path | None = None
+    launch_table_path: Path | None = None
+    launch_table: LaunchTable | None = None
+    source_dsl: str = ""
+    max_workspace_bytes: int = 0
+    min_driver_version: str = ""
+    toolkit_version: str = ""
+    max_workspace_cap: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES
+
+    def create_launcher(
+        self,
+        *,
+        backend: DriverBackend | None = None,
+        torch_module: Any | None = None,
+        workspace_allocator: Callable[[int, int], tuple[Any, int]] | None = None,
+    ) -> DeviceLauncher:
+        if self.launch_table is None or self.device_binary_path is None:
+            raise ValueError(
+                f"Incomplete DeviceAotKernelOverride for {self.local_kernel_key}"
+            )
+        return DeviceLauncher(
+            self.launch_table,
+            binary_path=self.device_binary_path,
+            backend=backend,
+            workspace_allocator=workspace_allocator,
+            max_workspace_cap=self.max_workspace_cap,
+            torch_module=torch_module,
+        )
+
+    def load_callable(
+        self,
+        *,
+        backend: DriverBackend | None = None,
+        torch_module: Any | None = None,
+        workspace_allocator: Callable[[int, int], tuple[Any, int]] | None = None,
+    ) -> Callable[..., Any]:
+        """Build a typed callable dispatching through the trusted ``DeviceLauncher``."""
+        if self.launch_table is None:
+            raise ValueError(
+                f"DeviceAotKernelOverride missing launch_table for {self.local_kernel_key}"
+            )
+        launcher = self.create_launcher(
+            backend=backend,
+            torch_module=torch_module,
+            workspace_allocator=workspace_allocator,
+        )
+        abi = self.launch_table.abi_binding
+        in_names = [b.name for b in abi.inputs]
+        scalar_names = [s.name for s in abi.scalars]
+        op_family = self.op_family
+
+        sig_params: list[inspect.Parameter] = []
+        for tb in abi.inputs:
+            default = None if tb.role == "optional_tensor" else inspect.Parameter.empty
+            sig_params.append(
+                inspect.Parameter(
+                    tb.name,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    default=default,
+                )
+            )
+        for sc in abi.scalars:
+            default_val: Any = 1e-6 if sc.name == "eps" else 0
+            sig_params.append(
+                inspect.Parameter(
+                    sc.name,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    default=default_val,
+                )
+            )
+        # Support optional explicit destination-passing output tensors.
+        out_kw_names = [o.name for o in abi.outputs if o.alias_of is None]
+        for oname in out_kw_names:
+            if oname not in in_names and oname not in scalar_names:
+                sig_params.append(
+                    inspect.Parameter(
+                        oname,
+                        inspect.Parameter.KEYWORD_ONLY,
+                        default=None,
+                    )
+                )
+        adapter_sig = inspect.Signature(sig_params)
+
+        def _device_aot_dispatch(*args: Any, **kwargs: Any) -> Any:
+            bound = adapter_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            in_tensors = [bound.arguments[name] for name in in_names]
+            scalar_vals: dict[str, int | float] = {}
+            for sc in abi.scalars:
+                raw_v = bound.arguments[sc.name]
+                if sc.kind in ("f32", "f64"):
+                    scalar_vals[sc.name] = float(raw_v)
+                else:
+                    scalar_vals[sc.name] = int(raw_v)
+
+            primary = next((t for t in in_tensors if t is not None), None)
+            out_tensors: list[Any] = []
+            for ob in abi.outputs:
+                if ob.alias_of is not None:
+                    out_tensors.append(in_tensors[ob.alias_of])
+                elif (
+                    ob.name in bound.arguments and bound.arguments[ob.name] is not None
+                ):
+                    out_tensors.append(bound.arguments[ob.name])
+                elif ob.role == "optional_tensor":
+                    out_tensors.append(None)
+                else:
+                    out_tensors.append(
+                        _allocate_device_aot_output(
+                            op_family,
+                            primary,
+                            ob.dtype,
+                            scalars=scalar_vals,
+                            torch_mod=torch_module,
+                        )
+                    )
+
+            dev_id = 0
+            if primary is not None:
+                dev_obj = getattr(primary, "device", None)
+                dev_idx = getattr(dev_obj, "index", None)
+                if isinstance(dev_idx, int) and dev_idx >= 0:
+                    dev_id = dev_idx
+
+            capturing, _ = _is_stream_capturing(torch_module)
+            res = launcher.launch_tensors(
+                in_tensors,
+                out_tensors,
+                scalar_vals,
+                device_id=dev_id,
+                in_graph_capture=capturing,
+            )
+            if not res.ok:
+                if res.reason == "shape_mismatches":
+                    raise _DeviceAotShapeMismatch(
+                        res.detail or "device_aot predicate or shape mismatch"
+                    )
+                raise _DeviceAotRuntimeFallback(
+                    res.detail
+                    or f"device_aot runtime fallback (status={res.driver_status})"
+                )
+            if len(out_tensors) == 1:
+                return out_tensors[0]
+            return tuple(out_tensors)
+
+        _device_aot_dispatch.__signature__ = adapter_sig  # type: ignore[attr-defined]
+        _device_aot_dispatch._gpustack_device_launcher = launcher  # type: ignore[attr-defined]
+        return _device_aot_dispatch
+
+
+def _compute_stats_by_format(
+    stats_dict: Mapping[str, dict[str, int]],
+    key_formats: Mapping[str, str],
+) -> dict[str, dict[str, int]]:
+    by_format: dict[str, dict[str, int]] = {}
+    for key, counters in stats_dict.items():
+        fmt = key_formats.get(key) or ARTIFACT_FORMAT_PYTHON_SOURCE
+        if fmt in by_format:
+            by_format[fmt] = _sum_stats(by_format[fmt], counters)
+        else:
+            by_format[fmt] = KernelKeyDispatchStats.from_dict(counters).to_dict()
+    return {k: by_format[k] for k in sorted(by_format)}
+
+
 @dataclass
 class KernelLoadStatus:
     """Per-process kernel dispatch manifest load outcome."""
@@ -298,6 +610,9 @@ class KernelLoadStatus:
     worker_boot_id: str = ""
     rank: int | None = None
     dispatch_stats: dict[str, KernelKeyDispatchStats] = field(default_factory=dict)
+    key_artifact_formats: dict[str, str] = field(default_factory=dict)
+    max_workspace_bytes: int = 0
+    preallocated_workspaces: dict[int, int] = field(default_factory=dict)
 
     def to_report(self) -> dict[str, Any]:
         """Return strictly additive wire fields when kernel loading is configured, else empty dict."""
@@ -321,6 +636,9 @@ class KernelLoadStatus:
             for key in self.loaded_kernel_keys:
                 stats_dict.setdefault(key, KernelKeyDispatchStats().to_dict())
             out["kernel_dispatch_stats"] = stats_dict
+            by_format = _compute_stats_by_format(stats_dict, self.key_artifact_formats)
+            if by_format:
+                out["kernel_dispatch_by_format"] = by_format
             if self.worker_boot_id:
                 rank_entry: dict[str, Any] = {
                     "worker_boot_id": self.worker_boot_id,
@@ -328,6 +646,8 @@ class KernelLoadStatus:
                     "loaded_kernel_keys": list(self.loaded_kernel_keys),
                     "kernel_dispatch_stats": stats_dict,
                 }
+                if by_format:
+                    rank_entry["kernel_dispatch_by_format"] = by_format
                 if self.dispatch_manifest_digest:
                     rank_entry["dispatch_manifest_digest"] = (
                         self.dispatch_manifest_digest
@@ -538,6 +858,40 @@ def _extract_const_axes_for_entry(
     return {}
 
 
+def _verify_manifest_checksum(
+    rel_path: str,
+    file_path: Path,
+    *,
+    checksums: Mapping[str, str] | None,
+    explicit_sha256: Any = None,
+    require_digest: bool = False,
+) -> bool:
+    """Verify bounded file size and SHA-256 against explicit digest and/or manifest checksums."""
+    want_explicit: str | None = None
+    if explicit_sha256 is not None and str(explicit_sha256).strip():
+        want_explicit = str(explicit_sha256).strip()
+        if not _SHA256_RE.match(want_explicit):
+            return False
+
+    want_map: str | None = None
+    if checksums is not None:
+        raw_map = checksums.get(rel_path)
+        if not isinstance(raw_map, str) or not _SHA256_RE.match(raw_map.strip()):
+            return False
+        want_map = raw_map.strip()
+        if want_explicit is not None and want_explicit != want_map:
+            return False
+
+    expected = want_explicit or want_map
+    if expected is None:
+        if require_digest:
+            return False
+        return _sha256_file_bounded(file_path) is not None
+
+    actual = _sha256_file_bounded(file_path)
+    return actual is not None and actual == expected
+
+
 def load_kernel_dispatch_manifest(
     artifact_dir: Path | str | None,
     *,
@@ -545,6 +899,8 @@ def load_kernel_dispatch_manifest(
     engine_version: str | None = None,
     manufacturer: str | None = None,
     architecture: str | None = None,
+    enable_device_aot: bool | None = None,
+    max_workspace_bytes: int | None = None,
 ) -> KernelLoadStatus:
     """Validate and lazily index dispatch-manifest.json without importing torch/triton/flashinfer."""
     if artifact_dir is None or not str(artifact_dir).strip():
@@ -552,6 +908,16 @@ def load_kernel_dispatch_manifest(
 
     root = Path(str(artifact_dir).strip())
     status = KernelLoadStatus(configured=True, artifact_dir=str(root))
+    device_aot_allowed = (
+        is_device_aot_enabled()
+        if enable_device_aot is None
+        else bool(enable_device_aot)
+    )
+    workspace_cap = (
+        get_max_kernel_workspace_bytes()
+        if max_workspace_bytes is None
+        else max(0, int(max_workspace_bytes))
+    )
 
     manifest_path = _resolve_regular_file_under(root, "dispatch-manifest.json")
     if manifest_path is None:
@@ -572,9 +938,25 @@ def load_kernel_dispatch_manifest(
         status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
         return status
 
-    if manifest.get("schemaVersion") != DISPATCH_MANIFEST_SCHEMA_VERSION:
+    schema_version = manifest.get("schemaVersion")
+    if schema_version not in (
+        DISPATCH_MANIFEST_SCHEMA_VERSION,
+        DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+    ):
         status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
         return status
+    is_v2 = schema_version == DISPATCH_MANIFEST_V2_SCHEMA_VERSION
+    if is_v2 and not device_aot_allowed:
+        status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+        return status
+
+    raw_checksums = manifest.get("checksums")
+    checksums: dict[str, str] | None = None
+    if raw_checksums is not None:
+        if not isinstance(raw_checksums, dict):
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+            return status
+        checksums = {str(k): str(v) for k, v in raw_checksums.items()}
 
     compat = manifest.get("compatibility")
     if not isinstance(compat, dict):
@@ -611,6 +993,32 @@ def load_kernel_dispatch_manifest(
         raw_key = entry.get("localKernelKey")
         if not isinstance(raw_key, str) or not raw_key.strip():
             continue
+
+        raw_fmt = entry.get("artifactFormat")
+        artifact_format = (
+            ARTIFACT_FORMAT_PYTHON_SOURCE
+            if raw_fmt in (None, "")
+            else str(raw_fmt).strip()
+        )
+        if artifact_format not in (
+            ARTIFACT_FORMAT_PYTHON_SOURCE,
+            ARTIFACT_FORMAT_DEVICE_AOT,
+        ):
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+            status.skipped_kernel_keys.append(raw_key)
+            continue
+
+        if not is_v2 and (
+            artifact_format == ARTIFACT_FORMAT_DEVICE_AOT
+            or entry.get("deviceArtifact") is not None
+        ):
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+            return status
+
+        if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT and not device_aot_allowed:
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+            return status
+
         try:
             parsed = parse_local_kernel_key(
                 raw_key, allow_fp8_block_scaled=fp8_arch_supported
@@ -651,12 +1059,6 @@ def load_kernel_dispatch_manifest(
             status.skipped_kernel_keys.append(raw_key)
             continue
 
-        lib_rel = entry.get("libraryPath")
-        lib_file = _resolve_regular_file_under(root, str(lib_rel or ""))
-        if lib_file is None:
-            status.skipped_kernel_keys.append(raw_key)
-            continue
-
         sol_rel = entry.get("solutionPath")
         sol_file = (
             _resolve_regular_file_under(root, str(sol_rel))
@@ -664,6 +1066,20 @@ def load_kernel_dispatch_manifest(
             else None
         )
         if sol_rel and sol_file is None:
+            status.skipped_kernel_keys.append(raw_key)
+            continue
+        if (
+            sol_file is not None
+            and isinstance(sol_rel, str)
+            and not _verify_manifest_checksum(
+                sol_rel.strip(),
+                sol_file,
+                checksums=checksums,
+                explicit_sha256=entry.get("solutionSha256"),
+                require_digest=False,
+            )
+        ):
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
             status.skipped_kernel_keys.append(raw_key)
             continue
 
@@ -674,6 +1090,20 @@ def load_kernel_dispatch_manifest(
             else None
         )
         if trace_rel and trace_file is None:
+            status.skipped_kernel_keys.append(raw_key)
+            continue
+        if (
+            trace_file is not None
+            and isinstance(trace_rel, str)
+            and not _verify_manifest_checksum(
+                trace_rel.strip(),
+                trace_file,
+                checksums=checksums,
+                explicit_sha256=entry.get("traceSha256"),
+                require_digest=False,
+            )
+        ):
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
             status.skipped_kernel_keys.append(raw_key)
             continue
 
@@ -694,24 +1124,178 @@ def load_kernel_dispatch_manifest(
             entry, sol_obj, parsed["op_family"], definition_name
         )
         dispatchable = not _is_mock_entry(entry, sol_obj)
-        override = LoadedKernelOverride(
-            local_kernel_key=raw_key.strip(),
-            op_family=parsed["op_family"],
-            definition=definition_name,
-            library_path=lib_file,
-            entrypoint=entrypoint,
-            solution_path=sol_file,
-            trace_path=trace_file,
-            const_axes=const_axes,
-            dispatchable=dispatchable,
-            destination_passing_style=dps,
-        )
-        status.overrides[raw_key.strip()] = override
-        status.loaded_kernel_keys.append(raw_key.strip())
+
+        if artifact_format == ARTIFACT_FORMAT_PYTHON_SOURCE:
+            lib_rel = entry.get("libraryPath")
+            lib_rel_str = str(lib_rel or "").strip()
+            lib_file = _resolve_regular_file_under(root, lib_rel_str)
+            if lib_file is None:
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            if not _validate_python_source_file(lib_file):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            if not _verify_manifest_checksum(
+                lib_rel_str,
+                lib_file,
+                checksums=checksums,
+                explicit_sha256=entry.get("librarySha256"),
+                require_digest=False,
+            ):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            override: LoadedKernelOverride = LoadedKernelOverride(
+                local_kernel_key=raw_key.strip(),
+                op_family=parsed["op_family"],
+                definition=definition_name,
+                library_path=lib_file,
+                entrypoint=entrypoint,
+                solution_path=sol_file,
+                trace_path=trace_file,
+                const_axes=const_axes,
+                dispatchable=dispatchable,
+                destination_passing_style=dps,
+                artifact_format=ARTIFACT_FORMAT_PYTHON_SOURCE,
+            )
+        else:
+            dev_art = entry.get("deviceArtifact")
+            if not isinstance(dev_art, dict):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            source_dsl = str(dev_art.get("sourceDsl") or "").strip()
+            if source_dsl not in ALLOWED_SOURCE_DSLS:
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            bin_rel = str(dev_art.get("deviceBinaryPath") or "").strip()
+            lt_rel = str(dev_art.get("launchTablePath") or "").strip()
+            if not (
+                bin_rel.lower().endswith(".cubin") or bin_rel.lower().endswith(".hsaco")
+            ):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            bin_file = _resolve_regular_file_under(root, bin_rel)
+            lt_file = _resolve_regular_file_under(root, lt_rel)
+            if bin_file is None or lt_file is None:
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            if not _verify_manifest_checksum(
+                bin_rel,
+                bin_file,
+                checksums=checksums,
+                explicit_sha256=dev_art.get("deviceBinarySha256"),
+                require_digest=True,
+            ) or not _verify_manifest_checksum(
+                lt_rel,
+                lt_file,
+                checksums=checksums,
+                explicit_sha256=dev_art.get("launchTableSha256"),
+                require_digest=True,
+            ):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            raw_ws = dev_art.get("maxWorkspaceBytes", 0)
+            if (
+                isinstance(raw_ws, bool)
+                or not isinstance(raw_ws, int)
+                or raw_ws < 0
+                or raw_ws > workspace_cap
+            ):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            try:
+                lt_text = lt_file.read_text(encoding="utf-8")
+                launch_table = LaunchTable.from_json(
+                    lt_text, max_workspace_cap=workspace_cap
+                )
+            except (OSError, UnicodeDecodeError, LaunchTableError):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            if (
+                launch_table.source_dsl != source_dsl
+                or launch_table.max_workspace_bytes > raw_ws
+                or (
+                    eff_arch
+                    and not arch_compatible(
+                        eff_mfr, launch_table.architecture, eff_arch
+                    )
+                )
+            ):
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                status.skipped_kernel_keys.append(raw_key)
+                continue
+            override = DeviceAotKernelOverride(
+                local_kernel_key=raw_key.strip(),
+                op_family=parsed["op_family"],
+                definition=definition_name,
+                library_path=bin_file,
+                entrypoint=entrypoint,
+                solution_path=sol_file,
+                trace_path=trace_file,
+                const_axes=const_axes,
+                dispatchable=dispatchable,
+                destination_passing_style=dps,
+                artifact_format=ARTIFACT_FORMAT_DEVICE_AOT,
+                device_binary_path=bin_file,
+                launch_table_path=lt_file,
+                launch_table=launch_table,
+                source_dsl=source_dsl,
+                max_workspace_bytes=raw_ws,
+                min_driver_version=str(dev_art.get("minDriverVersion") or "").strip(),
+                toolkit_version=str(dev_art.get("toolkitVersion") or "").strip(),
+                max_workspace_cap=workspace_cap,
+            )
+            status.max_workspace_bytes = max(status.max_workspace_bytes, raw_ws)
+
+        key_clean = raw_key.strip()
+        status.overrides[key_clean] = override
+        status.key_artifact_formats[key_clean] = override.artifact_format
+        status.loaded_kernel_keys.append(key_clean)
 
     status.loaded_kernel_keys = sorted(set(status.loaded_kernel_keys))
     status.skipped_kernel_keys = sorted(set(status.skipped_kernel_keys))
     return status
+
+
+def preallocate_kernel_workspaces(
+    status: KernelLoadStatus | None = None,
+    *,
+    device_ids: tuple[int, ...] | list[int] = (0,),
+    max_workspace_cap: int | None = None,
+    torch_module: Any | None = None,
+    allocator: Callable[[int, int], tuple[Any, int]] | None = None,
+) -> dict[int, int]:
+    """Preallocate one bounded persistent workspace per device before KV-cache profiling."""
+    eff_status = status if status is not None else get_process_kernel_registry().status
+    needed = max(0, int(eff_status.max_workspace_bytes))
+    if needed <= 0:
+        return {}
+    cap = (
+        get_max_kernel_workspace_bytes()
+        if max_workspace_cap is None
+        else max(0, int(max_workspace_cap))
+    )
+    allocated: dict[int, int] = {}
+    for dev_id in device_ids:
+        _, _, alloc_bytes = preallocate_device_workspace(
+            int(dev_id),
+            needed,
+            max_workspace_cap=cap,
+            torch_module=torch_module,
+            allocator=allocator,
+        )
+        if alloc_bytes > 0:
+            allocated[int(dev_id)] = alloc_bytes
+            eff_status.preallocated_workspaces[int(dev_id)] = alloc_bytes
+    return allocated
 
 
 class KernelDispatchRegistry:
@@ -877,6 +1461,20 @@ class KernelDispatchRegistry:
             architecture=resolved_arch,
         )
         patch_torch_cuda_graph()
+        if loaded.max_workspace_bytes > 0 and "torch" in sys.modules:
+            tmod = sys.modules.get("torch")
+            cuda_mod = getattr(tmod, "cuda", None) if tmod is not None else None
+            is_avail = getattr(cuda_mod, "is_available", None)
+            if callable(is_avail):
+                with contextlib.suppress(Exception):
+                    if bool(is_avail()):
+                        cur_dev_fn = getattr(cuda_mod, "current_device", None)
+                        dev_idx = int(cur_dev_fn()) if callable(cur_dev_fn) else 0
+                        preallocate_kernel_workspaces(
+                            loaded,
+                            device_ids=(dev_idx,),
+                            torch_module=tmod,
+                        )
         with self._lock:
             prev_digest = self._status.dispatch_manifest_digest
             if force or prev_digest != loaded.dispatch_manifest_digest:
@@ -950,6 +1548,8 @@ def get_process_kernel_registry() -> KernelDispatchRegistry:
 
 def reset_process_kernel_registry() -> None:
     _PROCESS_REGISTRY.reset()
+    with _CUSTOM_OP_LOCK:
+        _REGISTERED_CUSTOM_OPS.clear()
 
 
 def ensure_process_kernels_loaded(
@@ -1015,6 +1615,7 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             or "dispatch_manifest_digest" in r
             or "kernel_load_error" in r
             or "kernel_dispatch_stats" in r
+            or "kernel_dispatch_by_format" in r
             or "worker_ranks" in r
         )
     ]
@@ -1041,17 +1642,24 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     # before summing across distinct GPU worker processes.
     by_boot_id: dict[str, dict[str, Any]] = {}
     anonymous_stats: list[dict[str, dict[str, int]]] = []
+    anonymous_by_format: list[dict[str, dict[str, int]]] = []
+
+    def _parse_stats_map(raw_map: Any) -> dict[str, dict[str, int]]:
+        parsed_map: dict[str, dict[str, int]] = {}
+        if isinstance(raw_map, dict):
+            for k, v in raw_map.items():
+                parsed_map[str(k)] = KernelKeyDispatchStats.from_dict(v).to_dict()
+        return parsed_map
 
     def _ingest_worker_entry(entry: dict[str, Any]) -> None:
         w_bid = str(entry.get("worker_boot_id") or entry.get("boot_id") or "").strip()
-        raw_stats = entry.get("kernel_dispatch_stats")
-        parsed_stats: dict[str, dict[str, int]] = {}
-        if isinstance(raw_stats, dict):
-            for k, v in raw_stats.items():
-                parsed_stats[str(k)] = KernelKeyDispatchStats.from_dict(v).to_dict()
+        parsed_stats = _parse_stats_map(entry.get("kernel_dispatch_stats"))
+        parsed_by_fmt = _parse_stats_map(entry.get("kernel_dispatch_by_format"))
         if not w_bid:
             if parsed_stats:
                 anonymous_stats.append(parsed_stats)
+            if parsed_by_fmt:
+                anonymous_by_format.append(parsed_by_fmt)
             return
         rank_val = entry.get("rank", entry.get("rank_id", 0))
         rank_int = (
@@ -1068,6 +1676,8 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 "loaded_kernel_keys": list(entry.get("loaded_kernel_keys") or ()),
                 "kernel_dispatch_stats": parsed_stats,
             }
+            if parsed_by_fmt:
+                rec["kernel_dispatch_by_format"] = parsed_by_fmt
             if entry_digest:
                 rec["dispatch_manifest_digest"] = entry_digest
             by_boot_id[w_bid] = rec
@@ -1081,6 +1691,10 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 )
                 existing["dispatch_manifest_digest"] = entry_digest
                 existing["kernel_dispatch_stats"] = parsed_stats
+                if parsed_by_fmt:
+                    existing["kernel_dispatch_by_format"] = parsed_by_fmt
+                else:
+                    existing.pop("kernel_dispatch_by_format", None)
             else:
                 if entry_digest and not prev_digest:
                     existing["dispatch_manifest_digest"] = entry_digest
@@ -1091,6 +1705,16 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                     else:
                         merged_kstats[k] = dict(v)
                 existing["kernel_dispatch_stats"] = merged_kstats
+                if parsed_by_fmt:
+                    merged_fmt = dict(existing.get("kernel_dispatch_by_format") or {})
+                    for fmt_name, v in parsed_by_fmt.items():
+                        if fmt_name in merged_fmt:
+                            merged_fmt[fmt_name] = _merge_stats_monotonic(
+                                merged_fmt[fmt_name], v
+                            )
+                        else:
+                            merged_fmt[fmt_name] = dict(v)
+                    existing["kernel_dispatch_by_format"] = merged_fmt
 
     for r in present:
         nested = r.get("worker_ranks")
@@ -1098,19 +1722,37 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             for item in nested:
                 if isinstance(item, dict):
                     _ingest_worker_entry(item)
-        elif "kernel_dispatch_stats" in r or "worker_boot_id" in r:
+        elif (
+            "kernel_dispatch_stats" in r
+            or "kernel_dispatch_by_format" in r
+            or "worker_boot_id" in r
+        ):
             _ingest_worker_entry(r)
 
     summed_stats: dict[str, dict[str, int]] = {}
+    summed_by_format: dict[str, dict[str, int]] = {}
     for w_entry in by_boot_id.values():
         for k, v in w_entry["kernel_dispatch_stats"].items():
             summed_stats[k] = (
                 _sum_stats(summed_stats[k], v) if k in summed_stats else dict(v)
             )
+        for fmt_name, v in (w_entry.get("kernel_dispatch_by_format") or {}).items():
+            summed_by_format[fmt_name] = (
+                _sum_stats(summed_by_format[fmt_name], v)
+                if fmt_name in summed_by_format
+                else dict(v)
+            )
     for anon in anonymous_stats:
         for k, v in anon.items():
             summed_stats[k] = (
                 _sum_stats(summed_stats[k], v) if k in summed_stats else dict(v)
+            )
+    for anon_fmt in anonymous_by_format:
+        for fmt_name, v in anon_fmt.items():
+            summed_by_format[fmt_name] = (
+                _sum_stats(summed_by_format[fmt_name], v)
+                if fmt_name in summed_by_format
+                else dict(v)
             )
 
     out: dict[str, Any] = {"loaded_kernel_keys": common_keys}
@@ -1127,6 +1769,10 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     if summed_stats:
         out["kernel_dispatch_stats"] = {
             k: summed_stats[k] for k in sorted(summed_stats)
+        }
+    if summed_by_format:
+        out["kernel_dispatch_by_format"] = {
+            k: summed_by_format[k] for k in sorted(summed_by_format)
         }
     if by_boot_id:
         out["worker_ranks"] = sorted(
@@ -1508,13 +2154,415 @@ def _get_torch_is_compiling() -> Callable[[], bool] | None:
     return fn if callable(fn) else None
 
 
+def _register_core_family_custom_op(
+    op_family: str,
+    qualname: str,
+    custom_op_fn: Callable[..., Any],
+    invoke_forged: Callable[[tuple[Any, ...]], tuple[bool, Any]],
+    torch_mod: Any,
+) -> Any | None:
+    if op_family == "rmsnorm":
+
+        def _impl_rms(x: Any, weight: Any, eps: float) -> Any:
+            ok, out = invoke_forged((x, weight, eps))
+            if ok:
+                return out
+            xf = x.float()
+            return (
+                xf
+                * torch_mod.rsqrt(xf.pow(2).mean(-1, keepdim=True) + float(eps))
+                * weight.float()
+            ).to(x.dtype)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_rms,
+            mutates_args=(),
+            schema="(Tensor x, Tensor weight, float eps) -> Tensor",
+        )
+        op.register_fake(lambda x, weight, eps: torch_mod.empty_like(x))
+        return op
+
+    if op_family == "layernorm":
+
+        def _impl_ln(x: Any, weight: Any, bias: Any, eps: float) -> Any:
+            ok, out = invoke_forged((x, weight, bias, eps))
+            if ok:
+                return out
+            return torch_mod.nn.functional.layer_norm(
+                x, (x.shape[-1],), weight, bias, float(eps)
+            )
+
+        op = custom_op_fn(
+            qualname,
+            _impl_ln,
+            mutates_args=(),
+            schema="(Tensor x, Tensor weight, Tensor? bias, float eps) -> Tensor",
+        )
+        op.register_fake(lambda x, weight, bias, eps: torch_mod.empty_like(x))
+        return op
+
+    if op_family == "activation_quant":
+
+        def _impl_act(x: Any) -> Any:
+            ok, out = invoke_forged((x,))
+            if ok:
+                return out
+            half = x.shape[-1] // 2
+            if half == 0:
+                return torch_mod.nn.functional.silu(x)
+            return torch_mod.nn.functional.silu(x[..., :half]) * x[..., half : 2 * half]
+
+        op = custom_op_fn(
+            qualname,
+            _impl_act,
+            mutates_args=(),
+            schema="(Tensor x) -> Tensor",
+        )
+
+        def _fake_act(x: Any) -> Any:
+            half = x.shape[-1] // 2
+            out_shape = (*x.shape[:-1], half if half > 0 else x.shape[-1])
+            return torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
+
+        op.register_fake(_fake_act)
+        return op
+
+    if op_family == "rope_kv_append":
+
+        def _impl_rope(q: Any, k: Any, cos: Any, sin: Any) -> None:
+            ok, out = invoke_forged((q, k, cos, sin))
+            if ok:
+                if isinstance(out, tuple) and len(out) >= 2:
+                    if out[0] is not q and callable(getattr(q, "copy_", None)):
+                        q.copy_(out[0])
+                    if out[1] is not k and callable(getattr(k, "copy_", None)):
+                        k.copy_(out[1])
+                return
+            c = (
+                cos.unsqueeze(-2)
+                if getattr(cos, "ndim", 0) < getattr(q, "ndim", 0)
+                else cos
+            )
+            s = (
+                sin.unsqueeze(-2)
+                if getattr(sin, "ndim", 0) < getattr(q, "ndim", 0)
+                else sin
+            )
+            half = q.shape[-1] // 2
+            if half > 0 and callable(getattr(torch_mod, "cat", None)):
+                q_rot = torch_mod.cat((-q[..., half : 2 * half], q[..., :half]), dim=-1)
+                k_rot = torch_mod.cat((-k[..., half : 2 * half], k[..., :half]), dim=-1)
+                q_new = (
+                    q[..., : 2 * half] * c[..., : 2 * half] + q_rot * s[..., : 2 * half]
+                )
+                k_new = (
+                    k[..., : 2 * half] * c[..., : 2 * half] + k_rot * s[..., : 2 * half]
+                )
+                if callable(getattr(q, "copy_", None)):
+                    q.copy_(q_new)
+                if callable(getattr(k, "copy_", None)):
+                    k.copy_(k_new)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_rope,
+            mutates_args=("q", "k"),
+            schema="(Tensor(a!) q, Tensor(b!) k, Tensor cos, Tensor sin) -> ()",
+        )
+        op.register_fake(lambda q, k, cos, sin: None)
+        return op
+
+    return None
+
+
+def _register_extended_family_custom_op(
+    op_family: str,
+    qualname: str,
+    custom_op_fn: Callable[..., Any],
+    invoke_forged: Callable[[tuple[Any, ...]], tuple[bool, Any]],
+    torch_mod: Any,
+) -> Any | None:
+    if op_family == "moe_router_topk":
+
+        def _impl_router(logits: Any, top_k: int) -> tuple[Any, Any]:
+            ok, out = invoke_forged((logits, int(top_k)))
+            if ok:
+                return out
+            k = max(1, min(int(top_k), logits.shape[-1]))
+            probs = torch_mod.softmax(logits, dim=-1)
+            vals, idx = torch_mod.topk(probs, k=k, dim=-1)
+            return vals, idx
+
+        op = custom_op_fn(
+            qualname,
+            _impl_router,
+            mutates_args=(),
+            schema="(Tensor logits, int top_k) -> (Tensor, Tensor)",
+        )
+
+        def _fake_router(logits: Any, top_k: int) -> tuple[Any, Any]:
+            k = max(1, min(int(top_k), logits.shape[-1]))
+            out_shape = (*logits.shape[:-1], k)
+            return (
+                torch_mod.empty(out_shape, device=logits.device, dtype=logits.dtype),
+                torch_mod.empty(out_shape, device=logits.device, dtype=torch_mod.int64),
+            )
+
+        op.register_fake(_fake_router)
+        return op
+
+    if op_family == "moe_permute_unpermute":
+
+        def _impl_perm(x: Any, indices: Any) -> Any:
+            ok, out = invoke_forged((x, indices))
+            if ok:
+                return out
+            if indices is None:
+                return x.clone() if callable(getattr(x, "clone", None)) else x
+            return x.index_select(0, indices)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_perm,
+            mutates_args=(),
+            schema="(Tensor x, Tensor? indices) -> Tensor",
+        )
+
+        def _fake_perm(x: Any, indices: Any) -> Any:
+            if indices is None:
+                return torch_mod.empty_like(x)
+            return torch_mod.empty(
+                (indices.shape[0], *x.shape[1:]), device=x.device, dtype=x.dtype
+            )
+
+        op.register_fake(_fake_perm)
+        return op
+
+    if op_family in ("paged_attention", "ragged_prefill_attention"):
+        schema_str = (
+            "(Tensor q, Tensor k_cache, Tensor v_cache) -> Tensor"
+            if op_family == "paged_attention"
+            else "(Tensor q, Tensor k, Tensor v) -> Tensor"
+        )
+
+        def _impl_attn(q: Any, k: Any, v: Any) -> Any:
+            ok, out = invoke_forged((q, k, v))
+            if ok:
+                return out
+            scale = q.shape[-1] ** -0.5
+            scores = torch_mod.matmul(q, k.transpose(-2, -1)) * scale
+            probs = torch_mod.softmax(scores, dim=-1)
+            return torch_mod.matmul(probs, v)
+
+        op = custom_op_fn(qualname, _impl_attn, mutates_args=(), schema=schema_str)
+        op.register_fake(lambda q, k, v: torch_mod.empty_like(q))
+        return op
+
+    if op_family == "mla_local":
+
+        def _impl_mla(q_nope: Any, q_pe: Any, kv_c: Any, k_pe: Any) -> Any:
+            ok, out = invoke_forged((q_nope, q_pe, kv_c, k_pe))
+            if ok:
+                return out
+            q_all = torch_mod.cat((q_nope, q_pe), dim=-1)
+            k_all = torch_mod.cat((kv_c, k_pe), dim=-1)
+            scale = q_all.shape[-1] ** -0.5
+            scores = torch_mod.matmul(q_all, k_all.transpose(-2, -1)) * scale
+            probs = torch_mod.softmax(scores, dim=-1)
+            return torch_mod.matmul(probs, kv_c)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_mla,
+            mutates_args=(),
+            schema="(Tensor q_nope, Tensor q_pe, Tensor kv_c, Tensor k_pe) -> Tensor",
+        )
+        op.register_fake(
+            lambda q_nope, q_pe, kv_c, k_pe: torch_mod.empty(
+                (*q_nope.shape[:-1], kv_c.shape[-1]),
+                device=q_nope.device,
+                dtype=q_nope.dtype,
+            )
+        )
+        return op
+
+    if op_family == "speculative_verify":
+
+        def _impl_spec(draft_probs: Any, target_probs: Any) -> Any:
+            ok, out = invoke_forged((draft_probs, target_probs))
+            if ok:
+                return out
+            return torch_mod.argmax(target_probs, dim=-1)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_spec,
+            mutates_args=(),
+            schema="(Tensor draft_probs, Tensor target_probs) -> Tensor",
+        )
+        op.register_fake(
+            lambda draft_probs, target_probs: torch_mod.empty(
+                draft_probs.shape[:-1],
+                device=draft_probs.device,
+                dtype=torch_mod.int64,
+            )
+        )
+        return op
+
+    if op_family == "sampling_logits":
+
+        def _impl_samp(logits: Any) -> Any:
+            ok, out = invoke_forged((logits,))
+            if ok:
+                return out
+            return torch_mod.softmax(logits, dim=-1)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_samp,
+            mutates_args=(),
+            schema="(Tensor logits) -> Tensor",
+        )
+        op.register_fake(lambda logits: torch_mod.empty_like(logits))
+        return op
+
+    if op_family == "custom_elementwise_fusion":
+
+        def _impl_elem(x: Any, other: Any) -> Any:
+            ok, out = invoke_forged((x,) if other is None else (x, other))
+            if ok:
+                return out
+            return x if other is None else (x + other)
+
+        op = custom_op_fn(
+            qualname,
+            _impl_elem,
+            mutates_args=(),
+            schema="(Tensor x, Tensor? other) -> Tensor",
+        )
+        op.register_fake(lambda x, other: torch_mod.empty_like(x))
+        return op
+
+    return None
+
+
+def _register_m2_family_custom_op(
+    op_family: str,
+    dps: bool,
+    qualname: str,
+    custom_op_fn: Callable[..., Any],
+    invoke_forged: Callable[[tuple[Any, ...]], tuple[bool, Any]],
+    torch_mod: Any,
+) -> Any:
+    if op_family == OP_MOE_GROUPED_GEMM:
+        if dps:
+
+            def _impl_moe_dps(
+                hidden_states: Any,
+                w1: Any,
+                w2: Any,
+                topk_weights: Any,
+                topk_ids: Any,
+                out: Any,
+            ) -> None:
+                ok, res = invoke_forged(
+                    (hidden_states, w1, w2, topk_weights, topk_ids, out)
+                )
+                if ok:
+                    if (
+                        res is not None
+                        and res is not out
+                        and callable(getattr(out, "copy_", None))
+                    ):
+                        out.copy_(res)
+                    return
+                if callable(getattr(out, "copy_", None)):
+                    out.copy_(hidden_states)
+
+            op = custom_op_fn(
+                qualname,
+                _impl_moe_dps,
+                mutates_args=("out",),
+                schema=(
+                    "(Tensor hidden_states, Tensor w1, Tensor w2, "
+                    "Tensor topk_weights, Tensor topk_ids, Tensor(a!) out) -> ()"
+                ),
+            )
+            op.register_fake(lambda *_args: None)
+            return op
+
+        def _impl_moe(
+            hidden_states: Any, w1: Any, w2: Any, topk_weights: Any, topk_ids: Any
+        ) -> Any:
+            ok, res = invoke_forged((hidden_states, w1, w2, topk_weights, topk_ids))
+            return res if ok else hidden_states
+
+        op = custom_op_fn(
+            qualname,
+            _impl_moe,
+            mutates_args=(),
+            schema=(
+                "(Tensor hidden_states, Tensor w1, Tensor w2, "
+                "Tensor topk_weights, Tensor topk_ids) -> Tensor"
+            ),
+        )
+        op.register_fake(
+            lambda hidden_states, *_rest: torch_mod.empty_like(hidden_states)
+        )
+        return op
+
+    if dps:
+
+        def _impl_fp8_dps(a: Any, b: Any, a_scale: Any, b_scale: Any, out: Any) -> None:
+            ok, res = invoke_forged((a, b, a_scale, b_scale, out))
+            if ok:
+                if (
+                    res is not None
+                    and res is not out
+                    and callable(getattr(out, "copy_", None))
+                ):
+                    out.copy_(res)
+                return
+            if callable(getattr(out, "zero_", None)):
+                out.zero_()
+
+        op = custom_op_fn(
+            qualname,
+            _impl_fp8_dps,
+            mutates_args=("out",),
+            schema="(Tensor a, Tensor b, Tensor a_scale, Tensor b_scale, Tensor(a!) out) -> ()",
+        )
+        op.register_fake(lambda *_args: None)
+        return op
+
+    def _impl_fp8(a: Any, b: Any, a_scale: Any, b_scale: Any) -> Any:
+        ok, res = invoke_forged((a, b, a_scale, b_scale))
+        if ok:
+            return res
+        return torch_mod.matmul(a.float(), b.float().transpose(-2, -1))
+
+    op = custom_op_fn(
+        qualname,
+        _impl_fp8,
+        mutates_args=(),
+        schema="(Tensor a, Tensor b, Tensor a_scale, Tensor b_scale) -> Tensor",
+    )
+    op.register_fake(
+        lambda a, b, a_scale, b_scale: torch_mod.empty(
+            (*a.shape[:-1], b.shape[0]), device=a.device, dtype=torch_mod.bfloat16
+        )
+    )
+    return op
+
+
 def _ensure_torch_custom_op(
     override: LoadedKernelOverride,
     op_family: str,
     target_name: str,
 ) -> Callable[..., Any] | None:
-    """Register a Dynamo/fullgraph-safe torch.library.custom_op for a forged override."""
-    if op_family not in ("rmsnorm", "layernorm", "activation_quant"):
+    """Register a Dynamo/fullgraph-safe torch.library.custom_op for any allowlisted family."""
+    if op_family not in CUSTOM_OP_SUPPORTED_FAMILIES:
         return None
     torch_mod = sys.modules.get("torch")
     if torch_mod is None:
@@ -1527,8 +2575,12 @@ def _ensure_torch_custom_op(
     key_hash = hashlib.sha256(override.local_kernel_key.encode("utf-8")).hexdigest()[
         :16
     ]
-    op_short_name = f"{op_family}_{key_hash}"
-    qualname = f"gpustack_forged::{op_short_name}"
+    dps_suffix = (
+        "_dps"
+        if (override.destination_passing_style and op_family in M2_OP_FAMILIES)
+        else ""
+    )
+    qualname = f"gpustack_forged::{op_family}{dps_suffix}_{key_hash}"
 
     with _CUSTOM_OP_LOCK:
         existing = _REGISTERED_CUSTOM_OPS.get(qualname)
@@ -1563,149 +2615,64 @@ def _ensure_torch_custom_op(
                     return None
             return loaded_holder[0]
 
-        def _record_failure() -> None:
-            failed_holder[0] = True
+        def _invoke_forged(call_args: tuple[Any, ...]) -> tuple[bool, Any]:
+            fn = _get_callable()
             registry = get_process_kernel_registry()
-            if registry.record_runtime_error(
-                override.local_kernel_key,
-                UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
-            ):
-                LOGGER.warning(
-                    "Forged kernel %s raised during compiled %s call; disabling override and falling back to stock op",
-                    override.local_kernel_key,
-                    target_name,
-                    exc_info=True,
+            if fn is None:
+                registry.record_runtime_fallback(
+                    override.local_kernel_key, torch_mod=torch_mod
                 )
+                return False, None
+            try:
+                out = fn(*call_args)
+            except _DeviceAotShapeMismatch:
+                registry.record_shape_mismatch(override.local_kernel_key)
+                return False, None
+            except _DeviceAotRuntimeFallback:
+                registry.record_runtime_fallback(
+                    override.local_kernel_key, torch_mod=torch_mod
+                )
+                return False, None
+            except Exception:
+                failed_holder[0] = True
+                if registry.record_runtime_error(
+                    override.local_kernel_key,
+                    UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
+                ):
+                    LOGGER.warning(
+                        "Forged kernel %s raised during compiled %s call; disabling override and falling back to stock op",
+                        override.local_kernel_key,
+                        target_name,
+                        exc_info=True,
+                    )
+                registry.record_runtime_fallback(
+                    override.local_kernel_key, torch_mod=torch_mod
+                )
+                return False, None
+            registry.record_execution_hit(
+                override.local_kernel_key,
+                compiled=True,
+                torch_mod=torch_mod,
+            )
+            return True, out
 
         try:
-            if op_family == "rmsnorm":
-
-                def _impl(x: Any, weight: Any, eps: float) -> Any:
-                    fn = _get_callable()
-                    if fn is not None:
-                        try:
-                            out = fn(x, weight, eps)
-                        except Exception:
-                            _record_failure()
-                            get_process_kernel_registry().record_runtime_fallback(
-                                override.local_kernel_key, torch_mod=torch_mod
-                            )
-                        else:
-                            get_process_kernel_registry().record_execution_hit(
-                                override.local_kernel_key,
-                                compiled=True,
-                                torch_mod=torch_mod,
-                            )
-                            return out
-                    else:
-                        get_process_kernel_registry().record_runtime_fallback(
-                            override.local_kernel_key, torch_mod=torch_mod
-                        )
-                    xf = x.float()
-                    return (
-                        xf
-                        * torch_mod.rsqrt(xf.pow(2).mean(-1, keepdim=True) + float(eps))
-                        * weight.float()
-                    ).to(x.dtype)
-
-                op = custom_op_fn(
-                    qualname,
-                    _impl,
-                    mutates_args=(),
-                    schema="(Tensor x, Tensor weight, float eps) -> Tensor",
+            op = _register_core_family_custom_op(
+                op_family, qualname, custom_op_fn, _invoke_forged, torch_mod
+            )
+            if op is None:
+                op = _register_extended_family_custom_op(
+                    op_family, qualname, custom_op_fn, _invoke_forged, torch_mod
                 )
-
-                def _fake_rms(x: Any, weight: Any, eps: float) -> Any:
-                    del weight, eps
-                    return torch_mod.empty_like(x)
-
-                op.register_fake(_fake_rms)
-
-            elif op_family == "layernorm":
-
-                def _impl_ln(x: Any, weight: Any, bias: Any, eps: float) -> Any:
-                    fn = _get_callable()
-                    if fn is not None:
-                        try:
-                            out = fn(x, weight, bias, eps)
-                        except Exception:
-                            _record_failure()
-                            get_process_kernel_registry().record_runtime_fallback(
-                                override.local_kernel_key, torch_mod=torch_mod
-                            )
-                        else:
-                            get_process_kernel_registry().record_execution_hit(
-                                override.local_kernel_key,
-                                compiled=True,
-                                torch_mod=torch_mod,
-                            )
-                            return out
-                    else:
-                        get_process_kernel_registry().record_runtime_fallback(
-                            override.local_kernel_key, torch_mod=torch_mod
-                        )
-                    return torch_mod.nn.functional.layer_norm(
-                        x, (x.shape[-1],), weight, bias, float(eps)
-                    )
-
-                op = custom_op_fn(
+            if op is None:
+                op = _register_m2_family_custom_op(
+                    op_family,
+                    override.destination_passing_style,
                     qualname,
-                    _impl_ln,
-                    mutates_args=(),
-                    schema="(Tensor x, Tensor weight, Tensor? bias, float eps) -> Tensor",
+                    custom_op_fn,
+                    _invoke_forged,
+                    torch_mod,
                 )
-
-                def _fake_ln(x: Any, weight: Any, bias: Any, eps: float) -> Any:
-                    del weight, bias, eps
-                    return torch_mod.empty_like(x)
-
-                op.register_fake(_fake_ln)
-
-            else:
-
-                def _impl_act(x: Any) -> Any:
-                    fn = _get_callable()
-                    if fn is not None:
-                        try:
-                            out = fn(x)
-                        except Exception:
-                            _record_failure()
-                            get_process_kernel_registry().record_runtime_fallback(
-                                override.local_kernel_key, torch_mod=torch_mod
-                            )
-                        else:
-                            get_process_kernel_registry().record_execution_hit(
-                                override.local_kernel_key,
-                                compiled=True,
-                                torch_mod=torch_mod,
-                            )
-                            return out
-                    else:
-                        get_process_kernel_registry().record_runtime_fallback(
-                            override.local_kernel_key, torch_mod=torch_mod
-                        )
-                    half = x.shape[-1] // 2
-                    if half == 0:
-                        return torch_mod.nn.functional.silu(x)
-                    return (
-                        torch_mod.nn.functional.silu(x[..., :half])
-                        * x[..., half : 2 * half]
-                    )
-
-                op = custom_op_fn(
-                    qualname,
-                    _impl_act,
-                    mutates_args=(),
-                    schema="(Tensor x) -> Tensor",
-                )
-
-                def _fake_act(x: Any) -> Any:
-                    half = x.shape[-1] // 2
-                    out_shape = (*x.shape[:-1], half if half > 0 else x.shape[-1])
-                    return torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
-
-                op.register_fake(_fake_act)
-
         except Exception:
             LOGGER.debug(
                 "Could not register torch custom_op for %s; compiled trace will use stock op",
@@ -1718,27 +2685,13 @@ def _ensure_torch_custom_op(
         return op
 
 
-def _build_compiled_dispatcher(
+ensure_torch_custom_op = _ensure_torch_custom_op
+
+
+def _build_core_compiled_dispatcher(
     op_family: str,
-    overrides: list[LoadedKernelOverride],
-    target_name: str,
+    op_entries: tuple[tuple[LoadedKernelOverride, Callable[..., Any]], ...],
 ) -> Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None:
-    """Build a lock-free, Dynamo/fullgraph-safe dispatcher backed by torch.library.custom_op."""
-    entries: list[tuple[int | None, Callable[..., Any]]] = []
-    for ov in overrides:
-        if not ov.dispatchable:
-            continue
-        custom_op = _ensure_torch_custom_op(ov, op_family, target_name)
-        if custom_op is None:
-            continue
-        expected_dim = ov.const_axes.get("hidden_size")
-        entries.append((expected_dim, custom_op))
-
-    if not entries:
-        return None
-
-    op_entries = tuple(entries)
-
     if op_family == "rmsnorm":
 
         def _dispatch_rmsnorm(
@@ -1766,7 +2719,8 @@ def _build_compiled_dispatcher(
                 getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
             )
             last_dim = x.shape[-1]
-            for expected_dim, custom_op in op_entries:
+            for ov, custom_op in op_entries:
+                expected_dim = ov.const_axes.get("hidden_size")
                 if expected_dim is None or last_dim == expected_dim:
                     return custom_op(x, weight, eps)
             return _COMPILED_FALLBACK
@@ -1789,7 +2743,8 @@ def _build_compiled_dispatcher(
                 getattr(instance, "eps", getattr(instance, "variance_epsilon", 1e-5))
             )
             last_dim = x.shape[-1]
-            for expected_dim, custom_op in op_entries:
+            for ov, custom_op in op_entries:
+                expected_dim = ov.const_axes.get("hidden_size")
                 if expected_dim is None or last_dim == expected_dim:
                     return custom_op(x, weight, bias, eps)
             return _COMPILED_FALLBACK
@@ -1806,14 +2761,180 @@ def _build_compiled_dispatcher(
                 return _COMPILED_FALLBACK
             x = args[0]
             last_dim = x.shape[-1]
-            for expected_dim, custom_op in op_entries:
+            for ov, custom_op in op_entries:
+                expected_dim = ov.const_axes.get("hidden_size")
                 if expected_dim is None or last_dim == expected_dim:
                     return custom_op(x)
             return _COMPILED_FALLBACK
 
         return _dispatch_act
 
+    if op_family == "rope_kv_append":
+
+        def _dispatch_rope(
+            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> Any:
+            if kwargs or instance is None or len(args) < 3:
+                return _COMPILED_FALLBACK
+            positions, query, key = args[0], args[1], args[2]
+            cos_sin_cache = getattr(instance, "cos_sin_cache", None)
+            head_size = getattr(
+                instance, "head_size", getattr(instance, "head_dim", None)
+            )
+            rotary_dim = getattr(instance, "rotary_dim", head_size)
+            is_neox = getattr(instance, "is_neox_style", True)
+            if (
+                cos_sin_cache is None
+                or not is_neox
+                or not isinstance(head_size, int)
+                or rotary_dim != head_size
+                or getattr(query, "ndim", 0) != 3
+                or getattr(key, "ndim", 0) != 3
+                or query.shape[-1] != head_size
+                or key.shape[-1] != head_size
+                or getattr(positions, "ndim", 0) != 1
+            ):
+                return _COMPILED_FALLBACK
+            tables = _get_rope_cos_sin_full_tables(
+                instance, cos_sin_cache, head_size, query.dtype
+            )
+            if tables is None:
+                return _COMPILED_FALLBACK
+            cos_full = tables[0][positions]
+            sin_full = tables[1][positions]
+            for ov, custom_op in op_entries:
+                expected_hd = ov.const_axes.get("head_dim")
+                if expected_hd is None or head_size == expected_hd:
+                    custom_op(query, key, cos_full, sin_full)
+                    return query, key
+            return _COMPILED_FALLBACK
+
+        return _dispatch_rope
+
     return None
+
+
+def _build_extended_compiled_dispatcher(
+    op_family: str,
+    op_entries: tuple[tuple[LoadedKernelOverride, Callable[..., Any]], ...],
+) -> Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None:
+    if op_family == "moe_router_topk":
+
+        def _dispatch_router(
+            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> Any:
+            if kwargs or not args:
+                return _COMPILED_FALLBACK
+            logits = args[0]
+            top_k = (
+                int(args[1])
+                if len(args) >= 2 and isinstance(args[1], int)
+                else int(getattr(instance, "top_k", 8))
+            )
+            last_dim = logits.shape[-1]
+            for ov, custom_op in op_entries:
+                expected = ov.const_axes.get("num_experts_local")
+                if expected is None or last_dim == expected:
+                    return custom_op(logits, top_k)
+            return _COMPILED_FALLBACK
+
+        return _dispatch_router
+
+    if op_family in ("moe_permute_unpermute", "custom_elementwise_fusion"):
+
+        def _dispatch_opt2(
+            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> Any:
+            del instance
+            if kwargs or not (1 <= len(args) <= 2):
+                return _COMPILED_FALLBACK
+            x = args[0]
+            second = args[1] if len(args) == 2 else None
+            last_dim = x.shape[-1]
+            for ov, custom_op in op_entries:
+                expected = ov.const_axes.get("hidden_size")
+                if expected is None or last_dim == expected:
+                    return custom_op(x, second)
+            return _COMPILED_FALLBACK
+
+        return _dispatch_opt2
+
+    if op_family in (
+        "paged_attention",
+        "ragged_prefill_attention",
+        "mla_local",
+        "speculative_verify",
+        "sampling_logits",
+    ):
+        arity_axis = {
+            "paged_attention": (3, "head_dim"),
+            "ragged_prefill_attention": (3, "head_dim"),
+            "mla_local": (4, "head_dim"),
+            "speculative_verify": (2, "vocab_size_local"),
+            "sampling_logits": (1, "vocab_size_local"),
+        }
+        want_arity, axis_key = arity_axis[op_family]
+
+        def _dispatch_fixed(
+            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> Any:
+            del instance
+            if kwargs or len(args) != want_arity:
+                return _COMPILED_FALLBACK
+            last_dim = args[0].shape[-1]
+            for ov, custom_op in op_entries:
+                expected = ov.const_axes.get(axis_key)
+                if expected is None or last_dim == expected:
+                    return custom_op(*args)
+            return _COMPILED_FALLBACK
+
+        return _dispatch_fixed
+
+    if op_family in M2_OP_FAMILIES:
+        base_arity = 5 if op_family == OP_MOE_GROUPED_GEMM else 4
+
+        def _dispatch_m2(
+            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> Any:
+            del instance
+            if kwargs or len(args) not in (base_arity, base_arity + 1):
+                return _COMPILED_FALLBACK
+            last_dim = args[0].shape[-1]
+            for ov, custom_op in op_entries:
+                expected = ov.const_axes.get("hidden_size")
+                if expected is not None and last_dim != expected:
+                    continue
+                if ov.destination_passing_style and len(args) == base_arity + 1:
+                    custom_op(*args)
+                    return args[base_arity]
+                if not ov.destination_passing_style and len(args) == base_arity:
+                    return custom_op(*args)
+            return _COMPILED_FALLBACK
+
+        return _dispatch_m2
+
+    return None
+
+
+def _build_compiled_dispatcher(
+    op_family: str,
+    overrides: list[LoadedKernelOverride],
+    target_name: str,
+) -> Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None:
+    """Build a lock-free, Dynamo/fullgraph-safe dispatcher backed by torch.library.custom_op."""
+    entries: list[tuple[LoadedKernelOverride, Callable[..., Any]]] = []
+    for ov in overrides:
+        if not ov.dispatchable:
+            continue
+        custom_op = _ensure_torch_custom_op(ov, op_family, target_name)
+        if custom_op is not None:
+            entries.append((ov, custom_op))
+    if not entries:
+        return None
+    op_entries = tuple(entries)
+    return _build_core_compiled_dispatcher(
+        op_family, op_entries
+    ) or _build_extended_compiled_dispatcher(op_family, op_entries)
 
 
 def _make_forged_method_wrapper(
@@ -1890,6 +3011,12 @@ def _make_forged_method_wrapper(
                 ok, result = _adapt_and_call_override(
                     fn, sig, op_family, instance, args, kwargs
                 )
+            except _DeviceAotShapeMismatch:
+                registry.record_shape_mismatch(override.local_kernel_key)
+                continue
+            except _DeviceAotRuntimeFallback:
+                registry.record_runtime_fallback(override.local_kernel_key)
+                continue
             except Exception:
                 loaded_cache[override.local_kernel_key] = None
                 first_err = registry.record_runtime_error(
@@ -2270,9 +3397,15 @@ def patch_sglang_rotary_embedding_module(mod: Any) -> KernelLoadStatus:
 
 
 __all__ = [
+    "ARTIFACT_FORMAT_DEVICE_AOT",
+    "ARTIFACT_FORMAT_PYTHON_SOURCE",
+    "CUSTOM_OP_SUPPORTED_FAMILIES",
     "DEFAULT_KERNEL_ARTIFACT_DIR",
     "DISPATCH_STAT_FIELDS",
+    "ENV_KERNEL_ENABLE_DEVICE_AOT",
+    "ENV_KERNEL_MAX_WORKSPACE_BYTES",
     "UNSUPPORTED_KERNEL_ARTIFACT_ERROR",
+    "DeviceAotKernelOverride",
     "KernelDispatchRegistry",
     "KernelKeyDispatchStats",
     "KernelLoadStatus",
@@ -2280,8 +3413,10 @@ __all__ = [
     "aggregate_kernel_reports",
     "arch_compatible",
     "ensure_process_kernels_loaded",
+    "ensure_torch_custom_op",
     "get_process_kernel_registry",
     "get_process_kernel_report",
+    "is_device_aot_enabled",
     "load_kernel_dispatch_manifest",
     "normalize_arch",
     "patch_sglang_layernorm_module",
@@ -2293,5 +3428,6 @@ __all__ = [
     "patch_vllm_gpu_model_runner_module",
     "patch_vllm_layernorm_module",
     "patch_vllm_rotary_embedding_module",
+    "preallocate_kernel_workspaces",
     "reset_process_kernel_registry",
 ]

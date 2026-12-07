@@ -451,3 +451,434 @@ def test_concurrent_to_report_digest_rotation_graphs_hook_and_worker_boot_id() -
     assert r1["worker_boot_id"] == reg.worker_boot_id
     assert r1["worker_boot_id"] == r2["worker_boot_id"]
     reset_process_kernel_registry()
+
+
+def test_per_artifact_format_dispatch_stats_and_device_aot_override_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel.device_launcher import (
+        LAUNCH_TABLE_SCHEMA_VERSION,
+        reset_device_workspaces,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        ARTIFACT_FORMAT_PYTHON_SOURCE,
+        DeviceAotKernelOverride,
+        aggregate_kernel_reports,
+    )
+    from gpustack_engine_sentinel.protocol import DISPATCH_MANIFEST_V2_SCHEMA_VERSION
+
+    reset_device_workspaces()
+    reset_process_kernel_registry()
+
+    class _FakeStorage:
+        def __init__(self, ptr: int) -> None:
+            self._ptr = ptr
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    class _AotTensor:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            *,
+            ptr: int,
+            dtype: str = "bfloat16",
+            strides: tuple[int, ...] | None = None,
+        ) -> None:
+            self.shape = shape
+            self._ptr = ptr
+            self.dtype = dtype
+            self.device = types.SimpleNamespace(index=0)
+            if strides is None:
+                st = [1] * len(shape)
+                acc = 1
+                for i in range(len(shape) - 1, -1, -1):
+                    st[i] = acc
+                    acc *= max(1, shape[i])
+                strides = tuple(st)
+            self._strides = strides
+            self._storage = _FakeStorage(ptr)
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self) -> tuple[int, ...]:
+            return self._strides
+
+        def element_size(self) -> int:
+            return 2
+
+        def untyped_storage(self) -> _FakeStorage:
+            return self._storage
+
+    alloc_counter = [0]
+
+    def _empty(
+        shape: tuple[int, ...], device: Any = None, dtype: Any = None
+    ) -> _AotTensor:
+        del device, dtype
+        alloc_counter[0] += 1
+        return _AotTensor(tuple(shape), ptr=0x500000 + alloc_counter[0] * 0x10000)
+
+    torch_mod = _install_mock_torch_with_cudagraph(monkeypatch)
+    torch_mod.empty = _empty  # type: ignore[attr-defined]
+    torch_mod.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    torch_mod._C = types.SimpleNamespace(_cuda_getCurrentRawStream=lambda _d: 0x999)  # type: ignore[attr-defined]
+
+    class _FakeBackend:
+        platform = "cuda"
+
+        def __init__(self) -> None:
+            self.launches = 0
+            self.launch_status = 0
+
+        def module_load_data(self, _b: bytes) -> tuple[int, int]:
+            return 0, 101
+
+        def module_get_function(self, _m: int, _s: str) -> tuple[int, int]:
+            return 0, 202
+
+        def materialize_function(self, _f: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _f: int, _n: int) -> int:
+            return 0
+
+        def encode_tma_descriptor(self, **_kw: Any) -> tuple[int, bytes]:
+            return 0, b"\x00" * 128
+
+        def launch_prepacked(self, *_a: Any, **_kw: Any) -> int:
+            self.launches += 1
+            return self.launch_status
+
+    fake_be = _FakeBackend()
+    orig_create = DeviceAotKernelOverride.create_launcher
+
+    def _patched_create(self: DeviceAotKernelOverride, **_kw: Any) -> Any:
+        return orig_create(self, backend=fake_be, torch_module=torch_mod)
+
+    monkeypatch.setattr(DeviceAotKernelOverride, "create_launcher", _patched_create)
+
+    bundle = tmp_path / "mixed_v2"
+    (bundle / "kernels" / "rmsnorm").mkdir(parents=True, exist_ok=True)
+    (bundle / "kernels" / "layernorm").mkdir(parents=True, exist_ok=True)
+
+    py_rel = "kernels/layernorm/ln.py"
+    py_bytes = (
+        b"def run(x, weight, bias=None, eps=1e-5):\n    return ('forged_py', x)\n"
+    )
+    (bundle / py_rel).write_bytes(py_bytes)
+
+    bin_rel = "kernels/rmsnorm/kernel.cubin"
+    bin_bytes = b"\x7fELF" + b"\x00" * 60
+    (bundle / bin_rel).write_bytes(bin_bytes)
+
+    lt_rel = "kernels/rmsnorm/launch-table.json"
+    lt_bytes = json.dumps(
+        {
+            "schemaVersion": LAUNCH_TABLE_SCHEMA_VERSION,
+            "sourceDsl": "triton",
+            "architecture": "sm_90a",
+            "minDriverVersion": "550.54",
+            "toolkitVersion": "12.9",
+            "maxWorkspaceBytes": 0,
+            "abiBinding": {
+                "inputs": [
+                    {
+                        "name": "x",
+                        "role": "tensor",
+                        "dtype": "bf16",
+                        "minAlignBytes": 16,
+                    },
+                    {
+                        "name": "weight",
+                        "role": "tensor",
+                        "dtype": "bf16",
+                        "minAlignBytes": 16,
+                    },
+                ],
+                "outputs": [
+                    {
+                        "name": "out",
+                        "role": "tensor",
+                        "dtype": "bf16",
+                        "minAlignBytes": 16,
+                    }
+                ],
+                "scalars": [{"name": "eps", "kind": "f32"}],
+            },
+            "specializationPredicates": [
+                {"kind": "ptr_align", "target": "input:0", "alignBytes": 16},
+                {"kind": "dim_divisible", "target": "input:0", "dim": -1, "divisor": 8},
+                {"kind": "stride_eq", "target": "input:0", "dim": -1, "value": 1},
+            ],
+            "tmaDescriptors": [],
+            "buckets": [
+                {
+                    "axis": "num_tokens",
+                    "minInclusive": 1,
+                    "maxInclusive": None,
+                    "kernelSymbol": "rms_kern",
+                    "gridExpr": ["num_tokens", "1", "1"],
+                    "blockDims": [128, 1, 1],
+                    "clusterDims": [1, 1, 1],
+                    "dynamicSmemBytes": 0,
+                    "workspaceBytesExpr": "0",
+                    "cooperativeGrid": False,
+                    "pdlEnabled": False,
+                    "kernelParams": [
+                        {"offset": 0, "size": 8, "source": "input_ptr:0"},
+                        {"offset": 8, "size": 8, "source": "input_ptr:1"},
+                        {"offset": 16, "size": 8, "source": "output_ptr:0"},
+                        {"offset": 24, "size": 4, "source": "scalar:eps"},
+                        {"offset": 28, "size": 4, "source": "dim:input:0:0"},
+                    ],
+                }
+            ],
+        }
+    ).encode("utf-8")
+    (bundle / lt_rel).write_bytes(lt_bytes)
+
+    def _sha(b: bytes) -> str:
+        return f"sha256:{hashlib.sha256(b).hexdigest()}"
+
+    key_aot = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 64},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    key_py = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="layernorm",
+        const_axes={"hidden_size": 64},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+
+    manifest = {
+        "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        "compatibility": {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": "nvidia",
+            "architecture": "sm_90a",
+        },
+        "checksums": {
+            py_rel: _sha(py_bytes),
+            bin_rel: _sha(bin_bytes),
+            lt_rel: _sha(lt_bytes),
+        },
+        "entries": [
+            {
+                "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                "localKernelKey": key_aot,
+                "definition": "rmsnorm_64",
+                "entrypoint": "rms_kern",
+                "constAxes": {"hidden_size": 64},
+                "deviceArtifact": {
+                    "sourceDsl": "triton",
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": _sha(bin_bytes),
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": _sha(lt_bytes),
+                    "minDriverVersion": "550.54",
+                    "toolkitVersion": "12.9",
+                    "maxWorkspaceBytes": 0,
+                },
+            },
+            {
+                "artifactFormat": ARTIFACT_FORMAT_PYTHON_SOURCE,
+                "localKernelKey": key_py,
+                "definition": "layernorm_64",
+                "libraryPath": py_rel,
+                "librarySha256": _sha(py_bytes),
+                "entrypoint": "run",
+                "constAxes": {"hidden_size": 64},
+            },
+        ],
+    }
+    (bundle / "dispatch-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(bundle))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.8.5")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_MANUFACTURER", "nvidia")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_ARCHITECTURE", "sm_90a")
+
+    ln_mod = types.ModuleType("vllm.model_executor.layers.layernorm")
+
+    class RMSNorm:
+        def __init__(self) -> None:
+            self.weight = _AotTensor((64,), ptr=0x200000)
+            self.variance_epsilon = 1e-6
+
+        def forward_cuda(self, x: Any) -> Any:
+            return ("stock_rms", x)
+
+    class LayerNorm:
+        def __init__(self) -> None:
+            self.weight = _AotTensor((64,), ptr=0x210000)
+            self.bias = None
+            self.eps = 1e-5
+
+        def forward_cuda(self, x: Any) -> Any:
+            return ("stock_ln", x)
+
+    ln_mod.RMSNorm = RMSNorm  # type: ignore[attr-defined]
+    ln_mod.LayerNorm = LayerNorm  # type: ignore[attr-defined]
+    patch_vllm_layernorm_module(ln_mod)
+
+    rms = ln_mod.RMSNorm()
+    ln = ln_mod.LayerNorm()
+
+    # 1. device_aot eager hit!
+    x_ok = _AotTensor((4, 64), ptr=0x100000)
+    out_aot = rms.forward_cuda(x_ok)
+    assert isinstance(out_aot, _AotTensor)
+    assert fake_be.launches == 1
+
+    # 2. device_aot specialization predicate mismatch (misaligned ptr) -> falls back to stock
+    #    with shape_mismatches++ and does NOT disable the override!
+    x_misaligned = _AotTensor((4, 64), ptr=0x100002)
+    out_mis = rms.forward_cuda(x_misaligned)
+    assert out_mis[0] == "stock_rms"
+    assert get_process_kernel_registry().is_override_disabled(key_aot) is False
+
+    # 3. Subsequent valid call still hits device_aot!
+    out_aot2 = rms.forward_cuda(x_ok)
+    assert isinstance(out_aot2, _AotTensor)
+    assert fake_be.launches == 2
+
+    # 4. device_aot driver error -> runtime_fallbacks++!
+    fake_be.launch_status = 700
+    out_err = rms.forward_cuda(x_ok)
+    assert out_err[0] == "stock_rms"
+    fake_be.launch_status = 0
+
+    # 5. python_source eager hit on LayerNorm!
+    out_py = ln.forward_cuda(x_ok)
+    assert out_py[0] == "forged_py"
+
+    rep = get_process_kernel_report(engine="vLLM")
+    by_fmt = rep["kernel_dispatch_by_format"]
+    assert set(by_fmt.keys()) == {
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        ARTIFACT_FORMAT_PYTHON_SOURCE,
+    }
+    assert by_fmt[ARTIFACT_FORMAT_DEVICE_AOT]["eager_hits"] == 2
+    assert by_fmt[ARTIFACT_FORMAT_DEVICE_AOT]["shape_mismatches"] == 1
+    assert by_fmt[ARTIFACT_FORMAT_DEVICE_AOT]["runtime_fallbacks"] == 1
+    assert by_fmt[ARTIFACT_FORMAT_PYTHON_SOURCE]["eager_hits"] == 1
+
+    # 6. Multi-rank aggregation deduplicates same worker_boot_id and sums distinct ranks!
+    rank0_copy = dict(rep)
+    rank1_rep = {
+        "worker_boot_id": "worker-rank-1",
+        "rank": 1,
+        "loaded_kernel_keys": list(rep["loaded_kernel_keys"]),
+        "dispatch_manifest_digest": rep["dispatch_manifest_digest"],
+        "kernel_dispatch_stats": rep["kernel_dispatch_stats"],
+        "kernel_dispatch_by_format": rep["kernel_dispatch_by_format"],
+    }
+    agg = aggregate_kernel_reports([rep, rank0_copy, rank1_rep])
+    assert (
+        agg["kernel_dispatch_by_format"][ARTIFACT_FORMAT_DEVICE_AOT]["eager_hits"] == 4
+    )
+    assert (
+        agg["kernel_dispatch_by_format"][ARTIFACT_FORMAT_PYTHON_SOURCE]["eager_hits"]
+        == 2
+    )
+
+    reset_device_workspaces()
+    reset_process_kernel_registry()
+
+
+def test_rope_kv_append_compiled_custom_op_executes_without_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reset_process_kernel_registry()
+    torch_mod = _install_mock_torch_with_cudagraph(monkeypatch)
+
+    class _RopeTensor:
+        def __init__(
+            self, data: Any, shape: tuple[int, ...], dtype: str = "bfloat16"
+        ) -> None:
+            self.data = data
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = "cuda:0"
+            self.copied_from: Any = None
+
+        def to(self, dt: str) -> _RopeTensor:
+            return _RopeTensor(self.data, self.shape, dtype=dt)
+
+        def repeat(self, _r0: int, _r1: int) -> _RopeTensor:
+            return _RopeTensor(
+                self.data, (self.shape[0], self.shape[1] * 2), dtype=self.dtype
+            )
+
+        def __getitem__(self, _idx: Any) -> _RopeTensor:
+            if len(self.shape) == 2:
+                return _RopeTensor(
+                    self.data, (self.shape[0], self.shape[1] // 2), dtype=self.dtype
+                )
+            return self
+
+        def copy_(self, other: Any) -> None:
+            self.copied_from = other
+
+    bundle = tmp_path / "rope_compiled_bundle"
+    key, _ = _write_bundle(
+        bundle,
+        op_family="rope_kv_append",
+        hidden_size=128,
+        kernel_source="def run(q, k, cos, sin):\n    return (('rot_q', q), ('rot_k', k))\n",
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(bundle))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.8.5")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_MANUFACTURER", "nvidia")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_ARCHITECTURE", "sm_90a")
+
+    rope_mod = types.ModuleType("vllm.model_executor.layers.rotary_embedding")
+
+    class RotaryEmbedding:
+        head_size = 128
+        rotary_dim = 128
+        is_neox_style = True
+
+        def __init__(self) -> None:
+            self.cos_sin_cache = _RopeTensor("cs", (16, 128))
+
+        def forward_cuda(self, positions: Any, q: Any, k: Any) -> Any:
+            return ("stock_rope", q, k, positions)
+
+    rope_mod.RotaryEmbedding = RotaryEmbedding  # type: ignore[attr-defined]
+    patch_vllm_rotary_embedding_module(rope_mod)
+
+    rope = rope_mod.RotaryEmbedding()
+    pos = _RopeTensor("p", (4,))
+    q = _RopeTensor("q", (4, 8, 128))
+    k = _RopeTensor("k", (4, 8, 128))
+
+    torch_mod._set_compiling(True)
+    out_q, out_k = rope.forward_cuda(pos, q, k)
+    torch_mod._set_compiling(False)
+
+    assert out_q is q and out_k is k
+    assert q.copied_from == ("rot_q", q)
+    assert k.copied_from == ("rot_k", k)
+    stats = get_process_kernel_report(engine="vLLM")["kernel_dispatch_stats"][key]
+    assert stats["compiled_hits"] == 1
+    assert stats["compile_bypasses"] == 0
+    reset_process_kernel_registry()

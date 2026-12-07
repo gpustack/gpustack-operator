@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import gzip
 import hashlib
 import hmac
@@ -12,12 +13,16 @@ import json
 import logging
 import math
 import os
+import platform as _platform
 import re
 import shutil
 import stat
+import subprocess
+import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +35,7 @@ from gpustack_engine_sentinel.protocol import (
     ENV_PROBE_MIN_COOLDOWN_SECONDS,
     ENV_PROBE_SHM_DIR,
     ENV_PROBE_SHM_SIZE_BYTES,
+    MAX_RUNTIME_ENV_VALUE_LENGTH,
     PROBE_MAX_PAYLOAD_BYTES,
     PROBE_MAX_SHM_BYTES,
     PROBE_SHM_FRACTION,
@@ -2195,3 +2201,199 @@ class ProbeManager:
             if rec.staging_dir is not None:
                 purge_probe_dir(rec.staging_dir)
             return 200, self._build_response()
+
+
+_PTXAS_SM_RE = re.compile(r"\bsm_(\d+)([a-z]*)\b")
+_RUNTIME_ENV_KEYS: tuple[str, ...] = (
+    "libc_ver",
+    "cuda_driver_version",
+    "cuda_runtime_version",
+    "hip_runtime_version",
+    "ptxas_max_isa",
+)
+_RUNTIME_ENV_CAMEL_TO_SNAKE: dict[str, str] = {
+    "libcVer": "libc_ver",
+    "cudaDriverVersion": "cuda_driver_version",
+    "cudaRuntimeVersion": "cuda_runtime_version",
+    "hipRuntimeVersion": "hip_runtime_version",
+    "ptxasMaxIsa": "ptxas_max_isa",
+}
+_RUNTIME_ENV_LOCK = threading.Lock()
+_RUNTIME_ENV_CACHE: tuple[bool, dict[str, str]] | None = None
+
+
+def _sanitize_runtime_env_value(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if len(trimmed.encode("utf-8")) > MAX_RUNTIME_ENV_VALUE_LENGTH:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        return None
+    return trimmed
+
+
+def sanitize_runtime_environment(raw: Mapping[str, Any] | None) -> dict[str, str]:
+    """Normalize and bound a runtime_environment dictionary, omitting invalid/empty values."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k).strip()
+        canonical = _RUNTIME_ENV_CAMEL_TO_SNAKE.get(ks, ks)
+        if canonical not in _RUNTIME_ENV_KEYS:
+            continue
+        cleaned = _sanitize_runtime_env_value(v)
+        if cleaned is not None:
+            out[canonical] = cleaned
+    return out
+
+
+def _parse_ptxas_max_isa(help_text: str) -> str | None:
+    best_rank: tuple[int, int, str] | None = None
+    best_isa: str | None = None
+    for match in _PTXAS_SM_RE.finditer(help_text.lower()):
+        num = int(match.group(1))
+        suffix = match.group(2)
+        rank = (num, 1 if suffix else 0, suffix)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_isa = f"sm_{num}{suffix}"
+    return best_isa
+
+
+def _probe_cuda_driver_version(
+    *,
+    nvidia_version_path: str | Path = "/sys/module/nvidia/version",
+    ctypes_module: Any | None = None,
+) -> str | None:
+    try:
+        p = Path(nvidia_version_path)
+        if p.is_file():
+            raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw:
+                token = raw.split()[0]
+                cleaned = _sanitize_runtime_env_value(token)
+                if cleaned:
+                    return cleaned
+    except OSError:
+        pass
+
+    ct = ctypes if ctypes_module is None else ctypes_module
+    try:
+        lib = ct.CDLL("libcuda.so.1")
+        fn = getattr(lib, "cuDriverGetVersion", None)
+        if fn is None:
+            return None
+        ver_c = ct.c_int(0)
+        if int(fn(ct.byref(ver_c))) == 0 and int(ver_c.value) > 0:
+            raw_v = int(ver_c.value)
+            return _sanitize_runtime_env_value(
+                f"{raw_v // 1000}.{(raw_v % 1000) // 10}"
+            )
+    except Exception:
+        return None
+    return None
+
+
+def _probe_ptxas_max_isa(
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_cmd_fn: Callable[..., Any] | None = None,
+) -> str | None:
+    locator = shutil.which if which_fn is None else which_fn
+    ptxas_bin = locator("ptxas")
+    if not ptxas_bin and which_fn is None:
+        fallback = Path("/usr/local/cuda/bin/ptxas")
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            ptxas_bin = str(fallback)
+    if not ptxas_bin:
+        return None
+    runner = subprocess.run if run_cmd_fn is None else run_cmd_fn
+    try:
+        proc = runner(
+            [ptxas_bin, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        combined = (
+            f"{getattr(proc, 'stdout', '') or ''}\n{getattr(proc, 'stderr', '') or ''}"
+        )
+        return _sanitize_runtime_env_value(_parse_ptxas_max_isa(combined))
+    except Exception:
+        return None
+
+
+def collect_runtime_environment(
+    *,
+    torch_module: Any | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    platform_module: Any | None = None,
+    ctypes_module: Any | None = None,
+    nvidia_version_path: str | Path = "/sys/module/nvidia/version",
+) -> dict[str, str]:
+    """Collect bounded runtime library/driver versions for ``/gpustack/v1/runtime_config``.
+
+    Omits unavailable fields cleanly and never triggers an eager ``import torch``.
+    """
+    env: dict[str, str] = {}
+    plat = _platform if platform_module is None else platform_module
+    try:
+        libc_fn = getattr(plat, "libc_ver", None)
+        if callable(libc_fn):
+            _, libc_ver = libc_fn()
+            cleaned = _sanitize_runtime_env_value(libc_ver)
+            if cleaned:
+                env["libc_ver"] = cleaned
+    except Exception:
+        pass
+
+    driver_ver = _probe_cuda_driver_version(
+        nvidia_version_path=nvidia_version_path,
+        ctypes_module=ctypes_module,
+    )
+    if driver_ver:
+        env["cuda_driver_version"] = driver_ver
+
+    tmod = torch_module if torch_module is not None else sys.modules.get("torch")
+    if tmod is not None:
+        ver_obj = getattr(tmod, "version", None)
+        cuda_rt = _sanitize_runtime_env_value(getattr(ver_obj, "cuda", None))
+        if cuda_rt:
+            env["cuda_runtime_version"] = cuda_rt
+        hip_rt = _sanitize_runtime_env_value(getattr(ver_obj, "hip", None))
+        if hip_rt:
+            env["hip_runtime_version"] = hip_rt
+
+    ptxas_isa = _probe_ptxas_max_isa(which_fn=which_fn, run_cmd_fn=run_cmd_fn)
+    if ptxas_isa:
+        env["ptxas_max_isa"] = ptxas_isa
+
+    return env
+
+
+def get_cached_runtime_environment() -> dict[str, str]:
+    """Return cached runtime environment, refreshing once if ``torch`` is imported later."""
+    global _RUNTIME_ENV_CACHE
+    torch_loaded = "torch" in sys.modules
+    with _RUNTIME_ENV_LOCK:
+        if _RUNTIME_ENV_CACHE is not None and (
+            _RUNTIME_ENV_CACHE[0] or not torch_loaded
+        ):
+            return dict(_RUNTIME_ENV_CACHE[1])
+    collected = collect_runtime_environment()
+    with _RUNTIME_ENV_LOCK:
+        _RUNTIME_ENV_CACHE = (torch_loaded, dict(collected))
+    return collected
+
+
+def reset_runtime_environment_cache() -> None:
+    """Clear the cached runtime environment probe (used by tests)."""
+    global _RUNTIME_ENV_CACHE
+    with _RUNTIME_ENV_LOCK:
+        _RUNTIME_ENV_CACHE = None

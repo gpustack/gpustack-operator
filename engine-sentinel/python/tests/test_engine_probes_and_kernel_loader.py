@@ -2683,3 +2683,583 @@ def test_rope_kv_append_caches_full_cos_sin_tables_across_calls() -> None:
     ]
     # Full cos and sin tables were materialized once (2 repeats total), not per forward call.
     assert repeat_calls[0] == 2
+
+
+def _make_v2_device_aot_bundle(
+    root: Path,
+    *,
+    op_family: str = "rmsnorm",
+    hidden_size: int = 64,
+    source_dsl: str = "triton",
+    architecture: str = "sm_90a",
+    manufacturer: str = "nvidia",
+    max_workspace_bytes: int = 4096,
+    schema_version: str = "gpustack-forge-dispatch/v2",
+    make_noexec: bool = False,
+) -> tuple[str, Path, Path]:
+    import hashlib
+    import stat
+
+    from gpustack_engine_sentinel.device_launcher import LAUNCH_TABLE_SCHEMA_VERSION
+    from gpustack_engine_sentinel.probe import format_local_kernel_key
+
+    (root / "kernels" / op_family).mkdir(parents=True, exist_ok=True)
+    (root / "solutions").mkdir(parents=True, exist_ok=True)
+    (root / "traces").mkdir(parents=True, exist_ok=True)
+
+    ext = "hsaco" if architecture.startswith("gfx") else "cubin"
+    bin_rel = f"kernels/{op_family}/kernel.{ext}"
+    lt_rel = f"kernels/{op_family}/launch-table.json"
+    sol_rel = f"solutions/{op_family}_v2.json"
+    tr_rel = f"traces/{op_family}_v2.json"
+
+    bin_path = root / bin_rel
+    bin_bytes = b"\x7fELF" + b"\x02" * 60
+    bin_path.write_bytes(bin_bytes)
+
+    lt_obj = {
+        "schemaVersion": LAUNCH_TABLE_SCHEMA_VERSION,
+        "sourceDsl": source_dsl,
+        "architecture": architecture,
+        "minDriverVersion": "550.54",
+        "toolkitVersion": "12.9",
+        "maxWorkspaceBytes": max_workspace_bytes,
+        "abiBinding": {
+            "inputs": [
+                {"name": "x", "role": "tensor", "dtype": "bf16", "minAlignBytes": 16},
+                {
+                    "name": "weight",
+                    "role": "tensor",
+                    "dtype": "bf16",
+                    "minAlignBytes": 16,
+                },
+            ],
+            "outputs": [
+                {"name": "out", "role": "tensor", "dtype": "bf16", "minAlignBytes": 16}
+            ],
+            "scalars": [{"name": "eps", "kind": "f32"}],
+        },
+        "specializationPredicates": [
+            {"kind": "ptr_align", "target": "input:0", "alignBytes": 16},
+            {"kind": "dim_divisible", "target": "input:0", "dim": -1, "divisor": 8},
+            {"kind": "stride_eq", "target": "input:0", "dim": -1, "value": 1},
+        ],
+        "tmaDescriptors": [],
+        "buckets": [
+            {
+                "axis": "num_tokens",
+                "minInclusive": 1,
+                "maxInclusive": None,
+                "kernelSymbol": f"{op_family}_kernel",
+                "gridExpr": ["num_tokens", "1", "1"],
+                "blockDims": [128, 1, 1],
+                "clusterDims": [1, 1, 1],
+                "dynamicSmemBytes": 0,
+                "workspaceBytesExpr": str(max_workspace_bytes),
+                "cooperativeGrid": False,
+                "pdlEnabled": False,
+                "kernelParams": [
+                    {"offset": 0, "size": 8, "source": "input_ptr:0"},
+                    {"offset": 8, "size": 8, "source": "input_ptr:1"},
+                    {"offset": 16, "size": 8, "source": "output_ptr:0"},
+                    {"offset": 24, "size": 4, "source": "scalar:eps"},
+                    {"offset": 28, "size": 4, "source": "dim:input:0:0"},
+                ],
+            }
+        ],
+    }
+    lt_path = root / lt_rel
+    lt_bytes = json.dumps(lt_obj).encode("utf-8")
+    lt_path.write_bytes(lt_bytes)
+
+    sol_bytes = json.dumps(
+        {"name": f"{op_family}_sol", "constAxes": {"hidden_size": hidden_size}}
+    ).encode("utf-8")
+    (root / sol_rel).write_bytes(sol_bytes)
+    tr_bytes = json.dumps({"definition": f"{op_family}_{hidden_size}"}).encode("utf-8")
+    (root / tr_rel).write_bytes(tr_bytes)
+
+    if make_noexec:
+        for p in (bin_path, lt_path, root / sol_rel, root / tr_rel):
+            os.chmod(p, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+
+    def _sha(data: bytes) -> str:
+        return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+    key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer=manufacturer,
+        arch=architecture,
+        op_family=op_family,
+        const_axes={"hidden_size": hidden_size},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    manifest = {
+        "schemaVersion": schema_version,
+        "compatibility": {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": manufacturer,
+            "architecture": architecture,
+        },
+        "checksums": {
+            bin_rel: _sha(bin_bytes),
+            lt_rel: _sha(lt_bytes),
+            sol_rel: _sha(sol_bytes),
+            tr_rel: _sha(tr_bytes),
+        },
+        "entries": [
+            {
+                "artifactFormat": "device_aot",
+                "localKernelKey": key,
+                "definition": f"{op_family}_{hidden_size}",
+                "solutionPath": sol_rel,
+                "solutionSha256": _sha(sol_bytes),
+                "tracePath": tr_rel,
+                "traceSha256": _sha(tr_bytes),
+                "entrypoint": op_family,
+                "deviceArtifact": {
+                    "sourceDsl": source_dsl,
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": _sha(bin_bytes),
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": _sha(lt_bytes),
+                    "minDriverVersion": "550.54",
+                    "toolkitVersion": "12.9",
+                    "maxWorkspaceBytes": max_workspace_bytes,
+                },
+            }
+        ],
+    }
+    (root / "dispatch-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return key, bin_path, lt_path
+
+
+def test_v1_rejects_device_aot_and_elf_so_and_v2_loads_from_noexec_with_kill_switch_and_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel.device_launcher import (
+        get_device_workspace,
+        reset_device_workspaces,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        ENV_KERNEL_ENABLE_DEVICE_AOT,
+        ENV_KERNEL_MAX_WORKSPACE_BYTES,
+        UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
+        DeviceAotKernelOverride,
+        LoadedKernelOverride,
+        load_kernel_dispatch_manifest,
+        preallocate_kernel_workspaces,
+        reset_process_kernel_registry,
+    )
+    from gpustack_engine_sentinel.probe import format_local_kernel_key
+    from gpustack_engine_sentinel.protocol import DISPATCH_MANIFEST_SCHEMA_VERSION
+
+    reset_device_workspaces()
+    reset_process_kernel_registry()
+
+    # 1. v1 manifest smuggling a device_aot entry fails closed!
+    v1_smuggle = tmp_path / "v1_smuggle"
+    _make_v2_device_aot_bundle(
+        v1_smuggle, schema_version=DISPATCH_MANIFEST_SCHEMA_VERSION
+    )
+    st_v1_smuggle = load_kernel_dispatch_manifest(
+        v1_smuggle,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_v1_smuggle.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+    assert st_v1_smuggle.loaded_kernel_keys == []
+
+    # 2. v1 python_source rejects .so suffix AND .py containing ELF magic BEFORE spec_from_file_location!
+    for label, fname, content in (
+        ("so_ext", "evil.so", b"\x7fELF\x02\x01\x01\x00"),
+        ("elf_in_py", "disguised.py", b"\x7fELF\x02\x01\x01\x00"),
+    ):
+        bad_dir = tmp_path / label
+        (bad_dir / "kernels").mkdir(parents=True, exist_ok=True)
+        bad_file = bad_dir / "kernels" / fname
+        bad_file.write_bytes(content)
+        k = format_local_kernel_key(
+            engine="vLLM",
+            engine_version="0.8.5",
+            manufacturer="nvidia",
+            arch="sm_90a",
+            op_family="rmsnorm",
+            const_axes={"hidden_size": 64},
+            input_dtypes=["bfloat16", "bfloat16"],
+            output_dtypes=["bfloat16"],
+        )
+        (bad_dir / "dispatch-manifest.json").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
+                    "compatibility": {
+                        "engine": "vLLM",
+                        "engineVersion": "0.8.5",
+                        "manufacturer": "nvidia",
+                        "architecture": "sm_90a",
+                    },
+                    "entries": [
+                        {
+                            "localKernelKey": k,
+                            "definition": "rmsnorm_64",
+                            "libraryPath": f"kernels/{fname}",
+                            "entrypoint": "run",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        st_bad = load_kernel_dispatch_manifest(
+            bad_dir,
+            engine="vLLM",
+            engine_version="0.8.5",
+            manufacturer="nvidia",
+            architecture="sm_90a",
+        )
+        assert st_bad.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+        assert st_bad.loaded_kernel_keys == []
+
+        # Defense-in-depth inside LoadedKernelOverride.load_callable() directly:
+        ov_direct = LoadedKernelOverride(
+            local_kernel_key=k,
+            op_family="rmsnorm",
+            definition="rmsnorm_64",
+            library_path=bad_file,
+            entrypoint="run",
+        )
+        with pytest.raises(ImportError, match=r"ELF|non-Python"):
+            ov_direct.load_callable()
+
+    # 3. v2 bundle loads cleanly from a ro,noexec-simulated directory!
+    v2_noexec = tmp_path / "v2_noexec"
+    key_v2, bin_path, _ = _make_v2_device_aot_bundle(
+        v2_noexec, max_workspace_bytes=4096, make_noexec=True
+    )
+    assert os.access(bin_path, os.X_OK) is False
+
+    # 4. Kill-switch GPUSTACK_KERNEL_ENABLE_DEVICE_AOT=0 rejects v2 fail-closed!
+    monkeypatch.setenv(ENV_KERNEL_ENABLE_DEVICE_AOT, "0")
+    st_killed = load_kernel_dispatch_manifest(
+        v2_noexec,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_killed.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+    assert st_killed.loaded_kernel_keys == []
+
+    # 5. Re-enable and verify workspace cap enforcement + preallocation before KV profiling.
+    monkeypatch.setenv(ENV_KERNEL_ENABLE_DEVICE_AOT, "1")
+    monkeypatch.setenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, "2048")
+    st_over_cap = load_kernel_dispatch_manifest(
+        v2_noexec,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_over_cap.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+    assert st_over_cap.loaded_kernel_keys == []
+
+    monkeypatch.setenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, "8192")
+    st_ok = load_kernel_dispatch_manifest(
+        v2_noexec,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_ok.kernel_load_error is None
+    assert st_ok.loaded_kernel_keys == [key_v2]
+    assert st_ok.key_artifact_formats[key_v2] == ARTIFACT_FORMAT_DEVICE_AOT
+    assert st_ok.max_workspace_bytes == 4096
+    ov_aot = st_ok.overrides[key_v2]
+    assert isinstance(ov_aot, DeviceAotKernelOverride)
+
+    allocs: list[tuple[int, int]] = []
+    pre = preallocate_kernel_workspaces(
+        st_ok,
+        device_ids=(0,),
+        allocator=lambda n, d: (allocs.append((n, d)), (f"ws_{d}", 0x800000))[1],
+    )
+    assert pre == {0: 4096}
+    assert allocs == [(4096, 0)]
+    assert get_device_workspace(0)[1:] == (0x800000, 4096)
+
+    reset_device_workspaces()
+    reset_process_kernel_registry()
+
+
+def test_all_allowlisted_families_register_torch_custom_op_and_fake_with_mutates_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel.kernel_loader import (
+        _REGISTERED_CUSTOM_OPS,
+        CUSTOM_OP_SUPPORTED_FAMILIES,
+        LoadedKernelOverride,
+        ensure_torch_custom_op,
+        reset_process_kernel_registry,
+    )
+    from gpustack_engine_sentinel.probe import ALLOWED_OP_FAMILIES
+    from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+        M2_OP_FAMILIES,
+        OP_FP8_BLOCK_SCALED_GEMM,
+        OP_MOE_GROUPED_GEMM,
+    )
+
+    reset_process_kernel_registry()
+    _REGISTERED_CUSTOM_OPS.clear()
+
+    recorded: dict[str, dict[str, Any]] = {}
+
+    class _MockTensor:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "bfloat16",
+            device: str = "cuda:0",
+        ) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = device
+            self.ndim = len(shape)
+
+    def _custom_op(
+        qualname: str,
+        fn: Any,
+        *,
+        mutates_args: tuple[str, ...] = (),
+        schema: str = "",
+    ) -> Any:
+        entry: dict[str, Any] = {
+            "impl": fn,
+            "mutates_args": mutates_args,
+            "schema": schema,
+            "fake": None,
+        }
+        recorded[qualname] = entry
+
+        class _OpHandle:
+            def __call__(self, *args: Any, **kwargs: Any) -> Any:
+                return fn(*args, **kwargs)
+
+            @staticmethod
+            def register_fake(fake_fn: Any) -> None:
+                entry["fake"] = fake_fn
+
+        return _OpHandle()
+
+    fake_torch = SimpleNamespace(
+        library=SimpleNamespace(custom_op=_custom_op),
+        empty=lambda shape, device="cuda:0", dtype="bfloat16": _MockTensor(
+            tuple(shape), dtype=str(dtype), device=str(device)
+        ),
+        empty_like=lambda x: _MockTensor(x.shape, dtype=x.dtype, device=x.device),
+        int64="int64",
+        bfloat16="bfloat16",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    dummy_py = tmp_path / "dummy.py"
+    dummy_py.write_text(
+        "def run(*args, **kwargs):\n    return args[0]\n", encoding="utf-8"
+    )
+
+    assert ALLOWED_OP_FAMILIES.issubset(CUSTOM_OP_SUPPORTED_FAMILIES)
+    assert M2_OP_FAMILIES.issubset(CUSTOM_OP_SUPPORTED_FAMILIES)
+
+    for family in sorted(CUSTOM_OP_SUPPORTED_FAMILIES):
+        dps_modes = (False, True) if family in M2_OP_FAMILIES else (False,)
+        for dps in dps_modes:
+            key = f"vllm/0.8/nvidia/sm_90a/{family}/{'1' * 15}{'1' if dps else '0'}"
+            ov = LoadedKernelOverride(
+                local_kernel_key=key,
+                op_family=family,
+                definition=f"{family}_test",
+                library_path=dummy_py,
+                entrypoint="run",
+                destination_passing_style=dps,
+            )
+            op = ensure_torch_custom_op(ov, family, "test_target")
+            assert op is not None, f"custom_op missing for {family} (dps={dps})"
+
+    # Verify every registered op has a register_fake implementation and accurate mutates_args!
+    assert len(recorded) == len(ALLOWED_OP_FAMILIES) + 2 * len(M2_OP_FAMILIES)
+    for qname, meta in recorded.items():
+        assert callable(meta["fake"]), f"register_fake missing for {qname}"
+        if "::rope_kv_append_" in qname:
+            assert meta["mutates_args"] == ("q", "k")
+            assert (
+                meta["fake"](
+                    _MockTensor((4, 8, 64)),
+                    _MockTensor((4, 8, 64)),
+                    _MockTensor((4, 64)),
+                    _MockTensor((4, 64)),
+                )
+                is None
+            )
+        elif f"::{OP_MOE_GROUPED_GEMM}_dps_" in qname:
+            assert meta["mutates_args"] == ("out",)
+            assert (
+                meta["fake"](
+                    _MockTensor((4, 64)),
+                    _MockTensor((8, 128, 64)),
+                    _MockTensor((8, 64, 64)),
+                    _MockTensor((4, 2)),
+                    _MockTensor((4, 2)),
+                    _MockTensor((4, 64)),
+                )
+                is None
+            )
+        elif f"::{OP_FP8_BLOCK_SCALED_GEMM}_dps_" in qname:
+            assert meta["mutates_args"] == ("out",)
+        elif "::moe_router_topk_" in qname:
+            v, idx = meta["fake"](_MockTensor((4, 8)), 2)
+            assert v.shape == (4, 2) and idx.shape == (4, 2) and idx.dtype == "int64"
+        elif "::mla_local_" in qname:
+            out = meta["fake"](
+                _MockTensor((4, 8, 128)),
+                _MockTensor((4, 8, 64)),
+                _MockTensor((4, 8, 128)),
+                _MockTensor((4, 8, 64)),
+            )
+            assert out.shape == (4, 8, 128)
+        elif "::speculative_verify_" in qname:
+            out = meta["fake"](_MockTensor((4, 32)), _MockTensor((4, 32)))
+            assert out.shape == (4,) and out.dtype == "int64"
+
+    _REGISTERED_CUSTOM_OPS.clear()
+    reset_process_kernel_registry()
+
+
+def test_probe_runtime_environment_and_runtime_config_exposure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel.kernel_loader import (
+        ENV_KERNEL_ARTIFACT_DIR,
+        reset_process_kernel_registry,
+    )
+    from gpustack_engine_sentinel.latch import BootLatch
+    from gpustack_engine_sentinel.probe import (
+        ProbeManager,
+        collect_runtime_environment,
+        reset_runtime_environment_cache,
+        sanitize_runtime_environment,
+    )
+    from gpustack_engine_sentinel.server import SentinelControlPlane
+
+    reset_runtime_environment_cache()
+    reset_process_kernel_registry()
+
+    nv_ver = tmp_path / "nvidia_version"
+    nv_ver.write_text("570.124.06\n", encoding="utf-8")
+
+    fake_torch_cuda = SimpleNamespace(
+        version=SimpleNamespace(cuda="12.9", hip=None),
+    )
+    fake_plat = SimpleNamespace(libc_ver=lambda: ("glibc", "2.39"))
+    env_cuda = collect_runtime_environment(
+        torch_module=fake_torch_cuda,
+        platform_module=fake_plat,
+        nvidia_version_path=nv_ver,
+        which_fn=lambda name: "/usr/local/cuda/bin/ptxas" if name == "ptxas" else None,
+        run_cmd_fn=lambda *_a, **_kw: SimpleNamespace(
+            stdout="Allowed values: 'sm_80','sm_89','sm_90','sm_90a','sm_100a'.\n",
+            stderr="",
+        ),
+    )
+    assert env_cuda == {
+        "libc_ver": "2.39",
+        "cuda_driver_version": "570.124.06",
+        "cuda_runtime_version": "12.9",
+        "ptxas_max_isa": "sm_100a",
+    }
+
+    # ROCm environment omits CUDA/ptxas fields cleanly and populates hip_runtime_version.
+    fake_torch_rocm = SimpleNamespace(
+        version=SimpleNamespace(cuda=None, hip="6.3.42131"),
+    )
+    env_rocm = collect_runtime_environment(
+        torch_module=fake_torch_rocm,
+        platform_module=SimpleNamespace(libc_ver=lambda: ("", "")),
+        nvidia_version_path=tmp_path / "missing_nvidia_version",
+        ctypes_module=SimpleNamespace(
+            CDLL=lambda _n: (_ for _ in ()).throw(OSError("no libcuda"))
+        ),
+        which_fn=lambda _name: None,
+    )
+    assert env_rocm == {"hip_runtime_version": "6.3.42131"}
+
+    # Sanitization drops control chars, >64-byte strings, and unknown keys.
+    assert sanitize_runtime_environment(
+        {
+            "libcVer": "2.39",
+            "cuda_driver_version": "570\n124",
+            "hip_runtime_version": "6" * 65,
+            "unknown_field": "ignored",
+        }
+    ) == {"libc_ver": "2.39"}
+
+    # Verify /gpustack/v1/runtime_config exposes runtime_environment and kernel_dispatch_by_format.
+    v2_dir = tmp_path / "rc_v2"
+    key_v2, _, _ = _make_v2_device_aot_bundle(v2_dir, max_workspace_bytes=0)
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(v2_dir))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.8.5")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_MANUFACTURER", "nvidia")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_ARCHITECTURE", "sm_90a")
+    monkeypatch.setattr(
+        "gpustack_engine_sentinel.server.get_cached_runtime_environment",
+        lambda: dict(env_cuda),
+    )
+
+    class _MiniBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, str | None]:
+            return True, False, None
+
+        async def get_runtime_config(self) -> dict[str, Any]:
+            return {
+                "membership_epoch": 1,
+                "supported_fields": [],
+                "unsupported_fields": [],
+                "boot_defaults": {},
+                "ranks": [],
+                "values": {},
+            }
+
+        async def apply_runtime_config(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return await self.get_runtime_config()
+
+    backend = _MiniBackend()
+    latch = BootLatch(require_ack=False)
+    plane = SentinelControlPlane(
+        backend=backend,
+        latch=latch,
+        probe_manager=ProbeManager(
+            backend=backend,
+            latch=latch,
+            staging_root=tmp_path / "p",
+            sweep_on_init=False,
+        ),
+    )
+    code, rc = run_sync(plane.handle_get_runtime_config())
+    assert code == 200
+    assert rc["values"]["runtime_environment"] == env_cuda
+    assert rc["runtime_environment"] == env_cuda
+    assert rc["loaded_kernel_keys"] == [key_v2]
+    assert "device_aot" in rc["kernel_dispatch_by_format"]
+    assert rc["values"]["kernel_dispatch_by_format"] == rc["kernel_dispatch_by_format"]
+
+    reset_runtime_environment_cache()
+    reset_process_kernel_registry()
