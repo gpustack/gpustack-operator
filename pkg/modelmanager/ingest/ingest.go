@@ -49,6 +49,7 @@ import (
 const (
 	MaxFiles           = 1024
 	MaxDirs            = 1024
+	MaxKernelFileBytes = int64(64) << 20
 	MaxTotalBytes      = int64(2) << 30
 	MinOutputSizeBytes = int64(64) << 20
 	MaxOutputSizeBytes = int64(16) << 30
@@ -57,6 +58,10 @@ const (
 
 	VerificationReportSchemaVersion = "gpustack-forge-verification/v1"
 	DispatchManifestSchemaVersion   = "gpustack-forge-dispatch/v1"
+	DispatchManifestV2SchemaVersion = "gpustack-forge-dispatch/v2"
+
+	artifactFormatPythonSource = "python_source"
+	artifactFormatDeviceAOT    = "device_aot"
 
 	// SnapshotSchemaVersion is the schemaVersion of a campaign state's snapshot manifest, the
 	// file through which the server verifies a forge-state tree.
@@ -184,6 +189,17 @@ func (r verificationReport) verifiedEntryCount() int {
 	return max(r.PassedCount, r.VerifiedCount)
 }
 
+type dispatchDeviceArtifact struct {
+	SourceDSL          string `json:"sourceDsl,omitempty"`
+	DeviceBinaryPath   string `json:"deviceBinaryPath,omitempty"`
+	DeviceBinarySHA256 string `json:"deviceBinarySha256,omitempty"`
+	LaunchTablePath    string `json:"launchTablePath,omitempty"`
+	LaunchTableSHA256  string `json:"launchTableSha256,omitempty"`
+	MinDriverVersion   string `json:"minDriverVersion,omitempty"`
+	ToolkitVersion     string `json:"toolkitVersion,omitempty"`
+	MaxWorkspaceBytes  int64  `json:"maxWorkspaceBytes,omitempty"`
+}
+
 type dispatchManifest struct {
 	SchemaVersion string `json:"schemaVersion"`
 	Compatibility struct {
@@ -192,10 +208,19 @@ type dispatchManifest struct {
 		Manufacturer  string `json:"manufacturer"`
 		Architecture  string `json:"architecture"`
 	} `json:"compatibility"`
-	Entries []struct {
-		LocalKernelKey string `json:"localKernelKey"`
-		LibraryPath    string `json:"libraryPath"`
+	Checksums map[string]string `json:"checksums,omitempty"`
+	Entries   []struct {
+		LocalKernelKey string                  `json:"localKernelKey"`
+		ArtifactFormat string                  `json:"artifactFormat,omitempty"`
+		LibraryPath    string                  `json:"libraryPath,omitempty"`
+		DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
 	} `json:"entries"`
+}
+
+type validatedDispatchManifest struct {
+	isV2      bool
+	keys      []string
+	checksums map[string]string
 }
 
 type httpError struct {
@@ -773,19 +798,37 @@ func readAndValidateVerificationReport(verifiedDir string) (verificationReport, 
 	return out, nil
 }
 
-func validateDispatchManifest(raw []byte, wantVerifiedEntries int) ([]string, error) {
-	var dm dispatchManifest
+func isForbiddenHostLibraryPath(relPath string) bool {
+	base := strings.ToLower(filepath.Base(relPath))
+	return strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.")
+}
+
+func isCanonicalSHA256Digest(digest string) bool {
+	h := store.HexOf(digest)
+	return h != "" && digest == "sha256:"+h
+}
+
+func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDispatchManifest, error) {
+	var (
+		out validatedDispatchManifest
+		dm  dispatchManifest
+	)
 	if err := json.Unmarshal(raw, &dm); err != nil {
-		return nil, fmt.Errorf("parse dispatch-manifest.json: %w", err)
+		return out, fmt.Errorf("parse dispatch-manifest.json: %w", err)
 	}
-	if dm.SchemaVersion != DispatchManifestSchemaVersion {
-		return nil, fmt.Errorf("unsupported dispatch-manifest schemaVersion %q", dm.SchemaVersion)
+	switch dm.SchemaVersion {
+	case DispatchManifestSchemaVersion:
+		out.isV2 = false
+	case DispatchManifestV2SchemaVersion:
+		out.isV2 = true
+	default:
+		return out, fmt.Errorf("unsupported dispatch-manifest schemaVersion %q", dm.SchemaVersion)
 	}
 	if len(dm.Entries) == 0 {
-		return nil, errors.New("dispatch-manifest.json contains no entries")
+		return out, errors.New("dispatch-manifest.json contains no entries")
 	}
 	if wantVerifiedEntries > 0 && len(dm.Entries) != wantVerifiedEntries {
-		return nil, fmt.Errorf("verified entry count %d does not cover all %d entries in dispatch-manifest.json",
+		return out, fmt.Errorf("verified entry count %d does not cover all %d entries in dispatch-manifest.json",
 			wantVerifiedEntries, len(dm.Entries))
 	}
 
@@ -796,16 +839,40 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) ([]string, er
 		Arch:          dm.Compatibility.Architecture,
 	}
 	if _, err := modelkernelkey.NormalizeEngine(target.Engine); err != nil {
-		return nil, fmt.Errorf("compatibility.engine: %w", err)
+		return out, fmt.Errorf("compatibility.engine: %w", err)
 	}
 	if _, err := modelkernelkey.NormalizeEngineVersion(target.EngineVersion); err != nil {
-		return nil, fmt.Errorf("compatibility.engineVersion: %w", err)
+		return out, fmt.Errorf("compatibility.engineVersion: %w", err)
 	}
-	if _, err := modelkernelkey.NormalizeManufacturer(target.Manufacturer); err != nil {
-		return nil, fmt.Errorf("compatibility.manufacturer: %w", err)
+	normManu, err := modelkernelkey.NormalizeManufacturer(target.Manufacturer)
+	if err != nil {
+		return out, fmt.Errorf("compatibility.manufacturer: %w", err)
 	}
 	if _, err := modelkernelkey.NormalizeArch(target.Manufacturer, target.Arch); err != nil {
-		return nil, fmt.Errorf("compatibility.architecture: %w", err)
+		return out, fmt.Errorf("compatibility.architecture: %w", err)
+	}
+
+	if out.isV2 && len(dm.Checksums) == 0 {
+		return out, errors.New("gpustack-forge-dispatch/v2 manifests require top-level checksums")
+	}
+	if len(dm.Checksums) > 0 {
+		out.checksums = make(map[string]string, len(dm.Checksums))
+		for relPath, digest := range dm.Checksums {
+			depth := strings.Count(relPath, "/") + 1
+			if err := validateRelativePath(relPath, depth); err != nil {
+				return out, fmt.Errorf("checksums key %q: %w", relPath, err)
+			}
+			if relPath == dispatchManifestFileName {
+				return out, fmt.Errorf("checksums must not list %s", dispatchManifestFileName)
+			}
+			if isForbiddenHostLibraryPath(relPath) {
+				return out, fmt.Errorf("checksums path %q: host shared libraries are forbidden", relPath)
+			}
+			if !isCanonicalSHA256Digest(digest) {
+				return out, fmt.Errorf("checksums[%q]: invalid sha256 digest %q", relPath, digest)
+			}
+			out.checksums[relPath] = digest
+		}
 	}
 
 	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
@@ -815,24 +882,142 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) ([]string, er
 		rawKey := strings.TrimSpace(e.LocalKernelKey)
 		parsed, err := modelkernelkey.ParseWithCapabilities(rawKey, targetCaps)
 		if err != nil {
-			return nil, fmt.Errorf("entry %d localKernelKey: %w", i, err)
+			return out, fmt.Errorf("entry %d localKernelKey: %w", i, err)
 		}
 		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
-			return nil, fmt.Errorf("entry %d localKernelKey excluded (%s)", i, reason)
+			return out, fmt.Errorf("entry %d localKernelKey excluded (%s)", i, reason)
 		}
 		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
-			return nil, fmt.Errorf("entry %d localKernelKey compatibility: %w", i, err)
+			return out, fmt.Errorf("entry %d localKernelKey compatibility: %w", i, err)
 		}
-		if strings.TrimSpace(e.LibraryPath) == "" {
-			return nil, fmt.Errorf("entry %d libraryPath is empty", i)
+
+		format := strings.TrimSpace(e.ArtifactFormat)
+		if format == "" {
+			format = artifactFormatPythonSource
 		}
+		switch format {
+		case artifactFormatPythonSource:
+			if e.DeviceArtifact != nil {
+				return out, fmt.Errorf("entry %d deviceArtifact is forbidden for %s", i, artifactFormatPythonSource)
+			}
+			libPath := strings.TrimSpace(e.LibraryPath)
+			if libPath == "" {
+				return out, fmt.Errorf("entry %d libraryPath is empty", i)
+			}
+			if isForbiddenHostLibraryPath(libPath) {
+				return out, fmt.Errorf("entry %d libraryPath %q: host shared libraries are forbidden", i, libPath)
+			}
+			if out.isV2 {
+				if _, ok := out.checksums[libPath]; !ok {
+					return out, fmt.Errorf("entry %d libraryPath %q is missing from checksums", i, libPath)
+				}
+			}
+		case artifactFormatDeviceAOT:
+			if !out.isV2 {
+				return out, fmt.Errorf("entry %d artifactFormat %q is forbidden in %s", i, artifactFormatDeviceAOT, DispatchManifestSchemaVersion)
+			}
+			if strings.TrimSpace(e.LibraryPath) != "" {
+				return out, fmt.Errorf("entry %d libraryPath must be empty for %s", i, artifactFormatDeviceAOT)
+			}
+			if err := validateDispatchDeviceArtifact(i, e.DeviceArtifact, normManu, out.checksums); err != nil {
+				return out, err
+			}
+		default:
+			return out, fmt.Errorf("entry %d unsupported artifactFormat %q", i, format)
+		}
+
 		if _, dup := seen[rawKey]; !dup {
 			seen[rawKey] = struct{}{}
 			keys = append(keys, rawKey)
 		}
 	}
 	slices.Sort(keys)
-	return keys, nil
+	out.keys = keys
+	return out, nil
+}
+
+func validateDispatchDeviceArtifact(
+	index int, dev *dispatchDeviceArtifact, normManu string, checksums map[string]string,
+) error {
+	if dev == nil {
+		return fmt.Errorf("entry %d deviceArtifact is required for %s", index, artifactFormatDeviceAOT)
+	}
+	binPath := strings.TrimSpace(dev.DeviceBinaryPath)
+	if err := validateRelativePath(binPath, strings.Count(binPath, "/")+1); err != nil {
+		return fmt.Errorf("entry %d deviceArtifact.deviceBinaryPath: %w", index, err)
+	}
+	if isForbiddenHostLibraryPath(binPath) {
+		return fmt.Errorf("entry %d deviceArtifact.deviceBinaryPath %q: host shared libraries are forbidden", index, binPath)
+	}
+	switch normManu {
+	case "nvidia":
+		if !strings.HasSuffix(binPath, ".cubin") {
+			return fmt.Errorf("entry %d deviceArtifact.deviceBinaryPath %q must end with .cubin for nvidia", index, binPath)
+		}
+	case "amd":
+		if !strings.HasSuffix(binPath, ".hsaco") {
+			return fmt.Errorf("entry %d deviceArtifact.deviceBinaryPath %q must end with .hsaco for amd", index, binPath)
+		}
+	default:
+		return fmt.Errorf("entry %d device_aot is only supported for nvidia and amd, got %q", index, normManu)
+	}
+	if !isCanonicalSHA256Digest(dev.DeviceBinarySHA256) {
+		return fmt.Errorf("entry %d deviceArtifact.deviceBinarySha256 is invalid", index)
+	}
+	if listed, ok := checksums[binPath]; !ok || listed != dev.DeviceBinarySHA256 {
+		return fmt.Errorf("entry %d deviceArtifact.deviceBinaryPath %q checksum mismatch", index, binPath)
+	}
+
+	launchPath := strings.TrimSpace(dev.LaunchTablePath)
+	if err := validateRelativePath(launchPath, strings.Count(launchPath, "/")+1); err != nil {
+		return fmt.Errorf("entry %d deviceArtifact.launchTablePath: %w", index, err)
+	}
+	if !strings.HasSuffix(launchPath, ".json") {
+		return fmt.Errorf("entry %d deviceArtifact.launchTablePath %q must end with .json", index, launchPath)
+	}
+	if !isCanonicalSHA256Digest(dev.LaunchTableSHA256) {
+		return fmt.Errorf("entry %d deviceArtifact.launchTableSha256 is invalid", index)
+	}
+	if listed, ok := checksums[launchPath]; !ok || listed != dev.LaunchTableSHA256 {
+		return fmt.Errorf("entry %d deviceArtifact.launchTablePath %q checksum mismatch", index, launchPath)
+	}
+	return nil
+}
+
+func verifyKernelTreeChecksums(checksums, fileDigests map[string]string) error {
+	for relPath, gotDigest := range fileDigests {
+		if relPath == dispatchManifestFileName {
+			continue
+		}
+		wantDigest, listed := checksums[relPath]
+		if !listed {
+			if relPath == modelstore.UsageSummaryFileName {
+				continue
+			}
+			return &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    fmt.Sprintf("unlisted file %q is not covered by dispatch-manifest.json checksums", relPath),
+			}
+		}
+		if gotDigest != wantDigest {
+			return &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    fmt.Sprintf("checksum mismatch for %q", relPath),
+			}
+		}
+	}
+	for relPath := range checksums {
+		if _, seen := fileDigests[relPath]; !seen {
+			return &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    fmt.Sprintf("dispatch-manifest.json lists %q, which is missing from forge-output", relPath),
+			}
+		}
+	}
+	return nil
 }
 
 // snapshotManifest is a campaign state's root file on the wire: it lists every other member of
@@ -1076,33 +1261,115 @@ func walkForgeOutput(
 	return totalBytes, fileCount, nil
 }
 
+func readAndValidateDispatchManifest(
+	outputDir, wantDispatchDigest string, wantVerifiedEntries int,
+) (validatedDispatchManifest, error) {
+	var zero validatedDispatchManifest
+	root, err := os.OpenRoot(outputDir)
+	if err != nil {
+		return zero, err
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(dispatchManifestFileName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return zero, errors.New("dispatch-manifest.json is missing from forge-output")
+		}
+		return zero, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return zero, errors.New("dispatch-manifest.json is not a regular file")
+	}
+
+	dirFile, err := openDirNoFollow(outputDir)
+	if err != nil {
+		return zero, err
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	f, size, err := openRegularSingleLinkAt(dirFile, dispatchManifestFileName)
+	if err != nil {
+		return zero, err
+	}
+	defer func() { _ = f.Close() }()
+	if size <= 0 || size > maxJSONMetadataBytes {
+		return zero, errors.New("dispatch-manifest.json size is out of bounds")
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxJSONMetadataBytes+1))
+	if err != nil || int64(len(raw)) != size {
+		return zero, errors.New("read dispatch-manifest.json failed")
+	}
+	sum := sha256.Sum256(raw)
+	gotDigest := "sha256:" + hex.EncodeToString(sum[:])
+	if gotDigest != wantDispatchDigest {
+		return zero, fmt.Errorf("dispatch-manifest.json digest %s does not match verification report %s",
+			gotDigest, wantDispatchDigest)
+	}
+	return validateDispatchManifest(raw, wantVerifiedEntries)
+}
+
 // preScanForgeOutput validates caps, file types, and verification-report digest agreement before
 // gc.Collector.Reserve is called.
 func preScanForgeOutput(
 	ctx context.Context, outputDir, wantDispatchDigest string, wantVerifiedEntries int, maxTotalBytes int64,
 ) (int64, int, error) {
-	seenDispatch := false
+	effectiveMaxTotal := maxTotalBytes
+	if effectiveMaxTotal <= 0 {
+		effectiveMaxTotal = MaxTotalBytes
+	}
+	verified, err := readAndValidateDispatchManifest(outputDir, wantDispatchDigest, wantVerifiedEntries)
+	if err != nil {
+		return 0, 0, err
+	}
+	needChecksums := verified.isV2 || len(verified.checksums) > 0
+
+	var (
+		seenDispatch bool
+		fileDigests  map[string]string
+		buf          []byte
+	)
+	if needChecksums {
+		fileDigests = make(map[string]string)
+		buf = make([]byte, copyChunkBytes)
+	}
 	totalBytes, fileCount, err := walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, f *os.File, size int64) error {
-		if relPath != dispatchManifestFileName {
+		if isForbiddenHostLibraryPath(relPath) {
+			return fmt.Errorf("host shared library %q is forbidden in forge-output", relPath)
+		}
+		if relPath == dispatchManifestFileName {
+			seenDispatch = true
 			return nil
 		}
-		if size <= 0 || size > maxJSONMetadataBytes {
-			return errors.New("dispatch-manifest.json size is out of bounds")
+		if !needChecksums {
+			return nil
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(f, maxJSONMetadataBytes+1))
-		if rerr != nil || int64(len(raw)) != size {
-			return errors.New("read dispatch-manifest.json failed")
+		if size > MaxKernelFileBytes {
+			return fmt.Errorf("file %q size %d exceeds per-file cap %d", relPath, size, MaxKernelFileBytes)
 		}
-		sum := sha256.Sum256(raw)
-		gotDigest := "sha256:" + hex.EncodeToString(sum[:])
-		if gotDigest != wantDispatchDigest {
-			return fmt.Errorf("dispatch-manifest.json digest %s does not match verification report %s",
-				gotDigest, wantDispatchDigest)
+		hasher := sha256.New()
+		var readFile int64
+		for {
+			n, rerr := f.Read(buf)
+			if n > 0 {
+				readFile += int64(n)
+				if readFile > size || readFile > effectiveMaxTotal {
+					return errors.New("file size changed during pre-scan")
+				}
+				_, _ = hasher.Write(buf[:n])
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				return rerr
+			}
 		}
-		if _, err := validateDispatchManifest(raw, wantVerifiedEntries); err != nil {
-			return err
+		if readFile != size {
+			return errors.New("file size changed during pre-scan")
 		}
-		seenDispatch = true
+		fileDigests[relPath] = "sha256:" + hex.EncodeToString(hasher.Sum(nil))
 		return nil
 	})
 	if err != nil {
@@ -1110,6 +1377,11 @@ func preScanForgeOutput(
 	}
 	if !seenDispatch {
 		return 0, 0, errors.New("dispatch-manifest.json is missing from forge-output")
+	}
+	if needChecksums {
+		if err := verifyKernelTreeChecksums(verified.checksums, fileDigests); err != nil {
+			return 0, 0, err
+		}
 	}
 	return totalBytes, fileCount, nil
 }
@@ -1153,12 +1425,16 @@ func (s *Server) tryReusePublished(
 		totalHashed          int64
 		hashedDispatchDigest string
 		hashedKernelKeys     []string
+		verifiedManifest     validatedDispatchManifest
 		recordBuf            bytes.Buffer
 		usageBuf             bytes.Buffer
 		usageOversized       bool
 		buf                  = make([]byte, copyChunkBytes)
 	)
 	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, srcFile *os.File, expectedSize int64) error {
+		if plan.kind == store.MarkerKindKernel && isForbiddenHostLibraryPath(relPath) {
+			return invalidOutput("host shared libraries are forbidden in forge-output")
+		}
 		hasher := sha256.New()
 		var w io.Writer = hasher
 		isRecord := relPath == recordFile
@@ -1209,7 +1485,7 @@ func (s *Server) tryReusePublished(
 					msg:    "copied dispatch-manifest.json digest does not match verification report",
 				}
 			}
-			verifiedKeys, verr := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
+			verified, verr := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
 			if verr != nil {
 				return &httpError{
 					code:   http.StatusUnprocessableEntity,
@@ -1218,7 +1494,8 @@ func (s *Server) tryReusePublished(
 				}
 			}
 			hashedDispatchDigest = fileDigest
-			hashedKernelKeys = verifiedKeys
+			hashedKernelKeys = verified.keys
+			verifiedManifest = verified
 		}
 		entries = append(entries, modelartifact.ManifestEntry{
 			Path:   relPath,
@@ -1238,6 +1515,18 @@ func (s *Server) tryReusePublished(
 				code:   http.StatusUnprocessableEntity,
 				reason: "InvalidSandboxOutput",
 				msg:    "dispatch-manifest.json is missing from forge-output",
+			}
+		}
+		if verifiedManifest.isV2 || len(verifiedManifest.checksums) > 0 {
+			digests := make(map[string]string, len(entries))
+			for _, e := range entries {
+				if e.Size > MaxKernelFileBytes {
+					return zero, false, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "file exceeds per-file size cap"}
+				}
+				digests[e.Path] = e.Digest
+			}
+			if err := verifyKernelTreeChecksums(verifiedManifest.checksums, digests); err != nil {
+				return zero, false, err
 			}
 		}
 	default:
@@ -1351,6 +1640,7 @@ func (s *Server) copyAndPublish(
 		totalCopied          int64
 		copiedDispatchDigest string
 		copiedKernelKeys     []string
+		verifiedManifest     validatedDispatchManifest
 		recordBuf            bytes.Buffer
 		usageBuf             bytes.Buffer
 		usageOversized       bool
@@ -1361,6 +1651,9 @@ func (s *Server) copyAndPublish(
 			return os.MkdirAll(filepath.Join(stagedTreeDir, filepath.FromSlash(relPath)), 0o755)
 		},
 		func(relPath string, srcFile *os.File, expectedSize int64) error {
+			if plan.kind == store.MarkerKindKernel && isForbiddenHostLibraryPath(relPath) {
+				return invalidOutput("host shared libraries are forbidden in forge-output")
+			}
 			destPath := filepath.Join(stagedTreeDir, filepath.FromSlash(relPath))
 			if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 				return err
@@ -1436,7 +1729,7 @@ func (s *Server) copyAndPublish(
 						msg:    "copied dispatch-manifest.json digest does not match verification report",
 					}
 				}
-				verifiedKeys, err := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
+				verified, err := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
 				if err != nil {
 					return &httpError{
 						code:   http.StatusUnprocessableEntity,
@@ -1445,7 +1738,8 @@ func (s *Server) copyAndPublish(
 					}
 				}
 				copiedDispatchDigest = fileDigest
-				copiedKernelKeys = verifiedKeys
+				copiedKernelKeys = verified.keys
+				verifiedManifest = verified
 			}
 
 			entries = append(entries, modelartifact.ManifestEntry{
@@ -1466,6 +1760,18 @@ func (s *Server) copyAndPublish(
 				code:   http.StatusUnprocessableEntity,
 				reason: "InvalidSandboxOutput",
 				msg:    "dispatch-manifest.json is missing from forge-output",
+			}
+		}
+		if verifiedManifest.isV2 || len(verifiedManifest.checksums) > 0 {
+			digests := make(map[string]string, len(entries))
+			for _, e := range entries {
+				if e.Size > MaxKernelFileBytes {
+					return zero, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "file exceeds per-file size cap"}
+				}
+				digests[e.Path] = e.Digest
+			}
+			if err := verifyKernelTreeChecksums(verifiedManifest.checksums, digests); err != nil {
+				return zero, err
 			}
 		}
 	default:

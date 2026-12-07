@@ -3607,6 +3607,39 @@ message ModelDeploymentForger {
   optional ModelDeploymentForgerStatus status = 3;
 }
 
+// ModelDeploymentForgerArtifactFormatDispatch summarizes observed serving dispatch counters for one
+// kernel artifact format reported by the engine sentinel.
+message ModelDeploymentForgerArtifactFormatDispatch {
+  // ArtifactFormat identifies the dispatch artifact format (for example "python_source" or
+  // "device_aot").
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=64
+  optional string artifactFormat = 1;
+
+  // ApplicableInvocations is the total applicable kernel invocations observed for this format.
+  //
+  // +optional
+  optional int64 applicableInvocations = 2;
+
+  // ForgedExecutions is the total forged executions (eager, compiled, and graph-bound replays)
+  // observed for this format.
+  //
+  // +optional
+  optional int64 forgedExecutions = 3;
+
+  // ShapeMismatches is the total specialization or shape fallback count observed for this format.
+  //
+  // +optional
+  optional int64 shapeMismatches = 4;
+
+  // RuntimeFallbacks is the total runtime fallback count observed for this format.
+  //
+  // +optional
+  optional int64 runtimeFallbacks = 5;
+}
+
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
 // target ModelDeployment.
 message ModelDeploymentForgerBinding {
@@ -4202,6 +4235,15 @@ message ModelDeploymentForgerRoleStatus {
   //
   // +optional
   optional ModelDeploymentForgerRoleSLOStatus sloState = 10;
+
+  // KernelDispatchByFormat records observed serving kernel dispatch totals grouped by dispatch
+  // artifact format (such as "python_source" or "device_aot") parsed from sentinel runtime_config.
+  //
+  // +optional
+  // +listType=map
+  // +listMapKey=artifactFormat
+  // +k8s:validation:maxItems=8
+  repeated ModelDeploymentForgerArtifactFormatDispatch kernelDispatchByFormat = 11;
 }
 
 // ModelDeploymentForgerRolloutSpec configures artifact retention and canary rollback timing.
@@ -4535,6 +4577,13 @@ message ModelDeploymentForgerSandboxSpec {
   // +listMapKey=name
   // +k8s:validation:maxItems=16
   repeated ModelDeploymentForgerKnowledgePack knowledgePacks = 10;
+
+  // TmpSizeLimit bounds the writable /tmp emptyDir scratch volume mounted into ForgeSandbox
+  // containers under ReadOnlyRootFilesystem (2Gi to 32Gi, default 4Gi).
+  //
+  // +optional
+  // +k8s:validation:default="4Gi"
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity tmpSizeLimit = 11;
 }
 
 // ModelDeploymentForgerSandboxStateOutput configures the campaign state output of one

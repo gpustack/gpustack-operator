@@ -53,6 +53,7 @@ func TestModelDeploymentForgerCRDSchemaBoundsAndDefaults(t *testing.T) {
 	assert.InDelta(t, 60, *sandbox.Properties["activeDeadlineSeconds"].Minimum, 0)
 	assert.InDelta(t, 14400, *sandbox.Properties["activeDeadlineSeconds"].Maximum, 0)
 	assert.Equal(t, `"2Gi"`, string(sandbox.Properties["outputSizeLimit"].Default.Raw))
+	assert.Equal(t, `"4Gi"`, string(sandbox.Properties["tmpSizeLimit"].Default.Raw))
 	assert.Contains(t, sandbox.Properties, "imagePullSecrets")
 
 	runner := sandbox.Properties["runner"]
@@ -88,6 +89,7 @@ func TestModelDeploymentForgerCRDSchemaBoundsAndDefaults(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		`"Idle"`, `"Probing"`, `"Forging"`, `"Verifying"`, `"Publishing"`, `"Promoting"`,
 	}, enumValues(t, *roleStatus, "phase"))
+	assert.Contains(t, roleStatus.Properties, "kernelDispatchByFormat")
 	require.NotNil(t, roleStatus.Properties["generations"].MaxItems)
 	assert.Equal(t, int64(1), *roleStatus.Properties["generations"].MaxItems)
 	genStatus := roleStatus.Properties["generations"].Items.Schema

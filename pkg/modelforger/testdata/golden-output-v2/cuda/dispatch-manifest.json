@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "gpustack-forge-dispatch/v2",
+  "compatibility": {
+    "architecture": "sm_90a",
+    "engine": "vLLM",
+    "engineVersion": "0.8.5",
+    "manufacturer": "nvidia"
+  },
+  "checksums": {
+    "kernels/rmsnorm/kernel.cubin": "sha256:c80bdcc1a93fd40985dd4bcc213cfadeafd1a664343c89537d548a332ec08a3f",
+    "kernels/rmsnorm/launch-table.json": "sha256:fff9c233abc9ad23d9e57e95a488c86e611da99b74e7867fd091e96dcba0b7a0",
+    "solutions/rmsnorm_v2.json": "sha256:9d453df7854fc49679dae434feb9b0a18c670c2fdaeb52169fe0797026761795",
+    "traces/rmsnorm_v2.json": "sha256:47726cb035e5a984d349ad8071ea537639841d0327484d818c769eafec7b104c"
+  },
+  "entries": [
+    {
+      "artifactFormat": "device_aot",
+      "baselineLatencyUs": 100.0,
+      "definition": "rmsnorm_hidden4096",
+      "deviceArtifact": {
+        "sourceDsl": "triton",
+        "deviceBinaryPath": "kernels/rmsnorm/kernel.cubin",
+        "deviceBinarySha256": "sha256:c80bdcc1a93fd40985dd4bcc213cfadeafd1a664343c89537d548a332ec08a3f",
+        "launchTablePath": "kernels/rmsnorm/launch-table.json",
+        "launchTableSha256": "sha256:fff9c233abc9ad23d9e57e95a488c86e611da99b74e7867fd091e96dcba0b7a0",
+        "minDriverVersion": "550.54",
+        "toolkitVersion": "12.9",
+        "maxWorkspaceBytes": 0
+      },
+      "entrypoint": "rmsnorm",
+      "forgedLatencyUs": 74.0,
+      "localKernelKey": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "solutionPath": "solutions/rmsnorm_v2.json",
+      "solutionSha256": "sha256:9d453df7854fc49679dae434feb9b0a18c670c2fdaeb52169fe0797026761795",
+      "speedupRatio": 1.35,
+      "tracePath": "traces/rmsnorm_v2.json",
+      "traceSha256": "sha256:47726cb035e5a984d349ad8071ea537639841d0327484d818c769eafec7b104c"
+    }
+  ]
+}

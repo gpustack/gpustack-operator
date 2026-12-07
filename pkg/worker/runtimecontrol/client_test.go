@@ -739,3 +739,108 @@ func TestClient_GoodputWindowAndWorkerRankDispatchStats(t *testing.T) {
 	require.Len(t, rc.WorkerRanks, 1)
 	require.Equal(t, "worker-r0", rc.WorkerRanks[0].WorkerBootID)
 }
+
+func TestRuntimeEnvironmentAndDispatchByFormatDecode(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		raw       string
+		wantEnv   *RuntimeEnvironment
+		wantByFmt map[string]KernelDispatchFormatStats
+	}{
+		{
+			name: "snake_case runtime_environment and kernel_dispatch_by_format",
+			raw: `{
+				"engine": "vllm",
+				"boot_id": "boot-v2-1",
+				"ready": true,
+				"runtime_environment": {
+					"libc_ver": "2.39",
+					"cuda_driver_version": "570.124",
+					"cuda_runtime_version": "12.9",
+					"ptxas_max_isa": "sm_90a"
+				},
+				"kernel_dispatch_by_format": {
+					"device_aot": {
+						"applicable_invocations": 100,
+						"forged_executions": 98,
+						"shape_mismatches": 1,
+						"runtime_fallbacks": 1
+					},
+					"python_source": {
+						"applicable_invocations": 40,
+						"eager_hits": 10,
+						"compiled_hits": 15,
+						"graph_bound_replays": 12,
+						"shape_mismatches": 2,
+						"runtime_fallbacks": 1
+					}
+				}
+			}`,
+			wantEnv: &RuntimeEnvironment{
+				LibcVer:            "2.39",
+				CUDADriverVersion:  "570.124",
+				CUDARuntimeVersion: "12.9",
+				PtxasMaxISA:        "sm_90a",
+			},
+			wantByFmt: map[string]KernelDispatchFormatStats{
+				"device_aot": {
+					ApplicableInvocations: 100,
+					ForgedExecutions:      98,
+					ShapeMismatches:       1,
+					RuntimeFallbacks:      1,
+				},
+				"python_source": {
+					ApplicableInvocations: 40,
+					EagerHits:             10,
+					CompiledHits:          15,
+					GraphBoundReplays:     12,
+					ShapeMismatches:       2,
+					RuntimeFallbacks:      1,
+				},
+			},
+		},
+		{
+			name: "camelCase runtime_environment ROCm fields",
+			raw: `{
+				"engine": "vllm",
+				"boot_id": "boot-v2-rocm",
+				"ready": true,
+				"runtime_environment": {
+					"libcVer": "2.35",
+					"hipRuntimeVersion": "6.3.42131"
+				}
+			}`,
+			wantEnv: &RuntimeEnvironment{
+				LibcVer:           "2.35",
+				HIPRuntimeVersion: "6.3.42131",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var state RuntimeConfigState
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &state))
+			require.Equal(t, tc.wantEnv, state.RuntimeEnvironment)
+			require.Equal(t, tc.wantByFmt, state.KernelDispatchByFormat)
+			if tc.wantByFmt != nil {
+				require.Equal(t, int64(98), state.KernelDispatchByFormat["device_aot"].EffectiveForgedExecutions())
+				require.Equal(t, int64(37), state.KernelDispatchByFormat["python_source"].EffectiveForgedExecutions())
+			}
+		})
+	}
+
+	t.Run("ProbePayload decodes runtime_environment", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"schema_version":"v1","engine":"vllm","runtime_environment":{"libc_ver":"2.39","cuda_driver_version":"570.124"}}`
+		var payload ProbePayload
+		require.NoError(t, json.Unmarshal([]byte(raw), &payload))
+		require.Equal(t, &RuntimeEnvironment{
+			LibcVer:           "2.39",
+			CUDADriverVersion: "570.124",
+		}, payload.RuntimeEnvironment)
+	})
+}

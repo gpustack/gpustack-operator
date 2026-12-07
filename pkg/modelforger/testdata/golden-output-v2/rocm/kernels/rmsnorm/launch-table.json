@@ -1,0 +1,164 @@
+{
+  "schemaVersion": "gpustack-kernel-launch/v1",
+  "sourceDsl": "hip_cpp",
+  "architecture": "gfx942",
+  "minDriverVersion": "6.3",
+  "toolkitVersion": "6.3",
+  "maxWorkspaceBytes": 0,
+  "abiBinding": {
+    "inputs": [
+      {
+        "name": "x",
+        "role": "tensor",
+        "dtype": "bf16",
+        "minAlignBytes": 16
+      },
+      {
+        "name": "weight",
+        "role": "tensor",
+        "dtype": "bf16",
+        "minAlignBytes": 16
+      }
+    ],
+    "outputs": [
+      {
+        "name": "out",
+        "role": "tensor",
+        "dtype": "bf16",
+        "minAlignBytes": 16
+      }
+    ],
+    "scalars": [
+      {
+        "name": "eps",
+        "kind": "f32"
+      }
+    ]
+  },
+  "specializationPredicates": [
+    {
+      "kind": "ptr_align",
+      "target": "input:0",
+      "alignBytes": 16
+    },
+    {
+      "kind": "dim_divisible",
+      "target": "input:0",
+      "dim": -1,
+      "divisor": 8
+    },
+    {
+      "kind": "stride_eq",
+      "target": "input:0",
+      "dim": -1,
+      "value": 1
+    }
+  ],
+  "tmaDescriptors": [],
+  "buckets": [
+    {
+      "axis": "num_tokens",
+      "minInclusive": 1,
+      "maxInclusive": 128,
+      "kernelSymbol": "rmsnorm_bf16_h4096_rocm_small",
+      "gridExpr": [
+        "num_tokens",
+        "1",
+        "1"
+      ],
+      "blockDims": [
+        128,
+        1,
+        1
+      ],
+      "clusterDims": [
+        1,
+        1,
+        1
+      ],
+      "dynamicSmemBytes": 4096,
+      "workspaceBytesExpr": "0",
+      "cooperativeGrid": false,
+      "pdlEnabled": false,
+      "kernelParams": [
+        {
+          "offset": 0,
+          "size": 8,
+          "source": "input_ptr:0"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "source": "input_ptr:1"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "source": "output_ptr:0"
+        },
+        {
+          "offset": 24,
+          "size": 4,
+          "source": "scalar:eps"
+        },
+        {
+          "offset": 28,
+          "size": 4,
+          "source": "dim:input:0:0"
+        }
+      ]
+    },
+    {
+      "axis": "num_tokens",
+      "minInclusive": 129,
+      "maxInclusive": null,
+      "kernelSymbol": "rmsnorm_bf16_h4096_rocm_large",
+      "gridExpr": [
+        "num_tokens",
+        "1",
+        "1"
+      ],
+      "blockDims": [
+        256,
+        1,
+        1
+      ],
+      "clusterDims": [
+        1,
+        1,
+        1
+      ],
+      "dynamicSmemBytes": 8192,
+      "workspaceBytesExpr": "0",
+      "cooperativeGrid": false,
+      "pdlEnabled": false,
+      "kernelParams": [
+        {
+          "offset": 0,
+          "size": 8,
+          "source": "input_ptr:0"
+        },
+        {
+          "offset": 8,
+          "size": 8,
+          "source": "input_ptr:1"
+        },
+        {
+          "offset": 16,
+          "size": 8,
+          "source": "output_ptr:0"
+        },
+        {
+          "offset": 24,
+          "size": 4,
+          "source": "scalar:eps"
+        },
+        {
+          "offset": 28,
+          "size": 4,
+          "source": "dim:input:0:0"
+        }
+      ]
+    }
+  ]
+}

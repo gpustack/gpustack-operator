@@ -206,6 +206,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentEngine{}.OpenAPIModelName():                             schema_gpustack_api_worker_v1alpha1_ModelDeploymentEngine(ref),
 		v1alpha1.ModelDeploymentEnvVar{}.OpenAPIModelName():                             schema_gpustack_api_worker_v1alpha1_ModelDeploymentEnvVar(ref),
 		v1alpha1.ModelDeploymentForger{}.OpenAPIModelName():                             schema_gpustack_api_worker_v1alpha1_ModelDeploymentForger(ref),
+		v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName():       schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerArtifactFormatDispatch(ref),
 		v1alpha1.ModelDeploymentForgerBinding{}.OpenAPIModelName():                      schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBinding(ref),
 		v1alpha1.ModelDeploymentForgerBindingStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBindingStatus(ref),
 		v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref),
@@ -10862,6 +10863,58 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForger(ref common.Refere
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerArtifactFormatDispatch(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerArtifactFormatDispatch summarizes observed serving dispatch counters for one kernel artifact format reported by the engine sentinel.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"artifactFormat": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ArtifactFormat identifies the dispatch artifact format (for example \"python_source\" or \"device_aot\").",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"applicableInvocations": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ApplicableInvocations is the total applicable kernel invocations observed for this format.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"forgedExecutions": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ForgedExecutions is the total forged executions (eager, compiled, and graph-bound replays) observed for this format.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"shapeMismatches": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ShapeMismatches is the total specialization or shape fallback count observed for this format.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"runtimeFallbacks": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RuntimeFallbacks is the total runtime fallback count observed for this format.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+				},
+				Required: []string{"artifactFormat"},
+			},
+		},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBinding(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -11849,12 +11902,34 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleStatus(ref com
 							Ref:         ref(v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName()),
 						},
 					},
+					"kernelDispatchByFormat": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"artifactFormat",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "KernelDispatchByFormat records observed serving kernel dispatch totals grouped by dispatch artifact format (such as \"python_source\" or \"device_aot\") parsed from sentinel runtime_config.",
+							MaxItems:    ptr.To[int64](8),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 				Required: []string{"name"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
 	}
 }
 
@@ -12352,6 +12427,12 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxSpec(ref co
 									},
 								},
 							},
+						},
+					},
+					"tmpSizeLimit": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TmpSizeLimit bounds the writable /tmp emptyDir scratch volume mounted into ForgeSandbox containers under ReadOnlyRootFilesystem (2Gi to 32Gi, default 4Gi).",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},
 				},

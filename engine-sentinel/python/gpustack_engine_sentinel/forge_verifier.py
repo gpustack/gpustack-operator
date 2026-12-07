@@ -9,28 +9,47 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import errno
 import hashlib
 import importlib.util
 import inspect
 import json
 import math
 import os
+import platform
+import re
 import secrets
 import select
+import shutil
 import signal
 import stat
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from gpustack_engine_sentinel.kernel_loader import arch_compatible
+from gpustack_engine_sentinel.device_launcher import (
+    ALLOWED_SOURCE_DSLS,
+    DriverBackend,
+    LaunchBucket,
+    LaunchTable,
+    LaunchTableError,
+    get_max_kernel_workspace_bytes,
+    is_strictly_contiguous,
+)
+from gpustack_engine_sentinel.kernel_loader import (
+    DeviceAotKernelOverride,
+    arch_compatible,
+    is_device_aot_enabled,
+)
 from gpustack_engine_sentinel.probe import (
     _OP_REFERENCES,
     ALLOWED_OP_FAMILIES,
@@ -39,7 +58,14 @@ from gpustack_engine_sentinel.probe import (
     normalize_engine_version,
     parse_local_kernel_key,
 )
-from gpustack_engine_sentinel.protocol import DISPATCH_MANIFEST_SCHEMA_VERSION
+from gpustack_engine_sentinel.protocol import (
+    ARTIFACT_FORMAT_DEVICE_AOT,
+    ARTIFACT_FORMAT_PYTHON_SOURCE,
+    DEFAULT_MAX_DISPATCH_FILE_BYTES,
+    DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
+    DISPATCH_MANIFEST_SCHEMA_VERSION,
+    DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+)
 from gpustack_engine_sentinel.verifier_families import (
     FP8_DTYPE_NAMES,
     compare_family_outputs,
@@ -83,7 +109,228 @@ DEFAULT_BENCH_ITERS = 10
 DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 300
 ENV_VERIFY_WARMUP_ITERS = "GPUSTACK_FORGE_VERIFY_WARMUP_ITERS"
 ENV_VERIFY_BENCH_ITERS = "GPUSTACK_FORGE_VERIFY_BENCH_ITERS"
+ENV_FORGE_OUTPUT_SIZE_LIMIT_BYTES = "GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES"
+DEFAULT_OUTPUT_SIZE_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
+MAX_OUTPUT_TREE_DEPTH = 16
 _MAX_SAFE_JSON_TENSOR_BYTES = 256 * 1024 * 1024
+_SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
+
+# ---------------------------------------------------------------------------
+# Pure-Python Device ELF64 Audit Constants & Hardware Limits
+# ---------------------------------------------------------------------------
+
+ELF_MAGIC = b"\x7fELF"
+CLANG_OFFLOAD_BUNDLE_MAGIC = b"__CLANG_OFFLOAD_BUNDLE__"
+ELFCLASS64 = 2
+ELFDATA2LSB = 1
+ET_REL = 1
+ET_EXEC = 2
+ET_DYN = 3
+EM_CUDA = 190
+EM_AMDGPU = 224
+EF_AMDGPU_MACH_MASK = 0xFF
+
+ROCM_EF_AMDGPU_MACH: dict[str, int] = {
+    "gfx90a": 0x3F,
+    "gfx1100": 0x41,
+    "gfx1101": 0x46,
+    "gfx1102": 0x47,
+    "gfx1200": 0x48,
+    "gfx942": 0x4C,
+    "gfx1201": 0x4E,
+    "gfx950": 0x4F,
+}
+ROCM_MACH_TO_ARCH: dict[int, str] = {v: k for k, v in ROCM_EF_AMDGPU_MACH.items()}
+
+CUDA_ARCH_LIMITS: dict[str, dict[str, int]] = {
+    "sm_80": {"max_registers": 255, "max_smem_bytes": 167_936},
+    "sm_86": {"max_registers": 255, "max_smem_bytes": 102_400},
+    "sm_89": {"max_registers": 255, "max_smem_bytes": 102_400},
+    "sm_90": {"max_registers": 255, "max_smem_bytes": 233_472},
+    "sm_90a": {"max_registers": 255, "max_smem_bytes": 233_472},
+    "sm_100": {"max_registers": 255, "max_smem_bytes": 233_472},
+    "sm_100a": {"max_registers": 255, "max_smem_bytes": 233_472},
+}
+
+_RDNA3_LIMITS: dict[str, Any] = {
+    "max_vgpr": 256,
+    "max_sgpr": 106,
+    "max_lds_bytes": 65_536,
+    "illegal_fp8_tokens": ("float8_e4m3fnuz", "bf8_fnuz", "fp8_fnuz"),
+}
+_RDNA4_LIMITS: dict[str, Any] = {
+    "max_vgpr": 256,
+    "max_sgpr": 106,
+    "max_lds_bytes": 65_536,
+    "illegal_fp8_tokens": ("float8_e4m3fnuz", "bf8_fnuz", "fp8_fnuz"),
+}
+ROCM_ARCH_LIMITS: dict[str, dict[str, Any]] = {
+    "gfx90a": {
+        "max_vgpr": 256,
+        "max_sgpr": 106,
+        "max_lds_bytes": 65_536,
+        "illegal_fp8_tokens": ("e4m3fnuz", "e4m3fn", "bf8_fnuz", "fp8_fnuz"),
+    },
+    "gfx942": {
+        "max_vgpr": 256,
+        "max_sgpr": 106,
+        "max_lds_bytes": 65_536,
+        "illegal_fp8_tokens": ("e4m3fn", "fp8_ocp", "ocp_fp8", "f8f6f4"),
+    },
+    "gfx950": {
+        "max_vgpr": 256,
+        "max_sgpr": 106,
+        "max_lds_bytes": 163_840,
+        "illegal_fp8_tokens": ("e4m3fnuz", "bf8_fnuz", "fp8_fnuz"),
+    },
+    "gfx1100": dict(_RDNA3_LIMITS),
+    "gfx1101": dict(_RDNA3_LIMITS),
+    "gfx1102": dict(_RDNA3_LIMITS),
+    "gfx1200": dict(_RDNA4_LIMITS),
+    "gfx1201": dict(_RDNA4_LIMITS),
+}
+
+_CUDA_ILLEGAL_FP8_DTYPES: frozenset[str] = frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"})
+_ROCM_ARCH_ILLEGAL_FP8_DTYPES: dict[str, frozenset[str]] = {
+    "gfx90a": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+    "gfx942": frozenset({"fp8_e4m3fn", "fp8_e5m2"}),
+    "gfx950": frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+    "gfx1100": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+    "gfx1101": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+    "gfx1102": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+    "gfx1200": frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+    "gfx1201": frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
+}
+
+_CUDA_ARCH_SM_RE = re.compile(r"^sm_(\d+)([a-z]*)$", re.IGNORECASE)
+_CUDA_ELF_HEADER_RE = re.compile(
+    r"ELF:\s*type=(ET_\w+).*?sm=(\d+\w*).*?toolkit=([0-9.]+)", re.IGNORECASE
+)
+_CUDA_NV_INFO_KERNEL_RE = re.compile(r"^\.nv\.info\.(\S+)\s*$")
+_CUDA_REGCOUNT_RE = re.compile(r"function:\s*(\S+?)\([^)]*\)\s+register count:\s*(\d+)")
+_CUDA_FRAME_SIZE_RE = re.compile(
+    r"function:\s*(\S+?)\([^)]*\)\s+frame size:\s*(0x[0-9a-fA-F]+|\d+)"
+)
+_CUDA_KPARAM_RE = re.compile(
+    r"Index\s*:\s*(0x[0-9a-fA-F]+|\d+)\s+"
+    r"Ordinal\s*:\s*(0x[0-9a-fA-F]+|\d+)\s+"
+    r"Offset\s*:\s*(0x[0-9a-fA-F]+|\d+)\s+"
+    r"Size\s*:\s*(0x[0-9a-fA-F]+|\d+)"
+)
+_CUDA_HEX_OR_INT_RE = re.compile(r"Value:\s*(0x[0-9a-fA-F]+|\d+)")
+_CUDA_CDP_SYMBOLS: tuple[str, ...] = (
+    "cudadevrt",
+    "cudaLaunchDevice",
+    "cudaLaunchDeviceV2",
+    "cudaGetParameterBuffer",
+    "cudaGetParameterBufferV2",
+    "cudaDeviceSynchronize",
+)
+_CUDA_CDP_BYTES_RE = re.compile(
+    rb"\b(?:cudadevrt|cudaGetParameterBuffer(?:V2)?|cudaLaunchDevice(?:V2)?|cudaDeviceSynchronize)\b"
+)
+_CUDA_CDP_TEXT_RE = re.compile(
+    r"\b(?:cudadevrt|cudaGetParameterBuffer(?:V2)?|cudaLaunchDevice(?:V2)?|cudaDeviceSynchronize)\b"
+)
+_TVM_SYMBOL_BYTES_RE = re.compile(rb"\bTVM(?:Backend|Func|APIGetLastError)\w*")
+_TVM_SYMBOL_TEXT_RE = re.compile(r"\bTVM(?:Backend|Func|APIGetLastError)\w*")
+_ROCM_HOSTCALL_BYTES = b"hidden_hostcall_buffer"
+_PTR_SOURCE_RE = re.compile(r"^(input_ptr|output_ptr):(\d+)$")
+
+# ---------------------------------------------------------------------------
+# Linux Seccomp-BPF & Child Environment Allowlist Constants
+# ---------------------------------------------------------------------------
+
+PR_SET_SECCOMP = 22
+PR_SET_NO_NEW_PRIVS = 38
+SECCOMP_MODE_FILTER = 2
+
+AUDIT_ARCH_X86_64 = 0xC000003E
+AUDIT_ARCH_AARCH64 = 0xC00000B7
+
+BPF_LD_W_ABS = 0x20
+BPF_JMP_JEQ_K = 0x15
+BPF_JMP_JGE_K = 0x35
+BPF_JMP_JSET_K = 0x45
+BPF_RET_K = 0x06
+
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_ERRNO = 0x00050000
+SECCOMP_RET_EPERM = SECCOMP_RET_ERRNO | int(errno.EPERM)
+SECCOMP_RET_ENOSYS = SECCOMP_RET_ERRNO | int(errno.ENOSYS)
+X32_SYSCALL_BIT = 0x40000000
+CLONE_THREAD = 0x00010000
+
+_SECCOMP_DATA_NR_OFFSET = 0
+_SECCOMP_DATA_ARCH_OFFSET = 4
+_SECCOMP_DATA_ARGS0_LO_OFFSET = 16
+
+SYSCALL_TABLE_X86_64: dict[str, int] = {
+    "socket": 41,
+    "clone": 56,
+    "fork": 57,
+    "vfork": 58,
+    "execve": 59,
+    "setsid": 112,
+    "execveat": 322,
+    "io_uring_setup": 425,
+    "io_uring_enter": 426,
+    "clone3": 435,
+}
+
+SYSCALL_TABLE_AARCH64: dict[str, int] = {
+    "setsid": 157,
+    "socket": 198,
+    "clone": 220,
+    "execve": 221,
+    "execveat": 281,
+    "io_uring_setup": 425,
+    "io_uring_enter": 426,
+    "clone3": 435,
+}
+
+CHILD_ENV_ALLOWLIST_EXACT: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "HSA_OVERRIDE_GFX_VERSION",
+        "LANG",
+        "LC_ALL",
+        "PYTHONNOUSERSITE",
+        "PYTHONUNBUFFERED",
+        "XDG_CACHE_HOME",
+    }
+)
+
+CHILD_ENV_ALLOWLIST_PREFIXES: tuple[str, ...] = (
+    "GPUSTACK_KERNEL_",
+    "GPUSTACK_FORGE_",
+    "TORCH_",
+    "TORCHINDUCTOR_",
+    "TRITON_",
+    "NCCL_",
+    "PYTORCH_",
+)
+
+_CHILD_ENV_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
+    "REPORT",
+    "VERIFIED",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "KEY",
+    "CREDENTIAL",
+    "AUTH",
+)
+
+MIN_MULTI_BUFFER_SETS = 2
+MIN_GRAPH_REPLAY_ROUNDS = 2
 
 CandidateExecutor = Callable[
     [dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], Path],
@@ -185,7 +432,59 @@ def _sha256_file(path: Path) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
-def _verify_regular_file(root: Path, rel_path: str) -> Path:
+def _has_elf_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == ELF_MAGIC
+    except OSError:
+        return True
+
+
+def _resolve_enable_device_aot(override: bool | None = None) -> bool:
+    if override is not None:
+        return bool(override)
+    return is_device_aot_enabled()
+
+
+def _resolve_max_workspace_bytes(override: int | None = None) -> int:
+    if override is not None:
+        if isinstance(override, bool) or not isinstance(override, int) or override < 0:
+            raise ValueError(
+                f"max_workspace_bytes must be a non-negative integer, got {override!r}"
+            )
+        return override
+    return get_max_kernel_workspace_bytes()
+
+
+def _resolve_output_size_limit_bytes(override: int | None = None) -> int:
+    if override is not None:
+        if isinstance(override, bool) or not isinstance(override, int) or override <= 0:
+            raise ValueError(
+                f"output_size_limit_bytes must be a positive integer, got {override!r}"
+            )
+        return override
+    raw = os.environ.get(ENV_FORGE_OUTPUT_SIZE_LIMIT_BYTES, "").strip()
+    if not raw:
+        return DEFAULT_OUTPUT_SIZE_LIMIT_BYTES
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{ENV_FORGE_OUTPUT_SIZE_LIMIT_BYTES} must be a positive integer, got {raw!r}"
+        ) from exc
+    if parsed <= 0:
+        raise ValueError(
+            f"{ENV_FORGE_OUTPUT_SIZE_LIMIT_BYTES} must be positive, got {parsed}"
+        )
+    return parsed
+
+
+def _verify_regular_file(
+    root: Path,
+    rel_path: str,
+    *,
+    max_bytes: int | None = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+) -> Path:
     """Validate that rel_path points to a single-link regular file strictly inside root."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError("File path must be a non-empty relative string")
@@ -214,20 +513,1377 @@ def _verify_regular_file(root: Path, rel_path: str) -> Path:
         raise ValueError(
             f"Hard-linked files are forbidden in forge output: {rel_path!r}"
         )
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise ValueError(
+            f"File {rel_path!r} ({st.st_size} B) exceeds per-file limit of {max_bytes} B"
+        )
     return resolved
 
 
-def _verify_checksum(path: Path, expected: str | None) -> None:
-    if not expected:
-        return
-    norm = expected.strip().lower()
+def _normalize_sha256_digest(raw: str, label: str) -> str:
+    norm = raw.strip().lower()
     if not norm.startswith("sha256:"):
         norm = f"sha256:{norm}"
-    actual = _sha256_file(path)
-    if actual != norm:
+    if _SHA256_RE.match(norm) is None:
+        raise ValueError(f"Invalid SHA-256 digest for {label}: {raw!r}")
+    return norm
+
+
+def _verify_checksum(
+    path: Path,
+    expected: str | None,
+    *,
+    manifest_checksums: Mapping[str, Any] | None = None,
+    rel_path: str | None = None,
+    require_digest: bool = False,
+) -> None:
+    norm_explicit: str | None = None
+    if expected:
+        norm_explicit = _normalize_sha256_digest(str(expected), path.name)
+
+    norm_map: str | None = None
+    if manifest_checksums and rel_path:
+        raw_map = manifest_checksums.get(rel_path)
+        if raw_map is not None:
+            if not isinstance(raw_map, str) or not raw_map.strip():
+                raise ValueError(f"Invalid checksum entry for {rel_path!r}")
+            norm_map = _normalize_sha256_digest(raw_map, rel_path)
+        elif require_digest:
+            raise ValueError(f"Missing top-level checksum entry for {rel_path!r}")
+
+    if norm_explicit and norm_map and norm_explicit != norm_map:
         raise ValueError(
-            f"Checksum mismatch for {path.name}: expected {norm}, got {actual}"
+            f"Checksum mismatch for {path.name}: entry digest {norm_explicit} disagrees with manifest checksums {norm_map}"
         )
+
+    target = norm_explicit or norm_map
+    if not target:
+        if require_digest:
+            raise ValueError(f"Missing required SHA-256 digest for {path.name}")
+        return
+    actual = _sha256_file(path)
+    if actual != target:
+        raise ValueError(
+            f"Checksum mismatch for {path.name}: expected {target}, got {actual}"
+        )
+
+
+def _verify_output_tree(
+    root: Path,
+    manifest: Mapping[str, Any],
+    *,
+    is_v2: bool,
+    max_file_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+    output_size_limit_bytes: int = DEFAULT_OUTPUT_SIZE_LIMIT_BYTES,
+) -> int:
+    """Walk the entire output tree fail-closed, enforcing checksums, file hygiene, and size caps."""
+    raw_checksums = manifest.get("checksums")
+    checksums: dict[str, str] = {}
+    if raw_checksums is not None:
+        if not isinstance(raw_checksums, dict):
+            raise ValueError("dispatch-manifest.json checksums must be an object")
+        for rel_k, raw_v in raw_checksums.items():
+            if not isinstance(rel_k, str) or not rel_k.strip():
+                raise ValueError("checksums contains empty path key")
+            rel_norm = rel_k.strip()
+            p = Path(rel_norm)
+            if p.is_absolute() or ".." in p.parts:
+                raise ValueError(f"checksums path escapes output root: {rel_norm!r}")
+            if not isinstance(raw_v, str) or not raw_v.strip():
+                raise ValueError(f"checksums[{rel_norm!r}] must be a sha256 string")
+            checksums[rel_norm] = _normalize_sha256_digest(raw_v, rel_norm)
+
+    if is_v2 and not checksums:
+        raise ValueError(
+            "gpustack-forge-dispatch/v2 manifests require non-empty top-level checksums"
+        )
+
+    enforce_checksums = is_v2 or bool(checksums)
+    root_resolved = root.resolve()
+    total_bytes = 0
+    seen_files: set[str] = set()
+
+    def _walk(cur_dir: Path, rel_prefix: str, depth: int) -> None:
+        nonlocal total_bytes
+        if depth > MAX_OUTPUT_TREE_DEPTH:
+            raise ValueError(
+                f"Output tree exceeds maximum directory depth {MAX_OUTPUT_TREE_DEPTH} at {rel_prefix!r}"
+            )
+        with os.scandir(cur_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for dirent in entries:
+            rel = f"{rel_prefix}/{dirent.name}" if rel_prefix else dirent.name
+            st = os.lstat(dirent.path)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlinks are forbidden in forge output: {rel!r}")
+            if stat.S_ISDIR(st.st_mode):
+                _walk(Path(dirent.path), rel, depth + 1)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(
+                    f"Non-regular file is forbidden in forge output: {rel!r}"
+                )
+            if st.st_nlink != 1:
+                raise ValueError(
+                    f"Hard-linked files are forbidden in forge output: {rel!r}"
+                )
+            if st.st_size > max_file_bytes:
+                raise ValueError(
+                    f"File {rel!r} ({st.st_size} B) exceeds per-file limit of {max_file_bytes} B"
+                )
+            total_bytes += st.st_size
+            if total_bytes > output_size_limit_bytes:
+                raise ValueError(
+                    f"Forge output tree total size {total_bytes} B exceeds output size limit {output_size_limit_bytes} B"
+                )
+            if rel == "dispatch-manifest.json":
+                continue
+            fpath = Path(dirent.path)
+            if rel.lower().endswith(".py") and _has_elf_magic(fpath):
+                raise ValueError(
+                    f"Python source file {rel!r} contains forbidden ELF binary magic"
+                )
+            seen_files.add(rel)
+            if enforce_checksums:
+                expected = checksums.get(rel)
+                if expected is None:
+                    if rel == "usage-summary.json":
+                        continue
+                    raise ValueError(
+                        f"Unlisted file in forge output not present in checksums: {rel!r}"
+                    )
+                actual = _sha256_file(fpath)
+                if actual != expected:
+                    raise ValueError(
+                        f"Checksum mismatch for {rel!r}: expected {expected}, got {actual}"
+                    )
+
+    _walk(root_resolved, "", 0)
+
+    if enforce_checksums:
+        missing = sorted(set(checksums.keys()) - seen_files)
+        if missing:
+            raise ValueError(
+                f"Missing checksummed file(s) in forge output: {', '.join(missing)}"
+            )
+    return total_bytes
+
+
+# ---------------------------------------------------------------------------
+# Independent Pure-Python Device ELF64 Static Audit
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DeviceElf64Header:
+    """Parsed ELF64 little-endian header fields for GPU device binaries."""
+
+    ei_class: int
+    ei_data: int
+    ei_osabi: int
+    ei_abiversion: int
+    e_type: int
+    e_machine: int
+    e_flags: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class DeviceAuditFinding:
+    """Single device binary static audit finding."""
+
+    severity: Literal["error", "warning"]
+    code: str
+    message: str
+    location: str = ""
+
+
+@dataclass(frozen=True)
+class CudaKparamInfo:
+    """Parsed CUDA ``EIATTR_KPARAM_INFO`` parameter slot."""
+
+    ordinal: int
+    offset: int
+    size: int
+    index: int = 0
+
+
+@dataclass(frozen=True)
+class CudaKernelMetadata:
+    """Parsed per-kernel CUDA ELF metadata from ``cuobjdump -elf``."""
+
+    name: str
+    params: tuple[CudaKparamInfo, ...]
+    cbank_param_size: int | None = None
+    reg_count: int | None = None
+    frame_size: int | None = None
+
+
+@dataclass(frozen=True)
+class CudaCubinMetadata:
+    """Parsed CUDA ``.cubin`` metadata from ``cuobjdump -elf``."""
+
+    elf_type: str | None
+    sm_arch: str | None
+    toolkit_version: str | None
+    is_relocatable: bool
+    has_cdp_externs: bool
+    cdp_symbols: tuple[str, ...]
+    kernels: dict[str, CudaKernelMetadata]
+
+
+@dataclass(frozen=True)
+class RocmKernelArg:
+    """One argument entry under ``amdhsa.kernels[].args`` in ``NT_AMDGPU_METADATA``."""
+
+    offset: int
+    size: int
+    value_kind: str
+    address_space: str | None = None
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class RocmKernelMetadata:
+    """Parsed AMDHSA kernel metadata from ``llvm-readobj --notes``."""
+
+    name: str
+    symbol: str
+    args: tuple[RocmKernelArg, ...]
+    kernarg_segment_size: int
+    kernarg_segment_align: int
+    group_segment_fixed_size: int = 0
+    private_segment_fixed_size: int = 0
+    vgpr_count: int | None = None
+    sgpr_count: int | None = None
+
+
+@dataclass(frozen=True)
+class RocmHsacoMetadata:
+    """Parsed ROCm ``.hsaco`` ``NT_AMDGPU_METADATA`` note."""
+
+    target: str | None
+    amdhsa_version: tuple[int, int] | None
+    kernels: dict[str, RocmKernelMetadata]
+
+
+def parse_device_elf64_header(
+    data: bytes,
+    *,
+    location: str = "<device-binary>",
+    max_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+) -> tuple[DeviceElf64Header | None, list[DeviceAuditFinding]]:
+    """Parse and validate an ELF64 little-endian device binary header using stdlib ``struct``."""
+    size = len(data)
+    if size > max_bytes:
+        return None, [
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_BINARY_SIZE_EXCEEDED",
+                message=f"Device binary size {size} bytes exceeds cap of {max_bytes} bytes",
+                location=location,
+            )
+        ]
+    if data.startswith(CLANG_OFFLOAD_BUNDLE_MAGIC):
+        return None, [
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_CLANG_OFFLOAD_BUNDLE",
+                message="Unbundled device binary required; __CLANG_OFFLOAD_BUNDLE__ wrapper is forbidden",
+                location=location,
+            )
+        ]
+    if size < 64:
+        return None, [
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_INVALID_ELF",
+                message=f"Device binary too small ({size} bytes < 64-byte ELF64 header)",
+                location=location,
+            )
+        ]
+    if data[:4] != ELF_MAGIC:
+        return None, [
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_INVALID_ELF",
+                message="Device binary does not start with ELF magic (\\x7fELF)",
+                location=location,
+            )
+        ]
+
+    ei_class = data[4]
+    ei_data = data[5]
+    ei_osabi = data[7]
+    ei_abiversion = data[8]
+    if ei_class != ELFCLASS64 or ei_data != ELFDATA2LSB:
+        return None, [
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_INVALID_ELF",
+                message=(
+                    f"Device binary must be ELF64 little-endian "
+                    f"(class={ELFCLASS64}, data={ELFDATA2LSB}), got class={ei_class}, data={ei_data}"
+                ),
+                location=location,
+            )
+        ]
+    e_type, e_machine, _e_ver, _e_entry, _e_phoff, _e_shoff, e_flags = (
+        struct.unpack_from("<HHIQQQI", data, 16)
+    )
+    return (
+        DeviceElf64Header(
+            ei_class=ei_class,
+            ei_data=ei_data,
+            ei_osabi=ei_osabi,
+            ei_abiversion=ei_abiversion,
+            e_type=e_type,
+            e_machine=e_machine,
+            e_flags=e_flags,
+            size_bytes=size,
+        ),
+        [],
+    )
+
+
+def parse_cuobjdump_elf(output: str) -> CudaCubinMetadata:
+    """Parse ``cuobjdump -elf`` output for ``EIATTR_KPARAM_INFO`` and ``-rdc``/CDP checks."""
+    elf_type: str | None = None
+    sm_arch: str | None = None
+    toolkit_version: str | None = None
+    is_relocatable = False
+    cdp_found: set[str] = set()
+
+    reg_counts: dict[str, int] = {}
+    frame_sizes: dict[str, int] = {}
+    kernel_params: dict[str, list[CudaKparamInfo]] = {}
+    kernel_cbank: dict[str, int] = {}
+
+    current_kernel: str | None = None
+    last_attr: str | None = None
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        hdr_match = _CUDA_ELF_HEADER_RE.search(line)
+        if hdr_match:
+            elf_type = hdr_match.group(1)
+            sm_arch = f"sm_{hdr_match.group(2)}"
+            toolkit_version = hdr_match.group(3)
+            if elf_type == "ET_REL":
+                is_relocatable = True
+            continue
+
+        for sym in _CUDA_CDP_SYMBOLS:
+            if sym in line:
+                cdp_found.add(sym)
+
+        if "EIATTR_EXTERNS" in line:
+            is_relocatable = True
+
+        sec_match = _CUDA_NV_INFO_KERNEL_RE.match(line)
+        if sec_match:
+            current_kernel = sec_match.group(1)
+            kernel_params.setdefault(current_kernel, [])
+            last_attr = None
+            continue
+
+        if line.startswith("."):
+            current_kernel = None
+            last_attr = None
+            continue
+
+        if line.startswith("Attribute:"):
+            last_attr = line.split(":", 1)[1].strip()
+            continue
+
+        if current_kernel is None:
+            reg_m = _CUDA_REGCOUNT_RE.search(line)
+            if reg_m:
+                reg_counts[reg_m.group(1)] = int(reg_m.group(2), 0)
+            elif frame_m := _CUDA_FRAME_SIZE_RE.search(line):
+                frame_sizes[frame_m.group(1)] = int(frame_m.group(2), 0)
+            continue
+
+        if last_attr == "EIATTR_CBANK_PARAM_SIZE" and (
+            val_m := _CUDA_HEX_OR_INT_RE.search(line)
+        ):
+            kernel_cbank[current_kernel] = int(val_m.group(1), 0)
+            last_attr = None
+        elif last_attr == "EIATTR_KPARAM_INFO" and (
+            kp_m := _CUDA_KPARAM_RE.search(line)
+        ):
+            kernel_params[current_kernel].append(
+                CudaKparamInfo(
+                    index=int(kp_m.group(1), 0),
+                    ordinal=int(kp_m.group(2), 0),
+                    offset=int(kp_m.group(3), 0),
+                    size=int(kp_m.group(4), 0),
+                )
+            )
+            last_attr = None
+
+    kernels: dict[str, CudaKernelMetadata] = {}
+    for kname, params in kernel_params.items():
+        kernels[kname] = CudaKernelMetadata(
+            name=kname,
+            params=tuple(sorted(params, key=lambda p: (p.offset, p.ordinal))),
+            cbank_param_size=kernel_cbank.get(kname),
+            reg_count=reg_counts.get(kname),
+            frame_size=frame_sizes.get(kname),
+        )
+
+    sorted_cdp = tuple(sorted(cdp_found))
+    return CudaCubinMetadata(
+        elf_type=elf_type,
+        sm_arch=sm_arch,
+        toolkit_version=toolkit_version,
+        is_relocatable=is_relocatable,
+        has_cdp_externs=bool(sorted_cdp),
+        cdp_symbols=sorted_cdp,
+        kernels=kernels,
+    )
+
+
+def crosscheck_cuda_kernel_params(
+    bucket: LaunchBucket, cubin_meta: CudaCubinMetadata
+) -> list[str]:
+    """Byte-for-byte cross-check of ``bucket.kernel_params`` against CUDA ``EIATTR_KPARAM_INFO``."""
+    errors: list[str] = []
+    if cubin_meta.is_relocatable:
+        errors.append(
+            "CUDA_RDC_FORBIDDEN: Relocatable device code (-rdc / ET_REL) is forbidden"
+        )
+    if cubin_meta.has_cdp_externs:
+        errors.append(
+            f"CUDA_CDP_FORBIDDEN: Dynamic parallelism / device externs detected: {', '.join(cubin_meta.cdp_symbols)}"
+        )
+
+    kmeta = cubin_meta.kernels.get(bucket.kernel_symbol)
+    if kmeta is None:
+        errors.append(
+            f"CUDA_KERNEL_NOT_FOUND: Kernel {bucket.kernel_symbol!r} absent from cuobjdump output"
+        )
+        return errors
+
+    expected = sorted(bucket.kernel_params, key=lambda p: p.offset)
+    actual = list(kmeta.params)
+    if len(expected) != len(actual):
+        errors.append(
+            f"CUDA_KPARAM_COUNT_MISMATCH: launch-table declares {len(expected)} params, "
+            f"cubin EIATTR_KPARAM_INFO declares {len(actual)}"
+        )
+        return errors
+
+    for idx, (exp, act) in enumerate(zip(expected, actual, strict=True)):
+        if exp.offset != act.offset or exp.size != act.size:
+            errors.append(
+                f"CUDA_KPARAM_MISMATCH: slot {idx} ({exp.source}) launch-table="
+                f"(offset={exp.offset}, size={exp.size}) vs cubin="
+                f"(ordinal={act.ordinal}, offset={act.offset}, size={act.size})"
+            )
+
+    if kmeta.cbank_param_size is not None and expected:
+        end_byte = expected[-1].offset + expected[-1].size
+        if end_byte > kmeta.cbank_param_size:
+            errors.append(
+                f"CUDA_CBANK_SIZE_EXCEEDED: launch-table span {end_byte} exceeds "
+                f"EIATTR_CBANK_PARAM_SIZE {kmeta.cbank_param_size}"
+            )
+    return errors
+
+
+def _extract_amdhsa_yaml_lines(output: str) -> list[str]:
+    lines = output.splitlines()
+    start_idx = next((i for i, ln in enumerate(lines) if "amdhsa.kernels:" in ln), None)
+    if start_idx is None:
+        return []
+    result: list[str] = []
+    for line in lines[start_idx:]:
+        if line.strip() == "...":
+            break
+        result.append(line)
+    return result
+
+
+def parse_llvm_readobj_notes(output: str) -> RocmHsacoMetadata:
+    """Parse ``llvm-readobj --notes`` ``NT_AMDGPU_METADATA`` without external YAML libraries."""
+    yaml_lines = _extract_amdhsa_yaml_lines(output)
+    target: str | None = None
+    version_nums: list[int] = []
+    section = ""
+    in_args = False
+    raw_kernels: list[dict[str, Any]] = []
+    current_kernel: dict[str, Any] | None = None
+    current_arg: dict[str, Any] | None = None
+
+    for raw_line in yaml_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            in_args = False
+            if stripped.startswith("amdhsa.kernels:"):
+                section = "kernels"
+            elif stripped.startswith("amdhsa.target:"):
+                section = ""
+                target = stripped.split(":", 1)[1].strip().strip("'\"")
+            elif stripped.startswith("amdhsa.version:"):
+                section = "version"
+            continue
+
+        if section == "version" and stripped.startswith("-"):
+            val_str = stripped[1:].strip()
+            if val_str.isdigit():
+                version_nums.append(int(val_str))
+            continue
+
+        if section != "kernels":
+            continue
+
+        if indent == 2 and stripped.startswith("- "):
+            in_args = False
+            current_arg = None
+            current_kernel = {"args": []}
+            raw_kernels.append(current_kernel)
+            rest = stripped[2:].strip()
+            if rest.startswith(".args:"):
+                in_args = True
+            elif ":" in rest:
+                k, v = rest.split(":", 1)
+                current_kernel[k.strip()] = v.strip().strip("'\"")
+            continue
+
+        if current_kernel is None:
+            continue
+
+        if indent == 4 and stripped.startswith("."):
+            in_args = False
+            current_arg = None
+            k, v = stripped.split(":", 1)
+            k = k.strip()
+            if k == ".args":
+                in_args = True
+            else:
+                current_kernel[k] = v.strip().strip("'\"")
+            continue
+
+        if in_args:
+            if stripped.startswith("- "):
+                current_arg = {}
+                current_kernel["args"].append(current_arg)
+                rest = stripped[2:].strip()
+                if ":" in rest:
+                    k, v = rest.split(":", 1)
+                    current_arg[k.strip()] = v.strip().strip("'\"")
+            elif current_arg is not None and ":" in stripped:
+                k, v = stripped.split(":", 1)
+                current_arg[k.strip()] = v.strip().strip("'\"")
+
+    kernels: dict[str, RocmKernelMetadata] = {}
+    for rk in raw_kernels:
+        kname = str(rk.get(".name", ""))
+        args = tuple(
+            sorted(
+                (
+                    RocmKernelArg(
+                        offset=int(ra.get(".offset", 0)),
+                        size=int(ra.get(".size", 0)),
+                        value_kind=str(ra.get(".value_kind", "")),
+                        address_space=ra.get(".address_space"),
+                        name=ra.get(".name"),
+                    )
+                    for ra in rk.get("args", [])
+                ),
+                key=lambda a: a.offset,
+            )
+        )
+        kmeta = RocmKernelMetadata(
+            name=kname,
+            symbol=str(rk.get(".symbol", "")),
+            args=args,
+            kernarg_segment_size=int(rk.get(".kernarg_segment_size", 0)),
+            kernarg_segment_align=int(rk.get(".kernarg_segment_align", 8)),
+            group_segment_fixed_size=int(rk.get(".group_segment_fixed_size", 0)),
+            private_segment_fixed_size=int(rk.get(".private_segment_fixed_size", 0)),
+            vgpr_count=int(rk[".vgpr_count"]) if ".vgpr_count" in rk else None,
+            sgpr_count=int(rk[".sgpr_count"]) if ".sgpr_count" in rk else None,
+        )
+        if kname:
+            kernels[kname] = kmeta
+
+    amdhsa_ver = (version_nums[0], version_nums[1]) if len(version_nums) >= 2 else None
+    return RocmHsacoMetadata(target=target, amdhsa_version=amdhsa_ver, kernels=kernels)
+
+
+def crosscheck_rocm_kernel_params(
+    bucket: LaunchBucket, hsaco_meta: RocmHsacoMetadata
+) -> list[str]:
+    """Byte-for-byte cross-check of ``bucket.kernel_params`` against ROCm ``NT_AMDGPU_METADATA``."""
+    errors: list[str] = []
+    kmeta = hsaco_meta.kernels.get(bucket.kernel_symbol) or next(
+        (c for c in hsaco_meta.kernels.values() if c.symbol == bucket.kernel_symbol),
+        None,
+    )
+    if kmeta is None:
+        errors.append(
+            f"ROCM_KERNEL_NOT_FOUND: Kernel {bucket.kernel_symbol!r} absent from AMDGPU metadata"
+        )
+        return errors
+
+    for arg in kmeta.args:
+        if arg.value_kind == "hidden_hostcall_buffer":
+            errors.append(
+                f"ROCM_HOSTCALL_FORBIDDEN: Kernel {kmeta.name!r} requests "
+                "hidden_hostcall_buffer (device-to-host RPC is forbidden)"
+            )
+
+    explicit_args = [a for a in kmeta.args if not a.value_kind.startswith("hidden_")]
+    expected = sorted(bucket.kernel_params, key=lambda p: p.offset)
+    if len(expected) != len(explicit_args):
+        errors.append(
+            f"ROCM_KPARAM_COUNT_MISMATCH: launch-table declares {len(expected)} params, "
+            f"hsaco NT_AMDGPU_METADATA declares {len(explicit_args)} explicit args"
+        )
+        return errors
+
+    for idx, (exp, act) in enumerate(zip(expected, explicit_args, strict=True)):
+        if exp.offset != act.offset or exp.size != act.size:
+            errors.append(
+                f"ROCM_KPARAM_MISMATCH: slot {idx} ({exp.source}) launch-table="
+                f"(offset={exp.offset}, size={exp.size}) vs hsaco="
+                f"(offset={act.offset}, size={act.size}, kind={act.value_kind})"
+            )
+        is_ptr = _PTR_SOURCE_RE.match(exp.source) is not None or exp.source in (
+            "workspace_ptr",
+            "triton_global_scratch",
+            "triton_profile_scratch",
+        )
+        if not is_ptr and act.value_kind != "by_value":
+            errors.append(
+                f"ROCM_KPARAM_KIND_MISMATCH: non-pointer slot {idx} ({exp.source}) "
+                f"has hsaco value_kind={act.value_kind!r}"
+            )
+
+    if expected and kmeta.kernarg_segment_size > 0:
+        end_byte = expected[-1].offset + expected[-1].size
+        if end_byte > kmeta.kernarg_segment_size:
+            errors.append(
+                f"ROCM_KERNARG_SIZE_EXCEEDED: launch-table span {end_byte} exceeds "
+                f"kernarg_segment_size {kmeta.kernarg_segment_size}"
+            )
+    return errors
+
+
+def _read_device_binary_bytes(
+    binary_path: Path | None,
+    binary_bytes: bytes | None,
+    *,
+    max_binary_bytes: int,
+) -> tuple[bytes | None, str, list[DeviceAuditFinding]]:
+    loc = str(binary_path) if binary_path is not None else "<device-binary>"
+    if binary_bytes is not None:
+        return binary_bytes, loc, []
+    if binary_path is None or not binary_path.is_file():
+        return (
+            None,
+            loc,
+            [
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_BINARY_NOT_FOUND",
+                    message=f"Device binary not found: {loc}",
+                    location=loc,
+                )
+            ],
+        )
+    file_size = binary_path.stat().st_size
+    if file_size > max_binary_bytes:
+        return (
+            None,
+            loc,
+            [
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_BINARY_SIZE_EXCEEDED",
+                    message=f"Device binary size {file_size} bytes exceeds cap of {max_binary_bytes} bytes",
+                    location=loc,
+                )
+            ],
+        )
+    return binary_path.read_bytes(), loc, []
+
+
+def _extract_cuda_sm_from_e_flags(
+    e_flags: int, abi_version: int, osabi: int = 0
+) -> int:
+    if (
+        osabi == 65
+        or abi_version >= 8
+        or ((e_flags & 0xFF00) != 0 and (e_flags & 0xFF) < 0x20)
+    ):
+        return (e_flags >> 8) & 0xFF
+    return e_flags & 0xFF
+
+
+def _check_launch_table_fp8_legality(
+    backend: Literal["cuda", "rocm"],
+    arch: str | None,
+    launch_table: LaunchTable,
+    location: str,
+) -> list[DeviceAuditFinding]:
+    findings: list[DeviceAuditFinding] = []
+    norm_arch = (arch or launch_table.architecture).lower()
+    illegal = (
+        _CUDA_ILLEGAL_FP8_DTYPES
+        if backend == "cuda"
+        else _ROCM_ARCH_ILLEGAL_FP8_DTYPES.get(norm_arch, frozenset())
+    )
+    if not illegal:
+        return findings
+
+    dtypes: list[tuple[str, str]] = [
+        (f"input:{t.name}", t.dtype) for t in launch_table.abi_binding.inputs
+    ] + [(f"output:{t.name}", t.dtype) for t in launch_table.abi_binding.outputs]
+    for pred in launch_table.specialization_predicates:
+        if pred.kind == "dtype_exact" and isinstance(pred.value, str):
+            dtypes.append((f"predicate:{pred.target}", pred.value))
+
+    for label, dtype in dtypes:
+        if dtype.lower() in illegal:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_FP8_FORMAT_ARCH_MISMATCH",
+                    message=(
+                        f"Illegal FP8 dtype {dtype!r} on {backend} target {norm_arch!r} "
+                        f"(declared in launch-table {label})"
+                    ),
+                    location=location,
+                )
+            )
+    return findings
+
+
+def _map_crosscheck_code(err_msg: str) -> str:
+    prefix = err_msg.split(":", 1)[0].strip()
+    mapping = {
+        "CUDA_RDC_FORBIDDEN": "VERIFIER_CUDA_RDC_FORBIDDEN",
+        "CUDA_CDP_FORBIDDEN": "VERIFIER_CUDA_CDP_FORBIDDEN",
+        "CUDA_KERNEL_NOT_FOUND": "VERIFIER_KERNEL_NOT_FOUND",
+        "CUDA_KPARAM_COUNT_MISMATCH": "VERIFIER_KPARAM_MISMATCH",
+        "CUDA_KPARAM_MISMATCH": "VERIFIER_KPARAM_MISMATCH",
+        "CUDA_CBANK_SIZE_EXCEEDED": "VERIFIER_CBANK_SIZE_EXCEEDED",
+        "ROCM_KERNEL_NOT_FOUND": "VERIFIER_KERNEL_NOT_FOUND",
+        "ROCM_HOSTCALL_FORBIDDEN": "VERIFIER_ROCM_HOSTCALL_FORBIDDEN",
+        "ROCM_KPARAM_COUNT_MISMATCH": "VERIFIER_KPARAM_MISMATCH",
+        "ROCM_KPARAM_MISMATCH": "VERIFIER_KPARAM_MISMATCH",
+        "ROCM_KPARAM_KIND_MISMATCH": "VERIFIER_KPARAM_MISMATCH",
+        "ROCM_KERNARG_SIZE_EXCEEDED": "VERIFIER_KERNARG_SIZE_EXCEEDED",
+    }
+    return mapping.get(prefix, "VERIFIER_KPARAM_MISMATCH")
+
+
+def _invoke_device_elf_tool(
+    tool_candidates: tuple[str, ...], args: list[str]
+) -> tuple[str | None, str | None, bool]:
+    """Run an external device ELF inspector tool if installed.
+
+    Returns ``(stdout, error_msg, tool_found)``.
+    """
+    for candidate in tool_candidates:
+        resolved = (
+            shutil.which(candidate) if not candidate.startswith("/") else candidate
+        )
+        if not resolved or not Path(resolved).is_file():
+            continue
+        try:
+            proc = subprocess.run(
+                [resolved, *args],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"Failed to run {resolved}: {exc}", True
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout, None, True
+        return None, f"{resolved} exited with status {proc.returncode}", True
+    return None, f"None of {', '.join(tool_candidates)} available", False
+
+
+def audit_cuda_cubin_binary(
+    binary_path: Path | None = None,
+    *,
+    binary_bytes: bytes | None = None,
+    expected_arch: str | None = None,
+    launch_table: LaunchTable | None = None,
+    cuobjdump_output: str | None = None,
+    invoke_tool: bool = True,
+    require_tool: bool = False,
+    max_binary_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+) -> list[DeviceAuditFinding]:
+    """Audit a pure-device CUDA ``.cubin`` binary before loading into any GPU context."""
+    raw, loc, read_findings = _read_device_binary_bytes(
+        binary_path, binary_bytes, max_binary_bytes=max_binary_bytes
+    )
+    if raw is None:
+        return read_findings
+
+    header, findings = parse_device_elf64_header(
+        raw, location=loc, max_bytes=max_binary_bytes
+    )
+    if header is None:
+        return findings
+
+    if header.e_machine != EM_CUDA:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_ELF_MACHINE_MISMATCH",
+                message=f"Expected EM_CUDA ({EM_CUDA}), got e_machine={header.e_machine}",
+                location=loc,
+            )
+        )
+
+    if header.e_type == ET_REL:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_CUDA_RDC_FORBIDDEN",
+                message="Relocatable CUDA device object (ET_REL / -rdc) is forbidden; expected ET_EXEC",
+                location=loc,
+            )
+        )
+    elif header.e_type != ET_EXEC:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_INVALID_ELF",
+                message=f"CUDA .cubin must have e_type=ET_EXEC ({ET_EXEC}), got {header.e_type}",
+                location=loc,
+            )
+        )
+
+    target_arch = expected_arch or (
+        launch_table.architecture if launch_table is not None else None
+    )
+    if target_arch is not None:
+        sm_match = _CUDA_ARCH_SM_RE.match(target_arch.strip())
+        if not sm_match:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_UNSUPPORTED_ARCH",
+                    message=f"Unsupported CUDA target architecture {target_arch!r}",
+                    location=loc,
+                )
+            )
+        else:
+            actual_sm_num = _extract_cuda_sm_from_e_flags(
+                header.e_flags, header.ei_abiversion, header.ei_osabi
+            )
+            if not arch_compatible("nvidia", f"sm_{actual_sm_num}", target_arch):
+                findings.append(
+                    DeviceAuditFinding(
+                        severity="error",
+                        code="VERIFIER_ARCH_MISMATCH",
+                        message=(
+                            f"CUDA .cubin ELF e_flags=0x{header.e_flags:x} targets sm_{actual_sm_num}, "
+                            f"incompatible with {target_arch!r}"
+                        ),
+                        location=loc,
+                    )
+                )
+
+    cdp_raw_hits = sorted(
+        {m.group(0).decode("ascii") for m in _CUDA_CDP_BYTES_RE.finditer(raw)}
+    )
+    if cdp_raw_hits:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_CUDA_CDP_FORBIDDEN",
+                message=f"Forbidden CUDA dynamic parallelism / device externs: {', '.join(cdp_raw_hits)}",
+                location=loc,
+            )
+        )
+
+    tvm_raw_hits = sorted(
+        {m.group(0).decode("ascii") for m in _TVM_SYMBOL_BYTES_RE.finditer(raw)}
+    )
+    if tvm_raw_hits:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_FORBIDDEN_TVM_SYMBOL",
+                message=f"Forbidden TVM symbols in .cubin: {', '.join(tvm_raw_hits)}",
+                location=loc,
+            )
+        )
+
+    effective_tool_out = cuobjdump_output
+    if effective_tool_out is None and invoke_tool and binary_path is not None:
+        effective_tool_out, tool_err, found = _invoke_device_elf_tool(
+            ("cuobjdump", "/usr/local/cuda/bin/cuobjdump"), ["-elf", str(binary_path)]
+        )
+        if effective_tool_out is None and (found or require_tool):
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_ELF_TOOL_FAILED",
+                    message=f"cuobjdump -elf inspection failed: {tool_err}",
+                    location=loc,
+                )
+            )
+
+    limits = CUDA_ARCH_LIMITS.get((target_arch or "").lower())
+
+    if effective_tool_out is not None:
+        cubin_meta = parse_cuobjdump_elf(effective_tool_out)
+        if cubin_meta.is_relocatable and header.e_type != ET_REL:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_CUDA_RDC_FORBIDDEN",
+                    message="cuobjdump reports relocatable device code (-rdc / ET_REL / EIATTR_EXTERNS)",
+                    location=loc,
+                )
+            )
+        cdp_text_hits = sorted(
+            set(cubin_meta.cdp_symbols)
+            | set(_CUDA_CDP_TEXT_RE.findall(effective_tool_out))
+        )
+        if cdp_text_hits and not cdp_raw_hits:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_CUDA_CDP_FORBIDDEN",
+                    message=f"Forbidden CUDA CDP externs in cuobjdump output: {', '.join(cdp_text_hits)}",
+                    location=loc,
+                )
+            )
+        tvm_text_hits = sorted(set(_TVM_SYMBOL_TEXT_RE.findall(effective_tool_out)))
+        if tvm_text_hits and not tvm_raw_hits:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_FORBIDDEN_TVM_SYMBOL",
+                    message=f"Forbidden TVM symbols in cuobjdump output: {', '.join(tvm_text_hits)}",
+                    location=loc,
+                )
+            )
+        if (
+            target_arch
+            and cubin_meta.sm_arch
+            and not arch_compatible("nvidia", cubin_meta.sm_arch, target_arch)
+        ):
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_ARCH_MISMATCH",
+                    message=f"cuobjdump reports {cubin_meta.sm_arch!r}, incompatible with {target_arch!r}",
+                    location=loc,
+                )
+            )
+
+        effective_limits = limits or CUDA_ARCH_LIMITS.get(
+            (cubin_meta.sm_arch or "").lower()
+        )
+        for kname, kmeta in cubin_meta.kernels.items():
+            if (
+                effective_limits is not None
+                and kmeta.reg_count is not None
+                and kmeta.reg_count > effective_limits["max_registers"]
+            ):
+                findings.append(
+                    DeviceAuditFinding(
+                        severity="error",
+                        code="VERIFIER_HARDWARE_LIMIT_EXCEEDED",
+                        message=(
+                            f"Kernel {kname!r} uses {kmeta.reg_count} registers > "
+                            f"{effective_limits['max_registers']} limit"
+                        ),
+                        location=kname,
+                    )
+                )
+
+        if launch_table is not None:
+            for bucket in launch_table.buckets:
+                for err_msg in crosscheck_cuda_kernel_params(bucket, cubin_meta):
+                    if err_msg.startswith(("CUDA_RDC_FORBIDDEN", "CUDA_CDP_FORBIDDEN")):
+                        continue
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code=_map_crosscheck_code(err_msg),
+                            message=err_msg,
+                            location=bucket.kernel_symbol,
+                        )
+                    )
+
+    if launch_table is not None:
+        if expected_arch and not arch_compatible(
+            "nvidia", launch_table.architecture, expected_arch
+        ):
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_ARCH_MISMATCH",
+                    message=(
+                        f"LaunchTable architecture {launch_table.architecture!r} "
+                        f"is incompatible with {expected_arch!r}"
+                    ),
+                    location=loc,
+                )
+            )
+        if limits is not None:
+            for bucket in launch_table.buckets:
+                if bucket.dynamic_smem_bytes > limits["max_smem_bytes"]:
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code="VERIFIER_HARDWARE_LIMIT_EXCEEDED",
+                            message=(
+                                f"Bucket {bucket.kernel_symbol!r} dynamicSmemBytes="
+                                f"{bucket.dynamic_smem_bytes} > {limits['max_smem_bytes']} limit"
+                            ),
+                            location=bucket.kernel_symbol,
+                        )
+                    )
+        findings.extend(
+            _check_launch_table_fp8_legality("cuda", target_arch, launch_table, loc)
+        )
+
+    return findings
+
+
+def audit_rocm_hsaco_binary(
+    binary_path: Path | None = None,
+    *,
+    binary_bytes: bytes | None = None,
+    expected_arch: str | None = None,
+    launch_table: LaunchTable | None = None,
+    readobj_notes_output: str | None = None,
+    isa_text: str | None = None,
+    invoke_tool: bool = True,
+    require_tool: bool = False,
+    max_binary_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+) -> list[DeviceAuditFinding]:
+    """Audit a pure-device ROCm ``.hsaco`` code object before loading into any GPU context."""
+    raw, loc, read_findings = _read_device_binary_bytes(
+        binary_path, binary_bytes, max_binary_bytes=max_binary_bytes
+    )
+    if raw is None:
+        return read_findings
+
+    header, findings = parse_device_elf64_header(
+        raw, location=loc, max_bytes=max_binary_bytes
+    )
+    if header is None:
+        return findings
+
+    if header.e_machine != EM_AMDGPU:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_ELF_MACHINE_MISMATCH",
+                message=f"Expected EM_AMDGPU ({EM_AMDGPU}), got e_machine={header.e_machine}",
+                location=loc,
+            )
+        )
+
+    if header.e_type == ET_REL:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_ROCM_RELOCATABLE_FORBIDDEN",
+                message="Relocatable AMDGPU object (ET_REL) is forbidden; expected linked code object ET_DYN",
+                location=loc,
+            )
+        )
+    elif header.e_type != ET_DYN:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_INVALID_ELF",
+                message=f"ROCm .hsaco must have e_type=ET_DYN ({ET_DYN}), got {header.e_type}",
+                location=loc,
+            )
+        )
+
+    target_arch = expected_arch or (
+        launch_table.architecture if launch_table is not None else None
+    )
+    actual_mach = header.e_flags & EF_AMDGPU_MACH_MASK
+    actual_arch = ROCM_MACH_TO_ARCH.get(actual_mach)
+    if target_arch is not None:
+        norm_target = target_arch.lower()
+        expected_mach = ROCM_EF_AMDGPU_MACH.get(norm_target)
+        if expected_mach is None:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_UNSUPPORTED_ARCH",
+                    message=f"Unsupported ROCm target architecture {target_arch!r}",
+                    location=loc,
+                )
+            )
+        elif actual_mach != expected_mach:
+            actual_desc = (
+                f"{actual_arch} (0x{actual_mach:02x})"
+                if actual_arch
+                else f"0x{actual_mach:02x}"
+            )
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_ARCH_MISMATCH",
+                    message=(
+                        f"ROCm .hsaco EF_AMDGPU_MACH={actual_desc} does not match "
+                        f"expected {norm_target} (0x{expected_mach:02x})"
+                    ),
+                    location=loc,
+                )
+            )
+
+    hostcall_reported = False
+    if _ROCM_HOSTCALL_BYTES in raw:
+        hostcall_reported = True
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_ROCM_HOSTCALL_FORBIDDEN",
+                message="ROCm .hsaco references hidden_hostcall_buffer (device-to-host RPC is forbidden)",
+                location=loc,
+            )
+        )
+
+    tvm_raw_hits = sorted(
+        {m.group(0).decode("ascii") for m in _TVM_SYMBOL_BYTES_RE.finditer(raw)}
+    )
+    if tvm_raw_hits:
+        findings.append(
+            DeviceAuditFinding(
+                severity="error",
+                code="VERIFIER_FORBIDDEN_TVM_SYMBOL",
+                message=f"Forbidden TVM symbols in .hsaco: {', '.join(tvm_raw_hits)}",
+                location=loc,
+            )
+        )
+
+    effective_notes = readobj_notes_output
+    if effective_notes is None and invoke_tool and binary_path is not None:
+        effective_notes, tool_err, found = _invoke_device_elf_tool(
+            ("llvm-readobj", "/opt/rocm/llvm/bin/llvm-readobj"),
+            ["--notes", str(binary_path)],
+        )
+        if effective_notes is None and (found or require_tool):
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_ELF_TOOL_FAILED",
+                    message=f"llvm-readobj --notes inspection failed: {tool_err}",
+                    location=loc,
+                )
+            )
+
+    norm_arch = (target_arch or actual_arch or "").lower()
+    limits = ROCM_ARCH_LIMITS.get(norm_arch)
+
+    if effective_notes is not None:
+        hsaco_meta = parse_llvm_readobj_notes(effective_notes)
+        tvm_text_hits = sorted(set(_TVM_SYMBOL_TEXT_RE.findall(effective_notes)))
+        if tvm_text_hits and not tvm_raw_hits:
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_FORBIDDEN_TVM_SYMBOL",
+                    message=f"Forbidden TVM symbols in llvm-readobj output: {', '.join(tvm_text_hits)}",
+                    location=loc,
+                )
+            )
+
+        if target_arch and hsaco_meta.target:
+            notes_arch_m = re.search(r"(gfx\w+)", hsaco_meta.target, re.IGNORECASE)
+            if notes_arch_m and notes_arch_m.group(1).lower() != target_arch.lower():
+                findings.append(
+                    DeviceAuditFinding(
+                        severity="error",
+                        code="VERIFIER_ARCH_MISMATCH",
+                        message=(
+                            f"AMDHSA metadata target {hsaco_meta.target!r} does not match "
+                            f"expected {target_arch!r}"
+                        ),
+                        location=loc,
+                    )
+                )
+
+        for kname, kmeta in hsaco_meta.kernels.items():
+            if any(arg.value_kind == "hidden_hostcall_buffer" for arg in kmeta.args):
+                hostcall_reported = True
+                findings.append(
+                    DeviceAuditFinding(
+                        severity="error",
+                        code="VERIFIER_ROCM_HOSTCALL_FORBIDDEN",
+                        message=(
+                            f"Kernel {kname!r} requests hidden_hostcall_buffer "
+                            "(device-to-host RPC is forbidden)"
+                        ),
+                        location=kname,
+                    )
+                )
+            if limits is not None:
+                if kmeta.group_segment_fixed_size > limits["max_lds_bytes"]:
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code="VERIFIER_HARDWARE_LIMIT_EXCEEDED",
+                            message=(
+                                f"Kernel {kname!r} LDS {kmeta.group_segment_fixed_size} B > "
+                                f"{limits['max_lds_bytes']} B limit for {norm_arch}"
+                            ),
+                            location=kname,
+                        )
+                    )
+                if (
+                    kmeta.vgpr_count is not None
+                    and kmeta.vgpr_count > limits["max_vgpr"]
+                ):
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code="VERIFIER_HARDWARE_LIMIT_EXCEEDED",
+                            message=(
+                                f"Kernel {kname!r} VGPR {kmeta.vgpr_count} > "
+                                f"{limits['max_vgpr']} limit for {norm_arch}"
+                            ),
+                            location=kname,
+                        )
+                    )
+                if (
+                    kmeta.sgpr_count is not None
+                    and kmeta.sgpr_count > limits["max_sgpr"]
+                ):
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code="VERIFIER_HARDWARE_LIMIT_EXCEEDED",
+                            message=(
+                                f"Kernel {kname!r} SGPR {kmeta.sgpr_count} > "
+                                f"{limits['max_sgpr']} limit for {norm_arch}"
+                            ),
+                            location=kname,
+                        )
+                    )
+
+        if launch_table is not None:
+            for bucket in launch_table.buckets:
+                for err_msg in crosscheck_rocm_kernel_params(bucket, hsaco_meta):
+                    if (
+                        err_msg.startswith("ROCM_HOSTCALL_FORBIDDEN")
+                        and hostcall_reported
+                    ):
+                        continue
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code=_map_crosscheck_code(err_msg),
+                            message=err_msg,
+                            location=bucket.kernel_symbol,
+                        )
+                    )
+
+    if isa_text and limits is not None:
+        for bad_tok in limits["illegal_fp8_tokens"]:
+            pattern = rf"(?<![A-Za-z0-9]){re.escape(bad_tok)}(?![A-Za-z0-9])"
+            if re.search(pattern, isa_text, re.IGNORECASE):
+                findings.append(
+                    DeviceAuditFinding(
+                        severity="error",
+                        code="VERIFIER_FP8_FORMAT_ARCH_MISMATCH",
+                        message=f"Illegal FP8 ISA token {bad_tok!r} for {norm_arch}",
+                        location=loc,
+                    )
+                )
+
+    if launch_table is not None:
+        if expected_arch and not arch_compatible(
+            "amd", launch_table.architecture, expected_arch
+        ):
+            findings.append(
+                DeviceAuditFinding(
+                    severity="error",
+                    code="VERIFIER_ARCH_MISMATCH",
+                    message=(
+                        f"LaunchTable architecture {launch_table.architecture!r} "
+                        f"does not match expected {expected_arch!r}"
+                    ),
+                    location=loc,
+                )
+            )
+        if limits is not None:
+            for bucket in launch_table.buckets:
+                if bucket.dynamic_smem_bytes > limits["max_lds_bytes"]:
+                    findings.append(
+                        DeviceAuditFinding(
+                            severity="error",
+                            code="VERIFIER_HARDWARE_LIMIT_EXCEEDED",
+                            message=(
+                                f"Bucket {bucket.kernel_symbol!r} dynamicSmemBytes="
+                                f"{bucket.dynamic_smem_bytes} > {limits['max_lds_bytes']} LDS limit"
+                            ),
+                            location=bucket.kernel_symbol,
+                        )
+                    )
+        findings.extend(
+            _check_launch_table_fp8_legality("rocm", norm_arch, launch_table, loc)
+        )
+
+    return findings
+
+
+def audit_device_binary(
+    *,
+    backend: Literal["cuda", "rocm"],
+    binary_path: Path | None = None,
+    binary_bytes: bytes | None = None,
+    expected_arch: str | None = None,
+    launch_table: LaunchTable | None = None,
+    tool_output: str | None = None,
+    isa_text: str | None = None,
+    invoke_tool: bool = True,
+    require_tool: bool = False,
+    max_binary_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+) -> list[DeviceAuditFinding]:
+    """Dispatch pure-device ELF audit to CUDA ``.cubin`` or ROCm ``.hsaco`` auditor."""
+    if backend == "cuda":
+        return audit_cuda_cubin_binary(
+            binary_path,
+            binary_bytes=binary_bytes,
+            expected_arch=expected_arch,
+            launch_table=launch_table,
+            cuobjdump_output=tool_output,
+            invoke_tool=invoke_tool,
+            require_tool=require_tool,
+            max_binary_bytes=max_binary_bytes,
+        )
+    return audit_rocm_hsaco_binary(
+        binary_path,
+        binary_bytes=binary_bytes,
+        expected_arch=expected_arch,
+        launch_table=launch_table,
+        readobj_notes_output=tool_output,
+        isa_text=isa_text,
+        invoke_tool=invoke_tool,
+        require_tool=require_tool,
+        max_binary_bytes=max_binary_bytes,
+    )
 
 
 def _load_json_file(path: Path) -> dict[str, Any]:
@@ -742,14 +2398,22 @@ def _is_writable_dir(path_str: str | None) -> bool:
         return False
 
 
+def _is_allowlisted_child_env_key(key: str) -> bool:
+    upper = key.upper()
+    if any(bad in upper for bad in _CHILD_ENV_FORBIDDEN_SUBSTRINGS):
+        return False
+    if key in CHILD_ENV_ALLOWLIST_EXACT or upper in CHILD_ENV_ALLOWLIST_EXACT:
+        return True
+    return any(upper.startswith(prefix) for prefix in CHILD_ENV_ALLOWLIST_PREFIXES)
+
+
 def _build_isolated_child_env(cache_root: Path | None = None) -> dict[str, str]:
-    """Build sanitized subprocess environment excluding report/verified paths."""
-    child_env: dict[str, str] = {}
-    for key, val in os.environ.items():
-        upper = key.upper()
-        if "REPORT" in upper or "VERIFIED" in upper:
-            continue
-        child_env[key] = val
+    """Build strictly allowlisted child subprocess environment stripping cluster/provider secrets."""
+    child_env: dict[str, str] = {
+        key: val
+        for key, val in os.environ.items()
+        if _is_allowlisted_child_env_key(key)
+    }
     child_env["GPUSTACK_ENGINE_SENTINEL_ENABLE"] = "0"
     pkg_root = str(Path(__file__).resolve().parents[1])
     existing_pp = child_env.get("PYTHONPATH", "")
@@ -759,7 +2423,7 @@ def _build_isolated_child_env(cache_root: Path | None = None) -> dict[str, str]:
     child_env["PYTHONPATH"] = os.pathsep.join(parts)
 
     # Non-root containers (e.g., UID 65532) default to HOME=/, causing Triton/Inductor
-    # JIT compilation to fail with PermissionError on /.triton. Ensure writable cache dirs.
+    # cache writes to fail with PermissionError on /.triton. Ensure writable cache dirs.
     base_cache = cache_root
     if base_cache is None and not _is_writable_dir(child_env.get("HOME")):
         base_cache = Path(tempfile.gettempdir())
@@ -770,6 +2434,247 @@ def _build_isolated_child_env(cache_root: Path | None = None) -> dict[str, str]:
         child_env["TORCHINDUCTOR_CACHE_DIR"] = str(base_cache / "inductor")
         child_env["XDG_CACHE_HOME"] = str(base_cache / "xdg-cache")
     return child_env
+
+
+def _build_trusted_driver_env(cache_root: Path | None = None) -> dict[str, str]:
+    """Build sanitized environment for trusted driver subprocess (never runs candidate code)."""
+    return _build_isolated_child_env(cache_root=cache_root)
+
+
+class _SockFilter(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint16),
+        ("jt", ctypes.c_uint8),
+        ("jf", ctypes.c_uint8),
+        ("k", ctypes.c_uint32),
+    ]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [
+        ("len", ctypes.c_uint16),
+        ("filter", ctypes.POINTER(_SockFilter)),
+    ]
+
+
+def _resolve_seccomp_arch(
+    machine: str | None = None,
+) -> tuple[int, dict[str, int]]:
+    norm = (machine or platform.machine() or "").strip().lower()
+    if norm in ("x86_64", "amd64"):
+        return AUDIT_ARCH_X86_64, SYSCALL_TABLE_X86_64
+    if norm in ("aarch64", "arm64"):
+        return AUDIT_ARCH_AARCH64, SYSCALL_TABLE_AARCH64
+    raise RuntimeError(f"Unsupported architecture for seccomp filter: {norm!r}")
+
+
+def build_seccomp_bpf_instructions(
+    machine: str | None = None,
+    include_exec_fork: bool = True,
+) -> list[tuple[int, int, int, int]]:
+    """Build a Linux seccomp-BPF filter for candidate worker confinement.
+
+    Always denies x32 ABI syscalls on ``x86_64`` (``nr >= 0x40000000``), ``setsid``,
+    ``socket``, ``io_uring_setup``, and ``io_uring_enter`` with ``EPERM``, and returns
+    ``ENOSYS`` for ``clone3`` so glibc >= 2.34 ``pthread_create`` falls back cleanly to
+    ``clone(CLONE_THREAD)``. When ``include_exec_fork`` is True, additionally denies
+    ``fork``, ``vfork``, ``execve``, ``execveat``, and non-thread ``clone`` (without
+    ``CLONE_THREAD``) with ``EPERM``.
+    """
+    audit_arch, table = _resolve_seccomp_arch(machine)
+    deny_names: tuple[str, ...] = (
+        "setsid",
+        "socket",
+        "io_uring_setup",
+        "io_uring_enter",
+    )
+    if include_exec_fork:
+        deny_names = (
+            "fork",
+            "vfork",
+            "execve",
+            "execveat",
+            *deny_names,
+        )
+    unconditional_eperm: list[int] = [
+        table[name] for name in deny_names if name in table
+    ]
+    check_x32 = audit_arch == AUDIT_ARCH_X86_64
+    clone3_nr = table["clone3"]
+    clone_nr = table["clone"]
+
+    n_x32 = 1 if check_x32 else 0
+    n_clone3 = 1
+    n_eperm = len(unconditional_eperm)
+    n_clone = 3 if include_exec_fork else 0
+    allow_idx = 3 + n_x32 + n_clone3 + n_eperm + n_clone
+    deny_eperm_idx = allow_idx + 1
+    deny_enosys_idx = allow_idx + 2
+
+    insns: list[tuple[int, int, int, int]] = [
+        (BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_ARCH_OFFSET),
+        (BPF_JMP_JEQ_K, 0, deny_eperm_idx - 2, audit_arch),
+        (BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_NR_OFFSET),
+    ]
+    if check_x32:
+        pc = len(insns)
+        insns.append((BPF_JMP_JGE_K, deny_eperm_idx - (pc + 1), 0, X32_SYSCALL_BIT))
+
+    pc = len(insns)
+    insns.append((BPF_JMP_JEQ_K, deny_enosys_idx - (pc + 1), 0, clone3_nr))
+
+    for sc in unconditional_eperm:
+        pc = len(insns)
+        insns.append((BPF_JMP_JEQ_K, deny_eperm_idx - (pc + 1), 0, sc))
+
+    if include_exec_fork:
+        # Inspect clone(flags, ...): permit only when CLONE_THREAD is set.
+        insns.append((BPF_JMP_JEQ_K, 0, 2, clone_nr))
+        insns.append((BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_ARGS0_LO_OFFSET))
+        insns.append((BPF_JMP_JSET_K, 0, 1, CLONE_THREAD))
+
+    insns.append((BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW))
+    insns.append((BPF_RET_K, 0, 0, SECCOMP_RET_EPERM))
+    insns.append((BPF_RET_K, 0, 0, SECCOMP_RET_ENOSYS))
+    return insns
+
+
+def install_child_seccomp_filter(
+    *,
+    platform_name: str | None = None,
+    machine: str | None = None,
+    prctl_fn: Callable[[int, int, int, int, int], int] | None = None,
+    include_exec_fork: bool = True,
+) -> bool:
+    """Apply ``PR_SET_NO_NEW_PRIVS`` + seccomp-BPF filter on Linux child processes.
+
+    Returns ``True`` when installed, ``False`` on non-Linux hosts (e.g. macOS local tests).
+    """
+    eff_platform = (platform_name or sys.platform).strip().lower()
+    if not eff_platform.startswith("linux"):
+        return False
+
+    insns = build_seccomp_bpf_instructions(machine, include_exec_fork=include_exec_fork)
+    filter_arr = (_SockFilter * len(insns))(*(_SockFilter(*inst) for inst in insns))
+    prog = _SockFprog(len=len(insns), filter=filter_arr)
+
+    if prctl_fn is None:  # pragma: no cover - live Linux libc prctl
+        libc = ctypes.CDLL(None, use_errno=True)
+        raw_prctl = libc.prctl
+        raw_prctl.argtypes = [
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        raw_prctl.restype = ctypes.c_int
+
+        def _call_prctl(opt: int, a2: int, a3: int, a4: int, a5: int) -> int:
+            return int(raw_prctl(opt, a2, a3, a4, a5))
+
+        prctl_fn = _call_prctl
+
+    if prctl_fn(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise RuntimeError(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno={err})")
+
+    prog_ptr = ctypes.addressof(prog)
+    if prctl_fn(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, prog_ptr, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise RuntimeError(
+            f"prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) failed (errno={err})"
+        )
+    return True
+
+
+def _collect_descendant_pids(root_pid: int) -> list[int]:
+    """Discover descendant PIDs recursively to defeat ``setsid()`` session escapes."""
+    if root_pid <= 0:
+        return []
+    descendants: list[int] = []
+    seen: set[int] = {root_pid}
+    queue: list[int] = [root_pid]
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        children_by_ppid: dict[int, list[int]] = {}
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(proc_root):
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                stat_file = Path(entry.path) / "stat"
+                with contextlib.suppress(OSError, ValueError):
+                    text = stat_file.read_text(encoding="utf-8", errors="ignore")
+                    rparen = text.rfind(")")
+                    if rparen >= 0:
+                        fields = text[rparen + 2 :].split()
+                        if len(fields) >= 2:
+                            ppid = int(fields[1])
+                            children_by_ppid.setdefault(ppid, []).append(pid)
+        while queue:
+            cur = queue.pop(0)
+            for child in children_by_ppid.get(cur, ()):
+                if child not in seen:
+                    seen.add(child)
+                    descendants.append(child)
+                    queue.append(child)
+        return descendants
+
+    pgrep = shutil.which("pgrep")
+    if pgrep:
+        while queue:
+            cur = queue.pop(0)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                out = subprocess.run(
+                    [pgrep, "-P", str(cur)],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                if out.returncode == 0:
+                    for tok in out.stdout.split():
+                        if tok.isdigit():
+                            child = int(tok)
+                            if child not in seen:
+                                seen.add(child)
+                                descendants.append(child)
+                                queue.append(child)
+    return descendants
+
+
+def _terminate_subprocess_tree(
+    proc: subprocess.Popen[bytes],
+    *,
+    cgroup_dir: Path | None = None,
+    descendant_pids_fn: Callable[[int], Sequence[int]] | None = None,
+    kill_fn: Callable[[int, int], Any] = os.kill,
+    killpg_fn: Callable[[int, int], Any] = os.killpg,
+) -> None:
+    """Terminate a child process and any escaped descendants via cgroup.kill, PID sweep, and SIGKILL."""
+    if cgroup_dir is not None:
+        cg_kill = cgroup_dir / "cgroup.kill"
+        if cg_kill.is_file():
+            with contextlib.suppress(OSError):
+                cg_kill.write_text("1", encoding="utf-8")
+
+    finder = descendant_pids_fn or _collect_descendant_pids
+    descendants: list[int] = []
+    with contextlib.suppress(Exception):
+        descendants = [int(p) for p in finder(proc.pid) if int(p) > 0]
+
+    for pid in reversed(descendants):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            kill_fn(pid, signal.SIGKILL)
+
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        killpg_fn(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        kill_fn(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=5)
 
 
 def _ordered_input_names(
@@ -862,6 +2767,447 @@ def _make_call_timer(
     return _time_cpu
 
 
+def _is_non_contiguous_tensor(tensor: Any, expected_shape: tuple[int, ...]) -> bool:
+    is_contig_fn = getattr(tensor, "is_contiguous", None)
+    if callable(is_contig_fn) and not bool(is_contig_fn()):
+        return True
+    stride_fn = getattr(tensor, "stride", None)
+    if callable(stride_fn):
+        try:
+            strides = tuple(int(s) for s in stride_fn())
+        except Exception:
+            return False
+        return not is_strictly_contiguous(expected_shape, strides)
+    return False
+
+
+def _make_non_contiguous_view(torch_mod: Any, tensor: Any) -> Any:
+    """Create a genuine non-contiguous strided view preserving values (e.g., qkv.split layout).
+
+    Fails closed by raising ``RuntimeError`` if a genuine non-contiguous view cannot be
+    constructed for a >= 2D tensor.
+    """
+    shape = getattr(tensor, "shape", None)
+    if shape is None:
+        return tensor
+    dims = tuple(int(d) for d in shape)
+    if not dims or any(d <= 0 for d in dims):
+        return tensor
+    if len(dims) == 1:
+        if dims[0] >= 2:
+            stack_fn = getattr(torch_mod, "stack", None)
+            if callable(stack_fn):
+                try:
+                    stacked = stack_fn([tensor, tensor], dim=-1)
+                    view = stacked[:, 0]
+                    if _is_non_contiguous_tensor(view, dims):
+                        return view
+                except Exception:
+                    pass
+        return tensor
+
+    last_dim = dims[-1]
+    cat_fn = getattr(torch_mod, "cat", None)
+    if callable(cat_fn):
+        padded = cat_fn([tensor, tensor], dim=-1)
+        view: Any = None
+        try:
+            view = padded[..., :last_dim]
+        except Exception:
+            narrow_fn = getattr(padded, "narrow", None)
+            if callable(narrow_fn):
+                view = narrow_fn(-1, 0, last_dim)
+        if view is not None and _is_non_contiguous_tensor(view, dims):
+            return view
+
+    raise RuntimeError(
+        f"Failed to construct a genuine non-contiguous strided view for tensor with shape {dims}"
+    )
+
+
+def _verify_distinct_buffer_ptrs(buffer_sets: Sequence[Sequence[Any]]) -> None:
+    """Assert every tensor slot uses distinct storage pointers across multi-buffer sets."""
+    if len(buffer_sets) < MIN_MULTI_BUFFER_SETS:
+        raise RuntimeError(
+            f"Multi-buffer CUDA Graph gate requires >= {MIN_MULTI_BUFFER_SETS} distinct buffers, got {len(buffer_sets)}"
+        )
+    ptrs_per_buf: list[list[int]] = []
+    for buf in buffer_sets:
+        buf_ptrs: list[int] = []
+        for item in buf:
+            dp_fn = getattr(item, "data_ptr", None)
+            if callable(dp_fn):
+                buf_ptrs.append(int(dp_fn()))
+        ptrs_per_buf.append(buf_ptrs)
+    if ptrs_per_buf and ptrs_per_buf[0]:
+        for arg_idx in range(len(ptrs_per_buf[0])):
+            seen = {ptrs[arg_idx] for ptrs in ptrs_per_buf if arg_idx < len(ptrs)}
+            if len(seen) < len(buffer_sets):
+                raise RuntimeError(
+                    f"Multi-buffer graph argument {arg_idx} shares aliased data_ptr across buffers"
+                )
+
+
+def _snapshot_buffer_ptrs(buf: Sequence[Any]) -> list[int]:
+    out: list[int] = []
+    for item in buf:
+        dp_fn = getattr(item, "data_ptr", None)
+        if callable(dp_fn):
+            out.append(int(dp_fn()))
+    return out
+
+
+def _validate_zero_token_output(z_out: Any) -> tuple[bool, str]:
+    """Validate that a ``num_tokens == 0`` output contains >= 1 tensor and every tensor is empty."""
+    if z_out is None:
+        return False, "num_tokens == 0 check failed: candidate returned None"
+
+    tensors: list[Any] = []
+
+    def _collect(obj: Any) -> None:
+        if isinstance(obj, (tuple, list)):
+            for item in obj:
+                _collect(item)
+            return
+        if isinstance(obj, dict):
+            for val in obj.values():
+                _collect(val)
+            return
+        numel_fn = getattr(obj, "numel", None)
+        if callable(numel_fn):
+            tensors.append(obj)
+
+    _collect(z_out)
+    if not tensors:
+        return (
+            False,
+            f"num_tokens == 0 check failed: expected at least one tensor, got {type(z_out).__name__}",
+        )
+    for t in tensors:
+        n = int(t.numel())
+        if n != 0:
+            return (
+                False,
+                f"num_tokens == 0 check failed: expected 0 elements, got {n}",
+            )
+    return True, "ok"
+
+
+def verify_multi_buffer_cuda_graph_parity(
+    *,
+    cand_fn: Callable[..., Any],
+    ref_fn: Callable[..., Any],
+    torch_mod: Any,
+    bucket_arg_sets: Sequence[Sequence[Sequence[Any]]],
+    mutated_rounds: Sequence[Sequence[Sequence[Sequence[Any]]]],
+    zero_token_inputs: Sequence[Any] | None = None,
+    non_contiguous_inputs: Sequence[Any] | None = None,
+    op_family: str = "",
+    atol: float = DEFAULT_ATOL,
+    rtol: float = DEFAULT_RTOL,
+) -> dict[str, Any]:
+    """Run mandatory multi-bucket, multi-buffer, shared-mempool interleaved CUDAGraph replay gate.
+
+    Validates:
+    1. ``num_tokens == 0`` no-op handling when ``zero_token_inputs`` is provided.
+    2. Non-contiguous strided view parity when ``non_contiguous_inputs`` is provided.
+    3. ``>= 2`` distinct tensor allocations per argument captured in a shared
+       ``torch.cuda.graph_pool_handle()`` mempool and replayed interleaved across
+       mutated rounds, failing closed on stale pointer / TMA descriptor corruption.
+    """
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    cuda_sync = getattr(cuda_mod, "synchronize", None) if cuda_mod is not None else None
+    graph_cls = getattr(cuda_mod, "CUDAGraph", None) if cuda_mod is not None else None
+    graph_ctx = getattr(cuda_mod, "graph", None) if cuda_mod is not None else None
+
+    if not bucket_arg_sets:
+        return {
+            "passed": False,
+            "reason": "Multi-buffer CUDA Graph gate requires >= 1 bucket",
+            "buckets": 0,
+            "buffers_per_bucket": 0,
+            "rounds": 0,
+            "zero_token_ok": False,
+            "non_contiguous_ok": False,
+        }
+
+    num_buckets = len(bucket_arg_sets)
+    if len(mutated_rounds) != num_buckets:
+        return {
+            "passed": False,
+            "reason": "mutated_rounds bucket count does not match bucket_arg_sets",
+            "buckets": num_buckets,
+            "buffers_per_bucket": 0,
+            "rounds": 0,
+            "zero_token_ok": False,
+            "non_contiguous_ok": False,
+        }
+
+    min_bufs = min(len(b) for b in bucket_arg_sets)
+    if min_bufs < MIN_MULTI_BUFFER_SETS:
+        return {
+            "passed": False,
+            "reason": (
+                f"Multi-buffer CUDA Graph gate requires >= {MIN_MULTI_BUFFER_SETS} distinct "
+                f"allocations per bucket, got {min_bufs}"
+            ),
+            "buckets": num_buckets,
+            "buffers_per_bucket": min_bufs,
+            "rounds": 0,
+            "zero_token_ok": False,
+            "non_contiguous_ok": False,
+        }
+
+    num_rounds = min(len(r) for bk in mutated_rounds for r in bk)
+    if num_rounds < MIN_GRAPH_REPLAY_ROUNDS:
+        return {
+            "passed": False,
+            "reason": (
+                f"Multi-buffer CUDA Graph gate requires >= {MIN_GRAPH_REPLAY_ROUNDS} mutated "
+                f"replay rounds, got {num_rounds}"
+            ),
+            "buckets": num_buckets,
+            "buffers_per_bucket": min_bufs,
+            "rounds": num_rounds,
+            "zero_token_ok": False,
+            "non_contiguous_ok": False,
+        }
+
+    if not (callable(graph_cls) and callable(graph_ctx)):
+        return {
+            "passed": False,
+            "reason": "torch.cuda.CUDAGraph is unavailable for mandatory multi-buffer graph gate",
+            "buckets": num_buckets,
+            "buffers_per_bucket": min_bufs,
+            "rounds": num_rounds,
+            "zero_token_ok": False,
+            "non_contiguous_ok": False,
+        }
+
+    zero_token_ok = True
+    if zero_token_inputs is not None:
+        try:
+            z_out = cand_fn(*zero_token_inputs)
+            if callable(cuda_sync):
+                cuda_sync()
+            z_ok, z_reason = _validate_zero_token_output(z_out)
+            if not z_ok:
+                return {
+                    "passed": False,
+                    "reason": z_reason,
+                    "buckets": num_buckets,
+                    "buffers_per_bucket": min_bufs,
+                    "rounds": num_rounds,
+                    "zero_token_ok": False,
+                    "non_contiguous_ok": False,
+                }
+        except Exception as exc:
+            return {
+                "passed": False,
+                "reason": f"num_tokens == 0 check failed: {exc}",
+                "buckets": num_buckets,
+                "buffers_per_bucket": min_bufs,
+                "rounds": num_rounds,
+                "zero_token_ok": False,
+                "non_contiguous_ok": False,
+            }
+
+    non_contiguous_ok = True
+    if non_contiguous_inputs is not None:
+        try:
+            nc_cand = cand_fn(*non_contiguous_inputs)
+            if callable(cuda_sync):
+                cuda_sync()
+            nc_ref, nc_exp_dt = _evaluate_reference_fp32(
+                torch_mod, ref_fn, list(non_contiguous_inputs), cuda_sync
+            )
+            nc_ok, nc_abs, nc_rel = _compare_outputs(
+                _detach_to_cpu(nc_cand),
+                _detach_to_cpu(nc_ref),
+                op_family=op_family,
+                atol=atol,
+                rtol=rtol,
+                expected_dtypes=nc_exp_dt,
+                inputs=[_detach_to_cpu(t) for t in non_contiguous_inputs],
+            )
+            if not nc_ok:
+                return {
+                    "passed": False,
+                    "reason": (
+                        f"Non-contiguous strided view parity check failed "
+                        f"(max_abs={nc_abs}, max_rel={nc_rel})"
+                    ),
+                    "buckets": num_buckets,
+                    "buffers_per_bucket": min_bufs,
+                    "rounds": num_rounds,
+                    "zero_token_ok": zero_token_ok,
+                    "non_contiguous_ok": False,
+                }
+        except Exception as exc:
+            return {
+                "passed": False,
+                "reason": f"Non-contiguous strided view check failed: {exc}",
+                "buckets": num_buckets,
+                "buffers_per_bucket": min_bufs,
+                "rounds": num_rounds,
+                "zero_token_ok": zero_token_ok,
+                "non_contiguous_ok": False,
+            }
+
+    static_buckets: list[list[list[Any]]] = []
+    static_ptrs: list[list[list[int]]] = []
+    try:
+        for bk_idx, bk_sets in enumerate(bucket_arg_sets):
+            if len(mutated_rounds[bk_idx]) != len(bk_sets):
+                raise RuntimeError(
+                    f"Bucket {bk_idx} mutated_rounds buffer count mismatch"
+                )
+            cloned_sets = [_clone_tensors(torch_mod, list(buf)) for buf in bk_sets]
+            _verify_distinct_buffer_ptrs(cloned_sets)
+            static_buckets.append(cloned_sets)
+            static_ptrs.append([_snapshot_buffer_ptrs(buf) for buf in cloned_sets])
+
+        # Warm up every distinct buffer outside graph capture.
+        for bk_sets in static_buckets:
+            for buf in bk_sets:
+                _ = cand_fn(*buf)
+        if callable(cuda_sync):
+            cuda_sync()
+
+        pool_fn = getattr(cuda_mod, "graph_pool_handle", None)
+        shared_pool = pool_fn() if callable(pool_fn) else None
+
+        graphs: list[list[Any]] = []
+        static_outs: list[list[Any]] = []
+        for bk_sets in static_buckets:
+            bk_graphs: list[Any] = []
+            bk_outs: list[Any] = []
+            for buf in bk_sets:
+                g = graph_cls()
+                ctx = (
+                    graph_ctx(g, pool=shared_pool)
+                    if shared_pool is not None
+                    else graph_ctx(g)
+                )
+                with ctx:
+                    bk_outs.append(cand_fn(*buf))
+                bk_graphs.append(g)
+            graphs.append(bk_graphs)
+            static_outs.append(bk_outs)
+        if callable(cuda_sync):
+            cuda_sync()
+
+        for r_idx in range(num_rounds):
+            # Mutate ALL static input buffers across ALL buckets before replaying ANY graph
+            # so any cached / stale pointer across buffers is immediately exposed.
+            for bk_idx, bk_sets in enumerate(static_buckets):
+                for buf_idx, buf in enumerate(bk_sets):
+                    src_args = mutated_rounds[bk_idx][buf_idx][r_idx]
+                    for dst, src in zip(buf, src_args, strict=True):
+                        copy_fn = getattr(dst, "copy_", None)
+                        if callable(copy_fn):
+                            copy_fn(src)
+                    if _snapshot_buffer_ptrs(buf) != static_ptrs[bk_idx][buf_idx]:
+                        raise RuntimeError(
+                            f"Static buffer data_ptr changed before replay at bucket={bk_idx} buffer={buf_idx}"
+                        )
+
+            schedule = [
+                (bk_idx, buf_idx)
+                for buf_idx in range(min_bufs)
+                for bk_idx in range(num_buckets)
+            ]
+            if r_idx % 2 == 1:
+                schedule.reverse()
+
+            for bk_idx, buf_idx in schedule:
+                graphs[bk_idx][buf_idx].replay()
+                if callable(cuda_sync):
+                    cuda_sync()
+                replayed_out = _clone_output_tree(
+                    torch_mod, static_outs[bk_idx][buf_idx]
+                )
+                round_inputs = list(mutated_rounds[bk_idx][buf_idx][r_idx])
+                ref_out, exp_dt = _evaluate_reference_fp32(
+                    torch_mod, ref_fn, round_inputs, cuda_sync
+                )
+                ok, max_abs, max_rel = _compare_outputs(
+                    _detach_to_cpu(replayed_out),
+                    _detach_to_cpu(ref_out),
+                    op_family=op_family,
+                    atol=atol,
+                    rtol=rtol,
+                    expected_dtypes=exp_dt,
+                    inputs=[_detach_to_cpu(t) for t in round_inputs],
+                )
+                if not ok:
+                    return {
+                        "passed": False,
+                        "reason": (
+                            f"Multi-buffer CUDA Graph replay parity failed (possible stale pointer) "
+                            f"at bucket={bk_idx} buffer={buf_idx} round={r_idx} "
+                            f"(max_abs={max_abs}, max_rel={max_rel})"
+                        ),
+                        "buckets": num_buckets,
+                        "buffers_per_bucket": min_bufs,
+                        "rounds": num_rounds,
+                        "zero_token_ok": zero_token_ok,
+                        "non_contiguous_ok": non_contiguous_ok,
+                    }
+    except Exception as exc:
+        return {
+            "passed": False,
+            "reason": f"Multi-buffer CUDA Graph replay gate error: {exc}",
+            "buckets": num_buckets,
+            "buffers_per_bucket": min_bufs,
+            "rounds": num_rounds,
+            "zero_token_ok": zero_token_ok,
+            "non_contiguous_ok": non_contiguous_ok,
+        }
+
+    return {
+        "passed": True,
+        "reason": "ok",
+        "buckets": num_buckets,
+        "buffers_per_bucket": min_bufs,
+        "rounds": num_rounds,
+        "zero_token_ok": zero_token_ok,
+        "non_contiguous_ok": non_contiguous_ok,
+    }
+
+
+def _load_device_aot_callable(
+    *,
+    device_binary_path: Path,
+    launch_table_path: Path,
+    op_family: str,
+    max_workspace_bytes: int,
+    torch_mod: Any,
+    backend: DriverBackend | None = None,
+) -> Callable[..., Any]:
+    """Load a verified pure-device AOT kernel through the trusted ``DeviceLauncher``."""
+    lt = LaunchTable.from_json(
+        launch_table_path.read_text(encoding="utf-8"),
+        max_workspace_cap=max_workspace_bytes,
+    )
+    override = DeviceAotKernelOverride(
+        local_kernel_key=f"verify:{op_family}",
+        op_family=op_family,
+        definition=op_family,
+        library_path=device_binary_path,
+        entrypoint="run",
+        device_binary_path=device_binary_path,
+        launch_table_path=launch_table_path,
+        launch_table=lt,
+        source_dsl=lt.source_dsl,
+        max_workspace_bytes=lt.max_workspace_bytes,
+        min_driver_version=lt.min_driver_version,
+        toolkit_version=lt.toolkit_version,
+        max_workspace_cap=max_workspace_bytes,
+    )
+    return override.load_callable(backend=backend, torch_module=torch_mod)
+
+
 def _run_isolated_candidate_subprocess(
     *,
     lib_path: Path,
@@ -883,8 +3229,13 @@ def _run_isolated_candidate_subprocess(
     out_dtype: str = "bfloat16",
     definition: dict[str, Any] | None = None,
     ordered_input_names: list[str] | None = None,
+    artifact_format: str = ARTIFACT_FORMAT_PYTHON_SOURCE,
+    device_binary_path: Path | None = None,
+    launch_table_path: Path | None = None,
+    max_workspace_bytes: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
+    graph_gate_spec: dict[str, Any] | None = None,
 ) -> tuple[list[list[float]], list[list[float]]]:
-    """Run candidate callable in an isolated session with stdout=/dev/null and SIGKILL cleanup."""
+    """Run candidate callable in an isolated, seccomp-confined child with tree SIGKILL cleanup."""
     child_env = _build_isolated_child_env(cache_root=child_cache_dir)
     perf_counter = time.perf_counter
     deadline = time.monotonic() + float(timeout_seconds)
@@ -950,17 +3301,23 @@ def _run_isolated_candidate_subprocess(
                 )
             return resp
 
-        init_resp = _rpc(
-            {
-                "library_path": str(lib_path),
-                "entrypoint": entrypoint,
-                "destination_passing_style": bool(destination_passing_style),
-                "op_family": op_family,
-                "out_dtype": out_dtype,
-                "definition": definition or {},
-                "ordered_input_names": list(ordered_input_names or ()),
-            }
-        )
+        init_payload: dict[str, Any] = {
+            "artifact_format": artifact_format,
+            "library_path": str(lib_path),
+            "entrypoint": entrypoint,
+            "destination_passing_style": bool(destination_passing_style),
+            "op_family": op_family,
+            "out_dtype": out_dtype,
+            "definition": definition or {},
+            "ordered_input_names": list(ordered_input_names or ()),
+            "max_workspace_bytes": int(max_workspace_bytes),
+        }
+        if device_binary_path is not None:
+            init_payload["device_binary_path"] = str(device_binary_path)
+        if launch_table_path is not None:
+            init_payload["launch_table_path"] = str(launch_table_path)
+
+        init_resp = _rpc(init_payload)
         if init_resp.get("event") != "loaded":
             raise RuntimeError(
                 "RUNTIME_ERROR: candidate subprocess failed initialization handshake"
@@ -1090,6 +3447,9 @@ def _run_isolated_candidate_subprocess(
             ref_samples_by_wl.append(wl_ref)
             cand_samples_by_wl.append(wl_cand)
 
+        if graph_gate_spec is not None:
+            _rpc({"op": "graph_gate", **graph_gate_spec})
+
         quit_req_id = secrets.token_hex(16)
         _write_json_line(cmd_w, {"op": "quit", "req_id": quit_req_id})
         os.close(cmd_w)
@@ -1132,10 +3492,7 @@ def _run_isolated_candidate_subprocess(
                 with contextlib.suppress(OSError):
                     os.close(fd)
         if proc is not None:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
+            _terminate_subprocess_tree(proc)
             if proc.stderr is not None:
                 with contextlib.suppress(OSError):
                     proc.stderr.close()
@@ -1230,6 +3587,10 @@ def _evaluate_entry_with_isolated_candidate(
     warmup_iters: int,
     bench_iters: int,
     destination_passing_style: bool = False,
+    artifact_format: str = ARTIFACT_FORMAT_PYTHON_SOURCE,
+    device_binary_path: Path | None = None,
+    launch_table_path: Path | None = None,
+    max_workspace_bytes: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
 ) -> dict[str, Any]:
     """Generate inputs & reference outputs in trusted process, run child, and verify outputs."""
     import torch
@@ -1247,7 +3608,13 @@ def _evaluate_entry_with_isolated_candidate(
     )
 
     device = resolve_verifier_device(torch)
-    cuda_sync = getattr(torch.cuda, "synchronize", None) if device == "cuda" else None
+    cuda_mod = getattr(torch, "cuda", None)
+    cuda_sync = getattr(cuda_mod, "synchronize", None) if device == "cuda" else None
+    has_cuda_graph = (
+        cuda_mod is not None
+        and callable(getattr(cuda_mod, "CUDAGraph", None))
+        and callable(getattr(cuda_mod, "graph", None))
+    )
     time_call = _make_call_timer(torch, device)
 
     effective_workloads = list(workloads) if workloads else [{"axes": {}}]
@@ -1330,6 +3697,127 @@ def _evaluate_entry_with_isolated_candidate(
             unseen_verify_checks[wl_idx] = (out_path, unseen_in)
             return in_path, out_path
 
+        graph_gate_spec: dict[str, Any] | None = None
+        graph_replay_checks: list[tuple[Path, list[Any], str]] = []
+        graph_zero_token_out_path: Path | None = None
+        graph_non_contig_check: tuple[Path, list[Any]] | None = None
+        if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
+            if device == "cuda" and not has_cuda_graph:
+                raise RuntimeError(
+                    "Mandatory multi-buffer CUDA Graph gate requires torch.cuda.CUDAGraph on GPU"
+                )
+            if has_cuda_graph:
+                bucket_wls = list(effective_workloads[:2])
+                if len(bucket_wls) < 2 and launch_table_path is not None:
+                    with contextlib.suppress(Exception):
+                        lt_obj = LaunchTable.from_json(
+                            launch_table_path.read_text(encoding="utf-8"),
+                            max_workspace_cap=max_workspace_bytes,
+                        )
+                        if len(lt_obj.buckets) >= 2:
+                            b1 = lt_obj.buckets[1]
+                            bucket_wls.append(
+                                {"axes": {b1.axis: int(b1.min_inclusive)}}
+                            )
+                bucket_init_paths: list[list[str]] = []
+                bucket_round_paths: list[list[list[str]]] = []
+                bucket_out_paths: list[list[list[str]]] = []
+                for bk_idx, wl_item in enumerate(bucket_wls):
+                    init_p: list[str] = []
+                    round_p: list[list[str]] = []
+                    out_p: list[list[str]] = []
+                    for buf_idx in range(MIN_MULTI_BUFFER_SETS):
+                        init_in = _generate_synthetic_inputs(
+                            torch,
+                            definition,
+                            [wl_item],
+                            device,
+                            op_family=op_family,
+                            ref_fn=ref_fn,
+                        )[0]
+                        ip = io_dir / f"graph_bk{bk_idx}_buf{buf_idx}_init.bin"
+                        _save_tensor_payload(torch, init_in, ip)
+                        init_p.append(str(ip))
+
+                        buf_rounds: list[str] = []
+                        buf_outs: list[str] = []
+                        for r_idx in range(MIN_GRAPH_REPLAY_ROUNDS):
+                            r_in = _generate_synthetic_inputs(
+                                torch,
+                                definition,
+                                [wl_item],
+                                device,
+                                op_family=op_family,
+                                ref_fn=ref_fn,
+                            )[0]
+                            rp = (
+                                io_dir
+                                / f"graph_bk{bk_idx}_buf{buf_idx}_r{r_idx}_in.bin"
+                            )
+                            op_path = (
+                                io_dir
+                                / f"graph_bk{bk_idx}_buf{buf_idx}_r{r_idx}_out.bin"
+                            )
+                            _save_tensor_payload(torch, r_in, rp)
+                            buf_rounds.append(str(rp))
+                            buf_outs.append(str(op_path))
+                            graph_replay_checks.append(
+                                (
+                                    op_path,
+                                    r_in,
+                                    f"bucket={bk_idx} buffer={buf_idx} round={r_idx}",
+                                )
+                            )
+                        round_p.append(buf_rounds)
+                        out_p.append(buf_outs)
+                    bucket_init_paths.append(init_p)
+                    bucket_round_paths.append(round_p)
+                    bucket_out_paths.append(out_p)
+
+                zero_in_path_str: str | None = None
+                axes_def = definition.get("axes")
+                if isinstance(axes_def, dict) and "num_tokens" in axes_def:
+                    with contextlib.suppress(Exception):
+                        z_in = _generate_synthetic_inputs(
+                            torch,
+                            definition,
+                            [{"axes": {"num_tokens": 0}}],
+                            device,
+                            op_family=op_family,
+                            ref_fn=ref_fn,
+                        )[0]
+                        zp = io_dir / "graph_zero_tokens_in.bin"
+                        _save_tensor_payload(torch, z_in, zp)
+                        zero_in_path_str = str(zp)
+                        graph_zero_token_out_path = io_dir / "graph_zero_tokens_out.bin"
+
+                nc_in = _generate_synthetic_inputs(
+                    torch,
+                    definition,
+                    [bucket_wls[0]],
+                    device,
+                    op_family=op_family,
+                    ref_fn=ref_fn,
+                )[0]
+                nc_in_path = io_dir / "graph_non_contig_in.bin"
+                nc_out_path = io_dir / "graph_non_contig_out.bin"
+                _save_tensor_payload(torch, nc_in, nc_in_path)
+                graph_non_contig_check = (nc_out_path, nc_in)
+
+                graph_gate_spec = {
+                    "bucket_init_paths": bucket_init_paths,
+                    "bucket_round_paths": bucket_round_paths,
+                    "output_paths": bucket_out_paths,
+                    "zero_token_path": zero_in_path_str,
+                    "zero_token_out_path": (
+                        str(graph_zero_token_out_path)
+                        if graph_zero_token_out_path is not None
+                        else None
+                    ),
+                    "non_contiguous_in_path": str(nc_in_path),
+                    "non_contiguous_out_path": str(nc_out_path),
+                }
+
         m2_ordered_names = (
             ordered_m2_input_names(
                 op_family.strip().lower(),
@@ -1358,6 +3846,11 @@ def _evaluate_entry_with_isolated_candidate(
             out_dtype=out_dtype,
             definition=definition,
             ordered_input_names=m2_ordered_names,
+            artifact_format=artifact_format,
+            device_binary_path=device_binary_path,
+            launch_table_path=launch_table_path,
+            max_workspace_bytes=max_workspace_bytes,
+            graph_gate_spec=graph_gate_spec,
         )
 
         all_ok = True
@@ -1389,6 +3882,87 @@ def _evaluate_entry_with_isolated_candidate(
                 max_abs = max(max_abs, wl_abs)
                 max_rel = max(max_rel, wl_rel)
 
+        graph_gate_report: dict[str, Any] | None = None
+        if graph_gate_spec is not None:
+            graph_ok = True
+            graph_reason = "ok"
+            zero_token_ok = True
+            if graph_zero_token_out_path is not None:
+                try:
+                    z_cand_out = _load_tensor_payload(
+                        torch,
+                        graph_zero_token_out_path,
+                        expected_dir=io_dir,
+                        device="cpu",
+                    )
+                    zero_token_ok, z_reason = _validate_zero_token_output(z_cand_out)
+                except Exception as exc:
+                    zero_token_ok = False
+                    z_reason = f"num_tokens == 0 check failed: {exc}"
+                if not zero_token_ok:
+                    graph_ok = False
+                    graph_reason = z_reason
+
+            nc_ok = True
+            if graph_non_contig_check is not None:
+                nc_out_path, nc_in_tensors = graph_non_contig_check
+                ref_out, exp_dt = _evaluate_reference_fp32(
+                    torch, ref_fn, nc_in_tensors, cuda_sync
+                )
+                cand_out = _load_tensor_payload(
+                    torch, nc_out_path, expected_dir=io_dir, device="cpu"
+                )
+                nc_ok, nc_abs, nc_rel = _compare_outputs(
+                    cand_out,
+                    _detach_to_cpu(ref_out),
+                    op_family=op_family,
+                    atol=thresholds.atol,
+                    rtol=thresholds.rtol,
+                    expected_dtypes=exp_dt,
+                    inputs=[_detach_to_cpu(t) for t in nc_in_tensors],
+                )
+                max_abs = max(max_abs, nc_abs)
+                max_rel = max(max_rel, nc_rel)
+                if not nc_ok and graph_ok:
+                    graph_ok = False
+                    graph_reason = f"Non-contiguous strided view parity failed (max_abs={nc_abs}, max_rel={nc_rel})"
+
+            for rep_out_path, rep_in, label in graph_replay_checks:
+                ref_out, exp_dt = _evaluate_reference_fp32(
+                    torch, ref_fn, rep_in, cuda_sync
+                )
+                cand_out = _load_tensor_payload(
+                    torch, rep_out_path, expected_dir=io_dir, device="cpu"
+                )
+                r_ok, r_abs, r_rel = _compare_outputs(
+                    cand_out,
+                    _detach_to_cpu(ref_out),
+                    op_family=op_family,
+                    atol=thresholds.atol,
+                    rtol=thresholds.rtol,
+                    expected_dtypes=exp_dt,
+                    inputs=[_detach_to_cpu(t) for t in rep_in],
+                )
+                max_abs = max(max_abs, r_abs)
+                max_rel = max(max_rel, r_rel)
+                if not r_ok and graph_ok:
+                    graph_ok = False
+                    graph_reason = (
+                        f"Multi-buffer CUDA Graph replay parity failed (possible stale pointer) "
+                        f"at {label} (max_abs={r_abs}, max_rel={r_rel})"
+                    )
+
+            all_ok = all_ok and graph_ok
+            graph_gate_report = {
+                "passed": graph_ok,
+                "reason": graph_reason,
+                "buckets": len(graph_gate_spec["bucket_init_paths"]),
+                "buffers_per_bucket": MIN_MULTI_BUFFER_SETS,
+                "rounds": MIN_GRAPH_REPLAY_ROUNDS,
+                "zero_token_ok": zero_token_ok,
+                "non_contiguous_ok": nc_ok,
+            }
+
     if not (math.isfinite(max_abs) and math.isfinite(max_rel)):
         raise RuntimeError("Candidate output contains non-finite values (NaN or Inf)")
 
@@ -1399,7 +3973,7 @@ def _evaluate_entry_with_isolated_candidate(
     avg_cand_ms = sum(cand_medians) / n_wl
     speedup = (avg_ref_ms / avg_cand_ms) if avg_cand_ms > 0.0 else 0.0
 
-    return {
+    result_payload: dict[str, Any] = {
         "status": "PASSED",
         "correctness": {
             "allclose_passed": all_ok,
@@ -1412,11 +3986,14 @@ def _evaluate_entry_with_isolated_candidate(
             "reference_latency_ms": avg_ref_ms,
         },
     }
+    if graph_gate_report is not None:
+        result_payload["graph_gate"] = graph_gate_report
+    return result_payload
 
 
 def _run_trusted_driver_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
     """Run trusted reference/orchestrator in a clean subprocess when torch lives in PYTHONPATH."""
-    child_env = _build_isolated_child_env()
+    child_env = _build_trusted_driver_env()
     cmd_r, cmd_w = os.pipe()
     res_r, res_w = os.pipe()
     cmd_r_open = True
@@ -1441,6 +4018,7 @@ def _run_trusted_driver_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             env=child_env,
+            start_new_session=True,
             pass_fds=(cmd_r, res_w),
         )
         os.close(cmd_r)
@@ -1478,11 +4056,7 @@ def _run_trusted_driver_subprocess(payload: dict[str, Any]) -> dict[str, Any]:
                 with contextlib.suppress(OSError):
                     os.close(fd)
         if proc is not None:
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
+            _terminate_subprocess_tree(proc)
             if proc.stderr is not None:
                 with contextlib.suppress(OSError):
                     proc.stderr.close()
@@ -1498,6 +4072,7 @@ def _default_live_gpu_executor(
     thresholds: VerificationThresholds | None = None,
     warmup_iters: int | None = None,
     bench_iters: int | None = None,
+    max_workspace_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Execute untrusted candidate inside an isolated child subprocess and verify in parent."""
     dps = _extract_destination_passing_style(entry, solution)
@@ -1519,7 +4094,32 @@ def _default_live_gpu_executor(
         raise ValueError(
             f"Unsupported opFamily {op_family!r} in trusted reference registry"
         )
-    lib_path = _verify_regular_file(output_dir, str(entry["libraryPath"]))
+
+    raw_fmt = entry.get("artifactFormat")
+    artifact_format = (
+        ARTIFACT_FORMAT_PYTHON_SOURCE if raw_fmt in (None, "") else str(raw_fmt).strip()
+    )
+    eff_ws_cap = _resolve_max_workspace_bytes(max_workspace_bytes)
+    device_binary_path: Path | None = None
+    launch_table_path: Path | None = None
+    if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
+        dev_art = entry.get("deviceArtifact")
+        if not isinstance(dev_art, dict):
+            raise ValueError("device_aot entry missing deviceArtifact object")
+        device_binary_path = _verify_regular_file(
+            output_dir, str(dev_art.get("deviceBinaryPath") or "")
+        )
+        launch_table_path = _verify_regular_file(
+            output_dir, str(dev_art.get("launchTablePath") or "")
+        )
+        lib_path = device_binary_path
+    else:
+        lib_path = _verify_regular_file(output_dir, str(entry["libraryPath"]))
+        if not lib_path.name.lower().endswith(".py") or _has_elf_magic(lib_path):
+            raise ValueError(
+                f"Refusing to execute non-Python or ELF libraryPath {lib_path.name!r}"
+            )
+
     entrypoint = str(entry.get("entrypoint") or "run").strip() or "run"
     eff_thresholds = thresholds or VerificationThresholds()
     eff_warmup, eff_bench = _resolve_iter_counts(warmup_iters, bench_iters)
@@ -1535,25 +4135,34 @@ def _default_live_gpu_executor(
             warmup_iters=eff_warmup,
             bench_iters=eff_bench,
             destination_passing_style=dps,
+            artifact_format=artifact_format,
+            device_binary_path=device_binary_path,
+            launch_table_path=launch_table_path,
+            max_workspace_bytes=eff_ws_cap,
         )
 
-    return _run_trusted_driver_subprocess(
-        {
-            "library_path": str(lib_path),
-            "entrypoint": entrypoint,
-            "op_family": op_family,
-            "definition": definition,
-            "workloads": workloads,
-            "destination_passing_style": dps,
-            "thresholds": {
-                "min_speedup_ratio": eff_thresholds.min_speedup_ratio,
-                "atol": eff_thresholds.atol,
-                "rtol": eff_thresholds.rtol,
-            },
-            "warmup_iters": eff_warmup,
-            "bench_iters": eff_bench,
-        }
-    )
+    driver_payload: dict[str, Any] = {
+        "artifact_format": artifact_format,
+        "library_path": str(lib_path),
+        "entrypoint": entrypoint,
+        "op_family": op_family,
+        "definition": definition,
+        "workloads": workloads,
+        "destination_passing_style": dps,
+        "thresholds": {
+            "min_speedup_ratio": eff_thresholds.min_speedup_ratio,
+            "atol": eff_thresholds.atol,
+            "rtol": eff_thresholds.rtol,
+        },
+        "warmup_iters": eff_warmup,
+        "bench_iters": eff_bench,
+        "max_workspace_bytes": eff_ws_cap,
+    }
+    if device_binary_path is not None:
+        driver_payload["device_binary_path"] = str(device_binary_path)
+    if launch_table_path is not None:
+        driver_payload["launch_table_path"] = str(launch_table_path)
+    return _run_trusted_driver_subprocess(driver_payload)
 
 
 def _sanitize_json_value(obj: Any) -> Any:
@@ -1583,12 +4192,21 @@ def _evaluate_candidate_verdict(
     evaluation: dict[str, Any],
     thresholds: VerificationThresholds,
 ) -> tuple[bool, str]:
-    """Assert status == PASSED, numerical error bounds, and finite performance metrics."""
+    """Assert status == PASSED, numerical error bounds, graph gate, and finite performance metrics."""
     if not isinstance(evaluation, dict):
         return False, "evaluation payload must be an object"
     status = str(evaluation.get("status") or "")
     if status != "PASSED":
         return False, f"evaluation status is {status!r}, expected 'PASSED'"
+
+    graph_gate = evaluation.get("graph_gate")
+    if graph_gate is not None and (
+        not isinstance(graph_gate, dict) or graph_gate.get("passed") is not True
+    ):
+        reason = (
+            str(graph_gate.get("reason") or "") if isinstance(graph_gate, dict) else ""
+        )
+        return False, reason or "multi-buffer CUDA Graph replay parity gate failed"
 
     correctness = evaluation.get("correctness")
     if not isinstance(correctness, dict):
@@ -1770,6 +4388,125 @@ def _validate_key_against_compatibility(
             )
 
 
+def _validate_device_aot_entry(
+    *,
+    entry: dict[str, Any],
+    out_root: Path,
+    manifest_compat: dict[str, Any],
+    manifest_checksums: dict[str, Any],
+    max_file_bytes: int,
+    max_workspace_bytes: int,
+    tool_output_provider: Callable[[Path, str], str | None] | None = None,
+) -> tuple[Path, Path, LaunchTable]:
+    """Validate and independently static-audit a ``device_aot`` entry BEFORE GPU load."""
+    if entry.get("libraryPath") or entry.get("librarySha256"):
+        raise ValueError("device_aot entries must not set libraryPath or librarySha256")
+    dev_art = entry.get("deviceArtifact")
+    if not isinstance(dev_art, dict):
+        raise ValueError("device_aot entry requires a deviceArtifact object")
+
+    source_dsl = str(dev_art.get("sourceDsl") or "").strip()
+    if source_dsl not in ALLOWED_SOURCE_DSLS:
+        raise ValueError(f"Unsupported deviceArtifact.sourceDsl: {source_dsl!r}")
+
+    eff_mfr = str(manifest_compat.get("manufacturer") or "").strip().lower()
+    eff_arch = str(manifest_compat.get("architecture") or "").strip()
+    is_rocm = eff_mfr in ("amd", "rocm") or eff_arch.lower().startswith("gfx")
+    expected_ext = ".hsaco" if is_rocm else ".cubin"
+
+    bin_rel = str(dev_art.get("deviceBinaryPath") or "").strip()
+    if not bin_rel.lower().endswith(expected_ext):
+        raise ValueError(
+            f"deviceBinaryPath {bin_rel!r} must end with {expected_ext!r} for {eff_mfr or eff_arch}"
+        )
+    lt_rel = str(dev_art.get("launchTablePath") or "").strip()
+    if not lt_rel:
+        raise ValueError("deviceArtifact.launchTablePath must be non-empty")
+
+    bin_file = _verify_regular_file(out_root, bin_rel, max_bytes=max_file_bytes)
+    _verify_checksum(
+        bin_file,
+        dev_art.get("deviceBinarySha256"),
+        manifest_checksums=manifest_checksums,
+        rel_path=bin_rel,
+        require_digest=True,
+    )
+
+    lt_file = _verify_regular_file(out_root, lt_rel, max_bytes=max_file_bytes)
+    _verify_checksum(
+        lt_file,
+        dev_art.get("launchTableSha256"),
+        manifest_checksums=manifest_checksums,
+        rel_path=lt_rel,
+        require_digest=True,
+    )
+
+    raw_ws = dev_art.get("maxWorkspaceBytes", 0)
+    if (
+        isinstance(raw_ws, bool)
+        or not isinstance(raw_ws, int)
+        or raw_ws < 0
+        or raw_ws > max_workspace_bytes
+    ):
+        raise ValueError(
+            f"deviceArtifact.maxWorkspaceBytes {raw_ws!r} exceeds cap {max_workspace_bytes}"
+        )
+
+    try:
+        launch_table = LaunchTable.from_json(
+            lt_file.read_text(encoding="utf-8"),
+            max_workspace_cap=max_workspace_bytes,
+        )
+    except (OSError, UnicodeDecodeError, LaunchTableError) as exc:
+        raise ValueError(f"Invalid launch table {lt_rel!r}: {exc}") from exc
+
+    if launch_table.source_dsl != source_dsl:
+        raise ValueError(
+            f"LaunchTable sourceDsl {launch_table.source_dsl!r} disagrees with deviceArtifact {source_dsl!r}"
+        )
+    if launch_table.max_workspace_bytes > raw_ws:
+        raise ValueError(
+            f"LaunchTable maxWorkspaceBytes {launch_table.max_workspace_bytes} exceeds deviceArtifact {raw_ws}"
+        )
+    min_drv = str(dev_art.get("minDriverVersion") or "").strip()
+    if min_drv and launch_table.min_driver_version != min_drv:
+        raise ValueError(
+            f"LaunchTable minDriverVersion {launch_table.min_driver_version!r} disagrees with {min_drv!r}"
+        )
+    tk_ver = str(dev_art.get("toolkitVersion") or "").strip()
+    if tk_ver and launch_table.toolkit_version != tk_ver:
+        raise ValueError(
+            f"LaunchTable toolkitVersion {launch_table.toolkit_version!r} disagrees with {tk_ver!r}"
+        )
+    if eff_arch and not arch_compatible(eff_mfr, launch_table.architecture, eff_arch):
+        raise ValueError(
+            f"LaunchTable architecture {launch_table.architecture!r} is incompatible with {eff_arch!r}"
+        )
+
+    backend: Literal["cuda", "rocm"] = "rocm" if is_rocm else "cuda"
+    injected_tool_out = (
+        tool_output_provider(bin_file, backend)
+        if tool_output_provider is not None
+        else None
+    )
+    audit_findings = audit_device_binary(
+        backend=backend,
+        binary_path=bin_file,
+        expected_arch=eff_arch or None,
+        launch_table=launch_table,
+        tool_output=injected_tool_out,
+        invoke_tool=(injected_tool_out is None),
+        require_tool=True,
+        max_binary_bytes=max_file_bytes,
+    )
+    errors = [f for f in audit_findings if f.severity == "error"]
+    if errors:
+        first = errors[0]
+        raise ValueError(f"Device ELF audit failed: {first.code}: {first.message}")
+
+    return bin_file, lt_file, launch_table
+
+
 def verify_forge_output(
     *,
     input_dir: Path | str = DEFAULT_INPUT_DIR,
@@ -1781,8 +4518,13 @@ def verify_forge_output(
     warmup_iters: int | None = None,
     bench_iters: int | None = None,
     executor: CandidateExecutor | None = None,
+    enable_device_aot: bool | None = None,
+    max_workspace_bytes: int | None = None,
+    max_file_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
+    output_size_limit_bytes: int | None = None,
+    tool_output_provider: Callable[[Path, str], str | None] | None = None,
 ) -> VerificationResult:
-    """Validate dispatch-manifest.json, execute candidates against reference/workloads, and write report."""
+    """Validate dispatch-manifest.json (v1/v2), audit device ELFs & tree, execute candidates, and write report."""
     _unlink_report_if_exists(report_path)
     in_root = Path(input_dir)
     out_root = Path(output_dir)
@@ -1800,6 +4542,19 @@ def verify_forge_output(
             atol=atol,
             rtol=rtol,
         )
+        eff_enable_device_aot = _resolve_enable_device_aot(enable_device_aot)
+        eff_max_ws = _resolve_max_workspace_bytes(max_workspace_bytes)
+        eff_output_size_limit = _resolve_output_size_limit_bytes(
+            output_size_limit_bytes
+        )
+        if (
+            isinstance(max_file_bytes, bool)
+            or not isinstance(max_file_bytes, int)
+            or max_file_bytes <= 0
+        ):
+            raise ValueError(
+                f"max_file_bytes must be a positive integer, got {max_file_bytes!r}"
+            )
     except Exception as exc:
         return _finalize(
             VerificationResult(
@@ -1820,7 +4575,9 @@ def verify_forge_output(
 
     try:
         try:
-            manifest_path = _verify_regular_file(out_root, "dispatch-manifest.json")
+            manifest_path = _verify_regular_file(
+                out_root, "dispatch-manifest.json", max_bytes=max_file_bytes
+            )
             manifest_digest = _sha256_file(manifest_path)
             manifest = _load_json_file(manifest_path)
         except Exception as exc:
@@ -1835,7 +4592,11 @@ def verify_forge_output(
                 )
             )
 
-        if manifest.get("schemaVersion") != DISPATCH_MANIFEST_SCHEMA_VERSION:
+        schema_version = manifest.get("schemaVersion")
+        if schema_version not in (
+            DISPATCH_MANIFEST_SCHEMA_VERSION,
+            DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        ):
             return _finalize(
                 VerificationResult(
                     overall_status="FAILED",
@@ -1843,7 +4604,19 @@ def verify_forge_output(
                     passed_count=0,
                     failed_count=0,
                     thresholds=thresholds,
-                    error=f"Unsupported dispatch-manifest schemaVersion: {manifest.get('schemaVersion')!r}",
+                    error=f"Unsupported dispatch-manifest schemaVersion: {schema_version!r}",
+                )
+            )
+        is_v2 = schema_version == DISPATCH_MANIFEST_V2_SCHEMA_VERSION
+        if is_v2 and not eff_enable_device_aot:
+            return _finalize(
+                VerificationResult(
+                    overall_status="FAILED",
+                    dispatch_manifest_digest=manifest_digest,
+                    passed_count=0,
+                    failed_count=0,
+                    thresholds=thresholds,
+                    error="gpustack-forge-dispatch/v2 device_aot artifacts are disabled by policy",
                 )
             )
 
@@ -1903,29 +4676,48 @@ def verify_forge_output(
                 )
             )
 
-        manifest_checksums = (
-            manifest.get("checksums")
-            if isinstance(manifest.get("checksums"), dict)
-            else {}
-        )
+        raw_checksums = manifest.get("checksums")
+        if is_v2 and (not isinstance(raw_checksums, dict) or not raw_checksums):
+            return _finalize(
+                VerificationResult(
+                    overall_status="FAILED",
+                    dispatch_manifest_digest=manifest_digest,
+                    passed_count=0,
+                    failed_count=0,
+                    thresholds=thresholds,
+                    error="gpustack-forge-dispatch/v2 manifests require non-empty top-level checksums",
+                )
+            )
+        manifest_checksums = raw_checksums if isinstance(raw_checksums, dict) else {}
         definitions = _load_definitions(in_root)
         workloads_by_def = _load_workloads(in_root)
 
-        entry_reports: list[dict[str, Any]] = []
+        # Phase A: Static validation + device-ELF audit on every entry BEFORE any GPU load.
+        entry_reports: list[dict[str, Any] | None] = [None] * len(raw_entries)
+        validated_entries: list[
+            tuple[
+                int,
+                dict[str, Any],
+                str,
+                str,
+                dict[str, Any],
+                dict[str, Any],
+                dict[str, Any],
+                list[dict[str, Any]],
+            ]
+        ] = []
         passed_count = 0
         failed_count = 0
 
         for idx, entry in enumerate(raw_entries):
             if not isinstance(entry, dict):
                 failed_count += 1
-                entry_reports.append(
-                    {
-                        "index": idx,
-                        "localKernelKey": "",
-                        "passed": False,
-                        "reason": "manifest entry must be an object",
-                    }
-                )
+                entry_reports[idx] = {
+                    "index": idx,
+                    "localKernelKey": "",
+                    "passed": False,
+                    "reason": "manifest entry must be an object",
+                }
                 continue
 
             raw_key = str(entry.get("localKernelKey") or "").strip()
@@ -1961,18 +4753,77 @@ def verify_forge_output(
                         f"Entry localKernelKey {raw_key!r} is not in forge-request.json targetKernelKeys"
                     )
 
-                lib_rel = str(entry.get("libraryPath") or "")
-                lib_file = _verify_regular_file(out_root, lib_rel)
-                _verify_checksum(
-                    lib_file,
-                    entry.get("librarySha256") or manifest_checksums.get(lib_rel),
+                raw_fmt = entry.get("artifactFormat")
+                artifact_format = (
+                    ARTIFACT_FORMAT_PYTHON_SOURCE
+                    if raw_fmt in (None, "")
+                    else str(raw_fmt).strip()
                 )
+                if artifact_format not in (
+                    ARTIFACT_FORMAT_PYTHON_SOURCE,
+                    ARTIFACT_FORMAT_DEVICE_AOT,
+                ):
+                    raise ValueError(f"Unsupported artifactFormat: {artifact_format!r}")
+                if not is_v2 and (
+                    artifact_format == ARTIFACT_FORMAT_DEVICE_AOT
+                    or entry.get("deviceArtifact") is not None
+                ):
+                    raise ValueError(
+                        f"artifactFormat {ARTIFACT_FORMAT_DEVICE_AOT!r} is forbidden in {DISPATCH_MANIFEST_SCHEMA_VERSION}"
+                    )
+                if not eff_enable_device_aot and (
+                    artifact_format == ARTIFACT_FORMAT_DEVICE_AOT
+                    or entry.get("deviceArtifact") is not None
+                ):
+                    raise ValueError(
+                        "device_aot artifacts are disabled by GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"
+                    )
+
+                if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
+                    _validate_device_aot_entry(
+                        entry=entry,
+                        out_root=out_root,
+                        manifest_compat=manifest_compat,
+                        manifest_checksums=manifest_checksums,
+                        max_file_bytes=max_file_bytes,
+                        max_workspace_bytes=eff_max_ws,
+                        tool_output_provider=tool_output_provider,
+                    )
+                else:
+                    if entry.get("deviceArtifact") is not None:
+                        raise ValueError(
+                            "python_source entries must not specify deviceArtifact"
+                        )
+                    lib_rel = str(entry.get("libraryPath") or "").strip()
+                    if not lib_rel.lower().endswith(".py"):
+                        raise ValueError(
+                            f"python_source libraryPath {lib_rel!r} must end with .py"
+                        )
+                    lib_file = _verify_regular_file(
+                        out_root, lib_rel, max_bytes=max_file_bytes
+                    )
+                    if _has_elf_magic(lib_file):
+                        raise ValueError(
+                            f"python_source libraryPath {lib_rel!r} contains forbidden ELF binary magic"
+                        )
+                    _verify_checksum(
+                        lib_file,
+                        entry.get("librarySha256"),
+                        manifest_checksums=manifest_checksums,
+                        rel_path=lib_rel,
+                        require_digest=is_v2,
+                    )
 
                 sol_rel = str(entry.get("solutionPath") or "")
-                sol_file = _verify_regular_file(out_root, sol_rel)
+                sol_file = _verify_regular_file(
+                    out_root, sol_rel, max_bytes=max_file_bytes
+                )
                 _verify_checksum(
                     sol_file,
-                    entry.get("solutionSha256") or manifest_checksums.get(sol_rel),
+                    entry.get("solutionSha256"),
+                    manifest_checksums=manifest_checksums,
+                    rel_path=sol_rel.strip(),
+                    require_digest=is_v2,
                 )
                 solution_obj = _load_json_file(sol_file)
                 dps_flag = _extract_destination_passing_style(entry, solution_obj)
@@ -1980,10 +4831,15 @@ def verify_forge_output(
 
                 trace_rel = str(entry.get("tracePath") or "")
                 if trace_rel:
-                    trace_file = _verify_regular_file(out_root, trace_rel)
+                    trace_file = _verify_regular_file(
+                        out_root, trace_rel, max_bytes=max_file_bytes
+                    )
                     _verify_checksum(
                         trace_file,
-                        entry.get("traceSha256") or manifest_checksums.get(trace_rel),
+                        entry.get("traceSha256"),
+                        manifest_checksums=manifest_checksums,
+                        rel_path=trace_rel.strip(),
+                        require_digest=is_v2,
                     )
                     _load_json_file(trace_file)
 
@@ -2021,6 +4877,63 @@ def verify_forge_output(
                     or workloads_by_def.get(raw_key)
                     or []
                 )
+                validated_entries.append(
+                    (
+                        idx,
+                        entry,
+                        raw_key,
+                        def_name,
+                        parsed_key,
+                        definition_obj,
+                        solution_obj,
+                        held_out,
+                    )
+                )
+            except Exception as exc:
+                failed_count += 1
+                entry_reports[idx] = {
+                    "index": idx,
+                    "localKernelKey": raw_key,
+                    "definition": def_name,
+                    "passed": False,
+                    "reason": str(exc),
+                }
+
+        # Phase B: Full-tree audit BEFORE loading or executing any candidate!
+        if validated_entries:
+            try:
+                _verify_output_tree(
+                    out_root,
+                    manifest,
+                    is_v2=is_v2,
+                    max_file_bytes=max_file_bytes,
+                    output_size_limit_bytes=eff_output_size_limit,
+                )
+            except Exception as exc:
+                final_entries = [r for r in entry_reports if r is not None]
+                return _finalize(
+                    VerificationResult(
+                        overall_status="FAILED",
+                        dispatch_manifest_digest=manifest_digest,
+                        passed_count=0,
+                        failed_count=len(raw_entries),
+                        thresholds=thresholds,
+                        entries=final_entries,
+                        error=f"Output tree verification failed: {exc}",
+                    )
+                )
+
+        def _run_one_validated_entry(
+            idx: int,
+            entry: dict[str, Any],
+            raw_key: str,
+            def_name: str,
+            parsed_key: dict[str, Any],
+            definition_obj: dict[str, Any],
+            solution_obj: dict[str, Any],
+            held_out: list[dict[str, Any]],
+        ) -> tuple[bool, dict[str, Any]]:
+            try:
                 if executor is not None:
                     evaluation = executor(
                         entry, definition_obj, held_out, solution_obj, out_root
@@ -2035,34 +4948,36 @@ def verify_forge_output(
                         thresholds=thresholds,
                         warmup_iters=warmup_iters,
                         bench_iters=bench_iters,
+                        max_workspace_bytes=eff_max_ws,
                     )
                 ok, reason = _evaluate_candidate_verdict(evaluation, thresholds)
-                if ok:
-                    passed_count += 1
-                else:
-                    failed_count += 1
-                entry_reports.append(
-                    {
-                        "index": idx,
-                        "localKernelKey": raw_key,
-                        "definition": def_name or parsed_key["op_family"],
-                        "passed": ok,
-                        "reason": reason,
-                        "evaluation": _sanitize_json_value(evaluation),
-                    }
-                )
+                return ok, {
+                    "index": idx,
+                    "localKernelKey": raw_key,
+                    "definition": def_name or parsed_key["op_family"],
+                    "passed": ok,
+                    "reason": reason,
+                    "evaluation": _sanitize_json_value(evaluation),
+                }
             except Exception as exc:
-                failed_count += 1
-                entry_reports.append(
-                    {
-                        "index": idx,
-                        "localKernelKey": raw_key,
-                        "definition": def_name,
-                        "passed": False,
-                        "reason": str(exc),
-                    }
-                )
+                return False, {
+                    "index": idx,
+                    "localKernelKey": raw_key,
+                    "definition": def_name,
+                    "passed": False,
+                    "reason": str(exc),
+                }
 
+        # Phase C: Execute statically audited candidates.
+        for item in validated_entries:
+            ok, rep = _run_one_validated_entry(*item)
+            if ok:
+                passed_count += 1
+            else:
+                failed_count += 1
+            entry_reports[item[0]] = rep
+
+        ordered_reports = [r for r in entry_reports if r is not None]
         overall = "PASSED" if passed_count > 0 and failed_count == 0 else "FAILED"
         if overall == "PASSED":
             error_msg = None
@@ -2080,7 +4995,7 @@ def verify_forge_output(
                 passed_count=passed_count,
                 failed_count=failed_count,
                 thresholds=thresholds,
-                entries=entry_reports,
+                entries=ordered_reports,
                 error=error_msg,
             )
         )
@@ -2094,6 +5009,10 @@ def _load_candidate_entrypoint(
     entrypoint: str,
 ) -> Callable[..., Any]:
     """Load candidate module before any workload tensors exist on stack."""
+    if not library_path.name.lower().endswith(".py") or _has_elf_magic(library_path):
+        raise RuntimeError(
+            f"Refusing to import non-Python or ELF candidate {library_path.name!r}"
+        )
     mod_name = f"_gpustack_verify_{hashlib.sha256(str(library_path).encode('utf-8')).hexdigest()[:16]}"
     source_bytes = library_path.read_bytes()
     code_obj = compile(source_bytes, str(library_path), "exec")
@@ -2130,9 +5049,166 @@ def _execute_timed_batches(
     return samples, captured_out
 
 
+def _execute_child_graph_gate(
+    torch_mod: Any,
+    cand_fn: Callable[..., Any],
+    cmd: dict[str, Any],
+    *,
+    device: str,
+    cuda_sync: Callable[[], Any] | None,
+) -> None:
+    """Run multi-bucket, multi-buffer shared-mempool CUDAGraph capture & replay inside child."""
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    graph_cls = getattr(cuda_mod, "CUDAGraph", None) if cuda_mod is not None else None
+    graph_ctx = getattr(cuda_mod, "graph", None) if cuda_mod is not None else None
+    if not (callable(graph_cls) and callable(graph_ctx)):
+        raise RuntimeError("torch.cuda.CUDAGraph unavailable in candidate child")
+
+    zero_path = cmd.get("zero_token_path")
+    zero_out_path = cmd.get("zero_token_out_path")
+    if isinstance(zero_path, str) and zero_path:
+        z_args = _clone_tensors(
+            torch_mod, _load_tensor_payload(torch_mod, Path(zero_path), device=device)
+        )
+        z_out = cand_fn(*z_args)
+        if callable(cuda_sync):
+            cuda_sync()
+        z_ok, z_reason = _validate_zero_token_output(z_out)
+        if not z_ok:
+            raise RuntimeError(z_reason)
+        if isinstance(zero_out_path, str) and zero_out_path:
+            _save_tensor_payload(torch_mod, _detach_to_cpu(z_out), Path(zero_out_path))
+
+    nc_in_path = cmd.get("non_contiguous_in_path")
+    nc_out_path = cmd.get("non_contiguous_out_path")
+    if (
+        isinstance(nc_in_path, str)
+        and nc_in_path
+        and isinstance(nc_out_path, str)
+        and nc_out_path
+    ):
+        nc_loaded = _load_tensor_payload(torch_mod, Path(nc_in_path), device=device)
+        nc_cloned = _clone_tensors(torch_mod, nc_loaded)
+        target_nc_idx: int | None = None
+        for idx, t in enumerate(nc_cloned):
+            sh = getattr(t, "shape", None)
+            if sh is not None and len(sh) >= 2 and all(int(d) > 0 for d in sh):
+                target_nc_idx = idx
+                break
+        if target_nc_idx is not None:
+            nc_args = [
+                _make_non_contiguous_view(torch_mod, t) if idx == target_nc_idx else t
+                for idx, t in enumerate(nc_cloned)
+            ]
+        else:
+            nc_args = [
+                _make_non_contiguous_view(torch_mod, t) if idx == 0 else t
+                for idx, t in enumerate(nc_cloned)
+            ]
+        nc_out = cand_fn(*nc_args)
+        if callable(cuda_sync):
+            cuda_sync()
+        _save_tensor_payload(
+            torch_mod, _clone_output_tree(torch_mod, nc_out), Path(nc_out_path)
+        )
+
+    bucket_init_paths: list[list[str]] = cmd["bucket_init_paths"]
+    bucket_round_paths: list[list[list[str]]] = cmd["bucket_round_paths"]
+    output_paths: list[list[list[str]]] = cmd["output_paths"]
+
+    static_buckets: list[list[list[Any]]] = []
+    static_ptrs: list[list[list[int]]] = []
+    for bk_init in bucket_init_paths:
+        bk_bufs = [
+            _clone_tensors(
+                torch_mod, _load_tensor_payload(torch_mod, Path(p), device=device)
+            )
+            for p in bk_init
+        ]
+        _verify_distinct_buffer_ptrs(bk_bufs)
+        static_buckets.append(bk_bufs)
+        static_ptrs.append([_snapshot_buffer_ptrs(b) for b in bk_bufs])
+
+    for bk_bufs in static_buckets:
+        for buf in bk_bufs:
+            _ = cand_fn(*buf)
+    if callable(cuda_sync):
+        cuda_sync()
+
+    pool_fn = getattr(cuda_mod, "graph_pool_handle", None)
+    shared_pool = pool_fn() if callable(pool_fn) else None
+
+    graphs: list[list[Any]] = []
+    static_outs: list[list[Any]] = []
+    for bk_bufs in static_buckets:
+        bk_graphs: list[Any] = []
+        bk_outs: list[Any] = []
+        for buf in bk_bufs:
+            g = graph_cls()
+            ctx = (
+                graph_ctx(g, pool=shared_pool)
+                if shared_pool is not None
+                else graph_ctx(g)
+            )
+            with ctx:
+                bk_outs.append(cand_fn(*buf))
+            bk_graphs.append(g)
+        graphs.append(bk_graphs)
+        static_outs.append(bk_outs)
+    if callable(cuda_sync):
+        cuda_sync()
+
+    num_buckets = len(static_buckets)
+    num_bufs = len(static_buckets[0])
+    num_rounds = len(bucket_round_paths[0][0])
+
+    for r_idx in range(num_rounds):
+        for bk_idx in range(num_buckets):
+            for buf_idx in range(num_bufs):
+                src_args = _load_tensor_payload(
+                    torch_mod,
+                    Path(bucket_round_paths[bk_idx][buf_idx][r_idx]),
+                    device=device,
+                )
+                for dst, src in zip(
+                    static_buckets[bk_idx][buf_idx], src_args, strict=True
+                ):
+                    copy_fn = getattr(dst, "copy_", None)
+                    if callable(copy_fn):
+                        copy_fn(src)
+                if (
+                    _snapshot_buffer_ptrs(static_buckets[bk_idx][buf_idx])
+                    != static_ptrs[bk_idx][buf_idx]
+                ):
+                    raise RuntimeError("Static graph buffer data_ptr mutated")
+
+        schedule = [
+            (bk_idx, buf_idx)
+            for buf_idx in range(num_bufs)
+            for bk_idx in range(num_buckets)
+        ]
+        if r_idx % 2 == 1:
+            schedule.reverse()
+
+        for bk_idx, buf_idx in schedule:
+            graphs[bk_idx][buf_idx].replay()
+            if callable(cuda_sync):
+                cuda_sync()
+            _save_tensor_payload(
+                torch_mod,
+                _clone_output_tree(torch_mod, static_outs[bk_idx][buf_idx]),
+                Path(output_paths[bk_idx][buf_idx][r_idx]),
+            )
+
+
 def _prepare_child_rpc_session(
     raw_fds: tuple[int, int],
-) -> tuple[Path, str, Callable[[Callable[..., Any]], None], Callable[[], None]]:
+) -> tuple[
+    dict[str, Any],
+    Any,
+    Callable[..., None],
+    Callable[[], None],
+]:
     """Capture trusted timing and pipe state in a closure isolated from module import."""
     in_fd, out_fd = raw_fds
     os_write = os.write
@@ -2158,8 +5234,6 @@ def _prepare_child_rpc_session(
             raise RuntimeError("Missing candidate child initialization payload")
         init_spec = json.loads(init_line)
         init_req_id = str(init_spec["req_id"])
-        lib_path = Path(str(init_spec["library_path"]))
-        entrypoint = str(init_spec.get("entrypoint") or "run").strip() or "run"
         dps_mode = bool(init_spec.get("destination_passing_style", False))
         child_op_family = str(init_spec.get("op_family") or "")
         child_out_dtype = str(init_spec.get("out_dtype") or "bfloat16")
@@ -2174,7 +5248,10 @@ def _prepare_child_rpc_session(
         _close_pipes()
         raise
 
-    def _run_loop(raw_cand_fn: Callable[..., Any]) -> None:
+    def _run_loop(
+        raw_cand_fn: Callable[..., Any],
+        on_post_warmup: Callable[[], None] | None = None,
+    ) -> None:
         if dps_mode:
 
             def cand_fn(*call_args: Any) -> Any:
@@ -2226,6 +5303,16 @@ def _prepare_child_rpc_session(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                     continue
+                if op == "graph_gate":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
+                    _execute_child_graph_gate(
+                        torch, cand_fn, cmd, device=device, cuda_sync=cuda_sync
+                    )
+                    _write_json_line(
+                        out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
+                    )
+                    continue
 
                 wl_idx = int(cmd["workload"])
                 if op == "warmup":
@@ -2236,10 +5323,14 @@ def _prepare_child_rpc_session(
                     cand_fn(*cand_args)
                     if callable(cuda_sync):
                         cuda_sync()
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     _write_json_line(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                 elif op == "prepare_bench":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     raw_paths = cmd.get("input_paths")
                     if not isinstance(raw_paths, list) or not raw_paths:
                         raise RuntimeError("Missing prepare_bench input_paths")
@@ -2257,6 +5348,8 @@ def _prepare_child_rpc_session(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                 elif op == "bench":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     iters = int(cmd["iters"])
                     capture_iter = int(cmd.get("capture_iter", -1))
                     batches = precloned_by_wl.pop(wl_idx, None)
@@ -2283,6 +5376,8 @@ def _prepare_child_rpc_session(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                 elif op == "verify_unseen":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     in_path = Path(str(cmd["input_path"]))
                     out_path = Path(str(cmd["output_path"]))
                     loaded = _load_tensor_payload(torch, in_path, device=device)
@@ -2304,23 +5399,57 @@ def _prepare_child_rpc_session(
                 else:
                     raise RuntimeError(f"Unknown child op: {op!r}")
 
-    return lib_path, entrypoint, _run_loop, _close_pipes
+    return init_spec, torch, _run_loop, _close_pipes
 
 
 def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
-    """Isolated candidate child worker executing ONLY cand_fn on per-command inputs."""
+    """Isolated candidate child worker applying seccomp confinement before candidate load."""
     sys.argv[1:] = []
     raw_fds = (cmd_fd, ack_fd)
     del cmd_fd, ack_fd
     close_pipes: Callable[[], None] | None = None
+    install_seccomp = install_child_seccomp_filter
     try:
-        lib_path, entrypoint, run_loop, close_pipes = _prepare_child_rpc_session(
+        init_spec, torch_mod, run_loop, close_pipes = _prepare_child_rpc_session(
             raw_fds
         )
         del raw_fds
-        cand_fn = _load_candidate_entrypoint(lib_path, entrypoint)
-        del lib_path, entrypoint
-        run_loop(cand_fn)
+
+        artifact_format = str(
+            init_spec.get("artifact_format") or ARTIFACT_FORMAT_PYTHON_SOURCE
+        )
+        if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
+            # Confine device_aot child with full seccomp-BPF strictly BEFORE loading candidate.
+            install_seccomp(include_exec_fork=True)
+            cand_fn = _load_device_aot_callable(
+                device_binary_path=Path(str(init_spec["device_binary_path"])),
+                launch_table_path=Path(str(init_spec["launch_table_path"])),
+                op_family=str(init_spec.get("op_family") or ""),
+                max_workspace_bytes=int(
+                    init_spec.get(
+                        "max_workspace_bytes", DEFAULT_MAX_KERNEL_WORKSPACE_BYTES
+                    )
+                ),
+                torch_mod=torch_mod,
+            )
+            seccomp_tightened = True
+        else:
+            # Confine python_source child with base seccomp-BPF before load so cold Triton JIT
+            # can invoke cc/ptxas during initial warmup; tighten monotonically after first warmup.
+            install_seccomp(include_exec_fork=False)
+            lib_path = Path(str(init_spec["library_path"]))
+            entrypoint = str(init_spec.get("entrypoint") or "run").strip() or "run"
+            cand_fn = _load_candidate_entrypoint(lib_path, entrypoint)
+            seccomp_tightened = False
+
+        def _tighten_seccomp_once() -> None:
+            nonlocal seccomp_tightened
+            if not seccomp_tightened:
+                install_seccomp(include_exec_fork=True)
+                seccomp_tightened = True
+
+        del init_spec, torch_mod
+        run_loop(cand_fn, _tighten_seccomp_once)
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")
@@ -2347,6 +5476,8 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             atol=float(th_raw.get("atol", DEFAULT_ATOL)),
             rtol=float(th_raw.get("rtol", DEFAULT_RTOL)),
         )
+        dev_bin_raw = spec.get("device_binary_path")
+        lt_raw = spec.get("launch_table_path")
         evaluation = _evaluate_entry_with_isolated_candidate(
             lib_path=Path(str(spec["library_path"])),
             entrypoint=str(spec.get("entrypoint") or "run"),
@@ -2358,6 +5489,14 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             bench_iters=int(spec.get("bench_iters", DEFAULT_BENCH_ITERS)),
             destination_passing_style=bool(
                 spec.get("destination_passing_style", False)
+            ),
+            artifact_format=str(
+                spec.get("artifact_format") or ARTIFACT_FORMAT_PYTHON_SOURCE
+            ),
+            device_binary_path=Path(str(dev_bin_raw)) if dev_bin_raw else None,
+            launch_table_path=Path(str(lt_raw)) if lt_raw else None,
+            max_workspace_bytes=int(
+                spec.get("max_workspace_bytes", DEFAULT_MAX_KERNEL_WORKSPACE_BYTES)
             ),
         )
         _write_json_line(res_fd, evaluation)

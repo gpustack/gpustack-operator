@@ -786,7 +786,7 @@ func TestRecomputePinnedQuarantinedKernelArtifactDropsSeedNodeKeepsLivePods(t *t
 			},
 		},
 	}
-	rkRender := buildModelDeploymentKernelRender(mka, kernelArtifactDeliveryKind(mka))
+	rkRender := buildModelDeploymentKernelRenderWithContext(t.Context(), mka, kernelArtifactDeliveryKind(mka))
 	require.NotNil(t, rkRender)
 	vols, _ := rkRender.volumes(false)
 	canaryPod := testModelDeploymentPod("team-a", "qwen", "decode", "qwen-decode-0", "node-2", core.PodRunning)

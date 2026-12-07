@@ -751,7 +751,7 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 	if sentinelConfigured {
 		applyModelDeploymentEngineSentinelToContainer(&mainC, md.Spec.Engine.Name, sentinelActive)
 	}
-	applyModelDeploymentKernelArtifactToContainer(&mainC, in.KernelArtifact, takeOver)
+	applyModelDeploymentKernelArtifactToContainer(ctx, &mainC, in.KernelArtifact, takeOver)
 	if role.Resources != nil && role.Resources.Interface != nil && role.Resources.Interface.Sign() > 0 {
 		if in.InterfaceResource == "" {
 			return nil, fmt.Errorf("role %q requests interfaces without a fabric resource", role.Name)

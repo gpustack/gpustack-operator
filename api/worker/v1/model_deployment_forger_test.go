@@ -153,6 +153,7 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 				PriorityClassName:     "system-cluster-critical",
 				ActiveDeadlineSeconds: 1800,
 				OutputSizeLimit:       ptr.To(resource.MustParse("2Gi")),
+				TmpSizeLimit:          ptr.To(resource.MustParse("4Gi")),
 				ImagePullSecrets: []core.LocalObjectReference{
 					{Name: "regcred"},
 				},
@@ -256,6 +257,15 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 						},
 						ReopenAttempts: 1,
 						LastReopenTime: &now,
+					},
+					KernelDispatchByFormat: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+						{
+							ArtifactFormat:        "device_aot",
+							ApplicableInvocations: 120,
+							ForgedExecutions:      119,
+							ShapeMismatches:       1,
+							RuntimeFallbacks:      0,
+						},
 					},
 				},
 			},

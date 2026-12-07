@@ -22,8 +22,13 @@ ENV_PROBE_AUTH_TOKEN = "GPUSTACK_PROBE_AUTH_TOKEN"
 ENV_PROBE_SHM_DIR = "GPUSTACK_PROBE_SHM_DIR"
 ENV_PROBE_SHM_SIZE_BYTES = "GPUSTACK_PROBE_SHM_SIZE_BYTES"
 ENV_KERNEL_ARTIFACT_DIR = "GPUSTACK_KERNEL_ARTIFACT_DIR"
+ENV_KERNEL_ENABLE_DEVICE_AOT = "GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"
+ENV_KERNEL_MAX_WORKSPACE_BYTES = "GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES"
 
 DEFAULT_KERNEL_ARTIFACT_DIR = "/var/lib/gpustack/kernels"
+DEFAULT_MAX_KERNEL_WORKSPACE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_DISPATCH_FILE_BYTES = 64 * 1024 * 1024
+MAX_RUNTIME_ENV_VALUE_LENGTH = 64
 DEFAULT_PROBE_SHM_DIR = "/dev/shm/gpustack-probe"
 DEFAULT_SHM_SIZE_BYTES = 16 * 1024 * 1024 * 1024
 DEFAULT_PROBE_MIN_COOLDOWN_SECONDS = 60.0
@@ -36,6 +41,9 @@ PROBE_MAX_SHM_BYTES = 64 * 1024 * 1024
 PROBE_SHM_FRACTION = 0.05
 PROBE_STALE_AGE_SECONDS = 60.0
 DISPATCH_MANIFEST_SCHEMA_VERSION = "gpustack-forge-dispatch/v1"
+DISPATCH_MANIFEST_V2_SCHEMA_VERSION = "gpustack-forge-dispatch/v2"
+ARTIFACT_FORMAT_PYTHON_SOURCE = "python_source"
+ARTIFACT_FORMAT_DEVICE_AOT = "device_aot"
 
 ENGINE_VLLM = "vllm"
 ENGINE_SGLANG = "sglang"
@@ -424,6 +432,7 @@ class RankReceipt:
     kernel_load_error: str | None = None
     worker_boot_id: str | None = None
     kernel_dispatch_stats: dict[str, dict[str, int]] | None = None
+    kernel_dispatch_by_format: dict[str, dict[str, int]] | None = None
     worker_ranks: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -444,6 +453,8 @@ class RankReceipt:
             out["worker_boot_id"] = self.worker_boot_id
         if self.kernel_dispatch_stats is not None:
             out["kernel_dispatch_stats"] = dict(self.kernel_dispatch_stats)
+        if self.kernel_dispatch_by_format:
+            out["kernel_dispatch_by_format"] = dict(self.kernel_dispatch_by_format)
         if self.worker_ranks is not None:
             out["worker_ranks"] = list(self.worker_ranks)
         return out
@@ -544,7 +555,9 @@ class RuntimeConfigResponse:
     dispatch_manifest_digest: str | None = None
     kernel_load_error: str | None = None
     kernel_dispatch_stats: dict[str, dict[str, int]] | None = None
+    kernel_dispatch_by_format: dict[str, dict[str, int]] | None = None
     worker_ranks: list[dict[str, Any]] | None = None
+    runtime_environment: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -570,8 +583,12 @@ class RuntimeConfigResponse:
             out["kernel_load_error"] = self.kernel_load_error
         if self.kernel_dispatch_stats is not None:
             out["kernel_dispatch_stats"] = dict(self.kernel_dispatch_stats)
+        if self.kernel_dispatch_by_format:
+            out["kernel_dispatch_by_format"] = dict(self.kernel_dispatch_by_format)
         if self.worker_ranks is not None:
             out["worker_ranks"] = list(self.worker_ranks)
+        if self.runtime_environment:
+            out["runtime_environment"] = dict(self.runtime_environment)
         return out
 
 

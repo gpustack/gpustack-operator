@@ -9,8 +9,19 @@ import (
 	"time"
 	"unicode"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/setting"
+)
+
+const (
+	// DefaultForgerMaxKernelWorkspaceBytes is the default per-device persistent kernel workspace
+	// cap in bytes (64 MiB).
+	DefaultForgerMaxKernelWorkspaceBytes int64 = 64 << 20
+	// MaxForgerKernelWorkspaceBytes caps the configurable per-device persistent kernel workspace
+	// limit (1 GiB).
+	MaxForgerKernelWorkspaceBytes int64 = 1 << 30
 )
 
 // The watermark Settings' names. Each one's admission reads the other by name, since a reference
@@ -620,6 +631,30 @@ var (
 		allowRunnerImagePrefixes(),
 	)
 
+	// ForgerEnableDeviceAotArtifacts controls whether gpustack-forge-dispatch/v2 device_aot
+	// artifacts are admitted across the cluster. Default true; turning it false acts as an
+	// immediate cluster-wide kill-switch forcing v1 python_source-only admission.
+	ForgerEnableDeviceAotArtifacts = settings.NewEditable(
+		"forger-enable-device-aot-artifacts",
+		"Indicates whether gpustack-forge-dispatch/v2 device_aot kernel artifacts are admitted. "+
+			"When true (default), verified device_aot artifacts may promote; when false, only "+
+			"v1 python_source manifests are admitted.",
+		setting.InitializeFromEnv("true"),
+		setting.AllowBool(),
+	)
+
+	// ForgerMaxKernelWorkspaceBytes caps the per-device persistent workspace size requested by
+	// device_aot kernel artifacts. Accepts a non-negative integer Kubernetes quantity up to 1Gi;
+	// default 64Mi (67108864 bytes).
+	ForgerMaxKernelWorkspaceBytes = settings.NewEditable(
+		"forger-max-kernel-workspace-bytes",
+		"Indicates the maximum per-device persistent kernel workspace size in bytes (a non-negative "+
+			"integer quantity such as 64Mi, up to 1Gi; default 64Mi).",
+		setting.InitializeFromEnv("64Mi"),
+		setting.AllowNonNegativeInt64Quantity(),
+		allowForgerMaxKernelWorkspaceBytes(),
+	)
+
 	// Model prefetch.
 
 	// ModelPrefetchWarmupImage is the image a ModelPrefetch's warm-up Pod runs on each target
@@ -807,5 +842,46 @@ func allowRunnerImagePrefixes() setting.Admission {
 			return errors.New("at least one non-empty image prefix is required")
 		}
 		return nil
+	}
+}
+
+// ParseForgerMaxKernelWorkspaceBytes parses and bounds a forger-max-kernel-workspace-bytes setting
+// value as a non-negative whole integer byte count in [0, MaxForgerKernelWorkspaceBytes].
+func ParseForgerMaxKernelWorkspaceBytes(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, errors.New("quantity must not be blank")
+	}
+	q, err := resource.ParseQuantity(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("parse quantity %q: %w", raw, err)
+	}
+	if q.Sign() < 0 {
+		return 0, fmt.Errorf("quantity %q must not be negative", raw)
+	}
+	bytes, ok := q.AsInt64()
+	if !ok {
+		return 0, fmt.Errorf("quantity %q is not a whole integer", raw)
+	}
+	if bytes > MaxForgerKernelWorkspaceBytes {
+		return 0, fmt.Errorf("quantity %q (%d bytes) exceeds maximum %d bytes", raw, bytes, MaxForgerKernelWorkspaceBytes)
+	}
+	return bytes, nil
+}
+
+// ForgerMaxKernelWorkspaceBytesValue returns the effective cluster kernel workspace cap in bytes,
+// falling back to DefaultForgerMaxKernelWorkspaceBytes if the stored value cannot be parsed.
+func ForgerMaxKernelWorkspaceBytesValue(ctx context.Context) int64 {
+	bytes, err := ParseForgerMaxKernelWorkspaceBytes(ForgerMaxKernelWorkspaceBytes.ShouldValue(ctx))
+	if err != nil {
+		return DefaultForgerMaxKernelWorkspaceBytes
+	}
+	return bytes
+}
+
+func allowForgerMaxKernelWorkspaceBytes() setting.Admission {
+	return func(_ context.Context, _, newVal string) error {
+		_, err := ParseForgerMaxKernelWorkspaceBytes(newVal)
+		return err
 	}
 }

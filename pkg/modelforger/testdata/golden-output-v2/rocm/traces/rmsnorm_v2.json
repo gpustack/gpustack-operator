@@ -1,0 +1,43 @@
+{
+  "definition": "rmsnorm_hidden4096",
+  "evaluation": {
+    "correctness": {
+      "allclose_passed": true,
+      "max_abs_error": 0.0001,
+      "max_relative_error": 0.001
+    },
+    "environment": {
+      "hardware": "amd:gfx942",
+      "libs": {
+        "torch": "2.6.0"
+      }
+    },
+    "performance": {
+      "latency_ms": 0.078,
+      "reference_latency_ms": 0.1,
+      "speedup_factor": 1.28
+    },
+    "status": "PASSED",
+    "timestamp": "2026-12-07T00:00:00Z"
+  },
+  "solution": "rmsnorm_v2",
+  "workload": {
+    "axes": {
+      "hidden_size": 4096,
+      "num_tokens": 64
+    },
+    "call_count": 4,
+    "definition": "rmsnorm_hidden4096",
+    "inputs": {
+      "weight": {
+        "type": "random"
+      },
+      "x": {
+        "type": "random"
+      }
+    },
+    "local_kernel_key": "vllm/0.8/amd/gfx942/rmsnorm/0aa5cf1b07cf9d6f",
+    "observed_duration_us": 32.1,
+    "uuid": "wl-rmsnorm-hidden4096-rocm-tokens64"
+  }
+}
