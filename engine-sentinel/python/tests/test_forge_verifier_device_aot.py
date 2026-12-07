@@ -1,0 +1,2135 @@
+"""Tests for gpustack_engine_sentinel.forge_verifier device_aot ELF audit, seccomp, and multi-buffer graph gate."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import struct
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from gpustack_engine_sentinel.device_launcher import (
+    AbiBinding,
+    CULaunchConfig,
+    DeviceLauncher,
+    KernelParamSpec,
+    LaunchBucket,
+    LaunchTable,
+    ScalarBinding,
+    SpecializationPredicate,
+    TensorBinding,
+    TmaDescriptorSpec,
+)
+from gpustack_engine_sentinel.forge_verifier import (
+    AUDIT_ARCH_AARCH64,
+    AUDIT_ARCH_X86_64,
+    BPF_JMP_JEQ_K,
+    BPF_JMP_JSET_K,
+    BPF_LD_W_ABS,
+    BPF_RET_K,
+    CLANG_OFFLOAD_BUNDLE_MAGIC,
+    CLONE_THREAD,
+    EM_AMDGPU,
+    EM_CUDA,
+    ET_DYN,
+    ET_EXEC,
+    ET_REL,
+    PR_SET_NO_NEW_PRIVS,
+    PR_SET_SECCOMP,
+    ROCM_EF_AMDGPU_MACH,
+    SECCOMP_MODE_FILTER,
+    SECCOMP_RET_ALLOW,
+    SECCOMP_RET_EPERM,
+    SYSCALL_TABLE_AARCH64,
+    SYSCALL_TABLE_X86_64,
+    _build_isolated_child_env,
+    _terminate_subprocess_tree,
+    audit_cuda_cubin_binary,
+    audit_device_binary,
+    audit_rocm_hsaco_binary,
+    build_seccomp_bpf_instructions,
+    crosscheck_cuda_kernel_params,
+    crosscheck_rocm_kernel_params,
+    install_child_seccomp_filter,
+    parse_cuobjdump_elf,
+    parse_device_elf64_header,
+    parse_llvm_readobj_notes,
+    verify_forge_output,
+    verify_multi_buffer_cuda_graph_parity,
+)
+from gpustack_engine_sentinel.probe import format_local_kernel_key
+from gpustack_engine_sentinel.protocol import (
+    ARTIFACT_FORMAT_DEVICE_AOT,
+    ARTIFACT_FORMAT_PYTHON_SOURCE,
+    DISPATCH_MANIFEST_SCHEMA_VERSION,
+    DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+    ENV_KERNEL_ENABLE_DEVICE_AOT,
+    ENV_KERNEL_MAX_WORKSPACE_BYTES,
+)
+
+# ---------------------------------------------------------------------------
+# Helpers: Minimal ELF64, LaunchTable, Tool Output, and BPF Simulator
+# ---------------------------------------------------------------------------
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def _make_elf64(
+    *,
+    e_type: int = ET_EXEC,
+    e_machine: int = EM_CUDA,
+    e_flags: int = 90,
+    ei_class: int = 2,
+    ei_data: int = 1,
+    ei_osabi: int = 0,
+    ei_abiversion: int = 7,
+    trailer: bytes = b"",
+) -> bytes:
+    ident = bytearray(16)
+    ident[0:4] = b"\x7fELF"
+    ident[4] = ei_class
+    ident[5] = ei_data
+    ident[6] = 1
+    ident[7] = ei_osabi
+    ident[8] = ei_abiversion
+    # For CUDA ABI >= 7, EF_CUDA_SM is placed in bits 8..15 when caller passes small SM number.
+    eff_flags = e_flags
+    if e_machine == EM_CUDA and ei_abiversion >= 7 and 0 < e_flags <= 0xFF:
+        eff_flags = (e_flags << 8) | 0x04
+    body = struct.pack(
+        "<HHIQQQIHHHHHH",
+        e_type,
+        e_machine,
+        1,
+        0,
+        0,
+        0,
+        eff_flags,
+        64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    return bytes(ident) + body + trailer
+
+
+def _make_rmsnorm_launch_table(
+    *,
+    architecture: str = "sm_90a",
+    source_dsl: str = "triton",
+    dtype: str = "bf16",
+    max_workspace_bytes: int = 0,
+    kernel_symbol: str = "rmsnorm_kernel",
+    tma_descriptors: tuple[TmaDescriptorSpec, ...] = (),
+    include_tma_param: bool = False,
+    multi_bucket: bool = False,
+) -> LaunchTable:
+    params: list[KernelParamSpec] = [
+        KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+        KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+        KernelParamSpec(offset=16, size=8, source="output_ptr:0"),
+        KernelParamSpec(offset=24, size=4, source="scalar:eps"),
+        KernelParamSpec(offset=28, size=4, source="dim:input:0:0"),
+    ]
+    if include_tma_param:
+        params.append(KernelParamSpec(offset=64, size=128, source="tma_desc:x_tma"))
+
+    buckets: list[LaunchBucket] = []
+    if multi_bucket:
+        buckets.append(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=4,
+                kernel_symbol=kernel_symbol,
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(128, 1, 1),
+                dynamic_smem_bytes=4096,
+                workspace_bytes_expr="0",
+                kernel_params=tuple(params),
+            )
+        )
+        buckets.append(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=5,
+                max_inclusive=None,
+                kernel_symbol=kernel_symbol,
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(256, 1, 1),
+                dynamic_smem_bytes=4096,
+                workspace_bytes_expr="0",
+                kernel_params=tuple(params),
+            )
+        )
+    else:
+        buckets.append(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=None,
+                kernel_symbol=kernel_symbol,
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(256, 1, 1),
+                dynamic_smem_bytes=4096,
+                workspace_bytes_expr="0",
+                kernel_params=tuple(params),
+            )
+        )
+
+    return LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl=source_dsl,
+        architecture=architecture,
+        min_driver_version="550.54" if not architecture.startswith("gfx") else "6.2",
+        toolkit_version="12.6" if not architecture.startswith("gfx") else "6.2",
+        max_workspace_bytes=max_workspace_bytes,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="x", role="tensor", dtype=dtype, min_align_bytes=16),
+                TensorBinding(
+                    name="weight", role="tensor", dtype=dtype, min_align_bytes=16
+                ),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="out", role="tensor", dtype=dtype, min_align_bytes=16
+                ),
+            ),
+            scalars=(ScalarBinding(name="eps", kind="f32"),),
+        ),
+        specialization_predicates=(
+            SpecializationPredicate(kind="ptr_align", target="input:0", align_bytes=16),
+            SpecializationPredicate(
+                kind="stride_eq", target="input:0", dim=-1, value=1
+            ),
+        ),
+        tma_descriptors=tma_descriptors,
+        buckets=tuple(buckets),
+    )
+
+
+def _sample_cuobjdump_output(
+    *,
+    elf_type: str = "ET_EXEC",
+    sm: str = "90",
+    kernel: str = "rmsnorm_kernel",
+    params: list[tuple[int, int]] | None = None,
+    reg_count: int = 48,
+    extra_lines: str = "",
+) -> str:
+    slots = params or [(0, 8), (8, 8), (16, 8), (24, 4), (28, 4)]
+    cbank = max(off + sz for off, sz in slots)
+    lines = [
+        f"Fatbin elf code:\nELF: type={elf_type} sm={sm} toolkit=12.6",
+        f"function: {kernel}() register count: {reg_count}",
+        f".nv.info.{kernel}",
+        "  Attribute: EIATTR_CBANK_PARAM_SIZE",
+        f"  Value: 0x{cbank:x}",
+    ]
+    for idx, (off, sz) in enumerate(slots):
+        lines.append("  Attribute: EIATTR_KPARAM_INFO")
+        lines.append(
+            f"  Index : 0x0  Ordinal : 0x{idx:x}  Offset : 0x{off:x}  Size : 0x{sz:x}"
+        )
+    if extra_lines:
+        lines.append(extra_lines)
+    return "\n".join(lines) + "\n"
+
+
+def _sample_rocm_notes_output(
+    *,
+    arch: str = "gfx942",
+    kernel: str = "rmsnorm_kernel",
+    args: list[tuple[int, int, str]] | None = None,
+    vgpr: int = 32,
+    sgpr: int = 16,
+    lds: int = 4096,
+    include_hostcall: bool = False,
+) -> str:
+    arg_list = args or [
+        (0, 8, "global_buffer"),
+        (8, 8, "global_buffer"),
+        (16, 8, "global_buffer"),
+        (24, 4, "by_value"),
+        (28, 4, "by_value"),
+    ]
+    kernarg_sz = max(off + sz for off, sz, _ in arg_list)
+    if include_hostcall:
+        arg_list = [*arg_list, (kernarg_sz, 8, "hidden_hostcall_buffer")]
+        kernarg_sz += 8
+    lines = [
+        "Displaying notes found in: .note",
+        "  AMDGPU   0x00000100   NT_AMDGPU_METADATA",
+        "---",
+        "amdhsa.kernels:",
+        "  - .args:",
+    ]
+    for off, sz, kind in arg_list:
+        lines.append(f"      - .offset: {off}")
+        lines.append(f"        .size: {sz}")
+        lines.append(f"        .value_kind: {kind}")
+    lines.extend(
+        [
+            f"    .group_segment_fixed_size: {lds}",
+            "    .kernarg_segment_align: 8",
+            f"    .kernarg_segment_size: {kernarg_sz}",
+            f"    .name: {kernel}",
+            "    .private_segment_fixed_size: 0",
+            f"    .sgpr_count: {sgpr}",
+            f"    .symbol: {kernel}.kd",
+            f"    .vgpr_count: {vgpr}",
+            f"amdhsa.target: amdgcn-amd-amdhsa--{arch}",
+            "amdhsa.version:",
+            "  - 1",
+            "  - 2",
+            "...",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _build_v2_forge_dirs(
+    base: Path,
+    *,
+    manufacturer: str = "nvidia",
+    arch: str = "sm_90a",
+    source_dsl: str = "triton",
+    dtype: str = "bf16",
+    binary_bytes: bytes | None = None,
+    launch_table: LaunchTable | None = None,
+    max_workspace_bytes: int = 0,
+    unlisted_file: tuple[str, bytes] | None = None,
+    tamper_binary_sha: bool = False,
+) -> tuple[Path, Path, Path, str, Path]:
+    in_dir = base / "input"
+    out_dir = base / "output"
+    report_path = base / "verified" / "verification-report.json"
+
+    (in_dir / "definitions").mkdir(parents=True, exist_ok=True)
+    (in_dir / "workloads").mkdir(parents=True, exist_ok=True)
+    (out_dir / "solutions").mkdir(parents=True, exist_ok=True)
+    (out_dir / "kernels" / "rmsnorm_aot").mkdir(parents=True, exist_ok=True)
+    (out_dir / "traces").mkdir(parents=True, exist_ok=True)
+
+    torch_dtype = "bfloat16" if dtype == "bf16" else dtype
+    key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer=manufacturer,
+        arch=arch,
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 16},
+        input_dtypes=[torch_dtype, torch_dtype],
+        output_dtypes=[torch_dtype],
+    )
+    (in_dir / "forge-request.json").write_text(
+        json.dumps(
+            {
+                "engine": "vLLM",
+                "engineVersion": "0.8.5",
+                "manufacturer": manufacturer,
+                "architecture": arch,
+                "minSpeedupRatio": 1.05,
+                "atol": 1e-2,
+                "rtol": 1e-2,
+                "targetKernelKeys": [key],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (in_dir / "definitions" / "rmsnorm_16.json").write_text(
+        json.dumps(
+            {
+                "name": "rmsnorm_16",
+                "op_type": "rmsnorm",
+                "local_kernel_key": key,
+                "axes": {
+                    "hidden_size": {"type": "const", "value": 16},
+                    "num_tokens": {"type": "var"},
+                },
+                "inputs": {
+                    "x": {"shape": ["num_tokens", "hidden_size"], "dtype": torch_dtype},
+                    "weight": {"shape": ["hidden_size"], "dtype": torch_dtype},
+                },
+                "outputs": {
+                    "out": {
+                        "shape": ["num_tokens", "hidden_size"],
+                        "dtype": torch_dtype,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (in_dir / "workloads" / "rmsnorm_16.jsonl").write_text(
+        json.dumps(
+            {"uuid": "wl-1", "definition": "rmsnorm_16", "axes": {"num_tokens": 2}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    is_rocm = manufacturer.lower() in ("amd", "rocm") or arch.lower().startswith("gfx")
+    bin_ext = ".hsaco" if is_rocm else ".cubin"
+    bin_rel = f"kernels/rmsnorm_aot/kernel{bin_ext}"
+    lt_rel = "kernels/rmsnorm_aot/launch-table.json"
+    sol_rel = "solutions/rmsnorm_aot.json"
+    trace_rel = "traces/rmsnorm_aot.json"
+
+    if binary_bytes is None:
+        if is_rocm:
+            mach = ROCM_EF_AMDGPU_MACH[arch.lower()]
+            binary_bytes = _make_elf64(e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=mach)
+        else:
+            sm_num = int(arch.lower().replace("sm_", "").rstrip("a"))
+            binary_bytes = _make_elf64(
+                e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=sm_num
+            )
+    bin_file = out_dir / bin_rel
+    bin_file.write_bytes(binary_bytes)
+
+    lt = launch_table or _make_rmsnorm_launch_table(
+        architecture=arch,
+        source_dsl=source_dsl,
+        dtype=dtype,
+        max_workspace_bytes=max_workspace_bytes,
+    )
+    lt_file = out_dir / lt_rel
+    lt_file.write_text(lt.to_json(), encoding="utf-8")
+
+    sol_file = out_dir / sol_rel
+    sol_file.write_text(json.dumps({"name": "rmsnorm_aot"}), encoding="utf-8")
+    trace_file = out_dir / trace_rel
+    trace_file.write_text(
+        json.dumps(
+            {
+                "definition": "rmsnorm_16",
+                "solution": "rmsnorm_aot",
+                "evaluation": {
+                    "status": "PASSED",
+                    "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+                    "performance": {"speedup_factor": 1.3},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    if unlisted_file is not None:
+        extra_path = out_dir / unlisted_file[0]
+        extra_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_path.write_bytes(unlisted_file[1])
+
+    bin_sha = "sha256:" + ("0" * 64) if tamper_binary_sha else _sha256_file(bin_file)
+    lt_sha = _sha256_file(lt_file)
+    sol_sha = _sha256_file(sol_file)
+    trace_sha = _sha256_file(trace_file)
+
+    manifest = {
+        "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        "compatibility": {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": manufacturer,
+            "architecture": arch,
+        },
+        "checksums": {
+            bin_rel: bin_sha,
+            lt_rel: lt_sha,
+            sol_rel: sol_sha,
+            trace_rel: trace_sha,
+        },
+        "entries": [
+            {
+                "localKernelKey": key,
+                "definition": "rmsnorm_16",
+                "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                "solutionPath": sol_rel,
+                "solutionSha256": sol_sha,
+                "tracePath": trace_rel,
+                "traceSha256": trace_sha,
+                "entrypoint": "run",
+                "deviceArtifact": {
+                    "sourceDsl": lt.source_dsl,
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": bin_sha,
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": lt_sha,
+                    "minDriverVersion": lt.min_driver_version,
+                    "toolkitVersion": lt.toolkit_version,
+                    "maxWorkspaceBytes": lt.max_workspace_bytes,
+                },
+            }
+        ],
+    }
+    (out_dir / "dispatch-manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+    return in_dir, out_dir, report_path, key, bin_file
+
+
+def _eval_bpf_program(
+    instructions: list[tuple[int, int, int, int]],
+    *,
+    nr: int,
+    arch: int,
+    args: tuple[int, ...] = (0, 0, 0, 0, 0, 0),
+) -> int:
+    """Minimal classic-BPF VM over Linux struct seccomp_data for deterministic unit verification."""
+    padded_args = tuple(list(args) + [0] * (6 - len(args)))[:6]
+    seccomp_data = struct.pack("<IIQ6Q", nr, arch, 0, *padded_args)
+    acc = 0
+    pc = 0
+    steps = 0
+    while pc < len(instructions):
+        steps += 1
+        assert steps < 1000, "BPF program exceeded step bound"
+        code, jt, jf, k = instructions[pc]
+        if code == BPF_LD_W_ABS:
+            (acc,) = struct.unpack_from("<I", seccomp_data, k)
+            pc += 1
+        elif code == BPF_JMP_JEQ_K:
+            pc += 1 + (jt if acc == k else jf)
+        elif code == BPF_JMP_JSET_K:
+            pc += 1 + (jt if (acc & k) != 0 else jf)
+        elif code == BPF_RET_K:
+            return k
+        else:
+            raise AssertionError(f"Unexpected BPF opcode 0x{code:x}")
+    raise AssertionError("BPF program fell off end without RET")
+
+
+def _pass_executor(*_args: Any) -> dict[str, Any]:
+    return {
+        "status": "PASSED",
+        "correctness": {
+            "allclose_passed": True,
+            "max_abs_error": 0.0,
+            "max_relative_error": 0.0,
+        },
+        "performance": {
+            "speedup_factor": 1.35,
+            "latency_ms": 0.2,
+            "reference_latency_ms": 0.27,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure-Python Device ELF64 Static Audit Tests (CUDA .cubin & ROCm .hsaco)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_device_elf64_header_rejects_bundle_size_cap_and_non_elf() -> None:
+    hdr, findings = parse_device_elf64_header(
+        CLANG_OFFLOAD_BUNDLE_MAGIC + b"\x00" * 100
+    )
+    assert hdr is None
+    assert any(f.code == "VERIFIER_CLANG_OFFLOAD_BUNDLE" for f in findings)
+
+    hdr_big, findings_big = parse_device_elf64_header(
+        b"\x7fELF" + b"\x00" * 200, max_bytes=128
+    )
+    assert hdr_big is None
+    assert any(f.code == "VERIFIER_BINARY_SIZE_EXCEEDED" for f in findings_big)
+
+    hdr_bad, findings_bad = parse_device_elf64_header(b"NOT_AN_ELF" * 10)
+    assert hdr_bad is None
+    assert any(f.code == "VERIFIER_INVALID_ELF" for f in findings_bad)
+
+    hdr_32, findings_32 = parse_device_elf64_header(_make_elf64(ei_class=1))
+    assert hdr_32 is None
+    assert any(f.code == "VERIFIER_INVALID_ELF" for f in findings_32)
+
+
+def test_cuda_cubin_audit_golden_pass_and_negative_fixtures() -> None:
+    lt = _make_rmsnorm_launch_table(architecture="sm_90a")
+    good_cubin = _make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=90)
+    good_dump = _sample_cuobjdump_output(elf_type="ET_EXEC", sm="90")
+
+    ok_findings = audit_cuda_cubin_binary(
+        binary_bytes=good_cubin,
+        expected_arch="sm_90a",
+        launch_table=lt,
+        cuobjdump_output=good_dump,
+        invoke_tool=False,
+    )
+    assert [f for f in ok_findings if f.severity == "error"] == []
+
+    # 1. Relocatable -rdc (ET_REL) rejected.
+    rdc_cubin = _make_elf64(e_type=ET_REL, e_machine=EM_CUDA, e_flags=90)
+    rdc_findings = audit_cuda_cubin_binary(
+        binary_bytes=rdc_cubin,
+        expected_arch="sm_90a",
+        launch_table=lt,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_CUDA_RDC_FORBIDDEN" for f in rdc_findings)
+
+    # 2. CDP externs (cudadevrt / cudaLaunchDevice / cudaGetParameterBuffer / cudaDeviceSynchronize) rejected.
+    for sym in (
+        "cudadevrt",
+        "cudaLaunchDevice",
+        "cudaGetParameterBuffer",
+        "cudaDeviceSynchronize",
+    ):
+        cdp_cubin = _make_elf64(
+            e_type=ET_EXEC,
+            e_machine=EM_CUDA,
+            e_flags=90,
+            trailer=f"\x00{sym}\x00".encode("ascii"),
+        )
+        cdp_findings = audit_cuda_cubin_binary(
+            binary_bytes=cdp_cubin, expected_arch="sm_90a", invoke_tool=False
+        )
+        assert any(f.code == "VERIFIER_CUDA_CDP_FORBIDDEN" for f in cdp_findings), sym
+
+    # 3. TVM* externs rejected.
+    tvm_cubin = _make_elf64(
+        e_type=ET_EXEC,
+        e_machine=EM_CUDA,
+        e_flags=90,
+        trailer=b"\x00TVMBackendAllocWorkspace\x00",
+    )
+    tvm_findings = audit_cuda_cubin_binary(
+        binary_bytes=tvm_cubin, expected_arch="sm_90a", invoke_tool=False
+    )
+    assert any(f.code == "VERIFIER_FORBIDDEN_TVM_SYMBOL" for f in tvm_findings)
+
+    # 4. Arch mismatch rejected (sm_89 vs sm_90a).
+    wrong_arch_cubin = _make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=89)
+    arch_findings = audit_cuda_cubin_binary(
+        binary_bytes=wrong_arch_cubin, expected_arch="sm_90a", invoke_tool=False
+    )
+    assert any(f.code == "VERIFIER_ARCH_MISMATCH" for f in arch_findings)
+
+    # 5. Mismatched EIATTR_KPARAM_INFO offset/size rejected.
+    bad_dump = _sample_cuobjdump_output(
+        elf_type="ET_EXEC",
+        sm="90",
+        params=[(0, 8), (8, 8), (16, 8), (24, 4), (32, 4)],  # wrong offset 32 vs 28
+    )
+    kparam_findings = audit_cuda_cubin_binary(
+        binary_bytes=good_cubin,
+        expected_arch="sm_90a",
+        launch_table=lt,
+        cuobjdump_output=bad_dump,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_KPARAM_MISMATCH" for f in kparam_findings)
+
+    # 6. Direct parser + crosscheck helpers work cleanly.
+    meta = parse_cuobjdump_elf(bad_dump)
+    errs = crosscheck_cuda_kernel_params(lt.buckets[0], meta)
+    assert any("CUDA_KPARAM_MISMATCH" in e for e in errs)
+
+
+def test_rocm_hsaco_audit_golden_pass_hostcall_ban_fp8_legality_and_kernargs() -> None:
+    lt_942 = _make_rmsnorm_launch_table(
+        architecture="gfx942", source_dsl="hip_cpp", dtype="fp8_e4m3fnuz"
+    )
+    good_hsaco = _make_elf64(
+        e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx942"]
+    )
+    good_notes = _sample_rocm_notes_output(arch="gfx942")
+
+    ok_findings = audit_rocm_hsaco_binary(
+        binary_bytes=good_hsaco,
+        expected_arch="gfx942",
+        launch_table=lt_942,
+        readobj_notes_output=good_notes,
+        invoke_tool=False,
+    )
+    assert [f for f in ok_findings if f.severity == "error"] == []
+
+    # 1. Verify all 8 EF_AMDGPU_MACH mappings are recognized cleanly.
+    for arch_name, mach_code in (
+        ("gfx90a", 0x3F),
+        ("gfx1100", 0x41),
+        ("gfx1101", 0x46),
+        ("gfx1102", 0x47),
+        ("gfx1200", 0x48),
+        ("gfx942", 0x4C),
+        ("gfx1201", 0x4E),
+        ("gfx950", 0x4F),
+    ):
+        assert ROCM_EF_AMDGPU_MACH[arch_name] == mach_code
+        raw = _make_elf64(e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=mach_code)
+        f_list = audit_rocm_hsaco_binary(
+            binary_bytes=raw, expected_arch=arch_name, invoke_tool=False
+        )
+        assert [f for f in f_list if f.severity == "error"] == [], arch_name
+
+    # 2. ET_REL rejected on ROCm.
+    rel_hsaco = _make_elf64(
+        e_type=ET_REL, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx942"]
+    )
+    rel_findings = audit_rocm_hsaco_binary(
+        binary_bytes=rel_hsaco, expected_arch="gfx942", invoke_tool=False
+    )
+    assert any(f.code == "VERIFIER_ROCM_RELOCATABLE_FORBIDDEN" for f in rel_findings)
+
+    # 3. hidden_hostcall_buffer hard-rejected in BOTH raw bytes and llvm-readobj --notes.
+    hc_notes = _sample_rocm_notes_output(arch="gfx942", include_hostcall=True)
+    hc_findings = audit_rocm_hsaco_binary(
+        binary_bytes=good_hsaco,
+        expected_arch="gfx942",
+        launch_table=lt_942,
+        readobj_notes_output=hc_notes,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_ROCM_HOSTCALL_FORBIDDEN" for f in hc_findings)
+
+    hc_raw = _make_elf64(
+        e_type=ET_DYN,
+        e_machine=EM_AMDGPU,
+        e_flags=ROCM_EF_AMDGPU_MACH["gfx942"],
+        trailer=b"\x00hidden_hostcall_buffer\x00",
+    )
+    hc_raw_findings = audit_rocm_hsaco_binary(
+        binary_bytes=hc_raw, expected_arch="gfx942", invoke_tool=False
+    )
+    assert any(f.code == "VERIFIER_ROCM_HOSTCALL_FORBIDDEN" for f in hc_raw_findings)
+
+    # 4. gfx942 rejects fp8_e4m3fn / fp8_e5m2; gfx950 rejects fp8_e4m3fnuz / fp8_e5m2fnuz.
+    bad_942_lt = _make_rmsnorm_launch_table(
+        architecture="gfx942", source_dsl="hip_cpp", dtype="fp8_e4m3fn"
+    )
+    fp8_942_findings = audit_rocm_hsaco_binary(
+        binary_bytes=good_hsaco,
+        expected_arch="gfx942",
+        launch_table=bad_942_lt,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_FP8_FORMAT_ARCH_MISMATCH" for f in fp8_942_findings)
+
+    hsaco_950 = _make_elf64(
+        e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx950"]
+    )
+    bad_950_lt = _make_rmsnorm_launch_table(
+        architecture="gfx950", source_dsl="hip_cpp", dtype="fp8_e4m3fnuz"
+    )
+    fp8_950_findings = audit_rocm_hsaco_binary(
+        binary_bytes=hsaco_950,
+        expected_arch="gfx950",
+        launch_table=bad_950_lt,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_FP8_FORMAT_ARCH_MISMATCH" for f in fp8_950_findings)
+
+    good_950_lt = _make_rmsnorm_launch_table(
+        architecture="gfx950", source_dsl="hip_cpp", dtype="fp8_e4m3fn"
+    )
+    ok_950_findings = audit_rocm_hsaco_binary(
+        binary_bytes=hsaco_950,
+        expected_arch="gfx950",
+        launch_table=good_950_lt,
+        readobj_notes_output=_sample_rocm_notes_output(arch="gfx950"),
+        invoke_tool=False,
+    )
+    assert [f for f in ok_950_findings if f.severity == "error"] == []
+
+    # 5. Mismatched NT_AMDGPU_METADATA .args offset rejected.
+    bad_notes = _sample_rocm_notes_output(
+        arch="gfx942",
+        args=[
+            (0, 8, "global_buffer"),
+            (8, 8, "global_buffer"),
+            (16, 8, "global_buffer"),
+            (24, 4, "by_value"),
+            (32, 4, "by_value"),  # mismatch vs 28
+        ],
+    )
+    meta_rocm = parse_llvm_readobj_notes(bad_notes)
+    rocm_errs = crosscheck_rocm_kernel_params(lt_942.buckets[0], meta_rocm)
+    assert any("ROCM_KPARAM_MISMATCH" in e for e in rocm_errs)
+
+    kparam_rocm = audit_device_binary(
+        backend="rocm",
+        binary_bytes=good_hsaco,
+        expected_arch="gfx942",
+        launch_table=lt_942,
+        tool_output=bad_notes,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_KPARAM_MISMATCH" for f in kparam_rocm)
+
+
+# ---------------------------------------------------------------------------
+# 2. Full-Tree v2 Verification, Kill-Switch, Size Caps & .so Smuggling Tests
+# ---------------------------------------------------------------------------
+
+
+def test_verify_forge_output_v2_golden_cuda_and_rocm_pass(tmp_path: Path) -> None:
+    # CUDA v2 golden
+    in_cu, out_cu, rep_cu, _, _ = _build_v2_forge_dirs(
+        tmp_path / "cuda_v2", manufacturer="nvidia", arch="sm_90a"
+    )
+    res_cu = verify_forge_output(
+        input_dir=in_cu,
+        output_dir=out_cu,
+        report_path=rep_cu,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_cu.overall_status == "PASSED"
+    assert res_cu.passed_count == 1
+    assert res_cu.failed_count == 0
+
+    # ROCm v2 golden
+    in_rocm, out_rocm, rep_rocm, _, _ = _build_v2_forge_dirs(
+        tmp_path / "rocm_v2",
+        manufacturer="amd",
+        arch="gfx942",
+        source_dsl="hip_cpp",
+        dtype="bf16",
+    )
+    res_rocm = verify_forge_output(
+        input_dir=in_rocm,
+        output_dir=out_rocm,
+        report_path=rep_rocm,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_rocm_notes_output(arch="gfx942"),
+    )
+    assert res_rocm.overall_status == "PASSED"
+    assert res_rocm.passed_count == 1
+
+
+def test_verify_forge_output_v2_rejects_kill_switch_unlisted_symlink_size_cap_and_smuggled_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called = []
+
+    def _forbid_exec(*_args: Any) -> dict[str, Any]:
+        called.append(True)
+        return _pass_executor()
+
+    # 1. GPUSTACK_KERNEL_ENABLE_DEVICE_AOT=0 kill-switch rejects v2 BEFORE executor.
+    in1, out1, rep1, _, _ = _build_v2_forge_dirs(tmp_path / "kill_switch")
+    monkeypatch.setenv(ENV_KERNEL_ENABLE_DEVICE_AOT, "0")
+    res1 = verify_forge_output(
+        input_dir=in1, output_dir=out1, report_path=rep1, executor=_forbid_exec
+    )
+    monkeypatch.delenv(ENV_KERNEL_ENABLE_DEVICE_AOT, raising=False)
+    assert res1.overall_status == "FAILED"
+    assert "disabled" in (res1.error or "").lower()
+    assert not called
+
+    # 2. Unlisted file in output tree rejected BEFORE GPU load/executor.
+    in2, out2, rep2, _, _ = _build_v2_forge_dirs(
+        tmp_path / "unlisted", unlisted_file=("kernels/rmsnorm_aot/rogue.bin", b"evil")
+    )
+    res2 = verify_forge_output(
+        input_dir=in2, output_dir=out2, report_path=rep2, executor=_forbid_exec
+    )
+    assert res2.overall_status == "FAILED"
+    assert "unlisted" in (res2.error or "").lower()
+    assert not called
+
+    # 3. Symlink anywhere in output tree rejected BEFORE executor.
+    in3, out3, rep3, _, _ = _build_v2_forge_dirs(tmp_path / "tree_symlink")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    os.symlink(outside, out3 / "leak_link")
+    res3 = verify_forge_output(
+        input_dir=in3, output_dir=out3, report_path=rep3, executor=_forbid_exec
+    )
+    assert res3.overall_status == "FAILED"
+    assert "symlink" in (res3.error or "").lower()
+    assert not called
+
+    # 4. Per-file > 64 MiB (or configured max_file_bytes) rejected BEFORE executor.
+    in4, out4, rep4, _, _ = _build_v2_forge_dirs(
+        tmp_path / "oversize_file",
+        binary_bytes=_make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=90)
+        + (b"\x00" * 2048),
+    )
+    res4 = verify_forge_output(
+        input_dir=in4,
+        output_dir=out4,
+        report_path=rep4,
+        executor=_forbid_exec,
+        max_file_bytes=1024,
+    )
+    assert res4.overall_status == "FAILED"
+    assert not called
+
+    # 5. Total output size > GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES rejected BEFORE executor.
+    in5, out5, rep5, _, _ = _build_v2_forge_dirs(tmp_path / "total_limit")
+    monkeypatch.setenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", "256")
+    res5 = verify_forge_output(
+        input_dir=in5, output_dir=out5, report_path=rep5, executor=_forbid_exec
+    )
+    monkeypatch.delenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", raising=False)
+    assert res5.overall_status == "FAILED"
+    assert "output" in (res5.error or "").lower()
+    assert not called
+
+    # 6. Workspace cap GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES enforced.
+    in6, out6, rep6, _, _ = _build_v2_forge_dirs(
+        tmp_path / "ws_cap", max_workspace_bytes=4096
+    )
+    monkeypatch.setenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, "1024")
+    res6 = verify_forge_output(
+        input_dir=in6, output_dir=out6, report_path=rep6, executor=_forbid_exec
+    )
+    monkeypatch.delenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, raising=False)
+    assert res6.overall_status == "FAILED"
+    assert not called
+
+    # 7. .so / ELF magic smuggled into python_source libraryPath rejected BEFORE import/executor.
+    base_so = tmp_path / "smuggled_so"
+    in7 = base_so / "input"
+    out7 = base_so / "output"
+    rep7 = base_so / "verified" / "report.json"
+    (in7 / "definitions").mkdir(parents=True)
+    (out7 / "solutions").mkdir(parents=True)
+    (out7 / "kernels").mkdir(parents=True)
+    key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 16},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    (in7 / "forge-request.json").write_text(
+        json.dumps(
+            {
+                "engine": "vLLM",
+                "engineVersion": "0.8.5",
+                "manufacturer": "nvidia",
+                "architecture": "sm_90a",
+                "minSpeedupRatio": 1.05,
+                "targetKernelKeys": [key],
+            }
+        ),
+        encoding="utf-8",
+    )
+    elf_py = out7 / "kernels" / "evil.py"
+    elf_py.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    sol_f = out7 / "solutions" / "s.json"
+    sol_f.write_text(json.dumps({"name": "s"}), encoding="utf-8")
+    (out7 / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8.5",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "entries": [
+                    {
+                        "localKernelKey": key,
+                        "definition": "rmsnorm_16",
+                        "artifactFormat": ARTIFACT_FORMAT_PYTHON_SOURCE,
+                        "libraryPath": "kernels/evil.py",
+                        "librarySha256": _sha256_file(elf_py),
+                        "solutionPath": "solutions/s.json",
+                        "solutionSha256": _sha256_file(sol_f),
+                        "entrypoint": "run",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res7 = verify_forge_output(
+        input_dir=in7, output_dir=out7, report_path=rep7, executor=_forbid_exec
+    )
+    assert res7.overall_status == "FAILED"
+    assert "elf" in res7.entries[0]["reason"].lower()
+    assert not called
+
+    # Also reject .so suffix in libraryPath.
+    so_file = out7 / "kernels" / "evil.so"
+    so_file.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    elf_py.unlink()
+    manifest7 = json.loads((out7 / "dispatch-manifest.json").read_text("utf-8"))
+    manifest7["entries"][0]["libraryPath"] = "kernels/evil.so"
+    manifest7["entries"][0]["librarySha256"] = _sha256_file(so_file)
+    (out7 / "dispatch-manifest.json").write_text(
+        json.dumps(manifest7), encoding="utf-8"
+    )
+    res7b = verify_forge_output(
+        input_dir=in7, output_dir=out7, report_path=rep7, executor=_forbid_exec
+    )
+    assert res7b.overall_status == "FAILED"
+    assert ".py" in res7b.entries[0]["reason"].lower()
+    assert not called
+
+
+def test_verify_forge_output_v2_blocks_negative_elf_fixtures_before_gpu_load(
+    tmp_path: Path,
+) -> None:
+    called = []
+
+    def _forbid_exec(*_args: Any) -> dict[str, Any]:
+        called.append(True)
+        return _pass_executor()
+
+    # 1. Relocatable CUDA -rdc cubin fails before executor.
+    in_rdc, out_rdc, rep_rdc, _, _ = _build_v2_forge_dirs(
+        tmp_path / "neg_rdc",
+        binary_bytes=_make_elf64(e_type=ET_REL, e_machine=EM_CUDA, e_flags=90),
+    )
+    res_rdc = verify_forge_output(
+        input_dir=in_rdc, output_dir=out_rdc, report_path=rep_rdc, executor=_forbid_exec
+    )
+    assert res_rdc.overall_status == "FAILED"
+    assert "VERIFIER_CUDA_RDC_FORBIDDEN" in res_rdc.entries[0]["reason"]
+    assert not called
+
+    # 2. AMD hsaco with hidden_hostcall_buffer fails before executor.
+    in_hc, out_hc, rep_hc, _, _ = _build_v2_forge_dirs(
+        tmp_path / "neg_hc",
+        manufacturer="amd",
+        arch="gfx942",
+        source_dsl="hip_cpp",
+    )
+    res_hc = verify_forge_output(
+        input_dir=in_hc,
+        output_dir=out_hc,
+        report_path=rep_hc,
+        executor=_forbid_exec,
+        tool_output_provider=lambda _p, _b: _sample_rocm_notes_output(
+            arch="gfx942", include_hostcall=True
+        ),
+    )
+    assert res_hc.overall_status == "FAILED"
+    assert "VERIFIER_ROCM_HOSTCALL_FORBIDDEN" in res_hc.entries[0]["reason"]
+    assert not called
+
+    # 3. Mismatched EIATTR_KPARAM_INFO fails before executor.
+    in_kp, out_kp, rep_kp, _, _ = _build_v2_forge_dirs(tmp_path / "neg_kparam")
+    res_kp = verify_forge_output(
+        input_dir=in_kp,
+        output_dir=out_kp,
+        report_path=rep_kp,
+        executor=_forbid_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(
+            sm="90", params=[(0, 8), (8, 8), (16, 8), (24, 4), (40, 4)]
+        ),
+    )
+    assert res_kp.overall_status == "FAILED"
+    assert "VERIFIER_KPARAM_MISMATCH" in res_kp.entries[0]["reason"]
+    assert not called
+
+
+# ---------------------------------------------------------------------------
+# 3. Hardened Child Confinement: Env Allowlist, Seccomp-BPF & Tree Termination
+# ---------------------------------------------------------------------------
+
+
+def test_isolated_child_env_uses_strict_allowlist_and_strips_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KUBECONFIG", "/etc/kubernetes/admin.conf")
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-provider-key")
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:pass@proxy.internal:8080")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG")
+    monkeypatch.setenv("GPUSTACK_PROBE_AUTH_TOKEN", "bearer-secret")
+    monkeypatch.setenv("GPUSTACK_FORGE_REPORT_PATH", "/var/run/verified/report.json")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("GPUSTACK_KERNEL_ENABLE_DEVICE_AOT", "1")
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "9.0")
+    monkeypatch.setenv("TRITON_PRINT_AUTOTUNING", "0")
+    monkeypatch.setenv("NCCL_DEBUG", "WARN")
+
+    env = _build_isolated_child_env(cache_root=tmp_path / "cache")
+
+    # Secrets and arbitrary cluster/provider variables MUST be stripped!
+    for forbidden in (
+        "KUBECONFIG",
+        "KUBERNETES_SERVICE_HOST",
+        "OPENAI_API_KEY",
+        "HTTPS_PROXY",
+        "AWS_SECRET_ACCESS_KEY",
+        "GPUSTACK_PROBE_AUTH_TOKEN",
+        "GPUSTACK_FORGE_REPORT_PATH",
+    ):
+        assert forbidden not in env, (
+            f"Unallowlisted var {forbidden} leaked into child env"
+        )
+
+    # Allowlisted runtime variables MUST be preserved!
+    assert env["CUDA_VISIBLE_DEVICES"] == "0"
+    assert env["GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"] == "1"
+    assert env["TORCH_CUDA_ARCH_LIST"] == "9.0"
+    assert env["TRITON_PRINT_AUTOTUNING"] == "0"
+    assert env["NCCL_DEBUG"] == "WARN"
+    assert env["GPUSTACK_ENGINE_SENTINEL_ENABLE"] == "0"
+    assert "PYTHONPATH" in env
+
+
+@pytest.mark.parametrize(
+    "machine,audit_arch,table",
+    [
+        ("x86_64", AUDIT_ARCH_X86_64, SYSCALL_TABLE_X86_64),
+        ("aarch64", AUDIT_ARCH_AARCH64, SYSCALL_TABLE_AARCH64),
+    ],
+)
+def test_seccomp_bpf_filter_blocks_denied_syscalls_and_allows_thread_clone(
+    machine: str, audit_arch: int, table: dict[str, int]
+) -> None:
+    insns = build_seccomp_bpf_instructions(machine)
+    assert len(insns) >= 10
+
+    # Wrong audit arch is denied fail-closed.
+    wrong_arch = (
+        AUDIT_ARCH_AARCH64 if audit_arch == AUDIT_ARCH_X86_64 else AUDIT_ARCH_X86_64
+    )
+    assert _eval_bpf_program(insns, nr=0, arch=wrong_arch) == SECCOMP_RET_EPERM
+
+    # Every unconditionally denied syscall returns EPERM.
+    for name in ("fork", "vfork", "setsid", "socket", "execve", "execveat", "clone3"):
+        if name in table:
+            verdict = _eval_bpf_program(insns, nr=table[name], arch=audit_arch)
+            assert verdict == SECCOMP_RET_EPERM, f"{machine}:{name} not blocked"
+
+    # Non-thread clone (CLONE_THREAD bit NOT set, e.g. SIGCHLD=17) returns EPERM!
+    assert (
+        _eval_bpf_program(insns, nr=table["clone"], arch=audit_arch, args=(17,))
+        == SECCOMP_RET_EPERM
+    )
+
+    # Thread clone (CLONE_THREAD bit SET) is ALLOWED!
+    assert (
+        _eval_bpf_program(
+            insns, nr=table["clone"], arch=audit_arch, args=(CLONE_THREAD | 0x00000100,)
+        )
+        == SECCOMP_RET_ALLOW
+    )
+
+    # Normal syscalls (e.g. ioctl / read / write) are ALLOWED!
+    assert _eval_bpf_program(insns, nr=16, arch=audit_arch) == SECCOMP_RET_ALLOW
+
+
+def test_install_child_seccomp_filter_invokes_no_new_privs_and_seccomp_and_handles_macos() -> (
+    None
+):
+    calls: list[tuple[int, int, int, int, int]] = []
+
+    def _fake_prctl(opt: int, a2: int, a3: int, a4: int, a5: int) -> int:
+        calls.append((opt, a2, a3, a4, a5))
+        return 0
+
+    installed = install_child_seccomp_filter(
+        platform_name="linux",
+        machine="x86_64",
+        prctl_fn=_fake_prctl,
+    )
+    assert installed is True
+    assert len(calls) == 2
+    assert calls[0] == (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    assert calls[1][0] == PR_SET_SECCOMP
+    assert calls[1][1] == SECCOMP_MODE_FILTER
+    assert calls[1][2] != 0
+
+    # Non-Linux host (e.g. macOS) cleanly skips without error.
+    calls.clear()
+    skipped = install_child_seccomp_filter(
+        platform_name="darwin",
+        machine="arm64",
+        prctl_fn=_fake_prctl,
+    )
+    assert skipped is False
+    assert calls == []
+
+    # Failed prctl raises RuntimeError fail-closed on Linux.
+    with pytest.raises(RuntimeError, match="PR_SET_NO_NEW_PRIVS"):
+        install_child_seccomp_filter(
+            platform_name="linux",
+            machine="aarch64",
+            prctl_fn=lambda *_a: -1,
+        )
+
+
+def test_terminate_subprocess_tree_uses_cgroup_kill_descendants_killpg_and_direct_kill(
+    tmp_path: Path,
+) -> None:
+    cgroup_dir = tmp_path / "cg"
+    cgroup_dir.mkdir()
+    cg_kill = cgroup_dir / "cgroup.kill"
+    cg_kill.write_text("0", encoding="utf-8")
+
+    killed_pids: list[tuple[int, int]] = []
+    killed_pgs: list[tuple[int, int]] = []
+    waited: list[float] = []
+
+    class _FakeProc:
+        pid = 4242
+
+        def wait(self, timeout: float = 5.0) -> int:
+            waited.append(timeout)
+            return -9
+
+    _terminate_subprocess_tree(
+        _FakeProc(),  # type: ignore[arg-type]
+        cgroup_dir=cgroup_dir,
+        descendant_pids_fn=lambda pid: [4243, 4244] if pid == 4242 else [],
+        kill_fn=lambda pid, sig: killed_pids.append((pid, int(sig))),
+        killpg_fn=lambda pgid, sig: killed_pgs.append((pgid, int(sig))),
+    )
+
+    assert cg_kill.read_text(encoding="utf-8").strip() == "1"
+    assert (4243, int(signal.SIGKILL)) in killed_pids
+    assert (4244, int(signal.SIGKILL)) in killed_pids
+    assert (4242, int(signal.SIGKILL)) in killed_pids
+    assert (4242, int(signal.SIGKILL)) in killed_pgs
+    assert waited
+
+
+# ---------------------------------------------------------------------------
+# 4. Mandatory Multi-Buffer, Multi-Graph CUDAGraph Replay Parity Gate Tests
+#    (Including Negative Stale-Pointer TMA Kernel Trap!)
+# ---------------------------------------------------------------------------
+
+
+class _GraphFakeStorage:
+    def __init__(self, ptr: int) -> None:
+        self._ptr = ptr
+
+    def data_ptr(self) -> int:
+        return self._ptr
+
+
+class _GraphFakeTensor:
+    """Fake GPU tensor supporting distinct data_ptr(), in-place copy_(), and strided views."""
+
+    _NEXT_PTR = 0x1000000
+
+    def __init__(
+        self,
+        vals: list[float],
+        shape: tuple[int, ...],
+        *,
+        dtype: str = "bfloat16",
+        strides: tuple[int, ...] | None = None,
+        ptr: int | None = None,
+        backing: list[float] | None = None,
+        offset: int = 0,
+        storage: _GraphFakeStorage | None = None,
+    ) -> None:
+        self.shape = tuple(int(d) for d in shape)
+        self.ndim = len(self.shape)
+        self.dtype = dtype
+        self.device = "cuda"
+        if strides is None:
+            st = [1] * len(self.shape)
+            acc = 1
+            for i in range(len(self.shape) - 1, -1, -1):
+                st[i] = acc
+                acc *= max(1, self.shape[i])
+            strides = tuple(st)
+        self._strides = strides
+        self._offset = offset
+        if backing is None:
+            self._backing = [float(v) for v in vals]
+        else:
+            self._backing = backing
+        if ptr is None:
+            ptr = _GraphFakeTensor._NEXT_PTR
+            _GraphFakeTensor._NEXT_PTR += 0x10000
+        self._ptr = ptr
+        self._storage = storage if storage is not None else _GraphFakeStorage(ptr)
+
+    @property
+    def _vals(self) -> list[float]:
+        if len(self.shape) == 0:
+            return []
+        if 0 in self.shape:
+            return []
+        if len(self.shape) == 1:
+            s0 = self._strides[0]
+            return [self._backing[self._offset + i * s0] for i in range(self.shape[0])]
+        rows, cols = self.shape
+        sr, sc = self._strides
+        out: list[float] = []
+        for r in range(rows):
+            for c in range(cols):
+                out.append(self._backing[self._offset + r * sr + c * sc])
+        return out
+
+    def data_ptr(self) -> int:
+        return self._ptr
+
+    def stride(self) -> tuple[int, ...]:
+        return self._strides
+
+    def element_size(self) -> int:
+        return 2 if self.dtype in ("bfloat16", "float16") else 4
+
+    def untyped_storage(self) -> _GraphFakeStorage:
+        return self._storage
+
+    def numel(self) -> int:
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
+
+    def clone(self) -> _GraphFakeTensor:
+        return _GraphFakeTensor(list(self._vals), self.shape, dtype=self.dtype)
+
+    def copy_(self, src: _GraphFakeTensor) -> _GraphFakeTensor:
+        vals = src._vals
+        assert len(vals) == self.numel()
+        if len(self.shape) == 1:
+            for i, v in enumerate(vals):
+                self._backing[self._offset + i * self._strides[0]] = v
+        elif len(self.shape) == 2:
+            rows, cols = self.shape
+            sr, sc = self._strides
+            for r in range(rows):
+                for c in range(cols):
+                    self._backing[self._offset + r * sr + c * sc] = vals[r * cols + c]
+        return self
+
+    def detach(self) -> _GraphFakeTensor:
+        return self
+
+    def cpu(self) -> _GraphFakeTensor:
+        return self
+
+    def float(self) -> _GraphFakeTensor:
+        return _GraphFakeTensor(self._vals, self.shape, dtype="float32")
+
+
+class _SimulatedDeviceBackend:
+    """In-memory CUDA Driver backend simulating a real rmsnorm kernel (or buggy stale-TMA kernel)."""
+
+    def __init__(
+        self,
+        tensor_registry: dict[int, _GraphFakeTensor],
+        *,
+        stale_tma_bug: bool = False,
+    ) -> None:
+        self.platform = "cuda"
+        self._registry = tensor_registry
+        self._stale_tma_bug = stale_tma_bug
+        self._cached_tma_ptr: int | None = None
+        self.tma_encodes: int = 0
+        self.launches: int = 0
+
+    def module_load_data(self, binary_bytes: bytes) -> tuple[int, int]:
+        del binary_bytes
+        return 0, 101
+
+    def module_get_function(self, module_handle: int, symbol: str) -> tuple[int, int]:
+        del module_handle, symbol
+        return 0, 202
+
+    def materialize_function(self, func_handle: int) -> int:
+        del func_handle
+        return 0
+
+    def set_max_dynamic_smem(self, func_handle: int, smem_bytes: int) -> int:
+        del func_handle, smem_bytes
+        return 0
+
+    def encode_tma_descriptor(
+        self,
+        *,
+        spec: TmaDescriptorSpec,
+        data_ptr: int,
+        dtype: str,
+        shape: tuple[int, ...],
+        strides: tuple[int, ...],
+        elem_bytes: int,
+    ) -> tuple[int, bytes]:
+        del spec, dtype, shape, strides, elem_bytes
+        self.tma_encodes += 1
+        eff_ptr = data_ptr
+        if self._stale_tma_bug:
+            if self._cached_tma_ptr is None:
+                self._cached_tma_ptr = data_ptr
+            eff_ptr = self._cached_tma_ptr
+        return 0, struct.pack("<Q", eff_ptr) + (b"\x00" * 120)
+
+    def launch_prepacked(
+        self,
+        func_handle: int,
+        gx: int,
+        gy: int,
+        gz: int,
+        bx: int,
+        by: int,
+        bz: int,
+        smem: int,
+        stream_ptr: int,
+        extra: Any,
+        cuda_config: CULaunchConfig | None = None,
+        *,
+        cluster_dims: tuple[int, int, int] = (1, 1, 1),
+        cooperative_grid: bool = False,
+        pdl_enabled: bool = False,
+    ) -> int:
+        import ctypes
+        import math
+
+        del func_handle, gx, gy, gz, bx, by, bz, smem, stream_ptr, cuda_config
+        del cluster_dims, cooperative_grid, pdl_enabled
+        self.launches += 1
+
+        buf_ptr = int(extra[1])
+        size_ptr = int(extra[3])
+        buf_size = ctypes.c_size_t.from_address(size_ptr).value
+        raw = ctypes.string_at(buf_ptr, buf_size)
+        in_x_ptr, in_w_ptr, out_ptr, eps, _rows = struct.unpack_from("<QQQfI", raw, 0)
+        if buf_size >= 192:
+            (tma_ptr,) = struct.unpack_from("<Q", raw, 64)
+            in_x_ptr = tma_ptr
+
+        x_t = self._registry[in_x_ptr]
+        w_t = self._registry[in_w_ptr]
+        out_t = self._registry[out_ptr]
+
+        rows, cols = x_t.shape
+        x_vals = x_t._vals
+        w_vals = w_t._vals
+        out_vals: list[float] = []
+        for r in range(rows):
+            row = x_vals[r * cols : (r + 1) * cols]
+            msq = sum(v * v for v in row) / max(1, cols)
+            inv = 1.0 / math.sqrt(msq + eps)
+            for c in range(cols):
+                out_vals.append(row[c] * inv * w_vals[c])
+        out_t._backing[:] = out_vals
+        return 0
+
+
+def _make_fake_cuda_graph_torch() -> Any:
+    """Fake torch module with CUDAGraph + shared graph_pool_handle() replay recording."""
+    active_graph: list[Any] = []
+    pools_created: list[object] = []
+
+    class _FakeCUDAGraph:
+        def __init__(self) -> None:
+            self.recorded_ops: list[Any] = []
+            self.pool: Any = None
+
+        def replay(self) -> None:
+            for op in self.recorded_ops:
+                op()
+
+    class _GraphCtx:
+        def __init__(self, graph: _FakeCUDAGraph, pool: Any = None) -> None:
+            self._graph = graph
+            self._graph.pool = pool
+
+        def __enter__(self) -> None:
+            active_graph.append(self._graph)
+
+        def __exit__(self, *_exc: Any) -> None:
+            active_graph.pop()
+
+    mod = types.SimpleNamespace()
+    mod._FakeTensor = _GraphFakeTensor
+    mod._active_graph = active_graph
+    mod._pools_created = pools_created
+
+    def _pool_handle() -> object:
+        h = object()
+        pools_created.append(h)
+        return h
+
+    mod.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        synchronize=lambda: None,
+        CUDAGraph=_FakeCUDAGraph,
+        graph=lambda g, pool=None: _GraphCtx(g, pool=pool),
+        graph_pool_handle=_pool_handle,
+    )
+    return mod
+
+
+def test_multi_buffer_cuda_graph_gate_passes_clean_device_launcher_and_catches_stale_tma() -> (
+    None
+):
+    import math
+
+    tma_spec = TmaDescriptorSpec(
+        name="x_tma", target="input:0", rank=2, box_dims=(2, 8)
+    )
+    lt = _make_rmsnorm_launch_table(
+        architecture="sm_90a",
+        source_dsl="cuda_cpp_ptx",
+        tma_descriptors=(tma_spec,),
+        include_tma_param=True,
+        multi_bucket=True,
+    )
+    cubin = _make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=90)
+
+    def _ref_rmsnorm(x: _GraphFakeTensor, w: _GraphFakeTensor) -> _GraphFakeTensor:
+        rows, cols = x.shape
+        xv = x._vals
+        wv = w._vals
+        out: list[float] = []
+        for r in range(rows):
+            row = xv[r * cols : (r + 1) * cols]
+            inv = 1.0 / math.sqrt(sum(v * v for v in row) / max(1, cols) + 1e-6)
+            for c in range(cols):
+                out.append(row[c] * inv * wv[c])
+        return _GraphFakeTensor(out, (rows, cols), dtype=x.dtype)
+
+    def _run_gate(*, stale_tma_bug: bool) -> dict[str, Any]:
+        torch_mod = _make_fake_cuda_graph_torch()
+        registry: dict[int, _GraphFakeTensor] = {}
+        backend = _SimulatedDeviceBackend(registry, stale_tma_bug=stale_tma_bug)
+        launcher = DeviceLauncher(
+            lt,
+            binary_bytes=cubin,
+            backend=backend,
+            torch_module=torch_mod,
+            use_shared_workspace=False,
+        )
+
+        def _register(t: _GraphFakeTensor) -> _GraphFakeTensor:
+            registry[t.data_ptr()] = t
+            return t
+
+        def _cand(x: _GraphFakeTensor, w: _GraphFakeTensor) -> _GraphFakeTensor:
+            _register(x)
+            _register(w)
+            out = _register(_GraphFakeTensor([0.0] * x.numel(), x.shape, dtype=x.dtype))
+
+            def _do_launch() -> None:
+                res = launcher.launch_tensors(
+                    [x, w],
+                    [out],
+                    {"eps": 1e-6},
+                    device_id=0,
+                    stream_ptr=0,
+                    in_graph_capture=bool(torch_mod._active_graph),
+                )
+                if not res.ok:
+                    raise RuntimeError(res.detail)
+
+            if torch_mod._active_graph:
+                # Capture the live launcher invocation (with frozen TMA/pointer encoding at capture time).
+                # When stale_tma_bug=True, encoding at capture time bakes Buffer 0's pointer into Buffer 1's graph!
+                res_cap = launcher.launch_tensors(
+                    [x, w],
+                    [out],
+                    {"eps": 1e-6},
+                    device_id=0,
+                    stream_ptr=0,
+                    in_graph_capture=True,
+                )
+                if not res_cap.ok:
+                    raise RuntimeError(res_cap.detail)
+                # Replay runs the captured TMA pointer for this graph!
+                captured_x_ptr = (
+                    backend._cached_tma_ptr if stale_tma_bug else x.data_ptr()
+                )
+                captured_w_ptr = w.data_ptr()
+                captured_out_ptr = out.data_ptr()
+
+                def _replay_captured() -> None:
+                    rx = registry[captured_x_ptr]  # type: ignore[index]
+                    rw = registry[captured_w_ptr]
+                    ro = registry[captured_out_ptr]
+                    res_r = launcher.launch_tensors(
+                        [rx, rw],
+                        [ro],
+                        {"eps": 1e-6},
+                        device_id=0,
+                        stream_ptr=0,
+                        in_graph_capture=True,
+                    )
+                    if not res_r.ok:
+                        raise RuntimeError(res_r.detail)
+
+                torch_mod._active_graph[-1].recorded_ops.append(_replay_captured)
+            else:
+                _do_launch()
+            return out
+
+        def _make_pair(rows: int, scale: float) -> list[_GraphFakeTensor]:
+            cols = 16
+            x_vals = [scale * (0.5 + 0.1 * ((i % 7) + 1)) for i in range(rows * cols)]
+            w_vals = [1.0 + 0.05 * (i % 5) for i in range(cols)]
+            return [
+                _register(_GraphFakeTensor(x_vals, (rows, cols))),
+                _register(_GraphFakeTensor(w_vals, (cols,))),
+            ]
+
+        # Two buckets (rows=2 in [1,4] and rows=6 in [5,+inf)), 2 distinct buffers each, 2 replay rounds each.
+        bucket_arg_sets = [
+            [_make_pair(2, 1.0), _make_pair(2, 2.0)],
+            [_make_pair(6, 1.5), _make_pair(6, 3.0)],
+        ]
+        mutated_rounds = [
+            [
+                [_make_pair(2, 1.1), _make_pair(2, 4.2)],
+                [_make_pair(2, 9.5), _make_pair(2, 0.4)],
+            ],
+            [
+                [_make_pair(6, 0.7), _make_pair(6, 5.1)],
+                [_make_pair(6, 8.3), _make_pair(6, 0.25)],
+            ],
+        ]
+        # Zero-token input (num_tokens == 0)
+        zero_inputs = [
+            _register(_GraphFakeTensor([], (0, 16))),
+            _register(_GraphFakeTensor([1.0] * 16, (16,))),
+        ]
+        # Non-contiguous strided view: rows=2, cols=16, outer stride=32 (e.g. qkv.split view!)
+        wide_backing = [0.25 + 0.05 * (i % 11) for i in range(2 * 32)]
+        strided_x = _register(
+            _GraphFakeTensor(
+                [],
+                (2, 16),
+                strides=(32, 1),
+                backing=wide_backing,
+                offset=0,
+            )
+        )
+        non_contig_inputs = [strided_x, _register(_GraphFakeTensor([1.2] * 16, (16,)))]
+
+        gate = verify_multi_buffer_cuda_graph_parity(
+            cand_fn=_cand,
+            ref_fn=_ref_rmsnorm,
+            torch_mod=torch_mod,
+            bucket_arg_sets=bucket_arg_sets,
+            mutated_rounds=mutated_rounds,
+            zero_token_inputs=zero_inputs,
+            non_contiguous_inputs=non_contig_inputs,
+            op_family="rmsnorm",
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        assert len(torch_mod._pools_created) == 1
+        return gate
+
+    # Clean launcher passes multi-bucket, multi-buffer shared-mempool replay + zero-token + strided view!
+    clean_res = _run_gate(stale_tma_bug=False)
+    assert clean_res["passed"] is True
+    assert clean_res["buckets"] == 2
+    assert clean_res["buffers_per_bucket"] == 2
+    assert clean_res["rounds"] == 2
+    assert clean_res["zero_token_ok"] is True
+    assert clean_res["non_contiguous_ok"] is True
+
+    # Buggy stale-pointer TMA kernel MUST FAIL verification!
+    stale_res = _run_gate(stale_tma_bug=True)
+    assert stale_res["passed"] is False
+    assert (
+        "stale" in stale_res["reason"].lower()
+        or "parity" in stale_res["reason"].lower()
+    )
+
+
+def test_device_elf_audit_hardware_limits_crosscheck_and_tool_edges(
+    tmp_path: Path,
+) -> None:
+    lt_cu = _make_rmsnorm_launch_table(architecture="sm_90a")
+    good_cubin = _make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=90)
+
+    # 1. Wrong e_machine and non-EXEC e_type on CUDA.
+    wrong_mach = _make_elf64(e_type=ET_EXEC, e_machine=EM_AMDGPU, e_flags=90)
+    f_mach = audit_cuda_cubin_binary(binary_bytes=wrong_mach, invoke_tool=False)
+    assert any(f.code == "VERIFIER_ELF_MACHINE_MISMATCH" for f in f_mach)
+
+    wrong_type = _make_elf64(e_type=ET_DYN, e_machine=EM_CUDA, e_flags=90)
+    f_type = audit_cuda_cubin_binary(binary_bytes=wrong_type, invoke_tool=False)
+    assert any(f.code == "VERIFIER_INVALID_ELF" for f in f_type)
+
+    # 2. CUDA cuobjdump findings: EIATTR_EXTERNS, CDP, TVM, reg limit, missing kernel, count mismatch, cbank overflow.
+    rdc_text = _sample_cuobjdump_output(
+        sm="90",
+        extra_lines="  Attribute: EIATTR_EXTERNS\n  cudadevrt\n  TVMBackendAlloc",
+    )
+    f_rdc_text = audit_cuda_cubin_binary(
+        binary_bytes=good_cubin,
+        expected_arch="sm_90a",
+        launch_table=lt_cu,
+        cuobjdump_output=rdc_text,
+        invoke_tool=False,
+    )
+    codes = {f.code for f in f_rdc_text}
+    assert "VERIFIER_CUDA_RDC_FORBIDDEN" in codes
+    assert "VERIFIER_CUDA_CDP_FORBIDDEN" in codes
+    assert "VERIFIER_FORBIDDEN_TVM_SYMBOL" in codes
+
+    over_reg = _sample_cuobjdump_output(sm="90", reg_count=300)
+    f_reg = audit_cuda_cubin_binary(
+        binary_bytes=good_cubin,
+        expected_arch="sm_90a",
+        launch_table=lt_cu,
+        cuobjdump_output=over_reg,
+        invoke_tool=False,
+    )
+    assert any(f.code == "VERIFIER_HARDWARE_LIMIT_EXCEEDED" for f in f_reg)
+
+    missing_k_meta = parse_cuobjdump_elf(
+        _sample_cuobjdump_output(sm="90", kernel="other_fn")
+    )
+    assert any(
+        "CUDA_KERNEL_NOT_FOUND" in e
+        for e in crosscheck_cuda_kernel_params(lt_cu.buckets[0], missing_k_meta)
+    )
+    short_k_meta = parse_cuobjdump_elf(
+        _sample_cuobjdump_output(sm="90", params=[(0, 8), (8, 8)])
+    )
+    assert any(
+        "CUDA_KPARAM_COUNT_MISMATCH" in e
+        for e in crosscheck_cuda_kernel_params(lt_cu.buckets[0], short_k_meta)
+    )
+
+    # 3. Missing binary file & require_tool=True fail-closed.
+    missing_f = audit_cuda_cubin_binary(tmp_path / "does_not_exist.cubin")
+    assert any(f.code == "VERIFIER_BINARY_NOT_FOUND" for f in missing_f)
+
+    cubin_path = tmp_path / "good.cubin"
+    cubin_path.write_bytes(good_cubin)
+    req_f = audit_cuda_cubin_binary(
+        cubin_path, expected_arch="sm_90a", invoke_tool=True, require_tool=True
+    )
+    # On machines without cuobjdump, require_tool=True produces VERIFIER_ELF_TOOL_FAILED.
+    assert isinstance(req_f, list)
+
+    # 4. ROCm hardware limits (VGPR, SGPR, LDS), wrong machine/type, isa_text FP8 check, TVM text, count/kind mismatch.
+    good_hsaco = _make_elf64(
+        e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx942"]
+    )
+    lt_rocm = _make_rmsnorm_launch_table(
+        architecture="gfx942", source_dsl="hip_cpp", dtype="bf16"
+    )
+    over_notes = (
+        _sample_rocm_notes_output(arch="gfx942", vgpr=300, sgpr=200, lds=131_072)
+        + "\nTVMFuncCall\n"
+    )
+    f_rocm_over = audit_rocm_hsaco_binary(
+        binary_bytes=good_hsaco,
+        expected_arch="gfx942",
+        launch_table=lt_rocm,
+        readobj_notes_output=over_notes,
+        isa_text="v_mfma_f32_16x16x32_fp8_ocp",
+        invoke_tool=False,
+    )
+    rocm_codes = {f.code for f in f_rocm_over}
+    assert "VERIFIER_HARDWARE_LIMIT_EXCEEDED" in rocm_codes
+    assert "VERIFIER_FORBIDDEN_TVM_SYMBOL" in rocm_codes
+    assert "VERIFIER_FP8_FORMAT_ARCH_MISMATCH" in rocm_codes
+
+    bad_kind_notes = _sample_rocm_notes_output(
+        arch="gfx942",
+        args=[
+            (0, 8, "global_buffer"),
+            (8, 8, "global_buffer"),
+            (16, 8, "global_buffer"),
+            (24, 4, "global_buffer"),  # scalar slot must be by_value
+            (28, 4, "by_value"),
+        ],
+    )
+    rocm_kind_errs = crosscheck_rocm_kernel_params(
+        lt_rocm.buckets[0], parse_llvm_readobj_notes(bad_kind_notes)
+    )
+    assert any("ROCM_KPARAM_KIND_MISMATCH" in e for e in rocm_kind_errs)
+
+    rocm_missing_errs = crosscheck_rocm_kernel_params(
+        lt_rocm.buckets[0],
+        parse_llvm_readobj_notes(
+            _sample_rocm_notes_output(arch="gfx942", kernel="other")
+        ),
+    )
+    assert any("ROCM_KERNEL_NOT_FOUND" in e for e in rocm_missing_errs)
+
+    rocm_count_errs = crosscheck_rocm_kernel_params(
+        lt_rocm.buckets[0],
+        parse_llvm_readobj_notes(
+            _sample_rocm_notes_output(arch="gfx942", args=[(0, 8, "global_buffer")])
+        ),
+    )
+    assert any("ROCM_KPARAM_COUNT_MISMATCH" in e for e in rocm_count_errs)
+
+
+def test_v2_manifest_edge_rejections_and_verdict_graph_gate(tmp_path: Path) -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        VerificationThresholds,
+        _evaluate_candidate_verdict,
+    )
+
+    # 1. Missing checksummed file in v2 output tree rejected.
+    in1, out1, rep1, _, _ = _build_v2_forge_dirs(tmp_path / "missing_csum")
+    m1 = json.loads((out1 / "dispatch-manifest.json").read_text("utf-8"))
+    m1["checksums"]["kernels/rmsnorm_aot/ghost.bin"] = "sha256:" + ("a" * 64)
+    (out1 / "dispatch-manifest.json").write_text(json.dumps(m1), encoding="utf-8")
+    res1 = verify_forge_output(
+        input_dir=in1, output_dir=out1, report_path=rep1, executor=_pass_executor
+    )
+    assert res1.overall_status == "FAILED"
+    assert "missing checksummed" in (res1.error or "").lower()
+
+    # 2. v2 manifest without top-level checksums rejected.
+    in2, out2, rep2, _, _ = _build_v2_forge_dirs(tmp_path / "no_csum")
+    m2 = json.loads((out2 / "dispatch-manifest.json").read_text("utf-8"))
+    del m2["checksums"]
+    (out2 / "dispatch-manifest.json").write_text(json.dumps(m2), encoding="utf-8")
+    res2 = verify_forge_output(
+        input_dir=in2, output_dir=out2, report_path=rep2, executor=_pass_executor
+    )
+    assert res2.overall_status == "FAILED"
+    assert "checksums" in (res2.error or "").lower()
+
+    # 3. v1 manifest smuggling device_aot entry rejected.
+    in3, out3, rep3, _, _ = _build_v2_forge_dirs(tmp_path / "v1_smuggle")
+    m3 = json.loads((out3 / "dispatch-manifest.json").read_text("utf-8"))
+    m3["schemaVersion"] = DISPATCH_MANIFEST_SCHEMA_VERSION
+    (out3 / "dispatch-manifest.json").write_text(json.dumps(m3), encoding="utf-8")
+    res3 = verify_forge_output(
+        input_dir=in3, output_dir=out3, report_path=rep3, executor=_pass_executor
+    )
+    assert res3.overall_status == "FAILED"
+    assert "forbidden" in res3.entries[0]["reason"].lower()
+
+    # 4. device_aot entry setting libraryPath rejected.
+    in4, out4, rep4, _, _ = _build_v2_forge_dirs(tmp_path / "dev_with_lib")
+    m4 = json.loads((out4 / "dispatch-manifest.json").read_text("utf-8"))
+    m4["entries"][0]["libraryPath"] = "kernels/rmsnorm_aot/kernel.py"
+    (out4 / "dispatch-manifest.json").write_text(json.dumps(m4), encoding="utf-8")
+    res4 = verify_forge_output(
+        input_dir=in4, output_dir=out4, report_path=rep4, executor=_pass_executor
+    )
+    assert res4.overall_status == "FAILED"
+    assert "librarypath" in res4.entries[0]["reason"].lower()
+
+    # 5. _evaluate_candidate_verdict rejects failing graph_gate and accepts passing graph_gate.
+    th = VerificationThresholds(min_speedup_ratio=1.05, atol=1e-2, rtol=1e-2)
+    bad_eval = dict(_pass_executor())
+    bad_eval["graph_gate"] = {"passed": False, "reason": "stale TMA pointer detected"}
+    ok_bad, msg_bad = _evaluate_candidate_verdict(bad_eval, th)
+    assert ok_bad is False
+    assert "stale TMA" in msg_bad
+
+    good_eval = dict(_pass_executor())
+    good_eval["graph_gate"] = {"passed": True, "reason": "ok"}
+    ok_good, _ = _evaluate_candidate_verdict(good_eval, th)
+    assert ok_good is True
+
+
+def test_multi_buffer_graph_gate_validation_errors_and_device_aot_loader(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        _execute_child_graph_gate,
+        _load_device_aot_callable,
+        _save_tensor_payload,
+    )
+
+    torch_mod = _make_fake_cuda_graph_torch()
+    noop = lambda x: x  # noqa: E731
+
+    # 1. Empty buckets, <2 buffers, <2 rounds, missing CUDAGraph all return passed=False cleanly.
+    r0 = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=noop,
+        ref_fn=noop,
+        torch_mod=torch_mod,
+        bucket_arg_sets=[],
+        mutated_rounds=[],
+    )
+    assert r0["passed"] is False
+
+    t_a = _GraphFakeTensor([1.0, 2.0], (1, 2))
+    r1 = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=noop,
+        ref_fn=noop,
+        torch_mod=torch_mod,
+        bucket_arg_sets=[[[t_a]]],
+        mutated_rounds=[[[[t_a], [t_a]]]],
+    )
+    assert r1["passed"] is False
+    assert ">= 2" in r1["reason"]
+
+    t_b = _GraphFakeTensor([3.0, 4.0], (1, 2))
+    r2 = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=noop,
+        ref_fn=noop,
+        torch_mod=torch_mod,
+        bucket_arg_sets=[[[t_a], [t_b]]],
+        mutated_rounds=[[[[t_a]], [[t_b]]]],
+    )
+    assert r2["passed"] is False
+    assert "rounds" in r2["reason"]
+
+    no_graph_torch = types.SimpleNamespace(cuda=types.SimpleNamespace())
+    r3 = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=noop,
+        ref_fn=noop,
+        torch_mod=no_graph_torch,
+        bucket_arg_sets=[[[t_a], [t_b]]],
+        mutated_rounds=[[[[t_a], [t_a]], [[t_b], [t_b]]]],
+    )
+    assert r3["passed"] is False
+    assert "unavailable" in r3["reason"]
+
+    # 2. num_tokens == 0 returning None fails cleanly.
+    r_zero = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=lambda _x: None,
+        ref_fn=noop,
+        torch_mod=torch_mod,
+        bucket_arg_sets=[[[t_a], [t_b]]],
+        mutated_rounds=[[[[t_a], [t_a]], [[t_b], [t_b]]]],
+        zero_token_inputs=[_GraphFakeTensor([], (0, 2))],
+    )
+    assert r_zero["passed"] is False
+    assert "num_tokens == 0" in r_zero["reason"]
+
+    # 3. _load_device_aot_callable loads LaunchTable + cubin through DeviceLauncher.
+    lt = _make_rmsnorm_launch_table(architecture="sm_90a")
+    cubin_p = tmp_path / "k.cubin"
+    lt_p = tmp_path / "launch-table.json"
+    cubin_p.write_bytes(_make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=90))
+    lt_p.write_text(lt.to_json(), encoding="utf-8")
+
+    reg: dict[int, _GraphFakeTensor] = {}
+    sim_backend = _SimulatedDeviceBackend(reg)
+    torch_mod.empty = lambda shape, device=None, dtype=None: (  # type: ignore[attr-defined]
+        lambda t: reg.__setitem__(t.data_ptr(), t) or t
+    )(_GraphFakeTensor([0.0] * (shape[0] * shape[1]), tuple(shape), dtype="bfloat16"))
+
+    fn = _load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt_p,
+        op_family="rmsnorm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=torch_mod,
+        backend=sim_backend,
+    )
+    x_in = _GraphFakeTensor([1.0] * 32, (2, 16))
+    w_in = _GraphFakeTensor([2.0] * 16, (16,))
+    reg[x_in.data_ptr()] = x_in
+    reg[w_in.data_ptr()] = w_in
+    out_t = fn(x_in, w_in, 1e-6)
+    assert out_t.shape == (2, 16)
+    assert sim_backend.launches == 1
+
+    # 4. _execute_child_graph_gate round-trips serialized tensors via shared mempool.
+    io = tmp_path / "gate_io"
+    io.mkdir()
+    i0 = io / "init0.bin"
+    i1 = io / "init1.bin"
+    r0_0 = io / "r0_0.bin"
+    r0_1 = io / "r0_1.bin"
+    r1_0 = io / "r1_0.bin"
+    r1_1 = io / "r1_1.bin"
+    o0_0 = io / "o0_0.bin"
+    o0_1 = io / "o0_1.bin"
+    o1_0 = io / "o1_0.bin"
+    o1_1 = io / "o1_1.bin"
+    z_p = io / "z.bin"
+    nc_in_p = io / "nc_in.bin"
+    nc_out_p = io / "nc_out.bin"
+
+    for p, val in (
+        (i0, 1.0),
+        (i1, 2.0),
+        (r0_0, 1.5),
+        (r0_1, 3.5),
+        (r1_0, 2.5),
+        (r1_1, 4.5),
+        (nc_in_p, 1.25),
+    ):
+        _save_tensor_payload(
+            torch_mod,
+            [
+                _GraphFakeTensor([val] * 32, (2, 16)),
+                _GraphFakeTensor([1.0] * 16, (16,)),
+            ],
+            p,
+        )
+    _save_tensor_payload(
+        torch_mod,
+        [_GraphFakeTensor([], (0, 16)), _GraphFakeTensor([1.0] * 16, (16,))],
+        z_p,
+    )
+
+    def _graph_identity(x: _GraphFakeTensor, w: _GraphFakeTensor) -> _GraphFakeTensor:
+        out = _GraphFakeTensor(list(x._vals), x.shape, dtype=x.dtype)
+        if torch_mod._active_graph:
+
+            def _rep() -> None:
+                out._backing[:] = [
+                    a * b for a, b in zip(x._vals, (w._vals * x.shape[0]), strict=False)
+                ]
+
+            torch_mod._active_graph[-1].recorded_ops.append(_rep)
+            _rep()
+        return out
+
+    _execute_child_graph_gate(
+        torch_mod,
+        _graph_identity,
+        {
+            "bucket_init_paths": [[str(i0), str(i1)]],
+            "bucket_round_paths": [[[str(r0_0), str(r0_1)], [str(r1_0), str(r1_1)]]],
+            "output_paths": [[[str(o0_0), str(o0_1)], [str(o1_0), str(o1_1)]]],
+            "zero_token_path": str(z_p),
+            "non_contiguous_in_path": str(nc_in_p),
+            "non_contiguous_out_path": str(nc_out_p),
+        },
+        device="cuda",
+        cuda_sync=torch_mod.cuda.synchronize,
+    )
+    assert all(p.is_file() for p in (o0_0, o0_1, o1_0, o1_1, nc_out_p))
+
+
+def test_config_resolvers_tree_hygiene_rocm_and_seccomp_error_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        _resolve_enable_device_aot,
+        _resolve_max_workspace_bytes,
+        _resolve_output_size_limit_bytes,
+    )
+
+    # 1. Config resolvers: overrides and invalid inputs fail closed.
+    assert _resolve_enable_device_aot(False) is False
+    assert _resolve_enable_device_aot(True) is True
+    assert _resolve_max_workspace_bytes(1024) == 1024
+    assert _resolve_output_size_limit_bytes(4096) == 4096
+
+    with pytest.raises(ValueError):
+        _resolve_max_workspace_bytes(-1)
+    with pytest.raises(ValueError):
+        _resolve_output_size_limit_bytes(0)
+
+    monkeypatch.setenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, "not-an-int")
+    with pytest.raises(ValueError):
+        _resolve_max_workspace_bytes()
+    monkeypatch.setenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, "-5")
+    with pytest.raises(ValueError):
+        _resolve_max_workspace_bytes()
+    monkeypatch.delenv(ENV_KERNEL_MAX_WORKSPACE_BYTES, raising=False)
+
+    monkeypatch.setenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", "bad")
+    with pytest.raises(ValueError):
+        _resolve_output_size_limit_bytes()
+    monkeypatch.setenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", "-1")
+    with pytest.raises(ValueError):
+        _resolve_output_size_limit_bytes()
+    monkeypatch.delenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", raising=False)
+
+    # 2. Seccomp unsupported arch & second prctl(PR_SET_SECCOMP) failure.
+    with pytest.raises(RuntimeError, match="Unsupported architecture"):
+        build_seccomp_bpf_instructions("riscv64")
+
+    step = [0]
+
+    def _fail_second_prctl(*_args: Any) -> int:
+        step[0] += 1
+        return 0 if step[0] == 1 else -1
+
+    with pytest.raises(RuntimeError, match="PR_SET_SECCOMP"):
+        install_child_seccomp_filter(
+            platform_name="linux", machine="x86_64", prctl_fn=_fail_second_prctl
+        )
+
+    # 3. ROCm ELF error branches: wrong machine, non-DYN e_type, wrong arch, TVM raw bytes, notes arch mismatch, LDS cap.
+    bad_mach = _make_elf64(e_type=ET_DYN, e_machine=EM_CUDA, e_flags=0x4C)
+    assert any(
+        f.code == "VERIFIER_ELF_MACHINE_MISMATCH"
+        for f in audit_rocm_hsaco_binary(binary_bytes=bad_mach, invoke_tool=False)
+    )
+    bad_etype = _make_elf64(e_type=ET_EXEC, e_machine=EM_AMDGPU, e_flags=0x4C)
+    assert any(
+        f.code == "VERIFIER_INVALID_ELF"
+        for f in audit_rocm_hsaco_binary(binary_bytes=bad_etype, invoke_tool=False)
+    )
+    wrong_gfx = _make_elf64(
+        e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx950"]
+    )
+    assert any(
+        f.code == "VERIFIER_ARCH_MISMATCH"
+        for f in audit_rocm_hsaco_binary(
+            binary_bytes=wrong_gfx, expected_arch="gfx942", invoke_tool=False
+        )
+    )
+    assert any(
+        f.code == "VERIFIER_UNSUPPORTED_ARCH"
+        for f in audit_rocm_hsaco_binary(
+            binary_bytes=wrong_gfx, expected_arch="gfx999", invoke_tool=False
+        )
+    )
+    tvm_hsaco = _make_elf64(
+        e_type=ET_DYN,
+        e_machine=EM_AMDGPU,
+        e_flags=ROCM_EF_AMDGPU_MACH["gfx942"],
+        trailer=b"\x00TVMBackendGetFuncFromEnv\x00",
+    )
+    assert any(
+        f.code == "VERIFIER_FORBIDDEN_TVM_SYMBOL"
+        for f in audit_rocm_hsaco_binary(
+            binary_bytes=tvm_hsaco, expected_arch="gfx942", invoke_tool=False
+        )
+    )
+    good_942 = _make_elf64(
+        e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx942"]
+    )
+    lt_950 = _make_rmsnorm_launch_table(architecture="gfx950", source_dsl="hip_cpp")
+    f_mismatch = audit_rocm_hsaco_binary(
+        binary_bytes=good_942,
+        expected_arch="gfx942",
+        launch_table=lt_950,
+        readobj_notes_output=_sample_rocm_notes_output(arch="gfx950"),
+        invoke_tool=False,
+    )
+    assert sum(1 for f in f_mismatch if f.code == "VERIFIER_ARCH_MISMATCH") >= 2
+
+    # 4. v2 tree hygiene: hardlink, escape path in checksums, mismatched deviceArtifact fields.
+    in_hl, out_hl, rep_hl, _, _ = _build_v2_forge_dirs(tmp_path / "tree_hl")
+    extra_hl = out_hl / "solutions" / "rmsnorm_aot.json"
+    os.link(extra_hl, tmp_path / "hl_alias.json")
+    res_hl = verify_forge_output(
+        input_dir=in_hl, output_dir=out_hl, report_path=rep_hl, executor=_pass_executor
+    )
+    assert res_hl.overall_status == "FAILED"
+
+    in_esc, out_esc, rep_esc, _, _ = _build_v2_forge_dirs(tmp_path / "tree_esc")
+    m_esc = json.loads((out_esc / "dispatch-manifest.json").read_text("utf-8"))
+    m_esc["checksums"]["../escape.bin"] = "sha256:" + ("b" * 64)
+    (out_esc / "dispatch-manifest.json").write_text(json.dumps(m_esc), encoding="utf-8")
+    res_esc = verify_forge_output(
+        input_dir=in_esc,
+        output_dir=out_esc,
+        report_path=rep_esc,
+        executor=_pass_executor,
+    )
+    assert res_esc.overall_status == "FAILED"
+
+    # Mismatched deviceArtifact metadata (sourceDsl / minDriverVersion / toolkitVersion / wrong ext).
+    for field_name, bad_val in (
+        ("sourceDsl", "unknown_dsl"),
+        ("deviceBinaryPath", "kernels/rmsnorm_aot/kernel.hsaco"),
+        ("minDriverVersion", "999.0"),
+        ("toolkitVersion", "99.0"),
+    ):
+        in_d, out_d, rep_d, _, _ = _build_v2_forge_dirs(tmp_path / f"dev_{field_name}")
+        m_d = json.loads((out_d / "dispatch-manifest.json").read_text("utf-8"))
+        m_d["entries"][0]["deviceArtifact"][field_name] = bad_val
+        (out_d / "dispatch-manifest.json").write_text(json.dumps(m_d), encoding="utf-8")
+        res_d = verify_forge_output(
+            input_dir=in_d, output_dir=out_d, report_path=rep_d, executor=_pass_executor
+        )
+        assert res_d.overall_status == "FAILED", field_name

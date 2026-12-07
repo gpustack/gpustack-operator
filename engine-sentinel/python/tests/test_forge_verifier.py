@@ -709,7 +709,10 @@ def test_forge_verifier_default_executor_isolates_subprocess_and_blocks_os_exit_
         ),
     )
 
-    # 1. Candidate runs in a separate PID, sys.argv[1:] is scrubbed, and report_path is absent from env.
+    # 1. Candidate runs in a separate PID, sys.argv[1:] is scrubbed, and unallowlisted secrets are stripped.
+    monkeypatch.setenv("KUBECONFIG", "/etc/kubernetes/secret.conf")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-live-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
     in_dir, out_dir, rep_path, _ = _build_forge_dirs(
         tmp_path / "iso_pid", min_speedup_ratio=0.0
     )
@@ -744,6 +747,9 @@ def test_forge_verifier_default_executor_isolates_subprocess_and_blocks_os_exit_
     assert str(rep_path) not in json.dumps(child_meta["argv"])
     assert str(rep_path.parent) not in json.dumps(child_meta["argv"])
     assert str(rep_path) not in json.dumps(child_meta["env"])
+    assert "KUBECONFIG" not in child_meta["env"]
+    assert "OPENAI_API_KEY" not in child_meta["env"]
+    assert "AWS_SECRET_ACCESS_KEY" not in child_meta["env"]
 
     # 2. Malicious candidate calling os._exit(0) cannot forge verification-report.json.
     in_evil, out_evil, rep_evil, _ = _build_forge_dirs(
