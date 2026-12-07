@@ -1,9 +1,9 @@
 # Model Deployment Forger Internals
 
 Evidence: contract. Exact contracts for `LocalKernelKey`, FlashInfer Trace schemas,
-`gpustack-engine-sentinel` `/gpustack/v1/probe` and kernel loading, `/ingest/v1/trees` security,
-runner exit codes and the misconfigured hold, campaign state ingest ordering, registry export
-pushes, store-local `Kind: Kernel` isolation, and the 3-voice `NodeModelStore.spec.pinned` union.
+`ForgeSandbox` Pod rendering, `gpustack-engine-sentinel` `/gpustack/v1/probe` and kernel loading,
+`/ingest/v1/trees` security, runner exit codes, campaign state ingest ordering, registry export
+pipelines, SLO canary gating, store-local CSI isolation, pin union, conditions, and metrics.
 
 ## Contents
 
@@ -14,6 +14,7 @@ pushes, store-local `Kind: Kernel` isolation, and the 3-voice `NodeModelStore.sp
 - [Local emptyDir ingestion](#local-emptydir-ingestion)
 - [State ingest ordering](#state-ingest-ordering)
 - [Registry export pipeline](#registry-export-pipeline)
+- [SLO canary and reopen](#slo-canary-and-reopen)
 - [Content-class CSI isolation](#content-class-csi-isolation)
 - [Single-writer pin union](#single-writer-pin-union)
 - [Bindings and metrics](#bindings-and-metrics)
@@ -32,27 +33,31 @@ pushes, store-local `Kind: Kernel` isolation, and the 3-voice `NodeModelStore.sp
   sorted-key JSON of `{constAxes, constants, inputDtypes, outputDtypes}` with HTML escaping
   disabled.
 - **`constAxes` vs dynamic `var` axes**: `FilterConstAxes` hashes only static per-rank
-  compile-time dimensions (after *TP*/*EP* sharding) and strips dynamic runtime axes (`batch`,
-  `batch_size`, `bs`, `context_len`, `kv_len`, `max_num_tokens`, `max_seq_len`,
-  `num_decode_tokens`, `num_prefill_tokens`, `num_requests`, `num_seqs`, `num_tokens`, `q_len`,
-  `seq_len`, `seq_length`, `sequence_length`, `token_count`, `total_tokens`).
+  compile-time dimensions (after *tensor parallelism (TP)* and *expert parallelism (EP)* sharding)
+  and strips dynamic runtime axes (`batch`, `batch_size`, `bs`, `context_len`, `kv_len`,
+  `max_num_tokens`, `max_seq_len`, `num_decode_tokens`, `num_prefill_tokens`, `num_requests`,
+  `num_seqs`, `num_tokens`, `q_len`, `seq_len`, `seq_length`, `sequence_length`, `token_count`,
+  `total_tokens`).
 - **Segment normalization**: `engine` is lowercase (`vllm`, `sglang`); `engineVersion` strips build
   metadata (`+cu128`, `+rocm6.3`, git/dirty suffixes) and collapses patch/micro/post releases to
   canonical `major.minor` (`0.8.5` and `0.8.6` → `0.8`) while keeping pre-release tags (`0.9rc1`,
   `0.9-rc.1`, `0.9.dev0`, `0.9a1`, `0.9b2`) isolated; `manufacturer` and `arch` match
-  `pkg/nodefeature` labels (e.g., `nvidia/sm_90a`, `amd/gfx942`, `ascend/910b`).
+  `pkg/nodefeature` labels (for example, `nvidia/sm_90a`, `amd/gfx942`, `ascend/910b`).
 
 ### Allowed and excluded operators
 
 | Category | Members |
 |---|---|
-| Allowed `OpFamily` | `rmsnorm`, `layernorm`, `rope_kv_append`, `activation_quant`, `moe_router_topk`, `moe_permute_unpermute`, `paged_attention`, `ragged_prefill_attention`, `mla_local`, `speculative_verify`, `sampling_logits`, `custom_elementwise_fusion` |
+| Unconditional `OpFamily` | `rmsnorm`, `layernorm`, `rope_kv_append`, `activation_quant`, `moe_router_topk`, `moe_permute_unpermute`, `paged_attention`, `ragged_prefill_attention`, `mla_local`, `speculative_verify`, `sampling_logits`, `custom_elementwise_fusion`, `moe_grouped_gemm` |
+| Capability-gated `OpFamily` | `fp8_block_scaled_gemm` (requires explicit `OpCapabilities` advertisement via `FP8BlockScaledGEMM: true` or `OpHooks["fp8_block_scaled_gemm"]` in `serving_hooked`/`true`/`enabled`, and hardware in `nvidia/sm_90a`, `nvidia/sm_100a`, `amd/gfx942`, `amd/gfx950`; fails closed otherwise) |
 | Excluded collectives | `nccl*`, `rccl*`, `hccl*`, `nvshmem*`, `rocshmem*`, `msccl*`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `fused_all_reduce*` |
-| Excluded block-scaled GEMM | `deep_gemm*`, `fp8_blockwise_gemm`, `mxfp8_gemm`, `nvfp4_gemm`, `fp4_gemm`, `cutlass_block_scaled_gemm`, `block_scaled_gemm` |
-| Excluded dense GEMM | `cublas*`, `hipblas*`, `rocblas*`, `aten::mm`, `aten::addmm`, `aten::bmm`, `aten::matmul`, `gemm`, `matmul`, `bmm`, `addmm`, standalone `mm` |
+| Excluded block-scaled GEMM | `deep_gemm*`, `fp8_blockwise_gemm`, `mxfp8_gemm`, `nvfp4_gemm`, `fp4_gemm`, `cutlass_block_scaled_gemm`, `block_scaled_gemm` (plus ungated `fp8_block_scaled_gemm`) |
+| Excluded dense GEMM | `cublas*`, `hipblas*`, `rocblas*`, `aten::mm`, `aten::addmm`, `aten::bmm`, `aten::matmul`, `aten::linear`, `gemm`, `matmul`, `bmm`, `addmm`, standalone `mm`, standalone `linear` |
 
-Collectives and block-scaled GEMMs are checked before dense GEMMs and allowed names so hybrid
-symbols such as `fused_all_reduce_rmsnorm` never bypass exclusion.
+Collectives run first in `ClassifyOpWithCapabilities` so hybrid symbols such as
+`fused_all_reduce_rmsnorm` or `alltoall_moe_grouped_gemm` never bypass exclusion. Derived
+`moe_grouped_gemm_*` identifiers classify as `unknown`; `fp8_block_scaled_gemm_*` classifies as
+`unknown` when the capability and hardware gate is open and `excluded_block_scaled_gemm` otherwise.
 
 ## FlashInfer Trace and manifests
 
@@ -62,9 +67,9 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 
 ### Input and Trace schemas
 
-| File | Schema / format | Contents |
+| File | Schema | Contents |
 |---|---|---|
-| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `topology`, `slo`, `trafficSnapshot`, `previousStateAttestation`, `cumulativeUsage` (copied from `status.usage` when non-nil). |
+| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `topology`, `slo`, `trafficSnapshot`, `engineImage`, `previousStateAttestation`, `cumulativeUsage` (copied from `status.usage` when non-nil). |
 | `definitions/<op>.json` | `flashinfer-trace/v1` `Definition` | `name`, `op_type`, `local_kernel_key`, `axes` (`const`/`var`), `inputs`, `outputs`, `reference` PyTorch specification. |
 | `workloads/<op>.jsonl` | `flashinfer-trace/v1` `Workload` | `uuid`, `definition`, `local_kernel_key`, `axes` (concrete `var` values), `inputs` (synthetic descriptors; never raw prompt tokens), `observed_duration_us`, `call_count`. |
 
@@ -72,8 +77,7 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 
 The operator halves `spec.sandbox.activeDeadlineSeconds` and gives the runner at most that half.
 The other half stays reserved for `forge-verifier` (up to `300` seconds per candidate subprocess),
-the `forge-hold` container (up to `600` seconds), the ingest call (`120` seconds), and the Kueue
-queueing time the deadline already includes. With `int32` arithmetic:
+`forge-hold` (up to `600` seconds), the ingest call (`120` seconds), and Kueue queueing time.
 
 ```text
 runnerBudget = deadlineSeconds / 2
@@ -82,10 +86,9 @@ n = min(len(keys), maxKernelsPerGeneration, maxKeys)
 perKernelTimeoutSeconds = runnerBudget / n   (0 when n == 0)
 ```
 
-`keys` are the probe-selected kernel keys for the generation. The `ForgeRequest` carries the first
-`n` keys and `perKernelTimeoutSeconds`, so `n × perKernelTimeoutSeconds` never exceeds the runner's
-half. The operator logs the trimmed count (`len(keys) - n`) as a `ForgeKeysTrimmed` event naming
-the role and generation. A verifier that overruns its half ends the generation as `SandboxTimeout`.
+`keys` are the probe-selected kernel keys for the generation. `ForgeRequest` carries the first `n`
+keys and `perKernelTimeoutSeconds`, so `n × perKernelTimeoutSeconds` never exceeds `runnerBudget`.
+Trimmed keys emit `ForgeKeysTrimmed`; a verifier overrun ends the generation as `SandboxTimeout`.
 
 ### Output manifest and report
 
@@ -124,9 +127,25 @@ After `forge-runner` (and `forge-stage-sentinel` in `External` mode) exits `0`,
 `initContainer: forge-verifier` mounts `forge-output` read-only and writes
 `forge-verified/verification-report.json` (`gpustack-forge-verification/v1`, `16 MiB` `emptyDir`).
 
-The verifier asserts `overallStatus: "PASSED"` (requiring `failedCount == 0` and `passedCount > 0`,
-so all entries must pass), `evaluation.status == "PASSED"`, element-wise `allclose` within `atol`
-and `rtol` (`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
+The verifier asserts `overallStatus: "PASSED"` (`failedCount == 0` and `passedCount > 0`),
+`evaluation.status == "PASSED"`, element-wise `allclose` within `atol` and `rtol`
+(`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
+
+### Sandbox container pipeline
+
+`ForgeSandbox` runs four sequential containers in `External` mode (three in `Mock` mode, omitting
+`forge-stage-sentinel`):
+
+1. **`initContainer: forge-runner`**: Reads `forge-request.json`, `definitions/*.json`, and
+   `workloads/*.jsonl` from `/var/run/gpustack/forge/input/` and writes outputs into `forge-output`.
+2. **`initContainer: forge-stage-sentinel`** (`External` mode only): Copies built-in
+   `gpustack-engine-sentinel` into a read-only `forge-sentinel` `emptyDir` for `forge-verifier`.
+3. **`initContainer: forge-verifier`**: Mounts `forge-output` read-only, validates file integrity
+   and checksums, re-executes candidate kernels on the sandbox GPU against held-out workloads,
+   enforces *`minSpeedupRatio`* and numerical tolerances, and writes `verification-report.json`.
+4. **`forge-hold` main container**: Runs `gpustack-operator model-forger hold` so the `Pod` stays
+   `Running` after all init containers exit `0` while the seed `Node`'s `model-manager` ingests
+   `forge-output` from kubelet's `emptyDir`.
 
 ### Sandbox pod contract
 
@@ -135,230 +154,328 @@ and `rtol` (`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
 
 | Surface | Fields and bounds | Rendering and isolation |
 |---|---|---|
-| Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `1800`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` valid DNS-1123 subdomain names, no duplicates) | PSA `baseline`-hardened (`Privileged: false`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`; `RunAsUser`/`RunAsNonRoot`/`FSGroup` intentionally unset so stock verifier and GPU/ROCm runner images use their default `USER`) with bounded `/tmp` `emptyDir` (`2Gi`) and TCP `9095` `metrics` port on `forge-runner`. When `network-isolation-pod-cidrs` is configured, `NetworkIsolationReconciler` reconciles namespace-shared `gpustack-forger-sandbox-isolation` (ingress TCP `9095` from operator namespace; egress to operator-namespace broker ports `8080`/`443`/`8443`, `0.0.0.0/0` except configured pod CIDRs, and port-scoped DNS `53`). `imagePullSecrets` merges target `role.imagePullSecrets` followed by `sandbox.imagePullSecrets` (deduplicated in order) so `forge-verifier` still pulls private engine images; main container `forge-hold` runs `gpustack-operator model-forger hold`. |
-| `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active` modes — optional in `ObserveOnly` — and `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes` when provided) or `Mock` (rejects non-nil `runner`, running `gpustack-operator model-forger mock` and `model-forger verify`); `imagePullPolicy` (`Always`, `Never`, `IfNotPresent`); `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` renders strictly on `initContainer: forge-runner` and is never passed to `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` is set on both `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine` for the last non-empty line. |
-| `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid env names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, exactly one of `configMapRef` or `secretRef`, optional valid `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`. `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`, `GPUSTACK_FORGE_STATE_DIR`, and `GPUSTACK_FORGE_PREVIOUS_STATE_DIR` are always injected in `Env` (state variables empty when disabled or unmounted) so Kubernetes prioritizes them over `EnvFrom`. |
-| `sandbox.stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` `emptyDir` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) and `gpustack-step-v1` wrappers on `forge-runner` and `forge-verifier` (`model-forger run-step` in `Mock`, `/bin/sh` + `gpustack_engine_sentinel.forge_step` in `External`) that record the real exit code into `/dev/termination-log` and exit `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. |
-| `sandbox.registryExport` | `registryExport.profile` (DNS-1123 label; optional, no default) | Admission validates syntax only; publishing passes the profile id to `/ingest/v1/trees` and resolves it from the seed node's `NodeModelStore.spec.registryExport`. |
-| Host & accelerator `resources` | Positive `cpu`, `ram`, `localStorage` (`ephemeral-storage`); `acceleratorSlicedMemoryPercentage` (`0..100`), `acceleratorSlicedCoresPercentage` (`0..100`, requires `memory > 0`), `acceleratorPartitionedProfile` (`<= 64` chars, mutually exclusive with slicing) | Applied to sequential `initContainer`s `forge-runner` and `forge-verifier` (effective `Pod` request of `1` unit): `Exclusive` whole-card default (`<vendor>/<dev>: 1`), `Partitioned` (`.partitioned: 1` + `.partitioned.<kind>-<profile>: 1`), or `Sliced` (`.sliced: 1` + `.sliced.memory-percentage` + `.sliced.cores-percentage`). `/tmp` mounts a bounded writable `emptyDir` (`2Gi`) so container root filesystems stay `ReadOnlyRootFilesystem: true`. |
+| Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `1800`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` DNS-1123 subdomain names, unique) | PSA `baseline`-hardened (`Privileged: false`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`; `RunAsUser`/`RunAsNonRoot`/`FSGroup` intentionally unset so stock verifier and GPU/ROCm images use their default `USER`). Bounded writable `/tmp` `emptyDir` (`2Gi`), no Docker socket, and TCP `9095` `metrics` port on `forge-runner`. `imagePullSecrets` merges target `role.imagePullSecrets` before `sandbox.imagePullSecrets` (deduplicated in order). |
+| Network isolation | Opt-in `network-isolation-pod-cidrs` `Setting` (`worker.networkIsolationPodCIDRs`) | When set, `NetworkIsolationReconciler` renders `gpustack-forger-sandbox-isolation` in every non-reserved namespace: ingress TCP `9095` from operator namespace only; egress to operator-namespace broker ports (`8080`, `443`, `8443`), `0.0.0.0/0` excluding configured pod CIDRs, and port-scoped DNS (`53/UDP`, `53/TCP`). Pod CIDRs alone do not exclude node IPs, service CIDRs, or `169.254.169.254/32`. |
+| `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active`, optional in `ObserveOnly`; `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes`) or `Mock` (rejects non-nil `runner`, running `model-forger mock` and `model-forger verify`); `imagePullPolicy`; `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` applies strictly to `initContainer: forge-runner` and is never exposed to `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` runs on `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine`. |
+| `executionMode` | `BrokeredIsolatedWorker` (default), `BrokeredTemplateParameterized`, `DevOnly` | Operator derives promotion eligibility from admission policy and realized sandbox `Pod` spec, blocking `Active` promotion on `DevOnly` or `Unverified` sandboxes (`UnverifiedRunnerPromotionBlocked`) regardless of runner output claims. |
+| `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, one of `configMapRef`/`secretRef`, optional `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`. Operator always sets `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`, `GPUSTACK_FORGE_STATE_DIR`, `GPUSTACK_FORGE_PREVIOUS_STATE_DIR`, `GPUSTACK_FORGE_ENGINE_IMAGE`, and `GPUSTACK_FORGE_KB_DIR` in `Env` (empty when unmounted/unset) so they override `EnvFrom`. |
+| `stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) and `gpustack-step-v1` wrappers (`model-forger run-step` in `Mock`, `/bin/sh` + `gpustack_engine_sentinel.forge_step` in `External`) that record the real exit code into `/dev/termination-log` and exit `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. |
+| `registryExport` | `registryExport.profile` (DNS-1123 label; optional, no default) | Admission validates syntax only; publishing passes the profile id to `/ingest/v1/trees` and resolves it from the seed node's `NodeModelStore.spec.registryExport`. |
+| Host & accelerator `resources` | Positive `cpu`, `ram`, `localStorage` (`ephemeral-storage`); `acceleratorSlicedMemoryPercentage` (`0..100`), `acceleratorSlicedCoresPercentage` (`0..100`, requires `memory > 0`), `acceleratorPartitionedProfile` (`<= 64` chars, mutually exclusive with slicing) | Applied to sequential `initContainer`s `forge-runner` and `forge-verifier` (effective `Pod` request of `1` unit): `Exclusive` whole-card default (`<vendor>/<dev>: 1`), `Partitioned` (`.partitioned: 1` + `.partitioned.<kind>-<profile>: 1`), or `Sliced` (`.sliced: 1` + `.sliced.memory-percentage` + `.sliced.cores-percentage`). |
+
+### Knowledge pack contract
+
+`spec.sandbox.knowledgePacks[]` mounts up to `16` read-only packs into `initContainer: forge-runner`
+at `/var/run/gpustack/forge/kb/<name>` and sets `GPUSTACK_FORGE_KB_DIR=/var/run/gpustack/forge/kb`.
+Packs never mount on `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`.
+
+| Source field | Contract | Failure or hold |
+|---|---|---|
+| `source.artifactRef` | Same-namespace resolved hub `ModelArtifact` (`HuggingFace` or `ModelScope` only), mounted read-only via `model.csi.gpustack.ai`. | Non-hub `ModelArtifact`s fail admission; unresolved or unready node caches hold launch with `Blocked=True` (`KnowledgePackNotReady`). |
+| `source.image` | Digest-pinned OCI image (`repo@sha256:<64hex>`) mounted via Kubernetes `ImageVolume`, matching `forger-allowed-knowledge-pack-image-prefixes` when configured. | Clusters or candidate `Node`s below Kubernetes `1.35` / containerd `2.1` fail admission or hold launch with `Blocked=True` (`UnsupportedKnowledgePackSource`). |
+
+Resolved knowledge-pack digests feed the runner fingerprint alongside `spec.sandbox.runner`, so a
+pack digest change reopens previously covered `LocalKernelKey` entries.
 
 ## Runner exit codes
 
-`model_deployment_forger_phases.go` maps a terminated `forge-runner` to one of three outcomes in
-`reconcileSandboxRole`. The guide's [Runner exit codes](../modules/model-deployment/forger.md#runner-exit-codes)
-owns the table and what an operator does about each outcome; this page says why the three
-outcomes differ.
+`model_deployment_forger_phases.go` maps a terminated `forge-runner` to an outcome in
+`reconcileSandboxRole`. The guide's [Sandbox runner](../modules/model-deployment/forger.md#sandbox-runner)
+summarizes operator handling; exact transitions:
 
-Exit `1` is a finished search with nothing to verify, so it is a skip and not a failed attempt.
-Exit `2` and `3` are setup errors: the same spec reproduces them on every attempt, and an unbounded
-retry would burn one accelerator slot per cooldown. Every other exit is a one-off runner fault that
-retries on the ordinary cooldown.
+| Exit signal | Generation outcome | Condition and recovery |
+|---|---|---|
+| `0` | Proceeds to `forge-verifier` | At least one kernel emitted and checked by runner. |
+| Any non-zero with `/dev/termination-log` prefix `BUDGET_EXHAUSTED` | `Skipped` (`BudgetExhausted`) | Sets `Blocked=True` (`BudgetExhausted`); pauses launches until `spec.sandbox` fingerprint changes. |
+| `1` (without `BUDGET_EXHAUSTED`) | `Skipped` (`RunnerNoKernel`) | Finished search with nothing to verify; waits for probe cooldown. |
+| `2` (invalid input) or `3` (vendor mismatch) | `RunnerFailed` | Sets `RunnerMisconfigured=True` (`RunnerMisconfigured`); pauses launches until runner fingerprint changes (`RunnerReconfigured`). |
+| Any other non-zero exit | `RunnerFailed` | Treated as transient runner fault; retries on ordinary cooldown. |
 
-Any non-zero exit whose termination message begins with `BUDGET_EXHAUSTED` records the generation
-as `Skipped` (`Reason: BudgetExhausted`) and sets `Blocked=True` (`Reason: BudgetExhausted`).
-That hold keys on the `spec.sandbox` fingerprint and pauses further sandbox creation until
-`spec.sandbox` changes.
+The runner fingerprint is a 16-hex-character SHA-256 over the effective runner spec (`runnerMode`,
+`image`, `executionMode`, `command`, `args`, each `env` name/value/source, `envFrom`, and resolved
+`knowledgePacks[]` digests). A `secretKeyRef` contributes its reference name and key, never the
+`Secret` value, so token rotation does not trigger unnecessary re-forging.
 
-The hold keys on the runner fingerprint, recorded ahead of the exit code in the condition
-message. The fingerprint is a 16-hex-character SHA-256 over the effective runner spec: mode,
-image, command, args, each `env` name, value, and source, and `envFrom`.
-
-Storing it in the message survives worker restarts and adds no field; the pause check parses it
-back from the message's fixed front (`runner <fingerprint> exited with code ...`), which only
-this package writes. The termination reason rides the same message (`FallbackToLogsOnError` on
-the runner container feeds it), trimmed to `512` characters on status fields.
-
-A `secretKeyRef` contributes its reference, never the Secret's value. Reading values would put
-tenant credentials in the decision path, and rotating a token would reopen every key the runner
-covered and force a pointless re-forge. Releasing the hold therefore takes a change to
-`spec.sandbox.runner`, not a Secret edit. A message that does not parse also releases the hold
-(`RunnerReconfigured`), so a stale condition cannot pin a forger forever.
-
-The hold runs twice: at `reconcileIdleRole`, before a probe starts, and again at
-`launchForgeSandbox`, where every launch path converges. The second check closes the race of a
-role whose probe completed while the condition landed; without it, that role would still launch
-a sandbox.
+Storing the fingerprint at the front of the `RunnerMisconfigured` message
+(`runner <fingerprint> exited with code ...`, termination reason trimmed to `512` chars) survives
+worker restarts without an extra CRD field. Unparseable messages release the hold
+(`RunnerReconfigured`). The hold runs at both `reconcileIdleRole` and `launchForgeSandbox`.
 
 ## Sentinel probe and loader
 
 ### Probe HTTP wire contract
 
-`gpustack-engine-sentinel` serves `/gpustack/v1/probe` (`5s` worker client timeout per call):
+`gpustack-engine-sentinel` serves `/gpustack/v1/probe` (`5 s` worker client timeout per call):
 
 | Method | Purpose | Guardrails and codes |
 |---|---|---|
-| `POST /gpustack/v1/probe` | Arm a probe (`expected_boot_id`; `steps` must be in `[3, 5]` (default `4`); out-of-range values return `400 invalid_argument`) | `400 invalid_argument`, `409 boot_id_mismatch`, `409 probe_in_progress`, `409 role_paused`, `429 probe_cooldown` (`GPUSTACK_PROBE_MIN_COOLDOWN_SECONDS`, default `60`), `422 unsupported_engine_version` |
+| `POST /gpustack/v1/probe` | Arm a probe (`expected_boot_id`; `steps` in `[3, 5]`, default `4`) | `400 invalid_argument`, `409 boot_id_mismatch`, `409 probe_in_progress`, `409 role_paused`, `429 probe_cooldown` (`GPUSTACK_PROBE_MIN_COOLDOWN_SECONDS`, default `60`), `422 unsupported_engine_version` |
 | `GET /gpustack/v1/probe` | Read state and distilled `Definition` + `Workload` JSON (`<= 512 KiB`) | Strips dense/block-scaled GEMM and collectives; zero prompt/tensor values |
 | `DELETE /gpustack/v1/probe` | Abort active probe and purge staging directory | Restores rank-0 probe hooks and immediately unlinks `/dev/shm/gpustack-probe/<probe_id>/` |
 
 ### Staging and engine hooks
 
 - **`/dev/shm` budget**: Temporary traces stage under `/dev/shm/gpustack-probe/<probe_id>/` with a
-  wall-clock cap of `15s` and byte cap `min(64 MiB, 5% of shmSize)`. All ranks' raw trace files
-  unlink in a `finally` block; only the API-server latch sweeps orphaned directories older than
-  `60s` on startup.
+  wall-clock cap of `15 s` and byte cap `min(64 MiB, 5% of shmSize)`. All ranks unlink raw traces
+  in a `finally` block; only the API-server latch sweeps orphaned directories older than `60 s`.
 - **Engine dispatch**: vLLM dispatches step-counted `torch.profiler.profile` to the rank-0 GPU
   worker via `collective_rpc(..., unique_reply_rank=0)` (returning `422 unsupported_engine_version`
-  if the RPC hook is absent). SGLang invokes `TokenizerManager.start_profile` in-process with
-  `record_shapes=True` and cleans up every TP rank's `*-TP-<rank>*.trace.json.gz`.
+  when absent). SGLang calls `TokenizerManager.start_profile` in-process with `record_shapes=True`
+  and removes every TP rank's `*-TP-<rank>*.trace.json.gz`.
 - **Startup kernel loader**: When `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels` is set,
-  sentinel lazily loads `dispatch-manifest.json` before CUDA Graph capture without mutating
+  sentinel lazily loads `dispatch-manifest.json` before CUDA/HIP Graph capture without mutating
   `VLLM_PLUGINS` or `argv`. Each rank reports `loaded_kernel_keys`, `dispatch_manifest_digest`,
-  and optional `kernel_load_error` (`unsupported_kernel_artifact`) on `GET /gpustack/v1/runtime_config`
-  and `GET /gpustack/v1/ready`. `ModelDeployment` folds `KernelManifestDigest` into
-  `ModelDeploymentCompileCacheInput` to isolate Inductor/Triton compile caches per generation.
+  and optional `kernel_load_error` (`unsupported_kernel_artifact`) on
+  `GET /gpustack/v1/runtime_config` and `GET /gpustack/v1/ready`. `ModelDeployment` folds
+  `KernelManifestDigest` into `ModelDeploymentCompileCacheInput` to isolate compile caches.
 
 ## Local emptyDir ingestion
 
 `model-manager` serves `POST /ingest/v1/trees` on its HTTPS secure port (`32444`), accepting
 `kind: "kernel"` (default) or `kind: "forgeState"` with strict JSON decoding (`DisallowUnknownFields`):
 
-1. **Projected token and TLS verification**: The worker dials the seed `Node`'s `model-manager` `Pod`
-   IP using a projected `ServiceAccount` token with audience `gpustack-model-ingest` (`3600s` TTL)
-   and verifies the serving TLS certificate against `model-manager`'s `ca.crt` and `Service`
-   `ServerName`. `model-manager` validates the token via `TokenReview` against
+1. **Projected token and TLS verification**: The worker dials the seed `Node`'s `model-manager`
+   `Pod` IP with a projected `ServiceAccount` token (`gpustack-model-ingest` audience, `3600 s`
+   TTL) and verifies TLS against `model-manager`'s `ca.crt` and `Service` `ServerName`.
+   `model-manager` validates the token via `TokenReview` against
    `system:serviceaccount:<ns>:<--ingest-service-account>`.
-2. **Live ownership and split init barrier**: Using `APIReader`, `model-manager` verifies
-   `activeSandbox.podUID == req.PodUID`, that the `Pod` runs on `d.NodeID` with controller
-   `ownerReference` matching the forger UID, and that the init barrier passes by kind. Sandboxes
-   enforce PSA `baseline` ROFS hardening with image-default `USER` (`RunAsUser`/`RunAsNonRoot`
-   unset) and random nonces to prevent pre-creation adoption.
-
-   `Kernel` requires both `forge-runner` and `forge-verifier` `Terminated` with `ExitCode == 0`;
-   `ForgeState` requires `sandbox.stateOutput.enabled == true` and `forge-runner` `Terminated` with
-   any exit code.
-
+2. **Live ownership and split init barrier**: Via `APIReader`, `model-manager` verifies
+   `activeSandbox.podUID == req.PodUID`, node identity (`d.NodeID`), controller `ownerReference`
+   matching the forger UID, and the kind-specific init barrier. `Kernel` requires both
+   `forge-runner` and `forge-verifier` terminated with exit `0`; `ForgeState` requires
+   `sandbox.stateOutput.enabled == true` and `forge-runner` terminated with any exit code.
 3. **Tree validation**: `model-manager` reads
    `<kubeletDir>/pods/<podUID>/volumes/kubernetes.io~empty-dir/` (`forge-verified` + `forge-output`
    for `Kernel`, `forge-state` for `ForgeState`), walks files via `os.OpenRoot` with
    `O_NOFOLLOW|O_NONBLOCK` and `Nlink == 1`, and enforces caps (`MaxFiles = 1024`, depth `<= 16`,
-   path `<= 256`).
-
-   `Kernel` allows `<= 2 GiB` default (up to `spec.sandbox.outputSizeLimit`, max `16 GiB`).
-   `ForgeState` allows `<= 256 MiB` default (`64 MiB..1 GiB`) and validates `snapshot-manifest.json`
-   (`gpustack-forge-snapshot/v1`, `<= 4 MiB`), so multi-file campaign snapshots pack into one
-   deterministic archive under `GPUSTACK_FORGE_STATE_DIR`.
+   path `<= 256`, `Kernel` `<= spec.sandbox.outputSizeLimit`, `ForgeState` `<= stateOutput.sizeLimit`).
 4. **Streaming copy and publish**: `model-manager` reserves capacity with `gc.Collector.Reserve`,
-   streams files in `64 KiB` chunks into `<root>/partial/` while hashing every byte in a single
-   pass, verifies `dispatch-manifest.json` (`Kernel`) or every member against `snapshot-manifest.json`
+   streams files in `64 KiB` chunks into `<root>/partial/` while hashing in one pass, validates
+   `dispatch-manifest.json` (`Kernel`) or every member against `snapshot-manifest.json`
    (`ForgeState`), fsyncs `manifest.json` (`0600`), publishes
    `store.Marker{Source: "Forge", Kind: "Kernel" | "ForgeState"}`, and flushes `NodeModelStore.status`.
+
+Published kernel bundles create immutable `ModelKernelArtifact` (`<forger>-<role>-gen-<N>`)
+objects backed by `spec.source.nodeStore`. Only the operator worker identity can create `nodeStore`
+artifacts, binary kernel bundles never use `ConfigMap`s or `Secret`s, and original artifacts never
+re-point away from `nodeStore`. Quarantine (`status.quarantined: true`) persists across
+`ModelDeploymentForger` recreation; quarantined artifacts are never promoted or newly mounted.
 
 ## State ingest ordering
 
 The campaign state dies with the sandbox's `emptyDir`, so `publishForgeState` runs above every
-cleanup branch in `reconcileSandboxRole`: a settled ingest precedes the timeout, runner-exit,
-verifier-failure, and Pod-failure paths, whatever the kernel verdict will be.
+cleanup branch in `reconcileSandboxRole`: a settled ingest precedes timeout, runner-exit,
+verifier-failure, and `Pod`-failure cleanup, whatever the kernel verdict will be.
 
-An open ingest keeps the sandbox untouched and retries until a grace of `10` minutes past the
-Pod deadline passes; by then the Pod is `Failed` and holds no accelerator, so the wait costs a
-Pod object only. The guide's
-[State ingestion and mounts](../modules/model-deployment/forger.md#state-ingestion-and-mounts)
-owns the user-facing contract.
+An open ingest keeps the sandbox untouched and retries up to `10` minutes past the `Pod` deadline.
+The guide's [Campaign state](../modules/model-deployment/forger.md#campaign-state)
+summarizes operator behavior.
 
-The server splits the init barrier by kind: a kernel tree requires `forge-runner` and
-`forge-verifier` both exited `0`; a state tree requires `forge-runner` terminated with any exit
-code, because the runner writes the state before it exits.
+`status.roles[].forgeStateRef` is the durable resume marker written before cleanup proceeds.
+Retries are idempotent by digest: `AlreadyExists` with matching forger UID, role, generation, and
+digest adopts the artifact, while mismatched content records `ArtifactNameConflict`. User-initiated
+aborts (`suspend`, replaced target, forger deletion, role removal, switch to `ObserveOnly`) skip
+state ingest intentionally so resumed generations do not collide on generation numbers.
 
-`status.roles[].forgeStateRef` is the resume marker, and the worker writes it to the API before
-anything else happens. A failed status write keeps the ingest open, so the next pass re-ingests
-the same tree.
+`ModelDeploymentForgerStateArtifact` (`mdfsa`) objects are created only by the operator worker
+identity with an immutable `spec` and `spec.source.nodeStore` as their sole source. Each carries
+`forgerRef`, role, generation, and engine/hardware compatibility (never kernel keys, and never
+bindable as `roles[].kernelArtifactRef`).
 
-That retry is idempotent by digest: the artifact name derives from forger, role, and
-generation, so the re-ingest reaches `AlreadyExists` under the same name, and that answer is an
-adoption when the forger UID, role, generation, and digest all match. Any other content under
-the name is an `ArtifactNameConflict` skip.
+The node plugin reads `mdfsa` objects via `ClusterRole` `get`, `list`, and `watch`. Each state
+artifact prunes with that generation's kernel artifact unless referenced by `forgeStateRef`.
 
-The user-initiated aborts — suspend, a replaced target, forger deletion, a role removed from
-the spec, a switch to ObserveOnly — skip the gate on purpose. They record no generation
-outcome, so the resume reuses the generation number, and a state artifact ingested on those
-paths would collide with the next run of that number.
+The next sandbox mounts the referenced `mdfsa` read-only at `/var/run/gpustack/forge/previous-state`
+via `model.csi.gpustack.ai` and sets `GPUSTACK_FORGE_PREVIOUS_STATE_DIR` when every hardware-matching
+`Node` reports the digest `Ready` in `NodeModelStore.status.models[]` or enables Peer Sync.
 
-A state tree has no verification report, so its own manifest is the record:
-`snapshot-manifest.json` (`gpustack-forge-snapshot/v1`, at most `4 MiB`) lists every member with
-digest and length.
+If unready candidate `Node`s disable Peer Sync while `seedNode` still reports `Ready`, the
+controller still mounts `previous-state` and pins the `Pod` to `seedNode` via
+`kubernetes.io/hostname`. Otherwise the mount is withheld (`[previousState=Unavailable ...]`).
 
-The pre-scan parses it, and its digest names the cache reservation because the tree's own
-digest is known only after staging. The copy then checks every staged member against it, so
-what is verified is what is published: an unlisted, changed, or missing member refuses the
-whole tree.
+### Snapshot manifest schema
 
-The mount decision covers the selector pool, not one node: Kueue schedules the sandbox after
-the Pod is created, so the node is unknown at launch. Every node the hardware selector admits
-must report the digest `Ready` in its `NodeModelStore.status.models[]` (`ModelArtifactNodes`
-carries counts only) or allow Peer Sync.
+`ForgeState` trees carry `snapshot-manifest.json` (`<= 4 MiB`, `MaxFiles = 1024`; pack multi-file
+campaign snapshots into one deterministic archive). The manifest lists every other regular
+single-link member exactly once and never itself; an empty `entries` list is a valid cold state.
 
-Otherwise the mount is withheld as `[previousState=Unavailable ...]` rather than risk a Pod
-stuck in `ContainerCreating`; a pool with no node yet withholds nothing, because no node
-contradicts the mount. The decision follows `forgeStateRef` alone: writing state and mounting
-an earlier one are independent, and a cold start is valid.
+| Field | Value |
+|---|---|
+| `schemaVersion` | `gpustack-forge-snapshot/v1` |
+| `entries[].path` | Member path relative to `GPUSTACK_FORGE_STATE_DIR` |
+| `entries[].size` | Member size in bytes |
+| `entries[].digest` | `sha256:` plus 64 lowercase hex characters |
 
-The state outcome adds no status field. It rides as a bracketed clause at the head of the
-generation message, an Event, and `forgeStateRef` itself. The clause is per-worker memory: a
-restart between a fact and the terminal record drops it, while the Event and `forgeStateRef`
-survive. That ceiling is accepted until operators need the clauses durable.
+The pre-scan hashes `snapshot-manifest.json` to name the cache reservation, and staging verifies
+every copied member against it; any unlisted, changed, or missing member refuses the whole tree.
+
+### State attestation and clauses
+
+At ingest time, the worker writes an immutable `worker.gpustack.ai/forger-state-attestation`
+annotation on the `mdfsa` with `manifestDigest`, `producerPodUID`, `verifiedExecutionMode`,
+`sloFingerprint`, `topologyDigest`, `activePackSetDigests`, and `engineImageDigest`, and passes it
+into the next `forge-request.json` as `previousStateAttestation`.
+
+Generation messages carry at most one `previousState` clause and one `forgeState` clause (held in
+worker memory until the terminal record; `forgeStateRef` and Events survive worker restarts):
+
+| Clause | Meaning |
+|---|---|
+| `[previousState=ColdStart]` | Generation has *`sandbox.stateOutput`* enabled with no previous state to mount |
+| `[previousState=Unavailable reason=<r>]` | Next sandbox could not mount the previous state across candidate `Node`s |
+| `[forgeState=ForgeStatePublished artifact=<name>]` | State tree was ingested and published as `mdfsa` |
+| `[forgeState=ForgeStateSkipped reason=<r>]` | State ingest was skipped or refused (`reason=IngestTimeout last=<r>` on timeout) |
+| `[registryExport=<reason> profile=<p>]` | Export profile resolution or queue refusal (generation still succeeds) |
 
 ## Registry export pipeline
 
-Administrators configure `ModelStore.spec.registryExport.profiles[]` on the public
-`worker.gpustack.ai/v1` API, and `NodeModelStoreReconciler` renders the matching store's profiles
-onto each matched `Node`'s `NodeModelStore.spec.registryExport`. The guide's
-[Export images and status](../modules/model-deployment/forger.md#export-images-and-status) owns
-the user-facing contract.
+Administrators configure `ModelStore.spec.registryExport.profiles[]` (at most `8` profiles with
+unique IDs) on the public `worker.gpustack.ai/v1` API, and `NodeModelStoreReconciler` renders
+matching profiles onto each matched `Node`'s `NodeModelStore.spec.registryExport`. The guide's
+[Registry export](../modules/model-deployment/forger.md#registry-export) covers
+operator setup.
 
-The ingest queues the push after the local publish and answers at once, so a slow registry never
-holds a generation. Only a profile read that fails for no actionable reason answers `503`, which
-the worker's idempotent re-ingest retries; every other refusal still publishes and names its reason
-on the response.
+The ingest queues the push after local publish and answers immediately so a slow registry never
+blocks a generation. Only an unactionable profile-read error answers `503` for worker retry; every
+other refusal still publishes locally and returns a closed reason.
 
-By default, `model-manager` receives zero `Secret` `get` permissions. Administrators opt in by
-listing push-credential `Secret` names in `modelManager.registryExport.secretNames`, which scopes
-the operator-namespace `Role` via `resourceNames`. Each profile carries an optional
-`caBundleConfigMap` (omitted trusts only the system root CA pool) and optional `allowedAuthHosts[]`.
+By default, `model-manager` has zero `Secret` `get` permissions. Listing `Secret` names in
+`modelManager.registryExport.secretNames` scopes an operator-namespace `Role` via `resourceNames`.
+Each push credential `Secret` key stores `username:password`; credentials never cross the ingest
+channel or appear in logs.
 
-The queue is one durable ledger file, `ledger/exports/queue.json`, rewritten whole under a lock
-(temporary file, sync, rename). `Enqueue` reaches the disk before the ingest answers, and `Pending`
-exports are protected from garbage collection (`gc.Collector`) so an unpushed tree stays on disk; a
-file that does not parse starts empty rather than keep the plugin down.
+The durable queue `ledger/exports/queue.json` rewrites atomically under a lock before ingest
+answers and shields `Pending` trees from `gc.Collector`. At `256` records, the ledger evicts its
+oldest finished entry or refuses with `RegistryExportQueueFull` if all `256` entries are `Pending`.
 
-Records key on digest and repository, so the worker's idempotent re-ingest adds nothing; at
-`256` records the ledger evicts its oldest finished entry, and a ledger of only `Pending` records
-refuses a new one (`RegistryExportQueueFull`).
+Each export builds a deterministic OCI 1.1 image (one gzip-compressed tar layer, minimal config,
+tagged with the tree's digest hex) with manifest annotations `ai.gpustack.manifest.digest`,
+`ai.gpustack.manifest.kind`, `ai.gpustack.namespace`, `ai.gpustack.forger`, `ai.gpustack.role`,
+`ai.gpustack.generation`, and `org.opencontainers.image.created`.
 
-The image is OCI 1.1: one gzip-compressed tar layer, a minimal config, and a manifest with
-`ai.gpustack.manifest.digest`, `ai.gpustack.manifest.kind`, `ai.gpustack.namespace`,
-`ai.gpustack.forger`, `ai.gpustack.role`, `ai.gpustack.generation`, and
-`org.opencontainers.image.created`, tagged with the tree's digest hex. Deterministic packing
-rebuilds byte-identical blobs for digest reconciliation after a restart.
+The push client (`go-containerregistry/pkg/v1/remote`) never skips TLS verification (omitting
+`caBundleConfigMap` trusts only the system root CA pool), enforces `https`-only transport (at most
+`5` redirects, never `http`), uses `model-artifact-https-proxy` and `model-artifact-no-proxy`, and
+sends credentials only to the configured registry host and `allowedAuthHosts`. Before retrying
+(`5` attempts at `1 m`, `5 m`, `15 m`, `1 h`, `1 h`), the client reconciles via digest `HEAD`.
 
-The push client uses `github.com/google/go-containerregistry/pkg/v1/remote` behind a policy
-`http.RoundTripper` that enforces `https`-only transport (at most five redirects, never plain
-`http`) and scopes credentials to the configured registry host plus `allowedAuthHosts`. Redirects
-and Bearer realms outside that set (or carrying userinfo) never receive credentials, while foreign
-upload-location `401`/`403` responses retry as `RegistryUnavailable`.
+### Export profile rules
 
-Bodies replay, and a refused credential re-reads the `Secret` once before failing. Logs scrub
-credentials and URL queries. Before any retry the attempt reconciles by digest (`HEAD` on the
-recorded image digest), so a push that timed out after the registry committed is not repeated.
+| Field | Rules |
+|---|---|
+| `id` | DNS-1123 label; named by *`spec.sandbox.registryExport.profile`* |
+| `endpoint` | Plain `https` host; no path, userinfo, query, or non-HTTPS scheme |
+| `repositoryPrefix` | Placeholders `{namespace}`, `{forger}`, `{role}`, `{generation}` only |
+| `credentialSecretRef` | `name` and `key` of a `Secret` in the operator namespace (`username:password`) |
+| `caBundleConfigMap` | Optional `ConfigMap` key holding PEM certificates trusted beside the system root CA pool |
+| `allowedAuthHosts` | Optional list (at most `8`) of plain `https` `host[:port]` entries for Bearer realms |
 
-A record gets `5` attempts, waiting `1` minute, `5` minutes, `15` minutes, then `1` hour
-(repeated); terminal refusals spend no further attempts. One push runs at a time per `Node`, and
-outcomes write to `NodeModelStore.status.registryExports[]` including `profile`.
+### Export status schema
 
-The reason vocabulary is closed: `InvalidRequest`, `AccessDenied`, `RegistryUnavailable`,
-`RegistryExportUnavailable`, and `SourceUnavailable`, plus the queue refusals
-`RegistryExportQueueFull` and `RegistryExportDisabled`.
+`NodeModelStore.status.registryExports[]` records up to `256` entries (one per digest per
+repository); `ModelDeploymentForger` and `ModelKernelArtifact` store no export fields, and `reason`
+names no tenant and no credential (full errors stay in the node plugin log):
 
-Every export-outcome reason lands in `NodeModelStore.status.registryExports[]` and generation
-messages, while the queue refusals appear only in generation messages. The set must stay auditable
-and name no tenant and no credential.
+| Field | Value |
+|---|---|
+| `digest` | Manifest digest of the published tree |
+| `kind` | `Kernel` or `ForgeState` |
+| `profile` | Export profile id |
+| `repository` | Resolved OCI repository name |
+| `state` | `Pending`, `Pushed`, or `Failed` |
+| `reason` | On `Failed`: `InvalidRequest`, `AccessDenied`, `RegistryUnavailable`, `RegistryExportUnavailable`, or `SourceUnavailable` (queue-only refusals `RegistryExportQueueFull` and `RegistryExportDisabled` appear only in generation messages) |
+| `pushedAt` | Timestamp when the registry first held the digest |
+
+## SLO canary and reopen
+
+### Goodput window and metrics
+
+`gpustack-engine-sentinel` (`GoodputObserver`, `MAX_RETAINED_RECORDS = 16384`) wraps ASGI calls on
+`/v1/completions`, `/v1/chat/completions`, `/v1/responses`, and `/generate` without storing prompt
+text. It records Unix wall-clock timestamps, monotonic *time to first token (TTFT)*, per-request
+P95 SSE *inter-token latency (ITL)* (for `generation_tokens >= 2`), and tail-8 KiB `usage` token
+counts (falling back to non-`[DONE]` SSE frames).
+
+Client cancellations (`499` or `http.disconnect`) are excluded from `total_completed`;
+`client_cancel_rate > 0.20` sets `inconclusive_reason: "high_client_cancellation_rate"`. Over
+window duration `W` seconds (`z = 1.959963984540054`), `GET /gpustack/v1/goodput_window` computes:
+
+- **Joint compliance (`n_good`, `G`)**: A `2xx` completion increments `n_good` and
+  `G = sum(g_i)` (`sum_good_generation_tokens`) only when `TTFT <= ttftTargetMilliseconds` (if
+  set) and `ITL <= itlTargetMilliseconds` (if set and `g_i >= 2`).
+- **Request Goodput**: `n_good / W`, with Poisson 95% lower bound
+  `max(0, n_good + 0.5*z^2 - z*sqrt(n_good + 0.25*z^2)) / W`.
+- **Token Goodput**: `G / W`, with log-normal variance 95% lower bound
+  `G * exp(-z * sqrt(sum(g_i^2)) / G) / W` (`0` when `G == 0`).
+- **Tail latency**: Empirical quantile `q` (`latencyQuantile`, default `0.95`) over `TTFT` and
+  `ITL`, with order-statistic 95% upper bound
+  `sorted[min(n-1, max(0, ceil(n*q + z*sqrt(n*q*(1-q))) - 1))]`.
+- **Error rate**: `k / n` over `5xx`/`408`/`504`/timeouts with Wilson 95% upper bound
+  `(p + z^2/(2n) + z*sqrt((p*(1-p) + z^2/(4n))/n)) / (1 + z^2/n)` (zero-error windows never fail
+  on small-sample Wilson bounds alone).
+- **Cohort comparability**: `isl_quantiles` and `osl_quantiles` (`p50`/`p90`/`p95`/`p99`) compare
+  input and output token distributions between baseline and canary slots.
+
+`spec.roles[].slo` accepts five `metric` enum values (`Goodput`, `GenerationTokensPerSecond`,
+`PromptTokensPerSecond`, `TotalTokensPerSecond`, `RequestsPerSecond`). All five validate at
+admission, enter `sloFingerprint`, and pass to `forge-request.json`, while local controller checks
+(`goodputWindowMeetsExplicitSLO`) evaluate `/gpustack/v1/goodput_window` by populated target field:
+
+| SLO field | Default / range | Local controller check |
+|---|---|---|
+| `scope`, `windowSeconds` | `Role` (`Role`/`Deployment`), `60` (`10..3600`) | Sets query window and whether replica-count edits preserve `sloFingerprint` |
+| `metric` | `Goodput` (5 enum values) | Passed to `forge-request.json` and `sloFingerprint`; local gate always reads Goodput window |
+| `targetRequestsPerSecond` | Optional (`> 0`) | Requires `goodput_requests_per_second_ci_low >= target` |
+| `targetGenerationTokensPerSecond` | Optional (`> 0`) | Requires `goodput_generation_tokens_per_second_ci_low >= target` |
+| `targetPromptTokensPerSecond` | Optional (`> 0`) | Passed to `forge-request.json` and `sloFingerprint` only (no prompt-rate field in window) |
+| `ttftTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance and requires `ttft_milliseconds_ci_high <= target` |
+| `itlTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance (`g_i >= 2`) and requires `itl_milliseconds_ci_high <= target` |
+| `latencyQuantile`, `maxErrorRate` | `0.95` (`(0,1]`), `0.01` (`[0,1]`) | Sets latency quantile and requires `error_ci_high <= maxErrorRate` when errors occur |
+
+### Canary SLO gate
+
+Configure per-role targets under `spec.roles[].slo` (`scope` default `Role`, `metric` default
+`Goodput`, `windowSeconds` `10..3600` default `60`, plus optional `targetGenerationTokensPerSecond`,
+`ttftTargetMilliseconds`, `itlTargetMilliseconds`) or inherit targets from a bound
+`ModelDeploymentScaler`. Enable `spec.rollout.sloGate` to hold replacement slot 1 before slot 2:
+
+| Field | Bounds and default | Behavior |
+|---|---|---|
+| `enabled` | `bool` | Holds replacement slot 1 for Goodput and dispatch verification before advancing slot 2. |
+| `observationWindowSeconds` | `10..3600` (default `60`) | Window duration sampled from `/gpustack/v1/goodput_window`. |
+| `minSamples` | `1..1000000` (default `30`) | Minimum completed requests required in one comparable window. |
+| `maxGoodputRegressionPercent` | Decimal `0..100` (default `2`) | Maximum tolerated relative Goodput lower-bound drop against baseline cohort. |
+| `requireKernelDispatchHits` | `bool` (default `true`) | Requires positive worker-rank forged kernel dispatch hits (including `CUDAGraph` replay hits). |
+| `maxInconclusiveWindows` | `1..32` (default `3`) | Caps non-comparable or low-sample windows before reverting slot 1 without quarantine. |
+| `maxReopenAttempts` | `0..32` (default `3`) | Caps covered-key reopen passes within `reopenWindowSeconds`. |
+| `reopenWindowSeconds` | `60..604800` (default `86400`) | Rolling window for `reopenAttempts`. |
+
+Only a `Pass` verdict advances replacement slot 2. A `Fail` verdict (`CanarySLORegression` or
+`KernelNotDispatched`) reverts `kernelArtifactRef` and sets `status.quarantined: true` on the
+`ModelKernelArtifact`. Exceeding `maxInconclusiveWindows` or `rollout.failureTimeoutSeconds`
+reverts slot 1 without quarantining the artifact.
+
+### Covered key reopen
+
+Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodputBaseline`,
+`reopenAttempts`, `lastReopenTime`):
+
+- **`sloFingerprint`**: Hashes only normalized SLO targets and declared-topology fields
+  (`roles[].parallelism.declared`, `modes`, `loadBalance`), preventing live throughput or latency
+  jitter from triggering probe churn during cooldown.
+- **Reopen triggers and caps**: Changing `sloFingerprint` or observing two consecutive
+  Goodput-deficit windows reopens covered `LocalKernelKey` entries within `maxReopenAttempts` per
+  `reopenWindowSeconds`. Promoting a new artifact digest or changing topology resets
+  `reopenAttempts` to `0`.
+- **Skip guards**: When non-overlapped kernel share cannot close the Goodput gap, the pass records
+  `Skipped` (`SLOGapUnreachableByKernel`); exhausting the budget records `ReopenBudgetExhausted`.
 
 ## Content-class CSI isolation
 
 | Surface | Mechanism | Enforcement |
 |---|---|---|
 | Store marker (`store.Marker`) | `Kind: "Kernel"`, `"ForgeState"`, vs `""` / `"Model"` | Preserved in `<root>/published/<hex>` and `peer.Listing.Kind` across `/peer/v1/trees/{hex}` |
-| CSI `volumeAttributes` | `artifactKind: "ModelKernelArtifact"`, `"ModelDeploymentForgerStateArtifact"`, or `"ModelArtifact"` | `ResolveArtifactKind` routes to `ModelKernelArtifact`, `ModelDeploymentForgerStateArtifact`, or `ModelArtifact` lookup |
+| CSI `volumeAttributes` | `artifactKind: "ModelKernelArtifact"`, `"ModelDeploymentForgerStateArtifact"`, or `"ModelArtifact"` | `ResolveArtifactKind` routes lookup by kind |
 | `authorizeKernelMount` | Informer lookup in `csi.storage.k8s.io/pod.namespace` | Requires matching `UID`, `nodeStore` or `huggingFace` source, `Resolved=True`, `status.quarantined == false`, and `manifestDigest` |
 | `authorizeStateMount` | Informer lookup in `csi.storage.k8s.io/pod.namespace` | Requires matching `UID`, `nodeStore` source, `Resolved=True`, and `manifestDigest` |
 | `authorizeMarkerKind` | Reads `Store.ReadMarker(hex)` before bind mount | Enforces 1:1 class match (`Kernel` ↔ `ModelKernelArtifact`, `ForgeState` ↔ `ModelDeploymentForgerStateArtifact`, `""`/`Model` ↔ `ModelArtifact`), refusing mismatches with `PermissionDenied` |
@@ -367,51 +484,70 @@ and name no tenant and no credential.
 
 `ModelPrefetchReconciler` (`pkg/worker/controllers/worker/node_model_store_pins.go`) is the sole
 writer of `NodeModelStore.spec.pinned`, watching `ModelPrefetch`, `ModelKernelArtifact`,
-`ModelDeploymentForgerStateArtifact`, `ModelDeploymentForger`, and `ModelDeployment`. For each node,
-it computes the sorted, deduplicated union across three voices under the `256`-entry schema cap:
+`ModelDeploymentForgerStateArtifact`, `ModelDeploymentForger`, and `ModelDeployment`. For each
+`Node`, it computes the sorted, deduplicated union across three voices under the `256`-entry cap:
 
-1. **Priority 1 — `ModelTransfer`**: Admitted `ModelTransfer` source-generation digests reported on
-   the node.
-2. **Priority 2 — `ModelKernelArtifact` and `ModelDeploymentForgerStateArtifact`**: Non-deleting
-   `nodeStore` kernel digests on `seedNode` (while unquarantined and awaiting initial resolution or
-   `Ready`; released when `status.quarantined: true`), nodes hosting live `Pod`s referencing
-   `spec.roles[*].kernelArtifactRef`, nodes protecting `previousKernelArtifact` during an in-flight
-   rollout, and the `seedNode` of each `ModelDeploymentForgerStateArtifact` named by a non-deleting
-   forger's `status.roles[*].forgeStateRef`.
-3. **Priority 3 — `ModelPrefetch`**: Live `spec.retention.pinned` entries under `allowPinned: true`.
+1. **Priority 1 (`ModelTransfer`)**: Admitted `ModelTransfer` source-generation digests reported on
+   the `Node`.
+2. **Priority 2 (`ModelKernelArtifact` and `ModelDeploymentForgerStateArtifact`)**: Non-deleting
+   `nodeStore` kernel digests on `seedNode` (released on `status.quarantined: true`), `Node`s
+   hosting live `Pod`s referencing `spec.roles[*].kernelArtifactRef`, `Node`s protecting
+   `previousKernelArtifact` during rollout, and the `seedNode` of each `mdfsa` named by a
+   non-deleting forger's `status.roles[*].forgeStateRef`.
+3. **Priority 3 (`ModelPrefetch`)**: Live `spec.retention.pinned` entries under `allowPinned: true`.
 
-Each node is capped independently at `256` entries (`1 > 2 > 3`, lexicographic tie-break); cap
-saturation sets `Pinned=False` (`Reason=PinnedCapacityExceeded`) on excess `ModelKernelArtifact`s and
-emits `PinnedCapacityExceeded` warning events without aborting reconciliation for other nodes.
+Each `Node` caps independently at `256` entries (`1 > 2 > 3`, lexicographic tie-break). Cap
+saturation sets `Pinned=False` (`PinnedCapacityExceeded`) on excess `ModelKernelArtifact`s and
+emits `PinnedCapacityExceeded` warning Events without blocking other `Node`s.
 
 ## Bindings and metrics
 
-- **Annotations on `ModelDeployment`**: `modeldeployment.gpustack.ai/forger-binding`
-  (`{forgerName, forgerUID, term}`) and `modeldeployment.gpustack.ai/forger-decision`
-  (`{decisionID, term, kernelArtifacts}`) are fenced at admission to the operator worker identity
-  and co-exist orthogonally with `scaler-binding`.
-- **Status usage billing & live subresource**: `status.roles[].generations` is capped at
-  `maxItems=1` (latest-only), carrying `generations[0].usage` while `status.usage` idempotently
-  accumulates cumulative token, call, cost, and wall-time totals across generations and passes
-  `cumulativeUsage` into `forge-request.json`. `GET .../modeldeploymentforgers/<name>/metrics`
-  combines persisted status totals with live JSON metrics scraped from active `ForgeSandbox` `Pod`s
-  on TCP port `9095`.
-- **Worker lifecycle metrics**: `gpustack_forger_probes_total{engine,result}`,
+### Target annotations
+
+- **`modeldeployment.gpustack.ai/forger-binding`**: `{forgerName, forgerUID, term}` single-writer
+  lease fencing `spec.roles[*].kernelArtifactRef`, orthogonal to `scaler-binding`.
+- **`modeldeployment.gpustack.ai/forger-decision`**: `{decisionID, term, kernelArtifacts}`
+  committed decision ledger for controller restart recovery.
+- **`modeldeployment.gpustack.ai/forger-window`**: `{role, phase, ownerUID, term, startedAt,
+  expiresAt}` TTL-bounded window written during `Probing` and `Promoting` so
+  `ModelDeploymentScaler` holds voluntary scale-downs without blocking emergency scale-ups.
+
+### Conditions and events
+
+| Resource and condition | Healthy | Transient hold | Persistent hold |
+|---|---|---|---|
+| `mdf` `Bound` | `True` (`Bound`) | — | `False` (`TargetNotFound`, `AlreadyBound`, `TargetReplaced`, `InvalidBinding`) |
+| `mdf` `Active` | `True` (`Active`) | `False` (`ShadowMode`, `ObserveOnlyMode`) | `False` (`Suspended`) |
+| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
+| `mdf` `Ready` | `True` (`Idle`, `RollbackCompleted`) | `False` (`InProgress`) | `False` (`Degraded`) |
+| `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerMisconfigured` after `RunnerFailed` on exit `2`/`3`; cleared as `RunnerReconfigured`) |
+| `mkart` / `mdfsa` | `Resolved=True`, `Degraded=False`, `Pinned=True` | `Resolved=False` (`Resolving`) | `Resolved=False` (`SourceLost`, `DigestMismatch`), `Pinned=False` (`PinnedCapacityExceeded`), `mkart` `status.quarantined: true` |
+
+Lifecycle Events emitted on `ModelDeploymentForger`: `ProbeCompleted`, `NoEligibleBottlenecks`,
+`ForgeKeysTrimmed`, `SandboxCreated`, `ForgeStatePublished`, `KernelArtifactCreated`,
+`ArtifactPublished`, `PromotionStarted`, `GenerationPromoted`, and `GenerationRolledBack`.
+`Quarantined` is emitted on `ModelKernelArtifact`.
+
+### Worker Prometheus metrics
+
+- **Lifecycle series**: `gpustack_forger_probes_total{engine,result}`,
   `gpustack_forger_probe_duration_seconds{engine}`, `gpustack_forger_sandbox_runs_total{mode,result}`,
   `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`, and
   `gpustack_forger_canary_slo_verdicts_total{verdict}`.
-- **Worker dispatch and usage metrics**: `gpustack_forger_kernel_dispatch_hits_total{mode}`,
+- **Dispatch and usage series**: `gpustack_forger_kernel_dispatch_hits_total{mode}`,
   `gpustack_forger_kernel_compile_bypasses_total`, `gpustack_forger_llm_tokens_total{model,type}`,
   `gpustack_forger_llm_cost_microusd_total{model}`, and
   `gpustack_forger_wall_time_seconds_total{phase}`.
 
 ### Usage billing wire contract
 
-External runners opt into two-layer usage billing by emitting non-negative JSON totals in either
-`$GPUSTACK_FORGE_OUTPUT_DIR/usage-summary.json` (for kernel or state trees) or a top-level
-`"usage"` object inside `$GPUSTACK_FORGE_STATE_DIR/snapshot-manifest.json` (which takes precedence
-during state ingest). Malformed or absent usage files are ignored fail-open so accounting never
-blocks artifact ingestion:
+`status.roles[].generations` is capped at `maxItems=1` (latest-only), carrying
+`generations[0].usage` while `status.usage` idempotently accumulates totals across generations and
+passes `cumulativeUsage` into `forge-request.json`.
+
+External runners emit non-negative JSON totals in `$GPUSTACK_FORGE_OUTPUT_DIR/usage-summary.json`
+or a top-level `"usage"` object in `$GPUSTACK_FORGE_STATE_DIR/snapshot-manifest.json` (which takes
+precedence during state ingest). Absent or malformed usage files fail open:
 
 | Field | Type / bounds | Notes |
 |---|---|---|
@@ -420,28 +556,28 @@ blocks artifact ingestion:
 | `modelCalls`, `costMicrousd` | Non-negative `int64` | Total LLM invocations and estimated cost in micro-USD (`1e-6` USD) |
 | `wallTimeMs`, `llmDurationMs`, `evalDurationMs`, `decisionDurationMs` | Non-negative `int64` | End-to-end and phase durations in milliseconds |
 | `completeness` | `"complete"` or `"partial"` | Case-insensitive; `"partial"` propagates into cumulative `status.usage` |
-| `byModel` | Array of objects or map keyed by model name | Each entry holds `model`, token counts, `modelCalls`, `costMicrousd`, `durationMs`; model names truncate on UTF-8 rune boundaries to `<= 256` bytes and > 16 models fold into `"other"` |
+| `byModel` | Array or map by model name | Holds `model`, token counts, `modelCalls`, `costMicrousd`, `durationMs`; names truncate on UTF-8 rune boundaries to `<= 256` bytes and `> 16` models fold into `"other"` |
 
 ### Live sandbox metrics contract
 
-While a `ForgeSandbox` `Pod` is active, the `ModelDeploymentForger` `metrics` subresource queries
-each active sandbox on `GET http://<podIP>:9095/metrics?format=json` (`Accept: application/json`,
-`2s` per-sandbox timeout, `1 MiB` response cap, HTTP redirects disabled). Serving `:9095` is
-optional for custom runners: if the endpoint is absent or unreachable, `/metrics` still returns
-persisted `status.usage` and `lastGeneration` while recording `liveSandbox.scrapeError`.
+`GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics` combines
+persisted `status.usage` and `lastGeneration` with live scrapes of each active `ForgeSandbox` `Pod`
+at `GET http://<podIP>:9095/metrics?format=json` (`Accept: application/json`, `2 s` timeout,
+`1 MiB` response cap, redirects disabled). Serving `:9095` is optional; unreachable endpoints
+record `liveSandbox.scrapeError` while still returning persisted status totals.
 
-| JSON field | Type | Mapped subresource field |
+| JSON field | Type | Mapped field |
 |---|---|---|
-| `active` | `bool` (optional, defaults `true`) | `liveSandbox.active` |
+| `active` | `bool` (default `true`) | `liveSandbox.active` |
 | `runnerPhase` (or `phase`) | `string` | `liveSandbox.runnerPhase` |
 | `generation`, `maxGenerations` | `int64` | `liveSandbox.generation`, `liveSandbox.maxGenerations` |
 | `activeKernelKey` | `string` | `liveSandbox.activeKernelKey` |
 | `candidatesEvaluated`, `candidatesPassed` | `int64` | `liveSandbox.candidatesEvaluated`, `liveSandbox.candidatesPassed` |
 | `bestSpeedupByKey` | `map<string, number\|string>` | `liveSandbox.bestSpeedupByKey` |
-| `decision` (`{mode,calls,fallbacks,lastAction}`) or flat `decisionMode` / `decisionCalls` / `decisionFallbacks` / `decisionLastAction` | object or scalars | `liveSandbox.decision*` |
-| `usage` | Usage object (same schema as above) | `liveSandbox.usage` |
-| `startedAt`, `updatedAt` | RFC3339 string or Unix ms/s number | `liveSandbox.startedAt`, `liveSandbox.updatedAt` |
+| `decision` (`{mode,calls,fallbacks,lastAction}`) or flat `decision*` | object or scalars | `liveSandbox.decision*` |
+| `usage` | Usage object (same schema) | `liveSandbox.usage` |
+| `startedAt`, `updatedAt` | RFC3339 string or Unix ms/s | `liveSandbox.startedAt`, `liveSandbox.updatedAt` |
 
 ---
 
-**See also** — [Model Deployment Forger](../modules/model-deployment/forger.md) (operator guide and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)
+**See also** — [Model Deployment Forger](../modules/model-deployment/forger.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)
