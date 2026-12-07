@@ -1217,6 +1217,7 @@ in a Kueue-admitted <code>ForgeSandbox</code> <code>Pod</code>, stores verified 
 <code>ModelKernelArtifact</code> (<code>mkart</code>) objects, and rolls them out with readiness-gated canary checks.</p>
 <p>It can also publish the runner&rsquo;s campaign state as a <code>ModelDeploymentForgerStateArtifact</code>
 (<code>mdfsa</code>) and replicate published outputs to an OCI registry.</p>
+<p><span class="diagram-scroll"><img src="/gpustack-operator/main/docs/assets/diagrams/model-deployment-forger.svg" alt="Model deployment forging workflow" decoding="async"></span></p>
 <h2 id="contents">Contents</h2>
 <ul>
 <li><a href="#workflow-and-modes">Workflow and modes</a>
@@ -1270,6 +1271,16 @@ Select the autonomy level with <em><code>spec.mode</code></em>:</p>
 			</tr>
 	</tbody>
 </table>
+<p><em><code>spec.mode</code></em> and <em><code>spec.sandbox.runnerMode</code></em> are two independent settings:</p>
+<ul>
+<li><em><strong><code>spec.mode</code></strong></em> (<code>ObserveOnly</code>, <code>Shadow</code>, <code>Active</code>) controls how far the closed loop goes —
+from probing only, to forging and publishing artifacts without touching serving pods, to
+canary-promoting verified kernels onto the target <code>ModelDeployment</code>.</li>
+<li><em><strong><code>spec.sandbox.runnerMode</code></strong></em> (<code>External</code> or <code>Mock</code>) applies only when a <code>ForgeSandbox</code> runs
+(in <code>Shadow</code> or <code>Active</code> mode). <code>External</code> (default) runs your own pluggable runner container
+configured in <em><code>spec.sandbox.runner</code></em>; <code>Mock</code> runs the operator&rsquo;s built-in Go mock helper for
+cluster integration tests without a Python or LLM runner.</li>
+</ul>
 <p>The runner in the example below is a placeholder. No runner release exists yet, so the image, the
 command, and the settings names stand for whatever an external runner ships; substitute your own.
 The contract the operator relies on is narrow: the exit codes, the injected variables, and the
@@ -1399,10 +1410,14 @@ pre-release tags separate), excluding dynamic batch or sequence lengths. Patch u
 reuse verified artifacts, while minor upgrades (<code>0.8</code> → <code>0.9</code>) or <em>TP</em>/<em>EP</em> changes trigger
 re-forging.</p>
 <h2 id="runner-and-verifier-contract">Runner and verifier contract</h2>
-<p>In <code>sandbox.runnerMode: External</code>, the operator launches a <code>restricted</code> Kueue-admitted <code>ForgeSandbox</code>
-<code>Pod</code> pinned to the probed role&rsquo;s GPU architecture, bounded by <em><code>sandbox.activeDeadlineSeconds</code></em>
-(<code>60</code>–<code>14400</code>, default <code>1800</code>) and <em><code>sandbox.outputSizeLimit</code></em> (<code>64Mi</code>–<code>16Gi</code>, default <code>2Gi</code>). Four
-stages run inside the <code>Pod</code> in <code>External</code> mode (three in <code>Mock</code> mode):</p>
+<p>In <code>sandbox.runnerMode: External</code>, the operator launches a PSA <code>baseline</code>-hardened, Kueue-admitted
+<code>ForgeSandbox</code> <code>Pod</code> (<code>Privileged: false</code>, <code>ReadOnlyRootFilesystem: true</code>,
+<code>AllowPrivilegeEscalation: false</code>, <code>Capabilities.Drop: [&quot;ALL&quot;]</code>, <code>SeccompProfile: RuntimeDefault</code>)
+pinned to the role&rsquo;s GPU architecture.</p>
+<p>No <code>RunAsUser</code> or <code>RunAsNonRoot</code> is forced, so each container uses its image default <code>USER</code>. The
+<code>Pod</code> is bounded by <em><code>sandbox.activeDeadlineSeconds</code></em> (<code>60</code>–<code>14400</code>, default <code>1800</code>) and
+<em><code>sandbox.outputSizeLimit</code></em> (<code>64Mi</code>–<code>16Gi</code>, default <code>2Gi</code>).</p>
+<p>Four stages run inside the <code>Pod</code> in <code>External</code> mode (three in <code>Mock</code> mode):</p>
 <ol>
 <li><strong><code>initContainer: forge-runner</code></strong>: Reads <code>forge-request.json</code>, <code>definitions/*.json</code>, and
 <code>workloads/*.jsonl</code> from <code>/var/run/gpustack/forge/input/</code> and writes <code>dispatch-manifest.json</code>,
@@ -1419,13 +1434,19 @@ checksums, re-executes candidate kernels on the sandbox GPU against held-out wor
 <h3 id="pod-assumptions">Pod assumptions</h3>
 <p>The runner must work within these <code>ForgeSandbox</code> assumptions:</p>
 <ul>
-<li><strong>Restricted security context</strong>: the runner container runs as non-root, with privilege escalation
-disabled and Linux capabilities dropped.</li>
+<li><strong>PSA <code>baseline</code> hardened security context</strong>: containers run with <code>Privileged: false</code>,
+<code>ReadOnlyRootFilesystem: true</code>, <code>AllowPrivilegeEscalation: false</code>, <code>Capabilities.Drop: [&quot;ALL&quot;]</code>,
+<code>SeccompProfile: RuntimeDefault</code>, and a bounded writable <code>/tmp</code> <code>emptyDir</code> (<code>2Gi</code>). The operator
+intentionally omits <code>RunAsUser</code>, <code>RunAsNonRoot</code>, and <code>FSGroup</code> so stock engine verifier images
+and GPU/ROCm runner toolchains run under their image&rsquo;s default <code>USER</code> (commonly UID <code>0</code>).</li>
 <li><strong>No Docker</strong>: no container runtime is available inside the <code>Pod</code>; the runner never builds or
 runs nested containers.</li>
-<li><strong>Egress only to the model provider</strong>: the only external endpoint the runner may use is the
-model provider it is configured with (above, <em><code>FORGE_LLM_BASE_URL</code></em>); all other traffic stays
-inside the cluster.</li>
+<li><strong>Confined sandbox network (opt-in)</strong>: when the cluster administrator configures the
+<code>network-isolation-pod-cidrs</code> <code>Setting</code> (<code>worker.networkIsolationPodCIDRs</code> in Helm values),
+<code>NetworkIsolationReconciler</code> reconciles <code>gpustack-forger-sandbox-isolation</code> in every non-reserved
+namespace — permitting ingress only from the operator namespace to TCP <code>9095</code> (<code>metrics</code>), and
+egress to operator-namespace broker ports (<code>8080</code>, <code>443</code>, <code>8443</code>), external <code>0.0.0.0/0</code> excluding
+the configured pod CIDRs, and port-scoped DNS (<code>53/UDP</code>, <code>53/TCP</code>).</li>
 </ul>
 <h3 id="runner-exit-codes">Runner exit codes</h3>
 <p>The runner reports its outcome through its exit code:</p>
@@ -1456,15 +1477,22 @@ inside the cluster.</li>
 	</tbody>
 </table>
 <p>Before any non-zero exit, the runner writes a one-line reason to <code>/dev/termination-log</code>; the
-operator carries that reason into the generation status. On the operator side, exit <code>1</code> records
-the generation as <code>Skipped</code> and waits for the probe cooldown. Exit <code>2</code> or <code>3</code> records
-<code>RunnerFailed</code>, sets the <code>RunnerMisconfigured</code> condition to <code>True</code>, and pauses every sandbox
-launch until the runner fingerprint changes (<code>RunnerReconfigured</code>).</p>
+operator carries that reason into the generation status. On the operator side:</p>
+<ul>
+<li>Any non-zero exit whose termination message begins with <code>BUDGET_EXHAUSTED</code> records the generation
+as <code>Skipped</code> (<code>Reason: BudgetExhausted</code>), sets <code>Blocked=True</code> (<code>Reason: BudgetExhausted</code>), and
+pauses further sandbox creation until <em><code>spec.sandbox</code></em> changes.</li>
+<li>Exit <code>1</code> (without <code>BUDGET_EXHAUSTED</code>) records the generation as <code>Skipped</code> (<code>RunnerNoKernel</code>) and
+waits for the probe cooldown.</li>
+<li>Exit <code>2</code> or <code>3</code> records <code>RunnerFailed</code>, sets the <code>RunnerMisconfigured</code> condition to <code>True</code>, and
+pauses every sandbox launch until the runner fingerprint changes (<code>RunnerReconfigured</code>).</li>
+</ul>
 <h3 id="runner-container-isolation">Runner container isolation</h3>
-<p>Configure synthesis container overrides under <em><code>sandbox.runner</code></em> (<code>image</code>, <code>imagePullPolicy</code>,
-<code>command</code>, <code>args</code>, <code>env</code>, and <code>envFrom</code>) when <em><code>sandbox.runnerMode</code></em> is <code>External</code> in <code>Shadow</code> or
-<code>Active</code> mode (<code>ObserveOnly</code> does not require <em><code>sandbox.runner</code></em> because it never launches
-sandboxes, while <code>Mock</code> mode rejects <em><code>sandbox.runner</code></em>):</p>
+<p>Configure your external runner image and container overrides under <em><code>spec.sandbox.runner</code></em>
+(<code>image</code>, <code>imagePullPolicy</code>, <code>command</code>, <code>args</code>, <code>env</code>, and <code>envFrom</code>) when <em><code>spec.sandbox.runnerMode</code></em>
+is <code>External</code> and <em><code>spec.mode</code></em> launches sandboxes (<code>Shadow</code> or <code>Active</code>). In <code>spec.mode: ObserveOnly</code>,
+<em><code>sandbox.runner</code></em> is optional because no sandbox launches; in <code>spec.sandbox.runnerMode: Mock</code>,
+<em><code>sandbox.runner</code></em> must be omitted:</p>
 <ul>
 <li><strong>Strict container boundary</strong>: <em><code>sandbox.runner</code></em> (<code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>, and
 <code>imagePullPolicy</code>) applies strictly to <code>initContainer: forge-runner</code> and is never exposed to
@@ -1529,9 +1557,23 @@ rejected, and unresolved or unready node caches hold sandbox launch with <code>K
 never mounted on <code>forge-stage-sentinel</code>, <code>forge-verifier</code>, or <code>forge-hold</code>.</li>
 </ul>
 <h3 id="sandbox-network-egress">Sandbox network egress</h3>
-<p>Lock down <code>ForgeSandbox</code> <code>Pod</code>s (<code>app.kubernetes.io/component: forge-sandbox</code>) with a default-deny
-egress <code>NetworkPolicy</code> that permits only cluster DNS (<code>53/UDP</code>, <code>53/TCP</code>) and an explicit egress
-gateway or <code>HTTPS_PROXY</code> (or a CNI FQDN rule such as Cilium <code>toFQDNs</code>):</p>
+<p>Cross-namespace <code>ForgeSandbox</code> network isolation is opt-in through the cluster-wide
+<code>network-isolation-pod-cidrs</code> <code>Setting</code> (<code>worker.networkIsolationPodCIDRs</code> in Helm values), shared
+with <code>Instance</code> isolation. When blank (default), no policy is rendered; when set,
+<code>NetworkIsolationReconciler</code> reconciles <code>gpustack-forger-sandbox-isolation</code> in every non-reserved
+namespace:</p>
+<ul>
+<li><strong>Ingress</strong>: allows TCP port <code>9095</code> (<code>metrics</code>) only from the operator namespace (default
+<code>gpustack-system</code>) so the <code>metrics</code> subresource can scrape live sandbox progress.</li>
+<li><strong>Egress</strong>: allows in-cluster broker ports (<code>8080</code>, <code>443</code>, <code>8443</code>) to the operator namespace,
+external <code>0.0.0.0/0</code> excluding the configured CIDRs (no port cap so private LLM gateways on custom
+ports remain reachable), and port-scoped DNS (<code>53/UDP</code>, <code>53/TCP</code>). Pod CIDRs alone do not cover
+node IPs, Kubernetes service CIDRs, or cloud metadata (<code>169.254.169.254/32</code>); include any ranges
+you want blocked in <code>network-isolation-pod-cidrs</code> or layer a stricter companion policy.</li>
+</ul>
+<p>For stricter clusters, add a companion egress <code>NetworkPolicy</code> targeting
+<code>app.kubernetes.io/component: forge-sandbox</code> that restricts external egress to an explicit proxy
+or gateway (or a CNI FQDN rule such as Cilium <code>toFQDNs</code>):</p>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">networking.k8s.io/v1</span><span class="w">
@@ -1600,10 +1642,12 @@ gateway or <code>HTTPS_PROXY</code> (or a CNI FQDN rule such as Cilium <code>toF
 	</tbody>
 </table>
 <h2 id="sandbox-outputs-and-exports">Sandbox outputs and exports</h2>
-<p>Two opt-in features extend what a generation produces. The campaign state output publishes a
-second artifact beside the kernel tree. Registry export replicates published outputs to an OCI
-registry. Neither changes the kernel path: an artifact keeps its <code>nodeStore</code> source, and a failed
-export never fails a generation.</p>
+<p>A <code>ModelDeploymentForger</code> coordinates ephemeral per-run objects (<code>ConfigMap</code>, <code>ForgeSandbox</code> <code>Pod</code>)
+and durable content-addressed artifacts in <code>NodeModelStore</code> (<code>ModelKernelArtifact</code> and optional
+<code>ModelDeploymentForgerStateArtifact</code>, plus optional async OCI registry exports). Neither opt-in
+feature changes the kernel path: an artifact keeps its <code>nodeStore</code> source, and a failed export
+never fails a generation.</p>
+<p><span class="diagram-scroll"><img src="/gpustack-operator/main/docs/assets/diagrams/model-deployment-forger-resources.svg" alt="ModelDeploymentForger generated resources and consumption" decoding="async"></span></p>
 <h3 id="campaign-state-output">Campaign state output</h3>
 <p>Enable the state output per forger under <em><code>sandbox.stateOutput</code></em>:</p>
 <div class="code-block">
@@ -1884,6 +1928,29 @@ pin that digest in the reference (<code>registry/repository@sha256:...</code>).<
 <p>The image source mounts through a Kubernetes image volume, which needs Kubernetes 1.35 or later
 (apiserver and kubelet) and containerd 2.1 or later. Never re-point the original artifact: it
 keeps its <code>nodeStore</code> source.</p>
+<h3 id="usage-and-live-metrics">Usage and live metrics</h3>
+<p><code>ModelDeploymentForger</code> exposes two-layer token, cost, and wall-time billing alongside live
+sandbox scraping without expanding <code>spec</code>:</p>
+<ul>
+<li><strong>Latest-only role history (<code>maxItems=1</code>)</strong>: <code>status.roles[].generations</code> retains only the most
+recent entry (<code>generations[0]</code>). <code>generations[0].usage</code> carries per-generation budgets, token
+counts, <code>modelCalls</code>, <code>costMicrousd</code>, phase durations (<code>wallTimeMs</code>, <code>llmDurationMs</code>,
+<code>evalDurationMs</code>, <code>decisionDurationMs</code>), <code>completeness</code>, and <code>byModel[]</code>.</li>
+<li><strong>Cumulative totals and passthrough</strong>: <code>status.usage</code> idempotently accumulates token, call, cost,
+and duration totals across completed generations. When non-nil, subsequent sandboxes receive
+<code>cumulativeUsage</code> in <code>forge-request.json</code> so runners can enforce cumulative caps and exit with
+<code>BUDGET_EXHAUSTED</code> (<code>Blocked=True</code> until <em><code>spec.sandbox</code></em> changes).</li>
+<li><strong>Real-time <code>metrics</code> subresource</strong>: Query
+<code>GET /apis/worker.gpustack.ai/v1/namespaces/&lt;ns&gt;/modeldeploymentforgers/&lt;name&gt;/metrics</code> to combine
+persisted <code>status.usage</code> and latest generation status with live progress scraped from active
+<code>ForgeSandbox</code> <code>Pod</code>s on TCP port <code>9095</code>.</li>
+<li><strong>Worker Prometheus metrics</strong>: <code>gpustack_forger_probes_total</code>,
+<code>gpustack_forger_probe_duration_seconds</code>, <code>gpustack_forger_sandbox_runs_total</code>,
+<code>gpustack_forger_promotions_total</code>, <code>gpustack_forger_rollbacks_total</code>,
+<code>gpustack_forger_kernel_dispatch_hits_total</code>, <code>gpustack_forger_kernel_compile_bypasses_total</code>,
+<code>gpustack_forger_canary_slo_verdicts_total</code>, <code>gpustack_forger_llm_tokens_total</code>,
+<code>gpustack_forger_llm_cost_microusd_total</code>, and <code>gpustack_forger_wall_time_seconds_total</code>.</li>
+</ul>
 <h2 id="runtime-coexistence">Runtime coexistence</h2>
 <p><code>ModelDeploymentForger</code> and <code>ModelDeploymentScaler</code> can bind the same <code>ModelDeployment</code>
 simultaneously without conflict:</p>
@@ -1959,13 +2026,126 @@ digests for normal watermark collection.</li>
 <code>modelManager.registryExport.secretNames</code> in Helm values if configured.</li>
 </ol>
 <h2 id="troubleshooting">Troubleshooting</h2>
-<p>Inspect the forger, its generated <code>ModelKernelArtifact</code>s, and the target <code>ModelDeployment</code>:</p>
+<p>Inspect the forger, its generated <code>ModelKernelArtifact</code>s, its state artifacts, and the target
+<code>ModelDeployment</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get mdf,mkart,mdfsa
 </span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; describe mdf &lt;forger-name&gt;
 </span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get md &lt;deployment&gt; -o <span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{&#34;\n&#34;}{end}&#39;</span></span></span></code></pre></div>
 </div>
+<h3 id="observing-a-forge">Observing a forge</h3>
+<p>Confirm a forge pass started, progressed, or settled through four signals:</p>
+<ul>
+<li><strong>Role phase and generation</strong>: <code>mdf</code> <code>status.roles[].phase</code> advances through <code>Idle</code> → <code>Probing</code> →
+<code>Forging</code> → <code>Verifying</code> → <code>Publishing</code> → <code>Promoting</code> → <code>Idle</code>, while <code>activeGeneration</code>
+increments, <code>activeSandbox</code> names the live <code>ForgeSandbox</code> <code>Pod</code>, and <code>generations[0]</code> records the
+latest outcome and usage bill.</li>
+<li><strong>Lifecycle Events</strong>: <code>kubectl describe mdf &lt;name&gt;</code> records <code>ProbeCompleted</code> (or
+<code>NoEligibleBottlenecks</code>), <code>SandboxCreated</code>, <code>ForgeStatePublished</code>, <code>KernelArtifactCreated</code>,
+<code>ArtifactPublished</code>, <code>PromotionStarted</code>, and <code>GenerationPromoted</code> (or <code>GenerationRolledBack</code> /
+<code>Quarantined</code>).</li>
+<li><strong>Artifacts and target annotations</strong>: <code>mkart</code> and <code>mdfsa</code> objects appear once ingested into
+<code>NodeModelStore</code>; on the target <code>ModelDeployment</code>, <code>forger-binding</code>, <code>forger-window</code>, and
+<code>forger-decision</code> annotations show active lease ownership, probe/canary holds, and committed
+kernel decisions.</li>
+<li><strong>Live scrape</strong>: <code>GET /apis/worker.gpustack.ai/v1/namespaces/&lt;ns&gt;/modeldeploymentforgers/&lt;name&gt;/metrics</code>
+reports live sandbox progress when the runner serves <code>:9095/metrics?format=json</code>.</li>
+</ul>
+<h3 id="conditions-to-watch">Conditions to watch</h3>
+<p><code>ModelDeploymentForger</code> reports five conditions; separate transient holds (self-healing) from
+persistent holds (require a spec edit):</p>
+<table>
+	<thead>
+			<tr>
+					<th>Resource and condition</th>
+					<th>Healthy value</th>
+					<th>Transient hold</th>
+					<th>Persistent hold</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>mdf</code> <code>Bound</code></td>
+					<td><code>True</code> (<code>Bound</code>)</td>
+					<td>—</td>
+					<td><code>False</code> (<code>TargetNotFound</code>, <code>AlreadyBound</code>, <code>TargetReplaced</code>, <code>InvalidBinding</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>Active</code></td>
+					<td><code>True</code> (<code>Active</code>)</td>
+					<td><code>False</code> (<code>ShadowMode</code>, <code>ObserveOnlyMode</code>)</td>
+					<td><code>False</code> (<code>Suspended</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>Blocked</code></td>
+					<td><code>False</code> (<code>NoBlock</code>)</td>
+					<td><code>True</code> (<code>RolePaused</code>, <code>RuntimeControlUnsynced</code>, <code>RetirementInProgress</code>, <code>SandboxQuotaPending</code>, <code>KnowledgePackNotReady</code>)</td>
+					<td><code>True</code> (<code>BudgetExhausted</code>, <code>UnverifiedRunnerPromotionBlocked</code>, <code>PinnedCapacityExceeded</code>, <code>PeerSyncDisabled</code>, <code>UnsupportedKnowledgePackSource</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>Ready</code></td>
+					<td><code>True</code> (<code>Idle</code>, <code>RollbackCompleted</code>)</td>
+					<td><code>False</code> (<code>InProgress</code>)</td>
+					<td><code>False</code> (<code>Degraded</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>RunnerMisconfigured</code></td>
+					<td><code>False</code> (or absent)</td>
+					<td>—</td>
+					<td><code>True</code> (<code>RunnerMisconfigured</code> after a generation recorded <code>RunnerFailed</code> on exit <code>2</code>/<code>3</code>; edit <code>spec.sandbox.runner</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mkart</code> / <code>mdfsa</code></td>
+					<td><code>Resolved=True</code>, <code>Degraded=False</code>, <code>Pinned=True</code> (when active)</td>
+					<td><code>Resolved=False</code> (<code>Resolving</code>)</td>
+					<td><code>Resolved=False</code> (<code>SourceLost</code>, <code>DigestMismatch</code>), <code>Pinned=False</code> (<code>PinnedCapacityExceeded</code>), <code>mkart</code> <code>status.quarantined: true</code></td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="day-2-operations">Day-2 operations</h3>
+<table>
+	<thead>
+			<tr>
+					<th>Operator goal</th>
+					<th>Action</th>
+					<th>Effect and notes</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Stage rollout safety</td>
+					<td>Change <em><code>spec.mode</code></em> (<code>ObserveOnly</code> / <code>Shadow</code> / <code>Active</code>)</td>
+					<td>Switching to <code>ObserveOnly</code> aborts an active sandbox and intentionally skips state ingest.</td>
+			</tr>
+			<tr>
+					<td>Pause without deleting</td>
+					<td>Set <em><code>spec.suspend</code></em> to <code>true</code></td>
+					<td>Releases <code>forger-binding</code> on the target <code>ModelDeployment</code> while preserving published artifacts.</td>
+			</tr>
+			<tr>
+					<td>Clear <code>RunnerMisconfigured</code></td>
+					<td>Edit <em><code>spec.sandbox.runner</code></em> (<code>image</code>, <code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>)</td>
+					<td>Changes the runner fingerprint and resumes launches; editing only a referenced <code>Secret</code> or <code>ConfigMap</code> does not clear the hold.</td>
+			</tr>
+			<tr>
+					<td>Clear <code>BudgetExhausted</code></td>
+					<td>Edit <em><code>spec.sandbox</code></em> (for example raise budget env vars)</td>
+					<td>Changes the sandbox fingerprint, clears <code>Blocked=True</code> (<code>BudgetExhausted</code>), and resumes with <code>cumulativeUsage</code>.</td>
+			</tr>
+			<tr>
+					<td>Force re-forge of covered keys</td>
+					<td>Change runner fingerprint, knowledge-pack digest, or <em><code>roles[].slo</code></em></td>
+					<td>Reopens previously covered <code>LocalKernelKey</code> entries on the next pass.</td>
+			</tr>
+			<tr>
+					<td>Revert to stock kernels</td>
+					<td>Set <em><code>spec.suspend</code></em> to <code>true</code> (or delete <code>mdf</code>) and clear <em><code>roles[*].kernelArtifactRef</code></em> on <code>ModelDeployment</code></td>
+					<td>Triggers slot-by-slot recreate back to stock engine kernels.</td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="common-issues">Common issues</h3>
 <table>
 	<thead>
 			<tr>
@@ -2010,6 +2190,11 @@ digests for normal watermark collection.</li>
 					<td>No new sandbox is created</td>
 					<td><code>RunnerMisconfigured=True</code></td>
 					<td>Change <em><code>spec.sandbox.runner</code></em> (<code>image</code>, <code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>) to resume. Editing a referenced <code>Secret</code> or <code>ConfigMap</code> does not change the runner fingerprint.</td>
+			</tr>
+			<tr>
+					<td>Forging paused on budget</td>
+					<td><code>Blocked=True</code> (<code>BudgetExhausted</code>), generation <code>Skipped</code> (<code>BudgetExhausted</code>)</td>
+					<td>Update <em><code>spec.sandbox</code></em> (for example, raise budget variables in <em><code>spec.sandbox.runner.env</code></em>) to clear the hold and resume forging.</td>
 			</tr>
 			<tr>
 					<td>Pin ceiling reached</td>
@@ -2082,6 +2267,7 @@ digests for normal watermark collection.</li>
         <li><a href="#state-ingestion-and-mounts">State ingestion and mounts</a></li>
         <li><a href="#registry-export-opt-in">Registry export opt-in</a></li>
         <li><a href="#export-images-and-status">Export images and status</a></li>
+        <li><a href="#usage-and-live-metrics">Usage and live metrics</a></li>
       </ul>
     </li>
     <li><a href="#runtime-coexistence">Runtime coexistence</a></li>
@@ -2092,7 +2278,14 @@ digests for normal watermark collection.</li>
       </ul>
     </li>
     <li><a href="#upgrade-and-downgrade">Upgrade and downgrade</a></li>
-    <li><a href="#troubleshooting">Troubleshooting</a></li>
+    <li><a href="#troubleshooting">Troubleshooting</a>
+      <ul>
+        <li><a href="#observing-a-forge">Observing a forge</a></li>
+        <li><a href="#conditions-to-watch">Conditions to watch</a></li>
+        <li><a href="#day-2-operations">Day-2 operations</a></li>
+        <li><a href="#common-issues">Common issues</a></li>
+      </ul>
+    </li>
   </ul>
 </nav>
         

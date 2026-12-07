@@ -1292,8 +1292,9 @@ admission):</p>
 <p><strong>Verification:</strong> <code>PHASE</code> returns to <code>Ready</code> and unchanged ports report the same NodePort numbers.
 Deleting the <code>Instance</code> deletes both the <code>Pod</code> and the <code>Service</code>.</p>
 <h2 id="tenant-network-isolation">Tenant network isolation</h2>
-<p>Cross-namespace <code>Instance</code> isolation is opt-in. While the <code>instance-isolation-pod-cidrs</code> <code>Setting</code>
-(<code>worker.instanceIsolationPodCIDRs</code> in Helm values) is blank (default), no policy is rendered.</p>
+<p>Cross-namespace workload isolation (<code>Instance</code> and <code>ForgeSandbox</code> <code>Pod</code>s) is opt-in. While the
+<code>network-isolation-pod-cidrs</code> <code>Setting</code> (<code>worker.networkIsolationPodCIDRs</code> in Helm values) is blank
+(default), no isolation policy is rendered.</p>
 <p>Find your cluster&rsquo;s IPv4 pod CIDRs from your CNI IPAM (<code>kubectl get ippools.crd.projectcalico.org</code>
 on Calico) or node specs (<code>kubectl get nodes -o jsonpath='{.items[*].spec.podCIDRs}'</code>), then set
 the <code>Setting</code>:</p>
@@ -1302,24 +1303,32 @@ the <code>Setting</code>:</p>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: gpustack.ai/v1
 </span></span><span class="line"><span class="cl"> kind: Setting
 </span></span><span class="line"><span class="cl"> metadata:
-</span></span><span class="line"><span class="cl">   name: instance-isolation-pod-cidrs
+</span></span><span class="line"><span class="cl">   name: network-isolation-pod-cidrs
 </span></span><span class="line"><span class="cl">   namespace: gpustack-system
 </span></span><span class="line"><span class="cl"> spec:
 </span></span><span class="line"><span class="cl"><span class="gd">-  value: &#34;&#34;
 </span></span></span><span class="line"><span class="cl"><span class="gi">+  value: 10.244.0.0/16
 </span></span></span></code></pre></div>
 </div>
-<p>The worker immediately reconciles a <code>NetworkPolicy</code> named <code>gpustack-instance-isolation</code> in every
-non-reserved namespace, selecting <code>Pod</code>s labeled <code>resource.gpustack.ai/type: instances</code>:</p>
+<p>The worker immediately reconciles <code>gpustack-instance-isolation</code> (for <code>Instance</code> <code>Pod</code>s labeled
+<code>resource.gpustack.ai/type: instances</code>) and <code>gpustack-forger-sandbox-isolation</code> (for <code>ForgeSandbox</code>
+<code>Pod</code>s) in every non-reserved namespace:</p>
 <ul>
-<li><strong>Allowed traffic</strong>: Ingress and egress within the same namespace, ingress and egress to
-<code>0.0.0.0/0</code> except the configured pod CIDRs, and egress on UDP/TCP port <code>53</code> for DNS.</li>
+<li><strong>Allowed traffic (<code>gpustack-instance-isolation</code>)</strong>: Ingress and egress within the same namespace,
+ingress and egress to <code>0.0.0.0/0</code> except the configured pod CIDRs, and egress on UDP/TCP port
+<code>53</code> for DNS.</li>
+<li><strong><code>ForgeSandbox</code> isolation (<code>gpustack-forger-sandbox-isolation</code>)</strong>: Tighter ingress/egress rules
+(no same-namespace ingress or egress); see
+<a href="/gpustack-operator/main/docs/modules/model-deployment/forger/#sandbox-network-egress">Sandbox network egress</a>
+.</li>
 <li><strong>Namespace ownership</strong>: Deleting the last <code>Instance</code> in a namespace leaves the policy in place,
 and manual edits to operator-rendered policies are overwritten. Clearing the <code>Setting</code> deletes
 only operator-rendered policies and leaves hand-authored same-named policies untouched.</li>
 <li><strong>Boundaries</strong>: Enforcement requires a <code>NetworkPolicy</code>-capable CNI (such as Calico or Cilium).
-Other policies selecting the same <code>Pod</code>s can add permissions, and Kubernetes allows traffic from
-the hosting node (including NodePort requests via a node IP).</li>
+Pod CIDRs alone do not exclude node IPs, Kubernetes service CIDRs, or cloud metadata
+(<code>169.254.169.254/32</code>) unless you include them in <code>network-isolation-pod-cidrs</code> or add a
+companion <code>NetworkPolicy</code>. Other policies selecting the same <code>Pod</code>s can add permissions, and
+Kubernetes allows traffic from the hosting node (including NodePort requests via a node IP).</li>
 </ul>
 <h2 id="metrics-subresource">Metrics subresource</h2>
 <p>Query live CPU, memory, ephemeral storage, and per-grant accelerator utilization through the

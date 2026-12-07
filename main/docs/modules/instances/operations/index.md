@@ -86,8 +86,9 @@ Deleting the `Instance` deletes both the `Pod` and the `Service`.
 
 ## Tenant network isolation
 
-Cross-namespace `Instance` isolation is opt-in. While the `instance-isolation-pod-cidrs` `Setting`
-(`worker.instanceIsolationPodCIDRs` in Helm values) is blank (default), no policy is rendered.
+Cross-namespace workload isolation (`Instance` and `ForgeSandbox` `Pod`s) is opt-in. While the
+`network-isolation-pod-cidrs` `Setting` (`worker.networkIsolationPodCIDRs` in Helm values) is blank
+(default), no isolation policy is rendered.
 
 Find your cluster's IPv4 pod CIDRs from your CNI IPAM (`kubectl get ippools.crd.projectcalico.org`
 on Calico) or node specs (`kubectl get nodes -o jsonpath='{.items[*].spec.podCIDRs}'`), then set
@@ -97,24 +98,31 @@ the `Setting`:
  apiVersion: gpustack.ai/v1
  kind: Setting
  metadata:
-   name: instance-isolation-pod-cidrs
+   name: network-isolation-pod-cidrs
    namespace: gpustack-system
  spec:
 -  value: ""
 +  value: 10.244.0.0/16
 ```
 
-The worker immediately reconciles a `NetworkPolicy` named `gpustack-instance-isolation` in every
-non-reserved namespace, selecting `Pod`s labeled `resource.gpustack.ai/type: instances`:
+The worker immediately reconciles `gpustack-instance-isolation` (for `Instance` `Pod`s labeled
+`resource.gpustack.ai/type: instances`) and `gpustack-forger-sandbox-isolation` (for `ForgeSandbox`
+`Pod`s) in every non-reserved namespace:
 
-- **Allowed traffic**: Ingress and egress within the same namespace, ingress and egress to
-  `0.0.0.0/0` except the configured pod CIDRs, and egress on UDP/TCP port `53` for DNS.
+- **Allowed traffic (`gpustack-instance-isolation`)**: Ingress and egress within the same namespace,
+  ingress and egress to `0.0.0.0/0` except the configured pod CIDRs, and egress on UDP/TCP port
+  `53` for DNS.
+- **`ForgeSandbox` isolation (`gpustack-forger-sandbox-isolation`)**: Tighter ingress/egress rules
+  (no same-namespace ingress or egress); see
+  [Sandbox network egress](/gpustack-operator/main/docs/modules/model-deployment/forger/index.md#sandbox-network-egress).
 - **Namespace ownership**: Deleting the last `Instance` in a namespace leaves the policy in place,
   and manual edits to operator-rendered policies are overwritten. Clearing the `Setting` deletes
   only operator-rendered policies and leaves hand-authored same-named policies untouched.
 - **Boundaries**: Enforcement requires a `NetworkPolicy`-capable CNI (such as Calico or Cilium).
-  Other policies selecting the same `Pod`s can add permissions, and Kubernetes allows traffic from
-  the hosting node (including NodePort requests via a node IP).
+  Pod CIDRs alone do not exclude node IPs, Kubernetes service CIDRs, or cloud metadata
+  (`169.254.169.254/32`) unless you include them in `network-isolation-pod-cidrs` or add a
+  companion `NetworkPolicy`. Other policies selecting the same `Pod`s can add permissions, and
+  Kubernetes allows traffic from the hosting node (including NodePort requests via a node IP).
 
 ## Metrics subresource
 
