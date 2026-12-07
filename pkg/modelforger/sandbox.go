@@ -1104,7 +1104,11 @@ if [ "$#" -eq 0 ]; then
   last_line='sandbox.runner.command is required when stateOutput is enabled'
   printf '%%s\n' "$last_line" >&2
 elif [ "$have_awk" -eq 1 ] && command -v mkfifo >/dev/null 2>&1 && mkfifo "$fifo" 2>/dev/null; then
-  LC_ALL=C awk -v last_file="$last_file" '
+  awk_stream_flags=''
+  if LC_ALL=C awk -W interactive 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1; then
+    awk_stream_flags='-W interactive'
+  fi
+  LC_ALL=C awk $awk_stream_flags -v last_file="$last_file" '
     {
       print $0
       fflush()
