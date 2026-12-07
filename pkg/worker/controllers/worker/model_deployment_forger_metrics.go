@@ -201,8 +201,9 @@ func recordForgerArtifactFormatDispatchMetrics(stats []workercore.ModelDeploymen
 	}
 	ensureForgerMetricsRegistered()
 	for _, s := range stats {
-		if s.ArtifactFormat != "" && s.ForgedExecutions > 0 {
-			ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(s.ArtifactFormat).Add(float64(s.ForgedExecutions))
+		label := canonicalArtifactFormat(s.ArtifactFormat)
+		if label != "" && s.ForgedExecutions > 0 {
+			ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(label).Add(float64(s.ForgedExecutions))
 		}
 	}
 }

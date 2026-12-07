@@ -7850,6 +7850,7 @@ func TestValidateModelDeploymentKernelArtifactDirEnvOwned(t *testing.T) {
 		engine    string
 		mutate    func(*workercore.ModelDeployment)
 		wantField string
+		wantEnv   string
 	}{
 		{
 			name:   "rejects GPUSTACK_KERNEL_ARTIFACT_DIR on sentinel-supported vLLM role mounting ConfigMap elsewhere",
@@ -7866,6 +7867,7 @@ func TestValidateModelDeploymentKernelArtifactDirEnvOwned(t *testing.T) {
 				}
 			},
 			wantField: "spec.roles[0].env[0]",
+			wantEnv:   "GPUSTACK_KERNEL_ARTIFACT_DIR",
 		},
 		{
 			name:   "rejects GPUSTACK_KERNEL_ARTIFACT_DIR on SGLang role with runtimeControl",
@@ -7877,6 +7879,30 @@ func TestValidateModelDeploymentKernelArtifactDirEnvOwned(t *testing.T) {
 				}
 			},
 			wantField: "spec.roles[0].env[0]",
+			wantEnv:   "GPUSTACK_KERNEL_ARTIFACT_DIR",
+		},
+		{
+			name:   "rejects GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES on sentinel-supported vLLM role",
+			engine: workercore.ModelDeploymentEngineVLLM,
+			mutate: func(md *workercore.ModelDeployment) {
+				md.Spec.Roles[0].Env = []workercore.ModelDeploymentEnvVar{
+					{Name: "GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES", Value: "10737418240"},
+				}
+			},
+			wantField: "spec.roles[0].env[0]",
+			wantEnv:   "GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES",
+		},
+		{
+			name:   "rejects GPUSTACK_KERNEL_ENABLE_DEVICE_AOT on SGLang role with runtimeControl",
+			engine: workercore.ModelDeploymentEngineSGLang,
+			mutate: func(md *workercore.ModelDeployment) {
+				md.Spec.Roles[0].RuntimeControl = &workercore.ModelDeploymentRoleRuntimeControl{}
+				md.Spec.Roles[0].Env = []workercore.ModelDeploymentEnvVar{
+					{Name: "GPUSTACK_KERNEL_ENABLE_DEVICE_AOT", Value: "1"},
+				}
+			},
+			wantField: "spec.roles[0].env[0]",
+			wantEnv:   "GPUSTACK_KERNEL_ENABLE_DEVICE_AOT",
 		},
 	}
 
@@ -7888,7 +7914,7 @@ func TestValidateModelDeploymentKernelArtifactDirEnvOwned(t *testing.T) {
 			errs := validateModelDeploymentRoleRuntimeControl(md, &md.Spec.Roles[0], field.NewPath("spec", "roles").Index(0))
 			require.NotEmpty(t, errs)
 			assert.Equal(t, tc.wantField, errs[0].Field)
-			assert.Contains(t, errs[0].ErrorBody(), "GPUSTACK_KERNEL_ARTIFACT_DIR")
+			assert.Contains(t, errs[0].ErrorBody(), tc.wantEnv)
 		})
 	}
 }

@@ -3784,6 +3784,8 @@ var modelDeploymentEngineSentinelOwnedEnv = sets.New(
 	"GPUSTACK_ENGINE_SENTINEL_REQUIRE_ACK",
 	"GPUSTACK_ENGINE_SENTINEL_ENGINE",
 	"GPUSTACK_KERNEL_ARTIFACT_DIR",
+	"GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES",
+	"GPUSTACK_KERNEL_ENABLE_DEVICE_AOT",
 )
 
 // validateModelDeploymentModel rejects reserved model-level fields not yet enabled.

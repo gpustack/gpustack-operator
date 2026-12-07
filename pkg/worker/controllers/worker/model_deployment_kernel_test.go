@@ -40,7 +40,9 @@ import (
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+	"gpustack.ai/gpustack/pkg/worker/settings"
 )
 
 func newKernelTestDeployment(mutate ...func(*workercore.ModelDeployment)) *workercore.ModelDeployment {
@@ -1743,4 +1745,137 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 		)
 		assert.Contains(t, holdMsg, "not readable yet")
 	})
+}
+
+func TestModelDeploymentKernel_WorkspaceAndDeviceAotEnvWiring(t *testing.T) {
+	at := newRenderAcceleratorType()
+	baseMD := newKernelTestDeployment()
+	digest := "sha256:" + strings.Repeat("1", 64)
+	dispatch := "sha256:" + strings.Repeat("a", 64)
+
+	mka := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: baseMD.Namespace,
+			Name:      "mk-aot-1",
+			UID:       "mka-uid-aot-1",
+		},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{},
+			},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{
+				ManifestDigest:         digest,
+				DispatchManifestDigest: dispatch,
+			},
+		},
+	}
+
+	cases := []struct {
+		name               string
+		mountKernel        bool
+		takeOver           bool
+		workspaceSetting   string
+		enableDeviceAot    string
+		wantInjected       bool
+		wantWorkspaceBytes string
+		wantEnableAot      string
+	}{
+		{
+			name:         "no kernelArtifactRef omits kernel env vars",
+			mountKernel:  false,
+			wantInjected: false,
+		},
+		{
+			name:               "mounted kernelArtifact injects default workspace cap and device AOT enabled",
+			mountKernel:        true,
+			workspaceSetting:   "64Mi",
+			enableDeviceAot:    "true",
+			wantInjected:       true,
+			wantWorkspaceBytes: "67108864",
+			wantEnableAot:      "1",
+		},
+		{
+			name:               "mounted kernelArtifact honors custom workspace cap and device AOT kill-switch",
+			mountKernel:        true,
+			workspaceSetting:   "128Mi",
+			enableDeviceAot:    "false",
+			wantInjected:       true,
+			wantWorkspaceBytes: "134217728",
+			wantEnableAot:      "0",
+		},
+		{
+			name:             "take-over role omits kernel env vars even with kernel render",
+			mountKernel:      true,
+			takeOver:         true,
+			workspaceSetting: "64Mi",
+			enableDeviceAot:  "true",
+			wantInjected:     false,
+		},
+	}
+
+	var defaultHash, killSwitchHash string
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			overrides := map[string]string{}
+			if tc.workspaceSetting != "" {
+				overrides[settings.ForgerMaxKernelWorkspaceBytes.Name()] = tc.workspaceSetting
+			}
+			if tc.enableDeviceAot != "" {
+				overrides[settings.ForgerEnableDeviceAotArtifacts.Name()] = tc.enableDeviceAot
+			}
+			if len(overrides) > 0 {
+				settingtest.MergeDelegatedSettings(t, overrides)
+			}
+
+			md := baseMD.DeepCopy()
+			if tc.takeOver {
+				md.Spec.Roles[0].Command = []string{"python3", "-m", "vllm.entrypoints.openai.api_server"}
+			}
+			var render *ModelDeploymentKernelRender
+			if tc.mountKernel {
+				md.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+				render = buildModelDeploymentKernelRenderWithContext(ctx, mka, workercore.ModelDeploymentKernelDeliveryNode)
+				require.NotNil(t, render)
+			}
+
+			pod, err := renderModelDeploymentPod(ctx, ModelDeploymentRenderInput{
+				Deployment:      md,
+				Role:            &md.Spec.Roles[0],
+				AcceleratorType: at,
+				KernelArtifact:  render,
+			})
+			require.NoError(t, err)
+
+			dirVal, hasDir := envValue(pod, modelDeploymentKernelArtifactDirEnv)
+			wsVal, hasWS := envValue(pod, modelDeploymentKernelMaxWorkspaceBytesEnv)
+			aotVal, hasAOT := envValue(pod, modelDeploymentKernelEnableDeviceAotEnv)
+
+			if !tc.wantInjected {
+				assert.False(t, hasDir)
+				assert.False(t, hasWS)
+				assert.False(t, hasAOT)
+				return
+			}
+
+			require.True(t, hasDir)
+			require.True(t, hasWS)
+			require.True(t, hasAOT)
+			assert.Equal(t, ModelDeploymentKernelMountPath, dirVal)
+			assert.Equal(t, tc.wantWorkspaceBytes, wsVal)
+			assert.Equal(t, tc.wantEnableAot, aotVal)
+
+			if tc.enableDeviceAot == "true" && tc.workspaceSetting == "64Mi" {
+				defaultHash = pod.Annotations[modelDeploymentPodSpecHashAnnotation]
+			}
+			if tc.enableDeviceAot == "false" && tc.workspaceSetting == "128Mi" {
+				killSwitchHash = pod.Annotations[modelDeploymentPodSpecHashAnnotation]
+			}
+		})
+	}
+	assert.NotEmpty(t, defaultHash)
+	assert.NotEmpty(t, killSwitchHash)
+	assert.NotEqual(t, defaultHash, killSwitchHash, "changing kernel workspace or device AOT settings must roll pod-spec-hash")
 }

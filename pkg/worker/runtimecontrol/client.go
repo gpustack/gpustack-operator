@@ -206,41 +206,111 @@ type WorkerRankKernelState struct {
 	KernelDispatchStats    map[string]KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
 }
 
+// RuntimeEnvironment captures bounded serving runtime library and driver metadata reported by
+// the engine sentinel. It accepts both snake_case and camelCase JSON field names.
+type RuntimeEnvironment struct {
+	LibcVer            string `json:"libc_ver,omitempty"`
+	CUDADriverVersion  string `json:"cuda_driver_version,omitempty"`
+	CUDARuntimeVersion string `json:"cuda_runtime_version,omitempty"`
+	HIPRuntimeVersion  string `json:"hip_runtime_version,omitempty"`
+	PtxasMaxISA        string `json:"ptxas_max_isa,omitempty"`
+}
+
+// UnmarshalJSON decodes RuntimeEnvironment from either snake_case (Python sentinel) or camelCase
+// JSON fields, trimming surrounding whitespace.
+func (e *RuntimeEnvironment) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		LibcVer            string `json:"libc_ver"`
+		LibcVerCamel       string `json:"libcVer"`
+		CUDADriverVersion  string `json:"cuda_driver_version"`
+		CUDADriverCamel    string `json:"cudaDriverVersion"`
+		CUDARuntimeVersion string `json:"cuda_runtime_version"`
+		CUDARuntimeCamel   string `json:"cudaRuntimeVersion"`
+		HIPRuntimeVersion  string `json:"hip_runtime_version"`
+		HIPRuntimeCamel    string `json:"hipRuntimeVersion"`
+		PtxasMaxISA        string `json:"ptxas_max_isa"`
+		PtxasMaxISACamel   string `json:"ptxasMaxIsa"`
+	}
+	var raw wire
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	firstNonEmpty := func(a, b string) string {
+		if s := strings.TrimSpace(a); s != "" {
+			return s
+		}
+		return strings.TrimSpace(b)
+	}
+	e.LibcVer = firstNonEmpty(raw.LibcVer, raw.LibcVerCamel)
+	e.CUDADriverVersion = firstNonEmpty(raw.CUDADriverVersion, raw.CUDADriverCamel)
+	e.CUDARuntimeVersion = firstNonEmpty(raw.CUDARuntimeVersion, raw.CUDARuntimeCamel)
+	e.HIPRuntimeVersion = firstNonEmpty(raw.HIPRuntimeVersion, raw.HIPRuntimeCamel)
+	e.PtxasMaxISA = firstNonEmpty(raw.PtxasMaxISA, raw.PtxasMaxISACamel)
+	return nil
+}
+
+// KernelDispatchFormatStats records monotonic per-artifact-format kernel execution and fallback
+// counters reported by the engine sentinel.
+type KernelDispatchFormatStats struct {
+	ApplicableInvocations int64 `json:"applicable_invocations"`
+	ForgedExecutions      int64 `json:"forged_executions,omitempty"`
+	EagerHits             int64 `json:"eager_hits,omitempty"`
+	CompiledHits          int64 `json:"compiled_hits,omitempty"`
+	GraphCaptures         int64 `json:"graph_captures,omitempty"`
+	GraphBoundReplays     int64 `json:"graph_bound_replays,omitempty"`
+	CompileBypasses       int64 `json:"compile_bypasses,omitempty"`
+	ShapeMismatches       int64 `json:"shape_mismatches"`
+	RuntimeFallbacks      int64 `json:"runtime_fallbacks"`
+}
+
+// EffectiveForgedExecutions returns ForgedExecutions when explicitly reported, or the sum of
+// EagerHits, CompiledHits, and GraphBoundReplays.
+func (s KernelDispatchFormatStats) EffectiveForgedExecutions() int64 {
+	if s.ForgedExecutions > 0 {
+		return s.ForgedExecutions
+	}
+	return s.EagerHits + s.CompiledHits + s.GraphBoundReplays
+}
+
 // RankReceipt captures per-rank convergence metadata returned by /gpustack/v1/runtime_config.
 type RankReceipt struct {
-	RankID                 int                            `json:"rank_id"`
-	BootID                 string                         `json:"boot_id"`
-	MembershipEpoch        int64                          `json:"membership_epoch"`
-	AppliedDigest          string                         `json:"applied_digest"`
-	Values                 map[string]any                 `json:"values,omitempty"`
-	LoadedKernelKeys       []string                       `json:"loaded_kernel_keys,omitempty"`
-	DispatchManifestDigest string                         `json:"dispatch_manifest_digest,omitempty"`
-	KernelLoadError        string                         `json:"kernel_load_error,omitempty"`
-	WorkerBootID           string                         `json:"worker_boot_id,omitempty"`
-	KernelDispatchStats    map[string]KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
-	WorkerRanks            []WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+	RankID                 int                                  `json:"rank_id"`
+	BootID                 string                               `json:"boot_id"`
+	MembershipEpoch        int64                                `json:"membership_epoch"`
+	AppliedDigest          string                               `json:"applied_digest"`
+	Values                 map[string]any                       `json:"values,omitempty"`
+	LoadedKernelKeys       []string                             `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest string                               `json:"dispatch_manifest_digest,omitempty"`
+	KernelLoadError        string                               `json:"kernel_load_error,omitempty"`
+	WorkerBootID           string                               `json:"worker_boot_id,omitempty"`
+	KernelDispatchStats    map[string]KernelDispatchStats       `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks            []WorkerRankKernelState              `json:"worker_ranks,omitempty"`
+	RuntimeEnvironment     *RuntimeEnvironment                  `json:"runtime_environment,omitempty"`
+	KernelDispatchByFormat map[string]KernelDispatchFormatStats `json:"kernel_dispatch_by_format,omitempty"`
 }
 
 // RuntimeConfigState matches GET and POST /gpustack/v1/runtime_config responses.
 type RuntimeConfigState struct {
-	Engine                 string                         `json:"engine"`
-	BootID                 string                         `json:"boot_id"`
-	MembershipEpoch        int64                          `json:"membership_epoch"`
-	ObservedGeneration     *int64                         `json:"observed_generation"`
-	AppliedConfigDigest    string                         `json:"applied_config_digest"`
-	LastOperationID        string                         `json:"last_operation_id"`
-	Ready                  bool                           `json:"ready"`
-	Paused                 bool                           `json:"paused"`
-	SupportedFields        []string                       `json:"supported_fields"`
-	UnsupportedFields      []string                       `json:"unsupported_fields"`
-	BootDefaults           map[string]any                 `json:"boot_defaults"`
-	Ranks                  []RankReceipt                  `json:"ranks"`
-	Values                 map[string]any                 `json:"values"`
-	LoadedKernelKeys       []string                       `json:"loaded_kernel_keys,omitempty"`
-	DispatchManifestDigest string                         `json:"dispatch_manifest_digest,omitempty"`
-	KernelLoadError        string                         `json:"kernel_load_error,omitempty"`
-	KernelDispatchStats    map[string]KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
-	WorkerRanks            []WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+	Engine                 string                               `json:"engine"`
+	BootID                 string                               `json:"boot_id"`
+	MembershipEpoch        int64                                `json:"membership_epoch"`
+	ObservedGeneration     *int64                               `json:"observed_generation"`
+	AppliedConfigDigest    string                               `json:"applied_config_digest"`
+	LastOperationID        string                               `json:"last_operation_id"`
+	Ready                  bool                                 `json:"ready"`
+	Paused                 bool                                 `json:"paused"`
+	SupportedFields        []string                             `json:"supported_fields"`
+	UnsupportedFields      []string                             `json:"unsupported_fields"`
+	BootDefaults           map[string]any                       `json:"boot_defaults"`
+	Ranks                  []RankReceipt                        `json:"ranks"`
+	Values                 map[string]any                       `json:"values"`
+	LoadedKernelKeys       []string                             `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest string                               `json:"dispatch_manifest_digest,omitempty"`
+	KernelLoadError        string                               `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats    map[string]KernelDispatchStats       `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks            []WorkerRankKernelState              `json:"worker_ranks,omitempty"`
+	RuntimeEnvironment     *RuntimeEnvironment                  `json:"runtime_environment,omitempty"`
+	KernelDispatchByFormat map[string]KernelDispatchFormatStats `json:"kernel_dispatch_by_format,omitempty"`
 }
 
 // QuantilesSummary holds p50/p90/p95/p99 token length quantiles for Goodput cohort comparison.

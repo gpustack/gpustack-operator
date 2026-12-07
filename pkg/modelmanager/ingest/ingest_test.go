@@ -2238,3 +2238,293 @@ func TestIngestBoundsAndStrictDecode(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestIngestDispatchV2AndFileSecurity(t *testing.T) {
+	const (
+		cudaKey = "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f"
+		rocmKey = "vllm/0.8/amd/gfx942/rmsnorm/0aa5cf1b07cf9d6f"
+	)
+
+	makeV2Files := func(manufacturer, arch, key, binPath, sourceDSL string, extraFiles map[string]string, tamperChecksum bool) map[string]string {
+		binBody := "\x7fELF-device-aot-binary"
+		launchBody := `{"schemaVersion":"gpustack-kernel-launch/v1","symbol":"rmsnorm_kernel","argLayout":[]}`
+		solutionBody := `{"name":"rmsnorm_v2"}`
+		traceBody := `{"trace":"ok"}`
+
+		binDigest := "sha256:" + stringx.SumBySHA256(binBody)
+		launchDigest := "sha256:" + stringx.SumBySHA256(launchBody)
+		solutionDigest := "sha256:" + stringx.SumBySHA256(solutionBody)
+		traceDigest := "sha256:" + stringx.SumBySHA256(traceBody)
+		manifestBinDigest := binDigest
+		if tamperChecksum {
+			manifestBinDigest = "sha256:" + strings.Repeat("0", 64)
+		}
+
+		manifest := fmt.Sprintf(`{
+  "schemaVersion": "gpustack-forge-dispatch/v2",
+  "compatibility": {
+    "engine": "vLLM",
+    "engineVersion": "0.8.5",
+    "manufacturer": %q,
+    "architecture": %q
+  },
+  "checksums": {
+    %q: %q,
+    "kernels/rmsnorm/launch-table.json": %q,
+    "solutions/rmsnorm_v2.json": %q,
+    "traces/rmsnorm_v2.json": %q
+  },
+  "entries": [
+    {
+      "localKernelKey": %q,
+      "artifactFormat": "device_aot",
+      "deviceArtifact": {
+        "sourceDsl": %q,
+        "deviceBinaryPath": %q,
+        "deviceBinarySha256": %q,
+        "launchTablePath": "kernels/rmsnorm/launch-table.json",
+        "launchTableSha256": %q,
+        "minDriverVersion": "550.54",
+        "toolkitVersion": "12.9",
+        "maxWorkspaceBytes": 0
+      }
+    }
+  ]
+}`, manufacturer, arch, binPath, manifestBinDigest, launchDigest, solutionDigest, traceDigest,
+			key, sourceDSL, binPath, manifestBinDigest, launchDigest)
+
+		files := map[string]string{
+			"dispatch-manifest.json":            manifest,
+			binPath:                             binBody,
+			"kernels/rmsnorm/launch-table.json": launchBody,
+			"solutions/rmsnorm_v2.json":         solutionBody,
+			"traces/rmsnorm_v2.json":            traceBody,
+		}
+		for k, v := range extraFiles {
+			files[k] = v
+		}
+		return files
+	}
+
+	writeKernelTree := func(t *testing.T, kubeletDir string, files map[string]string) string {
+		t.Helper()
+		base := filepath.Join(kubeletDir, "pods", testPodUID, "volumes", "kubernetes.io~empty-dir")
+		outDir := filepath.Join(base, "forge-output")
+		verifiedDir := filepath.Join(base, "forge-verified")
+		require.NoError(t, os.MkdirAll(outDir, 0o755))
+		require.NoError(t, os.MkdirAll(verifiedDir, 0o755))
+
+		for rel, body := range files {
+			full := filepath.Join(outDir, filepath.FromSlash(rel))
+			require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			require.NoError(t, os.WriteFile(full, []byte(body), 0o644))
+		}
+		report := fmt.Sprintf(`{"schemaVersion":"gpustack-forge-verification/v1","overallStatus":"PASSED","dispatchManifestDigest":"sha256:%s","passedCount":1,"failedCount":0}`,
+			stringx.SumBySHA256(files["dispatch-manifest.json"]))
+		require.NoError(t, os.WriteFile(filepath.Join(verifiedDir, "verification-report.json"), []byte(report), 0o644))
+		return outDir
+	}
+
+	cases := []struct {
+		name      string
+		files     map[string]string
+		mutateDir func(t *testing.T, outDir string)
+		wantCode  int
+		wantKeys  []string
+	}{
+		{
+			name: "v1 python_source tree passes",
+			files: map[string]string{
+				"dispatch-manifest.json": `{"schemaVersion":"gpustack-forge-dispatch/v1","compatibility":{"engine":"vLLM","engineVersion":"0.8.5","manufacturer":"nvidia","architecture":"sm_90a"},"entries":[{"localKernelKey":"` + cudaKey + `","libraryPath":"kernels/k.py"}]}`,
+				"kernels/k.py":           "def run(x): return x\n",
+			},
+			wantCode: http.StatusOK,
+			wantKeys: []string{cudaKey},
+		},
+		{
+			name:     "v2 CUDA device_aot tree with cubin and launch-table.json passes",
+			files:    makeV2Files("nvidia", "sm_90a", cudaKey, "kernels/rmsnorm/kernel.cubin", "triton", nil, false),
+			wantCode: http.StatusOK,
+			wantKeys: []string{cudaKey},
+		},
+		{
+			name:     "v2 ROCm device_aot tree with hsaco and launch-table.json passes",
+			files:    makeV2Files("amd", "gfx942", rocmKey, "kernels/rmsnorm/kernel.hsaco", "hip_cpp", nil, false),
+			wantCode: http.StatusOK,
+			wantKeys: []string{rocmKey},
+		},
+		{
+			name: "unknown schemaVersion v3 is rejected fail-closed",
+			files: map[string]string{
+				"dispatch-manifest.json": `{"schemaVersion":"gpustack-forge-dispatch/v3","compatibility":{"engine":"vLLM","engineVersion":"0.8.5","manufacturer":"nvidia","architecture":"sm_90a"},"entries":[{"localKernelKey":"` + cudaKey + `","libraryPath":"kernels/k.py"}]}`,
+				"kernels/k.py":           "def run(x): return x\n",
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:     "v2 tree with unlisted file is rejected",
+			files:    makeV2Files("nvidia", "sm_90a", cudaKey, "kernels/rmsnorm/kernel.cubin", "triton", map[string]string{"kernels/unlisted.txt": "extra"}, false),
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:     "v2 tree with mismatched sha256 checksum is rejected",
+			files:    makeV2Files("nvidia", "sm_90a", cudaKey, "kernels/rmsnorm/kernel.cubin", "triton", nil, true),
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "v1 tree containing .so host library is rejected",
+			files: map[string]string{
+				"dispatch-manifest.json": `{"schemaVersion":"gpustack-forge-dispatch/v1","compatibility":{"engine":"vLLM","engineVersion":"0.8.5","manufacturer":"nvidia","architecture":"sm_90a"},"entries":[{"localKernelKey":"` + cudaKey + `","libraryPath":"kernels/k.py"}]}`,
+				"kernels/k.py":           "def run(x): return x\n",
+				"kernels/evil.so":        "\x7fELF",
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "v2 tree listing .so host library in checksums is rejected",
+			files: func() map[string]string {
+				soBody := "\x7fELF-host-so"
+				soDigest := "sha256:" + stringx.SumBySHA256(soBody)
+				pyBody := "def run(x): return x\n"
+				pyDigest := "sha256:" + stringx.SumBySHA256(pyBody)
+				manifest := fmt.Sprintf(`{
+  "schemaVersion": "gpustack-forge-dispatch/v2",
+  "compatibility": {"engine":"vLLM","engineVersion":"0.8.5","manufacturer":"nvidia","architecture":"sm_90a"},
+  "checksums": {"kernels/k.py": %q, "kernels/libhost.so": %q},
+  "entries": [{"localKernelKey": %q, "libraryPath": "kernels/k.py"}]
+}`, pyDigest, soDigest, cudaKey)
+				return map[string]string{
+					"dispatch-manifest.json": manifest,
+					"kernels/k.py":           pyBody,
+					"kernels/libhost.so":     soBody,
+				}
+			}(),
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:  "v2 tree containing symlink is rejected",
+			files: makeV2Files("nvidia", "sm_90a", cudaKey, "kernels/rmsnorm/kernel.cubin", "triton", nil, false),
+			mutateDir: func(t *testing.T, outDir string) {
+				require.NoError(t, os.Symlink("/etc/hosts", filepath.Join(outDir, "kernels", "link")))
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:  "file exceeding 64 MiB per-file cap is rejected",
+			files: makeV2Files("nvidia", "sm_90a", cudaKey, "kernels/rmsnorm/kernel.cubin", "triton", nil, false),
+			mutateDir: func(t *testing.T, outDir string) {
+				bigPath := filepath.Join(outDir, "kernels", "rmsnorm", "kernel.cubin")
+				f, err := os.OpenFile(bigPath, os.O_WRONLY|os.O_TRUNC, 0o644)
+				require.NoError(t, err)
+				require.NoError(t, f.Truncate(MaxKernelFileBytes+1))
+				require.NoError(t, f.Close())
+			},
+			wantCode: http.StatusUnprocessableEntity,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			env := newIngestTestEnv(t, forger, pod)
+			outDir := writeKernelTree(t, env.kubeletDir, tc.files)
+			if tc.mutateDir != nil {
+				tc.mutateDir(t, outDir)
+			}
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+			assert.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
+			if tc.wantCode == http.StatusOK {
+				var resp modelstore.IngestTreeResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				assert.Equal(t, tc.wantKeys, resp.KernelKeys)
+			}
+		})
+	}
+
+	t.Run("v2 usage-summary.json sidecar rules across pre-scan, copy, and reuse", func(t *testing.T) {
+		usageBody := `{"inputTokens":8000,"outputTokens":2000,"totalTokens":10000,"modelCalls":3,"costMicrousd":15000,"wallTimeMs":30000,"completeness":"complete"}`
+		usageDigest := "sha256:" + stringx.SumBySHA256(usageBody)
+
+		makeFilesWithUsage := func(includeInChecksums bool, checksumDigest string) map[string]string {
+			files := makeV2Files("nvidia", "sm_90a", cudaKey, "kernels/rmsnorm/kernel.cubin", "triton", map[string]string{
+				modelstore.UsageSummaryFileName: usageBody,
+			}, false)
+			if includeInChecksums {
+				var parsed map[string]any
+				require.NoError(t, json.Unmarshal([]byte(files["dispatch-manifest.json"]), &parsed))
+				cs := parsed["checksums"].(map[string]any)
+				cs[modelstore.UsageSummaryFileName] = checksumDigest
+				updated, err := json.Marshal(parsed)
+				require.NoError(t, err)
+				files["dispatch-manifest.json"] = string(updated)
+			}
+			return files
+		}
+
+		usageCases := []struct {
+			name               string
+			includeInChecksums bool
+			checksumDigest     string
+			wantCode           int
+		}{
+			{
+				name:               "unlisted usage-summary.json passes pre-scan, copy, and tryReusePublished",
+				includeInChecksums: false,
+				wantCode:           http.StatusOK,
+			},
+			{
+				name:               "listed valid usage-summary.json passes pre-scan, copy, and tryReusePublished",
+				includeInChecksums: true,
+				checksumDigest:     usageDigest,
+				wantCode:           http.StatusOK,
+			},
+			{
+				name:               "listed tampered usage-summary.json is rejected",
+				includeInChecksums: true,
+				checksumDigest:     "sha256:" + strings.Repeat("b", 64),
+				wantCode:           http.StatusUnprocessableEntity,
+			},
+		}
+
+		for _, tc := range usageCases {
+			t.Run(tc.name, func(t *testing.T) {
+				forger, pod := validForgerAndSandboxPod()
+				env := newIngestTestEnv(t, forger, pod)
+				files := makeFilesWithUsage(tc.includeInChecksums, tc.checksumDigest)
+				outDir := writeKernelTree(t, env.kubeletDir, files)
+				dispatchDigest := "sha256:" + stringx.SumBySHA256(files["dispatch-manifest.json"])
+
+				totalBytes, fileCount, scanErr := preScanForgeOutput(context.Background(), outDir, dispatchDigest, 1, MaxTotalBytes)
+				if tc.wantCode != http.StatusOK {
+					require.Error(t, scanErr)
+					rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+					assert.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
+					return
+				}
+				require.NoError(t, scanErr)
+
+				// First HTTP ingest exercises pre-scan + copyAndPublish.
+				rec1 := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+				require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+				var resp1 modelstore.IngestTreeResponse
+				require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &resp1))
+				require.NotNil(t, resp1.Usage)
+				assert.Equal(t, int64(10000), resp1.Usage.TotalTokens)
+
+				// Direct tryReusePublished call verifies idempotent reuse with usage-summary.json.
+				plan := publishPlan{
+					kind:            store.MarkerKindKernel,
+					maxTotalBytes:   MaxTotalBytes,
+					dispatchDigest:  dispatchDigest,
+					verifiedEntries: 1,
+				}
+				reusedResp, reused, reuseErr := env.server.tryReusePublished(context.Background(), outDir, plan, totalBytes, fileCount)
+				require.NoError(t, reuseErr)
+				assert.True(t, reused)
+				assert.Equal(t, resp1.ManifestDigest, reusedResp.ManifestDigest)
+				require.NotNil(t, reusedResp.Usage)
+				assert.Equal(t, int64(10000), reusedResp.Usage.TotalTokens)
+			})
+		}
+	})
+}

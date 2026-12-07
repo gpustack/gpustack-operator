@@ -3337,7 +3337,7 @@ func TestModelDeploymentForger_SandboxAndPromotingEdgeCases(t *testing.T) {
 					objs = append(objs, mka)
 				}
 				if tc.rcState != nil {
-					rkRender := buildModelDeploymentKernelRender(mka, kernelArtifactDeliveryKind(mka))
+					rkRender := buildModelDeploymentKernelRenderWithContext(t.Context(), mka, kernelArtifactDeliveryKind(mka))
 					vols, _ := rkRender.volumes(false)
 					canaryPod := &core.Pod{
 						ObjectMeta: meta.ObjectMeta{
@@ -10685,9 +10685,10 @@ func TestRuntimeEnvironmentFromRuntimeConfig(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name string
-		rc   *runtimecontrol.RuntimeConfigState
-		want *modelforger.RuntimeEnvironment
+		name    string
+		rc      *runtimecontrol.RuntimeConfigState
+		want    *modelforger.RuntimeEnvironment
+		wantErr bool
 	}{
 		{
 			name: "nil state omits runtimeEnvironment",
@@ -10749,14 +10750,62 @@ func TestRuntimeEnvironmentFromRuntimeConfig(t *testing.T) {
 					},
 				},
 			},
-			want: nil,
+			want:    nil,
+			wantErr: true,
+		},
+		{
+			name: "prefers top-level typed RuntimeEnvironment over Values fallback",
+			rc: &runtimecontrol.RuntimeConfigState{
+				RuntimeEnvironment: &runtimecontrol.RuntimeEnvironment{
+					LibcVer:            "2.39",
+					CUDADriverVersion:  "575.51",
+					CUDARuntimeVersion: "12.9",
+					PtxasMaxISA:        "sm_90a",
+				},
+				Values: map[string]any{
+					"runtime_environment": map[string]any{
+						"libc_ver":            "2.31",
+						"cuda_driver_version": "550.00",
+					},
+				},
+			},
+			want: &modelforger.RuntimeEnvironment{
+				LibcVer:            "2.39",
+				CUDADriverVersion:  "575.51",
+				CUDARuntimeVersion: "12.9",
+				PtxasMaxISA:        "sm_90a",
+			},
+		},
+		{
+			name: "reads typed RankReceipt RuntimeEnvironment before map fallback",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Ranks: []runtimecontrol.RankReceipt{
+					{
+						RankID: 0,
+						RuntimeEnvironment: &runtimecontrol.RuntimeEnvironment{
+							LibcVer:           "2.35",
+							HIPRuntimeVersion: "6.4.0",
+						},
+					},
+				},
+			},
+			want: &modelforger.RuntimeEnvironment{
+				LibcVer:           "2.35",
+				HIPRuntimeVersion: "6.4.0",
+			},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, runtimeEnvironmentFromRuntimeConfig(tc.rc))
+			got, err := runtimeEnvironmentFromRuntimeConfigWithErr(tc.rc)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
@@ -10813,12 +10862,359 @@ func TestExtractArtifactFormatDispatchTelemetry(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "prefers top-level typed KernelDispatchByFormat over Values fallback",
+			rc: &runtimecontrol.RuntimeConfigState{
+				KernelDispatchByFormat: map[string]runtimecontrol.KernelDispatchFormatStats{
+					"device_aot": {
+						ApplicableInvocations: 200,
+						ForgedExecutions:      195,
+						ShapeMismatches:       3,
+						RuntimeFallbacks:      2,
+					},
+					"python_source": {
+						ApplicableInvocations: 30,
+						EagerHits:             5,
+						CompiledHits:          10,
+						GraphBoundReplays:     12,
+						ShapeMismatches:       1,
+						RuntimeFallbacks:      0,
+					},
+				},
+				Values: map[string]any{
+					"kernel_dispatch_by_format": map[string]any{
+						"device_aot": map[string]any{
+							"applicable_invocations": float64(1),
+							"forged_executions":      float64(1),
+						},
+					},
+				},
+			},
+			want: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+				{
+					ArtifactFormat:        "device_aot",
+					ApplicableInvocations: 200,
+					ForgedExecutions:      195,
+					ShapeMismatches:       3,
+					RuntimeFallbacks:      2,
+				},
+				{
+					ArtifactFormat:        "python_source",
+					ApplicableInvocations: 30,
+					ForgedExecutions:      27,
+					ShapeMismatches:       1,
+					RuntimeFallbacks:      0,
+				},
+			},
+		},
+		{
+			name: "aggregates typed RankReceipt KernelDispatchByFormat when top-level is empty",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Ranks: []runtimecontrol.RankReceipt{
+					{
+						RankID: 0,
+						KernelDispatchByFormat: map[string]runtimecontrol.KernelDispatchFormatStats{
+							"device_aot": {
+								ApplicableInvocations: 10,
+								ForgedExecutions:      9,
+								ShapeMismatches:       1,
+							},
+						},
+					},
+					{
+						RankID: 1,
+						KernelDispatchByFormat: map[string]runtimecontrol.KernelDispatchFormatStats{
+							"device_aot": {
+								ApplicableInvocations: 20,
+								ForgedExecutions:      19,
+								RuntimeFallbacks:      1,
+							},
+						},
+					},
+				},
+			},
+			want: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+				{
+					ArtifactFormat:        "device_aot",
+					ApplicableInvocations: 30,
+					ForgedExecutions:      28,
+					ShapeMismatches:       1,
+					RuntimeFallbacks:      1,
+				},
+			},
+		},
+		{
+			name: "falls back to artifact_format_dispatch_stats when primary key has non-map entries",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Values: map[string]any{
+					"kernel_dispatch_by_format": map[string]any{
+						"bad": "not-a-map",
+					},
+					"artifact_format_dispatch_stats": map[string]any{
+						"device_aot": map[string]any{
+							"applicable_invocations": float64(12),
+							"forged_executions":      float64(11),
+						},
+					},
+				},
+			},
+			want: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+				{
+					ArtifactFormat:        "device_aot",
+					ApplicableInvocations: 12,
+					ForgedExecutions:      11,
+				},
+			},
+		},
+		{
+			name: "filters all-zero entries and collapses unknown formats into bounded canonical buckets",
+			rc: &runtimecontrol.RuntimeConfigState{
+				KernelDispatchByFormat: map[string]runtimecontrol.KernelDispatchFormatStats{
+					"zero_fmt":      {ApplicableInvocations: 0, ForgedExecutions: 0},
+					"device_aot":    {ApplicableInvocations: 120, ForgedExecutions: 110},
+					"python_source": {ApplicableInvocations: 80, ForgedExecutions: 70},
+					"fmt_a":         {ApplicableInvocations: 10, ForgedExecutions: 10},
+					"fmt_b":         {ApplicableInvocations: 50, ForgedExecutions: 50},
+					"fmt_c":         {ApplicableInvocations: 50, ForgedExecutions: 50},
+					"fmt_d":         {ApplicableInvocations: 90, ForgedExecutions: 90},
+					"fmt_e":         {ApplicableInvocations: 80, ForgedExecutions: 80},
+					"fmt_f":         {ApplicableInvocations: 70, ForgedExecutions: 70},
+					"fmt_g":         {ApplicableInvocations: 60, ForgedExecutions: 60},
+					"fmt_h":         {ApplicableInvocations: 40, ForgedExecutions: 40},
+					"fmt_i":         {ApplicableInvocations: 30, ForgedExecutions: 30},
+					"fmt_low":       {ApplicableInvocations: 5, ForgedExecutions: 5},
+				},
+			},
+			want: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+				{ArtifactFormat: "other", ApplicableInvocations: 485, ForgedExecutions: 485},
+				{ArtifactFormat: "device_aot", ApplicableInvocations: 120, ForgedExecutions: 110},
+				{ArtifactFormat: "python_source", ApplicableInvocations: 80, ForgedExecutions: 70},
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, extractArtifactFormatDispatchTelemetry(tc.rc))
+			got := extractArtifactFormatDispatchTelemetry(tc.rc)
+			assert.LessOrEqual(t, len(got), 3)
+			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestArtifactFormatDispatchDeltaNoDoubleCounting(t *testing.T) {
+	beforeDeviceAOT := testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT))
+	beforeOther := testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues("other"))
+
+	rs := &workercore.ModelDeploymentForgerRoleStatus{}
+	first := []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+		{
+			ArtifactFormat:        modelforger.ArtifactFormatDeviceAOT,
+			ApplicableInvocations: 100,
+			ForgedExecutions:      90,
+		},
+	}
+
+	// First reconcile records initial 90 executions.
+	delta1 := artifactFormatDispatchDelta(rs.KernelDispatchByFormat, first)
+	rs.KernelDispatchByFormat = first
+	recordForgerArtifactFormatDispatchMetrics(delta1)
+	assert.Equal(t, beforeDeviceAOT+90, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+
+	// Repeated reconcile with unchanged cumulative totals adds 0 delta.
+	delta2 := artifactFormatDispatchDelta(rs.KernelDispatchByFormat, first)
+	rs.KernelDispatchByFormat = first
+	recordForgerArtifactFormatDispatchMetrics(delta2)
+	assert.Empty(t, delta2)
+	assert.Equal(t, beforeDeviceAOT+90, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+
+	// Subsequent reconcile with +25 new executions adds exactly 25.
+	second := []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+		{
+			ArtifactFormat:        modelforger.ArtifactFormatDeviceAOT,
+			ApplicableInvocations: 130,
+			ForgedExecutions:      115,
+		},
+	}
+	delta3 := artifactFormatDispatchDelta(rs.KernelDispatchByFormat, second)
+	rs.KernelDispatchByFormat = second
+	recordForgerArtifactFormatDispatchMetrics(delta3)
+	assert.Equal(t, beforeDeviceAOT+115, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+
+	// Counter reset below previous value yields 0 delta (never negative).
+	reset := []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+		{
+			ArtifactFormat:        modelforger.ArtifactFormatDeviceAOT,
+			ApplicableInvocations: 10,
+			ForgedExecutions:      8,
+		},
+	}
+	delta4 := artifactFormatDispatchDelta(rs.KernelDispatchByFormat, reset)
+	assert.Empty(t, delta4)
+	recordForgerArtifactFormatDispatchMetrics(delta4)
+	assert.Equal(t, beforeDeviceAOT+115, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+
+	// Defense-in-depth: unknown format labels collapse into "other" and never double-count across arbitrary keys.
+	recordForgerArtifactFormatDispatchMetrics([]workercore.ModelDeploymentForgerArtifactFormatDispatch{
+		{ArtifactFormat: "untrusted_custom_format_a", ForgedExecutions: 12},
+		{ArtifactFormat: "untrusted_custom_format_b", ForgedExecutions: 8},
+	})
+	assert.Equal(t, beforeOther+20, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues("other")))
+	assert.Equal(t, float64(0), testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues("untrusted_custom_format_a")))
+}
+
+func TestPromotingDispatchBaselineAdvancesOnlyOnConvergence(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	node0 := newForgerTestNode("node-0")
+	mka := newNodeStoreKernelArtifact("qwen-decode-forger-decode-gen-1", "team-a", "3", "4", func(k *workercore.ModelKernelArtifact) {
+		k.Spec.Compatibility.KernelKeys = []string{key1}
+		k.Spec.Source.NodeStore.ForgerRef.Name = "qwen-decode-forger"
+	})
+	nms0 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+		Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+		Status: workercore.NodeModelStoreStatus{
+			Models: []workercore.NodeModelStoreModel{{
+				Digest: mka.Spec.Source.NodeStore.ManifestDigest,
+				State:  workercore.NodeModelStoreModelStateReady,
+			}},
+		},
+	}
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+	})
+	initialBaseline := []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+		{
+			ArtifactFormat:        modelforger.ArtifactFormatDeviceAOT,
+			ApplicableInvocations: 10,
+			ForgedExecutions:      10,
+		},
+	}
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+			TargetUID:  string(md.UID),
+			TargetName: md.Name,
+			Term:       1,
+		}
+		f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:                   "decode",
+			Phase:                  workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration:       1,
+			ActiveKernelArtifact:   mka.Name,
+			KernelDispatchByFormat: initialBaseline,
+		}}
+	})
+
+	cli := newForgerTestFakeClient(node0, nms0, mka, md, mdf)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.mu.Lock()
+	sentinel.DefaultDispatchDigest = mka.Spec.Source.NodeStore.DispatchManifestDigest
+	sentinel.DefaultLoadedKeys = []string{key1}
+	sentinel.DefaultLoadError = ""
+	sentinel.mu.Unlock()
+
+	mdRec := &ModelDeploymentReconciler{
+		Client:    cli,
+		APIReader: cli,
+		runtimeControlTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+	mdReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(md)}
+	_, err := mdRec.Reconcile(context.Background(), mdReq)
+	require.NoError(t, err)
+	var pods core.PodList
+	require.NoError(t, cli.List(context.Background(), &pods, ctrlcli.InNamespace(md.Namespace)))
+	require.Len(t, pods.Items, 1)
+	p0 := pods.Items[0].DeepCopy()
+	markServingPodReadyEligible(t, cli, p0, "node-0", sentinel.Host, sentinel.Port)
+	require.NoError(t, cli.Create(context.Background(), admit(composeReplicaGroup(md, "decode", 0, []*core.Pod{p0}))))
+	_, err = mdRec.Reconcile(context.Background(), mdReq)
+	require.NoError(t, err)
+
+	probe := &stubProbeClient{
+		// Pass 1: sentinel has dispatch counters, but has not yet loaded the target dispatch digest -> not converged.
+		runtimeConfigResp: &runtimecontrol.RuntimeConfigState{
+			DispatchManifestDigest: "sha256:" + strings.Repeat("0", 64),
+			LoadedKernelKeys:       []string{key1},
+			KernelDispatchByFormat: map[string]runtimecontrol.KernelDispatchFormatStats{
+				modelforger.ArtifactFormatDeviceAOT: {
+					ApplicableInvocations: 60,
+					ForgedExecutions:      55,
+				},
+			},
+		},
+	}
+	r := &ModelDeploymentForgerReconciler{
+		Client:      cli,
+		APIReader:   cli,
+		Recorder:    ctrlrecord.NewFakeRecorder(32),
+		Now:         func() time.Time { return now },
+		ProbeClient: probe,
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+	mdfReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	beforeCounter := testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT))
+
+	// Pass 1 (non-converged): must NOT advance KernelDispatchByFormat or Prometheus counter.
+	_, err = r.Reconcile(context.Background(), mdfReq)
+	require.NoError(t, err)
+	var gotPass1 workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &gotPass1))
+	rsPass1 := findForgerRoleStatus(&gotPass1, "decode")
+	require.NotNil(t, rsPass1)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhasePromoting, rsPass1.Phase)
+	assert.Equal(t, initialBaseline, rsPass1.KernelDispatchByFormat)
+	assert.Equal(t, beforeCounter, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+
+	// Pass 2 (converged): updates KernelDispatchByFormat to 95 and records full delta (+85 from baseline 10).
+	probe.runtimeConfigResp = &runtimecontrol.RuntimeConfigState{
+		DispatchManifestDigest: mka.Spec.Source.NodeStore.DispatchManifestDigest,
+		LoadedKernelKeys:       []string{key1},
+		KernelDispatchByFormat: map[string]runtimecontrol.KernelDispatchFormatStats{
+			modelforger.ArtifactFormatDeviceAOT: {
+				ApplicableInvocations: 100,
+				ForgedExecutions:      95,
+			},
+		},
+	}
+	_, err = r.Reconcile(context.Background(), mdfReq)
+	require.NoError(t, err)
+	var gotPass2 workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &gotPass2))
+	rsPass2 := findForgerRoleStatus(&gotPass2, "decode")
+	require.NotNil(t, rsPass2)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rsPass2.Phase)
+	assert.Equal(t, []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+		{
+			ArtifactFormat:        modelforger.ArtifactFormatDeviceAOT,
+			ApplicableInvocations: 100,
+			ForgedExecutions:      95,
+		},
+	}, rsPass2.KernelDispatchByFormat)
+	assert.Equal(t, beforeCounter+85, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+
+	// Pass 3 (converged after counter reset / empty dispatch stats): clears stale baseline.
+	gotPass2.Status.Roles[0].Phase = workercore.ModelDeploymentForgerRolePhasePromoting
+	require.NoError(t, cli.Status().Update(context.Background(), &gotPass2))
+	probe.runtimeConfigResp = &runtimecontrol.RuntimeConfigState{
+		DispatchManifestDigest: mka.Spec.Source.NodeStore.DispatchManifestDigest,
+		LoadedKernelKeys:       []string{key1},
+	}
+	_, err = r.Reconcile(context.Background(), mdfReq)
+	require.NoError(t, err)
+	var gotPass3 workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &gotPass3))
+	rsPass3 := findForgerRoleStatus(&gotPass3, "decode")
+	require.NotNil(t, rsPass3)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rsPass3.Phase)
+	assert.Empty(t, rsPass3.KernelDispatchByFormat)
+	assert.Equal(t, beforeCounter+85, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
 }

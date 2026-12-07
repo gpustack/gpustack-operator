@@ -2951,15 +2951,14 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 	if checkErr != nil {
 		return ctrl.Result{}, checkErr
 	}
-	if len(dispatchByFormat) > 0 {
-		rs.KernelDispatchByFormat = dispatchByFormat
-	}
 	if loadErrReason != "" {
 		return r.rollbackPromotion(ctx, before, mdf, md, roleSpec.Name, rs, mka, loadErrReason, loadErrMsg, now)
 	}
 
 	if converged {
-		recordForgerArtifactFormatDispatchMetrics(dispatchByFormat)
+		dispatchDelta := artifactFormatDispatchDelta(rs.KernelDispatchByFormat, dispatchByFormat)
+		rs.KernelDispatchByFormat = dispatchByFormat
+		recordForgerArtifactFormatDispatchMetrics(dispatchDelta)
 		manifestDigest := ""
 		if mka.Status.Resolved != nil {
 			manifestDigest = mka.Status.Resolved.ManifestDigest
@@ -3065,7 +3064,7 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 	mdRole *workercore.ModelDeploymentRole,
 	mka *workercore.ModelKernelArtifact,
 ) (converged bool, fatalReason, fatalMessage string, dispatchByFormat []workercore.ModelDeploymentForgerArtifactFormatDispatch, err error) {
-	rkRender := buildModelDeploymentKernelRender(mka, kernelArtifactDeliveryKind(mka))
+	rkRender := buildModelDeploymentKernelRenderWithContext(ctx, mka, kernelArtifactDeliveryKind(mka))
 	if rkRender == nil {
 		return false, "", "", nil, nil
 	}
@@ -3227,24 +3226,58 @@ func (r *ModelDeploymentForgerReconciler) readRoleRuntimeEnvironmentForLaunch(
 	mdRole *workercore.ModelDeploymentRole,
 	roleName string,
 ) *modelforger.RuntimeEnvironment {
+	logger := ctrl.LoggerFrom(ctx)
 	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleName)
-	if err != nil || leaderPod == nil {
+	if err != nil {
+		logger.V(1).Info("failed to select leader pod for runtime environment probe", "role", roleName, "err", err)
+		return nil
+	}
+	if leaderPod == nil {
 		return nil
 	}
 	target, err := r.resolveSentinelTarget(ctx, md, mdRole, leaderPod)
 	if err != nil {
+		logger.V(1).Info("failed to resolve sentinel target for runtime environment probe", "role", roleName, "pod", leaderPod.Name, "err", err)
 		return nil
 	}
 	rcState, err := r.probeClient().GetRuntimeConfig(ctx, target)
-	if err != nil || rcState == nil {
+	if err != nil {
+		logger.V(1).Info("runtime environment probe failed", "role", roleName, "pod", leaderPod.Name, "err", err)
 		return nil
 	}
-	return runtimeEnvironmentFromRuntimeConfig(rcState)
+	if rcState == nil {
+		return nil
+	}
+	env, valErr := runtimeEnvironmentFromRuntimeConfigWithErr(rcState)
+	if valErr != nil {
+		logger.V(1).Info("ignoring invalid runtime environment from sentinel probe", "role", roleName, "pod", leaderPod.Name, "err", valErr)
+	}
+	return env
 }
 
-func runtimeEnvironmentFromRuntimeConfig(rc *runtimecontrol.RuntimeConfigState) *modelforger.RuntimeEnvironment {
+func runtimeEnvironmentFromRuntimeConfigWithErr(
+	rc *runtimecontrol.RuntimeConfigState,
+) (*modelforger.RuntimeEnvironment, error) {
 	if rc == nil {
-		return nil
+		return nil, nil
+	}
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if env, err := convertTypedRuntimeEnvironment(rc.RuntimeEnvironment); env != nil {
+		return env, nil
+	} else {
+		recordErr(err)
+	}
+	for i := range rc.Ranks {
+		if env, err := convertTypedRuntimeEnvironment(rc.Ranks[i].RuntimeEnvironment); env != nil {
+			return env, nil
+		} else {
+			recordErr(err)
+		}
 	}
 	candidates := []map[string]any{
 		rc.Values,
@@ -3264,18 +3297,46 @@ func runtimeEnvironmentFromRuntimeConfig(rc *runtimecontrol.RuntimeConfigState) 
 			}
 			m, ok := raw.(map[string]any)
 			if !ok {
+				recordErr(fmt.Errorf("%s has non-map value of type %T", key, raw))
 				continue
 			}
-			env := parseRuntimeEnvironmentMap(m)
+			env, err := parseRuntimeEnvironmentMap(m)
 			if env != nil {
-				return env
+				return env, nil
 			}
+			recordErr(err)
 		}
 	}
-	return nil
+	return nil, firstErr
 }
 
-func parseRuntimeEnvironmentMap(m map[string]any) *modelforger.RuntimeEnvironment {
+func convertTypedRuntimeEnvironment(
+	in *runtimecontrol.RuntimeEnvironment,
+) (*modelforger.RuntimeEnvironment, error) {
+	if in == nil {
+		return nil, nil
+	}
+	env := &modelforger.RuntimeEnvironment{
+		LibcVer:            strings.TrimSpace(in.LibcVer),
+		CUDADriverVersion:  strings.TrimSpace(in.CUDADriverVersion),
+		CUDARuntimeVersion: strings.TrimSpace(in.CUDARuntimeVersion),
+		HIPRuntimeVersion:  strings.TrimSpace(in.HIPRuntimeVersion),
+		PtxasMaxISA:        strings.TrimSpace(in.PtxasMaxISA),
+	}
+	if env.LibcVer == "" &&
+		env.CUDADriverVersion == "" &&
+		env.CUDARuntimeVersion == "" &&
+		env.HIPRuntimeVersion == "" &&
+		env.PtxasMaxISA == "" {
+		return nil, nil
+	}
+	if err := modelforger.ValidateRuntimeEnvironment(env); err != nil {
+		return nil, err
+	}
+	return env, nil
+}
+
+func parseRuntimeEnvironmentMap(m map[string]any) (*modelforger.RuntimeEnvironment, error) {
 	readField := func(keys ...string) string {
 		for _, k := range keys {
 			v, ok := m[k]
@@ -3302,12 +3363,27 @@ func parseRuntimeEnvironmentMap(m map[string]any) *modelforger.RuntimeEnvironmen
 		env.CUDARuntimeVersion == "" &&
 		env.HIPRuntimeVersion == "" &&
 		env.PtxasMaxISA == "" {
-		return nil
+		return nil, nil
 	}
-	if modelforger.ValidateRuntimeEnvironment(env) != nil {
-		return nil
+	if err := modelforger.ValidateRuntimeEnvironment(env); err != nil {
+		return nil, err
 	}
-	return env
+	return env, nil
+}
+
+// canonicalArtifactFormat normalizes a dispatch artifact format into the bounded
+// canonical label set ("python_source", "device_aot", "other").
+func canonicalArtifactFormat(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "":
+		return ""
+	case modelforger.ArtifactFormatPythonSource:
+		return modelforger.ArtifactFormatPythonSource
+	case modelforger.ArtifactFormatDeviceAOT:
+		return modelforger.ArtifactFormatDeviceAOT
+	default:
+		return "other"
+	}
 }
 
 func extractArtifactFormatDispatchTelemetry(
@@ -3317,6 +3393,38 @@ func extractArtifactFormatDispatchTelemetry(
 		return nil
 	}
 	accum := map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch{}
+	ingestTyped := func(byFmt map[string]runtimecontrol.KernelDispatchFormatStats) {
+		for fmtName, st := range byFmt {
+			fmtKey := canonicalArtifactFormat(fmtName)
+			if fmtKey == "" {
+				continue
+			}
+			cur := accum[fmtKey]
+			cur.ArtifactFormat = fmtKey
+			if st.ApplicableInvocations > 0 {
+				cur.ApplicableInvocations = modelstore.SaturatingAddInt64(cur.ApplicableInvocations, st.ApplicableInvocations)
+			}
+			if forged := st.EffectiveForgedExecutions(); forged > 0 {
+				cur.ForgedExecutions = modelstore.SaturatingAddInt64(cur.ForgedExecutions, forged)
+			}
+			if st.ShapeMismatches > 0 {
+				cur.ShapeMismatches = modelstore.SaturatingAddInt64(cur.ShapeMismatches, st.ShapeMismatches)
+			}
+			if st.RuntimeFallbacks > 0 {
+				cur.RuntimeFallbacks = modelstore.SaturatingAddInt64(cur.RuntimeFallbacks, st.RuntimeFallbacks)
+			}
+			accum[fmtKey] = cur
+		}
+	}
+	ingestTyped(rc.KernelDispatchByFormat)
+	if len(accum) == 0 {
+		for i := range rc.Ranks {
+			ingestTyped(rc.Ranks[i].KernelDispatchByFormat)
+		}
+	}
+	if len(accum) > 0 {
+		return sortedArtifactFormatDispatchList(accum)
+	}
 	ingestContainer := func(container map[string]any) {
 		if container == nil {
 			return
@@ -3330,17 +3438,19 @@ func extractArtifactFormatDispatchTelemetry(
 			if !ok {
 				continue
 			}
+			parsedAny := false
 			for fmtName, fmtVal := range byFmt {
-				trimmedFmt := strings.TrimSpace(fmtName)
-				if trimmedFmt == "" || len(trimmedFmt) > 64 {
+				fmtKey := canonicalArtifactFormat(fmtName)
+				if fmtKey == "" {
 					continue
 				}
 				entryMap, ok := fmtVal.(map[string]any)
 				if !ok {
 					continue
 				}
-				cur := accum[trimmedFmt]
-				cur.ArtifactFormat = trimmedFmt
+				parsedAny = true
+				cur := accum[fmtKey]
+				cur.ArtifactFormat = fmtKey
 				cur.ApplicableInvocations = modelstore.SaturatingAddInt64(
 					cur.ApplicableInvocations, jsonInt64Field(entryMap, "applicable_invocations", "applicableInvocations"),
 				)
@@ -3361,9 +3471,11 @@ func extractArtifactFormatDispatchTelemetry(
 				cur.RuntimeFallbacks = modelstore.SaturatingAddInt64(
 					cur.RuntimeFallbacks, jsonInt64Field(entryMap, "runtime_fallbacks", "runtimeFallbacks"),
 				)
-				accum[trimmedFmt] = cur
+				accum[fmtKey] = cur
 			}
-			return
+			if parsedAny {
+				return
+			}
 		}
 	}
 	ingestContainer(rc.Values)
@@ -3403,6 +3515,38 @@ func jsonInt64Field(m map[string]any, keys ...string) int64 {
 	return 0
 }
 
+func artifactFormatDispatchDelta(
+	prev, cur []workercore.ModelDeploymentForgerArtifactFormatDispatch,
+) []workercore.ModelDeploymentForgerArtifactFormatDispatch {
+	if len(cur) == 0 {
+		return nil
+	}
+	prevByFmt := make(map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch, len(prev))
+	for _, p := range prev {
+		if p.ArtifactFormat != "" {
+			prevByFmt[p.ArtifactFormat] = p
+		}
+	}
+	deltas := make([]workercore.ModelDeploymentForgerArtifactFormatDispatch, 0, len(cur))
+	for _, c := range cur {
+		if c.ArtifactFormat == "" {
+			continue
+		}
+		p := prevByFmt[c.ArtifactFormat]
+		d := workercore.ModelDeploymentForgerArtifactFormatDispatch{
+			ArtifactFormat:        c.ArtifactFormat,
+			ApplicableInvocations: max(int64(0), c.ApplicableInvocations-p.ApplicableInvocations),
+			ForgedExecutions:      max(int64(0), c.ForgedExecutions-p.ForgedExecutions),
+			ShapeMismatches:       max(int64(0), c.ShapeMismatches-p.ShapeMismatches),
+			RuntimeFallbacks:      max(int64(0), c.RuntimeFallbacks-p.RuntimeFallbacks),
+		}
+		if d.ApplicableInvocations > 0 || d.ForgedExecutions > 0 || d.ShapeMismatches > 0 || d.RuntimeFallbacks > 0 {
+			deltas = append(deltas, d)
+		}
+	}
+	return deltas
+}
+
 func sortedArtifactFormatDispatchList(
 	byFmt map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch,
 ) []workercore.ModelDeploymentForgerArtifactFormatDispatch {
@@ -3411,11 +3555,26 @@ func sortedArtifactFormatDispatchList(
 	}
 	out := make([]workercore.ModelDeploymentForgerArtifactFormatDispatch, 0, len(byFmt))
 	for _, item := range byFmt {
+		if item.ApplicableInvocations == 0 &&
+			item.ForgedExecutions == 0 &&
+			item.ShapeMismatches == 0 &&
+			item.RuntimeFallbacks == 0 {
+			continue
+		}
 		out = append(out, item)
 	}
+	if len(out) == 0 {
+		return nil
+	}
 	slices.SortFunc(out, func(a, b workercore.ModelDeploymentForgerArtifactFormatDispatch) int {
+		if c := cmp.Compare(b.ForgedExecutions, a.ForgedExecutions); c != 0 {
+			return c
+		}
 		return strings.Compare(a.ArtifactFormat, b.ArtifactFormat)
 	})
+	// Canonical artifact formats are bounded to at most 3 entries ("python_source",
+	// "device_aot", "other"), preventing eviction or re-entry double-counting; keep a
+	// defensive cap here.
 	if len(out) > 8 {
 		out = out[:8]
 	}
