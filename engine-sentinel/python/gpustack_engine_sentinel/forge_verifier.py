@@ -1222,8 +1222,14 @@ def _read_device_binary_bytes(
     return binary_path.read_bytes(), loc, []
 
 
-def _extract_cuda_sm_from_e_flags(e_flags: int, abi_version: int) -> int:
-    if abi_version >= 7 or ((e_flags & 0xFF00) != 0 and (e_flags & 0xFF) < 0x20):
+def _extract_cuda_sm_from_e_flags(
+    e_flags: int, abi_version: int, osabi: int = 0
+) -> int:
+    if (
+        osabi == 65
+        or abi_version >= 8
+        or ((e_flags & 0xFF00) != 0 and (e_flags & 0xFF) < 0x20)
+    ):
         return (e_flags >> 8) & 0xFF
     return e_flags & 0xFF
 
@@ -1384,7 +1390,7 @@ def audit_cuda_cubin_binary(
             )
         else:
             actual_sm_num = _extract_cuda_sm_from_e_flags(
-                header.e_flags, header.ei_abiversion
+                header.e_flags, header.ei_abiversion, header.ei_osabi
             )
             if not arch_compatible("nvidia", f"sm_{actual_sm_num}", target_arch):
                 findings.append(

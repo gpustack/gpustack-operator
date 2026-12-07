@@ -515,39 +515,73 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                 )
         adapter_sig = inspect.Signature(sig_params)
 
-        def _device_aot_dispatch(*args: Any, **kwargs: Any) -> Any:
-            bound = adapter_sig.bind(*args, **kwargs)
-            bound.apply_defaults()
-            in_tensors = [bound.arguments[name] for name in in_names]
-            scalar_vals: dict[str, int | float] = {}
-            for sc in abi.scalars:
-                raw_v = bound.arguments[sc.name]
-                if sc.kind in ("f32", "f64"):
-                    scalar_vals[sc.name] = float(raw_v)
-                else:
-                    scalar_vals[sc.name] = int(raw_v)
+        n_inputs = len(in_names)
+        n_scalars = len(abi.scalars)
+        scalar_specs = tuple(
+            (sc.name, sc.kind in ("f32", "f64"), 1e-6 if sc.name == "eps" else 0)
+            for sc in abi.scalars
+        )
+        has_simple_outputs = all(
+            ob.alias_of is None and ob.role != "optional_tensor" for ob in abi.outputs
+        )
 
-            primary = next((t for t in in_tensors if t is not None), None)
-            out_tensors: list[Any] = []
-            for ob in abi.outputs:
-                if ob.alias_of is not None:
-                    out_tensors.append(in_tensors[ob.alias_of])
-                elif (
-                    ob.name in bound.arguments and bound.arguments[ob.name] is not None
-                ):
-                    out_tensors.append(bound.arguments[ob.name])
-                elif ob.role == "optional_tensor":
-                    out_tensors.append(None)
-                else:
-                    out_tensors.append(
-                        _allocate_device_aot_output(
-                            op_family,
-                            primary,
-                            ob.dtype,
-                            scalars=scalar_vals,
-                            torch_mod=torch_module,
-                        )
+        def _device_aot_dispatch(*args: Any, **kwargs: Any) -> Any:
+            if (
+                not kwargs
+                and n_inputs <= len(args) <= n_inputs + n_scalars
+                and has_simple_outputs
+            ):
+                in_tensors = list(args[:n_inputs])
+                scalar_vals: dict[str, int | float] = {}
+                for idx, (sname, is_float, default_v) in enumerate(scalar_specs):
+                    raw_v = (
+                        args[n_inputs + idx]
+                        if (n_inputs + idx) < len(args)
+                        else default_v
                     )
+                    scalar_vals[sname] = float(raw_v) if is_float else int(raw_v)
+                primary = next((t for t in in_tensors if t is not None), None)
+                out_tensors = [
+                    _allocate_device_aot_output(
+                        op_family,
+                        primary,
+                        ob.dtype,
+                        scalars=scalar_vals,
+                        torch_mod=torch_module,
+                    )
+                    for ob in abi.outputs
+                ]
+            else:
+                bound = adapter_sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                in_tensors = [bound.arguments[name] for name in in_names]
+                scalar_vals = {}
+                for sname, is_float, _ in scalar_specs:
+                    raw_v = bound.arguments[sname]
+                    scalar_vals[sname] = float(raw_v) if is_float else int(raw_v)
+
+                primary = next((t for t in in_tensors if t is not None), None)
+                out_tensors = []
+                for ob in abi.outputs:
+                    if ob.alias_of is not None:
+                        out_tensors.append(in_tensors[ob.alias_of])
+                    elif (
+                        ob.name in bound.arguments
+                        and bound.arguments[ob.name] is not None
+                    ):
+                        out_tensors.append(bound.arguments[ob.name])
+                    elif ob.role == "optional_tensor":
+                        out_tensors.append(None)
+                    else:
+                        out_tensors.append(
+                            _allocate_device_aot_output(
+                                op_family,
+                                primary,
+                                ob.dtype,
+                                scalars=scalar_vals,
+                                torch_mod=torch_module,
+                            )
+                        )
 
             dev_id = 0
             if primary is not None:

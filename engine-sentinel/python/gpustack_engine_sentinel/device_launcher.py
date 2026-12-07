@@ -11,7 +11,9 @@ artifacts, never uses ``memfd_create``, never calls ``cudaGetLastError()`` /
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
+import functools
 import itertools
 import json
 import os
@@ -413,10 +415,25 @@ def _eval_ast_node(node: ast.AST, variables: Mapping[str, int], expr: str) -> in
     return max(args)
 
 
-def eval_bounded_int_expr(expr: str, variables: Mapping[str, int]) -> int:
-    """Safely evaluate a bounded integer arithmetic AST expression without ``eval()``."""
+@functools.lru_cache(maxsize=512)
+def _compile_validated_ast(expr: str) -> ast.Expression:
     tree = _parse_bounded_ast(expr)
     _validate_ast_node(tree, expr)
+    return tree
+
+
+def eval_bounded_int_expr(expr: str, variables: Mapping[str, int]) -> int:
+    """Safely evaluate a bounded integer arithmetic AST expression without ``eval()``."""
+    if expr in variables:
+        val = variables[expr]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise LaunchTableError(
+                "LAUNCH_EXPR_VAR_TYPE", f"Variable {expr!r} must be int"
+            )
+        return _check_int64(val, expr)
+    if expr.isascii() and expr.isdigit() and len(expr) <= 19:
+        return _check_int64(int(expr), expr)
+    tree = _compile_validated_ast(expr)
     return _eval_ast_node(tree, variables, expr)
 
 
@@ -1560,10 +1577,23 @@ def reset_device_workspaces() -> None:
 # ---------------------------------------------------------------------------
 
 
+_DTYPE_OBJ_CACHE: dict[Any, str] = {}
+
+
 def canonical_dlpack_dtype(raw_dtype: Any) -> str:
     """Normalize a PyTorch/string dtype into a ``gpustack-kernel-launch/v1`` DLPack code."""
+    try:
+        cached = _DTYPE_OBJ_CACHE.get(raw_dtype)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
     text = str(raw_dtype).strip().lower().removeprefix("torch.").removeprefix("c10::")
-    return _DLPACK_DTYPE_ALIASES.get(text, text)
+    out = _DLPACK_DTYPE_ALIASES.get(text, text)
+    if len(_DTYPE_OBJ_CACHE) < 128:
+        with contextlib.suppress(TypeError):
+            _DTYPE_OBJ_CACHE[raw_dtype] = out
+    return out
 
 
 def is_strictly_contiguous(shape: Sequence[int], strides: Sequence[int]) -> bool:
@@ -2091,13 +2121,15 @@ class _TensorRange:
 
 
 def _tensor_shape(tensor: Any) -> tuple[int, ...]:
-    return tuple(int(d) for d in tensor.shape)
+    s = tensor.shape
+    return s if type(s) is tuple else tuple(s)
 
 
 def _tensor_strides(tensor: Any, shape: tuple[int, ...]) -> tuple[int, ...]:
     stride_fn = getattr(tensor, "stride", None)
     if callable(stride_fn):
-        return tuple(int(s) for s in stride_fn())
+        st_raw = stride_fn()
+        return st_raw if type(st_raw) is tuple else tuple(st_raw)
     st = [1] * len(shape)
     acc = 1
     for i in range(len(shape) - 1, -1, -1):
@@ -2122,26 +2154,59 @@ def _tensor_byte_range(
     """Compute tensor storage address range with ``int64`` overflow validation."""
     if elem_bytes <= 0:
         raise OverflowError("Non-positive element byte size")
-    numel = 1
-    for dim in shape:
-        if dim < 0 or dim > INT64_MAX:
-            raise OverflowError(f"Dimension {dim} outside int64 bounds")
-        numel *= dim
+    ndim = len(shape)
+    if ndim == 2:
+        d0, d1 = shape
+        s0, s1 = strides
+        if d0 < 0 or d1 < 0 or d0 > INT64_MAX or d1 > INT64_MAX:
+            raise OverflowError(f"Dimension outside int64 bounds: {shape}")
+        numel = d0 * d1
         if numel > INT64_MAX:
             raise OverflowError(f"Tensor numel overflowed int64 bounds: {numel}")
-    if numel == 0:
-        return None
-
-    max_elem_offset = 0
-    for dim, stride in zip(shape, strides, strict=True):
-        if stride < 0 or stride > INT64_MAX:
-            raise OverflowError(f"Stride {stride} outside int64 bounds")
-        term = (dim - 1) * stride
-        max_elem_offset += term
+        if numel == 0:
+            return None
+        if s0 < 0 or s1 < 0 or s0 > INT64_MAX or s1 > INT64_MAX:
+            raise OverflowError(f"Stride outside int64 bounds: {strides}")
+        max_elem_offset = (d0 - 1) * s0 + (d1 - 1) * s1
         if max_elem_offset > INT64_MAX:
             raise OverflowError(
                 f"Element extent overflowed int64 bounds: {max_elem_offset}"
             )
+    elif ndim == 1:
+        d0 = shape[0]
+        s0 = strides[0]
+        if d0 < 0 or d0 > INT64_MAX:
+            raise OverflowError(f"Dimension {d0} outside int64 bounds")
+        if d0 == 0:
+            return None
+        if s0 < 0 or s0 > INT64_MAX:
+            raise OverflowError(f"Stride {s0} outside int64 bounds")
+        max_elem_offset = (d0 - 1) * s0
+        if max_elem_offset > INT64_MAX:
+            raise OverflowError(
+                f"Element extent overflowed int64 bounds: {max_elem_offset}"
+            )
+    else:
+        numel = 1
+        for dim in shape:
+            if dim < 0 or dim > INT64_MAX:
+                raise OverflowError(f"Dimension {dim} outside int64 bounds")
+            numel *= dim
+            if numel > INT64_MAX:
+                raise OverflowError(f"Tensor numel overflowed int64 bounds: {numel}")
+        if numel == 0:
+            return None
+
+        max_elem_offset = 0
+        for dim, stride in zip(shape, strides, strict=True):
+            if stride < 0 or stride > INT64_MAX:
+                raise OverflowError(f"Stride {stride} outside int64 bounds")
+            term = (dim - 1) * stride
+            max_elem_offset += term
+            if max_elem_offset > INT64_MAX:
+                raise OverflowError(
+                    f"Element extent overflowed int64 bounds: {max_elem_offset}"
+                )
 
     span_bytes = (max_elem_offset + 1) * elem_bytes
     if span_bytes > INT64_MAX:

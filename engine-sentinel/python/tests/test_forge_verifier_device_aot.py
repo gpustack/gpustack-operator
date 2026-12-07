@@ -2133,3 +2133,46 @@ def test_config_resolvers_tree_hygiene_rocm_and_seccomp_error_branches(
             input_dir=in_d, output_dir=out_d, report_path=rep_d, executor=_pass_executor
         )
         assert res_d.overall_status == "FAILED", field_name
+
+
+def test_cuda_elf_v1_and_v2_eflags_decode_parity() -> None:
+    """Verify both ABI v7 (osabi=51, e_flags=0x00590559) and ABI v8 (osabi=65, 0x06005904) decode sm_89."""
+    cubin_v1 = _make_elf64(
+        e_type=ET_EXEC,
+        e_machine=EM_CUDA,
+        e_flags=0x00590559,
+        ei_osabi=51,
+        ei_abiversion=7,
+    )
+    assert (
+        audit_cuda_cubin_binary(
+            binary_bytes=cubin_v1, expected_arch="sm_89", invoke_tool=False
+        )
+        == []
+    )
+    assert any(
+        f.code == "VERIFIER_ARCH_MISMATCH"
+        for f in audit_cuda_cubin_binary(
+            binary_bytes=cubin_v1, expected_arch="sm_90a", invoke_tool=False
+        )
+    )
+
+    cubin_v2 = _make_elf64(
+        e_type=ET_EXEC,
+        e_machine=EM_CUDA,
+        e_flags=0x06005904,
+        ei_osabi=65,
+        ei_abiversion=8,
+    )
+    assert (
+        audit_cuda_cubin_binary(
+            binary_bytes=cubin_v2, expected_arch="sm_89", invoke_tool=False
+        )
+        == []
+    )
+    assert any(
+        f.code == "VERIFIER_ARCH_MISMATCH"
+        for f in audit_cuda_cubin_binary(
+            binary_bytes=cubin_v2, expected_arch="sm_80", invoke_tool=False
+        )
+    )
