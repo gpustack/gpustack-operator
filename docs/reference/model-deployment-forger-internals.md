@@ -64,7 +64,7 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 
 | File | Schema / format | Contents |
 |---|---|---|
-| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`). |
+| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `topology`, `slo`, `trafficSnapshot`, `previousStateAttestation`, `cumulativeUsage` (copied from `status.usage` when non-nil). |
 | `definitions/<op>.json` | `flashinfer-trace/v1` `Definition` | `name`, `op_type`, `local_kernel_key`, `axes` (`const`/`var`), `inputs`, `outputs`, `reference` PyTorch specification. |
 | `workloads/<op>.jsonl` | `flashinfer-trace/v1` `Workload` | `uuid`, `definition`, `local_kernel_key`, `axes` (concrete `var` values), `inputs` (synthetic descriptors; never raw prompt tokens), `observed_duration_us`, `call_count`. |
 
@@ -135,12 +135,12 @@ and `rtol` (`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
 
 | Surface | Fields and bounds | Rendering and isolation |
 |---|---|---|
-| Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `1800`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` valid DNS-1123 subdomain names, no duplicates) | `imagePullSecrets` merges target `role.imagePullSecrets` followed by `sandbox.imagePullSecrets` (deduplicated in order) so `forge-verifier` still pulls private engine images; main container `forge-hold` runs `gpustack-operator model-forger hold`. |
+| Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `1800`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` valid DNS-1123 subdomain names, no duplicates) | PSA `baseline`-hardened (`uid=0`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`) with bounded `/tmp` `emptyDir` (`2Gi`), TCP `9095` `metrics` port on `forge-runner`, and an owner-referenced `<forger>-sandbox` `NetworkPolicy` (ingress TCP `9095` from operator namespace only; egress to DNS, operator-namespace broker ports `8080`/`443`/`8443`, and public internet excluding metadata/RFC1918). `imagePullSecrets` merges target `role.imagePullSecrets` followed by `sandbox.imagePullSecrets` (deduplicated in order) so `forge-verifier` still pulls private engine images; main container `forge-hold` runs `gpustack-operator model-forger hold`. |
 | `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active` modes — optional in `ObserveOnly` — and `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes` when provided) or `Mock` (rejects non-nil `runner`, running `gpustack-operator model-forger mock` and `model-forger verify`); `imagePullPolicy` (`Always`, `Never`, `IfNotPresent`); `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` renders strictly on `initContainer: forge-runner` and is never passed to `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` is set on both `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine` for the last non-empty line. |
 | `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid env names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, exactly one of `configMapRef` or `secretRef`, optional valid `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`. `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`, `GPUSTACK_FORGE_STATE_DIR`, and `GPUSTACK_FORGE_PREVIOUS_STATE_DIR` are always injected in `Env` (state variables empty when disabled or unmounted) so Kubernetes prioritizes them over `EnvFrom`. |
 | `sandbox.stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` `emptyDir` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) and `gpustack-step-v1` wrappers on `forge-runner` and `forge-verifier` (`model-forger run-step` in `Mock`, `/bin/sh` + `gpustack_engine_sentinel.forge_step` in `External`) that record the real exit code into `/dev/termination-log` and exit `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. |
 | `sandbox.registryExport` | `registryExport.profile` (DNS-1123 label; optional, no default) | Admission validates syntax only; publishing passes the profile id to `/ingest/v1/trees` and resolves it from the seed node's `NodeModelStore.spec.registryExport`. |
-| Host & accelerator `resources` | Positive `cpu`, `ram`, `localStorage` (`ephemeral-storage`); `acceleratorSlicedMemoryPercentage` (`0..100`), `acceleratorSlicedCoresPercentage` (`0..100`, requires `memory > 0`), `acceleratorPartitionedProfile` (`<= 64` chars, mutually exclusive with slicing) | Applied to sequential `initContainer`s `forge-runner` and `forge-verifier` (effective `Pod` request of `1` unit): `Exclusive` whole-card default (`<vendor>/<dev>: 1`), `Partitioned` (`.partitioned: 1` + `.partitioned.<kind>-<profile>: 1`), or `Sliced` (`.sliced: 1` + `.sliced.memory-percentage` + `.sliced.cores-percentage`). `/tmp` uses writable container overlayfs bounded by `spec.sandbox.resources.localStorage` without `noexec`. |
+| Host & accelerator `resources` | Positive `cpu`, `ram`, `localStorage` (`ephemeral-storage`); `acceleratorSlicedMemoryPercentage` (`0..100`), `acceleratorSlicedCoresPercentage` (`0..100`, requires `memory > 0`), `acceleratorPartitionedProfile` (`<= 64` chars, mutually exclusive with slicing) | Applied to sequential `initContainer`s `forge-runner` and `forge-verifier` (effective `Pod` request of `1` unit): `Exclusive` whole-card default (`<vendor>/<dev>: 1`), `Partitioned` (`.partitioned: 1` + `.partitioned.<kind>-<profile>: 1`), or `Sliced` (`.sliced: 1` + `.sliced.memory-percentage` + `.sliced.cores-percentage`). `/tmp` mounts a bounded writable `emptyDir` (`2Gi`) so container root filesystems stay `ReadOnlyRootFilesystem: true`. |
 
 ## Runner exit codes
 
@@ -150,9 +150,14 @@ owns the table and what an operator does about each outcome; this page says why 
 outcomes differ.
 
 Exit `1` is a finished search with nothing to verify, so it is a skip and not a failed attempt.
-Exit `2` and `3` are setup errors: the same spec reproduces them on every attempt, and an
-unbounded retry would burn one accelerator slot per cooldown for a verdict that cannot change.
-Every other exit is a one-off runner fault, so it retries on the ordinary cooldown.
+Exit `2` and `3` are setup errors: the same spec reproduces them on every attempt, and an unbounded
+retry would burn one accelerator slot per cooldown. Every other exit is a one-off runner fault that
+retries on the ordinary cooldown.
+
+Any non-zero exit whose termination message begins with `BUDGET_EXHAUSTED` records the generation
+as `Skipped` (`Reason: BudgetExhausted`) and sets `Blocked=True` (`Reason: BudgetExhausted`).
+That hold keys on the `spec.sandbox` fingerprint and pauses further sandbox creation until
+`spec.sandbox` changes.
 
 The hold keys on the runner fingerprint, recorded ahead of the exit code in the condition
 message. The fingerprint is a 16-hex-character SHA-256 over the effective runner spec: mode,
@@ -216,8 +221,9 @@ a sandbox.
 2. **Live ownership and split init barrier**: Using `APIReader`, `model-manager` verifies that
    `ModelDeploymentForger.status.roles[*].activeSandbox.podUID == req.PodUID`, that the `Pod` runs
    on `d.NodeID` with controller `ownerReference` matching the forger UID, and that the init barrier
-   passes by kind. `ForgeSandbox` `Pod`s run with non-zero `65532` IDs and random nonces to prevent
-   pre-creation adoption.
+   passes by kind. `ForgeSandbox` `Pod`s run under PSA `baseline` (`uid=0`,
+   `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`,
+   `SeccompProfile: RuntimeDefault`) with random nonces to prevent pre-creation adoption.
 
    `Kernel` requires both `forge-runner` and `forge-verifier` `Terminated` with `ExitCode == 0`;
    `ForgeState` requires `sandbox.stateOutput.enabled == true` and `forge-runner` `Terminated` with
@@ -385,9 +391,17 @@ emits `PinnedCapacityExceeded` warning events without aborting reconciliation fo
   (`{forgerName, forgerUID, term}`) and `modeldeployment.gpustack.ai/forger-decision`
   (`{decisionID, term, kernelArtifacts}`) are fenced at admission to the operator worker identity
   and co-exist orthogonally with `scaler-binding`.
+- **Status usage billing & live subresource**: `status.roles[].generations` is capped at
+  `maxItems=1` (latest-only), carrying `generations[0].usage` while `status.usage` idempotently
+  accumulates cumulative token, call, cost, and wall-time totals across generations and passes
+  `cumulativeUsage` into `forge-request.json`. `GET .../modeldeploymentforgers/<name>/metrics`
+  combines persisted status totals with live JSON metrics scraped from active `ForgeSandbox` `Pod`s
+  on TCP port `9095`.
 - **Worker Prometheus metrics**: `gpustack_forger_probes_total{engine,result}`,
   `gpustack_forger_probe_duration_seconds{engine}`, `gpustack_forger_sandbox_runs_total{mode,result}`,
-  `gpustack_forger_promotions_total{outcome}`, and `gpustack_forger_rollbacks_total{reason}`.
+  `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`,
+  `gpustack_forger_llm_tokens_total{model,type}`, `gpustack_forger_llm_cost_microusd_total{model}`,
+  and `gpustack_forger_wall_time_seconds_total{phase}`.
 
 ---
 

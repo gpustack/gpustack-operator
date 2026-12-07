@@ -10,10 +10,11 @@ import (
 	gpustack "gpustack.ai/gpustack/api/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubemeta"
+	"gpustack.ai/gpustack/pkg/modelstore"
 )
 
 const (
-	forgerMaxGenerationHistory   = 16
+	forgerMaxGenerationHistory   = 1
 	forgerMaxObservedBottlenecks = 32
 )
 
@@ -28,6 +29,9 @@ func modelDeploymentForgerStatusChanged(before, after *workercore.ModelDeploymen
 		return true
 	}
 	if !kubemeta.DeepEqual(before.Roles, after.Roles) {
+		return true
+	}
+	if !kubemeta.DeepEqual(before.Usage, after.Usage) {
 		return true
 	}
 	return !equalScalerConditions(before.Conditions, after.Conditions)
@@ -131,6 +135,153 @@ func appendForgerGenerationOutcome(
 		filtered = filtered[len(filtered)-forgerMaxGenerationHistory:]
 	}
 	roleStatus.Generations = filtered
+}
+
+func generationUsageFromIngest(u *modelstore.IngestUsageSummary) *workercore.ModelDeploymentForgerGenerationUsage {
+	if u == nil || !u.HasData() {
+		return nil
+	}
+	out := &workercore.ModelDeploymentForgerGenerationUsage{
+		TokenBudget:        u.TokenBudget,
+		WallTimeBudgetMs:   u.WallTimeBudgetMs,
+		InputTokens:        u.InputTokens,
+		OutputTokens:       u.OutputTokens,
+		ReasoningTokens:    u.ReasoningTokens,
+		TotalTokens:        u.TotalTokens,
+		ModelCalls:         u.ModelCalls,
+		CostMicrousd:       u.CostMicrousd,
+		WallTimeMs:         u.WallTimeMs,
+		LLMDurationMs:      u.LLMDurationMs,
+		EvalDurationMs:     u.EvalDurationMs,
+		DecisionDurationMs: u.DecisionDurationMs,
+		Completeness:       u.Completeness,
+	}
+	if len(u.ByModel) > 0 {
+		norm := modelstore.NormalizeIngestModelUsageList(u.ByModel)
+		if len(norm) > 0 {
+			out.ByModel = make([]workercore.ModelDeploymentForgerModelUsage, len(norm))
+			for i := range norm {
+				out.ByModel[i] = workercore.ModelDeploymentForgerModelUsage{
+					Model:           norm[i].Model,
+					InputTokens:     norm[i].InputTokens,
+					OutputTokens:    norm[i].OutputTokens,
+					ReasoningTokens: norm[i].ReasoningTokens,
+					TotalTokens:     norm[i].TotalTokens,
+					ModelCalls:      norm[i].ModelCalls,
+					CostMicrousd:    norm[i].CostMicrousd,
+					DurationMs:      norm[i].DurationMs,
+				}
+			}
+		}
+	}
+	return out
+}
+
+func accumulateForgerUsage(
+	existing *workercore.ModelDeploymentForgerUsageSummary,
+	gen *workercore.ModelDeploymentForgerGenerationUsage,
+) *workercore.ModelDeploymentForgerUsageSummary {
+	if gen == nil {
+		return existing
+	}
+	var sum workercore.ModelDeploymentForgerUsageSummary
+	if existing != nil {
+		existing.DeepCopyInto(&sum)
+	}
+	sum.InputTokens += gen.InputTokens
+	sum.OutputTokens += gen.OutputTokens
+	sum.ReasoningTokens += gen.ReasoningTokens
+	sum.TotalTokens += gen.TotalTokens
+	sum.ModelCalls += gen.ModelCalls
+	sum.CostMicrousd += gen.CostMicrousd
+	sum.WallTimeMs += gen.WallTimeMs
+	sum.LLMDurationMs += gen.LLMDurationMs
+	sum.EvalDurationMs += gen.EvalDurationMs
+	sum.DecisionDurationMs += gen.DecisionDurationMs
+
+	switch {
+	case sum.Completeness == "partial" || gen.Completeness == "partial":
+		sum.Completeness = "partial"
+	case gen.Completeness == "complete":
+		sum.Completeness = "complete"
+	}
+
+	if len(sum.ByModel) > 0 || len(gen.ByModel) > 0 {
+		combined := make([]modelstore.IngestModelUsage, 0, len(sum.ByModel)+len(gen.ByModel))
+		for i := range sum.ByModel {
+			m := &sum.ByModel[i]
+			combined = append(combined, modelstore.IngestModelUsage{
+				Model:           m.Model,
+				InputTokens:     m.InputTokens,
+				OutputTokens:    m.OutputTokens,
+				ReasoningTokens: m.ReasoningTokens,
+				TotalTokens:     m.TotalTokens,
+				ModelCalls:      m.ModelCalls,
+				CostMicrousd:    m.CostMicrousd,
+				DurationMs:      m.DurationMs,
+			})
+		}
+		for i := range gen.ByModel {
+			m := &gen.ByModel[i]
+			combined = append(combined, modelstore.IngestModelUsage{
+				Model:           m.Model,
+				InputTokens:     m.InputTokens,
+				OutputTokens:    m.OutputTokens,
+				ReasoningTokens: m.ReasoningTokens,
+				TotalTokens:     m.TotalTokens,
+				ModelCalls:      m.ModelCalls,
+				CostMicrousd:    m.CostMicrousd,
+				DurationMs:      m.DurationMs,
+			})
+		}
+		norm := modelstore.NormalizeIngestModelUsageList(combined)
+		sum.ByModel = make([]workercore.ModelDeploymentForgerModelUsage, len(norm))
+		for i := range norm {
+			sum.ByModel[i] = workercore.ModelDeploymentForgerModelUsage{
+				Model:           norm[i].Model,
+				InputTokens:     norm[i].InputTokens,
+				OutputTokens:    norm[i].OutputTokens,
+				ReasoningTokens: norm[i].ReasoningTokens,
+				TotalTokens:     norm[i].TotalTokens,
+				ModelCalls:      norm[i].ModelCalls,
+				CostMicrousd:    norm[i].CostMicrousd,
+				DurationMs:      norm[i].DurationMs,
+			}
+		}
+	}
+	return &sum
+}
+
+// recordForgerGenerationOutcome persists entry as the role's single latest generation record and
+// idempotently accumulates entry.Usage into mdf.Status.Usage at most once per (role, generation).
+// It returns true when entry.Usage was newly accumulated into mdf.Status.Usage.
+func recordForgerGenerationOutcome(
+	mdf *workercore.ModelDeploymentForger,
+	roleStatus *workercore.ModelDeploymentForgerRoleStatus,
+	entry workercore.ModelDeploymentForgerGenerationStatus,
+) bool {
+	if roleStatus == nil {
+		return false
+	}
+	var existingForGen *workercore.ModelDeploymentForgerGenerationStatus
+	for i := range roleStatus.Generations {
+		if roleStatus.Generations[i].Generation == entry.Generation {
+			existingForGen = &roleStatus.Generations[i]
+			break
+		}
+	}
+	alreadyBilled := existingForGen != nil && existingForGen.Usage != nil
+	if entry.Usage == nil && alreadyBilled {
+		entry.Usage = existingForGen.Usage.DeepCopy()
+	}
+
+	newlyBilled := false
+	if mdf != nil && entry.Usage != nil && !alreadyBilled {
+		mdf.Status.Usage = accumulateForgerUsage(mdf.Status.Usage, entry.Usage)
+		newlyBilled = true
+	}
+	appendForgerGenerationOutcome(roleStatus, entry)
+	return newlyBilled
 }
 
 func (r *ModelDeploymentForgerReconciler) updateSummaryReadyCondition(

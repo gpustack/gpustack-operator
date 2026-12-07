@@ -581,6 +581,11 @@ func (in ModelDeploymentForgerGenerationStatus) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerGenerationUsage) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerGenerationUsage"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerGoodputBaseline) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerGoodputBaseline"
 }
@@ -603,6 +608,11 @@ func (in ModelDeploymentForgerKnowledgePackSource) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerList) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerModelUsage) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerModelUsage"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -733,6 +743,11 @@ func (in ModelDeploymentForgerStateRef) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerStatus) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerUsageSummary) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerUsageSummary"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

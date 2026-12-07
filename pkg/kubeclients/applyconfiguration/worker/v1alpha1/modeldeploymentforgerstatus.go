@@ -24,6 +24,10 @@ type ModelDeploymentForgerStatusApplyConfiguration struct {
 	// Conditions reports Bound, Active, Blocked, and Ready status for the forger.
 	//
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	// Usage records deployment-wide cumulative token, model-call, cost, and time totals
+	// accumulated across completed forge generations.
+	//
+	Usage *ModelDeploymentForgerUsageSummaryApplyConfiguration `json:"usage,omitempty"`
 }
 
 // ModelDeploymentForgerStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerStatus type for use with
@@ -71,5 +75,13 @@ func (b *ModelDeploymentForgerStatusApplyConfiguration) WithConditions(values ..
 		}
 		b.Conditions = append(b.Conditions, *values[i])
 	}
+	return b
+}
+
+// WithUsage sets the Usage field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Usage field is set to the value of the last call.
+func (b *ModelDeploymentForgerStatusApplyConfiguration) WithUsage(value *ModelDeploymentForgerUsageSummaryApplyConfiguration) *ModelDeploymentForgerStatusApplyConfiguration {
+	b.Usage = value
 	return b
 }

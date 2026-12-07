@@ -68,6 +68,10 @@ const (
 	VerifiedExecutionModeDevOnly = string(workercore.ModelDeploymentForgerExecutionModeDevOnly)
 	// VerifiedExecutionModeUnverified identifies an unattested or policy-noncompliant execution.
 	VerifiedExecutionModeUnverified = "Unverified"
+
+	// RunnerBudgetExhaustedPrefix is the machine-readable termination-message prefix emitted by a
+	// sandbox runner when it exits due to an exhausted budget.
+	RunnerBudgetExhaustedPrefix = "BUDGET_EXHAUSTED"
 )
 
 var sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -262,6 +266,18 @@ type PreviousStateAttestation struct {
 	EngineImageDigest string `json:"engineImageDigest"`
 }
 
+// ForgeRequestCumulativeUsage carries cumulative token, call, cost, and wall-time usage observed
+// across prior generations of the owning ModelDeploymentForger.
+type ForgeRequestCumulativeUsage struct {
+	InputTokens     int64 `json:"inputTokens,omitempty"`
+	OutputTokens    int64 `json:"outputTokens,omitempty"`
+	ReasoningTokens int64 `json:"reasoningTokens,omitempty"`
+	TotalTokens     int64 `json:"totalTokens,omitempty"`
+	ModelCalls      int64 `json:"modelCalls,omitempty"`
+	CostMicrousd    int64 `json:"costMicrousd,omitempty"`
+	WallTimeMs      int64 `json:"wallTimeMs,omitempty"`
+}
+
 // ForgeRequest matches forge-request.json mounted into /var/run/gpustack/forge/input/.
 type ForgeRequest struct {
 	SchemaVersion           string             `json:"schemaVersion,omitempty"`
@@ -279,11 +295,12 @@ type ForgeRequest struct {
 	EngineImage             string             `json:"engineImage,omitempty"`
 	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
 	// digest-pinned, or sha256(trimmed EngineImage reference) for state-attestation equality checks.
-	EngineImageDigest        string                    `json:"engineImageDigest,omitempty"`
-	Topology                 *ForgeTopologyContext     `json:"topology,omitempty"`
-	SLO                      *ForgeSLOContext          `json:"slo,omitempty"`
-	TrafficSnapshot          *ForgeTrafficSnapshot     `json:"trafficSnapshot,omitempty"`
-	PreviousStateAttestation *PreviousStateAttestation `json:"previousStateAttestation,omitempty"`
+	EngineImageDigest        string                       `json:"engineImageDigest,omitempty"`
+	Topology                 *ForgeTopologyContext        `json:"topology,omitempty"`
+	SLO                      *ForgeSLOContext             `json:"slo,omitempty"`
+	TrafficSnapshot          *ForgeTrafficSnapshot        `json:"trafficSnapshot,omitempty"`
+	PreviousStateAttestation *PreviousStateAttestation    `json:"previousStateAttestation,omitempty"`
+	CumulativeUsage          *ForgeRequestCumulativeUsage `json:"cumulativeUsage,omitempty"`
 }
 
 // AxisSpec describes one FlashInfer Trace Definition axis ("const" or "var").
@@ -587,6 +604,40 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 		if err := ValidatePreviousStateAttestation(req.PreviousStateAttestation); err != nil {
 			return fmt.Errorf("previousStateAttestation: %w", err)
 		}
+	}
+	if req.CumulativeUsage != nil {
+		if err := ValidateForgeRequestCumulativeUsage(req.CumulativeUsage); err != nil {
+			return fmt.Errorf("cumulativeUsage: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidateForgeRequestCumulativeUsage verifies that all cumulative usage counters are non-negative.
+func ValidateForgeRequestCumulativeUsage(u *ForgeRequestCumulativeUsage) error {
+	if u == nil {
+		return nil
+	}
+	if u.InputTokens < 0 {
+		return fmt.Errorf("inputTokens %d must not be negative", u.InputTokens)
+	}
+	if u.OutputTokens < 0 {
+		return fmt.Errorf("outputTokens %d must not be negative", u.OutputTokens)
+	}
+	if u.ReasoningTokens < 0 {
+		return fmt.Errorf("reasoningTokens %d must not be negative", u.ReasoningTokens)
+	}
+	if u.TotalTokens < 0 {
+		return fmt.Errorf("totalTokens %d must not be negative", u.TotalTokens)
+	}
+	if u.ModelCalls < 0 {
+		return fmt.Errorf("modelCalls %d must not be negative", u.ModelCalls)
+	}
+	if u.CostMicrousd < 0 {
+		return fmt.Errorf("costMicrousd %d must not be negative", u.CostMicrousd)
+	}
+	if u.WallTimeMs < 0 {
+		return fmt.Errorf("wallTimeMs %d must not be negative", u.WallTimeMs)
 	}
 	return nil
 }

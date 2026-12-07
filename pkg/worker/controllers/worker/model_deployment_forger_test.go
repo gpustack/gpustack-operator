@@ -1263,9 +1263,11 @@ func TestModelDeploymentForger_ObserveOnlyShadowAndSkipModes(t *testing.T) {
 
 		require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &mid))
 		rs = findForgerRoleStatus(&mid, "decode")
-		require.Len(t, rs.Generations, 2)
-		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[1].Outcome)
-		assert.Equal(t, workercore.ModelDeploymentForgerReasonNoEligibleBottlenecks, rs.Generations[1].Reason)
+		require.Len(t, rs.Generations, 1, "roles[].generations retains only the single latest generation")
+		assert.Equal(t, int64(2), rs.ActiveGeneration)
+		assert.Equal(t, int64(2), rs.Generations[0].Generation)
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonNoEligibleBottlenecks, rs.Generations[0].Reason)
 		assert.Equal(t, skippedBefore+1, testutil.ToFloat64(ForgerPromotionsTotal.WithLabelValues(forgerPromotionOutcomeSkipped)))
 	})
 }
@@ -3406,7 +3408,7 @@ func TestModelDeploymentForger_DefaultsResolversAndHistoryBounds(t *testing.T) {
 	assert.NotEqual(t, podName, podName2)
 	assert.NotEqual(t, cmName, cmName2)
 
-	// 2. Bounded 16-entry generation ring buffer.
+	// 2. Latest-only generation retention (maxItems=1).
 	rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}
 	for g := int64(1); g <= 22; g++ {
 		appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
@@ -3415,8 +3417,7 @@ func TestModelDeploymentForger_DefaultsResolversAndHistoryBounds(t *testing.T) {
 		})
 	}
 	assert.Len(t, rs.Generations, forgerMaxGenerationHistory)
-	assert.Equal(t, int64(7), rs.Generations[0].Generation)
-	assert.Equal(t, int64(22), rs.Generations[len(rs.Generations)-1].Generation)
+	assert.Equal(t, int64(22), rs.Generations[0].Generation)
 
 	// 3. Default effective helpers on zero-valued specs.
 	assert.Equal(t, workercore.ModelDeploymentForgerModeShadow, effectiveForgerMode(nil))

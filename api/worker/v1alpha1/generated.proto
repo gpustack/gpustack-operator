@@ -3722,6 +3722,89 @@ message ModelDeploymentForgerGenerationStatus {
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time finishedAt = 8;
+
+  // Usage records the token, model-call, cost, and duration breakdown for this forge generation.
+  //
+  // +optional
+  optional ModelDeploymentForgerGenerationUsage usage = 9;
+}
+
+// ModelDeploymentForgerGenerationUsage records per-generation budgets, token usage, cost, and
+// phase durations for a single forge generation.
+message ModelDeploymentForgerGenerationUsage {
+  // TokenBudget is the configured token budget cap for this generation, if any.
+  //
+  // +optional
+  optional int64 tokenBudget = 1;
+
+  // WallTimeBudgetMs is the configured wall-clock time budget in milliseconds, if any.
+  //
+  // +optional
+  optional int64 wallTimeBudgetMs = 2;
+
+  // InputTokens is the prompt or input token count consumed during this generation.
+  //
+  // +optional
+  optional int64 inputTokens = 3;
+
+  // OutputTokens is the completion or output token count consumed during this generation.
+  //
+  // +optional
+  optional int64 outputTokens = 4;
+
+  // ReasoningTokens is the reasoning token count consumed during this generation.
+  //
+  // +optional
+  optional int64 reasoningTokens = 5;
+
+  // TotalTokens is the total token count consumed during this generation.
+  //
+  // +optional
+  optional int64 totalTokens = 6;
+
+  // ModelCalls is the count of model invocations made during this generation.
+  //
+  // +optional
+  optional int64 modelCalls = 7;
+
+  // CostMicrousd is the estimated spend in micro-USD (1e-6 USD) for this generation.
+  //
+  // +optional
+  optional int64 costMicrousd = 8;
+
+  // WallTimeMs is the elapsed wall-clock duration in milliseconds for this generation.
+  //
+  // +optional
+  optional int64 wallTimeMs = 9;
+
+  // LLMDurationMs is the time in milliseconds spent in LLM calls during this generation.
+  //
+  // +optional
+  optional int64 llmDurationMs = 10;
+
+  // EvalDurationMs is the time in milliseconds spent evaluating kernels during this generation.
+  //
+  // +optional
+  optional int64 evalDurationMs = 11;
+
+  // DecisionDurationMs is the time in milliseconds spent in decision routing during this generation.
+  //
+  // +optional
+  optional int64 decisionDurationMs = 12;
+
+  // Completeness reports whether this generation's accounting is "complete" or "partial".
+  //
+  // +optional
+  // +k8s:validation:enum=["complete","partial"]
+  optional string completeness = 13;
+
+  // ByModel breaks down this generation's token, call, cost, and duration totals by model name.
+  //
+  // +optional
+  // +listType=map
+  // +listMapKey=model
+  // +k8s:validation:maxItems=16
+  repeated ModelDeploymentForgerModelUsage byModel = 14;
 }
 
 // ModelDeploymentForgerGoodputBaseline summarizes the sanitized Goodput and latency baseline
@@ -3848,6 +3931,52 @@ message ModelDeploymentForgerList {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta metadata = 1;
 
   repeated ModelDeploymentForger items = 2;
+}
+
+// ModelDeploymentForgerModelUsage reports token, call, cost, and latency totals attributed to one
+// model identifier within a forge generation or deployment-wide cumulative summary.
+message ModelDeploymentForgerModelUsage {
+  // Model identifies the model name reported by the runner.
+  //
+  // +required
+  // +k8s:validation:minLength=1
+  // +k8s:validation:maxLength=256
+  optional string model = 1;
+
+  // InputTokens is the number of prompt or input tokens billed to Model.
+  //
+  // +optional
+  optional int64 inputTokens = 2;
+
+  // OutputTokens is the number of completion or output tokens billed to Model.
+  //
+  // +optional
+  optional int64 outputTokens = 3;
+
+  // ReasoningTokens is the number of reasoning or thinking tokens billed to Model.
+  //
+  // +optional
+  optional int64 reasoningTokens = 4;
+
+  // TotalTokens is the total token count billed to Model.
+  //
+  // +optional
+  optional int64 totalTokens = 5;
+
+  // ModelCalls is the number of model invocations executed against Model.
+  //
+  // +optional
+  optional int64 modelCalls = 6;
+
+  // CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.
+  //
+  // +optional
+  optional int64 costMicrousd = 7;
+
+  // DurationMs is the cumulative latency in milliseconds spent waiting on Model.
+  //
+  // +optional
+  optional int64 durationMs = 8;
 }
 
 // ModelDeploymentForgerProbeSpec configures bounded short-window sentinel profiling.
@@ -4055,11 +4184,11 @@ message ModelDeploymentForgerRoleStatus {
   // +k8s:validation:maxItems=32
   repeated ModelDeploymentForgerBottleneck observedBottlenecks = 7;
 
-  // Generations is a bounded history (up to 16 entries) of forge generations for this role.
+  // Generations retains only the single latest forge generation record for this role.
   //
   // +optional
   // +listType=atomic
-  // +k8s:validation:maxItems=16
+  // +k8s:validation:maxItems=1
   repeated ModelDeploymentForgerGenerationStatus generations = 8;
 
   // ForgeStateRef names the state artifact published for this role's most recent generation,
@@ -4751,6 +4880,81 @@ message ModelDeploymentForgerStatus {
   // +listType=map
   // +listMapKey=type
   repeated .gpustack.ai.gpustack.api.v1.Condition conditions = 4;
+
+  // Usage records deployment-wide cumulative token, model-call, cost, and time totals
+  // accumulated across completed forge generations.
+  //
+  // +optional
+  optional ModelDeploymentForgerUsageSummary usage = 5;
+}
+
+// ModelDeploymentForgerUsageSummary records deployment-wide cumulative token, cost, and time
+// accounting accumulated across all completed forge generations of a ModelDeploymentForger.
+message ModelDeploymentForgerUsageSummary {
+  // InputTokens is the cumulative prompt or input token count across generations.
+  //
+  // +optional
+  optional int64 inputTokens = 1;
+
+  // OutputTokens is the cumulative completion or output token count across generations.
+  //
+  // +optional
+  optional int64 outputTokens = 2;
+
+  // ReasoningTokens is the cumulative reasoning token count across generations.
+  //
+  // +optional
+  optional int64 reasoningTokens = 3;
+
+  // TotalTokens is the cumulative total token count across generations.
+  //
+  // +optional
+  optional int64 totalTokens = 4;
+
+  // ModelCalls is the cumulative count of model invocations across generations.
+  //
+  // +optional
+  optional int64 modelCalls = 5;
+
+  // CostMicrousd is the cumulative estimated spend in micro-USD (1e-6 USD).
+  //
+  // +optional
+  optional int64 costMicrousd = 6;
+
+  // WallTimeMs is the cumulative sandbox wall-clock duration in milliseconds.
+  //
+  // +optional
+  optional int64 wallTimeMs = 7;
+
+  // LLMDurationMs is the cumulative time in milliseconds spent in LLM invocations.
+  //
+  // +optional
+  optional int64 llmDurationMs = 8;
+
+  // EvalDurationMs is the cumulative time in milliseconds spent evaluating candidate kernels.
+  //
+  // +optional
+  optional int64 evalDurationMs = 9;
+
+  // DecisionDurationMs is the cumulative time in milliseconds spent in decision routing.
+  //
+  // +optional
+  optional int64 decisionDurationMs = 10;
+
+  // Completeness reports whether all contributing generations provided complete accounting
+  // ("complete") or whether one or more generations reported partial figures ("partial").
+  //
+  // +optional
+  // +k8s:validation:enum=["complete","partial"]
+  optional string completeness = 11;
+
+  // ByModel breaks down cumulative token, call, cost, and duration totals by model name.
+  //
+  // +optional
+  // +listType=map
+  // +listMapKey=model
+  // +k8s:validation:maxItems=16
+  repeated ModelDeploymentForgerModelUsage byModel = 12;
 }
 
 // ModelDeploymentForgerWindow is the JSON payload stored in the forger-window annotation on a

@@ -103,6 +103,7 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&ModelDeployment{},
 		&ModelDeploymentForger{},
 		&ModelDeploymentForgerList{},
+		&ModelDeploymentForgerMetrics{},
 		&ModelDeploymentForgerStateArtifact{},
 		&ModelDeploymentForgerStateArtifactList{},
 		&ModelDeploymentList{},

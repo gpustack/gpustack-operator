@@ -16,6 +16,7 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	networking "k8s.io/api/networking/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -25,10 +26,12 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
+	"gpustack.ai/gpustack/pkg/worker/kuberess"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/settings"
 )
@@ -41,6 +44,7 @@ const (
 	forgerMaxKubeResourceNameLen         = 63
 	forgerRunnerFingerprintAnnotationKey = "forger.gpustack.ai/runner-fingerprint"
 	forgerTargetDeploymentAnnotationKey  = "forger.gpustack.ai/target-deployment"
+	forgerGenerationUsageAnnotationKey   = "forger.gpustack.ai/generation-usage"
 
 	// forgerReasonRunnerNoKernel is the generation reason for a runner that emitted no kernel.
 	forgerReasonRunnerNoKernel = "RunnerNoKernel"
@@ -449,6 +453,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileTargetRoles(
 	ensureForgerRoleStatuses(mdf)
 
 	block := &forgerBlockState{}
+	_ = r.forgerBudgetExhaustedHold(ctx, mdf, block)
 	for i := range mdf.Spec.Roles {
 		if reason, msg, held := evaluateRoleRuntimeHold(md, mdf.Spec.Roles[i].Name); held {
 			block.record(reason, msg)
@@ -626,6 +631,9 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	now time.Time,
 ) (ctrl.Result, error) {
 	if r.forgerRunnerMisconfiguredHold(ctx, mdf, now) {
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+	if r.forgerBudgetExhaustedHold(ctx, mdf, block) {
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
 	if err := r.sweepOrphanRoleSandboxes(ctx, mdf, roleSpec.Name, rs); err != nil {
@@ -1178,6 +1186,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
+	if r.forgerBudgetExhaustedHold(ctx, mdf, block) {
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
 	accType, err := r.getAcceleratorType(ctx, mdRole.AcceleratorType)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -1266,6 +1278,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			SLO:                      sloCtx,
 			TrafficSnapshot:          trafficSnap,
 			PreviousStateAttestation: prevStateAtt,
+			CumulativeUsage:          forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
 		},
 		Definitions: defs,
 		Workloads:   workloads,
@@ -1273,6 +1286,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	if err != nil {
 		r.recordFailedGeneration(mdf, rs, "InvalidSandboxInput", err.Error(), now, now)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
+	}
+
+	if err := r.reconcileSandboxNetworkPolicy(ctx, mdf); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := r.Client.Create(ctx, cm); err != nil {
@@ -1784,6 +1801,13 @@ func (r *ModelDeploymentForgerReconciler) reconcileSandboxRole(
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 		rs.ActiveSandbox = nil
 		recordForgerSandboxMetric(runnerMode, forgerSandboxResultFailed)
+		if isRunnerBudgetExhausted(runnerTerm) {
+			r.recordSkippedGeneration(mdf, rs, workercore.ModelDeploymentForgerReasonBudgetExhausted, msg, startedAt, now)
+			fp := r.forgerSandboxFingerprint(ctx, mdf)
+			block.record(workercore.ModelDeploymentForgerReasonBudgetExhausted, forgerBudgetExhaustedMessage(fp, trimmed))
+			_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
+			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+		}
 		switch exitCode {
 		case 1:
 			// A runner that emitted no kernel is a skip, not a failed attempt.
@@ -2164,6 +2188,9 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 		}
 		digest := existing.Spec.Source.NodeStore.ManifestDigest
 		publishedSeed := strings.TrimSpace(existing.Spec.Source.NodeStore.SeedNode)
+		if existingUsage := decodeGenerationUsageAnnotation(existing.Annotations); existingUsage != nil {
+			r.rememberGenerationUsage(mdf.UID, roleSpec.Name, gen, existingUsage)
+		}
 		rs.ForgeStateRef = &workercore.ModelDeploymentForgerStateRef{
 			Name:       existing.Name,
 			Digest:     digest,
@@ -2240,6 +2267,15 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	); attJSON != "" {
 		stateAnnotations = map[string]string{
 			workercore.ModelDeploymentForgerStateAttestationAnnotationKey: attJSON,
+		}
+	}
+	if stateUsage := generationUsageFromIngest(resp.Usage); stateUsage != nil {
+		r.rememberGenerationUsage(mdf.UID, roleSpec.Name, gen, stateUsage)
+		if usageJSON := encodeGenerationUsageAnnotation(stateUsage); usageJSON != "" {
+			if stateAnnotations == nil {
+				stateAnnotations = make(map[string]string, 1)
+			}
+			stateAnnotations[forgerGenerationUsageAnnotationKey] = usageJSON
 		}
 	}
 	artifact := &workercore.ModelDeploymentForgerStateArtifact{
@@ -2501,6 +2537,16 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
 			mkaAnnotations[forgerSLOFingerprintAnnotationKey] = rs.SLOState.SLOFingerprint
 		}
+		if kernelUsage := generationUsageFromIngest(ingestResp.Usage); kernelUsage != nil {
+			r.rememberGenerationUsage(mdf.UID, roleSpec.Name, gen, kernelUsage)
+			if usageJSON := encodeGenerationUsageAnnotation(kernelUsage); usageJSON != "" {
+				mkaAnnotations[forgerGenerationUsageAnnotationKey] = usageJSON
+			}
+		} else if priorUsage := r.loadGenerationUsage(mdf.UID, roleSpec.Name, gen); priorUsage != nil {
+			if usageJSON := encodeGenerationUsageAnnotation(priorUsage); usageJSON != "" {
+				mkaAnnotations[forgerGenerationUsageAnnotationKey] = usageJSON
+			}
+		}
 
 		mka = &workercore.ModelKernelArtifact{
 			ObjectMeta: meta.ObjectMeta{
@@ -2571,6 +2617,9 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, rs.ActiveSandbox)
 		rs.ActiveSandbox = nil
 	}
+	if existingUsage := decodeGenerationUsageAnnotation(mka.Annotations); existingUsage != nil {
+		r.rememberGenerationUsage(mdf.UID, roleSpec.Name, gen, existingUsage)
+	}
 
 	if ModelKernelArtifactConditionResolved.IsFalse(mka) {
 		reason := ModelKernelArtifactConditionResolved.GetReason(mka)
@@ -2623,7 +2672,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		rs.ActiveKernelArtifact = mka.Name
 		rs.PreviousKernelArtifact = ""
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
-		appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+		r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 			Generation:     gen,
 			ArtifactName:   mka.Name,
 			ManifestDigest: manifestDigest,
@@ -2632,6 +2681,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			Message:        r.generationMessage(mdf, rs.Name, gen, "verified kernel artifact published in Shadow mode without mutating target deployment"),
 			StartedAt:      &startMeta,
 			FinishedAt:     &finMeta,
+			Usage:          r.resolveGenerationUsage(mdf.UID, rs.Name, gen, mka),
 		})
 		recordForgerPromotionMetric(forgerPromotionOutcomePromoted)
 		if r.Recorder != nil {
@@ -2924,7 +2974,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		rs.ActiveKernelArtifact = mka.Name
 		rs.PreviousKernelArtifact = ""
-		appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+		r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 			Generation:     gen,
 			ArtifactName:   mka.Name,
 			ManifestDigest: manifestDigest,
@@ -2933,6 +2983,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 			Message:        r.generationMessage(mdf, rs.Name, gen, "kernel artifact converged across all live role replicas"),
 			StartedAt:      &startMeta,
 			FinishedAt:     &finMeta,
+			Usage:          r.resolveGenerationUsage(mdf.UID, rs.Name, gen, mka),
 		})
 		r.forgetPromotion(mdf.UID, roleSpec.Name)
 		recordForgerPromotionMetric(forgerPromotionOutcomePromoted)
@@ -3297,7 +3348,7 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 	}
 	startMeta := meta.NewTime(startedAt)
 	finMeta := meta.NewTime(now)
-	appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+	r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 		Generation:     gen,
 		ArtifactName:   failedName,
 		ManifestDigest: failedDigest,
@@ -3306,6 +3357,7 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		Message:        r.generationMessage(mdf, roleName, gen, message),
 		StartedAt:      &startMeta,
 		FinishedAt:     &finMeta,
+		Usage:          r.resolveGenerationUsage(mdf.UID, roleName, gen, failedMKA),
 	})
 
 	rs.ActiveKernelArtifact = revertTarget
@@ -3689,7 +3741,7 @@ func (r *ModelDeploymentForgerReconciler) recordFailedGenerationWithArtifact(
 	}
 	startMeta := meta.NewTime(startedAt)
 	finMeta := meta.NewTime(now)
-	appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+	r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 		Generation:     gen,
 		ArtifactName:   artifactName,
 		ManifestDigest: manifestDigest,
@@ -3698,6 +3750,7 @@ func (r *ModelDeploymentForgerReconciler) recordFailedGenerationWithArtifact(
 		Message:        r.generationMessage(mdf, rs.Name, gen, message),
 		StartedAt:      &startMeta,
 		FinishedAt:     &finMeta,
+		Usage:          r.resolveGenerationUsage(mdf.UID, rs.Name, gen, nil),
 	})
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 	recordForgerPromotionMetric(forgerPromotionOutcomeFailed)
@@ -3724,13 +3777,14 @@ func (r *ModelDeploymentForgerReconciler) recordSkippedGeneration(
 	}
 	startMeta := meta.NewTime(startedAt)
 	finMeta := meta.NewTime(now)
-	appendForgerGenerationOutcome(rs, workercore.ModelDeploymentForgerGenerationStatus{
+	r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 		Generation: gen,
 		Outcome:    workercore.ModelDeploymentForgerGenerationOutcomeSkipped,
 		Reason:     reason,
 		Message:    r.generationMessage(mdf, rs.Name, gen, message),
 		StartedAt:  &startMeta,
 		FinishedAt: &finMeta,
+		Usage:      r.resolveGenerationUsage(mdf.UID, rs.Name, gen, nil),
 	})
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 	recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
@@ -3803,6 +3857,113 @@ func (r *ModelDeploymentForgerReconciler) forgerRunnerMisconfiguredHold(
 	return false
 }
 
+func forgeRequestCumulativeUsageFromStatus(
+	u *workercore.ModelDeploymentForgerUsageSummary,
+) *modelforger.ForgeRequestCumulativeUsage {
+	if u == nil {
+		return nil
+	}
+	return &modelforger.ForgeRequestCumulativeUsage{
+		InputTokens:     u.InputTokens,
+		OutputTokens:    u.OutputTokens,
+		ReasoningTokens: u.ReasoningTokens,
+		TotalTokens:     u.TotalTokens,
+		ModelCalls:      u.ModelCalls,
+		CostMicrousd:    u.CostMicrousd,
+		WallTimeMs:      u.WallTimeMs,
+	}
+}
+
+func isRunnerBudgetExhausted(term modelforger.StepTermination) bool {
+	if term.ExitCode == 0 {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(term.Message), modelforger.RunnerBudgetExhaustedPrefix) {
+		return true
+	}
+	return strings.HasPrefix(forgerTrimTerminationMessage(term.Message), modelforger.RunnerBudgetExhaustedPrefix)
+}
+
+func (r *ModelDeploymentForgerReconciler) tryForgerSandboxFingerprint(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger,
+) (string, error) {
+	runnerFP, err := r.tryForgerRunnerFingerprintWithKnowledgePacks(ctx, mdf)
+	if mdf == nil {
+		return runnerFP, err
+	}
+	raw, marshalErr := json.Marshal(struct {
+		RunnerFingerprint string                                      `json:"runnerFingerprint"`
+		Sandbox           workercore.ModelDeploymentForgerSandboxSpec `json:"sandbox"`
+	}{
+		RunnerFingerprint: runnerFP,
+		Sandbox:           mdf.Spec.Sandbox,
+	})
+	if marshalErr != nil {
+		return runnerFP, err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:forgerRunnerFingerprintHexLen], err
+}
+
+func (r *ModelDeploymentForgerReconciler) forgerSandboxFingerprint(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger,
+) string {
+	fp, _ := r.tryForgerSandboxFingerprint(ctx, mdf)
+	return fp
+}
+
+// forgerBudgetExhaustedMessage records the sandbox fingerprint ahead of the runner budget reason so
+// the hold releases automatically when spec.sandbox changes.
+func forgerBudgetExhaustedMessage(fingerprint, reason string) string {
+	return fmt.Sprintf("sandbox %s budget exhausted: %s; change spec.sandbox to resume", fingerprint, reason)
+}
+
+// forgerParseBudgetExhaustedFingerprint reads the fingerprint recorded in a Blocked=True
+// BudgetExhausted condition message. ok is false when the format does not match.
+func forgerParseBudgetExhaustedFingerprint(message string) (string, bool) {
+	rest, ok := strings.CutPrefix(message, "sandbox ")
+	if !ok || len(rest) < forgerRunnerFingerprintHexLen {
+		return "", false
+	}
+	fingerprint := rest[:forgerRunnerFingerprintHexLen]
+	if _, ok := strings.CutPrefix(rest[forgerRunnerFingerprintHexLen:], " budget exhausted: "); !ok {
+		return "", false
+	}
+	return fingerprint, true
+}
+
+// forgerBudgetExhaustedHold reports whether roles must stay Idle because a runner previously exited
+// with BUDGET_EXHAUSTED under the current spec.sandbox fingerprint. When spec.sandbox changes, the
+// hold clears and forging resumes automatically.
+func (r *ModelDeploymentForgerReconciler) forgerBudgetExhaustedHold(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger, block *forgerBlockState,
+) bool {
+	if mdf == nil {
+		return false
+	}
+	for i := range mdf.Status.Conditions {
+		cond := &mdf.Status.Conditions[i]
+		if cond.Type != workercore.ModelDeploymentForgerConditionTypeBlocked ||
+			cond.Status != meta.ConditionTrue ||
+			cond.Reason != workercore.ModelDeploymentForgerReasonBudgetExhausted {
+			continue
+		}
+		recorded, ok := forgerParseBudgetExhaustedFingerprint(cond.Message)
+		if !ok {
+			return false
+		}
+		curFP, fpErr := r.tryForgerSandboxFingerprint(ctx, mdf)
+		if fpErr != nil || recorded == curFP {
+			if block != nil {
+				block.record(workercore.ModelDeploymentForgerReasonBudgetExhausted, cond.Message)
+			}
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
 	ctx context.Context, md *workercore.ModelDeployment, roleName string,
 ) (*core.Pod, error) {
@@ -3840,6 +4001,89 @@ func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
 		return strings.Compare(a.Name, b.Name)
 	})
 	return candidates[0], nil
+}
+
+func (r *ModelDeploymentForgerReconciler) reconcileSandboxNetworkPolicy(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger,
+) error {
+	desired, err := modelforger.BuildSandboxNetworkPolicy(mdf, kuberess.SystemNamespaceName)
+	if err != nil {
+		return err
+	}
+	existing := new(networking.NetworkPolicy)
+	err = r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(desired), existing)
+	if kerrors.IsNotFound(err) {
+		if createErr := r.Client.Create(ctx, desired); createErr != nil && !kerrors.IsAlreadyExists(createErr) {
+			return createErr
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if kubemeta.DeepEqual(existing.Spec, desired.Spec) &&
+		kubemeta.DeepEqual(existing.Labels, desired.Labels) &&
+		kubemeta.DeepEqual(existing.OwnerReferences, desired.OwnerReferences) {
+		return nil
+	}
+	updated := existing.DeepCopy()
+	updated.Labels = desired.Labels
+	updated.OwnerReferences = desired.OwnerReferences
+	updated.Spec = desired.Spec
+	return r.Client.Update(ctx, updated)
+}
+
+func (r *ModelDeploymentForgerReconciler) commitGenerationOutcome(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	entry workercore.ModelDeploymentForgerGenerationStatus,
+) {
+	if recordForgerGenerationOutcome(mdf, rs, entry) && mdf != nil && entry.Usage != nil {
+		if r.markUsageMetricBilled(mdf.UID, rs.Name, entry.Generation) {
+			recordForgerUsageMetrics(entry.Usage)
+		}
+	}
+}
+
+func (r *ModelDeploymentForgerReconciler) resolveGenerationUsage(
+	forgerUID types.UID,
+	roleName string,
+	generation int64,
+	mka *workercore.ModelKernelArtifact,
+) *workercore.ModelDeploymentForgerGenerationUsage {
+	if u := r.loadGenerationUsage(forgerUID, roleName, generation); u != nil {
+		return u
+	}
+	if mka != nil {
+		return decodeGenerationUsageAnnotation(mka.Annotations)
+	}
+	return nil
+}
+
+func encodeGenerationUsageAnnotation(u *workercore.ModelDeploymentForgerGenerationUsage) string {
+	if u == nil {
+		return ""
+	}
+	raw, err := json.Marshal(u)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func decodeGenerationUsageAnnotation(annotations map[string]string) *workercore.ModelDeploymentForgerGenerationUsage {
+	if len(annotations) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(annotations[forgerGenerationUsageAnnotationKey])
+	if raw == "" {
+		return nil
+	}
+	parsed, ok := modelstore.ParseIngestUsageSummary([]byte(raw))
+	if !ok {
+		return nil
+	}
+	return generationUsageFromIngest(parsed)
 }
 
 func (r *ModelDeploymentForgerReconciler) resolveTargetCompatibility(

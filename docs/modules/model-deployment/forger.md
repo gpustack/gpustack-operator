@@ -145,10 +145,13 @@ re-forging.
 
 ## Runner and verifier contract
 
-In `sandbox.runnerMode: External`, the operator launches a `restricted` Kueue-admitted `ForgeSandbox`
-`Pod` pinned to the probed role's GPU architecture, bounded by *`sandbox.activeDeadlineSeconds`*
-(`60`–`14400`, default `1800`) and *`sandbox.outputSizeLimit`* (`64Mi`–`16Gi`, default `2Gi`). Four
-stages run inside the `Pod` in `External` mode (three in `Mock` mode):
+In `sandbox.runnerMode: External`, the operator launches a PSA `baseline`-hardened, Kueue-admitted
+`ForgeSandbox` `Pod` (`uid=0`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`,
+`Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`) pinned to the role's GPU
+architecture. It is bounded by *`sandbox.activeDeadlineSeconds`* (`60`–`14400`, default `1800`) and
+*`sandbox.outputSizeLimit`* (`64Mi`–`16Gi`, default `2Gi`).
+
+Four stages run inside the `Pod` in `External` mode (three in `Mock` mode):
 
 1. **`initContainer: forge-runner`**: Reads `forge-request.json`, `definitions/*.json`, and
    `workloads/*.jsonl` from `/var/run/gpustack/forge/input/` and writes `dispatch-manifest.json`,
@@ -166,13 +169,16 @@ stages run inside the `Pod` in `External` mode (three in `Mock` mode):
 
 The runner must work within these `ForgeSandbox` assumptions:
 
-- **Restricted security context**: the runner container runs as non-root, with privilege escalation
-  disabled and Linux capabilities dropped.
+- **PSA `baseline` hardened security context**: containers run with `uid=0`,
+  `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`,
+  `SeccompProfile: RuntimeDefault`, and a bounded writable `/tmp` `emptyDir` (`2Gi`).
 - **No Docker**: no container runtime is available inside the `Pod`; the runner never builds or
   runs nested containers.
-- **Egress only to the model provider**: the only external endpoint the runner may use is the
-  model provider it is configured with (above, *`FORGE_LLM_BASE_URL`*); all other traffic stays
-  inside the cluster.
+- **Confined sandbox network**: the operator automatically reconciles an owner-referenced
+  `NetworkPolicy` (`<forger>-sandbox`) that permits ingress only from the operator namespace to
+  the runner's `metrics` port (`9095/TCP`), and egress only to cluster DNS (`53/UDP`, `53/TCP`),
+  in-cluster LLM broker ports (`8080`, `443`, `8443`) in the operator namespace, and public
+  internet endpoints (blocking link-local metadata and RFC1918 private pod/tenant CIDRs).
 
 ### Runner exit codes
 
@@ -186,10 +192,15 @@ The runner reports its outcome through its exit code:
 | `3` | Vendor mismatch |
 
 Before any non-zero exit, the runner writes a one-line reason to `/dev/termination-log`; the
-operator carries that reason into the generation status. On the operator side, exit `1` records
-the generation as `Skipped` and waits for the probe cooldown. Exit `2` or `3` records
-`RunnerFailed`, sets the `RunnerMisconfigured` condition to `True`, and pauses every sandbox
-launch until the runner fingerprint changes (`RunnerReconfigured`).
+operator carries that reason into the generation status. On the operator side:
+
+- Any non-zero exit whose termination message begins with `BUDGET_EXHAUSTED` records the generation
+  as `Skipped` (`Reason: BudgetExhausted`), sets `Blocked=True` (`Reason: BudgetExhausted`), and
+  pauses further sandbox creation until *`spec.sandbox`* changes.
+- Exit `1` (without `BUDGET_EXHAUSTED`) records the generation as `Skipped` (`RunnerNoKernel`) and
+  waits for the probe cooldown.
+- Exit `2` or `3` records `RunnerFailed`, sets the `RunnerMisconfigured` condition to `True`, and
+  pauses every sandbox launch until the runner fingerprint changes (`RunnerReconfigured`).
 
 ### Runner container isolation
 
@@ -262,9 +273,18 @@ under *`sandbox.knowledgePacks[]`* (setting `GPUSTACK_FORGE_KB_DIR` to `/var/run
 
 ### Sandbox network egress
 
-Lock down `ForgeSandbox` `Pod`s (`app.kubernetes.io/component: forge-sandbox`) with a default-deny
-egress `NetworkPolicy` that permits only cluster DNS (`53/UDP`, `53/TCP`) and an explicit egress
-gateway or `HTTPS_PROXY` (or a CNI FQDN rule such as Cilium `toFQDNs`):
+The operator automatically reconciles an owner-referenced `NetworkPolicy` (`<forger>-sandbox`) for
+every `ModelDeploymentForger` that launches sandboxes:
+
+- **Ingress**: allows TCP port `9095` (`metrics`) only from the operator namespace (default
+  `gpustack-system`) so the `metrics` subresource can scrape live sandbox progress.
+- **Egress**: allows DNS (`53/UDP`, `53/TCP`) to `kube-system`, in-cluster broker ports (`8080`,
+  `443`, `8443`) to the operator namespace, and public internet egress (`0.0.0.0/0` excluding
+  `169.254.169.254/32` and RFC1918 private CIDRs).
+
+For stricter clusters, add a companion egress `NetworkPolicy` targeting
+`app.kubernetes.io/component: forge-sandbox` that restricts external egress to an explicit proxy
+or gateway (or a CNI FQDN rule such as Cilium `toFQDNs`):
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -529,6 +549,24 @@ The image source mounts through a Kubernetes image volume, which needs Kubernete
 (apiserver and kubelet) and containerd 2.1 or later. Never re-point the original artifact: it
 keeps its `nodeStore` source.
 
+### Usage and live metrics
+
+`ModelDeploymentForger` exposes two-layer token, cost, and wall-time billing alongside live
+sandbox scraping without expanding `spec`:
+
+- **Latest-only role history (`maxItems=1`)**: `status.roles[].generations` retains only the most
+  recent entry (`generations[0]`). `generations[0].usage` carries per-generation budgets, token
+  counts, `modelCalls`, `costMicrousd`, phase durations (`wallTimeMs`, `llmDurationMs`,
+  `evalDurationMs`, `decisionDurationMs`), `completeness`, and `byModel[]`.
+- **Cumulative totals and passthrough**: `status.usage` idempotently accumulates token, call, cost,
+  and duration totals across completed generations. When non-nil, subsequent sandboxes receive
+  `cumulativeUsage` in `forge-request.json` so runners can enforce cumulative caps and exit with
+  `BUDGET_EXHAUSTED` (`Blocked=True` until *`spec.sandbox`* changes).
+- **Real-time `metrics` subresource**: Query
+  `GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics` to combine
+  persisted `status.usage` and latest generation status with live progress scraped from active
+  `ForgeSandbox` `Pod`s on TCP port `9095`.
+
 ## Runtime coexistence
 
 `ModelDeploymentForger` and `ModelDeploymentScaler` can bind the same `ModelDeployment`
@@ -629,6 +667,7 @@ kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.
 | Export not queued | Generation message `[registryExport=<reason> profile=<p>]` | Add the named profile to a matching `ModelStore` *`spec.registryExport`*; see [Registry export opt-in](#registry-export-opt-in). A `RegistryExportQueueFull` or `RegistryExportDisabled` reason names the node's export ledger, not a missing profile. |
 | Registry push failing | `nms` `status.registryExports[]` entry `state: Failed` | Read the entry's `reason`; for `AccessDenied`, verify `modelManager.registryExport.secretNames` includes the credential `Secret`, and check the node plugin's log for the full error. |
 | No new sandbox is created | `RunnerMisconfigured=True` | Change *`spec.sandbox.runner`* (`image`, `command`, `args`, `env`, `envFrom`) to resume. Editing a referenced `Secret` or `ConfigMap` does not change the runner fingerprint. |
+| Forging paused on budget | `Blocked=True` (`BudgetExhausted`), generation `Skipped` (`BudgetExhausted`) | Update *`spec.sandbox`* (for example, raise budget variables in *`spec.sandbox.runner.env`*) to clear the hold and resume forging. |
 | Pin ceiling reached | `Blocked=True` (`PinnedCapacityExceeded`) | Delete unused `ModelPrefetch` pins or lower *`rollout.maxRetainedGenerations`*. |
 | Knowledge pack blocked | `Blocked=True` (`KnowledgePackNotReady`, `UnsupportedKnowledgePackSource`) | Wait for the hub `ModelArtifact` to resolve in `NodeModelStore`, or use `artifactRef` on clusters below Kubernetes 1.35 / containerd 2.1. |
 | Promotion refused | `Blocked=True` (`UnverifiedRunnerPromotionBlocked`) | Set *`sandbox.runner.executionMode`* to `BrokeredIsolatedWorker` or `BrokeredTemplateParameterized` and remove `DevOnly` runner flags before promoting in `Active` mode. |

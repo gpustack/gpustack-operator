@@ -1548,6 +1548,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerBottleneckApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGenerationStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerGenerationStatusApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGenerationUsage"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerGenerationUsageApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerGoodputBaseline"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerGoodputBaselineApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerKnowledgePack"):
@@ -1556,6 +1558,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerKnowledgePackArtifactRefApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerKnowledgePackSource"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerKnowledgePackSourceApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerModelUsage"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerModelUsageApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerProbeSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerProbeSpecApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleSLOSpec"):
@@ -1606,6 +1610,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStateRefApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerStatusApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerUsageSummary"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerUsageSummaryApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentGroupMemberStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentGroupMemberStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentGroupStatus"):

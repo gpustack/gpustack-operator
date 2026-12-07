@@ -50,6 +50,8 @@ const (
 	StepMountPath = "/var/run/gpustack/forge/step"
 	// SentinelMountPath is where the staged engine-sentinel Python package is mounted in External mode.
 	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
+	// TmpMountPath is the writable scratch emptyDir mount path under ReadOnlyRootFilesystem.
+	TmpMountPath = "/tmp"
 	// OperatorSentinelSourceDir is where the unpacked engine-sentinel package lives in the operator image.
 	OperatorSentinelSourceDir = "/etc/gpustack/lib/engine-sentinel"
 
@@ -70,6 +72,13 @@ const (
 	StepVolumeName = "forge-step"
 	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
 	SentinelVolumeName = "forge-sentinel"
+	// TmpVolumeName names the bounded emptyDir scratch volume mounted at /tmp.
+	TmpVolumeName = "tmp"
+
+	// ForgeSandboxMetricsPort is the TCP port exposed by forge-runner for live progress and usage scraping.
+	ForgeSandboxMetricsPort int32 = 9095
+	// ForgeSandboxMetricsPortName names the metrics container port on forge-runner.
+	ForgeSandboxMetricsPortName = "metrics"
 
 	// StepRunnerExitCodeFile names the file inside StepMountPath recording forge-runner's exit code.
 	StepRunnerExitCodeFile = "runner-exit-code"
@@ -106,6 +115,8 @@ const (
 	SandboxLabelInstance = "app.kubernetes.io/instance"
 	// SandboxLabelComponent identifies ForgeSandbox component objects.
 	SandboxLabelComponent = "app.kubernetes.io/component"
+	// SandboxLabelManagedBy marks ForgeSandbox resources as owned by gpustack-operator.
+	SandboxLabelManagedBy = "app.kubernetes.io/managed-by"
 	// SandboxLabelRole carries the targeted ModelDeployment role name.
 	SandboxLabelRole = "forger.gpustack.ai/role"
 	// SandboxLabelGeneration carries the 1-based forge generation number.
@@ -126,6 +137,7 @@ const (
 
 	sandboxLabelValueName      = "model-deployment-forger"
 	sandboxLabelValueComponent = "forge-sandbox"
+	sandboxLabelValueManagedBy = "gpustack-operator"
 
 	envForgeInputDir          = EnvForgeInputDir
 	envForgeOutputDir         = EnvForgeOutputDir
@@ -144,6 +156,7 @@ const (
 var (
 	defaultOutputSizeLimitQty      = resource.MustParse("2Gi")
 	defaultStateOutputSizeLimitQty = resource.MustParse("256Mi")
+	defaultTmpSizeLimitQty         = resource.MustParse("2Gi")
 	verifiedSizeLimitQty           = resource.MustParse("16Mi")
 	sentinelSizeLimitQty           = resource.MustParse("16Mi")
 	stepSizeLimitQty               = resource.MustParse("1Mi")
@@ -408,7 +421,7 @@ func KBVolumeName(packName string) string {
 	return SafeLabelValue(KBVolumeNamePrefix + strings.TrimSpace(packName))
 }
 
-// SandboxPodSpec holds the inputs used to build a Kueue-admitted restricted-PSA ForgeSandbox Pod.
+// SandboxPodSpec holds the inputs used to build a Kueue-admitted PSA-baseline hardened ForgeSandbox Pod.
 type SandboxPodSpec struct {
 	Forger                  *workercore.ModelDeploymentForger
 	Name                    string
@@ -431,9 +444,10 @@ type SandboxPodSpec struct {
 	ImagePullSecrets        []core.LocalObjectReference
 }
 
-// BuildSandboxPod builds a Kueue-admitted, restricted Pod Security compliant ForgeSandbox Pod with
-// a single accelerator card, slice, or hardware partition, GPU architecture nodeSelector, emptyDir
-// staging volumes, and zero hostPath volumes.
+// BuildSandboxPod builds a Kueue-admitted, PSA-baseline hardened ForgeSandbox Pod with
+// ReadOnlyRootFilesystem, dropped Linux capabilities, RuntimeDefault seccomp, a single accelerator
+// card, slice, or hardware partition, GPU architecture nodeSelector, bounded emptyDir staging
+// volumes, and zero hostPath volumes.
 func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	if spec.Forger == nil {
 		return nil, errors.New("forger must not be nil")
@@ -556,6 +570,14 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 			},
 		},
+		{
+			Name: TmpVolumeName,
+			VolumeSource: core.VolumeSource{
+				EmptyDir: &core.EmptyDirVolumeSource{
+					SizeLimit: ptr.To(defaultTmpSizeLimitQty.DeepCopy()),
+				},
+			},
+		},
 	}
 	if stateEnabled {
 		volumes = append(volumes,
@@ -613,10 +635,17 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Image:                    operatorImage,
 			Command:                  []string{"gpustack-operator"},
 			Args:                     mockRunnerArgs,
-			Env:                      mockRunnerEnvVars(stateOutput, engineImageValue, kbDirValue),
-			Resources:                *gpuResources.DeepCopy(),
-			SecurityContext:          restrictedContainerSecurityContext(),
-			VolumeMounts:             runnerVolumeMounts(stateEnabled, kbMounts),
+			Ports: []core.ContainerPort{
+				{
+					Name:          ForgeSandboxMetricsPortName,
+					ContainerPort: ForgeSandboxMetricsPort,
+					Protocol:      core.ProtocolTCP,
+				},
+			},
+			Env:             mockRunnerEnvVars(stateOutput, engineImageValue, kbDirValue),
+			Resources:       *gpuResources.DeepCopy(),
+			SecurityContext: sandboxContainerSecurityContext(),
+			VolumeMounts:    runnerVolumeMounts(stateEnabled, kbMounts),
 		}
 		initContainers = []core.Container{
 			mockRunner,
@@ -627,7 +656,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Command:                  []string{"gpustack-operator"},
 				Args:                     mockVerifierArgs,
 				Resources:                *gpuResources.DeepCopy(),
-				SecurityContext:          restrictedContainerSecurityContext(),
+				SecurityContext:          sandboxContainerSecurityContext(),
 				VolumeMounts:             verifierVolumeMounts(stateEnabled, false),
 			},
 		}
@@ -648,10 +677,17 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 			Image:                    strings.TrimSpace(runner.Image),
 			ImagePullPolicy:          runner.ImagePullPolicy,
-			Env:                      buildSandboxRunnerEnv(runner.Env, stateOutput, engineImageValue, kbDirValue),
-			Resources:                *gpuResources.DeepCopy(),
-			SecurityContext:          restrictedContainerSecurityContext(),
-			VolumeMounts:             runnerVolumeMounts(stateEnabled, kbMounts),
+			Ports: []core.ContainerPort{
+				{
+					Name:          ForgeSandboxMetricsPortName,
+					ContainerPort: ForgeSandboxMetricsPort,
+					Protocol:      core.ProtocolTCP,
+				},
+			},
+			Env:             buildSandboxRunnerEnv(runner.Env, stateOutput, engineImageValue, kbDirValue),
+			Resources:       *gpuResources.DeepCopy(),
+			SecurityContext: sandboxContainerSecurityContext(),
+			VolumeMounts:    runnerVolumeMounts(stateEnabled, kbMounts),
 		}
 		if stateEnabled {
 			runnerContainer.Command = []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}
@@ -695,7 +731,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Name:            StageSentinelContainerName,
 				Image:           operatorImage,
 				Command:         []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"},
-				SecurityContext: restrictedContainerSecurityContext(),
+				SecurityContext: sandboxContainerSecurityContext(),
 				VolumeMounts: []core.VolumeMount{
 					{Name: SentinelVolumeName, MountPath: SentinelMountPath},
 				},
@@ -716,7 +752,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 					{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 				},
 				Resources:       *gpuResources.DeepCopy(),
-				SecurityContext: restrictedContainerSecurityContext(),
+				SecurityContext: sandboxContainerSecurityContext(),
 				VolumeMounts:    verifierVolumeMounts(stateEnabled, true),
 			},
 		}
@@ -727,7 +763,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		Image:           operatorImage,
 		Command:         []string{"gpustack-operator"},
 		Args:            []string{"model-forger", "hold", "--max-duration", holdDuration.String()},
-		SecurityContext: restrictedContainerSecurityContext(),
+		SecurityContext: sandboxContainerSecurityContext(),
+		VolumeMounts: []core.VolumeMount{
+			{Name: TmpVolumeName, MountPath: TmpMountPath},
+		},
 	}
 
 	labels := sandboxCommonLabels(spec.Forger.Name, spec.RoleName, spec.Generation)
@@ -747,7 +786,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			PriorityClassName:            strings.TrimSpace(spec.SandboxSpec.PriorityClassName),
 			NodeSelector:                 nodeSelector,
 			ImagePullSecrets:             mergeImagePullSecrets(spec.ImagePullSecrets, spec.SandboxSpec.ImagePullSecrets),
-			SecurityContext:              restrictedPodSecurityContext(),
+			SecurityContext:              sandboxPodSecurityContext(),
 			InitContainers:               initContainers,
 			Containers:                   []core.Container{holdContainer},
 			Volumes:                      volumes,
@@ -838,17 +877,26 @@ func resolveSandboxKnowledgePackMounts(
 	return out, nil
 }
 
+var sandboxDefaultScratchEnvVars = []core.EnvVar{
+	{Name: "HOME", Value: "/tmp"},
+	{Name: "TMPDIR", Value: "/tmp"},
+	{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
+	{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
+	{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
+}
+
 func mockRunnerEnvVars(
 	stateOutput *workercore.ModelDeploymentForgerSandboxStateOutput,
 	engineImage string,
 	kbDir string,
 ) []core.EnvVar {
-	env := make([]core.EnvVar, 0, 4)
+	env := make([]core.EnvVar, 0, 4+len(sandboxDefaultScratchEnvVars))
 	env = append(env, stateDirEnvVars(stateOutput)...)
 	env = append(env,
 		core.EnvVar{Name: envForgeEngineImage, Value: engineImage},
 		core.EnvVar{Name: envForgeKBDir, Value: kbDir},
 	)
+	env = append(env, sandboxDefaultScratchEnvVars...)
 	return env
 }
 
@@ -858,7 +906,7 @@ func buildSandboxRunnerEnv(
 	engineImage string,
 	kbDir string,
 ) []core.EnvVar {
-	env := make([]core.EnvVar, 0, 6+len(userEnv))
+	env := make([]core.EnvVar, 0, 6+len(sandboxDefaultScratchEnvVars)+len(userEnv))
 	env = append(env,
 		core.EnvVar{Name: envForgeInputDir, Value: InputMountPath},
 		core.EnvVar{Name: envForgeOutputDir, Value: OutputMountPath},
@@ -868,6 +916,18 @@ func buildSandboxRunnerEnv(
 		core.EnvVar{Name: envForgeEngineImage, Value: engineImage},
 		core.EnvVar{Name: envForgeKBDir, Value: kbDir},
 	)
+	userDefined := make(map[string]struct{}, len(userEnv))
+	for i := range userEnv {
+		name := strings.TrimSpace(userEnv[i].Name)
+		if name != "" {
+			userDefined[name] = struct{}{}
+		}
+	}
+	for _, def := range sandboxDefaultScratchEnvVars {
+		if _, exists := userDefined[def.Name]; !exists {
+			env = append(env, def)
+		}
+	}
 	for i := range userEnv {
 		ev := &userEnv[i]
 		name := strings.TrimSpace(ev.Name)
@@ -895,15 +955,16 @@ func buildSandboxRunnerEnv(
 	return env
 }
 
-// runnerVolumeMounts mounts the input ConfigMap read-only, the output emptyDir writable, and any
-// resolved knowledgePacks read-only under /var/run/gpustack/forge/kb/<name> on forge-runner only.
-// When stateOutput is enabled, both the campaign-state emptyDir and the step-coordination emptyDir
-// are mounted writable on forge-runner.
+// runnerVolumeMounts mounts the input ConfigMap read-only, the output and /tmp emptyDirs writable,
+// and any resolved knowledgePacks read-only under /var/run/gpustack/forge/kb/<name> on
+// forge-runner only. When stateOutput is enabled, both the campaign-state emptyDir and the
+// step-coordination emptyDir are mounted writable on forge-runner.
 func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount) []core.VolumeMount {
-	mounts := make([]core.VolumeMount, 0, 4+len(kbMounts))
+	mounts := make([]core.VolumeMount, 0, 5+len(kbMounts))
 	mounts = append(mounts,
 		core.VolumeMount{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		core.VolumeMount{Name: OutputVolumeName, MountPath: OutputMountPath},
+		core.VolumeMount{Name: TmpVolumeName, MountPath: TmpMountPath},
 	)
 	if stateEnabled {
 		mounts = append(mounts,
@@ -921,13 +982,14 @@ func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount)
 	return mounts
 }
 
-// verifierVolumeMounts mounts input and output read-only, verified writable, sentinel read-only
-// in External mode, and forge-step read-only when state-preserving step wrapping is enabled.
+// verifierVolumeMounts mounts input and output read-only, verified and /tmp writable, sentinel
+// read-only in External mode, and forge-step read-only when state-preserving step wrapping is enabled.
 func verifierVolumeMounts(stateEnabled, mountSentinel bool) []core.VolumeMount {
 	mounts := []core.VolumeMount{
 		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
 		{Name: VerifiedVolumeName, MountPath: VerifiedMountPath},
+		{Name: TmpVolumeName, MountPath: TmpMountPath},
 	}
 	if mountSentinel {
 		mounts = append(mounts, core.VolumeMount{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true})
@@ -1327,24 +1389,19 @@ func buildSandboxContainerResources(spec SandboxPodSpec) (core.ResourceRequireme
 	return rr, nil
 }
 
-func restrictedPodSecurityContext() *core.PodSecurityContext {
+func sandboxPodSecurityContext() *core.PodSecurityContext {
 	return &core.PodSecurityContext{
-		RunAsNonRoot: ptr.To(true),
-		RunAsUser:    ptr.To[int64](65532),
-		RunAsGroup:   ptr.To[int64](65532),
-		FSGroup:      ptr.To[int64](65532),
 		SeccompProfile: &core.SeccompProfile{
 			Type: core.SeccompProfileTypeRuntimeDefault,
 		},
 	}
 }
 
-func restrictedContainerSecurityContext() *core.SecurityContext {
+func sandboxContainerSecurityContext() *core.SecurityContext {
 	return &core.SecurityContext{
+		Privileged:               ptr.To(false),
 		AllowPrivilegeEscalation: ptr.To(false),
-		RunAsNonRoot:             ptr.To(true),
-		RunAsUser:                ptr.To[int64](65532),
-		RunAsGroup:               ptr.To[int64](65532),
+		ReadOnlyRootFilesystem:   ptr.To(true),
 		Capabilities: &core.Capabilities{
 			Drop: []core.Capability{"ALL"},
 		},
@@ -1359,6 +1416,7 @@ func sandboxCommonLabels(forgerName, roleName string, generation int64) map[stri
 		SandboxLabelName:       sandboxLabelValueName,
 		SandboxLabelInstance:   SafeLabelValue(forgerName),
 		SandboxLabelComponent:  sandboxLabelValueComponent,
+		SandboxLabelManagedBy:  sandboxLabelValueManagedBy,
 		SandboxLabelRole:       SafeLabelValue(roleName),
 		SandboxLabelGeneration: strconv.FormatInt(generation, 10),
 	}

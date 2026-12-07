@@ -450,6 +450,10 @@ const (
 const (
 	IngestKindKernel     = "kernel"
 	IngestKindForgeState = "forgeState"
+
+	// UsageSummaryFileName is the optional JSON file written by a sandbox runner alongside kernel
+	// or state outputs carrying per-generation token, cost, and duration accounting.
+	UsageSummaryFileName = "usage-summary.json"
 )
 
 // IngestTreeRequest identifies the worker-owned ForgeSandbox Pod whose emptyDir output tree the
@@ -478,10 +482,11 @@ type IngestTreeResponse struct {
 	// RegistryExportQueueFull or RegistryExportDisabled, the refusal the ledger answered with.
 	RegistryExportReason string `json:"registryExportReason,omitempty"`
 
-	ManifestDigest         string   `json:"manifestDigest"`
-	DispatchManifestDigest string   `json:"dispatchManifestDigest"`
-	SizeBytes              int64    `json:"sizeBytes"`
-	FileCount              int64    `json:"fileCount"`
-	SeedNode               string   `json:"seedNode"`
-	KernelKeys             []string `json:"kernelKeys,omitempty"`
+	ManifestDigest         string              `json:"manifestDigest"`
+	DispatchManifestDigest string              `json:"dispatchManifestDigest"`
+	SizeBytes              int64               `json:"sizeBytes"`
+	FileCount              int64               `json:"fileCount"`
+	SeedNode               string              `json:"seedNode"`
+	KernelKeys             []string            `json:"kernelKeys,omitempty"`
+	Usage                  *IngestUsageSummary `json:"usage,omitempty"`
 }
