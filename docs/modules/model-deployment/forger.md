@@ -301,9 +301,10 @@ namespace:
 - **Ingress**: allows TCP port `9095` (`metrics`) only from the operator namespace (default
   `gpustack-system`) so the `metrics` subresource can scrape live sandbox progress.
 - **Egress**: allows in-cluster broker ports (`8080`, `443`, `8443`) to the operator namespace,
-  external `0.0.0.0/0` excluding the configured pod CIDRs (plus any extra CIDRs the administrator
-  adds, such as `169.254.169.254/32`), and port-scoped DNS (`53/UDP`, `53/TCP`). Clearing the
-  `Setting` removes operator-rendered policies while leaving hand-authored ones untouched.
+  external `0.0.0.0/0` excluding the configured CIDRs (no port cap so private LLM gateways on custom
+  ports remain reachable), and port-scoped DNS (`53/UDP`, `53/TCP`). Pod CIDRs alone do not cover
+  node IPs, Kubernetes service CIDRs, or cloud metadata (`169.254.169.254/32`); include any ranges
+  you want blocked in `network-isolation-pod-cidrs` or layer a stricter companion policy.
 
 For stricter clusters, add a companion egress `NetworkPolicy` targeting
 `app.kubernetes.io/component: forge-sandbox` that restricts external egress to an explicit proxy
