@@ -1786,7 +1786,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			}
 		}
 	}
-	if query.MaxErrorRate != nil && gw.ErrorCIHigh > *query.MaxErrorRate {
+	if query.MaxErrorRate != nil && (gw.ErrorOrTimeoutCount > 0 || gw.ErrorRate > 0) && gw.ErrorCIHigh > *query.MaxErrorRate {
 		hold.Verdict = modelDeploymentCanaryVerdictFail
 		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
 		hold.Message = fmt.Sprintf(

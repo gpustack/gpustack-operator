@@ -292,3 +292,83 @@ def test_asgi_inference_middleware_and_goodput_window_http_endpoint(
     assert body["sum_good_generation_tokens"] == 2
     assert body["ttft_milliseconds"] == pytest.approx(40.0, abs=1.0)
     assert body["itl_milliseconds"] == pytest.approx(15.0, abs=1.0)
+
+
+def test_default_clock_aligns_with_unix_epoch_window_queries(tmp_path: Any) -> None:
+    import time
+
+    async def _ok_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope
+        await receive()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b'{"usage":{"prompt_tokens":10,"completion_tokens":5}}',
+                "more_body": False,
+            }
+        )
+
+    latch = BootLatch(require_ack=False)
+    backend = _StubBackend()
+    # Default GoodputObserver() must record Unix epoch timestamps matching gpustack-operator queries.
+    plane = SentinelControlPlane(
+        backend=backend,
+        latch=latch,
+        probe_manager=ProbeManager(
+            backend=backend,
+            latch=latch,
+            staging_root=tmp_path / "p",
+            sweep_on_init=False,
+        ),
+    )
+    mw = SentinelASGIMiddleware(_ok_app, control_plane=plane)
+
+    async def _drive() -> dict[str, Any]:
+        start_epoch = time.time() - 1.0
+
+        async def _recv() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def _noop_send(_msg: dict[str, Any]) -> None:
+            return None
+
+        await mw(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions"},
+            _recv,
+            _noop_send,
+        )
+        end_epoch = time.time() + 1.0
+
+        gw_sent: list[dict[str, Any]] = []
+
+        async def _gw_send(msg: dict[str, Any]) -> None:
+            gw_sent.append(msg)
+
+        await mw(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/gpustack/v1/goodput_window",
+                "query_string": (
+                    f"window_seconds=60&start_ts={start_epoch:.6f}&end_ts={end_epoch:.6f}".encode()
+                ),
+            },
+            _recv,
+            _gw_send,
+        )
+        assert gw_sent[0]["status"] == 200
+        return json.loads(gw_sent[1]["body"].decode("utf-8"))
+
+    body = asyncio.run(_drive())
+    assert body["total_completed"] == 1
+    assert body["n_good"] == 1
+    assert body["sum_good_generation_tokens"] == 5
+    assert body["window_start_ts"] > 1_700_000_000.0
+    assert body["window_end_ts"] > body["window_start_ts"]

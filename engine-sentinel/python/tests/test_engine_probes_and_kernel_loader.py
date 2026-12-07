@@ -2473,3 +2473,58 @@ def test_probe_request_rejects_malformed_version_and_arch_and_worker_finalizer_g
                 ["float16"],
                 constants={"scale": bad_val},
             )
+
+
+def test_gemma_rmsnorm_adds_one_to_weight_and_gated_rmsnorm_excluded() -> None:
+    import inspect
+
+    from gpustack_engine_sentinel.kernel_loader import (
+        _adapt_and_call_override,
+        _resolve_op_family_for_class,
+    )
+
+    class _FakeWeight:
+        def __init__(self, vals: list[float]) -> None:
+            self.vals = vals
+
+        def float(self) -> _FakeWeight:
+            return _FakeWeight([float(v) for v in self.vals])
+
+        def __add__(self, scalar: float) -> _FakeWeight:
+            return _FakeWeight([v + scalar for v in self.vals])
+
+    class GemmaRMSNorm:
+        name = "gemma_rms_norm"
+
+        def __init__(self) -> None:
+            self.weight = _FakeWeight([0.0, 0.25, -0.5])
+            self.variance_epsilon = 1e-6
+
+    class RMSNormGated:
+        name = "rms_norm_gated"
+
+    assert _resolve_op_family_for_class(GemmaRMSNorm) == "rmsnorm"
+    assert _resolve_op_family_for_class(RMSNormGated) is None
+
+    captured: dict[str, Any] = {}
+
+    def _forged_rms(x: Any, weight: Any, eps: float = 1e-6) -> Any:
+        captured["x"] = x
+        captured["weight"] = weight.vals
+        captured["eps"] = eps
+        return "forged_out"
+
+    sig = inspect.signature(_forged_rms)
+    gemma = GemmaRMSNorm()
+    ok, res = _adapt_and_call_override(
+        _forged_rms, sig, "rmsnorm", gemma, ("x_tensor",), {}
+    )
+    assert ok is True
+    assert res == "forged_out"
+    assert captured["weight"] == [1.0, 1.25, 0.5]
+
+    # GemmaRMSNorm with residual falls back to stock fused implementation.
+    ok_res, _ = _adapt_and_call_override(
+        _forged_rms, sig, "rmsnorm", gemma, ("x_tensor", "res_tensor"), {}
+    )
+    assert ok_res is False

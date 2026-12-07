@@ -127,7 +127,20 @@ def _get_capture_stack() -> list[Any]:
 _LAST_PATCHED_CUDAGRAPH_CLS: type[Any] | None = None
 
 
+def _get_torch_is_dynamo_compiling() -> Callable[[], bool] | None:
+    """Return torch.compiler.is_dynamo_compiling if torch is already imported."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
+    compiler_mod = getattr(torch_mod, "compiler", None)
+    fn = getattr(compiler_mod, "is_dynamo_compiling", None)
+    return fn if callable(fn) else None
+
+
 def _is_stream_capturing(torch_mod: Any | None = None) -> tuple[bool, Any | None]:
+    dynamo_fn = _get_torch_is_dynamo_compiling()
+    if dynamo_fn is not None and dynamo_fn():
+        return False, None
     stack = _get_capture_stack()
     active_graph = stack[-1] if stack else None
     if active_graph is not None:
@@ -1262,6 +1275,24 @@ def _matches_const_axes(
     return True
 
 
+def _is_gemma_rmsnorm(instance: Any) -> bool:
+    """Return True for zero-centered GemmaRMSNorm / Qwen3.5RMSNorm layers (y = rms_norm(x) * (1 + w))."""
+    if instance is None:
+        return False
+    cls = type(instance)
+    cls_name = str(getattr(cls, "__name__", "") or "").lower()
+    op_name = str(getattr(cls, "name", "") or "").lower()
+    return "gemma" in cls_name or "gemma" in op_name
+
+
+def _effective_rmsnorm_weight(instance: Any, weight: Any) -> Any:
+    if weight is None or not _is_gemma_rmsnorm(instance):
+        return weight
+    if hasattr(weight, "float"):
+        return weight.float() + 1.0
+    return weight + 1.0
+
+
 def _adapt_and_call_override(
     fn: Callable[..., Any],
     sig: inspect.Signature,
@@ -1286,16 +1317,21 @@ def _adapt_and_call_override(
         if x is None:
             return False, None
         if residual is not None:
+            if _is_gemma_rmsnorm(instance):
+                return False, None
             if "residual" in sig.parameters:
                 return True, fn(*args, **kwargs)
             return False, None
         weight = getattr(instance, "weight", None) if instance is not None else None
+        weight = _effective_rmsnorm_weight(instance, weight)
         eps = (
             getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
             if instance is not None
             else 1e-6
         )
         if len(pos_params) == 1:
+            if _is_gemma_rmsnorm(instance):
+                return False, None
             return True, fn(x)
         if len(pos_params) == 2:
             if weight is None:
@@ -1331,6 +1367,55 @@ def _adapt_and_call_override(
             if weight is None:
                 return False, None
             return True, fn(x, weight, bias, eps)
+
+    if op_family == "rope_kv_append":
+        param_names = set(sig.parameters.keys())
+        if (
+            "cos" in param_names
+            and "sin" in param_names
+            and "positions" not in param_names
+        ):
+            # vLLM/SGLang RotaryEmbedding passes (positions, query, key[, offsets]).
+            # Only dispatch (q, k, cos, sin) overrides when instance exposes a matching
+            # full-dim NeoX cos_sin_cache for 3D (num_tokens, num_heads, head_dim) tensors;
+            # otherwise fall back cleanly to stock RoPE without tripping kernel_load_error.
+            if instance is None or len(args) < 3:
+                return False, None
+            positions, query, key = args[0], args[1], args[2]
+            cos_sin_cache = getattr(instance, "cos_sin_cache", None)
+            head_size = getattr(
+                instance, "head_size", getattr(instance, "head_dim", None)
+            )
+            rotary_dim = getattr(instance, "rotary_dim", head_size)
+            is_neox = getattr(instance, "is_neox_style", True)
+            if (
+                cos_sin_cache is None
+                or not is_neox
+                or not isinstance(head_size, int)
+                or rotary_dim != head_size
+                or getattr(query, "ndim", 0) != 3
+                or getattr(key, "ndim", 0) != 3
+                or query.shape[-1] != head_size
+                or key.shape[-1] != head_size
+                or getattr(positions, "ndim", 0) != 1
+            ):
+                return False, None
+            try:
+                cs = cos_sin_cache[positions]
+                half = head_size // 2
+                if (
+                    getattr(cs, "ndim", 0) != 2
+                    or cs.shape[-1] != head_size
+                    or half <= 0
+                ):
+                    return False, None
+                c_half = cs[..., :half].to(query.dtype)
+                s_half = cs[..., half:].to(query.dtype)
+                cos_full = c_half.repeat(1, 2)
+                sin_full = s_half.repeat(1, 2)
+            except Exception:
+                return False, None
+            return True, fn(query, key, cos_full, sin_full)
 
     try:
         sig.bind(*args, **kwargs)
@@ -1606,6 +1691,7 @@ def _build_compiled_dispatcher(
             weight = getattr(instance, "weight", None)
             if weight is None:
                 return _COMPILED_FALLBACK
+            weight = _effective_rmsnorm_weight(instance, weight)
             eps = float(
                 getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
             )
@@ -1671,6 +1757,7 @@ def _make_forged_method_wrapper(
     loaded_cache: dict[str, tuple[Callable[..., Any], inspect.Signature] | None] = {}
     patch_torch_cuda_graph()
     is_compiling_fn = _get_torch_is_compiling()
+    is_dynamo_compiling_fn = _get_torch_is_dynamo_compiling()
     compiled_dispatch = (
         _build_compiled_dispatcher(op_family, overrides, target_name)
         if is_compiling_fn is not None
@@ -1760,9 +1847,10 @@ def _make_forged_method_wrapper(
 
         @wraps(orig_fn)
         def _static_wrapper(*args: Any, **kwargs: Any) -> Any:
-            nonlocal is_compiling_fn, compiled_dispatch
+            nonlocal is_compiling_fn, is_dynamo_compiling_fn, compiled_dispatch
             if is_compiling_fn is None and "torch" in sys.modules:
                 is_compiling_fn = _get_torch_is_compiling()
+                is_dynamo_compiling_fn = _get_torch_is_dynamo_compiling()
                 if is_compiling_fn is not None and compiled_dispatch is None:
                     compiled_dispatch = _build_compiled_dispatcher(
                         op_family, overrides, target_name
@@ -1772,7 +1860,8 @@ def _make_forged_method_wrapper(
                     res = compiled_dispatch(None, args, kwargs)
                     if res is not _COMPILED_FALLBACK:
                         return res
-                _record_compile_fallback_stats(None, args, kwargs)
+                if is_dynamo_compiling_fn is None or not is_dynamo_compiling_fn():
+                    _record_compile_fallback_stats(None, args, kwargs)
                 return orig_fn(*args, **kwargs)
             dispatched, result = _try_dispatch(None, args, kwargs)
             if dispatched:
@@ -1784,9 +1873,10 @@ def _make_forged_method_wrapper(
 
     @wraps(orig_fn)
     def _method_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        nonlocal is_compiling_fn, compiled_dispatch
+        nonlocal is_compiling_fn, is_dynamo_compiling_fn, compiled_dispatch
         if is_compiling_fn is None and "torch" in sys.modules:
             is_compiling_fn = _get_torch_is_compiling()
+            is_dynamo_compiling_fn = _get_torch_is_dynamo_compiling()
             if is_compiling_fn is not None and compiled_dispatch is None:
                 compiled_dispatch = _build_compiled_dispatcher(
                     op_family, overrides, target_name
@@ -1796,7 +1886,8 @@ def _make_forged_method_wrapper(
                 res = compiled_dispatch(self, args, kwargs)
                 if res is not _COMPILED_FALLBACK:
                     return res
-            _record_compile_fallback_stats(self, args, kwargs)
+            if is_dynamo_compiling_fn is None or not is_dynamo_compiling_fn():
+                _record_compile_fallback_stats(self, args, kwargs)
             return orig_fn(self, *args, **kwargs)
         dispatched, result = _try_dispatch(self, args, kwargs)
         if dispatched:
@@ -1821,6 +1912,11 @@ def _resolve_op_family_for_class(
         getattr(op_cls, "__name__", None),
     ):
         if isinstance(candidate, str) and candidate.strip():
+            lowered = candidate.strip().lower()
+            # Gated / group RMSNorm layers (e.g. RMSNormGated) have different math
+            # (optional SiLU gating / group_size) and must not bind plain rmsnorm overrides.
+            if "gated" in lowered:
+                return None
             family = classify_op_family(candidate)
             if family is not None:
                 return family

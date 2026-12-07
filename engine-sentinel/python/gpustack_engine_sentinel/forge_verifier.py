@@ -2455,6 +2455,22 @@ def main(argv: list[str] | None = None) -> int:
         warmup_iters=args.warmup_iters,
         bench_iters=args.bench_iters,
     )
+    if result.overall_status != "PASSED":
+        failed_entries = [
+            {
+                "key": e.get("localKernelKey"),
+                "status": e.get("status"),
+                "reason": e.get("reason") or e.get("error"),
+                "speedup": e.get("speedupRatio"),
+                "maxAbs": e.get("maxAbsError"),
+                "maxRel": e.get("maxRelError"),
+            }
+            for e in result.entries
+            if e.get("status") != "PASSED"
+        ]
+        summary = {"error": result.error, "failed": failed_entries}
+        sys.stderr.write(f"forge-verifier FAILED: {json.dumps(summary)}\n")
+        sys.stderr.flush()
     return 0 if result.overall_status == "PASSED" else 1
 
 
