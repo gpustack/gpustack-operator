@@ -36,8 +36,8 @@
 #
 # ROCm builds only the UCX plugin. Its source-built dispatcher depends on
 # nixl-rocm, with no CUDA backend packages or inference-engine image dependency.
-# The production source supervisor currently admits nvidia/nixl and ascend/hixl,
-# but not amd/nixl; ROCm packaging does not establish AMD source-worker support.
+# The production source supervisor admits nvidia/nixl, amd/nixl and ascend/hixl;
+# ROCm packaging does not by itself establish AMD hardware qualification.
 # If overriding LD_LIBRARY_PATH for ROCm, retain /opt/nixl/lib, /opt/ucx/lib
 # and /opt/rocm/lib so the packaged native libraries remain loadable.
 # Package checks do not establish GPU, NPU or RDMA runtime acceptance.
