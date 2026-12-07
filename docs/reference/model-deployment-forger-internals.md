@@ -396,11 +396,14 @@ emits `PinnedCapacityExceeded` warning events without aborting reconciliation fo
   `cumulativeUsage` into `forge-request.json`. `GET .../modeldeploymentforgers/<name>/metrics`
   combines persisted status totals with live JSON metrics scraped from active `ForgeSandbox` `Pod`s
   on TCP port `9095`.
-- **Worker Prometheus metrics**: `gpustack_forger_probes_total{engine,result}`,
+- **Worker lifecycle metrics**: `gpustack_forger_probes_total{engine,result}`,
   `gpustack_forger_probe_duration_seconds{engine}`, `gpustack_forger_sandbox_runs_total{mode,result}`,
-  `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`,
-  `gpustack_forger_llm_tokens_total{model,type}`, `gpustack_forger_llm_cost_microusd_total{model}`,
-  and `gpustack_forger_wall_time_seconds_total{phase}`.
+  `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`, and
+  `gpustack_forger_canary_slo_verdicts_total{verdict}`.
+- **Worker dispatch and usage metrics**: `gpustack_forger_kernel_dispatch_hits_total{mode}`,
+  `gpustack_forger_kernel_compile_bypasses_total`, `gpustack_forger_llm_tokens_total{model,type}`,
+  `gpustack_forger_llm_cost_microusd_total{model}`, and
+  `gpustack_forger_wall_time_seconds_total{phase}`.
 
 ### Usage billing wire contract
 

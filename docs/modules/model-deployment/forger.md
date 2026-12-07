@@ -592,11 +592,12 @@ sandbox scraping without expanding `spec`:
   `GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics` to combine
   persisted `status.usage` and latest generation status with live progress scraped from active
   `ForgeSandbox` `Pod`s on TCP port `9095`.
-- **Worker Prometheus metrics**: The operator exposes `gpustack_forger_probes_total`,
+- **Worker Prometheus metrics**: `gpustack_forger_probes_total`,
   `gpustack_forger_probe_duration_seconds`, `gpustack_forger_sandbox_runs_total`,
   `gpustack_forger_promotions_total`, `gpustack_forger_rollbacks_total`,
-  `gpustack_forger_llm_tokens_total`, `gpustack_forger_llm_cost_microusd_total`, and
-  `gpustack_forger_wall_time_seconds_total` on the worker metrics endpoint.
+  `gpustack_forger_kernel_dispatch_hits_total`, `gpustack_forger_kernel_compile_bypasses_total`,
+  `gpustack_forger_canary_slo_verdicts_total`, `gpustack_forger_llm_tokens_total`,
+  `gpustack_forger_llm_cost_microusd_total`, and `gpustack_forger_wall_time_seconds_total`.
 
 ## Runtime coexistence
 
@@ -720,7 +721,7 @@ persistent holds (require a spec edit):
 | `mdf` `Active` | `True` (`Active`) | `False` (`ShadowMode`, `ObserveOnlyMode`) | `False` (`Suspended`) |
 | `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
 | `mdf` `Ready` | `True` (`Idle`, `RollbackCompleted`) | `False` (`InProgress`) | `False` (`Degraded`) |
-| `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerFailed` after exit `2`/`3`; edit `spec.sandbox.runner`) |
+| `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerMisconfigured` after a generation recorded `RunnerFailed` on exit `2`/`3`; edit `spec.sandbox.runner`) |
 | `mkart` / `mdfsa` | `Resolved=True`, `Degraded=False`, `Pinned=True` (when active) | `Resolved=False` (`Resolving`) | `Resolved=False` (`SourceLost`, `DigestMismatch`), `Pinned=False` (`PinnedCapacityExceeded`), `mkart` `status.quarantined: true` |
 
 ### Day-2 operations
