@@ -180,7 +180,7 @@ pack digest change reopens previously covered `LocalKernelKey` entries.
 ## Runner exit codes
 
 `model_deployment_forger_phases.go` maps a terminated `forge-runner` to an outcome in
-`reconcileSandboxRole`. The guide's [Runner exit codes](../modules/model-deployment/forger.md#runner-exit-codes)
+`reconcileSandboxRole`. The guide's [Sandbox runner](../modules/model-deployment/forger.md#sandbox-runner)
 summarizes operator handling; exact transitions:
 
 | Exit signal | Generation outcome | Condition and recovery |
@@ -268,7 +268,7 @@ cleanup branch in `reconcileSandboxRole`: a settled ingest precedes timeout, run
 verifier-failure, and `Pod`-failure cleanup, whatever the kernel verdict will be.
 
 An open ingest keeps the sandbox untouched and retries up to `10` minutes past the `Pod` deadline.
-The guide's [State ingestion and mounts](../modules/model-deployment/forger.md#state-ingestion-and-mounts)
+The guide's [Campaign state](../modules/model-deployment/forger.md#campaign-state)
 summarizes operator behavior.
 
 `status.roles[].forgeStateRef` is the durable resume marker written before cleanup proceeds.
@@ -332,7 +332,7 @@ worker memory until the terminal record; `forgeStateRef` and Events survive work
 Administrators configure `ModelStore.spec.registryExport.profiles[]` (at most `8` profiles with
 unique IDs) on the public `worker.gpustack.ai/v1` API, and `NodeModelStoreReconciler` renders
 matching profiles onto each matched `Node`'s `NodeModelStore.spec.registryExport`. The guide's
-[Export images and status](../modules/model-deployment/forger.md#export-images-and-status) covers
+[Registry export](../modules/model-deployment/forger.md#registry-export) covers
 operator setup.
 
 The ingest queues the push after local publish and answers immediately so a slow registry never
