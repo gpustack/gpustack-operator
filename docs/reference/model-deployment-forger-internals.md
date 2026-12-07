@@ -388,6 +388,50 @@ names no tenant and no credential (full errors stay in the node plugin log):
 
 ## SLO canary and reopen
 
+### Goodput window and metrics
+
+`gpustack-engine-sentinel` (`GoodputObserver`, `MAX_RETAINED_RECORDS = 16384`) wraps ASGI calls on
+`/v1/completions`, `/v1/chat/completions`, `/v1/responses`, and `/generate` without storing prompt
+text. It records Unix wall-clock timestamps, monotonic *time to first token (TTFT)*, per-request
+P95 SSE *inter-token latency (ITL)* (for `generation_tokens >= 2`), and tail-8 KiB `usage` token
+counts (falling back to non-`[DONE]` SSE frames).
+
+Client cancellations (`499` or `http.disconnect`) are excluded from `total_completed`;
+`client_cancel_rate > 0.20` sets `inconclusive_reason: "high_client_cancellation_rate"`. Over
+window duration `W` seconds (`z = 1.959963984540054`), `GET /gpustack/v1/goodput_window` computes:
+
+- **Joint compliance (`n_good`, `G`)**: A `2xx` completion increments `n_good` and
+  `G = sum(g_i)` (`sum_good_generation_tokens`) only when `TTFT <= ttftTargetMilliseconds` (if
+  set) and `ITL <= itlTargetMilliseconds` (if set and `g_i >= 2`).
+- **Request Goodput**: `n_good / W`, with Poisson 95% lower bound
+  `max(0, n_good + 0.5*z^2 - z*sqrt(n_good + 0.25*z^2)) / W`.
+- **Token Goodput**: `G / W`, with log-normal variance 95% lower bound
+  `G * exp(-z * sqrt(sum(g_i^2)) / G) / W` (`0` when `G == 0`).
+- **Tail latency**: Empirical quantile `q` (`latencyQuantile`, default `0.95`) over `TTFT` and
+  `ITL`, with order-statistic 95% upper bound
+  `sorted[min(n-1, max(0, ceil(n*q + z*sqrt(n*q*(1-q))) - 1))]`.
+- **Error rate**: `k / n` over `5xx`/`408`/`504`/timeouts with Wilson 95% upper bound
+  `(p + z^2/(2n) + z*sqrt((p*(1-p) + z^2/(4n))/n)) / (1 + z^2/n)` (zero-error windows never fail
+  on small-sample Wilson bounds alone).
+- **Cohort comparability**: `isl_quantiles` and `osl_quantiles` (`p50`/`p90`/`p95`/`p99`) compare
+  input and output token distributions between baseline and canary slots.
+
+`spec.roles[].slo` accepts five `metric` enum values (`Goodput`, `GenerationTokensPerSecond`,
+`PromptTokensPerSecond`, `TotalTokensPerSecond`, `RequestsPerSecond`). All five validate at
+admission, enter `sloFingerprint`, and pass to `forge-request.json`, while local controller checks
+(`goodputWindowMeetsExplicitSLO`) evaluate `/gpustack/v1/goodput_window` by populated target field:
+
+| SLO field | Default / range | Local controller check |
+|---|---|---|
+| `scope`, `windowSeconds` | `Role` (`Role`/`Deployment`), `60` (`10..3600`) | Sets query window and whether replica-count edits preserve `sloFingerprint` |
+| `metric` | `Goodput` (5 enum values) | Passed to `forge-request.json` and `sloFingerprint`; local gate always reads Goodput window |
+| `targetRequestsPerSecond` | Optional (`> 0`) | Requires `goodput_requests_per_second_ci_low >= target` |
+| `targetGenerationTokensPerSecond` | Optional (`> 0`) | Requires `goodput_generation_tokens_per_second_ci_low >= target` |
+| `targetPromptTokensPerSecond` | Optional (`> 0`) | Passed to `forge-request.json` and `sloFingerprint` only (no prompt-rate field in window) |
+| `ttftTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance and requires `ttft_milliseconds_ci_high <= target` |
+| `itlTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance (`g_i >= 2`) and requires `itl_milliseconds_ci_high <= target` |
+| `latencyQuantile`, `maxErrorRate` | `0.95` (`(0,1]`), `0.01` (`[0,1]`) | Sets latency quantile and requires `error_ci_high <= maxErrorRate` when errors occur |
+
 ### Canary SLO gate
 
 Configure per-role targets under `spec.roles[].slo` (`scope` default `Role`, `metric` default

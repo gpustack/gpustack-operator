@@ -54,13 +54,13 @@ spec:
     - name: decode  # target role: Server, Prefill, or Decode
       maxKernelsPerGeneration: 4  # optional; range 1..16
       minSpeedupRatio: "1.05"  # optional, default: 1.05; minimum 1.01
-      slo:  # optional; pairs with rollout.sloGate or inherits scaler targets
-        scope: Role  # default: Role
+      slo:  # optional; overrides targets derived from a bound ModelDeploymentScaler
+        scope: Role  # default: Role; enum: Role, Deployment
         windowSeconds: 60  # range 10..3600; default: 60
-        metric: Goodput  # default: Goodput
-        targetGenerationTokensPerSecond: "120"
-        ttftTargetMilliseconds: "500"
-        itlTargetMilliseconds: "40"
+        metric: Goodput  # default: Goodput; also Generation/Prompt/TotalTokensPerSecond, RequestsPerSecond
+        targetGenerationTokensPerSecond: "120"  # optional; also targetRequestsPerSecond, targetPromptTokensPerSecond
+        ttftTargetMilliseconds: "500"  # optional; evaluated at latencyQuantile (default: 0.95)
+        itlTargetMilliseconds: "40"  # optional; maxErrorRate defaults to 0.01
   probe:
     steps: 4  # optional, default: 4; range 3..5
     cooldownSeconds: 600  # optional; minimum 60 s between passes
@@ -350,6 +350,9 @@ a readiness gate:
   digest before sibling replicas roll.
 - **SLO canary gate**: When *`rollout.sloGate.enabled`* is `true`, slot 1 holds for
   *`observationWindowSeconds`* until *`minSamples`* requests confirm Goodput and dispatch hits.
+- **Goodput measurement**: Goodput counts `2xx` completions meeting *time to first token (TTFT)*
+  and *inter-token latency (ITL)* targets. Local checks enforce throughput, *TTFT*, *ITL*, and
+  *`maxErrorRate`*.
 - **Rollback and quarantine**: Readiness timeouts or SLO failures revert *`kernelArtifactRef`* and
   quarantine the `ModelKernelArtifact`. Inconclusive windows revert without quarantining.
 - **Bounded reopen**: Changing *`roles[].slo`* or observing sustained Goodput deficit reopens
@@ -437,6 +440,9 @@ Before downgrading to a release without `ModelDeploymentForger`, run these steps
   (`0.8` → `0.9`) or *tensor parallelism (TP)* / *expert parallelism (EP)* edits re-forge.
 - **Recreate capacity**: Each swap deletes the old slot first to avoid double GPU quota. A
   1-replica role has brief downtime.
+- **SLO metric enforcement**: Local SLO checks enforce Goodput throughput, *TTFT*, *ITL*, and
+  *`maxErrorRate`*. `PromptTokensPerSecond`, `TotalTokensPerSecond`, and
+  *`targetPromptTokensPerSecond`* pass through to the runner only.
 - **Image volume floor**: OCI image knowledge packs and *`spec.source.image`* kernel artifacts
   require Kubernetes `1.35+` and containerd `2.1+`.
 
