@@ -1,0 +1,40 @@
+{
+  "schemaVersion": "gpustack-forge-dispatch/v2",
+  "compatibility": {
+    "architecture": "gfx942",
+    "engine": "vLLM",
+    "engineVersion": "0.8.5",
+    "manufacturer": "amd"
+  },
+  "checksums": {
+    "kernels/rmsnorm/kernel.hsaco": "sha256:71a8e4776e851a4ce4134c828898da9991fc5c217e16a5a7df9bcff550c1f930",
+    "kernels/rmsnorm/launch-table.json": "sha256:389c351f03d5856558196b984d76f7d2bd4d0db3522d9b6beba6b268edebe561",
+    "solutions/rmsnorm_v2.json": "sha256:1934ce25ccfa553afa6c6758bd39cfa1e4df9a29ac5fababc5c56d07107e8b18",
+    "traces/rmsnorm_v2.json": "sha256:4d827bc0c000b60f2abc8041f0c82f642e9e414c61f548dad7912aa5178f0f7a"
+  },
+  "entries": [
+    {
+      "artifactFormat": "device_aot",
+      "baselineLatencyUs": 100.0,
+      "definition": "rmsnorm_hidden4096",
+      "deviceArtifact": {
+        "sourceDsl": "hip_cpp",
+        "deviceBinaryPath": "kernels/rmsnorm/kernel.hsaco",
+        "deviceBinarySha256": "sha256:71a8e4776e851a4ce4134c828898da9991fc5c217e16a5a7df9bcff550c1f930",
+        "launchTablePath": "kernels/rmsnorm/launch-table.json",
+        "launchTableSha256": "sha256:389c351f03d5856558196b984d76f7d2bd4d0db3522d9b6beba6b268edebe561",
+        "minDriverVersion": "6.3",
+        "toolkitVersion": "6.3",
+        "maxWorkspaceBytes": 0
+      },
+      "entrypoint": "rmsnorm",
+      "forgedLatencyUs": 78.0,
+      "localKernelKey": "vllm/0.8/amd/gfx942/rmsnorm/0aa5cf1b07cf9d6f",
+      "solutionPath": "solutions/rmsnorm_v2.json",
+      "solutionSha256": "sha256:1934ce25ccfa553afa6c6758bd39cfa1e4df9a29ac5fababc5c56d07107e8b18",
+      "speedupRatio": 1.28,
+      "tracePath": "traces/rmsnorm_v2.json",
+      "traceSha256": "sha256:4d827bc0c000b60f2abc8041f0c82f642e9e414c61f548dad7912aa5178f0f7a"
+    }
+  ]
+}

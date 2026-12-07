@@ -1,11 +1,13 @@
 package modelforger
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelmanager/ingest"
@@ -733,4 +735,496 @@ func TestForgeRequestAdditiveWireRoundTripAndFingerprints(t *testing.T) {
 	fp8Unsupported.Architecture = "sm_80"
 	fp8Unsupported.TargetKernelKeys = []string{"vllm/0.8/nvidia/sm_80/fp8_block_scaled_gemm/" + fp8Key.SignatureHash16}
 	require.Error(t, ValidateForgeRequest(&fp8Unsupported))
+}
+
+func TestValidateDispatchManifestV2AndKillSwitch(t *testing.T) {
+	t.Parallel()
+
+	cudaKey := sampleValidKernelKey(t, modelkernelkey.OpFamilyRMSNorm)
+	rocmKeySpec, err := modelkernelkey.Build(modelkernelkey.BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "amd",
+		Arch:          "gfx942",
+		OpFamily:      modelkernelkey.OpFamilyRMSNorm,
+		ConstAxes:     map[string]int64{"hidden_size": 4096},
+		InputDtypes:   []string{"bfloat16"},
+		OutputDtypes:  []string{"bfloat16"},
+	})
+	require.NoError(t, err)
+	rocmKey := rocmKeySpec.String()
+
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	digestC := "sha256:" + strings.Repeat("c", 64)
+	digestD := "sha256:" + strings.Repeat("d", 64)
+
+	validCUDAv2 := func() *DispatchManifest {
+		return &DispatchManifest{
+			SchemaVersion: DispatchManifestV2SchemaVersion,
+			Compatibility: DispatchCompatibility{
+				Engine:        "vLLM",
+				EngineVersion: "0.8.5",
+				Manufacturer:  "nvidia",
+				Architecture:  "sm_90a",
+			},
+			Checksums: map[string]string{
+				"kernels/rmsnorm/kernel.cubin":      digestA,
+				"kernels/rmsnorm/launch-table.json": digestB,
+				"solutions/rmsnorm_v2.json":         digestC,
+				"traces/rmsnorm_v2.json":            digestD,
+			},
+			Entries: []DispatchManifestEntry{
+				{
+					ArtifactFormat: ArtifactFormatDeviceAOT,
+					LocalKernelKey: cudaKey,
+					Definition:     "rmsnorm_hidden4096",
+					SolutionPath:   "solutions/rmsnorm_v2.json",
+					SolutionSHA256: digestC,
+					DeviceArtifact: &DispatchDeviceArtifact{
+						SourceDSL:          DeviceAOTSourceDSLTriton,
+						DeviceBinaryPath:   "kernels/rmsnorm/kernel.cubin",
+						DeviceBinarySHA256: digestA,
+						LaunchTablePath:    "kernels/rmsnorm/launch-table.json",
+						LaunchTableSHA256:  digestB,
+						MinDriverVersion:   "550.54",
+						ToolkitVersion:     "12.9",
+						MaxWorkspaceBytes:  0,
+					},
+					Entrypoint:        "rmsnorm",
+					TracePath:         "traces/rmsnorm_v2.json",
+					TraceSHA256:       digestD,
+					BaselineLatencyUs: 100,
+					ForgedLatencyUs:   74,
+					SpeedupRatio:      1.35,
+				},
+			},
+		}
+	}
+
+	validROCmV2 := func() *DispatchManifest {
+		m := validCUDAv2()
+		m.Compatibility.Manufacturer = "amd"
+		m.Compatibility.Architecture = "gfx942"
+		m.Checksums = map[string]string{
+			"kernels/rmsnorm/kernel.hsaco":      digestA,
+			"kernels/rmsnorm/launch-table.json": digestB,
+			"solutions/rmsnorm_v2.json":         digestC,
+			"traces/rmsnorm_v2.json":            digestD,
+		}
+		m.Entries[0].LocalKernelKey = rocmKey
+		m.Entries[0].DeviceArtifact.SourceDSL = DeviceAOTSourceDSLHIPCPP
+		m.Entries[0].DeviceArtifact.DeviceBinaryPath = "kernels/rmsnorm/kernel.hsaco"
+		m.Entries[0].DeviceArtifact.MinDriverVersion = "6.3"
+		m.Entries[0].DeviceArtifact.ToolkitVersion = "6.3"
+		return m
+	}
+
+	cases := []struct {
+		name             string
+		manifest         func() *DispatchManifest
+		opts             DispatchManifestValidationOptions
+		wantErr          string
+		wantDisabledType bool
+	}{
+		{
+			name:     "valid CUDA v2 device_aot manifest",
+			manifest: validCUDAv2,
+		},
+		{
+			name:     "valid ROCm v2 device_aot manifest",
+			manifest: validROCmV2,
+		},
+		{
+			name:     "rejects v2 when enableDeviceAotArtifacts kill-switch is false",
+			manifest: validCUDAv2,
+			opts: DispatchManifestValidationOptions{
+				EnableDeviceAOT: ptr.To(false),
+			},
+			wantErr:          "disabled by cluster policy",
+			wantDisabledType: true,
+		},
+		{
+			name: "rejects unknown schemaVersion fail-closed",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.SchemaVersion = "gpustack-forge-dispatch/v3"
+				return m
+			},
+			wantErr: "unsupported dispatch manifest schemaVersion",
+		},
+		{
+			name: "rejects device_aot in v1 manifest fail-closed",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.SchemaVersion = DispatchManifestSchemaVersion
+				return m
+			},
+			wantErr: "forbidden in gpustack-forge-dispatch/v1",
+		},
+		{
+			name: "rejects deviceArtifact on python_source entry",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].ArtifactFormat = ArtifactFormatPythonSource
+				m.Entries[0].LibraryPath = "kernels/rmsnorm/kernel.py"
+				return m
+			},
+			wantErr: "must not specify deviceArtifact",
+		},
+		{
+			name: "rejects .so smuggled in python_source libraryPath",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.SchemaVersion = DispatchManifestSchemaVersion
+				m.Entries[0].ArtifactFormat = ArtifactFormatPythonSource
+				m.Entries[0].DeviceArtifact = nil
+				m.Entries[0].LibraryPath = "kernels/rmsnorm/evil.so"
+				m.Checksums = map[string]string{
+					"kernels/rmsnorm/evil.so":   digestA,
+					"solutions/rmsnorm_v2.json": digestC,
+					"traces/rmsnorm_v2.json":    digestD,
+				}
+				return m
+			},
+			wantErr: "must end with .py",
+		},
+		{
+			name: "rejects libraryPath set on device_aot entry",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].LibraryPath = "kernels/rmsnorm/kernel.py"
+				return m
+			},
+			wantErr: "must not set libraryPath",
+		},
+		{
+			name: "rejects unknown artifactFormat fail-closed",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].ArtifactFormat = "native_so"
+				return m
+			},
+			wantErr: "unsupported artifactFormat",
+		},
+		{
+			name: "rejects unknown sourceDsl",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].DeviceArtifact.SourceDSL = "unknown_dsl"
+				return m
+			},
+			wantErr: "sourceDsl",
+		},
+		{
+			name: "rejects hsaco binary on nvidia compatibility",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].DeviceArtifact.DeviceBinaryPath = "kernels/rmsnorm/kernel.hsaco"
+				return m
+			},
+			wantErr: "must end with .cubin",
+		},
+		{
+			name: "rejects cubin binary on amd compatibility",
+			manifest: func() *DispatchManifest {
+				m := validROCmV2()
+				m.Entries[0].DeviceArtifact.DeviceBinaryPath = "kernels/rmsnorm/kernel.cubin"
+				return m
+			},
+			wantErr: "must end with .hsaco",
+		},
+		{
+			name: "rejects non-json launchTablePath",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].DeviceArtifact.LaunchTablePath = "kernels/rmsnorm/launch-table.yaml"
+				return m
+			},
+			wantErr: "must end with .json",
+		},
+		{
+			name: "rejects maxWorkspaceBytes exceeding cluster cap",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Entries[0].DeviceArtifact.MaxWorkspaceBytes = 128 << 20
+				return m
+			},
+			opts: DispatchManifestValidationOptions{
+				MaxKernelWorkspaceBytes: ptr.To(int64(64 << 20)),
+			},
+			wantErr: "maxWorkspaceBytes",
+		},
+		{
+			name: "rejects v2 manifest without top-level checksums",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				m.Checksums = nil
+				return m
+			},
+			wantErr: "require top-level checksums",
+		},
+		{
+			name: "rejects v2 entry missing from top-level checksums",
+			manifest: func() *DispatchManifest {
+				m := validCUDAv2()
+				delete(m.Checksums, "kernels/rmsnorm/launch-table.json")
+				return m
+			},
+			wantErr: "missing from top-level checksums",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateDispatchManifestWithOptions(tc.manifest(), 1.05, tc.opts)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+			if tc.wantDisabledType {
+				require.True(t, errors.Is(err, ErrDeviceAOTDisabled))
+				var typed *DeviceAOTDisabledError
+				require.True(t, errors.As(err, &typed))
+			}
+		})
+	}
+}
+
+func TestValidateKernelLaunchTableAndBoundedExpr(t *testing.T) {
+	t.Parallel()
+
+	validTable := func() *KernelLaunchTable {
+		return &KernelLaunchTable{
+			SchemaVersion:     KernelLaunchTableSchemaVersion,
+			SourceDSL:         DeviceAOTSourceDSLTileLang,
+			Architecture:      "sm_90a",
+			MinDriverVersion:  "550.54",
+			ToolkitVersion:    "12.9",
+			MaxWorkspaceBytes: 4096,
+			ABIBinding: LaunchABIBinding{
+				Inputs: []LaunchTensorBinding{
+					{Name: "z_tensor", Role: LaunchTensorRoleTensor, Dtype: "bf16", MinAlignBytes: ptr.To(int64(16))},
+					{Name: "a_weight", Role: LaunchTensorRoleTensor, Dtype: "fp8_e4m3fn", MinAlignBytes: ptr.To(int64(16)), ScaleLayout: LaunchScaleLayoutRowMajor},
+				},
+				Outputs: []LaunchTensorBinding{
+					{Name: "out", Role: LaunchTensorRoleTensor, Dtype: "bf16", MinAlignBytes: ptr.To(int64(16)), AliasOf: ptr.To(0)},
+				},
+				Scalars: []LaunchScalarBinding{
+					{Name: "eps", Kind: "f32"},
+				},
+			},
+			SpecializationPredicates: []LaunchSpecializationPredicate{
+				{Kind: "ptr_align", Target: "input:0", AlignBytes: ptr.To(int64(16))},
+				{Kind: "dim_divisible", Target: "input:0", Dim: ptr.To(-1), Divisor: ptr.To(int64(8))},
+				{Kind: "stride_eq", Target: "input:0", Dim: ptr.To(-1), Value: &LaunchPredicateValue{Int: ptr.To(int64(1))}},
+				{Kind: "dtype_exact", Target: "output:0", Value: &LaunchPredicateValue{String: ptr.To("bf16")}},
+			},
+			TMADescriptors: []LaunchTMADescriptor{
+				{
+					Name:        "tma_x",
+					Target:      "input:0",
+					Rank:        2,
+					BoxDims:     []int64{64, 128},
+					Swizzle:     "128B",
+					Interleave:  "NONE",
+					L2Promotion: "128B",
+					OOBFill:     "ZERO",
+				},
+			},
+			Buckets: []LaunchBucket{
+				{
+					Axis:               "num_tokens",
+					MinInclusive:       1,
+					MaxInclusive:       ptr.To(int64(128)),
+					KernelSymbol:       "rmsnorm_small",
+					GridExpr:           []string{"cdiv(num_tokens, 4)", "min(num_tokens, 8)", "max(1, num_tokens // 16)"},
+					BlockDims:          []int64{128, 1, 1},
+					ClusterDims:        []int64{1, 1, 1},
+					DynamicSmemBytes:   4096,
+					WorkspaceBytesExpr: "num_tokens * 16",
+					KernelParams: []LaunchKernelParam{
+						{Offset: 0, Size: 8, Source: "input_ptr:0"},
+						{Offset: 8, Size: 8, Source: "input_ptr:1"},
+						{Offset: 16, Size: 8, Source: "output_ptr:0"},
+						{Offset: 24, Size: 4, Source: "scalar:eps"},
+						{Offset: 28, Size: 4, Source: "dim:input:0:0"},
+						{Offset: 32, Size: 8, Source: "workspace_ptr"},
+						{Offset: 64, Size: 128, Source: "tma_desc:tma_x"},
+					},
+				},
+				{
+					Axis:               "num_tokens",
+					MinInclusive:       129,
+					MaxInclusive:       nil,
+					KernelSymbol:       "rmsnorm_large",
+					GridExpr:           []string{"num_tokens", "1", "1"},
+					BlockDims:          []int64{256, 1, 1},
+					ClusterDims:        []int64{1, 1, 1},
+					DynamicSmemBytes:   8192,
+					WorkspaceBytesExpr: "0",
+					KernelParams: []LaunchKernelParam{
+						{Offset: 0, Size: 8, Source: "input_ptr:0"},
+						{Offset: 8, Size: 8, Source: "triton_global_scratch"},
+						{Offset: 16, Size: 8, Source: "triton_profile_scratch"},
+					},
+				},
+			},
+		}
+	}
+
+	// Ordered abiBinding slices preserve non-alphabetical declaration order across JSON round-trip.
+	tbl := validTable()
+	require.NoError(t, ValidateKernelLaunchTable(tbl, DefaultMaxKernelWorkspaceBytes))
+	encoded, err := json.Marshal(tbl)
+	require.NoError(t, err)
+	parsed, err := ParseKernelLaunchTable(encoded, DefaultMaxKernelWorkspaceBytes)
+	require.NoError(t, err)
+	require.Equal(t, []string{"z_tensor", "a_weight"}, []string{parsed.ABIBinding.Inputs[0].Name, parsed.ABIBinding.Inputs[1].Name})
+
+	cases := []struct {
+		name    string
+		mutate  func(*KernelLaunchTable)
+		cap     int64
+		wantErr string
+	}{
+		{
+			name:    "rejects unsupported schemaVersion",
+			mutate:  func(lt *KernelLaunchTable) { lt.SchemaVersion = "gpustack-kernel-launch/v2" },
+			wantErr: "unsupported launch table schemaVersion",
+		},
+		{
+			name:    "rejects unknown DLPack dtype",
+			mutate:  func(lt *KernelLaunchTable) { lt.ABIBinding.Inputs[0].Dtype = "float128" },
+			wantErr: "DLPack 1.1 dtype",
+		},
+		{
+			name:    "rejects aliasOf on input tensor",
+			mutate:  func(lt *KernelLaunchTable) { lt.ABIBinding.Inputs[0].AliasOf = ptr.To(0) },
+			wantErr: "aliasOf",
+		},
+		{
+			name:    "rejects out-of-range aliasOf on output tensor",
+			mutate:  func(lt *KernelLaunchTable) { lt.ABIBinding.Outputs[0].AliasOf = ptr.To(5) },
+			wantErr: "aliasOf",
+		},
+		{
+			name:    "rejects overlapping bucket ranges on same axis",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[1].MinInclusive = 128 },
+			wantErr: "overlapping buckets",
+		},
+		{
+			name:    "rejects overlapping kernelParams offsets",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].KernelParams[1].Offset = 4 },
+			wantErr: "overlaps previous end",
+		},
+		{
+			name:    "rejects TMA param with wrong size",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].KernelParams[6].Size = 64 },
+			wantErr: "must have size 128",
+		},
+		{
+			name:    "rejects eval or arbitrary function call in gridExpr",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].GridExpr[0] = "eval(num_tokens)" },
+			wantErr: "unsupported function",
+		},
+		{
+			name:    "rejects string literal token in gridExpr",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].GridExpr[0] = "__import__('os')" },
+			wantErr: "forbidden token",
+		},
+		{
+			name:    "rejects true division '/' in gridExpr",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].GridExpr[0] = "num_tokens / 2" },
+			wantErr: "true division",
+		},
+		{
+			name:    "rejects floating-point constant in gridExpr",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].GridExpr[0] = "1.5" },
+			wantErr: "floating-point",
+		},
+		{
+			name:    "rejects exponentiation '**' in gridExpr",
+			mutate:  func(lt *KernelLaunchTable) { lt.Buckets[0].GridExpr[0] = "2 ** 10" },
+			wantErr: "exponentiation",
+		},
+		{
+			name:    "rejects maxWorkspaceBytes above cap",
+			mutate:  func(lt *KernelLaunchTable) { lt.MaxWorkspaceBytes = 8192 },
+			cap:     4096,
+			wantErr: "maxWorkspaceBytes",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lt := validTable()
+			tc.mutate(lt)
+			capBytes := tc.cap
+			if capBytes == 0 {
+				capBytes = DefaultMaxKernelWorkspaceBytes
+			}
+			err := ValidateKernelLaunchTable(lt, capBytes)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestForgeRequestRuntimeEnvironmentValidation(t *testing.T) {
+	t.Parallel()
+
+	key := sampleValidKernelKey(t, modelkernelkey.OpFamilyRMSNorm)
+	baseReq := func(env *RuntimeEnvironment) *ForgeRequest {
+		return &ForgeRequest{
+			SchemaVersion:      ForgeRequestSchemaVersion,
+			Engine:             "vLLM",
+			EngineVersion:      "0.8.5",
+			Manufacturer:       "nvidia",
+			Architecture:       "sm_90a",
+			TargetKernelKeys:   []string{key},
+			MinSpeedupRatio:    1.05,
+			Atol:               1e-2,
+			Rtol:               1e-2,
+			RuntimeEnvironment: env,
+		}
+	}
+
+	// Nil RuntimeEnvironment omits the field in JSON.
+	rawNil, err := json.Marshal(baseReq(nil))
+	require.NoError(t, err)
+	require.NotContains(t, string(rawNil), "runtimeEnvironment")
+
+	// Valid RuntimeEnvironment round-trips cleanly.
+	validEnv := &RuntimeEnvironment{
+		LibcVer:            "2.39",
+		CUDADriverVersion:  "570.124",
+		CUDARuntimeVersion: "12.9",
+		PtxasMaxISA:        "sm_90a",
+	}
+	req := baseReq(validEnv)
+	require.NoError(t, ValidateForgeRequest(req))
+	raw, err := json.Marshal(req)
+	require.NoError(t, err)
+	var decoded ForgeRequest
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, validEnv, decoded.RuntimeEnvironment)
+
+	badCases := []struct {
+		name string
+		env  *RuntimeEnvironment
+	}{
+		{name: "whitespace only", env: &RuntimeEnvironment{LibcVer: "   "}},
+		{name: "control char", env: &RuntimeEnvironment{CUDADriverVersion: "570.1\n24"}},
+		{name: "exceeds 64 bytes", env: &RuntimeEnvironment{HIPRuntimeVersion: strings.Repeat("6", 65)}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Error(t, ValidateForgeRequest(baseReq(tc.env)))
+		})
+	}
 }

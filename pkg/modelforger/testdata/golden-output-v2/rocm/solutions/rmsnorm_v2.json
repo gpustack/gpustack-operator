@@ -1,0 +1,23 @@
+{
+  "author": "gpustack-fixture",
+  "definition": "rmsnorm_hidden4096",
+  "description": "Synthetic golden v2 device_aot fixture: RMSNorm, hidden_size=4096, gfx942.",
+  "local_kernel_key": "vllm/0.8/amd/gfx942/rmsnorm/0aa5cf1b07cf9d6f",
+  "name": "rmsnorm_v2",
+  "sources": [
+    {
+      "path": "kernels/rmsnorm/kernel.hsaco"
+    },
+    {
+      "path": "kernels/rmsnorm/launch-table.json"
+    }
+  ],
+  "spec": {
+    "dependencies": [],
+    "entry_point": "rmsnorm",
+    "language": "hip_cpp",
+    "target_hardware": [
+      "amd:gfx942"
+    ]
+  }
+}

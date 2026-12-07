@@ -1254,6 +1254,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		engineImgDigest = extractImageDigest(engineImg)
 	}
 	prevStateAtt := r.readPreviousStateAttestationForLaunch(ctx, mdf, md, rs, hw, normEngineVersion)
+	runtimeEnv := r.readRoleRuntimeEnvironmentForLaunch(ctx, md, mdRole, roleSpec.Name)
 
 	cm, items, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
 		Forger:     mdf,
@@ -1279,6 +1280,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			TrafficSnapshot:          trafficSnap,
 			PreviousStateAttestation: prevStateAtt,
 			CumulativeUsage:          forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
+			RuntimeEnvironment:       runtimeEnv,
 		},
 		Definitions: defs,
 		Workloads:   workloads,
@@ -1292,24 +1294,29 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		return ctrl.Result{}, err
 	}
 
+	enableDeviceAot := settings.ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx)
+	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
+
 	pod, err := modelforger.BuildSandboxPod(modelforger.SandboxPodSpec{
-		Forger:              mdf,
-		Name:                podName,
-		RoleName:            roleSpec.Name,
-		Generation:          rs.ActiveGeneration,
-		InputConfigMapName:  cmName,
-		InputConfigMapItems: items,
-		EntranceQueue:       accType.Status.Entrance,
-		AcceleratorType:     acceleratorTypeAsInstanceType(accType),
-		Manufacturer:        hw.Manufacturer,
-		Hardware:            hw,
-		ExtraNodeSelector:   kpRes.ExtraNodeSelector,
-		OperatorImage:       operatorImg,
-		EngineImage:         engineImg,
-		SandboxSpec:         mdf.Spec.Sandbox,
-		KnowledgePackMounts: kpRes.Mounts,
-		Thresholds:          &thresholds,
-		ImagePullSecrets:    mdRole.ImagePullSecrets,
+		Forger:                   mdf,
+		Name:                     podName,
+		RoleName:                 roleSpec.Name,
+		Generation:               rs.ActiveGeneration,
+		InputConfigMapName:       cmName,
+		InputConfigMapItems:      items,
+		EntranceQueue:            accType.Status.Entrance,
+		AcceleratorType:          acceleratorTypeAsInstanceType(accType),
+		Manufacturer:             hw.Manufacturer,
+		Hardware:                 hw,
+		ExtraNodeSelector:        kpRes.ExtraNodeSelector,
+		OperatorImage:            operatorImg,
+		EngineImage:              engineImg,
+		SandboxSpec:              mdf.Spec.Sandbox,
+		KnowledgePackMounts:      kpRes.Mounts,
+		Thresholds:               &thresholds,
+		ImagePullSecrets:         mdRole.ImagePullSecrets,
+		EnableDeviceAotArtifacts: &enableDeviceAot,
+		MaxKernelWorkspaceBytes:  &maxWorkspaceBytes,
 	})
 	if err != nil {
 		_ = r.Client.Delete(ctx, cm)
@@ -2940,7 +2947,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		}
 	}
 
-	converged, loadErrReason, loadErrMsg, checkErr := r.evaluateRoleRolloutConvergence(ctx, md, mdRole, mka)
+	converged, loadErrReason, loadErrMsg, dispatchByFormat, checkErr := r.evaluateRoleRolloutConvergence(ctx, md, mdRole, mka)
 	if checkErr != nil {
 		return ctrl.Result{}, checkErr
 	}
@@ -2949,6 +2956,9 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 	}
 
 	if converged {
+		dispatchDelta := artifactFormatDispatchDelta(rs.KernelDispatchByFormat, dispatchByFormat)
+		rs.KernelDispatchByFormat = dispatchByFormat
+		recordForgerArtifactFormatDispatchMetrics(dispatchDelta)
 		manifestDigest := ""
 		if mka.Status.Resolved != nil {
 			manifestDigest = mka.Status.Resolved.ManifestDigest
@@ -3053,15 +3063,15 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 	md *workercore.ModelDeployment,
 	mdRole *workercore.ModelDeploymentRole,
 	mka *workercore.ModelKernelArtifact,
-) (converged bool, fatalReason, fatalMessage string, err error) {
-	rkRender := buildModelDeploymentKernelRender(mka, kernelArtifactDeliveryKind(mka))
+) (converged bool, fatalReason, fatalMessage string, dispatchByFormat []workercore.ModelDeploymentForgerArtifactFormatDispatch, err error) {
+	rkRender := buildModelDeploymentKernelRenderWithContext(ctx, mka, kernelArtifactDeliveryKind(mka))
 	if rkRender == nil {
-		return false, "", "", nil
+		return false, "", "", nil, nil
 	}
 
 	allPods, err := r.listDeploymentPods(ctx, md)
 	if err != nil {
-		return false, "", "", err
+		return false, "", "", nil, err
 	}
 
 	var liveRolePods []core.Pod
@@ -3104,95 +3114,471 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 			loadErr, _, _ := summarizeRuntimeConfigKernelState(rcState)
 			if loadErr != "" {
 				return false, classifyKernelLoadErrorReason(loadErr),
-					fmt.Sprintf("Pod %s reported kernel_load_error %q for %s", p.Name, loadErr, mka.Name), nil
+					fmt.Sprintf("Pod %s reported kernel_load_error %q for %s", p.Name, loadErr, mka.Name), nil, nil
 			}
 		} else {
 			readyState, rErr := r.probeClient().GetReady(ctx, target)
 			if rErr == nil && readyState != nil && readyState.KernelLoadError != "" {
 				return false, classifyKernelLoadErrorReason(readyState.KernelLoadError),
 					fmt.Sprintf("Pod %s readiness reported kernel_load_error %q for %s",
-						p.Name, readyState.KernelLoadError, mka.Name), nil
+						p.Name, readyState.KernelLoadError, mka.Name), nil, nil
 			}
 		}
 	}
 
 	if !roleObservedKernelArtifactMatches(md, mdRole.Name, mka.Name) {
-		return false, "", "", nil
+		return false, "", "", nil, nil
 	}
 
 	if _, slotHeld := modelDeploymentReplacementSlotsOf(md).slotFor(mdRole.Name); slotHeld {
-		return false, "", "", nil
+		return false, "", "", nil, nil
 	}
 
 	if mdRole.Replicas > 0 && len(liveRolePods) == 0 {
-		return false, "", "", nil
+		return false, "", "", nil, nil
 	}
 	if mdRole.Replicas == 0 && len(liveRolePods) == 0 {
-		return true, "", "", nil
+		return true, "", "", nil, nil
 	}
 
 	views := modelDeploymentGroupPodsByReplica(liveRolePods)
 	if len(views) != int(mdRole.Replicas) {
-		return false, "", "", nil
+		return false, "", "", nil, nil
 	}
 
 	desiredByOrdinal, err := r.renderDesiredRolePodsForCurrency(ctx, md, mdRole.Name, allPods, maxOrdinal+1)
 	if err != nil {
-		return false, "", "", nil //nolint:nilerr // wait for transient render dependencies (e.g. AcceleratorType) to settle.
+		return false, "", "", nil, nil //nolint:nilerr // wait for transient render dependencies (e.g. AcceleratorType) to settle.
 	}
 	minRenderVer := modelDeploymentEffectiveMinRenderVersion(md)
+	var aggregatedByFormat map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch
 
 	for _, view := range views {
 		if !view.Seated {
-			return false, "", "", nil
+			return false, "", "", nil, nil
 		}
 		shape := modelDeploymentDeployedReplicaShape(view)
 		if !shape.modelDeploymentReplicaIsWhole() {
-			return false, "", "", nil
+			return false, "", "", nil, nil
 		}
 		desiredMembers := desiredByOrdinal[view.Ordinal]
 		for _, member := range view.Members {
 			if !podIsReady(member) || !podMountsKernelRender(member, rkRender) {
-				return false, "", "", nil
+				return false, "", "", nil, nil
 			}
 			seat, seatState := modelDeploymentMemberSeat(member)
 			if seatState == modelDeploymentSeatInvalid {
-				return false, "", "", nil
+				return false, "", "", nil, nil
 			}
 			if seat < 0 || seat >= len(desiredMembers) {
-				return false, "", "", nil
+				return false, "", "", nil, nil
 			}
 			if !modelDeploymentControllerPodMatchesCurrency(
 				md, mdRole, view.Ordinal, seat, member, desiredMembers[seat], minRenderVer,
 			) {
-				return false, "", "", nil
+				return false, "", "", nil, nil
 			}
 		}
 
 		for _, answering := range answeringMembersOfStanding(md, mdRole, view.Members) {
 			target, tErr := r.resolveSentinelTarget(ctx, md, mdRole, answering)
 			if tErr != nil {
-				return false, "", "", nil //nolint:nilerr // answering pod has no reachable sentinel endpoint yet.
+				return false, "", "", nil, nil //nolint:nilerr // answering pod has no reachable sentinel endpoint yet.
 			}
 			rcState, rcErr := r.probeClient().GetRuntimeConfig(ctx, target)
 			if rcErr != nil || rcState == nil {
-				return false, "", "", nil //nolint:nilerr // wait until sentinel runtime_config confirms loaded kernels.
+				return false, "", "", nil, nil //nolint:nilerr // wait until sentinel runtime_config confirms loaded kernels.
 			}
 			loadErr, dispDigest, loadedKeys := summarizeRuntimeConfigKernelState(rcState)
 			if loadErr != "" {
 				return false, classifyKernelLoadErrorReason(loadErr),
-					fmt.Sprintf("Pod %s reported kernel_load_error %q for %s", answering.Name, loadErr, mka.Name), nil
+					fmt.Sprintf("Pod %s reported kernel_load_error %q for %s", answering.Name, loadErr, mka.Name), nil, nil
 			}
 			if wantDispatchDigest != "" && dispDigest != wantDispatchDigest {
-				return false, "", "", nil
+				return false, "", "", nil, nil
 			}
 			if len(loadedKeys) == 0 {
-				return false, "", "", nil
+				return false, "", "", nil, nil
+			}
+			if podFmtStats := extractArtifactFormatDispatchTelemetry(rcState); len(podFmtStats) > 0 {
+				if aggregatedByFormat == nil {
+					aggregatedByFormat = make(map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch, len(podFmtStats))
+				}
+				for _, entry := range podFmtStats {
+					cur := aggregatedByFormat[entry.ArtifactFormat]
+					cur.ArtifactFormat = entry.ArtifactFormat
+					cur.ApplicableInvocations = modelstore.SaturatingAddInt64(cur.ApplicableInvocations, entry.ApplicableInvocations)
+					cur.ForgedExecutions = modelstore.SaturatingAddInt64(cur.ForgedExecutions, entry.ForgedExecutions)
+					cur.ShapeMismatches = modelstore.SaturatingAddInt64(cur.ShapeMismatches, entry.ShapeMismatches)
+					cur.RuntimeFallbacks = modelstore.SaturatingAddInt64(cur.RuntimeFallbacks, entry.RuntimeFallbacks)
+					aggregatedByFormat[entry.ArtifactFormat] = cur
+				}
 			}
 		}
 	}
 
-	return true, "", "", nil
+	return true, "", "", sortedArtifactFormatDispatchList(aggregatedByFormat), nil
+}
+
+func (r *ModelDeploymentForgerReconciler) readRoleRuntimeEnvironmentForLaunch(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	mdRole *workercore.ModelDeploymentRole,
+	roleName string,
+) *modelforger.RuntimeEnvironment {
+	logger := ctrl.LoggerFrom(ctx)
+	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleName)
+	if err != nil {
+		logger.V(1).Info("failed to select leader pod for runtime environment probe", "role", roleName, "err", err)
+		return nil
+	}
+	if leaderPod == nil {
+		return nil
+	}
+	target, err := r.resolveSentinelTarget(ctx, md, mdRole, leaderPod)
+	if err != nil {
+		logger.V(1).Info("failed to resolve sentinel target for runtime environment probe", "role", roleName, "pod", leaderPod.Name, "err", err)
+		return nil
+	}
+	rcState, err := r.probeClient().GetRuntimeConfig(ctx, target)
+	if err != nil {
+		logger.V(1).Info("runtime environment probe failed", "role", roleName, "pod", leaderPod.Name, "err", err)
+		return nil
+	}
+	if rcState == nil {
+		return nil
+	}
+	env, valErr := runtimeEnvironmentFromRuntimeConfigWithErr(rcState)
+	if valErr != nil {
+		logger.V(1).Info("ignoring invalid runtime environment from sentinel probe", "role", roleName, "pod", leaderPod.Name, "err", valErr)
+	}
+	return env
+}
+
+func runtimeEnvironmentFromRuntimeConfigWithErr(
+	rc *runtimecontrol.RuntimeConfigState,
+) (*modelforger.RuntimeEnvironment, error) {
+	if rc == nil {
+		return nil, nil
+	}
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if env, err := convertTypedRuntimeEnvironment(rc.RuntimeEnvironment); env != nil {
+		return env, nil
+	} else {
+		recordErr(err)
+	}
+	for i := range rc.Ranks {
+		if env, err := convertTypedRuntimeEnvironment(rc.Ranks[i].RuntimeEnvironment); env != nil {
+			return env, nil
+		} else {
+			recordErr(err)
+		}
+	}
+	candidates := []map[string]any{
+		rc.Values,
+		rc.BootDefaults,
+	}
+	for i := range rc.Ranks {
+		candidates = append(candidates, rc.Ranks[i].Values)
+	}
+	for _, container := range candidates {
+		if container == nil {
+			continue
+		}
+		for _, key := range []string{"runtime_environment", "runtimeEnvironment"} {
+			raw, ok := container[key]
+			if !ok || raw == nil {
+				continue
+			}
+			m, ok := raw.(map[string]any)
+			if !ok {
+				recordErr(fmt.Errorf("%s has non-map value of type %T", key, raw))
+				continue
+			}
+			env, err := parseRuntimeEnvironmentMap(m)
+			if env != nil {
+				return env, nil
+			}
+			recordErr(err)
+		}
+	}
+	return nil, firstErr
+}
+
+func convertTypedRuntimeEnvironment(
+	in *runtimecontrol.RuntimeEnvironment,
+) (*modelforger.RuntimeEnvironment, error) {
+	if in == nil {
+		return nil, nil
+	}
+	env := &modelforger.RuntimeEnvironment{
+		LibcVer:            strings.TrimSpace(in.LibcVer),
+		CUDADriverVersion:  strings.TrimSpace(in.CUDADriverVersion),
+		CUDARuntimeVersion: strings.TrimSpace(in.CUDARuntimeVersion),
+		HIPRuntimeVersion:  strings.TrimSpace(in.HIPRuntimeVersion),
+		PtxasMaxISA:        strings.TrimSpace(in.PtxasMaxISA),
+	}
+	if env.LibcVer == "" &&
+		env.CUDADriverVersion == "" &&
+		env.CUDARuntimeVersion == "" &&
+		env.HIPRuntimeVersion == "" &&
+		env.PtxasMaxISA == "" {
+		return nil, nil
+	}
+	if err := modelforger.ValidateRuntimeEnvironment(env); err != nil {
+		return nil, err
+	}
+	return env, nil
+}
+
+func parseRuntimeEnvironmentMap(m map[string]any) (*modelforger.RuntimeEnvironment, error) {
+	readField := func(keys ...string) string {
+		for _, k := range keys {
+			v, ok := m[k]
+			if !ok || v == nil {
+				continue
+			}
+			if s, ok := v.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+		return ""
+	}
+	env := &modelforger.RuntimeEnvironment{
+		LibcVer:            readField("libc_ver", "libcVer"),
+		CUDADriverVersion:  readField("cuda_driver_version", "cudaDriverVersion"),
+		CUDARuntimeVersion: readField("cuda_runtime_version", "cudaRuntimeVersion"),
+		HIPRuntimeVersion:  readField("hip_runtime_version", "hipRuntimeVersion"),
+		PtxasMaxISA:        readField("ptxas_max_isa", "ptxasMaxIsa"),
+	}
+	if env.LibcVer == "" &&
+		env.CUDADriverVersion == "" &&
+		env.CUDARuntimeVersion == "" &&
+		env.HIPRuntimeVersion == "" &&
+		env.PtxasMaxISA == "" {
+		return nil, nil
+	}
+	if err := modelforger.ValidateRuntimeEnvironment(env); err != nil {
+		return nil, err
+	}
+	return env, nil
+}
+
+// canonicalArtifactFormat normalizes a dispatch artifact format into the bounded
+// canonical label set ("python_source", "device_aot", "other").
+func canonicalArtifactFormat(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "":
+		return ""
+	case modelforger.ArtifactFormatPythonSource:
+		return modelforger.ArtifactFormatPythonSource
+	case modelforger.ArtifactFormatDeviceAOT:
+		return modelforger.ArtifactFormatDeviceAOT
+	default:
+		return "other"
+	}
+}
+
+func extractArtifactFormatDispatchTelemetry(
+	rc *runtimecontrol.RuntimeConfigState,
+) []workercore.ModelDeploymentForgerArtifactFormatDispatch {
+	if rc == nil {
+		return nil
+	}
+	accum := map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch{}
+	ingestTyped := func(byFmt map[string]runtimecontrol.KernelDispatchFormatStats) {
+		for fmtName, st := range byFmt {
+			fmtKey := canonicalArtifactFormat(fmtName)
+			if fmtKey == "" {
+				continue
+			}
+			cur := accum[fmtKey]
+			cur.ArtifactFormat = fmtKey
+			if st.ApplicableInvocations > 0 {
+				cur.ApplicableInvocations = modelstore.SaturatingAddInt64(cur.ApplicableInvocations, st.ApplicableInvocations)
+			}
+			if forged := st.EffectiveForgedExecutions(); forged > 0 {
+				cur.ForgedExecutions = modelstore.SaturatingAddInt64(cur.ForgedExecutions, forged)
+			}
+			if st.ShapeMismatches > 0 {
+				cur.ShapeMismatches = modelstore.SaturatingAddInt64(cur.ShapeMismatches, st.ShapeMismatches)
+			}
+			if st.RuntimeFallbacks > 0 {
+				cur.RuntimeFallbacks = modelstore.SaturatingAddInt64(cur.RuntimeFallbacks, st.RuntimeFallbacks)
+			}
+			accum[fmtKey] = cur
+		}
+	}
+	ingestTyped(rc.KernelDispatchByFormat)
+	if len(accum) == 0 {
+		for i := range rc.Ranks {
+			ingestTyped(rc.Ranks[i].KernelDispatchByFormat)
+		}
+	}
+	if len(accum) > 0 {
+		return sortedArtifactFormatDispatchList(accum)
+	}
+	ingestContainer := func(container map[string]any) {
+		if container == nil {
+			return
+		}
+		for _, key := range []string{"kernel_dispatch_by_format", "artifact_format_dispatch_stats"} {
+			raw, ok := container[key]
+			if !ok || raw == nil {
+				continue
+			}
+			byFmt, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			parsedAny := false
+			for fmtName, fmtVal := range byFmt {
+				fmtKey := canonicalArtifactFormat(fmtName)
+				if fmtKey == "" {
+					continue
+				}
+				entryMap, ok := fmtVal.(map[string]any)
+				if !ok {
+					continue
+				}
+				parsedAny = true
+				cur := accum[fmtKey]
+				cur.ArtifactFormat = fmtKey
+				cur.ApplicableInvocations = modelstore.SaturatingAddInt64(
+					cur.ApplicableInvocations, jsonInt64Field(entryMap, "applicable_invocations", "applicableInvocations"),
+				)
+				forged := jsonInt64Field(entryMap, "forged_executions", "forgedExecutions")
+				if forged == 0 {
+					forged = modelstore.SaturatingAddInt64(
+						modelstore.SaturatingAddInt64(
+							jsonInt64Field(entryMap, "eager_hits", "eagerHits"),
+							jsonInt64Field(entryMap, "compiled_hits", "compiledHits"),
+						),
+						jsonInt64Field(entryMap, "graph_bound_replays", "graphBoundReplays"),
+					)
+				}
+				cur.ForgedExecutions = modelstore.SaturatingAddInt64(cur.ForgedExecutions, forged)
+				cur.ShapeMismatches = modelstore.SaturatingAddInt64(
+					cur.ShapeMismatches, jsonInt64Field(entryMap, "shape_mismatches", "shapeMismatches"),
+				)
+				cur.RuntimeFallbacks = modelstore.SaturatingAddInt64(
+					cur.RuntimeFallbacks, jsonInt64Field(entryMap, "runtime_fallbacks", "runtimeFallbacks"),
+				)
+				accum[fmtKey] = cur
+			}
+			if parsedAny {
+				return
+			}
+		}
+	}
+	ingestContainer(rc.Values)
+	if len(accum) == 0 {
+		for i := range rc.Ranks {
+			ingestContainer(rc.Ranks[i].Values)
+		}
+	}
+	return sortedArtifactFormatDispatchList(accum)
+}
+
+func jsonInt64Field(m map[string]any, keys ...string) int64 {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case int64:
+			if v > 0 {
+				return v
+			}
+		case int:
+			if v > 0 {
+				return int64(v)
+			}
+		case float64:
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+				return int64(v)
+			}
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func artifactFormatDispatchDelta(
+	prev, cur []workercore.ModelDeploymentForgerArtifactFormatDispatch,
+) []workercore.ModelDeploymentForgerArtifactFormatDispatch {
+	if len(cur) == 0 {
+		return nil
+	}
+	prevByFmt := make(map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch, len(prev))
+	for _, p := range prev {
+		if p.ArtifactFormat != "" {
+			prevByFmt[p.ArtifactFormat] = p
+		}
+	}
+	deltas := make([]workercore.ModelDeploymentForgerArtifactFormatDispatch, 0, len(cur))
+	for _, c := range cur {
+		if c.ArtifactFormat == "" {
+			continue
+		}
+		p := prevByFmt[c.ArtifactFormat]
+		d := workercore.ModelDeploymentForgerArtifactFormatDispatch{
+			ArtifactFormat:        c.ArtifactFormat,
+			ApplicableInvocations: max(int64(0), c.ApplicableInvocations-p.ApplicableInvocations),
+			ForgedExecutions:      max(int64(0), c.ForgedExecutions-p.ForgedExecutions),
+			ShapeMismatches:       max(int64(0), c.ShapeMismatches-p.ShapeMismatches),
+			RuntimeFallbacks:      max(int64(0), c.RuntimeFallbacks-p.RuntimeFallbacks),
+		}
+		if d.ApplicableInvocations > 0 || d.ForgedExecutions > 0 || d.ShapeMismatches > 0 || d.RuntimeFallbacks > 0 {
+			deltas = append(deltas, d)
+		}
+	}
+	return deltas
+}
+
+func sortedArtifactFormatDispatchList(
+	byFmt map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch,
+) []workercore.ModelDeploymentForgerArtifactFormatDispatch {
+	if len(byFmt) == 0 {
+		return nil
+	}
+	out := make([]workercore.ModelDeploymentForgerArtifactFormatDispatch, 0, len(byFmt))
+	for _, item := range byFmt {
+		if item.ApplicableInvocations == 0 &&
+			item.ForgedExecutions == 0 &&
+			item.ShapeMismatches == 0 &&
+			item.RuntimeFallbacks == 0 {
+			continue
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b workercore.ModelDeploymentForgerArtifactFormatDispatch) int {
+		if c := cmp.Compare(b.ForgedExecutions, a.ForgedExecutions); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ArtifactFormat, b.ArtifactFormat)
+	})
+	// Canonical artifact formats are bounded to at most 3 entries ("python_source",
+	// "device_aot", "other"), preventing eviction or re-entry double-counting; keep a
+	// defensive cap here.
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
 }
 
 func roleObservedKernelArtifactMatches(md *workercore.ModelDeployment, roleName, artifactName string) bool {

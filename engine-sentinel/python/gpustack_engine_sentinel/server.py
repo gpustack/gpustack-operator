@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -19,7 +20,11 @@ from gpustack_engine_sentinel.kernel_loader import (
     get_process_kernel_report,
 )
 from gpustack_engine_sentinel.latch import BootLatch
-from gpustack_engine_sentinel.probe import ProbeManager
+from gpustack_engine_sentinel.probe import (
+    ProbeManager,
+    get_cached_runtime_environment,
+    sanitize_runtime_environment,
+)
 from gpustack_engine_sentinel.protocol import (
     ACK_PATH,
     GOODPUT_WINDOW_PATH,
@@ -183,6 +188,7 @@ class SentinelControlPlane:
                 "dispatch_manifest_digest",
                 "kernel_load_error",
                 "kernel_dispatch_stats",
+                "kernel_dispatch_by_format",
                 "worker_ranks",
             )
         )
@@ -202,6 +208,10 @@ class SentinelControlPlane:
                 summary["kernel_dispatch_stats"] = dict(
                     state_dict["kernel_dispatch_stats"]
                 )
+            if isinstance(state_dict.get("kernel_dispatch_by_format"), dict):
+                summary["kernel_dispatch_by_format"] = dict(
+                    state_dict["kernel_dispatch_by_format"]
+                )
             if isinstance(state_dict.get("worker_ranks"), list):
                 summary["worker_ranks"] = list(state_dict["worker_ranks"])
             if summary:
@@ -219,6 +229,7 @@ class SentinelControlPlane:
                     "dispatch_manifest_digest",
                     "kernel_load_error",
                     "kernel_dispatch_stats",
+                    "kernel_dispatch_by_format",
                     "worker_ranks",
                 )
             )
@@ -403,10 +414,32 @@ class SentinelControlPlane:
         alive: bool,
         engine_paused: bool,
         engine_ready: bool,
+        cached_runtime_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         snap = self.latch.snapshot()
         paused = bool(snap.paused or engine_paused)
         kernel_summary = self._extract_kernel_summary_from_state(state_dict)
+        values = dict(state_dict.get("values", {}))
+
+        explicit_runtime_env = isinstance(state_dict.get("runtime_environment"), dict)
+        raw_runtime_env = (
+            state_dict.get("runtime_environment")
+            if explicit_runtime_env
+            else values.get("runtime_environment")
+        )
+        if isinstance(raw_runtime_env, dict):
+            runtime_env = sanitize_runtime_environment(raw_runtime_env)
+        elif cached_runtime_env is not None:
+            runtime_env = cached_runtime_env
+        else:
+            runtime_env = get_cached_runtime_environment()
+        if runtime_env:
+            values["runtime_environment"] = dict(runtime_env)
+
+        by_format = kernel_summary.get("kernel_dispatch_by_format")
+        if isinstance(by_format, dict) and by_format:
+            values["kernel_dispatch_by_format"] = dict(by_format)
+
         resp = RuntimeConfigResponse(
             engine=self.backend.engine,
             boot_id=snap.boot_id,
@@ -426,19 +459,42 @@ class SentinelControlPlane:
             unsupported_fields=list(state_dict.get("unsupported_fields", ())),
             boot_defaults=dict(state_dict.get("boot_defaults", {})),
             ranks=list(state_dict.get("ranks", ())),
-            values=dict(state_dict.get("values", {})),
+            values=values,
             loaded_kernel_keys=kernel_summary.get("loaded_kernel_keys"),
             dispatch_manifest_digest=kernel_summary.get("dispatch_manifest_digest"),
             kernel_load_error=kernel_summary.get("kernel_load_error"),
             kernel_dispatch_stats=kernel_summary.get("kernel_dispatch_stats"),
+            kernel_dispatch_by_format=by_format
+            if isinstance(by_format, dict)
+            else None,
             worker_ranks=kernel_summary.get("worker_ranks"),
+            runtime_environment=(
+                dict(runtime_env)
+                if runtime_env and (explicit_runtime_env or bool(kernel_summary))
+                else None
+            ),
         )
         return resp.to_dict()
+
+    async def _resolve_runtime_environment_for_state(
+        self, state_dict: dict[str, Any]
+    ) -> dict[str, str] | None:
+        if isinstance(state_dict.get("runtime_environment"), dict):
+            return None
+        values = state_dict.get("values")
+        if isinstance(values, dict) and isinstance(
+            values.get("runtime_environment"), dict
+        ):
+            return None
+        return await asyncio.to_thread(get_cached_runtime_environment)
 
     async def handle_get_runtime_config(self) -> tuple[int, dict[str, Any]]:
         alive, engine_paused, _ = await self.backend.check_live()
         engine_ready, _ = await self._check_backend_ready()
         state_dict = await self.backend.get_runtime_config()
+        cached_runtime_env = await self._resolve_runtime_environment_for_state(
+            state_dict
+        )
         return (
             200,
             self._compose_runtime_config_response(
@@ -446,6 +502,7 @@ class SentinelControlPlane:
                 alive=alive,
                 engine_paused=engine_paused,
                 engine_ready=engine_ready,
+                cached_runtime_env=cached_runtime_env,
             ),
         )
 
@@ -475,6 +532,9 @@ class SentinelControlPlane:
         )
         alive, engine_paused, _ = await self.backend.check_live()
         engine_ready, _ = await self._check_backend_ready()
+        cached_runtime_env = await self._resolve_runtime_environment_for_state(
+            state_dict
+        )
         return (
             200,
             self._compose_runtime_config_response(
@@ -482,6 +542,7 @@ class SentinelControlPlane:
                 alive=alive,
                 engine_paused=engine_paused,
                 engine_ready=engine_ready,
+                cached_runtime_env=cached_runtime_env,
             ),
         )
 

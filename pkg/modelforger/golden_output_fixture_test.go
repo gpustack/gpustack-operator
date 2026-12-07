@@ -1,12 +1,14 @@
 package modelforger
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/utils/json"
@@ -106,4 +108,86 @@ func decodeGoldenFixtureJSON[T any](t *testing.T, relPath, wantDigest string, ch
 
 func fixtureDigest(raw []byte) string {
 	return "sha256:" + stringx.SumBySHA256(string(raw))
+}
+
+func TestGoldenOutputV2FixturesPassValidatorsAndTreeVerification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		dir          string
+		manufacturer string
+		arch         string
+		wantDSL      string
+		wantBinExt   string
+	}{
+		{
+			name:         "cuda sm_90a device_aot",
+			dir:          "testdata/golden-output-v2/cuda",
+			manufacturer: "nvidia",
+			arch:         "sm_90a",
+			wantDSL:      DeviceAOTSourceDSLTriton,
+			wantBinExt:   ".cubin",
+		},
+		{
+			name:         "rocm gfx942 device_aot",
+			dir:          "testdata/golden-output-v2/rocm",
+			manufacturer: "amd",
+			arch:         "gfx942",
+			wantDSL:      DeviceAOTSourceDSLHIPCPP,
+			wantBinExt:   ".hsaco",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rawManifest, err := os.ReadFile(filepath.Join(tc.dir, DispatchManifestFileName))
+			require.NoError(t, err)
+			var manifest DispatchManifest
+			require.NoError(t, json.Unmarshal(rawManifest, &manifest))
+			require.Equal(t, DispatchManifestV2SchemaVersion, manifest.SchemaVersion)
+			require.NoError(t, ValidateDispatchManifest(&manifest, 1.05))
+			require.Len(t, manifest.Entries, 1)
+
+			entry := manifest.Entries[0]
+			require.Equal(t, ArtifactFormatDeviceAOT, entry.ArtifactFormat)
+			require.NotNil(t, entry.DeviceArtifact)
+			require.Empty(t, entry.LibraryPath)
+			require.Equal(t, tc.wantDSL, entry.DeviceArtifact.SourceDSL)
+			require.Equal(t, tc.wantBinExt, filepath.Ext(entry.DeviceArtifact.DeviceBinaryPath))
+
+			key, err := modelkernelkey.Build(modelkernelkey.BuildSpec{
+				Engine:        "vLLM",
+				EngineVersion: "0.8.5",
+				Manufacturer:  tc.manufacturer,
+				Arch:          tc.arch,
+				OpFamily:      "rmsnorm",
+				ConstAxes:     map[string]int64{"hidden_size": 4096},
+				InputDtypes:   []string{"bfloat16", "bfloat16"},
+				OutputDtypes:  []string{"bfloat16"},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, key.String(), entry.LocalKernelKey)
+
+			treeRes, err := ValidateDispatchOutputTree(tc.dir, &manifest, DispatchOutputTreeValidationOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, 4, treeRes.VerifiedFiles)
+
+			report, err := RunForgeVerify(ForgeVerifyOptions{OutputDir: tc.dir})
+			require.NoError(t, err)
+			require.Equal(t, StatusPassed, report.OverallStatus)
+			require.Equal(t, 1, report.PassedCount)
+
+			// Emergency cluster kill-switch rejects v2 fail-closed with typed error.
+			disabledReport, err := RunForgeVerify(ForgeVerifyOptions{
+				OutputDir:                tc.dir,
+				EnableDeviceAOTArtifacts: ptr.To(false),
+			})
+			require.Error(t, err)
+			require.True(t, errors.Is(err, ErrDeviceAOTDisabled))
+			require.Equal(t, StatusFailed, disabledReport.OverallStatus)
+		})
+	}
 }

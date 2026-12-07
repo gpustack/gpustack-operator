@@ -3,6 +3,7 @@ package modelforger
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
@@ -895,9 +898,28 @@ func TestForgeVerify_FailsClosedOnMissingChecksumAndPreservesThresholdDefaults(t
 
 	t.Run("checkExpectedChecksum fails closed when no digest is provided", func(t *testing.T) {
 		t.Parallel()
-		err := checkExpectedChecksum("kernels/op/kernel.py", "sha256:"+strings.Repeat("a", 64), "", nil)
+		err := checkExpectedChecksum("kernels/op/kernel.py", "sha256:"+strings.Repeat("a", 64), "", nil, false)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "no expected checksum")
+	})
+
+	t.Run("checkExpectedChecksum enforces manifest listing when requireListed is true", func(t *testing.T) {
+		t.Parallel()
+		digest := "sha256:" + strings.Repeat("a", 64)
+		err := checkExpectedChecksum("kernels/op/kernel.py", digest, digest, nil, true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "missing manifest checksum")
+
+		err = checkExpectedChecksum("kernels/op/kernel.py", digest, digest, map[string]string{
+			"other/file.py": digest,
+		}, true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "missing manifest checksum")
+
+		err = checkExpectedChecksum("kernels/op/kernel.py", digest, digest, map[string]string{
+			"kernels/op/kernel.py": digest,
+		}, true)
+		require.NoError(t, err)
 	})
 
 	t.Run("loadVerifyThresholds preserves default Atol and Rtol when unset in forge-request.json", func(t *testing.T) {
@@ -913,11 +935,11 @@ func TestForgeVerify_FailsClosedOnMissingChecksumAndPreservesThresholdDefaults(t
 		require.InDelta(t, DefaultRtol, th.Rtol, 1e-9)
 	})
 
-	t.Run("hashRegularSingleLinkFile rejects empty library file", func(t *testing.T) {
+	t.Run("hashRegularSingleLinkFileBounded rejects empty library file", func(t *testing.T) {
 		t.Parallel()
 		outDir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(outDir, "empty.so"), nil, 0o600))
-		_, err := hashRegularSingleLinkFile(outDir, "empty.so")
+		_, _, err := hashRegularSingleLinkFileBounded(outDir, "empty.so", DefaultMaxDispatchFileBytes)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "out of bounds")
 	})
@@ -1109,4 +1131,284 @@ func TestForgeRunStep_TableDrivenOutcomes(t *testing.T) {
 
 func strPtr(s string) *string {
 	return &s
+}
+
+func copyTreeForTest(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o750)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, raw, 0o600)
+	})
+	require.NoError(t, err)
+}
+
+func TestValidateDispatchOutputTreeAndVerifyV2(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name             string
+		fixtureDir       string
+		mutate           func(t *testing.T, dir string)
+		opts             func(dir string) ForgeVerifyOptions
+		wantErr          string
+		wantDisabledType bool
+	}{
+		{
+			name:       "valid CUDA v2 golden output passes RunForgeVerify and full-tree check",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+		},
+		{
+			name:       "valid ROCm v2 golden output passes RunForgeVerify and full-tree check",
+			fixtureDir: "testdata/golden-output-v2/rocm",
+		},
+		{
+			name:       "rejects v2 when enableDeviceAotArtifacts is false with typed error",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			opts: func(dir string) ForgeVerifyOptions {
+				return ForgeVerifyOptions{
+					OutputDir:                dir,
+					EnableDeviceAOTArtifacts: ptr.To(false),
+				}
+			},
+			wantErr:          "disabled by cluster policy",
+			wantDisabledType: true,
+		},
+		{
+			name:       "rejects unlisted file in output tree",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				require.NoError(t, writeOutputRegularFile(dir, "kernels/rmsnorm/smuggled.so", []byte("\x7fELFsmuggled")))
+			},
+			wantErr: "unlisted file",
+		},
+		{
+			name:       "rejects symlink in output tree",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				require.NoError(t, os.Symlink(filepath.Join(dir, "kernels/rmsnorm/kernel.cubin"), filepath.Join(dir, "kernels/rmsnorm/link.cubin")))
+			},
+			wantErr: "symlink forbidden",
+		},
+		{
+			name:       "rejects hardlink in output tree",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				require.NoError(t, os.Link(filepath.Join(dir, "kernels/rmsnorm/kernel.cubin"), filepath.Join(dir, "kernels/rmsnorm/hardlink.cubin")))
+			},
+			wantErr: "hardlink",
+		},
+		{
+			name:       "rejects missing checksummed file",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				raw, err := os.ReadFile(filepath.Join(dir, DispatchManifestFileName))
+				require.NoError(t, err)
+				var dm DispatchManifest
+				require.NoError(t, json.Unmarshal(raw, &dm))
+				dm.Checksums["kernels/rmsnorm/ghost.bin"] = "sha256:" + strings.Repeat("e", 64)
+				updated, err := marshalPrettyJSON(dm)
+				require.NoError(t, err)
+				require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, updated))
+			},
+			wantErr: "missing from outputDir",
+		},
+		{
+			name:       "rejects file exceeding maxFileBytes cap",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			opts: func(dir string) ForgeVerifyOptions {
+				return ForgeVerifyOptions{
+					OutputDir:    dir,
+					MaxFileBytes: 16,
+				}
+			},
+			wantErr: "out of bounds",
+		},
+		{
+			name:       "rejects tree exceeding outputSizeLimitBytes",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			opts: func(dir string) ForgeVerifyOptions {
+				return ForgeVerifyOptions{
+					OutputDir:            dir,
+					OutputSizeLimitBytes: 512,
+				}
+			},
+			wantErr: "outputSizeLimit",
+		},
+		{
+			name:       "allows legacy v1 manifest with per-entry digests and empty top-level checksums",
+			fixtureDir: "testdata/golden-output/forge-output",
+			mutate: func(t *testing.T, dir string) {
+				raw, err := os.ReadFile(filepath.Join(dir, DispatchManifestFileName))
+				require.NoError(t, err)
+				var dm DispatchManifest
+				require.NoError(t, json.Unmarshal(raw, &dm))
+				dm.Checksums = nil
+				updated, err := marshalPrettyJSON(dm)
+				require.NoError(t, err)
+				require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, updated))
+			},
+		},
+		{
+			name:       "rejects v2 manifest with empty top-level checksums",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				raw, err := os.ReadFile(filepath.Join(dir, DispatchManifestFileName))
+				require.NoError(t, err)
+				var dm DispatchManifest
+				require.NoError(t, json.Unmarshal(raw, &dm))
+				dm.Checksums = nil
+				updated, err := marshalPrettyJSON(dm)
+				require.NoError(t, err)
+				require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, updated))
+			},
+			wantErr: "require top-level checksums",
+		},
+		{
+			name:       "allows unlisted usage-summary.json sidecar in v2 output tree",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				usageBody := []byte(`{"inputTokens":1200,"outputTokens":300,"totalTokens":1500,"completeness":"complete"}`)
+				require.NoError(t, writeOutputRegularFile(dir, modelstore.UsageSummaryFileName, usageBody))
+			},
+		},
+		{
+			name:       "verifies listed valid usage-summary.json in v2 output tree",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				usageBody := []byte(`{"inputTokens":1200,"outputTokens":300,"totalTokens":1500,"completeness":"complete"}`)
+				require.NoError(t, writeOutputRegularFile(dir, modelstore.UsageSummaryFileName, usageBody))
+				raw, err := os.ReadFile(filepath.Join(dir, DispatchManifestFileName))
+				require.NoError(t, err)
+				var dm DispatchManifest
+				require.NoError(t, json.Unmarshal(raw, &dm))
+				dm.Checksums[modelstore.UsageSummaryFileName] = sha256DigestBytes(usageBody)
+				updated, err := marshalPrettyJSON(dm)
+				require.NoError(t, err)
+				require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, updated))
+			},
+		},
+		{
+			name:       "rejects listed tampered usage-summary.json in v2 output tree",
+			fixtureDir: "testdata/golden-output-v2/cuda",
+			mutate: func(t *testing.T, dir string) {
+				usageBody := []byte(`{"inputTokens":1200,"outputTokens":300,"totalTokens":1500,"completeness":"complete"}`)
+				require.NoError(t, writeOutputRegularFile(dir, modelstore.UsageSummaryFileName, usageBody))
+				raw, err := os.ReadFile(filepath.Join(dir, DispatchManifestFileName))
+				require.NoError(t, err)
+				var dm DispatchManifest
+				require.NoError(t, json.Unmarshal(raw, &dm))
+				dm.Checksums[modelstore.UsageSummaryFileName] = "sha256:" + strings.Repeat("a", 64)
+				updated, err := marshalPrettyJSON(dm)
+				require.NoError(t, err)
+				require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, updated))
+			},
+			wantErr: "SHA-256 mismatch",
+		},
+		{
+			name:       "rejects ELF magic smuggled inside python_source .py file",
+			fixtureDir: "testdata/golden-output/forge-output",
+			mutate: func(t *testing.T, dir string) {
+				elfBytes := []byte("\x7fELF\x02\x01\x01\x00not-python")
+				require.NoError(t, writeOutputRegularFile(dir, "kernels/rmsnorm_v1/kernel.py", elfBytes))
+				raw, err := os.ReadFile(filepath.Join(dir, DispatchManifestFileName))
+				require.NoError(t, err)
+				var dm DispatchManifest
+				require.NoError(t, json.Unmarshal(raw, &dm))
+				digest := sha256DigestBytes(elfBytes)
+				dm.Checksums["kernels/rmsnorm_v1/kernel.py"] = digest
+				dm.Entries[0].LibrarySHA256 = digest
+				updated, err := marshalPrettyJSON(dm)
+				require.NoError(t, err)
+				require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, updated))
+			},
+			wantErr: "ELF binary magic",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			copyTreeForTest(t, tc.fixtureDir, dir)
+			if tc.mutate != nil {
+				tc.mutate(t, dir)
+			}
+			opts := ForgeVerifyOptions{OutputDir: dir}
+			if tc.opts != nil {
+				opts = tc.opts(dir)
+			}
+			report, err := RunForgeVerify(opts)
+			require.NotNil(t, report)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, StatusPassed, report.OverallStatus)
+				return
+			}
+			require.Error(t, err)
+			require.Equal(t, StatusFailed, report.OverallStatus)
+			combined := err.Error()
+			for _, e := range report.Entries {
+				combined += " " + e.Reason
+			}
+			require.Contains(t, combined, tc.wantErr)
+			if tc.wantDisabledType {
+				require.True(t, errors.Is(err, ErrDeviceAOTDisabled))
+			}
+		})
+	}
+}
+
+func TestValidateDispatchOutputTreeRejectsELFInPyLaunchTablePath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	elfBytes := []byte("\x7fELF\x02\x01\x01\x00not-python-launch-table")
+	elfDigest := sha256DigestBytes(elfBytes)
+	cubinBytes := []byte("\x7fELF\x02\x01\x01\x00dummy-cubin")
+	cubinDigest := sha256DigestBytes(cubinBytes)
+
+	require.NoError(t, writeOutputRegularFile(dir, "kernels/rmsnorm/launch.py", elfBytes))
+	require.NoError(t, writeOutputRegularFile(dir, "kernels/rmsnorm/kernel.cubin", cubinBytes))
+
+	manifest := &DispatchManifest{
+		SchemaVersion: DispatchManifestV2SchemaVersion,
+		Compatibility: DispatchCompatibility{
+			Engine:        "vLLM",
+			EngineVersion: "0.8.5",
+			Manufacturer:  "nvidia",
+			Architecture:  "sm_90a",
+		},
+		Checksums: map[string]string{
+			"kernels/rmsnorm/launch.py":    elfDigest,
+			"kernels/rmsnorm/kernel.cubin": cubinDigest,
+		},
+		Entries: []DispatchManifestEntry{
+			{
+				ArtifactFormat: ArtifactFormatDeviceAOT,
+				DeviceArtifact: &DispatchDeviceArtifact{
+					SourceDSL:        DeviceAOTSourceDSLTriton,
+					DeviceBinaryPath: "kernels/rmsnorm/kernel.cubin",
+					LaunchTablePath:  "kernels/rmsnorm/launch.py",
+				},
+			},
+		},
+	}
+
+	_, err := ValidateDispatchOutputTree(dir, manifest, DispatchOutputTreeValidationOptions{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ELF binary magic")
 }

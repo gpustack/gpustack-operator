@@ -48,6 +48,10 @@ type ModelDeploymentForgerRoleStatusApplyConfiguration struct {
 	// reopen state for this role.
 	//
 	SLOState *ModelDeploymentForgerRoleSLOStatusApplyConfiguration `json:"sloState,omitempty"`
+	// KernelDispatchByFormat records observed serving kernel dispatch totals grouped by dispatch
+	// artifact format (such as "python_source" or "device_aot") parsed from sentinel runtime_config.
+	//
+	KernelDispatchByFormat []ModelDeploymentForgerArtifactFormatDispatchApplyConfiguration `json:"kernelDispatchByFormat,omitempty"`
 }
 
 // ModelDeploymentForgerRoleStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleStatus type for use with
@@ -143,5 +147,18 @@ func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithForgeStateRef(va
 // If called multiple times, the SLOState field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithSLOState(value *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) *ModelDeploymentForgerRoleStatusApplyConfiguration {
 	b.SLOState = value
+	return b
+}
+
+// WithKernelDispatchByFormat adds the given value to the KernelDispatchByFormat field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the KernelDispatchByFormat field.
+func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithKernelDispatchByFormat(values ...*ModelDeploymentForgerArtifactFormatDispatchApplyConfiguration) *ModelDeploymentForgerRoleStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithKernelDispatchByFormat")
+		}
+		b.KernelDispatchByFormat = append(b.KernelDispatchByFormat, *values[i])
+	}
 	return b
 }

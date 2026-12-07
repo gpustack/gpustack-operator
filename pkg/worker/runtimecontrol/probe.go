@@ -235,17 +235,18 @@ type ProbeWindowMetrics struct {
 
 // ProbePayload carries the distilled FlashInfer Trace definitions, workloads, and bottlenecks.
 type ProbePayload struct {
-	SchemaVersion string              `json:"schema_version"`
-	Engine        string              `json:"engine"`
-	EngineVersion string              `json:"engine_version"`
-	Manufacturer  string              `json:"manufacturer"`
-	Architecture  string              `json:"architecture"`
-	Definitions   []ProbeDefinition   `json:"definitions"`
-	Workloads     []ProbeWorkload     `json:"workloads"`
-	Bottlenecks   []ProbeBottleneck   `json:"bottlenecks"`
-	Capabilities  *ProbeCapabilities  `json:"capabilities,omitempty"`
-	WindowMetrics *ProbeWindowMetrics `json:"window_metrics,omitempty"`
-	Diagnostics   ProbeDiagnostics    `json:"diagnostics"`
+	SchemaVersion      string              `json:"schema_version"`
+	Engine             string              `json:"engine"`
+	EngineVersion      string              `json:"engine_version"`
+	Manufacturer       string              `json:"manufacturer"`
+	Architecture       string              `json:"architecture"`
+	Definitions        []ProbeDefinition   `json:"definitions"`
+	Workloads          []ProbeWorkload     `json:"workloads"`
+	Bottlenecks        []ProbeBottleneck   `json:"bottlenecks"`
+	Capabilities       *ProbeCapabilities  `json:"capabilities,omitempty"`
+	WindowMetrics      *ProbeWindowMetrics `json:"window_metrics,omitempty"`
+	RuntimeEnvironment *RuntimeEnvironment `json:"runtime_environment,omitempty"`
+	Diagnostics        ProbeDiagnostics    `json:"diagnostics"`
 }
 
 // ProbeResponse matches GET, POST, and DELETE /gpustack/v1/probe responses.

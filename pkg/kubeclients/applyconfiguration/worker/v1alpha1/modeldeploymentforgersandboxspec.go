@@ -61,6 +61,10 @@ type ModelDeploymentForgerSandboxSpecApplyConfiguration struct {
 	// GPUSTACK_FORGE_KB_DIR to /var/run/gpustack/forge/kb.
 	//
 	KnowledgePacks []ModelDeploymentForgerKnowledgePackApplyConfiguration `json:"knowledgePacks,omitempty"`
+	// TmpSizeLimit bounds the writable /tmp emptyDir scratch volume mounted into ForgeSandbox
+	// containers under ReadOnlyRootFilesystem (2Gi to 32Gi, default 4Gi).
+	//
+	TmpSizeLimit *resource.Quantity `json:"tmpSizeLimit,omitempty"`
 }
 
 // ModelDeploymentForgerSandboxSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerSandboxSpec type for use with
@@ -156,5 +160,13 @@ func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithKnowledgePacks(
 		}
 		b.KnowledgePacks = append(b.KnowledgePacks, *values[i])
 	}
+	return b
+}
+
+// WithTmpSizeLimit sets the TmpSizeLimit field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the TmpSizeLimit field is set to the value of the last call.
+func (b *ModelDeploymentForgerSandboxSpecApplyConfiguration) WithTmpSizeLimit(value resource.Quantity) *ModelDeploymentForgerSandboxSpecApplyConfiguration {
+	b.TmpSizeLimit = &value
 	return b
 }

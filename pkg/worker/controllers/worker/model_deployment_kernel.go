@@ -40,7 +40,9 @@ const (
 	// ModelKernelArtifact is mounted.
 	ModelDeploymentKernelMountPath = "/var/lib/gpustack/kernels"
 
-	modelDeploymentKernelArtifactDirEnv = "GPUSTACK_KERNEL_ARTIFACT_DIR"
+	modelDeploymentKernelArtifactDirEnv       = "GPUSTACK_KERNEL_ARTIFACT_DIR"
+	modelDeploymentKernelMaxWorkspaceBytesEnv = "GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES"
+	modelDeploymentKernelEnableDeviceAotEnv   = "GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"
 
 	// ModelDeploymentConditionKernelsReady reports whether every role's referenced
 	// ModelKernelArtifact is resolved, unquarantined, and deliverable.
@@ -52,13 +54,15 @@ var defaultKernelRuntimeClient = runtimecontrol.NewClient()
 // ModelDeploymentKernelRender holds the resolved inputs for rendering a role's kernel artifact
 // volume and environment.
 type ModelDeploymentKernelRender struct {
-	Delivery               workercore.ModelDeploymentKernelDelivery `json:"delivery,omitempty"`
-	ArtifactName           string                                   `json:"artifactName,omitempty"`
-	ArtifactUID            string                                   `json:"artifactUID,omitempty"`
-	ManifestDigest         string                                   `json:"manifestDigest,omitempty"`
-	DispatchManifestDigest string                                   `json:"dispatchManifestDigest,omitempty"`
-	ImageReference         string                                   `json:"imageReference,omitempty"`
-	SecretName             string                                   `json:"secretName,omitempty"`
+	Delivery                workercore.ModelDeploymentKernelDelivery `json:"delivery,omitempty"`
+	ArtifactName            string                                   `json:"artifactName,omitempty"`
+	ArtifactUID             string                                   `json:"artifactUID,omitempty"`
+	ManifestDigest          string                                   `json:"manifestDigest,omitempty"`
+	DispatchManifestDigest  string                                   `json:"dispatchManifestDigest,omitempty"`
+	ImageReference          string                                   `json:"imageReference,omitempty"`
+	SecretName              string                                   `json:"secretName,omitempty"`
+	MaxKernelWorkspaceBytes *int64                                   `json:"maxKernelWorkspaceBytes,omitempty"`
+	EnableDeviceAot         *bool                                    `json:"enableDeviceAot,omitempty"`
 }
 
 func (k *ModelDeploymentKernelRender) compileCacheDigest() string {
@@ -126,12 +130,28 @@ func (k *ModelDeploymentKernelRender) volumes(takeOver bool) ([]core.Volume, []c
 }
 
 func applyModelDeploymentKernelArtifactToContainer(
-	c *core.Container, kernel *ModelDeploymentKernelRender, takeOver bool,
+	ctx context.Context, c *core.Container, kernel *ModelDeploymentKernelRender, takeOver bool,
 ) {
 	if c == nil || kernel == nil || takeOver {
 		return
 	}
 	c.Env = setModelDeploymentEnv(c.Env, modelDeploymentKernelArtifactDirEnv, ModelDeploymentKernelMountPath)
+
+	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
+	if kernel.MaxKernelWorkspaceBytes != nil {
+		maxWorkspaceBytes = *kernel.MaxKernelWorkspaceBytes
+	}
+	c.Env = setModelDeploymentEnv(c.Env, modelDeploymentKernelMaxWorkspaceBytesEnv, strconv.FormatInt(maxWorkspaceBytes, 10))
+
+	enableDeviceAot := settings.ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx)
+	if kernel.EnableDeviceAot != nil {
+		enableDeviceAot = *kernel.EnableDeviceAot
+	}
+	enableDeviceAotVal := "0"
+	if enableDeviceAot {
+		enableDeviceAotVal = "1"
+	}
+	c.Env = setModelDeploymentEnv(c.Env, modelDeploymentKernelEnableDeviceAotEnv, enableDeviceAotVal)
 }
 
 // ModelDeploymentKernelRuntimeRankState captures per-rank kernel loader fields from sentinel
@@ -451,7 +471,7 @@ func (r *ModelDeploymentReconciler) resolveModelDeploymentKernels(
 		}
 
 		delivery := kernelArtifactDeliveryKind(mka)
-		rk.Render = buildModelDeploymentKernelRender(mka, delivery)
+		rk.Render = buildModelDeploymentKernelRenderWithContext(ctx, mka, delivery)
 		if delivery != "" {
 			st := &workercore.ModelDeploymentRoleKernelArtifactStatus{
 				Artifact:    mka.Name,
@@ -545,22 +565,26 @@ func kernelArtifactDeliveryKind(mka *workercore.ModelKernelArtifact) workercore.
 	}
 }
 
-func buildModelDeploymentKernelRender(
-	mka *workercore.ModelKernelArtifact, delivery workercore.ModelDeploymentKernelDelivery,
+func buildModelDeploymentKernelRenderWithContext(
+	ctx context.Context, mka *workercore.ModelKernelArtifact, delivery workercore.ModelDeploymentKernelDelivery,
 ) *ModelDeploymentKernelRender {
 	if mka == nil || delivery == "" {
 		return nil
 	}
+	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
+	enableDeviceAot := settings.ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx)
 	switch delivery {
 	case workercore.ModelDeploymentKernelDeliveryImage:
 		if mka.Spec.Source.Image == nil || strings.TrimSpace(mka.Spec.Source.Image.Reference) == "" {
 			return nil
 		}
 		return &ModelDeploymentKernelRender{
-			Delivery:       workercore.ModelDeploymentKernelDeliveryImage,
-			ArtifactName:   mka.Name,
-			ArtifactUID:    string(mka.UID),
-			ImageReference: mka.Spec.Source.Image.Reference,
+			Delivery:                workercore.ModelDeploymentKernelDeliveryImage,
+			ArtifactName:            mka.Name,
+			ArtifactUID:             string(mka.UID),
+			ImageReference:          mka.Spec.Source.Image.Reference,
+			MaxKernelWorkspaceBytes: ptr.To(maxWorkspaceBytes),
+			EnableDeviceAot:         ptr.To(enableDeviceAot),
 		}
 	case workercore.ModelDeploymentKernelDeliveryNode:
 		if mka.Status.Resolved == nil || strings.TrimSpace(mka.Status.Resolved.ManifestDigest) == "" {
@@ -571,12 +595,14 @@ func buildModelDeploymentKernelRender(
 			secretName = mka.Spec.Source.HuggingFace.SecretRef.Name
 		}
 		return &ModelDeploymentKernelRender{
-			Delivery:               workercore.ModelDeploymentKernelDeliveryNode,
-			ArtifactName:           mka.Name,
-			ArtifactUID:            string(mka.UID),
-			ManifestDigest:         mka.Status.Resolved.ManifestDigest,
-			DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
-			SecretName:             secretName,
+			Delivery:                workercore.ModelDeploymentKernelDeliveryNode,
+			ArtifactName:            mka.Name,
+			ArtifactUID:             string(mka.UID),
+			ManifestDigest:          mka.Status.Resolved.ManifestDigest,
+			DispatchManifestDigest:  mka.Status.Resolved.DispatchManifestDigest,
+			SecretName:              secretName,
+			MaxKernelWorkspaceBytes: ptr.To(maxWorkspaceBytes),
+			EnableDeviceAot:         ptr.To(enableDeviceAot),
 		}
 	default:
 		return nil
@@ -1530,7 +1556,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	if err := r.deploymentReader().Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: mkaName}, mka); err != nil {
 		return fmt.Sprintf("canary kernel artifact %s is not readable yet: %v", mkaName, err)
 	}
-	render := buildModelDeploymentKernelRender(mka, kernelArtifactDeliveryKind(mka))
+	render := buildModelDeploymentKernelRenderWithContext(ctx, mka, kernelArtifactDeliveryKind(mka))
 	if render == nil {
 		return ""
 	}

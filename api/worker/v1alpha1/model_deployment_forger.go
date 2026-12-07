@@ -581,6 +581,13 @@ type ModelDeploymentForgerSandboxSpec struct {
 	// +listMapKey=name
 	// +k8s:validation:maxItems=16
 	KnowledgePacks []ModelDeploymentForgerKnowledgePack `json:"knowledgePacks,omitempty" protobuf:"bytes,10,rep,name=knowledgePacks"` // nolint: lll
+
+	// TmpSizeLimit bounds the writable /tmp emptyDir scratch volume mounted into ForgeSandbox
+	// containers under ReadOnlyRootFilesystem (2Gi to 32Gi, default 4Gi).
+	//
+	// +optional
+	// +k8s:validation:default="4Gi"
+	TmpSizeLimit *resource.Quantity `json:"tmpSizeLimit,omitempty" protobuf:"bytes,11,opt,name=tmpSizeLimit"`
 }
 
 // ModelDeploymentForgerSandboxRunner configures the initContainer: forge-runner container in
@@ -1044,6 +1051,48 @@ type ModelDeploymentForgerRoleStatus struct {
 	//
 	// +optional
 	SLOState *ModelDeploymentForgerRoleSLOStatus `json:"sloState,omitempty" protobuf:"bytes,10,opt,name=sloState"`
+
+	// KernelDispatchByFormat records observed serving kernel dispatch totals grouped by dispatch
+	// artifact format (such as "python_source" or "device_aot") parsed from sentinel runtime_config.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=artifactFormat
+	// +k8s:validation:maxItems=8
+	KernelDispatchByFormat []ModelDeploymentForgerArtifactFormatDispatch `json:"kernelDispatchByFormat,omitempty" protobuf:"bytes,11,rep,name=kernelDispatchByFormat"` // nolint: lll
+}
+
+// ModelDeploymentForgerArtifactFormatDispatch summarizes observed serving dispatch counters for one
+// kernel artifact format reported by the engine sentinel.
+type ModelDeploymentForgerArtifactFormatDispatch struct {
+	// ArtifactFormat identifies the dispatch artifact format (for example "python_source" or
+	// "device_aot").
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=64
+	ArtifactFormat string `json:"artifactFormat" protobuf:"bytes,1,name=artifactFormat"`
+
+	// ApplicableInvocations is the total applicable kernel invocations observed for this format.
+	//
+	// +optional
+	ApplicableInvocations int64 `json:"applicableInvocations,omitempty" protobuf:"varint,2,opt,name=applicableInvocations"` // nolint: lll
+
+	// ForgedExecutions is the total forged executions (eager, compiled, and graph-bound replays)
+	// observed for this format.
+	//
+	// +optional
+	ForgedExecutions int64 `json:"forgedExecutions,omitempty" protobuf:"varint,3,opt,name=forgedExecutions"`
+
+	// ShapeMismatches is the total specialization or shape fallback count observed for this format.
+	//
+	// +optional
+	ShapeMismatches int64 `json:"shapeMismatches,omitempty" protobuf:"varint,4,opt,name=shapeMismatches"`
+
+	// RuntimeFallbacks is the total runtime fallback count observed for this format.
+	//
+	// +optional
+	RuntimeFallbacks int64 `json:"runtimeFallbacks,omitempty" protobuf:"varint,5,opt,name=runtimeFallbacks"`
 }
 
 // ModelDeploymentForgerRoleSLOStatus records the active service-level objective fingerprint,

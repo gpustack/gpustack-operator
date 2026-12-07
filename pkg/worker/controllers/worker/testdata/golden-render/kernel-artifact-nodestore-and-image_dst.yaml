@@ -5,7 +5,7 @@ metadata:
     kueue.x-k8s.io/pod-group-serving: "true"
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: decode
-    modeldeployment.gpustack.ai/pod-spec-hash: 00995b51bf8674d2938d827dbaea9ce9c694aec29e7c4b08a28dd73b3328e8db
+    modeldeployment.gpustack.ai/pod-spec-hash: 6a1993767aced17b3a7f2c531b2b8128349369aef2154a7cdffc51201f595c67
     modeldeployment.gpustack.ai/render-version: "7"
     note.gpustack.ai/role: decode
     prometheus.io/path: /metrics
@@ -82,6 +82,10 @@ spec:
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_KERNEL_ARTIFACT_DIR
       value: /var/lib/gpustack/kernels
+    - name: GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES
+      value: "67108864"
+    - name: GPUSTACK_KERNEL_ENABLE_DEVICE_AOT
+      value: "1"
     image: vllm/vllm-openai:v0.19.0
     lifecycle:
       preStop:
@@ -175,7 +179,7 @@ metadata:
     kueue.x-k8s.io/pod-group-serving: "true"
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: prefill
-    modeldeployment.gpustack.ai/pod-spec-hash: f63c1a018d8b2638dbe7413ab6b88751bb731fe3f701dc15c871ae5f11da2d97
+    modeldeployment.gpustack.ai/pod-spec-hash: e02bb3afd6b8383601a1e00d690e88f0c9c92dbe6a9afb7fcf0caffe57f34332
     modeldeployment.gpustack.ai/render-version: "7"
     note.gpustack.ai/role: prefill
     prometheus.io/path: /metrics
@@ -254,6 +258,10 @@ spec:
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_KERNEL_ARTIFACT_DIR
       value: /var/lib/gpustack/kernels
+    - name: GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES
+      value: "67108864"
+    - name: GPUSTACK_KERNEL_ENABLE_DEVICE_AOT
+      value: "1"
     image: vllm/vllm-openai:v0.19.0
     lifecycle:
       preStop:

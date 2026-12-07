@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
@@ -31,7 +32,6 @@ const (
 	DefaultMockSpeedupFactor = 1.25
 	defaultMockBaselineUs    = 100.0
 	maxMetadataFileBytes     = 4 << 20
-	maxLibraryFileBytes      = int64(512) << 20
 )
 
 // NewCommand returns the hidden top-level cobra command for ForgeSandbox helper subcommands.
@@ -480,23 +480,30 @@ MOCK_KERNEL = True
 
 // ForgeVerifyOptions configures gpustack-operator model-forger verify execution.
 type ForgeVerifyOptions struct {
-	InputDir        string
-	OutputDir       string
-	ReportPath      string
-	MinSpeedupRatio *float64
-	Atol            *float64
-	Rtol            *float64
+	InputDir                 string
+	OutputDir                string
+	ReportPath               string
+	MinSpeedupRatio          *float64
+	Atol                     *float64
+	Rtol                     *float64
+	OutputSizeLimitBytes     int64
+	MaxFileBytes             int64
+	MaxKernelWorkspaceBytes  *int64
+	EnableDeviceAOTArtifacts *bool
 }
 
 // NewForgeVerifyCommand returns the cobra command for built-in Go ForgeSandbox output verification.
 func NewForgeVerifyCommand() *cobra.Command {
 	var (
-		inputDir        = InputMountPath
-		outputDir       = OutputMountPath
-		reportPath      = filepath.Join(VerifiedMountPath, VerificationReportFileName)
-		minSpeedupRatio float64
-		atol            float64
-		rtol            float64
+		inputDir                 = InputMountPath
+		outputDir                = OutputMountPath
+		reportPath               = filepath.Join(VerifiedMountPath, VerificationReportFileName)
+		minSpeedupRatio          float64
+		atol                     float64
+		rtol                     float64
+		outputSizeLimitBytes     int64
+		maxKernelWorkspaceBytes  = DefaultMaxKernelWorkspaceBytes
+		enableDeviceAOTArtifacts = true
 	)
 
 	cmd := &cobra.Command{
@@ -504,9 +511,10 @@ func NewForgeVerifyCommand() *cobra.Command {
 		Short: "validates ForgeSandbox output integrity, checksums, and FlashInfer Trace thresholds.",
 		RunE: func(c *cobra.Command, _ []string) error {
 			opts := ForgeVerifyOptions{
-				InputDir:   inputDir,
-				OutputDir:  outputDir,
-				ReportPath: reportPath,
+				InputDir:             inputDir,
+				OutputDir:            outputDir,
+				ReportPath:           reportPath,
+				OutputSizeLimitBytes: outputSizeLimitBytes,
 			}
 			if c.Flags().Changed("min-speedup-ratio") {
 				opts.MinSpeedupRatio = &minSpeedupRatio
@@ -516,6 +524,12 @@ func NewForgeVerifyCommand() *cobra.Command {
 			}
 			if c.Flags().Changed("rtol") {
 				opts.Rtol = &rtol
+			}
+			if c.Flags().Changed("max-kernel-workspace-bytes") {
+				opts.MaxKernelWorkspaceBytes = &maxKernelWorkspaceBytes
+			}
+			if c.Flags().Changed("enable-device-aot-artifacts") {
+				opts.EnableDeviceAOTArtifacts = &enableDeviceAOTArtifacts
 			}
 			report, err := RunForgeVerify(opts)
 			if err != nil && report != nil {
@@ -540,15 +554,42 @@ func NewForgeVerifyCommand() *cobra.Command {
 		"Maximum allowed absolute numerical error override.")
 	cmd.Flags().Float64Var(&rtol, "rtol", DefaultRtol,
 		"Maximum allowed relative numerical error override.")
+	cmd.Flags().Int64Var(&outputSizeLimitBytes, "output-size-limit-bytes", 0,
+		"Maximum total byte size of the forge-output tree (0 uses default 2GiB).")
+	cmd.Flags().Int64Var(&maxKernelWorkspaceBytes, "max-kernel-workspace-bytes", DefaultMaxKernelWorkspaceBytes,
+		"Maximum per-device persistent kernel workspace size in bytes.")
+	cmd.Flags().BoolVar(&enableDeviceAOTArtifacts, "enable-device-aot-artifacts", true,
+		"Whether gpustack-forge-dispatch/v2 device_aot artifacts are admitted.")
 	return cmd
 }
 
-// RunForgeVerify validates dispatch-manifest.json, single-link regular output files (O_NOFOLLOW),
-// SHA-256 checksums, FlashInfer Solution/Trace schemas, and thresholds, writes
-// verification-report.json atomically, and returns a non-nil error unless all entries pass.
+// RunForgeVerify validates dispatch-manifest.json (v1 or v2), single-link regular output files
+// (O_NOFOLLOW), full-tree SHA-256 checksums, size caps, gpustack-kernel-launch/v1 tables,
+// FlashInfer Solution/Trace schemas, and thresholds, writes verification-report.json atomically,
+// and returns a non-nil error unless all entries and full-tree checks pass.
 func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 	if strings.TrimSpace(opts.OutputDir) == "" {
 		return nil, errors.New("output-dir must not be empty")
+	}
+
+	enableDeviceAOT := true
+	if opts.EnableDeviceAOTArtifacts != nil {
+		enableDeviceAOT = *opts.EnableDeviceAOTArtifacts
+	}
+	maxWorkspaceBytes := DefaultMaxKernelWorkspaceBytes
+	if opts.MaxKernelWorkspaceBytes != nil {
+		if *opts.MaxKernelWorkspaceBytes < 0 {
+			return nil, fmt.Errorf("max-kernel-workspace-bytes %d must not be negative", *opts.MaxKernelWorkspaceBytes)
+		}
+		maxWorkspaceBytes = *opts.MaxKernelWorkspaceBytes
+	}
+	maxFileBytes := opts.MaxFileBytes
+	if maxFileBytes <= 0 {
+		maxFileBytes = DefaultMaxDispatchFileBytes
+	}
+	outputSizeLimitBytes := opts.OutputSizeLimitBytes
+	if outputSizeLimitBytes <= 0 {
+		outputSizeLimitBytes = DefaultOutputSizeLimitBytes
 	}
 
 	req, thresholds, err := loadVerifyThresholds(opts)
@@ -556,13 +597,16 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		return nil, err
 	}
 
-	finalize := func(report *VerificationReport) (*VerificationReport, error) {
+	finalizeWithErr := func(report *VerificationReport, retErr error) (*VerificationReport, error) {
 		if strings.TrimSpace(opts.ReportPath) != "" {
 			if writeErr := writeJSONAtomic(opts.ReportPath, report); writeErr != nil {
 				return report, fmt.Errorf("write verification report: %w", writeErr)
 			}
 		}
 		if report.OverallStatus != StatusPassed {
+			if retErr != nil {
+				return report, retErr
+			}
 			if report.Error != "" {
 				return report, errors.New(report.Error)
 			}
@@ -570,8 +614,11 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		}
 		return report, nil
 	}
+	finalize := func(report *VerificationReport) (*VerificationReport, error) {
+		return finalizeWithErr(report, nil)
+	}
 
-	manifestBytes, manifestDigest, err := readRegularSingleLinkFile(opts.OutputDir, DispatchManifestFileName, maxMetadataFileBytes)
+	manifestBytes, manifestDigest, err := readRegularSingleLinkFile(opts.OutputDir, DispatchManifestFileName)
 	if err != nil {
 		return finalize(&VerificationReport{
 			SchemaVersion: VerificationReportSchemaVersion,
@@ -594,7 +641,27 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		})
 	}
 
-	if manifest.SchemaVersion != DispatchManifestSchemaVersion {
+	var isV2 bool
+	switch manifest.SchemaVersion {
+	case DispatchManifestSchemaVersion:
+		isV2 = false
+	case DispatchManifestV2SchemaVersion:
+		isV2 = true
+		if !enableDeviceAOT {
+			disabledErr := &DeviceAOTDisabledError{
+				SchemaVersion: manifest.SchemaVersion,
+				Reason:        "gpustack-forge-dispatch/v2 manifests are rejected while device AOT artifacts are disabled",
+			}
+			return finalizeWithErr(&VerificationReport{
+				SchemaVersion:          VerificationReportSchemaVersion,
+				OverallStatus:          StatusFailed,
+				DispatchManifestDigest: manifestDigest,
+				Thresholds:             thresholds,
+				Entries:                []VerificationEntryReport{},
+				Error:                  disabledErr.Error(),
+			}, disabledErr)
+		}
+	default:
 		return finalize(&VerificationReport{
 			SchemaVersion:          VerificationReportSchemaVersion,
 			OverallStatus:          StatusFailed,
@@ -616,6 +683,17 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		})
 	}
 
+	if isV2 && len(manifest.Checksums) == 0 {
+		return finalize(&VerificationReport{
+			SchemaVersion:          VerificationReportSchemaVersion,
+			OverallStatus:          StatusFailed,
+			DispatchManifestDigest: manifestDigest,
+			Thresholds:             thresholds,
+			Entries:                []VerificationEntryReport{},
+			Error:                  "gpustack-forge-dispatch/v2 manifests require top-level checksums",
+		})
+	}
+
 	manifestCompat := modelkernelkey.CompatibilityTarget{
 		Engine:        manifest.Compatibility.Engine,
 		EngineVersion: manifest.Compatibility.EngineVersion,
@@ -632,6 +710,7 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 			Error:                  fmt.Sprintf("invalid dispatch manifest compatibility: %v", err),
 		})
 	}
+	normManu, _ := modelkernelkey.NormalizeManufacturer(manifestCompat.Manufacturer)
 
 	var (
 		reqCompat   *modelkernelkey.CompatibilityTarget
@@ -684,11 +763,17 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 	entryReports := make([]VerificationEntryReport, 0, len(manifest.Entries))
 	passedCount := 0
 	failedCount := 0
+	var firstDisabledErr *DeviceAOTDisabledError
 	seenKeys := make(map[string]struct{}, len(manifest.Entries))
 	for i, entry := range manifest.Entries {
-		rep := verifyManifestEntry(verifyEntryContext{
+		rep, disabledErr := verifyManifestEntry(verifyEntryContext{
 			index:             i,
 			outputDir:         opts.OutputDir,
+			isV2:              isV2,
+			enableDeviceAOT:   enableDeviceAOT,
+			maxFileBytes:      maxFileBytes,
+			maxWorkspaceBytes: maxWorkspaceBytes,
+			normManu:          normManu,
 			entry:             entry,
 			manifestChecksums: manifest.Checksums,
 			manifestCompat:    manifestCompat,
@@ -698,6 +783,9 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 			seenKeys:          seenKeys,
 			thresholds:        thresholds,
 		})
+		if disabledErr != nil && firstDisabledErr == nil {
+			firstDisabledErr = disabledErr
+		}
 		if rep.Passed {
 			passedCount++
 		} else {
@@ -718,10 +806,28 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 	switch {
 	case passedCount == 0:
 		report.OverallStatus = StatusFailed
-		report.Error = "zero candidate kernels passed verification"
+		if firstDisabledErr != nil {
+			report.Error = firstDisabledErr.Error()
+		} else {
+			report.Error = "zero candidate kernels passed verification"
+		}
 	case failedCount > 0:
 		report.OverallStatus = StatusFailed
 		report.Error = fmt.Sprintf("%d of %d candidate kernels failed verification", failedCount, len(manifest.Entries))
+	}
+
+	if report.OverallStatus == StatusPassed && (isV2 || len(manifest.Checksums) > 0) {
+		if _, treeErr := ValidateDispatchOutputTree(opts.OutputDir, &manifest, DispatchOutputTreeValidationOptions{
+			MaxFileBytes:            maxFileBytes,
+			OutputSizeLimitBytes:    outputSizeLimitBytes,
+			MaxKernelWorkspaceBytes: maxWorkspaceBytes,
+		}); treeErr != nil {
+			report.OverallStatus = StatusFailed
+			report.Error = fmt.Sprintf("output tree verification failed: %v", treeErr)
+		}
+	}
+	if firstDisabledErr != nil && report.OverallStatus != StatusPassed {
+		return finalizeWithErr(report, firstDisabledErr)
 	}
 	return finalize(report)
 }
@@ -734,6 +840,11 @@ type verifyDefinitionIndex struct {
 type verifyEntryContext struct {
 	index             int
 	outputDir         string
+	isV2              bool
+	enableDeviceAOT   bool
+	maxFileBytes      int64
+	maxWorkspaceBytes int64
+	normManu          string
 	entry             DispatchManifestEntry
 	manifestChecksums map[string]string
 	manifestCompat    modelkernelkey.CompatibilityTarget
@@ -808,9 +919,9 @@ func matchCompatibilityTargets(have, want modelkernelkey.CompatibilityTarget) er
 	return nil
 }
 
-func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
+func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *DeviceAOTDisabledError) {
 	entry := vctx.entry
-	fail := func(reason string, eval *TraceEvaluation) VerificationEntryReport {
+	fail := func(reason string, eval *TraceEvaluation) (VerificationEntryReport, *DeviceAOTDisabledError) {
 		return VerificationEntryReport{
 			Index:          vctx.index,
 			LocalKernelKey: entry.LocalKernelKey,
@@ -818,7 +929,7 @@ func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
 			Passed:         false,
 			Reason:         reason,
 			Evaluation:     eval,
-		}
+		}, nil
 	}
 
 	trimmedKey := strings.TrimSpace(entry.LocalKernelKey)
@@ -848,6 +959,28 @@ func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
 		return fail(fmt.Sprintf("duplicate localKernelKey %q in dispatch manifest", trimmedKey), nil)
 	}
 	vctx.seenKeys[trimmedKey] = struct{}{}
+
+	format, err := effectiveEntryArtifactFormat(entry)
+	if err != nil {
+		return fail(err.Error(), nil)
+	}
+	if !vctx.isV2 && (format == ArtifactFormatDeviceAOT || entry.DeviceArtifact != nil) {
+		return fail(fmt.Sprintf("artifactFormat %q and deviceArtifact are forbidden in %s",
+			ArtifactFormatDeviceAOT, DispatchManifestSchemaVersion), nil)
+	}
+	if !vctx.enableDeviceAOT && (format == ArtifactFormatDeviceAOT || entry.DeviceArtifact != nil) {
+		disabledErr := &DeviceAOTDisabledError{
+			ArtifactFormat: format,
+			Reason:         fmt.Sprintf("entries[%d] requests device_aot while device AOT artifacts are disabled", vctx.index),
+		}
+		return VerificationEntryReport{
+			Index:          vctx.index,
+			LocalKernelKey: entry.LocalKernelKey,
+			Definition:     entry.Definition,
+			Passed:         false,
+			Reason:         disabledErr.Error(),
+		}, disabledErr
+	}
 
 	entryDefName := strings.TrimSpace(entry.Definition)
 	if def, ok := vctx.defs.byName[entryDefName]; ok && entryDefName != "" {
@@ -882,19 +1015,61 @@ func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
 		return fail("entrypoint must not be empty", nil)
 	}
 
-	libDigest, err := hashRegularSingleLinkFile(vctx.outputDir, entry.LibraryPath)
-	if err != nil {
-		return fail(fmt.Sprintf("libraryPath %q: %v", entry.LibraryPath, err), nil)
-	}
-	if err := checkExpectedChecksum(entry.LibraryPath, libDigest, entry.LibrarySHA256, vctx.manifestChecksums); err != nil {
-		return fail(err.Error(), nil)
+	if format == ArtifactFormatDeviceAOT {
+		if entry.LibraryPath != "" || entry.LibrarySHA256 != "" {
+			return fail("device_aot entries must not set libraryPath or librarySha256", nil)
+		}
+		if err := validateDispatchDeviceArtifact(
+			entry.DeviceArtifact, vctx.normManu, vctx.maxWorkspaceBytes, "deviceArtifact",
+		); err != nil {
+			return fail(err.Error(), nil)
+		}
+		dev := entry.DeviceArtifact
+		binDigest, _, err := hashRegularSingleLinkFileBounded(vctx.outputDir, dev.DeviceBinaryPath, vctx.maxFileBytes)
+		if err != nil {
+			return fail(fmt.Sprintf("deviceBinaryPath %q: %v", dev.DeviceBinaryPath, err), nil)
+		}
+		if err := checkExpectedChecksum(dev.DeviceBinaryPath, binDigest, dev.DeviceBinarySHA256, vctx.manifestChecksums, vctx.isV2); err != nil {
+			return fail(err.Error(), nil)
+		}
+		ltBytes, ltDigest, err := readRegularSingleLinkFile(vctx.outputDir, dev.LaunchTablePath)
+		if err != nil {
+			return fail(fmt.Sprintf("launchTablePath %q: %v", dev.LaunchTablePath, err), nil)
+		}
+		if err := checkExpectedChecksum(dev.LaunchTablePath, ltDigest, dev.LaunchTableSHA256, vctx.manifestChecksums, vctx.isV2); err != nil {
+			return fail(err.Error(), nil)
+		}
+		lt, err := ParseKernelLaunchTable(ltBytes, vctx.maxWorkspaceBytes)
+		if err != nil {
+			return fail(fmt.Sprintf("launchTablePath %q: %v", dev.LaunchTablePath, err), nil)
+		}
+		if err := matchLaunchTableToDeviceArtifact(lt, dev, vctx.manifestCompat); err != nil {
+			return fail(fmt.Sprintf("launchTablePath %q: %v", dev.LaunchTablePath, err), nil)
+		}
+	} else {
+		if entry.DeviceArtifact != nil {
+			return fail("python_source entries must not specify deviceArtifact", nil)
+		}
+		if !strings.HasSuffix(entry.LibraryPath, ".py") {
+			return fail(fmt.Sprintf("libraryPath %q must end with .py", entry.LibraryPath), nil)
+		}
+		libDigest, prefix, err := hashRegularSingleLinkFileBounded(vctx.outputDir, entry.LibraryPath, vctx.maxFileBytes)
+		if err != nil {
+			return fail(fmt.Sprintf("libraryPath %q: %v", entry.LibraryPath, err), nil)
+		}
+		if hasELFMagic(prefix) {
+			return fail(fmt.Sprintf("libraryPath %q contains forbidden ELF binary magic", entry.LibraryPath), nil)
+		}
+		if err := checkExpectedChecksum(entry.LibraryPath, libDigest, entry.LibrarySHA256, vctx.manifestChecksums, vctx.isV2); err != nil {
+			return fail(err.Error(), nil)
+		}
 	}
 
-	solBytes, solDigest, err := readRegularSingleLinkFile(vctx.outputDir, entry.SolutionPath, maxMetadataFileBytes)
+	solBytes, solDigest, err := readRegularSingleLinkFile(vctx.outputDir, entry.SolutionPath)
 	if err != nil {
 		return fail(fmt.Sprintf("solutionPath %q: %v", entry.SolutionPath, err), nil)
 	}
-	if err := checkExpectedChecksum(entry.SolutionPath, solDigest, entry.SolutionSHA256, vctx.manifestChecksums); err != nil {
+	if err := checkExpectedChecksum(entry.SolutionPath, solDigest, entry.SolutionSHA256, vctx.manifestChecksums, vctx.isV2); err != nil {
 		return fail(err.Error(), nil)
 	}
 	var sol Solution
@@ -911,11 +1086,11 @@ func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
 		return fail(fmt.Sprintf("solution definition %q does not match entry definition %q", sol.Definition, entryDefName), nil)
 	}
 
-	traceBytes, traceDigest, err := readRegularSingleLinkFile(vctx.outputDir, entry.TracePath, maxMetadataFileBytes)
+	traceBytes, traceDigest, err := readRegularSingleLinkFile(vctx.outputDir, entry.TracePath)
 	if err != nil {
 		return fail(fmt.Sprintf("tracePath %q: %v", entry.TracePath, err), nil)
 	}
-	if err := checkExpectedChecksum(entry.TracePath, traceDigest, entry.TraceSHA256, vctx.manifestChecksums); err != nil {
+	if err := checkExpectedChecksum(entry.TracePath, traceDigest, entry.TraceSHA256, vctx.manifestChecksums, vctx.isV2); err != nil {
 		return fail(err.Error(), nil)
 	}
 	var trace Trace
@@ -947,13 +1122,291 @@ func verifyManifestEntry(vctx verifyEntryContext) VerificationEntryReport {
 		Passed:         true,
 		Reason:         "ok",
 		Evaluation:     &evalCopy,
-	}
+	}, nil
 }
 
-func checkExpectedChecksum(relPath, actual, entryExpected string, manifestChecksums map[string]string) error {
+func matchLaunchTableToDeviceArtifact(
+	lt *KernelLaunchTable, dev *DispatchDeviceArtifact, compat modelkernelkey.CompatibilityTarget,
+) error {
+	if lt.SourceDSL != dev.SourceDSL {
+		return fmt.Errorf("launch table sourceDsl %q disagrees with deviceArtifact %q", lt.SourceDSL, dev.SourceDSL)
+	}
+	if lt.MinDriverVersion != dev.MinDriverVersion {
+		return fmt.Errorf("launch table minDriverVersion %q disagrees with deviceArtifact %q",
+			lt.MinDriverVersion, dev.MinDriverVersion)
+	}
+	if lt.ToolkitVersion != dev.ToolkitVersion {
+		return fmt.Errorf("launch table toolkitVersion %q disagrees with deviceArtifact %q",
+			lt.ToolkitVersion, dev.ToolkitVersion)
+	}
+	if lt.MaxWorkspaceBytes != dev.MaxWorkspaceBytes {
+		return fmt.Errorf("launch table maxWorkspaceBytes %d disagrees with deviceArtifact %d",
+			lt.MaxWorkspaceBytes, dev.MaxWorkspaceBytes)
+	}
+	ltArch, err := modelkernelkey.NormalizeArch(compat.Manufacturer, lt.Architecture)
+	if err != nil {
+		return fmt.Errorf("launch table architecture %q: %w", lt.Architecture, err)
+	}
+	compatArch, err := modelkernelkey.NormalizeArch(compat.Manufacturer, compat.Arch)
+	if err != nil {
+		return fmt.Errorf("manifest architecture %q: %w", compat.Arch, err)
+	}
+	if ltArch != compatArch {
+		return fmt.Errorf("launch table architecture %q disagrees with manifest compatibility %q",
+			lt.Architecture, compat.Arch)
+	}
+	return nil
+}
+
+// DispatchOutputTreeValidationOptions configures full-tree integrity verification for a forge
+// output directory.
+type DispatchOutputTreeValidationOptions struct {
+	MaxFileBytes            int64
+	OutputSizeLimitBytes    int64
+	MaxKernelWorkspaceBytes int64
+	ValidateLaunchTables    *bool
+}
+
+// DispatchOutputTreeValidationResult summarizes a verified forge output directory tree.
+type DispatchOutputTreeValidationResult struct {
+	VerifiedFiles int
+	TotalBytes    int64
+	ManifestBytes int64
+	FileDigests   map[string]string
+}
+
+// ValidateDispatchOutputTree walks outputDir using O_NOFOLLOW directory descriptors, rejecting
+// symlinks, non-regular files, hardlinks (nlink != 1), unlisted files, missing checksummed files,
+// single files above MaxFileBytes (default 64 MiB), total size above OutputSizeLimitBytes (default
+// 2 GiB), ELF magic in Python source files, SHA-256 mismatches, and invalid or mismatched launch
+// tables.
+func ValidateDispatchOutputTree(
+	outputDir string, manifest *DispatchManifest, opts DispatchOutputTreeValidationOptions,
+) (*DispatchOutputTreeValidationResult, error) {
+	if strings.TrimSpace(outputDir) == "" {
+		return nil, errors.New("outputDir must not be empty")
+	}
+	if manifest == nil {
+		return nil, errors.New("dispatch manifest must not be nil")
+	}
+	if len(manifest.Checksums) == 0 {
+		return nil, errors.New("dispatch manifest must define top-level checksums for output tree verification")
+	}
+	maxFileBytes := opts.MaxFileBytes
+	if maxFileBytes <= 0 {
+		maxFileBytes = DefaultMaxDispatchFileBytes
+	}
+	outputSizeLimit := opts.OutputSizeLimitBytes
+	if outputSizeLimit <= 0 {
+		outputSizeLimit = DefaultOutputSizeLimitBytes
+	}
+	maxWorkspaceBytes := opts.MaxKernelWorkspaceBytes
+	if maxWorkspaceBytes <= 0 {
+		maxWorkspaceBytes = DefaultMaxKernelWorkspaceBytes
+	}
+	validateLaunchTables := true
+	if opts.ValidateLaunchTables != nil {
+		validateLaunchTables = *opts.ValidateLaunchTables
+	}
+
+	pythonLibraryPaths := make(map[string]struct{}, len(manifest.Entries))
+	deviceEntriesByLaunchTable := make(map[string]DispatchManifestEntry)
+	for _, entry := range manifest.Entries {
+		format, err := effectiveEntryArtifactFormat(entry)
+		if err != nil {
+			return nil, err
+		}
+		if format == ArtifactFormatDeviceAOT && entry.DeviceArtifact != nil {
+			deviceEntriesByLaunchTable[entry.DeviceArtifact.LaunchTablePath] = entry
+		} else if entry.LibraryPath != "" {
+			pythonLibraryPaths[entry.LibraryPath] = struct{}{}
+		}
+	}
+
+	compat := modelkernelkey.CompatibilityTarget{
+		Engine:        manifest.Compatibility.Engine,
+		EngineVersion: manifest.Compatibility.EngineVersion,
+		Manufacturer:  manifest.Compatibility.Manufacturer,
+		Arch:          manifest.Compatibility.Architecture,
+	}
+
+	rootDir, err := openDirNoFollow(outputDir)
+	if err != nil {
+		return nil, fmt.Errorf("open outputDir %q: %w", outputDir, err)
+	}
+	defer func() { _ = rootDir.Close() }()
+
+	res := &DispatchOutputTreeValidationResult{
+		FileDigests: make(map[string]string, len(manifest.Checksums)),
+	}
+
+	var walkDir func(dir *os.File, relPrefix string, depth int) error
+	walkDir = func(dir *os.File, relPrefix string, depth int) error {
+		if depth > MaxRelativePathDepth {
+			return fmt.Errorf("output tree exceeds max traversal depth %d at %q", MaxRelativePathDepth, relPrefix)
+		}
+		names, err := dir.Readdirnames(-1)
+		if err != nil {
+			return fmt.Errorf("read directory %q: %w", relPrefix, err)
+		}
+		slices.Sort(names)
+
+		for _, name := range names {
+			relPath := name
+			if relPrefix != "" {
+				relPath = relPrefix + "/" + name
+			}
+			var st unix.Stat_t
+			if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return fmt.Errorf("stat %q: %w", relPath, err)
+			}
+			switch st.Mode & unix.S_IFMT {
+			case unix.S_IFLNK:
+				return fmt.Errorf("symlink forbidden in dispatch output tree: %q", relPath)
+			case unix.S_IFDIR:
+				sub, openErr := openSubdirNoFollow(dir, name)
+				if openErr != nil {
+					return fmt.Errorf("open subdirectory %q: %w", relPath, openErr)
+				}
+				subErr := walkDir(sub, relPath, depth+1)
+				_ = sub.Close()
+				if subErr != nil {
+					return subErr
+				}
+				continue
+			case unix.S_IFREG:
+				// Verified below via openRegularSingleLinkAt.
+			default:
+				return fmt.Errorf("non-regular file forbidden in dispatch output tree: %q", relPath)
+			}
+
+			f, size, openErr := openRegularSingleLinkAt(dir, name)
+			if openErr != nil {
+				return fmt.Errorf("open %q: %w", relPath, openErr)
+			}
+			if size > maxFileBytes {
+				_ = f.Close()
+				return fmt.Errorf("file %q (%d B) exceeds max file size %d B", relPath, size, maxFileBytes)
+			}
+			res.TotalBytes += size
+			if res.TotalBytes > outputSizeLimit {
+				_ = f.Close()
+				return fmt.Errorf("dispatch output tree total size %d B exceeds outputSizeLimit %d B",
+					res.TotalBytes, outputSizeLimit)
+			}
+
+			if relPath == DispatchManifestFileName {
+				res.ManifestBytes = size
+				_ = f.Close()
+				continue
+			}
+
+			if err := ValidateRelativePath(relPath); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("invalid path %q in dispatch output tree: %w", relPath, err)
+			}
+			expectedDigest, listed := manifest.Checksums[relPath]
+			if !listed {
+				if relPath == modelstore.UsageSummaryFileName {
+					_ = f.Close()
+					if size > maxMetadataFileBytes {
+						return fmt.Errorf("%q (%d B) exceeds metadata cap %d B", relPath, size, maxMetadataFileBytes)
+					}
+					continue
+				}
+				_ = f.Close()
+				return fmt.Errorf("unlisted file in dispatch output tree (missing from manifest.checksums): %q", relPath)
+			}
+
+			devEntry, isLaunchTable := deviceEntriesByLaunchTable[relPath]
+			_, isPythonLib := pythonLibraryPaths[relPath]
+			checkPythonELF := isPythonLib || strings.HasSuffix(relPath, ".py")
+
+			var (
+				actualDigest string
+				prefix       []byte
+				rawContent   []byte
+			)
+			if validateLaunchTables && isLaunchTable {
+				if size > maxMetadataFileBytes {
+					_ = f.Close()
+					return fmt.Errorf("launch table %q size %d exceeds metadata cap %d", relPath, size, maxMetadataFileBytes)
+				}
+				raw, readErr := io.ReadAll(io.LimitReader(f, maxMetadataFileBytes+1))
+				_ = f.Close()
+				if readErr != nil {
+					return fmt.Errorf("read %q: %w", relPath, readErr)
+				}
+				if int64(len(raw)) != size {
+					return fmt.Errorf("%q size changed during read", relPath)
+				}
+				rawContent = raw
+				prefix = raw[:min(4, len(raw))]
+				actualDigest = sha256DigestBytes(raw)
+			} else {
+				var hashErr error
+				actualDigest, prefix, hashErr = hashOpenRegularFile(f, relPath, size, maxFileBytes)
+				_ = f.Close()
+				if hashErr != nil {
+					return hashErr
+				}
+			}
+
+			if actualDigest != expectedDigest {
+				return fmt.Errorf("SHA-256 mismatch for %q: got %s, expected %s", relPath, actualDigest, expectedDigest)
+			}
+			if checkPythonELF && hasELFMagic(prefix) {
+				return fmt.Errorf("ELF binary magic is forbidden inside python_source file %q", relPath)
+			}
+			if validateLaunchTables && isLaunchTable {
+				lt, ltErr := ParseKernelLaunchTable(rawContent, maxWorkspaceBytes)
+				if ltErr != nil {
+					return fmt.Errorf("launch table %q: %w", relPath, ltErr)
+				}
+				if err := matchLaunchTableToDeviceArtifact(lt, devEntry.DeviceArtifact, compat); err != nil {
+					return fmt.Errorf("launch table %q: %w", relPath, err)
+				}
+			}
+
+			res.FileDigests[relPath] = actualDigest
+			res.VerifiedFiles++
+		}
+		return nil
+	}
+
+	if err := walkDir(rootDir, "", 0); err != nil {
+		return nil, err
+	}
+
+	listedPaths := make([]string, 0, len(manifest.Checksums))
+	for p := range manifest.Checksums {
+		listedPaths = append(listedPaths, p)
+	}
+	slices.Sort(listedPaths)
+	for _, listedPath := range listedPaths {
+		if _, seen := res.FileDigests[listedPath]; !seen {
+			return nil, fmt.Errorf("file listed in manifest.checksums is missing from outputDir: %q", listedPath)
+		}
+	}
+
+	return res, nil
+}
+
+func checkExpectedChecksum(
+	relPath, actual, entryExpected string,
+	manifestChecksums map[string]string,
+	requireListed bool,
+) error {
+	var mapExpected string
+	if manifestChecksums != nil {
+		mapExpected = strings.TrimSpace(manifestChecksums[relPath])
+	}
+	if requireListed && mapExpected == "" {
+		return fmt.Errorf("missing manifest checksum entry for %q", relPath)
+	}
 	expected := strings.TrimSpace(entryExpected)
-	if expected == "" && manifestChecksums != nil {
-		expected = strings.TrimSpace(manifestChecksums[relPath])
+	if expected == "" {
+		expected = mapExpected
 	}
 	if expected == "" {
 		return fmt.Errorf("no expected checksum available for %q", relPath)
@@ -964,10 +1417,8 @@ func checkExpectedChecksum(relPath, actual, entryExpected string, manifestChecks
 	if actual != expected {
 		return fmt.Errorf("checksum mismatch for %q: expected %s, got %s", relPath, expected, actual)
 	}
-	if manifestChecksums != nil {
-		if mapExpected := strings.TrimSpace(manifestChecksums[relPath]); mapExpected != "" && mapExpected != actual {
-			return fmt.Errorf("manifest checksum mismatch for %q: expected %s, got %s", relPath, mapExpected, actual)
-		}
+	if mapExpected != "" && mapExpected != actual {
+		return fmt.Errorf("manifest checksum mismatch for %q: expected %s, got %s", relPath, mapExpected, actual)
 	}
 	return nil
 }
@@ -1437,16 +1888,16 @@ func openRegularSingleLinkPath(rootDir, relPath string) (*os.File, int64, error)
 	return openRegularSingleLinkAt(curDir, parts[len(parts)-1])
 }
 
-func readRegularSingleLinkFile(rootDir, relPath string, maxBytes int64) ([]byte, string, error) {
+func readRegularSingleLinkFile(rootDir, relPath string) ([]byte, string, error) {
 	f, size, err := openRegularSingleLinkPath(rootDir, relPath)
 	if err != nil {
 		return nil, "", err
 	}
 	defer func() { _ = f.Close() }()
-	if size <= 0 || size > maxBytes {
+	if size <= 0 || size > maxMetadataFileBytes {
 		return nil, "", fmt.Errorf("%q size %d is out of bounds", relPath, size)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, maxMetadataFileBytes+1))
 	if err != nil {
 		return nil, "", err
 	}
@@ -1456,28 +1907,49 @@ func readRegularSingleLinkFile(rootDir, relPath string, maxBytes int64) ([]byte,
 	return raw, sha256DigestBytes(raw), nil
 }
 
-func hashRegularSingleLinkFile(rootDir, relPath string) (string, error) {
+func hashRegularSingleLinkFileBounded(rootDir, relPath string, maxBytes int64) (string, []byte, error) {
 	f, size, err := openRegularSingleLinkPath(rootDir, relPath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer func() { _ = f.Close() }()
-	if size <= 0 || size > maxLibraryFileBytes {
-		return "", fmt.Errorf("%q size %d is out of bounds (max %d)", relPath, size, maxLibraryFileBytes)
+	if size <= 0 || size > maxBytes {
+		return "", nil, fmt.Errorf("%q size %d is out of bounds (max %d)", relPath, size, maxBytes)
 	}
+	return hashOpenRegularFile(f, relPath, size, maxBytes)
+}
 
+func hashOpenRegularFile(f *os.File, relPath string, expectedSize, maxBytes int64) (string, []byte, error) {
 	h := sha256.New()
-	written, err := io.Copy(h, io.LimitReader(f, maxLibraryFileBytes+1))
-	if err != nil {
-		return "", err
+	var prefixBuf [4]byte
+	prefixLen := 0
+	buf := make([]byte, 32<<10)
+	var written int64
+	limited := io.LimitReader(f, maxBytes+1)
+	for {
+		n, readErr := limited.Read(buf)
+		if n > 0 {
+			if prefixLen < len(prefixBuf) {
+				copied := copy(prefixBuf[prefixLen:], buf[:n])
+				prefixLen += copied
+			}
+			_, _ = h.Write(buf[:n])
+			written += int64(n)
+			if written > maxBytes {
+				return "", nil, fmt.Errorf("%q size exceeds max %d bytes during hash", relPath, maxBytes)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", nil, readErr
+		}
 	}
-	if written > maxLibraryFileBytes {
-		return "", fmt.Errorf("%q size exceeds max %d bytes during hash", relPath, maxLibraryFileBytes)
+	if written != expectedSize {
+		return "", nil, fmt.Errorf("%q size changed during hash", relPath)
 	}
-	if written != size {
-		return "", fmt.Errorf("%q size changed during hash", relPath)
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), prefixBuf[:prefixLen], nil
 }
 
 func openDirNoFollow(absPath string) (*os.File, error) {

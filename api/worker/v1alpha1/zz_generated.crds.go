@@ -8248,6 +8248,23 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 													},
 													Nullable: true,
 												},
+												"tmpSizeLimit": {
+													Description: "TmpSizeLimit bounds the writable /tmp emptyDir scratch volume mounted into ForgeSandbox\ncontainers under ReadOnlyRootFilesystem (2Gi to 32Gi, default 4Gi).",
+													Default: &v1.JSON{
+														Raw: []byte(`"4Gi"`),
+													},
+													Pattern: `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+													AnyOf: []v1.JSONSchemaProps{
+														{
+															Type: "integer",
+														},
+														{
+															Type: "string",
+														},
+													},
+													Nullable:     true,
+													XIntOrString: true,
+												},
 											},
 										},
 										"suspend": {
@@ -8655,6 +8672,52 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															},
 															Nullable:  true,
 															XListType: ptr.To[string]("atomic"),
+														},
+														"kernelDispatchByFormat": {
+															Description: "KernelDispatchByFormat records observed serving kernel dispatch totals grouped by dispatch\nartifact format (such as \"python_source\" or \"device_aot\") parsed from sentinel runtime_config.",
+															Type:        "array",
+															MaxItems:    ptr.To[int64](8),
+															Items: &v1.JSONSchemaPropsOrArray{
+																Schema: &v1.JSONSchemaProps{
+																	Type: "object",
+																	Required: []string{
+																		"artifactFormat",
+																	},
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"applicableInvocations": {
+																			Description: "ApplicableInvocations is the total applicable kernel invocations observed for this format.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"artifactFormat": {
+																			Description: "ArtifactFormat identifies the dispatch artifact format (for example \"python_source\" or\n\"device_aot\").",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](64),
+																			MinLength:   ptr.To[int64](1),
+																		},
+																		"forgedExecutions": {
+																			Description: "ForgedExecutions is the total forged executions (eager, compiled, and graph-bound replays)\nobserved for this format.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"runtimeFallbacks": {
+																			Description: "RuntimeFallbacks is the total runtime fallback count observed for this format.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"shapeMismatches": {
+																			Description: "ShapeMismatches is the total specialization or shape fallback count observed for this format.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																	},
+																},
+															},
+															Nullable: true,
+															XListMapKeys: []string{
+																"artifactFormat",
+															},
+															XListType: ptr.To[string]("map"),
 														},
 														"name": {
 															Description: "Name is the targeted role name in ModelDeployment.spec.roles.",

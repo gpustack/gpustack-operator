@@ -67,6 +67,13 @@ var (
 		Help: "Total forged kernel execution hits observed across canary and active replicas, by dispatch mode.",
 	}, []string{"mode"})
 
+	// ForgerKernelArtifactFormatDispatchHitsTotal counts observed forged kernel executions by
+	// dispatch artifact format (such as python_source or device_aot).
+	ForgerKernelArtifactFormatDispatchHitsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_kernel_artifact_format_dispatch_hits_total",
+		Help: "Total forged kernel executions observed across serving replicas, by artifact format.",
+	}, []string{"artifact_format"})
+
 	// ForgerKernelCompileBypassesTotal counts observed torch.compile bypasses on forged kernels.
 	ForgerKernelCompileBypassesTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "gpustack_forger_kernel_compile_bypasses_total",
@@ -107,6 +114,7 @@ func ForgerMetricCollectors() []prometheus.Collector {
 		ForgerPromotionsTotal,
 		ForgerRollbacksTotal,
 		ForgerKernelDispatchHitsTotal,
+		ForgerKernelArtifactFormatDispatchHitsTotal,
 		ForgerKernelCompileBypassesTotal,
 		ForgerCanarySLOVerdictsTotal,
 		ForgerLLMTokensTotal,
@@ -184,6 +192,19 @@ func recordForgerKernelDispatchDeltaMetrics(eagerDelta, compiledDelta, graphRepl
 	}
 	if bypassDelta > 0 {
 		ForgerKernelCompileBypassesTotal.Add(float64(bypassDelta))
+	}
+}
+
+func recordForgerArtifactFormatDispatchMetrics(stats []workercore.ModelDeploymentForgerArtifactFormatDispatch) {
+	if len(stats) == 0 {
+		return
+	}
+	ensureForgerMetricsRegistered()
+	for _, s := range stats {
+		label := canonicalArtifactFormat(s.ArtifactFormat)
+		if label != "" && s.ForgedExecutions > 0 {
+			ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(label).Add(float64(s.ForgedExecutions))
+		}
 	}
 }
 
