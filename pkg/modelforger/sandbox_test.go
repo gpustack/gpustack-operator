@@ -1318,6 +1318,102 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("POSIX /bin/sh awk -W interactive capability probe", func(t *testing.T) {
+		t.Parallel()
+
+		require.Contains(t, externalRunnerStepScript, "LC_ALL=C awk -W interactive 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1")
+		require.Contains(t, externalRunnerStepScript, "awk_stream_flags='-W interactive'")
+		require.Contains(t, externalRunnerStepScript, `LC_ALL=C awk $awk_stream_flags -v last_file="$last_file"`)
+
+		realAwk, err := exec.LookPath("awk")
+		require.NoError(t, err)
+
+		cases := []struct {
+			name                string
+			supportsInteractive bool
+			wantInteractiveFlag bool
+		}{
+			{
+				name:                "mawk-compatible awk receives -W interactive for FIFO stream",
+				supportsInteractive: true,
+				wantInteractiveFlag: true,
+			},
+			{
+				name:                "awk without -W interactive falls back cleanly",
+				supportsInteractive: false,
+				wantInteractiveFlag: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				tmpDir := t.TempDir()
+				binDir := filepath.Join(tmpDir, "bin")
+				stepDir := filepath.Join(tmpDir, "step")
+				termLogPath := filepath.Join(tmpDir, "termination-log")
+				streamArgsLog := filepath.Join(tmpDir, "awk-stream-args.log")
+				require.NoError(t, os.MkdirAll(binDir, 0o750))
+				require.NoError(t, os.MkdirAll(stepDir, 0o750))
+
+				supportVal := "0"
+				if tc.supportsInteractive {
+					supportVal = "1"
+				}
+				// Fake awk shim simulating mawk (-W interactive supported) vs non-mawk awk.
+				shimScript := "#!/bin/sh\n" +
+					"has_interactive=0\n" +
+					"if [ \"$1\" = \"-W\" ] && [ \"$2\" = \"interactive\" ]; then\n" +
+					"  if [ \"" + supportVal + "\" != \"1\" ]; then\n" +
+					"    exit 2\n" +
+					"  fi\n" +
+					"  has_interactive=1\n" +
+					"  shift 2\n" +
+					"fi\n" +
+					"if [ \"$1\" = \"-v\" ] && [ \"${2#last_file=}\" != \"$2\" ]; then\n" +
+					"  printf '%s\\n' \"$has_interactive\" >> " + shellSingleQuote(streamArgsLog) + "\n" +
+					"fi\n" +
+					"exec " + shellSingleQuote(realAwk) + " \"$@\"\n"
+				shimPath := filepath.Join(binDir, "awk")
+				require.NoError(t, os.WriteFile(shimPath, []byte(shimScript), 0o755))
+
+				script := buildExternalRunnerStepScript(stepDir, termLogPath)
+				shArgs := []string{
+					"-c", script, "--",
+					"/bin/sh", "-c", "printf 'line 1\\nfinal error line\\n'; exit 1",
+				}
+				cmd := exec.Command("/bin/sh", shArgs...)
+				cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, "wrapped POSIX runner must exit 0; output=%s", string(out))
+				require.Contains(t, string(out), "line 1\nfinal error line\n")
+
+				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
+				require.NoError(t, err)
+				require.Equal(t, "1\n", string(gotCode))
+
+				rawTerm, err := os.ReadFile(termLogPath)
+				require.NoError(t, err)
+				require.Equal(t, StepTermination{
+					ExitCode: 1,
+					Message:  "final error line",
+				}, ParseStepTermination(&core.ContainerStateTerminated{
+					ExitCode: 0,
+					Message:  string(rawTerm),
+				}))
+
+				streamLog, err := os.ReadFile(streamArgsLog)
+				require.NoError(t, err)
+				if tc.wantInteractiveFlag {
+					require.Equal(t, "1\n", string(streamLog))
+				} else {
+					require.Equal(t, "0\n", string(streamLog))
+				}
+			})
+		}
+	})
 }
 
 func TestSandboxLabels_DefensivelyTruncateLongForgerAndRoleNames(t *testing.T) {
