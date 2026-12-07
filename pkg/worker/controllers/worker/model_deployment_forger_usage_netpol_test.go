@@ -10,59 +10,19 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
-	networking "k8s.io/api/networking/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlrecord "k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
-	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
-	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 )
-
-func TestModelDeploymentForger_ReconcileSandboxNetworkPolicy(t *testing.T) {
-	t.Parallel()
-
-	mdf := &workercore.ModelDeploymentForger{
-		ObjectMeta: meta.ObjectMeta{
-			Name:      "qwen-netpol-forger",
-			Namespace: "team-a",
-			UID:       types.UID("forger-netpol-uid-1"),
-		},
-	}
-	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
-	r := &ModelDeploymentForgerReconciler{
-		Client:    cli,
-		APIReader: cli,
-	}
-
-	require.NoError(t, r.reconcileSandboxNetworkPolicy(context.Background(), mdf))
-
-	var np networking.NetworkPolicy
-	key := ctrlcli.ObjectKey{Namespace: "team-a", Name: modelforger.SandboxNetworkPolicyName(mdf.Name)}
-	require.NoError(t, cli.Get(context.Background(), key, &np))
-	require.Len(t, np.OwnerReferences, 1)
-	assert.Equal(t, mdf.UID, np.OwnerReferences[0].UID)
-	require.Len(t, np.Spec.Ingress, 1)
-	assert.Equal(t, modelforger.ForgeSandboxMetricsPort, np.Spec.Ingress[0].Ports[0].Port.IntVal)
-
-	// Drift repair: tamper with Ingress and confirm reconcile restores desired spec.
-	np.Spec.Ingress = nil
-	require.NoError(t, cli.Update(context.Background(), &np))
-	require.NoError(t, r.reconcileSandboxNetworkPolicy(context.Background(), mdf))
-
-	var repaired networking.NetworkPolicy
-	require.NoError(t, cli.Get(context.Background(), key, &repaired))
-	require.Len(t, repaired.Spec.Ingress, 1)
-	assert.Equal(t, modelforger.ForgeSandboxMetricsPort, repaired.Spec.Ingress[0].Ports[0].Port.IntVal)
-}
 
 func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) {
 	mdf := &workercore.ModelDeploymentForger{

@@ -191,11 +191,12 @@ The runner must work within these `ForgeSandbox` assumptions:
   and GPU/ROCm runner toolchains run under their image's default `USER` (commonly UID `0`).
 - **No Docker**: no container runtime is available inside the `Pod`; the runner never builds or
   runs nested containers.
-- **Confined sandbox network**: the operator reconciles an owner-referenced `NetworkPolicy`
-  (`<forger>-sandbox`) allowing ingress only from the operator namespace to TCP `9095` (`metrics`),
-  and egress only to cluster DNS (`53/UDP`, `53/TCP`), in-cluster LLM broker ports (`8080`, `443`,
-  `8443`) in the operator namespace, and IPv4 HTTPS (`TCP 443`) to `0.0.0.0/0` excluding
-  `169.254.0.0/16`, `100.64.0.0/10`, `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`.
+- **Confined sandbox network (opt-in)**: when the cluster administrator configures the
+  `network-isolation-pod-cidrs` `Setting` (`worker.networkIsolationPodCIDRs` in Helm values),
+  `NetworkIsolationReconciler` reconciles `gpustack-forger-sandbox-isolation` in every non-reserved
+  namespace — permitting ingress only from the operator namespace to TCP `9095` (`metrics`), and
+  egress to operator-namespace broker ports (`8080`, `443`, `8443`), external `0.0.0.0/0` excluding
+  the configured pod CIDRs, and port-scoped DNS (`53/UDP`, `53/TCP`).
 
 ### Runner exit codes
 
@@ -291,16 +292,18 @@ under *`sandbox.knowledgePacks[]`* (setting `GPUSTACK_FORGE_KB_DIR` to `/var/run
 
 ### Sandbox network egress
 
-The operator automatically reconciles an owner-referenced `NetworkPolicy` (`<forger>-sandbox`) for
-every `ModelDeploymentForger` that launches sandboxes:
+Cross-namespace `ForgeSandbox` network isolation is opt-in through the cluster-wide
+`network-isolation-pod-cidrs` `Setting` (`worker.networkIsolationPodCIDRs` in Helm values), shared
+with `Instance` isolation. When blank (default), no policy is rendered; when set,
+`NetworkIsolationReconciler` reconciles `gpustack-forger-sandbox-isolation` in every non-reserved
+namespace:
 
 - **Ingress**: allows TCP port `9095` (`metrics`) only from the operator namespace (default
   `gpustack-system`) so the `metrics` subresource can scrape live sandbox progress.
-- **Egress**: allows DNS (`53/UDP`, `53/TCP`) to `kube-system`, in-cluster broker ports (`8080`,
-  `443`, `8443`) to the operator namespace, and IPv4 HTTPS (`TCP 443` only) to `0.0.0.0/0`
-  excluding link-local `169.254.0.0/16` (including cloud metadata), CGNAT `100.64.0.0/10`, and
-  RFC1918 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). IPv6 egress behavior is
-  CNI-dependent; dual-stack clusters should add a companion policy.
+- **Egress**: allows in-cluster broker ports (`8080`, `443`, `8443`) to the operator namespace,
+  external `0.0.0.0/0` excluding the configured pod CIDRs (plus any extra CIDRs the administrator
+  adds, such as `169.254.169.254/32`), and port-scoped DNS (`53/UDP`, `53/TCP`). Clearing the
+  `Setting` removes operator-rendered policies while leaving hand-authored ones untouched.
 
 For stricter clusters, add a companion egress `NetworkPolicy` targeting
 `app.kubernetes.io/component: forge-sandbox` that restricts external egress to an explicit proxy
@@ -357,11 +360,11 @@ Both `forge-runner` and `forge-verifier` run as sequential `initContainer`s, so 
 
 ## Sandbox outputs and exports
 
-A `ModelDeploymentForger` coordinates both ephemeral per-run objects (`ConfigMap`, `ForgeSandbox`
-`Pod`, `<forger>-sandbox` `NetworkPolicy`) and durable content-addressed artifacts in
-`NodeModelStore` (`ModelKernelArtifact` and optional `ModelDeploymentForgerStateArtifact`, plus
-optional async OCI registry exports). Neither opt-in feature changes the kernel path: an artifact
-keeps its `nodeStore` source, and a failed export never fails a generation.
+A `ModelDeploymentForger` coordinates ephemeral per-run objects (`ConfigMap`, `ForgeSandbox` `Pod`)
+and durable content-addressed artifacts in `NodeModelStore` (`ModelKernelArtifact` and optional
+`ModelDeploymentForgerStateArtifact`, plus optional async OCI registry exports). Neither opt-in
+feature changes the kernel path: an artifact keeps its `nodeStore` source, and a failed export
+never fails a generation.
 
 ![ModelDeploymentForger generated resources and consumption](../../assets/diagrams/model-deployment-forger-resources.svg)
 

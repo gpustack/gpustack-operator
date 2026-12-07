@@ -86,8 +86,9 @@ Deleting the `Instance` deletes both the `Pod` and the `Service`.
 
 ## Tenant network isolation
 
-Cross-namespace `Instance` isolation is opt-in. While the `instance-isolation-pod-cidrs` `Setting`
-(`worker.instanceIsolationPodCIDRs` in Helm values) is blank (default), no policy is rendered.
+Cross-namespace workload isolation (`Instance` and `ForgeSandbox` `Pod`s) is opt-in. While the
+`network-isolation-pod-cidrs` `Setting` (`worker.networkIsolationPodCIDRs` in Helm values) is blank
+(default), no isolation policy is rendered.
 
 Find your cluster's IPv4 pod CIDRs from your CNI IPAM (`kubectl get ippools.crd.projectcalico.org`
 on Calico) or node specs (`kubectl get nodes -o jsonpath='{.items[*].spec.podCIDRs}'`), then set
@@ -97,15 +98,16 @@ the `Setting`:
  apiVersion: gpustack.ai/v1
  kind: Setting
  metadata:
-   name: instance-isolation-pod-cidrs
+   name: network-isolation-pod-cidrs
    namespace: gpustack-system
  spec:
 -  value: ""
 +  value: 10.244.0.0/16
 ```
 
-The worker immediately reconciles a `NetworkPolicy` named `gpustack-instance-isolation` in every
-non-reserved namespace, selecting `Pod`s labeled `resource.gpustack.ai/type: instances`:
+The worker immediately reconciles `gpustack-instance-isolation` (for `Instance` `Pod`s labeled
+`resource.gpustack.ai/type: instances`) and `gpustack-forger-sandbox-isolation` (for `ForgeSandbox`
+`Pod`s) in every non-reserved namespace:
 
 - **Allowed traffic**: Ingress and egress within the same namespace, ingress and egress to
   `0.0.0.0/0` except the configured pod CIDRs, and egress on UDP/TCP port `53` for DNS.

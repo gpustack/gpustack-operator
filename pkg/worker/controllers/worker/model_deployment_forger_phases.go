@@ -16,7 +16,6 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
-	networking "k8s.io/api/networking/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -27,12 +26,10 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
-	"gpustack.ai/gpustack/pkg/kubemeta"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
-	"gpustack.ai/gpustack/pkg/worker/kuberess"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/settings"
 )
@@ -454,12 +451,6 @@ func (r *ModelDeploymentForgerReconciler) reconcileTargetRoles(
 	prevBlockedReason string,
 ) (ctrl.Result, error) {
 	ensureForgerRoleStatuses(mdf)
-
-	if shouldReconcileSandboxNetworkPolicy(mdf) {
-		if err := r.reconcileSandboxNetworkPolicy(ctx, mdf); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
 
 	block := &forgerBlockState{}
 	_ = r.forgerBudgetExhaustedHold(ctx, mdf, block)
@@ -3991,21 +3982,6 @@ func (r *ModelDeploymentForgerReconciler) forgerBudgetExhaustedHold(
 	return held
 }
 
-func shouldReconcileSandboxNetworkPolicy(mdf *workercore.ModelDeploymentForger) bool {
-	if mdf == nil {
-		return false
-	}
-	if effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeObserveOnly {
-		return true
-	}
-	for i := range mdf.Status.Roles {
-		if mdf.Status.Roles[i].ActiveSandbox != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
 	ctx context.Context, md *workercore.ModelDeployment, roleName string,
 ) (*core.Pod, error) {
@@ -4043,36 +4019,6 @@ func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
 		return strings.Compare(a.Name, b.Name)
 	})
 	return candidates[0], nil
-}
-
-func (r *ModelDeploymentForgerReconciler) reconcileSandboxNetworkPolicy(
-	ctx context.Context, mdf *workercore.ModelDeploymentForger,
-) error {
-	desired, err := modelforger.BuildSandboxNetworkPolicy(mdf, kuberess.SystemNamespaceName)
-	if err != nil {
-		return err
-	}
-	existing := new(networking.NetworkPolicy)
-	err = r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(desired), existing)
-	if kerrors.IsNotFound(err) {
-		if createErr := r.Client.Create(ctx, desired); createErr != nil && !kerrors.IsAlreadyExists(createErr) {
-			return createErr
-		}
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if kubemeta.DeepEqual(existing.Spec, desired.Spec) &&
-		kubemeta.DeepEqual(existing.Labels, desired.Labels) &&
-		kubemeta.DeepEqual(existing.OwnerReferences, desired.OwnerReferences) {
-		return nil
-	}
-	updated := existing.DeepCopy()
-	updated.Labels = desired.Labels
-	updated.OwnerReferences = desired.OwnerReferences
-	updated.Spec = desired.Spec
-	return r.Client.Update(ctx, updated)
 }
 
 func (r *ModelDeploymentForgerReconciler) commitGenerationOutcome(

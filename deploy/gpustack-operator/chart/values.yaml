@@ -282,18 +282,17 @@ worker:
   # `model-transfer`.
   disableApplications:
     - "*"
-  # -- The IPv4 pod CIDRs the Instance namespace-isolation NetworkPolicy carves out of its
-  # 0.0.0.0/0 external rule: Instance Pods stay reachable from their own namespace and from
-  # outside the cluster, and never from another namespace's Pods. The policy exists only while
-  # this list is non-empty — isolation is opt-in, and emptying the list collects the policy
-  # again. Reserved namespaces (kube-system and the operator's own) are never isolated. Needs a
-  # CNI that enforces NetworkPolicy (Calico is the documented one); find the values with
+  # -- The IPv4 pod CIDRs carved out of the 0.0.0.0/0 external rule on tenant network-isolation
+  # NetworkPolicies for Instance Pods (gpustack-instance-isolation) and ModelDeploymentForger
+  # ForgeSandbox Pods (gpustack-forger-sandbox-isolation). Both policies exist only while this
+  # list is non-empty — isolation is opt-in, and emptying the list collects operator-rendered
+  # policies again. Reserved namespaces (kube-system and the operator's own) are never isolated.
+  # Needs a CNI that enforces NetworkPolicy (Calico is the documented one); find the values with
   # `kubectl get ippools.crd.projectcalico.org` on a Calico-IPAM cluster, or
   # `kubectl get nodes -o jsonpath='{.items[*].spec.podCIDRs}'` where the nodes carve the pod
-  # addresses. Rendered into the worker's GPUSTACK_INSTANCE_ISOLATION_POD_CIDRS
-  # environment variable; the Setting can also be edited at runtime through the Settings API
-  # without an upgrade.
-  instanceIsolationPodCIDRs: []
+  # addresses. Rendered into the worker's GPUSTACK_NETWORK_ISOLATION_POD_CIDRS environment
+  # variable; the Setting can also be edited at runtime through the Settings API without an upgrade.
+  networkIsolationPodCIDRs: []
   podDisruptionBudget:
     # -- Create a PodDisruptionBudget for the worker. Leave it off on a single-replica install,
     # where it would only block node drains.

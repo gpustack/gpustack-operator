@@ -12,7 +12,7 @@ import (
 var setups = []controller.Setup{
 	new(worker.AcceleratorTypeReconciler),
 	new(worker.InstanceReconciler),
-	new(worker.InstanceIsolationReconciler),
+	new(worker.NetworkIsolationReconciler),
 	new(worker.InstanceTypeReconciler),
 	new(worker.KVCacheBackendReconciler),
 	new(worker.KVCachePoolReconciler),
