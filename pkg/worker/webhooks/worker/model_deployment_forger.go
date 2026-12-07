@@ -58,6 +58,8 @@ const (
 	modelDeploymentForgerMaxNameLen                         = 253
 	modelDeploymentForgerMinOutputSizeLimitByte             = 64 << 20
 	modelDeploymentForgerMaxOutputSizeLimitByte             = 16 << 30
+	modelDeploymentForgerMinTmpSizeLimitByte                = 2 << 30
+	modelDeploymentForgerMaxTmpSizeLimitByte                = 32 << 30
 	modelDeploymentForgerMinStateOutputSizeLimitByte        = 64 << 20
 	modelDeploymentForgerMaxStateOutputSizeLimitByte        = 1 << 30
 	modelDeploymentForgerReservedEnvPrefix                  = "GPUSTACK_FORGE_"
@@ -96,6 +98,7 @@ var (
 	modelDeploymentForgerDecimalPattern              = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
 	modelDeploymentForgerMinSpeedupRat               = big.NewRat(101, 100)
 	modelDeploymentForgerDefaultOutputQty            = resource.MustParse("2Gi")
+	modelDeploymentForgerDefaultTmpQty               = resource.MustParse("4Gi")
 	modelDeploymentForgerDefaultStateOutputQty       = resource.MustParse("256Mi")
 	modelDeploymentForgerDefaultGoodputRegressionQty = resource.MustParse("2")
 	modelDeploymentForgerZeroQty                     = resource.MustParse("0")
@@ -280,6 +283,9 @@ func defaultModelDeploymentForger(mdf *workercore.ModelDeploymentForger) {
 	}
 	if mdf.Spec.Sandbox.OutputSizeLimit == nil {
 		mdf.Spec.Sandbox.OutputSizeLimit = ptr.To(modelDeploymentForgerDefaultOutputQty.DeepCopy())
+	}
+	if mdf.Spec.Sandbox.TmpSizeLimit == nil {
+		mdf.Spec.Sandbox.TmpSizeLimit = ptr.To(modelDeploymentForgerDefaultTmpQty.DeepCopy())
 	}
 	if stateOutput := mdf.Spec.Sandbox.StateOutput; stateOutput != nil && stateOutput.Enabled && stateOutput.SizeLimit == nil {
 		stateOutput.SizeLimit = ptr.To(modelDeploymentForgerDefaultStateOutputQty.DeepCopy())
@@ -637,6 +643,16 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerSandbox(
 			errs = append(errs, field.Invalid(sandboxPath.Child("outputSizeLimit"),
 				sandbox.OutputSizeLimit.String(),
 				"must be between 64Mi and 16Gi"))
+		}
+	}
+
+	if sandbox.TmpSizeLimit != nil {
+		limitBytes := sandbox.TmpSizeLimit.Value()
+		if limitBytes < modelDeploymentForgerMinTmpSizeLimitByte ||
+			limitBytes > modelDeploymentForgerMaxTmpSizeLimitByte {
+			errs = append(errs, field.Invalid(sandboxPath.Child("tmpSizeLimit"),
+				sandbox.TmpSizeLimit.String(),
+				"must be between 2Gi and 32Gi"))
 		}
 	}
 

@@ -711,6 +711,32 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 			wantField: "spec.sandbox.outputSizeLimit",
 		},
 		{
+			name: "accepts sandbox tmpSizeLimit at lower bound 2Gi",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.TmpSizeLimit = ptr.To(resource.MustParse("2Gi"))
+			}),
+		},
+		{
+			name: "accepts sandbox tmpSizeLimit at upper bound 32Gi",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.TmpSizeLimit = ptr.To(resource.MustParse("32Gi"))
+			}),
+		},
+		{
+			name: "rejects sandbox tmpSizeLimit below 2Gi",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.TmpSizeLimit = ptr.To(resource.MustParse("1Gi"))
+			}),
+			wantField: "spec.sandbox.tmpSizeLimit",
+		},
+		{
+			name: "rejects sandbox tmpSizeLimit above 32Gi",
+			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Sandbox.TmpSizeLimit = ptr.To(resource.MustParse("64Gi"))
+			}),
+			wantField: "spec.sandbox.tmpSizeLimit",
+		},
+		{
 			name: "rejects non-positive sandbox cpu resource",
 			in: newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
 				m.Spec.Sandbox.Resources = &workercore.ModelDeploymentForgerSandboxResources{
@@ -2151,4 +2177,21 @@ func TestModelDeploymentForgerWebhookKnowledgePacksAndSLO(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestModelDeploymentForgerWebhookDefaultTmpSizeLimit(t *testing.T) {
+	wh := newTestForgerWebhook()
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Sandbox.TmpSizeLimit = nil
+	})
+	require.NoError(t, wh.Default(context.Background(), mdf))
+	require.NotNil(t, mdf.Spec.Sandbox.TmpSizeLimit)
+	assert.True(t, resource.MustParse("4Gi").Equal(*mdf.Spec.Sandbox.TmpSizeLimit))
+
+	custom := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Sandbox.TmpSizeLimit = ptr.To(resource.MustParse("8Gi"))
+	})
+	require.NoError(t, wh.Default(context.Background(), custom))
+	require.NotNil(t, custom.Spec.Sandbox.TmpSizeLimit)
+	assert.True(t, resource.MustParse("8Gi").Equal(*custom.Spec.Sandbox.TmpSizeLimit))
 }

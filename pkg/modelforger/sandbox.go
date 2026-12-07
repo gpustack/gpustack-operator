@@ -134,6 +134,22 @@ const (
 	EnvForgeEngineImage = "GPUSTACK_FORGE_ENGINE_IMAGE"
 	// EnvForgeKBDir names the external knowledge-pack base directory environment variable on forge-runner.
 	EnvForgeKBDir = "GPUSTACK_FORGE_KB_DIR"
+	// EnvKernelMaxWorkspaceBytes passes the cluster per-device persistent kernel workspace cap
+	// (in bytes) to forge-verifier and serving runtime launchers.
+	EnvKernelMaxWorkspaceBytes = "GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES"
+	// EnvKernelEnableDeviceAot passes the cluster device_aot kill-switch ("1" or "0") to
+	// forge-verifier and serving runtime launchers.
+	EnvKernelEnableDeviceAot = "GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"
+	// EnvForgeOutputSizeLimitBytes passes the configured forge-output size cap in bytes to
+	// forge-verifier.
+	EnvForgeOutputSizeLimitBytes = "GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES"
+
+	// MinTmpSizeLimitBytes is the minimum allowed /tmp emptyDir size limit (2 GiB).
+	MinTmpSizeLimitBytes int64 = 2 << 30
+	// DefaultTmpSizeLimitBytes is the default /tmp emptyDir size limit (4 GiB).
+	DefaultTmpSizeLimitBytes int64 = 4 << 30
+	// MaxTmpSizeLimitBytes is the maximum allowed /tmp emptyDir size limit (32 GiB).
+	MaxTmpSizeLimitBytes int64 = 32 << 30
 
 	sandboxLabelValueName      = "model-deployment-forger"
 	sandboxLabelValueComponent = "forge-sandbox"
@@ -156,7 +172,7 @@ const (
 var (
 	defaultOutputSizeLimitQty      = resource.MustParse("2Gi")
 	defaultStateOutputSizeLimitQty = resource.MustParse("256Mi")
-	defaultTmpSizeLimitQty         = resource.MustParse("2Gi")
+	defaultTmpSizeLimitQty         = resource.MustParse("4Gi")
 	verifiedSizeLimitQty           = resource.MustParse("16Mi")
 	sentinelSizeLimitQty           = resource.MustParse("16Mi")
 	stepSizeLimitQty               = resource.MustParse("1Mi")
@@ -423,25 +439,27 @@ func KBVolumeName(packName string) string {
 
 // SandboxPodSpec holds the inputs used to build a Kueue-admitted PSA-baseline hardened ForgeSandbox Pod.
 type SandboxPodSpec struct {
-	Forger                  *workercore.ModelDeploymentForger
-	Name                    string
-	RoleName                string
-	Generation              int64
-	InputConfigMapName      string
-	InputConfigMapItems     []core.KeyToPath
-	EntranceQueue           string
-	AcceleratorType         *workercore.InstanceType
-	Manufacturer            string
-	AcceleratorResourceName core.ResourceName
-	Hardware                modelkernelkey.NodeHardware
-	ExtraNodeSelector       map[string]string
-	OperatorImage           string
-	EngineImage             string
-	SandboxSpec             workercore.ModelDeploymentForgerSandboxSpec
-	KnowledgePackMounts     []SandboxKnowledgePackMount
-	Thresholds              *VerificationThresholds
-	HoldMaxDuration         time.Duration
-	ImagePullSecrets        []core.LocalObjectReference
+	Forger                   *workercore.ModelDeploymentForger
+	Name                     string
+	RoleName                 string
+	Generation               int64
+	InputConfigMapName       string
+	InputConfigMapItems      []core.KeyToPath
+	EntranceQueue            string
+	AcceleratorType          *workercore.InstanceType
+	Manufacturer             string
+	AcceleratorResourceName  core.ResourceName
+	Hardware                 modelkernelkey.NodeHardware
+	ExtraNodeSelector        map[string]string
+	OperatorImage            string
+	EngineImage              string
+	SandboxSpec              workercore.ModelDeploymentForgerSandboxSpec
+	KnowledgePackMounts      []SandboxKnowledgePackMount
+	Thresholds               *VerificationThresholds
+	HoldMaxDuration          time.Duration
+	ImagePullSecrets         []core.LocalObjectReference
+	EnableDeviceAotArtifacts *bool
+	MaxKernelWorkspaceBytes  *int64
 }
 
 // BuildSandboxPod builds a Kueue-admitted, PSA-baseline hardened ForgeSandbox Pod with
@@ -503,6 +521,25 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	outputLimit := defaultOutputSizeLimitQty.DeepCopy()
 	if spec.SandboxSpec.OutputSizeLimit != nil && spec.SandboxSpec.OutputSizeLimit.Sign() > 0 {
 		outputLimit = spec.SandboxSpec.OutputSizeLimit.DeepCopy()
+	}
+	tmpLimit := defaultTmpSizeLimitQty.DeepCopy()
+	if spec.SandboxSpec.TmpSizeLimit != nil {
+		limitBytes := spec.SandboxSpec.TmpSizeLimit.Value()
+		if limitBytes < MinTmpSizeLimitBytes || limitBytes > MaxTmpSizeLimitBytes {
+			return nil, fmt.Errorf("sandbox.tmpSizeLimit %s must be between 2Gi and 32Gi", spec.SandboxSpec.TmpSizeLimit.String())
+		}
+		tmpLimit = spec.SandboxSpec.TmpSizeLimit.DeepCopy()
+	}
+	enableDeviceAot := true
+	if spec.EnableDeviceAotArtifacts != nil {
+		enableDeviceAot = *spec.EnableDeviceAotArtifacts
+	}
+	maxWorkspaceBytes := DefaultMaxKernelWorkspaceBytes
+	if spec.MaxKernelWorkspaceBytes != nil {
+		if *spec.MaxKernelWorkspaceBytes < 0 {
+			return nil, fmt.Errorf("maxKernelWorkspaceBytes %d must not be negative", *spec.MaxKernelWorkspaceBytes)
+		}
+		maxWorkspaceBytes = *spec.MaxKernelWorkspaceBytes
 	}
 	stateOutput := spec.SandboxSpec.StateOutput
 	stateEnabled := stateOutput != nil && stateOutput.Enabled
@@ -574,7 +611,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Name: TmpVolumeName,
 			VolumeSource: core.VolumeSource{
 				EmptyDir: &core.EmptyDirVolumeSource{
-					SizeLimit: ptr.To(defaultTmpSizeLimitQty.DeepCopy()),
+					SizeLimit: &tmpLimit,
 				},
 			},
 		},
@@ -610,6 +647,11 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	if runnerMode == workercore.ModelDeploymentForgerRunnerModeMock {
 		mockRunnerArgs := []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath}
 		mockVerifierArgs := append([]string{"model-forger", "verify"}, verifierArgs(reportPath, spec.Thresholds)...)
+		mockVerifierArgs = append(mockVerifierArgs,
+			"--output-size-limit-bytes", strconv.FormatInt(outputLimit.Value(), 10),
+			"--max-kernel-workspace-bytes", strconv.FormatInt(maxWorkspaceBytes, 10),
+			"--enable-device-aot-artifacts="+strconv.FormatBool(enableDeviceAot),
+		)
 		if stateEnabled {
 			mockRunnerArgs = append([]string{
 				"model-forger", "run-step",
@@ -725,6 +767,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			}, extVerifierArgs...)
 		}
 
+		enableDeviceAotEnv := "1"
+		if !enableDeviceAot {
+			enableDeviceAotEnv = "0"
+		}
 		initContainers = []core.Container{
 			runnerContainer,
 			{
@@ -745,6 +791,9 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Env: []core.EnvVar{
 					{Name: envPythonPath, Value: SentinelMountPath},
 					{Name: envEngineSentinelEnable, Value: "0"},
+					{Name: EnvKernelMaxWorkspaceBytes, Value: strconv.FormatInt(maxWorkspaceBytes, 10)},
+					{Name: EnvKernelEnableDeviceAot, Value: enableDeviceAotEnv},
+					{Name: EnvForgeOutputSizeLimitBytes, Value: strconv.FormatInt(outputLimit.Value(), 10)},
 					{Name: "HOME", Value: "/tmp"},
 					{Name: "TMPDIR", Value: "/tmp"},
 					{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},

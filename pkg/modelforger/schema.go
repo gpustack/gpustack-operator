@@ -23,10 +23,39 @@ const (
 	ForgeRequestSchemaVersion = "gpustack-forge-request/v1"
 	// FlashInferTraceSchemaVersion identifies the distilled FlashInfer Trace schema version.
 	FlashInferTraceSchemaVersion = "flashinfer-trace/v1"
-	// DispatchManifestSchemaVersion identifies the dispatch-manifest.json schema version.
+	// DispatchManifestSchemaVersion identifies the v1 dispatch-manifest.json schema version.
 	DispatchManifestSchemaVersion = "gpustack-forge-dispatch/v1"
+	// DispatchManifestV2SchemaVersion identifies the v2 dispatch-manifest.json schema version.
+	DispatchManifestV2SchemaVersion = "gpustack-forge-dispatch/v2"
 	// VerificationReportSchemaVersion identifies the verification-report.json schema version.
 	VerificationReportSchemaVersion = "gpustack-forge-verification/v1"
+
+	// ArtifactFormatPythonSource identifies single-file Python/Triton source dispatch entries.
+	ArtifactFormatPythonSource = "python_source"
+	// ArtifactFormatDeviceAOT identifies device-code-only AOT binary + launch-table dispatch entries.
+	ArtifactFormatDeviceAOT = "device_aot"
+
+	// DeviceAOTSourceDSLTriton identifies Triton AOT compiled device binaries.
+	DeviceAOTSourceDSLTriton = "triton"
+	// DeviceAOTSourceDSLTileLang identifies TileLang device-only compiled binaries.
+	DeviceAOTSourceDSLTileLang = "tilelang"
+	// DeviceAOTSourceDSLCUDACPPPTX identifies native CUDA C++ / PTX compiled device binaries.
+	DeviceAOTSourceDSLCUDACPPPTX = "cuda_cpp_ptx"
+	// DeviceAOTSourceDSLHIPCPP identifies native HIP C++ / AMDGPU compiled device binaries.
+	DeviceAOTSourceDSLHIPCPP = "hip_cpp"
+	// DeviceAOTSourceDSLTVMAOT identifies build-time TVM device codegen binaries.
+	DeviceAOTSourceDSLTVMAOT = "tvm_aot"
+	// DeviceAOTSourceDSLCuTeDSL identifies CuTe-DSL AOT compiled device binaries.
+	DeviceAOTSourceDSLCuTeDSL = "cute_dsl"
+
+	// DefaultMaxDispatchFileBytes caps any single regular file in a forge output tree (64 MiB).
+	DefaultMaxDispatchFileBytes int64 = 64 << 20
+	// DefaultMaxKernelWorkspaceBytes is the default per-device persistent kernel workspace cap (64 MiB).
+	DefaultMaxKernelWorkspaceBytes int64 = 64 << 20
+	// DefaultOutputSizeLimitBytes is the default total size cap for a forge output tree (2 GiB).
+	DefaultOutputSizeLimitBytes int64 = 2 << 30
+	// MaxRuntimeEnvironmentValueLength bounds each RuntimeEnvironment metadata string.
+	MaxRuntimeEnvironmentValueLength = 64
 
 	// ForgeRequestFileName is the input request file mounted inside ForgeSandbox.
 	ForgeRequestFileName = "forge-request.json"
@@ -75,6 +104,50 @@ const (
 )
 
 var sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+// ErrDeviceAOTDisabled reports that gpustack-forge-dispatch/v2 or device_aot artifacts are rejected
+// because cluster policy disabled device AOT admission.
+var ErrDeviceAOTDisabled = errors.New("device_aot artifacts are disabled by cluster policy")
+
+// DeviceAOTDisabledError is a typed error returned when gpustack-forge-dispatch/v2 or device_aot
+// entries are rejected while device AOT admission is disabled.
+type DeviceAOTDisabledError struct {
+	SchemaVersion  string
+	ArtifactFormat string
+	Reason         string
+}
+
+func (e *DeviceAOTDisabledError) Error() string {
+	if e == nil {
+		return ErrDeviceAOTDisabled.Error()
+	}
+	if strings.TrimSpace(e.Reason) != "" {
+		return fmt.Sprintf("%s: %s", ErrDeviceAOTDisabled.Error(), e.Reason)
+	}
+	return ErrDeviceAOTDisabled.Error()
+}
+
+func (e *DeviceAOTDisabledError) Unwrap() error {
+	return ErrDeviceAOTDisabled
+}
+
+func isValidDeviceAOTSourceDSL(dsl string) bool {
+	switch dsl {
+	case DeviceAOTSourceDSLTriton,
+		DeviceAOTSourceDSLTileLang,
+		DeviceAOTSourceDSLCUDACPPPTX,
+		DeviceAOTSourceDSLHIPCPP,
+		DeviceAOTSourceDSLTVMAOT,
+		DeviceAOTSourceDSLCuTeDSL:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasELFMagic(raw []byte) bool {
+	return len(raw) >= 4 && raw[0] == 0x7f && raw[1] == 'E' && raw[2] == 'L' && raw[3] == 'F'
+}
 
 // VerificationThresholds bounds numerical correctness and latency speedup checks.
 type VerificationThresholds struct {
@@ -278,6 +351,16 @@ type ForgeRequestCumulativeUsage struct {
 	WallTimeMs      int64 `json:"wallTimeMs,omitempty"`
 }
 
+// RuntimeEnvironment carries bounded target serving runtime library and driver metadata observed
+// from the serving Pod's sentinel endpoint.
+type RuntimeEnvironment struct {
+	LibcVer            string `json:"libcVer,omitempty"`
+	CUDADriverVersion  string `json:"cudaDriverVersion,omitempty"`
+	CUDARuntimeVersion string `json:"cudaRuntimeVersion,omitempty"`
+	HIPRuntimeVersion  string `json:"hipRuntimeVersion,omitempty"`
+	PtxasMaxISA        string `json:"ptxasMaxIsa,omitempty"`
+}
+
 // ForgeRequest matches forge-request.json mounted into /var/run/gpustack/forge/input/.
 type ForgeRequest struct {
 	SchemaVersion           string             `json:"schemaVersion,omitempty"`
@@ -301,6 +384,7 @@ type ForgeRequest struct {
 	TrafficSnapshot          *ForgeTrafficSnapshot        `json:"trafficSnapshot,omitempty"`
 	PreviousStateAttestation *PreviousStateAttestation    `json:"previousStateAttestation,omitempty"`
 	CumulativeUsage          *ForgeRequestCumulativeUsage `json:"cumulativeUsage,omitempty"`
+	RuntimeEnvironment       *RuntimeEnvironment          `json:"runtimeEnvironment,omitempty"`
 }
 
 // AxisSpec describes one FlashInfer Trace Definition axis ("const" or "var").
@@ -418,21 +502,46 @@ type DispatchCompatibility struct {
 	Architecture  string `json:"architecture"`
 }
 
-// DispatchManifestEntry maps one canonical LocalKernelKey to its solution, library, and trace.
+// DispatchDeviceArtifact describes the pure device binary and declarative launch table carried by a
+// device_aot entry in gpustack-forge-dispatch/v2.
+type DispatchDeviceArtifact struct {
+	SourceDSL          string `json:"sourceDsl"`
+	DeviceBinaryPath   string `json:"deviceBinaryPath"`
+	DeviceBinarySHA256 string `json:"deviceBinarySha256"`
+	LaunchTablePath    string `json:"launchTablePath"`
+	LaunchTableSHA256  string `json:"launchTableSha256"`
+	MinDriverVersion   string `json:"minDriverVersion"`
+	ToolkitVersion     string `json:"toolkitVersion"`
+	MaxWorkspaceBytes  int64  `json:"maxWorkspaceBytes"`
+}
+
+// DispatchManifestEntry maps one canonical LocalKernelKey to its solution, artifact, and trace.
 type DispatchManifestEntry struct {
-	LocalKernelKey    string  `json:"localKernelKey"`
-	Definition        string  `json:"definition"`
-	Mock              bool    `json:"mock,omitempty"`
-	SolutionPath      string  `json:"solutionPath"`
-	SolutionSHA256    string  `json:"solutionSha256,omitempty"`
-	LibraryPath       string  `json:"libraryPath"`
-	LibrarySHA256     string  `json:"librarySha256,omitempty"`
-	Entrypoint        string  `json:"entrypoint"`
-	TracePath         string  `json:"tracePath"`
-	TraceSHA256       string  `json:"traceSha256,omitempty"`
-	BaselineLatencyUs float64 `json:"baselineLatencyUs"`
-	ForgedLatencyUs   float64 `json:"forgedLatencyUs"`
-	SpeedupRatio      float64 `json:"speedupRatio"`
+	ArtifactFormat    string                  `json:"artifactFormat,omitempty"`
+	LocalKernelKey    string                  `json:"localKernelKey"`
+	Definition        string                  `json:"definition"`
+	Mock              bool                    `json:"mock,omitempty"`
+	SolutionPath      string                  `json:"solutionPath"`
+	SolutionSHA256    string                  `json:"solutionSha256,omitempty"`
+	LibraryPath       string                  `json:"libraryPath,omitempty"`
+	LibrarySHA256     string                  `json:"librarySha256,omitempty"`
+	DeviceArtifact    *DispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
+	Entrypoint        string                  `json:"entrypoint"`
+	TracePath         string                  `json:"tracePath"`
+	TraceSHA256       string                  `json:"traceSha256,omitempty"`
+	BaselineLatencyUs float64                 `json:"baselineLatencyUs"`
+	ForgedLatencyUs   float64                 `json:"forgedLatencyUs"`
+	SpeedupRatio      float64                 `json:"speedupRatio"`
+}
+
+// DispatchManifestValidationOptions configures admission policy for ValidateDispatchManifestWithOptions.
+type DispatchManifestValidationOptions struct {
+	// EnableDeviceAOT controls whether gpustack-forge-dispatch/v2 and device_aot entries are
+	// admitted. Nil defaults to true.
+	EnableDeviceAOT *bool
+	// MaxKernelWorkspaceBytes caps deviceArtifact.maxWorkspaceBytes. Nil defaults to
+	// DefaultMaxKernelWorkspaceBytes (64 MiB).
+	MaxKernelWorkspaceBytes *int64
 }
 
 // DispatchManifest matches dispatch-manifest.json at the root of forge-output.
@@ -608,6 +717,57 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if req.CumulativeUsage != nil {
 		if err := ValidateForgeRequestCumulativeUsage(req.CumulativeUsage); err != nil {
 			return fmt.Errorf("cumulativeUsage: %w", err)
+		}
+	}
+	if req.RuntimeEnvironment != nil {
+		if err := ValidateRuntimeEnvironment(req.RuntimeEnvironment); err != nil {
+			return fmt.Errorf("runtimeEnvironment: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidateRuntimeEnvironment checks that every non-empty RuntimeEnvironment field is valid UTF-8,
+// non-whitespace, bounded to MaxRuntimeEnvironmentValueLength bytes, and free of control characters.
+func ValidateRuntimeEnvironment(env *RuntimeEnvironment) error {
+	if env == nil {
+		return nil
+	}
+	fields := []struct {
+		name string
+		val  string
+	}{
+		{"libcVer", env.LibcVer},
+		{"cudaDriverVersion", env.CUDADriverVersion},
+		{"cudaRuntimeVersion", env.CUDARuntimeVersion},
+		{"hipRuntimeVersion", env.HIPRuntimeVersion},
+		{"ptxasMaxIsa", env.PtxasMaxISA},
+	}
+	for _, f := range fields {
+		if f.val == "" {
+			continue
+		}
+		if err := validateBoundedCleanStringWithLimit(f.val, f.name, MaxRuntimeEnvironmentValueLength); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateBoundedCleanStringWithLimit(raw, label string, maxLen int) error {
+	if !utf8.ValidString(raw) {
+		return fmt.Errorf("%s must be valid UTF-8", label)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s must not be empty", label)
+	}
+	if len(trimmed) > maxLen {
+		return fmt.Errorf("%s exceeds max length %d", label, maxLen)
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s contains forbidden control character", label)
 		}
 	}
 	return nil
@@ -1589,15 +1749,49 @@ func ValidateTrace(trace *Trace, thresholds VerificationThresholds) error {
 	return ValidateEvaluation(&trace.Evaluation, thresholds)
 }
 
-// ValidateDispatchManifest validates dispatch-manifest.json schema, compatibility, relative paths,
-// kernel keys, checksums, and minimum speedup ratio.
+// ValidateDispatchManifest validates dispatch-manifest.json (v1 or v2) using default policy
+// (device AOT enabled, 64 MiB max kernel workspace).
 func ValidateDispatchManifest(manifest *DispatchManifest, minSpeedupRatio float64) error {
+	return ValidateDispatchManifestWithOptions(manifest, minSpeedupRatio, DispatchManifestValidationOptions{})
+}
+
+// ValidateDispatchManifestWithOptions validates dispatch-manifest.json schema (v1 or v2),
+// compatibility, relative paths, artifactFormat exclusivity, deviceArtifact bounds, kernel keys,
+// checksums, minimum speedup ratio, and cluster device AOT policy.
+func ValidateDispatchManifestWithOptions(
+	manifest *DispatchManifest, minSpeedupRatio float64, opts DispatchManifestValidationOptions,
+) error {
 	if manifest == nil {
 		return errors.New("dispatch manifest must not be nil")
 	}
-	if manifest.SchemaVersion != DispatchManifestSchemaVersion {
+	enableDeviceAOT := true
+	if opts.EnableDeviceAOT != nil {
+		enableDeviceAOT = *opts.EnableDeviceAOT
+	}
+	maxWorkspaceCap := DefaultMaxKernelWorkspaceBytes
+	if opts.MaxKernelWorkspaceBytes != nil {
+		if *opts.MaxKernelWorkspaceBytes < 0 {
+			return fmt.Errorf("maxKernelWorkspaceBytes %d must not be negative", *opts.MaxKernelWorkspaceBytes)
+		}
+		maxWorkspaceCap = *opts.MaxKernelWorkspaceBytes
+	}
+
+	var isV2 bool
+	switch manifest.SchemaVersion {
+	case DispatchManifestSchemaVersion:
+		isV2 = false
+	case DispatchManifestV2SchemaVersion:
+		isV2 = true
+		if !enableDeviceAOT {
+			return &DeviceAOTDisabledError{
+				SchemaVersion: manifest.SchemaVersion,
+				Reason:        "gpustack-forge-dispatch/v2 manifests are rejected while device AOT artifacts are disabled",
+			}
+		}
+	default:
 		return fmt.Errorf("unsupported dispatch manifest schemaVersion %q", manifest.SchemaVersion)
 	}
+
 	target := modelkernelkey.CompatibilityTarget{
 		Engine:        manifest.Compatibility.Engine,
 		EngineVersion: manifest.Compatibility.EngineVersion,
@@ -1610,11 +1804,15 @@ func ValidateDispatchManifest(manifest *DispatchManifest, minSpeedupRatio float6
 	if _, err := modelkernelkey.NormalizeEngineVersion(target.EngineVersion); err != nil {
 		return fmt.Errorf("compatibility.engineVersion: %w", err)
 	}
-	if _, err := modelkernelkey.NormalizeManufacturer(target.Manufacturer); err != nil {
+	normManu, err := modelkernelkey.NormalizeManufacturer(target.Manufacturer)
+	if err != nil {
 		return fmt.Errorf("compatibility.manufacturer: %w", err)
 	}
 	if _, err := modelkernelkey.NormalizeArch(target.Manufacturer, target.Arch); err != nil {
 		return fmt.Errorf("compatibility.architecture: %w", err)
+	}
+	if isV2 && len(manifest.Checksums) == 0 {
+		return errors.New("gpustack-forge-dispatch/v2 manifests require top-level checksums covering every artifact file")
 	}
 	for relPath, digest := range manifest.Checksums {
 		if err := ValidateRelativePath(relPath); err != nil {
@@ -1629,7 +1827,9 @@ func ValidateDispatchManifest(manifest *DispatchManifest, minSpeedupRatio float6
 	}
 	seenKeys := make(map[string]struct{}, len(manifest.Entries))
 	for i, entry := range manifest.Entries {
-		if err := validateDispatchManifestEntry(i, entry, target, minSpeedupRatio); err != nil {
+		if err := validateDispatchManifestEntry(
+			i, entry, target, normManu, isV2, enableDeviceAOT, maxWorkspaceCap, manifest.Checksums, minSpeedupRatio,
+		); err != nil {
 			return err
 		}
 		if _, dup := seenKeys[entry.LocalKernelKey]; dup {
@@ -1640,8 +1840,90 @@ func ValidateDispatchManifest(manifest *DispatchManifest, minSpeedupRatio float6
 	return nil
 }
 
+func checkManifestChecksumConsistency(
+	checksums map[string]string, relPath, entryDigest string, requireListed bool, label string,
+) error {
+	listed, ok := checksums[relPath]
+	if requireListed && !ok {
+		return fmt.Errorf("%s: path %q is missing from top-level checksums", label, relPath)
+	}
+	if ok && entryDigest != "" && listed != entryDigest {
+		return fmt.Errorf("%s: entry digest %s disagrees with checksums[%q] (%s)", label, entryDigest, relPath, listed)
+	}
+	return nil
+}
+
+func validateDispatchDeviceArtifact(
+	dev *DispatchDeviceArtifact, normManu string, maxWorkspaceCap int64, label string,
+) error {
+	if dev == nil {
+		return fmt.Errorf("%s must not be nil for artifactFormat %q", label, ArtifactFormatDeviceAOT)
+	}
+	if !isValidDeviceAOTSourceDSL(dev.SourceDSL) {
+		return fmt.Errorf("%s.sourceDsl %q is unsupported", label, dev.SourceDSL)
+	}
+	if err := ValidateRelativePath(dev.DeviceBinaryPath); err != nil {
+		return fmt.Errorf("%s.deviceBinaryPath: %w", label, err)
+	}
+	switch normManu {
+	case "nvidia":
+		if !strings.HasSuffix(dev.DeviceBinaryPath, ".cubin") {
+			return fmt.Errorf("%s.deviceBinaryPath %q must end with .cubin for nvidia", label, dev.DeviceBinaryPath)
+		}
+	case "amd":
+		if !strings.HasSuffix(dev.DeviceBinaryPath, ".hsaco") {
+			return fmt.Errorf("%s.deviceBinaryPath %q must end with .hsaco for amd", label, dev.DeviceBinaryPath)
+		}
+	default:
+		return fmt.Errorf("%s: device_aot artifacts are only supported for nvidia (.cubin) and amd (.hsaco), got %q", label, normManu)
+	}
+	if err := ValidateSHA256Digest(dev.DeviceBinarySHA256); err != nil {
+		return fmt.Errorf("%s.deviceBinarySha256: %w", label, err)
+	}
+	if err := ValidateRelativePath(dev.LaunchTablePath); err != nil {
+		return fmt.Errorf("%s.launchTablePath: %w", label, err)
+	}
+	if !strings.HasSuffix(dev.LaunchTablePath, ".json") {
+		return fmt.Errorf("%s.launchTablePath %q must end with .json", label, dev.LaunchTablePath)
+	}
+	if err := ValidateSHA256Digest(dev.LaunchTableSHA256); err != nil {
+		return fmt.Errorf("%s.launchTableSha256: %w", label, err)
+	}
+	if err := validateBoundedCleanString(dev.MinDriverVersion, label+".minDriverVersion"); err != nil {
+		return err
+	}
+	if err := validateBoundedCleanString(dev.ToolkitVersion, label+".toolkitVersion"); err != nil {
+		return err
+	}
+	if dev.MaxWorkspaceBytes < 0 || dev.MaxWorkspaceBytes > maxWorkspaceCap {
+		return fmt.Errorf("%s.maxWorkspaceBytes %d must be in [0, %d]", label, dev.MaxWorkspaceBytes, maxWorkspaceCap)
+	}
+	return nil
+}
+
+func effectiveEntryArtifactFormat(entry DispatchManifestEntry) (string, error) {
+	format := entry.ArtifactFormat
+	if format == "" {
+		return ArtifactFormatPythonSource, nil
+	}
+	switch format {
+	case ArtifactFormatPythonSource, ArtifactFormatDeviceAOT:
+		return format, nil
+	default:
+		return "", fmt.Errorf("unsupported artifactFormat %q", format)
+	}
+}
+
 func validateDispatchManifestEntry(
-	index int, entry DispatchManifestEntry, target modelkernelkey.CompatibilityTarget, minSpeedupRatio float64,
+	index int,
+	entry DispatchManifestEntry,
+	target modelkernelkey.CompatibilityTarget,
+	normManu string,
+	isV2 bool,
+	enableDeviceAOT bool,
+	maxWorkspaceCap int64,
+	checksums map[string]string,
+	minSpeedupRatio float64,
 ) error {
 	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(target)
 	parsed, err := modelkernelkey.ParseWithCapabilities(entry.LocalKernelKey, targetCaps)
@@ -1654,6 +1936,21 @@ func validateDispatchManifestEntry(
 	if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 		return fmt.Errorf("entries[%d].localKernelKey: %w", index, err)
 	}
+	format, err := effectiveEntryArtifactFormat(entry)
+	if err != nil {
+		return fmt.Errorf("entries[%d].artifactFormat: %w", index, err)
+	}
+	if !isV2 && (format == ArtifactFormatDeviceAOT || entry.DeviceArtifact != nil) {
+		return fmt.Errorf("entries[%d]: artifactFormat %q and deviceArtifact are forbidden in %s",
+			index, ArtifactFormatDeviceAOT, DispatchManifestSchemaVersion)
+	}
+	if !enableDeviceAOT && (format == ArtifactFormatDeviceAOT || entry.DeviceArtifact != nil) {
+		return &DeviceAOTDisabledError{
+			ArtifactFormat: format,
+			Reason:         fmt.Sprintf("entries[%d] requests device_aot while device AOT artifacts are disabled", index),
+		}
+	}
+
 	if strings.TrimSpace(entry.Definition) == "" {
 		return fmt.Errorf("entries[%d].definition must not be empty", index)
 	}
@@ -1665,14 +1962,54 @@ func validateDispatchManifestEntry(
 			return fmt.Errorf("entries[%d].solutionSha256: %w", index, err)
 		}
 	}
-	if err := ValidateRelativePath(entry.LibraryPath); err != nil {
-		return fmt.Errorf("entries[%d].libraryPath: %w", index, err)
+	if err := checkManifestChecksumConsistency(
+		checksums, entry.SolutionPath, entry.SolutionSHA256, isV2, fmt.Sprintf("entries[%d].solutionPath", index),
+	); err != nil {
+		return err
 	}
-	if entry.LibrarySHA256 != "" {
-		if err := ValidateSHA256Digest(entry.LibrarySHA256); err != nil {
-			return fmt.Errorf("entries[%d].librarySha256: %w", index, err)
+
+	if format == ArtifactFormatDeviceAOT {
+		if entry.LibraryPath != "" || entry.LibrarySHA256 != "" {
+			return fmt.Errorf("entries[%d]: device_aot entries must not set libraryPath or librarySha256", index)
+		}
+		devLabel := fmt.Sprintf("entries[%d].deviceArtifact", index)
+		if err := validateDispatchDeviceArtifact(entry.DeviceArtifact, normManu, maxWorkspaceCap, devLabel); err != nil {
+			return err
+		}
+		if err := checkManifestChecksumConsistency(
+			checksums, entry.DeviceArtifact.DeviceBinaryPath, entry.DeviceArtifact.DeviceBinarySHA256,
+			true, devLabel+".deviceBinaryPath",
+		); err != nil {
+			return err
+		}
+		if err := checkManifestChecksumConsistency(
+			checksums, entry.DeviceArtifact.LaunchTablePath, entry.DeviceArtifact.LaunchTableSHA256,
+			true, devLabel+".launchTablePath",
+		); err != nil {
+			return err
+		}
+	} else {
+		if entry.DeviceArtifact != nil {
+			return fmt.Errorf("entries[%d]: python_source entries must not specify deviceArtifact", index)
+		}
+		if err := ValidateRelativePath(entry.LibraryPath); err != nil {
+			return fmt.Errorf("entries[%d].libraryPath: %w", index, err)
+		}
+		if !strings.HasSuffix(entry.LibraryPath, ".py") {
+			return fmt.Errorf("entries[%d].libraryPath %q must end with .py", index, entry.LibraryPath)
+		}
+		if entry.LibrarySHA256 != "" {
+			if err := ValidateSHA256Digest(entry.LibrarySHA256); err != nil {
+				return fmt.Errorf("entries[%d].librarySha256: %w", index, err)
+			}
+		}
+		if err := checkManifestChecksumConsistency(
+			checksums, entry.LibraryPath, entry.LibrarySHA256, isV2, fmt.Sprintf("entries[%d].libraryPath", index),
+		); err != nil {
+			return err
 		}
 	}
+
 	if strings.TrimSpace(entry.Entrypoint) == "" {
 		return fmt.Errorf("entries[%d].entrypoint must not be empty", index)
 	}
@@ -1683,6 +2020,11 @@ func validateDispatchManifestEntry(
 		if err := ValidateSHA256Digest(entry.TraceSHA256); err != nil {
 			return fmt.Errorf("entries[%d].traceSha256: %w", index, err)
 		}
+	}
+	if err := checkManifestChecksumConsistency(
+		checksums, entry.TracePath, entry.TraceSHA256, isV2, fmt.Sprintf("entries[%d].tracePath", index),
+	); err != nil {
+		return err
 	}
 	if math.IsNaN(entry.BaselineLatencyUs) || math.IsInf(entry.BaselineLatencyUs, 0) || entry.BaselineLatencyUs < 0 {
 		return fmt.Errorf("entries[%d].baselineLatencyUs %v must be finite and >= 0", index, entry.BaselineLatencyUs)

@@ -556,6 +556,11 @@ func (in ModelDeploymentForger) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerArtifactFormatDispatch) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerArtifactFormatDispatch"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerBinding) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerBinding"
 }

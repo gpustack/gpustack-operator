@@ -700,3 +700,123 @@ func TestForgerAllowedKnowledgePackImagePrefixesSetting(t *testing.T) {
 		})
 	}
 }
+
+func TestForgerEnableDeviceAotArtifactsSetting(t *testing.T) {
+	const wantName = "forger-enable-device-aot-artifacts"
+	const wantEnv = "GPUSTACK_FORGER_ENABLE_DEVICE_AOT_ARTIFACTS"
+
+	assert.Equal(t, wantName, ForgerEnableDeviceAotArtifacts.Name(), "name drives the GPUSTACK_ env mapping")
+	assert.Equal(t, "true", ForgerEnableDeviceAotArtifacts.DefaultValue(), "boot default must be true")
+	assert.True(t, ForgerEnableDeviceAotArtifacts.Editable(), "must stay editable for emergency kill-switch")
+
+	indexed, ok := Indexer()(wantName)
+	require.True(t, ok, "settings.Indexer() must serve forger-enable-device-aot-artifacts")
+	assert.Equal(t, ForgerEnableDeviceAotArtifacts.Name(), indexed.Name())
+
+	_, envName, _ := setting.InitializeFromEnv("true")(ForgerEnableDeviceAotArtifacts.Name())
+	assert.Equal(t, wantEnv, envName)
+
+	t.Setenv(wantEnv, "false")
+	val, _, declared := setting.InitializeFromEnv("true")(ForgerEnableDeviceAotArtifacts.Name())
+	assert.True(t, declared)
+	assert.Equal(t, "false", val)
+
+	ctx := context.Background()
+	assert.True(t, ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx), "default value must evaluate to true")
+
+	validateCases := []struct {
+		name    string
+		value   string
+		wantErr bool
+	}{
+		{name: "valid true", value: "true", wantErr: false},
+		{name: "valid false", value: "false", wantErr: false},
+		{name: "valid 1", value: "1", wantErr: false},
+		{name: "valid 0", value: "0", wantErr: false},
+		{name: "invalid blank", value: "", wantErr: true},
+		{name: "invalid string", value: "enabled", wantErr: true},
+	}
+	for _, tc := range validateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ForgerEnableDeviceAotArtifacts.Validate(ctx, tc.value)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+
+	t.Run("delegated secret kill-switch override", func(t *testing.T) {
+		settingtest.MergeDelegatedSettings(t, map[string]string{
+			wantName: "false",
+		})
+		got, err := ForgerEnableDeviceAotArtifacts.ValueBool(ctx)
+		require.NoError(t, err)
+		assert.False(t, got)
+		assert.False(t, ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx))
+	})
+}
+
+func TestForgerMaxKernelWorkspaceBytesSetting(t *testing.T) {
+	const wantName = "forger-max-kernel-workspace-bytes"
+	const wantEnv = "GPUSTACK_FORGER_MAX_KERNEL_WORKSPACE_BYTES"
+
+	assert.Equal(t, wantName, ForgerMaxKernelWorkspaceBytes.Name(), "name drives the GPUSTACK_ env mapping")
+	assert.Equal(t, "64Mi", ForgerMaxKernelWorkspaceBytes.DefaultValue(), "boot default must be 64Mi")
+	assert.True(t, ForgerMaxKernelWorkspaceBytes.Editable(), "must stay editable for runtime adjustment")
+
+	indexed, ok := Indexer()(wantName)
+	require.True(t, ok, "settings.Indexer() must serve forger-max-kernel-workspace-bytes")
+	assert.Equal(t, ForgerMaxKernelWorkspaceBytes.Name(), indexed.Name())
+
+	_, envName, _ := setting.InitializeFromEnv("64Mi")(ForgerMaxKernelWorkspaceBytes.Name())
+	assert.Equal(t, wantEnv, envName)
+
+	t.Setenv(wantEnv, "128Mi")
+	val, _, declared := setting.InitializeFromEnv("64Mi")(ForgerMaxKernelWorkspaceBytes.Name())
+	assert.True(t, declared)
+	assert.Equal(t, "128Mi", val)
+
+	ctx := context.Background()
+	assert.Equal(t, int64(64<<20), ForgerMaxKernelWorkspaceBytesValue(ctx))
+
+	validateCases := []struct {
+		name      string
+		value     string
+		wantBytes int64
+		wantErr   bool
+	}{
+		{name: "zero disables workspace", value: "0", wantBytes: 0, wantErr: false},
+		{name: "default 64Mi", value: "64Mi", wantBytes: 64 << 20, wantErr: false},
+		{name: "exact decimal bytes", value: "67108864", wantBytes: 67108864, wantErr: false},
+		{name: "upper bound 1Gi", value: "1Gi", wantBytes: 1 << 30, wantErr: false},
+		{name: "negative rejected", value: "-1", wantErr: true},
+		{name: "negative quantity rejected", value: "-16Mi", wantErr: true},
+		{name: "fractional quantity rejected", value: "1.5", wantErr: true},
+		{name: "above upper bound rejected", value: "2Gi", wantErr: true},
+		{name: "blank rejected", value: "", wantErr: true},
+		{name: "malformed string rejected", value: "many", wantErr: true},
+	}
+	for _, tc := range validateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ForgerMaxKernelWorkspaceBytes.Validate(ctx, tc.value)
+			parsed, parseErr := ParseForgerMaxKernelWorkspaceBytes(tc.value)
+			if tc.wantErr {
+				assert.Error(t, err)
+				assert.Error(t, parseErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, parseErr)
+			assert.Equal(t, tc.wantBytes, parsed)
+		})
+	}
+
+	t.Run("delegated secret override", func(t *testing.T) {
+		settingtest.MergeDelegatedSettings(t, map[string]string{
+			wantName: "128Mi",
+		})
+		assert.Equal(t, int64(128<<20), ForgerMaxKernelWorkspaceBytesValue(ctx))
+	})
+}

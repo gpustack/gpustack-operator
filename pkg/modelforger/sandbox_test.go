@@ -14,6 +14,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/utils/ptr"
 	kueuectrlconst "sigs.k8s.io/kueue/pkg/controller/constants"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -1707,4 +1708,122 @@ func TestBuildInputConfigMap_CumulativeUsagePassthroughAndValidation(t *testing.
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "cumulativeUsage")
+}
+
+func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
+	t.Parallel()
+
+	forger := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-aot-forger",
+			Namespace: "default",
+			UID:       "forger-aot-uid-1",
+		},
+	}
+	hw := modelkernelkey.NodeHardware{
+		Manufacturer:   "nvidia",
+		Arch:           "sm_90a",
+		SelectorLabels: map[string]string{"feature.node.kubernetes.io/pci-10de.present": "true"},
+	}
+
+	baseExternalSpec := func() SandboxPodSpec {
+		return SandboxPodSpec{
+			Forger:             forger,
+			Name:               "sb-aot-ext",
+			RoleName:           "decode",
+			Generation:         1,
+			InputConfigMapName: "cm-1",
+			EntranceQueue:      "nvidia-h100-lq",
+			Manufacturer:       "nvidia",
+			Hardware:           hw,
+			OperatorImage:      "gpustack/gpustack-operator:v1",
+			EngineImage:        "vllm/vllm-openai:v0.8.5",
+			SandboxSpec: workercore.ModelDeploymentForgerSandboxSpec{
+				RunnerMode: workercore.ModelDeploymentForgerRunnerModeExternal,
+				Runner: &workercore.ModelDeploymentForgerSandboxRunner{
+					Image: "registry.local/forge-runner:v2",
+				},
+			},
+		}
+	}
+
+	t.Run("default tmpSizeLimit is 4Gi and default verifier policy envs are injected", func(t *testing.T) {
+		t.Parallel()
+		pod, err := BuildSandboxPod(baseExternalSpec())
+		require.NoError(t, err)
+
+		var tmpVol *core.Volume
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == TmpVolumeName {
+				tmpVol = &pod.Spec.Volumes[i]
+			}
+		}
+		require.NotNil(t, tmpVol)
+		require.True(t, resource.MustParse("4Gi").Equal(*tmpVol.EmptyDir.SizeLimit))
+
+		verifier := pod.Spec.InitContainers[2]
+		require.Equal(t, VerifierContainerName, verifier.Name)
+		envMap := map[string]string{}
+		for _, ev := range verifier.Env {
+			envMap[ev.Name] = ev.Value
+		}
+		require.Equal(t, "67108864", envMap[EnvKernelMaxWorkspaceBytes])
+		require.Equal(t, "1", envMap[EnvKernelEnableDeviceAot])
+		require.Equal(t, "2147483648", envMap[EnvForgeOutputSizeLimitBytes])
+	})
+
+	t.Run("custom tmpSizeLimit and explicit policy overrides wire cleanly", func(t *testing.T) {
+		t.Parallel()
+		spec := baseExternalSpec()
+		spec.SandboxSpec.TmpSizeLimit = ptr.To(resource.MustParse("16Gi"))
+		spec.EnableDeviceAotArtifacts = ptr.To(false)
+		spec.MaxKernelWorkspaceBytes = ptr.To(int64(32 << 20))
+		pod, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+
+		var tmpVol *core.Volume
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == TmpVolumeName {
+				tmpVol = &pod.Spec.Volumes[i]
+			}
+		}
+		require.NotNil(t, tmpVol)
+		require.True(t, resource.MustParse("16Gi").Equal(*tmpVol.EmptyDir.SizeLimit))
+
+		verifier := pod.Spec.InitContainers[2]
+		envMap := map[string]string{}
+		for _, ev := range verifier.Env {
+			envMap[ev.Name] = ev.Value
+		}
+		require.Equal(t, "33554432", envMap[EnvKernelMaxWorkspaceBytes])
+		require.Equal(t, "0", envMap[EnvKernelEnableDeviceAot])
+	})
+
+	t.Run("Mock verifier receives explicit CLI policy flags", func(t *testing.T) {
+		t.Parallel()
+		spec := baseExternalSpec()
+		spec.SandboxSpec.RunnerMode = workercore.ModelDeploymentForgerRunnerModeMock
+		spec.SandboxSpec.Runner = nil
+		spec.EnableDeviceAotArtifacts = ptr.To(false)
+		spec.MaxKernelWorkspaceBytes = ptr.To(int64(16 << 20))
+		pod, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+
+		verifier := pod.Spec.InitContainers[1]
+		require.Equal(t, VerifierContainerName, verifier.Name)
+		require.Contains(t, verifier.Args, "--max-kernel-workspace-bytes")
+		require.Contains(t, verifier.Args, "16777216")
+		require.Contains(t, verifier.Args, "--enable-device-aot-artifacts=false")
+	})
+
+	t.Run("out-of-bounds tmpSizeLimit is rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{"1Gi", "64Gi"} {
+			spec := baseExternalSpec()
+			spec.SandboxSpec.TmpSizeLimit = ptr.To(resource.MustParse(bad))
+			_, err := BuildSandboxPod(spec)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "tmpSizeLimit")
+		}
+	})
 }

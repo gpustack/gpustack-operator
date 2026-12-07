@@ -1542,6 +1542,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentEnvVarApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForger"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerArtifactFormatDispatch"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerArtifactFormatDispatchApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerBindingStatus"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerBindingStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerBottleneck"):

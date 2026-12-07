@@ -1,0 +1,23 @@
+{
+  "author": "gpustack-fixture",
+  "definition": "rmsnorm_hidden4096",
+  "description": "Synthetic golden v2 device_aot fixture: RMSNorm, hidden_size=4096, sm_90a.",
+  "local_kernel_key": "vllm/0.8/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+  "name": "rmsnorm_v2",
+  "sources": [
+    {
+      "path": "kernels/rmsnorm/kernel.cubin"
+    },
+    {
+      "path": "kernels/rmsnorm/launch-table.json"
+    }
+  ],
+  "spec": {
+    "dependencies": [],
+    "entry_point": "rmsnorm",
+    "language": "triton",
+    "target_hardware": [
+      "nvidia:sm_90a"
+    ]
+  }
+}

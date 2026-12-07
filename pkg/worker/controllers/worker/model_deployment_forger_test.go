@@ -10680,3 +10680,145 @@ func TestModelDeploymentForgerRound1ReviewRegressions(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "foreign-forger-uid", winAfter.OwnerUID)
 }
+
+func TestRuntimeEnvironmentFromRuntimeConfig(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		rc   *runtimecontrol.RuntimeConfigState
+		want *modelforger.RuntimeEnvironment
+	}{
+		{
+			name: "nil state omits runtimeEnvironment",
+			rc:   nil,
+			want: nil,
+		},
+		{
+			name: "older sentinel without runtime_environment omits gracefully",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Values: map[string]any{"some_other_key": "1"},
+			},
+			want: nil,
+		},
+		{
+			name: "parses snake_case CUDA fields from Values",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Values: map[string]any{
+					"runtime_environment": map[string]any{
+						"libc_ver":             "2.39",
+						"cuda_driver_version":  "570.124",
+						"cuda_runtime_version": "12.9",
+						"ptxas_max_isa":        "sm_90a",
+					},
+				},
+			},
+			want: &modelforger.RuntimeEnvironment{
+				LibcVer:            "2.39",
+				CUDADriverVersion:  "570.124",
+				CUDARuntimeVersion: "12.9",
+				PtxasMaxISA:        "sm_90a",
+			},
+		},
+		{
+			name: "parses camelCase ROCm fields from rank Values",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Ranks: []runtimecontrol.RankReceipt{
+					{
+						RankID: 0,
+						Values: map[string]any{
+							"runtimeEnvironment": map[string]any{
+								"libcVer":           "2.35",
+								"hipRuntimeVersion": "6.3.42131",
+							},
+						},
+					},
+				},
+			},
+			want: &modelforger.RuntimeEnvironment{
+				LibcVer:           "2.35",
+				HIPRuntimeVersion: "6.3.42131",
+			},
+		},
+		{
+			name: "drops invalid control-char values gracefully",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Values: map[string]any{
+					"runtime_environment": map[string]any{
+						"cuda_driver_version": "570\n124",
+					},
+				},
+			},
+			want: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, runtimeEnvironmentFromRuntimeConfig(tc.rc))
+		})
+	}
+}
+
+func TestExtractArtifactFormatDispatchTelemetry(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		rc   *runtimecontrol.RuntimeConfigState
+		want []workercore.ModelDeploymentForgerArtifactFormatDispatch
+	}{
+		{
+			name: "older sentinel without per-format telemetry returns nil",
+			rc:   &runtimecontrol.RuntimeConfigState{Values: map[string]any{}},
+			want: nil,
+		},
+		{
+			name: "aggregates device_aot and python_source deterministically sorted",
+			rc: &runtimecontrol.RuntimeConfigState{
+				Values: map[string]any{
+					"kernel_dispatch_by_format": map[string]any{
+						"python_source": map[string]any{
+							"applicable_invocations": float64(50),
+							"eager_hits":             float64(10),
+							"compiled_hits":          float64(20),
+							"graph_bound_replays":    float64(15),
+							"shape_mismatches":       float64(2),
+							"runtime_fallbacks":      float64(1),
+						},
+						"device_aot": map[string]any{
+							"applicable_invocations": float64(100),
+							"forged_executions":      float64(99),
+							"shape_mismatches":       float64(1),
+							"runtime_fallbacks":      float64(0),
+						},
+					},
+				},
+			},
+			want: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
+				{
+					ArtifactFormat:        "device_aot",
+					ApplicableInvocations: 100,
+					ForgedExecutions:      99,
+					ShapeMismatches:       1,
+					RuntimeFallbacks:      0,
+				},
+				{
+					ArtifactFormat:        "python_source",
+					ApplicableInvocations: 50,
+					ForgedExecutions:      45,
+					ShapeMismatches:       2,
+					RuntimeFallbacks:      1,
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, extractArtifactFormatDispatchTelemetry(tc.rc))
+		})
+	}
+}
