@@ -3263,3 +3263,234 @@ def test_probe_runtime_environment_and_runtime_config_exposure(
 
     reset_runtime_environment_cache()
     reset_process_kernel_registry()
+
+
+def test_v1_manifest_empty_or_partial_checksums_falls_back_to_entry_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 64},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+
+    for label, top_checksums in (
+        ("empty_checksums", {}),
+        ("partial_checksums", {"solutions/other.json": "sha256:" + ("a" * 64)}),
+    ):
+        bundle = tmp_path / label
+        (bundle / "kernels").mkdir(parents=True)
+        lib_path = bundle / "kernels" / "rmsnorm.py"
+        lib_bytes = b"def run(x, w):\n    return x\n"
+        lib_path.write_bytes(lib_bytes)
+        lib_sha = f"sha256:{hashlib.sha256(lib_bytes).hexdigest()}"
+
+        (bundle / "dispatch-manifest.json").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
+                    "compatibility": {
+                        "engine": "vLLM",
+                        "engineVersion": "0.8.5",
+                        "manufacturer": "nvidia",
+                        "architecture": "sm_90a",
+                    },
+                    "checksums": top_checksums,
+                    "entries": [
+                        {
+                            "localKernelKey": key,
+                            "definition": "rmsnorm_64",
+                            "libraryPath": "kernels/rmsnorm.py",
+                            "librarySha256": lib_sha,
+                            "entrypoint": "run",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        st = load_kernel_dispatch_manifest(
+            bundle,
+            engine="vLLM",
+            engine_version="0.8.5",
+            manufacturer="nvidia",
+            architecture="sm_90a",
+        )
+        assert st.kernel_load_error is None, label
+        assert st.loaded_kernel_keys == [key], label
+
+    # Malformed GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES fails closed cleanly in loader.
+    monkeypatch.setenv("GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES", "not-an-int")
+    st_bad_ws = load_kernel_dispatch_manifest(
+        tmp_path / "empty_checksums",
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_bad_ws.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+    assert st_bad_ws.loaded_kernel_keys == []
+
+
+def test_handle_runtime_config_offloads_cached_runtime_environment_via_to_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gpustack_engine_sentinel.server as srv
+
+    fake_env = {"cuda_driver_version": "570.124", "libc_ver": "2.39"}
+    to_thread_calls: list[Any] = []
+
+    async def _fake_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(func)
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(srv, "get_cached_runtime_environment", lambda: dict(fake_env))
+    monkeypatch.setattr(srv.asyncio, "to_thread", _fake_to_thread)
+
+    class _MiniBackend:
+        engine = "vllm"
+
+        def __init__(self, explicit_env: dict[str, str] | None = None) -> None:
+            self._explicit_env = explicit_env
+
+        async def check_live(self) -> tuple[bool, bool, str | None]:
+            return True, False, None
+
+        async def get_runtime_config(self) -> dict[str, Any]:
+            state: dict[str, Any] = {
+                "membership_epoch": 1,
+                "supported_fields": [],
+                "unsupported_fields": [],
+                "boot_defaults": {},
+                "ranks": [],
+                "values": {},
+            }
+            if self._explicit_env is not None:
+                state["runtime_environment"] = dict(self._explicit_env)
+            return state
+
+        async def apply_runtime_config(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return await self.get_runtime_config()
+
+    backend = _MiniBackend()
+    latch = BootLatch(require_ack=False)
+    plane = SentinelControlPlane(
+        backend=backend,
+        latch=latch,
+        probe_manager=ProbeManager(
+            backend=backend,
+            latch=latch,
+            staging_root=tmp_path / "p1",
+            sweep_on_init=False,
+        ),
+    )
+
+    code, rc = run_sync(plane.handle_get_runtime_config())
+    assert code == 200
+    assert rc["values"]["runtime_environment"] == fake_env
+    assert len(to_thread_calls) == 1
+    assert to_thread_calls[0] is srv.get_cached_runtime_environment
+
+    post_code, post_rc = run_sync(
+        plane.handle_post_runtime_config(
+            {
+                "operation_id": "op-1",
+                "expected_boot_id": latch.snapshot().boot_id,
+                "generation": 1,
+                "applied_config_digest": "sha256:" + ("a" * 64),
+                "parameters": {},
+                "reset_fields": [],
+            }
+        )
+    )
+    assert post_code == 200
+    assert post_rc["values"]["runtime_environment"] == fake_env
+    assert len(to_thread_calls) == 2
+
+    # Explicit runtime_environment in state_dict skips asyncio.to_thread completely.
+    explicit_backend = _MiniBackend(explicit_env={"libc_ver": "2.39"})
+    explicit_plane = SentinelControlPlane(
+        backend=explicit_backend,
+        latch=BootLatch(require_ack=False),
+        probe_manager=ProbeManager(
+            backend=explicit_backend,
+            latch=BootLatch(require_ack=False),
+            staging_root=tmp_path / "p2",
+            sweep_on_init=False,
+        ),
+    )
+    code_exp, rc_exp = run_sync(explicit_plane.handle_get_runtime_config())
+    assert code_exp == 200
+    assert rc_exp["runtime_environment"] == {"libc_ver": "2.39"}
+    assert len(to_thread_calls) == 2
+
+
+def test_verify_manifest_checksum_accepts_bare_hex_and_rejects_bad_or_mismatched(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    from gpustack_engine_sentinel.kernel_loader import _verify_manifest_checksum
+
+    rel_path = "kernels/op/kernel.cubin"
+    target = tmp_path / "kernel.cubin"
+    payload = b"\x7fELF-device-binary-payload"
+    target.write_bytes(payload)
+    bare_hex = hashlib.sha256(payload).hexdigest()
+    prefixed = f"sha256:{bare_hex}"
+    other_bare = "0" * 64 if bare_hex != "0" * 64 else "1" * 64
+
+    # Accepts bare 64-hex (lowercase or uppercase) in explicit_sha256 and checksums.
+    assert _verify_manifest_checksum(
+        rel_path, target, checksums=None, explicit_sha256=bare_hex, require_digest=True
+    )
+    assert _verify_manifest_checksum(
+        rel_path,
+        target,
+        checksums={rel_path: bare_hex.upper()},
+        explicit_sha256=None,
+        require_digest=True,
+    )
+    assert _verify_manifest_checksum(
+        rel_path,
+        target,
+        checksums={rel_path: prefixed},
+        explicit_sha256=bare_hex,
+        require_digest=True,
+    )
+
+    # Rejects malformed digests in explicit_sha256 or checksums.
+    for bad in ("not-a-digest", "sha256:short", "g" * 64, "md5:" + bare_hex, 12345):
+        assert not _verify_manifest_checksum(
+            rel_path, target, checksums=None, explicit_sha256=bad, require_digest=True
+        )
+        assert not _verify_manifest_checksum(
+            rel_path,
+            target,
+            checksums={rel_path: bad},  # type: ignore[dict-item]
+            explicit_sha256=None,
+            require_digest=True,
+        )
+
+    # Rejects mismatched bare-hex explicit vs prefixed manifest checksum.
+    assert not _verify_manifest_checksum(
+        rel_path,
+        target,
+        checksums={rel_path: prefixed},
+        explicit_sha256=other_bare,
+        require_digest=True,
+    )
+    assert not _verify_manifest_checksum(
+        rel_path,
+        target,
+        checksums={rel_path: f"sha256:{other_bare}"},
+        explicit_sha256=bare_hex,
+        require_digest=True,
+    )

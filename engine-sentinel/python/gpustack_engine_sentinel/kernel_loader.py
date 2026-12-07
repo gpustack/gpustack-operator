@@ -892,6 +892,20 @@ def _extract_const_axes_for_entry(
     return {}
 
 
+def _normalize_sha256_value(raw: Any) -> str | None:
+    """Normalize a ``sha256:<64-hex>`` or bare ``<64-hex>`` digest string."""
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if not norm:
+        return None
+    if not norm.startswith("sha256:"):
+        norm = f"sha256:{norm}"
+    if _SHA256_RE.match(norm) is None:
+        return None
+    return norm
+
+
 def _verify_manifest_checksum(
     rel_path: str,
     file_path: Path,
@@ -902,18 +916,23 @@ def _verify_manifest_checksum(
 ) -> bool:
     """Verify bounded file size and SHA-256 against explicit digest and/or manifest checksums."""
     want_explicit: str | None = None
-    if explicit_sha256 is not None and str(explicit_sha256).strip():
-        want_explicit = str(explicit_sha256).strip()
-        if not _SHA256_RE.match(want_explicit):
+    if explicit_sha256 is not None and (
+        not isinstance(explicit_sha256, str) or explicit_sha256.strip()
+    ):
+        want_explicit = _normalize_sha256_value(explicit_sha256)
+        if want_explicit is None:
             return False
 
     want_map: str | None = None
     if checksums is not None:
         raw_map = checksums.get(rel_path)
-        if not isinstance(raw_map, str) or not _SHA256_RE.match(raw_map.strip()):
-            return False
-        want_map = raw_map.strip()
-        if want_explicit is not None and want_explicit != want_map:
+        if raw_map is not None:
+            want_map = _normalize_sha256_value(raw_map)
+            if want_map is None:
+                return False
+            if want_explicit is not None and want_explicit != want_map:
+                return False
+        elif require_digest:
             return False
 
     expected = want_explicit or want_map
@@ -947,11 +966,15 @@ def load_kernel_dispatch_manifest(
         if enable_device_aot is None
         else bool(enable_device_aot)
     )
-    workspace_cap = (
-        get_max_kernel_workspace_bytes()
-        if max_workspace_bytes is None
-        else max(0, int(max_workspace_bytes))
-    )
+    try:
+        workspace_cap = (
+            get_max_kernel_workspace_bytes()
+            if max_workspace_bytes is None
+            else max(0, int(max_workspace_bytes))
+        )
+    except ValueError:
+        status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+        return status
 
     manifest_path = _resolve_regular_file_under(root, "dispatch-manifest.json")
     if manifest_path is None:

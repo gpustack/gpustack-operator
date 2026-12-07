@@ -13,6 +13,9 @@ from typing import Any
 import pytest
 
 from gpustack_engine_sentinel.device_launcher import (
+    CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+    CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+    CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
     CU_LAUNCH_PARAM_BUFFER_POINTER,
     CU_LAUNCH_PARAM_BUFFER_SIZE,
     CU_LAUNCH_PARAM_END,
@@ -25,6 +28,7 @@ from gpustack_engine_sentinel.device_launcher import (
     MAX_DEFAULT_WORKSPACE_BYTES,
     AbiBinding,
     CudaDriverBackend,
+    CULaunchAttribute,
     CULaunchConfig,
     DeviceLauncher,
     HipRuntimeBackend,
@@ -274,6 +278,7 @@ def _make_rmsnorm_table(
             ),
         )
     )
+    is_rocm_arch = architecture.strip().lower().startswith("gfx")
     return LaunchTable(
         schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
         source_dsl=source_dsl,
@@ -323,11 +328,11 @@ def _make_rmsnorm_table(
                 kernel_symbol="rmsnorm_large",
                 grid_expr=("cdiv(num_tokens, 2)", "1", "1"),
                 block_dims=(256, 1, 1),
-                cluster_dims=(2, 1, 1),
+                cluster_dims=(1, 1, 1) if is_rocm_arch else (2, 1, 1),
                 dynamic_smem_bytes=dynamic_smem_bytes,
                 workspace_bytes_expr=workspace_expr,
-                cooperative_grid=True,
-                pdl_enabled=True,
+                cooperative_grid=not is_rocm_arch,
+                pdl_enabled=not is_rocm_arch,
                 kernel_params=tuple(params),
             ),
         ),
@@ -765,6 +770,12 @@ def test_get_current_raw_stream_prefers_torch_c_api_and_env_workspace_cap() -> N
         get_max_kernel_workspace_bytes({"GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES": "0"})
         == 0
     )
+    with pytest.raises(ValueError, match="GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES"):
+        get_max_kernel_workspace_bytes(
+            {"GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES": "not-an-int"}
+        )
+    with pytest.raises(ValueError, match="GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES"):
+        get_max_kernel_workspace_bytes({"GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES": "-1"})
 
 
 def test_cuda_and_hip_driver_backends_mock_ctypes() -> None:
@@ -1374,3 +1385,743 @@ def test_device_launcher_init_failures_predicates_cache_eviction_and_optional_te
         strides=(1,),
         elem_bytes=2,
     ) == (1, b"")
+
+
+def test_zero_grid_on_non_empty_batch_and_packing_error_fallbacks() -> None:
+    reset_device_workspaces()
+    backend = _RecordingBackend(platform="cuda")
+
+    # 1. Non-empty batch evaluating to zero grid returns LAUNCH_ZERO_GRID fallback (NOT noop).
+    zero_grid_table = LaunchTable(
+        schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
+        source_dsl="cuda_cpp_ptx",
+        architecture="sm_90a",
+        min_driver_version="550.54",
+        toolkit_version="12.9",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(TensorBinding(name="x", dtype="bf16", min_align_bytes=16),),
+            outputs=(TensorBinding(name="out", dtype="bf16", min_align_bytes=16),),
+            scalars=(ScalarBinding(name="k_i32", kind="i32"),),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=None,
+                kernel_symbol="zero_grid_k",
+                grid_expr=("num_tokens // 16", "1", "1"),
+                block_dims=(128, 1, 1),
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=16, size=4, source="scalar:k_i32"),
+                    KernelParamSpec(offset=20, size=4, source="dim:input:0:1"),
+                ),
+            ),
+        ),
+    )
+    launcher = DeviceLauncher(
+        zero_grid_table, binary_bytes=b"\x7fELF" + b"\x00" * 60, backend=backend
+    )
+
+    x_small = _FakeTensor((4, 64), ptr=0x100000)
+    o_small = _FakeTensor((4, 64), ptr=0x200000)
+    res_zero_grid = launcher.launch_tensors(
+        [x_small], [o_small], {"k_i32": 1}, stream_ptr=1
+    )
+    assert res_zero_grid.ok is False
+    assert res_zero_grid.fallback is True
+    assert res_zero_grid.noop is False
+    assert res_zero_grid.reason == "shape_mismatches"
+    assert "LAUNCH_ZERO_GRID" in (res_zero_grid.detail or "")
+    assert launcher.stats.shape_mismatches == 1
+    assert len(backend.launches) == 0
+
+    # Empty batch (eff_axis == 0) still returns clean noop without fallback.
+    x_empty = _FakeTensor((0, 64), ptr=0x100000)
+    o_empty = _FakeTensor((0, 64), ptr=0x200000)
+    res_empty = launcher.launch_tensors(
+        [x_empty], [o_empty], {"k_i32": 1}, stream_ptr=1
+    )
+    assert res_empty.ok is True
+    assert res_empty.fallback is False
+    assert res_empty.noop is True
+
+    # 2. Missing scalar (KeyError), out-of-range dim index (IndexError), and i32 overflow
+    # (struct.error) all return LAUNCH_PACK_ERROR fallback without raising or breaking later calls.
+    x_ok = _FakeTensor((16, 64), ptr=0x100000)
+    o_ok = _FakeTensor((16, 64), ptr=0x200000)
+
+    res_missing_scalar = launcher.launch_tensors([x_ok], [o_ok], {}, stream_ptr=1)
+    assert res_missing_scalar.ok is False
+    assert res_missing_scalar.fallback is True
+    assert res_missing_scalar.reason == "shape_mismatches"
+    assert "LAUNCH_PACK_ERROR" in (res_missing_scalar.detail or "")
+
+    x_rank1 = _FakeTensor((16,), ptr=0x100000)
+    o_rank1 = _FakeTensor((16,), ptr=0x200000)
+    res_bad_dim = launcher.launch_tensors(
+        [x_rank1], [o_rank1], {"k_i32": 1}, stream_ptr=1
+    )
+    assert res_bad_dim.ok is False
+    assert res_bad_dim.fallback is True
+    assert res_bad_dim.reason == "shape_mismatches"
+    assert "LAUNCH_PACK_ERROR" in (res_bad_dim.detail or "")
+
+    res_overflow = launcher.launch_tensors(
+        [x_ok], [o_ok], {"k_i32": 1 << 40}, stream_ptr=1
+    )
+    assert res_overflow.ok is False
+    assert res_overflow.fallback is True
+    assert res_overflow.reason == "shape_mismatches"
+    assert "LAUNCH_PACK_ERROR" in (res_overflow.detail or "")
+
+    # Subsequent valid call succeeds normally (override was not permanently disabled).
+    res_valid = launcher.launch_tensors([x_ok], [o_ok], {"k_i32": 7}, stream_ptr=1)
+    assert res_valid.ok is True
+    assert res_valid.fallback is False
+    assert launcher.stats.shape_mismatches == 4
+    assert launcher.stats.eager_hits == 1
+    assert len(backend.launches) == 1
+
+
+def test_launch_table_parity_guards_and_hip_unsupported_attributes() -> None:
+    abi = AbiBinding(
+        inputs=(TensorBinding(name="x", dtype="bf16", min_align_bytes=16),),
+        outputs=(TensorBinding(name="out", dtype="bf16", min_align_bytes=16),),
+    )
+
+    def _make_table(
+        *,
+        arch: str,
+        source_dsl: str,
+        buckets: tuple[LaunchBucket, ...],
+    ) -> LaunchTable:
+        return LaunchTable(
+            schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
+            source_dsl=source_dsl,
+            architecture=arch,
+            min_driver_version="550.54",
+            toolkit_version="12.9",
+            max_workspace_bytes=0,
+            abi_binding=abi,
+            buckets=buckets,
+        )
+
+    b1 = LaunchBucket(
+        axis="num_tokens",
+        min_inclusive=1,
+        max_inclusive=64,
+        kernel_symbol="k1",
+        grid_expr=("num_tokens", "1", "1"),
+        block_dims=(64, 1, 1),
+    )
+    b2_other_axis = LaunchBucket(
+        axis="batch_size",
+        min_inclusive=65,
+        max_inclusive=None,
+        kernel_symbol="k2",
+        grid_expr=("batch_size", "1", "1"),
+        block_dims=(64, 1, 1),
+    )
+
+    # 1. Multi-axis buckets rejected with LAUNCH_MULTI_AXIS_UNSUPPORTED.
+    with pytest.raises(LaunchTableError, match="LAUNCH_MULTI_AXIS_UNSUPPORTED"):
+        _make_table(
+            arch="sm_90a", source_dsl="triton", buckets=(b1, b2_other_axis)
+        ).validate()
+
+    # 2. Cross-platform DSL vs architecture fence.
+    for arch, bad_dsl in (
+        ("sm_90a", "hip_cpp"),
+        ("sm_100a", "hip_cpp"),
+        ("gfx942", "cuda_cpp_ptx"),
+        ("gfx950", "cute_dsl"),
+    ):
+        with pytest.raises(LaunchTableError, match="LAUNCH_DSL_ARCH_MISMATCH"):
+            _make_table(arch=arch, source_dsl=bad_dsl, buckets=(b1,)).validate()
+
+    # Portable DSLs work on both CUDA and ROCm.
+    for arch, good_dsl in (
+        ("sm_90a", "cuda_cpp_ptx"),
+        ("sm_100a", "cute_dsl"),
+        ("sm_90a", "triton"),
+        ("gfx942", "hip_cpp"),
+        ("gfx942", "triton"),
+        ("gfx950", "tilelang"),
+    ):
+        _make_table(arch=arch, source_dsl=good_dsl, buckets=(b1,)).validate()
+
+    # 3. AMD/ROCm rejects cooperativeGrid, pdlEnabled, and non-unit clusterDims.
+    for bad_bucket in (
+        LaunchBucket(
+            axis="num_tokens",
+            min_inclusive=1,
+            max_inclusive=None,
+            kernel_symbol="k_coop",
+            grid_expr=("num_tokens", "1", "1"),
+            block_dims=(64, 1, 1),
+            cooperative_grid=True,
+        ),
+        LaunchBucket(
+            axis="num_tokens",
+            min_inclusive=1,
+            max_inclusive=None,
+            kernel_symbol="k_pdl",
+            grid_expr=("num_tokens", "1", "1"),
+            block_dims=(64, 1, 1),
+            pdl_enabled=True,
+        ),
+        LaunchBucket(
+            axis="num_tokens",
+            min_inclusive=1,
+            max_inclusive=None,
+            kernel_symbol="k_cluster",
+            grid_expr=("num_tokens", "1", "1"),
+            block_dims=(64, 1, 1),
+            cluster_dims=(2, 1, 1),
+        ),
+    ):
+        with pytest.raises(LaunchTableError, match="LAUNCH_ROCM_UNSUPPORTED_FEATURE"):
+            _make_table(
+                arch="gfx942", source_dsl="hip_cpp", buckets=(bad_bucket,)
+            ).validate()
+
+    # 4. HipRuntimeBackend.launch_prepacked rejects unsupported attributes with non-zero status.
+    hip_launches: list[tuple[Any, ...]] = []
+
+    class _GuardHip:
+        def hipModuleLoadData(self, out_mod: Any, _d: Any) -> int:
+            out_mod._obj.value = 1
+            return 0
+
+        def hipModuleGetFunction(self, out_fn: Any, _m: Any, _s: Any) -> int:
+            out_fn._obj.value = 2
+            return 0
+
+        def hipModuleLaunchKernel(self, *args: Any) -> int:
+            hip_launches.append(args)
+            return 0
+
+    hip_be = HipRuntimeBackend(lib=_GuardHip())
+    assert (
+        hip_be.launch_prepacked(
+            0x1, 1, 1, 1, 64, 1, 1, 0, 0x2, None, cooperative_grid=True
+        )
+        != 0
+    )
+    assert (
+        hip_be.launch_prepacked(0x1, 1, 1, 1, 64, 1, 1, 0, 0x2, None, pdl_enabled=True)
+        != 0
+    )
+    assert (
+        hip_be.launch_prepacked(
+            0x1, 1, 1, 1, 64, 1, 1, 0, 0x2, None, cluster_dims=(2, 1, 1)
+        )
+        != 0
+    )
+    assert hip_launches == []
+    assert hip_be.launch_prepacked(0x1, 1, 1, 1, 64, 1, 1, 0, 0x2, None) == 0
+    assert len(hip_launches) == 1
+
+
+def test_tma_validation_rejects_unsupported_dtypes_and_rocm_arch() -> None:
+    tma_spec = TmaDescriptorSpec(name="t0", target="input:0", rank=2, box_dims=(4, 16))
+    tma_bucket = LaunchBucket(
+        axis="num_tokens",
+        min_inclusive=1,
+        max_inclusive=None,
+        kernel_symbol="k_tma",
+        grid_expr=("num_tokens", "1", "1"),
+        block_dims=(128, 1, 1),
+        kernel_params=(
+            KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+            KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+            KernelParamSpec(offset=64, size=128, source="tma_desc:t0"),
+        ),
+    )
+
+    for bad_dtype in ("fp8_e4m3fnuz", "fp8_e5m2fnuz", "bool"):
+        abi = AbiBinding(
+            inputs=(
+                TensorBinding(
+                    name="x", role="tensor", dtype=bad_dtype, min_align_bytes=16
+                ),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="out", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+            ),
+        )
+        tbl = LaunchTable(
+            schema_version="gpustack-kernel-launch/v1",
+            source_dsl="cuda_cpp_ptx",
+            architecture="sm_90a",
+            min_driver_version="550.54",
+            toolkit_version="12.6",
+            max_workspace_bytes=0,
+            abi_binding=abi,
+            tma_descriptors=(tma_spec,),
+            buckets=(tma_bucket,),
+        )
+        with pytest.raises(LaunchTableError, match="LAUNCH_INVALID_TMA"):
+            tbl.validate()
+
+    rocm_tbl = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="hip_cpp",
+        architecture="gfx942",
+        min_driver_version="6.2",
+        toolkit_version="6.2",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(
+                    name="x", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="out", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+            ),
+        ),
+        tma_descriptors=(tma_spec,),
+        buckets=(tma_bucket,),
+    )
+    with pytest.raises(LaunchTableError, match="LAUNCH_INVALID_TMA"):
+        rocm_tbl.validate()
+
+
+def test_device_launcher_concurrent_threads_no_kernarg_race() -> None:
+    import threading
+    import time
+
+    reset_device_workspaces()
+
+    class _ConcurrentInspectBackend(_RecordingBackend):
+        def __init__(self) -> None:
+            super().__init__(platform="cuda")
+            self.load_count = 0
+            self.mismatches: list[str] = []
+            self.recorded_pairs: list[tuple[int, int]] = []
+            self._rec_lock = threading.Lock()
+
+        def module_load_data(self, binary_bytes: bytes) -> tuple[int, int]:
+            time.sleep(0.005)
+            with self._rec_lock:
+                self.load_count += 1
+            return super().module_load_data(binary_bytes)
+
+        def launch_prepacked(
+            self,
+            func_handle: int,
+            gx: int,
+            gy: int,
+            gz: int,
+            bx: int,
+            by: int,
+            bz: int,
+            smem: int,
+            stream_ptr: int,
+            extra: Any,
+            cuda_config: CULaunchConfig | None = None,
+            *,
+            cluster_dims: tuple[int, int, int] = (1, 1, 1),
+            cooperative_grid: bool = False,
+            pdl_enabled: bool = False,
+        ) -> int:
+            del func_handle, gx, gy, gz, bx, by, bz, smem, stream_ptr, cuda_config
+            del cluster_dims, cooperative_grid, pdl_enabled
+            buf_ptr = int(extra[1])
+            size_ptr = int(extra[3])
+            buf_size = ctypes.c_size_t.from_address(size_ptr).value
+            before = ctypes.string_at(buf_ptr, buf_size)
+            time.sleep(0.0005)
+            after = ctypes.string_at(buf_ptr, buf_size)
+            in_ptr, _w_ptr, out_ptr = struct.unpack_from("<QQQ", after, 0)
+            with self._rec_lock:
+                if before != after:
+                    self.mismatches.append("kernarg buffer mutated mid-launch")
+                if out_ptr - in_ptr != 0x1000:
+                    self.mismatches.append(
+                        f"torn ptr pair in=0x{in_ptr:x} out=0x{out_ptr:x}"
+                    )
+                self.recorded_pairs.append((in_ptr, out_ptr))
+            return 0
+
+    backend = _ConcurrentInspectBackend()
+    table = _make_rmsnorm_table(architecture="sm_90a")
+    launcher = DeviceLauncher(
+        table,
+        binary_bytes=b"\x7fELF" + b"\x00" * 64,
+        backend=backend,
+        use_shared_workspace=False,
+    )
+
+    num_threads = 6
+    iters_per_thread = 15
+    barrier = threading.Barrier(num_threads)
+    errors: list[BaseException] = []
+
+    def _worker(tid: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(iters_per_thread):
+                base = 0x10000000 + ((tid * 1000 + step) * 0x4000)
+                x = _FakeTensor((4, 16), ptr=base)
+                w = _FakeTensor((16,), ptr=base + 0x2000)
+                out = _FakeTensor((4, 16), ptr=base + 0x1000)
+                res = launcher.launch_tensors(
+                    [x, w],
+                    [out],
+                    {"eps": 1e-5},
+                    device_id=0,
+                    stream_ptr=0x100 + tid,
+                )
+                assert res.ok, res.detail
+        except BaseException as exc:  # pragma: no cover - test failure capture
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert backend.load_count == 1
+    assert backend.mismatches == []
+    assert len(backend.recorded_pairs) == num_threads * iters_per_thread
+    assert launcher.stats.eager_hits == num_threads * iters_per_thread
+
+
+def test_cuda_driver_backend_concurrent_launch_prepacked_attr_isolation() -> None:
+    """Concurrent launches across devices must not share or corrupt launch attributes."""
+    import threading
+
+    barrier = threading.Barrier(2)
+    rec_lock = threading.Lock()
+    observed: dict[int, list[tuple[int, int, tuple[tuple[int, Any], ...]]]] = {
+        0: [],
+        1: [],
+    }
+    errors: list[BaseException] = []
+
+    def _snapshot_attrs(cfg: CULaunchConfig) -> tuple[tuple[int, Any], ...]:
+        if not cfg.attrs or cfg.numAttrs <= 0:
+            return ()
+        arr = (CULaunchAttribute * cfg.numAttrs).from_address(cfg.attrs)
+        items: list[tuple[int, Any]] = []
+        for idx in range(cfg.numAttrs):
+            attr = arr[idx]
+            if attr.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION:
+                val: Any = (
+                    attr.value.clusterDim.x,
+                    attr.value.clusterDim.y,
+                    attr.value.clusterDim.z,
+                )
+            elif attr.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE:
+                val = attr.value.cooperative
+            elif attr.id == CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION:
+                val = attr.value.programmaticStreamSerializationAllowed
+            else:
+                val = None
+            items.append((int(attr.id), val))
+        return tuple(items)
+
+    class _ConcurrentFakeLibCuda:
+        def cuModuleLoadData(self, out_mod: Any, _data: Any) -> int:
+            out_mod._obj.value = 1
+            return 0
+
+        def cuModuleGetFunction(self, out_fn: Any, _mod: Any, _sym: Any) -> int:
+            out_fn._obj.value = 2
+            return 0
+
+        def cuFuncSetAttribute(self, _fn: Any, _attr: Any, _val: Any) -> int:
+            return 0
+
+        def cuLaunchKernel(self, *_args: Any) -> int:
+            raise AssertionError("cuLaunchKernel must not be called")
+
+        def cuLaunchKernelEx(
+            self, cfg_ptr: Any, fn_handle: Any, _kp: Any, _extra: Any
+        ) -> int:
+            cfg = cfg_ptr._obj
+            before = _snapshot_attrs(cfg)
+            addr_before = int(cfg.attrs or 0)
+            barrier.wait(timeout=5.0)
+            after = _snapshot_attrs(cfg)
+            addr_after = int(cfg.attrs or 0)
+            assert before == after, (
+                f"attributes mutated mid-launch: {before} != {after}"
+            )
+            assert addr_before == addr_after and addr_before != 0
+            dev_idx = int(fn_handle)
+            with rec_lock:
+                observed[dev_idx].append((addr_before, int(cfg.numAttrs), after))
+            return 0
+
+    backend = CudaDriverBackend(use_launch_ex=True, lib=_ConcurrentFakeLibCuda())
+    assert not hasattr(backend, "_attr_scratch")
+
+    configs = [
+        (
+            0,
+            (2, 1, 1),
+            True,
+            False,
+            (
+                (CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, (2, 1, 1)),
+                (CU_LAUNCH_ATTRIBUTE_COOPERATIVE, 1),
+            ),
+        ),
+        (
+            1,
+            (4, 2, 1),
+            False,
+            True,
+            (
+                (CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, (4, 2, 1)),
+                (CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, 1),
+            ),
+        ),
+    ]
+
+    def _run_device(
+        dev_idx: int,
+        cluster_dims: tuple[int, int, int],
+        cooperative_grid: bool,
+        pdl_enabled: bool,
+    ) -> None:
+        try:
+            cfg = CULaunchConfig()
+            for _ in range(10):
+                status = backend.launch_prepacked(
+                    dev_idx,
+                    4,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    0x100 + dev_idx,
+                    None,
+                    cfg,
+                    cluster_dims=cluster_dims,
+                    cooperative_grid=cooperative_grid,
+                    pdl_enabled=pdl_enabled,
+                )
+                assert status == 0
+        except BaseException as exc:  # pragma: no cover - test failure capture
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_run_device, args=(dev_idx, cdims, coop, pdl))
+        for dev_idx, cdims, coop, pdl, _ in configs
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    for dev_idx, _, _, _, want_attrs in configs:
+        assert len(observed[dev_idx]) == 10
+        for _addr, n_attrs, got_attrs in observed[dev_idx]:
+            assert n_attrs == len(want_attrs)
+            assert got_attrs == want_attrs
+
+
+def test_cuda_driver_backend_rejects_attrs_without_launch_ex() -> None:
+    """Non-default launch attributes fail closed when cuLaunchKernelEx cannot be used."""
+    launch_calls: list[tuple[Any, ...]] = []
+
+    class _FallbackOnlyLibCuda:
+        def cuModuleLoadData(self, out_mod: Any, _data: Any) -> int:
+            out_mod._obj.value = 1
+            return 0
+
+        def cuModuleGetFunction(self, out_fn: Any, _mod: Any, _sym: Any) -> int:
+            out_fn._obj.value = 2
+            return 0
+
+        def cuFuncSetAttribute(self, _fn: Any, _attr: Any, _val: Any) -> int:
+            return 0
+
+        def cuLaunchKernel(self, *args: Any) -> int:
+            launch_calls.append(args)
+            return 0
+
+        def cuLaunchKernelEx(self, *_args: Any) -> int:
+            raise AssertionError("cuLaunchKernelEx should not be called")
+
+    be_no_ex = CudaDriverBackend(use_launch_ex=False, lib=_FallbackOnlyLibCuda())
+    be_with_ex = CudaDriverBackend(use_launch_ex=True, lib=_FallbackOnlyLibCuda())
+
+    attr_kwargs_cases: list[dict[str, Any]] = [
+        {"cluster_dims": (2, 1, 1)},
+        {"cooperative_grid": True},
+        {"pdl_enabled": True},
+    ]
+
+    for kwargs in attr_kwargs_cases:
+        assert (
+            be_no_ex.launch_prepacked(
+                0x2, 4, 1, 1, 128, 1, 1, 0, 0x9, None, CULaunchConfig(), **kwargs
+            )
+            == 1
+        )
+        assert (
+            be_with_ex.launch_prepacked(
+                0x2, 4, 1, 1, 128, 1, 1, 0, 0x9, None, None, **kwargs
+            )
+            == 1
+        )
+
+    assert launch_calls == []
+
+    # Default attributes still succeed via cuLaunchKernel fallback.
+    assert (
+        be_no_ex.launch_prepacked(
+            0x2, 4, 1, 1, 128, 1, 1, 0, 0x9, None, CULaunchConfig()
+        )
+        == 0
+    )
+    assert be_with_ex.launch_prepacked(0x2, 4, 1, 1, 128, 1, 1, 0, 0x9, None, None) == 0
+    assert len(launch_calls) == 2
+
+
+def test_preallocate_device_workspace_retains_retired_holder_until_reset() -> None:
+    import gc
+    import weakref
+
+    class _Holder:
+        def __init__(self, nbytes: int) -> None:
+            self.nbytes = nbytes
+
+    reset_device_workspaces()
+    holders_allocated: list[int] = []
+
+    def _alloc(nbytes: int, _dev: int) -> tuple[Any, int]:
+        holders_allocated.append(nbytes)
+        return _Holder(nbytes), 0x800000 + nbytes
+
+    holder1, ptr1, sz1 = preallocate_device_workspace(
+        0, 1024, max_workspace_cap=8192, allocator=_alloc
+    )
+    assert (ptr1, sz1) == (0x800000 + 1024, 1024)
+    ref1 = weakref.ref(holder1)
+    del holder1
+
+    holder2, ptr2, sz2 = preallocate_device_workspace(
+        0, 4096, max_workspace_cap=8192, allocator=_alloc
+    )
+    assert (ptr2, sz2) == (0x800000 + 4096, 4096)
+    assert holders_allocated == [1024, 4096]
+    del holder2
+
+    gc.collect()
+    assert ref1() is not None
+
+    reset_device_workspaces()
+    gc.collect()
+    assert ref1() is None
+
+
+def test_launch_tensors_dynamic_axis_resolution_and_fail_closed_when_unresolved() -> (
+    None
+):
+    table = LaunchTable(
+        schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
+        source_dsl="cuda_cpp_ptx",
+        architecture="sm_90a",
+        min_driver_version="550.54",
+        toolkit_version="12.9",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(
+                    name="opt_a",
+                    role="optional_tensor",
+                    dtype="bf16",
+                    min_align_bytes=16,
+                ),
+                TensorBinding(
+                    name="opt_b",
+                    role="optional_tensor",
+                    dtype="bf16",
+                    min_align_bytes=16,
+                ),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="out", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+            ),
+            scalars=(),
+        ),
+        specialization_predicates=(),
+        tma_descriptors=(),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=128,
+                kernel_symbol="kern_opt",
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(64, 1, 1),
+                cluster_dims=(1, 1, 1),
+                dynamic_smem_bytes=0,
+                workspace_bytes_expr="0",
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                    KernelParamSpec(offset=16, size=8, source="output_ptr:0"),
+                ),
+            ),
+        ),
+    )
+
+    backend = _RecordingBackend(platform="cuda")
+    launcher = DeviceLauncher(
+        table, binary_bytes=b"\x7fELF" + b"\x00" * 60, backend=backend
+    )
+    out = _FakeTensor((8, 64), ptr=0x300000)
+
+    # input:0 is None, input:1 provides shape -> derives axis=8 and launches.
+    b_tensor = _FakeTensor((8, 64), ptr=0x200000)
+    res_derived = launcher.launch_tensors(
+        [None, b_tensor], [out], {}, device_id=0, stream_ptr=1
+    )
+    assert res_derived.ok is True
+    assert res_derived.fallback is False
+    assert res_derived.noop is False
+    assert len(backend.launches) == 1
+    assert backend.launches[0]["grid"] == (8, 1, 1)
+
+    # All inputs None -> must fail closed with LAUNCH_AXIS_UNRESOLVED, NOT ok/noop.
+    res_none = launcher.launch_tensors(
+        [None, None], [out], {}, device_id=0, stream_ptr=1
+    )
+    assert res_none.ok is False
+    assert res_none.fallback is True
+    assert res_none.noop is False
+    assert res_none.reason == "shape_mismatches"
+    assert "LAUNCH_AXIS_UNRESOLVED" in res_none.detail
+
+    # All inputs 0-D -> must fail closed with LAUNCH_AXIS_UNRESOLVED, NOT ok/noop.
+    scalar_in = _FakeTensor((), ptr=0x100000)
+    res_0d = launcher.launch_tensors(
+        [None, scalar_in], [out], {}, device_id=0, stream_ptr=1
+    )
+    assert res_0d.ok is False
+    assert res_0d.fallback is True
+    assert res_0d.noop is False
+    assert res_0d.reason == "shape_mismatches"
+    assert "LAUNCH_AXIS_UNRESOLVED" in res_0d.detail
+    assert len(backend.launches) == 1

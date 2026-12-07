@@ -266,6 +266,10 @@ func ValidateKernelLaunchTable(table *KernelLaunchTable, maxWorkspaceBytesCap in
 	if err := validateBoundedCleanString(table.Architecture, "architecture"); err != nil {
 		return err
 	}
+	archLower := strings.ToLower(strings.TrimSpace(table.Architecture))
+	if err := validateLaunchDSLArchitecture(table.SourceDSL, archLower); err != nil {
+		return err
+	}
 	if err := validateBoundedCleanString(table.MinDriverVersion, "minDriverVersion"); err != nil {
 		return err
 	}
@@ -287,7 +291,25 @@ func ValidateKernelLaunchTable(table *KernelLaunchTable, maxWorkspaceBytesCap in
 	if err != nil {
 		return err
 	}
-	return validateLaunchBuckets(table.Buckets, &table.ABIBinding, scalarKinds, tmaNames)
+	isROCm := strings.HasPrefix(archLower, "gfx")
+	return validateLaunchBuckets(table.Buckets, &table.ABIBinding, scalarKinds, tmaNames, isROCm)
+}
+
+func validateLaunchDSLArchitecture(sourceDSL, archLower string) error {
+	if strings.HasPrefix(archLower, "sm_") && sourceDSL == DeviceAOTSourceDSLHIPCPP {
+		return fmt.Errorf(
+			"LAUNCH_DSL_ARCH_MISMATCH: sourceDsl %q is incompatible with CUDA architecture %q",
+			sourceDSL, archLower,
+		)
+	}
+	if strings.HasPrefix(archLower, "gfx") &&
+		(sourceDSL == DeviceAOTSourceDSLCUDACPPPTX || sourceDSL == DeviceAOTSourceDSLCuTeDSL) {
+		return fmt.Errorf(
+			"LAUNCH_DSL_ARCH_MISMATCH: sourceDsl %q is incompatible with ROCm architecture %q",
+			sourceDSL, archLower,
+		)
+	}
+	return nil
 }
 
 func validateLaunchABIBinding(abi *LaunchABIBinding) (map[string]string, error) {
@@ -459,15 +481,22 @@ func validateLaunchBuckets(
 	abi *LaunchABIBinding,
 	scalarKinds map[string]string,
 	tmaNames map[string]struct{},
+	isROCm bool,
 ) error {
 	if len(buckets) == 0 {
 		return errors.New("launch table must define at least 1 bucket")
 	}
-	byAxis := make(map[string][]LaunchBucket)
+	primaryAxis := buckets[0].Axis
 	for i, b := range buckets {
 		label := fmt.Sprintf("buckets[%d]", i)
 		if strings.TrimSpace(b.Axis) == "" {
 			return fmt.Errorf("%s.axis must not be empty", label)
+		}
+		if b.Axis != primaryAxis {
+			return fmt.Errorf(
+				"LAUNCH_MULTI_AXIS_UNSUPPORTED: %s.axis %q differs from primary axis %q",
+				label, b.Axis, primaryAxis,
+			)
 		}
 		if b.MinInclusive < 1 {
 			return fmt.Errorf("%s.minInclusive %d must be >= 1", label, b.MinInclusive)
@@ -504,6 +533,27 @@ func validateLaunchBuckets(
 				}
 			}
 		}
+		if isROCm {
+			if b.CooperativeGrid {
+				return fmt.Errorf(
+					"LAUNCH_ROCM_UNSUPPORTED_FEATURE: %s.cooperativeGrid is not supported on ROCm",
+					label,
+				)
+			}
+			if b.PDLEnabled {
+				return fmt.Errorf(
+					"LAUNCH_ROCM_UNSUPPORTED_FEATURE: %s.pdlEnabled is not supported on ROCm",
+					label,
+				)
+			}
+			if len(b.ClusterDims) == 3 &&
+				(b.ClusterDims[0] != 1 || b.ClusterDims[1] != 1 || b.ClusterDims[2] != 1) {
+				return fmt.Errorf(
+					"LAUNCH_ROCM_UNSUPPORTED_FEATURE: %s.clusterDims %v must be [1, 1, 1] on ROCm",
+					label, b.ClusterDims,
+				)
+			}
+		}
 		if b.DynamicSmemBytes < 0 {
 			return fmt.Errorf("%s.dynamicSmemBytes %d must be >= 0", label, b.DynamicSmemBytes)
 		}
@@ -515,27 +565,24 @@ func validateLaunchBuckets(
 		if err := validateLaunchKernelParams(b.KernelParams, abi, scalarKinds, tmaNames, label); err != nil {
 			return err
 		}
-		byAxis[b.Axis] = append(byAxis[b.Axis], b)
 	}
 
-	for axis, list := range byAxis {
-		ordered := slices.Clone(list)
-		slices.SortFunc(ordered, func(a, b LaunchBucket) int {
-			switch {
-			case a.MinInclusive < b.MinInclusive:
-				return -1
-			case a.MinInclusive > b.MinInclusive:
-				return 1
-			default:
-				return 0
-			}
-		})
-		for i := 1; i < len(ordered); i++ {
-			prev := ordered[i-1]
-			curr := ordered[i]
-			if prev.MaxInclusive == nil || curr.MinInclusive <= *prev.MaxInclusive {
-				return fmt.Errorf("overlapping buckets on axis %q", axis)
-			}
+	ordered := slices.Clone(buckets)
+	slices.SortFunc(ordered, func(a, b LaunchBucket) int {
+		switch {
+		case a.MinInclusive < b.MinInclusive:
+			return -1
+		case a.MinInclusive > b.MinInclusive:
+			return 1
+		default:
+			return 0
+		}
+	})
+	for i := 1; i < len(ordered); i++ {
+		prev := ordered[i-1]
+		curr := ordered[i]
+		if prev.MaxInclusive == nil || curr.MinInclusive <= *prev.MaxInclusive {
+			return fmt.Errorf("overlapping buckets on axis %q", primaryAxis)
 		}
 	}
 	return nil

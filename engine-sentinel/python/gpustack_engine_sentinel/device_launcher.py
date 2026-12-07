@@ -773,7 +773,13 @@ class TmaDescriptorSpec:
 
     def validate(self, abi: AbiBinding) -> None:
         _require_str(self.name, "LAUNCH_INVALID_TMA", "tma.name")
-        _validate_target_ref(self.target, abi)
+        group, idx = _validate_target_ref(self.target, abi)
+        target_binding = abi.inputs[idx] if group == "input" else abi.outputs[idx]
+        if target_binding.dtype not in _CU_TENSOR_MAP_DATA_TYPE:
+            raise LaunchTableError(
+                "LAUNCH_INVALID_TMA",
+                f"TMA descriptor {self.name!r} targets unsupported dtype {target_binding.dtype!r}",
+            )
         if not (1 <= self.rank <= 5):
             raise LaunchTableError(
                 "LAUNCH_INVALID_TMA", f"TMA rank must be 1..5, got {self.rank}"
@@ -1147,6 +1153,19 @@ class LaunchTable:
         _require_bounded_clean_str(
             self.architecture, "LAUNCH_INVALID_ARCH", "architecture"
         )
+        arch_lower = self.architecture.strip().lower()
+        is_cuda_arch = arch_lower.startswith("sm_")
+        is_rocm_arch = arch_lower.startswith("gfx")
+        if is_cuda_arch and self.source_dsl == "hip_cpp":
+            raise LaunchTableError(
+                "LAUNCH_DSL_ARCH_MISMATCH",
+                f"sourceDsl {self.source_dsl!r} is incompatible with CUDA architecture {self.architecture!r}",
+            )
+        if is_rocm_arch and self.source_dsl in {"cuda_cpp_ptx", "cute_dsl"}:
+            raise LaunchTableError(
+                "LAUNCH_DSL_ARCH_MISMATCH",
+                f"sourceDsl {self.source_dsl!r} is incompatible with ROCm architecture {self.architecture!r}",
+            )
         _require_bounded_clean_str(
             self.min_driver_version, "LAUNCH_INVALID_DRIVER", "minDriverVersion"
         )
@@ -1166,6 +1185,12 @@ class LaunchTable:
         for pred in self.specialization_predicates:
             pred.validate(self.abi_binding)
 
+        if is_rocm_arch and self.tma_descriptors:
+            raise LaunchTableError(
+                "LAUNCH_INVALID_TMA",
+                f"TMA descriptors are not supported on ROCm architecture {self.architecture!r}",
+            )
+
         tma_names: set[str] = set()
         for tma in self.tma_descriptors:
             if tma.name in tma_names:
@@ -1180,24 +1205,40 @@ class LaunchTable:
             raise LaunchTableError(
                 "LAUNCH_EMPTY_BUCKETS", "LaunchTable must define >= 1 bucket"
             )
-        by_axis: dict[str, list[LaunchBucket]] = {}
+        primary_axis = self.buckets[0].axis
         for bucket in self.buckets:
             bucket.validate(self.abi_binding, frozen_tma)
-            by_axis.setdefault(bucket.axis, []).append(bucket)
-
-        for axis, axis_buckets in by_axis.items():
-            ordered = sorted(axis_buckets, key=lambda b: b.min_inclusive)
-            for prev, curr in itertools.pairwise(ordered):
-                if (
-                    prev.max_inclusive is None
-                    or curr.min_inclusive <= prev.max_inclusive
-                ):
+            if bucket.axis != primary_axis:
+                raise LaunchTableError(
+                    "LAUNCH_MULTI_AXIS_UNSUPPORTED",
+                    f"Bucket axis {bucket.axis!r} differs from primary axis {primary_axis!r}",
+                )
+            if is_rocm_arch:
+                if bucket.cooperative_grid:
                     raise LaunchTableError(
-                        "LAUNCH_BUCKET_OVERLAP",
-                        f"Overlapping buckets on axis {axis!r}: "
-                        f"[{prev.min_inclusive}, {prev.max_inclusive}] vs "
-                        f"[{curr.min_inclusive}, {curr.max_inclusive}]",
+                        "LAUNCH_ROCM_UNSUPPORTED_FEATURE",
+                        f"Bucket {bucket.kernel_symbol!r}: cooperativeGrid is not supported on ROCm",
                     )
+                if bucket.pdl_enabled:
+                    raise LaunchTableError(
+                        "LAUNCH_ROCM_UNSUPPORTED_FEATURE",
+                        f"Bucket {bucket.kernel_symbol!r}: pdlEnabled is not supported on ROCm",
+                    )
+                if tuple(bucket.cluster_dims) != (1, 1, 1):
+                    raise LaunchTableError(
+                        "LAUNCH_ROCM_UNSUPPORTED_FEATURE",
+                        f"Bucket {bucket.kernel_symbol!r}: clusterDims {bucket.cluster_dims} must be (1, 1, 1) on ROCm",
+                    )
+
+        ordered = sorted(self.buckets, key=lambda b: b.min_inclusive)
+        for prev, curr in itertools.pairwise(ordered):
+            if prev.max_inclusive is None or curr.min_inclusive <= prev.max_inclusive:
+                raise LaunchTableError(
+                    "LAUNCH_BUCKET_OVERLAP",
+                    f"Overlapping buckets on axis {primary_axis!r}: "
+                    f"[{prev.min_inclusive}, {prev.max_inclusive}] vs "
+                    f"[{curr.min_inclusive}, {curr.max_inclusive}]",
+                )
 
     def select_bucket_index(self, axis_value: int) -> int | None:
         for idx, bucket in enumerate(self.buckets):
@@ -1496,21 +1537,28 @@ class _SharedWorkspace:
 
 _DEVICE_WORKSPACE_LOCK = threading.Lock()
 _DEVICE_WORKSPACES: dict[int, _SharedWorkspace] = {}
+_RETIRED_DEVICE_WORKSPACES: list[_SharedWorkspace] = []
 
 
 def get_max_kernel_workspace_bytes(
     env: Mapping[str, str] | None = None,
 ) -> int:
-    """Resolve ``GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES`` (default 64 MiB)."""
+    """Resolve ``GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES`` (default 64 MiB), failing closed on invalid values."""
     source = os.environ if env is None else env
     raw = str(source.get(ENV_KERNEL_MAX_WORKSPACE_BYTES, "") or "").strip()
     if not raw:
         return MAX_DEFAULT_WORKSPACE_BYTES
     try:
         parsed = int(raw, 10)
-    except ValueError:
-        return MAX_DEFAULT_WORKSPACE_BYTES
-    return max(0, parsed)
+    except ValueError as exc:
+        raise ValueError(
+            f"{ENV_KERNEL_MAX_WORKSPACE_BYTES} must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if parsed < 0:
+        raise ValueError(
+            f"{ENV_KERNEL_MAX_WORKSPACE_BYTES} must not be negative, got {parsed}"
+        )
+    return parsed
 
 
 def get_device_workspace(device_id: int = 0) -> tuple[Any, int, int]:
@@ -1562,6 +1610,8 @@ def preallocate_device_workspace(
             holder = mod.empty((capped,), dtype=mod.uint8, device=f"cuda:{dev}")
             ptr = int(holder.data_ptr())
         ws = _SharedWorkspace(holder=holder, data_ptr=int(ptr), num_bytes=capped)
+        if existing is not None:
+            _RETIRED_DEVICE_WORKSPACES.append(existing)
         _DEVICE_WORKSPACES[dev] = ws
         return ws.holder, ws.data_ptr, ws.num_bytes
 
@@ -1570,6 +1620,7 @@ def reset_device_workspaces() -> None:
     """Clear process-global persistent per-device workspace registry (test isolation)."""
     with _DEVICE_WORKSPACE_LOCK:
         _DEVICE_WORKSPACES.clear()
+        _RETIRED_DEVICE_WORKSPACES.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1779,7 +1830,6 @@ class CudaDriverBackend:
                 self._cuTensorMapEncodeTiled.restype = ctypes.c_int
 
         self._use_launch_ex = bool(use_launch_ex and self._cuLaunchKernelEx is not None)
-        self._attr_scratch = (CULaunchAttribute * 3)()
 
     def module_load_data(self, binary_bytes: bytes) -> tuple[int, int]:
         mod = ctypes.c_void_p()
@@ -1902,26 +1952,31 @@ class CudaDriverBackend:
             cuda_config.blockDimZ = bz
             cuda_config.sharedMemBytes = smem
             cuda_config.hStream = stream_ptr
+            attr_scratch = None
             n_attrs = 0
-            if cluster_dims != (1, 1, 1):
-                attr = self._attr_scratch[n_attrs]
-                attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
-                attr.value.clusterDim.x = cluster_dims[0]
-                attr.value.clusterDim.y = cluster_dims[1]
-                attr.value.clusterDim.z = cluster_dims[2]
-                n_attrs += 1
-            if cooperative_grid:
-                attr = self._attr_scratch[n_attrs]
-                attr.id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE
-                attr.value.cooperative = 1
-                n_attrs += 1
-            if pdl_enabled:
-                attr = self._attr_scratch[n_attrs]
-                attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
-                attr.value.programmaticStreamSerializationAllowed = 1
-                n_attrs += 1
+            if tuple(cluster_dims) != (1, 1, 1) or cooperative_grid or pdl_enabled:
+                attr_scratch = (CULaunchAttribute * 3)()
+                if tuple(cluster_dims) != (1, 1, 1):
+                    attr = attr_scratch[n_attrs]
+                    attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+                    attr.value.clusterDim.x = cluster_dims[0]
+                    attr.value.clusterDim.y = cluster_dims[1]
+                    attr.value.clusterDim.z = cluster_dims[2]
+                    n_attrs += 1
+                if cooperative_grid:
+                    attr = attr_scratch[n_attrs]
+                    attr.id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+                    attr.value.cooperative = 1
+                    n_attrs += 1
+                if pdl_enabled:
+                    attr = attr_scratch[n_attrs]
+                    attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+                    attr.value.programmaticStreamSerializationAllowed = 1
+                    n_attrs += 1
             cuda_config.attrs = (
-                ctypes.addressof(self._attr_scratch) if n_attrs > 0 else None
+                ctypes.addressof(attr_scratch)
+                if attr_scratch is not None and n_attrs > 0
+                else None
             )
             cuda_config.numAttrs = n_attrs
             return int(
@@ -1929,6 +1984,8 @@ class CudaDriverBackend:
                     ctypes.byref(cuda_config), func_handle, None, extra
                 )
             )
+        if tuple(cluster_dims) != (1, 1, 1) or cooperative_grid or pdl_enabled:
+            return 1  # CUDA_ERROR_INVALID_VALUE
         return int(
             self._cuLaunchKernel(
                 func_handle, gx, gy, gz, bx, by, bz, smem, stream_ptr, None, extra
@@ -2038,7 +2095,9 @@ class HipRuntimeBackend:
         cooperative_grid: bool = False,
         pdl_enabled: bool = False,
     ) -> int:
-        del cuda_config, cluster_dims, cooperative_grid, pdl_enabled
+        del cuda_config
+        if cooperative_grid or pdl_enabled or tuple(cluster_dims) != (1, 1, 1):
+            return 1
         return int(
             self._hipModuleLaunchKernel(
                 func_handle, gx, gy, gz, bx, by, bz, smem, stream_ptr, None, extra
@@ -2108,6 +2167,7 @@ class _DeviceState:
     kernarg_cache: dict[tuple[Any, ...], _CachedKernargEntry] = field(
         default_factory=dict
     )
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass(frozen=True)
@@ -2320,6 +2380,7 @@ class DeviceLauncher:
         self._use_shared_workspace = bool(
             use_shared_workspace and workspace_allocator is None
         )
+        self._init_lock = threading.Lock()
         self._devices: dict[int, _DeviceState] = {}
         self.stats = DeviceLaunchStats()
 
@@ -2372,64 +2433,77 @@ class DeviceLauncher:
         existing = self._devices.get(device_id)
         if existing is not None:
             if self._use_shared_workspace:
-                ws_holder, ws_ptr, ws_bytes = get_device_workspace(device_id)
-                if ws_bytes > existing.workspace_bytes:
-                    existing.workspace_holder = ws_holder
-                    existing.workspace_ptr = ws_ptr
-                    existing.workspace_bytes = ws_bytes
+                with existing.lock:
+                    ws_holder, ws_ptr, ws_bytes = get_device_workspace(device_id)
+                    if ws_bytes > existing.workspace_bytes:
+                        existing.workspace_holder = ws_holder
+                        existing.workspace_ptr = ws_ptr
+                        existing.workspace_bytes = ws_bytes
             return existing
 
-        backend = self._get_backend()
-        raw_bytes = self._read_binary_bytes()
-        status, mod_handle = backend.module_load_data(raw_bytes)
-        if status != 0:
-            raise RuntimeError(
-                f"DEVICE_LAUNCHER_LOAD_FAILED: module_load_data failed with status {status}"
-            )
+        with self._init_lock:
+            existing = self._devices.get(device_id)
+            if existing is not None:
+                if self._use_shared_workspace:
+                    with existing.lock:
+                        ws_holder, ws_ptr, ws_bytes = get_device_workspace(device_id)
+                        if ws_bytes > existing.workspace_bytes:
+                            existing.workspace_holder = ws_holder
+                            existing.workspace_ptr = ws_ptr
+                            existing.workspace_bytes = ws_bytes
+                return existing
 
-        slots: dict[int, _BucketSlot] = {}
-        for idx, bucket in enumerate(self.table.buckets):
-            f_status, func_handle = backend.module_get_function(
-                mod_handle, bucket.kernel_symbol
-            )
-            if f_status != 0:
+            backend = self._get_backend()
+            raw_bytes = self._read_binary_bytes()
+            status, mod_handle = backend.module_load_data(raw_bytes)
+            if status != 0:
                 raise RuntimeError(
-                    f"DEVICE_LAUNCHER_FUNC_FAILED: module_get_function({bucket.kernel_symbol!r}) "
-                    f"failed with status {f_status}"
+                    f"DEVICE_LAUNCHER_LOAD_FAILED: module_load_data failed with status {status}"
                 )
-            m_status = backend.materialize_function(func_handle)
-            if m_status != 0:
-                raise RuntimeError(
-                    f"DEVICE_LAUNCHER_MATERIALIZE_FAILED: materialize_function({bucket.kernel_symbol!r}) "
-                    f"failed with status {m_status}"
+
+            slots: dict[int, _BucketSlot] = {}
+            for idx, bucket in enumerate(self.table.buckets):
+                f_status, func_handle = backend.module_get_function(
+                    mod_handle, bucket.kernel_symbol
                 )
-            if bucket.dynamic_smem_bytes > DYNAMIC_SMEM_ATTR_THRESHOLD:
-                a_status = backend.set_max_dynamic_smem(
-                    func_handle, bucket.dynamic_smem_bytes
-                )
-                if a_status != 0:
+                if f_status != 0:
                     raise RuntimeError(
-                        f"DEVICE_LAUNCHER_SMEM_FAILED: set_max_dynamic_smem({bucket.dynamic_smem_bytes}) "
-                        f"failed with status {a_status}"
+                        f"DEVICE_LAUNCHER_FUNC_FAILED: module_get_function({bucket.kernel_symbol!r}) "
+                        f"failed with status {f_status}"
                     )
-            pack_plan = build_kernarg_pack_plan(bucket, self.table.abi_binding)
-            slots[idx] = _BucketSlot(
-                bucket=bucket, func_handle=func_handle, pack_plan=pack_plan
-            )
+                m_status = backend.materialize_function(func_handle)
+                if m_status != 0:
+                    raise RuntimeError(
+                        f"DEVICE_LAUNCHER_MATERIALIZE_FAILED: materialize_function({bucket.kernel_symbol!r}) "
+                        f"failed with status {m_status}"
+                    )
+                if bucket.dynamic_smem_bytes > DYNAMIC_SMEM_ATTR_THRESHOLD:
+                    a_status = backend.set_max_dynamic_smem(
+                        func_handle, bucket.dynamic_smem_bytes
+                    )
+                    if a_status != 0:
+                        raise RuntimeError(
+                            f"DEVICE_LAUNCHER_SMEM_FAILED: set_max_dynamic_smem({bucket.dynamic_smem_bytes}) "
+                            f"failed with status {a_status}"
+                        )
+                pack_plan = build_kernarg_pack_plan(bucket, self.table.abi_binding)
+                slots[idx] = _BucketSlot(
+                    bucket=bucket, func_handle=func_handle, pack_plan=pack_plan
+                )
 
-        ws_holder, ws_ptr, ws_bytes = self._resolve_persistent_workspace(
-            self.table.max_workspace_bytes, device_id
-        )
-        state = _DeviceState(
-            device_id=device_id,
-            module_handle=mod_handle,
-            slots=slots,
-            workspace_holder=ws_holder,
-            workspace_ptr=ws_ptr,
-            workspace_bytes=ws_bytes,
-        )
-        self._devices[device_id] = state
-        return state
+            ws_holder, ws_ptr, ws_bytes = self._resolve_persistent_workspace(
+                self.table.max_workspace_bytes, device_id
+            )
+            state = _DeviceState(
+                device_id=device_id,
+                module_handle=mod_handle,
+                slots=slots,
+                workspace_holder=ws_holder,
+                workspace_ptr=ws_ptr,
+                workspace_bytes=ws_bytes,
+            )
+            self._devices[device_id] = state
+            return state
 
     def workspace_bytes(self, device_id: int = 0) -> int:
         state = self._devices.get(device_id)
@@ -2662,10 +2736,14 @@ class DeviceLauncher:
                 eff_axis = int(extra_vars[axis_name])
             elif axis_name in scalar_map:
                 eff_axis = int(scalar_map[axis_name])
-            elif in_meta[0] is not None and in_meta[0][1]:
-                eff_axis = int(in_meta[0][1][0])
             else:
-                eff_axis = 0
+                first_meta = next((m for m in in_meta if m is not None and m[1]), None)
+                if first_meta is None:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_AXIS_UNRESOLVED: axis {axis_name!r} could not be derived",
+                    )
+                eff_axis = int(first_meta[1][0])
         else:
             eff_axis = int(axis_value)
 
@@ -2758,8 +2836,9 @@ class DeviceLauncher:
             return self._fallback("shape_mismatches", str(exc))
 
         if gx <= 0 or gy <= 0 or gz <= 0:
-            return LaunchResult(
-                ok=True, fallback=False, noop=True, bucket_index=bucket_idx
+            return self._fallback(
+                "shape_mismatches",
+                f"LAUNCH_ZERO_GRID: non-empty {axis_name}={eff_axis} evaluated to zero grid ({gx}, {gy}, {gz})",
             )
         if gx > UINT32_MAX or gy > UINT32_MAX or gz > UINT32_MAX:
             return self._fallback(
@@ -2768,12 +2847,15 @@ class DeviceLauncher:
             )
 
         state = self.ensure_initialized(device_id)
-        if req_ws < 0 or req_ws > state.workspace_bytes:
+        with state.lock:
+            avail_ws_bytes = state.workspace_bytes
+            avail_ws_ptr = state.workspace_ptr
+        if req_ws < 0 or req_ws > avail_ws_bytes:
             return self._fallback(
                 "runtime_fallbacks",
-                f"LAUNCH_WORKSPACE_EXCEEDED: required {req_ws} B > allocated {state.workspace_bytes} B",
+                f"LAUNCH_WORKSPACE_EXCEEDED: required {req_ws} B > allocated {avail_ws_bytes} B",
             )
-        ws_ptr = state.workspace_ptr if req_ws > 0 else 0
+        ws_ptr = avail_ws_ptr if req_ws > 0 else 0
 
         backend = self._get_backend()
         tma_bytes: dict[str, bytes] = {}
@@ -2807,62 +2889,78 @@ class DeviceLauncher:
             tuple((m[1], m[2], m[3]) if m is not None else None for m in out_meta),
         )
         is_rocm = backend.platform == "rocm"
-        entry = self._get_or_create_kernarg_entry(
-            state, bucket_idx, sig_key, slot.pack_plan, is_rocm
-        )
-
-        slot.pack_plan.pack_into(
-            entry.buffer,
-            input_ptrs=tuple(m[0] if m is not None else 0 for m in in_meta),
-            output_ptrs=tuple(m[0] if m is not None else 0 for m in out_meta),
-            scalars=scalar_map,
-            input_shapes=tuple(m[1] if m is not None else () for m in in_meta),
-            output_shapes=tuple(m[1] if m is not None else () for m in out_meta),
-            input_strides=tuple(m[2] if m is not None else () for m in in_meta),
-            output_strides=tuple(m[2] if m is not None else () for m in out_meta),
-            workspace_ptr=ws_ptr,
-            global_scratch_ptr=(
-                ws_ptr if req_ws > 0 and self.table.source_dsl == "triton" else 0
-            ),
-            profile_scratch_ptr=0,
-            tma_bytes=tma_bytes or None,
-        )
-
         eff_stream = (
             int(stream_ptr)
             if stream_ptr is not None
             else get_current_raw_stream(device_id, torch_module=self._torch_module)
         )
         bx, by, bz = bucket.block_dims
-        status = int(
-            backend.launch_prepacked(
-                slot.func_handle,
-                gx,
-                gy,
-                gz,
-                bx,
-                by,
-                bz,
-                bucket.dynamic_smem_bytes,
-                eff_stream,
-                entry.extra,
-                entry.cuda_config,
-                cluster_dims=bucket.cluster_dims,
-                cooperative_grid=bucket.cooperative_grid,
-                pdl_enabled=bucket.pdl_enabled,
-            )
-        )
-        if status != 0:
-            return self._fallback(
-                "runtime_fallbacks",
-                f"LAUNCH_DRIVER_ERROR: kernel {bucket.kernel_symbol!r} returned status {status}",
-                driver_status=status,
+        with state.lock:
+            entry = self._get_or_create_kernarg_entry(
+                state, bucket_idx, sig_key, slot.pack_plan, is_rocm
             )
 
-        if in_graph_capture:
-            self.stats.graph_bound_replays += 1
-        else:
-            self.stats.eager_hits += 1
+            try:
+                slot.pack_plan.pack_into(
+                    entry.buffer,
+                    input_ptrs=tuple(m[0] if m is not None else 0 for m in in_meta),
+                    output_ptrs=tuple(m[0] if m is not None else 0 for m in out_meta),
+                    scalars=scalar_map,
+                    input_shapes=tuple(m[1] if m is not None else () for m in in_meta),
+                    output_shapes=tuple(
+                        m[1] if m is not None else () for m in out_meta
+                    ),
+                    input_strides=tuple(m[2] if m is not None else () for m in in_meta),
+                    output_strides=tuple(
+                        m[2] if m is not None else () for m in out_meta
+                    ),
+                    workspace_ptr=ws_ptr,
+                    global_scratch_ptr=(
+                        ws_ptr
+                        if req_ws > 0 and self.table.source_dsl == "triton"
+                        else 0
+                    ),
+                    profile_scratch_ptr=0,
+                    tma_bytes=tma_bytes or None,
+                )
+            except (
+                struct.error,
+                IndexError,
+                KeyError,
+                OverflowError,
+                ValueError,
+            ) as exc:
+                return self._fallback("shape_mismatches", f"LAUNCH_PACK_ERROR: {exc}")
+
+            status = int(
+                backend.launch_prepacked(
+                    slot.func_handle,
+                    gx,
+                    gy,
+                    gz,
+                    bx,
+                    by,
+                    bz,
+                    bucket.dynamic_smem_bytes,
+                    eff_stream,
+                    entry.extra,
+                    entry.cuda_config,
+                    cluster_dims=bucket.cluster_dims,
+                    cooperative_grid=bucket.cooperative_grid,
+                    pdl_enabled=bucket.pdl_enabled,
+                )
+            )
+            if status != 0:
+                return self._fallback(
+                    "runtime_fallbacks",
+                    f"LAUNCH_DRIVER_ERROR: kernel {bucket.kernel_symbol!r} returned status {status}",
+                    driver_status=status,
+                )
+
+            if in_graph_capture:
+                self.stats.graph_bound_replays += 1
+            else:
+                self.stats.eager_hits += 1
         return LaunchResult(
             ok=True, fallback=False, noop=False, bucket_index=bucket_idx
         )

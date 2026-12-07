@@ -29,6 +29,7 @@ from gpustack_engine_sentinel.forge_verifier import (
     AUDIT_ARCH_AARCH64,
     AUDIT_ARCH_X86_64,
     BPF_JMP_JEQ_K,
+    BPF_JMP_JGE_K,
     BPF_JMP_JSET_K,
     BPF_LD_W_ABS,
     BPF_RET_K,
@@ -44,10 +45,13 @@ from gpustack_engine_sentinel.forge_verifier import (
     ROCM_EF_AMDGPU_MACH,
     SECCOMP_MODE_FILTER,
     SECCOMP_RET_ALLOW,
+    SECCOMP_RET_ENOSYS,
     SECCOMP_RET_EPERM,
     SYSCALL_TABLE_AARCH64,
     SYSCALL_TABLE_X86_64,
+    X32_SYSCALL_BIT,
     _build_isolated_child_env,
+    _run_candidate_child_fd,
     _terminate_subprocess_tree,
     audit_cuda_cubin_binary,
     audit_device_binary,
@@ -504,6 +508,8 @@ def _eval_bpf_program(
             pc += 1
         elif code == BPF_JMP_JEQ_K:
             pc += 1 + (jt if acc == k else jf)
+        elif code == BPF_JMP_JGE_K:
+            pc += 1 + (jt if acc >= k else jf)
         elif code == BPF_JMP_JSET_K:
             pc += 1 + (jt if (acc & k) != 0 else jf)
         elif code == BPF_RET_K:
@@ -830,11 +836,18 @@ def test_verify_forge_output_v2_rejects_kill_switch_unlisted_symlink_size_cap_an
     assert not called
 
     # 2. Unlisted file in output tree rejected BEFORE GPU load/executor.
+    def _cuda_tool_out(_p: Path, _b: str) -> str:
+        return _sample_cuobjdump_output(sm="90")
+
     in2, out2, rep2, _, _ = _build_v2_forge_dirs(
         tmp_path / "unlisted", unlisted_file=("kernels/rmsnorm_aot/rogue.bin", b"evil")
     )
     res2 = verify_forge_output(
-        input_dir=in2, output_dir=out2, report_path=rep2, executor=_forbid_exec
+        input_dir=in2,
+        output_dir=out2,
+        report_path=rep2,
+        executor=_forbid_exec,
+        tool_output_provider=_cuda_tool_out,
     )
     assert res2.overall_status == "FAILED"
     assert "unlisted" in (res2.error or "").lower()
@@ -846,7 +859,11 @@ def test_verify_forge_output_v2_rejects_kill_switch_unlisted_symlink_size_cap_an
     outside.write_text("secret", encoding="utf-8")
     os.symlink(outside, out3 / "leak_link")
     res3 = verify_forge_output(
-        input_dir=in3, output_dir=out3, report_path=rep3, executor=_forbid_exec
+        input_dir=in3,
+        output_dir=out3,
+        report_path=rep3,
+        executor=_forbid_exec,
+        tool_output_provider=_cuda_tool_out,
     )
     assert res3.overall_status == "FAILED"
     assert "symlink" in (res3.error or "").lower()
@@ -864,6 +881,7 @@ def test_verify_forge_output_v2_rejects_kill_switch_unlisted_symlink_size_cap_an
         report_path=rep4,
         executor=_forbid_exec,
         max_file_bytes=1024,
+        tool_output_provider=_cuda_tool_out,
     )
     assert res4.overall_status == "FAILED"
     assert not called
@@ -872,7 +890,11 @@ def test_verify_forge_output_v2_rejects_kill_switch_unlisted_symlink_size_cap_an
     in5, out5, rep5, _, _ = _build_v2_forge_dirs(tmp_path / "total_limit")
     monkeypatch.setenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", "256")
     res5 = verify_forge_output(
-        input_dir=in5, output_dir=out5, report_path=rep5, executor=_forbid_exec
+        input_dir=in5,
+        output_dir=out5,
+        report_path=rep5,
+        executor=_forbid_exec,
+        tool_output_provider=_cuda_tool_out,
     )
     monkeypatch.delenv("GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES", raising=False)
     assert res5.overall_status == "FAILED"
@@ -1091,7 +1113,7 @@ def test_isolated_child_env_uses_strict_allowlist_and_strips_secrets(
 def test_seccomp_bpf_filter_blocks_denied_syscalls_and_allows_thread_clone(
     machine: str, audit_arch: int, table: dict[str, int]
 ) -> None:
-    insns = build_seccomp_bpf_instructions(machine)
+    insns = build_seccomp_bpf_instructions(machine, include_exec_fork=True)
     assert len(insns) >= 10
 
     # Wrong audit arch is denied fail-closed.
@@ -1100,19 +1122,45 @@ def test_seccomp_bpf_filter_blocks_denied_syscalls_and_allows_thread_clone(
     )
     assert _eval_bpf_program(insns, nr=0, arch=wrong_arch) == SECCOMP_RET_EPERM
 
-    # Every unconditionally denied syscall returns EPERM.
-    for name in ("fork", "vfork", "setsid", "socket", "execve", "execveat", "clone3"):
+    # clone3 returns ENOSYS (NOT EPERM) so glibc >= 2.34 pthread_create falls back to clone(CLONE_THREAD).
+    assert (
+        _eval_bpf_program(insns, nr=table["clone3"], arch=audit_arch)
+        == SECCOMP_RET_ENOSYS
+    )
+
+    # x32 ABI syscalls (nr >= 0x40000000) return EPERM on x86_64.
+    if audit_arch == AUDIT_ARCH_X86_64:
+        assert (
+            _eval_bpf_program(insns, nr=X32_SYSCALL_BIT, arch=audit_arch)
+            == SECCOMP_RET_EPERM
+        )
+        assert (
+            _eval_bpf_program(insns, nr=X32_SYSCALL_BIT | 39, arch=audit_arch)
+            == SECCOMP_RET_EPERM
+        )
+
+    # Every unconditionally denied syscall (including io_uring_setup / io_uring_enter) returns EPERM.
+    for name in (
+        "fork",
+        "vfork",
+        "setsid",
+        "socket",
+        "execve",
+        "execveat",
+        "io_uring_setup",
+        "io_uring_enter",
+    ):
         if name in table:
             verdict = _eval_bpf_program(insns, nr=table[name], arch=audit_arch)
             assert verdict == SECCOMP_RET_EPERM, f"{machine}:{name} not blocked"
 
-    # Non-thread clone (CLONE_THREAD bit NOT set, e.g. SIGCHLD=17) returns EPERM!
+    # Non-thread clone (CLONE_THREAD bit NOT set, e.g. SIGCHLD=17) returns EPERM.
     assert (
         _eval_bpf_program(insns, nr=table["clone"], arch=audit_arch, args=(17,))
         == SECCOMP_RET_EPERM
     )
 
-    # Thread clone (CLONE_THREAD bit SET) is ALLOWED!
+    # Thread clone (CLONE_THREAD bit SET) is ALLOWED.
     assert (
         _eval_bpf_program(
             insns, nr=table["clone"], arch=audit_arch, args=(CLONE_THREAD | 0x00000100,)
@@ -1120,8 +1168,158 @@ def test_seccomp_bpf_filter_blocks_denied_syscalls_and_allows_thread_clone(
         == SECCOMP_RET_ALLOW
     )
 
-    # Normal syscalls (e.g. ioctl / read / write) are ALLOWED!
+    # Normal syscalls (e.g. ioctl / read / write) are ALLOWED.
     assert _eval_bpf_program(insns, nr=16, arch=audit_arch) == SECCOMP_RET_ALLOW
+
+    # Stage-1 base filter (include_exec_fork=False) blocks socket/setsid/io_uring/x32 and
+    # returns ENOSYS for clone3, while allowing fork/vfork/clone/execve/execveat for cold JIT.
+    base_insns = build_seccomp_bpf_instructions(machine, include_exec_fork=False)
+    assert (
+        _eval_bpf_program(base_insns, nr=table["clone3"], arch=audit_arch)
+        == SECCOMP_RET_ENOSYS
+    )
+    if audit_arch == AUDIT_ARCH_X86_64:
+        assert (
+            _eval_bpf_program(base_insns, nr=X32_SYSCALL_BIT, arch=audit_arch)
+            == SECCOMP_RET_EPERM
+        )
+    for name in ("setsid", "socket", "io_uring_setup", "io_uring_enter"):
+        assert (
+            _eval_bpf_program(base_insns, nr=table[name], arch=audit_arch)
+            == SECCOMP_RET_EPERM
+        )
+    for name in ("fork", "vfork", "execve", "execveat"):
+        if name in table:
+            assert (
+                _eval_bpf_program(base_insns, nr=table[name], arch=audit_arch)
+                == SECCOMP_RET_ALLOW
+            )
+    assert (
+        _eval_bpf_program(base_insns, nr=table["clone"], arch=audit_arch, args=(17,))
+        == SECCOMP_RET_ALLOW
+    )
+
+
+def test_seccomp_two_stage_order_python_source_vs_one_stage_device_aot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify python_source installs stage-1 pre-load and stage-2 post-first-warmup; device_aot installs full pre-load."""
+    import sys
+
+    import gpustack_engine_sentinel.forge_verifier as fv
+
+    def _run_child_over_pipes(artifact_format: str) -> list[tuple[Any, ...]]:
+        events: list[tuple[Any, ...]] = []
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            load=lambda _p, **_kw: [1],
+            save=lambda _obj, p: Path(p).write_text("ok", encoding="utf-8"),
+        )
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+        def _fake_install(*, include_exec_fork: bool = True, **_kwargs: Any) -> bool:
+            events.append(("seccomp", include_exec_fork))
+            return True
+
+        def _fake_cand(*_args: Any) -> int:
+            events.append(("cand_call",))
+            return 42
+
+        def _fake_load_aot(**_kwargs: Any) -> Any:
+            events.append(("load_device_aot",))
+            return _fake_cand
+
+        def _fake_load_py(_path: Path, _ep: str) -> Any:
+            events.append(("load_python",))
+            return _fake_cand
+
+        monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cpu")
+        monkeypatch.setattr(fv, "install_child_seccomp_filter", _fake_install)
+        monkeypatch.setattr(fv, "_load_device_aot_callable", _fake_load_aot)
+        monkeypatch.setattr(fv, "_load_candidate_entrypoint", _fake_load_py)
+
+        in_file = tmp_path / f"in_{artifact_format}.pt"
+        fv._save_tensor_payload(fake_torch, [1], in_file)
+        out_file = tmp_path / f"out_{artifact_format}.pt"
+
+        cmd_r, cmd_w = os.pipe()
+        ack_r, ack_w = os.pipe()
+        commands = [
+            {
+                "req_id": "init",
+                "artifact_format": artifact_format,
+                "library_path": str(tmp_path / "cand.py"),
+                "entrypoint": "run",
+                "device_binary_path": str(tmp_path / "k.cubin"),
+                "launch_table_path": str(tmp_path / "lt.json"),
+                "op_family": "rmsnorm",
+            },
+            {"op": "warmup", "req_id": "w0", "workload": 0, "input_path": str(in_file)},
+            {"op": "warmup", "req_id": "w1", "workload": 0, "input_path": str(in_file)},
+            {
+                "op": "prepare_bench",
+                "req_id": "pb",
+                "workload": 0,
+                "input_paths": [str(in_file)],
+            },
+            {
+                "op": "bench",
+                "req_id": "b0",
+                "workload": 0,
+                "iters": 1,
+                "capture_iter": 0,
+            },
+            {
+                "op": "verify_unseen",
+                "req_id": "vu",
+                "workload": 0,
+                "input_path": str(in_file),
+                "output_path": str(out_file),
+            },
+            {"op": "quit", "req_id": "q"},
+        ]
+        try:
+            payload = "".join(json.dumps(c) + "\n" for c in commands).encode("utf-8")
+            os.write(cmd_w, payload)
+            os.close(cmd_w)
+            cmd_w = -1
+
+            rc = _run_candidate_child_fd(cmd_r, ack_w)
+            cmd_r = -1
+            ack_w = -1
+            assert rc == 0
+
+            with os.fdopen(ack_r, "r", encoding="utf-8") as ack_f:
+                ack_r = -1
+                acks = [json.loads(line) for line in ack_f if line.strip()]
+            assert [a["req_id"] for a in acks] == ["init", "w0", "w1", "pb", "b0", "vu"]
+            assert all(a["ok"] is True for a in acks)
+        finally:
+            for fd in (cmd_r, cmd_w, ack_r, ack_w):
+                if fd >= 0:
+                    os.close(fd)
+        return events
+
+    aot_events = _run_child_over_pipes(ARTIFACT_FORMAT_DEVICE_AOT)
+    assert aot_events == [
+        ("seccomp", True),
+        ("load_device_aot",),
+        ("cand_call",),  # warmup 0
+        ("cand_call",),  # warmup 1
+        ("cand_call",),  # bench
+        ("cand_call",),  # verify_unseen
+    ]
+
+    py_events = _run_child_over_pipes(ARTIFACT_FORMAT_PYTHON_SOURCE)
+    assert py_events == [
+        ("seccomp", False),
+        ("load_python",),
+        ("cand_call",),  # warmup 0
+        ("seccomp", True),  # monotonic tightening right after first warmup
+        ("cand_call",),  # warmup 1
+        ("cand_call",),  # bench
+        ("cand_call",),  # verify_unseen
+    ]
 
 
 def test_install_child_seccomp_filter_invokes_no_new_privs_and_seccomp_and_handles_macos() -> (
@@ -1275,6 +1473,43 @@ class _GraphFakeTensor:
 
     def stride(self) -> tuple[int, ...]:
         return self._strides
+
+    def is_contiguous(self) -> bool:
+        expected = 1
+        for dim, st in zip(reversed(self.shape), reversed(self._strides), strict=True):
+            if dim > 1 and st != expected:
+                return False
+            expected *= max(1, dim)
+        return True
+
+    def narrow(self, dim: int, start: int, length: int) -> _GraphFakeTensor:
+        eff_dim = dim + len(self.shape) if dim < 0 else dim
+        new_shape = list(self.shape)
+        new_shape[eff_dim] = length
+        new_offset = self._offset + start * self._strides[eff_dim]
+        return _GraphFakeTensor(
+            [],
+            tuple(new_shape),
+            dtype=self.dtype,
+            strides=self._strides,
+            ptr=self._ptr + start * self._strides[eff_dim] * self.element_size(),
+            backing=self._backing,
+            offset=new_offset,
+            storage=self._storage,
+        )
+
+    def __getitem__(self, key: Any) -> _GraphFakeTensor:
+        if (
+            isinstance(key, tuple)
+            and len(key) == 2
+            and key[0] is Ellipsis
+            and isinstance(key[1], slice)
+            and key[1].start in (None, 0)
+            and key[1].step in (None, 1)
+            and key[1].stop is not None
+        ):
+            return self.narrow(-1, 0, int(key[1].stop))
+        raise TypeError(f"Unsupported slice key: {key!r}")
 
     def element_size(self) -> int:
         return 2 if self.dtype in ("bfloat16", "float16") else 4
@@ -1453,6 +1688,22 @@ def _make_fake_cuda_graph_torch() -> Any:
         pools_created.append(h)
         return h
 
+    def _cat(tensors: list[_GraphFakeTensor], dim: int = 0) -> _GraphFakeTensor:
+        assert tensors
+        first = tensors[0]
+        eff_dim = dim + len(first.shape) if dim < 0 else dim
+        assert len(first.shape) == 2 and eff_dim == 1
+        rows = first.shape[0]
+        total_cols = sum(t.shape[1] for t in tensors)
+        out_vals: list[float] = []
+        t_vals = [t._vals for t in tensors]
+        for r in range(rows):
+            for t, vals in zip(tensors, t_vals, strict=True):
+                cols = t.shape[1]
+                out_vals.extend(vals[r * cols : (r + 1) * cols])
+        return _GraphFakeTensor(out_vals, (rows, total_cols), dtype=first.dtype)
+
+    mod.cat = _cat
     mod.cuda = types.SimpleNamespace(
         is_available=lambda: True,
         synchronize=lambda: None,
@@ -1777,7 +2028,11 @@ def test_v2_manifest_edge_rejections_and_verdict_graph_gate(tmp_path: Path) -> N
     m1["checksums"]["kernels/rmsnorm_aot/ghost.bin"] = "sha256:" + ("a" * 64)
     (out1 / "dispatch-manifest.json").write_text(json.dumps(m1), encoding="utf-8")
     res1 = verify_forge_output(
-        input_dir=in1, output_dir=out1, report_path=rep1, executor=_pass_executor
+        input_dir=in1,
+        output_dir=out1,
+        report_path=rep1,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
     )
     assert res1.overall_status == "FAILED"
     assert "missing checksummed" in (res1.error or "").lower()
@@ -2098,13 +2353,21 @@ def test_config_resolvers_tree_hygiene_rocm_and_seccomp_error_branches(
     assert sum(1 for f in f_mismatch if f.code == "VERIFIER_ARCH_MISMATCH") >= 2
 
     # 4. v2 tree hygiene: hardlink, escape path in checksums, mismatched deviceArtifact fields.
+    def _cuda_tool_out(_p: Path, _b: str) -> str:
+        return _sample_cuobjdump_output(sm="90")
+
     in_hl, out_hl, rep_hl, _, _ = _build_v2_forge_dirs(tmp_path / "tree_hl")
     extra_hl = out_hl / "solutions" / "rmsnorm_aot.json"
     os.link(extra_hl, tmp_path / "hl_alias.json")
     res_hl = verify_forge_output(
-        input_dir=in_hl, output_dir=out_hl, report_path=rep_hl, executor=_pass_executor
+        input_dir=in_hl,
+        output_dir=out_hl,
+        report_path=rep_hl,
+        executor=_pass_executor,
+        tool_output_provider=_cuda_tool_out,
     )
     assert res_hl.overall_status == "FAILED"
+    assert "hard-linked" in (res_hl.entries[0].get("reason") or "").lower()
 
     in_esc, out_esc, rep_esc, _, _ = _build_v2_forge_dirs(tmp_path / "tree_esc")
     m_esc = json.loads((out_esc / "dispatch-manifest.json").read_text("utf-8"))
@@ -2115,8 +2378,10 @@ def test_config_resolvers_tree_hygiene_rocm_and_seccomp_error_branches(
         output_dir=out_esc,
         report_path=rep_esc,
         executor=_pass_executor,
+        tool_output_provider=_cuda_tool_out,
     )
     assert res_esc.overall_status == "FAILED"
+    assert "output tree" in (res_esc.error or "").lower()
 
     # Mismatched deviceArtifact metadata (sourceDsl / minDriverVersion / toolkitVersion / wrong ext).
     for field_name, bad_val in (
@@ -2176,3 +2441,348 @@ def test_cuda_elf_v1_and_v2_eflags_decode_parity() -> None:
             binary_bytes=cubin_v2, expected_arch="sm_80", invoke_tool=False
         )
     )
+
+
+def test_verify_forge_output_device_aot_fails_closed_when_elf_tool_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing cuobjdump/llvm-readobj must fail closed on device_aot verification without tool_output_provider."""
+    import gpustack_engine_sentinel.forge_verifier as fv
+
+    monkeypatch.setattr(
+        fv,
+        "_invoke_device_elf_tool",
+        lambda candidates, _args: (
+            None,
+            f"None of {', '.join(candidates)} available",
+            False,
+        ),
+    )
+
+    called: list[bool] = []
+
+    def _forbid_exec(*_args: Any) -> dict[str, Any]:
+        called.append(True)
+        return _pass_executor()
+
+    # CUDA .cubin with missing cuobjdump fails closed.
+    in_cu, out_cu, rep_cu, _, _ = _build_v2_forge_dirs(
+        tmp_path / "missing_cuobjdump", manufacturer="nvidia", arch="sm_90a"
+    )
+    res_cu = verify_forge_output(
+        input_dir=in_cu,
+        output_dir=out_cu,
+        report_path=rep_cu,
+        executor=_forbid_exec,
+    )
+    assert res_cu.overall_status == "FAILED"
+    assert res_cu.failed_count == 1
+    assert "VERIFIER_ELF_TOOL_FAILED" in (res_cu.entries[0].get("reason") or "")
+    assert not called
+
+    # ROCm .hsaco with missing llvm-readobj fails closed.
+    in_rocm, out_rocm, rep_rocm, _, _ = _build_v2_forge_dirs(
+        tmp_path / "missing_readobj",
+        manufacturer="amd",
+        arch="gfx942",
+        source_dsl="hip_cpp",
+        dtype="bf16",
+    )
+    res_rocm = verify_forge_output(
+        input_dir=in_rocm,
+        output_dir=out_rocm,
+        report_path=rep_rocm,
+        executor=_forbid_exec,
+    )
+    assert res_rocm.overall_status == "FAILED"
+    assert res_rocm.failed_count == 1
+    assert "VERIFIER_ELF_TOOL_FAILED" in (res_rocm.entries[0].get("reason") or "")
+    assert not called
+
+
+def test_make_non_contiguous_view_builds_strided_view_and_fails_closed() -> None:
+    from gpustack_engine_sentinel.forge_verifier import _make_non_contiguous_view
+
+    torch_mod = _make_fake_cuda_graph_torch()
+    src = _GraphFakeTensor([float(i) for i in range(32)], (2, 16))
+    assert src.is_contiguous() is True
+
+    view = _make_non_contiguous_view(torch_mod, src)
+    assert view.shape == (2, 16)
+    assert view.is_contiguous() is False
+    assert view.stride() == (32, 1)
+    assert view._vals == src._vals
+
+    # 2D+ tensor with a torch module unable to produce a non-contiguous view fails closed.
+    broken_torch = types.SimpleNamespace()
+    with pytest.raises(RuntimeError, match="non-contiguous"):
+        _make_non_contiguous_view(broken_torch, src)
+
+    # 1D tensor without stack support is skipped cleanly rather than failing.
+    vec = _GraphFakeTensor([1.0, 2.0, 3.0, 4.0], (4,))
+    assert _make_non_contiguous_view(broken_torch, vec) is vec
+
+
+def test_verify_output_tree_usage_summary_exemption(tmp_path: Path) -> None:
+    """_verify_output_tree exempts unlisted usage-summary.json but verifies it when listed."""
+    from gpustack_engine_sentinel.forge_verifier import _verify_output_tree
+
+    usage_body = b'{"totalTokens": 1234, "completeness": "complete"}'
+    usage_sha = "sha256:" + hashlib.sha256(usage_body).hexdigest()
+    kernel_body = b"def run(x):\n    return x\n"
+    kernel_sha = "sha256:" + hashlib.sha256(kernel_body).hexdigest()
+
+    def _make_tree(name: str, extra_files: dict[str, bytes] | None = None) -> Path:
+        root = tmp_path / name
+        (root / "kernels").mkdir(parents=True)
+        (root / "kernels" / "k.py").write_bytes(kernel_body)
+        (root / "dispatch-manifest.json").write_text("{}", encoding="utf-8")
+        if extra_files:
+            for rel, raw in extra_files.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(raw)
+        return root
+
+    # 1. Unlisted usage-summary.json is accepted under v2 checksum enforcement.
+    root_unlisted = _make_tree("unlisted", {"usage-summary.json": usage_body})
+    total = _verify_output_tree(
+        root_unlisted,
+        {"checksums": {"kernels/k.py": kernel_sha}},
+        is_v2=True,
+    )
+    assert total >= len(kernel_body) + len(usage_body)
+
+    # 2. Listed valid usage-summary.json is accepted and checksum-verified.
+    root_listed_ok = _make_tree("listed_ok", {"usage-summary.json": usage_body})
+    _verify_output_tree(
+        root_listed_ok,
+        {"checksums": {"kernels/k.py": kernel_sha, "usage-summary.json": usage_sha}},
+        is_v2=True,
+    )
+
+    # 3. Listed tampered usage-summary.json is rejected on SHA-256 mismatch.
+    root_tampered = _make_tree("listed_tampered", {"usage-summary.json": usage_body})
+    with pytest.raises(ValueError, match="Checksum mismatch"):
+        _verify_output_tree(
+            root_tampered,
+            {
+                "checksums": {
+                    "kernels/k.py": kernel_sha,
+                    "usage-summary.json": "sha256:" + ("0" * 64),
+                }
+            },
+            is_v2=True,
+        )
+
+    # 4. Any other unlisted file is still rejected fail-closed.
+    root_other = _make_tree("other_unlisted", {"extra.json": b"{}"})
+    with pytest.raises(ValueError, match="Unlisted file"):
+        _verify_output_tree(
+            root_other,
+            {"checksums": {"kernels/k.py": kernel_sha}},
+            is_v2=True,
+        )
+
+
+def test_zero_token_live_child_and_parent_graph_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero-token validation is enforced identically in helper, child graph gate, and parent."""
+    import sys
+
+    import gpustack_engine_sentinel.forge_verifier as fv
+    from gpustack_engine_sentinel.forge_verifier import (
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        VerificationThresholds,
+        _evaluate_entry_with_isolated_candidate,
+        _execute_child_graph_gate,
+        _load_tensor_payload,
+        _save_tensor_payload,
+        _validate_zero_token_output,
+    )
+
+    # 1. Shared helper semantics across single tensor, containers, and invalid values.
+    empty_t = _GraphFakeTensor([], (0, 16))
+    non_empty_t = _GraphFakeTensor([1.0, 2.0], (1, 2))
+    assert _validate_zero_token_output(empty_t)[0] is True
+    assert _validate_zero_token_output((empty_t, [empty_t]))[0] is True
+    assert _validate_zero_token_output({"y": empty_t})[0] is True
+    assert _validate_zero_token_output(None)[0] is False
+    assert _validate_zero_token_output(())[0] is False
+    assert _validate_zero_token_output(42)[0] is False
+    assert _validate_zero_token_output(non_empty_t)[0] is False
+    assert _validate_zero_token_output((empty_t, non_empty_t))[0] is False
+
+    # 2. _execute_child_graph_gate rejects non-empty zero-token output and persists valid empty output.
+    torch_mod = _make_fake_cuda_graph_torch()
+    io = tmp_path / "child_gate_io"
+    io.mkdir()
+    i0, i1 = io / "i0.bin", io / "i1.bin"
+    r0_0, r0_1 = io / "r0_0.bin", io / "r0_1.bin"
+    r1_0, r1_1 = io / "r1_0.bin", io / "r1_1.bin"
+    o0_0, o0_1 = io / "o0_0.bin", io / "o0_1.bin"
+    o1_0, o1_1 = io / "o1_0.bin", io / "o1_1.bin"
+    z_in_p, z_out_p = io / "z_in.bin", io / "z_out.bin"
+    nc_in_p, nc_out_p = io / "nc_in.bin", io / "nc_out.bin"
+
+    for p, val in (
+        (i0, 1.0),
+        (i1, 2.0),
+        (r0_0, 1.5),
+        (r0_1, 3.5),
+        (r1_0, 2.5),
+        (r1_1, 4.5),
+        (nc_in_p, 1.25),
+    ):
+        _save_tensor_payload(torch_mod, [_GraphFakeTensor([val] * 8, (2, 4))], p)
+    _save_tensor_payload(torch_mod, [_GraphFakeTensor([], (0, 4))], z_in_p)
+
+    gate_cmd = {
+        "bucket_init_paths": [[str(i0), str(i1)]],
+        "bucket_round_paths": [[[str(r0_0), str(r0_1)], [str(r1_0), str(r1_1)]]],
+        "output_paths": [[[str(o0_0), str(o0_1)], [str(o1_0), str(o1_1)]]],
+        "zero_token_path": str(z_in_p),
+        "zero_token_out_path": str(z_out_p),
+        "non_contiguous_in_path": str(nc_in_p),
+        "non_contiguous_out_path": str(nc_out_p),
+    }
+
+    def _bad_zero_cand(x: _GraphFakeTensor) -> _GraphFakeTensor:
+        return _GraphFakeTensor([9.0, 9.0, 9.0, 9.0], (1, 4))
+
+    with pytest.raises(RuntimeError, match="num_tokens == 0"):
+        _execute_child_graph_gate(
+            torch_mod,
+            _bad_zero_cand,
+            gate_cmd,
+            device="cuda",
+            cuda_sync=torch_mod.cuda.synchronize,
+        )
+    assert not z_out_p.exists()
+
+    def _good_zero_cand(x: _GraphFakeTensor) -> _GraphFakeTensor:
+        out = _GraphFakeTensor(list(x._vals), x.shape, dtype=x.dtype)
+        if torch_mod._active_graph:
+
+            def _rep() -> None:
+                out._backing[:] = list(x._vals)
+
+            torch_mod._active_graph[-1].recorded_ops.append(_rep)
+            _rep()
+        return out
+
+    _execute_child_graph_gate(
+        torch_mod,
+        _good_zero_cand,
+        gate_cmd,
+        device="cuda",
+        cuda_sync=torch_mod.cuda.synchronize,
+    )
+    assert z_out_p.is_file()
+    saved_z = _load_tensor_payload(torch_mod, z_out_p, expected_dir=io, device="cpu")
+    assert _validate_zero_token_output(saved_z) == (True, "ok")
+
+    # 3. Parent-side _evaluate_entry_with_isolated_candidate verifies zero_token_out_path.
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cuda")
+    monkeypatch.setattr(
+        fv, "_resolve_trusted_reference_callable", lambda *_a: lambda x: x
+    )
+
+    def _fake_gen(
+        _t: Any,
+        _defn: Any,
+        wls: list[dict[str, Any]],
+        _dev: str,
+        **_kw: Any,
+    ) -> list[list[Any]]:
+        out_batches: list[list[Any]] = []
+        for wl in wls:
+            nt = int((wl.get("axes") or {}).get("num_tokens", 2))
+            if nt == 0:
+                out_batches.append([_GraphFakeTensor([], (0, 4))])
+            else:
+                out_batches.append([_GraphFakeTensor([1.0] * (nt * 4), (nt, 4))])
+        return out_batches
+
+    monkeypatch.setattr(fv, "_generate_synthetic_inputs", _fake_gen)
+
+    for label, z_payload, want_ok in (
+        ("empty_passes", _GraphFakeTensor([], (0, 4)), True),
+        ("non_empty_fails", _GraphFakeTensor([1.0, 2.0, 3.0, 4.0], (1, 4)), False),
+    ):
+
+        def _make_fake_subprocess(payload: Any) -> Any:
+            def _fake_subprocess(
+                *,
+                num_workloads: int,
+                prepare_bench_attempt: Any,
+                prepare_post_bench_verify: Any,
+                graph_gate_spec: dict[str, Any] | None = None,
+                **_kw: Any,
+            ) -> tuple[list[list[float]], list[list[float]]]:
+                assert graph_gate_spec is not None
+                assert graph_gate_spec.get("zero_token_path")
+                assert graph_gate_spec.get("zero_token_out_path")
+
+                for wl_idx in range(num_workloads):
+                    b_paths, b_out, _ = prepare_bench_attempt(wl_idx, 0, 0)
+                    b_in = _load_tensor_payload(torch_mod, b_paths[0], device="cpu")
+                    _save_tensor_payload(torch_mod, b_in[0], b_out)
+                    u_in_p, u_out_p = prepare_post_bench_verify(wl_idx)
+                    u_in = _load_tensor_payload(torch_mod, u_in_p, device="cpu")
+                    _save_tensor_payload(torch_mod, u_in[0], u_out_p)
+
+                nc_in = _load_tensor_payload(
+                    torch_mod,
+                    Path(graph_gate_spec["non_contiguous_in_path"]),
+                    device="cpu",
+                )
+                _save_tensor_payload(
+                    torch_mod,
+                    nc_in[0],
+                    Path(graph_gate_spec["non_contiguous_out_path"]),
+                )
+                for bk_rounds, bk_outs in zip(
+                    graph_gate_spec["bucket_round_paths"],
+                    graph_gate_spec["output_paths"],
+                    strict=True,
+                ):
+                    for buf_rounds, buf_outs in zip(bk_rounds, bk_outs, strict=True):
+                        for rp, op in zip(buf_rounds, buf_outs, strict=True):
+                            r_in = _load_tensor_payload(
+                                torch_mod, Path(rp), device="cpu"
+                            )
+                            _save_tensor_payload(torch_mod, r_in[0], Path(op))
+
+                _save_tensor_payload(
+                    torch_mod, payload, Path(graph_gate_spec["zero_token_out_path"])
+                )
+                return ([[1.0]] * num_workloads, [[0.5]] * num_workloads)
+
+            return _fake_subprocess
+
+        monkeypatch.setattr(
+            fv, "_run_isolated_candidate_subprocess", _make_fake_subprocess(z_payload)
+        )
+        res = _evaluate_entry_with_isolated_candidate(
+            lib_path=tmp_path / "dummy.py",
+            entrypoint="run",
+            op_family="rmsnorm",
+            definition={
+                "axes": {"num_tokens": {"type": "var"}},
+                "outputs": {"y": {"dtype": "float32"}},
+            },
+            workloads=[{"axes": {"num_tokens": 2}}],
+            thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+            warmup_iters=1,
+            bench_iters=1,
+            artifact_format=ARTIFACT_FORMAT_DEVICE_AOT,
+        )
+        gg = res["graph_gate"]
+        assert gg["zero_token_ok"] is want_ok, label
+        assert gg["passed"] is want_ok, label
+        assert res["correctness"]["allclose_passed"] is want_ok, label
+        if not want_ok:
+            assert "num_tokens == 0" in gg["reason"]

@@ -43,6 +43,7 @@ from gpustack_engine_sentinel.device_launcher import (
     LaunchTable,
     LaunchTableError,
     get_max_kernel_workspace_bytes,
+    is_strictly_contiguous,
 )
 from gpustack_engine_sentinel.kernel_loader import (
     DeviceAotKernelOverride,
@@ -64,7 +65,6 @@ from gpustack_engine_sentinel.protocol import (
     DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     DISPATCH_MANIFEST_SCHEMA_VERSION,
     DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
-    ENV_KERNEL_MAX_WORKSPACE_BYTES,
 )
 from gpustack_engine_sentinel.verifier_families import (
     FP8_DTYPE_NAMES,
@@ -250,12 +250,15 @@ AUDIT_ARCH_AARCH64 = 0xC00000B7
 
 BPF_LD_W_ABS = 0x20
 BPF_JMP_JEQ_K = 0x15
+BPF_JMP_JGE_K = 0x35
 BPF_JMP_JSET_K = 0x45
 BPF_RET_K = 0x06
 
 SECCOMP_RET_ALLOW = 0x7FFF0000
 SECCOMP_RET_ERRNO = 0x00050000
 SECCOMP_RET_EPERM = SECCOMP_RET_ERRNO | int(errno.EPERM)
+SECCOMP_RET_ENOSYS = SECCOMP_RET_ERRNO | int(errno.ENOSYS)
+X32_SYSCALL_BIT = 0x40000000
 CLONE_THREAD = 0x00010000
 
 _SECCOMP_DATA_NR_OFFSET = 0
@@ -270,6 +273,8 @@ SYSCALL_TABLE_X86_64: dict[str, int] = {
     "execve": 59,
     "setsid": 112,
     "execveat": 322,
+    "io_uring_setup": 425,
+    "io_uring_enter": 426,
     "clone3": 435,
 }
 
@@ -279,6 +284,8 @@ SYSCALL_TABLE_AARCH64: dict[str, int] = {
     "clone": 220,
     "execve": 221,
     "execveat": 281,
+    "io_uring_setup": 425,
+    "io_uring_enter": 426,
     "clone3": 435,
 }
 
@@ -446,19 +453,6 @@ def _resolve_max_workspace_bytes(override: int | None = None) -> int:
                 f"max_workspace_bytes must be a non-negative integer, got {override!r}"
             )
         return override
-    raw = os.environ.get(ENV_KERNEL_MAX_WORKSPACE_BYTES, "").strip()
-    if raw:
-        try:
-            parsed = int(raw)
-        except ValueError as exc:
-            raise ValueError(
-                f"{ENV_KERNEL_MAX_WORKSPACE_BYTES} must be a non-negative integer, got {raw!r}"
-            ) from exc
-        if parsed < 0:
-            raise ValueError(
-                f"{ENV_KERNEL_MAX_WORKSPACE_BYTES} must not be negative, got {parsed}"
-            )
-        return parsed
     return get_max_kernel_workspace_bytes()
 
 
@@ -653,6 +647,8 @@ def _verify_output_tree(
             if enforce_checksums:
                 expected = checksums.get(rel)
                 if expected is None:
+                    if rel == "usage-summary.json":
+                        continue
                     raise ValueError(
                         f"Unlisted file in forge output not present in checksums: {rel!r}"
                     )
@@ -2442,11 +2438,7 @@ def _build_isolated_child_env(cache_root: Path | None = None) -> dict[str, str]:
 
 def _build_trusted_driver_env(cache_root: Path | None = None) -> dict[str, str]:
     """Build sanitized environment for trusted driver subprocess (never runs candidate code)."""
-    env = _build_isolated_child_env(cache_root=cache_root)
-    for key, val in os.environ.items():
-        if key.startswith("_FAKE_TORCH_"):
-            env[key] = val
-    return env
+    return _build_isolated_child_env(cache_root=cache_root)
 
 
 class _SockFilter(ctypes.Structure):
@@ -2478,47 +2470,72 @@ def _resolve_seccomp_arch(
 
 def build_seccomp_bpf_instructions(
     machine: str | None = None,
+    include_exec_fork: bool = True,
 ) -> list[tuple[int, int, int, int]]:
-    """Build a Linux seccomp-BPF filter returning EPERM on process/network escape syscalls.
+    """Build a Linux seccomp-BPF filter for candidate worker confinement.
 
-    Denies ``fork``, ``vfork``, non-thread ``clone`` (without ``CLONE_THREAD``), ``clone3``,
-    ``setsid``, ``socket``, ``execve``, and ``execveat`` while permitting thread ``clone``
-    with ``CLONE_THREAD`` set.
+    Always denies x32 ABI syscalls on ``x86_64`` (``nr >= 0x40000000``), ``setsid``,
+    ``socket``, ``io_uring_setup``, and ``io_uring_enter`` with ``EPERM``, and returns
+    ``ENOSYS`` for ``clone3`` so glibc >= 2.34 ``pthread_create`` falls back cleanly to
+    ``clone(CLONE_THREAD)``. When ``include_exec_fork`` is True, additionally denies
+    ``fork``, ``vfork``, ``execve``, ``execveat``, and non-thread ``clone`` (without
+    ``CLONE_THREAD``) with ``EPERM``.
     """
     audit_arch, table = _resolve_seccomp_arch(machine)
-    unconditional_deny: list[int] = [
-        table[name]
-        for name in (
+    deny_names: tuple[str, ...] = (
+        "setsid",
+        "socket",
+        "io_uring_setup",
+        "io_uring_enter",
+    )
+    if include_exec_fork:
+        deny_names = (
             "fork",
             "vfork",
-            "setsid",
-            "socket",
             "execve",
             "execveat",
-            "clone3",
+            *deny_names,
         )
-        if name in table
+    unconditional_eperm: list[int] = [
+        table[name] for name in deny_names if name in table
     ]
+    check_x32 = audit_arch == AUDIT_ARCH_X86_64
+    clone3_nr = table["clone3"]
     clone_nr = table["clone"]
-    n_deny = len(unconditional_deny)
-    deny_idx = 3 + n_deny + 4
+
+    n_x32 = 1 if check_x32 else 0
+    n_clone3 = 1
+    n_eperm = len(unconditional_eperm)
+    n_clone = 3 if include_exec_fork else 0
+    allow_idx = 3 + n_x32 + n_clone3 + n_eperm + n_clone
+    deny_eperm_idx = allow_idx + 1
+    deny_enosys_idx = allow_idx + 2
 
     insns: list[tuple[int, int, int, int]] = [
         (BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_ARCH_OFFSET),
-        (BPF_JMP_JEQ_K, 0, deny_idx - 2, audit_arch),
+        (BPF_JMP_JEQ_K, 0, deny_eperm_idx - 2, audit_arch),
         (BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_NR_OFFSET),
     ]
-    for sc in unconditional_deny:
+    if check_x32:
         pc = len(insns)
-        insns.append((BPF_JMP_JEQ_K, deny_idx - (pc + 1), 0, sc))
+        insns.append((BPF_JMP_JGE_K, deny_eperm_idx - (pc + 1), 0, X32_SYSCALL_BIT))
 
-    # Inspect clone(flags, ...): permit only when CLONE_THREAD is set.
-    insns.append((BPF_JMP_JEQ_K, 0, 2, clone_nr))
-    insns.append((BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_ARGS0_LO_OFFSET))
-    insns.append((BPF_JMP_JSET_K, 0, 1, CLONE_THREAD))
+    pc = len(insns)
+    insns.append((BPF_JMP_JEQ_K, deny_enosys_idx - (pc + 1), 0, clone3_nr))
+
+    for sc in unconditional_eperm:
+        pc = len(insns)
+        insns.append((BPF_JMP_JEQ_K, deny_eperm_idx - (pc + 1), 0, sc))
+
+    if include_exec_fork:
+        # Inspect clone(flags, ...): permit only when CLONE_THREAD is set.
+        insns.append((BPF_JMP_JEQ_K, 0, 2, clone_nr))
+        insns.append((BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_ARGS0_LO_OFFSET))
+        insns.append((BPF_JMP_JSET_K, 0, 1, CLONE_THREAD))
 
     insns.append((BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW))
     insns.append((BPF_RET_K, 0, 0, SECCOMP_RET_EPERM))
+    insns.append((BPF_RET_K, 0, 0, SECCOMP_RET_ENOSYS))
     return insns
 
 
@@ -2527,6 +2544,7 @@ def install_child_seccomp_filter(
     platform_name: str | None = None,
     machine: str | None = None,
     prctl_fn: Callable[[int, int, int, int, int], int] | None = None,
+    include_exec_fork: bool = True,
 ) -> bool:
     """Apply ``PR_SET_NO_NEW_PRIVS`` + seccomp-BPF filter on Linux child processes.
 
@@ -2536,7 +2554,7 @@ def install_child_seccomp_filter(
     if not eff_platform.startswith("linux"):
         return False
 
-    insns = build_seccomp_bpf_instructions(machine)
+    insns = build_seccomp_bpf_instructions(machine, include_exec_fork=include_exec_fork)
     filter_arr = (_SockFilter * len(insns))(*(_SockFilter(*inst) for inst in insns))
     prog = _SockFprog(len=len(insns), filter=filter_arr)
 
@@ -2749,20 +2767,62 @@ def _make_call_timer(
     return _time_cpu
 
 
+def _is_non_contiguous_tensor(tensor: Any, expected_shape: tuple[int, ...]) -> bool:
+    is_contig_fn = getattr(tensor, "is_contiguous", None)
+    if callable(is_contig_fn) and not bool(is_contig_fn()):
+        return True
+    stride_fn = getattr(tensor, "stride", None)
+    if callable(stride_fn):
+        try:
+            strides = tuple(int(s) for s in stride_fn())
+        except Exception:
+            return False
+        return not is_strictly_contiguous(expected_shape, strides)
+    return False
+
+
 def _make_non_contiguous_view(torch_mod: Any, tensor: Any) -> Any:
-    """Create a genuine non-contiguous strided view preserving values (e.g., qkv.split layout)."""
+    """Create a genuine non-contiguous strided view preserving values (e.g., qkv.split layout).
+
+    Fails closed by raising ``RuntimeError`` if a genuine non-contiguous view cannot be
+    constructed for a >= 2D tensor.
+    """
     shape = getattr(tensor, "shape", None)
-    if shape is None or len(shape) < 2 or any(int(d) <= 0 for d in shape):
+    if shape is None:
         return tensor
     dims = tuple(int(d) for d in shape)
-    last_dim = dims[-1]
-    if _is_real_torch_module(torch_mod) and callable(getattr(torch_mod, "cat", None)):
-        padded = torch_mod.cat([tensor, tensor], dim=-1)
-        return padded[..., :last_dim]
-    narrow_fn = getattr(tensor, "narrow", None)
-    if callable(narrow_fn):
+    if not dims or any(d <= 0 for d in dims):
         return tensor
-    return tensor
+    if len(dims) == 1:
+        if dims[0] >= 2:
+            stack_fn = getattr(torch_mod, "stack", None)
+            if callable(stack_fn):
+                try:
+                    stacked = stack_fn([tensor, tensor], dim=-1)
+                    view = stacked[:, 0]
+                    if _is_non_contiguous_tensor(view, dims):
+                        return view
+                except Exception:
+                    pass
+        return tensor
+
+    last_dim = dims[-1]
+    cat_fn = getattr(torch_mod, "cat", None)
+    if callable(cat_fn):
+        padded = cat_fn([tensor, tensor], dim=-1)
+        view: Any = None
+        try:
+            view = padded[..., :last_dim]
+        except Exception:
+            narrow_fn = getattr(padded, "narrow", None)
+            if callable(narrow_fn):
+                view = narrow_fn(-1, 0, last_dim)
+        if view is not None and _is_non_contiguous_tensor(view, dims):
+            return view
+
+    raise RuntimeError(
+        f"Failed to construct a genuine non-contiguous strided view for tensor with shape {dims}"
+    )
 
 
 def _verify_distinct_buffer_ptrs(buffer_sets: Sequence[Sequence[Any]]) -> None:
@@ -2795,6 +2855,42 @@ def _snapshot_buffer_ptrs(buf: Sequence[Any]) -> list[int]:
         if callable(dp_fn):
             out.append(int(dp_fn()))
     return out
+
+
+def _validate_zero_token_output(z_out: Any) -> tuple[bool, str]:
+    """Validate that a ``num_tokens == 0`` output contains >= 1 tensor and every tensor is empty."""
+    if z_out is None:
+        return False, "num_tokens == 0 check failed: candidate returned None"
+
+    tensors: list[Any] = []
+
+    def _collect(obj: Any) -> None:
+        if isinstance(obj, (tuple, list)):
+            for item in obj:
+                _collect(item)
+            return
+        if isinstance(obj, dict):
+            for val in obj.values():
+                _collect(val)
+            return
+        numel_fn = getattr(obj, "numel", None)
+        if callable(numel_fn):
+            tensors.append(obj)
+
+    _collect(z_out)
+    if not tensors:
+        return (
+            False,
+            f"num_tokens == 0 check failed: expected at least one tensor, got {type(z_out).__name__}",
+        )
+    for t in tensors:
+        n = int(t.numel())
+        if n != 0:
+            return (
+                False,
+                f"num_tokens == 0 check failed: expected 0 elements, got {n}",
+            )
+    return True, "ok"
 
 
 def verify_multi_buffer_cuda_graph_parity(
@@ -2894,22 +2990,11 @@ def verify_multi_buffer_cuda_graph_parity(
             z_out = cand_fn(*zero_token_inputs)
             if callable(cuda_sync):
                 cuda_sync()
-            if z_out is None:
+            z_ok, z_reason = _validate_zero_token_output(z_out)
+            if not z_ok:
                 return {
                     "passed": False,
-                    "reason": "num_tokens == 0 check failed: candidate returned None",
-                    "buckets": num_buckets,
-                    "buffers_per_bucket": min_bufs,
-                    "rounds": num_rounds,
-                    "zero_token_ok": False,
-                    "non_contiguous_ok": False,
-                }
-            first_z = z_out[0] if isinstance(z_out, (tuple, list)) else z_out
-            numel_fn = getattr(first_z, "numel", None)
-            if callable(numel_fn) and int(numel_fn()) != 0:
-                return {
-                    "passed": False,
-                    "reason": f"num_tokens == 0 check failed: expected 0 elements, got {numel_fn()}",
+                    "reason": z_reason,
                     "buckets": num_buckets,
                     "buffers_per_bucket": min_bufs,
                     "rounds": num_rounds,
@@ -3614,6 +3699,7 @@ def _evaluate_entry_with_isolated_candidate(
 
         graph_gate_spec: dict[str, Any] | None = None
         graph_replay_checks: list[tuple[Path, list[Any], str]] = []
+        graph_zero_token_out_path: Path | None = None
         graph_non_contig_check: tuple[Path, list[Any]] | None = None
         if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
             if device == "cuda" and not has_cuda_graph:
@@ -3703,6 +3789,7 @@ def _evaluate_entry_with_isolated_candidate(
                         zp = io_dir / "graph_zero_tokens_in.bin"
                         _save_tensor_payload(torch, z_in, zp)
                         zero_in_path_str = str(zp)
+                        graph_zero_token_out_path = io_dir / "graph_zero_tokens_out.bin"
 
                 nc_in = _generate_synthetic_inputs(
                     torch,
@@ -3722,6 +3809,11 @@ def _evaluate_entry_with_isolated_candidate(
                     "bucket_round_paths": bucket_round_paths,
                     "output_paths": bucket_out_paths,
                     "zero_token_path": zero_in_path_str,
+                    "zero_token_out_path": (
+                        str(graph_zero_token_out_path)
+                        if graph_zero_token_out_path is not None
+                        else None
+                    ),
                     "non_contiguous_in_path": str(nc_in_path),
                     "non_contiguous_out_path": str(nc_out_path),
                 }
@@ -3794,6 +3886,23 @@ def _evaluate_entry_with_isolated_candidate(
         if graph_gate_spec is not None:
             graph_ok = True
             graph_reason = "ok"
+            zero_token_ok = True
+            if graph_zero_token_out_path is not None:
+                try:
+                    z_cand_out = _load_tensor_payload(
+                        torch,
+                        graph_zero_token_out_path,
+                        expected_dir=io_dir,
+                        device="cpu",
+                    )
+                    zero_token_ok, z_reason = _validate_zero_token_output(z_cand_out)
+                except Exception as exc:
+                    zero_token_ok = False
+                    z_reason = f"num_tokens == 0 check failed: {exc}"
+                if not zero_token_ok:
+                    graph_ok = False
+                    graph_reason = z_reason
+
             nc_ok = True
             if graph_non_contig_check is not None:
                 nc_out_path, nc_in_tensors = graph_non_contig_check
@@ -3814,7 +3923,7 @@ def _evaluate_entry_with_isolated_candidate(
                 )
                 max_abs = max(max_abs, nc_abs)
                 max_rel = max(max_rel, nc_rel)
-                if not nc_ok:
+                if not nc_ok and graph_ok:
                     graph_ok = False
                     graph_reason = f"Non-contiguous strided view parity failed (max_abs={nc_abs}, max_rel={nc_rel})"
 
@@ -3850,7 +3959,7 @@ def _evaluate_entry_with_isolated_candidate(
                 "buckets": len(graph_gate_spec["bucket_init_paths"]),
                 "buffers_per_bucket": MIN_MULTI_BUFFER_SETS,
                 "rounds": MIN_GRAPH_REPLAY_ROUNDS,
-                "zero_token_ok": True,
+                "zero_token_ok": zero_token_ok,
                 "non_contiguous_ok": nc_ok,
             }
 
@@ -4387,6 +4496,7 @@ def _validate_device_aot_entry(
         launch_table=launch_table,
         tool_output=injected_tool_out,
         invoke_tool=(injected_tool_out is None),
+        require_tool=True,
         max_binary_bytes=max_file_bytes,
     )
     errors = [f for f in audit_findings if f.severity == "error"]
@@ -4955,6 +5065,7 @@ def _execute_child_graph_gate(
         raise RuntimeError("torch.cuda.CUDAGraph unavailable in candidate child")
 
     zero_path = cmd.get("zero_token_path")
+    zero_out_path = cmd.get("zero_token_out_path")
     if isinstance(zero_path, str) and zero_path:
         z_args = _clone_tensors(
             torch_mod, _load_tensor_payload(torch_mod, Path(zero_path), device=device)
@@ -4962,8 +5073,11 @@ def _execute_child_graph_gate(
         z_out = cand_fn(*z_args)
         if callable(cuda_sync):
             cuda_sync()
-        if z_out is None:
-            raise RuntimeError("num_tokens == 0 returned None")
+        z_ok, z_reason = _validate_zero_token_output(z_out)
+        if not z_ok:
+            raise RuntimeError(z_reason)
+        if isinstance(zero_out_path, str) and zero_out_path:
+            _save_tensor_payload(torch_mod, _detach_to_cpu(z_out), Path(zero_out_path))
 
     nc_in_path = cmd.get("non_contiguous_in_path")
     nc_out_path = cmd.get("non_contiguous_out_path")
@@ -4974,10 +5088,23 @@ def _execute_child_graph_gate(
         and nc_out_path
     ):
         nc_loaded = _load_tensor_payload(torch_mod, Path(nc_in_path), device=device)
-        nc_args = [
-            _make_non_contiguous_view(torch_mod, t) if idx == 0 else t
-            for idx, t in enumerate(_clone_tensors(torch_mod, nc_loaded))
-        ]
+        nc_cloned = _clone_tensors(torch_mod, nc_loaded)
+        target_nc_idx: int | None = None
+        for idx, t in enumerate(nc_cloned):
+            sh = getattr(t, "shape", None)
+            if sh is not None and len(sh) >= 2 and all(int(d) > 0 for d in sh):
+                target_nc_idx = idx
+                break
+        if target_nc_idx is not None:
+            nc_args = [
+                _make_non_contiguous_view(torch_mod, t) if idx == target_nc_idx else t
+                for idx, t in enumerate(nc_cloned)
+            ]
+        else:
+            nc_args = [
+                _make_non_contiguous_view(torch_mod, t) if idx == 0 else t
+                for idx, t in enumerate(nc_cloned)
+            ]
         nc_out = cand_fn(*nc_args)
         if callable(cuda_sync):
             cuda_sync()
@@ -5079,7 +5206,7 @@ def _prepare_child_rpc_session(
 ) -> tuple[
     dict[str, Any],
     Any,
-    Callable[[Callable[..., Any]], None],
+    Callable[..., None],
     Callable[[], None],
 ]:
     """Capture trusted timing and pipe state in a closure isolated from module import."""
@@ -5121,7 +5248,10 @@ def _prepare_child_rpc_session(
         _close_pipes()
         raise
 
-    def _run_loop(raw_cand_fn: Callable[..., Any]) -> None:
+    def _run_loop(
+        raw_cand_fn: Callable[..., Any],
+        on_post_warmup: Callable[[], None] | None = None,
+    ) -> None:
         if dps_mode:
 
             def cand_fn(*call_args: Any) -> Any:
@@ -5174,6 +5304,8 @@ def _prepare_child_rpc_session(
                     )
                     continue
                 if op == "graph_gate":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     _execute_child_graph_gate(
                         torch, cand_fn, cmd, device=device, cuda_sync=cuda_sync
                     )
@@ -5191,10 +5323,14 @@ def _prepare_child_rpc_session(
                     cand_fn(*cand_args)
                     if callable(cuda_sync):
                         cuda_sync()
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     _write_json_line(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                 elif op == "prepare_bench":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     raw_paths = cmd.get("input_paths")
                     if not isinstance(raw_paths, list) or not raw_paths:
                         raise RuntimeError("Missing prepare_bench input_paths")
@@ -5212,6 +5348,8 @@ def _prepare_child_rpc_session(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                 elif op == "bench":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     iters = int(cmd["iters"])
                     capture_iter = int(cmd.get("capture_iter", -1))
                     batches = precloned_by_wl.pop(wl_idx, None)
@@ -5238,6 +5376,8 @@ def _prepare_child_rpc_session(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
                     )
                 elif op == "verify_unseen":
+                    if on_post_warmup is not None:
+                        on_post_warmup()
                     in_path = Path(str(cmd["input_path"]))
                     out_path = Path(str(cmd["output_path"]))
                     loaded = _load_tensor_payload(torch, in_path, device=device)
@@ -5268,18 +5408,19 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
     raw_fds = (cmd_fd, ack_fd)
     del cmd_fd, ack_fd
     close_pipes: Callable[[], None] | None = None
+    install_seccomp = install_child_seccomp_filter
     try:
         init_spec, torch_mod, run_loop, close_pipes = _prepare_child_rpc_session(
             raw_fds
         )
         del raw_fds
-        # Confine child process with PR_SET_NO_NEW_PRIVS + seccomp-BPF BEFORE loading candidate.
-        install_child_seccomp_filter()
 
         artifact_format = str(
             init_spec.get("artifact_format") or ARTIFACT_FORMAT_PYTHON_SOURCE
         )
         if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
+            # Confine device_aot child with full seccomp-BPF strictly BEFORE loading candidate.
+            install_seccomp(include_exec_fork=True)
             cand_fn = _load_device_aot_callable(
                 device_binary_path=Path(str(init_spec["device_binary_path"])),
                 launch_table_path=Path(str(init_spec["launch_table_path"])),
@@ -5291,12 +5432,24 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
                 ),
                 torch_mod=torch_mod,
             )
+            seccomp_tightened = True
         else:
+            # Confine python_source child with base seccomp-BPF before load so cold Triton JIT
+            # can invoke cc/ptxas during initial warmup; tighten monotonically after first warmup.
+            install_seccomp(include_exec_fork=False)
             lib_path = Path(str(init_spec["library_path"]))
             entrypoint = str(init_spec.get("entrypoint") or "run").strip() or "run"
             cand_fn = _load_candidate_entrypoint(lib_path, entrypoint)
+            seccomp_tightened = False
+
+        def _tighten_seccomp_once() -> None:
+            nonlocal seccomp_tightened
+            if not seccomp_tightened:
+                install_seccomp(include_exec_fork=True)
+                seccomp_tightened = True
+
         del init_spec, torch_mod
-        run_loop(cand_fn)
+        run_loop(cand_fn, _tighten_seccomp_once)
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")

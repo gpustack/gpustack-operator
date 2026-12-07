@@ -415,6 +415,7 @@ from __future__ import annotations
 from collections import namedtuple
 import math
 import os
+from pathlib import Path
 import random
 
 _TopkOut = namedtuple("topk", ["values", "indices"])
@@ -624,7 +625,11 @@ def randn(shape, device=None, dtype=None):
     dims = tuple(int(d) for d in shape) if isinstance(shape, (list, tuple)) else (int(shape),)
     if dims and 0 in dims:
         return _FakeTensor([], dims, dtype=dtype or float32)
-    fixed = os.environ.get("_FAKE_TORCH_FIXED_VAL")
+    fixed = None
+    if "__file__" in globals():
+        fixed_path = Path(__file__).with_name("_fixed_val.txt")
+        if fixed_path.is_file():
+            fixed = fixed_path.read_text(encoding="utf-8").strip() or None
     count = math.prod(dims) if dims else 1
     if fixed is not None:
         vals = [float(fixed)] * count
@@ -1442,7 +1447,9 @@ def test_n2_allclose_near_atol_bf16_ulp_and_fp32_reference_evaluation(
     monkeypatch.setenv("GPUSTACK_FORGE_VERIFY_BENCH_ITERS", "2")
 
     def _run_elementwise_case(case_name: str, fixed_in_val: float, delta: float) -> Any:
-        monkeypatch.setenv("_FAKE_TORCH_FIXED_VAL", str(fixed_in_val))
+        (fake_torch_dir / "_fixed_val.txt").write_text(
+            str(fixed_in_val), encoding="utf-8"
+        )
         base = tmp_path / case_name
         in_dir = base / "input"
         out_dir = base / "output"
@@ -1570,7 +1577,7 @@ def test_n2_allclose_near_atol_bf16_ulp_and_fp32_reference_evaluation(
     assert c3["allclose_passed"] is False
     assert c3["max_abs_error"] == pytest.approx(0.05, abs=1e-6)
     assert c3["max_relative_error"] == pytest.approx(0.02, abs=1e-6)
-    monkeypatch.delenv("_FAKE_TORCH_FIXED_VAL", raising=False)
+    (fake_torch_dir / "_fixed_val.txt").unlink(missing_ok=True)
 
     # 4. Reference evaluation upcasts bfloat16 inputs to float32 and falls back only on dtype error.
     from gpustack_engine_sentinel.forge_verifier import _evaluate_reference_fp32
