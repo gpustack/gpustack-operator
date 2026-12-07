@@ -360,15 +360,18 @@ capacity, and the interconnect/KV-pressure crossover.
 
 ## `docs/modules/model-deployment/forger.md`
 
-**Owns** — `ModelDeploymentForger` (`mdf`) and `ModelKernelArtifact` (`mkart`) operator workflow:
-`ObserveOnly` / `Shadow` / `Active` modes, single-GPU non-GEMM scope and exclusions, `External`
-`ForgeSandbox` + `forge-verifier` and `Mock` contracts, `ModelDeploymentScaler` / `runtimeControl`
-coexistence, recreate capacity trade-off and readiness-gated canary rollback/quarantine, and
-upgrade/downgrade steps.
+**Owns** — `ModelDeploymentForger` (`mdf`), `ModelKernelArtifact` (`mkart`), and
+`ModelDeploymentForgerStateArtifact` (`mdfsa`) operator configuration and workflow:
+`ObserveOnly` / `Shadow` / `Active` modes, `sandbox` runner, knowledge packs, opt-in network
+egress, campaign state, async OCI registry export, canary SLO rollout and coexistence, day-2
+operations, upgrade/downgrade steps, single-GPU operator scope (including M2 `moe_grouped_gemm`
+and capability-gated `fp8_block_scaled_gemm`), and troubleshooting.
 
-**Never** — canonical `LocalKernelKey` hashing, FlashInfer Trace JSON schemas, `/gpustack/v1/probe`
-wire codes, `/ingest/v1/trees` token verification, or `NodeModelStore.spec.pinned` tier arithmetic
-(`docs/reference/model-deployment-forger-internals.md` owns those off the public site).
+**Never** — canonical `LocalKernelKey` hashing, FlashInfer Trace or `snapshot-manifest.json`
+schemas, 4-stage `ForgeSandbox` container plumbing, PSA security context fields, `/gpustack/v1/probe`
+wire codes, `/ingest/v1/trees` token verification, `forger-state-attestation` fields,
+`registryExports[]` field tables, raw Prometheus metric names, or `NodeModelStore.spec.pinned` tier
+arithmetic (`docs/reference/model-deployment-forger-internals.md` owns those off the public site).
 
 ## `docs/modules/model-deployment/routing.md`
 
@@ -532,10 +535,13 @@ the seven extracted reference appendices below:
 - `docs/reference/model-deployment-scaling-internals.md` — capacity-prior catalog schema,
   whole-unit disaggregated math, identity normalization, persistence internals, full status schemas
   and local synthetic evaluation bounds extracted from `docs/modules/model-deployment/scaling.md`.
-- `docs/reference/model-deployment-forger-internals.md` — `LocalKernelKey` grammar and hashing,
-  FlashInfer Trace and manifest schemas, `/gpustack/v1/probe` and kernel loader contracts,
-  `/ingest/v1/trees` security chain, store-local `Kind: Kernel` CSI isolation, and 3-voice
-  `NodeModelStore.spec.pinned` union.
+- `docs/reference/model-deployment-forger-internals.md` — `LocalKernelKey` grammar, M2 operator
+  rules, FlashInfer Trace and `snapshot-manifest.json` schemas, `ForgeSandbox` container pipeline
+  and Pod contract, knowledge packs, `/gpustack/v1/probe` and kernel loader contracts,
+  `/ingest/v1/trees` security chain, state attestation and generation clauses, registry export
+  pipeline and schemas, SLO canary/reopen contract, store-local CSI isolation, 3-voice
+  `NodeModelStore.spec.pinned` union, condition/event catalog, and billing/live metrics wire
+  contracts.
 
 **Not** — `docs/reference/commands.md` states what a flag does, not when to reach for the command. The procedure a
 one-shot belongs to lives on its operator page (`docs/modules/devices/preflight.md` for `device-manager
