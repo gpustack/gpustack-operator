@@ -1154,12 +1154,15 @@ func (s *Server) tryReusePublished(
 		hashedDispatchDigest string
 		hashedKernelKeys     []string
 		recordBuf            bytes.Buffer
+		usageBuf             bytes.Buffer
+		usageOversized       bool
 		buf                  = make([]byte, copyChunkBytes)
 	)
 	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, srcFile *os.File, expectedSize int64) error {
 		hasher := sha256.New()
 		var w io.Writer = hasher
 		isRecord := relPath == recordFile
+		isUsage := relPath == modelstore.UsageSummaryFileName
 		if isRecord {
 			w = io.MultiWriter(hasher, &recordBuf)
 		}
@@ -1175,6 +1178,14 @@ func (s *Server) tryReusePublished(
 				}
 				if _, werr := w.Write(buf[:n]); werr != nil {
 					return werr
+				}
+				if isUsage && !usageOversized {
+					if int64(usageBuf.Len()+n) > maxJSONMetadataBytes {
+						usageOversized = true
+						usageBuf.Reset()
+					} else {
+						_, _ = usageBuf.Write(buf[:n])
+					}
 				}
 				readFile += int64(n)
 				totalHashed += int64(n)
@@ -1284,6 +1295,7 @@ func (s *Server) tryReusePublished(
 		FileCount:              manifest.FileCount,
 		SeedNode:               s.NodeID,
 		KernelKeys:             hashedKernelKeys,
+		Usage:                  extractIngestUsage(plan.kind, recordBuf.Bytes(), usageBuf.Bytes()),
 	}, true, nil
 }
 
@@ -1340,6 +1352,8 @@ func (s *Server) copyAndPublish(
 		copiedDispatchDigest string
 		copiedKernelKeys     []string
 		recordBuf            bytes.Buffer
+		usageBuf             bytes.Buffer
+		usageOversized       bool
 		buf                  = make([]byte, copyChunkBytes)
 	)
 	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes,
@@ -1360,6 +1374,7 @@ func (s *Server) copyAndPublish(
 			var writers []io.Writer
 			writers = append(writers, dstFile, hasher)
 			isRecord := relPath == recordFile
+			isUsage := relPath == modelstore.UsageSummaryFileName
 			if isRecord {
 				writers = append(writers, &recordBuf)
 			}
@@ -1380,6 +1395,14 @@ func (s *Server) copyAndPublish(
 					if _, werr := mw.Write(buf[:n]); werr != nil {
 						_ = dstFile.Close()
 						return werr
+					}
+					if isUsage && !usageOversized {
+						if int64(usageBuf.Len()+n) > maxJSONMetadataBytes {
+							usageOversized = true
+							usageBuf.Reset()
+						} else {
+							_, _ = usageBuf.Write(buf[:n])
+						}
 					}
 					writtenFile += int64(n)
 					totalCopied += int64(n)
@@ -1490,7 +1513,25 @@ func (s *Server) copyAndPublish(
 		FileCount:              manifest.FileCount,
 		SeedNode:               s.NodeID,
 		KernelKeys:             copiedKernelKeys,
+		Usage:                  extractIngestUsage(plan.kind, recordBuf.Bytes(), usageBuf.Bytes()),
 	}, nil
+}
+
+// extractIngestUsage extracts optional per-generation usage from snapshot-manifest.json (for state
+// trees) or usage-summary.json (for kernel or state trees). Malformed or absent usage data is
+// ignored so accounting never blocks artifact ingestion.
+func extractIngestUsage(kind string, recordBytes, usageFileBytes []byte) *modelstore.IngestUsageSummary {
+	if kind == store.MarkerKindForgeState && len(recordBytes) > 0 {
+		if u, ok := modelstore.ParseIngestUsageSummary(recordBytes); ok {
+			return u
+		}
+	}
+	if len(usageFileBytes) > 0 {
+		if u, ok := modelstore.ParseIngestUsageSummary(usageFileBytes); ok {
+			return u
+		}
+	}
+	return nil
 }
 
 // publishAttemptLocked publishes the staged tree as treeHex's content with the kind's marker, or

@@ -626,6 +626,54 @@ def test_hixl_source_factory_requires_no_torch(monkeypatch):
     assert backend == "hixl"
 
 
+@pytest.mark.parametrize("scope", ["nvidia", "amd"])
+def test_nixl_source_factory_admits_nvidia_and_amd_vendor_scopes(scope):
+    from gpustack_model_transfer.source.__main__ import build_factories
+    from gpustack_model_transfer.source.backend import NixlSourceBackend
+    from gpustack_model_transfer.source.memory import TorchPinnedOwner
+
+    backend, make_backend, make_allocator = build_factories(
+        {
+            "GPUSTACK_MODEL_TRANSFER_BACKEND": "nixl",
+            "GPUSTACK_MODEL_TRANSFER_VENDOR_SCOPE": scope,
+            "KUBERNETES_NODE_NAME": "node",
+            "KUBERNETES_POD_IP": "127.0.0.1",
+        }
+    )
+    assert backend == "nixl"
+    assert isinstance(make_backend(None), NixlSourceBackend)
+    allocator = make_allocator(None)
+    assert isinstance(allocator, TorchPinnedOwner)
+    assert allocator._cache is False
+
+
+@pytest.mark.parametrize(
+    ("backend", "scope"),
+    [
+        ("nixl", "ascend"),
+        ("hixl", "nvidia"),
+        ("hixl", "amd"),
+        ("nixl", ""),
+        ("nixl", "hygon"),
+    ],
+)
+def test_source_factory_rejects_mismatched_backend_and_vendor_scope(backend, scope):
+    from gpustack_model_transfer.core.errors import SourceUnavailableError
+    from gpustack_model_transfer.source.__main__ import build_factories
+
+    with pytest.raises(
+        SourceUnavailableError, match="backend and vendor scope do not match"
+    ):
+        build_factories(
+            {
+                "GPUSTACK_MODEL_TRANSFER_BACKEND": backend,
+                "GPUSTACK_MODEL_TRANSFER_VENDOR_SCOPE": scope,
+                "KUBERNETES_NODE_NAME": "node",
+                "KUBERNETES_POD_IP": "127.0.0.1",
+            }
+        )
+
+
 @pytest.mark.parametrize("outcome", ["recover", "drain", "close"])
 def test_memory_refusal_keeps_generation_retriable_and_drainable(monkeypatch, outcome):
     from gpustack_model_transfer.source.native_worker import NativeSourceWorker

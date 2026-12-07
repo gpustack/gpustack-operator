@@ -8448,9 +8448,9 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															Nullable: true,
 														},
 														"generations": {
-															Description: "Generations is a bounded history (up to 16 entries) of forge generations for this role.",
+															Description: "Generations retains only the single latest forge generation record for this role.",
 															Type:        "array",
-															MaxItems:    ptr.To[int64](16),
+															MaxItems:    ptr.To[int64](1),
 															Items: &v1.JSONSchemaPropsOrArray{
 																Schema: &v1.JSONSchemaProps{
 																	Type: "object",
@@ -8509,6 +8509,146 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																			Type:        "string",
 																			Format:      "date-time",
 																			Nullable:    true,
+																		},
+																		"usage": {
+																			Description: "Usage records the token, model-call, cost, and duration breakdown for this forge generation.",
+																			Type:        "object",
+																			Properties: map[string]v1.JSONSchemaProps{
+																				"byModel": {
+																					Description: "ByModel breaks down this generation's token, call, cost, and duration totals by model name.",
+																					Type:        "array",
+																					MaxItems:    ptr.To[int64](16),
+																					Items: &v1.JSONSchemaPropsOrArray{
+																						Schema: &v1.JSONSchemaProps{
+																							Type: "object",
+																							Required: []string{
+																								"model",
+																							},
+																							Properties: map[string]v1.JSONSchemaProps{
+																								"costMicrousd": {
+																									Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"durationMs": {
+																									Description: "DurationMs is the cumulative latency in milliseconds spent waiting on Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"inputTokens": {
+																									Description: "InputTokens is the number of prompt or input tokens billed to Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"model": {
+																									Description: "Model identifies the model name reported by the runner.",
+																									Type:        "string",
+																									MaxLength:   ptr.To[int64](256),
+																									MinLength:   ptr.To[int64](1),
+																								},
+																								"modelCalls": {
+																									Description: "ModelCalls is the number of model invocations executed against Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"outputTokens": {
+																									Description: "OutputTokens is the number of completion or output tokens billed to Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"reasoningTokens": {
+																									Description: "ReasoningTokens is the number of reasoning or thinking tokens billed to Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"totalTokens": {
+																									Description: "TotalTokens is the total token count billed to Model.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																							},
+																						},
+																					},
+																					Nullable: true,
+																					XListMapKeys: []string{
+																						"model",
+																					},
+																					XListType: ptr.To[string]("map"),
+																				},
+																				"completeness": {
+																					Description: "Completeness reports whether this generation's accounting is \"complete\" or \"partial\".",
+																					Type:        "string",
+																					Enum: []v1.JSON{
+																						{
+																							Raw: []byte(`"complete"`),
+																						},
+																						{
+																							Raw: []byte(`"partial"`),
+																						},
+																					},
+																				},
+																				"costMicrousd": {
+																					Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) for this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"decisionDurationMs": {
+																					Description: "DecisionDurationMs is the time in milliseconds spent in decision routing during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"evalDurationMs": {
+																					Description: "EvalDurationMs is the time in milliseconds spent evaluating kernels during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"inputTokens": {
+																					Description: "InputTokens is the prompt or input token count consumed during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"llmDurationMs": {
+																					Description: "LLMDurationMs is the time in milliseconds spent in LLM calls during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"modelCalls": {
+																					Description: "ModelCalls is the count of model invocations made during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"outputTokens": {
+																					Description: "OutputTokens is the completion or output token count consumed during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"reasoningTokens": {
+																					Description: "ReasoningTokens is the reasoning token count consumed during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"tokenBudget": {
+																					Description: "TokenBudget is the configured token budget cap for this generation, if any.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"totalTokens": {
+																					Description: "TotalTokens is the total token count consumed during this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"wallTimeBudgetMs": {
+																					Description: "WallTimeBudgetMs is the configured wall-clock time budget in milliseconds, if any.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"wallTimeMs": {
+																					Description: "WallTimeMs is the elapsed wall-clock duration in milliseconds for this generation.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																			},
+																			Nullable: true,
 																		},
 																	},
 																},
@@ -8731,6 +8871,136 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 												"name",
 											},
 											XListType: ptr.To[string]("map"),
+										},
+										"usage": {
+											Description: "Usage records deployment-wide cumulative token, model-call, cost, and time totals\naccumulated across completed forge generations.",
+											Type:        "object",
+											Properties: map[string]v1.JSONSchemaProps{
+												"byModel": {
+													Description: "ByModel breaks down cumulative token, call, cost, and duration totals by model name.",
+													Type:        "array",
+													MaxItems:    ptr.To[int64](16),
+													Items: &v1.JSONSchemaPropsOrArray{
+														Schema: &v1.JSONSchemaProps{
+															Type: "object",
+															Required: []string{
+																"model",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"costMicrousd": {
+																	Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"durationMs": {
+																	Description: "DurationMs is the cumulative latency in milliseconds spent waiting on Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"inputTokens": {
+																	Description: "InputTokens is the number of prompt or input tokens billed to Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"model": {
+																	Description: "Model identifies the model name reported by the runner.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](256),
+																	MinLength:   ptr.To[int64](1),
+																},
+																"modelCalls": {
+																	Description: "ModelCalls is the number of model invocations executed against Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"outputTokens": {
+																	Description: "OutputTokens is the number of completion or output tokens billed to Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"reasoningTokens": {
+																	Description: "ReasoningTokens is the number of reasoning or thinking tokens billed to Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"totalTokens": {
+																	Description: "TotalTokens is the total token count billed to Model.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+															},
+														},
+													},
+													Nullable: true,
+													XListMapKeys: []string{
+														"model",
+													},
+													XListType: ptr.To[string]("map"),
+												},
+												"completeness": {
+													Description: "Completeness reports whether all contributing generations provided complete accounting\n(\"complete\") or whether one or more generations reported partial figures (\"partial\").",
+													Type:        "string",
+													Enum: []v1.JSON{
+														{
+															Raw: []byte(`"complete"`),
+														},
+														{
+															Raw: []byte(`"partial"`),
+														},
+													},
+												},
+												"costMicrousd": {
+													Description: "CostMicrousd is the cumulative estimated spend in micro-USD (1e-6 USD).",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"decisionDurationMs": {
+													Description: "DecisionDurationMs is the cumulative time in milliseconds spent in decision routing.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"evalDurationMs": {
+													Description: "EvalDurationMs is the cumulative time in milliseconds spent evaluating candidate kernels.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"inputTokens": {
+													Description: "InputTokens is the cumulative prompt or input token count across generations.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"llmDurationMs": {
+													Description: "LLMDurationMs is the cumulative time in milliseconds spent in LLM invocations.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"modelCalls": {
+													Description: "ModelCalls is the cumulative count of model invocations across generations.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"outputTokens": {
+													Description: "OutputTokens is the cumulative completion or output token count across generations.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"reasoningTokens": {
+													Description: "ReasoningTokens is the cumulative reasoning token count across generations.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"totalTokens": {
+													Description: "TotalTokens is the cumulative total token count across generations.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+												"wallTimeMs": {
+													Description: "WallTimeMs is the cumulative sandbox wall-clock duration in milliseconds.",
+													Type:        "integer",
+													Format:      "int64",
+												},
+											},
+											Nullable: true,
 										},
 									},
 								},

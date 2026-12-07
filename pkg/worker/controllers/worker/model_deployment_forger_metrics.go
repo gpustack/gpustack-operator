@@ -7,6 +7,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 )
 
 const (
@@ -76,6 +78,24 @@ var (
 		Name: "gpustack_forger_canary_slo_verdicts_total",
 		Help: "Total replacement-slot canary SLO gate verdicts (pass, fail, inconclusive).",
 	}, []string{"verdict"})
+
+	// ForgerLLMTokensTotal counts LLM tokens consumed by completed ForgeSandbox generations.
+	ForgerLLMTokensTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_llm_tokens_total",
+		Help: "Total LLM tokens consumed by ModelDeploymentForger generations, by model and token type.",
+	}, []string{"model", "type"})
+
+	// ForgerLLMCostMicrousdTotal counts estimated LLM spend in micro-USD across completed generations.
+	ForgerLLMCostMicrousdTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_llm_cost_microusd_total",
+		Help: "Total estimated LLM spend in micro-USD (1e-6 USD) across ModelDeploymentForger generations, by model.",
+	}, []string{"model"})
+
+	// ForgerWallTimeSecondsTotal counts ForgeSandbox wall-clock and phase durations in seconds.
+	ForgerWallTimeSecondsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_wall_time_seconds_total",
+		Help: "Total ForgeSandbox wall-clock and phase durations in seconds, by phase (total, llm, eval, decision).",
+	}, []string{"phase"})
 )
 
 // ForgerMetricCollectors returns all Prometheus collectors owned by ModelDeploymentForgerReconciler.
@@ -89,6 +109,9 @@ func ForgerMetricCollectors() []prometheus.Collector {
 		ForgerKernelDispatchHitsTotal,
 		ForgerKernelCompileBypassesTotal,
 		ForgerCanarySLOVerdictsTotal,
+		ForgerLLMTokensTotal,
+		ForgerLLMCostMicrousdTotal,
+		ForgerWallTimeSecondsTotal,
 	}
 }
 
@@ -161,5 +184,63 @@ func recordForgerKernelDispatchDeltaMetrics(eagerDelta, compiledDelta, graphRepl
 	}
 	if bypassDelta > 0 {
 		ForgerKernelCompileBypassesTotal.Add(float64(bypassDelta))
+	}
+}
+
+func recordForgerUsageMetrics(u *workercore.ModelDeploymentForgerGenerationUsage) {
+	if u == nil {
+		return
+	}
+	ensureForgerMetricsRegistered()
+
+	if len(u.ByModel) > 0 {
+		for i := range u.ByModel {
+			m := &u.ByModel[i]
+			model := m.Model
+			if model == "" {
+				model = "unknown"
+			}
+			if m.InputTokens > 0 {
+				ForgerLLMTokensTotal.WithLabelValues(model, "input").Add(float64(m.InputTokens))
+			}
+			if m.OutputTokens > 0 {
+				ForgerLLMTokensTotal.WithLabelValues(model, "output").Add(float64(m.OutputTokens))
+			}
+			if m.ReasoningTokens > 0 {
+				ForgerLLMTokensTotal.WithLabelValues(model, "reasoning").Add(float64(m.ReasoningTokens))
+			}
+			if m.CostMicrousd > 0 {
+				ForgerLLMCostMicrousdTotal.WithLabelValues(model).Add(float64(m.CostMicrousd))
+			}
+		}
+	} else {
+		if u.InputTokens > 0 {
+			ForgerLLMTokensTotal.WithLabelValues("unknown", "input").Add(float64(u.InputTokens))
+		}
+		if u.OutputTokens > 0 {
+			ForgerLLMTokensTotal.WithLabelValues("unknown", "output").Add(float64(u.OutputTokens))
+		}
+		if u.ReasoningTokens > 0 {
+			ForgerLLMTokensTotal.WithLabelValues("unknown", "reasoning").Add(float64(u.ReasoningTokens))
+		}
+		if u.InputTokens == 0 && u.OutputTokens == 0 && u.ReasoningTokens == 0 && u.TotalTokens > 0 {
+			ForgerLLMTokensTotal.WithLabelValues("unknown", "total").Add(float64(u.TotalTokens))
+		}
+		if u.CostMicrousd > 0 {
+			ForgerLLMCostMicrousdTotal.WithLabelValues("unknown").Add(float64(u.CostMicrousd))
+		}
+	}
+
+	if u.WallTimeMs > 0 {
+		ForgerWallTimeSecondsTotal.WithLabelValues("total").Add(float64(u.WallTimeMs) / 1000.0)
+	}
+	if u.LLMDurationMs > 0 {
+		ForgerWallTimeSecondsTotal.WithLabelValues("llm").Add(float64(u.LLMDurationMs) / 1000.0)
+	}
+	if u.EvalDurationMs > 0 {
+		ForgerWallTimeSecondsTotal.WithLabelValues("eval").Add(float64(u.EvalDurationMs) / 1000.0)
+	}
+	if u.DecisionDurationMs > 0 {
+		ForgerWallTimeSecondsTotal.WithLabelValues("decision").Add(float64(u.DecisionDurationMs) / 1000.0)
 	}
 }

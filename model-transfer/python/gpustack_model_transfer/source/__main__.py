@@ -57,7 +57,11 @@ def build_factories(environ):
             "external source metadata discovery is not allowed"
         )
     scope = cfg.GPUSTACK_MODEL_TRANSFER_VENDOR_SCOPE or ""
-    if (backend, scope) not in (("nixl", "nvidia"), ("hixl", "ascend")):
+    if (backend, scope) not in (
+        ("nixl", "nvidia"),
+        ("nixl", "amd"),
+        ("hixl", "ascend"),
+    ):
         raise SourceUnavailableError("backend and vendor scope do not match")
     pod_ip = cfg.KUBERNETES_POD_IP or ""
     try:

@@ -37,7 +37,7 @@ type ModelDeploymentForgerRoleStatusApplyConfiguration struct {
 	// most recent probe pass.
 	//
 	ObservedBottlenecks []ModelDeploymentForgerBottleneckApplyConfiguration `json:"observedBottlenecks,omitempty"`
-	// Generations is a bounded history (up to 16 entries) of forge generations for this role.
+	// Generations retains only the single latest forge generation record for this role.
 	//
 	Generations []ModelDeploymentForgerGenerationStatusApplyConfiguration `json:"generations,omitempty"`
 	// ForgeStateRef names the state artifact published for this role's most recent generation,

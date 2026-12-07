@@ -35,7 +35,9 @@ func (h *ModelDeploymentForgerHandler) SetupHandler(
 		*worker.ModelDeploymentForger, *worker.ModelDeploymentForgerList,
 		*workercore.ModelDeploymentForger, *workercore.ModelDeploymentForgerList,
 	](table, h, opts.Manager.GetClient().(ctrlcli.WithWatch), opts.Manager.GetAPIReader())
-	return gvr, map[string]rest.Storage{}, nil
+	return gvr, map[string]rest.Storage{
+		"metrics": newModelDeploymentForgerMetricsHandler(h.ObjectInfo, opts),
+	}, nil
 }
 
 func modelDeploymentForgerTable() (rest.TableConvertor, error) {

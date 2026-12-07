@@ -1426,10 +1426,13 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 						GoodputRequestsPerSecondCILow:         0.82,
 						GoodputGenerationTokensPerSecond:      88.0,
 						GoodputGenerationTokensPerSecondCILow: 83.0,
+						ErrorOrTimeoutCount:                   0,
 						ErrorRate:                             0.0,
-						ErrorCIHigh:                           0.008,
-						ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 260, P95: 520},
-						OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 102, P95: 152},
+						// Realistic 95% Wilson upper bound for 0/52 errors (~0.0688 > default 0.01):
+						// zero observed errors must never trigger false error-rate quarantine.
+						ErrorCIHigh:  0.0688,
+						ISLQuantiles: runtimecontrol.QuantilesSummary{P50: 260, P95: 520},
+						OSLQuantiles: runtimecontrol.QuantilesSummary{P50: 102, P95: 152},
 					},
 				}
 			},

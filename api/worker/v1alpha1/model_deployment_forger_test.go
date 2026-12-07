@@ -76,19 +76,29 @@ func TestModelDeploymentForgerCRDSchemaBoundsAndDefaults(t *testing.T) {
 	assert.Equal(t, `600`, string(rollout.Properties["failureTimeoutSeconds"].Default.Raw))
 
 	status := root.Properties["status"]
-	for _, fieldName := range []string{"observedGeneration", "binding", "roles", "conditions"} {
+	for _, fieldName := range []string{"observedGeneration", "binding", "roles", "conditions", "usage"} {
 		assert.Contains(t, status.Properties, fieldName)
 	}
+	usageSummary := status.Properties["usage"]
+	assert.ElementsMatch(t, []string{`"complete"`, `"partial"`}, enumValues(t, usageSummary, "completeness"))
+	require.NotNil(t, usageSummary.Properties["byModel"].MaxItems)
+	assert.Equal(t, int64(16), *usageSummary.Properties["byModel"].MaxItems)
+
 	roleStatus := status.Properties["roles"].Items.Schema
 	assert.ElementsMatch(t, []string{
 		`"Idle"`, `"Probing"`, `"Forging"`, `"Verifying"`, `"Publishing"`, `"Promoting"`,
 	}, enumValues(t, *roleStatus, "phase"))
 	require.NotNil(t, roleStatus.Properties["generations"].MaxItems)
-	assert.Equal(t, int64(16), *roleStatus.Properties["generations"].MaxItems)
+	assert.Equal(t, int64(1), *roleStatus.Properties["generations"].MaxItems)
 	genStatus := roleStatus.Properties["generations"].Items.Schema
 	assert.ElementsMatch(t, []string{
 		`"Promoted"`, `"RolledBack"`, `"Failed"`, `"Skipped"`,
 	}, enumValues(t, *genStatus, "outcome"))
+	assert.Contains(t, genStatus.Properties, "usage")
+	genUsage := genStatus.Properties["usage"]
+	assert.ElementsMatch(t, []string{`"complete"`, `"partial"`}, enumValues(t, genUsage, "completeness"))
+	require.NotNil(t, genUsage.Properties["byModel"].MaxItems)
+	assert.Equal(t, int64(16), *genUsage.Properties["byModel"].MaxItems)
 
 	assert.Equal(t, "modeldeployment.gpustack.ai/forger-binding", ModelDeploymentForgerBindingAnnotationKey)
 	assert.Equal(t, "modeldeployment.gpustack.ai/forger-decision", ModelDeploymentForgerDecisionAnnotationKey)

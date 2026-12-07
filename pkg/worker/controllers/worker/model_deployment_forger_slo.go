@@ -1170,7 +1170,7 @@ func goodputWindowMeetsExplicitSLO(
 	}
 	if sloCtx.MaxErrorRate != nil && *sloCtx.MaxErrorRate >= 0 {
 		hasTarget = true
-		if gw.ErrorCIHigh > *sloCtx.MaxErrorRate {
+		if goodputErrorRateExceeds(gw, *sloCtx.MaxErrorRate) {
 			metAll = false
 		}
 	}
@@ -1178,6 +1178,16 @@ func goodputWindowMeetsExplicitSLO(
 		return false, false, 1.0
 	}
 	return true, metAll, worstRatio
+}
+
+// goodputErrorRateExceeds reports whether a Goodput window observed actual errors/timeouts whose
+// Wilson upper confidence bound exceeds maxErrorRate. Zero-error windows never fail on a small-sample
+// Wilson upper bound alone.
+func goodputErrorRateExceeds(gw *runtimecontrol.GoodputWindowResponse, maxErrorRate float64) bool {
+	if gw == nil {
+		return false
+	}
+	return (gw.ErrorOrTimeoutCount > 0 || gw.ErrorRate > 0) && gw.ErrorCIHigh > maxErrorRate
 }
 
 func sloContractChangedIgnoringRoleReplicas(

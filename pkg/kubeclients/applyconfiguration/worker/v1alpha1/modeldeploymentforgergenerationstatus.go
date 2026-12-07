@@ -36,6 +36,9 @@ type ModelDeploymentForgerGenerationStatusApplyConfiguration struct {
 	// FinishedAt is when this generation reached its terminal outcome.
 	//
 	FinishedAt *v1.Time `json:"finishedAt,omitempty"`
+	// Usage records the token, model-call, cost, and duration breakdown for this forge generation.
+	//
+	Usage *ModelDeploymentForgerGenerationUsageApplyConfiguration `json:"usage,omitempty"`
 }
 
 // ModelDeploymentForgerGenerationStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerGenerationStatus type for use with
@@ -105,5 +108,13 @@ func (b *ModelDeploymentForgerGenerationStatusApplyConfiguration) WithStartedAt(
 // If called multiple times, the FinishedAt field is set to the value of the last call.
 func (b *ModelDeploymentForgerGenerationStatusApplyConfiguration) WithFinishedAt(value v1.Time) *ModelDeploymentForgerGenerationStatusApplyConfiguration {
 	b.FinishedAt = &value
+	return b
+}
+
+// WithUsage sets the Usage field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Usage field is set to the value of the last call.
+func (b *ModelDeploymentForgerGenerationStatusApplyConfiguration) WithUsage(value *ModelDeploymentForgerGenerationUsageApplyConfiguration) *ModelDeploymentForgerGenerationStatusApplyConfiguration {
+	b.Usage = value
 	return b
 }

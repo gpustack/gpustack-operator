@@ -92,6 +92,11 @@ type forgerGenerationNote struct {
 	Clauses    []string
 }
 
+type forgerGenerationUsageEntry struct {
+	Generation int64
+	Usage      *workercore.ModelDeploymentForgerGenerationUsage
+}
+
 // ModelDeploymentForgerReconciler automates closed-loop short-window sentinel probing,
 // Kueue-admitted single-GPU ForgeSandbox synthesis and independent verification,
 // NodeModelStore publication, readiness-gated canary promotion, automatic rollback,
@@ -122,6 +127,8 @@ type ModelDeploymentForgerReconciler struct {
 	probes                 map[string]forgerProbeAttempt
 	promotions             map[string]forgerPromotionAttempt
 	notes                  map[string]forgerGenerationNote
+	usages                 map[string]forgerGenerationUsageEntry
+	billedUsageMetrics     map[string]int64
 	defaultIC              ModelDeploymentForgerIngester
 	modelManagerCertCAFile string
 	ingestTokenFile        string
@@ -937,6 +944,54 @@ func (r *ModelDeploymentForgerReconciler) takeGenerationClauses(
 	return note.Clauses
 }
 
+func (r *ModelDeploymentForgerReconciler) rememberGenerationUsage(
+	forgerUID types.UID,
+	roleName string,
+	generation int64,
+	usage *workercore.ModelDeploymentForgerGenerationUsage,
+) {
+	if usage == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.usages == nil {
+		r.usages = make(map[string]forgerGenerationUsageEntry)
+	}
+	r.usages[forgerRoleStateKey(forgerUID, roleName)] = forgerGenerationUsageEntry{
+		Generation: generation,
+		Usage:      usage.DeepCopy(),
+	}
+}
+
+func (r *ModelDeploymentForgerReconciler) loadGenerationUsage(
+	forgerUID types.UID, roleName string, generation int64,
+) *workercore.ModelDeploymentForgerGenerationUsage {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.usages[forgerRoleStateKey(forgerUID, roleName)]
+	if !ok || entry.Generation != generation || entry.Usage == nil {
+		return nil
+	}
+	return entry.Usage.DeepCopy()
+}
+
+func (r *ModelDeploymentForgerReconciler) markUsageMetricBilled(
+	forgerUID types.UID, roleName string, generation int64,
+) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.billedUsageMetrics == nil {
+		r.billedUsageMetrics = make(map[string]int64)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	if prev, exists := r.billedUsageMetrics[key]; exists && prev >= generation {
+		return false
+	}
+	r.billedUsageMetrics[key] = generation
+	return true
+}
+
 func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID) {
 	prefix := string(forgerUID) + "/"
 	r.mu.Lock()
@@ -954,6 +1009,16 @@ func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID)
 	for k := range r.notes {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.notes, k)
+		}
+	}
+	for k := range r.usages {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.usages, k)
+		}
+	}
+	for k := range r.billedUsageMetrics {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.billedUsageMetrics, k)
 		}
 	}
 }

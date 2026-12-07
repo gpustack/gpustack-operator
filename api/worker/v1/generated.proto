@@ -882,6 +882,111 @@ message ModelDeploymentForgerList {
   repeated ModelDeploymentForger items = 2;
 }
 
+// ModelDeploymentForgerLiveSandboxMetrics reports live progress, decision activity, and
+// in-progress token/time usage scraped from a running ForgeSandbox Pod's :9095/metrics?format=json
+// endpoint.
+message ModelDeploymentForgerLiveSandboxMetrics {
+  // PodName is the name of the active ForgeSandbox Pod.
+  optional string podName = 1;
+
+  // PodIP is the IP address of the active ForgeSandbox Pod, when assigned.
+  optional string podIP = 2;
+
+  // Active reports whether the sandbox runner is actively serving live progress metrics.
+  optional bool active = 3;
+
+  // RunnerPhase is the runner's self-reported execution phase (for example "synthesizing").
+  optional string runnerPhase = 4;
+
+  // Generation is the runner's current internal evolution generation counter.
+  optional int64 generation = 5;
+
+  // MaxGenerations is the runner's configured internal evolution generation cap.
+  optional int64 maxGenerations = 6;
+
+  // ActiveKernelKey is the single-GPU localKernelKey currently being synthesized or evaluated.
+  optional string activeKernelKey = 7;
+
+  // CandidatesEvaluated is the number of kernel candidates evaluated so far in this sandbox run.
+  optional int64 candidatesEvaluated = 8;
+
+  // CandidatesPassed is the number of kernel candidates that passed verification so far.
+  optional int64 candidatesPassed = 9;
+
+  // BestSpeedupByKey maps each targeted localKernelKey to its best observed speedup ratio string.
+  map<string, string> bestSpeedupByKey = 10;
+
+  // DecisionMode reports the active decision router mode (for example "fast" or "heuristic").
+  optional string decisionMode = 11;
+
+  // DecisionCalls is the number of decision calls issued during this sandbox run.
+  optional int64 decisionCalls = 12;
+
+  // DecisionFallbacks is the number of decision calls that fell back to deterministic rules.
+  optional int64 decisionFallbacks = 13;
+
+  // DecisionLastAction is the most recent decision action selected by the runner.
+  optional string decisionLastAction = 14;
+
+  // Usage carries the live in-progress token, call, cost, and duration breakdown for this run.
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerGenerationUsage usage = 15;
+
+  // StartedAt records when the sandbox run started.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time startedAt = 16;
+
+  // UpdatedAt records when the runner last updated its live metrics snapshot.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time updatedAt = 17;
+
+  // ScrapeError records a best-effort diagnostic when the live metrics endpoint could not be read.
+  optional string scrapeError = 18;
+}
+
+// ModelDeploymentForgerMetrics is the real-time metrics subresource of ModelDeploymentForger.
+// It combines persisted deployment-wide cumulative usage and each role's latest completed
+// generation with live progress and token/time billing scraped directly from any active
+// ForgeSandbox Pod on port 9095.
+//
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+message ModelDeploymentForgerMetrics {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta metadata = 1;
+
+  // TargetName is the name of the target ModelDeployment managed by this forger.
+  optional string targetName = 2;
+
+  // Usage is the deployment-wide cumulative token, model-call, cost, and duration bill persisted
+  // on the forger's status.
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerUsageSummary usage = 3;
+
+  // Roles reports per-role lifecycle state, latest completed generation, and optional live
+  // sandbox scrape results.
+  //
+  // +listType=map
+  // +listMapKey=name
+  repeated ModelDeploymentForgerRoleMetrics roles = 4;
+
+  // Timestamp records when this metrics snapshot was assembled.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time timestamp = 5;
+}
+
+// ModelDeploymentForgerRoleMetrics reports persisted and live metrics for one targeted role.
+message ModelDeploymentForgerRoleMetrics {
+  // Name is the targeted role name in ModelDeployment.spec.roles.
+  optional string name = 1;
+
+  // Phase is the role's current closed-loop phase.
+  optional string phase = 2;
+
+  // ActiveGeneration is the monotonically increasing forge generation number for this role.
+  optional int64 activeGeneration = 3;
+
+  // LastGeneration is the single latest completed generation record persisted on the role status.
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerGenerationStatus lastGeneration = 4;
+
+  // LiveSandbox carries live progress and usage scraped from the role's active ForgeSandbox Pod
+  // when one is currently running.
+  optional ModelDeploymentForgerLiveSandboxMetrics liveSandbox = 5;
+}
+
 // ModelDeploymentForgerStateArtifact is the v1 view of a campaign state bundle published by one
 // forge generation of a ModelDeploymentForger.
 //

@@ -70,6 +70,9 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.ModelDeploymentCacheHit{}.OpenAPIModelName():                                 schema_gpustack_api_worker_v1_ModelDeploymentCacheHit(ref),
 		v1.ModelDeploymentForger{}.OpenAPIModelName():                                   schema_gpustack_api_worker_v1_ModelDeploymentForger(ref),
 		v1.ModelDeploymentForgerList{}.OpenAPIModelName():                               schema_gpustack_api_worker_v1_ModelDeploymentForgerList(ref),
+		v1.ModelDeploymentForgerLiveSandboxMetrics{}.OpenAPIModelName():                 schema_gpustack_api_worker_v1_ModelDeploymentForgerLiveSandboxMetrics(ref),
+		v1.ModelDeploymentForgerMetrics{}.OpenAPIModelName():                            schema_gpustack_api_worker_v1_ModelDeploymentForgerMetrics(ref),
+		v1.ModelDeploymentForgerRoleMetrics{}.OpenAPIModelName():                        schema_gpustack_api_worker_v1_ModelDeploymentForgerRoleMetrics(ref),
 		v1.ModelDeploymentForgerStateArtifact{}.OpenAPIModelName():                      schema_gpustack_api_worker_v1_ModelDeploymentForgerStateArtifact(ref),
 		v1.ModelDeploymentForgerStateArtifactList{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1_ModelDeploymentForgerStateArtifactList(ref),
 		v1.ModelDeploymentList{}.OpenAPIModelName():                                     schema_gpustack_api_worker_v1_ModelDeploymentList(ref),
@@ -208,11 +211,13 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref),
 		v1alpha1.ModelDeploymentForgerDecision{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref),
 		v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName():             schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(ref),
+		v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationUsage(ref),
 		v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGoodputBaseline(ref),
 		v1alpha1.ModelDeploymentForgerKnowledgePack{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePack(ref),
 		v1alpha1.ModelDeploymentForgerKnowledgePackArtifactRef{}.OpenAPIModelName():     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackArtifactRef(ref),
 		v1alpha1.ModelDeploymentForgerKnowledgePackSource{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackSource(ref),
 		v1alpha1.ModelDeploymentForgerList{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref),
+		v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref),
 		v1alpha1.ModelDeploymentForgerProbeSpec{}.OpenAPIModelName():                    schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerProbeSpec(ref),
 		v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOSpec(ref),
 		v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref),
@@ -239,6 +244,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerStateArtifactStatus{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStateArtifactStatus(ref),
 		v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStateRef(ref),
 		v1alpha1.ModelDeploymentForgerStatus{}.OpenAPIModelName():                       schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStatus(ref),
+		v1alpha1.ModelDeploymentForgerUsageSummary{}.OpenAPIModelName():                 schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerUsageSummary(ref),
 		v1alpha1.ModelDeploymentForgerWindow{}.OpenAPIModelName():                       schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerWindow(ref),
 		v1alpha1.ModelDeploymentGroupMemberStatus{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentGroupMemberStatus(ref),
 		v1alpha1.ModelDeploymentGroupStatus{}.OpenAPIModelName():                        schema_gpustack_api_worker_v1alpha1_ModelDeploymentGroupStatus(ref),
@@ -3090,6 +3096,277 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerList(ref common.Referenc
 		},
 		Dependencies: []string{
 			v1.ModelDeploymentForger{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_ModelDeploymentForgerLiveSandboxMetrics(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerLiveSandboxMetrics reports live progress, decision activity, and in-progress token/time usage scraped from a running ForgeSandbox Pod's :9095/metrics?format=json endpoint.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"podName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PodName is the name of the active ForgeSandbox Pod.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"podIP": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PodIP is the IP address of the active ForgeSandbox Pod, when assigned.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"active": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Active reports whether the sandbox runner is actively serving live progress metrics.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"runnerPhase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RunnerPhase is the runner's self-reported execution phase (for example \"synthesizing\").",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"generation": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Generation is the runner's current internal evolution generation counter.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"maxGenerations": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxGenerations is the runner's configured internal evolution generation cap.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"activeKernelKey": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ActiveKernelKey is the single-GPU localKernelKey currently being synthesized or evaluated.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"candidatesEvaluated": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CandidatesEvaluated is the number of kernel candidates evaluated so far in this sandbox run.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"candidatesPassed": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CandidatesPassed is the number of kernel candidates that passed verification so far.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"bestSpeedupByKey": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BestSpeedupByKey maps each targeted localKernelKey to its best observed speedup ratio string.",
+							Type:        []string{"object"},
+							AdditionalProperties: &spec.SchemaOrBool{
+								Allows: true,
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"decisionMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DecisionMode reports the active decision router mode (for example \"fast\" or \"heuristic\").",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"decisionCalls": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DecisionCalls is the number of decision calls issued during this sandbox run.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"decisionFallbacks": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DecisionFallbacks is the number of decision calls that fell back to deterministic rules.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"decisionLastAction": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DecisionLastAction is the most recent decision action selected by the runner.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"usage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Usage carries the live in-progress token, call, cost, and duration breakdown for this run.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName()),
+						},
+					},
+					"startedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StartedAt records when the sandbox run started.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+					"updatedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "UpdatedAt records when the runner last updated its live metrics snapshot.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+					"scrapeError": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ScrapeError records a best-effort diagnostic when the live metrics endpoint could not be read.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_ModelDeploymentForgerMetrics(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerMetrics is the real-time metrics subresource of ModelDeploymentForger. It combines persisted deployment-wide cumulative usage and each role's latest completed generation with live progress and token/time billing scraped directly from any active ForgeSandbox Pod on port 9095.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"targetName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetName is the name of the target ModelDeployment managed by this forger.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"usage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Usage is the deployment-wide cumulative token, model-call, cost, and duration bill persisted on the forger's status.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerUsageSummary{}.OpenAPIModelName()),
+						},
+					},
+					"roles": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Roles reports per-role lifecycle state, latest completed generation, and optional live sandbox scrape results.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.ModelDeploymentForgerRoleMetrics{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"timestamp": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Timestamp records when this metrics snapshot was assembled.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1.ModelDeploymentForgerRoleMetrics{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerUsageSummary{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_ModelDeploymentForgerRoleMetrics(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerRoleMetrics reports persisted and live metrics for one targeted role.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the targeted role name in ModelDeployment.spec.roles.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase is the role's current closed-loop phase.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"activeGeneration": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ActiveGeneration is the monotonically increasing forge generation number for this role.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"lastGeneration": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LastGeneration is the single latest completed generation record persisted on the role status.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName()),
+						},
+					},
+					"liveSandbox": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LiveSandbox carries live progress and usage scraped from the role's active ForgeSandbox Pod when one is currently running.",
+							Ref:         ref(v1.ModelDeploymentForgerLiveSandboxMetrics{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+		Dependencies: []string{
+			v1.ModelDeploymentForgerLiveSandboxMetrics{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName()},
 	}
 }
 
@@ -10816,12 +11093,146 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(r
 							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
 						},
 					},
+					"usage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Usage records the token, model-call, cost, and duration breakdown for this forge generation.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"generation"},
 			},
 		},
 		Dependencies: []string{
-			metav1.Time{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerGenerationUsage records per-generation budgets, token usage, cost, and phase durations for a single forge generation.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"tokenBudget": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TokenBudget is the configured token budget cap for this generation, if any.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"wallTimeBudgetMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "WallTimeBudgetMs is the configured wall-clock time budget in milliseconds, if any.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"inputTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "InputTokens is the prompt or input token count consumed during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"outputTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OutputTokens is the completion or output token count consumed during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"reasoningTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ReasoningTokens is the reasoning token count consumed during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"totalTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TotalTokens is the total token count consumed during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"modelCalls": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ModelCalls is the count of model invocations made during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"costMicrousd": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) for this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"wallTimeMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "WallTimeMs is the elapsed wall-clock duration in milliseconds for this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"llmDurationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LLMDurationMs is the time in milliseconds spent in LLM calls during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"evalDurationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "EvalDurationMs is the time in milliseconds spent evaluating kernels during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"decisionDurationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DecisionDurationMs is the time in milliseconds spent in decision routing during this generation.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"completeness": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Completeness reports whether this generation's accounting is \"complete\" or \"partial\".",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"byModel": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"model",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ByModel breaks down this generation's token, call, cost, and duration totals by model name.",
+							MaxItems:    ptr.To[int64](16),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName()},
 	}
 }
 
@@ -11049,6 +11460,79 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref common.Re
 		},
 		Dependencies: []string{
 			v1alpha1.ModelDeploymentForger{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerModelUsage reports token, call, cost, and latency totals attributed to one model identifier within a forge generation or deployment-wide cumulative summary.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"model": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Model identifies the model name reported by the runner.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](256),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"inputTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "InputTokens is the number of prompt or input tokens billed to Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"outputTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OutputTokens is the number of completion or output tokens billed to Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"reasoningTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ReasoningTokens is the number of reasoning or thinking tokens billed to Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"totalTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TotalTokens is the total token count billed to Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"modelCalls": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ModelCalls is the number of model invocations executed against Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"costMicrousd": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"durationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DurationMs is the cumulative latency in milliseconds spent waiting on Model.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+				},
+				Required: []string{"model"},
+			},
+		},
 	}
 }
 
@@ -11341,8 +11825,8 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleStatus(ref com
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Generations is a bounded history (up to 16 entries) of forge generations for this role.",
-							MaxItems:    ptr.To[int64](16),
+							Description: "Generations retains only the single latest forge generation record for this role.",
+							MaxItems:    ptr.To[int64](1),
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -12500,11 +12984,131 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerStatus(ref common.
 							},
 						},
 					},
+					"usage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Usage records deployment-wide cumulative token, model-call, cost, and time totals accumulated across completed forge generations.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerUsageSummary{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			apiv1.Condition{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBindingStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleStatus{}.OpenAPIModelName()},
+			apiv1.Condition{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBindingStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerUsageSummary{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerUsageSummary(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerUsageSummary records deployment-wide cumulative token, cost, and time accounting accumulated across all completed forge generations of a ModelDeploymentForger.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"inputTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "InputTokens is the cumulative prompt or input token count across generations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"outputTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OutputTokens is the cumulative completion or output token count across generations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"reasoningTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ReasoningTokens is the cumulative reasoning token count across generations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"totalTokens": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TotalTokens is the cumulative total token count across generations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"modelCalls": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ModelCalls is the cumulative count of model invocations across generations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"costMicrousd": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CostMicrousd is the cumulative estimated spend in micro-USD (1e-6 USD).",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"wallTimeMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "WallTimeMs is the cumulative sandbox wall-clock duration in milliseconds.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"llmDurationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LLMDurationMs is the cumulative time in milliseconds spent in LLM invocations.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"evalDurationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "EvalDurationMs is the cumulative time in milliseconds spent evaluating candidate kernels.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"decisionDurationMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DecisionDurationMs is the cumulative time in milliseconds spent in decision routing.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"completeness": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Completeness reports whether all contributing generations provided complete accounting (\"complete\") or whether one or more generations reported partial figures (\"partial\").",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"byModel": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"model",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ByModel breaks down cumulative token, call, cost, and duration totals by model name.",
+							MaxItems:    ptr.To[int64](16),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName()},
 	}
 }
 

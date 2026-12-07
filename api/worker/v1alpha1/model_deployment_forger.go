@@ -171,6 +171,10 @@ const (
 	// ModelDeploymentForgerReasonReopenBudgetExhausted says the role exhausted its configured
 	// covered-key reopen budget within the reopen window.
 	ModelDeploymentForgerReasonReopenBudgetExhausted = "ReopenBudgetExhausted"
+
+	// ModelDeploymentForgerReasonBudgetExhausted says the sandbox runner exited after exhausting its
+	// configured budget, so forging pauses under Blocked=True until spec.sandbox changes.
+	ModelDeploymentForgerReasonBudgetExhausted = "BudgetExhausted"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
@@ -949,6 +953,12 @@ type ModelDeploymentForgerStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []gpustack.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,4,rep,name=conditions"` // nolint: lll
+
+	// Usage records deployment-wide cumulative token, model-call, cost, and time totals
+	// accumulated across completed forge generations.
+	//
+	// +optional
+	Usage *ModelDeploymentForgerUsageSummary `json:"usage,omitempty" protobuf:"bytes,5,opt,name=usage"`
 }
 
 // ModelDeploymentForgerBindingStatus reports the lease held on a target ModelDeployment.
@@ -1016,11 +1026,11 @@ type ModelDeploymentForgerRoleStatus struct {
 	// +k8s:validation:maxItems=32
 	ObservedBottlenecks []ModelDeploymentForgerBottleneck `json:"observedBottlenecks,omitempty" protobuf:"bytes,7,rep,name=observedBottlenecks"` // nolint: lll
 
-	// Generations is a bounded history (up to 16 entries) of forge generations for this role.
+	// Generations retains only the single latest forge generation record for this role.
 	//
 	// +optional
 	// +listType=atomic
-	// +k8s:validation:maxItems=16
+	// +k8s:validation:maxItems=1
 	Generations []ModelDeploymentForgerGenerationStatus `json:"generations,omitempty" protobuf:"bytes,8,rep,name=generations"`
 
 	// ForgeStateRef names the state artifact published for this role's most recent generation,
@@ -1291,6 +1301,204 @@ type ModelDeploymentForgerGenerationStatus struct {
 	//
 	// +optional
 	FinishedAt *meta.Time `json:"finishedAt,omitempty" protobuf:"bytes,8,opt,name=finishedAt"`
+
+	// Usage records the token, model-call, cost, and duration breakdown for this forge generation.
+	//
+	// +optional
+	Usage *ModelDeploymentForgerGenerationUsage `json:"usage,omitempty" protobuf:"bytes,9,opt,name=usage"`
+}
+
+// ModelDeploymentForgerModelUsage reports token, call, cost, and latency totals attributed to one
+// model identifier within a forge generation or deployment-wide cumulative summary.
+type ModelDeploymentForgerModelUsage struct {
+	// Model identifies the model name reported by the runner.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=256
+	Model string `json:"model" protobuf:"bytes,1,name=model"`
+
+	// InputTokens is the number of prompt or input tokens billed to Model.
+	//
+	// +optional
+	InputTokens int64 `json:"inputTokens,omitempty" protobuf:"varint,2,opt,name=inputTokens"`
+
+	// OutputTokens is the number of completion or output tokens billed to Model.
+	//
+	// +optional
+	OutputTokens int64 `json:"outputTokens,omitempty" protobuf:"varint,3,opt,name=outputTokens"`
+
+	// ReasoningTokens is the number of reasoning or thinking tokens billed to Model.
+	//
+	// +optional
+	ReasoningTokens int64 `json:"reasoningTokens,omitempty" protobuf:"varint,4,opt,name=reasoningTokens"`
+
+	// TotalTokens is the total token count billed to Model.
+	//
+	// +optional
+	TotalTokens int64 `json:"totalTokens,omitempty" protobuf:"varint,5,opt,name=totalTokens"`
+
+	// ModelCalls is the number of model invocations executed against Model.
+	//
+	// +optional
+	ModelCalls int64 `json:"modelCalls,omitempty" protobuf:"varint,6,opt,name=modelCalls"`
+
+	// CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.
+	//
+	// +optional
+	CostMicrousd int64 `json:"costMicrousd,omitempty" protobuf:"varint,7,opt,name=costMicrousd"`
+
+	// DurationMs is the cumulative latency in milliseconds spent waiting on Model.
+	//
+	// +optional
+	DurationMs int64 `json:"durationMs,omitempty" protobuf:"varint,8,opt,name=durationMs"`
+}
+
+// ModelDeploymentForgerUsageSummary records deployment-wide cumulative token, cost, and time
+// accounting accumulated across all completed forge generations of a ModelDeploymentForger.
+type ModelDeploymentForgerUsageSummary struct {
+	// InputTokens is the cumulative prompt or input token count across generations.
+	//
+	// +optional
+	InputTokens int64 `json:"inputTokens,omitempty" protobuf:"varint,1,opt,name=inputTokens"`
+
+	// OutputTokens is the cumulative completion or output token count across generations.
+	//
+	// +optional
+	OutputTokens int64 `json:"outputTokens,omitempty" protobuf:"varint,2,opt,name=outputTokens"`
+
+	// ReasoningTokens is the cumulative reasoning token count across generations.
+	//
+	// +optional
+	ReasoningTokens int64 `json:"reasoningTokens,omitempty" protobuf:"varint,3,opt,name=reasoningTokens"`
+
+	// TotalTokens is the cumulative total token count across generations.
+	//
+	// +optional
+	TotalTokens int64 `json:"totalTokens,omitempty" protobuf:"varint,4,opt,name=totalTokens"`
+
+	// ModelCalls is the cumulative count of model invocations across generations.
+	//
+	// +optional
+	ModelCalls int64 `json:"modelCalls,omitempty" protobuf:"varint,5,opt,name=modelCalls"`
+
+	// CostMicrousd is the cumulative estimated spend in micro-USD (1e-6 USD).
+	//
+	// +optional
+	CostMicrousd int64 `json:"costMicrousd,omitempty" protobuf:"varint,6,opt,name=costMicrousd"`
+
+	// WallTimeMs is the cumulative sandbox wall-clock duration in milliseconds.
+	//
+	// +optional
+	WallTimeMs int64 `json:"wallTimeMs,omitempty" protobuf:"varint,7,opt,name=wallTimeMs"`
+
+	// LLMDurationMs is the cumulative time in milliseconds spent in LLM invocations.
+	//
+	// +optional
+	LLMDurationMs int64 `json:"llmDurationMs,omitempty" protobuf:"varint,8,opt,name=llmDurationMs"`
+
+	// EvalDurationMs is the cumulative time in milliseconds spent evaluating candidate kernels.
+	//
+	// +optional
+	EvalDurationMs int64 `json:"evalDurationMs,omitempty" protobuf:"varint,9,opt,name=evalDurationMs"`
+
+	// DecisionDurationMs is the cumulative time in milliseconds spent in decision routing.
+	//
+	// +optional
+	DecisionDurationMs int64 `json:"decisionDurationMs,omitempty" protobuf:"varint,10,opt,name=decisionDurationMs"`
+
+	// Completeness reports whether all contributing generations provided complete accounting
+	// ("complete") or whether one or more generations reported partial figures ("partial").
+	//
+	// +optional
+	// +k8s:validation:enum=["complete","partial"]
+	Completeness string `json:"completeness,omitempty" protobuf:"bytes,11,opt,name=completeness"`
+
+	// ByModel breaks down cumulative token, call, cost, and duration totals by model name.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=model
+	// +k8s:validation:maxItems=16
+	ByModel []ModelDeploymentForgerModelUsage `json:"byModel,omitempty" protobuf:"bytes,12,rep,name=byModel"`
+}
+
+// ModelDeploymentForgerGenerationUsage records per-generation budgets, token usage, cost, and
+// phase durations for a single forge generation.
+type ModelDeploymentForgerGenerationUsage struct {
+	// TokenBudget is the configured token budget cap for this generation, if any.
+	//
+	// +optional
+	TokenBudget int64 `json:"tokenBudget,omitempty" protobuf:"varint,1,opt,name=tokenBudget"`
+
+	// WallTimeBudgetMs is the configured wall-clock time budget in milliseconds, if any.
+	//
+	// +optional
+	WallTimeBudgetMs int64 `json:"wallTimeBudgetMs,omitempty" protobuf:"varint,2,opt,name=wallTimeBudgetMs"`
+
+	// InputTokens is the prompt or input token count consumed during this generation.
+	//
+	// +optional
+	InputTokens int64 `json:"inputTokens,omitempty" protobuf:"varint,3,opt,name=inputTokens"`
+
+	// OutputTokens is the completion or output token count consumed during this generation.
+	//
+	// +optional
+	OutputTokens int64 `json:"outputTokens,omitempty" protobuf:"varint,4,opt,name=outputTokens"`
+
+	// ReasoningTokens is the reasoning token count consumed during this generation.
+	//
+	// +optional
+	ReasoningTokens int64 `json:"reasoningTokens,omitempty" protobuf:"varint,5,opt,name=reasoningTokens"`
+
+	// TotalTokens is the total token count consumed during this generation.
+	//
+	// +optional
+	TotalTokens int64 `json:"totalTokens,omitempty" protobuf:"varint,6,opt,name=totalTokens"`
+
+	// ModelCalls is the count of model invocations made during this generation.
+	//
+	// +optional
+	ModelCalls int64 `json:"modelCalls,omitempty" protobuf:"varint,7,opt,name=modelCalls"`
+
+	// CostMicrousd is the estimated spend in micro-USD (1e-6 USD) for this generation.
+	//
+	// +optional
+	CostMicrousd int64 `json:"costMicrousd,omitempty" protobuf:"varint,8,opt,name=costMicrousd"`
+
+	// WallTimeMs is the elapsed wall-clock duration in milliseconds for this generation.
+	//
+	// +optional
+	WallTimeMs int64 `json:"wallTimeMs,omitempty" protobuf:"varint,9,opt,name=wallTimeMs"`
+
+	// LLMDurationMs is the time in milliseconds spent in LLM calls during this generation.
+	//
+	// +optional
+	LLMDurationMs int64 `json:"llmDurationMs,omitempty" protobuf:"varint,10,opt,name=llmDurationMs"`
+
+	// EvalDurationMs is the time in milliseconds spent evaluating kernels during this generation.
+	//
+	// +optional
+	EvalDurationMs int64 `json:"evalDurationMs,omitempty" protobuf:"varint,11,opt,name=evalDurationMs"`
+
+	// DecisionDurationMs is the time in milliseconds spent in decision routing during this generation.
+	//
+	// +optional
+	DecisionDurationMs int64 `json:"decisionDurationMs,omitempty" protobuf:"varint,12,opt,name=decisionDurationMs"`
+
+	// Completeness reports whether this generation's accounting is "complete" or "partial".
+	//
+	// +optional
+	// +k8s:validation:enum=["complete","partial"]
+	Completeness string `json:"completeness,omitempty" protobuf:"bytes,13,opt,name=completeness"`
+
+	// ByModel breaks down this generation's token, call, cost, and duration totals by model name.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=model
+	// +k8s:validation:maxItems=16
+	ByModel []ModelDeploymentForgerModelUsage `json:"byModel,omitempty" protobuf:"bytes,14,rep,name=byModel"`
 }
 
 // ModelDeploymentForgerGenerationOutcome classifies the terminal result of one forge generation.

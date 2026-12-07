@@ -639,9 +639,14 @@ def make_moe_dispatch_wrapper(
             if isinstance(tensor_cls, type)
             else all(_shape_tuple(a) is not None for a in args)
         )
+        dynamo_fn = getattr(
+            getattr(torch_mod, "compiler", None), "is_dynamo_compiling", None
+        )
+        in_dynamo = callable(dynamo_fn) and dynamo_fn()
         for ov in candidates:
             if not _matches_moe_const_axes(ov, instance, args, kwargs):
-                registry.record_shape_mismatch(ov.local_kernel_key)
+                if not in_dynamo:
+                    registry.record_shape_mismatch(ov.local_kernel_key)
                 continue
             if instance is None and not kwargs and 2 <= len(args) <= 12 and all_tensors:
                 custom_op = _ensure_moe_torch_custom_op(
@@ -649,7 +654,8 @@ def make_moe_dispatch_wrapper(
                 )
                 if custom_op is not None:
                     return custom_op(*args)
-            registry.record_compile_bypass(ov.local_kernel_key, torch_mod=torch_mod)
+            if not in_dynamo:
+                registry.record_compile_bypass(ov.local_kernel_key, torch_mod=torch_mod)
             continue
         return _MOE_COMPILED_FALLBACK
 

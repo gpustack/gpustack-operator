@@ -49,39 +49,59 @@ func assertRestrictedPSACompliant(t *testing.T, pod *core.Pod) {
 
 	require.NotNil(t, pod.Spec.AutomountServiceAccountToken)
 	require.False(t, *pod.Spec.AutomountServiceAccountToken)
+	require.False(t, pod.Spec.HostNetwork)
+	require.False(t, pod.Spec.HostPID)
+	require.False(t, pod.Spec.HostIPC)
 	require.Equal(t, core.RestartPolicyNever, pod.Spec.RestartPolicy)
 	require.NotNil(t, pod.Spec.SecurityContext)
-	require.NotNil(t, pod.Spec.SecurityContext.RunAsNonRoot)
-	require.True(t, *pod.Spec.SecurityContext.RunAsNonRoot)
-	require.NotNil(t, pod.Spec.SecurityContext.RunAsUser)
-	require.Equal(t, int64(65532), *pod.Spec.SecurityContext.RunAsUser)
-	require.NotNil(t, pod.Spec.SecurityContext.RunAsGroup)
-	require.Equal(t, int64(65532), *pod.Spec.SecurityContext.RunAsGroup)
-	require.NotNil(t, pod.Spec.SecurityContext.FSGroup)
-	require.Equal(t, int64(65532), *pod.Spec.SecurityContext.FSGroup)
+	require.Nil(t, pod.Spec.SecurityContext.RunAsNonRoot, "ForgeSandbox must not force RunAsNonRoot")
+	require.Nil(t, pod.Spec.SecurityContext.RunAsUser, "ForgeSandbox must not force non-root UID")
+	require.Nil(t, pod.Spec.SecurityContext.RunAsGroup, "ForgeSandbox must not force non-root GID")
+	require.Nil(t, pod.Spec.SecurityContext.FSGroup, "ForgeSandbox must not force FSGroup")
+	require.Empty(t, pod.Spec.SecurityContext.SupplementalGroups, "ForgeSandbox must not inject host SupplementalGroups")
 	require.NotNil(t, pod.Spec.SecurityContext.SeccompProfile)
 	require.Equal(t, core.SeccompProfileTypeRuntimeDefault, pod.Spec.SecurityContext.SeccompProfile.Type)
 
+	hasTmpVol := false
 	for _, vol := range pod.Spec.Volumes {
 		require.Nil(t, vol.HostPath, "ForgeSandbox must never mount hostPath volume %q", vol.Name)
+		require.Nil(t, vol.PersistentVolumeClaim, "ForgeSandbox must never mount PVC volume %q", vol.Name)
+		if vol.Name == TmpVolumeName && vol.EmptyDir != nil && vol.EmptyDir.SizeLimit != nil {
+			hasTmpVol = true
+			require.True(t, defaultTmpSizeLimitQty.Equal(*vol.EmptyDir.SizeLimit))
+		}
 	}
+	require.True(t, hasTmpVol, "ForgeSandbox must define bounded tmp emptyDir volume")
 
 	allContainers := append([]core.Container{}, pod.Spec.InitContainers...)
 	allContainers = append(allContainers, pod.Spec.Containers...)
 	for _, c := range allContainers {
 		require.NotNil(t, c.SecurityContext, "container %q missing SecurityContext", c.Name)
+		require.NotNil(t, c.SecurityContext.Privileged)
+		require.False(t, *c.SecurityContext.Privileged)
 		require.NotNil(t, c.SecurityContext.AllowPrivilegeEscalation)
 		require.False(t, *c.SecurityContext.AllowPrivilegeEscalation)
-		require.NotNil(t, c.SecurityContext.RunAsNonRoot)
-		require.True(t, *c.SecurityContext.RunAsNonRoot)
-		require.NotNil(t, c.SecurityContext.RunAsUser)
-		require.Equal(t, int64(65532), *c.SecurityContext.RunAsUser)
-		require.NotNil(t, c.SecurityContext.RunAsGroup)
-		require.Equal(t, int64(65532), *c.SecurityContext.RunAsGroup)
+		require.NotNil(t, c.SecurityContext.ReadOnlyRootFilesystem)
+		require.True(t, *c.SecurityContext.ReadOnlyRootFilesystem)
+		require.Nil(t, c.SecurityContext.RunAsNonRoot)
+		require.Nil(t, c.SecurityContext.RunAsUser)
+		require.Nil(t, c.SecurityContext.RunAsGroup)
 		require.NotNil(t, c.SecurityContext.Capabilities)
 		require.Equal(t, []core.Capability{"ALL"}, c.SecurityContext.Capabilities.Drop)
 		require.NotNil(t, c.SecurityContext.SeccompProfile)
 		require.Equal(t, core.SeccompProfileTypeRuntimeDefault, c.SecurityContext.SeccompProfile.Type)
+
+		switch c.Name {
+		case RunnerContainerName:
+			require.Contains(t, c.Ports, core.ContainerPort{
+				Name:          ForgeSandboxMetricsPortName,
+				ContainerPort: ForgeSandboxMetricsPort,
+				Protocol:      core.ProtocolTCP,
+			})
+			require.Contains(t, c.VolumeMounts, core.VolumeMount{Name: TmpVolumeName, MountPath: TmpMountPath})
+		case VerifierContainerName, HoldContainerName:
+			require.Contains(t, c.VolumeMounts, core.VolumeMount{Name: TmpVolumeName, MountPath: TmpMountPath})
+		}
 	}
 }
 
@@ -355,6 +375,11 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 			{Name: EnvForgePreviousStateDir, Value: ""},
 			{Name: EnvForgeEngineImage, Value: ""},
 			{Name: EnvForgeKBDir, Value: ""},
+			{Name: "HOME", Value: "/tmp"},
+			{Name: "TMPDIR", Value: "/tmp"},
+			{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
+			{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
+			{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 		}, pod.Spec.InitContainers[0].Env)
 		require.Len(t, pod.Spec.Containers, 1)
 		require.Equal(t, HoldContainerName, pod.Spec.Containers[0].Name)
@@ -489,6 +514,11 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 			{Name: EnvForgePreviousStateDir, Value: ""},
 			{Name: EnvForgeEngineImage, Value: "vllm/vllm-openai:v0.8.5"},
 			{Name: EnvForgeKBDir, Value: ""},
+			{Name: "HOME", Value: "/tmp"},
+			{Name: "TMPDIR", Value: "/tmp"},
+			{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
+			{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
+			{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
 			{
 				Name: "LOOPWRIGHT_CONFIG_KEY",
@@ -897,6 +927,11 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 			{Name: EnvForgePreviousStateDir, Value: ""},
 			{Name: EnvForgeEngineImage, Value: "vllm/vllm-openai:v0.8.5"},
 			{Name: EnvForgeKBDir, Value: ""},
+			{Name: "HOME", Value: "/tmp"},
+			{Name: "TMPDIR", Value: "/tmp"},
+			{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
+			{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
+			{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
 		}, runnerCtr.Env)
 	})
@@ -1501,4 +1536,79 @@ func TestBuildSandboxPod_KnowledgePacksAndEngineImageEnv(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "@sha256:")
+}
+
+func TestBuildInputConfigMap_CumulativeUsagePassthroughAndValidation(t *testing.T) {
+	t.Parallel()
+
+	forger := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-usage-forger",
+			Namespace: "default",
+			UID:       "forger-usage-uid-1",
+		},
+	}
+	key := sampleValidKernelKey(t, modelkernelkey.OpFamilyRMSNorm)
+
+	baseReq := ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.8.5",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_90a",
+		TargetKernelKeys: []string{key},
+		MinSpeedupRatio:  1.05,
+		Atol:             1e-2,
+		Rtol:             1e-2,
+	}
+
+	// Nil CumulativeUsage must omit "cumulativeUsage" from forge-request.json.
+	cmNil, _, err := BuildInputConfigMap(InputConfigMapSpec{
+		Forger:     forger,
+		Name:       "cm-no-usage",
+		RoleName:   "decode",
+		Generation: 1,
+		Request:    baseReq,
+	})
+	require.NoError(t, err)
+	require.NotContains(t, cmNil.Data[ForgeRequestFileName], "cumulativeUsage")
+
+	// Populated CumulativeUsage must round-trip cleanly into forge-request.json.
+	withUsage := baseReq
+	withUsage.CumulativeUsage = &ForgeRequestCumulativeUsage{
+		InputTokens:     12000,
+		OutputTokens:    3500,
+		ReasoningTokens: 800,
+		TotalTokens:     15500,
+		ModelCalls:      6,
+		CostMicrousd:    24500,
+		WallTimeMs:      91000,
+	}
+	cmUsage, _, err := BuildInputConfigMap(InputConfigMapSpec{
+		Forger:     forger,
+		Name:       "cm-with-usage",
+		RoleName:   "decode",
+		Generation: 2,
+		Request:    withUsage,
+	})
+	require.NoError(t, err)
+	require.Contains(t, cmUsage.Data[ForgeRequestFileName], `"cumulativeUsage"`)
+
+	var decoded ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(cmUsage.Data[ForgeRequestFileName]), &decoded))
+	require.NotNil(t, decoded.CumulativeUsage)
+	require.Equal(t, withUsage.CumulativeUsage, decoded.CumulativeUsage)
+
+	// Negative cumulative usage fields must fail validation.
+	negReq := baseReq
+	negReq.CumulativeUsage = &ForgeRequestCumulativeUsage{TotalTokens: -1}
+	_, _, err = BuildInputConfigMap(InputConfigMapSpec{
+		Forger:     forger,
+		Name:       "cm-neg-usage",
+		RoleName:   "decode",
+		Generation: 3,
+		Request:    negReq,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cumulativeUsage")
 }

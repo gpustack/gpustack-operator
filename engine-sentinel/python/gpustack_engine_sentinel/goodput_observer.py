@@ -110,7 +110,11 @@ class GoodputObserver:
     ) -> None:
         self._lock = threading.Lock()
         self._max_records = max(64, int(max_records))
-        self._clock = clock or time.monotonic
+        # Use wall-clock Unix epoch seconds by default so external window queries
+        # (start_ts / end_ts from gpustack-operator) align across Pods and nodes,
+        # while using a monotonic clock for internal TTFT/ITL latency deltas.
+        self._clock = clock or time.time
+        self._duration_clock = clock or time.monotonic
         self._records: deque[SanitizedRequestRecord] = deque(maxlen=self._max_records)
         self._in_flight_arrivals: dict[int, float] = {}
         self._next_req_id = 0
@@ -359,14 +363,16 @@ async def observe_inference_asgi_call(
 ) -> None:
     """Wrap an ASGI inference call to record sanitized timing and token counts."""
     now_fn = clock or observer._clock
+    dur_now_fn = clock or observer._duration_clock
     arrival_ts = now_fn()
+    arrival_mono = dur_now_fn()
     req_id, concurrent_before = observer.begin_request(arrival_ts)
 
     status_code = 200
     response_completed = False
     client_disconnected = False
-    first_chunk_ts: float | None = None
-    prev_chunk_ts: float | None = None
+    first_chunk_mono: float | None = None
+    prev_chunk_mono: float | None = None
     itl_deltas_ms: list[float] = []
     sse_data_events = 0
     is_event_stream = False
@@ -380,7 +386,7 @@ async def observe_inference_asgi_call(
         return msg
 
     async def _wrapped_send(message: dict[str, Any]) -> None:
-        nonlocal status_code, response_completed, first_chunk_ts, prev_chunk_ts
+        nonlocal status_code, response_completed, first_chunk_mono, prev_chunk_mono
         nonlocal sse_data_events, is_event_stream
         msg_type = message.get("type")
         if msg_type == "http.response.start":
@@ -397,7 +403,7 @@ async def observe_inference_asgi_call(
         elif msg_type == "http.response.body":
             body = message.get("body") or b""
             if body:
-                ts = now_fn()
+                ts_mono = dur_now_fn()
                 if is_event_stream:
                     # Count non-[DONE] SSE data frames for token timing without reading text.
                     for line in body.splitlines():
@@ -406,16 +412,16 @@ async def observe_inference_asgi_call(
                             b"[DONE]"
                         ):
                             sse_data_events += 1
-                            if first_chunk_ts is None:
-                                first_chunk_ts = ts
-                            elif prev_chunk_ts is not None:
+                            if first_chunk_mono is None:
+                                first_chunk_mono = ts_mono
+                            elif prev_chunk_mono is not None:
                                 itl_deltas_ms.append(
-                                    max(0.0, (ts - prev_chunk_ts) * 1000.0)
+                                    max(0.0, (ts_mono - prev_chunk_mono) * 1000.0)
                                 )
-                            prev_chunk_ts = ts
+                            prev_chunk_mono = ts_mono
                 else:
-                    if first_chunk_ts is None:
-                        first_chunk_ts = ts
+                    if first_chunk_mono is None:
+                        first_chunk_mono = ts_mono
                 if len(tail_bytes) + len(body) > 8192:
                     keep = max(0, 8192 - len(body))
                     if keep > 0:
@@ -440,6 +446,7 @@ async def observe_inference_asgi_call(
         raise
     finally:
         finish_ts = now_fn()
+        finish_mono = dur_now_fn()
         prompt_toks, comp_toks = _extract_usage_counts_from_tail(bytes(tail_bytes))
         if comp_toks is None:
             if is_event_stream:
@@ -461,9 +468,9 @@ async def observe_inference_asgi_call(
                 comp_toks = 0
 
         eff_ttft = (
-            max(0.0, (first_chunk_ts - arrival_ts) * 1000.0)
-            if first_chunk_ts is not None
-            else max(0.0, (finish_ts - arrival_ts) * 1000.0)
+            max(0.0, (first_chunk_mono - arrival_mono) * 1000.0)
+            if first_chunk_mono is not None
+            else max(0.0, (finish_mono - arrival_mono) * 1000.0)
         )
         prefill_ms = eff_ttft if concurrent_before == 0 else None
         itl_q_ms: float | None = None

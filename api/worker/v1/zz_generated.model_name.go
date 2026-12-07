@@ -246,6 +246,21 @@ func (in ModelDeploymentForgerList) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveSandboxMetrics) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveSandboxMetrics"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerMetrics) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerMetrics"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerRoleMetrics) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerRoleMetrics"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerStateArtifact) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.ModelDeploymentForgerStateArtifact"
 }

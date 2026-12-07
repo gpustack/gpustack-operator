@@ -4,7 +4,7 @@ The source fills verified safetensors bytes into pinned host memory it
 owns, then registers that exact memory with the native backend. Two
 allocation owners exist, one per vendor scope:
 
-- NVIDIA source: owned mappings pinned through Torch's CUDA/HIP runtime.
+- NVIDIA/AMD (NIXL) source: owned mappings pinned through Torch's CUDA/HIP runtime.
 - Ascend source: ACL page-locked host memory (aclrtMallocHost) under a
   process-wide, refcounted ACL runtime the HIXL backend shares. The
   source image intentionally ships no Torch/torch_npu, so the ACL path
@@ -116,7 +116,7 @@ class TorchPinnedOwner:
                 import torch as torch_module
             except ImportError as exc:
                 raise SourceUnavailableError(
-                    "the NVIDIA source needs torch for pinned host "
+                    "the NIXL source needs torch for pinned host "
                     f"memory and torch is unavailable: {exc}"
                 ) from None
             self._torch = torch_module
