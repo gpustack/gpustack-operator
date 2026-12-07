@@ -2528,3 +2528,158 @@ def test_gemma_rmsnorm_adds_one_to_weight_and_gated_rmsnorm_excluded() -> None:
         _forged_rms, sig, "rmsnorm", gemma, ("x_tensor", "res_tensor"), {}
     )
     assert ok_res is False
+
+    # Standalone Qwen3_5RMSNorm and Qwen3NextRMSNorm classes also use zero-centered (1 + w) weights.
+    class Qwen3_5RMSNorm:
+        name = "qwen3_5_rms_norm"
+
+        def __init__(self) -> None:
+            self.weight = _FakeWeight([0.5, -0.25])
+            self.variance_epsilon = 1e-6
+
+    class Qwen3NextRMSNorm:
+        name = "qwen3next_rms_norm"
+
+        def __init__(self) -> None:
+            self.weight = _FakeWeight([0.1, 0.2])
+            self.variance_epsilon = 1e-6
+
+    for inst, expected in (
+        (Qwen3_5RMSNorm(), [1.5, 0.75]),
+        (Qwen3NextRMSNorm(), [1.1, 1.2]),
+    ):
+        captured.clear()
+        ok_q, res_q = _adapt_and_call_override(
+            _forged_rms, sig, "rmsnorm", inst, ("x_tensor",), {}
+        )
+        assert ok_q is True
+        assert res_q == "forged_out"
+        assert captured["weight"] == expected
+
+
+def test_gemma_rmsnorm_weight_shift_is_cached_and_invalidates_on_weight_replace() -> (
+    None
+):
+    from gpustack_engine_sentinel.kernel_loader import _effective_rmsnorm_weight
+
+    calls = [0]
+
+    class _CountingWeight:
+        dtype = "bfloat16"
+        device = "cuda:0"
+        _version = 1
+
+        def __init__(self, vals: list[float]) -> None:
+            self.vals = vals
+
+        def float(self) -> _CountingWeight:
+            calls[0] += 1
+            return self
+
+        def __add__(self, scalar: float) -> list[float]:
+            return [v + scalar for v in self.vals]
+
+    class GemmaRMSNorm:
+        name = "gemma_rms_norm"
+
+        def __init__(self) -> None:
+            self.weight = _CountingWeight([0.0, 0.5])
+
+    inst = GemmaRMSNorm()
+    first = _effective_rmsnorm_weight(inst, inst.weight)
+    second = _effective_rmsnorm_weight(inst, inst.weight)
+    assert first == [1.0, 1.5]
+    assert second is first
+    assert calls[0] == 1
+
+    # Replacing the weight tensor invalidates the cached shifted tensor.
+    inst.weight = _CountingWeight([1.0, 2.0])
+    third = _effective_rmsnorm_weight(inst, inst.weight)
+    assert third == [2.0, 3.0]
+    assert calls[0] == 2
+
+
+def test_rope_kv_append_caches_full_cos_sin_tables_across_calls() -> None:
+    import inspect
+
+    from gpustack_engine_sentinel.kernel_loader import _adapt_and_call_override
+
+    repeat_calls = [0]
+
+    class _FakeTensor:
+        def __init__(self, data: Any, dtype: str = "float16") -> None:
+            self.data = data
+            self.dtype = dtype
+            self.device = "cuda:0"
+            self._version = 1
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                if data[0] and isinstance(data[0][0], list):
+                    self.shape = (len(data), len(data[0]), len(data[0][0]))
+                    self.ndim = 3
+                else:
+                    self.shape = (len(data), len(data[0]))
+                    self.ndim = 2
+            else:
+                self.shape = (len(data),)
+                self.ndim = 1
+
+        def to(self, dtype: str) -> _FakeTensor:
+            return _FakeTensor(self.data, dtype=dtype)
+
+        def repeat(self, r0: int, r1: int) -> _FakeTensor:
+            assert r0 == 1 and r1 == 2
+            repeat_calls[0] += 1
+            return _FakeTensor([row + row for row in self.data], dtype=self.dtype)
+
+        def __getitem__(self, idx: Any) -> _FakeTensor:
+            if isinstance(idx, tuple) and len(idx) == 2:
+                rows_idx, cols_idx = idx
+                rows = self.data[rows_idx]
+                return _FakeTensor([r[cols_idx] for r in rows], dtype=self.dtype)
+            if isinstance(idx, _FakeTensor):
+                return _FakeTensor([self.data[i] for i in idx.data], dtype=self.dtype)
+            return _FakeTensor(self.data[idx], dtype=self.dtype)
+
+    class _FakeRotaryEmbedding:
+        head_size = 4
+        rotary_dim = 4
+        is_neox_style = True
+
+        def __init__(self) -> None:
+            # 3 positions, head_size=4 => cos=[0:2], sin=[2:4]
+            self.cos_sin_cache = _FakeTensor(
+                [
+                    [1.0, 2.0, 10.0, 20.0],
+                    [3.0, 4.0, 30.0, 40.0],
+                    [5.0, 6.0, 50.0, 60.0],
+                ],
+                dtype="float32",
+            )
+
+    seen: list[tuple[Any, Any]] = []
+
+    def _forged_rope(q: Any, k: Any, cos: Any, sin: Any) -> tuple[Any, Any]:
+        seen.append((cos.data, sin.data))
+        return q, k
+
+    sig = inspect.signature(_forged_rope)
+    rope = _FakeRotaryEmbedding()
+    q = _FakeTensor([[[0.0, 0.0, 0.0, 0.0]]], dtype="float16")
+    k = _FakeTensor([[[0.0, 0.0, 0.0, 0.0]]], dtype="float16")
+    pos0 = _FakeTensor([0], dtype="int64")
+    pos2 = _FakeTensor([2], dtype="int64")
+
+    ok1, _ = _adapt_and_call_override(
+        _forged_rope, sig, "rope_kv_append", rope, (pos0, q, k), {}
+    )
+    ok2, _ = _adapt_and_call_override(
+        _forged_rope, sig, "rope_kv_append", rope, (pos2, q, k), {}
+    )
+    assert ok1 is True
+    assert ok2 is True
+    assert seen == [
+        ([[1.0, 2.0, 1.0, 2.0]], [[10.0, 20.0, 10.0, 20.0]]),
+        ([[5.0, 6.0, 5.0, 6.0]], [[50.0, 60.0, 50.0, 60.0]]),
+    ]
+    # Full cos and sin tables were materialized once (2 repeats total), not per forward call.
+    assert repeat_calls[0] == 2

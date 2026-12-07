@@ -135,7 +135,7 @@ and `rtol` (`allclose_passed: true`), and `speedup_factor >= minSpeedupRatio`.
 
 | Surface | Fields and bounds | Rendering and isolation |
 |---|---|---|
-| Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `1800`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` valid DNS-1123 subdomain names, no duplicates) | PSA `baseline`-hardened (`uid=0`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`) with bounded `/tmp` `emptyDir` (`2Gi`), TCP `9095` `metrics` port on `forge-runner`, and an owner-referenced `<forger>-sandbox` `NetworkPolicy` (ingress TCP `9095` from operator namespace only; egress to DNS, operator-namespace broker ports `8080`/`443`/`8443`, and public internet excluding metadata/RFC1918). `imagePullSecrets` merges target `role.imagePullSecrets` followed by `sandbox.imagePullSecrets` (deduplicated in order) so `forge-verifier` still pulls private engine images; main container `forge-hold` runs `gpustack-operator model-forger hold`. |
+| Pod envelope | `priorityClassName`, `activeDeadlineSeconds` (`60..14400`, default `1800`), `outputSizeLimit` (`64Mi..16Gi`, default `2Gi`), `imagePullSecrets` (`<= 32` valid DNS-1123 subdomain names, no duplicates) | PSA `baseline`-hardened (`Privileged: false`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`; `RunAsUser`/`RunAsNonRoot`/`FSGroup` intentionally unset so stock verifier and GPU/ROCm runner images use their default `USER`) with bounded `/tmp` `emptyDir` (`2Gi`), TCP `9095` `metrics` port on `forge-runner`, and an owner-referenced `<forger>-sandbox` `NetworkPolicy` (ingress TCP `9095` from operator namespace only; egress to DNS, operator-namespace broker ports `8080`/`443`/`8443`, and IPv4 HTTPS TCP `443` to `0.0.0.0/0` excluding `169.254.0.0/16`, `100.64.0.0/10`, `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`; IPv6 is CNI-dependent). `imagePullSecrets` merges target `role.imagePullSecrets` followed by `sandbox.imagePullSecrets` (deduplicated in order) so `forge-verifier` still pulls private engine images; main container `forge-hold` runs `gpustack-operator model-forger hold`. |
 | `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active` modes — optional in `ObserveOnly` — and `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes` when provided) or `Mock` (rejects non-nil `runner`, running `gpustack-operator model-forger mock` and `model-forger verify`); `imagePullPolicy` (`Always`, `Never`, `IfNotPresent`); `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` renders strictly on `initContainer: forge-runner` and is never passed to `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` is set on both `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine` for the last non-empty line. |
 | `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid env names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, exactly one of `configMapRef` or `secretRef`, optional valid `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`. `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`, `GPUSTACK_FORGE_STATE_DIR`, and `GPUSTACK_FORGE_PREVIOUS_STATE_DIR` are always injected in `Env` (state variables empty when disabled or unmounted) so Kubernetes prioritizes them over `EnvFrom`. |
 | `sandbox.stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` `emptyDir` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) and `gpustack-step-v1` wrappers on `forge-runner` and `forge-verifier` (`model-forger run-step` in `Mock`, `/bin/sh` + `gpustack_engine_sentinel.forge_step` in `External`) that record the real exit code into `/dev/termination-log` and exit `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. |
@@ -218,12 +218,11 @@ a sandbox.
    and verifies the serving TLS certificate against `model-manager`'s `ca.crt` and `Service`
    `ServerName`. `model-manager` validates the token via `TokenReview` against
    `system:serviceaccount:<ns>:<--ingest-service-account>`.
-2. **Live ownership and split init barrier**: Using `APIReader`, `model-manager` verifies that
-   `ModelDeploymentForger.status.roles[*].activeSandbox.podUID == req.PodUID`, that the `Pod` runs
-   on `d.NodeID` with controller `ownerReference` matching the forger UID, and that the init barrier
-   passes by kind. `ForgeSandbox` `Pod`s run under PSA `baseline` (`uid=0`,
-   `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`,
-   `SeccompProfile: RuntimeDefault`) with random nonces to prevent pre-creation adoption.
+2. **Live ownership and split init barrier**: Using `APIReader`, `model-manager` verifies
+   `activeSandbox.podUID == req.PodUID`, that the `Pod` runs on `d.NodeID` with controller
+   `ownerReference` matching the forger UID, and that the init barrier passes by kind. Sandboxes
+   enforce PSA `baseline` ROFS hardening with image-default `USER` (`RunAsUser`/`RunAsNonRoot`
+   unset) and random nonces to prevent pre-creation adoption.
 
    `Kernel` requires both `forge-runner` and `forge-verifier` `Terminated` with `ExitCode == 0`;
    `ForgeState` requires `sandbox.stateOutput.enabled == true` and `forge-runner` `Terminated` with
@@ -402,6 +401,43 @@ emits `PinnedCapacityExceeded` warning events without aborting reconciliation fo
   `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`,
   `gpustack_forger_llm_tokens_total{model,type}`, `gpustack_forger_llm_cost_microusd_total{model}`,
   and `gpustack_forger_wall_time_seconds_total{phase}`.
+
+### Usage billing wire contract
+
+External runners opt into two-layer usage billing by emitting non-negative JSON totals in either
+`$GPUSTACK_FORGE_OUTPUT_DIR/usage-summary.json` (for kernel or state trees) or a top-level
+`"usage"` object inside `$GPUSTACK_FORGE_STATE_DIR/snapshot-manifest.json` (which takes precedence
+during state ingest). Malformed or absent usage files are ignored fail-open so accounting never
+blocks artifact ingestion:
+
+| Field | Type / bounds | Notes |
+|---|---|---|
+| `tokenBudget`, `wallTimeBudgetMs` | Non-negative `int64` | Per-generation budgets enforced by the runner |
+| `inputTokens`, `outputTokens`, `reasoningTokens`, `totalTokens` | Non-negative `int64` | If `totalTokens` is `0`, `inputTokens + outputTokens` is computed with int64 saturation |
+| `modelCalls`, `costMicrousd` | Non-negative `int64` | Total LLM invocations and estimated cost in micro-USD (`1e-6` USD) |
+| `wallTimeMs`, `llmDurationMs`, `evalDurationMs`, `decisionDurationMs` | Non-negative `int64` | End-to-end and phase durations in milliseconds |
+| `completeness` | `"complete"` or `"partial"` | Case-insensitive; `"partial"` propagates into cumulative `status.usage` |
+| `byModel` | Array of objects or map keyed by model name | Each entry holds `model`, token counts, `modelCalls`, `costMicrousd`, `durationMs`; model names truncate on UTF-8 rune boundaries to `<= 256` bytes and > 16 models fold into `"other"` |
+
+### Live sandbox metrics contract
+
+While a `ForgeSandbox` `Pod` is active, the `ModelDeploymentForger` `metrics` subresource queries
+each active sandbox on `GET http://<podIP>:9095/metrics?format=json` (`Accept: application/json`,
+`2s` per-sandbox timeout, `1 MiB` response cap, HTTP redirects disabled). Serving `:9095` is
+optional for custom runners: if the endpoint is absent or unreachable, `/metrics` still returns
+persisted `status.usage` and `lastGeneration` while recording `liveSandbox.scrapeError`.
+
+| JSON field | Type | Mapped subresource field |
+|---|---|---|
+| `active` | `bool` (optional, defaults `true`) | `liveSandbox.active` |
+| `runnerPhase` (or `phase`) | `string` | `liveSandbox.runnerPhase` |
+| `generation`, `maxGenerations` | `int64` | `liveSandbox.generation`, `liveSandbox.maxGenerations` |
+| `activeKernelKey` | `string` | `liveSandbox.activeKernelKey` |
+| `candidatesEvaluated`, `candidatesPassed` | `int64` | `liveSandbox.candidatesEvaluated`, `liveSandbox.candidatesPassed` |
+| `bestSpeedupByKey` | `map<string, number\|string>` | `liveSandbox.bestSpeedupByKey` |
+| `decision` (`{mode,calls,fallbacks,lastAction}`) or flat `decisionMode` / `decisionCalls` / `decisionFallbacks` / `decisionLastAction` | object or scalars | `liveSandbox.decision*` |
+| `usage` | Usage object (same schema as above) | `liveSandbox.usage` |
+| `startedAt`, `updatedAt` | RFC3339 string or Unix ms/s number | `liveSandbox.startedAt`, `liveSandbox.updatedAt` |
 
 ---
 

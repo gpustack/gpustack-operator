@@ -51,8 +51,9 @@ func SandboxNetworkPolicyName(forgerName string) string {
 // Pods created by forger:
 //   - Ingress: allow TCP port 9095 (metrics) ONLY from operatorNamespace (default gpustack-system).
 //   - Egress: allow DNS (UDP/TCP 53) to kube-system, in-cluster LLM broker ports (8080/443/8443)
-//     to operatorNamespace, and outbound public internet traffic (0.0.0.0/0 excluding cloud
-//     metadata 169.254.169.254/32 and RFC1918 private pod/tenant CIDRs).
+//     to operatorNamespace, and outbound IPv4 HTTPS (TCP 443) traffic (0.0.0.0/0 excluding
+//     link-local 169.254.0.0/16, CGNAT 100.64.0.0/10, and RFC1918 private CIDRs).
+//     IPv6 egress behavior is CNI-dependent; dual-stack clusters should add a companion policy.
 func BuildSandboxNetworkPolicy(
 	forger *workercore.ModelDeploymentForger,
 	operatorNamespace string,
@@ -72,7 +73,6 @@ func BuildSandboxNetworkPolicy(
 	protoUDP := core.ProtocolUDP
 	portMetrics := intstr.FromInt32(ForgeSandboxMetricsPort)
 	portDNS := intstr.FromInt32(53)
-	portHTTP := intstr.FromInt32(80)
 	portHTTPS := intstr.FromInt32(443)
 	portBrokerHTTP := intstr.FromInt32(8080)
 	portBrokerHTTPS := intstr.FromInt32(8443)
@@ -152,14 +152,16 @@ func BuildSandboxNetworkPolicy(
 						{Protocol: &protoTCP, Port: &portBrokerHTTPS},
 					},
 				},
-				// Allow public internet LLM API egress while blocking cloud metadata and private pod CIDRs.
+				// Allow public internet IPv4 HTTPS (TCP 443) LLM API egress while excluding
+				// link-local (including cloud metadata), CGNAT, and RFC1918 private ranges.
 				{
 					To: []networking.NetworkPolicyPeer{
 						{
 							IPBlock: &networking.IPBlock{
 								CIDR: "0.0.0.0/0",
 								Except: []string{
-									"169.254.169.254/32",
+									"169.254.0.0/16",
+									"100.64.0.0/10",
 									"10.0.0.0/8",
 									"172.16.0.0/12",
 									"192.168.0.0/16",
@@ -169,7 +171,6 @@ func BuildSandboxNetworkPolicy(
 					},
 					Ports: []networking.NetworkPolicyPort{
 						{Protocol: &protoTCP, Port: &portHTTPS},
-						{Protocol: &protoTCP, Port: &portHTTP},
 					},
 				},
 			},

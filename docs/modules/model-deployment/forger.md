@@ -8,6 +8,8 @@ in a Kueue-admitted `ForgeSandbox` `Pod`, stores verified bundles in `NodeModelS
 It can also publish the runner's campaign state as a `ModelDeploymentForgerStateArtifact`
 (`mdfsa`) and replicate published outputs to an OCI registry.
 
+![Model deployment forging workflow](../../assets/diagrams/model-deployment-forger.svg)
+
 ## Contents
 
 - [Workflow and modes](#workflow-and-modes)
@@ -30,6 +32,16 @@ Select the autonomy level with *`spec.mode`*:
 | `ObserveOnly` | Runs 3–5 step probe | Skipped | Unchanged |
 | `Shadow` (default) | Runs 3–5 step probe | Builds, verifies, and pins | Unchanged |
 | `Active` | Runs 3–5 step probe | Builds, verifies, and pins | Promotes *`kernelArtifactRef`* |
+
+*`spec.mode`* and *`spec.sandbox.runnerMode`* are two independent settings:
+
+- ***`spec.mode`*** (`ObserveOnly`, `Shadow`, `Active`) controls how far the closed loop goes —
+  from probing only, to forging and publishing artifacts without touching serving pods, to
+  canary-promoting verified kernels onto the target `ModelDeployment`.
+- ***`spec.sandbox.runnerMode`*** (`External` or `Mock`) applies only when a `ForgeSandbox` runs
+  (in `Shadow` or `Active` mode). `External` (default) runs your own pluggable runner container
+  configured in *`spec.sandbox.runner`*; `Mock` runs the operator's built-in Go mock helper for
+  cluster integration tests without a Python or LLM runner.
 
 The runner in the example below is a placeholder. No runner release exists yet, so the image, the
 command, and the settings names stand for whatever an external runner ships; substitute your own.
@@ -146,9 +158,12 @@ re-forging.
 ## Runner and verifier contract
 
 In `sandbox.runnerMode: External`, the operator launches a PSA `baseline`-hardened, Kueue-admitted
-`ForgeSandbox` `Pod` (`uid=0`, `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`,
-`Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`) pinned to the role's GPU
-architecture. It is bounded by *`sandbox.activeDeadlineSeconds`* (`60`–`14400`, default `1800`) and
+`ForgeSandbox` `Pod` (`Privileged: false`, `ReadOnlyRootFilesystem: true`,
+`AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`, `SeccompProfile: RuntimeDefault`)
+pinned to the role's GPU architecture.
+
+No `RunAsUser` or `RunAsNonRoot` is forced, so each container uses its image default `USER`. The
+`Pod` is bounded by *`sandbox.activeDeadlineSeconds`* (`60`–`14400`, default `1800`) and
 *`sandbox.outputSizeLimit`* (`64Mi`–`16Gi`, default `2Gi`).
 
 Four stages run inside the `Pod` in `External` mode (three in `Mock` mode):
@@ -169,16 +184,18 @@ Four stages run inside the `Pod` in `External` mode (three in `Mock` mode):
 
 The runner must work within these `ForgeSandbox` assumptions:
 
-- **PSA `baseline` hardened security context**: containers run with `uid=0`,
+- **PSA `baseline` hardened security context**: containers run with `Privileged: false`,
   `ReadOnlyRootFilesystem: true`, `AllowPrivilegeEscalation: false`, `Capabilities.Drop: ["ALL"]`,
-  `SeccompProfile: RuntimeDefault`, and a bounded writable `/tmp` `emptyDir` (`2Gi`).
+  `SeccompProfile: RuntimeDefault`, and a bounded writable `/tmp` `emptyDir` (`2Gi`). The operator
+  intentionally omits `RunAsUser`, `RunAsNonRoot`, and `FSGroup` so stock engine verifier images
+  and GPU/ROCm runner toolchains run under their image's default `USER` (commonly UID `0`).
 - **No Docker**: no container runtime is available inside the `Pod`; the runner never builds or
   runs nested containers.
-- **Confined sandbox network**: the operator automatically reconciles an owner-referenced
-  `NetworkPolicy` (`<forger>-sandbox`) that permits ingress only from the operator namespace to
-  the runner's `metrics` port (`9095/TCP`), and egress only to cluster DNS (`53/UDP`, `53/TCP`),
-  in-cluster LLM broker ports (`8080`, `443`, `8443`) in the operator namespace, and public
-  internet endpoints (blocking link-local metadata and RFC1918 private pod/tenant CIDRs).
+- **Confined sandbox network**: the operator reconciles an owner-referenced `NetworkPolicy`
+  (`<forger>-sandbox`) allowing ingress only from the operator namespace to TCP `9095` (`metrics`),
+  and egress only to cluster DNS (`53/UDP`, `53/TCP`), in-cluster LLM broker ports (`8080`, `443`,
+  `8443`) in the operator namespace, and IPv4 HTTPS (`TCP 443`) to `0.0.0.0/0` excluding
+  `169.254.0.0/16`, `100.64.0.0/10`, `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`.
 
 ### Runner exit codes
 
@@ -204,10 +221,11 @@ operator carries that reason into the generation status. On the operator side:
 
 ### Runner container isolation
 
-Configure synthesis container overrides under *`sandbox.runner`* (`image`, `imagePullPolicy`,
-`command`, `args`, `env`, and `envFrom`) when *`sandbox.runnerMode`* is `External` in `Shadow` or
-`Active` mode (`ObserveOnly` does not require *`sandbox.runner`* because it never launches
-sandboxes, while `Mock` mode rejects *`sandbox.runner`*):
+Configure your external runner image and container overrides under *`spec.sandbox.runner`*
+(`image`, `imagePullPolicy`, `command`, `args`, `env`, and `envFrom`) when *`spec.sandbox.runnerMode`*
+is `External` and *`spec.mode`* launches sandboxes (`Shadow` or `Active`). In `spec.mode: ObserveOnly`,
+*`sandbox.runner`* is optional because no sandbox launches; in `spec.sandbox.runnerMode: Mock`,
+*`sandbox.runner`* must be omitted:
 
 - **Strict container boundary**: *`sandbox.runner`* (`command`, `args`, `env`, `envFrom`, and
   `imagePullPolicy`) applies strictly to `initContainer: forge-runner` and is never exposed to
@@ -279,8 +297,10 @@ every `ModelDeploymentForger` that launches sandboxes:
 - **Ingress**: allows TCP port `9095` (`metrics`) only from the operator namespace (default
   `gpustack-system`) so the `metrics` subresource can scrape live sandbox progress.
 - **Egress**: allows DNS (`53/UDP`, `53/TCP`) to `kube-system`, in-cluster broker ports (`8080`,
-  `443`, `8443`) to the operator namespace, and public internet egress (`0.0.0.0/0` excluding
-  `169.254.169.254/32` and RFC1918 private CIDRs).
+  `443`, `8443`) to the operator namespace, and IPv4 HTTPS (`TCP 443` only) to `0.0.0.0/0`
+  excluding link-local `169.254.0.0/16` (including cloud metadata), CGNAT `100.64.0.0/10`, and
+  RFC1918 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). IPv6 egress behavior is
+  CNI-dependent; dual-stack clusters should add a companion policy.
 
 For stricter clusters, add a companion egress `NetworkPolicy` targeting
 `app.kubernetes.io/component: forge-sandbox` that restricts external egress to an explicit proxy
@@ -337,10 +357,13 @@ Both `forge-runner` and `forge-verifier` run as sequential `initContainer`s, so 
 
 ## Sandbox outputs and exports
 
-Two opt-in features extend what a generation produces. The campaign state output publishes a
-second artifact beside the kernel tree. Registry export replicates published outputs to an OCI
-registry. Neither changes the kernel path: an artifact keeps its `nodeStore` source, and a failed
-export never fails a generation.
+A `ModelDeploymentForger` coordinates both ephemeral per-run objects (`ConfigMap`, `ForgeSandbox`
+`Pod`, `<forger>-sandbox` `NetworkPolicy`) and durable content-addressed artifacts in
+`NodeModelStore` (`ModelKernelArtifact` and optional `ModelDeploymentForgerStateArtifact`, plus
+optional async OCI registry exports). Neither opt-in feature changes the kernel path: an artifact
+keeps its `nodeStore` source, and a failed export never fails a generation.
+
+![ModelDeploymentForger generated resources and consumption](../../assets/diagrams/model-deployment-forger-resources.svg)
 
 ### Campaign state output
 
@@ -566,6 +589,11 @@ sandbox scraping without expanding `spec`:
   `GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics` to combine
   persisted `status.usage` and latest generation status with live progress scraped from active
   `ForgeSandbox` `Pod`s on TCP port `9095`.
+- **Worker Prometheus metrics**: The operator exposes `gpustack_forger_probes_total`,
+  `gpustack_forger_probe_duration_seconds`, `gpustack_forger_sandbox_runs_total`,
+  `gpustack_forger_promotions_total`, `gpustack_forger_rollbacks_total`,
+  `gpustack_forger_llm_tokens_total`, `gpustack_forger_llm_cost_microusd_total`, and
+  `gpustack_forger_wall_time_seconds_total` on the worker metrics endpoint.
 
 ## Runtime coexistence
 
@@ -650,13 +678,60 @@ Before downgrading to an operator version that predates `ModelDeploymentForger` 
 
 ## Troubleshooting
 
-Inspect the forger, its generated `ModelKernelArtifact`s, and the target `ModelDeployment`:
+Inspect the forger, its generated `ModelKernelArtifact`s, its state artifacts, and the target
+`ModelDeployment`:
 
 ```bash
 kubectl -n <ns> get mdf,mkart,mdfsa
 kubectl -n <ns> describe mdf <forger-name>
 kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
 ```
+
+### Observing a forge
+
+Confirm a forge pass started, progressed, or settled through four signals:
+
+- **Role phase and generation**: `mdf` `status.roles[].phase` advances through `Idle` → `Probing` →
+  `Forging` → `Verifying` → `Publishing` → `Promoting` → `Idle`, while `activeGeneration`
+  increments, `activeSandbox` names the live `ForgeSandbox` `Pod`, and `generations[0]` records the
+  latest outcome and usage bill.
+- **Lifecycle Events**: `kubectl describe mdf <name>` records `ProbeCompleted` (or
+  `NoEligibleBottlenecks`), `SandboxCreated`, `ForgeStatePublished`, `KernelArtifactCreated`,
+  `ArtifactPublished`, `PromotionStarted`, and `GenerationPromoted` (or `GenerationRolledBack` /
+  `Quarantined`).
+- **Artifacts and target annotations**: `mkart` and `mdfsa` objects appear once ingested into
+  `NodeModelStore`; on the target `ModelDeployment`, `forger-binding`, `forger-window`, and
+  `forger-decision` annotations show active lease ownership, probe/canary holds, and committed
+  kernel decisions.
+- **Live scrape**: `GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics`
+  reports live sandbox progress when the runner serves `:9095/metrics?format=json`.
+
+### Conditions to watch
+
+`ModelDeploymentForger` reports five conditions; separate transient holds (self-healing) from
+persistent holds (require a spec edit):
+
+| Resource and condition | Healthy value | Transient hold | Persistent hold |
+|---|---|---|---|
+| `mdf` `Bound` | `True` (`Bound`) | — | `False` (`TargetNotFound`, `AlreadyBound`, `TargetReplaced`, `InvalidBinding`) |
+| `mdf` `Active` | `True` (`Active`) | `False` (`ShadowMode`, `ObserveOnlyMode`) | `False` (`Suspended`) |
+| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
+| `mdf` `Ready` | `True` (`Idle`, `RollbackCompleted`) | `False` (`InProgress`) | `False` (`Degraded`) |
+| `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerFailed` after exit `2`/`3`; edit `spec.sandbox.runner`) |
+| `mkart` / `mdfsa` | `Resolved=True`, `Degraded=False`, `Pinned=True` (when active) | `Resolved=False` (`Resolving`) | `Resolved=False` (`SourceLost`, `DigestMismatch`), `Pinned=False` (`PinnedCapacityExceeded`), `mkart` `status.quarantined: true` |
+
+### Day-2 operations
+
+| Operator goal | Action | Effect and notes |
+|---|---|---|
+| Stage rollout safety | Change *`spec.mode`* (`ObserveOnly` / `Shadow` / `Active`) | Switching to `ObserveOnly` aborts an active sandbox and intentionally skips state ingest. |
+| Pause without deleting | Set *`spec.suspend`* to `true` | Releases `forger-binding` on the target `ModelDeployment` while preserving published artifacts. |
+| Clear `RunnerMisconfigured` | Edit *`spec.sandbox.runner`* (`image`, `command`, `args`, `env`, `envFrom`) | Changes the runner fingerprint and resumes launches; editing only a referenced `Secret` or `ConfigMap` does not clear the hold. |
+| Clear `BudgetExhausted` | Edit *`spec.sandbox`* (for example raise budget env vars) | Changes the sandbox fingerprint, clears `Blocked=True` (`BudgetExhausted`), and resumes with `cumulativeUsage`. |
+| Force re-forge of covered keys | Change runner fingerprint, knowledge-pack digest, or *`roles[].slo`* | Reopens previously covered `LocalKernelKey` entries on the next pass. |
+| Revert to stock kernels | Set *`spec.suspend`* to `true` (or delete `mdf`) and clear *`roles[*].kernelArtifactRef`* on `ModelDeployment` | Triggers slot-by-slot recreate back to stock engine kernels. |
+
+### Common issues
 
 | Symptom | Signal | Resolution |
 |---|---|---|

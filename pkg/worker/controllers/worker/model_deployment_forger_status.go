@@ -188,16 +188,16 @@ func accumulateForgerUsage(
 	if existing != nil {
 		existing.DeepCopyInto(&sum)
 	}
-	sum.InputTokens += gen.InputTokens
-	sum.OutputTokens += gen.OutputTokens
-	sum.ReasoningTokens += gen.ReasoningTokens
-	sum.TotalTokens += gen.TotalTokens
-	sum.ModelCalls += gen.ModelCalls
-	sum.CostMicrousd += gen.CostMicrousd
-	sum.WallTimeMs += gen.WallTimeMs
-	sum.LLMDurationMs += gen.LLMDurationMs
-	sum.EvalDurationMs += gen.EvalDurationMs
-	sum.DecisionDurationMs += gen.DecisionDurationMs
+	sum.InputTokens = modelstore.SaturatingAddInt64(sum.InputTokens, gen.InputTokens)
+	sum.OutputTokens = modelstore.SaturatingAddInt64(sum.OutputTokens, gen.OutputTokens)
+	sum.ReasoningTokens = modelstore.SaturatingAddInt64(sum.ReasoningTokens, gen.ReasoningTokens)
+	sum.TotalTokens = modelstore.SaturatingAddInt64(sum.TotalTokens, gen.TotalTokens)
+	sum.ModelCalls = modelstore.SaturatingAddInt64(sum.ModelCalls, gen.ModelCalls)
+	sum.CostMicrousd = modelstore.SaturatingAddInt64(sum.CostMicrousd, gen.CostMicrousd)
+	sum.WallTimeMs = modelstore.SaturatingAddInt64(sum.WallTimeMs, gen.WallTimeMs)
+	sum.LLMDurationMs = modelstore.SaturatingAddInt64(sum.LLMDurationMs, gen.LLMDurationMs)
+	sum.EvalDurationMs = modelstore.SaturatingAddInt64(sum.EvalDurationMs, gen.EvalDurationMs)
+	sum.DecisionDurationMs = modelstore.SaturatingAddInt64(sum.DecisionDurationMs, gen.DecisionDurationMs)
 
 	switch {
 	case sum.Completeness == "partial" || gen.Completeness == "partial":

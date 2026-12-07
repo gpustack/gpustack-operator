@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" role="img" aria-labelledby="title desc"><title id="title">Model Deployment Forger Workflow</title><desc id="desc">Closed-loop single-GPU kernel forging across six phases: Idle, Probing, Forging, Verifying, Publishing, and Promoting with canary SLO rollback.</desc><style>
+:root{color-scheme:light dark;--bg:#f8fbff;--card:#fff;--ink:#12233d;--muted:#52677f;--line:#c9d9e7;--blue:#2563eb;--purple:#7c3aed;--teal:#0d9488;--amber:#d97706;--emerald:#059669;--rose:#e11d48;--soft:#edf5fc;--grid:#dfeaf3}
+@media(prefers-color-scheme:dark){:root{--bg:#101d30;--card:#1a2c43;--ink:#f1f6ff;--muted:#bdcde0;--line:#526b83;--blue:#80adff;--purple:#c4a4ff;--teal:#58d6c8;--amber:#ffc273;--emerald:#5ce2af;--rose:#fb7185;--soft:#213b55;--grid:#29425b}}
+text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(--ink)}
+.title{font-size:29px;font-weight:750;letter-spacing:-.4px}
+.sub{font-size:14px;fill:var(--muted)}
+.label{font-size:12px;font-weight:700;letter-spacing:1.2px;fill:var(--muted)}
+.head{font-size:15.5px;font-weight:700;fill:var(--ink)}
+.body{font-size:13px;font-weight:600;fill:var(--ink)}
+.tiny{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;fill:var(--muted)}
+.phase{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;letter-spacing:.4px}
+.card{fill:var(--card);stroke:var(--line);stroke-width:1.3}
+.pill{fill:var(--card);stroke:var(--line);stroke-width:1.2}
+.line{fill:none;stroke:var(--teal);stroke-width:2;marker-end:url(#arrow)}
+.line-warn{fill:none;stroke:var(--rose);stroke-width:1.8;stroke-dasharray:5 4;marker-end:url(#arrow-warn)}
+.dot{fill:var(--teal)}
+.dot-warn{fill:var(--rose)}
+.headline{font-size:16px;font-weight:750;letter-spacing:.35px}
+@media(prefers-reduced-motion:reduce){.dot,.dot-warn{display:none}}
+</style><defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="var(--grid)" stroke-width="1"/></pattern><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="var(--teal)"/></marker><marker id="arrow-warn" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="var(--rose)"/></marker></defs><rect width="1200" height="700" fill="var(--bg)"/><rect width="1200" height="700" fill="url(#grid)" opacity=".65"/><rect x="1122" y="34" width="38" height="38" rx="9" fill="var(--blue)"/><text class="headline" x="1141" y="61" text-anchor="middle" fill="white" style="fill:white">G</text><text x="40" y="48" class="label">MODEL DEPLOYMENT · CLOSED-LOOP KERNEL FORGING</text><text x="40" y="90" class="title">Model Deployment Forger</text><text x="40" y="118" class="sub">Six-phase per-role loop: probe live bottlenecks, synthesize and verify in an isolated sandbox, publish to NodeModelStore, and canary-promote.</text>
+
+<!-- Stage 1: Target ModelDeployment + Sentinel Probe -->
+<rect x="35" y="162" width="245" height="215" rx="13" class="card"/>
+<rect x="35" y="172" width="4" height="195" rx="2" fill="var(--blue)"/>
+<text x="51" y="190" class="phase" fill="var(--blue)">1 · PROBING</text>
+<text x="51" y="213" class="head">ModelDeployment &amp; Sentinel</text>
+<text x="51" y="238" class="tiny">3-5 step /gpustack/v1/probe</text>
+<text x="51" y="258" class="tiny">Distills top single-GPU ops</text>
+<text x="51" y="278" class="tiny">Strips GEMMs &amp; collectives</text>
+<text x="51" y="298" class="tiny">Zero prompt/tensor values</text>
+<text x="51" y="318" class="tiny">Holds scale-down via window</text>
+<text x="51" y="356" class="tiny" fill="var(--emerald)">ObserveOnly stops here</text>
+
+<!-- Stage 2: ForgeSandbox Pod (Forging + Verifying) -->
+<rect x="345" y="152" width="320" height="245" rx="13" class="card"/>
+<rect x="345" y="162" width="4" height="225" rx="2" fill="var(--purple)"/>
+<text x="361" y="180" class="phase" fill="var(--purple)">2 · FORGING &amp; 3 · VERIFYING</text>
+<text x="361" y="203" class="head">Kueue-Admitted ForgeSandbox Pod</text>
+<rect x="361" y="216" width="288" height="36" rx="7" fill="var(--soft)" stroke="var(--line)" stroke-width="1"/>
+<text x="371" y="238" class="tiny">init 1: forge-runner (pluggable · :9095)</text>
+<rect x="361" y="258" width="288" height="36" rx="7" fill="var(--soft)" stroke="var(--line)" stroke-width="1"/>
+<text x="371" y="280" class="tiny">init 2: forge-stage-sentinel</text>
+<rect x="361" y="300" width="288" height="36" rx="7" fill="var(--soft)" stroke="var(--line)" stroke-width="1"/>
+<text x="371" y="322" class="tiny">init 3: forge-verifier (RO output check)</text>
+<rect x="361" y="342" width="288" height="36" rx="7" fill="var(--soft)" stroke="var(--line)" stroke-width="1"/>
+<text x="371" y="364" class="tiny">main: forge-hold (keeps emptyDir alive)</text>
+
+<!-- Stage 3: Publishing (NodeModelStore + Artifacts) -->
+<rect x="730" y="162" width="205" height="215" rx="13" class="card"/>
+<rect x="730" y="172" width="4" height="195" rx="2" fill="var(--teal)"/>
+<text x="746" y="190" class="phase" fill="var(--teal)">4 · PUBLISHING</text>
+<text x="746" y="213" class="head">NodeModelStore</text>
+<text x="746" y="238" class="tiny">POST /ingest/v1/trees</text>
+<text x="746" y="258" class="tiny">Publishes mkart &amp; mdfsa</text>
+<text x="746" y="278" class="tiny">Content-addressed sha256</text>
+<text x="746" y="298" class="tiny">Pins active &amp; rollback</text>
+<text x="746" y="318" class="tiny">Peer Sync + optional OCI</text>
+<text x="746" y="356" class="tiny" fill="var(--emerald)">Shadow mode stops here</text>
+
+<!-- Stage 4: Promoting (Canary + SLO Gate) -->
+<rect x="985" y="162" width="180" height="215" rx="13" class="card"/>
+<rect x="985" y="172" width="4" height="195" rx="2" fill="var(--amber)"/>
+<text x="1001" y="190" class="phase" fill="var(--amber)">5 · PROMOTING</text>
+<text x="1001" y="213" class="head">Canary Rollout</text>
+<text x="1001" y="238" class="tiny">Active mode only</text>
+<text x="1001" y="258" class="tiny">Slot 1 readiness gate</text>
+<text x="1001" y="278" class="tiny">Goodput SLO window</text>
+<text x="1001" y="298" class="tiny">Dispatch-hit check</text>
+<text x="1001" y="318" class="tiny">Advance rest on Pass</text>
+<text x="1001" y="356" class="tiny" fill="var(--emerald)">Pass -&gt; Idle</text>
+
+<!-- Bottom Controller / Rollback / Status box -->
+<rect x="345" y="455" width="590" height="130" rx="13" class="card"/>
+<rect x="345" y="465" width="4" height="110" rx="2" fill="var(--emerald)"/>
+<text x="361" y="485" class="head">ModelDeploymentForger Controller &amp; Observability</text>
+<text x="361" y="509" class="tiny">Conditions: Bound · Active · Blocked · Ready · RunnerMisconfigured</text>
+<text x="361" y="529" class="tiny">Events: ProbeCompleted -&gt; SandboxCreated -&gt; ArtifactPublished -&gt; GenerationPromoted</text>
+<text x="361" y="549" class="tiny">Billing &amp; Live Scrape: status.usage + generations[0].usage + GET .../metrics (:9095)</text>
+<text x="361" y="569" class="tiny">Auto-Rollback: revert kernelArtifactRef + quarantine failed mkart on Fail / timeout</text>
+
+<!-- Forward animated flow arrows -->
+<path d="M280 268 H345" class="line"/>
+<circle r="4" class="dot"><animateMotion dur="2.2s" repeatCount="indefinite" path="M280 268 H345"/></circle>
+<text x="288" y="256" class="tiny">request</text>
+
+<path d="M665 268 H730" class="line"/>
+<circle r="4" class="dot"><animateMotion dur="2.2s" begin="0.5s" repeatCount="indefinite" path="M665 268 H730"/></circle>
+<text x="673" y="256" class="tiny">ingest</text>
+
+<path d="M935 268 H985" class="line"/>
+<circle r="4" class="dot"><animateMotion dur="2.0s" begin="1.0s" repeatCount="indefinite" path="M935 268 H985"/></circle>
+<text x="940" y="256" class="tiny">bind</text>
+
+<!-- Promotion feedback loop back to ModelDeployment -->
+<path d="M1075 377 V425 H155 V377" class="line"/>
+<circle r="4" class="dot"><animateMotion dur="4.2s" begin="1.4s" repeatCount="indefinite" path="M1075 377 V425 H155 V377"/></circle>
+<text x="470" y="416" class="tiny">promote verified kernelArtifactRef onto ModelDeployment (CSI mount)</text>
+
+<!-- Rollback / Quarantine path -->
+<path d="M1075 377 V520 H935" class="line-warn"/>
+<circle r="3.8" class="dot-warn"><animateMotion dur="3.0s" begin="0.8s" repeatCount="indefinite" path="M1075 377 V520 H935"/></circle>
+<text x="948" y="508" class="tiny" fill="var(--rose)">SLO fail -&gt; rollback</text>
+
+<!-- Controller drives sandbox + live metrics -->
+<path d="M505 455 V397" class="line"/>
+<circle r="3.5" class="dot"><animateMotion dur="2.6s" begin="0.3s" repeatCount="indefinite" path="M505 455 V397"/></circle>
+<text x="514" y="445" class="tiny">reconcile &amp; scrape</text>
+
+<!-- Bottom 3 feature pills -->
+<rect x="40" y="634" width="360" height="44" rx="10" class="pill"/><circle cx="62" cy="657" r="5.5" fill="none" stroke="var(--emerald)" stroke-width="1.6"/><circle cx="62" cy="657" r="2.5" fill="var(--emerald)"/><text x="77" y="662" class="body">Pluggable Runner · Independent Verifier</text>
+<rect x="420" y="634" width="360" height="44" rx="10" class="pill"/><circle cx="442" cy="657" r="5.5" fill="none" stroke="var(--emerald)" stroke-width="1.6"/><circle cx="442" cy="657" r="2.5" fill="var(--emerald)"/><text x="457" y="662" class="body">PSA Baseline ROFS · Scoped NetworkPolicy</text>
+<rect x="800" y="634" width="360" height="44" rx="10" class="pill"/><circle cx="822" cy="657" r="5.5" fill="none" stroke="var(--emerald)" stroke-width="1.6"/><circle cx="822" cy="657" r="2.5" fill="var(--emerald)"/><text x="837" y="662" class="body">Canary SLO Gate &amp; Auto-Quarantine</text>
+<text x="40" y="692" class="tiny">GPUStack Operator  ·  Closed-loop kernel forging workflow</text></svg>

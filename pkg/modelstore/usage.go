@@ -2,8 +2,10 @@ package modelstore
 
 import (
 	stdjson "encoding/json"
+	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
@@ -104,7 +106,7 @@ func normalizeRawIngestUsage(raw rawIngestUsageSummary) (*IngestUsageSummary, bo
 		ByModel:            byModel,
 	}
 	if out.TotalTokens == 0 && (out.InputTokens > 0 || out.OutputTokens > 0) {
-		out.TotalTokens = out.InputTokens + out.OutputTokens
+		out.TotalTokens = SaturatingAddInt64(out.InputTokens, out.OutputTokens)
 	}
 	if !out.HasData() {
 		return nil, false
@@ -170,29 +172,26 @@ func NormalizeIngestModelUsageList(entries []IngestModelUsage) []IngestModelUsag
 	}
 	merged := make(map[string]IngestModelUsage, len(entries))
 	for _, e := range entries {
-		name := strings.TrimSpace(e.Model)
+		name := truncateValidUTF8(strings.TrimSpace(e.Model), maxUsageModelNameLen)
 		if name == "" {
 			continue
-		}
-		if len(name) > maxUsageModelNameLen {
-			name = name[:maxUsageModelNameLen]
 		}
 		inTok := clampNonNegativeInt64(e.InputTokens)
 		outTok := clampNonNegativeInt64(e.OutputTokens)
 		reasonTok := clampNonNegativeInt64(e.ReasoningTokens)
 		totalTok := clampNonNegativeInt64(e.TotalTokens)
 		if totalTok == 0 && (inTok > 0 || outTok > 0) {
-			totalTok = inTok + outTok
+			totalTok = SaturatingAddInt64(inTok, outTok)
 		}
 		cur := merged[name]
 		cur.Model = name
-		cur.InputTokens += inTok
-		cur.OutputTokens += outTok
-		cur.ReasoningTokens += reasonTok
-		cur.TotalTokens += totalTok
-		cur.ModelCalls += clampNonNegativeInt64(e.ModelCalls)
-		cur.CostMicrousd += clampNonNegativeInt64(e.CostMicrousd)
-		cur.DurationMs += clampNonNegativeInt64(e.DurationMs)
+		cur.InputTokens = SaturatingAddInt64(cur.InputTokens, inTok)
+		cur.OutputTokens = SaturatingAddInt64(cur.OutputTokens, outTok)
+		cur.ReasoningTokens = SaturatingAddInt64(cur.ReasoningTokens, reasonTok)
+		cur.TotalTokens = SaturatingAddInt64(cur.TotalTokens, totalTok)
+		cur.ModelCalls = SaturatingAddInt64(cur.ModelCalls, clampNonNegativeInt64(e.ModelCalls))
+		cur.CostMicrousd = SaturatingAddInt64(cur.CostMicrousd, clampNonNegativeInt64(e.CostMicrousd))
+		cur.DurationMs = SaturatingAddInt64(cur.DurationMs, clampNonNegativeInt64(e.DurationMs))
 		merged[name] = cur
 	}
 	if len(merged) == 0 {
@@ -222,25 +221,25 @@ func NormalizeIngestModelUsageList(entries []IngestModelUsage) []IngestModelUsag
 		kept := out[:maxUsageByModelEntries-1]
 		overflow := IngestModelUsage{Model: "other"}
 		for _, extra := range out[maxUsageByModelEntries-1:] {
-			overflow.InputTokens += extra.InputTokens
-			overflow.OutputTokens += extra.OutputTokens
-			overflow.ReasoningTokens += extra.ReasoningTokens
-			overflow.TotalTokens += extra.TotalTokens
-			overflow.ModelCalls += extra.ModelCalls
-			overflow.CostMicrousd += extra.CostMicrousd
-			overflow.DurationMs += extra.DurationMs
+			overflow.InputTokens = SaturatingAddInt64(overflow.InputTokens, extra.InputTokens)
+			overflow.OutputTokens = SaturatingAddInt64(overflow.OutputTokens, extra.OutputTokens)
+			overflow.ReasoningTokens = SaturatingAddInt64(overflow.ReasoningTokens, extra.ReasoningTokens)
+			overflow.TotalTokens = SaturatingAddInt64(overflow.TotalTokens, extra.TotalTokens)
+			overflow.ModelCalls = SaturatingAddInt64(overflow.ModelCalls, extra.ModelCalls)
+			overflow.CostMicrousd = SaturatingAddInt64(overflow.CostMicrousd, extra.CostMicrousd)
+			overflow.DurationMs = SaturatingAddInt64(overflow.DurationMs, extra.DurationMs)
 		}
 		// If "other" already existed among kept entries, merge into it.
 		mergedOther := false
 		for i := range kept {
 			if kept[i].Model == "other" {
-				kept[i].InputTokens += overflow.InputTokens
-				kept[i].OutputTokens += overflow.OutputTokens
-				kept[i].ReasoningTokens += overflow.ReasoningTokens
-				kept[i].TotalTokens += overflow.TotalTokens
-				kept[i].ModelCalls += overflow.ModelCalls
-				kept[i].CostMicrousd += overflow.CostMicrousd
-				kept[i].DurationMs += overflow.DurationMs
+				kept[i].InputTokens = SaturatingAddInt64(kept[i].InputTokens, overflow.InputTokens)
+				kept[i].OutputTokens = SaturatingAddInt64(kept[i].OutputTokens, overflow.OutputTokens)
+				kept[i].ReasoningTokens = SaturatingAddInt64(kept[i].ReasoningTokens, overflow.ReasoningTokens)
+				kept[i].TotalTokens = SaturatingAddInt64(kept[i].TotalTokens, overflow.TotalTokens)
+				kept[i].ModelCalls = SaturatingAddInt64(kept[i].ModelCalls, overflow.ModelCalls)
+				kept[i].CostMicrousd = SaturatingAddInt64(kept[i].CostMicrousd, overflow.CostMicrousd)
+				kept[i].DurationMs = SaturatingAddInt64(kept[i].DurationMs, overflow.DurationMs)
 				mergedOther = true
 				break
 			}
@@ -261,6 +260,38 @@ func clampNonNegativeInt64(v int64) int64 {
 		return 0
 	}
 	return v
+}
+
+// SaturatingAddInt64 adds two non-negative int64 values and saturates at math.MaxInt64 instead of
+// wrapping around to a negative number.
+func SaturatingAddInt64(a, b int64) int64 {
+	a = clampNonNegativeInt64(a)
+	b = clampNonNegativeInt64(b)
+	if math.MaxInt64-a < b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// truncateValidUTF8 sanitizes s to valid UTF-8 and truncates at a rune boundary so the result
+// stays within maxBytes bytes without splitting multi-byte UTF-8 characters.
+func truncateValidUTF8(s string, maxBytes int) string {
+	s = strings.ToValidUTF8(s, "")
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	// Ensure we did not exceed maxBytes on the last complete rune.
+	for n > 0 && !utf8.ValidString(s[:n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func normalizeUsageCompleteness(raw string) string {

@@ -423,3 +423,50 @@ func TestModelDeploymentForger_CumulativeUsagePassthroughAndBudgetExhaustedPause
 	assert.Equal(t, int64(64000), gen2Req.CumulativeUsage.CostMicrousd)
 	assert.Equal(t, int64(180000), gen2Req.CumulativeUsage.WallTimeMs)
 }
+
+func TestModelDeploymentForger_BilledUsageMetricsBoundedPerRole(t *testing.T) {
+	t.Parallel()
+
+	r := &ModelDeploymentForgerReconciler{}
+	uid := types.UID("forger-bounded-uid")
+	for gen := int64(1); gen <= 50; gen++ {
+		assert.True(t, r.markUsageMetricBilled(uid, "decode", gen))
+		assert.False(t, r.markUsageMetricBilled(uid, "decode", gen))
+	}
+	// Earlier generations must remain deduplicated while map stays O(1) per (forger, role).
+	assert.False(t, r.markUsageMetricBilled(uid, "decode", 1))
+	assert.Len(t, r.billedUsageMetrics, 1)
+}
+
+func TestForgerSLOMet_ZeroErrorSmallSampleMatchesCanaryGate(t *testing.T) {
+	t.Parallel()
+
+	maxErr := 0.01
+	sloCtx := &modelforger.ForgeSLOContext{
+		MaxErrorRate: &maxErr,
+	}
+
+	// Zero observed errors with a small-sample Wilson CI upper bound above maxErrorRate must pass.
+	gwZeroErr := &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:      32,
+		ErrorOrTimeoutCount: 0,
+		ErrorRate:           0,
+		ErrorCIHigh:         0.1072,
+	}
+	hasTarget, metAll, _ := goodputWindowMeetsExplicitSLO(sloCtx, gwZeroErr)
+	assert.True(t, hasTarget)
+	assert.True(t, metAll, "zero-error small-sample window must not fail MaxErrorRate on Wilson CI alone")
+	assert.False(t, goodputErrorRateExceeds(gwZeroErr, maxErr))
+
+	// Actual observed error with ErrorCIHigh above maxErrorRate must fail both gates.
+	gwWithErr := &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:      32,
+		ErrorOrTimeoutCount: 1,
+		ErrorRate:           1.0 / 32.0,
+		ErrorCIHigh:         0.1574,
+	}
+	hasTarget, metAll, _ = goodputWindowMeetsExplicitSLO(sloCtx, gwWithErr)
+	assert.True(t, hasTarget)
+	assert.False(t, metAll)
+	assert.True(t, goodputErrorRateExceeds(gwWithErr, maxErr))
+}

@@ -2,7 +2,10 @@ package modelstore
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -90,4 +93,37 @@ func TestParseIngestUsageSummary(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = ParseIngestUsageSummary([]byte(`{invalid`))
 	assert.False(t, ok)
+
+	// 5. Multi-byte UTF-8 model names truncate cleanly on a rune boundary without invalid UTF-8.
+	longCJK := strings.Repeat("模", 100) // 300 bytes > 256
+	boundedUTF8 := NormalizeIngestModelUsageList([]IngestModelUsage{
+		{Model: longCJK, InputTokens: 10, ModelCalls: 1},
+	})
+	require.Len(t, boundedUTF8, 1)
+	assert.LessOrEqual(t, len(boundedUTF8[0].Model), maxUsageModelNameLen)
+	assert.True(t, utf8.ValidString(boundedUTF8[0].Model))
+	assert.Equal(t, strings.Repeat("模", 85), boundedUTF8[0].Model)
+
+	// 6. Near-MaxInt64 usage totals saturate at math.MaxInt64 instead of overflowing negative.
+	overflowed := NormalizeIngestModelUsageList([]IngestModelUsage{
+		{
+			Model:        "big-model",
+			InputTokens:  math.MaxInt64 - 10,
+			OutputTokens: 100,
+			CostMicrousd: math.MaxInt64 - 5,
+			ModelCalls:   math.MaxInt64 - 1,
+		},
+		{
+			Model:        "big-model",
+			InputTokens:  100,
+			OutputTokens: 100,
+			CostMicrousd: 100,
+			ModelCalls:   10,
+		},
+	})
+	require.Len(t, overflowed, 1)
+	assert.Equal(t, int64(math.MaxInt64), overflowed[0].InputTokens)
+	assert.Equal(t, int64(math.MaxInt64), overflowed[0].TotalTokens)
+	assert.Equal(t, int64(math.MaxInt64), overflowed[0].CostMicrousd)
+	assert.Equal(t, int64(math.MaxInt64), overflowed[0].ModelCalls)
 }

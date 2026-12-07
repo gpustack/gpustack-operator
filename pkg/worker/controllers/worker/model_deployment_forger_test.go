@@ -10590,8 +10590,10 @@ func TestModelDeploymentForgerRound1ReviewRegressions(t *testing.T) {
 		MaxErrorRate:  &maxErr,
 	}
 	hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloOnlyErr, &runtimecontrol.GoodputWindowResponse{
-		TotalCompleted: 100,
-		ErrorCIHigh:    0.05,
+		TotalCompleted:      100,
+		ErrorOrTimeoutCount: 2,
+		ErrorRate:           0.02,
+		ErrorCIHigh:         0.05,
 	})
 	assert.True(t, hasTarget)
 	assert.False(t, met)

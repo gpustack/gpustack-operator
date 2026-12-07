@@ -23,6 +23,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -139,9 +140,11 @@ func forgerRunnerFingerprint(mdf *workercore.ModelDeploymentForger) string {
 }
 
 type forgerBlockState struct {
-	Blocked bool
-	Reason  string
-	Message string
+	Blocked           bool
+	Reason            string
+	Message           string
+	budgetHoldChecked bool
+	budgetHoldActive  bool
 }
 
 func (b *forgerBlockState) record(reason, message string) {
@@ -451,6 +454,12 @@ func (r *ModelDeploymentForgerReconciler) reconcileTargetRoles(
 	prevBlockedReason string,
 ) (ctrl.Result, error) {
 	ensureForgerRoleStatuses(mdf)
+
+	if shouldReconcileSandboxNetworkPolicy(mdf) {
+		if err := r.reconcileSandboxNetworkPolicy(ctx, mdf); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 
 	block := &forgerBlockState{}
 	_ = r.forgerBudgetExhaustedHold(ctx, mdf, block)
@@ -1286,10 +1295,6 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	if err != nil {
 		r.recordFailedGeneration(mdf, rs, "InvalidSandboxInput", err.Error(), now, now)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
-	}
-
-	if err := r.reconcileSandboxNetworkPolicy(ctx, mdf); err != nil {
-		return ctrl.Result{}, err
 	}
 
 	if err := r.Client.Create(ctx, cm); err != nil {
@@ -3912,21 +3917,29 @@ func (r *ModelDeploymentForgerReconciler) forgerSandboxFingerprint(
 	return fp
 }
 
+const (
+	forgerBudgetExhaustedMsgPrefix = "sandbox "
+	forgerBudgetExhaustedMsgSep    = " budget exhausted: "
+)
+
 // forgerBudgetExhaustedMessage records the sandbox fingerprint ahead of the runner budget reason so
 // the hold releases automatically when spec.sandbox changes.
 func forgerBudgetExhaustedMessage(fingerprint, reason string) string {
-	return fmt.Sprintf("sandbox %s budget exhausted: %s; change spec.sandbox to resume", fingerprint, reason)
+	return fmt.Sprintf(
+		"%s%s%s%s; change spec.sandbox to resume",
+		forgerBudgetExhaustedMsgPrefix, fingerprint, forgerBudgetExhaustedMsgSep, reason,
+	)
 }
 
 // forgerParseBudgetExhaustedFingerprint reads the fingerprint recorded in a Blocked=True
 // BudgetExhausted condition message. ok is false when the format does not match.
 func forgerParseBudgetExhaustedFingerprint(message string) (string, bool) {
-	rest, ok := strings.CutPrefix(message, "sandbox ")
+	rest, ok := strings.CutPrefix(message, forgerBudgetExhaustedMsgPrefix)
 	if !ok || len(rest) < forgerRunnerFingerprintHexLen {
 		return "", false
 	}
 	fingerprint := rest[:forgerRunnerFingerprintHexLen]
-	if _, ok := strings.CutPrefix(rest[forgerRunnerFingerprintHexLen:], " budget exhausted: "); !ok {
+	if _, ok := strings.CutPrefix(rest[forgerRunnerFingerprintHexLen:], forgerBudgetExhaustedMsgSep); !ok {
 		return "", false
 	}
 	return fingerprint, true
@@ -3941,6 +3954,10 @@ func (r *ModelDeploymentForgerReconciler) forgerBudgetExhaustedHold(
 	if mdf == nil {
 		return false
 	}
+	if block != nil && block.budgetHoldChecked {
+		return block.budgetHoldActive
+	}
+	held := false
 	for i := range mdf.Status.Conditions {
 		cond := &mdf.Status.Conditions[i]
 		if cond.Type != workercore.ModelDeploymentForgerConditionTypeBlocked ||
@@ -3950,16 +3967,41 @@ func (r *ModelDeploymentForgerReconciler) forgerBudgetExhaustedHold(
 		}
 		recorded, ok := forgerParseBudgetExhaustedFingerprint(cond.Message)
 		if !ok {
-			return false
+			ctrllog.FromContext(ctx).Info(
+				"releasing BudgetExhausted hold because condition message fingerprint could not be parsed",
+				"forger", mdf.Name,
+				"namespace", mdf.Namespace,
+				"message", cond.Message,
+			)
+			break
 		}
 		curFP, fpErr := r.tryForgerSandboxFingerprint(ctx, mdf)
 		if fpErr != nil || recorded == curFP {
 			if block != nil {
 				block.record(workercore.ModelDeploymentForgerReasonBudgetExhausted, cond.Message)
 			}
+			held = true
+		}
+		break
+	}
+	if block != nil {
+		block.budgetHoldChecked = true
+		block.budgetHoldActive = held
+	}
+	return held
+}
+
+func shouldReconcileSandboxNetworkPolicy(mdf *workercore.ModelDeploymentForger) bool {
+	if mdf == nil {
+		return false
+	}
+	if effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeObserveOnly {
+		return true
+	}
+	for i := range mdf.Status.Roles {
+		if mdf.Status.Roles[i].ActiveSandbox != nil {
 			return true
 		}
-		return false
 	}
 	return false
 }

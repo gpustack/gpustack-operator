@@ -1282,15 +1282,78 @@ def _is_gemma_rmsnorm(instance: Any) -> bool:
     cls = type(instance)
     cls_name = str(getattr(cls, "__name__", "") or "").lower()
     op_name = str(getattr(cls, "name", "") or "").lower()
-    return "gemma" in cls_name or "gemma" in op_name
+    combined = f"{cls_name} {op_name}"
+    return "gemma" in combined or "qwen3_5" in combined or "qwen3next" in combined
+
+
+def _is_torch_compiling() -> bool:
+    is_compiling = _get_torch_is_compiling()
+    if is_compiling is None:
+        return False
+    try:
+        return bool(is_compiling())
+    except Exception:
+        return False
 
 
 def _effective_rmsnorm_weight(instance: Any, weight: Any) -> Any:
     if weight is None or not _is_gemma_rmsnorm(instance):
         return weight
-    if hasattr(weight, "float"):
-        return weight.float() + 1.0
-    return weight + 1.0
+    cache_key = (
+        id(weight),
+        getattr(weight, "_version", None),
+        getattr(weight, "dtype", None),
+        getattr(weight, "device", None),
+    )
+    cached = getattr(instance, "_gpustack_rmsnorm_shifted_weight_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+        return cached[1]
+    shifted = (weight.float() if hasattr(weight, "float") else weight) + 1.0
+    if not _is_torch_compiling():
+        with contextlib.suppress(Exception):
+            instance._gpustack_rmsnorm_shifted_weight_cache = (cache_key, shifted)
+    return shifted
+
+
+def _get_rope_cos_sin_full_tables(
+    instance: Any,
+    cos_sin_cache: Any,
+    head_size: int,
+    target_dtype: Any,
+) -> tuple[Any, Any] | None:
+    """Return cached (cos_full, sin_full) lookup tables for a 2D NeoX cos_sin_cache."""
+    half = head_size // 2
+    if (
+        half <= 0
+        or getattr(cos_sin_cache, "ndim", 0) != 2
+        or cos_sin_cache.shape[-1] != head_size
+    ):
+        return None
+    cache_key = (
+        id(cos_sin_cache),
+        getattr(cos_sin_cache, "_version", None),
+        target_dtype,
+        getattr(cos_sin_cache, "device", None),
+        head_size,
+    )
+    cached = getattr(instance, "_gpustack_rope_cos_sin_full_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == cache_key:
+        return cached[1], cached[2]
+    try:
+        c_half = cos_sin_cache[:, :half].to(target_dtype)
+        s_half = cos_sin_cache[:, half:].to(target_dtype)
+        cos_full_table = c_half.repeat(1, 2)
+        sin_full_table = s_half.repeat(1, 2)
+    except Exception:
+        return None
+    if not _is_torch_compiling():
+        with contextlib.suppress(Exception):
+            instance._gpustack_rope_cos_sin_full_cache = (
+                cache_key,
+                cos_full_table,
+                sin_full_table,
+            )
+    return cos_full_table, sin_full_table
 
 
 def _adapt_and_call_override(
@@ -1401,18 +1464,25 @@ def _adapt_and_call_override(
             ):
                 return False, None
             try:
-                cs = cos_sin_cache[positions]
-                half = head_size // 2
-                if (
-                    getattr(cs, "ndim", 0) != 2
-                    or cs.shape[-1] != head_size
-                    or half <= 0
-                ):
-                    return False, None
-                c_half = cs[..., :half].to(query.dtype)
-                s_half = cs[..., half:].to(query.dtype)
-                cos_full = c_half.repeat(1, 2)
-                sin_full = s_half.repeat(1, 2)
+                tables = _get_rope_cos_sin_full_tables(
+                    instance, cos_sin_cache, head_size, query.dtype
+                )
+                if tables is not None:
+                    cos_full = tables[0][positions]
+                    sin_full = tables[1][positions]
+                else:
+                    cs = cos_sin_cache[positions]
+                    half = head_size // 2
+                    if (
+                        getattr(cs, "ndim", 0) != 2
+                        or cs.shape[-1] != head_size
+                        or half <= 0
+                    ):
+                        return False, None
+                    c_half = cs[..., :half].to(query.dtype)
+                    s_half = cs[..., half:].to(query.dtype)
+                    cos_full = c_half.repeat(1, 2)
+                    sin_full = s_half.repeat(1, 2)
             except Exception:
                 return False, None
             return True, fn(query, key, cos_full, sin_full)

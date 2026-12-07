@@ -45,17 +45,23 @@ func TestBuildSandboxNetworkPolicy(t *testing.T) {
 	require.Equal(t, core.ProtocolTCP, *ing.Ports[0].Protocol)
 	require.Equal(t, ForgeSandboxMetricsPort, ing.Ports[0].Port.IntVal)
 
-	// Egress: DNS to kube-system, broker ports to gpustack-system, public internet excluding metadata & RFC1918.
+	// Egress: DNS to kube-system, broker ports to gpustack-system, public internet IPv4 HTTPS (443) only.
 	require.Len(t, np.Spec.Egress, 3)
 	require.Equal(t, "kube-system", np.Spec.Egress[0].To[0].NamespaceSelector.MatchLabels[namespaceNameLabelKey])
 	require.Equal(t, "gpustack-system", np.Spec.Egress[1].To[0].NamespaceSelector.MatchLabels[namespaceNameLabelKey])
 	publicBlock := np.Spec.Egress[2].To[0].IPBlock
 	require.NotNil(t, publicBlock)
 	require.Equal(t, "0.0.0.0/0", publicBlock.CIDR)
-	require.Contains(t, publicBlock.Except, "169.254.169.254/32")
-	require.Contains(t, publicBlock.Except, "10.0.0.0/8")
-	require.Contains(t, publicBlock.Except, "172.16.0.0/12")
-	require.Contains(t, publicBlock.Except, "192.168.0.0/16")
+	require.ElementsMatch(t, []string{
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+	}, publicBlock.Except)
+	require.Len(t, np.Spec.Egress[2].Ports, 1, "public internet egress must allow HTTPS (443) only")
+	require.Equal(t, core.ProtocolTCP, *np.Spec.Egress[2].Ports[0].Protocol)
+	require.Equal(t, int32(443), np.Spec.Egress[2].Ports[0].Port.IntVal)
 
 	// Custom operator namespace is respected.
 	customNP, err := BuildSandboxNetworkPolicy(forger, "custom-operator-ns")

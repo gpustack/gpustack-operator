@@ -128,7 +128,7 @@ type ModelDeploymentForgerReconciler struct {
 	promotions             map[string]forgerPromotionAttempt
 	notes                  map[string]forgerGenerationNote
 	usages                 map[string]forgerGenerationUsageEntry
-	billedUsageMetrics     map[string]struct{}
+	billedUsageMetrics     map[string]int64
 	defaultIC              ModelDeploymentForgerIngester
 	modelManagerCertCAFile string
 	ingestTokenFile        string
@@ -982,13 +982,13 @@ func (r *ModelDeploymentForgerReconciler) markUsageMetricBilled(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.billedUsageMetrics == nil {
-		r.billedUsageMetrics = make(map[string]struct{})
+		r.billedUsageMetrics = make(map[string]int64)
 	}
-	key := fmt.Sprintf("%s/%s/%d", forgerUID, roleName, generation)
-	if _, exists := r.billedUsageMetrics[key]; exists {
+	key := forgerRoleStateKey(forgerUID, roleName)
+	if prev, exists := r.billedUsageMetrics[key]; exists && prev >= generation {
 		return false
 	}
-	r.billedUsageMetrics[key] = struct{}{}
+	r.billedUsageMetrics[key] = generation
 	return true
 }
 

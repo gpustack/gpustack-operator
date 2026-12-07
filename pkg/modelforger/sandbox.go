@@ -1389,6 +1389,12 @@ func buildSandboxContainerResources(spec SandboxPodSpec) (core.ResourceRequireme
 	return rr, nil
 }
 
+// sandboxPodSecurityContext applies Kubernetes PSA baseline pod-level hardening without forcing
+// RunAsNonRoot/RunAsUser/RunAsGroup/FSGroup. Stock vLLM/SGLang verifier images and GPU/ROCm
+// runner toolchains commonly default to UID 0 (and require root-accessible /dev/kfd or CUDA
+// driver paths), so the effective UID stays the container image's default USER while every
+// container enforces Privileged=false, AllowPrivilegeEscalation=false, ReadOnlyRootFilesystem=true,
+// Capabilities.Drop=["ALL"], and SeccompProfile=RuntimeDefault.
 func sandboxPodSecurityContext() *core.PodSecurityContext {
 	return &core.PodSecurityContext{
 		SeccompProfile: &core.SeccompProfile{
@@ -1397,6 +1403,10 @@ func sandboxPodSecurityContext() *core.PodSecurityContext {
 	}
 }
 
+// sandboxContainerSecurityContext enforces PSA baseline container hardening (non-privileged,
+// no privilege escalation, read-only root filesystem, all Linux capabilities dropped, and
+// RuntimeDefault seccomp) while leaving RunAsUser/RunAsNonRoot unset so each container runs
+// under its image's default USER.
 func sandboxContainerSecurityContext() *core.SecurityContext {
 	return &core.SecurityContext{
 		Privileged:               ptr.To(false),

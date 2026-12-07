@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="title desc"><title id="title">ModelDeploymentForger Generated Resources</title><desc id="desc">Animated resource map showing every Kubernetes object produced by ModelDeploymentForger and how serving Pods, next-generation sandboxes, and OCI registries consume them.</desc><style>
+:root{color-scheme:light dark;--bg:#f8fbff;--card:#fff;--ink:#12233d;--muted:#52677f;--line:#c9d9e7;--blue:#2563eb;--purple:#7c3aed;--teal:#0d9488;--amber:#d97706;--emerald:#059669;--soft:#edf5fc;--grid:#dfeaf3}
+@media(prefers-color-scheme:dark){:root{--bg:#101d30;--card:#1a2c43;--ink:#f1f6ff;--muted:#bdcde0;--line:#526b83;--blue:#80adff;--purple:#c4a4ff;--teal:#58d6c8;--amber:#ffc273;--emerald:#5ce2af;--soft:#213b55;--grid:#29425b}}
+text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(--ink)}
+.title{font-size:29px;font-weight:750;letter-spacing:-.4px}
+.sub{font-size:14px;fill:var(--muted)}
+.label{font-size:12px;font-weight:700;letter-spacing:1.2px;fill:var(--muted)}
+.head{font-size:15.5px;font-weight:700;fill:var(--ink)}
+.body{font-size:13px;font-weight:600;fill:var(--ink)}
+.tiny{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;fill:var(--muted)}
+.tag{font:10.5px ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;letter-spacing:.4px}
+.card{fill:var(--card);stroke:var(--line);stroke-width:1.3}
+.pill{fill:var(--card);stroke:var(--line);stroke-width:1.2}
+.line{fill:none;stroke:var(--teal);stroke-width:2;marker-end:url(#arrow)}
+.line-blue{fill:none;stroke:var(--blue);stroke-width:2;marker-end:url(#arrow-blue)}
+.line-purple{fill:none;stroke:var(--purple);stroke-width:2;stroke-dasharray:6 4;marker-end:url(#arrow-purple)}
+.line-amber{fill:none;stroke:var(--amber);stroke-width:2;stroke-dasharray:5 4;marker-end:url(#arrow-amber)}
+.dot{fill:var(--teal)}
+.dot-blue{fill:var(--blue)}
+.dot-purple{fill:var(--purple)}
+.dot-amber{fill:var(--amber)}
+.headline{font-size:16px;font-weight:750;letter-spacing:.35px}
+@media(prefers-reduced-motion:reduce){.dot,.dot-blue,.dot-purple,.dot-amber{display:none}}
+</style><defs><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="var(--grid)" stroke-width="1"/></pattern><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="var(--teal)"/></marker><marker id="arrow-blue" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="var(--blue)"/></marker><marker id="arrow-purple" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="var(--purple)"/></marker><marker id="arrow-amber" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7Z" fill="var(--amber)"/></marker></defs><rect width="1200" height="720" fill="var(--bg)"/><rect width="1200" height="720" fill="url(#grid)" opacity=".65"/><rect x="1122" y="34" width="38" height="38" rx="9" fill="var(--blue)"/><text class="headline" x="1141" y="61" text-anchor="middle" fill="white" style="fill:white">G</text><text x="40" y="48" class="label">MODEL DEPLOYMENT FORGER · GENERATED RESOURCES</text><text x="40" y="90" class="title">Forger Resource Map &amp; Consumption</text><text x="40" y="118" class="sub">How each resource created by ModelDeploymentForger is owned, stored, pinned, and consumed across serving Pods and future generations.</text>
+
+<!-- Column 1: Owner Resource -->
+<rect x="35" y="235" width="235" height="220" rx="13" class="card"/>
+<rect x="35" y="245" width="4" height="200" rx="2" fill="var(--blue)"/>
+<text x="51" y="264" class="tag" fill="var(--blue)">OWNER POLICY</text>
+<text x="51" y="287" class="head">ModelDeploymentForger</text>
+<text x="51" y="311" class="tiny">shortName: mdf</text>
+<text x="51" y="331" class="tiny">status.roles[].phase</text>
+<text x="51" y="351" class="tiny">status.roles[].generations[0]</text>
+<text x="51" y="371" class="tiny">status.roles[].forgeStateRef</text>
+<text x="51" y="391" class="tiny">status.usage (cumulative)</text>
+<text x="51" y="411" class="tiny">GET .../metrics subresource</text>
+<text x="51" y="439" class="tiny" fill="var(--emerald)">Owns sandbox + NetPol + CM</text>
+
+<!-- Column 2: Per-Generation Execution Resources (Ephemeral / Reconciled) -->
+<rect x="335" y="150" width="270" height="122" rx="13" class="card"/>
+<rect x="335" y="160" width="4" height="102" rx="2" fill="var(--purple)"/>
+<text x="351" y="178" class="tag" fill="var(--purple)">PER-RUN EPHEMERAL</text>
+<text x="351" y="200" class="head">Input ConfigMap + Sandbox Pod</text>
+<text x="351" y="222" class="tiny">forge-request.json &lt;= 512 KiB</text>
+<text x="351" y="241" class="tiny">ForgeSandbox Pod (1 GPU, Kueue)</text>
+<text x="351" y="260" class="tiny">Swept automatically after ingest</text>
+
+<rect x="335" y="290" width="270" height="104" rx="13" class="card"/>
+<rect x="335" y="300" width="4" height="84" rx="2" fill="var(--teal)"/>
+<text x="351" y="318" class="tag" fill="var(--teal)">LEVEL-BASED POLICY</text>
+<text x="351" y="340" class="head">NetworkPolicy (&lt;mdf&gt;-sandbox)</text>
+<text x="351" y="362" class="tiny">Ingress :9095 from operator NS</text>
+<text x="351" y="381" class="tiny">Egress DNS + broker + HTTPS :443</text>
+
+<!-- Column 2 Bottom: Durable Artifacts -->
+<rect x="335" y="412" width="270" height="102" rx="13" class="card"/>
+<rect x="335" y="422" width="4" height="82" rx="2" fill="var(--emerald)"/>
+<text x="351" y="440" class="tag" fill="var(--emerald)">IMMUTABLE KERNEL CRD</text>
+<text x="351" y="462" class="head">ModelKernelArtifact (mkart)</text>
+<text x="351" y="484" class="tiny">nodeStore sha256 · finalizer-protected</text>
+<text x="351" y="503" class="tiny">Retained up to maxRetainedGenerations</text>
+
+<rect x="335" y="530" width="270" height="90" rx="13" class="card"/>
+<rect x="335" y="540" width="4" height="70" rx="2" fill="var(--amber)"/>
+<text x="351" y="558" class="tag" fill="var(--amber)">IMMUTABLE STATE CRD</text>
+<text x="351" y="580" class="head">ForgerStateArtifact (mdfsa)</text>
+<text x="351" y="602" class="tiny">campaign-snapshot + attestation annot</text>
+
+<!-- Column 3: Storage & Consumers -->
+<rect x="695" y="150" width="220" height="162" rx="13" class="card"/>
+<rect x="695" y="160" width="4" height="142" rx="2" fill="var(--teal)"/>
+<text x="711" y="178" class="tag" fill="var(--teal)">NODE STORAGE &amp; PINNING</text>
+<text x="711" y="200" class="head">NodeModelStore (nms)</text>
+<text x="711" y="223" class="tiny">Kind: Kernel vs ForgeState</text>
+<text x="711" y="243" class="tiny">spec.pinned (256 cap/node)</text>
+<text x="711" y="263" class="tiny">Peer Sync across GPU nodes</text>
+<text x="711" y="283" class="tiny">CSI mount authorization</text>
+<text x="711" y="303" class="tiny">status.registryExports[]</text>
+
+<rect x="955" y="150" width="210" height="162" rx="13" class="card"/>
+<rect x="955" y="160" width="4" height="142" rx="2" fill="var(--blue)"/>
+<text x="971" y="178" class="tag" fill="var(--blue)">ONLINE CONSUMER</text>
+<text x="971" y="200" class="head">ModelDeployment Pods</text>
+<text x="971" y="223" class="tiny">spec.roles[].kernelArtifactRef</text>
+<text x="971" y="243" class="tiny">forger-binding / decision</text>
+<text x="971" y="263" class="tiny">RO CSI /var/lib/gpustack/kernels</text>
+<text x="971" y="283" class="tiny">Sentinel loads before CUDAGraph</text>
+<text x="971" y="303" class="tiny">Auto-rollback on canary fail</text>
+
+<rect x="695" y="346" width="470" height="118" rx="13" class="card"/>
+<rect x="695" y="356" width="4" height="98" rx="2" fill="var(--purple)"/>
+<text x="711" y="374" class="tag" fill="var(--purple)">NEXT-GENERATION CONSUMER</text>
+<text x="711" y="396" class="head">Next ForgeSandbox (Gen N+1 Warm Resume)</text>
+<text x="711" y="418" class="tiny">Reads mdfsa via model.csi.gpustack.ai -&gt; /var/run/gpustack/forge/previous-state</text>
+<text x="711" y="438" class="tiny">Verifies worker.gpustack.ai/forger-state-attestation in forge-request.json</text>
+<text x="711" y="456" class="tiny">Never bindable as ModelDeployment kernelArtifactRef (strict CSI class isolation)</text>
+
+<rect x="695" y="492" width="470" height="128" rx="13" class="card"/>
+<rect x="695" y="502" width="4" height="108" rx="2" fill="var(--amber)"/>
+<text x="711" y="520" class="tag" fill="var(--amber)">OPTIONAL ASYNC REPLICATION</text>
+<text x="711" y="542" class="head">OCI Registry Export (ModelStore Profile)</text>
+<text x="711" y="564" class="tiny">Async push of Kernel &amp; ForgeState trees as OCI 1.1 images (never blocks gen)</text>
+<text x="711" y="584" class="tiny">Re-import in other clusters via mkart.spec.source.image (@sha256:...)</text>
+<text x="711" y="604" class="tiny">Observed via NodeModelStore.status.registryExports[] (Pending/Pushed/Failed)</text>
+
+<!-- Animated Arrows: mdf -> Column 2 -->
+<path d="M270 285 H302 V210 H335" class="line-blue"/>
+<circle r="3.8" class="dot-blue"><animateMotion dur="2.4s" repeatCount="indefinite" path="M270 285 H302 V210 H335"/></circle>
+
+<path d="M270 342 H335" class="line"/>
+<circle r="3.8" class="dot"><animateMotion dur="2.0s" begin="0.3s" repeatCount="indefinite" path="M270 342 H335"/></circle>
+
+<path d="M270 395 H302 V463 H335" class="line"/>
+<circle r="3.8" class="dot"><animateMotion dur="2.5s" begin="0.6s" repeatCount="indefinite" path="M270 395 H302 V463 H335"/></circle>
+
+<path d="M270 425 H288 V575 H335" class="line-amber"/>
+<circle r="3.8" class="dot-amber"><animateMotion dur="2.8s" begin="0.9s" repeatCount="indefinite" path="M270 425 H288 V575 H335"/></circle>
+
+<!-- Sandbox -> NodeModelStore ingest -->
+<path d="M605 210 H695" class="line"/>
+<circle r="4" class="dot"><animateMotion dur="2.2s" begin="0.4s" repeatCount="indefinite" path="M605 210 H695"/></circle>
+<text x="615" y="199" class="tiny">ingest</text>
+
+<!-- mkart -> NodeModelStore pin & CSI -> ModelDeployment -->
+<path d="M605 463 H650 V260 H695" class="line"/>
+<circle r="3.8" class="dot"><animateMotion dur="3.0s" begin="0.8s" repeatCount="indefinite" path="M605 463 H650 V260 H695"/></circle>
+<text x="612" y="452" class="tiny">pin</text>
+
+<path d="M915 230 H955" class="line-blue"/>
+<circle r="4" class="dot-blue"><animateMotion dur="1.8s" begin="1.1s" repeatCount="indefinite" path="M915 230 H955"/></circle>
+<text x="920" y="219" class="tiny">CSI</text>
+
+<!-- mdfsa -> Next ForgeSandbox -->
+<path d="M605 575 H666 V405 H695" class="line-purple"/>
+<circle r="3.8" class="dot-purple"><animateMotion dur="3.2s" begin="1.2s" repeatCount="indefinite" path="M605 575 H666 V405 H695"/></circle>
+<text x="612" y="564" class="tiny">resume</text>
+
+<!-- NodeModelStore -> OCI Export -->
+<path d="M805 312 V330 H678 V555 H695" class="line-amber"/>
+<circle r="3.6" class="dot-amber"><animateMotion dur="3.6s" begin="1.5s" repeatCount="indefinite" path="M805 312 V330 H678 V555 H695"/></circle>
+
+<!-- Bottom 3 pills -->
+<rect x="40" y="646" width="360" height="44" rx="10" class="pill"/><circle cx="62" cy="669" r="5.5" fill="none" stroke="var(--emerald)" stroke-width="1.6"/><circle cx="62" cy="669" r="2.5" fill="var(--emerald)"/><text x="77" y="674" class="body">Inspect: kubectl get mdf,mkart,mdfsa</text>
+<rect x="420" y="646" width="360" height="44" rx="10" class="pill"/><circle cx="442" cy="669" r="5.5" fill="none" stroke="var(--emerald)" stroke-width="1.6"/><circle cx="442" cy="669" r="2.5" fill="var(--emerald)"/><text x="457" y="674" class="body">Strict Kernel vs ForgeState Isolation</text>
+<rect x="800" y="646" width="360" height="44" rx="10" class="pill"/><circle cx="822" cy="669" r="5.5" fill="none" stroke="var(--emerald)" stroke-width="1.6"/><circle cx="822" cy="669" r="2.5" fill="var(--emerald)"/><text x="837" y="674" class="body">Pinned Cache &amp; Finalizer GC Protection</text>
+<text x="40" y="708" class="tiny">GPUStack Operator  ·  Forger resource ownership &amp; consumption flow</text></svg>
