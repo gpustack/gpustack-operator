@@ -33,8 +33,9 @@ import (
 )
 
 const (
-	forgerVerifiedExecutionModeAnnotationKey = "forger.gpustack.ai/verified-execution-mode"
-	forgerSLOFingerprintAnnotationKey        = "forger.gpustack.ai/slo-fingerprint"
+	forgerVerifiedExecutionModeAnnotationKey   = "forger.gpustack.ai/verified-execution-mode"
+	forgerSLOFingerprintAnnotationKey          = "forger.gpustack.ai/slo-fingerprint"
+	forgerStateTreeManifestDigestAnnotationKey = "worker.gpustack.ai/forger-state-tree-manifest-digest"
 
 	defaultForgerSLOWindowSeconds       = 60.0
 	defaultForgerSLOLatencyQuantile     = 0.95
@@ -534,16 +535,150 @@ func isVerifiedExecutionModeEligibleForActivePromotion(mode string) bool {
 		mode == modelforger.VerifiedExecutionModeBrokeredTemplateParameterized
 }
 
+// extractPinnedImageDigest extracts a canonical sha256:<64 lowercase hex> digest from an image
+// reference or container status ImageID (such as "repo:tag@sha256:...",
+// "docker-pullable://repo@sha256:...", "containerd://sha256:...", or "sha256:...").
+// It returns "" when no valid sha256 digest is present.
+func extractPinnedImageDigest(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return ""
+	}
+	if _, digest, ok := strings.Cut(trimmed, "@"); ok {
+		if modelforger.ValidateSHA256Digest(digest) == nil {
+			return digest
+		}
+		return ""
+	}
+	if modelforger.ValidateSHA256Digest(trimmed) == nil {
+		return trimmed
+	}
+	if _, rest, ok := strings.Cut(trimmed, "://"); ok {
+		if modelforger.ValidateSHA256Digest(rest) == nil {
+			return rest
+		}
+	}
+	return ""
+}
+
 // extractImageDigest returns the pinned @sha256:<64 hex> image digest when present, or hashes
 // the normalized image reference string into sha256:<64 hex> as a deterministic equality token
 // for state attestation when the role uses a tag reference.
 func extractImageDigest(imageRef string) string {
-	_, digest, ok := strings.Cut(strings.TrimSpace(imageRef), "@")
-	if ok && modelforger.ValidateSHA256Digest(digest) == nil {
+	if digest := extractPinnedImageDigest(imageRef); digest != "" {
 		return digest
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(imageRef)))
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// normalizeImageRefWithoutDigest canonicalizes an OCI image reference (stripping any @sha256:
+// digest and normalizing Docker Hub default registry/library prefixes) for equality comparison.
+func normalizeImageRefWithoutDigest(imageRef string) string {
+	ref := strings.TrimSpace(imageRef)
+	if ref == "" {
+		return ""
+	}
+	if base, _, ok := strings.Cut(ref, "@"); ok {
+		ref = base
+	}
+	for _, prefix := range []string{"docker.io/", "index.docker.io/", "registry-1.docker.io/"} {
+		if trimmed, ok := strings.CutPrefix(ref, prefix); ok {
+			ref = trimmed
+			break
+		}
+	}
+	if trimmed, ok := strings.CutPrefix(ref, "library/"); ok {
+		ref = trimmed
+	}
+	return ref
+}
+
+func imageReferencesMatch(actual, desired string) bool {
+	normActual := normalizeImageRefWithoutDigest(actual)
+	normDesired := normalizeImageRefWithoutDigest(desired)
+	return normActual != "" && normActual == normDesired
+}
+
+// resolveRoleEngineImageDigest returns the pinned sha256:<64 hex> image digest for engineImg.
+// When engineImg already carries @sha256:<64 hex>, that digest is returned directly. Otherwise,
+// live Ready serving Pods for (md, roleName) whose main container matches engineImg are inspected
+// for the main engine container's ImageID.
+func (r *ModelDeploymentForgerReconciler) resolveRoleEngineImageDigest(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	roleName string,
+	engineImg string,
+) string {
+	if digest := extractPinnedImageDigest(engineImg); digest != "" {
+		return digest
+	}
+	if r == nil || md == nil || strings.TrimSpace(engineImg) == "" {
+		return ""
+	}
+	pods, err := r.listDeploymentPods(ctx, md)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("failed to list serving pods for engine image digest resolution",
+			"role", roleName, "err", err)
+		return ""
+	}
+	candidates := make([]*core.Pod, 0, len(pods))
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || modelDeploymentPodRole(p) != roleName || !podIsReady(p) {
+			continue
+		}
+		candidates = append(candidates, p)
+	}
+	slices.SortFunc(candidates, func(a, b *core.Pod) int {
+		seatA, stateA := modelDeploymentMemberSeat(a)
+		seatB, stateB := modelDeploymentMemberSeat(b)
+		leadA := stateA == modelDeploymentSeatValid && seatA == 0
+		leadB := stateB == modelDeploymentSeatValid && seatB == 0
+		if leadA != leadB {
+			if leadA {
+				return -1
+			}
+			return 1
+		}
+		ordA, okA := modelDeploymentPodOrdinal(a)
+		ordB, okB := modelDeploymentPodOrdinal(b)
+		if okA && okB && ordA != ordB {
+			if ordA < ordB {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	for _, p := range candidates {
+		specMainImg := ""
+		for i := range p.Spec.Containers {
+			if p.Spec.Containers[i].Name == modelDeploymentMainContainerName {
+				specMainImg = strings.TrimSpace(p.Spec.Containers[i].Image)
+				break
+			}
+		}
+		if specMainImg != "" && !imageReferencesMatch(specMainImg, engineImg) {
+			continue
+		}
+		for i := range p.Status.ContainerStatuses {
+			cs := &p.Status.ContainerStatuses[i]
+			if cs.Name != modelDeploymentMainContainerName {
+				continue
+			}
+			if strings.TrimSpace(cs.Image) != "" && !imageReferencesMatch(cs.Image, engineImg) {
+				continue
+			}
+			if digest := extractPinnedImageDigest(cs.ImageID); digest != "" {
+				return digest
+			}
+			if digest := extractPinnedImageDigest(cs.Image); digest != "" {
+				return digest
+			}
+		}
+	}
+	return ""
 }
 
 func buildForgeTopologyContext(
@@ -1022,7 +1157,12 @@ func buildStateAttestationAnnotation(
 		if engineImg == "" {
 			engineImg = strings.TrimSpace(md.Spec.Engine.Image)
 		}
-		engineImgDigest = extractImageDigest(engineImg)
+		if engineImg != "" {
+			engineImgDigest = r.resolveRoleEngineImageDigest(ctx, md, mdRole.Name, engineImg)
+			if engineImgDigest == "" {
+				engineImgDigest = extractImageDigest(engineImg)
+			}
+		}
 	}
 	for i := range mdf.Spec.Sandbox.KnowledgePacks {
 		kp := &mdf.Spec.Sandbox.KnowledgePacks[i]
@@ -1100,7 +1240,11 @@ func (r *ModelDeploymentForgerReconciler) readPreviousStateAttestationForLaunch(
 	if err := json.Unmarshal([]byte(rawAtt), &att); err != nil {
 		return nil
 	}
-	if att.ManifestDigest != artifact.Status.Resolved.ManifestDigest {
+	if treeDigest := strings.TrimSpace(artifact.Annotations[forgerStateTreeManifestDigestAnnotationKey]); treeDigest != "" {
+		if modelforger.ValidateSHA256Digest(treeDigest) != nil || treeDigest != artifact.Status.Resolved.ManifestDigest {
+			return nil
+		}
+	} else if att.ManifestDigest != artifact.Status.Resolved.ManifestDigest {
 		return nil
 	}
 	if att.ActivePackSetDigests == nil {
