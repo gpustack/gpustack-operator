@@ -21,17 +21,17 @@ from gpustack_engine_sentinel.kernel_loader import (
     patch_torch_cuda_graph,
 )
 from gpustack_engine_sentinel.protocol import ENV_KERNEL_ARTIFACT_DIR
-from gpustack_engine_sentinel.verifier_families.m1_ops import (
-    FP8_DTYPE_NAMES,
-    canonical_dtype_name,
-)
-from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+from gpustack_engine_sentinel.verifier_families.moe_gemm import (
     M2_OP_FAMILIES,
     OP_FP8_BLOCK_SCALED_GEMM,
     OP_MOE_GROUPED_GEMM,
     get_m2_op_hook_capability,
     supports_fp8_block_scaled_gemm,
     tensors_alias_or_overlap,
+)
+from gpustack_engine_sentinel.verifier_families.standard_ops import (
+    FP8_DTYPE_NAMES,
+    canonical_dtype_name,
 )
 
 LOGGER = logging.getLogger(__name__)

@@ -1,4 +1,4 @@
-"""M2 MoE grouped GEMM and arch-gated FP8 block-scaled GEMM verification contracts and oracles."""
+"""MoE grouped GEMM and arch-gated FP8 block-scaled GEMM verification contracts and oracles."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from gpustack_engine_sentinel.verifier_families.m1_ops import (
+from gpustack_engine_sentinel.verifier_families.standard_ops import (
     FLOAT_DTYPE_NAMES,
     FP8_DTYPE_NAMES,
     HOOK_STATUS_NO_PRODUCTION_HOOK,

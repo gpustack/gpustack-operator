@@ -88,7 +88,7 @@ from gpustack_engine_sentinel.verifier_families import (
 from gpustack_engine_sentinel.verifier_families import (
     canonical_dtype_name as _family_canonical_dtype_name,
 )
-from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+from gpustack_engine_sentinel.verifier_families.moe_gemm import (
     M2_OP_FAMILIES,
     M2_OP_REFERENCES,
     OP_FP8_BLOCK_SCALED_GEMM,

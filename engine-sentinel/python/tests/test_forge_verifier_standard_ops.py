@@ -1,4 +1,4 @@
-"""Tests for M1 verifier_families: fail-closed GPU/dtype checks, non-zero int inputs, PyTree/tie-aware parity, and hook matrix."""
+"""Tests for standard verifier_families: fail-closed GPU/dtype checks, non-zero int inputs, PyTree/tie-aware parity, and hook matrix."""
 
 from __future__ import annotations
 

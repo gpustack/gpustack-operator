@@ -1,4 +1,4 @@
-"""M1 operator-family verification contracts, fail-closed dtype/device guards, and comparators."""
+"""Standard single-GPU operator-family verification contracts, fail-closed dtype/device guards, and comparators."""
 
 from __future__ import annotations
 

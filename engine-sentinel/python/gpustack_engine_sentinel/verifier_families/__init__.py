@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 
-from gpustack_engine_sentinel.verifier_families.m1_ops import (
+from gpustack_engine_sentinel.verifier_families.standard_ops import (
     CORE_STRESS_PROFILE_NAMES,
     FP8_DTYPE_NAMES,
     HOOK_STATUS_NO_PRODUCTION_HOOK,
@@ -28,10 +28,10 @@ from gpustack_engine_sentinel.verifier_families.m1_ops import (
     safe_amplitude_bound_for_dtype,
 )
 
-# Optional Wave-3 / M2 expansion module seam (registered automatically when present).
+# Optional MoE/FP8 GEMM expansion module seam (registered automatically when present).
 with contextlib.suppress(ImportError):
     from gpustack_engine_sentinel.verifier_families import (
-        m2_moe_gemm as _m2_moe_gemm,  # type: ignore[import-not-found]  # noqa: F401
+        moe_gemm as _moe_gemm,  # type: ignore[import-not-found]  # noqa: F401
     )
 
 __all__ = [

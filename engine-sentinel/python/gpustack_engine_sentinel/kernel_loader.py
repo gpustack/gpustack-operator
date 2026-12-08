@@ -50,7 +50,7 @@ from gpustack_engine_sentinel.protocol import (
     ENV_KERNEL_ENABLE_DEVICE_AOT,
     ENV_KERNEL_MAX_WORKSPACE_BYTES,
 )
-from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+from gpustack_engine_sentinel.verifier_families.moe_gemm import (
     M2_OP_FAMILIES,
     OP_FP8_BLOCK_SCALED_GEMM,
     OP_MOE_GROUPED_GEMM,

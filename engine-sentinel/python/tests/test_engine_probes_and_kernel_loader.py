@@ -3010,7 +3010,7 @@ def test_all_allowlisted_families_register_torch_custom_op_and_fake_with_mutates
         reset_process_kernel_registry,
     )
     from gpustack_engine_sentinel.probe import ALLOWED_OP_FAMILIES
-    from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    from gpustack_engine_sentinel.verifier_families.moe_gemm import (
         M2_OP_FAMILIES,
         OP_FP8_BLOCK_SCALED_GEMM,
         OP_MOE_GROUPED_GEMM,
