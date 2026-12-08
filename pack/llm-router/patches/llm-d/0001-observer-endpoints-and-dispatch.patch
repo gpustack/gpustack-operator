@@ -5,18 +5,30 @@ Removed dispatched listeners retain false selection flags with recent-dispatch e
 Observed workers keep conservative circuit_open: false so transient endpoint-health-filter
 ejections are never misclassified as permanent retirement.
 
-AGAINST: llm-d/llm-d-router commit 3283d440334109fc785d4380355cc0375fc32755 (post-v1.0.0 main).
+AGAINST: llm-d/llm-d-router v1.1.0 (tag).
 
-Rebased from v1.0.0 onto 3283d440334109fc785d4380355cc0375fc32755:
-- PR #3830 merged pkg/epp/framework/interface/requestcontrol into requesthandling.
-- PR #3665 added systemone-parser to the default parser set, PR #3328 added
-  endpoint-health-filter, parseConfigurationPhaseTwo registers datalayer-poll-status,
-  and StaticUsageLimitPolicyType is now "static-usage-limit-policy"; all are registered
-  in observer.SupportedPlugins.
-- PR #3462 routed WebSocket upgrades through fallbackToEndpoint alongside bodyless GETs;
-  fallbackToEndpoint opens the observer window before selecting the fallback endpoint.
-- PR #3382 dropped NewCachedEndpointCandidates in favor of NewDatastoreEndpointCandidates,
-  and NewDirectorWithConfig gained poolName.
+Rebased from commit 3283d440334109fc785d4380355cc0375fc32755 onto v1.1.0 (the
+pinned commit is an ancestor of the tag, so the recipe graduates to
+LLMD_ROUTER_VERSION=v1.1.0 with LLMD_ROUTER_COMMIT cleared):
+- v1.1.0 added the request-body budget reservation ahead of
+  director.HandleRequest in pkg/epp/handlers/server.go. The observer window now
+  opens after that reservation, and the director keeps upstream's directorCtx
+  (which carries request-body retention) instead of the bare request context.
+- v1.1.0 added releaseBody() on bodyRequestResponsesComplete. The observer
+  Finish guard stays a separate if-statement so releaseBody still runs for
+  body-complete responses while skipped and header-only responses only Finish.
+- TestNewExtProcServerRunnerPopulatesEveryField gained ForwardInputControlHeaders
+  in its callerSet (a v1.1.0 post-constructor assignment); Observer joins it as
+  a second post-construction field.
+- System-default plugin coverage was re-verified against v1.1.0's
+  pkg/epp/config/loader/defaults.go and cmd/epp/runner/runner.go: the flow-control
+  ordering/fairness/usage-limit/band-selection defaults, the systemone parser set,
+  and the datalayer-poll-status producer registered by parseConfigurationPhaseTwo
+  (same four-argument signature the fixture test calls) all remain inside
+  observer.SupportedPlugins, so no plugin additions were needed.
+- WebSocket upgrades still reach fallbackToEndpoint alongside bodyless GETs;
+  fallbackToEndpoint opens the observer window before selecting the fallback
+  endpoint, so GetRandomDecodeEndpoint/GetRandomEndpoint are passed as selectors.
 - TestObserverSupportsRenderedOperatorProfiles covers baseline server/pd fixtures plus
   External DP server (omitting prefix-cache-scorer), unmanaged pollFailureThreshold=0,
   precise KV-events PD with dataLayer, and EPD (confirming encode omits
@@ -549,10 +561,10 @@ index 0000000000000000000000000000000000000000..4a36f6f7f030f355dc469aaa37045819
 +  - pluginRef: prefix-cache-scorer
 +    weight: 3
 diff --git a/cmd/epp/runner/runner.go b/cmd/epp/runner/runner.go
-index 422442506b5f8cbf303e031b4cbef8c23b3ebe26..ef55f53d86cafbb3518a83e0f2c12de329509f5e 100644
+index 129bfb0771e94ecf883abcc2142309844b69b41c..1d93bea3ecbf15d094e692f4500e5d555cc720c3 100644
 --- a/cmd/epp/runner/runner.go
 +++ b/cmd/epp/runner/runner.go
-@@ -179,6 +179,7 @@ import (
+@@ -183,6 +183,7 @@ import (
  	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
  	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
  	"github.com/llm-d/llm-d-router/pkg/epp/metrics/collectors"
@@ -560,7 +572,7 @@ index 422442506b5f8cbf303e031b4cbef8c23b3ebe26..ef55f53d86cafbb3518a83e0f2c12de3
  	"github.com/llm-d/llm-d-router/pkg/epp/requestcontrol"
  	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
  	runserver "github.com/llm-d/llm-d-router/pkg/epp/server"
-@@ -592,6 +593,15 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
+@@ -602,6 +603,15 @@ func (r *Runner) setup(ctx, servingCtx context.Context, cfg *rest.Config, opts *
  		serverRunner.EvictChannelLookup = requestEvictor.EvictionRegistry()
  	}
  
@@ -577,7 +589,7 @@ index 422442506b5f8cbf303e031b4cbef8c23b3ebe26..ef55f53d86cafbb3518a83e0f2c12de3
  		setupLog.Error(err, "Failed to setup EPP controllers")
  		return nil, nil, err
 diff --git a/pkg/epp/datastore/datastore.go b/pkg/epp/datastore/datastore.go
-index 3f28a454819c68299b463d9605c3a00517e3deb8..b129ff15360ec1750495a2f3e74a10ecac749a49 100644
+index 01dfd47963ba407fbc555f5df25a82c7f39dce63..ba91360901b5e436c386bd6e93addbe12a994dab 100644
 --- a/pkg/epp/datastore/datastore.go
 +++ b/pkg/epp/datastore/datastore.go
 @@ -142,6 +142,8 @@ func NewDatastore(parentCtx context.Context, epFactory datalayer.EndpointFactory
@@ -611,7 +623,7 @@ index 3f28a454819c68299b463d9605c3a00517e3deb8..b129ff15360ec1750495a2f3e74a10ec
  	ds.mu.Lock()
  	defer ds.mu.Unlock()
  	ds.pool = nil
-@@ -221,6 +231,9 @@ func (ds *datastore) PoolSet(ctx context.Context, reader client.Reader, endpoint
+@@ -224,6 +234,9 @@ func (ds *datastore) PoolSet(ctx context.Context, reader client.Reader, endpoint
  		ds.Clear()
  		return nil
  	}
@@ -621,7 +633,7 @@ index 3f28a454819c68299b463d9605c3a00517e3deb8..b129ff15360ec1750495a2f3e74a10ec
  	logger := log.FromContext(ctx)
  	ds.mu.Lock()
  	defer ds.mu.Unlock()
-@@ -375,6 +388,9 @@ func (ds *datastore) podsSnapshotCurrent() []fwkdl.Endpoint {
+@@ -378,6 +391,9 @@ func (ds *datastore) podsSnapshotCurrent() []fwkdl.Endpoint {
  }
  
  func (ds *datastore) PodUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.Pod) error {
@@ -631,7 +643,7 @@ index 3f28a454819c68299b463d9605c3a00517e3deb8..b129ff15360ec1750495a2f3e74a10ec
  	// Take a reference to pool under read lock to avoid racing with PoolSet().
  	// This is safe because PoolSet() replaces the entire pool struct rather than
  	// updating it in-place.
-@@ -478,6 +494,9 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
+@@ -481,6 +497,9 @@ func (ds *datastore) podUpdateOrAddIfNotExist(ctx context.Context, pod *corev1.P
  }
  
  func (ds *datastore) PodDelete(podName string) {
@@ -641,7 +653,7 @@ index 3f28a454819c68299b463d9605c3a00517e3deb8..b129ff15360ec1750495a2f3e74a10ec
  	ds.pods.Range(func(k, v any) bool {
  		ep := v.(fwkdl.Endpoint)
  		if ep.GetMetadata().Name == podName {
-@@ -490,12 +509,18 @@ func (ds *datastore) PodDelete(podName string) {
+@@ -493,12 +512,18 @@ func (ds *datastore) PodDelete(podName string) {
  }
  
  func (ds *datastore) EndpointUpsert(ctx context.Context, meta *fwkdl.EndpointMetadata) {
@@ -660,7 +672,7 @@ index 3f28a454819c68299b463d9605c3a00517e3deb8..b129ff15360ec1750495a2f3e74a10ec
  	if v, ok := ds.pods.LoadAndDelete(id); ok {
  		ds.podsVersion.Add(1)
  		ds.epf.ReleaseEndpoint(v.(fwkdl.Endpoint))
-@@ -660,3 +685,22 @@ func selectorEqual(a, b labels.Selector) bool {
+@@ -663,3 +688,22 @@ func selectorEqual(a, b labels.Selector) bool {
  	}
  	return a.String() == b.String()
  }
@@ -1031,10 +1043,10 @@ index 0000000000000000000000000000000000000000..9d0297d05a444b833d898cd77ac6662c
 +	}
 +}
 diff --git a/pkg/epp/handlers/request.go b/pkg/epp/handlers/request.go
-index ca9f665be1a3c5d5e8c2d34f0407d2fd69f2b0b6..11ece82f43bdfa4e55ff696b0f7df131d91e4bc8 100644
+index 4aa894bec996d3030f2be8bd5ef677609eb66d3c..a43fef5d023444e3b023f11aeec4f485daec6883 100644
 --- a/pkg/epp/handlers/request.go
 +++ b/pkg/epp/handlers/request.go
-@@ -71,7 +71,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
+@@ -72,7 +72,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
  		}
  		// The session needs one pod for its lifetime, and that pod must serve
  		// decode; a prefill-only pod fails every session after the handshake.
@@ -1043,7 +1055,7 @@ index ca9f665be1a3c5d5e8c2d34f0407d2fd69f2b0b6..11ece82f43bdfa4e55ff696b0f7df131
  			return err
  		}
  		reqCtx.requestState = requestResponseProcessingSkipped
-@@ -121,12 +121,15 @@ func isWebSocketUpgrade(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
+@@ -144,12 +144,15 @@ func isWebSocketUpgrade(req *extProcPb.ProcessingRequest_RequestHeaders) bool {
  }
  
  func (s *StreamingServer) fallbackToRandomEndpoint(ctx context.Context, reqCtx *RequestContext, requestSize int) error {
@@ -1063,7 +1075,7 @@ index ca9f665be1a3c5d5e8c2d34f0407d2fd69f2b0b6..11ece82f43bdfa4e55ff696b0f7df131
  	if endpoint == nil {
  		return errcommon.Error{
  			Code:    errcommon.ServiceUnavailable,
-@@ -134,6 +137,7 @@ func (s *StreamingServer) fallbackToEndpoint(ctx context.Context, reqCtx *Reques
+@@ -157,6 +160,7 @@ func (s *StreamingServer) fallbackToEndpoint(ctx context.Context, reqCtx *Reques
  			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
  		}
  	}
@@ -1072,10 +1084,10 @@ index ca9f665be1a3c5d5e8c2d34f0407d2fd69f2b0b6..11ece82f43bdfa4e55ff696b0f7df131
  		if reqCtx.Request.Headers == nil {
  			reqCtx.Request.Headers = map[string]string{}
 diff --git a/pkg/epp/handlers/server.go b/pkg/epp/handlers/server.go
-index 9b1d3c40fbe8c85be206badb71682a42d607e612..58ccd51deee97a34f504d4d2c8f490116aa69de1 100644
+index ebcd2036ebb9a4131997bdd3d6e670ea963a3c7c..4b417e38757402b514525f734cf152bb56258a1e 100644
 --- a/pkg/epp/handlers/server.go
 +++ b/pkg/epp/handlers/server.go
-@@ -59,6 +59,7 @@ import (
+@@ -60,6 +60,7 @@ import (
  	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
  	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
  	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
@@ -1083,7 +1095,7 @@ index 9b1d3c40fbe8c85be206badb71682a42d607e612..58ccd51deee97a34f504d4d2c8f49011
  )
  
  // EvictChannelLookup is an optional interface for looking up eviction channels by request ID.
-@@ -123,6 +124,9 @@ func (s *StreamingServer) SetResponders(responders []fwkrh.Responder) {
+@@ -141,6 +142,9 @@ func (s *StreamingServer) SetResponders(responders []fwkrh.Responder) {
  	s.responders = responders
  }
  
@@ -1093,7 +1105,7 @@ index 9b1d3c40fbe8c85be206badb71682a42d607e612..58ccd51deee97a34f504d4d2c8f49011
  type Director interface {
  	HandleRequest(ctx context.Context, reqCtx *RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (*RequestContext, error)
  	HandleResponseHeader(ctx context.Context, reqCtx *RequestContext) *RequestContext
-@@ -139,6 +143,7 @@ type Datastore interface {
+@@ -157,6 +161,7 @@ type Datastore interface {
  // Server implements the Envoy external processing server.
  // https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/ext_proc/v3/external_processor.proto
  type StreamingServer struct {
@@ -1101,7 +1113,7 @@ index 9b1d3c40fbe8c85be206badb71682a42d607e612..58ccd51deee97a34f504d4d2c8f49011
  	datastore         Datastore
  	director          Director
  	parserRegistry    *ParserRegistry
-@@ -163,8 +168,10 @@ type StreamingServer struct {
+@@ -195,8 +200,10 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
  // Exported fields are read and written by the request-control layers (director and
  // admission control). Unexported fields are private to this package.
  type RequestContext struct {
@@ -1114,26 +1126,26 @@ index 9b1d3c40fbe8c85be206badb71682a42d607e612..58ccd51deee97a34f504d4d2c8f49011
  	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
  	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
  	// Nil when the primary profile ran no scorers.
-@@ -643,6 +650,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
+@@ -724,6 +731,8 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
  	var respBody []byte
  	var evictionRequestID string
  
 +	defer func() { reqCtx.ObserverWindow.Finish() }()
 +
  	// Start a single reader goroutine for the lifetime of the stream.
- 	// This avoids spawning a new goroutine per message and allows the main loop to
- 	// select on both incoming messages and the eviction channel.
-@@ -881,6 +890,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
- 				if hasInboundToolSnapshot {
- 					ctx = toolcalling.WithRequestSnapshot(ctx, inboundBody, inboundToolSnapshot)
+ 	// Using an unbuffered handoff bounds in-flight decoded chunks to one per stream
+ 	// so bursts of large uploads cannot pile up extra frames ahead of budget checks.
+@@ -1003,6 +1012,7 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
+ 					reserved = 0
+ 					directorCtx = fwkrequest.WithRequestBodyRetention(directorCtx, reservation.retain)
  				}
 +				reqCtx.ObserverWindow = s.observer.Begin()
- 				reqCtx, err = s.director.HandleRequest(ctx, reqCtx, parseResult.Body)
+ 				reqCtx, err = s.director.HandleRequest(directorCtx, reqCtx, parseResult.Body)
  				// The Director may resolve agent identity after this request span opened.
  				tracing.AttributeRequest(ctx, span)
-@@ -1067,6 +1077,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
- 		if err := reqCtx.updateStateAndSendIfNeeded(srv, logger, span); err != nil {
- 			return err
+@@ -1175,6 +1185,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
+ 		if reqCtx.requestState == bodyRequestResponsesComplete {
+ 			releaseBody()
  		}
 +		if reqCtx.requestState == bodyRequestResponsesComplete || reqCtx.requestState == requestResponseProcessingSkipped || (reqCtx.observerHeaderOnly && reqCtx.requestState == headerRequestResponseComplete) {
 +			reqCtx.ObserverWindow.Finish()
@@ -1601,10 +1613,10 @@ index 0000000000000000000000000000000000000000..923fd55285c6fb59def9a49e95046883
 +	}
 +}
 diff --git a/pkg/epp/requestcontrol/director.go b/pkg/epp/requestcontrol/director.go
-index 1de518967c7140193162e9426af5651805821270..c0b4a7f51889e679a40a71b76097a0d4efb91b10 100644
+index 45f75f576cde3da94a26bc071439a39376d9f11b..02abb0988443af22e93592806ae76c395df56a68 100644
 --- a/pkg/epp/requestcontrol/director.go
 +++ b/pkg/epp/requestcontrol/director.go
-@@ -451,6 +451,15 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
+@@ -479,6 +479,15 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
  	}
  
  	reqCtx.SchedulingRequest.SchedulingResult = result
@@ -1723,7 +1735,7 @@ index 0000000000000000000000000000000000000000..5d34545a7af31fbaeeda1d867f7534e3
 +	}
 +}
 diff --git a/pkg/epp/server/runserver.go b/pkg/epp/server/runserver.go
-index aaa4dc4ab48fa6db8240f7f40fd553ee750461c8..49b67023342774271e465989d84fdc8f7ee5da84 100644
+index 14dab3fdc454c21fdea416838e780282a644cb8f..c8a08c081906442504f9a23a26cf0355fb2b4cda 100644
 --- a/pkg/epp/server/runserver.go
 +++ b/pkg/epp/server/runserver.go
 @@ -50,11 +50,13 @@ import (
@@ -1740,8 +1752,8 @@ index aaa4dc4ab48fa6db8240f7f40fd553ee750461c8..49b67023342774271e465989d84fdc8f
  	GrpcPort uint16
  	// GrpcListener is an optional pre-bound listener for the ext_proc server.
  	// When set, GrpcPort is ignored. Reserving the port in advance of this
-@@ -317,6 +319,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
- 			poolCap = 4 * 1024 * 1024 // gRPC default 4MB
+@@ -335,6 +337,7 @@ func (r *ExtProcServerRunner) AsRunnable(logger logr.Logger) manager.Runnable {
+ 			poolCap = r.GRPCMaxRecvMsgSize
  		}
  		extProcServer := handlers.NewStreamingServer(r.Datastore, r.Director, r.ParserRegistry, poolCap)
 +		extProcServer.SetObserver(r.Observer)
@@ -1749,15 +1761,15 @@ index aaa4dc4ab48fa6db8240f7f40fd553ee750461c8..49b67023342774271e465989d84fdc8f
  		extProcServer.SetTraceBaggageKeys(r.TraceBaggageKeys)
  		extProcServer.SetToolCallingTelemetryEnabled(r.EnableToolCallingTelemetry)
 diff --git a/pkg/epp/server/runserver_test.go b/pkg/epp/server/runserver_test.go
-index c001a5158b8545ec6be10e3d6a08b59133cc2b46..3e4ad9eeece16a0e8810d00e1acbd7c2ee734f75 100644
+index aef6d06ed01ccfa145adb2915559cfc7e6f9774a..c4b0947fc55c0be259f2b20aae7a7d0cfc1883e1 100644
 --- a/pkg/epp/server/runserver_test.go
 +++ b/pkg/epp/server/runserver_test.go
 @@ -89,7 +89,7 @@ type stubBands struct {
  // a new Options flag reach only one of the two hand-written composite literals.
  func TestNewExtProcServerRunnerPopulatesEveryField(t *testing.T) {
  	// Fields the caller sets after construction, not the factory.
--	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true}
-+	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "Observer": true}
+-	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "ForwardInputControlHeaders": true}
++	callerSet := map[string]bool{"GrpcListener": true, "EvictChannelLookup": true, "Responders": true, "ForwardInputControlHeaders": true, "Observer": true}
  
  	opts := server.NewOptions()
  	// AddFlags registers the logging flag set that Complete() dereferences.
