@@ -1108,6 +1108,7 @@ class SGLangSentinelBackend:
         self._last_rank_count: int | None = None
         self._last_kernel_summary: dict[str, Any] = {}
         self._last_runtime_hooked_families: frozenset[str] | None = None
+        self._sync_hook_discovery_inflight = False
         self._active_probe: dict[str, Any] | None = None
 
     @staticmethod
@@ -1183,8 +1184,18 @@ class SGLangSentinelBackend:
                 if inspect.iscoroutinefunction(get_state_fn):
                     raw_states = await asyncio.wait_for(get_state_fn(), timeout=2.0)
                 else:
+                    if self._sync_hook_discovery_inflight:
+                        return self._last_runtime_hooked_families
+                    self._sync_hook_discovery_inflight = True
+
+                    def _call_sync_state() -> Any:
+                        try:
+                            return get_state_fn()
+                        finally:
+                            self._sync_hook_discovery_inflight = False
+
                     raw_res = await asyncio.wait_for(
-                        asyncio.to_thread(get_state_fn), timeout=2.0
+                        asyncio.to_thread(_call_sync_state), timeout=2.0
                     )
                     if inspect.isawaitable(raw_res):
                         raw_states = await asyncio.wait_for(raw_res, timeout=2.0)
@@ -1207,7 +1218,7 @@ class SGLangSentinelBackend:
                 if saw_report:
                     self._last_runtime_hooked_families = frozenset(collected)
                     return self._last_runtime_hooked_families
-            except (TimeoutError, OSError, RuntimeError, ValueError, TypeError):
+            except Exception:
                 LOGGER.debug(
                     "SGLang get_internal_state in _discover_worker_hooked_families failed",
                     exc_info=True,
