@@ -34,6 +34,7 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/kvcache/inject"
 	"gpustack.ai/gpustack/pkg/worker/kvcache/router"
+	"gpustack.ai/gpustack/pkg/worker/settings"
 )
 
 func routedModelDeployment(mutate ...func(*workercore.ModelDeployment)) *workercore.ModelDeployment {
@@ -1669,7 +1670,7 @@ func TestRenderModelDeploymentRouterObjects_ImageSources(t *testing.T) {
 			name:      "proxy runs the mirrored image, pinned to a release",
 			md:        routedModelDeployment(),
 			container: "envoy",
-			want:      "gpustack/mirrored-envoy:distroless-v1.33.2",
+			want:      testSettingImage(context.Background(), settings.ModelDeploymentRouterProxyImage),
 			why:       "the proxy has no field to override it; only the setting redirects it",
 		},
 		{
@@ -1680,7 +1681,7 @@ func TestRenderModelDeploymentRouterObjects_ImageSources(t *testing.T) {
 			name:      "picker defaults to the image that carries every router",
 			md:        routedModelDeployment(),
 			container: "epp",
-			want:      "gpustack/llm-router:v0.6.2",
+			want:      testSettingImage(context.Background(), settings.ModelDeploymentRouterImage),
 			why:       "the default names a release of this project's own build, not a moving upstream tag",
 		},
 		{
@@ -1689,7 +1690,7 @@ func TestRenderModelDeploymentRouterObjects_ImageSources(t *testing.T) {
 				md.Spec.Router.Name = workercore.ModelDeploymentRouterVLLM
 			}),
 			container: "router",
-			want:      "gpustack/llm-router:v0.6.2",
+			want:      testSettingImage(context.Background(), settings.ModelDeploymentRouterImage),
 			why:       "one setting says where the binaries come from; the command picks which one runs",
 		},
 		{
@@ -1740,13 +1741,14 @@ func TestRenderModelDeploymentRouterObjects_SerializedOutputIsPinnedToThePreSpli
 		// once more when the default router image advanced to v0.4.0, again at v0.5.0, again
 		// when Envoy replaced its catch-all route with the explicit inference allowlist, again
 		// when multimodal inference routes were added to that allowlist, again at v0.6.0, again at
-		// v0.6.1 when endpoint-health-filter and --allow-experimental-plugins=true were added, and
-		// again at v0.6.2.
-		"a prefill and decode pair": "ff78fcf77decd239f3355c329cca48013fa8b22e325163f891e7153011a19aa5",
-		"a sole server role":        "b205584aeb23ee567fa73adcfa0771f332e03549e3df259300b0055f7d0e66eb",
+		// v0.6.1 when endpoint-health-filter and --allow-experimental-plugins=true were added,
+		// again at v0.6.2, and again at v0.6.3 when the default router image advanced onto the
+		// llm-d-router v1.1.0 recipe.
+		"a prefill and decode pair": "cced54126c3566111f2942d482149b951f825ad46799aaa5b6c9d83556a70b33",
+		"a sole server role":        "9a5a08380451d12a11b0b58b18d4c839f024ffe90627fe9458ac9462eda1d2ed",
 		"a router declaring its own image, policy, replicas and extra arguments": "b3e7652694ded5bf77c6125e348edc2f7d59789cdde1a592111fa48269e71d50",
-		"a role whose command the user took over, so it publishes no events":     "fbec671cef8c59e35aa8bbf25eafcc367a8cfe43e2a0f3fc53b5dc04be786230",
-		"an sglang engine, whose metrics contract differs":                       "f2f2b18512479af5323cb3449a56943068db5da1c785eb12dcdfbc29768038f1",
+		"a role whose command the user took over, so it publishes no events":     "e9681a7e6ce66ec9fa83f0aad5bf1ab7aa37f2127b164ac4edec1cbdac0d207c",
+		"an sglang engine, whose metrics contract differs":                       "72a1dce794645a00207535d7b619c164f02bd6e716e17deb5c31d3d1935863e7",
 	}
 
 	soleServerRole := func() *workercore.ModelDeployment {
@@ -3090,7 +3092,7 @@ func TestRenderModelDeploymentRouterObjects_ArgvAllowlistSidecarOptIn(t *testing
 			engineName:    workercore.ModelDeploymentEngineVLLM,
 			binary:        "vllm-router",
 			requireProxy:  false,
-			wantImage:     "gpustack/llm-router:v0.6.2",
+			wantImage:     testSettingImage(context.Background(), settings.ModelDeploymentRouterImage),
 			wantConfigMap: false,
 		},
 		{
@@ -3111,7 +3113,7 @@ func TestRenderModelDeploymentRouterObjects_ArgvAllowlistSidecarOptIn(t *testing
 			engineName:    workercore.ModelDeploymentEngineSGLang,
 			binary:        "sgl-model-gateway",
 			requireProxy:  false,
-			wantImage:     "gpustack/llm-router:v0.6.2",
+			wantImage:     testSettingImage(context.Background(), settings.ModelDeploymentRouterImage),
 			wantConfigMap: false,
 		},
 		{
@@ -3175,7 +3177,7 @@ func TestRenderModelDeploymentRouterObjects_ArgvAllowlistSidecarOptIn(t *testing
 			require.Len(t, pod.Spec.Containers, 2)
 			envoyCtr := pod.Spec.Containers[0]
 			assert.Equal(t, "envoy", envoyCtr.Name)
-			assert.Equal(t, "gpustack/mirrored-envoy:distroless-v1.33.2", envoyCtr.Image)
+			assert.Equal(t, testSettingImage(context.Background(), settings.ModelDeploymentRouterProxyImage), envoyCtr.Image)
 			assert.Equal(t, tc.pullPolicy, envoyCtr.ImagePullPolicy)
 			assert.Equal(t, []string{"-c", "/config/" + modelDeploymentRouterEnvoyConfigKey}, envoyCtr.Args)
 			assert.Equal(t, []core.ContainerPort{{Name: "http", ContainerPort: 8000}}, envoyCtr.Ports)

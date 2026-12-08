@@ -95,42 +95,44 @@ func TestInstanceHostAccessSettings(t *testing.T) {
 // decoder runs to accept a remote prefill handoff. None runs a model, so none links an accelerator
 // runtime and one default is safe for every cluster; all stay editable so an air-gapped cluster can
 // redirect them at its own registry and a broken upstream release can be pinned back without
-// rebuilding the operator. Pinning the tags here is what makes a default bump a reviewed change
-// rather than a silent one.
+// rebuilding the operator. Pinning the repository here keeps every default on this project's own
+// build; the version lives in value.go alone, so a bump retouches one file instead of this test.
 func TestModelDeploymentImageSettings(t *testing.T) {
 	cases := []struct {
-		s           setting.Setting
-		wantName    string
-		wantEnv     string
-		wantDefault string
+		s        setting.Setting
+		wantName string
+		wantEnv  string
+		wantRepo string
 	}{
 		{
 			ModelDeploymentRouterImage,
 			"model-deployment-router-image",
 			"GPUSTACK_MODEL_DEPLOYMENT_ROUTER_IMAGE",
-			"gpustack/llm-router:v0.6.2",
+			"gpustack/llm-router",
 		},
 		{
 			ModelDeploymentModelExpressServerImage,
 			"model-deployment-modelexpress-server-image",
 			"GPUSTACK_MODEL_DEPLOYMENT_MODELEXPRESS_SERVER_IMAGE",
-			"gpustack/mirrored-modelexpress-server:v0.8.0",
+			"gpustack/mirrored-modelexpress-server",
 		},
 		{
 			ModelDeploymentRoutingSidecarImage,
 			"model-deployment-routing-sidecar-image",
 			"GPUSTACK_MODEL_DEPLOYMENT_ROUTING_SIDECAR_IMAGE",
-			"gpustack/mirrored-llm-d-router-disagg-sidecar:v1.0.0",
+			"gpustack/mirrored-llm-d-router-disagg-sidecar",
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.wantName, func(t *testing.T) {
 			assert.Equal(t, c.wantName, c.s.Name(), "name drives the GPUSTACK_ env mapping")
-			assert.Equal(t, c.wantDefault, c.s.DefaultValue(), "boot default image")
+			repo, _, _ := strings.Cut(c.s.DefaultValue(), ":")
+			assert.Equal(t, c.wantRepo, repo,
+				"boot default image stays on this repository; the version moves in value.go alone")
 			assert.True(t, c.s.Editable(), "must stay editable so a cluster can redirect or pin it")
 
 			t.Setenv(c.wantEnv, "registry.example.com/override:v0")
-			value, _, _ := setting.InitializeFromEnv(c.wantDefault)(c.s.Name())
+			value, _, _ := setting.InitializeFromEnv(c.s.DefaultValue())(c.s.Name())
 			assert.Equal(t, "registry.example.com/override:v0", value,
 				"env %s must override the default", c.wantEnv)
 		})

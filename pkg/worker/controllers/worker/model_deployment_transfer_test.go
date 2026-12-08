@@ -2533,8 +2533,10 @@ func TestRenderModelDeploymentModelExpressObjects(t *testing.T) {
 				"two servers at once would split the replicas' registrations")
 			assert.Equal(t, int32(1), *deploy.Spec.Replicas)
 			assert.Equal(t, []string{"modelexpress-server"}, server.Command)
-			assert.Equal(t, "gpustack/mirrored-modelexpress-server:v0.8.0",
-				strings.TrimSpace(server.Image))
+			assert.Equal(t,
+				testSettingImage(context.Background(), settings.ModelDeploymentModelExpressServerImage),
+				strings.TrimSpace(server.Image),
+				"the server image comes from the editable setting")
 			env := map[string]string{}
 			for _, e := range server.Env {
 				env[e.Name] = e.Value
