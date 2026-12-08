@@ -463,8 +463,8 @@ func validateOpFamilyConstants(opFamily string, constants map[string]any) error 
 	if !ok {
 		return fmt.Errorf("opFamily %q constant \"variant\" must be a string, got %T", opFamily, raw)
 	}
-	if !IsAllowedLinearAttentionVariant(str) {
-		return fmt.Errorf("opFamily %q unsupported constant \"variant\" %q: must be one of gdn, kda, mamba2", opFamily, str)
+	if _, ok := allowedLinearAttentionVariants[str]; !ok {
+		return fmt.Errorf("opFamily %q unsupported constant \"variant\" %q: must be canonical gdn, kda, or mamba2", opFamily, str)
 	}
 	return nil
 }

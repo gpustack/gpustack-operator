@@ -827,4 +827,32 @@ func TestFusedAddRMSNormAndLinearAttentionVariantKeys(t *testing.T) {
 	if err := badKey.Validate(); err == nil {
 		t.Fatal("LocalKernelKey.Validate() for linear_attention_recurrent without variant expected error, got nil")
 	}
+
+	// Validate rejects non-canonical mixed-case or padded variant values on struct-literal keys.
+	nonCanonHash, err := ComputeSignatureHash(
+		map[string]int64{"head_dim": 128},
+		[]string{"bfloat16"},
+		[]string{"bfloat16", "float32"},
+		map[string]any{"variant": "gdn"},
+	)
+	if err != nil {
+		t.Fatalf("ComputeSignatureHash unexpected error: %v", err)
+	}
+	for _, nonCanon := range []string{"GDN", " gdn ", "Kda", "MAMBA2"} {
+		nonCanonKey := LocalKernelKey{
+			Engine:          "vllm",
+			EngineVersion:   "0.8",
+			Manufacturer:    "nvidia",
+			Arch:            "sm_90a",
+			OpFamily:        OpFamilyLinearAttentionRecurrent,
+			ConstAxes:       map[string]int64{"head_dim": 128},
+			InputDtypes:     []string{"bfloat16"},
+			OutputDtypes:    []string{"bfloat16", "float32"},
+			Constants:       map[string]any{"variant": nonCanon},
+			SignatureHash16: nonCanonHash,
+		}
+		if err := nonCanonKey.Validate(); err == nil {
+			t.Fatalf("LocalKernelKey.Validate() with non-canonical variant %q expected error, got nil", nonCanon)
+		}
+	}
 }
