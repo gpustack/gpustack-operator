@@ -77,12 +77,26 @@ def get_op_hook_capability(
     engine: str | None,
     engine_version: str | None,
     op_family: str | None,
+    *,
+    manufacturer: str | None = None,
+    architecture: str | None = None,
 ) -> str:
     """Return 'serving_hooked' or 'no-production-hook' for (engine, engine_version, op_family)."""
     del engine_version
     eng = (engine or "").strip().lower()
     fam = (op_family or "").strip().lower()
     if eng not in ("vllm", "sglang") or not fam:
+        return HOOK_STATUS_NO_PRODUCTION_HOOK
+    # On AMD RDNA3 (gfx11xx), vLLM falls back from the ROCm custom paged_attention op
+    # to the Triton attention path, which is not intercepted by serving CustomOp hooks.
+    mfr = (manufacturer or "").strip().lower()
+    arch = (architecture or "").strip().lower()
+    if (
+        eng == "vllm"
+        and fam == "paged_attention"
+        and mfr == "amd"
+        and arch.startswith("gfx11")
+    ):
         return HOOK_STATUS_NO_PRODUCTION_HOOK
     override = _HOOK_CAPABILITY_OVERRIDES.get((eng, fam))
     if override is not None:
@@ -97,10 +111,19 @@ def is_serving_hooked(
     engine: str | None,
     engine_version: str | None,
     op_family: str | None,
+    *,
+    manufacturer: str | None = None,
+    architecture: str | None = None,
 ) -> bool:
     """Return True iff (engine, engine_version, op_family) has an active serving dispatch hook."""
     return (
-        get_op_hook_capability(engine, engine_version, op_family)
+        get_op_hook_capability(
+            engine,
+            engine_version,
+            op_family,
+            manufacturer=manufacturer,
+            architecture=architecture,
+        )
         == HOOK_STATUS_SERVING_HOOKED
     )
 

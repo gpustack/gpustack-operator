@@ -1127,6 +1127,54 @@ func effectiveReopenWindowDuration(mdf *workercore.ModelDeploymentForger) time.D
 	return time.Duration(secs) * time.Second
 }
 
+func hasExplicitThroughputTarget(sloCtx *modelforger.ForgeSLOContext) bool {
+	if sloCtx == nil {
+		return false
+	}
+	return (sloCtx.TargetRequestsPerSecond != nil && *sloCtx.TargetRequestsPerSecond > 0) ||
+		(sloCtx.TargetGenerationTokensPerSecond != nil && *sloCtx.TargetGenerationTokensPerSecond > 0)
+}
+
+func seedPrePromotionGoodputBaseline(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	sloCtx *modelforger.ForgeSLOContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+	now time.Time,
+) {
+	if rs == nil || gw == nil || gw.TotalCompleted <= 0 {
+		return
+	}
+	if rs.SLOState == nil {
+		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+	}
+	if rs.SLOState.PromotedGoodputBaseline == nil {
+		rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{}
+	}
+	base := rs.SLOState.PromotedGoodputBaseline
+	if base.SampleCount > 0 || base.GoodputRequestsPerSecond != nil || base.GoodputGenerationTokensPerSecond != nil {
+		return
+	}
+	obsQuantile := defaultForgerSLOLatencyQuantile
+	if gw.LatencyQuantile > 0 && gw.LatencyQuantile <= 1 {
+		obsQuantile = gw.LatencyQuantile
+	} else if sloCtx != nil && sloCtx.LatencyQuantile != nil && *sloCtx.LatencyQuantile > 0 && *sloCtx.LatencyQuantile <= 1 {
+		obsQuantile = *sloCtx.LatencyQuantile
+	}
+	nowMeta := meta.NewTime(now)
+	base.ObservedAt = &nowMeta
+	base.LatencyQuantile = priors.FormatLatencyQuantile(obsQuantile)
+	base.GoodputRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond)
+	base.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
+	if gw.TTFTMilliseconds > 0 {
+		base.TTFTMilliseconds = forgerDecimalQuantity(gw.TTFTMilliseconds)
+	}
+	if gw.ITLMilliseconds > 0 {
+		base.ITLMilliseconds = forgerDecimalQuantity(gw.ITLMilliseconds)
+	}
+	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
+	base.SampleCount = gw.TotalCompleted
+}
+
 func goodputWindowMeetsExplicitSLO(
 	sloCtx *modelforger.ForgeSLOContext, gw *runtimecontrol.GoodputWindowResponse,
 ) (hasTarget, met bool, deficitRatio float64) {

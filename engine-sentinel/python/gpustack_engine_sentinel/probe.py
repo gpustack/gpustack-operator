@@ -1512,7 +1512,13 @@ def distill_trace_events(
                     architecture=norm_arch,
                 )
                 if op_family in M2_OP_FAMILIES
-                else get_op_hook_capability(engine, engine_version, op_family)
+                else get_op_hook_capability(
+                    engine,
+                    engine_version,
+                    op_family,
+                    manufacturer=norm_mfr,
+                    architecture=norm_arch,
+                )
             )
             grouped_defs[local_key] = {
                 "definition": {
@@ -1678,7 +1684,13 @@ def distill_trace_events(
         "capabilities": {
             "op_hooks": {
                 **{
-                    fam: get_op_hook_capability(norm_eng, norm_ver, fam)
+                    fam: get_op_hook_capability(
+                        norm_eng,
+                        norm_ver,
+                        fam,
+                        manufacturer=norm_mfr,
+                        architecture=norm_arch,
+                    )
                     for fam in sorted(ALLOWED_OP_FAMILIES)
                 },
                 **{

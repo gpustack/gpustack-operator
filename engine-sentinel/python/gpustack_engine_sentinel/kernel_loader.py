@@ -526,6 +526,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         )
 
         def _device_aot_dispatch(*args: Any, **kwargs: Any) -> Any:
+            fresh_outs = False
             if (
                 not kwargs
                 and n_inputs <= len(args) <= n_inputs + n_scalars
@@ -551,6 +552,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     )
                     for ob in abi.outputs
                 ]
+                fresh_outs = True
             else:
                 bound = adapter_sig.bind(*args, **kwargs)
                 bound.apply_defaults()
@@ -597,6 +599,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                 scalar_vals,
                 device_id=dev_id,
                 in_graph_capture=capturing,
+                fresh_outputs=fresh_outs,
             )
             if not res.ok:
                 if res.reason == "shape_mismatches":

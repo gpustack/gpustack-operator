@@ -16,6 +16,7 @@ import (
 	"time"
 
 	core "k8s.io/api/core/v1"
+	node "k8s.io/api/node/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -29,6 +30,7 @@ import (
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/settings"
@@ -922,6 +924,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	trafficSnap := buildForgeTrafficSnapshot(mdRole, probeResp.Payload, gw)
 
 	hasTarget, sloMet, deficitRatio := goodputWindowMeetsExplicitSLO(sloCtx, gw)
+	seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
 	if hasTarget {
 		if rs.SLOState == nil {
 			rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
@@ -940,9 +943,9 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	mode := effectiveForgerMode(mdf)
 	cooldown := effectiveProbeCooldown(mdf)
+	sloChanged := false
 
 	if mode != workercore.ModelDeploymentForgerModeObserveOnly {
-		sloChanged := false
 		if sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
 			sloCtx.SLOFingerprint != rs.SLOState.SLOFingerprint {
 			if sloContractChangedIgnoringRoleReplicas(sloCtx, topo, rs.SLOState.SLOFingerprint) {
@@ -962,6 +965,18 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				now.Sub(rs.SLOState.LastReopenTime.Time) >= effectiveReopenWindowDuration(mdf) {
 				rs.SLOState.ReopenAttempts = 0
 			}
+			if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
+				r.recordSkippedGeneration(
+					mdf,
+					rs,
+					workercore.ModelDeploymentForgerReasonSLOMet,
+					"serving Goodput window already satisfies configured explicit SLO targets",
+					startedAt,
+					now,
+				)
+				return ctrl.Result{RequeueAfter: cooldown}, nil
+			}
+
 			if hasTarget && !sloMet {
 				if unreachable, why := kernelAmdahlGapUnreachable(trafficSnap, deficitRatio); unreachable {
 					if sloCtx != nil {
@@ -1124,6 +1139,18 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			return ctrl.Result{}, genErr
 		}
 		rs.ActiveGeneration = nextGen
+	}
+
+	if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
+		r.recordSkippedGeneration(
+			mdf,
+			rs,
+			workercore.ModelDeploymentForgerReasonSLOMet,
+			"serving Goodput window already satisfies configured explicit SLO targets",
+			startedAt,
+			now,
+		)
+		return ctrl.Result{RequeueAfter: cooldown}, nil
 	}
 
 	if hasTarget && !sloMet {
@@ -1307,6 +1334,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		EntranceQueue:            accType.Status.Entrance,
 		AcceleratorType:          acceleratorTypeAsInstanceType(accType),
 		Manufacturer:             hw.Manufacturer,
+		RuntimeClassName:         r.resolveSandboxRuntimeClassName(ctx, accType, hw.Manufacturer),
 		Hardware:                 hw,
 		ExtraNodeSelector:        kpRes.ExtraNodeSelector,
 		OperatorImage:            operatorImg,
@@ -1360,6 +1388,29 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			pod.Name, roleSpec.Name, gen)
 	}
 	return ctrl.Result{RequeueAfter: forgerDefaultPollInterval}, nil
+}
+
+// resolveSandboxRuntimeClassName returns the cluster RuntimeClass required for the sandbox
+// accelerator manufacturer, or "" when none is needed or the RuntimeClass does not exist.
+func (r *ModelDeploymentForgerReconciler) resolveSandboxRuntimeClassName(
+	ctx context.Context, accType *worker.AcceleratorType, manufacturer string,
+) string {
+	mfr := ""
+	if accType != nil {
+		mfr = strings.TrimSpace(accType.Status.Detail.Manufacturer)
+	}
+	if mfr == "" {
+		mfr = strings.TrimSpace(manufacturer)
+	}
+	name := nodefeature.GetAcceleratableRuntimeName(mfr)
+	if name == "" {
+		return ""
+	}
+	rc := new(node.RuntimeClass)
+	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKey{Name: name}, rc); err != nil {
+		return ""
+	}
+	return name
 }
 
 func buildSandboxDefinitionsAndWorkloads(
@@ -2367,6 +2418,46 @@ func forgerStateArtifactMatches(existing, want *workercore.ModelDeploymentForger
 		existing.Spec.Source.NodeStore.ManifestDigest == want.Spec.Source.NodeStore.ManifestDigest
 }
 
+// resolveBaseKernelArtifact returns the currently active ModelKernelArtifact's resolved
+// manifest digest and kernel keys when it is unquarantined and matches the target compatibility
+// tuple, allowing cumulative multi-generation kernel merges on the seed node.
+func (r *ModelDeploymentForgerReconciler) resolveBaseKernelArtifact(
+	ctx context.Context,
+	namespace string,
+	mdRole *workercore.ModelDeploymentRole,
+	compat workercore.ModelKernelArtifactCompatibility,
+) (string, []string) {
+	if mdRole == nil || mdRole.KernelArtifactRef == nil {
+		return "", nil
+	}
+	refName := strings.TrimSpace(mdRole.KernelArtifactRef.Name)
+	if refName == "" {
+		return "", nil
+	}
+	active := new(workercore.ModelKernelArtifact)
+	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKey{Namespace: namespace, Name: refName}, active); err != nil {
+		return "", nil
+	}
+	if !ModelKernelArtifactConditionResolved.IsTrue(active) || active.Status.Quarantined {
+		return "", nil
+	}
+	if active.Status.Resolved == nil || strings.TrimSpace(active.Status.Resolved.ManifestDigest) == "" {
+		return "", nil
+	}
+	ac := active.Spec.Compatibility
+	if !strings.EqualFold(strings.TrimSpace(ac.Engine), strings.TrimSpace(compat.Engine)) ||
+		!strings.EqualFold(strings.TrimSpace(ac.Manufacturer), strings.TrimSpace(compat.Manufacturer)) ||
+		!strings.EqualFold(strings.TrimSpace(ac.Architecture), strings.TrimSpace(compat.Architecture)) {
+		return "", nil
+	}
+	wantVer, err1 := modelkernelkey.NormalizeEngineVersion(compat.EngineVersion)
+	gotVer, err2 := modelkernelkey.NormalizeEngineVersion(ac.EngineVersion)
+	if err1 != nil || err2 != nil || wantVer != gotVer {
+		return "", nil
+	}
+	return strings.TrimSpace(active.Status.Resolved.ManifestDigest), slices.Clone(ac.KernelKeys)
+}
+
 func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 	ctx context.Context,
 	before, mdf *workercore.ModelDeploymentForger,
@@ -2486,6 +2577,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			ctx, modelforger.IngestTimeoutForBytes(effectiveSandboxOutputSizeLimitBytes(mdf)),
 		)
 		defer cancel()
+		baseArtifactDigest, baseKernelKeys := r.resolveBaseKernelArtifact(ctx, mdf.Namespace, mdRole, compat)
 		ingestResp, callErr := ingester.IngestTree(ingestCtx, host, port, modelstore.IngestTreeRequest{
 			Namespace:             mdf.Namespace,
 			ForgerName:            mdf.Name,
@@ -2494,6 +2586,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			PodUID:                sb.PodUID,
 			Kind:                  modelstore.IngestKindKernel,
 			RegistryExportProfile: forgerRegistryExportProfile(mdf),
+			BaseArtifactDigest:    baseArtifactDigest,
 		})
 		if callErr != nil {
 			if forgerStateIngestPermanent(callErr) {
@@ -2517,7 +2610,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 		}
 		var keyErr error
-		compat, keyErr = applyIngestedKernelKeys(compat, ingestResp.KernelKeys)
+		compat, keyErr = applyIngestedKernelKeys(compat, ingestResp.KernelKeys, baseKernelKeys...)
 		if keyErr != nil {
 			r.cleanupRoleSandboxObjects(ctx, mdf.Namespace, sb)
 			rs.ActiveSandbox = nil
@@ -2825,19 +2918,29 @@ func (r *ModelDeploymentForgerReconciler) readSandboxInputCompatibility(
 func applyIngestedKernelKeys(
 	compat workercore.ModelKernelArtifactCompatibility,
 	ingestedKeys []string,
+	inheritedKeys ...string,
 ) (workercore.ModelKernelArtifactCompatibility, error) {
 	if len(ingestedKeys) == 0 {
 		return compat, nil
 	}
+	var requested map[string]struct{}
 	var allowed map[string]struct{}
 	if len(compat.KernelKeys) > 0 {
-		allowed = make(map[string]struct{}, len(compat.KernelKeys))
+		requested = make(map[string]struct{}, len(compat.KernelKeys))
+		allowed = make(map[string]struct{}, len(compat.KernelKeys)+len(inheritedKeys))
 		for _, k := range compat.KernelKeys {
+			requested[k] = struct{}{}
 			allowed[k] = struct{}{}
+		}
+		for _, k := range inheritedKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				allowed[trimmed] = struct{}{}
+			}
 		}
 	}
 	resolved := make([]string, 0, len(ingestedKeys))
 	seen := make(map[string]struct{}, len(ingestedKeys))
+	matchedRequested := false
 	for i, key := range ingestedKeys {
 		if strings.TrimSpace(key) == "" {
 			return workercore.ModelKernelArtifactCompatibility{}, fmt.Errorf("ingested kernelKeys[%d] is empty", i)
@@ -2847,12 +2950,19 @@ func applyIngestedKernelKeys(
 				return workercore.ModelKernelArtifactCompatibility{},
 					fmt.Errorf("ingested kernel key %q was not requested in targetKernelKeys", key)
 			}
+			if _, isReq := requested[key]; isReq {
+				matchedRequested = true
+			}
 		}
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
 		resolved = append(resolved, key)
+	}
+	if len(requested) > 0 && len(inheritedKeys) > 0 && !matchedRequested {
+		return workercore.ModelKernelArtifactCompatibility{},
+			errors.New("ingested kernel keys did not include any requested targetKernelKeys")
 	}
 	compat.KernelKeys = resolved
 	return compat, nil
