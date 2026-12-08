@@ -589,6 +589,6 @@ def test_deterministic_10_profile_stress_inputs_and_dtype_safe_bounds() -> None:
         for prof_name, tensors in cases:
             for t in tensors:
                 max_mag = max(abs(v) for v in t._vals)
-                assert (
-                    max_mag <= bound + 1e-6
-                ), f"{dtype_name} profile {prof_name} max={max_mag} > safe bound={bound}"
+                assert max_mag <= bound + 1e-6, (
+                    f"{dtype_name} profile {prof_name} max={max_mag} > safe bound={bound}"
+                )

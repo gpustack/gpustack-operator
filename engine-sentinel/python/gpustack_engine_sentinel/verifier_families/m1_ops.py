@@ -1477,7 +1477,7 @@ def compare_family_outputs(
             matched += 1
         excess = diff - eff_atol
         if excess > 0.0:
-            rel = (excess / abs_ref) if abs_ref > 0.0 else float("inf")
+            rel = excess / max(abs_ref, 1e-12)
             if rel > max_rel:
                 max_rel = rel
 

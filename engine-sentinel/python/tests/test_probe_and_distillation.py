@@ -1513,9 +1513,9 @@ def test_all_12_op_references_parse_and_execute_against_extracted_shapes() -> No
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
             )
         ]
-        assert (
-            len(required_params) <= len(in_specs) <= len(all_pos_params)
-        ), f"{family}: in_specs={list(in_specs)} does not match run{sig}"
+        assert len(required_params) <= len(in_specs) <= len(all_pos_params), (
+            f"{family}: in_specs={list(in_specs)} does not match run{sig}"
+        )
 
         axis_vals = {**const_axes, **var_axes}
         tensors = [
@@ -1524,14 +1524,14 @@ def test_all_12_op_references_parse_and_execute_against_extracted_shapes() -> No
         ]
         out = run_fn(*tensors)
         outputs = out if isinstance(out, tuple) else (out,)
-        assert len(outputs) == len(
-            out_specs
-        ), f"{family}: got {len(outputs)} outputs, expected {len(out_specs)}"
+        assert len(outputs) == len(out_specs), (
+            f"{family}: got {len(outputs)} outputs, expected {len(out_specs)}"
+        )
         for tensor_out, dims_ref in zip(outputs, out_specs.values(), strict=True):
             expected_shape = tuple(int(axis_vals[d]) for d in dims_ref)
-            assert (
-                tensor_out.shape == expected_shape
-            ), f"{family}: output shape {tensor_out.shape} != {expected_shape}"
+            assert tensor_out.shape == expected_shape, (
+                f"{family}: output shape {tensor_out.shape} != {expected_shape}"
+            )
             vals = tensor_out.flatten_vals()
             assert vals and all(math.isfinite(v) for v in vals)
 
@@ -2141,9 +2141,9 @@ def test_linear_attention_recurrent_variants_distill_and_extract_model_dims() ->
     )
     assert len(payload["definitions"]) == 3
     keys = [d["local_kernel_key"] for d in payload["definitions"]]
-    assert (
-        len(set(keys)) == 3
-    ), "gdn, kda, and mamba2 must never collide on LocalKernelKey"
+    assert len(set(keys)) == 3, (
+        "gdn, kda, and mamba2 must never collide on LocalKernelKey"
+    )
     by_tag = {
         next(t for t in d["tags"] if t in ("gdn", "kda", "mamba2")): d
         for d in payload["definitions"]
@@ -2187,6 +2187,6 @@ def test_linear_attention_recurrent_variants_distill_and_extract_model_dims() ->
             int(axis_vals[d]) for d in defn["outputs"]["next_state"]["shape"]
         )
         assert out.shape == want_out, f"{variant_name}: {out.shape} != {want_out}"
-        assert (
-            next_state.shape == want_state
-        ), f"{variant_name}: {next_state.shape} != {want_state}"
+        assert next_state.shape == want_state, (
+            f"{variant_name}: {next_state.shape} != {want_state}"
+        )
