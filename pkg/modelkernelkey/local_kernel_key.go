@@ -107,6 +107,9 @@ func BuildWithCapabilities(spec BuildSpec, caps OpCapabilities) (LocalKernelKey,
 	if err != nil {
 		return LocalKernelKey{}, err
 	}
+	if err := validateOpFamilyConstants(opFamily, constants); err != nil {
+		return LocalKernelKey{}, err
+	}
 
 	hash16, err := ComputeSignatureHash(constAxes, inputDtypes, outputDtypes, constants)
 	if err != nil {
@@ -330,6 +333,9 @@ func (k LocalKernelKey) ValidateWithCapabilities(caps OpCapabilities) error {
 		len(k.OutputDtypes) > 0 ||
 		len(k.Constants) > 0
 	if hasSignatureInputs {
+		if err := validateOpFamilyConstants(k.OpFamily, k.Constants); err != nil {
+			return err
+		}
 		expectedHash, err := k.ComputeSignatureHash()
 		if err != nil {
 			return fmt.Errorf("compute signatureHash16: %w", err)
@@ -428,9 +434,39 @@ func canonicalizeConstants(constants map[string]any) (map[string]any, error) {
 		if trimmed == "" {
 			return nil, fmt.Errorf("constants contains an empty key")
 		}
+		if trimmed == "variant" {
+			raw, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("constant %q must be a string, got %T", trimmed, v)
+			}
+			norm := strings.ToLower(strings.TrimSpace(raw))
+			if !IsAllowedLinearAttentionVariant(norm) {
+				return nil, fmt.Errorf("unsupported constant variant %q: must be one of gdn, kda, mamba2", raw)
+			}
+			out[trimmed] = norm
+			continue
+		}
 		out[trimmed] = cloneConstantValue(v)
 	}
 	return out, nil
+}
+
+func validateOpFamilyConstants(opFamily string, constants map[string]any) error {
+	if opFamily != OpFamilyLinearAttentionRecurrent {
+		return nil
+	}
+	raw, ok := constants["variant"]
+	if !ok {
+		return fmt.Errorf("opFamily %q requires constants[\"variant\"] (gdn, kda, or mamba2)", opFamily)
+	}
+	str, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("opFamily %q constant \"variant\" must be a string, got %T", opFamily, raw)
+	}
+	if !IsAllowedLinearAttentionVariant(str) {
+		return fmt.Errorf("opFamily %q unsupported constant \"variant\" %q: must be one of gdn, kda, mamba2", opFamily, str)
+	}
+	return nil
 }
 
 func cloneConstantValue(v any) any {

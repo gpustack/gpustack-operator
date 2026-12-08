@@ -290,23 +290,87 @@ func resolveMockDefinition(rawKey string, parsed modelkernelkey.LocalKernelKey, 
 		return def
 	}
 	hidden := int64(4096)
-	return Definition{
-		Name:           defName,
-		OpType:         parsed.OpFamily,
-		LocalKernelKey: rawKey,
-		Axes: map[string]AxisSpec{
-			"hidden_size": {Type: "const", Value: &hidden},
-			"num_tokens":  {Type: "var"},
-		},
-		Inputs: map[string]TensorSpec{
-			"x":      {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
-			"weight": {Shape: []string{"hidden_size"}, Dtype: "bfloat16"},
-		},
-		Outputs: map[string]TensorSpec{
-			"out": {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
-		},
-		Reference: "def run(x, weight, eps=1e-6): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight",
-		Tags:      []string{parsed.Engine, parsed.OpFamily},
+	switch parsed.OpFamily {
+	case modelkernelkey.OpFamilyFusedAddRMSNorm:
+		return Definition{
+			Name:           defName,
+			OpType:         parsed.OpFamily,
+			LocalKernelKey: rawKey,
+			Axes: map[string]AxisSpec{
+				"hidden_size": {Type: "const", Value: &hidden},
+				"num_tokens":  {Type: "var"},
+			},
+			Inputs: map[string]TensorSpec{
+				"x":        {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+				"residual": {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+				"weight":   {Shape: []string{"hidden_size"}, Dtype: "bfloat16"},
+			},
+			Outputs: map[string]TensorSpec{
+				"out":          {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+				"residual_out": {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+			},
+			Reference: "def run(x, residual, weight, eps=1e-6):\n" +
+				"    res_f = x.float() + residual.float()\n" +
+				"    out_f = res_f * torch.rsqrt(res_f.pow(2).mean(-1, keepdim=True) + eps) * weight.float()\n" +
+				"    return (out_f.to(x.dtype), res_f.to(residual.dtype))",
+			Tags: []string{parsed.Engine, parsed.OpFamily},
+		}
+	case modelkernelkey.OpFamilyLinearAttentionRecurrent:
+		numHeads := int64(16)
+		headDim := int64(128)
+		stateDim := int64(128)
+		return Definition{
+			Name:           defName,
+			OpType:         parsed.OpFamily,
+			LocalKernelKey: rawKey,
+			Axes: map[string]AxisSpec{
+				"num_tokens":      {Type: "var"},
+				"num_heads_local": {Type: "const", Value: &numHeads},
+				"head_dim":        {Type: "const", Value: &headDim},
+				"state_dim":       {Type: "const", Value: &stateDim},
+			},
+			Inputs: map[string]TensorSpec{
+				"q":     {Shape: []string{"num_tokens", "num_heads_local", "head_dim"}, Dtype: "bfloat16"},
+				"k":     {Shape: []string{"num_tokens", "num_heads_local", "head_dim"}, Dtype: "bfloat16"},
+				"v":     {Shape: []string{"num_tokens", "num_heads_local", "state_dim"}, Dtype: "bfloat16"},
+				"state": {Shape: []string{"num_tokens", "num_heads_local", "head_dim", "state_dim"}, Dtype: "float32"},
+				"g":     {Shape: []string{"num_tokens", "num_heads_local"}, Dtype: "float32"},
+				"beta":  {Shape: []string{"num_tokens", "num_heads_local"}, Dtype: "float32"},
+			},
+			Outputs: map[string]TensorSpec{
+				"out":        {Shape: []string{"num_tokens", "num_heads_local", "state_dim"}, Dtype: "bfloat16"},
+				"next_state": {Shape: []string{"num_tokens", "num_heads_local", "head_dim", "state_dim"}, Dtype: "float32"},
+			},
+			Reference: "def run(q, k, v, state, g, beta):\n" +
+				"    qf, kf, vf, sf = q.float(), k.float(), v.float(), state.float()\n" +
+				"    decay = torch.exp(g.float().clamp(-20.0, 0.0))[..., None, None]\n" +
+				"    sf = sf * decay\n" +
+				"    kv_mem = torch.einsum('...hd,...hde->...he', kf, sf)\n" +
+				"    delta = (vf - kv_mem) * torch.sigmoid(beta.float())[..., None]\n" +
+				"    next_s = sf + torch.einsum('...hd,...he->...hde', kf, delta)\n" +
+				"    out = torch.einsum('...hd,...hde->...he', qf, next_s)\n" +
+				"    return (out.to(q.dtype), next_s.to(state.dtype))",
+			Tags: []string{parsed.Engine, parsed.OpFamily},
+		}
+	default:
+		return Definition{
+			Name:           defName,
+			OpType:         parsed.OpFamily,
+			LocalKernelKey: rawKey,
+			Axes: map[string]AxisSpec{
+				"hidden_size": {Type: "const", Value: &hidden},
+				"num_tokens":  {Type: "var"},
+			},
+			Inputs: map[string]TensorSpec{
+				"x":      {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+				"weight": {Shape: []string{"hidden_size"}, Dtype: "bfloat16"},
+			},
+			Outputs: map[string]TensorSpec{
+				"out": {Shape: []string{"num_tokens", "hidden_size"}, Dtype: "bfloat16"},
+			},
+			Reference: "def run(x, weight, eps=1e-6): return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight",
+			Tags:      []string{parsed.Engine, parsed.OpFamily},
+		}
 	}
 }
 
@@ -338,6 +402,31 @@ func resolveMockWorkload(rawKey string, def Definition, workloads map[string][]W
 func renderMockKernelPython(solutionID, localKernelKey, opFamily string) string {
 	var body string
 	switch opFamily {
+	case modelkernelkey.OpFamilyFusedAddRMSNorm:
+		body = `def run(x, residual, weight, eps=1e-6):
+    import torch
+
+    res_f = x.float() + residual.float()
+    out_f = res_f * torch.rsqrt(res_f.pow(2).mean(-1, keepdim=True) + eps) * weight.float()
+    return (out_f.to(x.dtype), res_f.to(residual.dtype))`
+	case modelkernelkey.OpFamilyLinearAttentionRecurrent:
+		body = `def run(q, k, v, state, g=None, beta=None):
+    import torch
+
+    qf, kf, vf, sf = q.float(), k.float(), v.float(), state.float()
+    if g is not None:
+        decay = torch.exp(g.float().clamp(-20.0, 0.0))
+        while decay.ndim < sf.ndim:
+            decay = decay.unsqueeze(-1)
+        sf = sf * decay
+    if beta is not None:
+        kv_mem = torch.einsum("...hd,...hde->...he", kf, sf)
+        delta = (vf - kv_mem) * torch.sigmoid(beta.float()).unsqueeze(-1)
+        next_s = sf + torch.einsum("...hd,...he->...hde", kf, delta)
+    else:
+        next_s = sf + torch.einsum("...hd,...he->...hde", kf, vf)
+    out = torch.einsum("...hd,...hde->...he", qf, next_s)
+    return (out.to(q.dtype), next_s.to(state.dtype))`
 	case modelkernelkey.OpFamilyLayerNorm:
 		body = `def run(x, weight=None, bias=None, eps=1e-5):
     if weight is None:
