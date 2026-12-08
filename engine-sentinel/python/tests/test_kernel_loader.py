@@ -20,12 +20,15 @@ from gpustack_engine_sentinel.device_launcher import (
     TensorBinding,
 )
 from gpustack_engine_sentinel.kernel_loader import (
+    _COMPILED_FALLBACK,
     DeviceAotKernelOverride,
     LoadedKernelOverride,
     _adapt_and_call_override,
+    _allocate_device_aot_output,
     _build_core_compiled_dispatcher,
     _make_forged_method_wrapper,
     _register_core_family_custom_op,
+    _to_rope_3d_view,
     get_process_kernel_registry,
 )
 
@@ -894,3 +897,181 @@ def test_fused_add_rmsnorm_alias_probe_is_per_bucket_and_skips_empty_tensors(
         assert r2_out.to_flat() == [11.0, 22.0, 33.0, 44.0, 55.0, 66.0, 77.0, 88.0]
     finally:
         _ViewableTensor.clone = orig_clone  # type: ignore[method-assign]
+
+
+def test_allocate_device_aot_output_rope_gqa_uses_k_shape() -> None:
+    """Bug #11: _allocate_device_aot_output allocates k_out with k.shape for GQA rope_kv_append."""
+    fake_torch = _make_fake_torch_for_aot()
+    q = _ViewableTensor.from_flat([0.0] * (2 * 32 * 128), (2, 32, 128))
+    k = _ViewableTensor.from_flat([0.0] * (2 * 8 * 128), (2, 8, 128))
+
+    q_out = _allocate_device_aot_output(
+        "rope_kv_append",
+        q,
+        "bf16",
+        scalars={},
+        torch_mod=fake_torch,
+        output_name="q_out",
+        in_tensors=(q, k),
+    )
+    k_out = _allocate_device_aot_output(
+        "rope_kv_append",
+        q,
+        "bf16",
+        scalars={},
+        torch_mod=fake_torch,
+        output_name="k_out",
+        in_tensors=(q, k),
+    )
+    assert q_out.shape == (2, 32, 128)
+    assert k_out.shape == (2, 8, 128)
+
+
+def test_rope_gqa_vs_mha_head_count_safety_compiled_and_eager() -> None:
+    """Bug #11: MHA RoPE fails closed on GQA shapes while explicit GQA axes succeed (compiled & eager)."""
+    registry = get_process_kernel_registry()
+    registry.reset()
+
+    rope = _FakeRotaryEmbedding(head_size=4)
+    positions = _ViewableTensor.from_flat([0.0, 1.0], (2,), dtype="int64")
+    q_3d = _ViewableTensor.from_flat([float(i) for i in range(2 * 4 * 4)], (2, 4, 4))
+    k_3d = _ViewableTensor.from_flat([float(i) for i in range(2 * 2 * 4)], (2, 2, 4))
+    _, q_2d, k_2d = _make_non_contiguous_qkv_split(
+        num_tokens=2, num_q_heads=4, num_kv_heads=2, head_size=4
+    )
+
+    mha_key = "vllm/0.34/nvidia/sm_89/rope_kv_append/1111111111111111"
+    gqa_key = "vllm/0.34/nvidia/sm_89/rope_kv_append/2222222222222222"
+
+    mha_calls = [0]
+    gqa_calls = [0]
+
+    def _mha_op(q: Any, k: Any, cos: Any, sin: Any) -> None:
+        del q, k, cos, sin
+        mha_calls[0] += 1
+
+    def _gqa_op(q: Any, k: Any, cos: Any, sin: Any) -> None:
+        del q, k, cos, sin
+        gqa_calls[0] += 1
+
+    mha_ov = LoadedKernelOverride(
+        local_kernel_key=mha_key,
+        op_family="rope_kv_append",
+        definition="rope_mha",
+        library_path=Path("/nonexistent/mha.py"),
+        entrypoint="run",
+        const_axes={"num_heads_local": 4, "head_dim": 4},
+        dispatchable=True,
+    )
+    gqa_ov = LoadedKernelOverride(
+        local_kernel_key=gqa_key,
+        op_family="rope_kv_append",
+        definition="rope_gqa",
+        library_path=Path("/nonexistent/gqa.py"),
+        entrypoint="run",
+        const_axes={"num_heads_local": 4, "num_kv_heads_local": 2, "head_dim": 4},
+        dispatchable=True,
+    )
+
+    # 1. Compiled: MHA override must fail closed (_COMPILED_FALLBACK) on GQA 3D and 2D inputs.
+    mha_dispatcher = _build_core_compiled_dispatcher(
+        "rope_kv_append", ((mha_ov, _mha_op),)
+    )
+    assert mha_dispatcher is not None
+    assert mha_dispatcher(rope, (positions, q_3d, k_3d), {}) is _COMPILED_FALLBACK
+    assert mha_dispatcher(rope, (positions, q_2d, k_2d), {}) is _COMPILED_FALLBACK
+    assert mha_calls[0] == 0
+
+    # 2. Compiled: explicit GQA override (num_heads_local=4, num_kv_heads_local=2) succeeds on 3D & 2D.
+    gqa_dispatcher = _build_core_compiled_dispatcher(
+        "rope_kv_append", ((gqa_ov, _gqa_op),)
+    )
+    assert gqa_dispatcher is not None
+    ret_q3, ret_k3 = gqa_dispatcher(rope, (positions, q_3d, k_3d), {})
+    assert ret_q3 is q_3d and ret_k3 is k_3d
+    ret_q2, ret_k2 = gqa_dispatcher(rope, (positions, q_2d, k_2d), {})
+    assert ret_q2 is q_2d and ret_k2 is k_2d
+    assert gqa_calls[0] == 2
+
+    # 3. Eager: MHA override also fails closed to stock RoPE on GQA, while GQA override dispatches.
+    eager_hits = [0]
+
+    def _forged_gqa(q: Any, k: Any, cos: Any, sin: Any) -> tuple[Any, Any]:
+        del cos, sin
+        eager_hits[0] += 1
+        return q, k
+
+    class _StubEagerOverride(LoadedKernelOverride):
+        def load_callable(self) -> Any:
+            return _forged_gqa
+
+    mha_eager_ov = _StubEagerOverride(
+        local_kernel_key=mha_key,
+        op_family="rope_kv_append",
+        definition="rope_mha",
+        library_path=Path("/nonexistent/mha.py"),
+        entrypoint="run",
+        const_axes={"num_heads_local": 4, "head_dim": 4},
+        dispatchable=True,
+    )
+    gqa_eager_ov = _StubEagerOverride(
+        local_kernel_key=gqa_key,
+        op_family="rope_kv_append",
+        definition="rope_gqa",
+        library_path=Path("/nonexistent/gqa.py"),
+        entrypoint="run",
+        const_axes={"num_heads_local": 4, "num_kv_heads_local": 2, "head_dim": 4},
+        dispatchable=True,
+    )
+
+    mha_wrapped = _make_forged_method_wrapper(
+        _FakeRotaryEmbedding.forward,
+        op_family="rope_kv_append",
+        overrides=[mha_eager_ov],
+        is_static=False,
+        target_name="vllm.model_executor.layers.rotary_embedding",
+    )
+    mha_wrapped(rope, positions, q_2d, k_2d)
+    assert eager_hits[0] == 0
+    assert rope.stock_calls == 1
+
+    gqa_wrapped = _make_forged_method_wrapper(
+        _FakeRotaryEmbedding.forward,
+        op_family="rope_kv_append",
+        overrides=[gqa_eager_ov],
+        is_static=False,
+        target_name="vllm.model_executor.layers.rotary_embedding",
+    )
+    gqa_wrapped(rope, positions, q_2d, k_2d)
+    assert eager_hits[0] == 1
+    assert rope.stock_calls == 1
+
+
+def test_to_rope_3d_view_uses_type_hasattr_and_view_fallback() -> None:
+    """Dynamo fix: _to_rope_3d_view checks hasattr(type(tensor), 'unflatten') and falls back to view()."""
+
+    class _ViewOnlyTensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+            self.view_calls: list[tuple[int, ...]] = []
+
+        def view(self, *shape: int) -> _ViewOnlyTensor:
+            self.view_calls.append(shape)
+            return _ViewOnlyTensor(shape)
+
+    t_view_only = _ViewOnlyTensor((2, 16))
+    res = _to_rope_3d_view(t_view_only, 4)
+    assert res is not None
+    v3d, was_2d = res
+    assert was_2d is True
+    assert v3d.shape == (2, 4, 4)
+    assert t_view_only.view_calls == [(2, 4, 4)]
+
+    # Tensor type defining unflatten uses unflatten directly.
+    t_unflatten = _ViewableTensor.from_flat([0.0] * 32, (2, 16))
+    res_u = _to_rope_3d_view(t_unflatten, 4)
+    assert res_u is not None
+    u3d, was_2d_u = res_u
+    assert was_2d_u is True
+    assert u3d.shape == (2, 4, 4)

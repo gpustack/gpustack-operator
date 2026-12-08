@@ -303,6 +303,12 @@ def _allocate_device_aot_output(
     if op_family == "activation_quant" and shape:
         half = shape[-1] // 2
         out_shape: tuple[int, ...] = (*shape[:-1], half if half > 0 else shape[-1])
+    elif op_family == "rope_kv_append" and (
+        out_name_l in ("k", "k_out", "key", "key_out") or out_name_l.startswith("k_")
+    ):
+        k_in = in_tensors[1] if len(in_tensors) >= 2 else None
+        k_shape = _tensor_shape_tuple(k_in)
+        out_shape = k_shape if k_shape is not None else shape
     elif op_family == "moe_router_topk" and shape:
         k = max(1, min(int(scalars.get("top_k", 8)), shape[-1]))
         out_shape = (*shape[:-1], k)
@@ -2200,6 +2206,34 @@ def _find_primary_tensor(
     return None
 
 
+def _find_rope_key_tensor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    if len(args) >= 3:
+        s0 = _tensor_shape_tuple(args[0])
+        s2 = _tensor_shape_tuple(args[2])
+        if s2 is not None and (s0 is None or len(s0) <= 1):
+            return args[2]
+    if len(args) >= 2:
+        s0 = _tensor_shape_tuple(args[0])
+        s1 = _tensor_shape_tuple(args[1])
+        if s0 is not None and len(s0) >= 2 and s1 is not None:
+            return args[1]
+    if "key" in kwargs and _tensor_shape_tuple(kwargs["key"]) is not None:
+        return kwargs["key"]
+    if "k" in kwargs and _tensor_shape_tuple(kwargs["k"]) is not None:
+        return kwargs["k"]
+    return None
+
+
+def _tensor_matches_head_count(
+    t_shape: tuple[int, ...] | None, expected: int, hd: Any
+) -> bool:
+    if not t_shape:
+        return False
+    if len(t_shape) >= 3:
+        return t_shape[-2] == expected
+    return isinstance(hd, int) and hd > 0 and t_shape[-1] == expected * hd
+
+
 def _matches_const_axes(
     override: LoadedKernelOverride,
     op_family: str,
@@ -2252,18 +2286,27 @@ def _matches_const_axes(
             else:
                 return False
         elif ax == "num_heads_local":
-            if shape and len(shape) >= 3:
-                if shape[-2] != expected:
+            hd = override.const_axes.get("head_dim")
+            if hd is None and instance is not None:
+                hd = getattr(instance, "head_size", getattr(instance, "head_dim", None))
+            if not _tensor_matches_head_count(shape, expected, hd):
+                return False
+            if op_family == "rope_kv_append" and not any(
+                k.lower() in ("num_kv_heads_local", "num_kv_heads")
+                for k in override.const_axes
+            ):
+                k_shape = _tensor_shape_tuple(_find_rope_key_tensor(args, kwargs))
+                if k_shape and not _tensor_matches_head_count(k_shape, expected, hd):
                     return False
-            elif shape and len(shape) >= 1:
-                hd = override.const_axes.get("head_dim")
-                if hd is None and instance is not None:
-                    hd = getattr(
-                        instance, "head_size", getattr(instance, "head_dim", None)
-                    )
-                if not (isinstance(hd, int) and hd > 0 and shape[-1] == expected * hd):
+        elif ax in ("num_kv_heads_local", "num_kv_heads"):
+            k_shape = _tensor_shape_tuple(_find_rope_key_tensor(args, kwargs))
+            hd = override.const_axes.get("head_dim")
+            if hd is None and instance is not None:
+                hd = getattr(instance, "head_size", getattr(instance, "head_dim", None))
+            if k_shape:
+                if not _tensor_matches_head_count(k_shape, expected, hd):
                     return False
-            else:
+            elif instance is None or getattr(instance, axis_name, None) != expected:
                 return False
         elif ax == "half_hidden_size":
             if shape and len(shape) >= 1:
@@ -2401,13 +2444,9 @@ def _to_rope_3d_view(tensor: Any, head_size: int) -> tuple[Any, bool] | None:
         last_dim = tensor.shape[-1]
         if last_dim < head_size or last_dim % head_size != 0:
             return None
-        try:
-            unflatten_fn = getattr(tensor, "unflatten", None)
-            if callable(unflatten_fn):
-                return unflatten_fn(-1, (-1, head_size)), True
-            return tensor.view(tensor.shape[0], -1, head_size), True
-        except Exception:
-            return None
+        if hasattr(type(tensor), "unflatten"):
+            return tensor.unflatten(-1, (-1, head_size)), True
+        return tensor.view(tensor.shape[0], last_dim // head_size, head_size), True
     return None
 
 
@@ -3367,6 +3406,16 @@ def _build_core_compiled_dispatcher(
                     continue
                 expected_nh = ov.const_axes.get("num_heads_local")
                 if expected_nh is not None and q_3d.shape[1] != expected_nh:
+                    continue
+                expected_nkv = ov.const_axes.get("num_kv_heads_local")
+                if expected_nkv is None:
+                    expected_nkv = ov.const_axes.get("num_kv_heads")
+                if expected_nkv is not None:
+                    if k_3d.shape[1] != expected_nkv:
+                        continue
+                elif expected_nh is not None and k_3d.shape[1] != expected_nh:
+                    # Forged RoPE kernels distilled with a single num_heads_local axis assume
+                    # MHA (num_kv_heads == num_heads_local); fail closed to stock RoPE on GQA shapes.
                     continue
                 custom_op(q_3d, k_3d, cos_full, sin_full)
                 return query, key
