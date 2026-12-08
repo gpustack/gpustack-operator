@@ -159,6 +159,9 @@ type wireRequest struct {
 	// RegistryExportProfile names a registryExport profile of the node's NodeModelStore. It is an
 	// id: no credential travels with a request.
 	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
+	// BaseArtifactDigest optionally names a published kernel artifact manifest digest to merge
+	// non-superseded entries from during cumulative multi-generation kernel ingestion.
+	BaseArtifactDigest string `json:"baseArtifactDigest,omitempty"`
 }
 
 // ingestScope is what verifySandboxOwnership established for a request: the byte cap of its kind
@@ -289,7 +292,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case modelstore.IngestKindForgeState:
 		resp, herr = s.ingestState(ctx, req.PodUID, scope)
 	default:
-		resp, herr = s.ingestKernel(ctx, req.PodUID, scope)
+		resp, herr = s.ingestKernel(ctx, req.PodUID, req.BaseArtifactDigest, scope)
 	}
 	if herr != nil {
 		refuseJSON(w, herr.code, herr.reason, herr.msg)
@@ -372,6 +375,15 @@ func decodeIngestRequest(body io.Reader) (modelstore.IngestTreeRequest, error) {
 	req.RegistryExportProfile = strings.TrimSpace(w.RegistryExportProfile)
 	if req.RegistryExportProfile != "" && !registryexport.ValidProfileID(req.RegistryExportProfile) {
 		return modelstore.IngestTreeRequest{}, errors.New("registryExportProfile must be a DNS label")
+	}
+	req.BaseArtifactDigest = strings.TrimSpace(w.BaseArtifactDigest)
+	if req.BaseArtifactDigest != "" {
+		if req.Kind != modelstore.IngestKindKernel {
+			return modelstore.IngestTreeRequest{}, errors.New("baseArtifactDigest is only supported for kernel ingest")
+		}
+		if !isCanonicalSHA256Digest(req.BaseArtifactDigest) {
+			return modelstore.IngestTreeRequest{}, errors.New("baseArtifactDigest must be a canonical sha256 digest")
+		}
 	}
 	return req, nil
 }
@@ -573,7 +585,7 @@ func ensureDirWithinRoot(root *os.Root, relSlash string) error {
 // ingestKernel publishes the verified kernel tree: the passing report, the pre-scan that binds
 // the dispatch manifest to it, the reservation, and the copy that publishes.
 func (s *Server) ingestKernel(
-	ctx context.Context, podUID string, scope ingestScope,
+	ctx context.Context, podUID, baseArtifactDigest string, scope ingestScope,
 ) (modelstore.IngestTreeResponse, *httpError) {
 	dirs, err := s.resolveSandboxDirs(podUID, forgeVerifiedVolumeName, forgeOutputVolumeName)
 	if err != nil {
@@ -601,11 +613,14 @@ func (s *Server) ingestKernel(
 	plan := publishPlan{
 		kind: store.MarkerKindKernel, maxTotalBytes: scope.maxBytes,
 		dispatchDigest: vReport.DispatchManifestDigest, verifiedEntries: wantVerifiedEntries,
+		baseArtifactDigest: baseArtifactDigest,
 	}
-	if resp, reused, rerr := s.tryReusePublished(ctx, outputDir, plan, totalBytes, fileCount); rerr != nil {
-		return modelstore.IngestTreeResponse{}, publishFailure(rerr, "kernel")
-	} else if reused {
-		return resp, nil
+	if baseArtifactDigest == "" {
+		if resp, reused, rerr := s.tryReusePublished(ctx, outputDir, plan, totalBytes, fileCount); rerr != nil {
+			return modelstore.IngestTreeResponse{}, publishFailure(rerr, "kernel")
+		} else if reused {
+			return resp, nil
+		}
 	}
 
 	// The collector is told what the copy has written so far, so the reservation shrinks as
@@ -1596,8 +1611,9 @@ type publishPlan struct {
 	kind          string
 	maxTotalBytes int64
 	// dispatchDigest and verifiedEntries are the kernel tree's, from its verification report.
-	dispatchDigest  string
-	verifiedEntries int
+	dispatchDigest     string
+	verifiedEntries    int
+	baseArtifactDigest string
 }
 
 // copyAndPublish copies the tree into a staging directory under <cacheRoot>/partial/ while
@@ -1772,6 +1788,29 @@ func (s *Server) copyAndPublish(
 			}
 			if err := verifyKernelTreeChecksums(verifiedManifest.checksums, digests); err != nil {
 				return zero, err
+			}
+		}
+		if plan.baseArtifactDigest != "" && s.Store != nil {
+			mergedDigest, mergedKeys, mergeErr := s.mergeBaseKernelTree(
+				ctx, plan.baseArtifactDigest, stagedTreeDir, &recordBuf, &entries, maxTotalBytes, &totalCopied, copiedBytes,
+			)
+			if mergeErr != nil {
+				klog.InfoS("cumulative base kernel tree merge failed",
+					"node", s.NodeID, "baseDigest", plan.baseArtifactDigest, "error", mergeErr.Error())
+				code, reason := http.StatusUnprocessableEntity, "BaseKernelMergeFailed"
+				if errors.Is(mergeErr, errBaseMergeTransient) ||
+					errors.Is(mergeErr, context.Canceled) ||
+					errors.Is(mergeErr, context.DeadlineExceeded) {
+					code, reason = http.StatusServiceUnavailable, "BaseKernelMergeUnavailable"
+				}
+				return zero, &httpError{
+					code:   code,
+					reason: reason,
+					msg:    fmt.Sprintf("merging base kernel artifact %q failed: %v", plan.baseArtifactDigest, mergeErr),
+				}
+			} else if mergedDigest != "" {
+				copiedDispatchDigest = mergedDigest
+				copiedKernelKeys = mergedKeys
 			}
 		}
 	default:

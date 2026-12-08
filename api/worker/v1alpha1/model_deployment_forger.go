@@ -136,6 +136,10 @@ const (
 	// non-GEMM operator bottlenecks above threshold.
 	ModelDeploymentForgerReasonNoEligibleBottlenecks = "NoEligibleBottlenecks"
 
+	// ModelDeploymentForgerReasonSLOMet says the configured explicit serving SLO targets are
+	// already satisfied, so no further forging pass is launched.
+	ModelDeploymentForgerReasonSLOMet = "SLOMet"
+
 	// ModelDeploymentForgerReasonRunnerReconfigured says the runner fingerprint changed after a
 	// RunnerMisconfigured pause, so forging resumed.
 	ModelDeploymentForgerReasonRunnerReconfigured = "RunnerReconfigured"

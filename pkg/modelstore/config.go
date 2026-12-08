@@ -470,6 +470,11 @@ type IngestTreeRequest struct {
 	// RegistryExportProfile names a registryExport profile of the node's NodeModelStore, so that the
 	// published tree is replicated to that registry. It is an id: no credential travels with it.
 	RegistryExportProfile string `json:"registryExportProfile,omitempty"`
+	// BaseArtifactDigest optionally names the currently active published kernel artifact manifest
+	// digest on this node whose non-superseded verified kernel entries should be merged into the
+	// newly ingested kernel tree so multi-generation promotions accumulate kernels rather than
+	// replacing previously promoted kernels.
+	BaseArtifactDigest string `json:"baseArtifactDigest,omitempty"`
 }
 
 // IngestTreeResponse reports the content-addressed tree published by IngestTreesPath. The worker

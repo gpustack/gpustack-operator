@@ -1345,6 +1345,21 @@ class LaunchTable:
 # ---------------------------------------------------------------------------
 
 
+_KERNARG_KIND_IDS: dict[str, int] = {
+    "input_ptr": 0,
+    "output_ptr": 1,
+    "scalar": 2,
+    "dim_input": 3,
+    "dim_output": 4,
+    "stride_input": 5,
+    "stride_output": 6,
+    "workspace_ptr": 7,
+    "triton_global_scratch": 8,
+    "triton_profile_scratch": 9,
+    "tma_desc": 10,
+}
+
+
 @dataclass(frozen=True)
 class KernargSlot:
     """Pre-compiled packing instruction for one kernarg slot."""
@@ -1364,6 +1379,23 @@ class KernargPackPlan:
 
     total_bytes: int
     slots: tuple[KernargSlot, ...]
+    _compiled_ops: tuple[tuple[int, int, int, int, str, Callable[..., Any]], ...] = (
+        field(default=(), init=False, repr=False, compare=False)
+    )
+
+    def __post_init__(self) -> None:
+        ops = tuple(
+            (
+                _KERNARG_KIND_IDS.get(slot.kind, 10),
+                slot.offset,
+                slot.index,
+                slot.dim,
+                slot.key,
+                struct.Struct(slot.struct_fmt).pack_into,
+            )
+            for slot in self.slots
+        )
+        object.__setattr__(self, "_compiled_ops", ops)
 
     def pack_into(
         self,
@@ -1381,31 +1413,32 @@ class KernargPackPlan:
         profile_scratch_ptr: int = 0,
         tma_bytes: Mapping[str, bytes] | None = None,
     ) -> None:
-        sc = scalars or {}
-        for slot in self.slots:
-            if slot.kind == "input_ptr":
-                val: Any = input_ptrs[slot.index]
-            elif slot.kind == "output_ptr":
-                val = output_ptrs[slot.index]
-            elif slot.kind == "scalar":
-                val = sc[slot.key]
-            elif slot.kind == "dim_input":
-                val = input_shapes[slot.index][slot.dim]
-            elif slot.kind == "dim_output":
-                val = output_shapes[slot.index][slot.dim]
-            elif slot.kind == "stride_input":
-                val = input_strides[slot.index][slot.dim]
-            elif slot.kind == "stride_output":
-                val = output_strides[slot.index][slot.dim]
-            elif slot.kind == "workspace_ptr":
+        sc = scalars if scalars is not None else {}
+        tma = tma_bytes if tma_bytes is not None else {}
+        for kind_id, offset, index, dim, key, pack_fn in self._compiled_ops:
+            if kind_id == 0:
+                val: Any = input_ptrs[index]
+            elif kind_id == 1:
+                val = output_ptrs[index]
+            elif kind_id == 2:
+                val = sc[key]
+            elif kind_id == 3:
+                val = input_shapes[index][dim]
+            elif kind_id == 4:
+                val = output_shapes[index][dim]
+            elif kind_id == 5:
+                val = input_strides[index][dim]
+            elif kind_id == 6:
+                val = output_strides[index][dim]
+            elif kind_id == 7:
                 val = workspace_ptr
-            elif slot.kind == "triton_global_scratch":
+            elif kind_id == 8:
                 val = global_scratch_ptr
-            elif slot.kind == "triton_profile_scratch":
+            elif kind_id == 9:
                 val = profile_scratch_ptr
             else:
-                val = (tma_bytes or {})[slot.key]
-            struct.pack_into(slot.struct_fmt, buf, slot.offset, val)
+                val = tma[key]
+            pack_fn(buf, offset, val)
 
 
 def build_kernarg_pack_plan(bucket: LaunchBucket, abi: AbiBinding) -> KernargPackPlan:
@@ -2383,6 +2416,91 @@ class DeviceLauncher:
         self._init_lock = threading.Lock()
         self._devices: dict[int, _DeviceState] = {}
         self.stats = DeviceLaunchStats()
+        self._has_workspace = bool(table.max_workspace_bytes > 0)
+        self._compiled_predicates: tuple[
+            tuple[
+                bool,
+                int,
+                str,
+                int | None,
+                int | None,
+                int | None,
+                int | str | None,
+                str,
+            ],
+            ...,
+        ] = tuple(
+            (
+                pred.target.startswith("output:"),
+                int(pred.target.split(":", 1)[1]),
+                pred.kind,
+                pred.align_bytes,
+                pred.dim,
+                pred.divisor,
+                pred.value,
+                pred.target,
+            )
+            for pred in table.specialization_predicates
+        )
+        self._has_aliases = any(
+            o.alias_of is not None for o in table.abi_binding.outputs
+        )
+        self._raw_stream_fn: Callable[[int], int] | None = None
+        if torch_module is not None:
+            c_mod = getattr(torch_module, "_C", None)
+            fast_fn = (
+                getattr(c_mod, "_cuda_getCurrentRawStream", None)
+                if c_mod is not None
+                else None
+            )
+            if callable(fast_fn):
+                self._raw_stream_fn = fast_fn
+        self._compiled_bucket_exprs: tuple[
+            tuple[
+                tuple[int | None, str | None, str],
+                tuple[int | None, str | None, str],
+                tuple[int | None, str | None, str],
+                tuple[int | None, str | None, str],
+            ],
+            ...,
+        ] = tuple(
+            (
+                self._compile_expr_hint(b.grid_expr[0], b.axis),
+                self._compile_expr_hint(b.grid_expr[1], b.axis),
+                self._compile_expr_hint(b.grid_expr[2], b.axis),
+                self._compile_expr_hint(b.workspace_bytes_expr, b.axis),
+            )
+            for b in table.buckets
+        )
+
+    @staticmethod
+    def _compile_expr_hint(expr: str, axis: str) -> tuple[int | None, str | None, str]:
+        stripped = expr.strip()
+        if stripped.isascii() and stripped.isdigit() and len(stripped) <= 19:
+            return int(stripped), None, expr
+        if stripped == axis:
+            return None, axis, expr
+        return None, None, expr
+
+    @staticmethod
+    def _eval_expr_hint(
+        hint: tuple[int | None, str | None, str],
+        axis_val: int,
+        expr_env: Mapping[str, int] | None,
+        axis_name: str,
+        extra_vars: Mapping[str, int] | None,
+    ) -> int:
+        const_val, var_name, raw_expr = hint
+        if const_val is not None:
+            return const_val
+        if var_name is not None:
+            return axis_val
+        if expr_env is None:
+            env: dict[str, int] = {axis_name: axis_val}
+            if extra_vars:
+                env.update({k: int(v) for k, v in extra_vars.items()})
+            return eval_bounded_int_expr(raw_expr, env)
+        return eval_bounded_int_expr(raw_expr, expr_env)
 
     def _get_backend(self) -> DriverBackend:
         if self._backend is None:  # pragma: no cover - live driver auto-selection
@@ -2432,7 +2550,7 @@ class DeviceLauncher:
         """
         existing = self._devices.get(device_id)
         if existing is not None:
-            if self._use_shared_workspace:
+            if self._use_shared_workspace and self._has_workspace:
                 with existing.lock:
                     ws_holder, ws_ptr, ws_bytes = get_device_workspace(device_id)
                     if ws_bytes > existing.workspace_bytes:
@@ -2444,7 +2562,7 @@ class DeviceLauncher:
         with self._init_lock:
             existing = self._devices.get(device_id)
             if existing is not None:
-                if self._use_shared_workspace:
+                if self._use_shared_workspace and self._has_workspace:
                     with existing.lock:
                         ws_holder, ws_ptr, ws_bytes = get_device_workspace(device_id)
                         if ws_bytes > existing.workspace_bytes:
@@ -2594,62 +2712,160 @@ class DeviceLauncher:
         in_meta: list[tuple[int, tuple[int, ...], tuple[int, ...], str, int] | None],
         out_meta: list[tuple[int, tuple[int, ...], tuple[int, ...], str, int] | None],
     ) -> str | None:
-        for pred in self.table.specialization_predicates:
-            meta = self._resolve_target_meta(pred.target, in_meta, out_meta)
+        for (
+            is_out,
+            idx,
+            kind,
+            align_bytes,
+            dim,
+            divisor,
+            value,
+            target,
+        ) in self._compiled_predicates:
+            meta = out_meta[idx] if is_out else in_meta[idx]
             if meta is None:
                 continue
             ptr, shape, strides, dtype, _ = meta
-            if pred.kind == "ptr_align":
-                assert pred.align_bytes is not None
-                if ptr % pred.align_bytes != 0:
+            if kind == "ptr_align":
+                assert align_bytes is not None
+                if ptr % align_bytes != 0:
                     return (
-                        f"LAUNCH_PREDICATE_ALIGN: {pred.target} ptr=0x{ptr:x} "
-                        f"not aligned to {pred.align_bytes} B"
+                        f"LAUNCH_PREDICATE_ALIGN: {target} ptr=0x{ptr:x} "
+                        f"not aligned to {align_bytes} B"
                     )
-            elif pred.kind == "dim_divisible":
-                assert pred.dim is not None
-                assert pred.divisor is not None
-                dim_idx = pred.dim + len(shape) if pred.dim < 0 else pred.dim
-                if (
-                    not (0 <= dim_idx < len(shape))
-                    or shape[dim_idx] % pred.divisor != 0
-                ):
+            elif kind == "dim_divisible":
+                assert dim is not None
+                assert divisor is not None
+                dim_idx = dim + len(shape) if dim < 0 else dim
+                if not (0 <= dim_idx < len(shape)) or shape[dim_idx] % divisor != 0:
                     return (
-                        f"LAUNCH_PREDICATE_DIV: {pred.target} dim[{pred.dim}] "
-                        f"not divisible by {pred.divisor} (shape={shape})"
+                        f"LAUNCH_PREDICATE_DIV: {target} dim[{dim}] "
+                        f"not divisible by {divisor} (shape={shape})"
                     )
-            elif pred.kind == "dim_eq":
-                assert pred.dim is not None
-                assert isinstance(pred.value, int)
-                dim_idx = pred.dim + len(shape) if pred.dim < 0 else pred.dim
-                if not (0 <= dim_idx < len(shape)) or shape[dim_idx] != pred.value:
+            elif kind == "dim_eq":
+                assert dim is not None
+                assert isinstance(value, int)
+                dim_idx = dim + len(shape) if dim < 0 else dim
+                if not (0 <= dim_idx < len(shape)) or shape[dim_idx] != value:
                     return (
-                        f"LAUNCH_PREDICATE_DIM_EQ: {pred.target} dim[{pred.dim}] != "
-                        f"{pred.value} (shape={shape})"
+                        f"LAUNCH_PREDICATE_DIM_EQ: {target} dim[{dim}] != "
+                        f"{value} (shape={shape})"
                     )
-            elif pred.kind == "stride_eq":
-                assert pred.dim is not None
-                assert isinstance(pred.value, int)
-                dim_idx = pred.dim + len(strides) if pred.dim < 0 else pred.dim
-                if not (0 <= dim_idx < len(strides)) or strides[dim_idx] != pred.value:
+            elif kind == "stride_eq":
+                assert dim is not None
+                assert isinstance(value, int)
+                dim_idx = dim + len(strides) if dim < 0 else dim
+                if not (0 <= dim_idx < len(strides)) or strides[dim_idx] != value:
                     return (
-                        f"LAUNCH_PREDICATE_STRIDE_EQ: {pred.target} stride[{pred.dim}] != "
-                        f"{pred.value} (strides={strides})"
+                        f"LAUNCH_PREDICATE_STRIDE_EQ: {target} stride[{dim}] != "
+                        f"{value} (strides={strides})"
                     )
-            elif pred.kind == "dtype_exact":
-                if dtype != pred.value:
+            elif kind == "dtype_exact":
+                if dtype != value:
                     return (
-                        f"LAUNCH_PREDICATE_DTYPE: {pred.target} dtype={dtype!r} != "
-                        f"{pred.value!r}"
+                        f"LAUNCH_PREDICATE_DTYPE: {target} dtype={dtype!r} != {value!r}"
                     )
-            elif pred.kind == "contiguous" and not is_strictly_contiguous(
-                shape, strides
-            ):
+            elif kind == "contiguous" and not is_strictly_contiguous(shape, strides):
                 return (
-                    f"LAUNCH_PREDICATE_CONTIGUOUS: {pred.target} shape={shape} "
+                    f"LAUNCH_PREDICATE_CONTIGUOUS: {target} shape={shape} "
                     f"strides={strides} is not strictly row-major contiguous"
                 )
         return None
+
+    def _collect_tensor_meta(
+        self,
+        tensors: Sequence[Any],
+        bindings: tuple[TensorBinding, ...],
+        *,
+        is_output: bool,
+        skip_overlap: bool,
+    ) -> tuple[
+        list[tuple[int, tuple[int, ...], tuple[int, ...], str, int] | None],
+        list[_TensorRange | None],
+        LaunchResult | None,
+    ]:
+        meta_list: list[
+            tuple[int, tuple[int, ...], tuple[int, ...], str, int] | None
+        ] = []
+        range_list: list[_TensorRange | None] = []
+        label = "output" if is_output else "input"
+        missing_code = "LAUNCH_MISSING_OUTPUT" if is_output else "LAUNCH_MISSING_INPUT"
+
+        for idx, (tensor, binding) in enumerate(zip(tensors, bindings, strict=True)):
+            if tensor is None:
+                if binding.role != "optional_tensor":
+                    return (
+                        meta_list,
+                        range_list,
+                        self._fallback(
+                            "shape_mismatches",
+                            f"{missing_code}: required {label}:{idx} ({binding.name}) is None",
+                        ),
+                    )
+                meta_list.append(None)
+                if not skip_overlap:
+                    range_list.append(None)
+                continue
+            shape = _tensor_shape(tensor)
+            strides = _tensor_strides(tensor, shape)
+            dtype = canonical_dlpack_dtype(tensor.dtype)
+            elem_bytes = _tensor_elem_bytes(tensor, dtype)
+            ptr = int(tensor.data_ptr())
+            if not skip_overlap:
+                try:
+                    brange = _tensor_byte_range(tensor, shape, strides, elem_bytes)
+                except OverflowError as exc:
+                    return (
+                        meta_list,
+                        range_list,
+                        self._fallback(
+                            "shape_mismatches", f"LAUNCH_INT64_OVERFLOW: {exc}"
+                        ),
+                    )
+                range_list.append(brange)
+            elif ptr < 0 or ptr > INT64_MAX:
+                return (
+                    meta_list,
+                    range_list,
+                    self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_INT64_OVERFLOW: ptr {ptr} out of bounds",
+                    ),
+                )
+            elif any(d < 0 or d > INT64_MAX for d in shape) or any(
+                s < 0 or s > INT64_MAX for s in strides
+            ):
+                return (
+                    meta_list,
+                    range_list,
+                    self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_INT64_OVERFLOW: {label}:{idx} shape/stride out of int64 bounds",
+                    ),
+                )
+            meta_list.append((ptr, shape, strides, dtype, elem_bytes))
+        return meta_list, range_list, None
+
+    def _resolve_raw_stream(self, device_id: int, stream_ptr: int | None) -> int:
+        if stream_ptr is not None:
+            return int(stream_ptr)
+        if self._raw_stream_fn is not None:
+            return int(self._raw_stream_fn(device_id))
+        mod = self._torch_module
+        if mod is None:
+            import sys as _sys
+
+            mod = _sys.modules.get("torch")
+        c_mod = getattr(mod, "_C", None) if mod is not None else None
+        fast_fn = (
+            getattr(c_mod, "_cuda_getCurrentRawStream", None)
+            if c_mod is not None
+            else None
+        )
+        if callable(fast_fn):
+            self._raw_stream_fn = fast_fn
+            return int(fast_fn(device_id))
+        return get_current_raw_stream(device_id, torch_module=self._torch_module)
 
     def launch_tensors(
         self,
@@ -2662,6 +2878,7 @@ class DeviceLauncher:
         axis_value: int | None = None,
         extra_vars: Mapping[str, int] | None = None,
         in_graph_capture: bool = False,
+        fresh_outputs: bool = False,
     ) -> LaunchResult:
         """Validate ABI/predicates/aliasing, pack kernargs, encode TMA, and launch on GPU."""
         abi = self.table.abi_binding
@@ -2672,63 +2889,18 @@ class DeviceLauncher:
                 f"got ({len(inputs)}, {len(outputs)})",
             )
 
-        scalar_map: dict[str, int | float] = dict(scalars or {})
-        in_meta: list[
-            tuple[int, tuple[int, ...], tuple[int, ...], str, int] | None
-        ] = []
-        out_meta: list[
-            tuple[int, tuple[int, ...], tuple[int, ...], str, int] | None
-        ] = []
-        in_ranges: list[_TensorRange | None] = []
-        out_ranges: list[_TensorRange | None] = []
-
-        for idx, (tensor, binding) in enumerate(zip(inputs, abi.inputs, strict=True)):
-            if tensor is None:
-                if binding.role != "optional_tensor":
-                    return self._fallback(
-                        "shape_mismatches",
-                        f"LAUNCH_MISSING_INPUT: required input:{idx} ({binding.name}) is None",
-                    )
-                in_meta.append(None)
-                in_ranges.append(None)
-                continue
-            shape = _tensor_shape(tensor)
-            strides = _tensor_strides(tensor, shape)
-            dtype = canonical_dlpack_dtype(tensor.dtype)
-            elem_bytes = _tensor_elem_bytes(tensor, dtype)
-            ptr = int(tensor.data_ptr())
-            try:
-                brange = _tensor_byte_range(tensor, shape, strides, elem_bytes)
-            except OverflowError as exc:
-                return self._fallback(
-                    "shape_mismatches", f"LAUNCH_INT64_OVERFLOW: {exc}"
-                )
-            in_meta.append((ptr, shape, strides, dtype, elem_bytes))
-            in_ranges.append(brange)
-
-        for idx, (tensor, binding) in enumerate(zip(outputs, abi.outputs, strict=True)):
-            if tensor is None:
-                if binding.role != "optional_tensor":
-                    return self._fallback(
-                        "shape_mismatches",
-                        f"LAUNCH_MISSING_OUTPUT: required output:{idx} ({binding.name}) is None",
-                    )
-                out_meta.append(None)
-                out_ranges.append(None)
-                continue
-            shape = _tensor_shape(tensor)
-            strides = _tensor_strides(tensor, shape)
-            dtype = canonical_dlpack_dtype(tensor.dtype)
-            elem_bytes = _tensor_elem_bytes(tensor, dtype)
-            ptr = int(tensor.data_ptr())
-            try:
-                brange = _tensor_byte_range(tensor, shape, strides, elem_bytes)
-            except OverflowError as exc:
-                return self._fallback(
-                    "shape_mismatches", f"LAUNCH_INT64_OVERFLOW: {exc}"
-                )
-            out_meta.append((ptr, shape, strides, dtype, elem_bytes))
-            out_ranges.append(brange)
+        scalar_map: Mapping[str, int | float] = scalars if scalars is not None else {}
+        skip_overlap = bool(fresh_outputs and not self._has_aliases)
+        in_meta, in_ranges, err_res = self._collect_tensor_meta(
+            inputs, abi.inputs, is_output=False, skip_overlap=skip_overlap
+        )
+        if err_res is not None:
+            return err_res
+        out_meta, out_ranges, err_res = self._collect_tensor_meta(
+            outputs, abi.outputs, is_output=True, skip_overlap=skip_overlap
+        )
+        if err_res is not None:
+            return err_res
 
         axis_name = self.table.buckets[0].axis
         if axis_value is None:
@@ -2784,33 +2956,34 @@ class DeviceLauncher:
                     f"LAUNCH_ALIGN_MISMATCH: output:{idx} ptr=0x{ptr:x} not aligned to {binding.min_align_bytes}",
                 )
 
-        for out_idx, (o_meta, o_range, o_bind) in enumerate(
-            zip(out_meta, out_ranges, abi.outputs, strict=True)
-        ):
-            if o_meta is None:
-                continue
-            for in_idx, (i_meta, i_range) in enumerate(
-                zip(in_meta, in_ranges, strict=True)
+        if not skip_overlap:
+            for out_idx, (o_meta, o_range, o_bind) in enumerate(
+                zip(out_meta, out_ranges, abi.outputs, strict=True)
             ):
-                if i_meta is None:
+                if o_meta is None:
                     continue
-                if o_bind.alias_of == in_idx:
-                    if o_meta[:4] != i_meta[:4]:
+                for in_idx, (i_meta, i_range) in enumerate(
+                    zip(in_meta, in_ranges, strict=True)
+                ):
+                    if i_meta is None:
+                        continue
+                    if o_bind.alias_of == in_idx:
+                        if o_meta[:4] != i_meta[:4]:
+                            return self._fallback(
+                                "shape_mismatches",
+                                f"LAUNCH_ALIAS_MISMATCH: output:{out_idx} must exactly alias input:{in_idx}",
+                            )
+                    elif _ranges_overlap(o_range, i_range):
                         return self._fallback(
                             "shape_mismatches",
-                            f"LAUNCH_ALIAS_MISMATCH: output:{out_idx} must exactly alias input:{in_idx}",
+                            f"LAUNCH_STORAGE_OVERLAP: non-aliased output:{out_idx} overlaps input:{in_idx}",
                         )
-                elif _ranges_overlap(o_range, i_range):
-                    return self._fallback(
-                        "shape_mismatches",
-                        f"LAUNCH_STORAGE_OVERLAP: non-aliased output:{out_idx} overlaps input:{in_idx}",
-                    )
-            for other_idx in range(out_idx + 1, len(out_ranges)):
-                if _ranges_overlap(o_range, out_ranges[other_idx]):
-                    return self._fallback(
-                        "shape_mismatches",
-                        f"LAUNCH_STORAGE_OVERLAP: output:{out_idx} overlaps output:{other_idx}",
-                    )
+                for other_idx in range(out_idx + 1, len(out_ranges)):
+                    if _ranges_overlap(o_range, out_ranges[other_idx]):
+                        return self._fallback(
+                            "shape_mismatches",
+                            f"LAUNCH_STORAGE_OVERLAP: output:{out_idx} overlaps output:{other_idx}",
+                        )
 
         pred_err = self._validate_predicates(in_meta, out_meta)
         if pred_err is not None:
@@ -2823,15 +2996,19 @@ class DeviceLauncher:
                 f"LAUNCH_NO_BUCKET: no bucket matches {axis_name}={eff_axis}",
             )
         bucket = self.table.buckets[bucket_idx]
-        expr_env: dict[str, int] = {bucket.axis: eff_axis}
+        h_gx, h_gy, h_gz, h_ws = self._compiled_bucket_exprs[bucket_idx]
+        expr_env: dict[str, int] | None = None
         if extra_vars:
+            expr_env = {bucket.axis: eff_axis}
             expr_env.update({k: int(v) for k, v in extra_vars.items()})
 
         try:
-            gx = eval_bounded_int_expr(bucket.grid_expr[0], expr_env)
-            gy = eval_bounded_int_expr(bucket.grid_expr[1], expr_env)
-            gz = eval_bounded_int_expr(bucket.grid_expr[2], expr_env)
-            req_ws = eval_bounded_int_expr(bucket.workspace_bytes_expr, expr_env)
+            gx = self._eval_expr_hint(h_gx, eff_axis, expr_env, bucket.axis, extra_vars)
+            gy = self._eval_expr_hint(h_gy, eff_axis, expr_env, bucket.axis, extra_vars)
+            gz = self._eval_expr_hint(h_gz, eff_axis, expr_env, bucket.axis, extra_vars)
+            req_ws = self._eval_expr_hint(
+                h_ws, eff_axis, expr_env, bucket.axis, extra_vars
+            )
         except LaunchTableError as exc:
             return self._fallback("shape_mismatches", str(exc))
 
@@ -2847,15 +3024,18 @@ class DeviceLauncher:
             )
 
         state = self.ensure_initialized(device_id)
-        with state.lock:
-            avail_ws_bytes = state.workspace_bytes
-            avail_ws_ptr = state.workspace_ptr
-        if req_ws < 0 or req_ws > avail_ws_bytes:
-            return self._fallback(
-                "runtime_fallbacks",
-                f"LAUNCH_WORKSPACE_EXCEEDED: required {req_ws} B > allocated {avail_ws_bytes} B",
-            )
-        ws_ptr = avail_ws_ptr if req_ws > 0 else 0
+        if req_ws != 0 or self._has_workspace:
+            with state.lock:
+                avail_ws_bytes = state.workspace_bytes
+                avail_ws_ptr = state.workspace_ptr
+            if req_ws < 0 or req_ws > avail_ws_bytes:
+                return self._fallback(
+                    "runtime_fallbacks",
+                    f"LAUNCH_WORKSPACE_EXCEEDED: required {req_ws} B > allocated {avail_ws_bytes} B",
+                )
+            ws_ptr = avail_ws_ptr if req_ws > 0 else 0
+        else:
+            ws_ptr = 0
 
         backend = self._get_backend()
         tma_bytes: dict[str, bytes] = {}
@@ -2889,11 +3069,7 @@ class DeviceLauncher:
             tuple((m[1], m[2], m[3]) if m is not None else None for m in out_meta),
         )
         is_rocm = backend.platform == "rocm"
-        eff_stream = (
-            int(stream_ptr)
-            if stream_ptr is not None
-            else get_current_raw_stream(device_id, torch_module=self._torch_module)
-        )
+        eff_stream = self._resolve_raw_stream(device_id, stream_ptr)
         bx, by, bz = bucket.block_dims
         with state.lock:
             entry = self._get_or_create_kernarg_entry(

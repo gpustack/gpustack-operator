@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1362,6 +1362,7 @@ def distill_trace_events(
     max_payload_bytes: int = PROBE_MAX_PAYLOAD_BYTES,
     model_dims: dict[str, Any] | None = None,
     allow_fp8_block_scaled: bool | None = None,
+    runtime_hooked_families: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Distill profiler events into privacy-safe FlashInfer Trace Definition + Workload JSON."""
     filtered_excluded_count = 0
@@ -1383,6 +1384,18 @@ def distill_trace_events(
         if allow_fp8_block_scaled is None
         else bool(allow_fp8_block_scaled)
     )
+    if runtime_hooked_families is not None:
+        eff_runtime_hooked: frozenset[str] | None = frozenset(
+            str(item).strip().lower()
+            for item in runtime_hooked_families
+            if str(item).strip()
+        )
+    else:
+        from gpustack_engine_sentinel.kernel_loader import (
+            discover_runtime_hookable_op_families,
+        )
+
+        eff_runtime_hooked = discover_runtime_hookable_op_families(engine)
 
     for raw in events:
         ev = _normalize_trace_event(raw)
@@ -1512,7 +1525,14 @@ def distill_trace_events(
                     architecture=norm_arch,
                 )
                 if op_family in M2_OP_FAMILIES
-                else get_op_hook_capability(engine, engine_version, op_family)
+                else get_op_hook_capability(
+                    engine,
+                    engine_version,
+                    op_family,
+                    manufacturer=norm_mfr,
+                    architecture=norm_arch,
+                    runtime_hooked_families=eff_runtime_hooked,
+                )
             )
             grouped_defs[local_key] = {
                 "definition": {
@@ -1678,7 +1698,14 @@ def distill_trace_events(
         "capabilities": {
             "op_hooks": {
                 **{
-                    fam: get_op_hook_capability(norm_eng, norm_ver, fam)
+                    fam: get_op_hook_capability(
+                        norm_eng,
+                        norm_ver,
+                        fam,
+                        manufacturer=norm_mfr,
+                        architecture=norm_arch,
+                        runtime_hooked_families=eff_runtime_hooked,
+                    )
                     for fam in sorted(ALLOWED_OP_FAMILIES)
                 },
                 **{
@@ -1770,6 +1797,7 @@ def distill_probe_directory(
     max_payload_bytes: int = PROBE_MAX_PAYLOAD_BYTES,
     model_dims: dict[str, Any] | None = None,
     allow_fp8_block_scaled: bool | None = None,
+    runtime_hooked_families: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Distill rank-0 trace file from probe_dir into FlashInfer Trace JSON."""
     raw_bytes = directory_size_bytes(probe_dir)
@@ -1787,6 +1815,7 @@ def distill_probe_directory(
         max_payload_bytes=max_payload_bytes,
         model_dims=model_dims,
         allow_fp8_block_scaled=allow_fp8_block_scaled,
+        runtime_hooked_families=runtime_hooked_families,
     )
 
 

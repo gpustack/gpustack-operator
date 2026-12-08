@@ -1826,4 +1826,18 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 			require.Contains(t, err.Error(), "tmpSizeLimit")
 		}
 	})
+
+	t.Run("runtimeClassName propagates when configured and stays nil when empty", func(t *testing.T) {
+		t.Parallel()
+		spec := baseExternalSpec()
+		podDefault, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+		require.Nil(t, podDefault.Spec.RuntimeClassName)
+
+		spec.RuntimeClassName = "nvidia"
+		podWithRC, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+		require.NotNil(t, podWithRC.Spec.RuntimeClassName)
+		require.Equal(t, "nvidia", *podWithRC.Spec.RuntimeClassName)
+	})
 }

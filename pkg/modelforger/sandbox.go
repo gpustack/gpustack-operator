@@ -448,6 +448,7 @@ type SandboxPodSpec struct {
 	EntranceQueue            string
 	AcceleratorType          *workercore.InstanceType
 	Manufacturer             string
+	RuntimeClassName         string
 	AcceleratorResourceName  core.ResourceName
 	Hardware                 modelkernelkey.NodeHardware
 	ExtraNodeSelector        map[string]string
@@ -840,6 +841,9 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Containers:                   []core.Container{holdContainer},
 			Volumes:                      volumes,
 		},
+	}
+	if rcName := strings.TrimSpace(spec.RuntimeClassName); rcName != "" {
+		pod.Spec.RuntimeClassName = ptr.To(rcName)
 	}
 	return pod, nil
 }

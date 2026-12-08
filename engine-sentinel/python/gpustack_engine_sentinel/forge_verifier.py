@@ -2744,8 +2744,69 @@ def _make_call_timer(
         rec_end = end_ev.record
         sync_end = end_ev.synchronize
         elapsed_fn = start_ev.elapsed_time
+        graph_cls = getattr(cuda_mod, "CUDAGraph", None)
+        graph_ctx = getattr(cuda_mod, "graph", None)
+        has_graph = callable(graph_cls) and callable(graph_ctx)
+        graph_cache: dict[
+            tuple[Any, ...], tuple[Any, list[Any], Any, Callable[..., Any]] | None
+        ] = {}
+        graph_reps = 100
+
+        def _non_tensor_cache_key(val: Any) -> tuple[str, Any]:
+            type_key = f"{type(val).__module__}.{type(val).__qualname__}"
+            if isinstance(val, (bool, int, float, str, bytes, type(None))):
+                return (type_key, val)
+            if isinstance(val, tuple):
+                return (type_key, tuple(_non_tensor_cache_key(item) for item in val))
+            return (type_key, repr(val))
 
         def _time_cuda(fn: Callable[..., Any], args: list[Any]) -> tuple[float, Any]:
+            if has_graph:
+                sig = (
+                    id(fn),
+                    tuple(
+                        (
+                            "tensor",
+                            tuple(int(d) for d in a.shape),
+                            str(a.dtype),
+                            tuple(int(s) for s in a.stride())
+                            if callable(getattr(a, "stride", None))
+                            else (),
+                        )
+                        if hasattr(a, "shape") and hasattr(a, "dtype")
+                        else ("value", _non_tensor_cache_key(a))
+                        for a in args
+                    ),
+                )
+                if sig not in graph_cache:
+                    try:
+                        static_args = [
+                            a.clone() if callable(getattr(a, "clone", None)) else a
+                            for a in args
+                        ]
+                        _ = fn(*static_args)
+                        cuda_sync()
+                        g = graph_cls()
+                        static_out: Any = None
+                        with graph_ctx(g):
+                            for _ in range(graph_reps):
+                                static_out = fn(*static_args)
+                        cuda_sync()
+                        graph_cache[sig] = (g, static_args, static_out, fn)
+                    except Exception:
+                        graph_cache[sig] = None
+                cached = graph_cache.get(sig)
+                if cached is not None:
+                    g, static_args, static_out, _retained_fn = cached
+                    for dst, src in zip(static_args, args, strict=True):
+                        if callable(getattr(dst, "copy_", None)) and src is not dst:
+                            dst.copy_(src)
+                    cuda_sync()
+                    rec_start()
+                    g.replay()
+                    rec_end()
+                    sync_end()
+                    return float(elapsed_fn(end_ev)) / float(graph_reps), static_out
             cuda_sync()
             rec_start()
             out = fn(*args)
