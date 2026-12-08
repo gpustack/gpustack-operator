@@ -27,6 +27,7 @@ from gpustack_engine_sentinel.device_launcher import (
     LaunchTable,
     LaunchTableError,
     get_max_kernel_workspace_bytes,
+    is_strictly_contiguous,
     preallocate_device_workspace,
 )
 from gpustack_engine_sentinel.probe import (
@@ -162,6 +163,125 @@ def _dlpack_to_torch_dtype(torch_mod: Any, dlpack_dtype: str) -> Any:
     }
     attr = mapping.get(dlpack_dtype)
     return getattr(torch_mod, attr, None) if attr and torch_mod is not None else None
+
+
+def _tensors_bitwise_equal(a: Any, b: Any, torch_mod: Any | None) -> bool:
+    """Return True iff two tensors have identical shape and bitwise-identical values."""
+    a_shape = _tensor_shape_tuple(a)
+    b_shape = _tensor_shape_tuple(b)
+    if a_shape is not None and b_shape is not None and a_shape != b_shape:
+        return False
+    tmod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    equal_fn = getattr(tmod, "equal", None) if tmod is not None else None
+    if callable(equal_fn):
+        uint8_dt = getattr(tmod, "uint8", None)
+        if uint8_dt is not None and callable(getattr(a, "view", None)):
+            try:
+                return bool(equal_fn(a.view(uint8_dt), b.view(uint8_dt)))
+            except Exception:
+                pass
+        try:
+            return bool(equal_fn(a, b))
+        except Exception:
+            pass
+    a_data = getattr(a, "data", a)
+    b_data = getattr(b, "data", b)
+    try:
+        return bool(a_data == b_data)
+    except Exception:
+        return False
+
+
+def _can_alias_fused_add_residual(
+    x: Any,
+    residual: Any,
+    out_binding: Any,
+    torch_mod: Any | None,
+) -> bool:
+    """Return True iff ``residual`` can safely serve as in-place ``outputs[1]`` for fused_add_rmsnorm."""
+    if x is None or residual is None or x is residual:
+        return False
+    x_shape = _tensor_shape_tuple(x)
+    r_shape = _tensor_shape_tuple(residual)
+    if not x_shape or r_shape != x_shape or any(d <= 0 for d in r_shape):
+        return False
+    if getattr(residual, "device", None) != getattr(x, "device", None):
+        return False
+
+    tmod = torch_mod if torch_mod is not None else sys.modules.get("torch")
+    expected_dt = _dlpack_to_torch_dtype(tmod, out_binding.dtype)
+    r_dtype = getattr(residual, "dtype", None)
+    if expected_dt is not None:
+        if r_dtype != expected_dt:
+            return False
+    elif isinstance(r_dtype, str):
+        norm_r = r_dtype.removeprefix("torch.").lower()
+        if norm_r != str(out_binding.dtype).lower():
+            return False
+    elif r_dtype != getattr(x, "dtype", None):
+        return False
+
+    r_stride_fn = getattr(residual, "stride", None)
+    r_strides: tuple[int, ...] | None = None
+    if callable(r_stride_fn):
+        try:
+            r_strides = tuple(int(s) for s in r_stride_fn())
+        except Exception:
+            return False
+        if not is_strictly_contiguous(r_shape, r_strides):
+            return False
+    else:
+        is_contig_fn = getattr(residual, "is_contiguous", None)
+        if callable(is_contig_fn) and not bool(is_contig_fn()):
+            return False
+
+    r_ptr_fn = getattr(residual, "data_ptr", None)
+    if callable(r_ptr_fn):
+        try:
+            r_ptr = int(r_ptr_fn())
+        except Exception:
+            return False
+        min_align = max(1, int(getattr(out_binding, "min_align_bytes", 1)))
+        if r_ptr % min_align != 0:
+            return False
+        x_ptr_fn = getattr(x, "data_ptr", None)
+        if callable(x_ptr_fn):
+            try:
+                x_ptr = int(x_ptr_fn())
+            except Exception:
+                return False
+            if x_ptr == r_ptr:
+                return False
+            x_es_fn = getattr(x, "element_size", None)
+            r_es_fn = getattr(residual, "element_size", None)
+            x_stride_fn = getattr(x, "stride", None)
+            if (
+                callable(x_es_fn)
+                and callable(r_es_fn)
+                and callable(x_stride_fn)
+                and r_strides is not None
+            ):
+                try:
+                    x_strides = tuple(int(s) for s in x_stride_fn())
+                    x_span = (
+                        sum(
+                            (d - 1) * max(s, 0)
+                            for d, s in zip(x_shape, x_strides, strict=True)
+                        )
+                        + 1
+                    ) * int(x_es_fn())
+                    r_span = (
+                        sum(
+                            (d - 1) * max(s, 0)
+                            for d, s in zip(r_shape, r_strides, strict=True)
+                        )
+                        + 1
+                    ) * int(r_es_fn())
+                except Exception:
+                    return False
+                if x_ptr < r_ptr + r_span and r_ptr < x_ptr + x_span:
+                    return False
+    return True
 
 
 def _allocate_device_aot_output(
@@ -563,9 +683,110 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         has_simple_outputs = all(
             ob.alias_of is None and ob.role != "optional_tensor" for ob in abi.outputs
         )
+        can_alias_fused_residual = (
+            op_family == "fused_add_rmsnorm"
+            and len(abi.outputs) == 2
+            and abi.outputs[1].alias_of is None
+            and abi.outputs[1].role != "optional_tensor"
+            and n_inputs >= 2
+        )
+        # Per-(bucket_idx, dev_id) bitwise-verified alias cache: absent=unchecked, True=safe, False=unsafe.
+        alias_residual_state: dict[tuple[int, int], bool] = {}
+        launch_table = self.launch_table
+        bucket_axis_name = launch_table.buckets[0].axis
+
+        def _resolve_alias_bucket_index(
+            in_tensors: list[Any],
+            scalar_vals: dict[str, int | float],
+        ) -> int | None:
+            if bucket_axis_name in scalar_vals:
+                eff_axis = int(scalar_vals[bucket_axis_name])
+            else:
+                first_shape = _tensor_shape_tuple(in_tensors[0])
+                if not first_shape:
+                    return None
+                eff_axis = int(first_shape[0])
+            return launch_table.select_bucket_index(eff_axis)
+
+        def _verify_residual_alias_once(
+            in_tensors: list[Any],
+            scalar_vals: dict[str, int | float],
+            primary: Any,
+            dev_id: int,
+            state_key: tuple[int, int],
+        ) -> bool:
+            clone_x = getattr(in_tensors[0], "clone", None)
+            clone_r = getattr(in_tensors[1], "clone", None)
+            if not (callable(clone_x) and callable(clone_r)):
+                alias_residual_state[state_key] = False
+                return False
+            try:
+                probe_x = clone_x()
+                probe_res_sep = clone_r()
+                probe_res_alias = clone_r()
+                sep_out0 = _allocate_device_aot_output(
+                    op_family,
+                    primary,
+                    abi.outputs[0].dtype,
+                    scalars=scalar_vals,
+                    torch_mod=torch_module,
+                    output_name=abi.outputs[0].name,
+                    in_tensors=in_tensors,
+                )
+                sep_out1 = _allocate_device_aot_output(
+                    op_family,
+                    primary,
+                    abi.outputs[1].dtype,
+                    scalars=scalar_vals,
+                    torch_mod=torch_module,
+                    output_name=abi.outputs[1].name,
+                    in_tensors=in_tensors,
+                )
+                alias_out0 = _allocate_device_aot_output(
+                    op_family,
+                    primary,
+                    abi.outputs[0].dtype,
+                    scalars=scalar_vals,
+                    torch_mod=torch_module,
+                    output_name=abi.outputs[0].name,
+                    in_tensors=in_tensors,
+                )
+                rest = in_tensors[2:]
+                r_sep = launcher.launch_tensors(
+                    [probe_x, probe_res_sep, *rest],
+                    [sep_out0, sep_out1],
+                    scalar_vals,
+                    device_id=dev_id,
+                    in_graph_capture=False,
+                    fresh_outputs=True,
+                )
+                r_alias = launcher.launch_tensors(
+                    [probe_x, probe_res_alias, *rest],
+                    [alias_out0, probe_res_alias],
+                    scalar_vals,
+                    device_id=dev_id,
+                    in_graph_capture=False,
+                    fresh_outputs=False,
+                    verified_aliases={1: 1},
+                )
+                if r_sep.noop or r_alias.noop:
+                    alias_residual_state[state_key] = False
+                    return False
+                safe = (
+                    r_sep.ok
+                    and r_alias.ok
+                    and _tensors_bitwise_equal(sep_out0, alias_out0, torch_module)
+                    and _tensors_bitwise_equal(sep_out1, probe_res_alias, torch_module)
+                )
+            except Exception:
+                safe = False
+            alias_residual_state[state_key] = safe
+            return safe
 
         def _device_aot_dispatch(*args: Any, **kwargs: Any) -> Any:
             fresh_outs = False
+            verified_aliases: dict[int, int] | None = None
+            capturing, _ = _is_stream_capturing(torch_module)
             if (
                 not kwargs
                 and n_inputs <= len(args) <= n_inputs + n_scalars
@@ -581,19 +802,59 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     )
                     scalar_vals[sname] = float(raw_v) if is_float else int(raw_v)
                 primary = next((t for t in in_tensors if t is not None), None)
-                out_tensors = [
-                    _allocate_device_aot_output(
+                dev_id = 0
+                if primary is not None:
+                    dev_obj = getattr(primary, "device", None)
+                    dev_idx = getattr(dev_obj, "index", None)
+                    if isinstance(dev_idx, int) and dev_idx >= 0:
+                        dev_id = dev_idx
+
+                use_residual_alias = False
+                if can_alias_fused_residual and _can_alias_fused_add_residual(
+                    in_tensors[0], in_tensors[1], abi.outputs[1], torch_module
+                ):
+                    bucket_idx = _resolve_alias_bucket_index(in_tensors, scalar_vals)
+                    if bucket_idx is not None:
+                        state_key = (bucket_idx, dev_id)
+                        cached_alias = alias_residual_state.get(state_key)
+                        if cached_alias is True:
+                            use_residual_alias = True
+                        elif (
+                            cached_alias is None
+                            and not capturing
+                            and not _is_torch_compiling()
+                        ):
+                            use_residual_alias = _verify_residual_alias_once(
+                                in_tensors, scalar_vals, primary, dev_id, state_key
+                            )
+
+                if use_residual_alias:
+                    out0 = _allocate_device_aot_output(
                         op_family,
                         primary,
-                        ob.dtype,
+                        abi.outputs[0].dtype,
                         scalars=scalar_vals,
                         torch_mod=torch_module,
-                        output_name=ob.name,
+                        output_name=abi.outputs[0].name,
                         in_tensors=in_tensors,
                     )
-                    for ob in abi.outputs
-                ]
-                fresh_outs = True
+                    out_tensors = [out0, in_tensors[1]]
+                    verified_aliases = {1: 1}
+                    fresh_outs = True
+                else:
+                    out_tensors = [
+                        _allocate_device_aot_output(
+                            op_family,
+                            primary,
+                            ob.dtype,
+                            scalars=scalar_vals,
+                            torch_mod=torch_module,
+                            output_name=ob.name,
+                            in_tensors=in_tensors,
+                        )
+                        for ob in abi.outputs
+                    ]
+                    fresh_outs = True
             else:
                 bound = adapter_sig.bind(*args, **kwargs)
                 bound.apply_defaults()
@@ -604,6 +865,12 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     scalar_vals[sname] = float(raw_v) if is_float else int(raw_v)
 
                 primary = next((t for t in in_tensors if t is not None), None)
+                dev_id = 0
+                if primary is not None:
+                    dev_obj = getattr(primary, "device", None)
+                    dev_idx = getattr(dev_obj, "index", None)
+                    if isinstance(dev_idx, int) and dev_idx >= 0:
+                        dev_id = dev_idx
                 out_tensors = []
                 for ob in abi.outputs:
                     if ob.alias_of is not None:
@@ -628,14 +895,6 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                             )
                         )
 
-            dev_id = 0
-            if primary is not None:
-                dev_obj = getattr(primary, "device", None)
-                dev_idx = getattr(dev_obj, "index", None)
-                if isinstance(dev_idx, int) and dev_idx >= 0:
-                    dev_id = dev_idx
-
-            capturing, _ = _is_stream_capturing(torch_module)
             res = launcher.launch_tensors(
                 in_tensors,
                 out_tensors,
@@ -643,6 +902,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                 device_id=dev_id,
                 in_graph_capture=capturing,
                 fresh_outputs=fresh_outs,
+                verified_aliases=verified_aliases,
             )
             if not res.ok:
                 if res.reason == "shape_mismatches":
@@ -659,6 +919,9 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
 
         _device_aot_dispatch.__signature__ = adapter_sig  # type: ignore[attr-defined]
         _device_aot_dispatch._gpustack_device_launcher = launcher  # type: ignore[attr-defined]
+        _device_aot_dispatch._gpustack_device_aot_op_family = op_family  # type: ignore[attr-defined]
+        _device_aot_dispatch.__forgevo_is_device_aot__ = True  # type: ignore[attr-defined]
+        _device_aot_dispatch._gpustack_alias_residual_state = alias_residual_state  # type: ignore[attr-defined]
         return _device_aot_dispatch
 
 
@@ -2127,6 +2390,49 @@ def _get_rope_cos_sin_full_tables(
     return cos_full_table, sin_full_table
 
 
+def _to_rope_3d_view(tensor: Any, head_size: int) -> tuple[Any, bool] | None:
+    """Return a zero-copy 3D ``(num_tokens, num_heads, head_size)`` view and ``was_2d`` flag."""
+    ndim = getattr(tensor, "ndim", 0)
+    if ndim == 3:
+        if tensor.shape[-1] != head_size:
+            return None
+        return tensor, False
+    if ndim == 2:
+        last_dim = tensor.shape[-1]
+        if last_dim < head_size or last_dim % head_size != 0:
+            return None
+        try:
+            unflatten_fn = getattr(tensor, "unflatten", None)
+            if callable(unflatten_fn):
+                return unflatten_fn(-1, (-1, head_size)), True
+            return tensor.view(tensor.shape[0], -1, head_size), True
+        except Exception:
+            return None
+    return None
+
+
+def _prepare_rope_3d_views(
+    positions: Any,
+    query: Any,
+    key: Any,
+    head_size: int,
+) -> tuple[Any, Any, bool, bool] | None:
+    """Normalize 2D or 3D RoPE query/key tensors into zero-copy 3D views ``(T, H, D)``."""
+    if getattr(positions, "ndim", 0) != 1:
+        return None
+    q_res = _to_rope_3d_view(query, head_size)
+    if q_res is None:
+        return None
+    k_res = _to_rope_3d_view(key, head_size)
+    if k_res is None:
+        return None
+    q_3d, q_was_2d = q_res
+    k_3d, k_was_2d = k_res
+    if q_3d.shape[0] != k_3d.shape[0] or q_3d.shape[0] != positions.shape[0]:
+        return None
+    return q_3d, k_3d, q_was_2d, k_was_2d
+
+
 def _adapt_and_call_override(
     fn: Callable[..., Any],
     sig: inspect.Signature,
@@ -2234,15 +2540,26 @@ def _adapt_and_call_override(
 
     if op_family == "rope_kv_append":
         param_names = set(sig.parameters.keys())
-        if (
+        is_device_aot_rope = (
+            getattr(fn, "_gpustack_device_aot_op_family", None) == "rope_kv_append"
+            or bool(getattr(fn, "__forgevo_is_device_aot__", False))
+            or hasattr(fn, "_gpustack_device_launcher")
+        )
+        should_adapt_engine_rope = (
             "cos" in param_names
             and "sin" in param_names
             and "positions" not in param_names
-        ):
+        ) or (
+            is_device_aot_rope
+            and instance is not None
+            and len(args) >= 3
+            and getattr(args[0], "ndim", 0) == 1
+        )
+        if should_adapt_engine_rope:
             # vLLM/SGLang RotaryEmbedding passes (positions, query, key[, offsets]).
-            # Only dispatch (q, k, cos, sin) overrides when instance exposes a matching
-            # full-dim NeoX cos_sin_cache for 3D (num_tokens, num_heads, head_dim) tensors;
-            # otherwise fall back cleanly to stock RoPE without tripping kernel_load_error.
+            # Accept both 3D (num_tokens, num_heads, head_dim) and 2D (num_tokens, num_heads * head_dim)
+            # tensors (including non-contiguous qkv.split views) when instance exposes a matching
+            # full-dim NeoX cos_sin_cache; otherwise fall back cleanly to stock RoPE.
             if instance is None or len(args) < 3:
                 return False, None
             positions, query, key = args[0], args[1], args[2]
@@ -2256,14 +2573,14 @@ def _adapt_and_call_override(
                 cos_sin_cache is None
                 or not is_neox
                 or not isinstance(head_size, int)
+                or head_size <= 0
                 or rotary_dim != head_size
-                or getattr(query, "ndim", 0) != 3
-                or getattr(key, "ndim", 0) != 3
-                or query.shape[-1] != head_size
-                or key.shape[-1] != head_size
-                or getattr(positions, "ndim", 0) != 1
             ):
                 return False, None
+            views = _prepare_rope_3d_views(positions, query, key, head_size)
+            if views is None:
+                return False, None
+            q_3d, k_3d, q_was_2d, k_was_2d = views
             try:
                 tables = _get_rope_cos_sin_full_tables(
                     instance, cos_sin_cache, head_size, query.dtype
@@ -2286,7 +2603,31 @@ def _adapt_and_call_override(
                     sin_full = s_half.repeat(1, 2)
             except Exception:
                 return False, None
-            return True, fn(query, key, cos_full, sin_full)
+            res = fn(q_3d, k_3d, cos_full, sin_full)
+            if (q_was_2d or k_was_2d) and isinstance(res, tuple) and len(res) >= 2:
+                q_out, k_out = res[0], res[1]
+                if q_was_2d:
+                    if q_out is q_3d:
+                        q_out = query
+                    else:
+                        reshape_q = getattr(q_out, "reshape", None)
+                        q_out = (
+                            reshape_q(query.shape)
+                            if callable(reshape_q)
+                            else q_out.view(query.shape)
+                        )
+                if k_was_2d:
+                    if k_out is k_3d:
+                        k_out = key
+                    else:
+                        reshape_k = getattr(k_out, "reshape", None)
+                        k_out = (
+                            reshape_k(key.shape)
+                            if callable(reshape_k)
+                            else k_out.view(key.shape)
+                        )
+                return True, (q_out, k_out, *res[2:])
+            return True, res
 
     try:
         sig.bind(*args, **kwargs)
@@ -3005,14 +3346,14 @@ def _build_core_compiled_dispatcher(
                 cos_sin_cache is None
                 or not is_neox
                 or not isinstance(head_size, int)
+                or head_size <= 0
                 or rotary_dim != head_size
-                or getattr(query, "ndim", 0) != 3
-                or getattr(key, "ndim", 0) != 3
-                or query.shape[-1] != head_size
-                or key.shape[-1] != head_size
-                or getattr(positions, "ndim", 0) != 1
             ):
                 return _COMPILED_FALLBACK
+            views = _prepare_rope_3d_views(positions, query, key, head_size)
+            if views is None:
+                return _COMPILED_FALLBACK
+            q_3d, k_3d, _, _ = views
             tables = _get_rope_cos_sin_full_tables(
                 instance, cos_sin_cache, head_size, query.dtype
             )
@@ -3022,9 +3363,13 @@ def _build_core_compiled_dispatcher(
             sin_full = tables[1][positions]
             for ov, custom_op in op_entries:
                 expected_hd = ov.const_axes.get("head_dim")
-                if expected_hd is None or head_size == expected_hd:
-                    custom_op(query, key, cos_full, sin_full)
-                    return query, key
+                if expected_hd is not None and head_size != expected_hd:
+                    continue
+                expected_nh = ov.const_axes.get("num_heads_local")
+                if expected_nh is not None and q_3d.shape[1] != expected_nh:
+                    continue
+                custom_op(q_3d, k_3d, cos_full, sin_full)
+                return query, key
             return _COMPILED_FALLBACK
 
         return _dispatch_rope
