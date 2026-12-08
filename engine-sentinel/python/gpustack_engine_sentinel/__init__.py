@@ -38,6 +38,9 @@ _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
         "vllm.model_executor.layers.rotary_embedding",
         "vllm.model_executor.layers.rotary_embedding.base",
         "vllm.model_executor.layers.activation",
+        "vllm.model_executor.layers.mamba.mamba_mixer2",
+        "vllm.model_executor.layers.mamba.gdn",
+        "vllm.model_executor.layers.linear_attention",
         "vllm.model_executor.layers.fused_moe",
         "vllm.model_executor.layers.fused_moe.fused_moe",
         "vllm.model_executor.layers.fused_moe.layer",
@@ -49,6 +52,10 @@ _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
         "sglang.srt.layers.layernorm",
         "sglang.srt.layers.rotary_embedding",
         "sglang.srt.layers.rotary_embedding.base",
+        "sglang.srt.layers.activation",
+        "sglang.srt.layers.attention.mamba.mamba2",
+        "sglang.srt.layers.attention.fla.gated_delta_net",
+        "sglang.srt.layers.linear_attention",
         "sglang.srt.layers.moe.fused_moe_triton",
         "sglang.srt.layers.moe.fused_moe_triton.fused_moe",
         "sglang.srt.layers.moe.ep_moe.layer",
@@ -101,6 +108,16 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
         )
 
         patch_vllm_activation_module(module)
+    elif fullname in (
+        "vllm.model_executor.layers.mamba.mamba_mixer2",
+        "vllm.model_executor.layers.mamba.gdn",
+        "vllm.model_executor.layers.linear_attention",
+    ):
+        from gpustack_engine_sentinel.kernel_loader import (
+            patch_vllm_linear_attention_module,
+        )
+
+        patch_vllm_linear_attention_module(module, target_name=fullname)
     elif fullname == "vllm.v1.worker.gpu_model_runner":
         from gpustack_engine_sentinel.kernel_loader import (
             patch_vllm_gpu_model_runner_module,
@@ -146,6 +163,22 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
         )
 
         patch_sglang_rotary_embedding_module(module)
+    elif fullname == "sglang.srt.layers.activation":
+        from gpustack_engine_sentinel.kernel_loader import (
+            patch_sglang_activation_module,
+        )
+
+        patch_sglang_activation_module(module)
+    elif fullname in (
+        "sglang.srt.layers.attention.mamba.mamba2",
+        "sglang.srt.layers.attention.fla.gated_delta_net",
+        "sglang.srt.layers.linear_attention",
+    ):
+        from gpustack_engine_sentinel.kernel_loader import (
+            patch_sglang_linear_attention_module,
+        )
+
+        patch_sglang_linear_attention_module(module, target_name=fullname)
     elif fullname in (
         "vllm.model_executor.layers.fused_moe",
         "vllm.model_executor.layers.fused_moe.fused_moe",

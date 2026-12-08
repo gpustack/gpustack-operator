@@ -218,7 +218,7 @@ class FamilyVerificationSpec:
       Acceptance: `fused_add_rmsnorm` (`tuple2`) and `linear_attention_recurrent` (`tuple2`) specs are registered in `m1_ops.py`; `compare_family_outputs` uses vectorized `torch` ops for `torch.Tensor` inputs while retaining `_FakeTensor` fallback; deterministic 10-profile adversarial stress input generator bounds amplitudes safely for `float16` and FP8 dtypes without relaxing explicit tighter caller tolerances.
       Verify: `PYTHONPATH=engine-sentinel/python engine-sentinel/python/.venv/bin/pytest engine-sentinel/python/tests/test_forge_verifier_m1.py && ruff check engine-sentinel/python/gpustack_engine_sentinel/verifier_families/m1_ops.py`
 
-- [ ] **T4 · Unified Multi-Family Wrapping, `fused_add_rmsnorm`, SGLang `activation_quant`, Linear-Attention Hooks, & Fast-Path Dispatch (`__init__.py`, `kernel_loader.py`)**
+- [x] **T4 · Unified Multi-Family Wrapping, `fused_add_rmsnorm`, SGLang `activation_quant`, Linear-Attention Hooks, & Fast-Path Dispatch (`__init__.py`, `kernel_loader.py`)**
       Blocked by: T2, T3
       Owns: `engine-sentinel/python/gpustack_engine_sentinel/__init__.py`, `engine-sentinel/python/gpustack_engine_sentinel/kernel_loader.py`, `engine-sentinel/python/tests/test_engine_probes_and_kernel_loader.py`, `engine-sentinel/python/tests/test_dispatch_stats.py`
       Gate: review
