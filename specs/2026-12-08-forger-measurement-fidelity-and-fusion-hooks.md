@@ -1,6 +1,6 @@
 # Spec: Forger Measurement Fidelity, Engine-Native Baselines, and Serving Fusion Hooks
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -232,7 +232,7 @@ class FamilyVerificationSpec:
       Acceptance: Parent dictates mandatory timing `mode` (`cold_l2_graph`, `graph`, `eager`) and `graph_reps` (`1` for `cold_l2_graph`, `eager`, and mutable ops); child fails closed on capture failure; overhead calibration reconciles L2-flush + restore against `parent_wall_ms`; single-call (`graph_reps=1`) correctness capture avoids 100x mutable drift; empty-graph guard (`"graph is empty"` + `< 5%` floor) rejects degenerate graphs; output poisoning skips aliased inputs via storage-overlap check; rotating-pointer check (`>= 4` buffers), 3x reference determinism, vectorized 10-profile stress matrix, per-workload IPC `.bin` cleanup, and chained N-step (`N >= 4`) state verification pass; isolated short-lived subprocess resolves and benchmarks engine-native baselines, emitting additive `TracePerformance` fields and gating on `min(speedup_factor, engine_baseline_speedup_factor) >= minSpeedupRatio` with graceful fallback to `engine_baseline_source: "unavailable"` on crash/mismatch.
       Verify: `PYTHONPATH=engine-sentinel/python engine-sentinel/python/.venv/bin/pytest engine-sentinel/python/tests/test_forge_verifier.py engine-sentinel/python/tests/test_forger_hardening.py && ruff check engine-sentinel/python/gpustack_engine_sentinel/forge_verifier.py`
 
-- [ ] **T6 · Full Cross-Package Regression, Format/Lint, & Repo Hygiene Verification**
+- [x] **T6 · Full Cross-Package Regression, Format/Lint, & Repo Hygiene Verification**
       Blocked by: T1, T2, T3, T4, T5
       Owns: `specs/2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md` (status updates only)
       Acceptance: All Go tests (`modelkernelkey`, `modelforger`, `modelstore`, `ingest`, `worker`, `runtimecontrol`), `go vet`, Ruff check/format, and entire `engine-sentinel` pytest suite pass with zero regressions and zero forbidden strings/paths in `git diff`.
@@ -271,13 +271,13 @@ class FamilyVerificationSpec:
 ## Alternatives
 
 1. **Allow child subprocess to report `graph_reps` dynamically**:
-   - *Rejected after adversarial review (C1)*: Opens a 100x+ timing-spoofing vector for untrusted `python_source` candidates and conflicts with cold-L2 flushing and in-place restore. Parent-dictated mandatory modes eliminate the spoof vector cleanly.
+   - *Rejected after adversarial review*: Opens a 100x+ timing-spoofing vector for untrusted `python_source` candidates and conflicts with cold-L2 flushing and in-place restore. Parent-dictated mandatory modes eliminate the spoof vector cleanly.
 2. **Collapse GDN, KDA, and Mamba2 into a single un-discriminated `linear_attention_recurrent` family**:
-   - *Rejected after adversarial review (C2)*: Incompatible tensor ABIs and math break trusted reference resolution and cause `LocalKernelKey` collisions. Requiring an allowlisted hashed `variant` enum constant (`"gdn" | "kda" | "mamba2"`) preserves a single canonical `OpFamily` while guaranteeing collision-free keys and exact per-variant references.
+   - *Rejected after adversarial review*: Incompatible tensor ABIs and math break trusted reference resolution and cause `LocalKernelKey` collisions. Requiring an allowlisted hashed `variant` enum constant (`"gdn" | "kda" | "mamba2"`) preserves a single canonical `OpFamily` while guaranteeing collision-free keys and exact per-variant references.
 3. **Overload `rmsnorm` with optional `residual` instead of adding `fused_add_rmsnorm`**:
    - *Rejected*: Mixes 1-tensor and 2-tensor return ABIs and causes key collisions between standalone norms and residual-fused layer norms.
 4. **Run engine-native baseline directly inside the trusted parent process**:
-   - *Rejected after adversarial review (H3)*: Exposes the verifier parent to C++ SIGSEGV/OOM and leaves Inductor/CUDA allocator caches warm before candidate timing. Isolating native baseline probing into a short-lived subprocess protects parent stability and timing cleanliness.
+   - *Rejected after adversarial review*: Exposes the verifier parent to C++ SIGSEGV/OOM and leaves Inductor/CUDA allocator caches warm before candidate timing. Isolating native baseline probing into a short-lived subprocess protects parent stability and timing cleanliness.
 
 ## Open Questions
 
