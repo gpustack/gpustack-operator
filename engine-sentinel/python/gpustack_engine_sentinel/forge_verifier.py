@@ -4230,43 +4230,76 @@ def _resolve_engine_native_candidates(
 
     def _add_vllm() -> None:
         vllm_ops = _try_import("vllm._custom_ops")
-        if vllm_ops is None:
-            return
-        if op_family == "rmsnorm" and callable(getattr(vllm_ops, "rms_norm", None)):
+        if (
+            vllm_ops is not None
+            and op_family == "rmsnorm"
+            and callable(getattr(vllm_ops, "rms_norm", None))
+        ):
             raw = vllm_ops.rms_norm
+            out_cache: dict[tuple[Any, ...], Any] = {}
 
             def _vllm_rmsnorm(x: Any, weight: Any, eps: float = 1e-6) -> Any:
-                out = torch_mod.empty_like(x)
+                key = (
+                    tuple(x.shape),
+                    getattr(x, "dtype", None),
+                    getattr(x, "device", None),
+                )
+                out = out_cache.get(key)
+                if out is None:
+                    out = torch_mod.empty_like(x)
+                    out_cache[key] = out
                 raw(out, x, weight, float(eps))
                 return out
 
             candidates.append(("vllm._custom_ops", _vllm_rmsnorm))
-        elif op_family == "fused_add_rmsnorm" and callable(
-            getattr(vllm_ops, "fused_add_rms_norm", None)
+        elif (
+            vllm_ops is not None
+            and op_family == "fused_add_rmsnorm"
+            and callable(getattr(vllm_ops, "fused_add_rms_norm", None))
         ):
             raw = vllm_ops.fused_add_rms_norm
 
             def _vllm_fused_add_rmsnorm(
                 x: Any, residual: Any, weight: Any, eps: float = 1e-6
             ) -> tuple[Any, Any]:
-                x_buf = x.clone()
-                res_buf = residual.clone()
-                raw(x_buf, res_buf, weight, float(eps))
-                return (x_buf, res_buf)
+                # Caller clones inputs for parity and restores static_args outside CUDA graphs.
+                raw(x, residual, weight, float(eps))
+                return (x, residual)
 
             candidates.append(("vllm._custom_ops", _vllm_fused_add_rmsnorm))
-        elif op_family == "activation_quant" and callable(
-            getattr(vllm_ops, "silu_and_mul", None)
-        ):
-            raw = vllm_ops.silu_and_mul
+        elif op_family == "activation_quant":
+            silu_src = "vllm._custom_ops"
+            silu_fn = (
+                getattr(vllm_ops, "silu_and_mul", None)
+                if vllm_ops is not None
+                else None
+            )
+            if not callable(silu_fn):
+                silu_src = "torch.ops._C"
+                silu_fn = getattr(
+                    getattr(getattr(torch_mod, "ops", None), "_C", None),
+                    "silu_and_mul",
+                    None,
+                )
+            if callable(silu_fn):
+                raw = silu_fn
+                act_cache: dict[tuple[Any, ...], Any] = {}
 
-            def _vllm_silu_and_mul(x: Any) -> Any:
-                out_shape = (*x.shape[:-1], x.shape[-1] // 2)
-                out = torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
-                raw(out, x)
-                return out
+                def _vllm_silu_and_mul(x: Any) -> Any:
+                    key = (
+                        tuple(x.shape),
+                        getattr(x, "dtype", None),
+                        getattr(x, "device", None),
+                    )
+                    out = act_cache.get(key)
+                    if out is None:
+                        out_shape = (*x.shape[:-1], x.shape[-1] // 2)
+                        out = torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
+                        act_cache[key] = out
+                    raw(out, x)
+                    return out
 
-            candidates.append(("vllm._custom_ops", _vllm_silu_and_mul))
+                candidates.append((silu_src, _vllm_silu_and_mul))
 
     def _add_sgl_kernel() -> None:
         sgl_mod = _try_import("sgl_kernel")
@@ -4287,22 +4320,30 @@ def _resolve_engine_native_candidates(
             def _sgl_fused_add_rmsnorm(
                 x: Any, residual: Any, weight: Any, eps: float = 1e-6
             ) -> tuple[Any, Any]:
-                x_buf = x.clone()
-                res_buf = residual.clone()
-                ret = raw(x_buf, res_buf, weight, float(eps))
+                # Caller clones inputs for parity and restores static_args outside CUDA graphs.
+                ret = raw(x, residual, weight, float(eps))
                 if isinstance(ret, tuple) and len(ret) == 2:
                     return ret
-                return (x_buf, res_buf)
+                return (x, residual)
 
             candidates.append(("sgl_kernel", _sgl_fused_add_rmsnorm))
         elif op_family == "activation_quant" and callable(
             getattr(sgl_mod, "silu_and_mul", None)
         ):
             raw = sgl_mod.silu_and_mul
+            sgl_act_cache: dict[tuple[Any, ...], Any] = {}
 
             def _sgl_silu_and_mul(x: Any) -> Any:
-                out_shape = (*x.shape[:-1], x.shape[-1] // 2)
-                out = torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
+                key = (
+                    tuple(x.shape),
+                    getattr(x, "dtype", None),
+                    getattr(x, "device", None),
+                )
+                out = sgl_act_cache.get(key)
+                if out is None:
+                    out_shape = (*x.shape[:-1], x.shape[-1] // 2)
+                    out = torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
+                    sgl_act_cache[key] = out
                 ret = raw(x, out)
                 return out if ret is None else ret
 
@@ -4327,10 +4368,8 @@ def _resolve_engine_native_candidates(
                 def _fi_fused_add(
                     x: Any, residual: Any, weight: Any, eps: float = 1e-6
                 ) -> tuple[Any, Any]:
-                    x_buf = x.clone()
-                    res_buf = residual.clone()
-                    raw(x_buf, res_buf, weight, float(eps))
-                    return (x_buf, res_buf)
+                    raw(x, residual, weight, float(eps))
+                    return (x, residual)
 
                 candidates.append(("flashinfer", _fi_fused_add))
         fi_act = _try_import("flashinfer.activation")

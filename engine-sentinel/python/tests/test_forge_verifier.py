@@ -3644,3 +3644,155 @@ def test_fused_add_rmsnorm_and_chained_linear_attention_end_to_end(
     )
     res_gdn_bad = _run_gdn_case("gdn_fail_truncated_state", bad_gdn_code)
     assert res_gdn_bad.overall_status == "FAILED"
+
+
+def test_engine_native_baseline_zero_clone_cached_outputs_and_torch_ops_c_silu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug #9: native fused_add_rmsnorm omits .clone(), out buffers are cached, and torch.ops._C.silu_and_mul is discovered."""
+    import types
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        _resolve_engine_native_candidates,
+    )
+
+    class _NoCloneTensor:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            dtype: str = "bfloat16",
+            device: str = "cuda:0",
+        ) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = device
+            self.clone_calls = 0
+
+        def clone(self) -> _NoCloneTensor:
+            self.clone_calls += 1
+            raise AssertionError(
+                "native baseline callable must NOT call .clone() inside timed region"
+            )
+
+    empty_like_calls: list[tuple[int, ...]] = []
+    empty_calls: list[tuple[int, ...]] = []
+
+    def _empty_like(t: _NoCloneTensor) -> _NoCloneTensor:
+        empty_like_calls.append(t.shape)
+        return _NoCloneTensor(t.shape, dtype=t.dtype, device=t.device)
+
+    def _empty(
+        shape: tuple[int, ...], device: str = "cuda:0", dtype: str = "bfloat16"
+    ) -> _NoCloneTensor:
+        empty_calls.append(shape)
+        return _NoCloneTensor(shape, dtype=dtype, device=device)
+
+    vllm_calls: list[str] = []
+    sgl_calls: list[str] = []
+    fi_calls: list[str] = []
+
+    vllm_custom_ops = types.ModuleType("vllm._custom_ops")
+    vllm_custom_ops.rms_norm = lambda out, x, w, eps: vllm_calls.append(f"rms:{eps}")  # type: ignore[attr-defined]
+    vllm_custom_ops.fused_add_rms_norm = lambda x, r, w, eps: vllm_calls.append(
+        f"fused:{eps}"
+    )  # type: ignore[attr-defined]
+
+    vllm_pkg = types.ModuleType("vllm")
+    vllm_pkg._custom_ops = vllm_custom_ops  # type: ignore[attr-defined]
+
+    sgl_mod = types.ModuleType("sgl_kernel")
+    sgl_mod.fused_add_rmsnorm = lambda x, r, w, eps: sgl_calls.append(f"fused:{eps}")  # type: ignore[attr-defined]
+    sgl_mod.silu_and_mul = lambda x, out: sgl_calls.append("silu")  # type: ignore[attr-defined]
+
+    fi_norm = types.ModuleType("flashinfer.norm")
+    fi_norm.fused_add_rmsnorm = lambda x, r, w, eps: fi_calls.append(f"fused:{eps}")  # type: ignore[attr-defined]
+    fi_pkg = types.ModuleType("flashinfer")
+    fi_pkg.norm = fi_norm  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
+    monkeypatch.setitem(sys.modules, "vllm._custom_ops", vllm_custom_ops)
+    monkeypatch.setitem(sys.modules, "sgl_kernel", sgl_mod)
+    monkeypatch.setitem(sys.modules, "flashinfer", fi_pkg)
+    monkeypatch.setitem(sys.modules, "flashinfer.norm", fi_norm)
+
+    silu_c_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _c_silu_and_mul(out: _NoCloneTensor, x: _NoCloneTensor) -> None:
+        silu_c_calls.append((out.shape, x.shape))
+
+    fake_torch = SimpleNamespace(
+        empty_like=_empty_like,
+        empty=_empty,
+        ops=SimpleNamespace(_C=SimpleNamespace(silu_and_mul=_c_silu_and_mul)),
+        cuda=SimpleNamespace(is_available=lambda: False),
+        compile=None,
+    )
+
+    x = _NoCloneTensor((8, 128))
+    res = _NoCloneTensor((8, 128))
+    w = _NoCloneTensor((128,))
+
+    # 1. vLLM fused_add_rmsnorm, SGLang fused_add_rmsnorm, FlashInfer fused_add_rmsnorm: ZERO .clone() calls.
+    vllm_fused = dict(
+        _resolve_engine_native_candidates(
+            "vLLM", "fused_add_rmsnorm", lambda *a: a, fake_torch
+        )
+    )
+    assert "vllm._custom_ops" in vllm_fused
+    assert "flashinfer" in vllm_fused
+    out_vx, out_vr = vllm_fused["vllm._custom_ops"](x, res, w, 1e-6)
+    assert out_vx is x and out_vr is res
+    out_fx, out_fr = vllm_fused["flashinfer"](x, res, w, 1e-6)
+    assert out_fx is x and out_fr is res
+
+    sgl_fused = dict(
+        _resolve_engine_native_candidates(
+            "SGLang", "fused_add_rmsnorm", lambda *a: a, fake_torch
+        )
+    )
+    assert "sgl_kernel" in sgl_fused
+    out_sx, out_sr = sgl_fused["sgl_kernel"](x, res, w, 1e-6)
+    assert out_sx is x and out_sr is res
+    assert x.clone_calls == 0 and res.clone_calls == 0
+    assert vllm_calls == ["fused:1e-06"]
+    assert sgl_calls == ["fused:1e-06"]
+    assert fi_calls == ["fused:1e-06"]
+
+    # 2. vLLM rmsnorm caches pre-allocated output tensor per (shape, dtype, device).
+    vllm_rms = dict(
+        _resolve_engine_native_candidates("vLLM", "rmsnorm", lambda *a: a, fake_torch)
+    )
+    out_r1 = vllm_rms["vllm._custom_ops"](x, w, 1e-6)
+    out_r2 = vllm_rms["vllm._custom_ops"](x, w, 1e-6)
+    assert out_r1 is out_r2
+    assert len(empty_like_calls) == 1
+
+    # 3. vLLM activation_quant discovers torch.ops._C.silu_and_mul when vllm._custom_ops lacks it,
+    #    attributes provenance to "torch.ops._C", and caches its pre-allocated output tensor.
+    vllm_act = dict(
+        _resolve_engine_native_candidates(
+            "vLLM", "activation_quant", lambda *a: a, fake_torch
+        )
+    )
+    assert "torch.ops._C" in vllm_act
+    assert "vllm._custom_ops" not in vllm_act
+    out_a1 = vllm_act["torch.ops._C"](x)
+    out_a2 = vllm_act["torch.ops._C"](x)
+    assert out_a1 is out_a2
+    assert out_a1.shape == (8, 64)
+    assert silu_c_calls == [((8, 64), (8, 128)), ((8, 64), (8, 128))]
+    assert len(empty_calls) == 1
+
+    # 4. SGLang activation_quant also caches its pre-allocated output tensor across repeated calls.
+    sgl_act = dict(
+        _resolve_engine_native_candidates(
+            "SGLang", "activation_quant", lambda *a: a, fake_torch
+        )
+    )
+    assert "sgl_kernel" in sgl_act
+    out_sa1 = sgl_act["sgl_kernel"](x)
+    out_sa2 = sgl_act["sgl_kernel"](x)
+    assert out_sa1 is out_sa2
+    assert out_sa1.shape == (8, 64)
+    assert len(empty_calls) == 2
