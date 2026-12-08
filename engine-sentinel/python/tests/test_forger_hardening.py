@@ -20,7 +20,17 @@ from gpustack_engine_sentinel.device_launcher import (
     SpecializationPredicate,
     TensorBinding,
 )
-from gpustack_engine_sentinel.forge_verifier import _make_call_timer
+from gpustack_engine_sentinel.forge_verifier import (
+    TIMING_MODE_COLD_L2_GRAPH,
+    TIMING_MODE_EAGER,
+    TIMING_MODE_GRAPH,
+    _make_call_timer,
+    _poison_non_aliased_outputs,
+    _select_parent_timing_policy,
+    _validate_child_bench_response,
+    _verify_outputs_not_poisoned,
+    _verify_reference_determinism,
+)
 from gpustack_engine_sentinel.probe import distill_trace_events
 from gpustack_engine_sentinel.verifier_families import (
     HOOK_STATUS_NO_PRODUCTION_HOOK,
@@ -30,8 +40,11 @@ from gpustack_engine_sentinel.verifier_families import (
 
 
 class _FakeEvent:
-    def __init__(self, enable_timing: bool = False) -> None:
+    def __init__(
+        self, enable_timing: bool = False, elapsed_seq: list[float] | None = None
+    ) -> None:
         self.enable_timing = enable_timing
+        self._elapsed_seq = elapsed_seq
 
     def record(self) -> None:
         pass
@@ -40,7 +53,9 @@ class _FakeEvent:
         pass
 
     def elapsed_time(self, _other: _FakeEvent) -> float:
-        # 100 replays took 0.14 ms total => 0.0014 ms (1.4 us) per call.
+        if self._elapsed_seq:
+            return self._elapsed_seq.pop(0)
+        # 50 replays took 0.14 ms total => 0.0028 ms (2.8 us) per call.
         return 0.14
 
 
@@ -111,15 +126,19 @@ def test_make_call_timer_cuda_graph_divides_by_graph_reps() -> None:
         captures.append(1)
         yield
 
+    # First call per signature is the 1-call eager probe (~0.004 ms), then graph replays (50 * 0.0028 = 0.14 ms).
+    elapsed_seq = [0.004, 0.14, 0.14, 0.004, 0.14]
     fake_torch = SimpleNamespace(
         cuda=SimpleNamespace(
-            Event=_FakeEvent,
+            Event=lambda enable_timing=False: _FakeEvent(
+                enable_timing=enable_timing, elapsed_seq=elapsed_seq
+            ),
             synchronize=lambda: None,
             CUDAGraph=_FakeGraph,
             graph=_graph_ctx,
         )
     )
-    timer = _make_call_timer(fake_torch, "cuda")
+    timer = _make_call_timer(fake_torch, "cuda", mode=TIMING_MODE_GRAPH, graph_reps=50)
     calls = [0]
 
     def _fn(x: _FakeTensor, scale: float = 1.0) -> tuple[_FakeTensor, float]:
@@ -131,18 +150,311 @@ def test_make_call_timer_cuda_graph_divides_by_graph_reps() -> None:
     ms2, out2 = timer(_fn, [arg, 2.0])
 
     assert len(captures) == 1
-    # 1 warmup + 100 graph capture calls; second invocation replays the cached graph.
-    assert calls[0] == 101
+    # 1 warmup + 1 eager probe + 50 graph capture calls; second invocation replays the cached graph.
+    assert calls[0] == 52
     assert out1[1] == 2.0
     assert out2[1] == 2.0
-    assert abs(ms1 - 0.0014) < 1e-9
-    assert abs(ms2 - 0.0014) < 1e-9
+    assert abs(ms1 - 0.0028) < 1e-9
+    assert abs(ms2 - 0.0028) < 1e-9
 
     # Distinct scalar values must not collide on recycled object id() and must capture a new graph.
     ms3, out3 = timer(_fn, [arg, 3.0])
     assert len(captures) == 2
     assert out3[1] == 3.0
-    assert abs(ms3 - 0.0014) < 1e-9
+    assert abs(ms3 - 0.0028) < 1e-9
+
+
+def test_parent_timing_policy_cold_l2_empty_graph_and_anti_cheat_guards() -> None:
+    import warnings
+
+    # 1. Parent timing policy enforces graph_reps=1 for cold_l2_graph, eager, and all mutable ops.
+    assert _select_parent_timing_policy(
+        device="cuda", has_cuda_graph=True, op_family="rmsnorm", requested_mode=""
+    ) == (TIMING_MODE_COLD_L2_GRAPH, 1, False)
+    assert _select_parent_timing_policy(
+        device="cuda",
+        has_cuda_graph=True,
+        op_family="fused_add_rmsnorm",
+        requested_mode="graph",
+    ) == (TIMING_MODE_GRAPH, 1, True)
+    assert _select_parent_timing_policy(
+        device="cuda",
+        has_cuda_graph=True,
+        op_family="rmsnorm",
+        requested_mode="graph",
+    ) == (TIMING_MODE_GRAPH, 50, False)
+    assert _select_parent_timing_policy(
+        device="cpu", has_cuda_graph=False, op_family="rmsnorm", requested_mode=""
+    ) == (TIMING_MODE_EAGER, 1, False)
+
+    # 2. Anti-cheat rejects child attempting to override mode or graph_reps.
+    with pytest.raises(RuntimeError, match="override graph_reps"):
+        _validate_child_bench_response(
+            {"samples": [0.002, 0.002], "mode": "cold_l2_graph", "graph_reps": 100},
+            bench_iters=2,
+            expected_mode="cold_l2_graph",
+            expected_graph_reps=1,
+            parent_wall_ms=10.0,
+            overhead_ms=8.0,
+            ping_ms=0.5,
+            attempt=0,
+        )
+    with pytest.raises(RuntimeError, match="override timing mode"):
+        _validate_child_bench_response(
+            {"samples": [0.002, 0.002], "mode": "eager", "graph_reps": 1},
+            bench_iters=2,
+            expected_mode="cold_l2_graph",
+            expected_graph_reps=1,
+            parent_wall_ms=10.0,
+            overhead_ms=8.0,
+            ping_ms=0.5,
+            attempt=0,
+        )
+
+    # 3. Calibrated L2/restore overhead reconciles fast ~2us kernels cleanly without false rejection.
+    samples, host_ms, retry = _validate_child_bench_response(
+        {
+            "samples": [0.002, 0.002, 0.002],
+            "host_enqueue_ms": [0.005, 0.005, 0.005],
+            "mode": "cold_l2_graph",
+            "graph_reps": 1,
+        },
+        bench_iters=3,
+        expected_mode="cold_l2_graph",
+        expected_graph_reps=1,
+        parent_wall_ms=12.0,
+        overhead_ms=11.0,
+        ping_ms=0.5,
+        attempt=0,
+    )
+    assert not retry
+    assert len(samples) == 3
+    assert len(host_ms) == 3
+
+    # 4. Graph mode with graph_reps=50 reconciles total executed time (sum * 50) against parent wall-clock.
+    samples_g, _, retry_g = _validate_child_bench_response(
+        {"samples": [0.2, 0.2], "mode": "graph", "graph_reps": 50},
+        bench_iters=2,
+        expected_mode="graph",
+        expected_graph_reps=50,
+        parent_wall_ms=21.0,
+        overhead_ms=0.0,
+        ping_ms=0.5,
+        attempt=0,
+    )
+    assert not retry_g
+    assert samples_g == [0.2, 0.2]
+
+    # 5. Empty-graph guard rejects "graph is empty" warning AND < 5% plausibility floor.
+    @contextlib.contextmanager
+    def _empty_warn_ctx(_g: Any) -> Any:
+        warnings.warn(
+            "The CUDA Graph is empty. This usually means ...",
+            UserWarning,
+            stacklevel=2,
+        )
+        yield
+
+    warn_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            Event=lambda enable_timing=False: _FakeEvent(
+                enable_timing=enable_timing, elapsed_seq=[0.05, 0.05]
+            ),
+            synchronize=lambda: None,
+            CUDAGraph=_FakeGraph,
+            graph=_empty_warn_ctx,
+        )
+    )
+    warn_timer = _make_call_timer(
+        warn_torch,
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        warn_timer(lambda x: x, [_FakeTensor((4, 64), (64, 1), 0x1000)])
+
+    @contextlib.contextmanager
+    def _noop_ctx(_g: Any) -> Any:
+        yield
+
+    # Eager probe 0.20 ms vs graph replay 0.001 ms (0.5% < 5% floor) -> rejected.
+    floor_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            Event=lambda enable_timing=False: _FakeEvent(
+                enable_timing=enable_timing, elapsed_seq=[0.20, 0.001]
+            ),
+            synchronize=lambda: None,
+            CUDAGraph=_FakeGraph,
+            graph=_noop_ctx,
+        )
+    )
+    floor_timer = _make_call_timer(
+        floor_torch,
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        floor_timer(lambda x: x, [_FakeTensor((4, 64), (64, 1), 0x1000)])
+
+    # 6. fail_closed_graph rejects capture failure instead of silently falling back to eager.
+    @contextlib.contextmanager
+    def _failing_ctx(_g: Any) -> Any:
+        raise RuntimeError("capture unsupported")
+        yield
+
+    fail_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            Event=lambda enable_timing=False: _FakeEvent(
+                enable_timing=enable_timing, elapsed_seq=[0.05]
+            ),
+            synchronize=lambda: None,
+            CUDAGraph=_FakeGraph,
+            graph=_failing_ctx,
+        )
+    )
+    fail_timer = _make_call_timer(
+        fail_torch,
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="GRAPH_CAPTURE_FAILED"):
+        fail_timer(lambda x: x, [_FakeTensor((4, 64), (64, 1), 0x1000)])
+
+    # 7. Cold-L2 flush buffer is zeroed outside timed events and mutable inputs are restored.
+    flushes = [0]
+    flush_buf = SimpleNamespace(zero_=lambda: flushes.__setitem__(0, flushes[0] + 1))
+    cold_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            Event=lambda enable_timing=False: _FakeEvent(
+                enable_timing=enable_timing, elapsed_seq=[0.05, 0.04]
+            ),
+            synchronize=lambda: None,
+            CUDAGraph=_FakeGraph,
+            graph=_noop_ctx,
+        )
+    )
+    cold_timer = _make_call_timer(
+        cold_torch,
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        mutable=True,
+        l2_flush_buf=flush_buf,
+        fail_closed_graph=True,
+    )
+    ms_c, _ = cold_timer(lambda x: x, [_FakeTensor((4, 64), (64, 1), 0x2000)])
+    assert abs(ms_c - 0.04) < 1e-9
+    assert flushes[0] == 1
+
+
+def test_storage_overlap_safe_output_poisoning_and_reference_determinism() -> None:
+    import math
+
+    class _BufTensor:
+        def __init__(self, ptr: int, n: int, val: float) -> None:
+            self._ptr = ptr
+            self._vals = [val] * n
+            self.shape = (n,)
+            self.dtype = "float32"
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+        def element_size(self) -> int:
+            return 4
+
+        def fill_(self, v: float) -> None:
+            self._vals = [float(v)] * len(self._vals)
+
+        def clone(self) -> _BufTensor:
+            t = _BufTensor(self._ptr + 0x10000, len(self._vals), 0.0)
+            t._vals = list(self._vals)
+            return t
+
+        def detach(self) -> _BufTensor:
+            return self
+
+        def cpu(self) -> _BufTensor:
+            return self
+
+    class _FakeBool:
+        def __init__(self, val: bool) -> None:
+            self._v = val
+
+        def all(self) -> _FakeBool:
+            return self
+
+        def item(self) -> bool:
+            return self._v
+
+    fake_torch = SimpleNamespace(
+        isnan=lambda t: _FakeBool(all(math.isnan(v) for v in t._vals))
+    )
+
+    # Case A: fused_add_rmsnorm (aliasOf: 1 -> residual_out aliases input[1]).
+    x_in = _BufTensor(0x1000, 8, 1.0)
+    res_in = _BufTensor(0x2000, 8, 2.5)
+    w_in = _BufTensor(0x3000, 8, 1.0)
+    out_disjoint = _BufTensor(0x4000, 8, 0.5)
+    res_aliased = _BufTensor(0x2000, 8, 2.5)  # overlaps res_in!
+
+    poisoned = _poison_non_aliased_outputs(
+        (out_disjoint, res_aliased), [x_in, res_in, w_in], fake_torch
+    )
+    assert poisoned == [out_disjoint]
+    assert all(math.isnan(v) for v in out_disjoint._vals)
+    # Aliased residual MUST remain untouched!
+    assert res_aliased._vals == [2.5] * 8
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        _verify_outputs_not_poisoned(poisoned, fake_torch)
+    # After kernel writes finite values into out_disjoint, check passes.
+    out_disjoint.fill_(3.0)
+    _verify_outputs_not_poisoned(poisoned, fake_torch)
+
+    # Case B: linear_attention_recurrent (aliasOf: 3 -> next_state overlaps input[3]).
+    q, k, v = (
+        _BufTensor(0x5000, 4, 1.0),
+        _BufTensor(0x5100, 4, 1.0),
+        _BufTensor(0x5200, 4, 1.0),
+    )
+    state_in = _BufTensor(0x5300, 8, 7.0)
+    state_view_alias = _BufTensor(
+        0x5308, 4, 7.0
+    )  # partial interior overlap with state_in!
+    out_la = _BufTensor(0x6000, 4, 0.25)
+    poisoned_la = _poison_non_aliased_outputs(
+        (out_la, state_view_alias), [q, k, v, state_in], fake_torch
+    )
+    assert poisoned_la == [out_la]
+    assert state_view_alias._vals == [7.0] * 4
+
+    # Case C: 3x reference self-reproducibility check passes deterministic ref, rejects stateful ref.
+    det_in = [_BufTensor(0x7000, 4, 1.5)]
+    _verify_reference_determinism(
+        fake_torch, lambda t: t, det_in, op_family="rmsnorm", cuda_sync=None
+    )
+
+    counter = [0]
+
+    def _nondet_ref(t: _BufTensor) -> _BufTensor:
+        counter[0] += 1
+        out = t.clone()
+        out.fill_(float(counter[0]))
+        return out
+
+    with pytest.raises(RuntimeError, match="REFERENCE_NON_DETERMINISTIC"):
+        _verify_reference_determinism(
+            fake_torch, _nondet_ref, det_in, op_family="rmsnorm", cuda_sync=None
+        )
 
 
 def test_device_launcher_fresh_outputs_fast_path_and_negative_stride_guard() -> None:

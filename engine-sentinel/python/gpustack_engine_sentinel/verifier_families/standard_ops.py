@@ -1,4 +1,4 @@
-"""M1 operator-family verification contracts, fail-closed dtype/device guards, and comparators."""
+"""Standard single-GPU operator-family verification contracts, fail-closed dtype/device guards, and comparators."""
 
 from __future__ import annotations
 
@@ -34,6 +34,46 @@ _FP8_MAX_FINITE: dict[str, float] = {
     "float8_e4m3fnuz": 240.0,
     "float8_e5m2": 57344.0,
 }
+
+STRESS_PROFILE_NAMES: tuple[str, ...] = (
+    "base",
+    "repeat",
+    "seed1",
+    "seed2",
+    "amp_4x",
+    "tiny_1_16x",
+    "spikes",
+    "zero_block",
+    "const_rows",
+    "int_edges",
+)
+
+CORE_STRESS_PROFILE_NAMES: tuple[str, ...] = (
+    "base",
+    "seed1",
+    "spikes",
+    "zero_block",
+)
+
+# Safe amplitude ceiling per dtype so (x + residual).pow(2) never overflows finite range.
+_STRESS_SAFE_AMPLITUDE_BOUND: dict[str, float] = {
+    "float8_e4m3fnuz": 6.0,
+    "float8_e4m3fn": 8.0,
+    "float8_e5m2": 32.0,
+    "float16": 32.0,
+    "bfloat16": 32.0,
+    "float32": 64.0,
+    "float64": 64.0,
+}
+
+DEFAULT_ATOL = 1e-2
+DEFAULT_RTOL = 1e-2
+
+
+def safe_amplitude_bound_for_dtype(raw_dtype: Any) -> float:
+    """Return the maximum safe finite amplitude for raw_dtype to prevent synthetic x^2 overflow."""
+    canon = canonical_dtype_name(raw_dtype)
+    return _STRESS_SAFE_AMPLITUDE_BOUND.get(canon, 32.0)
 
 
 @dataclass(frozen=True)
@@ -566,6 +606,383 @@ def generate_family_inputs(
     return all_inputs
 
 
+def _make_deterministic_float_tensor(
+    torch_mod: Any,
+    shape: list[int],
+    *,
+    canon_dtype: str,
+    torch_dtype: Any,
+    device: str,
+    profile: str,
+    seed: int,
+    input_name: str = "",
+) -> Any:
+    """Create a deterministic, dtype-bounded float tensor for a stress profile."""
+    safe_bound = safe_amplitude_bound_for_dtype(canon_dtype)
+    base_bound = min(4.0, safe_bound)
+    spike_mag = min(16.0, safe_bound)
+    amp_scale = 4.0
+
+    fake_cls = getattr(torch_mod, "_FakeTensor", None)
+    if callable(fake_cls) and not isinstance(getattr(torch_mod, "Tensor", None), type):
+        numel = _numel_of_shape(shape)
+        vals: list[float] = []
+        for idx in range(numel):
+            h = ((idx + 1) * 2654435761 + seed * 40503) & 0xFFFFFFFF
+            u = ((h % 2001) - 1000) / 500.0  # [-2.0, 2.0]
+            if profile == "const_rows":
+                v = 0.5
+            elif profile == "tiny_1_16x":
+                v = u / 16.0
+            elif profile == "amp_4x":
+                v = max(-safe_bound, min(safe_bound, u * amp_scale))
+            elif profile == "spikes":
+                if idx % 17 == 0:
+                    v = spike_mag if (idx % 34 == 0) else -spike_mag
+                else:
+                    v = max(-base_bound, min(base_bound, u))
+            elif profile == "zero_block":
+                v = 0.0 if idx < (numel // 2) else max(-base_bound, min(base_bound, u))
+            else:
+                v = max(-base_bound, min(base_bound, u))
+            if (
+                canon_dtype == "float8_e4m3fnuz"
+                and v == 0.0
+                and profile != "zero_block"
+            ):
+                v = 0.125
+            vals.append(float(v))
+        try:
+            return fake_cls(vals, tuple(shape), dtype=canon_dtype)
+        except TypeError:
+            inst = fake_cls(vals, tuple(shape))
+            inst.dtype = canon_dtype
+            return inst
+
+    fp32_dtype = getattr(torch_mod, "float32", torch_dtype)
+    gen = None
+    generator_cls = getattr(torch_mod, "Generator", None)
+    if callable(generator_cls):
+        try:
+            gen = generator_cls(device="cpu")
+            gen.manual_seed(int(seed) & 0x7FFFFFFF)
+        except Exception:
+            gen = None
+
+    if profile == "const_rows":
+        base = torch_mod.full(shape, 0.5, device=device, dtype=fp32_dtype)
+    else:
+        if gen is not None:
+            base = torch_mod.randn(shape, generator=gen, dtype=fp32_dtype).to(device)
+        else:
+            manual_seed = getattr(torch_mod, "manual_seed", None)
+            if callable(manual_seed):
+                manual_seed(int(seed) & 0x7FFFFFFF)
+            base = torch_mod.randn(shape, device=device, dtype=fp32_dtype)
+        if profile == "amp_4x":
+            base = (base * amp_scale).clamp(-safe_bound, safe_bound)
+        elif profile == "tiny_1_16x":
+            base = (base / 16.0).clamp(-safe_bound, safe_bound)
+        elif profile == "spikes":
+            base = base.clamp(-base_bound, base_bound)
+            flat = base.reshape(-1)
+            if int(flat.numel()) > 0:
+                stride = max(1, min(17, int(flat.numel())))
+                flat[::stride] = spike_mag
+                if int(flat.numel()) > stride:
+                    flat[stride :: stride * 2] = -spike_mag
+        elif profile == "zero_block":
+            base = base.clamp(-base_bound, base_bound)
+            if len(shape) >= 1 and shape[0] >= 2:
+                base[: shape[0] // 2].zero_()
+            else:
+                flat = base.reshape(-1)
+                flat[: int(flat.numel()) // 2].zero_()
+        else:
+            base = base.clamp(-base_bound, base_bound)
+
+    if input_name.strip().lower() in ("g", "a", "dt") and profile != "zero_block":
+        base = base.clamp(-min(4.0, safe_bound), min(4.0, safe_bound))
+
+    if canon_dtype == "float8_e4m3fnuz" and profile != "zero_block":
+        base = torch_mod.where(base == 0.0, torch_mod.full_like(base, 0.125), base)
+    return base.to(torch_dtype)
+
+
+def _synthesize_int_edges_values(
+    in_name: str,
+    shape: list[int],
+    *,
+    op_family: str,
+    axis_vals: dict[str, int],
+    resolved_shapes: dict[str, list[int]],
+) -> list[int]:
+    """Synthesize boundary-hitting valid integer values for the 'int_edges' stress profile."""
+    base = _synthesize_integer_values(
+        in_name,
+        shape,
+        op_family=op_family,
+        axis_vals=axis_vals,
+        resolved_shapes=resolved_shapes,
+    )
+    lname = in_name.strip().lower()
+    if not base:
+        return base
+    if lname in ("seq_lens", "kv_lens", "context_lens", "sequence_lengths"):
+        max_v = max(base)
+        return [1 if idx % 2 == 0 else max_v for idx in range(len(base))]
+    if "position" in lname or lname == "slot_mapping":
+        max_v = max(base)
+        return [
+            0 if idx == 0 else (max_v if idx == len(base) - 1 else base[idx])
+            for idx in range(len(base))
+        ]
+    if "indices" in lname or "ids" in lname or lname in ("perm", "expert_ids"):
+        max_v = max(base)
+        return [
+            0 if idx == 0 else (max_v if idx == len(base) - 1 else base[idx])
+            for idx in range(len(base))
+        ]
+    return base
+
+
+def generate_stress_inputs(
+    torch_mod: Any,
+    definition: dict[str, Any],
+    workload: dict[str, Any],
+    device: str,
+    *,
+    op_family: str = "",
+    ref_fn: Callable[..., Any] | None = None,
+    profiles: Sequence[str] = STRESS_PROFILE_NAMES,
+    max_var_dim: int | None = None,
+) -> list[tuple[str, list[Any]]]:
+    """Generate deterministic dtype-bounded adversarial stress inputs for one workload."""
+    axes_def = definition.get("axes") or {}
+    inputs_def = definition.get("inputs") or {}
+    eff_op = (op_family or str(definition.get("op_type") or "")).strip().lower()
+    ordered_names = _ordered_input_names(inputs_def, ref_fn)
+
+    axis_vals: dict[str, int] = {}
+    var_axis_names: set[str] = set()
+    for ax_name, ax_spec in axes_def.items():
+        if isinstance(ax_spec, dict) and ax_spec.get("type") == "const":
+            axis_vals[ax_name] = int(ax_spec["value"])
+        else:
+            var_axis_names.add(ax_name)
+    for ax_name, val in (workload.get("axes") or {}).items():
+        iv = int(val)
+        if max_var_dim is not None and ax_name in var_axis_names and iv > max_var_dim:
+            iv = int(max_var_dim)
+        axis_vals[ax_name] = iv
+
+    resolved_shapes: dict[str, list[int]] = {}
+    resolved_dtypes: dict[str, tuple[str, Any]] = {}
+    for in_name in ordered_names:
+        in_spec = inputs_def[in_name]
+        shape: list[int] = []
+        for dim_ref in in_spec.get("shape", ()):
+            if isinstance(dim_ref, str):
+                if dim_ref in axis_vals:
+                    dim_val = int(axis_vals[dim_ref])
+                elif not axes_def or dim_ref in axes_def:
+                    dim_val = 4 if "seqlens" in in_name.lower() else 2
+                else:
+                    raise ValueError(
+                        f"Input {in_name!r} references undeclared symbolic axis {dim_ref!r} "
+                        f"(declared axes: {sorted(axes_def)})"
+                    )
+            else:
+                dim_val = int(dim_ref)
+            if dim_val <= 0:
+                raise ValueError(
+                    f"Input {in_name!r} resolved non-positive dimension {dim_val} in shape {in_spec.get('shape')}"
+                )
+            shape.append(dim_val)
+        if not shape:
+            raise ValueError(f"Input {in_name!r} must declare a non-empty shape")
+        resolved_shapes[in_name] = shape
+        resolved_dtypes[in_name] = resolve_torch_dtype(
+            torch_mod, in_spec.get("dtype", "float32")
+        )
+
+    profile_seeds: dict[str, int] = {
+        "base": 1001,
+        "repeat": 1001,
+        "seed1": 2027,
+        "seed2": 3049,
+        "amp_4x": 4057,
+        "tiny_1_16x": 5077,
+        "spikes": 6089,
+        "zero_block": 7099,
+        "const_rows": 8111,
+        "int_edges": 9127,
+    }
+
+    results: list[tuple[str, list[Any]]] = []
+    for raw_prof in profiles:
+        prof = str(raw_prof).strip().lower()
+        base_seed = profile_seeds.get(prof, 1001)
+        tensors: list[Any] = []
+        for idx, in_name in enumerate(ordered_names):
+            shape = resolved_shapes[in_name]
+            canon_dt, torch_dt = resolved_dtypes[in_name]
+            if canon_dt in INTEGER_DTYPE_NAMES:
+                int_vals = (
+                    _synthesize_int_edges_values(
+                        in_name,
+                        shape,
+                        op_family=eff_op,
+                        axis_vals=axis_vals,
+                        resolved_shapes=resolved_shapes,
+                    )
+                    if prof == "int_edges"
+                    else _synthesize_integer_values(
+                        in_name,
+                        shape,
+                        op_family=eff_op,
+                        axis_vals=axis_vals,
+                        resolved_shapes=resolved_shapes,
+                    )
+                )
+                tensors.append(
+                    _make_int_tensor(
+                        torch_mod,
+                        int_vals,
+                        shape,
+                        canon_dtype=canon_dt,
+                        torch_dtype=torch_dt,
+                        device=device,
+                    )
+                )
+            elif canon_dt == "bool":
+                numel = _numel_of_shape(shape)
+                bool_vals = (
+                    [False] * numel
+                    if prof == "zero_block"
+                    else [True] * numel
+                    if prof == "const_rows"
+                    else [((i + base_seed) % 2 == 0) for i in range(numel)]
+                )
+                tensors.append(
+                    _make_bool_tensor(
+                        torch_mod,
+                        bool_vals,
+                        shape,
+                        torch_dtype=torch_dt,
+                        device=device,
+                    )
+                )
+            else:
+                tensors.append(
+                    _make_deterministic_float_tensor(
+                        torch_mod,
+                        shape,
+                        canon_dtype=canon_dt,
+                        torch_dtype=torch_dt,
+                        device=device,
+                        profile=prof,
+                        seed=base_seed + idx * 31,
+                        input_name=in_name,
+                    )
+                )
+        results.append((prof, tensors))
+    return results
+
+
+def _try_vectorized_torch_compare(
+    cand_out: Any,
+    ref_out: Any,
+    *,
+    cand_dtype: str,
+    eff_atol: float,
+    eff_rtol: float,
+    min_matched_ratio: float,
+    min_cos: float | None,
+) -> tuple[bool, float, float] | None:
+    """Fast vectorized comparison for real torch.Tensor outputs; returns None for _FakeTensor."""
+    if hasattr(cand_out, "_vals") or hasattr(ref_out, "_vals"):
+        return None
+    if not (
+        callable(getattr(cand_out, "detach", None))
+        and callable(getattr(ref_out, "detach", None))
+        and callable(getattr(cand_out, "reshape", None))
+        and callable(getattr(ref_out, "reshape", None))
+    ):
+        return None
+    import sys
+
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        try:
+            import torch as torch_mod  # type: ignore[no-redef]
+        except Exception:
+            return None
+
+    if cand_dtype in INTEGER_DTYPE_NAMES or cand_dtype == "bool":
+        c_flat = cand_out.detach().reshape(-1)
+        r_flat = ref_out.detach().reshape(-1)
+        if cand_dtype == "bool":
+            diff = (c_flat != r_flat).to(torch_mod.int64)
+        else:
+            diff = (c_flat.to(torch_mod.int64) - r_flat.to(torch_mod.int64)).abs()
+        max_diff = float(diff.max().item())
+        if max_diff == 0.0:
+            return True, 0.0, 0.0
+        return False, max_diff, max_diff
+
+    c = cand_out.detach().float().reshape(-1)
+    r = ref_out.detach().float().reshape(-1)
+    numel = int(r.numel())
+    if numel <= 0 or int(c.numel()) != numel:
+        raise RuntimeError("Empty or mismatched tensor element buffer")
+
+    both_neg_inf = torch_mod.isneginf(c) & torch_mod.isneginf(r)
+    both_finite = torch_mod.isfinite(c) & torch_mod.isfinite(r)
+    if not bool((both_finite | both_neg_inf).all().item()):
+        return False, float("inf"), float("inf")
+
+    zeros = torch_mod.zeros_like(c)
+    c_fin = torch_mod.where(both_neg_inf, zeros, c)
+    r_fin = torch_mod.where(both_neg_inf, zeros, r)
+    diff = (c_fin - r_fin).abs()
+    abs_ref = r_fin.abs()
+    max_abs = float(diff.max().item())
+    within_tol = both_neg_inf | (diff <= (eff_atol + eff_rtol * abs_ref))
+    matched = int(within_tol.sum().item())
+
+    excess = diff - eff_atol
+    has_excess = excess > 0.0
+    if bool(has_excess.any().item()):
+        if bool((has_excess & (abs_ref == 0.0)).any().item()):
+            max_rel = float("inf")
+        else:
+            rel_vals = torch_mod.where(
+                has_excess, excess / abs_ref.clamp(min=1e-30), zeros
+            )
+            max_rel = float(rel_vals.max().item())
+    else:
+        max_rel = 0.0
+
+    ratio = matched / numel
+    all_ok = (
+        (matched == numel) if min_matched_ratio >= 1.0 else (ratio >= min_matched_ratio)
+    )
+    if all_ok and min_cos is not None:
+        dot = float((c_fin * r_fin).sum().item())
+        na = float((c_fin * c_fin).sum().item())
+        nb = float((r_fin * r_fin).sum().item())
+        if na <= 1e-24 and nb <= 1e-24:
+            cos_sim = 1.0
+        elif na <= 1e-24 or nb <= 1e-24:
+            cos_sim = 0.0
+        else:
+            cos_sim = dot / math.sqrt(na * nb)
+        if cos_sim < min_cos:
+            all_ok = False
+    return all_ok, max_abs, max_rel
+
+
 def _tensor_flat_floats(tensor: Any) -> list[float]:
     if hasattr(tensor, "_vals"):
         return [float(v) for v in tensor._vals]
@@ -981,6 +1398,17 @@ def compare_family_outputs(
     )
 
     if cand_dtype in INTEGER_DTYPE_NAMES or cand_dtype == "bool":
+        vec_int = _try_vectorized_torch_compare(
+            cand_out,
+            ref_out,
+            cand_dtype=cand_dtype,
+            eff_atol=atol,
+            eff_rtol=rtol,
+            min_matched_ratio=1.0,
+            min_cos=None,
+        )
+        if vec_int is not None:
+            return vec_int
         cand_ints = _tensor_flat_ints(cand_out)
         ref_ints = _tensor_flat_ints(ref_out)
         if cand_ints == ref_ints:
@@ -994,15 +1422,38 @@ def compare_family_outputs(
     eff_rtol = rtol
     min_matched_ratio = spec.min_matched_ratio if spec is not None else 1.0
     min_cos = spec.min_cosine_similarity if spec is not None else None
+    caller_left_default_tol = (atol >= DEFAULT_ATOL) and (rtol >= DEFAULT_RTOL)
 
-    if cand_dtype in FP8_DTYPE_NAMES:
+    if cand_dtype in FP8_DTYPE_NAMES and caller_left_default_tol:
         eff_atol = max(eff_atol, 2e-2)
         eff_rtol = max(eff_rtol, 2e-2)
         min_matched_ratio = min(min_matched_ratio, 0.99)
         min_cos = 0.998 if min_cos is None else min(min_cos, 0.998)
-    elif eff_atol < 1e-2 or eff_rtol < 1e-2:
-        # Caller requested tighter custom tolerance: enforce strict elementwise match.
+    elif not caller_left_default_tol:
+        # Caller requested tighter custom tolerance: never silently relax tolerances.
         min_matched_ratio = 1.0
+
+    vec_res = _try_vectorized_torch_compare(
+        cand_out,
+        ref_out,
+        cand_dtype=cand_dtype,
+        eff_atol=eff_atol,
+        eff_rtol=eff_rtol,
+        min_matched_ratio=min_matched_ratio,
+        min_cos=min_cos,
+    )
+    if vec_res is not None:
+        all_ok, max_abs, max_rel = vec_res
+        if (
+            all_ok
+            and (
+                fam == "sampling_logits"
+                or (spec is not None and spec.sampling_distribution_check)
+            )
+            and not _check_sampling_distribution(cand_out, ref_out, inputs=inputs)
+        ):
+            all_ok = False
+        return all_ok, max_abs, max_rel
 
     cand_vals = _tensor_flat_floats(cand_out)
     ref_vals = _tensor_flat_floats(ref_out)
@@ -1026,7 +1477,7 @@ def compare_family_outputs(
             matched += 1
         excess = diff - eff_atol
         if excess > 0.0:
-            rel = (excess / abs_ref) if abs_ref > 0.0 else float("inf")
+            rel = excess / max(abs_ref, 1e-12)
             if rel > max_rel:
                 max_rel = rel
 
@@ -1060,6 +1511,14 @@ def _register_m1_defaults() -> None:
         FamilyVerificationSpec(
             op_family="rmsnorm",
             return_container="any",
+            min_matched_ratio=1.0,
+            default_hook_status=HOOK_STATUS_SERVING_HOOKED,
+        )
+    )
+    register_family_spec(
+        FamilyVerificationSpec(
+            op_family="fused_add_rmsnorm",
+            return_container="tuple2",
             min_matched_ratio=1.0,
             default_hook_status=HOOK_STATUS_SERVING_HOOKED,
         )
@@ -1127,6 +1586,15 @@ def _register_m1_defaults() -> None:
         FamilyVerificationSpec(
             op_family="mla_local",
             return_container="tensor",
+            min_matched_ratio=0.99,
+            min_cosine_similarity=0.999,
+            default_hook_status=HOOK_STATUS_SERVING_HOOKED,
+        )
+    )
+    register_family_spec(
+        FamilyVerificationSpec(
+            op_family="linear_attention_recurrent",
+            return_container="tuple2",
             min_matched_ratio=0.99,
             min_cosine_similarity=0.999,
             default_hook_status=HOOK_STATUS_SERVING_HOOKED,

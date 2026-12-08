@@ -8,24 +8,45 @@ import (
 
 // Allowed single-GPU operator family names accepted by LocalKernelKey.
 const (
-	OpFamilyRMSNorm                 = "rmsnorm"
-	OpFamilyLayerNorm               = "layernorm"
-	OpFamilyRopeKVAppend            = "rope_kv_append"
-	OpFamilyActivationQuant         = "activation_quant"
-	OpFamilyMoERouterTopK           = "moe_router_topk"
-	OpFamilyMoEPermuteUnpermute     = "moe_permute_unpermute"
-	OpFamilyPagedAttention          = "paged_attention"
-	OpFamilyRaggedPrefillAttention  = "ragged_prefill_attention"
-	OpFamilyMLALocal                = "mla_local"
-	OpFamilySpeculativeVerify       = "speculative_verify"
-	OpFamilySamplingLogits          = "sampling_logits"
-	OpFamilyCustomElementwiseFusion = "custom_elementwise_fusion"
-	OpFamilyMoEGroupedGEMM          = "moe_grouped_gemm"
-	OpFamilyFP8BlockScaledGEMM      = "fp8_block_scaled_gemm"
+	OpFamilyRMSNorm                  = "rmsnorm"
+	OpFamilyFusedAddRMSNorm          = "fused_add_rmsnorm"
+	OpFamilyLayerNorm                = "layernorm"
+	OpFamilyRopeKVAppend             = "rope_kv_append"
+	OpFamilyActivationQuant          = "activation_quant"
+	OpFamilyMoERouterTopK            = "moe_router_topk"
+	OpFamilyMoEPermuteUnpermute      = "moe_permute_unpermute"
+	OpFamilyPagedAttention           = "paged_attention"
+	OpFamilyRaggedPrefillAttention   = "ragged_prefill_attention"
+	OpFamilyMLALocal                 = "mla_local"
+	OpFamilyLinearAttentionRecurrent = "linear_attention_recurrent"
+	OpFamilySpeculativeVerify        = "speculative_verify"
+	OpFamilySamplingLogits           = "sampling_logits"
+	OpFamilyCustomElementwiseFusion  = "custom_elementwise_fusion"
+	OpFamilyMoEGroupedGEMM           = "moe_grouped_gemm"
+	OpFamilyFP8BlockScaledGEMM       = "fp8_block_scaled_gemm"
+
+	// Allowed canonical variant constants for linear_attention_recurrent.
+	LinearAttentionVariantGDN    = "gdn"
+	LinearAttentionVariantKDA    = "kda"
+	LinearAttentionVariantMamba2 = "mamba2"
 )
+
+var allowedLinearAttentionVariants = map[string]struct{}{
+	LinearAttentionVariantGDN:    {},
+	LinearAttentionVariantKDA:    {},
+	LinearAttentionVariantMamba2: {},
+}
+
+// IsAllowedLinearAttentionVariant reports whether variant is in the allowlisted
+// linear_attention_recurrent variant set ("gdn", "kda", "mamba2").
+func IsAllowedLinearAttentionVariant(variant string) bool {
+	_, ok := allowedLinearAttentionVariants[strings.ToLower(strings.TrimSpace(variant))]
+	return ok
+}
 
 var allowedOpFamilies = []string{
 	OpFamilyRMSNorm,
+	OpFamilyFusedAddRMSNorm,
 	OpFamilyLayerNorm,
 	OpFamilyRopeKVAppend,
 	OpFamilyActivationQuant,
@@ -34,6 +55,7 @@ var allowedOpFamilies = []string{
 	OpFamilyPagedAttention,
 	OpFamilyRaggedPrefillAttention,
 	OpFamilyMLALocal,
+	OpFamilyLinearAttentionRecurrent,
 	OpFamilySpeculativeVerify,
 	OpFamilySamplingLogits,
 	OpFamilyCustomElementwiseFusion,

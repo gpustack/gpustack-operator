@@ -463,11 +463,17 @@ type TraceCorrectness struct {
 	MaxRelativeError float64 `json:"max_relative_error"`
 }
 
-// TracePerformance matches upstream FlashInfer Trace evaluation.performance fields.
+// TracePerformance matches upstream FlashInfer Trace evaluation.performance fields,
+// with additive engine-native baseline and timing-mode telemetry fields.
 type TracePerformance struct {
-	LatencyMs          float64 `json:"latency_ms"`
-	ReferenceLatencyMs float64 `json:"reference_latency_ms"`
-	SpeedupFactor      float64 `json:"speedup_factor"`
+	LatencyMs                   float64  `json:"latency_ms"`
+	ReferenceLatencyMs          float64  `json:"reference_latency_ms"`
+	SpeedupFactor               float64  `json:"speedup_factor"`
+	EngineBaselineLatencyMs     *float64 `json:"engine_baseline_latency_ms,omitempty"`
+	EngineBaselineSpeedupFactor *float64 `json:"engine_baseline_speedup_factor,omitempty"`
+	EngineBaselineSource        string   `json:"engine_baseline_source,omitempty"`
+	HostBoundRatio              *float64 `json:"host_bound_ratio,omitempty"`
+	MeasurementMode             string   `json:"measurement_mode,omitempty"`
 }
 
 // TraceEnvironment records optional hardware and library metadata in a Trace evaluation.
@@ -1731,6 +1737,27 @@ func ValidateEvaluation(eval *TraceEvaluation, thresholds VerificationThresholds
 	if math.IsNaN(eval.Performance.ReferenceLatencyMs) || math.IsInf(eval.Performance.ReferenceLatencyMs, 0) || eval.Performance.ReferenceLatencyMs < 0 {
 		return fmt.Errorf("evaluation.performance.reference_latency_ms %v must be finite and >= 0",
 			eval.Performance.ReferenceLatencyMs)
+	}
+	if eval.Performance.EngineBaselineLatencyMs != nil {
+		ebLat := *eval.Performance.EngineBaselineLatencyMs
+		if math.IsNaN(ebLat) || math.IsInf(ebLat, 0) || ebLat < 0 {
+			return fmt.Errorf("evaluation.performance.engine_baseline_latency_ms %v must be finite and >= 0", ebLat)
+		}
+	}
+	if eval.Performance.EngineBaselineSpeedupFactor != nil {
+		ebSpeedup := *eval.Performance.EngineBaselineSpeedupFactor
+		if math.IsNaN(ebSpeedup) || math.IsInf(ebSpeedup, 0) || ebSpeedup < thresholds.MinSpeedupRatio {
+			return fmt.Errorf(
+				"evaluation.performance.engine_baseline_speedup_factor %v is below minSpeedupRatio %v",
+				ebSpeedup, thresholds.MinSpeedupRatio,
+			)
+		}
+	}
+	if eval.Performance.HostBoundRatio != nil {
+		hbr := *eval.Performance.HostBoundRatio
+		if math.IsNaN(hbr) || math.IsInf(hbr, 0) || hbr < 0 {
+			return fmt.Errorf("evaluation.performance.host_bound_ratio %v must be finite and >= 0", hbr)
+		}
 	}
 	return nil
 }

@@ -50,7 +50,7 @@ from gpustack_engine_sentinel.protocol import (
     UnsupportedEngineVersionError,
 )
 from gpustack_engine_sentinel.verifier_families import get_op_hook_capability
-from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+from gpustack_engine_sentinel.verifier_families.moe_gemm import (
     M2_OP_FAMILIES,
     M2_OP_REFERENCES,
     OP_FP8_BLOCK_SCALED_GEMM,
@@ -64,6 +64,7 @@ LOGGER = logging.getLogger(__name__)
 ALLOWED_OP_FAMILIES: frozenset[str] = frozenset(
     {
         "rmsnorm",
+        "fused_add_rmsnorm",
         "layernorm",
         "rope_kv_append",
         "activation_quant",
@@ -72,10 +73,38 @@ ALLOWED_OP_FAMILIES: frozenset[str] = frozenset(
         "paged_attention",
         "ragged_prefill_attention",
         "mla_local",
+        "linear_attention_recurrent",
         "speculative_verify",
         "sampling_logits",
         "custom_elementwise_fusion",
     }
+)
+
+ALLOWED_LINEAR_ATTENTION_VARIANTS: frozenset[str] = frozenset({"gdn", "kda", "mamba2"})
+
+_GPU_EXEC_CATEGORIES: frozenset[str] = frozenset(
+    {"kernel", "gpu_kernel", "hip_kernel", "gpu_op", "cuda_graph"}
+)
+_GPU_MEM_CATEGORIES: frozenset[str] = frozenset({"gpu_memcpy", "gpu_memset"})
+_NON_GPU_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "python_function",
+        "cpu_op",
+        "user_annotation",
+        "cuda_runtime",
+        "hip_runtime",
+        "cuda_driver",
+        "hip_driver",
+        "ac2g",
+        "overhead",
+        "gpu_user_annotation",
+        "cpu_instant_event",
+        "trace",
+        "runtime",
+    }
+)
+_RUNTIME_LAUNCH_CATEGORIES: frozenset[str] = frozenset(
+    {"cuda_runtime", "hip_runtime", "cuda_driver", "hip_driver"}
 )
 
 _EXACT_EXCLUDED_OPS: frozenset[str] = frozenset(
@@ -159,8 +188,38 @@ _EXCLUDED_TOKEN_RE = re.compile(
 )
 
 _OP_FAMILY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("rmsnorm", ("rmsnorm", "rms_norm", "fused_add_rms_norm")),
+    (
+        "fused_add_rmsnorm",
+        (
+            "fused_add_rmsnorm",
+            "fused_add_rms_norm",
+            "fusedaddrmsnorm",
+            "fusedaddrmsnormkernel",
+            "add_rms_norm",
+            "add_rmsnorm",
+        ),
+    ),
+    ("rmsnorm", ("rmsnorm", "rms_norm")),
     ("layernorm", ("layernorm", "layer_norm")),
+    (
+        "linear_attention_recurrent",
+        (
+            "linear_attention_recurrent",
+            "gated_delta_rule",
+            "gated_delta_net",
+            "fused_recurrent_gated_delta",
+            "chunk_gated_delta",
+            "fused_recurrent_kda",
+            "chunk_kda",
+            "kimi_delta",
+            "mamba2",
+            "mamba_chunk_scan",
+            "selective_state_update",
+            "selective_scan",
+            "ssd_chunk_scan",
+            "gdn_recurrent",
+        ),
+    ),
     (
         "rope_kv_append",
         (
@@ -264,6 +323,12 @@ _OP_REFERENCES: dict[str, str] = {
     "rmsnorm": (
         "def run(x, weight, eps=1e-6):\n"
         "    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight"
+    ),
+    "fused_add_rmsnorm": (
+        "def run(x, residual, weight, eps=1e-6):\n"
+        "    res_f = x.float() + residual.float()\n"
+        "    out_f = res_f * torch.rsqrt(res_f.pow(2).mean(-1, keepdim=True) + eps) * weight.float()\n"
+        "    return (out_f.to(x.dtype), res_f.to(residual.dtype))"
     ),
     "layernorm": (
         "def run(x, weight, bias=None, eps=1e-5):\n"
@@ -373,7 +438,81 @@ _OP_REFERENCES: dict[str, str] = {
         "    return (masked / norm, top_idx)"
     ),
     "custom_elementwise_fusion": "def run(x, y):\n    return x + y",
+    "linear_attention_recurrent": (
+        "def run(q, k, v, state, g, beta):\n"
+        "    qf, kf, vf, sf = q.float(), k.float(), v.float(), state.float()\n"
+        "    decay = torch.exp(g.float().clamp(-20.0, 0.0))[..., None, None]\n"
+        "    sf = sf * decay\n"
+        "    kv_mem = torch.einsum('...hd,...hde->...he', kf, sf)\n"
+        "    delta = (vf - kv_mem) * torch.sigmoid(beta.float())[..., None]\n"
+        "    next_s = sf + torch.einsum('...hd,...he->...hde', kf, delta)\n"
+        "    out = torch.einsum('...hd,...hde->...he', qf, next_s)\n"
+        "    return (out.to(q.dtype), next_s.to(state.dtype))"
+    ),
 }
+
+_OP_REFERENCES_BY_VARIANT: dict[tuple[str, str], str] = {
+    ("linear_attention_recurrent", "gdn"): _OP_REFERENCES["linear_attention_recurrent"],
+    ("linear_attention_recurrent", "kda"): (
+        "def run(q, k, v, state, g, beta):\n"
+        "    qf, kf, vf, sf = q.float(), k.float(), v.float(), state.float()\n"
+        "    decay = torch.exp(g.float().clamp(-20.0, 0.0))[..., None]\n"
+        "    sf = sf * decay\n"
+        "    kv_mem = torch.einsum('...hd,...hde->...he', kf, sf)\n"
+        "    delta = (vf - kv_mem) * torch.sigmoid(beta.float())[..., None]\n"
+        "    next_s = sf + torch.einsum('...hd,...he->...hde', kf, delta)\n"
+        "    out = torch.einsum('...hd,...hde->...he', qf, next_s)\n"
+        "    return (out.to(q.dtype), next_s.to(state.dtype))"
+    ),
+    ("linear_attention_recurrent", "mamba2"): (
+        "def run(x, b, c, state, dt, a):\n"
+        "    xf, bf, cf, sf = x.float(), b.float(), c.float(), state.float()\n"
+        "    dtf = torch.nn.functional.softplus(dt.float()).clamp(max=4.0)\n"
+        "    af = -torch.abs(a.float()).clamp(max=5.0)\n"
+        "    dA = torch.exp((dtf * af).clamp(-20.0, 0.0))[..., None, None]\n"
+        "    dBx = torch.einsum('...h,...hd,...hn->...hdn', dtf, xf, bf)\n"
+        "    next_s = sf * dA + dBx\n"
+        "    out = torch.einsum('...hdn,...hn->...hd', next_s, cf)\n"
+        "    return (out.to(x.dtype), next_s.to(state.dtype))"
+    ),
+}
+
+
+def infer_linear_attention_variant(
+    name: str, constants: Mapping[str, Any] | None = None
+) -> str:
+    """Resolve canonical linear_attention_recurrent variant ('gdn', 'kda', or 'mamba2')."""
+    if isinstance(constants, Mapping):
+        raw_v = constants.get("variant")
+        if isinstance(raw_v, str):
+            norm_v = raw_v.strip().lower()
+            if norm_v in ALLOWED_LINEAR_ATTENTION_VARIANTS:
+                return norm_v
+    lower = (name or "").strip().lower()
+    if "kda" in lower or "kimi_delta" in lower:
+        return "kda"
+    if (
+        "mamba" in lower
+        or "selective_state" in lower
+        or "selective_scan" in lower
+        or "ssd_chunk" in lower
+    ):
+        return "mamba2"
+    return "gdn"
+
+
+def get_op_reference(op_family: str, constants: Mapping[str, Any] | None = None) -> str:
+    """Return built-in trusted reference implementation for op_family (and variant if present)."""
+    if isinstance(constants, Mapping):
+        raw_v = constants.get("variant")
+        if isinstance(raw_v, str):
+            ref = _OP_REFERENCES_BY_VARIANT.get((op_family, raw_v.strip().lower()))
+            if ref:
+                return ref
+    return _OP_REFERENCES.get(op_family) or M2_OP_REFERENCES.get(
+        op_family, "def run(x): return x"
+    )
+
 
 _VERSION_GIT_DESCRIBE_RE = re.compile(
     r"(?:-\d+)?[-.](?:g|git)[0-9a-fA-F]{6,}(?:[-.].*)?$", re.ASCII
@@ -596,11 +735,24 @@ def compute_signature_hash16(
         for k, v in sorted(const_axes.items())
         if str(k).strip() and str(k).strip().lower() not in _DYNAMIC_VAR_AXES
     }
-    norm_constants = {
-        str(k).strip(): _canonicalize_constant_value(v)
-        for k, v in sorted((constants or {}).items())
-        if str(k).strip()
-    }
+    norm_constants: dict[str, Any] = {}
+    for raw_k, v in sorted((constants or {}).items()):
+        k = str(raw_k).strip()
+        if not k:
+            continue
+        if k == "variant":
+            if not isinstance(v, str):
+                raise ValueError(
+                    f"Constant 'variant' must be a string, got {type(v).__name__}"
+                )
+            norm_v = v.strip().lower()
+            if norm_v not in ALLOWED_LINEAR_ATTENTION_VARIANTS:
+                raise ValueError(
+                    f"Unsupported constant variant {v!r}: must be one of {sorted(ALLOWED_LINEAR_ATTENTION_VARIANTS)}"
+                )
+            norm_constants[k] = norm_v
+            continue
+        norm_constants[k] = _canonicalize_constant_value(v)
     payload = {
         "constAxes": filtered_axes,
         "constants": norm_constants,
@@ -693,6 +845,16 @@ def format_local_kernel_key(
         allow_fp8_block_scaled=allow_fp8_block_scaled,
     ):
         raise ValueError(f"Unsupported or excluded opFamily: {op_family!r}")
+    if op_family == "linear_attention_recurrent":
+        raw_variant = (constants or {}).get("variant")
+        if (
+            not isinstance(raw_variant, str)
+            or raw_variant.strip().lower() not in ALLOWED_LINEAR_ATTENTION_VARIANTS
+        ):
+            raise ValueError(
+                "opFamily 'linear_attention_recurrent' requires constants['variant'] "
+                f"in {sorted(ALLOWED_LINEAR_ATTENTION_VARIANTS)}"
+            )
     sig = compute_signature_hash16(const_axes, input_dtypes, output_dtypes, constants)
     return f"{eng}/{ver}/{mfr}/{architecture}/{op_family}/{sig}"
 
@@ -874,6 +1036,7 @@ def _extract_shapes_and_axes(
 
     if op_family in (
         "rmsnorm",
+        "fused_add_rmsnorm",
         "layernorm",
         "activation_quant",
         "custom_elementwise_fusion",
@@ -885,6 +1048,18 @@ def _extract_shapes_and_axes(
         const_axes = {"hidden_size": hidden_size}
         var_axes = {"num_tokens": num_tokens}
         in_specs: dict[str, list[str]] = {"x": ["num_tokens", "hidden_size"]}
+        if op_family == "fused_add_rmsnorm":
+            in_specs["residual"] = ["num_tokens", "hidden_size"]
+            in_specs["weight"] = ["hidden_size"]
+            return (
+                const_axes,
+                var_axes,
+                in_specs,
+                {
+                    "out": ["num_tokens", "hidden_size"],
+                    "residual_out": ["num_tokens", "hidden_size"],
+                },
+            )
         if op_family == "activation_quant":
             half_hidden_size = max(1, hidden_size // 2)
             const_axes["half_hidden_size"] = half_hidden_size
@@ -901,6 +1076,105 @@ def _extract_shapes_and_axes(
         if op_family == "custom_elementwise_fusion":
             in_specs["y"] = ["num_tokens", "hidden_size"]
         return const_axes, var_axes, in_specs, {"out": ["num_tokens", "hidden_size"]}
+
+    if op_family == "linear_attention_recurrent":
+        variant = infer_linear_attention_variant("", constants)
+        state_shape = next(
+            (
+                shp
+                for shp in input_dims
+                if isinstance(shp, list)
+                and len(shp) == 4
+                and all(isinstance(d, int) and d > 0 for d in shp)
+            ),
+            None,
+        )
+        if state_shape is not None:
+            num_tokens = state_shape[0]
+            num_heads_local = state_shape[1]
+            head_dim = state_shape[2]
+            state_dim = state_shape[3]
+        elif len(primary_shape) >= 3:
+            num_tokens = 1
+            for dim in primary_shape[:-2]:
+                num_tokens *= dim
+            num_heads_local = primary_shape[-2]
+            head_dim = primary_shape[-1]
+            state_dim = head_dim
+            if len(input_dims) >= 3 and len(input_dims[2]) >= 3:
+                state_dim = input_dims[2][-1]
+            elif len(input_dims) >= 2 and len(input_dims[1]) >= 3:
+                state_dim = input_dims[1][-1]
+        else:
+            num_tokens = primary_shape[0] if len(primary_shape) > 1 else 1
+            num_heads_local = 1
+            head_dim = primary_shape[-1]
+            state_dim = head_dim
+
+        const_axes = {
+            "num_heads_local": num_heads_local,
+            "head_dim": head_dim,
+            "state_dim": state_dim,
+        }
+        var_axes = {"num_tokens": num_tokens}
+        if variant == "mamba2":
+            return (
+                const_axes,
+                var_axes,
+                {
+                    "x": ["num_tokens", "num_heads_local", "head_dim"],
+                    "b": ["num_tokens", "num_heads_local", "state_dim"],
+                    "c": ["num_tokens", "num_heads_local", "state_dim"],
+                    "state": [
+                        "num_tokens",
+                        "num_heads_local",
+                        "head_dim",
+                        "state_dim",
+                    ],
+                    "dt": ["num_tokens", "num_heads_local"],
+                    "a": ["num_heads_local"],
+                },
+                {
+                    "out": ["num_tokens", "num_heads_local", "head_dim"],
+                    "next_state": [
+                        "num_tokens",
+                        "num_heads_local",
+                        "head_dim",
+                        "state_dim",
+                    ],
+                },
+            )
+        g_shape = (
+            ["num_tokens", "num_heads_local", "head_dim"]
+            if variant == "kda"
+            else ["num_tokens", "num_heads_local"]
+        )
+        return (
+            const_axes,
+            var_axes,
+            {
+                "q": ["num_tokens", "num_heads_local", "head_dim"],
+                "k": ["num_tokens", "num_heads_local", "head_dim"],
+                "v": ["num_tokens", "num_heads_local", "state_dim"],
+                "state": [
+                    "num_tokens",
+                    "num_heads_local",
+                    "head_dim",
+                    "state_dim",
+                ],
+                "g": g_shape,
+                "beta": ["num_tokens", "num_heads_local"],
+            },
+            {
+                "out": ["num_tokens", "num_heads_local", "state_dim"],
+                "next_state": [
+                    "num_tokens",
+                    "num_heads_local",
+                    "head_dim",
+                    "state_dim",
+                ],
+            },
+        )
 
     if op_family in (
         "rope_kv_append",
@@ -1060,11 +1334,25 @@ def _sanitize_input_dims(raw_dims: Any) -> list[list[int]]:
 def _sanitize_constants(raw_constants: Any) -> dict[str, Any]:
     if not isinstance(raw_constants, dict):
         return {}
-    allowed_keys = {"eps", "top_k", "page_size", "block_size", "is_causal", "scale"}
+    allowed_keys = {
+        "eps",
+        "top_k",
+        "page_size",
+        "block_size",
+        "is_causal",
+        "scale",
+        "variant",
+    }
     out: dict[str, Any] = {}
     for k, v in raw_constants.items():
         ks = str(k)
         if ks.lower() in _SENSITIVE_ARG_KEYS or ks not in allowed_keys:
+            continue
+        if ks == "variant":
+            if isinstance(v, str):
+                norm_v = v.strip().lower()
+                if norm_v in ALLOWED_LINEAR_ATTENTION_VARIANTS:
+                    out[ks] = norm_v
             continue
         if isinstance(v, (int, float, bool)):
             if isinstance(v, float) and not math.isfinite(v):
@@ -1073,13 +1361,181 @@ def _sanitize_constants(raw_constants: Any) -> dict[str, Any]:
     return out
 
 
+def _is_gpu_execution_category(cat: str) -> bool:
+    """Return True for GPU kernel/graph execution categories or legacy events omitting cat."""
+    if not cat or cat in _GPU_EXEC_CATEGORIES:
+        return True
+    if cat in _NON_GPU_CATEGORIES or cat in _GPU_MEM_CATEGORIES:
+        return False
+    # Stay permissive for unrecognized GPU/kernel execution categories while rejecting host categories.
+    if any(tok in cat for tok in ("runtime", "driver", "annotation", "cpu", "python")):
+        return False
+    return any(tok in cat for tok in ("kernel", "gpu", "hip", "cuda"))
+
+
+def _parse_optional_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _build_trace_correlation_and_warmup_context(
+    events: list[dict[str, Any]],
+) -> tuple[
+    dict[Any, tuple[list[list[int]], list[str], bool]],
+    dict[Any, tuple[list[list[int]], list[str], bool]],
+    list[tuple[float, float]],
+    set[Any],
+]:
+    """Build cpu_op -> runtime -> kernel shape correlation maps and capture-warmup intervals."""
+    ext_id_to_shape: dict[Any, tuple[float, list[list[int]], list[str], bool]] = {}
+    corr_to_shape: dict[Any, tuple[list[list[int]], list[str], bool]] = {}
+    cpu_ops_by_thread: dict[
+        tuple[Any, Any], list[tuple[float, float, list[list[int]], list[str], bool]]
+    ] = {}
+    runtime_events: list[dict[str, Any]] = []
+    capture_intervals: list[tuple[float, float]] = []
+    open_captures: dict[tuple[Any, Any], float] = {}
+    warmup_correlations: set[Any] = set()
+
+    for raw in events:
+        if not isinstance(raw, dict):
+            continue
+        raw_ph = raw.get("ph")
+        if raw_ph is not None and str(raw_ph).strip() not in ("", "X"):
+            continue
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        lname = name.strip().lower()
+        cat = str(raw.get("cat") or "").strip().lower()
+        args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+        ts = _parse_optional_float(raw.get("ts"))
+        dur = _parse_optional_float(raw.get("dur")) or 0.0
+        if dur < 0.0:
+            dur = 0.0
+        pid = raw.get("pid")
+        tid = raw.get("tid")
+        stream_key = (pid, args.get("stream", tid))
+
+        if "streambegincapture" in lname or "graphbegincapture" in lname:
+            if ts is not None:
+                open_captures[stream_key] = ts
+            continue
+        if "streamendcapture" in lname or "graphendcapture" in lname:
+            if ts is not None:
+                begin_ts = open_captures.pop(stream_key, None)
+                if begin_ts is None:
+                    # Fall back to most recently opened capture on the same process.
+                    for open_k in list(open_captures):
+                        if open_k[0] == pid:
+                            begin_ts = open_captures.pop(open_k)
+                            break
+                if begin_ts is not None:
+                    capture_intervals.append(
+                        (min(begin_ts, ts), max(begin_ts, ts + dur))
+                    )
+            continue
+        if (
+            "cudagraphcapture" in lname or "hipgraphcapture" in lname
+        ) and ts is not None:
+            capture_intervals.append((ts, ts + dur))
+
+        if cat == "cpu_op":
+            raw_dims = (
+                raw.get("input_dims")
+                or raw.get("shapes")
+                or args.get("Input Dims")
+                or args.get("input_dims")
+                or []
+            )
+            dims = _sanitize_input_dims(raw_dims)
+            if not dims:
+                continue
+            raw_dtypes = (
+                raw.get("input_dtypes")
+                or args.get("Input type")
+                or args.get("input_dtypes")
+                or []
+            )
+            if isinstance(raw_dtypes, str):
+                raw_dtypes = [raw_dtypes]
+            dtypes = _normalize_dtypes(
+                raw_dtypes if isinstance(raw_dtypes, list) else []
+            )
+            has_explicit_dtypes = bool(dtypes)
+            ext_id = args.get("External id")
+            if ext_id is not None:
+                prev = ext_id_to_shape.get(ext_id)
+                if prev is None or dur <= prev[0]:
+                    ext_id_to_shape[ext_id] = (dur, dims, dtypes, has_explicit_dtypes)
+            corr = args.get("correlation")
+            if corr is not None and corr not in corr_to_shape:
+                corr_to_shape[corr] = (dims, dtypes, has_explicit_dtypes)
+            if ts is not None:
+                cpu_ops_by_thread.setdefault((pid, tid), []).append(
+                    (ts, ts + dur, dims, dtypes, has_explicit_dtypes)
+                )
+        elif cat in _RUNTIME_LAUNCH_CATEGORIES:
+            runtime_events.append(raw)
+
+    for rt in runtime_events:
+        args = rt.get("args") if isinstance(rt.get("args"), dict) else {}
+        corr = args.get("correlation")
+        if corr is None:
+            continue
+        ts = _parse_optional_float(rt.get("ts"))
+        is_explicit_warmup = bool(rt.get("is_warmup") or args.get("is_warmup"))
+        if is_explicit_warmup or (
+            ts is not None and any(lo <= ts <= hi for lo, hi in capture_intervals)
+        ):
+            warmup_correlations.add(corr)
+        if corr in corr_to_shape:
+            continue
+        ext_id = args.get("External id")
+        if ext_id is not None and ext_id in ext_id_to_shape:
+            _, dims, dtypes, has_dt = ext_id_to_shape[ext_id]
+            corr_to_shape[corr] = (dims, dtypes, has_dt)
+            continue
+        if ts is not None:
+            thread_ops = cpu_ops_by_thread.get((rt.get("pid"), rt.get("tid")))
+            if thread_ops:
+                best: tuple[float, list[list[int]], list[str], bool] | None = None
+                for op_start, op_end, dims, dtypes, has_dt in thread_ops:
+                    if op_start <= ts <= op_end:
+                        span = op_end - op_start
+                        if best is None or span < best[0]:
+                            best = (span, dims, dtypes, has_dt)
+                if best is not None:
+                    corr_to_shape[corr] = (best[1], best[2], best[3])
+
+    clean_ext_map = {
+        ext_id: (dims, dtypes, has_dt)
+        for ext_id, (_, dims, dtypes, has_dt) in ext_id_to_shape.items()
+    }
+    return corr_to_shape, clean_ext_map, capture_intervals, warmup_correlations
+
+
 def _normalize_trace_event(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract only privacy-safe operator metadata (never prompt text, token IDs, or tensor values)."""
+    """Extract only privacy-safe GPU operator metadata (never prompt text, token IDs, or tensor values)."""
     if not isinstance(raw, dict):
+        return None
+    raw_ph = raw.get("ph")
+    if raw_ph is not None and str(raw_ph).strip() not in ("", "X"):
         return None
     name = raw.get("name")
     if not isinstance(name, str) or not name.strip():
         return None
+
+    cat = str(raw.get("cat") or "").strip().lower()
+    is_gpu_mem = cat in _GPU_MEM_CATEGORIES
+    if not is_gpu_mem and not _is_gpu_execution_category(cat):
+        return None
+
     args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
 
     # Duration in microseconds.
@@ -1137,7 +1593,6 @@ def _normalize_trace_event(raw: dict[str, Any]) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         call_count = 1
 
-    cat = str(raw.get("cat") or "").lower()
     is_cuda_graph = bool(
         raw.get("is_cuda_graph", False)
         or "cuda_graph" in cat
@@ -1146,10 +1601,18 @@ def _normalize_trace_event(raw: dict[str, Any]) -> dict[str, Any] | None:
         or "graphlaunch" in name.lower()
     )
     constants = _sanitize_constants(raw.get("constants") or args.get("constants"))
+    ts = _parse_optional_float(raw.get("ts"))
+    is_warmup = bool(raw.get("is_warmup") or args.get("is_warmup"))
 
     return {
         "name": name.strip(),
+        "cat": cat,
         "dur_us": dur_us,
+        "ts": ts,
+        "correlation": args.get("correlation"),
+        "external_id": args.get("External id"),
+        "is_warmup": is_warmup,
+        "is_gpu_mem": is_gpu_mem,
         "input_dims": input_dims,
         "input_dtypes": input_dtypes,
         "output_dtypes": output_dtypes,
@@ -1315,12 +1778,26 @@ def _synthesize_input_dims_from_model_dims(
 
     if op_family in (
         "rmsnorm",
+        "fused_add_rmsnorm",
         "layernorm",
         "moe_permute_unpermute",
         "custom_elementwise_fusion",
     ):
         if hidden_size > 0:
             return [[num_tokens, hidden_size]], dtypes
+        return [], []
+    if op_family == "linear_attention_recurrent":
+        lin_heads = (
+            _positive_int(model_dims.get("linear_num_value_heads")) or num_heads_local
+        )
+        lin_k_dim = _positive_int(model_dims.get("linear_key_head_dim")) or head_dim
+        lin_v_dim = (
+            _positive_int(model_dims.get("linear_value_head_dim"))
+            or _positive_int(model_dims.get("ssm_state_size"))
+            or lin_k_dim
+        )
+        if lin_heads > 0 and lin_k_dim > 0 and lin_v_dim > 0:
+            return [[num_tokens, lin_heads, lin_k_dim, lin_v_dim]], dtypes
         return [], []
     if op_family == "activation_quant":
         act_width = intermediate_local * 2 if intermediate_local > 0 else hidden_size
@@ -1367,6 +1844,7 @@ def distill_trace_events(
     """Distill profiler events into privacy-safe FlashInfer Trace Definition + Workload JSON."""
     filtered_excluded_count = 0
     unclassified_count = 0
+    warmup_shapes_excluded = 0
     cuda_graph_hotspots: dict[str, dict[str, Any]] = {}
     grouped_defs: dict[str, dict[str, Any]] = {}
     grouped_workloads: dict[
@@ -1376,6 +1854,13 @@ def distill_trace_events(
     excluded_gpu_us = 0.0
     unclassified_gpu_us = 0.0
     used_synthetic_shapes = False
+
+    (
+        corr_to_shape,
+        ext_id_to_shape,
+        capture_intervals,
+        warmup_correlations,
+    ) = _build_trace_correlation_and_warmup_context(events)
 
     norm_mfr = (manufacturer or "unknown").strip().lower() or "unknown"
     norm_arch = normalize_arch(norm_mfr, architecture) or "unknown"
@@ -1401,10 +1886,25 @@ def distill_trace_events(
         ev = _normalize_trace_event(raw)
         if ev is None:
             continue
+
+        ev_ts = ev["ts"]
+        ev_corr = ev["correlation"]
+        is_capture_warmup = bool(
+            ev["is_warmup"]
+            or (
+                ev_ts is not None
+                and any(lo <= ev_ts <= hi for lo, hi in capture_intervals)
+            )
+            or (ev_corr is not None and ev_corr in warmup_correlations)
+        )
+        if is_capture_warmup:
+            warmup_shapes_excluded += 1
+            continue
+
         total_gpu_us += ev["dur_us"]
         name = ev["name"]
 
-        if is_excluded_operator(
+        if ev["is_gpu_mem"] or is_excluded_operator(
             name,
             arch=norm_arch,
             manufacturer=norm_mfr,
@@ -1415,6 +1915,7 @@ def distill_trace_events(
             continue
 
         capped_name = name[:_MAX_HOTSPOT_KERNEL_NAME_LEN]
+        recorded_hotspot = False
         if ev["is_cuda_graph"]:
             hs = cuda_graph_hotspots.setdefault(
                 capped_name,
@@ -1426,6 +1927,7 @@ def distill_trace_events(
             )
             hs["total_duration_us"] += ev["dur_us"]
             hs["call_count"] += ev["call_count"]
+            recorded_hotspot = True
 
         op_family = classify_op_family(
             name,
@@ -1441,19 +1943,39 @@ def distill_trace_events(
         eff_input_dims = ev["input_dims"]
         eff_input_dtypes = ev["input_dtypes"]
         eff_raw_out_dtypes = ev["output_dtypes"]
+        has_explicit_dtypes = bool(ev.get("has_explicit_dtypes"))
+
         if not eff_input_dims:
-            # CUDA-graph kernel launch without aten input shapes: record hotspot, and
-            # synthesize static per-GPU dims from engine model_config when available.
-            hs = cuda_graph_hotspots.setdefault(
-                capped_name,
-                {
-                    "kernel_name": capped_name,
-                    "total_duration_us": 0.0,
-                    "call_count": 0,
-                },
+            corr_hit = (
+                corr_to_shape.get(ev_corr) if ev_corr is not None else None
+            ) or (
+                ext_id_to_shape.get(ev["external_id"])
+                if ev["external_id"] is not None
+                else None
             )
-            hs["total_duration_us"] += ev["dur_us"]
-            hs["call_count"] += ev["call_count"]
+            if corr_hit is not None:
+                c_dims, c_dtypes, c_has_dt = corr_hit
+                eff_input_dims = c_dims
+                if c_dtypes and not has_explicit_dtypes:
+                    eff_input_dtypes = c_dtypes
+                    eff_raw_out_dtypes = list(c_dtypes[:1])
+                    has_explicit_dtypes = c_has_dt
+
+        if not eff_input_dims:
+            # CUDA-graph kernel launch without aten input shapes: record hotspot once, and
+            # synthesize static per-GPU dims from engine model_config when available.
+            if not recorded_hotspot:
+                hs = cuda_graph_hotspots.setdefault(
+                    capped_name,
+                    {
+                        "kernel_name": capped_name,
+                        "total_duration_us": 0.0,
+                        "call_count": 0,
+                    },
+                )
+                hs["total_duration_us"] += ev["dur_us"]
+                hs["call_count"] += ev["call_count"]
+                recorded_hotspot = True
             synth_dims, synth_dtypes = _synthesize_input_dims_from_model_dims(
                 op_family, model_dims
             )
@@ -1461,17 +1983,44 @@ def distill_trace_events(
                 continue
             used_synthetic_shapes = True
             eff_input_dims = synth_dims
-            if synth_dtypes and not ev.get("has_explicit_dtypes"):
+            if synth_dtypes and not has_explicit_dtypes:
                 eff_input_dtypes = synth_dtypes
                 eff_raw_out_dtypes = list(synth_dtypes[:1])
 
+        eff_constants = dict(ev["constants"])
+        if op_family == "linear_attention_recurrent":
+            eff_constants["variant"] = infer_linear_attention_variant(
+                name, eff_constants
+            )
+
         const_axes, var_axes, in_shape_map, out_shape_map = _extract_shapes_and_axes(
-            op_family, eff_input_dims, ev["constants"]
+            op_family, eff_input_dims, eff_constants
         )
+        eff_in_dtypes_list: list[str] = []
+        for idx, in_name in enumerate(in_shape_map):
+            if idx < len(eff_input_dtypes):
+                eff_in_dtypes_list.append(eff_input_dtypes[idx])
+            elif op_family == "linear_attention_recurrent" and in_name in (
+                "state",
+                "g",
+                "beta",
+                "dt",
+                "a",
+            ):
+                eff_in_dtypes_list.append("float32")
+            else:
+                eff_in_dtypes_list.append(eff_input_dtypes[0])
+
         eff_output_dtypes: list[str] = []
         for idx, out_name in enumerate(out_shape_map):
             if out_name == "indices":
                 eff_output_dtypes.append("int64")
+            elif out_name == "next_state":
+                eff_output_dtypes.append(
+                    eff_raw_out_dtypes[idx]
+                    if idx < len(eff_raw_out_dtypes)
+                    else "float32"
+                )
             elif idx < len(eff_raw_out_dtypes):
                 eff_output_dtypes.append(eff_raw_out_dtypes[idx])
             else:
@@ -1484,9 +2033,11 @@ def distill_trace_events(
             arch=norm_arch,
             op_family=op_family,
             const_axes=const_axes,
-            input_dtypes=eff_input_dtypes,
+            input_dtypes=eff_in_dtypes_list
+            if op_family == "linear_attention_recurrent"
+            else eff_input_dtypes,
             output_dtypes=eff_output_dtypes,
-            constants=ev["constants"],
+            constants=eff_constants,
             allow_fp8_block_scaled=eff_allow_fp8,
         )
         sig16 = local_key.rsplit("/", 1)[-1]
@@ -1502,11 +2053,7 @@ def distill_trace_events(
 
             inputs_spec: dict[str, dict[str, Any]] = {}
             for idx, (in_name, dims_ref) in enumerate(in_shape_map.items()):
-                dtype = (
-                    eff_input_dtypes[idx]
-                    if idx < len(eff_input_dtypes)
-                    else eff_input_dtypes[0]
-                )
+                dtype = eff_in_dtypes_list[idx]
                 inputs_spec[in_name] = {"shape": dims_ref, "dtype": dtype}
 
             outputs_spec: dict[str, dict[str, Any]] = {}
@@ -1534,6 +2081,9 @@ def distill_trace_events(
                     runtime_hooked_families=eff_runtime_hooked,
                 )
             )
+            def_tags = [canonical_engine_name(engine), op_family]
+            if op_family == "linear_attention_recurrent":
+                def_tags.append(str(eff_constants["variant"]))
             grouped_defs[local_key] = {
                 "definition": {
                     "name": def_name,
@@ -1542,9 +2092,8 @@ def distill_trace_events(
                     "axes": axes_spec,
                     "inputs": inputs_spec,
                     "outputs": outputs_spec,
-                    "reference": _OP_REFERENCES.get(op_family)
-                    or M2_OP_REFERENCES.get(op_family, "def run(x): return x"),
-                    "tags": [canonical_engine_name(engine), op_family],
+                    "reference": get_op_reference(op_family, eff_constants),
+                    "tags": def_tags,
                     "hook_status": hook_status,
                 },
                 "local_kernel_key": local_key,
@@ -1734,6 +2283,7 @@ def distill_trace_events(
             "steps_captured": int(steps_captured),
             "filtered_excluded_count": int(filtered_excluded_count),
             "unclassified_count": int(unclassified_count),
+            "warmup_shapes_excluded": int(warmup_shapes_excluded),
             "raw_bytes_staged": int(raw_bytes_staged),
             "wall_clock_seconds": round(float(wall_clock_seconds), 4),
             "cuda_graph_hotspots": hotspots,

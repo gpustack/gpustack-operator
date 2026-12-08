@@ -4,8 +4,8 @@ import "testing"
 
 func TestAllowedOpFamilies(t *testing.T) {
 	allowed := AllowedOpFamilies()
-	if len(allowed) != 13 {
-		t.Fatalf("AllowedOpFamilies() len = %d, want 13", len(allowed))
+	if len(allowed) != 15 {
+		t.Fatalf("AllowedOpFamilies() len = %d, want 15", len(allowed))
 	}
 
 	for _, op := range allowed {
@@ -42,6 +42,7 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 	}{
 		// Allowed single-GPU op families
 		{name: "rmsnorm", op: "rmsnorm", wantCategory: OpCategoryAllowed, wantAllowed: true},
+		{name: "fused_add_rmsnorm", op: "fused_add_rmsnorm", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "layernorm", op: "layernorm", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "rope_kv_append", op: "rope_kv_append", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "activation_quant", op: "activation_quant", wantCategory: OpCategoryAllowed, wantAllowed: true},
@@ -50,6 +51,7 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 		{name: "paged_attention", op: "paged_attention", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "ragged_prefill_attention", op: "ragged_prefill_attention", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "mla_local", op: "mla_local", wantCategory: OpCategoryAllowed, wantAllowed: true},
+		{name: "linear_attention_recurrent", op: "linear_attention_recurrent", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "speculative_verify", op: "speculative_verify", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "sampling_logits", op: "sampling_logits", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "custom_elementwise_fusion", op: "custom_elementwise_fusion", wantCategory: OpCategoryAllowed, wantAllowed: true},
@@ -200,84 +202,84 @@ func TestFP8BlockScaledGEMMCapabilityAndArchGating(t *testing.T) {
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true},
 			wantArchOK:   true,
 			wantAllowed:  true,
-			wantFamilyCt: 14,
+			wantFamilyCt: 16,
 		},
 		{
 			name:         "nvidia sm_100a with hook capability map",
 			caps:         OpCapabilities{Manufacturer: "NVIDIA", Arch: "SM_100A", OpHooks: map[string]string{"fp8_block_scaled_gemm": "serving_hooked"}},
 			wantArchOK:   true,
 			wantAllowed:  true,
-			wantFamilyCt: 14,
+			wantFamilyCt: 16,
 		},
 		{
 			name:         "amd gfx942 with target features and capability",
 			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx942:sramecc+:xnack-", FP8BlockScaledGEMM: true},
 			wantArchOK:   true,
 			wantAllowed:  true,
-			wantFamilyCt: 14,
+			wantFamilyCt: 16,
 		},
 		{
 			name:         "amd gfx950 with capability",
 			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx950", FP8BlockScaledGEMM: true},
 			wantArchOK:   true,
 			wantAllowed:  true,
-			wantFamilyCt: 14,
+			wantFamilyCt: 16,
 		},
 		{
 			name:         "supported arch sm_90a but capability absent fails closed",
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a"},
 			wantArchOK:   true,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "supported arch gfx942 but hook is no-production-hook fails closed",
 			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx942", OpHooks: map[string]string{"fp8_block_scaled_gemm": "no-production-hook"}},
 			wantArchOK:   true,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "unsupported arch sm_80 fails closed even with capability",
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_80", FP8BlockScaledGEMM: true},
 			wantArchOK:   false,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "unsupported arch sm_89 fails closed even with capability",
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_89", FP8BlockScaledGEMM: true},
 			wantArchOK:   false,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "bare sm_90 without variant suffix fails closed",
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90", FP8BlockScaledGEMM: true},
 			wantArchOK:   false,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "unsupported arch gfx90a fails closed even with capability",
 			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx90a", FP8BlockScaledGEMM: true},
 			wantArchOK:   false,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "mismatched manufacturer amd with sm_90a fails closed",
 			caps:         OpCapabilities{Manufacturer: "amd", Arch: "sm_90a", FP8BlockScaledGEMM: true},
 			wantArchOK:   false,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 		{
 			name:         "missing arch with capability fails closed",
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "", FP8BlockScaledGEMM: true},
 			wantArchOK:   false,
 			wantAllowed:  false,
-			wantFamilyCt: 13,
+			wantFamilyCt: 15,
 		},
 	}
 

@@ -55,6 +55,7 @@ func TestClient_ProbeLifecycleAndPayloads(t *testing.T) {
 				Diagnostics: ProbeDiagnostics{
 					StepsCaptured:         4,
 					FilteredExcludedCount: 2,
+					WarmupShapesExcluded:  3,
 					RawBytesStaged:        4096,
 					WallClockSeconds:      0.42,
 				},
@@ -140,6 +141,7 @@ func TestClient_ProbeLifecycleAndPayloads(t *testing.T) {
 	got, err := client.GetProbe(ctx, target)
 	require.NoError(t, err)
 	require.Equal(t, ProbeStateCompleted, got.State)
+	require.Equal(t, 3, got.Diagnostics.WarmupShapesExcluded)
 	require.NotNil(t, got.Payload)
 	require.Len(t, got.Payload.Definitions, 1)
 	require.Len(t, got.Payload.Workloads, 1)

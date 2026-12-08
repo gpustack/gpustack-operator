@@ -825,9 +825,11 @@ func TestForgeMock_EmitsFamilyAppropriateSignaturesAndMockMetadata(t *testing.T)
 		wantSigSubstr string
 	}{
 		{opFamily: modelkernelkey.OpFamilyRMSNorm, wantSigSubstr: "def run(x, weight=None, eps=1e-6):"},
+		{opFamily: modelkernelkey.OpFamilyFusedAddRMSNorm, wantSigSubstr: "def run(x, residual, weight, eps=1e-6):"},
 		{opFamily: modelkernelkey.OpFamilyLayerNorm, wantSigSubstr: "def run(x, weight=None, bias=None, eps=1e-5):"},
 		{opFamily: modelkernelkey.OpFamilyActivationQuant, wantSigSubstr: "def run(x):"},
 		{opFamily: modelkernelkey.OpFamilyRopeKVAppend, wantSigSubstr: "def run(q, k, cos, sin):"},
+		{opFamily: modelkernelkey.OpFamilyLinearAttentionRecurrent, wantSigSubstr: "def run(q, k, v, state, g=None, beta=None):"},
 		{opFamily: modelkernelkey.OpFamilyMoERouterTopK, wantSigSubstr: "def run(logits, top_k=2):"},
 		{opFamily: modelkernelkey.OpFamilyPagedAttention, wantSigSubstr: "def run(q, k_cache, v_cache):"},
 	}

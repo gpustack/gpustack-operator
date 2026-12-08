@@ -463,7 +463,7 @@ def test_sglang_inprocess_probe_record_shapes_and_all_rank_cleanup(
         payload = body["payload"]
         assert payload["engine"] == "sglang"
         assert payload["engine_version"] == "0.4"
-        assert [d["op_type"] for d in payload["definitions"]] == ["rmsnorm"]
+        assert [d["op_type"] for d in payload["definitions"]] == ["fused_add_rmsnorm"]
         assert payload["diagnostics"]["filtered_excluded_count"] == 2
         assert "DO_NOT_LEAK_THIS_PROMPT" not in json.dumps(payload)
 
@@ -538,7 +538,7 @@ def test_sglang_inprocess_probe_record_shapes_and_all_rank_cleanup(
         await asyncio.sleep(0.05)
         r_g = await send_asgi_request(req_app, "GET", "/gpustack/v1/probe")
         assert r_g.json()["state"] == "completed"
-        assert r_g.json()["payload"]["definitions"][0]["op_type"] == "rmsnorm"
+        assert r_g.json()["payload"]["definitions"][0]["op_type"] == "fused_add_rmsnorm"
 
     run_sync(_run_sglang_req())
 
@@ -3010,7 +3010,7 @@ def test_all_allowlisted_families_register_torch_custom_op_and_fake_with_mutates
         reset_process_kernel_registry,
     )
     from gpustack_engine_sentinel.probe import ALLOWED_OP_FAMILIES
-    from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    from gpustack_engine_sentinel.verifier_families.moe_gemm import (
         M2_OP_FAMILIES,
         OP_FP8_BLOCK_SCALED_GEMM,
         OP_MOE_GROUPED_GEMM,
@@ -3494,3 +3494,330 @@ def test_verify_manifest_checksum_accepts_bare_hex_and_rejects_bad_or_mismatched
         explicit_sha256=bare_hex,
         require_digest=True,
     )
+
+
+def test_unified_rmsnorm_fused_add_rmsnorm_gemma_guard_and_compiled_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unified RMSNorm wrapper dispatches rmsnorm & fused_add_rmsnorm, guards Gemma, and registers mutates_args=('residual',)."""
+    import sys
+    import types
+
+    from gpustack_engine_sentinel.kernel_loader import (
+        _allocate_device_aot_output,
+        _resolve_op_families_for_class,
+        discover_runtime_hookable_op_families,
+        patch_sglang_activation_module,
+        patch_vllm_layernorm_module,
+    )
+
+    reset_process_kernel_registry()
+
+    class _TrackTensor:
+        def __init__(self, shape: tuple[int, ...], tag: str = "t") -> None:
+            self.shape = tuple(shape)
+            self.tag = tag
+            self.dtype = "bfloat16"
+            self.device = "cuda"
+            self.copy_calls: list[Any] = []
+
+        def copy_(self, src: Any) -> _TrackTensor:
+            self.copy_calls.append(src)
+            return self
+
+        def float(self) -> _TrackTensor:
+            return self
+
+        def new_empty(self, shape: tuple[int, ...]) -> _TrackTensor:
+            return _TrackTensor(shape, tag="alloc")
+
+    # Verify 4D next_state device_aot allocation for linear_attention_recurrent.
+    q_t = _TrackTensor((2, 4, 8), "q")
+    k_t = _TrackTensor((2, 4, 8), "k")
+    v_t = _TrackTensor((2, 4, 16), "v")
+    s_t = _TrackTensor((2, 4, 8, 16), "state")
+    alloc_state = _allocate_device_aot_output(
+        "linear_attention_recurrent",
+        q_t,
+        "fp32",
+        scalars={"num_heads_local": 4, "head_dim": 8, "state_dim": 16},
+        torch_mod=None,
+        output_name="next_state",
+        in_tensors=[q_t, k_t, v_t, s_t],
+    )
+    assert alloc_state.shape == (2, 4, 8, 16)
+    alloc_out = _allocate_device_aot_output(
+        "linear_attention_recurrent",
+        q_t,
+        "bf16",
+        scalars={"num_heads_local": 4, "head_dim": 8, "state_dim": 16},
+        torch_mod=None,
+        output_name="out",
+        in_tensors=[q_t, k_t, v_t, s_t],
+    )
+    assert alloc_out.shape == (2, 4, 16)
+
+    # Verify narrowed gated-norm guard, GeluAndMul isolation, and signature-aware fused_add_rmsnorm discovery.
+    class RMSNormGated:
+        def forward_cuda(self, x: Any, residual: Any = None) -> Any:
+            return x
+
+    class GatedDeltaNet:
+        def forward(self, q: Any, k: Any, v: Any, state: Any) -> Any:
+            return q, state
+
+    class GeluAndMul:
+        def forward_cuda(self, x: Any) -> Any:
+            return ("stock_gelu", x)
+
+    class SiluAndMul:
+        def forward_cuda(self, x: Any) -> Any:
+            return ("stock_silu", x)
+
+    class RMSNormNoResidual:
+        def forward_cuda(self, x: Any) -> Any:
+            return x
+
+    class RMSNormWithResidual:
+        def __init__(self, hidden_size: int) -> None:
+            self.hidden_size = hidden_size
+            self.weight = _TrackTensor((hidden_size,), "w")
+            self.variance_epsilon = 1e-6
+
+        def forward_cuda(self, x: Any, residual: Any = None) -> Any:
+            return ("stock_rms", x, residual)
+
+    class GemmaRMSNorm(RMSNormWithResidual):
+        def forward_cuda(self, x: Any, residual: Any = None) -> Any:
+            return ("stock_gemma", x, residual)
+
+    assert _resolve_op_families_for_class(RMSNormGated) == ()
+    assert _resolve_op_families_for_class(GatedDeltaNet) == (
+        "linear_attention_recurrent",
+    )
+    assert _resolve_op_families_for_class(GeluAndMul) == ()
+    assert _resolve_op_families_for_class(SiluAndMul) == ("activation_quant",)
+    assert _resolve_op_families_for_class(RMSNormNoResidual) == ("rmsnorm",)
+    assert _resolve_op_families_for_class(RMSNormWithResidual) == (
+        "rmsnorm",
+        "fused_add_rmsnorm",
+    )
+
+    # Verify dynamic runtime introspection on SGLang activation & linear_attention modules.
+    fake_sgl_act = types.ModuleType("sglang.srt.layers.activation")
+    fake_sgl_act.SiluAndMul = SiluAndMul  # type: ignore[attr-defined]
+    fake_sgl_act.GeluAndMul = GeluAndMul  # type: ignore[attr-defined]
+    fake_sgl_lin = types.ModuleType("sglang.srt.layers.attention.fla.gated_delta_net")
+    fake_sgl_lin.GatedDeltaNet = GatedDeltaNet  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.activation", fake_sgl_act)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.layers.attention.fla.gated_delta_net", fake_sgl_lin
+    )
+    sgl_fams = discover_runtime_hookable_op_families("SGLang")
+    assert sgl_fams is not None
+    assert "activation_quant" in sgl_fams
+    assert "linear_attention_recurrent" in sgl_fams
+
+    # Build a manifest containing BOTH rmsnorm and fused_add_rmsnorm + activation_quant.
+    bundle = tmp_path / "dual_bundle"
+    (bundle / "kernels").mkdir(parents=True)
+    (bundle / "solutions").mkdir(parents=True)
+    rms_key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 64},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    fused_key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="fused_add_rmsnorm",
+        const_axes={"hidden_size": 64},
+        input_dtypes=["bfloat16", "bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16", "bfloat16"],
+    )
+    act_key = format_local_kernel_key(
+        engine="SGLang",
+        engine_version="0.5.0",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="activation_quant",
+        const_axes={"hidden_size": 64},
+        input_dtypes=["bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    (bundle / "kernels" / "rms.py").write_text(
+        "def run(x, weight, eps=1e-6):\n    return ('forged_rms', x)\n",
+        encoding="utf-8",
+    )
+    # Return (out, residual) in-place (zero-copy) when x.tag == 'inplace', else new tensor.
+    (bundle / "kernels" / "fused.py").write_text(
+        "def run(x, residual, weight, eps=1e-6):\n"
+        "    if getattr(x, 'tag', '') == 'inplace':\n"
+        "        return (('forged_fused', x), residual)\n"
+        "    return (('forged_fused', x), ('new_res', residual))\n",
+        encoding="utf-8",
+    )
+    (bundle / "solutions" / "rms.json").write_text(
+        json.dumps({"name": "rms", "constAxes": {"hidden_size": 64}}),
+        encoding="utf-8",
+    )
+    (bundle / "solutions" / "fused.json").write_text(
+        json.dumps({"name": "fused", "constAxes": {"hidden_size": 64}}),
+        encoding="utf-8",
+    )
+    manifest = {
+        "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
+        "compatibility": {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": "nvidia",
+            "architecture": "sm_90a",
+        },
+        "entries": [
+            {
+                "localKernelKey": rms_key,
+                "definition": "rmsnorm_64",
+                "libraryPath": "kernels/rms.py",
+                "solutionPath": "solutions/rms.json",
+                "entrypoint": "run",
+                "constAxes": {"hidden_size": 64},
+            },
+            {
+                "localKernelKey": fused_key,
+                "definition": "fused_add_rmsnorm_64",
+                "libraryPath": "kernels/fused.py",
+                "solutionPath": "solutions/fused.json",
+                "entrypoint": "run",
+                "constAxes": {"hidden_size": 64},
+            },
+        ],
+    }
+    (bundle / "dispatch-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(bundle))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.8.5")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_MANUFACTURER", "nvidia")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_ARCHITECTURE", "sm_90a")
+
+    # Install mock torch to assert custom_op schema & mutates_args=("residual",).
+    registered_schemas: dict[str, tuple[tuple[str, ...], str]] = {}
+    compiling = [False]
+
+    def _custom_op(
+        qualname: str,
+        fn: Any,
+        mutates_args: tuple[str, ...] = (),
+        schema: str = "",
+    ) -> Any:
+        registered_schemas[qualname] = (tuple(mutates_args), schema)
+
+        class _H:
+            def __call__(self, *a: Any, **kw: Any) -> Any:
+                return fn(*a, **kw)
+
+            @staticmethod
+            def register_fake(_f: Any) -> None:
+                return None
+
+        return _H()
+
+    mock_torch = types.ModuleType("torch")
+    mock_torch.compiler = types.SimpleNamespace(is_compiling=lambda: compiling[0])  # type: ignore[attr-defined]
+    mock_torch.library = types.SimpleNamespace(custom_op=_custom_op)  # type: ignore[attr-defined]
+    mock_torch.empty_like = lambda t: t  # type: ignore[attr-defined]
+    mock_torch.rsqrt = lambda t: t  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", mock_torch)
+
+    ln_mod = types.ModuleType("vllm.model_executor.layers.layernorm")
+    ln_mod.RMSNorm = RMSNormWithResidual  # type: ignore[attr-defined]
+    ln_mod.GemmaRMSNorm = GemmaRMSNorm  # type: ignore[attr-defined]
+    patch_vllm_layernorm_module(ln_mod)
+
+    rms = ln_mod.RMSNorm(64)
+    gemma = ln_mod.GemmaRMSNorm(64)
+    x_copy = _TrackTensor((2, 64), "copy")
+    x_inplace = _TrackTensor((2, 64), "inplace")
+    res1 = _TrackTensor((2, 64), "r1")
+    res2 = _TrackTensor((2, 64), "r2")
+
+    # 1. Eager dual dispatch on SAME RMSNorm class.
+    assert rms.forward_cuda(x_copy)[0] == "forged_rms"
+    out_copy, out_res1 = rms.forward_cuda(x_copy, res1)
+    assert out_copy == ("forged_fused", x_copy)
+    assert out_res1 is res1
+    assert len(res1.copy_calls) == 1  # non-aliased output copied into residual
+
+    out_ip, out_res2 = rms.forward_cuda(x_inplace, res2)
+    assert out_ip == ("forged_fused", x_inplace)
+    assert out_res2 is res2
+    assert len(res2.copy_calls) == 0  # zero-copy when residual_out is residual
+
+    # 2. GemmaRMSNorm MUST fail closed on fused_add_rmsnorm (both eager and compiled).
+    assert gemma.forward_cuda(x_copy, res1)[0] == "stock_gemma"
+
+    # 3. Compiled fullgraph custom op uses mutates_args=("residual",) -> Tensor, outer returns (out, residual).
+    compiling[0] = True
+    c_out, c_res = rms.forward_cuda(x_copy, res1)
+    assert c_out == ("forged_fused", x_copy)
+    assert c_res is res1
+    assert gemma.forward_cuda(x_copy, res1)[0] == "stock_gemma"
+    compiling[0] = False
+
+    fused_ops = [
+        (q, meta) for q, meta in registered_schemas.items() if "fused_add_rmsnorm" in q
+    ]
+    assert len(fused_ops) == 1
+    assert fused_ops[0][1][0] == ("residual",)
+    assert "-> Tensor" in fused_ops[0][1][1]
+
+    # 4. SGLang activation module patches SiluAndMul while isolating GeluAndMul.
+    reset_process_kernel_registry()
+    sgl_bundle = tmp_path / "sgl_act_bundle"
+    (sgl_bundle / "kernels").mkdir(parents=True)
+    (sgl_bundle / "solutions").mkdir(parents=True)
+    (sgl_bundle / "kernels" / "act.py").write_text(
+        "def run(x):\n    return ('forged_silu', x)\n", encoding="utf-8"
+    )
+    (sgl_bundle / "solutions" / "act.json").write_text(
+        json.dumps({"name": "act", "constAxes": {"hidden_size": 64}}),
+        encoding="utf-8",
+    )
+    (sgl_bundle / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
+                "compatibility": {
+                    "engine": "SGLang",
+                    "engineVersion": "0.5.0",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "entries": [
+                    {
+                        "localKernelKey": act_key,
+                        "definition": "activation_quant_64",
+                        "libraryPath": "kernels/act.py",
+                        "solutionPath": "solutions/act.json",
+                        "entrypoint": "run",
+                        "constAxes": {"hidden_size": 64},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(sgl_bundle))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.5.0")
+    patch_sglang_activation_module(fake_sgl_act)
+    x64 = _TrackTensor((2, 64), "x")
+    assert fake_sgl_act.SiluAndMul().forward_cuda(x64) == ("forged_silu", x64)
+    assert fake_sgl_act.GeluAndMul().forward_cuda(x64) == ("stock_gelu", x64)
+    reset_process_kernel_registry()

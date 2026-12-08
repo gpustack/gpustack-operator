@@ -705,3 +705,154 @@ func TestM2MoEGroupedAndFP8BlockScaledKernelKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestFusedAddRMSNormAndLinearAttentionVariantKeys(t *testing.T) {
+	fusedSpec := BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      OpFamilyFusedAddRMSNorm,
+		ConstAxes:     map[string]int64{"hidden_size": 4096},
+		InputDtypes:   []string{"bfloat16", "bfloat16", "bfloat16"},
+		OutputDtypes:  []string{"bfloat16", "bfloat16"},
+		Constants:     map[string]any{"eps": 1e-6},
+	}
+	fusedKey, err := Build(fusedSpec)
+	if err != nil {
+		t.Fatalf("Build(fused_add_rmsnorm) unexpected error: %v", err)
+	}
+	fusedRaw, err := fusedKey.Format()
+	if err != nil {
+		t.Fatalf("fusedKey.Format() unexpected error: %v", err)
+	}
+	if _, err := Parse(fusedRaw); err != nil {
+		t.Fatalf("Parse(%q) unexpected error: %v", fusedRaw, err)
+	}
+
+	variants := []string{
+		LinearAttentionVariantGDN,
+		LinearAttentionVariantKDA,
+		LinearAttentionVariantMamba2,
+	}
+	seenHashes := make(map[string]string, len(variants))
+	for _, variant := range variants {
+		spec := BuildSpec{
+			Engine:        "SGLang",
+			EngineVersion: "0.5.15",
+			Manufacturer:  "nvidia",
+			Arch:          "sm_90a",
+			OpFamily:      OpFamilyLinearAttentionRecurrent,
+			ConstAxes: map[string]int64{
+				"num_heads_local": 16,
+				"head_dim":        128,
+				"state_dim":       128,
+			},
+			InputDtypes:  []string{"bfloat16", "bfloat16", "bfloat16", "float32", "float32", "float32"},
+			OutputDtypes: []string{"bfloat16", "float32"},
+			Constants:    map[string]any{"variant": variant},
+		}
+		k, buildErr := Build(spec)
+		if buildErr != nil {
+			t.Fatalf("Build(linear_attention_recurrent, %q) unexpected error: %v", variant, buildErr)
+		}
+		if prev, dup := seenHashes[k.SignatureHash16]; dup {
+			t.Fatalf("variant %q collided with %q on signatureHash16 %q", variant, prev, k.SignatureHash16)
+		}
+		seenHashes[k.SignatureHash16] = variant
+
+		raw, fmtErr := k.Format()
+		if fmtErr != nil {
+			t.Fatalf("Format(%q) unexpected error: %v", variant, fmtErr)
+		}
+		if _, parseErr := Parse(raw); parseErr != nil {
+			t.Fatalf("Parse(%q) unexpected error: %v", raw, parseErr)
+		}
+
+		// Uppercase / whitespace variant canonicalizes to identical hash.
+		upperSpec := spec
+		upperSpec.Constants = map[string]any{"variant": " " + variant + " "}
+		upperKey, upperErr := Build(upperSpec)
+		if upperErr != nil {
+			t.Fatalf("Build trimmed variant %q error: %v", variant, upperErr)
+		}
+		if upperKey.SignatureHash16 != k.SignatureHash16 || upperKey.Constants["variant"] != variant {
+			t.Fatalf("canonicalized variant key mismatch: got %+v want %+v", upperKey, k)
+		}
+	}
+
+	// Missing variant fails closed on Build and on Validate when signature inputs are populated.
+	missingVariantSpec := BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      OpFamilyLinearAttentionRecurrent,
+		ConstAxes:     map[string]int64{"num_heads_local": 16, "head_dim": 128, "state_dim": 128},
+		InputDtypes:   []string{"bfloat16"},
+		OutputDtypes:  []string{"bfloat16", "float32"},
+	}
+	if _, err := Build(missingVariantSpec); err == nil {
+		t.Fatal("Build(linear_attention_recurrent without variant) expected error, got nil")
+	}
+
+	// Disallowed variant values fail closed.
+	for _, badVariant := range []any{"", "gla", "rwkv", 42, true} {
+		badSpec := missingVariantSpec
+		badSpec.Constants = map[string]any{"variant": badVariant}
+		if _, err := Build(badSpec); err == nil {
+			t.Fatalf("Build(linear_attention_recurrent, variant=%v) expected error, got nil", badVariant)
+		}
+		if _, err := ComputeSignatureHash(badSpec.ConstAxes, badSpec.InputDtypes, badSpec.OutputDtypes, badSpec.Constants); err == nil {
+			t.Fatalf("ComputeSignatureHash(variant=%v) expected error, got nil", badVariant)
+		}
+	}
+
+	// Validate rejects a key with signature inputs when linear_attention_recurrent lacks variant.
+	noVariantHash, err := ComputeSignatureHash(map[string]int64{"head_dim": 128}, []string{"bfloat16"}, []string{"bfloat16", "float32"}, nil)
+	if err != nil {
+		t.Fatalf("ComputeSignatureHash unexpected error: %v", err)
+	}
+	badKey := LocalKernelKey{
+		Engine:          "vllm",
+		EngineVersion:   "0.8",
+		Manufacturer:    "nvidia",
+		Arch:            "sm_90a",
+		OpFamily:        OpFamilyLinearAttentionRecurrent,
+		ConstAxes:       map[string]int64{"head_dim": 128},
+		InputDtypes:     []string{"bfloat16"},
+		OutputDtypes:    []string{"bfloat16", "float32"},
+		SignatureHash16: noVariantHash,
+	}
+	if err := badKey.Validate(); err == nil {
+		t.Fatal("LocalKernelKey.Validate() for linear_attention_recurrent without variant expected error, got nil")
+	}
+
+	// Validate rejects non-canonical mixed-case or padded variant values on struct-literal keys.
+	nonCanonHash, err := ComputeSignatureHash(
+		map[string]int64{"head_dim": 128},
+		[]string{"bfloat16"},
+		[]string{"bfloat16", "float32"},
+		map[string]any{"variant": "gdn"},
+	)
+	if err != nil {
+		t.Fatalf("ComputeSignatureHash unexpected error: %v", err)
+	}
+	for _, nonCanon := range []string{"GDN", " gdn ", "Kda", "MAMBA2"} {
+		nonCanonKey := LocalKernelKey{
+			Engine:          "vllm",
+			EngineVersion:   "0.8",
+			Manufacturer:    "nvidia",
+			Arch:            "sm_90a",
+			OpFamily:        OpFamilyLinearAttentionRecurrent,
+			ConstAxes:       map[string]int64{"head_dim": 128},
+			InputDtypes:     []string{"bfloat16"},
+			OutputDtypes:    []string{"bfloat16", "float32"},
+			Constants:       map[string]any{"variant": nonCanon},
+			SignatureHash16: nonCanonHash,
+		}
+		if err := nonCanonKey.Validate(); err == nil {
+			t.Fatalf("LocalKernelKey.Validate() with non-canonical variant %q expected error, got nil", nonCanon)
+		}
+	}
+}

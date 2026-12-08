@@ -882,3 +882,95 @@ def test_rope_kv_append_compiled_custom_op_executes_without_bypass(
     assert stats["compiled_hits"] == 1
     assert stats["compile_bypasses"] == 0
     reset_process_kernel_registry()
+
+
+def test_per_instance_fast_path_cache_and_fused_only_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QKNorm(128) caches immutable ineligibility (never writing during compile); RMSNorm(64) with x128 still tracks shape_mismatches."""
+    reset_process_kernel_registry()
+    torch_mod = _install_mock_torch_with_cudagraph(monkeypatch)
+
+    bundle = tmp_path / "fastpath_bundle"
+    key, _ = _write_bundle(bundle, op_family="rmsnorm", hidden_size=64)
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(bundle))
+    monkeypatch.setenv("GPUSTACK_ENGINE_VERSION", "0.8.5")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_MANUFACTURER", "nvidia")
+    monkeypatch.setenv("GPUSTACK_HARDWARE_ARCHITECTURE", "sm_90a")
+
+    ln_mod = types.ModuleType("vllm.model_executor.layers.layernorm")
+
+    class RMSNorm:
+        def __init__(self, hidden_size: int) -> None:
+            self.hidden_size = hidden_size
+            self.weight = _MiniTensor((hidden_size,))
+            self.variance_epsilon = 1e-6
+
+        def forward_cuda(self, x: Any, residual: Any = None) -> Any:
+            return ("stock", x, residual)
+
+    ln_mod.RMSNorm = RMSNorm  # type: ignore[attr-defined]
+    patch_vllm_layernorm_module(ln_mod)
+
+    qknorm128 = ln_mod.RMSNorm(128)
+    layer64 = ln_mod.RMSNorm(64)
+    x128 = _MiniTensor((4, 128))
+    x64 = _MiniTensor((4, 64))
+
+    # 1. During torch.compile, QKNorm(128) MUST NOT write instance attributes.
+    torch_mod._set_compiling(True)
+    assert qknorm128.forward_cuda(x128)[0] == "stock"
+    assert not hasattr(qknorm128, "_gpustack_ineligible_cache")
+    torch_mod._set_compiling(False)
+
+    # 2. In eager mode, QKNorm(128) caches permanent ineligibility without polluting shape_mismatches.
+    for _ in range(5):
+        assert qknorm128.forward_cuda(x128)[0] == "stock"
+    assert isinstance(getattr(qknorm128, "_gpustack_ineligible_cache", None), set)
+    assert len(qknorm128._gpustack_ineligible_cache) == 1
+
+    # 3. Compatible layer64 called with unexpected x128 MUST NOT be cached ineligible and increments shape_mismatches.
+    assert layer64.forward_cuda(x64)[0] == "forged"
+    assert layer64.forward_cuda(x128)[0] == "stock"
+    assert not hasattr(layer64, "_gpustack_ineligible_cache")
+
+    stats = get_process_kernel_report(engine="vLLM")["kernel_dispatch_stats"][key]
+    assert stats["eager_hits"] == 1
+    assert (
+        stats["shape_mismatches"] == 2
+    )  # 1 from compiled QKNorm fallback + 1 from layer64(x128)
+    reset_process_kernel_registry()
+
+    # 4. fused_add_rmsnorm-only manifest on RMSNorm handles residual=None cleanly without shape_mismatches.
+    fused_bundle = tmp_path / "fused_only_bundle"
+    fused_key, _ = _write_bundle(
+        fused_bundle,
+        op_family="fused_add_rmsnorm",
+        hidden_size=64,
+        kernel_source="def run(x, residual, weight, eps=1e-6):\n    return (('forged_fused', x), residual)\n",
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(fused_bundle))
+    ln_mod2 = types.ModuleType("vllm.model_executor.layers.layernorm")
+
+    class RMSNorm2:
+        def __init__(self, hidden_size: int) -> None:
+            self.hidden_size = hidden_size
+            self.weight = _MiniTensor((hidden_size,))
+            self.variance_epsilon = 1e-6
+
+        def forward_cuda(self, x: Any, residual: Any = None) -> Any:
+            return ("stock", x, residual)
+
+    ln_mod2.RMSNorm = RMSNorm2  # type: ignore[attr-defined]
+    patch_vllm_layernorm_module(ln_mod2)
+    rms2 = ln_mod2.RMSNorm(64)
+    assert rms2.forward_cuda(x64)[0] == "stock"
+    out_f, res_f = rms2.forward_cuda(x64, x64)
+    assert out_f == ("forged_fused", x64)
+    assert res_f is x64
+    f_stats = get_process_kernel_report(engine="vLLM")["kernel_dispatch_stats"][
+        fused_key
+    ]
+    assert f_stats["eager_hits"] == 1
+    assert f_stats["shape_mismatches"] == 0
+    reset_process_kernel_registry()

@@ -16,6 +16,10 @@ import (
 
 func sampleValidKernelKey(t *testing.T, opFamily string) string {
 	t.Helper()
+	var constants map[string]any
+	if opFamily == modelkernelkey.OpFamilyLinearAttentionRecurrent {
+		constants = map[string]any{"variant": modelkernelkey.LinearAttentionVariantGDN}
+	}
 	k, err := modelkernelkey.Build(modelkernelkey.BuildSpec{
 		Engine:        "vLLM",
 		EngineVersion: "0.8.5",
@@ -25,6 +29,7 @@ func sampleValidKernelKey(t *testing.T, opFamily string) string {
 		ConstAxes:     map[string]int64{"hidden_size": 4096},
 		InputDtypes:   []string{"bfloat16"},
 		OutputDtypes:  []string{"bfloat16"},
+		Constants:     constants,
 	})
 	require.NoError(t, err)
 	return k.String()
@@ -448,6 +453,97 @@ func TestValidateDispatchManifestAndVerificationReport(t *testing.T) {
 		},
 	}
 	require.Error(t, ValidateVerificationReport(&badEvalRep, digestA))
+
+	// Engine-native baseline gate & additive telemetry validation.
+	f64Ptr := func(v float64) *float64 { return &v }
+	evalCases := []struct {
+		name    string
+		perf    TracePerformance
+		wantErr bool
+	}{
+		{
+			name: "unavailable engine baseline falls back to speedup_factor",
+			perf: TracePerformance{
+				LatencyMs:            0.05,
+				ReferenceLatencyMs:   0.10,
+				SpeedupFactor:        2.0,
+				EngineBaselineSource: "unavailable",
+				MeasurementMode:      "cold_l2_graph",
+				HostBoundRatio:       f64Ptr(0.72),
+			},
+		},
+		{
+			name: "beats both eager and engine-native baseline",
+			perf: TracePerformance{
+				LatencyMs:                   0.05,
+				ReferenceLatencyMs:          0.15,
+				SpeedupFactor:               3.0,
+				EngineBaselineLatencyMs:     f64Ptr(0.06),
+				EngineBaselineSpeedupFactor: f64Ptr(1.2),
+				EngineBaselineSource:        "vllm._custom_ops.rms_norm",
+				MeasurementMode:             "cold_l2_graph",
+				HostBoundRatio:              f64Ptr(0.45),
+			},
+		},
+		{
+			name: "beats eager 3x but regresses vs engine-native baseline 0.9x fails closed",
+			perf: TracePerformance{
+				LatencyMs:                   0.05,
+				ReferenceLatencyMs:          0.15,
+				SpeedupFactor:               3.0,
+				EngineBaselineLatencyMs:     f64Ptr(0.045),
+				EngineBaselineSpeedupFactor: f64Ptr(0.9),
+				EngineBaselineSource:        "sgl_kernel.rmsnorm",
+				MeasurementMode:             "cold_l2_graph",
+			},
+			wantErr: true,
+		},
+		{
+			name: "zero engine_baseline_speedup_factor fails closed when present",
+			perf: TracePerformance{
+				LatencyMs:                   0.05,
+				ReferenceLatencyMs:          0.15,
+				SpeedupFactor:               3.0,
+				EngineBaselineSpeedupFactor: f64Ptr(0.0),
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative engine_baseline_latency_ms rejected",
+			perf: TracePerformance{
+				LatencyMs:               0.05,
+				ReferenceLatencyMs:      0.15,
+				SpeedupFactor:           3.0,
+				EngineBaselineLatencyMs: f64Ptr(-0.1),
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative host_bound_ratio rejected",
+			perf: TracePerformance{
+				LatencyMs:          0.05,
+				ReferenceLatencyMs: 0.15,
+				SpeedupFactor:      3.0,
+				HostBoundRatio:     f64Ptr(-0.2),
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range evalCases {
+		t.Run("ValidateEvaluation_"+tc.name, func(t *testing.T) {
+			eval := &TraceEvaluation{
+				Status:      StatusPassed,
+				Correctness: &TraceCorrectness{MaxAbsError: 0.001, MaxRelativeError: 0.001},
+				Performance: &tc.perf,
+			}
+			err := ValidateEvaluation(eval, DefaultVerificationThresholds())
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 
 	// Additional Definition, Workload, Solution field validation checks.
 	hidden := int64(4096)

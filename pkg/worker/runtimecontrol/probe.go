@@ -179,6 +179,7 @@ type ProbeDiagnostics struct {
 	StepsCaptured         int            `json:"steps_captured,omitempty"`
 	FilteredExcludedCount int            `json:"filtered_excluded_count,omitempty"`
 	UnclassifiedCount     int            `json:"unclassified_count,omitempty"`
+	WarmupShapesExcluded  int            `json:"warmup_shapes_excluded,omitempty"`
 	RawBytesStaged        int64          `json:"raw_bytes_staged,omitempty"`
 	WallClockSeconds      float64        `json:"wall_clock_seconds,omitempty"`
 	MaxShmBytes           int64          `json:"max_shm_bytes,omitempty"`

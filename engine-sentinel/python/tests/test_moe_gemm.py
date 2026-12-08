@@ -41,7 +41,7 @@ from gpustack_engine_sentinel.verifier_families import (
     HOOK_STATUS_SERVING_HOOKED,
     get_family_spec,
 )
-from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+from gpustack_engine_sentinel.verifier_families.moe_gemm import (
     OP_FP8_BLOCK_SCALED_GEMM,
     OP_MOE_GROUPED_GEMM,
     M2EvalTensor,
@@ -1335,7 +1335,7 @@ def test_m2_round1_review_regressions(
         is_excluded_operator,
     )
     from gpustack_engine_sentinel.verifier_families import generate_family_inputs
-    from gpustack_engine_sentinel.verifier_families.m2_moe_gemm import (
+    from gpustack_engine_sentinel.verifier_families.moe_gemm import (
         resolve_m2_dps_output_shape,
     )
 
@@ -1366,7 +1366,7 @@ def test_m2_round1_review_regressions(
     fp8_events = [
         {
             "ph": "X",
-            "cat": "cpu_op",
+            "cat": "kernel",
             "name": OP_FP8_BLOCK_SCALED_GEMM,
             "dur": 250.0,
             "args": {
@@ -1432,9 +1432,9 @@ def test_m2_round1_review_regressions(
     t_w3d_ekn = _MiniMoETensor((2, 16, 32), dtype="float8_e4m3fn")
     assert _infer_moe_output_shape(mismatch_ov, t_a, t_w3d_ekn, {}) is None
     # Reversed reference parameter order (b, a) preserves exact axis binding via ordered_input_names/ref_fn.
-    import gpustack_engine_sentinel.verifier_families.m2_moe_gemm as m2_moe_gemm_mod
+    import gpustack_engine_sentinel.verifier_families.moe_gemm as moe_gemm_mod
 
-    assert "ordered_m2_input_names" in m2_moe_gemm_mod.__all__
+    assert "ordered_m2_input_names" in moe_gemm_mod.__all__
     reversed_names = ordered_m2_input_names(
         OP_FP8_BLOCK_SCALED_GEMM,
         fp8_def["inputs"],
