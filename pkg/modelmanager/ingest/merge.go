@@ -359,8 +359,14 @@ func (s *Server) mergeBaseKernelTree(
 	}
 
 	manifestPath := filepath.Join(stagedTreeDir, dispatchManifestFileName)
-	if err := os.WriteFile(manifestPath, mergedRaw, 0o600); err != nil {
+	tmpManifestPath := manifestPath + ".merge"
+	if err := os.WriteFile(tmpManifestPath, mergedRaw, 0o600); err != nil {
+		_ = os.Remove(tmpManifestPath)
 		return "", nil, fmt.Errorf("write merged dispatch-manifest.json: %w", err)
+	}
+	if err := os.Rename(tmpManifestPath, manifestPath); err != nil {
+		_ = os.Remove(tmpManifestPath)
+		return "", nil, fmt.Errorf("commit merged dispatch-manifest.json: %w", err)
 	}
 	sum := sha256.Sum256(mergedRaw)
 	mergedDigest := "sha256:" + hex.EncodeToString(sum[:])

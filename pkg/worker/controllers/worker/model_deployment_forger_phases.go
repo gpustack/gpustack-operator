@@ -31,6 +31,7 @@ import (
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/settings"
@@ -966,15 +967,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				rs.SLOState.ReopenAttempts = 0
 			}
 			if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
-				r.recordSkippedGeneration(
-					mdf,
-					rs,
-					workercore.ModelDeploymentForgerReasonSLOMet,
-					"serving Goodput window already satisfies configured explicit SLO targets",
-					startedAt,
-					now,
-				)
-				return ctrl.Result{RequeueAfter: cooldown}, nil
+				return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
 			}
 
 			if hasTarget && !sloMet {
@@ -1142,15 +1135,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	}
 
 	if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
-		r.recordSkippedGeneration(
-			mdf,
-			rs,
-			workercore.ModelDeploymentForgerReasonSLOMet,
-			"serving Goodput window already satisfies configured explicit SLO targets",
-			startedAt,
-			now,
-		)
-		return ctrl.Result{RequeueAfter: cooldown}, nil
+		return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
 	}
 
 	if hasTarget && !sloMet {
@@ -1323,6 +1308,11 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 
 	enableDeviceAot := settings.ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx)
 	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
+	sandboxRuntimeClassName, rcErr := r.resolveSandboxRuntimeClassName(ctx, accType, hw.Manufacturer)
+	if rcErr != nil {
+		_ = r.Client.Delete(ctx, cm)
+		return ctrl.Result{}, rcErr
+	}
 
 	pod, err := modelforger.BuildSandboxPod(modelforger.SandboxPodSpec{
 		Forger:                   mdf,
@@ -1334,7 +1324,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		EntranceQueue:            accType.Status.Entrance,
 		AcceleratorType:          acceleratorTypeAsInstanceType(accType),
 		Manufacturer:             hw.Manufacturer,
-		RuntimeClassName:         r.resolveSandboxRuntimeClassName(ctx, accType, hw.Manufacturer),
+		RuntimeClassName:         sandboxRuntimeClassName,
 		Hardware:                 hw,
 		ExtraNodeSelector:        kpRes.ExtraNodeSelector,
 		OperatorImage:            operatorImg,
@@ -1390,11 +1380,30 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	return ctrl.Result{RequeueAfter: forgerDefaultPollInterval}, nil
 }
 
+// skipGenerationSLOMet records a zero-sandbox SLOMet skip and returns the cooldown requeue result.
+func (r *ModelDeploymentForgerReconciler) skipGenerationSLOMet(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	startedAt, now time.Time,
+	cooldown time.Duration,
+) ctrl.Result {
+	r.recordSkippedGeneration(
+		mdf,
+		rs,
+		workercore.ModelDeploymentForgerReasonSLOMet,
+		"serving Goodput window already satisfies configured explicit SLO targets",
+		startedAt,
+		now,
+	)
+	return ctrl.Result{RequeueAfter: cooldown}
+}
+
 // resolveSandboxRuntimeClassName returns the cluster RuntimeClass required for the sandbox
-// accelerator manufacturer, or "" when none is needed or the RuntimeClass does not exist.
+// accelerator manufacturer, or ("", nil) when none is needed or the RuntimeClass does not exist.
+// Transient API errors are returned so the caller retries instead of launching a broken sandbox.
 func (r *ModelDeploymentForgerReconciler) resolveSandboxRuntimeClassName(
 	ctx context.Context, accType *worker.AcceleratorType, manufacturer string,
-) string {
+) (string, error) {
 	mfr := ""
 	if accType != nil {
 		mfr = strings.TrimSpace(accType.Status.Detail.Manufacturer)
@@ -1404,13 +1413,16 @@ func (r *ModelDeploymentForgerReconciler) resolveSandboxRuntimeClassName(
 	}
 	name := nodefeature.GetAcceleratableRuntimeName(mfr)
 	if name == "" {
-		return ""
+		return "", nil
 	}
 	rc := new(node.RuntimeClass)
-	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKey{Name: name}, rc); err != nil {
-		return ""
+	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKey{Name: name}, rc, ctrlclix.WithoutQuorum); err != nil {
+		if kerrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("lookup RuntimeClass %q: %w", name, err)
 	}
-	return name
+	return name, nil
 }
 
 func buildSandboxDefinitionsAndWorkloads(
@@ -2436,6 +2448,10 @@ func (r *ModelDeploymentForgerReconciler) resolveBaseKernelArtifact(
 	}
 	active := new(workercore.ModelKernelArtifact)
 	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKey{Namespace: namespace, Name: refName}, active); err != nil {
+		if !kerrors.IsNotFound(err) {
+			ctrllog.FromContext(ctx).Error(err, "failed to load active base ModelKernelArtifact; skipping cumulative merge",
+				"namespace", namespace, "artifact", refName)
+		}
 		return "", nil
 	}
 	if !ModelKernelArtifactConditionResolved.IsTrue(active) || active.Status.Quarantined {
@@ -2453,6 +2469,12 @@ func (r *ModelDeploymentForgerReconciler) resolveBaseKernelArtifact(
 	wantVer, err1 := modelkernelkey.NormalizeEngineVersion(compat.EngineVersion)
 	gotVer, err2 := modelkernelkey.NormalizeEngineVersion(ac.EngineVersion)
 	if err1 != nil || err2 != nil || wantVer != gotVer {
+		if err1 != nil || err2 != nil {
+			ctrllog.FromContext(ctx).Info("skipping cumulative base kernel merge due to engine version normalization error",
+				"namespace", namespace, "artifact", refName,
+				"wantEngineVersion", compat.EngineVersion, "gotEngineVersion", ac.EngineVersion,
+				"wantErr", err1, "gotErr", err2)
+		}
 		return "", nil
 	}
 	return strings.TrimSpace(active.Status.Resolved.ManifestDigest), slices.Clone(ac.KernelKeys)

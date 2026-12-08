@@ -2562,7 +2562,7 @@ class DeviceLauncher:
         with self._init_lock:
             existing = self._devices.get(device_id)
             if existing is not None:
-                if self._use_shared_workspace:
+                if self._use_shared_workspace and self._has_workspace:
                     with existing.lock:
                         ws_holder, ws_ptr, ws_bytes = get_device_workspace(device_id)
                         if ws_bytes > existing.workspace_bytes:

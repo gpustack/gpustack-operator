@@ -118,19 +118,27 @@ def test_make_call_timer_cuda_graph_divides_by_graph_reps() -> None:
     timer = _make_call_timer(fake_torch, "cuda")
     calls = [0]
 
-    def _fn(x: _FakeTensor) -> _FakeTensor:
+    def _fn(x: _FakeTensor, scale: float = 1.0) -> tuple[_FakeTensor, float]:
         calls[0] += 1
-        return x
+        return x, scale
 
     arg = _FakeTensor((4, 1024), (1024, 1), 0x1000)
-    ms1, _ = timer(_fn, [arg])
-    ms2, _ = timer(_fn, [arg])
+    ms1, out1 = timer(_fn, [arg, 2.0])
+    ms2, out2 = timer(_fn, [arg, 2.0])
 
     assert len(captures) == 1
     # 1 warmup + 100 graph capture calls; second invocation replays the cached graph.
     assert calls[0] == 101
+    assert out1[1] == 2.0
+    assert out2[1] == 2.0
     assert abs(ms1 - 0.0014) < 1e-9
     assert abs(ms2 - 0.0014) < 1e-9
+
+    # Distinct scalar values must not collide on recycled object id() and must capture a new graph.
+    ms3, out3 = timer(_fn, [arg, 3.0])
+    assert len(captures) == 2
+    assert out3[1] == 3.0
+    assert abs(ms3 - 0.0014) < 1e-9
 
 
 def test_device_launcher_fresh_outputs_fast_path_and_negative_stride_guard() -> None:

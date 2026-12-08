@@ -1795,8 +1795,13 @@ func (s *Server) copyAndPublish(
 				ctx, plan.baseArtifactDigest, stagedTreeDir, &recordBuf, &entries, maxTotalBytes, &totalCopied, copiedBytes,
 			)
 			if mergeErr != nil {
-				klog.V(1).InfoS("cumulative base kernel tree merge skipped",
+				klog.InfoS("cumulative base kernel tree merge failed",
 					"node", s.NodeID, "baseDigest", plan.baseArtifactDigest, "error", mergeErr.Error())
+				return zero, &httpError{
+					code:   http.StatusUnprocessableEntity,
+					reason: "BaseKernelMergeFailed",
+					msg:    fmt.Sprintf("merging base kernel artifact %q failed: %v", plan.baseArtifactDigest, mergeErr),
+				}
 			} else if mergedDigest != "" {
 				copiedDispatchDigest = mergedDigest
 				copiedKernelKeys = mergedKeys

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,7 +11,9 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -33,11 +36,25 @@ func TestResolveSandboxRuntimeClassName(t *testing.T) {
 		},
 	}
 
-	// Missing RuntimeClass returns empty string (never emits an invalid class).
+	// Missing RuntimeClass returns ("", nil) — never emits an invalid class.
 	rWithout := &ModelDeploymentForgerReconciler{
 		Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
 	}
-	require.Equal(t, "", rWithout.resolveSandboxRuntimeClassName(context.Background(), accType, nodefeature.ManufacturerNVIDIA))
+	rcName, err := rWithout.resolveSandboxRuntimeClassName(context.Background(), accType, nodefeature.ManufacturerNVIDIA)
+	require.NoError(t, err)
+	require.Equal(t, "", rcName)
+
+	// Transient API errors are propagated so the reconciler retries instead of launching without RuntimeClass.
+	rErr := &ModelDeploymentForgerReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, ctrlcli.WithWatch, ctrlcli.ObjectKey, ctrlcli.Object, ...ctrlcli.GetOption) error {
+				return errors.New("apiserver timeout")
+			},
+		}).Build(),
+	}
+	rcName, err = rErr.resolveSandboxRuntimeClassName(context.Background(), accType, nodefeature.ManufacturerNVIDIA)
+	require.Error(t, err)
+	require.Equal(t, "", rcName)
 
 	// Existing RuntimeClass resolves to the manufacturer's runtime name ("nvidia").
 	rWith := &ModelDeploymentForgerReconciler{
@@ -45,7 +62,9 @@ func TestResolveSandboxRuntimeClassName(t *testing.T) {
 			&node.RuntimeClass{ObjectMeta: meta.ObjectMeta{Name: "nvidia"}},
 		).Build(),
 	}
-	require.Equal(t, "nvidia", rWith.resolveSandboxRuntimeClassName(context.Background(), accType, ""))
+	rcName, err = rWith.resolveSandboxRuntimeClassName(context.Background(), accType, "")
+	require.NoError(t, err)
+	require.Equal(t, "nvidia", rcName)
 
 	// AMD does not require a special containerd RuntimeClass.
 	amdAcc := &worker.AcceleratorType{
@@ -55,7 +74,9 @@ func TestResolveSandboxRuntimeClassName(t *testing.T) {
 			},
 		},
 	}
-	require.Equal(t, "", rWith.resolveSandboxRuntimeClassName(context.Background(), amdAcc, nodefeature.ManufacturerAMD))
+	rcName, err = rWith.resolveSandboxRuntimeClassName(context.Background(), amdAcc, nodefeature.ManufacturerAMD)
+	require.NoError(t, err)
+	require.Equal(t, "", rcName)
 }
 
 func TestSeedPrePromotionGoodputBaselineAndExplicitThroughputTarget(t *testing.T) {

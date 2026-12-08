@@ -240,6 +240,28 @@ func TestCopyAndPublish_CumulativeBaseKernelTreeMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{keyAct, keyRMS}, resp3.KernelKeys)
 
+	// Missing base artifact digest must fail loudly with 422 BaseKernelMergeFailed
+	// rather than silently publishing a non-cumulative tree.
+	genMissingBaseDir := t.TempDir()
+	genMissingBaseDispatch := writeDeviceAOTTree(
+		t, genMissingBaseDir, keyRMS, "k2",
+		[]byte("cubin-rmsnorm-v4"),
+		[]byte(`{"schemaVersion":"gpustack-kernel-launch/v1","op":"rmsnorm-v4"}`),
+	)
+	var copiedMissing atomic.Int64
+	_, err = srv.copyAndPublish(context.Background(), genMissingBaseDir, publishPlan{
+		kind:               store.MarkerKindKernel,
+		maxTotalBytes:      MaxTotalBytes,
+		dispatchDigest:     genMissingBaseDispatch,
+		verifiedEntries:    1,
+		baseArtifactDigest: "sha256:" + strings.Repeat("f", 64),
+	}, &copiedMissing)
+	require.Error(t, err)
+	var httpErr *httpError
+	require.ErrorAs(t, err, &httpErr)
+	require.Equal(t, 422, httpErr.code)
+	require.Equal(t, "BaseKernelMergeFailed", httpErr.reason)
+
 	// Verify wire round-trip preserves BaseArtifactDigest.
 	encoded, err := json.Marshal(modelstore.IngestTreeRequest{
 		Namespace:          "ns",

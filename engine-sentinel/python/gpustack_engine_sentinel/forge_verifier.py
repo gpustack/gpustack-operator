@@ -2747,8 +2747,18 @@ def _make_call_timer(
         graph_cls = getattr(cuda_mod, "CUDAGraph", None)
         graph_ctx = getattr(cuda_mod, "graph", None)
         has_graph = callable(graph_cls) and callable(graph_ctx)
-        graph_cache: dict[tuple[Any, ...], tuple[Any, list[Any], Any] | None] = {}
+        graph_cache: dict[
+            tuple[Any, ...], tuple[Any, list[Any], Any, Callable[..., Any]] | None
+        ] = {}
         graph_reps = 100
+
+        def _non_tensor_cache_key(val: Any) -> tuple[str, Any]:
+            type_key = f"{type(val).__module__}.{type(val).__qualname__}"
+            if isinstance(val, (bool, int, float, str, bytes, type(None))):
+                return (type_key, val)
+            if isinstance(val, tuple):
+                return (type_key, tuple(_non_tensor_cache_key(item) for item in val))
+            return (type_key, repr(val))
 
         def _time_cuda(fn: Callable[..., Any], args: list[Any]) -> tuple[float, Any]:
             if has_graph:
@@ -2756,6 +2766,7 @@ def _make_call_timer(
                     id(fn),
                     tuple(
                         (
+                            "tensor",
                             tuple(int(d) for d in a.shape),
                             str(a.dtype),
                             tuple(int(s) for s in a.stride())
@@ -2763,7 +2774,7 @@ def _make_call_timer(
                             else (),
                         )
                         if hasattr(a, "shape") and hasattr(a, "dtype")
-                        else id(a)
+                        else ("value", _non_tensor_cache_key(a))
                         for a in args
                     ),
                 )
@@ -2781,12 +2792,12 @@ def _make_call_timer(
                             for _ in range(graph_reps):
                                 static_out = fn(*static_args)
                         cuda_sync()
-                        graph_cache[sig] = (g, static_args, static_out)
+                        graph_cache[sig] = (g, static_args, static_out, fn)
                     except Exception:
                         graph_cache[sig] = None
                 cached = graph_cache.get(sig)
                 if cached is not None:
-                    g, static_args, static_out = cached
+                    g, static_args, static_out, _retained_fn = cached
                     for dst, src in zip(static_args, args, strict=True):
                         if callable(getattr(dst, "copy_", None)) and src is not dst:
                             dst.copy_(src)
