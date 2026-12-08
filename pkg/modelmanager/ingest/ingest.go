@@ -1439,6 +1439,7 @@ func (s *Server) tryReusePublished(
 		entries              []modelartifact.ManifestEntry
 		totalHashed          int64
 		hashedDispatchDigest string
+		hashedSnapshotDigest string
 		hashedKernelKeys     []string
 		verifiedManifest     validatedDispatchManifest
 		recordBuf            bytes.Buffer
@@ -1492,25 +1493,29 @@ func (s *Server) tryReusePublished(
 			return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "file size changed during copy"}
 		}
 		fileDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
-		if isRecord && plan.kind == store.MarkerKindKernel {
-			if fileDigest != plan.dispatchDigest {
-				return &httpError{
-					code:   http.StatusUnprocessableEntity,
-					reason: "VerificationMismatch",
-					msg:    "copied dispatch-manifest.json digest does not match verification report",
+		if isRecord {
+			if plan.kind == store.MarkerKindKernel {
+				if fileDigest != plan.dispatchDigest {
+					return &httpError{
+						code:   http.StatusUnprocessableEntity,
+						reason: "VerificationMismatch",
+						msg:    "copied dispatch-manifest.json digest does not match verification report",
+					}
 				}
-			}
-			verified, verr := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
-			if verr != nil {
-				return &httpError{
-					code:   http.StatusUnprocessableEntity,
-					reason: "InvalidDispatchManifest",
-					msg:    "dispatch-manifest.json failed schema validation",
+				verified, verr := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
+				if verr != nil {
+					return &httpError{
+						code:   http.StatusUnprocessableEntity,
+						reason: "InvalidDispatchManifest",
+						msg:    "dispatch-manifest.json failed schema validation",
+					}
 				}
+				hashedDispatchDigest = fileDigest
+				hashedKernelKeys = verified.keys
+				verifiedManifest = verified
+			} else {
+				hashedSnapshotDigest = fileDigest
 			}
-			hashedDispatchDigest = fileDigest
-			hashedKernelKeys = verified.keys
-			verifiedManifest = verified
 		}
 		entries = append(entries, modelartifact.ManifestEntry{
 			Path:   relPath,
@@ -1595,6 +1600,7 @@ func (s *Server) tryReusePublished(
 	return modelstore.IngestTreeResponse{
 		ManifestDigest:         manifest.Digest,
 		DispatchManifestDigest: hashedDispatchDigest,
+		SnapshotManifestDigest: hashedSnapshotDigest,
 		SizeBytes:              manifest.SizeBytes,
 		FileCount:              manifest.FileCount,
 		SeedNode:               s.NodeID,
@@ -1655,6 +1661,7 @@ func (s *Server) copyAndPublish(
 		entries              []modelartifact.ManifestEntry
 		totalCopied          int64
 		copiedDispatchDigest string
+		copiedSnapshotDigest string
 		copiedKernelKeys     []string
 		verifiedManifest     validatedDispatchManifest
 		recordBuf            bytes.Buffer
@@ -1737,25 +1744,29 @@ func (s *Server) copyAndPublish(
 			}
 
 			fileDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
-			if isRecord && plan.kind == store.MarkerKindKernel {
-				if fileDigest != plan.dispatchDigest {
-					return &httpError{
-						code:   http.StatusUnprocessableEntity,
-						reason: "VerificationMismatch",
-						msg:    "copied dispatch-manifest.json digest does not match verification report",
+			if isRecord {
+				if plan.kind == store.MarkerKindKernel {
+					if fileDigest != plan.dispatchDigest {
+						return &httpError{
+							code:   http.StatusUnprocessableEntity,
+							reason: "VerificationMismatch",
+							msg:    "copied dispatch-manifest.json digest does not match verification report",
+						}
 					}
-				}
-				verified, err := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
-				if err != nil {
-					return &httpError{
-						code:   http.StatusUnprocessableEntity,
-						reason: "InvalidDispatchManifest",
-						msg:    "dispatch-manifest.json failed schema validation",
+					verified, err := validateDispatchManifest(recordBuf.Bytes(), plan.verifiedEntries)
+					if err != nil {
+						return &httpError{
+							code:   http.StatusUnprocessableEntity,
+							reason: "InvalidDispatchManifest",
+							msg:    "dispatch-manifest.json failed schema validation",
+						}
 					}
+					copiedDispatchDigest = fileDigest
+					copiedKernelKeys = verified.keys
+					verifiedManifest = verified
+				} else {
+					copiedSnapshotDigest = fileDigest
 				}
-				copiedDispatchDigest = fileDigest
-				copiedKernelKeys = verified.keys
-				verifiedManifest = verified
 			}
 
 			entries = append(entries, modelartifact.ManifestEntry{
@@ -1854,6 +1865,7 @@ func (s *Server) copyAndPublish(
 	return modelstore.IngestTreeResponse{
 		ManifestDigest:         manifest.Digest,
 		DispatchManifestDigest: copiedDispatchDigest,
+		SnapshotManifestDigest: copiedSnapshotDigest,
 		SizeBytes:              manifest.SizeBytes,
 		FileCount:              manifest.FileCount,
 		SeedNode:               s.NodeID,

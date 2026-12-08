@@ -95,4 +95,20 @@ func TestIngestTreeResponseWireContract(t *testing.T) {
 	require.NoError(t, json.Unmarshal(queued, &decoded))
 	assert.Equal(t, "hub", decoded.RegistryExportProfile)
 	assert.Equal(t, "sha256:"+strings.Repeat("a", 64), decoded.ManifestDigest)
+	assert.Empty(t, decoded.SnapshotManifestDigest)
+
+	snapDigest := "sha256:" + strings.Repeat("c", 64)
+	stateResp, err := json.Marshal(IngestTreeResponse{
+		ManifestDigest:         "sha256:" + strings.Repeat("a", 64),
+		SnapshotManifestDigest: snapDigest,
+		SeedNode:               "node-1",
+	})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"manifestDigest":"sha256:`+strings.Repeat("a", 64)+`","dispatchManifestDigest":"",
+		"snapshotManifestDigest":"`+snapDigest+`","sizeBytes":0,"fileCount":0,"seedNode":"node-1"}`, string(stateResp))
+	assert.NotContains(t, string(plain), `"snapshotManifestDigest"`, "snapshotManifestDigest is omitted when empty")
+
+	var decodedState IngestTreeResponse
+	require.NoError(t, json.Unmarshal(stateResp, &decodedState))
+	assert.Equal(t, snapDigest, decodedState.SnapshotManifestDigest)
 }
