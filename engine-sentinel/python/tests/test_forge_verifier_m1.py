@@ -320,3 +320,275 @@ def test_hook_capability_matrix_and_probe_window_metrics() -> None:
     assert len(wm["stage_bucket_rows"]) == 2
     lo, hi = wm["non_overlapped_share_interval"]
     assert 0.0 <= lo <= hi <= 1.0
+
+
+def test_new_family_specs_vectorized_comparator_and_strict_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import math
+    import sys
+
+    from gpustack_engine_sentinel.verifier_families import get_family_spec
+
+    fused_spec = get_family_spec("fused_add_rmsnorm")
+    assert fused_spec is not None
+    assert fused_spec.return_container == "tuple2"
+
+    lin_spec = get_family_spec("linear_attention_recurrent")
+    assert lin_spec is not None
+    assert lin_spec.return_container == "tuple2"
+    assert lin_spec.min_cosine_similarity == pytest.approx(0.999)
+
+    # Reject single tensor when tuple2 is required.
+    t1 = _SimpleFakeTensor([1.0, 2.0], (1, 2), "bfloat16")
+    t2 = _SimpleFakeTensor([0.5, -0.5], (1, 2), "bfloat16")
+    ok, _, _ = compare_family_outputs((t1, t2), (t1, t2), op_family="fused_add_rmsnorm")
+    assert ok is True
+    with pytest.raises(RuntimeError, match="2-tuple"):
+        compare_family_outputs(t1, (t1, t2), op_family="fused_add_rmsnorm")
+    with pytest.raises(RuntimeError, match="2-tuple"):
+        compare_family_outputs(t1, (t1, t2), op_family="linear_attention_recurrent")
+
+    # Explicit tighter atol=1e-5 MUST NOT be silently relaxed on FP8.
+    fp8_ref = _SimpleFakeTensor([1.0, -0.5, 2.0, 0.25], (2, 2), "float8_e4m3fn")
+    fp8_cand = _SimpleFakeTensor([1.005, -0.5, 2.0, 0.25], (2, 2), "float8_e4m3fn")
+    ok_default, _, _ = compare_family_outputs(
+        fp8_cand, fp8_ref, op_family="activation_quant"
+    )
+    assert ok_default is True
+    ok_tight, _, _ = compare_family_outputs(
+        fp8_cand, fp8_ref, op_family="activation_quant", atol=1e-5, rtol=1e-5
+    )
+    assert ok_tight is False
+
+    # Vectorized torch.Tensor path must NEVER invoke .tolist()!
+    class _VecTensor:
+        def __init__(
+            self, data: list[Any], shape: tuple[int, ...], dtype: str = "float32"
+        ) -> None:
+            self._data = list(data)
+            self.shape = tuple(shape)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._data)
+
+        def detach(self) -> _VecTensor:
+            return self
+
+        def float(self) -> _VecTensor:
+            return _VecTensor([float(v) for v in self._data], self.shape, "float32")
+
+        def reshape(self, *shape: int) -> _VecTensor:
+            if shape == (-1,):
+                return _VecTensor(self._data, (len(self._data),), self.dtype)
+            return _VecTensor(self._data, shape, self.dtype)
+
+        def to(self, dtype: str) -> _VecTensor:
+            if dtype == "int64":
+                return _VecTensor([int(v) for v in self._data], self.shape, "int64")
+            return _VecTensor([float(v) for v in self._data], self.shape, str(dtype))
+
+        def abs(self) -> _VecTensor:
+            return _VecTensor([abs(v) for v in self._data], self.shape, self.dtype)
+
+        def max(self) -> _VecTensor:
+            return _VecTensor([max(self._data)], (1,), self.dtype)
+
+        def sum(self) -> _VecTensor:
+            return _VecTensor([sum(self._data)], (1,), self.dtype)
+
+        def all(self) -> _VecTensor:
+            return _VecTensor([all(self._data)], (1,), "bool")
+
+        def any(self) -> _VecTensor:
+            return _VecTensor([any(self._data)], (1,), "bool")
+
+        def item(self) -> Any:
+            return self._data[0]
+
+        def clamp(self, *, min: float = 0.0) -> _VecTensor:  # noqa: A002
+            return _VecTensor([max(min, v) for v in self._data], self.shape, self.dtype)
+
+        def tolist(self) -> list[Any]:
+            raise AssertionError(
+                ".tolist() must not be called on vectorized torch.Tensor path"
+            )
+
+        def __sub__(self, other: Any) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [a - b for a, b in zip(self._data, other._data, strict=True)],
+                    self.shape,
+                    self.dtype,
+                )
+            return _VecTensor([a - other for a in self._data], self.shape, self.dtype)
+
+        def __add__(self, other: Any) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [a + b for a, b in zip(self._data, other._data, strict=True)],
+                    self.shape,
+                    self.dtype,
+                )
+            return _VecTensor([a + other for a in self._data], self.shape, self.dtype)
+
+        def __radd__(self, other: Any) -> _VecTensor:
+            return self.__add__(other)
+
+        def __mul__(self, other: Any) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [a * b for a, b in zip(self._data, other._data, strict=True)],
+                    self.shape,
+                    self.dtype,
+                )
+            return _VecTensor([a * other for a in self._data], self.shape, self.dtype)
+
+        def __rmul__(self, other: Any) -> _VecTensor:
+            return self.__mul__(other)
+
+        def __truediv__(self, other: Any) -> _VecTensor:
+            return _VecTensor(
+                [a / b for a, b in zip(self._data, other._data, strict=True)],
+                self.shape,
+                self.dtype,
+            )
+
+        def __le__(self, other: Any) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [a <= b for a, b in zip(self._data, other._data, strict=True)],
+                    self.shape,
+                    "bool",
+                )
+            return _VecTensor([a <= other for a in self._data], self.shape, "bool")
+
+        def __gt__(self, other: Any) -> _VecTensor:
+            return _VecTensor([a > other for a in self._data], self.shape, "bool")
+
+        def __eq__(self, other: Any) -> Any:
+            return _VecTensor([a == other for a in self._data], self.shape, "bool")
+
+        def __ne__(self, other: Any) -> Any:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [a != b for a, b in zip(self._data, other._data, strict=True)],
+                    self.shape,
+                    "bool",
+                )
+            return _VecTensor([a != other for a in self._data], self.shape, "bool")
+
+        def __and__(self, other: _VecTensor) -> _VecTensor:
+            return _VecTensor(
+                [
+                    bool(a) and bool(b)
+                    for a, b in zip(self._data, other._data, strict=True)
+                ],
+                self.shape,
+                "bool",
+            )
+
+        def __or__(self, other: _VecTensor) -> _VecTensor:
+            return _VecTensor(
+                [
+                    bool(a) or bool(b)
+                    for a, b in zip(self._data, other._data, strict=True)
+                ],
+                self.shape,
+                "bool",
+            )
+
+    vec_torch = types.ModuleType("torch")
+    vec_torch.int64 = "int64"  # type: ignore[attr-defined]
+    vec_torch.isneginf = lambda t: _VecTensor(
+        [v == float("-inf") for v in t._data], t.shape, "bool"
+    )  # type: ignore[attr-defined]
+    vec_torch.isfinite = lambda t: _VecTensor(
+        [math.isfinite(v) for v in t._data], t.shape, "bool"
+    )  # type: ignore[attr-defined]
+    vec_torch.zeros_like = lambda t: _VecTensor([0.0] * len(t._data), t.shape, t.dtype)  # type: ignore[attr-defined]
+    vec_torch.where = lambda cond, a, b: _VecTensor(
+        [
+            av if c else bv
+            for c, av, bv in zip(cond._data, a._data, b._data, strict=True)
+        ],
+        a.shape,
+        a.dtype,
+    )  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", vec_torch)
+
+    vc = _VecTensor([1.0, -float("inf"), 2.0, 3.0], (2, 2), "bfloat16")
+    vr = _VecTensor([1.001, -float("inf"), 2.0, 3.0], (2, 2), "bfloat16")
+    v_ok, v_abs, _ = compare_family_outputs(vc, vr, op_family="rmsnorm")
+    assert v_ok is True
+    assert v_abs == pytest.approx(0.001)
+
+    vi1 = _VecTensor([1, 2, 3], (3,), "int64")
+    vi2 = _VecTensor([1, 2, 3], (3,), "int64")
+    vi_ok, vi_abs, _ = compare_family_outputs(vi1, vi2, op_family="rmsnorm")
+    assert vi_ok is True
+    assert vi_abs == 0.0
+
+
+def test_deterministic_10_profile_stress_inputs_and_dtype_safe_bounds() -> None:
+    from gpustack_engine_sentinel.verifier_families import (
+        STRESS_PROFILE_NAMES,
+        generate_stress_inputs,
+        safe_amplitude_bound_for_dtype,
+    )
+
+    mock_torch = _make_fake_torch_ns()
+    for dtype_name, max_finite in (
+        ("float16", 65504.0),
+        ("float8_e4m3fn", 448.0),
+        ("float8_e4m3fnuz", 240.0),
+    ):
+        defn = {
+            "op_type": "fused_add_rmsnorm",
+            "axes": {
+                "num_tokens": {"type": "var"},
+                "hidden_size": {"type": "const", "value": 32},
+            },
+            "inputs": {
+                "x": {"shape": ["num_tokens", "hidden_size"], "dtype": dtype_name},
+                "residual": {
+                    "shape": ["num_tokens", "hidden_size"],
+                    "dtype": dtype_name,
+                },
+                "weight": {"shape": ["hidden_size"], "dtype": dtype_name},
+            },
+        }
+        cases = generate_stress_inputs(
+            mock_torch,
+            defn,
+            {"axes": {"num_tokens": 512}},
+            "cpu",
+            op_family="fused_add_rmsnorm",
+            max_var_dim=8,
+        )
+        assert [name for name, _ in cases] == list(STRESS_PROFILE_NAMES)
+        by_name = dict(cases)
+
+        # var axis capped at max_var_dim=8 while const hidden_size stays 32.
+        assert by_name["base"][0].shape == (8, 32)
+        assert by_name["base"][2].shape == (32,)
+
+        # base and repeat must be identical; seed1 and seed2 must differ.
+        assert by_name["base"][0]._vals == by_name["repeat"][0]._vals
+        assert by_name["seed1"][0]._vals != by_name["seed2"][0]._vals
+
+        # const_rows is uniform 0.5; zero_block zeros first half.
+        assert all(v == 0.5 for v in by_name["const_rows"][0]._vals)
+        zb = by_name["zero_block"][0]._vals
+        assert all(v == 0.0 for v in zb[: len(zb) // 2])
+
+        # Every profile's values stay safely within dtype bounds so (x + residual)^2 never overflows.
+        bound = safe_amplitude_bound_for_dtype(dtype_name)
+        assert (2.0 * bound) ** 2 < max_finite
+        for prof_name, tensors in cases:
+            for t in tensors:
+                max_mag = max(abs(v) for v in t._vals)
+                assert (
+                    max_mag <= bound + 1e-6
+                ), f"{dtype_name} profile {prof_name} max={max_mag} > safe bound={bound}"
