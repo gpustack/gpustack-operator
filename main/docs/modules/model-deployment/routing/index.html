@@ -1280,7 +1280,7 @@ resilience controls, and disaggregation features:</p>
 			</tr>
 			<tr>
 					<td><em>PD</em> and <em>EPD</em></td>
-					<td><em>PD</em>/<em>EPD</em> with <code>v1.0.0</code> sidecar (concurrent <em>PD</em> cancel, per-rank EC, <code>/metrics</code>)</td>
+					<td><em>PD</em>/<em>EPD</em> with the decode sidecar (concurrent <em>PD</em> cancel, per-rank EC, <code>/metrics</code>)</td>
 					<td>Native <em>PD</em>, post-prefill <em>Decode</em> pick, cancellation-safe load, <em>EPD</em> consumer <code>DP &gt; 1</code></td>
 					<td>Native <em>PD</em> via selectors; <em>Prefill</em> dials <code>--encoder-urls</code></td>
 					<td>Native <code>--pd-disaggregation</code>; <em>Prefill</em> dials <code>--encoder-urls</code></td>
@@ -1301,7 +1301,7 @@ resilience controls, and disaggregation features:</p>
 			</tr>
 			<tr>
 					<td>API highlights</td>
-					<td><code>/v1/responses</code> via <code>v1.0.0</code> sidecar</td>
+					<td><code>/v1/responses</code> via the decode sidecar</td>
 					<td>OpenAI-compatible HTTP</td>
 					<td>Stateless <code>/v1/responses</code>, <code>--cache-media-affinity-ttl-ms</code></td>
 					<td>OpenAI-compatible HTTP</td>
@@ -1387,14 +1387,14 @@ both:</p>
 			</tr>
 			<tr>
 					<td><em>PD</em> pair</td>
-					<td>Token-counted <em>PD</em> split, connector docs, and <code>v1.0.0</code> decode sidecar (concurrent <em>PD</em> failure cancellation)</td>
+					<td>Token-counted <em>PD</em> split, connector docs, and the decode sidecar (concurrent <em>PD</em> failure cancellation)</td>
 					<td>Native <em>PD</em> mode, post-prefill <em>Decode</em> selection; optional <code>kv_aware</code> (<code>&gt;= 0.31.0</code>)</td>
 					<td>Inferred from <code>--prefill-selector</code> + <code>--decode-selector</code> + KV events</td>
 					<td>Native <code>--pd-disaggregation</code> (never combined with <code>--dp-aware</code>)</td>
 			</tr>
 			<tr>
 					<td><em>EPD</em></td>
-					<td><code>encode</code> profile (no health filter) + <code>v1.0.0</code> decode sidecar (per-rank EC binding)</td>
+					<td><code>encode</code> profile (no health filter) + decode sidecar (per-rank EC binding)</td>
 					<td>Operator-owned <code>--epd-config</code> (supports consumer <code>DP &gt; 1</code>), no sidecar</td>
 					<td>Native pair; <em>Prefill</em> dials <code>--encoder-urls</code></td>
 					<td>Native pair; <em>Prefill</em> dials <code>--encoder-urls</code></td>
@@ -1437,9 +1437,9 @@ must include <code>discovery.k8s.io/endpointslices</code> (<code>get</code>, <co
 starts offline in air-gapped clusters without calling Hugging Face Hub. It omits <code>--no-tokenizer</code>
 automatically when <em><code>spec.router.extraArgs</code></em> supplies <code>--tokenizer-path</code>, <code>--bucket-config</code>, or
 sets <code>--policy</code> to <code>cache_aware</code> (<code>power_of_two</code> and <code>session_aware</code> keep <code>--no-tokenizer</code>).</li>
-<li><strong><code>llm-d-router</code> SGLang limitation</strong>: On <code>llm-d-router@v1.0.0</code>, <code>SGLang</code> stays on
-<code>approx-prefix-cache-producer</code> with no KV events because upstream <code>precise-prefix-cache-producer</code>
-requires vLLM&rsquo;s <code>/v1/chat/completions/render</code> endpoint. Use <code>sgl-router</code> for SGLang KV events.</li>
+<li><strong><code>llm-d-router</code> SGLang limitation</strong>: <code>SGLang</code> behind <code>llm-d-router</code> stays on
+<code>approx-prefix-cache-producer</code> with no KV events: this operator wires cache events only for vLLM
+behind <code>llm-d-router</code>. Use <code>sgl-router</code> for SGLang KV events.</li>
 <li><strong>SGLang <code>--dp-aware</code> routing</strong>: The operator renders <code>--dp-aware</code> on <code>sgl-router</code> for SGLang
 <em>External DP</em> and multi-DP <em>PD</em> (<code>--attn-dp-size &gt;= 2</code> or <code>--dp-size &gt;= 2</code> on <em>Prefill</em> or
 <em>Decode</em>) to select DP ranks per worker, and on <code>sglang-gateway</code> (undivided <em>External DP</em> only) to

@@ -25,10 +25,10 @@ resilience controls, and disaggregation features:
 | Default policy | Fixed scorer profile (`queue` `2`, `kv` `2`, `prefix` `3`, `max-score-picker`) | `cache_aware` | `power_of_two` (`--chat-routing=reorg`) | `cache_aware` |
 | Policy overrides | None (`--config-file` owned) | `--policy`, `--prefill-policy` | `--policy`, `--decode-policy`, `--dp-rank-policy`, `--decode-dp-rank-policy` | `--policy`, `--prefill-policy` |
 | Real-time KV events | `vLLM`, `vLLM-Ascend` *Server*/*Prefill* (non-*EPD*, single-`Pod` DP) | `kv_aware` (`>= 0.31.0`, hybrid models, *Server*/*Prefill*) | Native `kv-events` (*Server*/*Prefill*) | None |
-| *PD* and *EPD* | *PD*/*EPD* with `v1.0.0` sidecar (concurrent *PD* cancel, per-rank EC, `/metrics`) | Native *PD*, post-prefill *Decode* pick, cancellation-safe load, *EPD* consumer `DP > 1` | Native *PD* via selectors; *Prefill* dials `--encoder-urls` | Native `--pd-disaggregation`; *Prefill* dials `--encoder-urls` |
+| *PD* and *EPD* | *PD*/*EPD* with the decode sidecar (concurrent *PD* cancel, per-rank EC, `/metrics`) | Native *PD*, post-prefill *Decode* pick, cancellation-safe load, *EPD* consumer `DP > 1` | Native *PD* via selectors; *Prefill* dials `--encoder-urls` | Native `--pd-disaggregation`; *Prefill* dials `--encoder-urls` |
 | *External DP* | Balanced (`prefix-cache-scorer` omitted on *Server*, round-robin tie-break) | Per-rank endpoints (`--policy round_robin`) | `--dp-aware` (*Server* and *PD*; `--dp-rank-policy least_tokens`) | `--dp-aware` (undivided *Server* only) |
 | Fault resilience | `endpoint-health-filter` (`502`/`503` eject on `server`/`prefill`/`decode`, never `encode`) | Built-in circuit breaker | Built-in circuit breaker | Built-in circuit breaker |
-| API highlights | `/v1/responses` via `v1.0.0` sidecar | OpenAI-compatible HTTP | Stateless `/v1/responses`, `--cache-media-affinity-ttl-ms` | OpenAI-compatible HTTP |
+| API highlights | `/v1/responses` via the decode sidecar | OpenAI-compatible HTTP | Stateless `/v1/responses`, `--cache-media-affinity-ttl-ms` | OpenAI-compatible HTTP |
 | Image floor | See [Router image floors](/gpustack-operator/main/docs/modules/model-deployment/engine-versions/index.md#router-image-floors) | See [Router image floors](/gpustack-operator/main/docs/modules/model-deployment/engine-versions/index.md#router-image-floors) | See [Router image floors](/gpustack-operator/main/docs/modules/model-deployment/engine-versions/index.md#router-image-floors) | Frozen `gateway-v0.3.1` |
 
 ### Fault resilience
@@ -65,8 +65,8 @@ both:
 | Mode | `llm-d-router` | `vllm-router` | `sgl-router` | `sglang-gateway` (deprecated) |
 |---|---|---|---|---|
 | Multi-replica *Server* | Fixed scoring profile (`precise-prefix-cache-producer` on vLLM/Ascend; `approx-prefix-cache-producer` on SGLang) | `cache_aware` default; `--policy kv_aware` (`>= 0.31.0`, hybrid models) or `round_robin` | `EndpointSlice` discovery + native SGLang KV events (`kv-events`) | Frozen at `gateway-v0.3.1`; `cache_aware` default or `--policy` |
-| *PD* pair | Token-counted *PD* split, connector docs, and `v1.0.0` decode sidecar (concurrent *PD* failure cancellation) | Native *PD* mode, post-prefill *Decode* selection; optional `kv_aware` (`>= 0.31.0`) | Inferred from `--prefill-selector` + `--decode-selector` + KV events | Native `--pd-disaggregation` (never combined with `--dp-aware`) |
-| *EPD* | `encode` profile (no health filter) + `v1.0.0` decode sidecar (per-rank EC binding) | Operator-owned `--epd-config` (supports consumer `DP > 1`), no sidecar | Native pair; *Prefill* dials `--encoder-urls` | Native pair; *Prefill* dials `--encoder-urls` |
+| *PD* pair | Token-counted *PD* split, connector docs, and the decode sidecar (concurrent *PD* failure cancellation) | Native *PD* mode, post-prefill *Decode* selection; optional `kv_aware` (`>= 0.31.0`) | Inferred from `--prefill-selector` + `--decode-selector` + KV events | Native `--pd-disaggregation` (never combined with `--dp-aware`) |
+| *EPD* | `encode` profile (no health filter) + decode sidecar (per-rank EC binding) | Operator-owned `--epd-config` (supports consumer `DP > 1`), no sidecar | Native pair; *Prefill* dials `--encoder-urls` | Native pair; *Prefill* dials `--encoder-urls` |
 | *Elastic EP* | Engine internal load balancing; single endpoint | Same | Same | Same |
 | *External DP* | Balanced *Server* profile (omits `prefix-cache-scorer`, round-robin tie-breaking) | Per-rank endpoints with `--policy round_robin` | Per-member endpoints with `--dp-aware` (including *PD*) | Per-member endpoints with `--dp-aware` (undivided only) |
 
@@ -90,9 +90,9 @@ for vLLM or `sgl-router` for SGLang because `llm-d-router` has no policy switch
   starts offline in air-gapped clusters without calling Hugging Face Hub. It omits `--no-tokenizer`
   automatically when *`spec.router.extraArgs`* supplies `--tokenizer-path`, `--bucket-config`, or
   sets `--policy` to `cache_aware` (`power_of_two` and `session_aware` keep `--no-tokenizer`).
-- **`llm-d-router` SGLang limitation**: On `llm-d-router@v1.0.0`, `SGLang` stays on
-  `approx-prefix-cache-producer` with no KV events because upstream `precise-prefix-cache-producer`
-  requires vLLM's `/v1/chat/completions/render` endpoint. Use `sgl-router` for SGLang KV events.
+- **`llm-d-router` SGLang limitation**: `SGLang` behind `llm-d-router` stays on
+  `approx-prefix-cache-producer` with no KV events: this operator wires cache events only for vLLM
+  behind `llm-d-router`. Use `sgl-router` for SGLang KV events.
 - **SGLang `--dp-aware` routing**: The operator renders `--dp-aware` on `sgl-router` for SGLang
   *External DP* and multi-DP *PD* (`--attn-dp-size >= 2` or `--dp-size >= 2` on *Prefill* or
   *Decode*) to select DP ranks per worker, and on `sglang-gateway` (undivided *External DP* only) to
