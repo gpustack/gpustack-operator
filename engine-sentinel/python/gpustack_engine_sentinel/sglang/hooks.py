@@ -1180,11 +1180,16 @@ class SGLangSentinelBackend:
         )
         if callable(get_state_fn):
             try:
-                raw_res = get_state_fn()
-                if inspect.isawaitable(raw_res):
-                    raw_states = await asyncio.wait_for(raw_res, timeout=2.0)
+                if inspect.iscoroutinefunction(get_state_fn):
+                    raw_states = await asyncio.wait_for(get_state_fn(), timeout=2.0)
                 else:
-                    raw_states = raw_res
+                    raw_res = await asyncio.wait_for(
+                        asyncio.to_thread(get_state_fn), timeout=2.0
+                    )
+                    if inspect.isawaitable(raw_res):
+                        raw_states = await asyncio.wait_for(raw_res, timeout=2.0)
+                    else:
+                        raw_states = raw_res
                 collected: set[str] = set()
                 saw_report = False
                 for st in raw_states or ():
@@ -1202,7 +1207,7 @@ class SGLangSentinelBackend:
                 if saw_report:
                     self._last_runtime_hooked_families = frozenset(collected)
                     return self._last_runtime_hooked_families
-            except Exception:
+            except (TimeoutError, OSError, RuntimeError, ValueError, TypeError):
                 LOGGER.debug(
                     "SGLang get_internal_state in _discover_worker_hooked_families failed",
                     exc_info=True,
@@ -1566,6 +1571,7 @@ class SGLangSentinelBackend:
         elif self._last_rank_count != len(raw_states):
             self._membership_epoch += 1
             self._last_rank_count = len(raw_states)
+            self._last_runtime_hooked_families = None
 
         supported_sets: list[set[str]] = []
         ranks: list[dict[str, Any]] = []

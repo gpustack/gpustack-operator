@@ -89,7 +89,7 @@ def get_op_hook_capability(
     determined dynamically by introspecting the live engine registries/layer modules
     rather than relying on hardcoded architecture-specific rules.
     """
-    del engine_version, manufacturer, architecture
+    del engine_version
     eng = (engine or "").strip().lower()
     fam = (op_family or "").strip().lower()
     if eng not in ("vllm", "sglang") or not fam:
@@ -121,6 +121,18 @@ def get_op_hook_capability(
             if fam in resolved_runtime
             else HOOK_STATUS_NO_PRODUCTION_HOOK
         )
+
+    # Offline/unloaded fallback (when no engine modules are loaded in sys.modules):
+    # retain conservative known-unhooked guard for AMD RDNA3 vLLM paged_attention.
+    mfr = (manufacturer or "").strip().lower()
+    arch = (architecture or "").strip().lower()
+    if (
+        eng == "vllm"
+        and fam == "paged_attention"
+        and mfr == "amd"
+        and arch.startswith("gfx11")
+    ):
+        return HOOK_STATUS_NO_PRODUCTION_HOOK
     return spec.default_hook_status
 
 

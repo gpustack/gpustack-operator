@@ -227,6 +227,8 @@ def test_dynamic_runtime_hook_introspection_tracks_live_engine_registries(
         monkeypatch.delitem(sys.modules, mod_name, raising=False)
 
     assert discover_runtime_hookable_op_families("vLLM") is None
+    # Offline fallback (no engine modules loaded): conservative RDNA3 guard still applies,
+    # while NVIDIA sm_89 falls back to spec defaults.
     assert (
         get_op_hook_capability(
             "vLLM",
@@ -234,6 +236,16 @@ def test_dynamic_runtime_hook_introspection_tracks_live_engine_registries(
             "paged_attention",
             manufacturer="amd",
             architecture="gfx1101",
+        )
+        == HOOK_STATUS_NO_PRODUCTION_HOOK
+    )
+    assert (
+        get_op_hook_capability(
+            "vLLM",
+            "0.34.0",
+            "paged_attention",
+            manufacturer="nvidia",
+            architecture="sm_89",
         )
         == HOOK_STATUS_SERVING_HOOKED
     )
@@ -359,3 +371,31 @@ def test_dynamic_runtime_hook_introspection_tracks_live_engine_registries(
         sgl_payload["capabilities"]["op_hooks"]["paged_attention"]
         == HOOK_STATUS_NO_PRODUCTION_HOOK
     )
+
+
+def test_engine_hook_module_specs_match_m1_bootstrap_targets() -> None:
+    """Guardrail: every M1 kernel-loader hook target in __init__._HOOK_TARGETS is introspected."""
+    import gpustack_engine_sentinel as sentinel_init
+    from gpustack_engine_sentinel.kernel_loader import _ENGINE_HOOK_MODULE_SPECS
+    from gpustack_engine_sentinel.moe_dispatch import MOE_HOOK_TARGETS
+
+    non_m1_targets = (
+        sentinel_init._VLLM_API_SERVER_TARGETS
+        | MOE_HOOK_TARGETS
+        | {
+            "vllm_omni.entrypoints.openai.api_server",
+            "vllm.v1.engine.core",
+            "sglang.srt.managers.scheduler",
+            "sglang.srt.managers.scheduler_components.internal_state",
+            "sglang.srt.entrypoints.http_server",
+            "torch.cuda.graphs",
+            "uvicorn.config",
+        }
+    )
+    m1_bootstrap_targets = sentinel_init._HOOK_TARGETS - non_m1_targets
+    introspected_targets = {
+        mod_name
+        for specs in _ENGINE_HOOK_MODULE_SPECS.values()
+        for mod_name, _ in specs
+    }
+    assert introspected_targets == m1_bootstrap_targets

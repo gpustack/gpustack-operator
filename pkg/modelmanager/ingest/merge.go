@@ -194,7 +194,7 @@ func (s *Server) mergeBaseKernelTree(
 		srcInfo, err := os.Lstat(srcPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return "", "", err
+				return "", "", fmt.Errorf("base file %q missing: %w", relPath, err)
 			}
 			return "", "", fmt.Errorf("%w: stat base file %q: %w", errBaseMergeTransient, relPath, err)
 		}
@@ -211,7 +211,7 @@ func (s *Server) mergeBaseKernelTree(
 		srcFile, err := os.Open(srcPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return "", "", err
+				return "", "", fmt.Errorf("base file %q missing: %w", relPath, err)
 			}
 			return "", "", fmt.Errorf("%w: open base file %q: %w", errBaseMergeTransient, relPath, err)
 		}
@@ -430,7 +430,7 @@ func readBoundedRegularFile(dir, relPath string, maxBytes int64) ([]byte, error)
 		return nil, fmt.Errorf("%w: read %q: %w", errBaseMergeTransient, relPath, err)
 	}
 	if int64(len(raw)) != info.Size() {
-		return nil, fmt.Errorf("read %q failed", relPath)
+		return nil, fmt.Errorf("read %q: got %d bytes, expected %d", relPath, len(raw), info.Size())
 	}
 	return raw, nil
 }
