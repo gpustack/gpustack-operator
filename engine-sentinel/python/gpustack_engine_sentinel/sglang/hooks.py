@@ -19,6 +19,7 @@ from typing import Any
 
 from gpustack_engine_sentinel.kernel_loader import (
     aggregate_kernel_reports,
+    discover_runtime_hookable_op_families,
     get_process_kernel_registry,
     get_process_kernel_report,
 )
@@ -1055,6 +1056,9 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
             kernel_report = get_process_kernel_report(engine="SGLang")
             if kernel_report:
                 sentinel_state.update(kernel_report)
+            runtime_hooked = discover_runtime_hookable_op_families("sglang")
+            if runtime_hooked is not None:
+                sentinel_state["runtime_hookable_op_families"] = sorted(runtime_hooked)
             internal_dict[STATE_NAMESPACE_KEY] = sentinel_state
         return output
 
@@ -1103,6 +1107,7 @@ class SGLangSentinelBackend:
         self._membership_epoch = 1
         self._last_rank_count: int | None = None
         self._last_kernel_summary: dict[str, Any] = {}
+        self._last_runtime_hooked_families: frozenset[str] | None = None
         self._active_probe: dict[str, Any] | None = None
 
     @staticmethod
@@ -1167,6 +1172,42 @@ class SGLangSentinelBackend:
         if local:
             self._last_kernel_summary = dict(local)
         return local
+
+    async def _discover_worker_hooked_families(self, tm: Any) -> frozenset[str] | None:
+        """Query scheduler workers for live introspected SGLang hookable op families."""
+        get_state_fn = (
+            getattr(tm, "get_internal_state", None) if tm is not None else None
+        )
+        if callable(get_state_fn):
+            try:
+                raw_res = get_state_fn()
+                if inspect.isawaitable(raw_res):
+                    raw_states = await asyncio.wait_for(raw_res, timeout=2.0)
+                else:
+                    raw_states = raw_res
+                collected: set[str] = set()
+                saw_report = False
+                for st in raw_states or ():
+                    if not isinstance(st, dict):
+                        continue
+                    rc = st.get(STATE_NAMESPACE_KEY)
+                    if not isinstance(rc, dict):
+                        continue
+                    raw_fams = rc.get("runtime_hookable_op_families")
+                    if isinstance(raw_fams, list):
+                        saw_report = True
+                        for fam in raw_fams:
+                            if isinstance(fam, str) and fam.strip():
+                                collected.add(fam.strip().lower())
+                if saw_report:
+                    self._last_runtime_hooked_families = frozenset(collected)
+                    return self._last_runtime_hooked_families
+            except Exception:
+                LOGGER.debug(
+                    "SGLang get_internal_state in _discover_worker_hooked_families failed",
+                    exc_info=True,
+                )
+        return self._last_runtime_hooked_families
 
     async def _stop_sglang_profiler_best_effort(self, tm: Any) -> None:
         stop_fn = getattr(tm, "stop_profile", None)
@@ -1383,6 +1424,7 @@ class SGLangSentinelBackend:
 
         try:
             model_dims = self._extract_sglang_model_dims(tm)
+            runtime_hooked = await self._discover_worker_hooked_families(tm)
             payload = await asyncio.to_thread(
                 distill_probe_directory,
                 output_dir,
@@ -1393,6 +1435,7 @@ class SGLangSentinelBackend:
                 steps_captured=active["steps"],
                 wall_clock_seconds=elapsed,
                 model_dims=model_dims or None,
+                runtime_hooked_families=runtime_hooked,
             )
         except (json.JSONDecodeError, EOFError, gzip.BadGzipFile, zlib.error, OSError):
             # SGLang 0.5.x may open and flush/gzip the rank-0 trace over several seconds without

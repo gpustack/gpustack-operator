@@ -20,6 +20,11 @@ import (
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 )
 
+// errBaseMergeTransient marks retryable cumulative-merge failures (context cancellation/deadline,
+// base artifact not yet published locally, or filesystem I/O errors) so ingest returns HTTP 503
+// instead of terminally failing a valid generation with HTTP 422.
+var errBaseMergeTransient = errors.New("transient base kernel merge failure")
+
 // mergeBaseKernelTree merges non-superseded verified kernel entries and their referenced files from
 // an already-published kernel artifact on this node into stagedTreeDir, rewriting
 // dispatch-manifest.json and re-validating all checksums fail-closed.
@@ -34,15 +39,18 @@ func (s *Server) mergeBaseKernelTree(
 	copiedBytes *atomic.Int64,
 ) (string, []string, error) {
 	if s.Store == nil {
-		return "", nil, errors.New("store is unavailable")
+		return "", nil, fmt.Errorf("%w: store is unavailable", errBaseMergeTransient)
 	}
 	baseHex := store.HexOf(baseArtifactDigest)
-	if baseHex == "" || !s.Store.IsPublished(baseHex) {
-		return "", nil, fmt.Errorf("base kernel artifact %q is not published locally", baseArtifactDigest)
+	if baseHex == "" {
+		return "", nil, fmt.Errorf("base kernel artifact digest %q is invalid", baseArtifactDigest)
+	}
+	if !s.Store.IsPublished(baseHex) {
+		return "", nil, fmt.Errorf("%w: base kernel artifact %q is not published locally", errBaseMergeTransient, baseArtifactDigest)
 	}
 	marker, err := s.Store.ReadMarker(baseHex)
 	if err != nil {
-		return "", nil, fmt.Errorf("read base marker: %w", err)
+		return "", nil, fmt.Errorf("%w: read base marker: %w", errBaseMergeTransient, err)
 	}
 	if marker.Kind != store.MarkerKindKernel {
 		return "", nil, fmt.Errorf("base artifact kind %q is not kernel", marker.Kind)
@@ -167,7 +175,7 @@ func (s *Server) mergeBaseKernelTree(
 			return "", "", fmt.Errorf("forbidden host library %q in base artifact", relPath)
 		}
 		if err := ctx.Err(); err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("%w: %w", errBaseMergeTransient, err)
 		}
 
 		dstRel := relPath
@@ -185,7 +193,10 @@ func (s *Server) mergeBaseKernelTree(
 		srcPath := filepath.Join(baseTreeDir, filepath.FromSlash(relPath))
 		srcInfo, err := os.Lstat(srcPath)
 		if err != nil {
-			return "", "", err
+			if errors.Is(err, os.ErrNotExist) {
+				return "", "", err
+			}
+			return "", "", fmt.Errorf("%w: stat base file %q: %w", errBaseMergeTransient, relPath, err)
 		}
 		if srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
 			return "", "", fmt.Errorf("base file %q is not a regular file", relPath)
@@ -199,17 +210,20 @@ func (s *Server) mergeBaseKernelTree(
 
 		srcFile, err := os.Open(srcPath)
 		if err != nil {
-			return "", "", err
+			if errors.Is(err, os.ErrNotExist) {
+				return "", "", err
+			}
+			return "", "", fmt.Errorf("%w: open base file %q: %w", errBaseMergeTransient, relPath, err)
 		}
 		defer func() { _ = srcFile.Close() }()
 
 		dstPath := filepath.Join(stagedTreeDir, filepath.FromSlash(dstRel))
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("%w: mkdir %q: %w", errBaseMergeTransient, dstRel, err)
 		}
 		dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("%w: create %q: %w", errBaseMergeTransient, dstRel, err)
 		}
 		createdFiles = append(createdFiles, dstPath)
 
@@ -225,7 +239,7 @@ func (s *Server) mergeBaseKernelTree(
 				}
 				if _, werr := mw.Write(buf[:n]); werr != nil {
 					_ = dstFile.Close()
-					return "", "", werr
+					return "", "", fmt.Errorf("%w: write %q: %w", errBaseMergeTransient, dstRel, werr)
 				}
 				written += int64(n)
 				addedBytes += int64(n)
@@ -235,15 +249,15 @@ func (s *Server) mergeBaseKernelTree(
 					break
 				}
 				_ = dstFile.Close()
-				return "", "", rerr
+				return "", "", fmt.Errorf("%w: read %q: %w", errBaseMergeTransient, relPath, rerr)
 			}
 		}
 		if err := dstFile.Sync(); err != nil {
 			_ = dstFile.Close()
-			return "", "", err
+			return "", "", fmt.Errorf("%w: sync %q: %w", errBaseMergeTransient, dstRel, err)
 		}
 		if err := dstFile.Close(); err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("%w: close %q: %w", errBaseMergeTransient, dstRel, err)
 		}
 
 		digest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
@@ -362,11 +376,11 @@ func (s *Server) mergeBaseKernelTree(
 	tmpManifestPath := manifestPath + ".merge"
 	if err := os.WriteFile(tmpManifestPath, mergedRaw, 0o600); err != nil {
 		_ = os.Remove(tmpManifestPath)
-		return "", nil, fmt.Errorf("write merged dispatch-manifest.json: %w", err)
+		return "", nil, fmt.Errorf("%w: write merged dispatch-manifest.json: %w", errBaseMergeTransient, err)
 	}
 	if err := os.Rename(tmpManifestPath, manifestPath); err != nil {
 		_ = os.Remove(tmpManifestPath)
-		return "", nil, fmt.Errorf("commit merged dispatch-manifest.json: %w", err)
+		return "", nil, fmt.Errorf("%w: commit merged dispatch-manifest.json: %w", errBaseMergeTransient, err)
 	}
 	sum := sha256.Sum256(mergedRaw)
 	mergedDigest := "sha256:" + hex.EncodeToString(sum[:])
@@ -392,7 +406,10 @@ func readBoundedRegularFile(dir, relPath string, maxBytes int64) ([]byte, error)
 	full := filepath.Join(dir, filepath.FromSlash(relPath))
 	info, err := os.Lstat(full)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: stat %q: %w", errBaseMergeTransient, relPath, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%q is not a regular file", relPath)
@@ -402,11 +419,17 @@ func readBoundedRegularFile(dir, relPath string, maxBytes int64) ([]byte, error)
 	}
 	f, err := os.Open(full)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: open %q: %w", errBaseMergeTransient, relPath, err)
 	}
 	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil || int64(len(raw)) != info.Size() {
+	if err != nil {
+		return nil, fmt.Errorf("%w: read %q: %w", errBaseMergeTransient, relPath, err)
+	}
+	if int64(len(raw)) != info.Size() {
 		return nil, fmt.Errorf("read %q failed", relPath)
 	}
 	return raw, nil

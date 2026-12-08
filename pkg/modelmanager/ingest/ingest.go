@@ -1797,9 +1797,15 @@ func (s *Server) copyAndPublish(
 			if mergeErr != nil {
 				klog.InfoS("cumulative base kernel tree merge failed",
 					"node", s.NodeID, "baseDigest", plan.baseArtifactDigest, "error", mergeErr.Error())
+				code, reason := http.StatusUnprocessableEntity, "BaseKernelMergeFailed"
+				if errors.Is(mergeErr, errBaseMergeTransient) ||
+					errors.Is(mergeErr, context.Canceled) ||
+					errors.Is(mergeErr, context.DeadlineExceeded) {
+					code, reason = http.StatusServiceUnavailable, "BaseKernelMergeUnavailable"
+				}
 				return zero, &httpError{
-					code:   http.StatusUnprocessableEntity,
-					reason: "BaseKernelMergeFailed",
+					code:   code,
+					reason: reason,
 					msg:    fmt.Sprintf("merging base kernel artifact %q failed: %v", plan.baseArtifactDigest, mergeErr),
 				}
 			} else if mergedDigest != "" {

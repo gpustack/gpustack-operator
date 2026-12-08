@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"gpustack.ai/gpustack/pkg/modelartifact"
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 	"gpustack.ai/gpustack/pkg/modelstore"
 )
@@ -240,8 +241,7 @@ func TestCopyAndPublish_CumulativeBaseKernelTreeMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{keyAct, keyRMS}, resp3.KernelKeys)
 
-	// Missing base artifact digest must fail loudly with 422 BaseKernelMergeFailed
-	// rather than silently publishing a non-cumulative tree.
+	// Unpublished base artifact digest is a retryable eventual-consistency race (503).
 	genMissingBaseDir := t.TempDir()
 	genMissingBaseDispatch := writeDeviceAOTTree(
 		t, genMissingBaseDir, keyRMS, "k2",
@@ -259,8 +259,41 @@ func TestCopyAndPublish_CumulativeBaseKernelTreeMerge(t *testing.T) {
 	require.Error(t, err)
 	var httpErr *httpError
 	require.ErrorAs(t, err, &httpErr)
+	require.Equal(t, 503, httpErr.code)
+	require.Equal(t, "BaseKernelMergeUnavailable", httpErr.reason)
+
+	// Malformed base artifact digest is a permanent validation error (422).
+	var copiedInvalid atomic.Int64
+	_, err = srv.copyAndPublish(context.Background(), genMissingBaseDir, publishPlan{
+		kind:               store.MarkerKindKernel,
+		maxTotalBytes:      MaxTotalBytes,
+		dispatchDigest:     genMissingBaseDispatch,
+		verifiedEntries:    1,
+		baseArtifactDigest: "not-a-sha256-digest",
+	}, &copiedInvalid)
+	require.Error(t, err)
+	httpErr = nil
+	require.ErrorAs(t, err, &httpErr)
 	require.Equal(t, 422, httpErr.code)
 	require.Equal(t, "BaseKernelMergeFailed", httpErr.reason)
+
+	// Canceled context inside mergeBaseKernelTree must be marked transient so ingest maps it to 503.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	genCancelRaw, err := os.ReadFile(filepath.Join(genMissingBaseDir, dispatchManifestFileName))
+	require.NoError(t, err)
+	cancelBuf := bytes.NewBuffer(genCancelRaw)
+	cancelEntries := []modelartifact.ManifestEntry{
+		{Path: dispatchManifestFileName, Size: int64(len(genCancelRaw)), Digest: sha256Of(genCancelRaw)},
+	}
+	var cancelTotal int64
+	var copiedCanceled atomic.Int64
+	_, _, err = srv.mergeBaseKernelTree(
+		canceledCtx, resp2.ManifestDigest, t.TempDir(), cancelBuf, &cancelEntries, MaxTotalBytes, &cancelTotal, &copiedCanceled,
+	)
+	require.Error(t, err)
+	require.ErrorIs(t, err, errBaseMergeTransient)
+	require.ErrorIs(t, err, context.Canceled)
 
 	// Verify wire round-trip preserves BaseArtifactDigest.
 	encoded, err := json.Marshal(modelstore.IngestTreeRequest{

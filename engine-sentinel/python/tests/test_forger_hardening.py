@@ -1,10 +1,14 @@
-"""Focused tests for Forge E2E hardening: graph timer, DeviceLauncher fast path, and RDNA3 hookability."""
+"""Focused tests for Forge E2E hardening: graph timer, DeviceLauncher fast path, and dynamic hook introspection."""
 
 from __future__ import annotations
 
 import contextlib
+import sys
+import types
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from gpustack_engine_sentinel.device_launcher import (
     AbiBinding,
@@ -201,7 +205,48 @@ def test_device_launcher_fresh_outputs_fast_path_and_negative_stride_guard() -> 
     assert bad_res.reason == "shape_mismatches"
 
 
-def test_rocm_rdna3_paged_attention_reports_no_production_hook() -> None:
+def test_dynamic_runtime_hook_introspection_tracks_live_engine_registries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gpustack_engine_sentinel.kernel_loader import (
+        discover_runtime_hookable_op_families,
+    )
+
+    for mod_name in (
+        "vllm.model_executor.custom_op",
+        "vllm.model_executor.layers.layernorm",
+        "vllm.model_executor.layers.rotary_embedding",
+        "vllm.model_executor.layers.rotary_embedding.base",
+        "vllm.model_executor.layers.activation",
+        "vllm.v1.worker.gpu_model_runner",
+        "sglang.srt.model_executor.model_runner",
+        "sglang.srt.layers.layernorm",
+        "sglang.srt.layers.rotary_embedding",
+        "sglang.srt.layers.rotary_embedding.base",
+    ):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    assert discover_runtime_hookable_op_families("vLLM") is None
+    assert (
+        get_op_hook_capability(
+            "vLLM",
+            "0.34.0",
+            "paged_attention",
+            manufacturer="amd",
+            architecture="gfx1101",
+        )
+        == HOOK_STATUS_SERVING_HOOKED
+    )
+
+    class _FakeRMSNorm:
+        def forward_hip(self, x: Any) -> Any:
+            return x
+
+    fake_custom_op = types.ModuleType("vllm.model_executor.custom_op")
+    fake_custom_op.op_registry = {"rms_norm": _FakeRMSNorm}  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.custom_op", fake_custom_op)
+
+    assert discover_runtime_hookable_op_families("vLLM") == frozenset({"rmsnorm"})
     assert (
         get_op_hook_capability(
             "vLLM",
@@ -217,18 +262,18 @@ def test_rocm_rdna3_paged_attention_reports_no_production_hook() -> None:
             "vLLM",
             "0.34.0",
             "paged_attention",
-            manufacturer="amd",
-            architecture="gfx942",
+            manufacturer="nvidia",
+            architecture="sm_89",
         )
-        == HOOK_STATUS_SERVING_HOOKED
+        == HOOK_STATUS_NO_PRODUCTION_HOOK
     )
     assert (
         get_op_hook_capability(
             "vLLM",
             "0.34.0",
-            "paged_attention",
-            manufacturer="nvidia",
-            architecture="sm_89",
+            "rmsnorm",
+            manufacturer="amd",
+            architecture="gfx1101",
         )
         == HOOK_STATUS_SERVING_HOOKED
     )
@@ -264,3 +309,53 @@ def test_rocm_rdna3_paged_attention_reports_no_production_hook() -> None:
     by_fam = {b["op_family"]: b["hook_status"] for b in payload["bottlenecks"]}
     assert by_fam["paged_attention"] == HOOK_STATUS_NO_PRODUCTION_HOOK
     assert by_fam["rmsnorm"] == HOOK_STATUS_SERVING_HOOKED
+
+    # A newer vLLM image registering paged_attention automatically reports serving_hooked.
+    class _FakePagedAttention:
+        def forward_hip(self, *args: Any) -> Any:
+            return args[0]
+
+    fake_custom_op.op_registry["paged_attention"] = _FakePagedAttention  # type: ignore[attr-defined]
+    assert discover_runtime_hookable_op_families("vLLM") == frozenset(
+        {"rmsnorm", "paged_attention"}
+    )
+    assert (
+        get_op_hook_capability(
+            "vLLM",
+            "0.35.0",
+            "paged_attention",
+            manufacturer="amd",
+            architecture="gfx1101",
+        )
+        == HOOK_STATUS_SERVING_HOOKED
+    )
+
+    # SGLang live layer module introspection + explicit worker-relayed hook set.
+    class _FakeSGLangRMSNorm:
+        def forward_cuda(self, x: Any) -> Any:
+            return x
+
+    fake_sgl_ln = types.ModuleType("sglang.srt.layers.layernorm")
+    fake_sgl_ln.RMSNorm = _FakeSGLangRMSNorm  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.layernorm", fake_sgl_ln)
+
+    assert discover_runtime_hookable_op_families("SGLang") == frozenset({"rmsnorm"})
+    sgl_payload = distill_trace_events(
+        events,
+        engine="SGLang",
+        engine_version="0.5.23",
+        manufacturer="nvidia",
+        architecture="sm_89",
+        runtime_hooked_families=["rmsnorm", "rope_kv_append"],
+    )
+    assert (
+        sgl_payload["capabilities"]["op_hooks"]["rmsnorm"] == HOOK_STATUS_SERVING_HOOKED
+    )
+    assert (
+        sgl_payload["capabilities"]["op_hooks"]["rope_kv_append"]
+        == HOOK_STATUS_SERVING_HOOKED
+    )
+    assert (
+        sgl_payload["capabilities"]["op_hooks"]["paged_attention"]
+        == HOOK_STATUS_NO_PRODUCTION_HOOK
+    )

@@ -3379,6 +3379,108 @@ def _attach_overrides_to_module(
     return status
 
 
+_ENGINE_HOOK_MODULE_SPECS: dict[str, tuple[tuple[str, tuple[str, ...] | None], ...]] = {
+    "vllm": (
+        ("vllm.model_executor.custom_op", None),
+        ("vllm.model_executor.layers.layernorm", ("rmsnorm", "layernorm")),
+        ("vllm.model_executor.layers.rotary_embedding", ("rope_kv_append",)),
+        ("vllm.model_executor.layers.rotary_embedding.base", ("rope_kv_append",)),
+        ("vllm.model_executor.layers.activation", ("activation_quant",)),
+        ("vllm.v1.worker.gpu_model_runner", None),
+    ),
+    "sglang": (
+        ("sglang.srt.model_executor.model_runner", None),
+        ("sglang.srt.layers.layernorm", ("rmsnorm", "layernorm")),
+        ("sglang.srt.layers.rotary_embedding", ("rope_kv_append",)),
+        ("sglang.srt.layers.rotary_embedding.base", ("rope_kv_append",)),
+    ),
+}
+
+
+def _class_has_wrappable_dispatch_method(op_cls: type[Any]) -> bool:
+    """Return True iff _wrap_class_dispatch_methods can wrap a dispatch method on op_cls."""
+    for method_name in _DISPATCH_METHOD_NAMES:
+        raw_attr = op_cls.__dict__.get(method_name)
+        if raw_attr is None:
+            continue
+        orig_fn = raw_attr.__func__ if isinstance(raw_attr, staticmethod) else raw_attr
+        if callable(orig_fn):
+            return True
+    raw_fwd = op_cls.__dict__.get("forward")
+    if raw_fwd is not None:
+        orig_fn = raw_fwd.__func__ if isinstance(raw_fwd, staticmethod) else raw_fwd
+        if callable(orig_fn):
+            return True
+    return False
+
+
+def _collect_hookable_families_from_module(
+    mod: Any, allowed_families: tuple[str, ...] | None
+) -> set[str]:
+    """Inspect a loaded engine module using the same class-resolution rules as override binding."""
+    found: set[str] = set()
+    allowed_set = set(allowed_families) if allowed_families is not None else None
+
+    def _record(family: str | None) -> None:
+        if family and (allowed_set is None or family in allowed_set):
+            found.add(family)
+
+    op_registry = getattr(mod, "op_registry", None)
+    if isinstance(op_registry, dict):
+        for reg_name, op_cls in list(op_registry.items()):
+            if not isinstance(op_cls, type):
+                continue
+            if not _class_has_wrappable_dispatch_method(op_cls):
+                continue
+            _record(_resolve_op_family_for_class(op_cls, explicit_name=str(reg_name)))
+
+    custom_op_cls = getattr(mod, "CustomOp", None)
+    for attr_name in dir(mod):
+        if attr_name.startswith("_"):
+            continue
+        try:
+            attr_val = getattr(mod, attr_name)
+        except Exception:
+            continue
+        if not isinstance(attr_val, type) or attr_val is custom_op_cls:
+            continue
+        if not _class_has_wrappable_dispatch_method(attr_val):
+            continue
+        _record(_resolve_op_family_for_class(attr_val, explicit_name=attr_name))
+
+    existing_overrides = getattr(mod, "_gpustack_kernel_overrides", None)
+    if isinstance(existing_overrides, dict):
+        for fam in existing_overrides:
+            if isinstance(fam, str):
+                _record(fam.strip().lower())
+
+    return found
+
+
+def discover_runtime_hookable_op_families(engine: str | None) -> frozenset[str] | None:
+    """Introspect loaded engine modules in sys.modules to find truly hookable M1 op families.
+
+    Returns ``None`` when none of the engine's hooked modules are loaded in the current
+    process (e.g., offline CLI / unit tests), allowing callers to fall back to static
+    family defaults without eagerly importing heavy engine frameworks.
+    """
+    eng = (engine or "").strip().lower()
+    specs = _ENGINE_HOOK_MODULE_SPECS.get(eng)
+    if specs is None:
+        return None
+    found_any_module = False
+    discovered: set[str] = set()
+    for mod_name, allowed_families in specs:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        found_any_module = True
+        discovered.update(_collect_hookable_families_from_module(mod, allowed_families))
+    if not found_any_module:
+        return None
+    return frozenset(discovered)
+
+
 def patch_vllm_custom_op_module(mod: Any) -> KernelLoadStatus:
     """Lazy post-import hook for vllm.model_executor.custom_op."""
     return _attach_overrides_to_module(
@@ -3472,6 +3574,7 @@ __all__ = [
     "LoadedKernelOverride",
     "aggregate_kernel_reports",
     "arch_compatible",
+    "discover_runtime_hookable_op_families",
     "ensure_process_kernels_loaded",
     "ensure_torch_custom_op",
     "get_process_kernel_registry",

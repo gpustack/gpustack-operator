@@ -6,7 +6,7 @@ import inspect
 import math
 import os
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,23 +80,19 @@ def get_op_hook_capability(
     *,
     manufacturer: str | None = None,
     architecture: str | None = None,
+    runtime_hooked_families: Collection[str] | None = None,
 ) -> str:
-    """Return 'serving_hooked' or 'no-production-hook' for (engine, engine_version, op_family)."""
-    del engine_version
+    """Return 'serving_hooked' or 'no-production-hook' for (engine, engine_version, op_family).
+
+    When the serving engine's hooked modules are loaded in the current process (or when
+    ``runtime_hooked_families`` is supplied from the worker process), hookability is
+    determined dynamically by introspecting the live engine registries/layer modules
+    rather than relying on hardcoded architecture-specific rules.
+    """
+    del engine_version, manufacturer, architecture
     eng = (engine or "").strip().lower()
     fam = (op_family or "").strip().lower()
     if eng not in ("vllm", "sglang") or not fam:
-        return HOOK_STATUS_NO_PRODUCTION_HOOK
-    # On AMD RDNA3 (gfx11xx), vLLM falls back from the ROCm custom paged_attention op
-    # to the Triton attention path, which is not intercepted by serving CustomOp hooks.
-    mfr = (manufacturer or "").strip().lower()
-    arch = (architecture or "").strip().lower()
-    if (
-        eng == "vllm"
-        and fam == "paged_attention"
-        and mfr == "amd"
-        and arch.startswith("gfx11")
-    ):
         return HOOK_STATUS_NO_PRODUCTION_HOOK
     override = _HOOK_CAPABILITY_OVERRIDES.get((eng, fam))
     if override is not None:
@@ -104,6 +100,27 @@ def get_op_hook_capability(
     spec = _FAMILY_SPECS.get(fam)
     if spec is None:
         return HOOK_STATUS_NO_PRODUCTION_HOOK
+
+    resolved_runtime: frozenset[str] | None
+    if runtime_hooked_families is not None:
+        resolved_runtime = frozenset(
+            str(item).strip().lower()
+            for item in runtime_hooked_families
+            if str(item).strip()
+        )
+    else:
+        from gpustack_engine_sentinel.kernel_loader import (
+            discover_runtime_hookable_op_families,
+        )
+
+        resolved_runtime = discover_runtime_hookable_op_families(eng)
+
+    if resolved_runtime is not None:
+        return (
+            HOOK_STATUS_SERVING_HOOKED
+            if fam in resolved_runtime
+            else HOOK_STATUS_NO_PRODUCTION_HOOK
+        )
     return spec.default_hook_status
 
 
@@ -114,6 +131,7 @@ def is_serving_hooked(
     *,
     manufacturer: str | None = None,
     architecture: str | None = None,
+    runtime_hooked_families: Collection[str] | None = None,
 ) -> bool:
     """Return True iff (engine, engine_version, op_family) has an active serving dispatch hook."""
     return (
@@ -123,6 +141,7 @@ def is_serving_hooked(
             op_family,
             manufacturer=manufacturer,
             architecture=architecture,
+            runtime_hooked_families=runtime_hooked_families,
         )
         == HOOK_STATUS_SERVING_HOOKED
     )
