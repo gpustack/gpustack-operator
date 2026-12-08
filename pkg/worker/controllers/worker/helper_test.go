@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -17,7 +18,16 @@ import (
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/setting"
 )
+
+// testSettingImage answers the image a renderer derives from an editable image setting: the
+// setting's current value under ctx, redirected the way redirectedImage redirects it. Asserting a
+// rendered image against this pins that the render reads the setting, so a default version bump
+// moves value.go alone instead of retouching every assertion here.
+func testSettingImage(ctx context.Context, s setting.Setting) string {
+	return redirectedImage(ctx, strings.TrimSpace(s.ShouldValue(ctx)))
+}
 
 // TestObjectWriteResult pins the contract of objectWriteResult: a conflict ends the reconcile with
 // the caller's onConflict result, a deleted object ends it with nothing to do, both without an
