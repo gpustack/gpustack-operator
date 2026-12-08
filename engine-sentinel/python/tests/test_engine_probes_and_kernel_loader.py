@@ -463,7 +463,7 @@ def test_sglang_inprocess_probe_record_shapes_and_all_rank_cleanup(
         payload = body["payload"]
         assert payload["engine"] == "sglang"
         assert payload["engine_version"] == "0.4"
-        assert [d["op_type"] for d in payload["definitions"]] == ["rmsnorm"]
+        assert [d["op_type"] for d in payload["definitions"]] == ["fused_add_rmsnorm"]
         assert payload["diagnostics"]["filtered_excluded_count"] == 2
         assert "DO_NOT_LEAK_THIS_PROMPT" not in json.dumps(payload)
 
@@ -538,7 +538,7 @@ def test_sglang_inprocess_probe_record_shapes_and_all_rank_cleanup(
         await asyncio.sleep(0.05)
         r_g = await send_asgi_request(req_app, "GET", "/gpustack/v1/probe")
         assert r_g.json()["state"] == "completed"
-        assert r_g.json()["payload"]["definitions"][0]["op_type"] == "rmsnorm"
+        assert r_g.json()["payload"]["definitions"][0]["op_type"] == "fused_add_rmsnorm"
 
     run_sync(_run_sglang_req())
 

@@ -559,6 +559,24 @@ def _extract_worker_model_dims(worker: Any, observed_tokens: int) -> dict[str, A
             if isinstance(n_exp, int) and not isinstance(n_exp, bool) and n_exp > 0:
                 dims["num_experts_local"] = n_exp
                 break
+        for lin_h_attr in ("linear_num_value_heads", "mamba_num_heads", "num_v_heads"):
+            lin_h = getattr(hf_cfg, lin_h_attr, None)
+            if isinstance(lin_h, int) and not isinstance(lin_h, bool) and lin_h > 0:
+                dims["linear_num_value_heads"] = max(1, lin_h // tp_size)
+                break
+        for lin_k_attr in ("linear_key_head_dim", "linear_head_dim", "mamba_head_dim"):
+            lin_k = getattr(hf_cfg, lin_k_attr, None)
+            if isinstance(lin_k, int) and not isinstance(lin_k, bool) and lin_k > 0:
+                dims["linear_key_head_dim"] = lin_k
+                break
+        lin_v = getattr(hf_cfg, "linear_value_head_dim", None)
+        if isinstance(lin_v, int) and not isinstance(lin_v, bool) and lin_v > 0:
+            dims["linear_value_head_dim"] = lin_v
+        for ssm_attr in ("ssm_state_size", "mamba_d_state", "d_state", "state_size"):
+            ssm_s = getattr(hf_cfg, ssm_attr, None)
+            if isinstance(ssm_s, int) and not isinstance(ssm_s, bool) and ssm_s > 0:
+                dims["ssm_state_size"] = ssm_s
+                break
 
     dtype = getattr(model_cfg, "dtype", None)
     if dtype is not None:

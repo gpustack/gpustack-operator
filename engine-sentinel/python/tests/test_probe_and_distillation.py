@@ -123,7 +123,12 @@ def test_msccl_and_rocshmem_collectives_excluded_from_distillation() -> None:
     "op_name,expected_family",
     [
         ("vllm::rms_norm", "rmsnorm"),
-        ("sglang::fused_add_rms_norm", "rmsnorm"),
+        ("sglang::fused_add_rms_norm", "fused_add_rmsnorm"),
+        ("vllm::fused_add_rmsnorm", "fused_add_rmsnorm"),
+        ("void FusedAddRMSNormKernel<__nv_bfloat16>()", "fused_add_rmsnorm"),
+        ("fused_recurrent_gated_delta_rule", "linear_attention_recurrent"),
+        ("chunk_kda_fwd_kernel", "linear_attention_recurrent"),
+        ("mamba2_selective_state_update_kernel", "linear_attention_recurrent"),
         ("aten::layer_norm", "layernorm"),
         ("vllm::rotary_embedding", "rope_kv_append"),
         ("vllm::reshape_and_cache_flash", "rope_kv_append"),
@@ -1100,17 +1105,30 @@ class _MiniTensor:
             key = (key,)
         if key and key[0] is Ellipsis:
             rest = key[1:]
-            key = (slice(None),) * (self.ndim - len(rest)) + rest
+            non_none = sum(1 for item in rest if item is not None)
+            key = (slice(None),) * (self.ndim - non_none) + rest
 
         def _slice(data: Any, idx_tuple: tuple[Any, ...]) -> Any:
             if not idx_tuple:
                 return data
             head, *tail = idx_tuple
+            if head is None:
+                return [_slice(data, tuple(tail))]
             if isinstance(head, slice):
                 return [_slice(item, tuple(tail)) for item in data[head]]
             return _slice(data[head], tuple(tail))
 
         return _MiniTensor(_slice(self._data, key), self.dtype)
+
+    def float(self) -> _MiniTensor:
+        return self.to("float32")
+
+    def clamp(self, *args: float | None, **kwargs: Any) -> _MiniTensor:
+        if len(args) >= 1 and args[0] is not None:
+            kwargs.setdefault("min", args[0])
+        if len(args) >= 2 and args[1] is not None:
+            kwargs.setdefault("max", args[1])
+        return _mini_clamp(self, **kwargs)
 
     def pow(self, exp: float) -> _MiniTensor:
         return _MiniTensor(self._map(lambda v: v**exp), self.dtype)
@@ -1323,6 +1341,62 @@ def _mini_layer_norm(
     return normed
 
 
+def _mini_einsum(eq: str, *operands: _MiniTensor) -> _MiniTensor:
+    if eq == "...hd,...hde->...he":
+        a, b = operands[0]._data, operands[1]._data
+        out = [
+            [
+                [
+                    sum(a[t][h][d] * b[t][h][d][e] for d in range(len(a[t][h])))
+                    for e in range(len(b[t][h][0]))
+                ]
+                for h in range(len(a[t]))
+            ]
+            for t in range(len(a))
+        ]
+        return _MiniTensor(out)
+    if eq == "...hd,...he->...hde":
+        a, b = operands[0]._data, operands[1]._data
+        out = [
+            [
+                [
+                    [a[t][h][d] * b[t][h][e] for e in range(len(b[t][h]))]
+                    for d in range(len(a[t][h]))
+                ]
+                for h in range(len(a[t]))
+            ]
+            for t in range(len(a))
+        ]
+        return _MiniTensor(out)
+    if eq == "...h,...hd,...hn->...hdn":
+        dt, x, b = operands[0]._data, operands[1]._data, operands[2]._data
+        out = [
+            [
+                [
+                    [dt[t][h] * x[t][h][d] * b[t][h][n] for n in range(len(b[t][h]))]
+                    for d in range(len(x[t][h]))
+                ]
+                for h in range(len(x[t]))
+            ]
+            for t in range(len(x))
+        ]
+        return _MiniTensor(out)
+    if eq == "...hdn,...hn->...hd":
+        s, c = operands[0]._data, operands[1]._data
+        out = [
+            [
+                [
+                    sum(s[t][h][d][n] * c[t][h][n] for n in range(len(c[t][h])))
+                    for d in range(len(s[t][h]))
+                ]
+                for h in range(len(s[t]))
+            ]
+            for t in range(len(s))
+        ]
+        return _MiniTensor(out)
+    raise NotImplementedError(f"einsum {eq!r}")
+
+
 def _build_mini_torch() -> Any:
     import math
     from types import SimpleNamespace
@@ -1331,6 +1405,10 @@ def _build_mini_torch() -> Any:
         long="int64",
         bool="bool",
         rsqrt=lambda t: _MiniTensor(t._map(lambda v: 1.0 / math.sqrt(v))),
+        exp=lambda t: _MiniTensor(t._map(math.exp)),
+        sigmoid=lambda t: _MiniTensor(t._map(lambda v: 1.0 / (1.0 + math.exp(-v)))),
+        abs=lambda t: _MiniTensor(t._map(abs)),
+        einsum=_mini_einsum,
         softmax=lambda t, dim=-1: _MiniTensor(_mini_softmax_rows(t._data)),
         topk=_mini_topk,
         cumsum=_mini_cumsum,
@@ -1366,6 +1444,9 @@ def _build_mini_torch() -> Any:
             functional=SimpleNamespace(
                 layer_norm=_mini_layer_norm,
                 silu=lambda t: _MiniTensor(t._map(lambda v: v / (1.0 + math.exp(-v)))),
+                softplus=lambda t: _MiniTensor(
+                    t._map(lambda v: math.log1p(math.exp(v)) if v < 20 else v)
+                ),
             )
         ),
     )
@@ -1386,6 +1467,7 @@ def test_all_12_op_references_parse_and_execute_against_extracted_shapes() -> No
     assert set(_OP_REFERENCES.keys()) == ALLOWED_OP_FAMILIES
     sample_dims: dict[str, list[list[int]]] = {
         "rmsnorm": [[3, 8]],
+        "fused_add_rmsnorm": [[3, 8]],
         "layernorm": [[3, 8]],
         "rope_kv_append": [[3, 2, 8]],
         "activation_quant": [[3, 8]],
@@ -1394,6 +1476,7 @@ def test_all_12_op_references_parse_and_execute_against_extracted_shapes() -> No
         "paged_attention": [[3, 2, 8]],
         "ragged_prefill_attention": [[3, 2, 8]],
         "mla_local": [[3, 2, 8]],
+        "linear_attention_recurrent": [[3, 2, 4, 6]],
         "speculative_verify": [[3, 6]],
         "sampling_logits": [[3, 64]],
         "custom_elementwise_fusion": [[3, 8]],
@@ -1430,9 +1513,9 @@ def test_all_12_op_references_parse_and_execute_against_extracted_shapes() -> No
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
             )
         ]
-        assert len(required_params) <= len(in_specs) <= len(all_pos_params), (
-            f"{family}: in_specs={list(in_specs)} does not match run{sig}"
-        )
+        assert (
+            len(required_params) <= len(in_specs) <= len(all_pos_params)
+        ), f"{family}: in_specs={list(in_specs)} does not match run{sig}"
 
         axis_vals = {**const_axes, **var_axes}
         tensors = [
@@ -1441,14 +1524,14 @@ def test_all_12_op_references_parse_and_execute_against_extracted_shapes() -> No
         ]
         out = run_fn(*tensors)
         outputs = out if isinstance(out, tuple) else (out,)
-        assert len(outputs) == len(out_specs), (
-            f"{family}: got {len(outputs)} outputs, expected {len(out_specs)}"
-        )
+        assert len(outputs) == len(
+            out_specs
+        ), f"{family}: got {len(outputs)} outputs, expected {len(out_specs)}"
         for tensor_out, dims_ref in zip(outputs, out_specs.values(), strict=True):
             expected_shape = tuple(int(axis_vals[d]) for d in dims_ref)
-            assert tensor_out.shape == expected_shape, (
-                f"{family}: output shape {tensor_out.shape} != {expected_shape}"
-            )
+            assert (
+                tensor_out.shape == expected_shape
+            ), f"{family}: output shape {tensor_out.shape} != {expected_shape}"
             vals = tensor_out.flatten_vals()
             assert vals and all(math.isfinite(v) for v in vals)
 
@@ -1771,8 +1854,15 @@ def test_cuda_graph_kernels_distill_with_model_dims_fallback() -> None:
     )
     assert len(with_dims["diagnostics"]["cuda_graph_hotspots"]) == 4
     by_op = {d["op_type"]: d for d in with_dims["definitions"]}
-    assert set(by_op.keys()) == {"rmsnorm", "activation_quant", "rope_kv_append"}
-    assert by_op["rmsnorm"]["axes"]["hidden_size"] == {"type": "const", "value": 4096}
+    assert set(by_op.keys()) == {
+        "fused_add_rmsnorm",
+        "activation_quant",
+        "rope_kv_append",
+    }
+    assert by_op["fused_add_rmsnorm"]["axes"]["hidden_size"] == {
+        "type": "const",
+        "value": 4096,
+    }
     assert by_op["activation_quant"]["axes"]["hidden_size"] == {
         "type": "const",
         "value": 24576,
@@ -1792,6 +1882,311 @@ def test_cuda_graph_kernels_distill_with_model_dims_fallback() -> None:
     assert all(w["axes"]["num_tokens"] == 8 for w in with_dims["workloads"])
     assert [b["op_family"] for b in with_dims["bottlenecks"]] == [
         "rope_kv_append",
-        "rmsnorm",
+        "fused_add_rmsnorm",
         "activation_quant",
     ]
+
+
+def test_real_kineto_gpu_only_correlation_no_double_count_and_warmup_exclusion() -> (
+    None
+):
+    """Real Kineto Chrome trace distillation drops CPU/flow noise, correlates shapes, fixes double-counting, and excludes capture warmup only."""
+    events: list[dict[str, Any]] = []
+    # Flood with 10,000+ non-GPU host/flow/metadata events that must never enter total_gpu_us or hotspots.
+    for i in range(10000):
+        events.append(
+            {
+                "ph": "X",
+                "cat": "python_function",
+                "name": f"vllm/model_executor/layers/layernorm.py({i}): forward",
+                "ts": float(i * 10),
+                "dur": 500.0,
+                "pid": 1,
+                "tid": 1,
+            }
+        )
+    events.extend(
+        [
+            {"ph": "s", "cat": "ac2g", "name": "ac2g", "id": 101, "ts": 1000.0},
+            {"ph": "f", "cat": "ac2g", "name": "ac2g", "id": 101, "ts": 1005.0},
+            {"ph": "M", "cat": "__metadata", "name": "thread_name", "pid": 1, "tid": 1},
+            {"ph": "C", "cat": "gpu_user_annotation", "name": "mem", "ts": 1000.0},
+            {"ph": "i", "cat": "user_annotation", "name": "step_mark", "ts": 1000.0},
+            # Capture-warmup interval [2000, 2500] — kernels inside must be excluded.
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaStreamBeginCapture",
+                "ts": 2000.0,
+                "dur": 5.0,
+                "pid": 1,
+                "tid": 1,
+                "args": {"stream": 7},
+            },
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "ts": 2100.0,
+                "dur": 10.0,
+                "pid": 1,
+                "tid": 1,
+                "args": {"correlation": 999, "stream": 7},
+            },
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "vllm::rms_norm_kernel",
+                "ts": 2120.0,
+                "dur": 80.0,
+                "args": {"correlation": 999, "Input Dims": [[4, 4096]]},
+            },
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaStreamEndCapture",
+                "ts": 2500.0,
+                "dur": 5.0,
+                "pid": 1,
+                "tid": 1,
+                "args": {"stream": 7},
+            },
+            # Explicit is_warmup marker must also be excluded.
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "vllm::rms_norm_kernel",
+                "ts": 3000.0,
+                "dur": 50.0,
+                "args": {"is_warmup": True, "Input Dims": [[2, 4096]]},
+            },
+            # Correlated steady-state num_tokens=1 decode kernel via cpu_op -> cuda_runtime -> kernel.
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": "sglang::fused_add_rms_norm",
+                "ts": 4000.0,
+                "dur": 900.0,
+                "pid": 1,
+                "tid": 1,
+                "args": {
+                    "External id": 55,
+                    "Input Dims": [[1, 4096], [1, 4096], [4096]],
+                    "Input type": ["bfloat16", "bfloat16", "bfloat16"],
+                },
+            },
+            {
+                "ph": "X",
+                "cat": "cuda_runtime",
+                "name": "cudaLaunchKernel",
+                "ts": 4010.0,
+                "dur": 15.0,
+                "pid": 1,
+                "tid": 1,
+                "args": {"External id": 55, "correlation": 501},
+            },
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "void FusedAddRMSNormKernel<__nv_bfloat16>()",
+                "ts": 4030.0,
+                "dur": 40.0,
+                "args": {"correlation": 501},
+            },
+            # ROCm gpu_op / hip_kernel must be accepted too.
+            {
+                "ph": "X",
+                "cat": "hip_kernel",
+                "name": "vllm::rms_norm_kernel",
+                "ts": 4100.0,
+                "dur": 30.0,
+                "args": {"Input Dims": [[1, 4096], [4096]], "Input type": ["bfloat16"]},
+            },
+            # gpu_memcpy stays accounted in total_gpu_us as excluded_gpu_us, never in bottlenecks or hotspots.
+            {
+                "ph": "X",
+                "cat": "gpu_memcpy",
+                "name": "Memcpy DtoD (Device -> Device)",
+                "ts": 4200.0,
+                "dur": 20.0,
+            },
+            # CUDA graph kernel with empty input_dims must be recorded ONCE (no double-counting).
+            {
+                "ph": "X",
+                "cat": "cuda_graph",
+                "name": "triton_poi_fused_mul_silu_1",
+                "ts": 4300.0,
+                "dur": 10.0,
+                "count": 3,
+            },
+        ]
+    )
+
+    payload = distill_trace_events(
+        events,
+        engine="sglang",
+        engine_version="0.5.15",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        steps_captured=4,
+    )
+
+    # Zero .py(...) python_function events in hotspots or bottlenecks.
+    hotspots = payload["diagnostics"]["cuda_graph_hotspots"]
+    assert all(".py(" not in h["kernel_name"] for h in hotspots)
+    assert all("Memcpy" not in h["kernel_name"] for h in hotspots)
+    assert len(hotspots) == 1
+    assert hotspots[0]["kernel_name"] == "triton_poi_fused_mul_silu_1"
+    assert hotspots[0]["total_duration_us"] == 10.0
+    assert hotspots[0]["call_count"] == 3
+
+    # Warmup exclusion counted both capture-interval kernel and explicit is_warmup kernel.
+    assert payload["diagnostics"]["warmup_shapes_excluded"] == 2
+
+    # Steady-state num_tokens=1 decode survived with correlated cpu_op shape!
+    by_op = {b["op_family"]: b for b in payload["bottlenecks"]}
+    assert set(by_op.keys()) == {"fused_add_rmsnorm", "rmsnorm"}
+    # total_gpu_us = 40 (fused_add_rmsnorm) + 30 (rmsnorm) + 20 (gpu_memcpy) + 10 (cuda_graph silu) = 100.0
+    assert by_op["fused_add_rmsnorm"]["gpu_time_us"] == 40.0
+    assert by_op["fused_add_rmsnorm"]["gpu_time_share_percent"] == 40.0
+    assert by_op["rmsnorm"]["gpu_time_us"] == 30.0
+    assert by_op["rmsnorm"]["gpu_time_share_percent"] == 30.0
+    assert payload["diagnostics"]["filtered_excluded_count"] == 1
+
+    # Correlated num_tokens=1 workload preserved.
+    fused_wls = [
+        w
+        for w in payload["workloads"]
+        if w["local_kernel_key"] == by_op["fused_add_rmsnorm"]["local_kernel_key"]
+    ]
+    assert len(fused_wls) == 1
+    assert fused_wls[0]["axes"] == {"num_tokens": 1}
+
+
+def test_linear_attention_recurrent_variants_distill_and_extract_model_dims() -> None:
+    """GDN, KDA, and Mamba2 classify as linear_attention_recurrent with distinct keys, references, and model_dims."""
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.sglang.hooks import SGLangSentinelBackend
+    from gpustack_engine_sentinel.vllm.utility import _extract_worker_model_dims
+
+    hf_cfg = SimpleNamespace(
+        intermediate_size=8192,
+        linear_num_value_heads=32,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        ssm_state_size=64,
+    )
+    vllm_worker = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hidden_size=4096,
+            head_size=128,
+            num_attention_heads=32,
+            vocab_size=32000,
+            hf_config=hf_cfg,
+            dtype="torch.bfloat16",
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    vllm_dims = _extract_worker_model_dims(vllm_worker, observed_tokens=4)
+    assert vllm_dims["linear_num_value_heads"] == 16
+    assert vllm_dims["linear_key_head_dim"] == 128
+    assert vllm_dims["linear_value_head_dim"] == 128
+    assert vllm_dims["ssm_state_size"] == 64
+
+    sglang_tm = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hidden_size=4096,
+            head_dim=128,
+            num_attention_heads=32,
+            vocab_size=32000,
+            hf_config=hf_cfg,
+            dtype="bfloat16",
+        ),
+        server_args=SimpleNamespace(tp_size=2),
+    )
+    sglang_dims = SGLangSentinelBackend._extract_sglang_model_dims(sglang_tm)
+    assert sglang_dims["linear_num_value_heads"] == 16
+    assert sglang_dims["linear_key_head_dim"] == 128
+    assert sglang_dims["linear_value_head_dim"] == 128
+    assert sglang_dims["ssm_state_size"] == 64
+
+    events = [
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "fused_recurrent_gated_delta_rule_fwd",
+            "dur": 60.0,
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "fused_recurrent_kda_fwd",
+            "dur": 50.0,
+        },
+        {
+            "ph": "X",
+            "cat": "kernel",
+            "name": "mamba2_selective_state_update",
+            "dur": 40.0,
+        },
+    ]
+    payload = distill_trace_events(
+        events,
+        engine="vllm",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        model_dims=vllm_dims,
+    )
+    assert len(payload["definitions"]) == 3
+    keys = [d["local_kernel_key"] for d in payload["definitions"]]
+    assert (
+        len(set(keys)) == 3
+    ), "gdn, kda, and mamba2 must never collide on LocalKernelKey"
+    by_tag = {
+        next(t for t in d["tags"] if t in ("gdn", "kda", "mamba2")): d
+        for d in payload["definitions"]
+    }
+    assert set(by_tag.keys()) == {"gdn", "kda", "mamba2"}
+    assert by_tag["gdn"]["outputs"]["next_state"]["shape"] == [
+        "num_tokens",
+        "num_heads_local",
+        "head_dim",
+        "state_dim",
+    ]
+    assert by_tag["kda"]["inputs"]["g"]["shape"] == [
+        "num_tokens",
+        "num_heads_local",
+        "head_dim",
+    ]
+    assert by_tag["mamba2"]["inputs"]["a"]["shape"] == ["num_heads_local"]
+    assert by_tag["gdn"]["reference"] != by_tag["kda"]["reference"]
+    assert by_tag["gdn"]["reference"] != by_tag["mamba2"]["reference"]
+
+    # Execute all three variant references against _build_mini_torch().
+    mini_torch = _build_mini_torch()
+    for variant_name, defn in by_tag.items():
+        ns: dict[str, Any] = {"torch": mini_torch}
+        exec(defn["reference"], ns)
+        axis_vals = {
+            k: (v["value"] if v["type"] == "const" else 2)
+            for k, v in defn["axes"].items()
+        }
+        # Keep mini-torch test tensors tiny for fast pure-Python execution.
+        axis_vals["num_heads_local"] = 2
+        axis_vals["head_dim"] = 3
+        axis_vals["state_dim"] = 4
+        tensors = [
+            _make_mini_filled([int(axis_vals[d]) for d in spec["shape"]])
+            for spec in defn["inputs"].values()
+        ]
+        out, next_state = ns["run"](*tensors)
+        want_out = tuple(int(axis_vals[d]) for d in defn["outputs"]["out"]["shape"])
+        want_state = tuple(
+            int(axis_vals[d]) for d in defn["outputs"]["next_state"]["shape"]
+        )
+        assert out.shape == want_out, f"{variant_name}: {out.shape} != {want_out}"
+        assert (
+            next_state.shape == want_state
+        ), f"{variant_name}: {next_state.shape} != {want_state}"

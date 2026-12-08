@@ -1366,7 +1366,7 @@ def test_m2_round1_review_regressions(
     fp8_events = [
         {
             "ph": "X",
-            "cat": "cpu_op",
+            "cat": "kernel",
             "name": OP_FP8_BLOCK_SCALED_GEMM,
             "dur": 250.0,
             "args": {

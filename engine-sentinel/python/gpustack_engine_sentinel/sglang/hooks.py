@@ -1374,6 +1374,37 @@ class SGLangSentinelBackend:
                 if n_exp > 0:
                     dims["num_experts_local"] = n_exp
                     break
+            for lin_h_attr in (
+                "linear_num_value_heads",
+                "mamba_num_heads",
+                "num_v_heads",
+            ):
+                lin_h = _pos(hf_cfg, lin_h_attr)
+                if lin_h > 0:
+                    dims["linear_num_value_heads"] = max(1, lin_h // tp_size)
+                    break
+            for lin_k_attr in (
+                "linear_key_head_dim",
+                "linear_head_dim",
+                "mamba_head_dim",
+            ):
+                lin_k = _pos(hf_cfg, lin_k_attr)
+                if lin_k > 0:
+                    dims["linear_key_head_dim"] = lin_k
+                    break
+            lin_v = _pos(hf_cfg, "linear_value_head_dim")
+            if lin_v > 0:
+                dims["linear_value_head_dim"] = lin_v
+            for ssm_attr in (
+                "ssm_state_size",
+                "mamba_d_state",
+                "d_state",
+                "state_size",
+            ):
+                ssm_s = _pos(hf_cfg, ssm_attr)
+                if ssm_s > 0:
+                    dims["ssm_state_size"] = ssm_s
+                    break
         dtype = getattr(model_cfg, "dtype", None)
         if dtype is not None:
             dims["dtype"] = str(dtype)
