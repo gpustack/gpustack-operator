@@ -132,7 +132,7 @@ jobs:
 
       - name: Resolve target domains
         id: suite
-        uses: gpustack/loopwright@9fc93a1f0b48844f24d76dafb16575fd562947aa # v0.0.1
+        uses: gpustack/loopwright@edf522732a47bc27e4dd00765bb99cd5d1cea900 # v0.0.8
         with:
           suite-path: .auto-sync/suite.yaml
           domain: ${{ github.event_name == 'workflow_dispatch' && inputs.domain != '' && inputs.domain != 'all' && inputs.domain || '' }}
@@ -142,6 +142,9 @@ jobs:
           allow-custom-base-url: 'true'
           event-name: ${{ github.event_name }}
           event-path: ${{ github.event_path }}
+          # Loopwright v0.0.7 rejects trigger events whose base revision does not match the
+          # checked-out HEAD; the event SHA can lag main, so resolve against the checked-out tree.
+          base-revision: HEAD
           run-root: ${{ runner.temp }}/loopwright-suite-resolve
           github-token: ${{ secrets.GITHUB_TOKEN }}
           github-app-id: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_APP_ID || vars.CI_GPUSTACK_LOOPWRIGHT_APP_ID || secrets.LOOPWRIGHT_APP_ID }}
@@ -345,11 +348,10 @@ jobs:
         #   by hack/check/autosync-selftest.sh) and unconditionally strip INPUT_*, GITHUB_TOKEN,
         #   GitHub App credentials, Loopwright signing keys, and LOOPWRIGHT_PROVIDER_TOKEN.
         # - Candidate model turns and command.v1 checks run inside bubblewrap under spec.execution.mode: strict.
-        uses: gpustack/loopwright@9fc93a1f0b48844f24d76dafb16575fd562947aa # v0.0.1
+        uses: gpustack/loopwright@edf522732a47bc27e4dd00765bb99cd5d1cea900 # v0.0.8
         env:
           LOOPWRIGHT_PROVIDER_TOKEN: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_LLM_AUTH_TOKEN || secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_SHA: ${{ steps.record-main.outputs.main_sha }}
           GITHUB_REF: refs/heads/main
           AUTOSYNC_STAGE_DIR: /tmp/gpustack-autosync-stage-${{ matrix.domainId }}
           AUTOSYNC_FORCE: ${{ (inputs.force == true || inputs.force == 'true') && 'true' || 'false' }}
@@ -366,6 +368,9 @@ jobs:
           allow-host-mounts: /var/run/docker.sock
           event-name: ${{ github.event_name }}
           event-path: ${{ github.event_path }}
+          # The explicit base-revision input (Loopwright v0.0.7) replaces the GITHUB_SHA env
+          # override for pinning the target base revision to the checked-out main.
+          base-revision: ${{ steps.record-main.outputs.main_sha }}
           run-root: ${{ runner.temp }}/loopwright-${{ matrix.domainId }}
           run-id: auto-sync-${{ matrix.domainId }}-${{ github.run_id }}-${{ github.run_attempt }}
           storage-profile: actions-basic
