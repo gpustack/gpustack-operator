@@ -307,8 +307,15 @@ func (c *IngestClient) IngestTree(
 		if err := ValidateSHA256Digest(out.DispatchManifestDigest); err != nil {
 			return nil, fmt.Errorf("ingest response dispatchManifestDigest: %w", err)
 		}
-	} else if len(out.KernelKeys) > 0 {
-		return nil, fmt.Errorf("ingest response kernelKeys: a %s tree carries no kernel keys", kind)
+	} else {
+		if out.SnapshotManifestDigest != "" {
+			if err := ValidateSHA256Digest(out.SnapshotManifestDigest); err != nil {
+				return nil, fmt.Errorf("ingest response snapshotManifestDigest: %w", err)
+			}
+		}
+		if len(out.KernelKeys) > 0 {
+			return nil, fmt.Errorf("ingest response kernelKeys: a %s tree carries no kernel keys", kind)
+		}
 	}
 	return &out, nil
 }

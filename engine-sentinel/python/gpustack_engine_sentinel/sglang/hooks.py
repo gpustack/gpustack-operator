@@ -1358,21 +1358,34 @@ class SGLangSentinelBackend:
         head_dim = _pos(model_cfg, "head_dim")
         if head_dim > 0:
             dims["head_dim"] = head_dim
+        hf_cfg = getattr(model_cfg, "hf_config", None)
         num_heads = _pos(model_cfg, "num_attention_heads")
         if num_heads > 0:
             dims["num_heads_local"] = max(1, num_heads // tp_size)
+        num_kv_heads = _pos(model_cfg, "num_key_value_heads") or (
+            _pos(hf_cfg, "num_key_value_heads") if hf_cfg is not None else 0
+        )
+        if num_kv_heads > 0:
+            dims["num_kv_heads_local"] = max(1, num_kv_heads // tp_size)
         vocab = _pos(model_cfg, "vocab_size")
         if vocab > 0:
             dims["vocab_size_local"] = max(1, vocab // tp_size)
-        hf_cfg = getattr(model_cfg, "hf_config", None)
         if hf_cfg is not None:
             inter = _pos(hf_cfg, "intermediate_size")
             if inter > 0:
                 dims["intermediate_size_local"] = max(1, inter // tp_size)
+            moe_inter = _pos(hf_cfg, "moe_intermediate_size")
+            if moe_inter > 0:
+                dims["moe_intermediate_size_local"] = max(1, moe_inter // tp_size)
             for exp_attr in ("num_local_experts", "num_experts", "n_routed_experts"):
                 n_exp = _pos(hf_cfg, exp_attr)
                 if n_exp > 0:
                     dims["num_experts_local"] = n_exp
+                    break
+            for topk_attr in ("num_experts_per_tok", "moe_top_k", "top_k"):
+                tk = _pos(hf_cfg, topk_attr)
+                if tk > 0:
+                    dims["num_experts_per_tok"] = tk
                     break
             for lin_h_attr in (
                 "linear_num_value_heads",

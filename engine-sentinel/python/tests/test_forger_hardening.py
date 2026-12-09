@@ -711,3 +711,150 @@ def test_engine_hook_module_specs_match_m1_bootstrap_targets() -> None:
         for mod_name, _ in specs
     }
     assert introspected_targets == m1_bootstrap_targets
+
+
+def test_probe_distills_gqa_rope_num_kv_heads_and_moe_grouped_gemm() -> None:
+    """Verify probe distills distinct GQA num_kv_heads_local for RoPE and MoE grouped GEMM shapes."""
+    import types
+
+    from gpustack_engine_sentinel.probe import distill_trace_events
+    from gpustack_engine_sentinel.sglang.hooks import SGLangSentinelBackend
+    from gpustack_engine_sentinel.verifier_families.moe_gemm import generate_m2_inputs
+    from gpustack_engine_sentinel.vllm.utility import _extract_worker_model_dims
+
+    # 1. vLLM & SGLang model_dims extraction captures num_kv_heads_local, moe_intermediate_size_local, num_experts_per_tok
+    hf_cfg = types.SimpleNamespace(
+        intermediate_size=6144,
+        moe_intermediate_size=768,
+        num_experts=128,
+        num_experts_per_tok=8,
+        num_key_value_heads=4,
+    )
+    vllm_model_cfg = types.SimpleNamespace(
+        hidden_size=2048,
+        head_size=128,
+        vocab_size=151936,
+        dtype="bfloat16",
+        hf_config=hf_cfg,
+        get_num_attention_heads=lambda _pc: 32,
+        get_num_kv_heads=lambda _pc: 4,
+    )
+    worker = types.SimpleNamespace(
+        model_config=vllm_model_cfg,
+        parallel_config=types.SimpleNamespace(tensor_parallel_size=1),
+    )
+    vllm_dims = _extract_worker_model_dims(worker, observed_tokens=8)
+    assert vllm_dims["num_heads_local"] == 32
+    assert vllm_dims["num_kv_heads_local"] == 4
+    assert vllm_dims["moe_intermediate_size_local"] == 768
+    assert vllm_dims["num_experts_local"] == 128
+    assert vllm_dims["num_experts_per_tok"] == 8
+
+    sgl_tm = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hidden_size=4096,
+            head_dim=128,
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            vocab_size=151936,
+            hf_config=hf_cfg,
+        ),
+        server_args=types.SimpleNamespace(tp_size=1),
+    )
+    sgl_dims = SGLangSentinelBackend._extract_sglang_model_dims(sgl_tm)
+    assert sgl_dims["num_heads_local"] == 32
+    assert sgl_dims["num_kv_heads_local"] == 8
+    assert sgl_dims["moe_intermediate_size_local"] == 768
+    assert sgl_dims["num_experts_per_tok"] == 8
+
+    # 2. GQA rope_kv_append distillation from both model_dims fallback (CUDA Graph) and explicit input_dims
+    payload = distill_trace_events(
+        [
+            {
+                "name": "rotary_embedding_kernel",
+                "dur_us": 120.0,
+                "input_dims": [],
+                "input_dtypes": ["bfloat16"],
+            },
+            {
+                "name": "fused_moe_kernel",
+                "dur_us": 850.0,
+                "input_dims": [],
+                "input_dtypes": ["bfloat16"],
+            },
+            {
+                "name": "topk_softmax",
+                "dur_us": 90.0,
+                "input_dims": [],
+                "input_dtypes": ["bfloat16"],
+            },
+        ],
+        engine="vLLM",
+        engine_version="0.34.0",
+        manufacturer="nvidia",
+        architecture="sm_89",
+        model_dims=vllm_dims,
+    )
+    defs_by_op = {d["op_type"]: d for d in payload["definitions"]}
+    rope_def = defs_by_op["rope_kv_append"]
+    assert rope_def["axes"]["num_heads_local"] == {"type": "const", "value": 32}
+    assert rope_def["axes"]["num_kv_heads_local"] == {"type": "const", "value": 4}
+    assert rope_def["inputs"]["q"]["shape"] == [
+        "num_tokens",
+        "num_heads_local",
+        "head_dim",
+    ]
+    assert rope_def["inputs"]["k"]["shape"] == [
+        "num_tokens",
+        "num_kv_heads_local",
+        "head_dim",
+    ]
+    assert rope_def["outputs"]["k_out"]["shape"] == [
+        "num_tokens",
+        "num_kv_heads_local",
+        "head_dim",
+    ]
+
+    # Explicit live input_dims (32Q/8KV) also distills num_kv_heads_local=8
+    payload_live = distill_trace_events(
+        [
+            {
+                "name": "apply_rotary_pos_emb",
+                "dur_us": 100.0,
+                "input_dims": [[16, 32, 128], [16, 8, 128]],
+                "input_dtypes": ["bfloat16"],
+            }
+        ],
+        engine="SGLang",
+        engine_version="1.0.0",
+        manufacturer="nvidia",
+        architecture="sm_89",
+    )
+    live_rope = payload_live["definitions"][0]
+    assert live_rope["axes"]["num_heads_local"] == {"type": "const", "value": 32}
+    assert live_rope["axes"]["num_kv_heads_local"] == {"type": "const", "value": 8}
+
+    # 3. moe_grouped_gemm & moe_router_topk definitions are valid and feed generate_m2_inputs cleanly
+    moe_def = defs_by_op["moe_grouped_gemm"]
+    assert moe_def["axes"]["num_experts_local"] == {"type": "const", "value": 128}
+    assert moe_def["axes"]["num_experts_plus_one"] == {"type": "const", "value": 129}
+    assert moe_def["axes"]["out_features"] == {"type": "const", "value": 768}
+    assert moe_def["axes"]["hidden_size"] == {"type": "const", "value": 2048}
+    assert moe_def["inputs"]["group_offsets"] == {
+        "shape": ["num_experts_plus_one"],
+        "dtype": "int32",
+    }
+    batches = generate_m2_inputs(
+        None,
+        moe_def,
+        [{"axes": {"num_tokens": 8}}],
+        op_family="moe_grouped_gemm",
+        arch="sm_89",
+        manufacturer="nvidia",
+    )
+    assert len(batches) == 1
+    assert len(batches[0]) == 3
+
+    router_def = defs_by_op["moe_router_topk"]
+    assert router_def["axes"]["num_experts_local"] == {"type": "const", "value": 128}
+    assert router_def["axes"]["top_k"] == {"type": "const", "value": 8}

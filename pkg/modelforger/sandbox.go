@@ -439,21 +439,25 @@ func KBVolumeName(packName string) string {
 
 // SandboxPodSpec holds the inputs used to build a Kueue-admitted PSA-baseline hardened ForgeSandbox Pod.
 type SandboxPodSpec struct {
-	Forger                   *workercore.ModelDeploymentForger
-	Name                     string
-	RoleName                 string
-	Generation               int64
-	InputConfigMapName       string
-	InputConfigMapItems      []core.KeyToPath
-	EntranceQueue            string
-	AcceleratorType          *workercore.InstanceType
-	Manufacturer             string
-	RuntimeClassName         string
-	AcceleratorResourceName  core.ResourceName
-	Hardware                 modelkernelkey.NodeHardware
-	ExtraNodeSelector        map[string]string
-	OperatorImage            string
-	EngineImage              string
+	Forger                  *workercore.ModelDeploymentForger
+	Name                    string
+	RoleName                string
+	Generation              int64
+	InputConfigMapName      string
+	InputConfigMapItems     []core.KeyToPath
+	EntranceQueue           string
+	AcceleratorType         *workercore.InstanceType
+	Manufacturer            string
+	RuntimeClassName        string
+	AcceleratorResourceName core.ResourceName
+	Hardware                modelkernelkey.NodeHardware
+	ExtraNodeSelector       map[string]string
+	OperatorImage           string
+	EngineImage             string
+	// EngineImageDigest optionally carries a resolved sha256:<64 hex> image digest for a tag-only
+	// EngineImage. When set, forge-runner receives EngineImage@EngineImageDigest in
+	// GPUSTACK_FORGE_ENGINE_IMAGE while forge-verifier keeps the pullable EngineImage as-is.
+	EngineImageDigest        string
 	SandboxSpec              workercore.ModelDeploymentForgerSandboxSpec
 	KnowledgePackMounts      []SandboxKnowledgePackMount
 	Thresholds               *VerificationThresholds
@@ -581,6 +585,12 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		kbDirValue = KBMountBasePath
 	}
 	engineImageValue := strings.TrimSpace(spec.EngineImage)
+	runnerEngineImageValue := engineImageValue
+	if engineImageValue != "" && !strings.Contains(engineImageValue, "@") {
+		if d := strings.TrimSpace(spec.EngineImageDigest); ValidateSHA256Digest(d) == nil {
+			runnerEngineImageValue = engineImageValue + "@" + d
+		}
+	}
 
 	volumes := []core.Volume{
 		{
@@ -685,7 +695,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 					Protocol:      core.ProtocolTCP,
 				},
 			},
-			Env:             mockRunnerEnvVars(stateOutput, engineImageValue, kbDirValue),
+			Env:             mockRunnerEnvVars(stateOutput, runnerEngineImageValue, kbDirValue),
 			Resources:       *gpuResources.DeepCopy(),
 			SecurityContext: sandboxContainerSecurityContext(),
 			VolumeMounts:    runnerVolumeMounts(stateEnabled, kbMounts),
@@ -727,7 +737,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 					Protocol:      core.ProtocolTCP,
 				},
 			},
-			Env:             buildSandboxRunnerEnv(runner.Env, stateOutput, engineImageValue, kbDirValue),
+			Env:             buildSandboxRunnerEnv(runner.Env, stateOutput, runnerEngineImageValue, kbDirValue),
 			Resources:       *gpuResources.DeepCopy(),
 			SecurityContext: sandboxContainerSecurityContext(),
 			VolumeMounts:    runnerVolumeMounts(stateEnabled, kbMounts),

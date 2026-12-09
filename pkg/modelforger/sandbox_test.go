@@ -1840,4 +1840,68 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 		require.NotNil(t, podWithRC.Spec.RuntimeClassName)
 		require.Equal(t, "nvidia", *podWithRC.Spec.RuntimeClassName)
 	})
+
+	t.Run("resolved engineImageDigest pins runner env while keeping verifier image tag-only", func(t *testing.T) {
+		t.Parallel()
+		digest := "sha256:" + strings.Repeat("a", 64)
+		cases := []struct {
+			name              string
+			engineImage       string
+			engineImageDigest string
+			wantVerifierImage string
+			wantRunnerEnv     string
+		}{
+			{
+				name:              "tag-only image with resolved digest",
+				engineImage:       "gpustack/runner:cuda13.0-vllm0.34.0",
+				engineImageDigest: digest,
+				wantVerifierImage: "gpustack/runner:cuda13.0-vllm0.34.0",
+				wantRunnerEnv:     "gpustack/runner:cuda13.0-vllm0.34.0@" + digest,
+			},
+			{
+				name:              "already-pinned image does not double append digest",
+				engineImage:       "gpustack/runner:cuda13.0-vllm0.34.0@" + digest,
+				engineImageDigest: "sha256:" + strings.Repeat("b", 64),
+				wantVerifierImage: "gpustack/runner:cuda13.0-vllm0.34.0@" + digest,
+				wantRunnerEnv:     "gpustack/runner:cuda13.0-vllm0.34.0@" + digest,
+			},
+			{
+				name:              "tag-only image with empty digest stays unchanged",
+				engineImage:       "gpustack/runner:cuda13.0-vllm0.34.0",
+				engineImageDigest: "",
+				wantVerifierImage: "gpustack/runner:cuda13.0-vllm0.34.0",
+				wantRunnerEnv:     "gpustack/runner:cuda13.0-vllm0.34.0",
+			},
+			{
+				name:              "tag-only image with invalid digest stays unchanged",
+				engineImage:       "gpustack/runner:cuda13.0-vllm0.34.0",
+				engineImageDigest: "not-a-digest",
+				wantVerifierImage: "gpustack/runner:cuda13.0-vllm0.34.0",
+				wantRunnerEnv:     "gpustack/runner:cuda13.0-vllm0.34.0",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				spec := baseExternalSpec()
+				spec.EngineImage = tc.engineImage
+				spec.EngineImageDigest = tc.engineImageDigest
+				pod, err := BuildSandboxPod(spec)
+				require.NoError(t, err)
+
+				runner := pod.Spec.InitContainers[0]
+				require.Equal(t, RunnerContainerName, runner.Name)
+				envMap := map[string]string{}
+				for _, ev := range runner.Env {
+					envMap[ev.Name] = ev.Value
+				}
+				require.Equal(t, tc.wantRunnerEnv, envMap[EnvForgeEngineImage])
+
+				verifier := pod.Spec.InitContainers[2]
+				require.Equal(t, VerifierContainerName, verifier.Name)
+				require.Equal(t, tc.wantVerifierImage, verifier.Image)
+			})
+		}
+	})
 }

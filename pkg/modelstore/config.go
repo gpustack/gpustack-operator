@@ -489,6 +489,7 @@ type IngestTreeResponse struct {
 
 	ManifestDigest         string              `json:"manifestDigest"`
 	DispatchManifestDigest string              `json:"dispatchManifestDigest"`
+	SnapshotManifestDigest string              `json:"snapshotManifestDigest,omitempty"`
 	SizeBytes              int64               `json:"sizeBytes"`
 	FileCount              int64               `json:"fileCount"`
 	SeedNode               string              `json:"seedNode"`

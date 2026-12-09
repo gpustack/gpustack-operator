@@ -270,6 +270,7 @@ func TestIngestClient_KindAndDigestRules(t *testing.T) {
 	require.NoError(t, os.WriteFile(tokenPath, []byte("tok-1"), 0o600))
 	manifestDigest := "sha256:" + strings.Repeat("a", 64)
 	dispatchDigest := "sha256:" + strings.Repeat("b", 64)
+	snapshotDigest := "sha256:" + strings.Repeat("c", 64)
 
 	cases := []struct {
 		name        string
@@ -285,6 +286,21 @@ func TestIngestClient_KindAndDigestRules(t *testing.T) {
 				RegistryExportProfile: "team", ManifestDigest: manifestDigest,
 			},
 			wantProfile: "team",
+		},
+		{
+			name: "forgeState accepts a valid snapshotManifestDigest",
+			req:  modelstore.IngestTreeRequest{Kind: modelstore.IngestKindForgeState},
+			resp: modelstore.IngestTreeResponse{
+				ManifestDigest: manifestDigest, SnapshotManifestDigest: snapshotDigest,
+			},
+		},
+		{
+			name: "forgeState rejects a malformed snapshotManifestDigest",
+			req:  modelstore.IngestTreeRequest{Kind: modelstore.IngestKindForgeState},
+			resp: modelstore.IngestTreeResponse{
+				ManifestDigest: manifestDigest, SnapshotManifestDigest: "not-a-digest",
+			},
+			wantErrText: "snapshotManifestDigest",
 		},
 		{
 			name: "forgeState carrying kernel keys is refused",

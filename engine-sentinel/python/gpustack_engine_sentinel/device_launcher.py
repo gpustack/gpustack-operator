@@ -2879,6 +2879,7 @@ class DeviceLauncher:
         extra_vars: Mapping[str, int] | None = None,
         in_graph_capture: bool = False,
         fresh_outputs: bool = False,
+        verified_aliases: Mapping[int, int] | None = None,
     ) -> LaunchResult:
         """Validate ABI/predicates/aliasing, pack kernargs, encode TMA, and launch on GPU."""
         abi = self.table.abi_binding
@@ -2967,7 +2968,10 @@ class DeviceLauncher:
                 ):
                     if i_meta is None:
                         continue
-                    if o_bind.alias_of == in_idx:
+                    if o_bind.alias_of == in_idx or (
+                        verified_aliases is not None
+                        and verified_aliases.get(out_idx) == in_idx
+                    ):
                         if o_meta[:4] != i_meta[:4]:
                             return self._fallback(
                                 "shape_mismatches",

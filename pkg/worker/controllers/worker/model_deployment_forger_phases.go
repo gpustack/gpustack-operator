@@ -1261,9 +1261,13 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	if engineImg == "" {
 		engineImg = strings.TrimSpace(md.Spec.Engine.Image)
 	}
-	var engineImgDigest string
+	var pinnedEngineImgDigest, engineImgDigest string
 	if engineImg != "" {
-		engineImgDigest = extractImageDigest(engineImg)
+		pinnedEngineImgDigest = r.resolveRoleEngineImageDigest(ctx, md, roleSpec.Name, engineImg)
+		engineImgDigest = pinnedEngineImgDigest
+		if engineImgDigest == "" {
+			engineImgDigest = extractImageDigest(engineImg)
+		}
 	}
 	prevStateAtt := r.readPreviousStateAttestationForLaunch(ctx, mdf, md, rs, hw, normEngineVersion)
 	runtimeEnv := r.readRoleRuntimeEnvironmentForLaunch(ctx, md, mdRole, roleSpec.Name)
@@ -1329,6 +1333,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		ExtraNodeSelector:        kpRes.ExtraNodeSelector,
 		OperatorImage:            operatorImg,
 		EngineImage:              engineImg,
+		EngineImageDigest:        pinnedEngineImgDigest,
 		SandboxSpec:              mdf.Spec.Sandbox,
 		KnowledgePackMounts:      kpRes.Mounts,
 		Thresholds:               &thresholds,
@@ -2327,12 +2332,17 @@ func (r *ModelDeploymentForgerReconciler) publishForgeState(
 	if publishedSeed == "" {
 		publishedSeed = seedNode
 	}
+	attestedSnapshotDigest := strings.TrimSpace(resp.SnapshotManifestDigest)
+	if attestedSnapshotDigest == "" {
+		attestedSnapshotDigest = resp.ManifestDigest
+	}
 	var stateAnnotations map[string]string
 	if attJSON := buildStateAttestationAnnotation(
-		ctx, r, mdf, md, mdRole, pod, sb, resp.ManifestDigest,
+		ctx, r, mdf, md, mdRole, pod, sb, attestedSnapshotDigest,
 	); attJSON != "" {
 		stateAnnotations = map[string]string{
 			workercore.ModelDeploymentForgerStateAttestationAnnotationKey: attJSON,
+			forgerStateTreeManifestDigestAnnotationKey:                    resp.ManifestDigest,
 		}
 	}
 	if stateUsage := generationUsageFromIngest(resp.Usage); stateUsage != nil {

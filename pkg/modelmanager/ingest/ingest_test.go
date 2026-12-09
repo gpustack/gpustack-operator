@@ -336,6 +336,7 @@ func TestIngestPublishesVerifiedKernelTreeAndFlushesStatus(t *testing.T) {
 	var resp modelstore.IngestTreeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	assert.Equal(t, wantDispatchDigest, resp.DispatchManifestDigest)
+	assert.Empty(t, resp.SnapshotManifestDigest, "a kernel tree has no snapshot manifest digest")
 	assert.Equal(t, int64(3), resp.FileCount)
 	assert.Greater(t, resp.SizeBytes, int64(0))
 	assert.Equal(t, testNodeName, resp.SeedNode)
@@ -1488,9 +1489,13 @@ func TestIngestForgeStatePublishesWithItsKind(t *testing.T) {
 	for _, body := range members {
 		wantBytes += int64(len(body))
 	}
-	wantBytes += int64(len(snapshotManifestOf(members)))
+	snapJSON := snapshotManifestOf(members)
+	wantBytes += int64(len(snapJSON))
 	assert.Equal(t, wantBytes, resp.SizeBytes)
 	assert.Empty(t, resp.DispatchManifestDigest, "a state tree has no dispatch manifest")
+	wantSnapshotDigest := "sha256:" + stringx.SumBySHA256(snapJSON)
+	assert.Equal(t, wantSnapshotDigest, resp.SnapshotManifestDigest, "state ingest must return sha256(raw snapshot-manifest.json)")
+	assert.NotEqual(t, resp.ManifestDigest, resp.SnapshotManifestDigest, "CSI tree digest and snapshot-manifest.json digest differ")
 	assert.Empty(t, resp.KernelKeys)
 	assert.Equal(t, testNodeName, resp.SeedNode)
 	assert.Equal(t, int32(1), env.reserveCalls.Load(), "capacity is reserved as for a kernel tree")
