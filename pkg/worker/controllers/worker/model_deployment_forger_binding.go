@@ -436,6 +436,27 @@ func (r *ModelDeploymentForgerReconciler) recoverDecision(
 	}
 }
 
+// desiredForgerEnginePluginBinding returns the External-mode runner image and pull policy that
+// should be propagated on the target ModelDeployment's forger-binding annotation. Mock-mode
+// forgers return empty values so bound Pods experience zero staging overhead.
+func desiredForgerEnginePluginBinding(mdf *workercore.ModelDeploymentForger) (string, core.PullPolicy) {
+	if mdf == nil {
+		return "", ""
+	}
+	runnerMode := mdf.Spec.Sandbox.RunnerMode
+	if runnerMode == "" {
+		runnerMode = workercore.ModelDeploymentForgerRunnerModeExternal
+	}
+	if runnerMode != workercore.ModelDeploymentForgerRunnerModeExternal || mdf.Spec.Sandbox.Runner == nil {
+		return "", ""
+	}
+	img := strings.TrimSpace(mdf.Spec.Sandbox.Runner.Image)
+	if img == "" {
+		return "", ""
+	}
+	return img, mdf.Spec.Sandbox.Runner.ImagePullPolicy
+}
+
 func (r *ModelDeploymentForgerReconciler) commitRoleKernelArtifact(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
@@ -458,7 +479,10 @@ func (r *ModelDeploymentForgerReconciler) commitRoleKernelArtifact(
 	if err != nil {
 		return err
 	}
-	if !hasBinding || binding.ForgerUID != string(mdf.UID) || binding.Term != term {
+	wantPluginImg, wantPluginPullPolicy := desiredForgerEnginePluginBinding(mdf)
+	if !hasBinding || binding.ForgerUID != string(mdf.UID) || binding.Term != term ||
+		binding.EnginePluginImage != wantPluginImg ||
+		binding.EnginePluginImagePullPolicy != wantPluginPullPolicy {
 		if hasBinding && binding.ForgerUID != string(mdf.UID) {
 			return fmt.Errorf("target %s is now bound to forger %s", fresh.Name, binding.ForgerName)
 		}
@@ -466,9 +490,11 @@ func (r *ModelDeploymentForgerReconciler) commitRoleKernelArtifact(
 			fresh.Annotations = make(map[string]string)
 		}
 		rawBind, marshalErr := json.Marshal(workercore.ModelDeploymentForgerBinding{
-			ForgerName: mdf.Name,
-			ForgerUID:  string(mdf.UID),
-			Term:       term,
+			ForgerName:                  mdf.Name,
+			ForgerUID:                   string(mdf.UID),
+			Term:                        term,
+			EnginePluginImage:           wantPluginImg,
+			EnginePluginImagePullPolicy: wantPluginPullPolicy,
 		})
 		if marshalErr != nil {
 			return marshalErr

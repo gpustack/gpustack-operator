@@ -643,6 +643,20 @@ var (
 		setting.AllowBool(),
 	)
 
+	// ForgerEnableEnginePlugin controls whether ForgeSandbox and bound ModelDeployment serving
+	// Pods stage an optional ForgeEnginePlugin/v1 bundle from the sandbox runner image. Default
+	// true; turning it false acts as an immediate cluster-wide kill-switch falling back to
+	// built-in engine-sentinel probing, verification, and kernel dispatch.
+	ForgerEnableEnginePlugin = settings.NewEditable(
+		"forger-enable-engine-plugin",
+		"Indicates whether ForgeSandbox and bound ModelDeployment serving Pods stage an optional "+
+			"ForgeEnginePlugin/v1 bundle from the sandbox runner image. When true (default), "+
+			"stage-engine-plugin copies any staged plugin bundle read-only; when false, built-in "+
+			"engine-sentinel paths run unchanged.",
+		setting.InitializeFromEnv("true"),
+		setting.AllowBool(),
+	)
+
 	// ForgerMaxKernelWorkspaceBytes caps the per-device persistent workspace size requested by
 	// device_aot kernel artifacts. Accepts a non-negative integer Kubernetes quantity up to 1Gi;
 	// default 64Mi (67108864 bytes).

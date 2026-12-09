@@ -192,6 +192,17 @@ type ModelDeploymentForgerBinding struct {
 
 	// Term is the monotonic binding term under which the owner writes.
 	Term int64 `json:"term" protobuf:"varint,3,opt,name=term"`
+
+	// EnginePluginImage optionally carries the sandbox runner image from which bound serving Pods
+	// stage an optional ForgeEnginePlugin/v1 bundle via a zero-GPU initContainer.
+	//
+	// +optional
+	EnginePluginImage string `json:"enginePluginImage,omitempty" protobuf:"bytes,4,opt,name=enginePluginImage"`
+
+	// EnginePluginImagePullPolicy optionally sets the image pull policy for EnginePluginImage.
+	//
+	// +optional
+	EnginePluginImagePullPolicy core.PullPolicy `json:"enginePluginImagePullPolicy,omitempty" protobuf:"bytes,5,opt,name=enginePluginImagePullPolicy"`
 }
 
 // ModelDeploymentForgerDecision is the JSON payload stored in the forger-decision annotation on a

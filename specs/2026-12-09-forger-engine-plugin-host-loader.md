@@ -1,7 +1,7 @@
 # Spec: ModelDeploymentForger ForgeEnginePlugin/v1 Host Loader and CaptureUnit Passthrough
 
 Status: Building
-Blocked on: Implementation of tasks T3-T5 on branch forge-engine-plugin-host-loader prior to shipping.
+Blocked on: Implementation of tasks T4-T5 on branch forge-engine-plugin-host-loader prior to shipping.
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-11-30-forger-forgevo-runner-contract.md](2026-11-30-forger-forgevo-runner-contract.md) · [2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md](2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md)
@@ -262,7 +262,7 @@ Ordered as a dependency-aware DAG with disjoint `Owns:` globs (`T2` || `T3` can 
       Acceptance: `plugin_host.py` has zero non-stdlib imports; returns `None` cleanly when `GPUSTACK_FORGE_ENGINE_PLUGIN_DIR` is unset/empty or lacks `forge-engine-plugin.yaml`; parses both JSON and real exported YAML `forge-engine-plugin.yaml` manifests; verifies `protocolVersion == "gpustack-forge-engine-plugin/v1"`, all 4 frozen methods, and every file's SHA-256 digest under `python/`; rejects symlinks, path traversal, ELF magic, `.so`/`.db`/`.sqlite`/`.cubin`/`.hsaco`/`.pyc`, unlisted files, and digest mismatches fail-closed with `EnginePluginLoadError`.
       Verify: `(cd engine-sentinel/python && uv run pytest tests/test_plugin_host.py) && make lint python`
 
-- [ ] **T3 · `ForgerEnableEnginePlugin` Setting, `ForgeSandbox` Staging, & Serving-Pod Binding/Render Wiring**
+- [x] **T3 · `ForgerEnableEnginePlugin` Setting, `ForgeSandbox` Staging, & Serving-Pod Binding/Render Wiring**
       Blocked by: T1
       Owns: `api/worker/v1alpha1/model_deployment_forger.go`, `pkg/worker/settings/value.go`, `pkg/worker/settings/value_test.go`, `pkg/modelforger/sandbox.go`, `pkg/modelforger/sandbox_test.go`, `pkg/worker/controllers/worker/model_deployment_forger.go`, `pkg/worker/controllers/worker/model_deployment_forger_binding.go`, `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `pkg/worker/controllers/worker/model_deployment_kernel.go`, `pkg/worker/controllers/worker/model_deployment_render.go`, `pkg/worker/controllers/worker/model_deployment_forger_test.go`, `pkg/worker/controllers/worker/model_deployment_kernel_test.go`, `pkg/worker/controllers/worker/model_deployment_render_test.go`
       Acceptance: `ForgerEnableEnginePlugin` (`GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN`, default `"true"`) is registered and editable; `BuildInputConfigMap` projects `CaptureUnits` cleanly within `MaxInputConfigMapBytes`; `ForgeSandbox` (`External` mode when enabled) adds zero-GPU PSA-`baseline` `stage-engine-plugin` initContainer + `32 MiB` `emptyDir` read-only mount + `GPUSTACK_FORGE_ENGINE_PLUGIN_DIR` on `forge-verifier`; `ModelDeploymentForger` populates `EnginePluginImage` / `EnginePluginImagePullPolicy` on `forger-binding` and `ModelDeployment` renders `stage-engine-plugin` only for bound non-`takeOver` sentinel-enabled Pods (zero diff on unbound Pods); `model_deployment_forger_phases.go` plumbs probed `CaptureUnits` into `ForgeRequest`.

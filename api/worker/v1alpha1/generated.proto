@@ -3651,6 +3651,17 @@ message ModelDeploymentForgerBinding {
 
   // Term is the monotonic binding term under which the owner writes.
   optional int64 term = 3;
+
+  // EnginePluginImage optionally carries the sandbox runner image from which bound serving Pods
+  // stage an optional ForgeEnginePlugin/v1 bundle via a zero-GPU initContainer.
+  //
+  // +optional
+  optional string enginePluginImage = 4;
+
+  // EnginePluginImagePullPolicy optionally sets the image pull policy for EnginePluginImage.
+  //
+  // +optional
+  optional string enginePluginImagePullPolicy = 5;
 }
 
 // ModelDeploymentForgerBindingStatus reports the lease held on a target ModelDeployment.

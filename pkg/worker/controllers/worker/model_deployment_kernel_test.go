@@ -38,6 +38,7 @@ import (
 	gpustack "gpustack.ai/gpustack/api/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting/settingtest"
@@ -1878,4 +1879,150 @@ func TestModelDeploymentKernel_WorkspaceAndDeviceAotEnvWiring(t *testing.T) {
 	assert.NotEmpty(t, defaultHash)
 	assert.NotEmpty(t, killSwitchHash)
 	assert.NotEqual(t, defaultHash, killSwitchHash, "changing kernel workspace or device AOT settings must roll pod-spec-hash")
+}
+
+func TestRenderModelDeploymentPod_EnginePluginStagingAndZeroRolloutChurn(t *testing.T) {
+	baseMD := newRenderDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Engine.Name = workercore.ModelDeploymentEngineVLLM
+		d.Spec.Engine.Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Roles = []workercore.ModelDeploymentRole{{
+			Name:            "decode",
+			Replicas:        1,
+			AcceleratorType: "h20-8x",
+			Image:           "vllm/vllm-openai:v0.8.5",
+		}}
+	})
+	at := newRenderAcceleratorType()
+
+	// Unbound ModelDeployment baseline: must have no stage-engine-plugin and stay byte-identical.
+	unboundPod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      baseMD.DeepCopy(),
+		Role:            &baseMD.Spec.Roles[0],
+		AcceleratorType: at,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, unboundPod.Spec.InitContainers)
+	_, hasPluginEnv := envValue(unboundPod, modelforger.EnvForgeEnginePluginDir)
+	assert.False(t, hasPluginEnv)
+
+	withBinding := func(pluginImg string, pullPolicy core.PullPolicy) *workercore.ModelDeployment {
+		md := baseMD.DeepCopy()
+		rawBind, marshalErr := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName:                  "forger-1",
+			ForgerUID:                   "forger-uid-1",
+			Term:                        1,
+			EnginePluginImage:           pluginImg,
+			EnginePluginImagePullPolicy: pullPolicy,
+		})
+		require.NoError(t, marshalErr)
+		md.Annotations = map[string]string{
+			workercore.ModelDeploymentForgerBindingAnnotationKey: string(rawBind),
+		}
+		return md
+	}
+
+	// Mock-bound (empty enginePluginImage): byte-identical Pod spec & hash to unbound.
+	mockBoundMD := withBinding("", "")
+	mockBoundPod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      mockBoundMD,
+		Role:            &mockBoundMD.Spec.Roles[0],
+		AcceleratorType: at,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, unboundPod.Spec, mockBoundPod.Spec)
+	assert.Equal(t,
+		unboundPod.Annotations[modelDeploymentPodSpecHashAnnotation],
+		mockBoundPod.Annotations[modelDeploymentPodSpecHashAnnotation],
+	)
+
+	// Bound External-mode with plugin image: renders zero-GPU PSA-baseline stage-engine-plugin, 32Mi emptyDir, read-only mount, and env.
+	boundV1MD := withBinding("registry.local/runner:v1.0.0", core.PullIfNotPresent)
+	boundV1Pod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      boundV1MD,
+		Role:            &boundV1MD.Spec.Roles[0],
+		AcceleratorType: at,
+	})
+	require.NoError(t, err)
+	require.Len(t, boundV1Pod.Spec.InitContainers, 1)
+	stageCtr := boundV1Pod.Spec.InitContainers[0]
+	assert.Equal(t, modelforger.StageEnginePluginContainerName, stageCtr.Name)
+	assert.Equal(t, "registry.local/runner:v1.0.0", stageCtr.Image)
+	assert.Equal(t, core.PullIfNotPresent, stageCtr.ImagePullPolicy)
+	assert.Empty(t, stageCtr.Resources.Limits)
+	assert.Empty(t, stageCtr.Resources.Requests)
+	require.NotNil(t, stageCtr.SecurityContext)
+	assert.True(t, *stageCtr.SecurityContext.ReadOnlyRootFilesystem)
+	assert.False(t, *stageCtr.SecurityContext.AllowPrivilegeEscalation)
+	assert.Equal(t, []core.Capability{"ALL"}, stageCtr.SecurityContext.Capabilities.Drop)
+
+	pluginDirVal, hasPluginDir := envValue(boundV1Pod, modelforger.EnvForgeEnginePluginDir)
+	require.True(t, hasPluginDir)
+	assert.Equal(t, modelforger.EnginePluginMountPath, pluginDirVal)
+	assert.True(t, slices.ContainsFunc(boundV1Pod.Spec.Volumes, func(v core.Volume) bool {
+		return v.Name == modelforger.EnginePluginVolumeName &&
+			v.EmptyDir != nil && v.EmptyDir.SizeLimit != nil &&
+			resource.MustParse("32Mi").Equal(*v.EmptyDir.SizeLimit)
+	}))
+	assert.True(t, slices.ContainsFunc(boundV1Pod.Spec.Containers[0].VolumeMounts, func(m core.VolumeMount) bool {
+		return m.Name == modelforger.EnginePluginVolumeName &&
+			m.MountPath == modelforger.EnginePluginMountPath && m.ReadOnly
+	}))
+	assert.NotEqual(t,
+		unboundPod.Annotations[modelDeploymentPodSpecHashAnnotation],
+		boundV1Pod.Annotations[modelDeploymentPodSpecHashAnnotation],
+	)
+
+	// Updating EnginePluginImage changes the binding hash to roll Pods cleanly.
+	boundV2MD := withBinding("registry.local/runner:v2.0.0", core.PullAlways)
+	boundV2Pod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      boundV2MD,
+		Role:            &boundV2MD.Spec.Roles[0],
+		AcceleratorType: at,
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t,
+		boundV1Pod.Annotations[modelDeploymentPodSpecHashAnnotation],
+		boundV2Pod.Annotations[modelDeploymentPodSpecHashAnnotation],
+	)
+
+	// takeOver role never injects stage-engine-plugin.
+	takeOverMD := boundV1MD.DeepCopy()
+	takeOverMD.Spec.Roles[0].Command = []string{"python3", "-m", "vllm.entrypoints.openai.api_server"}
+	takeOverPod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      takeOverMD,
+		Role:            &takeOverMD.Spec.Roles[0],
+		AcceleratorType: at,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, takeOverPod.Spec.InitContainers)
+	_, hasTakeOverEnv := envValue(takeOverPod, modelforger.EnvForgeEnginePluginDir)
+	assert.False(t, hasTakeOverEnv)
+
+	// Sentinel disabled never injects stage-engine-plugin.
+	routedBoundMD := boundV1MD.DeepCopy()
+	routedBoundMD.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
+	noSentinelPod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:            routedBoundMD,
+		Role:                  &routedBoundMD.Spec.Roles[0],
+		AcceleratorType:       at,
+		EngineSentinelEnabled: ptr.To(false),
+	})
+	require.NoError(t, err)
+	assert.Empty(t, noSentinelPod.Spec.InitContainers)
+
+	// Kill-switch ForgerEnableEnginePlugin=false reverts bound Pod to byte-identical unbound spec.
+	settingtest.MergeDelegatedSettings(t, map[string]string{
+		settings.ForgerEnableEnginePlugin.Name(): "false",
+	})
+	killSwitchPod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      boundV1MD.DeepCopy(),
+		Role:            &boundV1MD.Spec.Roles[0],
+		AcceleratorType: at,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, unboundPod.Spec, killSwitchPod.Spec)
+	assert.Equal(t,
+		unboundPod.Annotations[modelDeploymentPodSpecHashAnnotation],
+		killSwitchPod.Annotations[modelDeploymentPodSpecHashAnnotation],
+	)
 }

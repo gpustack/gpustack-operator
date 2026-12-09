@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -50,6 +51,10 @@ const (
 	StepMountPath = "/var/run/gpustack/forge/step"
 	// SentinelMountPath is where the staged engine-sentinel Python package is mounted in External mode.
 	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
+	// EnginePluginMountPath is where the staged ForgeEnginePlugin/v1 bundle is mounted read-only.
+	EnginePluginMountPath = "/var/run/gpustack/forge/plugin"
+	// DefaultEnginePluginSourceDir is the default directory inside a runner image carrying a plugin bundle.
+	DefaultEnginePluginSourceDir = "/opt/gpustack/engine-plugin"
 	// TmpMountPath is the writable scratch emptyDir mount path under ReadOnlyRootFilesystem.
 	TmpMountPath = "/tmp"
 	// OperatorSentinelSourceDir is where the unpacked engine-sentinel package lives in the operator image.
@@ -72,6 +77,8 @@ const (
 	StepVolumeName = "forge-step"
 	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
 	SentinelVolumeName = "forge-sentinel"
+	// EnginePluginVolumeName names the emptyDir volume staging an optional ForgeEnginePlugin/v1 bundle.
+	EnginePluginVolumeName = "forge-engine-plugin"
 	// TmpVolumeName names the bounded emptyDir scratch volume mounted at /tmp.
 	TmpVolumeName = "tmp"
 
@@ -97,6 +104,8 @@ const (
 	RunnerContainerName = "forge-runner"
 	// StageSentinelContainerName names the sentinel-staging initContainer used in External mode.
 	StageSentinelContainerName = "forge-stage-sentinel"
+	// StageEnginePluginContainerName names the zero-GPU initContainer staging an optional engine plugin.
+	StageEnginePluginContainerName = "stage-engine-plugin"
 	// VerifierContainerName names the independent verification initContainer inside ForgeSandbox.
 	VerifierContainerName = "forge-verifier"
 	// HoldContainerName names the bounded main container holding the Pod alive during ingestion.
@@ -143,6 +152,15 @@ const (
 	// EnvForgeOutputSizeLimitBytes passes the configured forge-output size cap in bytes to
 	// forge-verifier.
 	EnvForgeOutputSizeLimitBytes = "GPUSTACK_FORGE_OUTPUT_SIZE_LIMIT_BYTES"
+	// EnvForgeEnginePluginDir passes the read-only staged engine plugin directory to sentinel/verifier.
+	EnvForgeEnginePluginDir = "GPUSTACK_FORGE_ENGINE_PLUGIN_DIR"
+	// EnvForgeEnginePluginSource optionally overrides the source plugin directory inside runner images.
+	EnvForgeEnginePluginSource = "GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE"
+
+	// StageEnginePluginScript copies an optional ForgeEnginePlugin/v1 bundle from
+	// GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE (default /opt/gpustack/engine-plugin) into
+	// EnginePluginMountPath and exits 0 cleanly when no manifest is present.
+	StageEnginePluginScript = `src="${` + EnvForgeEnginePluginSource + `:-` + DefaultEnginePluginSourceDir + `}"; if [ -f "$src/forge-engine-plugin.yaml" ]; then cp -R "$src/." ` + EnginePluginMountPath + `/; fi`
 
 	// MinTmpSizeLimitBytes is the minimum allowed /tmp emptyDir size limit (2 GiB).
 	MinTmpSizeLimitBytes int64 = 2 << 30
@@ -165,8 +183,9 @@ const (
 	reservedForgeEnvPrefix    = "GPUSTACK_FORGE_"
 	envEngineSentinelEnable   = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
 	envPythonPath             = "PYTHONPATH"
-	configMapDefinitionPrefix = "def-"
-	configMapWorkloadPrefix   = "wl-"
+	configMapDefinitionPrefix  = "def-"
+	configMapWorkloadPrefix    = "wl-"
+	configMapCaptureUnitPrefix = "cu-"
 )
 
 var (
@@ -175,6 +194,7 @@ var (
 	defaultTmpSizeLimitQty         = resource.MustParse("4Gi")
 	verifiedSizeLimitQty           = resource.MustParse("16Mi")
 	sentinelSizeLimitQty           = resource.MustParse("16Mi")
+	enginePluginSizeLimitQty       = resource.MustParse("32Mi")
 	stepSizeLimitQty               = resource.MustParse("1Mi")
 	safeConfigMapKeyCharRe         = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 	externalRunnerStepScript       = buildExternalRunnerStepScript(StepMountPath, defaultTerminationLogPath)
@@ -182,13 +202,14 @@ var (
 
 // InputConfigMapSpec holds the inputs used to render a ForgeSandbox input ConfigMap.
 type InputConfigMapSpec struct {
-	Forger      *workercore.ModelDeploymentForger
-	Name        string
-	RoleName    string
-	Generation  int64
-	Request     ForgeRequest
-	Definitions []Definition
-	Workloads   []Workload
+	Forger       *workercore.ModelDeploymentForger
+	Name         string
+	RoleName     string
+	Generation   int64
+	Request      ForgeRequest
+	Definitions  []Definition
+	Workloads    []Workload
+	CaptureUnits []json.RawMessage
 }
 
 type encodedWorkload struct {
@@ -259,8 +280,8 @@ func BuildInputConfigMap(spec InputConfigMapSpec) (*core.ConfigMap, []core.KeyTo
 		return nil, nil, fmt.Errorf("validate forge request: %w", err)
 	}
 
-	data := make(map[string]string, 1+len(spec.Definitions)*2)
-	items := make([]core.KeyToPath, 0, 1+len(spec.Definitions)*2)
+	data := make(map[string]string, 1+len(spec.Definitions)*2+len(spec.CaptureUnits))
+	items := make([]core.KeyToPath, 0, 1+len(spec.Definitions)*2+len(spec.CaptureUnits))
 
 	reqBytes, err := marshalCompactJSON(reqCopy)
 	if err != nil {
@@ -294,6 +315,38 @@ func BuildInputConfigMap(spec InputConfigMapSpec) (*core.ConfigMap, []core.KeyTo
 			Key:  cmKey,
 			Path: "definitions/" + safeName + ".json",
 		})
+	}
+
+	if len(spec.CaptureUnits) > 0 {
+		target := modelkernelkey.CompatibilityTarget{
+			Engine:        reqCopy.Engine,
+			EngineVersion: reqCopy.EngineVersion,
+			Manufacturer:  reqCopy.Manufacturer,
+			Arch:          reqCopy.Architecture,
+		}
+		usedCaptureIDs := make(map[string]struct{}, len(spec.CaptureUnits))
+		for i, rawUnit := range spec.CaptureUnits {
+			cuMeta, err := ValidateCaptureUnit(rawUnit, &target)
+			if err != nil {
+				return nil, nil, fmt.Errorf("captureUnits[%d]: %w", i, err)
+			}
+			safeID := sanitizeConfigMapSegment(cuMeta.CaptureID)
+			if _, dup := usedCaptureIDs[safeID]; dup {
+				return nil, nil, fmt.Errorf("duplicate sanitized captureUnit id %q", safeID)
+			}
+			usedCaptureIDs[safeID] = struct{}{}
+
+			var compactBuf bytes.Buffer
+			if err := stdjson.Compact(&compactBuf, bytes.TrimSpace(rawUnit)); err != nil {
+				return nil, nil, fmt.Errorf("encode captureUnit %q: %w", cuMeta.CaptureID, err)
+			}
+			cmKey := configMapCaptureUnitPrefix + safeID + ".json"
+			data[cmKey] = compactBuf.String()
+			items = append(items, core.KeyToPath{
+				Key:  cmKey,
+				Path: "capture-units/" + safeID + ".json",
+			})
+		}
 	}
 
 	workloadsByDef := make(map[string][]encodedWorkload)
@@ -415,6 +468,8 @@ func ConfigMapVolumeItems(cm *core.ConfigMap) []core.KeyToPath {
 			relPath = "definitions/" + strings.TrimPrefix(key, configMapDefinitionPrefix)
 		case strings.HasPrefix(key, configMapWorkloadPrefix):
 			relPath = "workloads/" + strings.TrimPrefix(key, configMapWorkloadPrefix)
+		case strings.HasPrefix(key, configMapCaptureUnitPrefix):
+			relPath = "capture-units/" + strings.TrimPrefix(key, configMapCaptureUnitPrefix)
 		}
 		items = append(items, core.KeyToPath{Key: key, Path: relPath})
 	}
@@ -465,6 +520,43 @@ type SandboxPodSpec struct {
 	ImagePullSecrets         []core.LocalObjectReference
 	EnableDeviceAotArtifacts *bool
 	MaxKernelWorkspaceBytes  *int64
+	EnableEnginePlugin       *bool
+}
+
+// EnginePluginVolume returns the bounded 32 MiB emptyDir volume used to stage a ForgeEnginePlugin/v1 bundle.
+func EnginePluginVolume() core.Volume {
+	return core.Volume{
+		Name: EnginePluginVolumeName,
+		VolumeSource: core.VolumeSource{
+			EmptyDir: &core.EmptyDirVolumeSource{
+				SizeLimit: ptr.To(enginePluginSizeLimitQty.DeepCopy()),
+			},
+		},
+	}
+}
+
+// EnginePluginVolumeMountReadOnly returns the read-only VolumeMount consumed by forge-verifier or serving Pods.
+func EnginePluginVolumeMountReadOnly() core.VolumeMount {
+	return core.VolumeMount{
+		Name:      EnginePluginVolumeName,
+		MountPath: EnginePluginMountPath,
+		ReadOnly:  true,
+	}
+}
+
+// BuildStageEnginePluginInitContainer returns the zero-GPU, PSA-baseline hardened initContainer
+// that copies an optional ForgeEnginePlugin/v1 bundle from image into EnginePluginMountPath.
+func BuildStageEnginePluginInitContainer(image string, pullPolicy core.PullPolicy) core.Container {
+	return core.Container{
+		Name:            StageEnginePluginContainerName,
+		Image:           strings.TrimSpace(image),
+		ImagePullPolicy: pullPolicy,
+		Command:         []string{"/bin/sh", "-c", StageEnginePluginScript},
+		SecurityContext: sandboxContainerSecurityContext(),
+		VolumeMounts: []core.VolumeMount{
+			{Name: EnginePluginVolumeName, MountPath: EnginePluginMountPath},
+		},
+	}
 }
 
 // BuildSandboxPod builds a Kueue-admitted, PSA-baseline hardened ForgeSandbox Pod with
@@ -538,6 +630,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 	enableDeviceAot := true
 	if spec.EnableDeviceAotArtifacts != nil {
 		enableDeviceAot = *spec.EnableDeviceAotArtifacts
+	}
+	enableEnginePlugin := true
+	if spec.EnableEnginePlugin != nil {
+		enableEnginePlugin = *spec.EnableEnginePlugin
 	}
 	maxWorkspaceBytes := DefaultMaxKernelWorkspaceBytes
 	if spec.MaxKernelWorkspaceBytes != nil {
@@ -710,7 +806,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Args:                     mockVerifierArgs,
 				Resources:                *gpuResources.DeepCopy(),
 				SecurityContext:          sandboxContainerSecurityContext(),
-				VolumeMounts:             verifierVolumeMounts(stateEnabled, false),
+				VolumeMounts:             verifierVolumeMounts(stateEnabled, false, false),
 			},
 		}
 	} else {
@@ -722,6 +818,9 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 			},
 		})
+		if enableEnginePlugin {
+			volumes = append(volumes, EnginePluginVolume())
+		}
 		runner := spec.SandboxSpec.Runner
 		runnerContainer := core.Container{
 			Name: RunnerContainerName,
@@ -782,6 +881,24 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		if !enableDeviceAot {
 			enableDeviceAotEnv = "0"
 		}
+		verifierEnv := []core.EnvVar{
+			{Name: envPythonPath, Value: SentinelMountPath},
+			{Name: envEngineSentinelEnable, Value: "0"},
+			{Name: EnvKernelMaxWorkspaceBytes, Value: strconv.FormatInt(maxWorkspaceBytes, 10)},
+			{Name: EnvKernelEnableDeviceAot, Value: enableDeviceAotEnv},
+			{Name: EnvForgeOutputSizeLimitBytes, Value: strconv.FormatInt(outputLimit.Value(), 10)},
+			{Name: "HOME", Value: "/tmp"},
+			{Name: "TMPDIR", Value: "/tmp"},
+			{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
+			{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
+			{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
+		}
+		if enableEnginePlugin {
+			verifierEnv = append(verifierEnv, core.EnvVar{
+				Name:  EnvForgeEnginePluginDir,
+				Value: EnginePluginMountPath,
+			})
+		}
 		initContainers = []core.Container{
 			runnerContainer,
 			{
@@ -793,29 +910,21 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 					{Name: SentinelVolumeName, MountPath: SentinelMountPath},
 				},
 			},
-			{
-				Name:                     VerifierContainerName,
-				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
-				Image:                    strings.TrimSpace(spec.EngineImage),
-				Command:                  extVerifierCommand,
-				Args:                     extVerifierArgs,
-				Env: []core.EnvVar{
-					{Name: envPythonPath, Value: SentinelMountPath},
-					{Name: envEngineSentinelEnable, Value: "0"},
-					{Name: EnvKernelMaxWorkspaceBytes, Value: strconv.FormatInt(maxWorkspaceBytes, 10)},
-					{Name: EnvKernelEnableDeviceAot, Value: enableDeviceAotEnv},
-					{Name: EnvForgeOutputSizeLimitBytes, Value: strconv.FormatInt(outputLimit.Value(), 10)},
-					{Name: "HOME", Value: "/tmp"},
-					{Name: "TMPDIR", Value: "/tmp"},
-					{Name: "TRITON_CACHE_DIR", Value: "/tmp/triton"},
-					{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
-					{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
-				},
-				Resources:       *gpuResources.DeepCopy(),
-				SecurityContext: sandboxContainerSecurityContext(),
-				VolumeMounts:    verifierVolumeMounts(stateEnabled, true),
-			},
 		}
+		if enableEnginePlugin {
+			initContainers = append(initContainers, BuildStageEnginePluginInitContainer(runner.Image, runner.ImagePullPolicy))
+		}
+		initContainers = append(initContainers, core.Container{
+			Name:                     VerifierContainerName,
+			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+			Image:                    strings.TrimSpace(spec.EngineImage),
+			Command:                  extVerifierCommand,
+			Args:                     extVerifierArgs,
+			Env:                      verifierEnv,
+			Resources:                *gpuResources.DeepCopy(),
+			SecurityContext:          sandboxContainerSecurityContext(),
+			VolumeMounts:             verifierVolumeMounts(stateEnabled, true, enableEnginePlugin),
+		})
 	}
 
 	holdContainer := core.Container{
@@ -1046,8 +1155,9 @@ func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount)
 }
 
 // verifierVolumeMounts mounts input and output read-only, verified and /tmp writable, sentinel
-// read-only in External mode, and forge-step read-only when state-preserving step wrapping is enabled.
-func verifierVolumeMounts(stateEnabled, mountSentinel bool) []core.VolumeMount {
+// and optional engine plugin read-only in External mode, and forge-step read-only when
+// state-preserving step wrapping is enabled.
+func verifierVolumeMounts(stateEnabled, mountSentinel, mountPlugin bool) []core.VolumeMount {
 	mounts := []core.VolumeMount{
 		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
@@ -1056,6 +1166,9 @@ func verifierVolumeMounts(stateEnabled, mountSentinel bool) []core.VolumeMount {
 	}
 	if mountSentinel {
 		mounts = append(mounts, core.VolumeMount{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true})
+	}
+	if mountPlugin {
+		mounts = append(mounts, EnginePluginVolumeMountReadOnly())
 	}
 	if stateEnabled {
 		mounts = append(mounts, core.VolumeMount{Name: StepVolumeName, MountPath: StepMountPath, ReadOnly: true})

@@ -190,6 +190,21 @@ func TestWorkloadFitAffinitySetting(t *testing.T) {
 	assert.True(t, WorkloadFitAffinity.Editable(), "must stay editable for runtime adjustment")
 }
 
+func TestForgerEnableEnginePluginSetting(t *testing.T) {
+	s := ForgerEnableEnginePlugin
+	assert.Equal(t, "forger-enable-engine-plugin", s.Name(), "name drives the GPUSTACK_ env mapping")
+	assert.Equal(t, "true", s.DefaultValue(), "boot default value")
+	assert.True(t, s.Editable(), "must stay editable for runtime adjustment")
+
+	indexed, ok := settings.Index(s.Name())
+	require.True(t, ok, "setting must be registered in worker settings index")
+	assert.Equal(t, s.Name(), indexed.Name())
+
+	t.Setenv("GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN", "false")
+	value, _, _ := setting.InitializeFromEnv("true")(s.Name())
+	assert.Equal(t, "false", value, "env GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN must override the default")
+}
+
 // TestInstancePersistentVolumePlacementSetting pins the escape switch for placing an Instance where
 // its persistent volumes can attach: its stable name (which drives the GPUSTACK_ env mapping), its
 // default-on boot value, and that it stays an editable boolean, so an administrator can return to

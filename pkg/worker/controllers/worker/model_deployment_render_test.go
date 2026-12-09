@@ -5998,3 +5998,40 @@ func TestModelDeploymentScaler_AscendA5ConnectorIgnoresRemoteWeightLeg(t *testin
 		assert.Nil(t, envByName(symConn.DefaultedEnv, inject.AscendLocalCommResEnv))
 	})
 }
+
+func TestRenderModelDeploymentPod_EnginePluginPreservesNativeSidecarInitOrdering(t *testing.T) {
+	md := newRenderDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Engine.Name = workercore.ModelDeploymentEngineVLLM
+		d.Spec.Engine.Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Roles = []workercore.ModelDeploymentRole{{
+			Name:            "decode",
+			Kind:            workercore.ModelDeploymentRoleKindDecode,
+			Replicas:        1,
+			AcceleratorType: "h20-8x",
+			Image:           "vllm/vllm-openai:v0.8.5",
+		}}
+	})
+	rawBind, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName:        "forger-1",
+		ForgerUID:         "uid-1",
+		Term:              1,
+		EnginePluginImage: "registry.local/runner:v1.0.0",
+	})
+	require.NoError(t, err)
+	md.Annotations = map[string]string{
+		workercore.ModelDeploymentForgerBindingAnnotationKey: string(rawBind),
+	}
+	at := newRenderAcceleratorType()
+
+	pod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+		Deployment:      md,
+		Role:            &md.Spec.Roles[0],
+		AcceleratorType: at,
+		NativeSidecar:   true,
+		Connector:       ModelDeploymentConnectorRender{RoutingSidecar: true},
+	})
+	require.NoError(t, err)
+	require.Len(t, pod.Spec.InitContainers, 2)
+	assert.Equal(t, "stage-engine-plugin", pod.Spec.InitContainers[0].Name)
+	assert.Equal(t, "routing-proxy", pod.Spec.InitContainers[1].Name)
+}
