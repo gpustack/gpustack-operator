@@ -1,0 +1,1193 @@
+"""Pure-stdlib fail-closed host loader for staged ForgeEnginePlugin/v1 bundles."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import importlib
+import json
+import os
+import re
+import stat
+import sys
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .protocol import (
+    ENV_FORGE_ENGINE_PLUGIN_DIR,
+    FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+    REQUIRED_ENGINE_PLUGIN_METHODS,
+    EnginePluginLoadError,
+)
+
+PLUGIN_MANIFEST_FILENAME = "forge-engine-plugin.yaml"
+PLUGIN_CHECKSUMS_FILENAME = "checksums.sha256"
+PLUGIN_PYTHON_SUBDIR = "python"
+PLUGIN_KIND = "ForgeEnginePlugin"
+
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+MAX_PLUGIN_FILE_BYTES = 16 * 1024 * 1024
+MAX_PLUGIN_TOTAL_BYTES = 32 * 1024 * 1024
+MAX_PLUGIN_FILES = 1024
+MAX_YAML_DEPTH = 16
+
+_API_VERSION_RE = re.compile(r"^[a-z0-9.-]+/v1(?:alpha1|beta1)?$")
+_ENTRYPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
+_CHECKSUM_LINE_RE = re.compile(r"^([a-f0-9]{64})[ \t]+\*?(.+)$")
+_FORBIDDEN_KEY_NAMES = frozenset({"__proto__", "prototype", "constructor"})
+_FORBIDDEN_EXTENSIONS = frozenset(
+    {
+        ".so",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".cubin",
+        ".hsaco",
+        ".pyc",
+        ".pyo",
+        ".dll",
+        ".dylib",
+        ".exe",
+    }
+)
+_ELF_MAGIC = b"\x7fELF"
+
+
+@dataclass(frozen=True)
+class LoadedEnginePlugin:
+    """Verified, immutable handle to an active ForgeEnginePlugin/v1 bundle."""
+
+    plugin_dir: Path
+    protocol_version: str
+    entrypoint: str
+    manifest: dict[str, Any]
+    discover_and_probe: Callable[[Any, dict[str, Any]], dict[str, Any]]
+    build_stock_callable: Callable[..., Callable[..., Any]]
+    generate_inputs: Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
+    install_dispatch: Callable[[Any, dict[str, Any], Any], dict[str, Any]]
+
+
+def _fail(code: str, message: str, plugin_dir: Path | str | None = None) -> None:
+    raise EnginePluginLoadError(
+        code,
+        message,
+        plugin_dir=str(plugin_dir) if plugin_dir is not None else None,
+    )
+
+
+def _normalize_rel_path(raw: str, *, plugin_dir: Path, label: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        _fail(
+            "path_traversal", f"{label} must be a non-empty relative path", plugin_dir
+        )
+    if raw != raw.strip():
+        _fail(
+            "path_traversal", f"{label} {raw!r} has surrounding whitespace", plugin_dir
+        )
+    for ch in raw:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\":
+            _fail(
+                "path_traversal",
+                f"{label} {raw!r} contains forbidden characters",
+                plugin_dir,
+            )
+    if raw.startswith("/"):
+        _fail("path_traversal", f"{label} {raw!r} must not be absolute", plugin_dir)
+    normalized = raw.removeprefix("./")
+    if not normalized or normalized.startswith("/") or normalized.endswith("/"):
+        _fail(
+            "path_traversal",
+            f"{label} {raw!r} is not a clean relative path",
+            plugin_dir,
+        )
+    parts = normalized.split("/")
+    for seg in parts:
+        if seg in ("", ".", ".."):
+            _fail(
+                "path_traversal",
+                f"{label} {raw!r} contains invalid segment {seg!r}",
+                plugin_dir,
+            )
+    return "/".join(parts)
+
+
+def _normalize_sha256_digest(raw: Any, *, plugin_dir: Path, label: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        _fail(
+            "checksum_invalid", f"{label} must be a non-empty sha256 digest", plugin_dir
+        )
+    val = raw.strip()
+    hex_part = val.removeprefix("sha256:")
+    if _SHA256_HEX_RE.match(hex_part) is None:
+        _fail(
+            "checksum_invalid",
+            f"{label} {raw!r} must be lowercase 64-char sha256 hex",
+            plugin_dir,
+        )
+    return f"sha256:{hex_part}"
+
+
+def _is_forbidden_filename(filename: str) -> bool:
+    lower = filename.lower()
+    if ".so." in lower:
+        return True
+    return any(lower.endswith(ext) for ext in _FORBIDDEN_EXTENSIONS)
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#" and (i == 0 or line[i - 1] == " "):
+            return line[:i].rstrip(" ")
+    return line.rstrip(" ")
+
+
+def _parse_yaml_scalar(raw: str, *, plugin_dir: Path) -> Any:
+    s = raw.strip()
+    if not s:
+        return ""
+    if s.startswith(("&", "*", "!", "%")):
+        _fail(
+            "manifest_invalid",
+            f"unsupported YAML directive/anchor/tag in {raw!r}",
+            plugin_dir,
+        )
+    if s[0] == '"':
+        if len(s) < 2 or s[-1] != '"':
+            _fail(
+                "manifest_invalid",
+                f"unterminated double-quoted string {raw!r}",
+                plugin_dir,
+            )
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError as exc:
+            _fail(
+                "manifest_invalid",
+                f"invalid double-quoted string {raw!r}: {exc}",
+                plugin_dir,
+            )
+    if s[0] == "'":
+        if len(s) < 2 or s[-1] != "'":
+            _fail(
+                "manifest_invalid",
+                f"unterminated single-quoted string {raw!r}",
+                plugin_dir,
+            )
+        inner = s[1:-1]
+        # YAML single-quoted strings escape single quotes by doubling them.
+        return inner.replace("''", "'")
+    if s.startswith(("[", "{")):
+        return _parse_yaml_flow(s, plugin_dir=plugin_dir)
+    lower = s.lower()
+    if lower in ("null", "~"):
+        return None
+    if lower == "true":
+        return True
+    if lower == "false":
+        return False
+    if re.match(r"^[+-]?\d+$", s):
+        return int(s)
+    if re.match(r"^[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$", s):
+        return float(s)
+    return s
+
+
+def _split_flow_items(inner: str, *, plugin_dir: Path) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch in "[{":
+            depth += 1
+            buf.append(ch)
+        elif ch in "]}":
+            depth -= 1
+            if depth < 0:
+                _fail(
+                    "manifest_invalid",
+                    "unbalanced brackets in flow collection",
+                    plugin_dir,
+                )
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if in_single or in_double or depth != 0:
+        _fail(
+            "manifest_invalid", "unterminated flow collection in manifest", plugin_dir
+        )
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _split_key_value(entry: str, *, plugin_dir: Path) -> tuple[str, str]:
+    in_single = False
+    in_double = False
+    escaped = False
+    for i, ch in enumerate(entry):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == ":" and (i + 1 == len(entry) or entry[i + 1] == " "):
+            raw_key = entry[:i].strip()
+            raw_val = entry[i + 1 :].strip()
+            key_val = _parse_yaml_scalar(raw_key, plugin_dir=plugin_dir)
+            if not isinstance(key_val, str) or not key_val:
+                _fail(
+                    "manifest_invalid",
+                    f"mapping key must be non-empty string, got {raw_key!r}",
+                    plugin_dir,
+                )
+            if key_val in _FORBIDDEN_KEY_NAMES or key_val == "<<":
+                _fail(
+                    "manifest_invalid", f"forbidden mapping key {key_val!r}", plugin_dir
+                )
+            return key_val, raw_val
+    _fail(
+        "manifest_invalid",
+        f"expected 'key: value' mapping line, got {entry!r}",
+        plugin_dir,
+    )
+    raise AssertionError("unreachable")
+
+
+def _parse_yaml_flow(text: str, *, plugin_dir: Path, depth: int = 0) -> Any:
+    if depth > MAX_YAML_DEPTH:
+        _fail("manifest_invalid", "YAML nesting depth exceeds limit", plugin_dir)
+    s = text.strip()
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [
+            _parse_yaml_scalar(part, plugin_dir=plugin_dir)
+            for part in _split_flow_items(inner, plugin_dir=plugin_dir)
+        ]
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out: dict[str, Any] = {}
+        for part in _split_flow_items(inner, plugin_dir=plugin_dir):
+            key, val_str = _split_key_value(part, plugin_dir=plugin_dir)
+            if key in out:
+                _fail(
+                    "manifest_invalid",
+                    f"duplicate key {key!r} in flow mapping",
+                    plugin_dir,
+                )
+            out[key] = (
+                _parse_yaml_scalar(val_str, plugin_dir=plugin_dir) if val_str else None
+            )
+        return out
+    _fail("manifest_invalid", f"malformed flow collection {text!r}", plugin_dir)
+    return None
+
+
+def _tokenize_yaml_lines(text: str, *, plugin_dir: Path) -> list[tuple[int, str]]:
+    tokens: list[tuple[int, str]] = []
+    seen_content = False
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        if "\t" in raw_line:
+            stripped_leading = raw_line.lstrip(" ")
+            if "\t" in raw_line[: len(raw_line) - len(stripped_leading)]:
+                _fail(
+                    "manifest_invalid",
+                    f"line {lineno}: tab indentation is forbidden in YAML manifest",
+                    plugin_dir,
+                )
+        cleaned = _strip_yaml_comment(raw_line)
+        if not cleaned.strip():
+            continue
+        stripped = cleaned.lstrip(" ")
+        indent = len(cleaned) - len(stripped)
+        if stripped == "---":
+            if seen_content:
+                _fail(
+                    "manifest_invalid",
+                    "multi-document YAML manifests are forbidden",
+                    plugin_dir,
+                )
+            continue
+        if stripped == "...":
+            break
+        seen_content = True
+        tokens.append((indent, stripped))
+    return tokens
+
+
+def _parse_yaml_block(
+    tokens: list[tuple[int, str]],
+    index: int,
+    base_indent: int,
+    *,
+    plugin_dir: Path,
+    depth: int,
+) -> tuple[Any, int]:
+    if depth > MAX_YAML_DEPTH:
+        _fail("manifest_invalid", "YAML nesting depth exceeds limit", plugin_dir)
+    if index >= len(tokens):
+        return {}, index
+    first_indent, first_content = tokens[index]
+    if first_indent < base_indent:
+        return {}, index
+    if first_content == "-" or first_content.startswith("- "):
+        return _parse_yaml_list(
+            tokens, index, first_indent, plugin_dir=plugin_dir, depth=depth
+        )
+    return _parse_yaml_mapping(
+        tokens, index, first_indent, plugin_dir=plugin_dir, depth=depth
+    )
+
+
+def _parse_yaml_list(
+    tokens: list[tuple[int, str]],
+    index: int,
+    list_indent: int,
+    *,
+    plugin_dir: Path,
+    depth: int,
+) -> tuple[list[Any], int]:
+    items: list[Any] = []
+    while index < len(tokens):
+        indent, content = tokens[index]
+        if indent < list_indent:
+            break
+        if indent != list_indent:
+            _fail(
+                "manifest_invalid",
+                f"inconsistent list indentation at {content!r}",
+                plugin_dir,
+            )
+        if not (content == "-" or content.startswith("- ")):
+            break
+        rest = content[1:].lstrip(" ")
+        index += 1
+        if not rest:
+            if index < len(tokens) and tokens[index][0] > list_indent:
+                child, index = _parse_yaml_block(
+                    tokens,
+                    index,
+                    tokens[index][0],
+                    plugin_dir=plugin_dir,
+                    depth=depth + 1,
+                )
+                items.append(child)
+            else:
+                items.append(None)
+            continue
+        if _looks_like_inline_mapping(rest):
+            key, val_str = _split_key_value(rest, plugin_dir=plugin_dir)
+            entry: dict[str, Any] = {}
+            if val_str:
+                entry[key] = _parse_yaml_scalar(val_str, plugin_dir=plugin_dir)
+            elif index < len(tokens) and tokens[index][0] > list_indent:
+                child, index = _parse_yaml_block(
+                    tokens,
+                    index,
+                    tokens[index][0],
+                    plugin_dir=plugin_dir,
+                    depth=depth + 1,
+                )
+                entry[key] = child
+            else:
+                entry[key] = None
+            if index < len(tokens) and tokens[index][0] > list_indent:
+                more, index = _parse_yaml_mapping(
+                    tokens,
+                    index,
+                    tokens[index][0],
+                    plugin_dir=plugin_dir,
+                    depth=depth + 1,
+                )
+                for mk, mv in more.items():
+                    if mk in entry:
+                        _fail(
+                            "manifest_invalid",
+                            f"duplicate key {mk!r} in list item mapping",
+                            plugin_dir,
+                        )
+                    entry[mk] = mv
+            items.append(entry)
+        else:
+            items.append(_parse_yaml_scalar(rest, plugin_dir=plugin_dir))
+    return items, index
+
+
+def _looks_like_inline_mapping(text: str) -> bool:
+    if text.startswith(('"', "'", "[", "{")):
+        return False
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(text):
+        if in_double:
+            if ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == ":" and (i + 1 == len(text) or text[i + 1] == " "):
+            return True
+    return False
+
+
+def _parse_yaml_mapping(
+    tokens: list[tuple[int, str]],
+    index: int,
+    map_indent: int,
+    *,
+    plugin_dir: Path,
+    depth: int,
+) -> tuple[dict[str, Any], int]:
+    mapping: dict[str, Any] = {}
+    while index < len(tokens):
+        indent, content = tokens[index]
+        if indent < map_indent:
+            break
+        if indent != map_indent:
+            _fail(
+                "manifest_invalid",
+                f"inconsistent mapping indentation at {content!r}",
+                plugin_dir,
+            )
+        if content == "-" or content.startswith("- "):
+            break
+        key, val_str = _split_key_value(content, plugin_dir=plugin_dir)
+        if key in mapping:
+            _fail(
+                "manifest_invalid",
+                f"duplicate key {key!r} in YAML manifest",
+                plugin_dir,
+            )
+        index += 1
+        if val_str:
+            mapping[key] = _parse_yaml_scalar(val_str, plugin_dir=plugin_dir)
+        elif index < len(tokens) and tokens[index][0] > map_indent:
+            child, index = _parse_yaml_block(
+                tokens, index, tokens[index][0], plugin_dir=plugin_dir, depth=depth + 1
+            )
+            mapping[key] = child
+        elif (
+            index < len(tokens)
+            and tokens[index][0] == map_indent
+            and (tokens[index][1] == "-" or tokens[index][1].startswith("- "))
+        ):
+            # YAML permits sequence items indented at the same column as their mapping key.
+            child, index = _parse_yaml_list(
+                tokens, index, map_indent, plugin_dir=plugin_dir, depth=depth + 1
+            )
+            mapping[key] = child
+        else:
+            mapping[key] = None
+    return mapping, index
+
+
+def _check_json_object_pairs(
+    pairs: list[tuple[str, Any]], *, plugin_dir: Path
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in _FORBIDDEN_KEY_NAMES:
+            _fail("manifest_invalid", f"forbidden JSON key {key!r}", plugin_dir)
+        if key in out:
+            _fail("manifest_invalid", f"duplicate JSON key {key!r}", plugin_dir)
+        out[key] = val
+    return out
+
+
+def _parse_manifest_text(text: str, *, plugin_dir: Path) -> dict[str, Any]:
+    for ch in text:
+        code = ord(ch)
+        if code == 0 or (code < 0x20 and ch not in ("\n", "\r", "\t")) or code == 0x7F:
+            _fail(
+                "manifest_invalid",
+                "manifest contains forbidden control characters",
+                plugin_dir,
+            )
+    stripped = text.strip()
+    if not stripped:
+        _fail("manifest_invalid", "forge-engine-plugin.yaml is empty", plugin_dir)
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(
+                stripped,
+                object_pairs_hook=lambda pairs: _check_json_object_pairs(
+                    pairs, plugin_dir=plugin_dir
+                ),
+            )
+        except json.JSONDecodeError as exc:
+            _fail("manifest_invalid", f"invalid JSON manifest: {exc}", plugin_dir)
+        if not isinstance(parsed, dict):
+            _fail(
+                "manifest_invalid", "manifest root must be a mapping object", plugin_dir
+            )
+        return parsed
+
+    tokens = _tokenize_yaml_lines(text, plugin_dir=plugin_dir)
+    if not tokens:
+        _fail("manifest_invalid", "forge-engine-plugin.yaml has no content", plugin_dir)
+    root, next_idx = _parse_yaml_block(
+        tokens, 0, tokens[0][0], plugin_dir=plugin_dir, depth=0
+    )
+    if next_idx != len(tokens):
+        _fail(
+            "manifest_invalid",
+            "trailing unparsed lines in forge-engine-plugin.yaml",
+            plugin_dir,
+        )
+    if not isinstance(root, dict):
+        _fail("manifest_invalid", "manifest root must be a YAML mapping", plugin_dir)
+    return root
+
+
+def _read_regular_file_bounded(
+    path: Path, *, max_bytes: int, plugin_dir: Path, label: str
+) -> bytes:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        _fail("manifest_invalid", f"unable to stat {label}: {exc}", plugin_dir)
+    if stat.S_ISLNK(st.st_mode):
+        _fail("symlink_forbidden", f"{label} must not be a symlink", plugin_dir)
+    if not stat.S_ISREG(st.st_mode):
+        _fail("forbidden_file_type", f"{label} must be a regular file", plugin_dir)
+    if st.st_size > max_bytes:
+        _fail(
+            "size_limit_exceeded", f"{label} exceeds {max_bytes} byte limit", plugin_dir
+        )
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        _fail(
+            "size_limit_exceeded", f"{label} exceeds {max_bytes} byte limit", plugin_dir
+        )
+    return data
+
+
+def _parse_checksums_file(checksums_path: Path, *, plugin_dir: Path) -> dict[str, str]:
+    raw = _read_regular_file_bounded(
+        checksums_path,
+        max_bytes=MAX_MANIFEST_BYTES,
+        plugin_dir=plugin_dir,
+        label=PLUGIN_CHECKSUMS_FILENAME,
+    )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        _fail(
+            "checksum_invalid",
+            f"checksums.sha256 is not valid UTF-8: {exc}",
+            plugin_dir,
+        )
+    out: dict[str, str] = {}
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _CHECKSUM_LINE_RE.match(stripped)
+        if match is None:
+            _fail(
+                "checksum_invalid",
+                f"checksums.sha256 line {lineno} is malformed",
+                plugin_dir,
+            )
+        digest = f"sha256:{match.group(1)}"
+        rel = _normalize_rel_path(
+            match.group(2).strip(),
+            plugin_dir=plugin_dir,
+            label=f"checksums.sha256:{lineno}",
+        )
+        if rel in out and out[rel] != digest:
+            _fail(
+                "checksum_mismatch",
+                f"conflicting checksums.sha256 entries for {rel!r}",
+                plugin_dir,
+            )
+        out[rel] = digest
+    return out
+
+
+def _validate_manifest_schema(
+    manifest: dict[str, Any], *, plugin_dir: Path
+) -> tuple[str, dict[str, str]]:
+    api_version = manifest.get("apiVersion")
+    if not isinstance(api_version, str) or _API_VERSION_RE.match(api_version) is None:
+        _fail(
+            "manifest_invalid",
+            f"invalid apiVersion {api_version!r}",
+            plugin_dir,
+        )
+    kind = manifest.get("kind")
+    if kind != PLUGIN_KIND:
+        _fail(
+            "manifest_invalid",
+            f"unsupported kind {kind!r}, want {PLUGIN_KIND!r}",
+            plugin_dir,
+        )
+    spec = manifest.get("spec")
+    if not isinstance(spec, dict):
+        _fail("manifest_invalid", "manifest spec must be a mapping", plugin_dir)
+
+    protocol_version = spec.get("protocolVersion")
+    if protocol_version != FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION:
+        _fail(
+            "protocol_version_mismatch",
+            f"unsupported protocolVersion {protocol_version!r}, want {FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION!r}",
+            plugin_dir,
+        )
+
+    entrypoint = spec.get("entrypoint")
+    if (
+        not isinstance(entrypoint, str)
+        or len(entrypoint) > 256
+        or _ENTRYPOINT_RE.match(entrypoint) is None
+        or any(
+            seg.startswith("__") and seg.endswith("__") for seg in entrypoint.split(".")
+        )
+    ):
+        _fail(
+            "entrypoint_invalid",
+            f"invalid spec.entrypoint {entrypoint!r}",
+            plugin_dir,
+        )
+
+    methods = spec.get("methods")
+    if not isinstance(methods, list) or not all(isinstance(m, str) for m in methods):
+        _fail(
+            "missing_methods", "spec.methods must be a list of method names", plugin_dir
+        )
+    method_set = set(methods)
+    missing_methods = [m for m in REQUIRED_ENGINE_PLUGIN_METHODS if m not in method_set]
+    if missing_methods:
+        _fail(
+            "missing_methods",
+            f"spec.methods is missing required methods: {', '.join(missing_methods)}",
+            plugin_dir,
+        )
+
+    spec_checksums: dict[str, str] = {}
+    raw_checksums = spec.get("checksums")
+    if raw_checksums is not None:
+        if not isinstance(raw_checksums, dict):
+            _fail(
+                "checksum_invalid",
+                "spec.checksums must be a mapping when provided",
+                plugin_dir,
+            )
+        for raw_path, raw_digest in raw_checksums.items():
+            rel = _normalize_rel_path(
+                str(raw_path),
+                plugin_dir=plugin_dir,
+                label="spec.checksums path",
+            )
+            spec_checksums[rel] = _normalize_sha256_digest(
+                raw_digest,
+                plugin_dir=plugin_dir,
+                label=f"spec.checksums[{rel!r}]",
+            )
+
+    return entrypoint, spec_checksums
+
+
+def _merge_expected_checksums(
+    spec_checksums: dict[str, str],
+    file_checksums: dict[str, str],
+    *,
+    plugin_dir: Path,
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+
+    def _canonical_key(rel: str) -> str:
+        if rel == PLUGIN_MANIFEST_FILENAME or rel.startswith(
+            f"{PLUGIN_PYTHON_SUBDIR}/"
+        ):
+            return rel
+        # Allow spec.checksums keys relative to python/ when unambiguous.
+        if (plugin_dir / PLUGIN_PYTHON_SUBDIR / rel).exists() and not (
+            plugin_dir / rel
+        ).exists():
+            return f"{PLUGIN_PYTHON_SUBDIR}/{rel}"
+        return rel
+
+    for source_map in (spec_checksums, file_checksums):
+        for rel, digest in source_map.items():
+            canon = _canonical_key(rel)
+            if canon in merged and not hmac.compare_digest(merged[canon], digest):
+                _fail(
+                    "checksum_mismatch",
+                    f"checksum conflict between spec.checksums and {PLUGIN_CHECKSUMS_FILENAME} for {canon!r}",
+                    plugin_dir,
+                )
+            merged[canon] = digest
+
+    if not merged:
+        _fail(
+            "checksum_invalid",
+            "plugin bundle must provide spec.checksums or checksums.sha256 covering python/",
+            plugin_dir,
+        )
+    return merged
+
+
+def _walk_and_verify_python_tree(
+    plugin_dir: Path,
+    expected_checksums: dict[str, str],
+    manifest_raw: bytes,
+) -> set[str]:
+    python_dir = plugin_dir / PLUGIN_PYTHON_SUBDIR
+    try:
+        py_st = os.lstat(python_dir)
+    except OSError as exc:
+        _fail(
+            "manifest_invalid",
+            f"missing python/ directory in plugin bundle: {exc}",
+            plugin_dir,
+        )
+    if stat.S_ISLNK(py_st.st_mode):
+        _fail(
+            "symlink_forbidden", "python/ directory must not be a symlink", plugin_dir
+        )
+    if not stat.S_ISDIR(py_st.st_mode):
+        _fail("manifest_invalid", "python/ must be a directory", plugin_dir)
+
+    verified_files: set[str] = set()
+    total_bytes = 0
+    file_count = 0
+
+    def _walk(cur_dir: Path, rel_prefix: str) -> None:
+        nonlocal total_bytes, file_count
+        entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        for entry in entries:
+            name = entry.name
+            rel_path = f"{rel_prefix}/{name}"
+            try:
+                st = os.lstat(entry.path)
+            except OSError as exc:
+                _fail(
+                    "manifest_invalid", f"unable to stat {rel_path}: {exc}", plugin_dir
+                )
+            if stat.S_ISLNK(st.st_mode):
+                _fail(
+                    "symlink_forbidden",
+                    f"symlink forbidden at {rel_path!r}",
+                    plugin_dir,
+                )
+            if stat.S_ISDIR(st.st_mode):
+                if name == "__pycache__":
+                    _fail(
+                        "forbidden_binary",
+                        f"__pycache__ directory forbidden at {rel_path!r}",
+                        plugin_dir,
+                    )
+                _walk(Path(entry.path), rel_path)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                _fail(
+                    "forbidden_file_type",
+                    f"non-regular file forbidden at {rel_path!r}",
+                    plugin_dir,
+                )
+            if _is_forbidden_filename(name):
+                _fail(
+                    "forbidden_binary",
+                    f"forbidden file extension at {rel_path!r}",
+                    plugin_dir,
+                )
+
+            file_count += 1
+            if file_count > MAX_PLUGIN_FILES:
+                _fail(
+                    "size_limit_exceeded",
+                    f"plugin file count exceeds {MAX_PLUGIN_FILES}",
+                    plugin_dir,
+                )
+            data = _read_regular_file_bounded(
+                Path(entry.path),
+                max_bytes=MAX_PLUGIN_FILE_BYTES,
+                plugin_dir=plugin_dir,
+                label=rel_path,
+            )
+            total_bytes += len(data)
+            if total_bytes > MAX_PLUGIN_TOTAL_BYTES:
+                _fail(
+                    "size_limit_exceeded",
+                    f"plugin total size exceeds {MAX_PLUGIN_TOTAL_BYTES} bytes",
+                    plugin_dir,
+                )
+            if data.startswith(_ELF_MAGIC):
+                _fail(
+                    "forbidden_binary",
+                    f"ELF binary magic forbidden at {rel_path!r}",
+                    plugin_dir,
+                )
+
+            expected = expected_checksums.get(rel_path)
+            if expected is None:
+                _fail(
+                    "unlisted_file",
+                    f"file {rel_path!r} is not listed in plugin checksum manifest",
+                    plugin_dir,
+                )
+            actual = f"sha256:{hashlib.sha256(data).hexdigest()}"
+            if not hmac.compare_digest(actual, expected):
+                _fail(
+                    "checksum_mismatch",
+                    f"SHA-256 mismatch for {rel_path!r}: got {actual}, expected {expected}",
+                    plugin_dir,
+                )
+            verified_files.add(rel_path)
+
+    _walk(python_dir, PLUGIN_PYTHON_SUBDIR)
+
+    if not verified_files:
+        _fail(
+            "manifest_invalid",
+            "plugin python/ directory contains no verified files",
+            plugin_dir,
+        )
+
+    # Verify every listed checksum entry exists and matches disk.
+    manifest_digest = f"sha256:{hashlib.sha256(manifest_raw).hexdigest()}"
+    for rel_path, expected_digest in expected_checksums.items():
+        if rel_path in verified_files:
+            continue
+        if rel_path == PLUGIN_MANIFEST_FILENAME:
+            if not hmac.compare_digest(manifest_digest, expected_digest):
+                _fail(
+                    "checksum_mismatch",
+                    f"SHA-256 mismatch for {PLUGIN_MANIFEST_FILENAME}",
+                    plugin_dir,
+                )
+            continue
+        target = plugin_dir / rel_path
+        # Check every intermediate path segment for symlinks before reading.
+        walk_part = plugin_dir
+        for seg in rel_path.split("/")[:-1]:
+            walk_part = walk_part / seg
+            try:
+                seg_st = os.lstat(walk_part)
+            except OSError:
+                _fail(
+                    "checksum_mismatch",
+                    f"checksum manifest lists missing path {rel_path!r}",
+                    plugin_dir,
+                )
+            if stat.S_ISLNK(seg_st.st_mode):
+                _fail(
+                    "symlink_forbidden",
+                    f"symlink forbidden in path {rel_path!r}",
+                    plugin_dir,
+                )
+            if not stat.S_ISDIR(seg_st.st_mode):
+                _fail(
+                    "forbidden_file_type",
+                    f"non-directory parent in path {rel_path!r}",
+                    plugin_dir,
+                )
+        if not target.exists() and not os.path.islink(target):
+            _fail(
+                "checksum_mismatch",
+                f"checksum manifest lists missing file {rel_path!r}",
+                plugin_dir,
+            )
+        if _is_forbidden_filename(target.name):
+            _fail(
+                "forbidden_binary",
+                f"forbidden file extension at {rel_path!r}",
+                plugin_dir,
+            )
+        data = _read_regular_file_bounded(
+            target,
+            max_bytes=MAX_PLUGIN_FILE_BYTES,
+            plugin_dir=plugin_dir,
+            label=rel_path,
+        )
+        if data.startswith(_ELF_MAGIC):
+            _fail(
+                "forbidden_binary",
+                f"ELF binary magic forbidden at {rel_path!r}",
+                plugin_dir,
+            )
+        actual = f"sha256:{hashlib.sha256(data).hexdigest()}"
+        if not hmac.compare_digest(actual, expected_digest):
+            _fail(
+                "checksum_mismatch",
+                f"SHA-256 mismatch for {rel_path!r}: got {actual}, expected {expected_digest}",
+                plugin_dir,
+            )
+
+    return verified_files
+
+
+_PLUGIN_IMPORT_LOCK = threading.Lock()
+_LOADED_PLUGIN_DIGESTS: dict[str, tuple[str, str]] = {}
+
+
+def _compute_bundle_digest(
+    expected_checksums: Mapping[str, str], verified_files: set[str]
+) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(verified_files):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(expected_checksums.get(rel, "")).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _import_verified_entrypoint(
+    plugin_dir: Path,
+    entrypoint: str,
+    verified_files: set[str],
+    bundle_digest: str,
+) -> Any:
+    parts = entrypoint.split(".")
+    rel_module = f"{PLUGIN_PYTHON_SUBDIR}/{'/'.join(parts)}.py"
+    rel_pkg_init = f"{PLUGIN_PYTHON_SUBDIR}/{'/'.join(parts)}/__init__.py"
+    if rel_module not in verified_files and rel_pkg_init not in verified_files:
+        _fail(
+            "entrypoint_invalid",
+            f"entrypoint {entrypoint!r} does not resolve to a verified file under python/",
+            plugin_dir,
+        )
+
+    python_dir = (plugin_dir / PLUGIN_PYTHON_SUBDIR).resolve()
+    python_dir_str = str(python_dir)
+    top_pkg = parts[0]
+
+    with _PLUGIN_IMPORT_LOCK:
+        # Evict cached plugin modules if the top-level package came from a different dir
+        # or if the verified content digest at the same path changed.
+        content_changed = _LOADED_PLUGIN_DIGESTS.get(top_pkg) != (
+            python_dir_str,
+            bundle_digest,
+        )
+        for mod_name in list(sys.modules):
+            if mod_name == top_pkg or mod_name.startswith(f"{top_pkg}."):
+                if content_changed:
+                    sys.modules.pop(mod_name, None)
+                    continue
+                mod_obj = sys.modules.get(mod_name)
+                mod_file = getattr(mod_obj, "__file__", None)
+                inside_dir = False
+                if mod_file:
+                    try:
+                        Path(mod_file).resolve().relative_to(python_dir)
+                        inside_dir = True
+                    except ValueError:
+                        inside_dir = False
+                if not inside_dir:
+                    sys.modules.pop(mod_name, None)
+
+        prev_dont_write = sys.dont_write_bytecode
+        inserted_path = False
+        try:
+            sys.dont_write_bytecode = True
+            if python_dir_str not in sys.path:
+                sys.path.insert(0, python_dir_str)
+                inserted_path = True
+            importlib.invalidate_caches()
+            module = importlib.import_module(entrypoint)
+        except Exception as exc:
+            _fail(
+                "import_failed",
+                f"failed importing entrypoint {entrypoint!r}: {exc}",
+                plugin_dir,
+            )
+        finally:
+            sys.dont_write_bytecode = prev_dont_write
+            if inserted_path:
+                with contextlib.suppress(ValueError):
+                    sys.path.remove(python_dir_str)
+
+        mod_file = getattr(module, "__file__", None)
+        if not mod_file:
+            _fail(
+                "entrypoint_invalid",
+                f"imported entrypoint {entrypoint!r} has no __file__ inside verified python/",
+                plugin_dir,
+            )
+        resolved_file = Path(mod_file).resolve()
+        try:
+            resolved_file.relative_to(python_dir)
+        except ValueError:
+            _fail(
+                "entrypoint_invalid",
+                f"imported entrypoint {entrypoint!r} resolved outside verified python/: {resolved_file}",
+                plugin_dir,
+            )
+        _LOADED_PLUGIN_DIGESTS[top_pkg] = (python_dir_str, bundle_digest)
+        return module
+
+
+def load_engine_plugin(
+    plugin_dir: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> LoadedEnginePlugin | None:
+    """Validate forge-engine-plugin.yaml + SHA-256 checksums fail-closed and return the plugin.
+
+    Returns None cleanly when GPUSTACK_FORGE_ENGINE_PLUGIN_DIR is unset/empty, the directory
+    does not exist, or no forge-engine-plugin.yaml is staged inside the directory.
+    Raises EnginePluginLoadError on any schema, protocol, checksum, or filesystem violation.
+    """
+    if plugin_dir is None:
+        source_env = env if env is not None else os.environ
+        raw_dir = source_env.get(ENV_FORGE_ENGINE_PLUGIN_DIR, "").strip()
+        if not raw_dir:
+            return None
+        root = Path(raw_dir)
+    else:
+        raw_dir = str(plugin_dir).strip()
+        if not raw_dir:
+            return None
+        root = Path(raw_dir)
+
+    if not root.exists() and not os.path.islink(root):
+        return None
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        _fail("manifest_invalid", f"unable to stat plugin dir: {exc}", root)
+    if stat.S_ISLNK(root_st.st_mode):
+        _fail("symlink_forbidden", "plugin root directory must not be a symlink", root)
+    if not stat.S_ISDIR(root_st.st_mode):
+        _fail("manifest_invalid", "plugin root path is not a directory", root)
+
+    manifest_path = root / PLUGIN_MANIFEST_FILENAME
+    if not manifest_path.exists() and not os.path.islink(manifest_path):
+        return None
+
+    manifest_raw = _read_regular_file_bounded(
+        manifest_path,
+        max_bytes=MAX_MANIFEST_BYTES,
+        plugin_dir=root,
+        label=PLUGIN_MANIFEST_FILENAME,
+    )
+    try:
+        manifest_text = manifest_raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        _fail(
+            "manifest_invalid",
+            f"forge-engine-plugin.yaml is not valid UTF-8: {exc}",
+            root,
+        )
+
+    manifest = _parse_manifest_text(manifest_text, plugin_dir=root)
+    entrypoint, spec_checksums = _validate_manifest_schema(manifest, plugin_dir=root)
+
+    file_checksums: dict[str, str] = {}
+    checksums_path = root / PLUGIN_CHECKSUMS_FILENAME
+    if checksums_path.exists() or os.path.islink(checksums_path):
+        file_checksums = _parse_checksums_file(checksums_path, plugin_dir=root)
+
+    expected_checksums = _merge_expected_checksums(
+        spec_checksums, file_checksums, plugin_dir=root
+    )
+    verified_files = _walk_and_verify_python_tree(
+        root, expected_checksums, manifest_raw
+    )
+    bundle_digest = _compute_bundle_digest(expected_checksums, verified_files)
+    module = _import_verified_entrypoint(
+        root, entrypoint, verified_files, bundle_digest
+    )
+
+    callables: dict[str, Callable[..., Any]] = {}
+    missing_callables: list[str] = []
+    for method_name in REQUIRED_ENGINE_PLUGIN_METHODS:
+        fn = getattr(module, method_name, None)
+        if not callable(fn):
+            missing_callables.append(method_name)
+        else:
+            callables[method_name] = fn
+    if missing_callables:
+        _fail(
+            "missing_methods",
+            f"entrypoint {entrypoint!r} is missing callable methods: {', '.join(missing_callables)}",
+            root,
+        )
+
+    return LoadedEnginePlugin(
+        plugin_dir=root.resolve(),
+        protocol_version=FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+        entrypoint=entrypoint,
+        manifest=manifest,
+        discover_and_probe=callables["discover_and_probe"],
+        build_stock_callable=callables["build_stock_callable"],
+        generate_inputs=callables["generate_inputs"],
+        install_dispatch=callables["install_dispatch"],
+    )

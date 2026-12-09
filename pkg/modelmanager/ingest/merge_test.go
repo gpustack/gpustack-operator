@@ -309,3 +309,116 @@ func TestCopyAndPublish_CumulativeBaseKernelTreeMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, resp2.ManifestDigest, decoded.BaseArtifactDigest)
 }
+
+func TestMergeBaseKernelTreePreservesIRHash16AndCaptureUnits(t *testing.T) {
+	t.Parallel()
+
+	storeDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(storeDir, func(p string, d os.DirEntry, err error) error {
+			if err == nil {
+				if d.IsDir() {
+					_ = os.Chmod(p, 0o755)
+				} else {
+					_ = os.Chmod(p, 0o644)
+				}
+			}
+			return nil
+		})
+	})
+	st, err := store.Open(storeDir)
+	require.NoError(t, err)
+	srv := &Server{
+		NodeID: "node-1",
+		Store:  st,
+		Now:    func() time.Time { return testTime },
+	}
+
+	fxKey := "vllm/0.8/nvidia/sm_90a/fx_subgraph/0123456789abcdef"
+	customKey := "vllm/0.8/nvidia/sm_90a/custom_op/fedcba9876543210"
+	const irHash = "1234567890abcdef"
+
+	writeTree := func(dir, key, libName, ir string) string {
+		libContent := []byte("def run(x): return x\n")
+		solContent := []byte(`{"name":"sol"}`)
+		traceContent := []byte(`{"status":"PASSED"}`)
+		for rel, data := range map[string][]byte{
+			"kernels/" + libName: libContent,
+			"solutions/s.json":   solContent,
+			"traces/t.json":      traceContent,
+		} {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			require.NoError(t, os.WriteFile(full, data, 0o644))
+		}
+		entry := map[string]any{
+			"localKernelKey": key,
+			"libraryPath":    "kernels/" + libName,
+			"librarySha256":  sha256Of(libContent),
+			"solutionPath":   "solutions/s.json",
+			"solutionSha256": sha256Of(solContent),
+			"tracePath":      "traces/t.json",
+			"traceSha256":    sha256Of(traceContent),
+		}
+		if ir != "" {
+			entry["irHash16"] = ir
+		}
+		doc := map[string]any{
+			"schemaVersion": DispatchManifestSchemaVersion,
+			"compatibility": map[string]any{
+				"engine":        "vllm",
+				"engineVersion": "0.8.5",
+				"manufacturer":  "nvidia",
+				"architecture":  "sm_90a",
+			},
+			"checksums": map[string]string{
+				"kernels/" + libName: sha256Of(libContent),
+				"solutions/s.json":   sha256Of(solContent),
+				"traces/t.json":      sha256Of(traceContent),
+			},
+			"entries": []any{entry},
+		}
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, dispatchManifestFileName), raw, 0o644))
+		return sha256Of(raw)
+	}
+
+	gen1Dir := t.TempDir()
+	gen1Dispatch := writeTree(gen1Dir, fxKey, "fx.py", irHash)
+	var copied1 atomic.Int64
+	resp1, err := srv.copyAndPublish(context.Background(), gen1Dir, publishPlan{
+		kind:            store.MarkerKindKernel,
+		maxTotalBytes:   MaxTotalBytes,
+		dispatchDigest:  gen1Dispatch,
+		verifiedEntries: 1,
+	}, &copied1)
+	require.NoError(t, err)
+
+	gen2Dir := t.TempDir()
+	gen2Dispatch := writeTree(gen2Dir, customKey, "custom.py", "")
+	var copied2 atomic.Int64
+	resp2, err := srv.copyAndPublish(context.Background(), gen2Dir, publishPlan{
+		kind:               store.MarkerKindKernel,
+		maxTotalBytes:      MaxTotalBytes,
+		dispatchDigest:     gen2Dispatch,
+		verifiedEntries:    1,
+		baseArtifactDigest: resp1.ManifestDigest,
+	}, &copied2)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{fxKey, customKey}, resp2.KernelKeys)
+
+	mergedPath := filepath.Join(st.PublishedTree(store.HexOf(resp2.ManifestDigest)), dispatchManifestFileName)
+	mergedRaw, err := os.ReadFile(mergedPath)
+	require.NoError(t, err)
+	var merged dispatchManifest
+	require.NoError(t, json.Unmarshal(mergedRaw, &merged))
+	require.Len(t, merged.Entries, 2)
+	foundIR := ""
+	for _, e := range merged.Entries {
+		if e.LocalKernelKey == fxKey {
+			foundIR = e.IRHash16
+		}
+	}
+	require.Equal(t, irHash, foundIR)
+}

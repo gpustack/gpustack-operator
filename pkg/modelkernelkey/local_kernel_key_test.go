@@ -856,3 +856,65 @@ func TestFusedAddRMSNormAndLinearAttentionVariantKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureUnitKernelKeys(t *testing.T) {
+	caps := OpCapabilities{
+		Manufacturer:      "nvidia",
+		Arch:              "sm_90a",
+		AllowCaptureUnits: true,
+	}
+	target := CompatibilityTarget{
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+	}
+
+	for _, opFamily := range []string{OpFamilyCustomOp, OpFamilyFXSubgraph} {
+		t.Run(opFamily, func(t *testing.T) {
+			spec := BuildSpec{
+				Engine:        "vLLM",
+				EngineVersion: "0.8.5",
+				Manufacturer:  "nvidia",
+				Arch:          "sm_90a",
+				OpFamily:      opFamily,
+				ConstAxes:     map[string]int64{"hidden_size": 4096},
+				InputDtypes:   []string{"bfloat16"},
+				OutputDtypes:  []string{"bfloat16"},
+			}
+
+			// Default Build fails closed without AllowCaptureUnits.
+			if _, err := Build(spec); err == nil {
+				t.Fatalf("Build(%q) without AllowCaptureUnits expected error, got nil", opFamily)
+			}
+
+			built, err := BuildWithCapabilities(spec, caps)
+			if err != nil {
+				t.Fatalf("BuildWithCapabilities(%q) unexpected error: %v", opFamily, err)
+			}
+			raw, err := FormatWithCapabilities(built, caps)
+			if err != nil {
+				t.Fatalf("FormatWithCapabilities(%q) unexpected error: %v", opFamily, err)
+			}
+
+			// Default Parse fails closed without AllowCaptureUnits.
+			if _, err := Parse(raw); err == nil {
+				t.Fatalf("Parse(%q) without AllowCaptureUnits expected error, got nil", raw)
+			}
+
+			parsed, err := ParseWithCapabilities(raw, caps)
+			if err != nil {
+				t.Fatalf("ParseWithCapabilities(%q) unexpected error: %v", raw, err)
+			}
+			if parsed.OpFamily != opFamily {
+				t.Fatalf("parsed.OpFamily = %q, want %q", parsed.OpFamily, opFamily)
+			}
+			if err := parsed.MatchesTargetWithCapabilities(target, CapabilitiesFromTargetArch(target)); err != nil {
+				t.Fatalf("MatchesTargetWithCapabilities(%q) unexpected error: %v", raw, err)
+			}
+			if err := ValidateKeyWithCapabilities(raw, CapabilitiesFromRawKeyArch(raw)); err != nil {
+				t.Fatalf("ValidateKeyWithCapabilities(%q) unexpected error: %v", raw, err)
+			}
+		})
+	}
+}

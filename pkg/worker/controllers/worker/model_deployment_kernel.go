@@ -26,6 +26,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeapistatus"
 	"gpustack.ai/gpustack/pkg/kubemeta"
+	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
@@ -152,6 +153,82 @@ func applyModelDeploymentKernelArtifactToContainer(
 		enableDeviceAotVal = "1"
 	}
 	c.Env = setModelDeploymentEnv(c.Env, modelDeploymentKernelEnableDeviceAotEnv, enableDeviceAotVal)
+}
+
+// resolveModelDeploymentEnginePluginRender resolves the optional ForgeEnginePlugin/v1 runner image
+// and pull policy from a bound ModelDeployment's forger-binding annotation. Returns empty strings
+// when the deployment is unbound, takeOver, sentinel-disabled, or when ForgerEnableEnginePlugin is
+// switched off, guaranteeing zero rollout churn on unaffected Pods.
+func resolveModelDeploymentEnginePluginRender(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	takeOver bool,
+	sentinelActive bool,
+) (string, core.PullPolicy) {
+	if md == nil || takeOver || !sentinelActive || !settings.ForgerEnableEnginePlugin.ShouldValueBool(ctx) {
+		return "", ""
+	}
+	binding, ok, err := readForgerBinding(md)
+	if err != nil {
+		ctrllog.FromContext(ctx).V(1).Info(
+			"skipping engine plugin render: forger binding annotation is unreadable",
+			"namespace", md.Namespace,
+			"name", md.Name,
+			"err", err,
+		)
+		return "", ""
+	}
+	if !ok {
+		return "", ""
+	}
+	img := strings.TrimSpace(binding.EnginePluginImage)
+	if img == "" {
+		return "", ""
+	}
+	return img, binding.EnginePluginImagePullPolicy
+}
+
+// applyModelDeploymentEnginePluginToPod wires the bounded 32 MiB emptyDir volume, zero-GPU
+// PSA-baseline stage-engine-plugin initContainer, read-only volume mount, and
+// GPUSTACK_FORGE_ENGINE_PLUGIN_DIR environment variable onto a bound serving Pod.
+func applyModelDeploymentEnginePluginToPod(
+	pod *core.Pod,
+	image string,
+	pullPolicy core.PullPolicy,
+) {
+	img := strings.TrimSpace(image)
+	if pod == nil || img == "" {
+		return
+	}
+	if !slices.ContainsFunc(pod.Spec.Volumes, func(v core.Volume) bool {
+		return v.Name == modelforger.EnginePluginVolumeName
+	}) {
+		pod.Spec.Volumes = append(pod.Spec.Volumes, modelforger.EnginePluginVolume())
+	}
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name != modelDeploymentMainContainerName {
+			continue
+		}
+		if !slices.ContainsFunc(pod.Spec.Containers[i].VolumeMounts, func(m core.VolumeMount) bool {
+			return m.Name == modelforger.EnginePluginVolumeName
+		}) {
+			pod.Spec.Containers[i].VolumeMounts = append(
+				pod.Spec.Containers[i].VolumeMounts,
+				modelforger.EnginePluginVolumeMountReadOnly(),
+			)
+		}
+		pod.Spec.Containers[i].Env = setModelDeploymentEnv(
+			pod.Spec.Containers[i].Env,
+			modelforger.EnvForgeEnginePluginDir,
+			modelforger.EnginePluginMountPath,
+		)
+	}
+	if !slices.ContainsFunc(pod.Spec.InitContainers, func(c core.Container) bool {
+		return c.Name == modelforger.StageEnginePluginContainerName
+	}) {
+		stageContainer := modelforger.BuildStageEnginePluginInitContainer(img, pullPolicy)
+		pod.Spec.InitContainers = append([]core.Container{stageContainer}, pod.Spec.InitContainers...)
+	}
 }
 
 // ModelDeploymentKernelRuntimeRankState captures per-rank kernel loader fields from sentinel

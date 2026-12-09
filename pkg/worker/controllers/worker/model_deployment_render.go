@@ -405,6 +405,12 @@ type ModelDeploymentRenderInput struct {
 	// serving container, resolved by the reconciler. Nil renders the role identically to before
 	// kernelArtifactRef existed.
 	KernelArtifact *ModelDeploymentKernelRender
+
+	// EnginePluginImage carries the resolved runner image for stage-engine-plugin when bound and
+	// enabled. Empty on unbound, takeOver, non-sentinel, or kill-switched renders so hashes and
+	// Pod specs stay byte-identical.
+	EnginePluginImage           string
+	EnginePluginImagePullPolicy core.PullPolicy
 }
 
 // modelDeploymentSelectorLabels is what fronts a role's replicas: the identity of the deployment and
@@ -498,6 +504,14 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 	takeOver := len(role.Command) > 0
 	sentinelConfigured := modelDeploymentRoleUsesEngineSentinel(md, role, in.AcceleratorType)
 	sentinelActive := sentinelConfigured && modelDeploymentEngineSentinelEnabled(in)
+	if takeOver || !sentinelActive || !settings.ForgerEnableEnginePlugin.ShouldValueBool(ctx) {
+		in.EnginePluginImage = ""
+		in.EnginePluginImagePullPolicy = ""
+	} else if strings.TrimSpace(in.EnginePluginImage) == "" {
+		in.EnginePluginImage, in.EnginePluginImagePullPolicy = resolveModelDeploymentEnginePluginRender(
+			ctx, md, takeOver, sentinelActive,
+		)
+	}
 	artifact := normalizeModelDeploymentArtifactForRole(in, takeOver)
 
 	command := role.Command
@@ -886,6 +900,9 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 			// listens gets a 503 the proxy survives, recovering the moment the engine is up.
 			pod.Spec.Containers = append([]core.Container{sidecar}, pod.Spec.Containers...)
 		}
+	}
+	if in.EnginePluginImage != "" {
+		applyModelDeploymentEnginePluginToPod(pod, in.EnginePluginImage, in.EnginePluginImagePullPolicy)
 	}
 	if in.RuntimeClassName != "" {
 		pod.Spec.RuntimeClassName = ptr.To(in.RuntimeClassName)
@@ -2333,29 +2350,40 @@ func modelDeploymentBindingHash(
 		}
 	}
 
+	var enginePluginImage string
+	var enginePluginPullPolicy core.PullPolicy
+	if !takeOver && strings.TrimSpace(in.EnginePluginImage) != "" {
+		enginePluginImage = strings.TrimSpace(in.EnginePluginImage)
+		enginePluginPullPolicy = in.EnginePluginImagePullPolicy
+	}
+
 	hashSubject := func(conn *modelDeploymentConnectorBinding) string {
 		subject := struct {
-			AcceleratorType      modelDeploymentAcceleratorTypeHashInput `json:"acceleratorType"`
-			RuntimeClassName     string                                  `json:"runtimeClassName,omitempty"`
-			InterfaceResource    core.ResourceName                       `json:"interfaceResource,omitempty"`
-			Artifact             *ModelDeploymentArtifactRender          `json:"artifact,omitempty"`
-			KernelArtifactRef    *core.LocalObjectReference              `json:"kernelArtifactRef,omitempty"`
-			KernelManifestDigest string                                  `json:"kernelManifestDigest,omitempty"`
-			KernelArtifact       *ModelDeploymentKernelRender            `json:"kernelArtifact,omitempty"`
-			Connector            *modelDeploymentConnectorBinding        `json:"connector,omitempty"`
-			RawConnector         *ModelDeploymentConnectorRender         `json:"rawConnector,omitempty"`
-			ECConnector          string                                  `json:"ecConnector,omitempty"`
+			AcceleratorType             modelDeploymentAcceleratorTypeHashInput `json:"acceleratorType"`
+			RuntimeClassName            string                                  `json:"runtimeClassName,omitempty"`
+			InterfaceResource           core.ResourceName                       `json:"interfaceResource,omitempty"`
+			Artifact                    *ModelDeploymentArtifactRender          `json:"artifact,omitempty"`
+			KernelArtifactRef           *core.LocalObjectReference              `json:"kernelArtifactRef,omitempty"`
+			KernelManifestDigest        string                                  `json:"kernelManifestDigest,omitempty"`
+			KernelArtifact              *ModelDeploymentKernelRender            `json:"kernelArtifact,omitempty"`
+			EnginePluginImage           string                                  `json:"enginePluginImage,omitempty"`
+			EnginePluginImagePullPolicy core.PullPolicy                         `json:"enginePluginImagePullPolicy,omitempty"`
+			Connector                   *modelDeploymentConnectorBinding        `json:"connector,omitempty"`
+			RawConnector                *ModelDeploymentConnectorRender         `json:"rawConnector,omitempty"`
+			ECConnector                 string                                  `json:"ecConnector,omitempty"`
 		}{
-			AcceleratorType:      accType,
-			RuntimeClassName:     in.RuntimeClassName,
-			InterfaceResource:    in.InterfaceResource,
-			Artifact:             artifact,
-			KernelArtifactRef:    kernelArtifactRef,
-			KernelManifestDigest: kernelManifestDigest,
-			KernelArtifact:       kernelArtifact,
-			Connector:            conn,
-			RawConnector:         rawConnector,
-			ECConnector:          ecConnector,
+			AcceleratorType:             accType,
+			RuntimeClassName:            in.RuntimeClassName,
+			InterfaceResource:           in.InterfaceResource,
+			Artifact:                    artifact,
+			KernelArtifactRef:           kernelArtifactRef,
+			KernelManifestDigest:        kernelManifestDigest,
+			KernelArtifact:              kernelArtifact,
+			EnginePluginImage:           enginePluginImage,
+			EnginePluginImagePullPolicy: enginePluginPullPolicy,
+			Connector:                   conn,
+			RawConnector:                rawConnector,
+			ECConnector:                 ecConnector,
 		}
 
 		encoded, err := json.Marshal(subject)

@@ -2533,3 +2533,61 @@ func TestIngestDispatchV2AndFileSecurity(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateDispatchManifestCaptureUnitsAndIRHash16(t *testing.T) {
+	customKey := "vllm/0.8/nvidia/sm_90a/custom_op/0123456789abcdef"
+	fxKey := "vllm/0.8/nvidia/sm_90a/fx_subgraph/fedcba9876543210"
+
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name: "accepts custom_op and fx_subgraph entries with valid irHash16",
+			body: `{
+				"schemaVersion": "gpustack-forge-dispatch/v1",
+				"compatibility": {"engine": "vllm", "engineVersion": "0.8.5", "manufacturer": "nvidia", "architecture": "sm_90a"},
+				"entries": [
+					{"localKernelKey": "` + customKey + `", "libraryPath": "kernels/custom.py"},
+					{"localKernelKey": "` + fxKey + `", "libraryPath": "kernels/fx.py", "irHash16": "abcdef0123456789"}
+				]
+			}`,
+		},
+		{
+			name: "rejects malformed irHash16 uppercase",
+			body: `{
+				"schemaVersion": "gpustack-forge-dispatch/v1",
+				"compatibility": {"engine": "vllm", "engineVersion": "0.8.5", "manufacturer": "nvidia", "architecture": "sm_90a"},
+				"entries": [
+					{"localKernelKey": "` + fxKey + `", "libraryPath": "kernels/fx.py", "irHash16": "ABCDEF0123456789"}
+				]
+			}`,
+			wantErr: "irHash16",
+		},
+		{
+			name: "rejects short irHash16",
+			body: `{
+				"schemaVersion": "gpustack-forge-dispatch/v1",
+				"compatibility": {"engine": "vllm", "engineVersion": "0.8.5", "manufacturer": "nvidia", "architecture": "sm_90a"},
+				"entries": [
+					{"localKernelKey": "` + fxKey + `", "libraryPath": "kernels/fx.py", "irHash16": "abc123"}
+				]
+			}`,
+			wantErr: "irHash16",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verified, err := validateDispatchManifest([]byte(tc.body), 0)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, []string{customKey, fxKey}, verified.keys)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}

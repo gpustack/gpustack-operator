@@ -176,17 +176,19 @@ type ProbeHotspot struct {
 
 // ProbeDiagnostics captures bounded probe capture metadata and safety counters.
 type ProbeDiagnostics struct {
-	StepsCaptured         int            `json:"steps_captured,omitempty"`
-	FilteredExcludedCount int            `json:"filtered_excluded_count,omitempty"`
-	UnclassifiedCount     int            `json:"unclassified_count,omitempty"`
-	WarmupShapesExcluded  int            `json:"warmup_shapes_excluded,omitempty"`
-	RawBytesStaged        int64          `json:"raw_bytes_staged,omitempty"`
-	WallClockSeconds      float64        `json:"wall_clock_seconds,omitempty"`
-	MaxShmBytes           int64          `json:"max_shm_bytes,omitempty"`
-	WallClockCapSeconds   float64        `json:"wall_clock_cap_seconds,omitempty"`
-	CUDAGraphHotspots     []ProbeHotspot `json:"cuda_graph_hotspots,omitempty"`
-	HasSyntheticShapes    bool           `json:"has_synthetic_shapes,omitempty"`
-	Truncated             bool           `json:"truncated,omitempty"`
+	StepsCaptured               int            `json:"steps_captured,omitempty"`
+	FilteredExcludedCount       int            `json:"filtered_excluded_count,omitempty"`
+	UnclassifiedCount           int            `json:"unclassified_count,omitempty"`
+	WarmupShapesExcluded        int            `json:"warmup_shapes_excluded,omitempty"`
+	RawBytesStaged              int64          `json:"raw_bytes_staged,omitempty"`
+	WallClockSeconds            float64        `json:"wall_clock_seconds,omitempty"`
+	MaxShmBytes                 int64          `json:"max_shm_bytes,omitempty"`
+	WallClockCapSeconds         float64        `json:"wall_clock_cap_seconds,omitempty"`
+	CUDAGraphHotspots           []ProbeHotspot `json:"cuda_graph_hotspots,omitempty"`
+	HasSyntheticShapes          bool           `json:"has_synthetic_shapes,omitempty"`
+	Truncated                   bool           `json:"truncated,omitempty"`
+	EnginePluginActive          bool           `json:"engine_plugin_active,omitempty"`
+	EnginePluginProtocolVersion string         `json:"engine_plugin_protocol_version,omitempty"`
 }
 
 // ProbeCapabilities describes serving dispatch hook availability per operator family.
@@ -244,6 +246,7 @@ type ProbePayload struct {
 	Definitions        []ProbeDefinition   `json:"definitions"`
 	Workloads          []ProbeWorkload     `json:"workloads"`
 	Bottlenecks        []ProbeBottleneck   `json:"bottlenecks"`
+	CaptureUnits       []json.RawMessage   `json:"capture_units,omitempty"`
 	Capabilities       *ProbeCapabilities  `json:"capabilities,omitempty"`
 	WindowMetrics      *ProbeWindowMetrics `json:"window_metrics,omitempty"`
 	RuntimeEnvironment *RuntimeEnvironment `json:"runtime_environment,omitempty"`

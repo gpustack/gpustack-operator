@@ -363,7 +363,10 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		term = max(modelDeploymentForgerInitialTerm, mdf.Status.Binding.Term+1)
 	}
 
-	if !hasBinding || binding.ForgerUID != string(mdf.UID) || binding.Term != term {
+	wantPluginImg, wantPluginPullPolicy := desiredForgerEnginePluginBinding(mdf)
+	if !hasBinding || binding.ForgerUID != string(mdf.UID) || binding.Term != term ||
+		binding.EnginePluginImage != wantPluginImg ||
+		binding.EnginePluginImagePullPolicy != wantPluginPullPolicy {
 		freshMD := new(workercore.ModelDeployment)
 		if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(md), freshMD); err != nil {
 			return ctrl.Result{}, err
@@ -372,9 +375,11 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 			freshMD.Annotations = make(map[string]string)
 		}
 		value, marshalErr := json.Marshal(workercore.ModelDeploymentForgerBinding{
-			ForgerName: mdf.Name,
-			ForgerUID:  string(mdf.UID),
-			Term:       term,
+			ForgerName:                  mdf.Name,
+			ForgerUID:                   string(mdf.UID),
+			Term:                        term,
+			EnginePluginImage:           wantPluginImg,
+			EnginePluginImagePullPolicy: wantPluginPullPolicy,
 		})
 		if marshalErr != nil {
 			return ctrl.Result{}, marshalErr

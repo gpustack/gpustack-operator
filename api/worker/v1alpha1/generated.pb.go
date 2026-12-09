@@ -6775,6 +6775,16 @@ func (m *ModelDeploymentForgerBinding) MarshalToSizedBuffer(dAtA []byte) (int, e
 	_ = i
 	var l int
 	_ = l
+	i -= len(m.EnginePluginImagePullPolicy)
+	copy(dAtA[i:], m.EnginePluginImagePullPolicy)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.EnginePluginImagePullPolicy)))
+	i--
+	dAtA[i] = 0x2a
+	i -= len(m.EnginePluginImage)
+	copy(dAtA[i:], m.EnginePluginImage)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.EnginePluginImage)))
+	i--
+	dAtA[i] = 0x22
 	i = encodeVarintGenerated(dAtA, i, uint64(m.Term))
 	i--
 	dAtA[i] = 0x18
@@ -18806,6 +18816,10 @@ func (m *ModelDeploymentForgerBinding) Size() (n int) {
 	l = len(m.ForgerUID)
 	n += 1 + l + sovGenerated(uint64(l))
 	n += 1 + sovGenerated(uint64(m.Term))
+	l = len(m.EnginePluginImage)
+	n += 1 + l + sovGenerated(uint64(l))
+	l = len(m.EnginePluginImagePullPolicy)
+	n += 1 + l + sovGenerated(uint64(l))
 	return n
 }
 
@@ -24091,6 +24105,8 @@ func (this *ModelDeploymentForgerBinding) String() string {
 		`ForgerName:` + fmt.Sprintf("%v", this.ForgerName) + `,`,
 		`ForgerUID:` + fmt.Sprintf("%v", this.ForgerUID) + `,`,
 		`Term:` + fmt.Sprintf("%v", this.Term) + `,`,
+		`EnginePluginImage:` + fmt.Sprintf("%v", this.EnginePluginImage) + `,`,
+		`EnginePluginImagePullPolicy:` + fmt.Sprintf("%v", this.EnginePluginImagePullPolicy) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -46404,6 +46420,70 @@ func (m *ModelDeploymentForgerBinding) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field EnginePluginImage", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.EnginePluginImage = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field EnginePluginImagePullPolicy", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.EnginePluginImagePullPolicy = k8s_io_api_core_v1.PullPolicy(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])

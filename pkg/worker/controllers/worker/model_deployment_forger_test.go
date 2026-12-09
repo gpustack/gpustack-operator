@@ -70,9 +70,11 @@ import (
 	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/system"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+	"gpustack.ai/gpustack/pkg/worker/settings"
 )
 
 func buildTestKernelKey(t *testing.T, opFamily string, hiddenSize int64) string {
@@ -11217,4 +11219,218 @@ func TestPromotingDispatchBaselineAdvancesOnlyOnConvergence(t *testing.T) {
 	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rsPass3.Phase)
 	assert.Empty(t, rsPass3.KernelDispatchByFormat)
 	assert.Equal(t, beforeCounter+85, testutil.ToFloat64(ForgerKernelArtifactFormatDispatchHitsTotal.WithLabelValues(modelforger.ArtifactFormatDeviceAOT)))
+}
+
+func TestModelDeploymentForger_EnginePluginBindingAndCaptureUnitsPassthrough(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	node0 := newForgerTestNode("node-0")
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Engine.Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Engine.Version = "0.8.5"
+		d.Spec.Roles[0].Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Roles[0].EngineVersion = "0.8.5"
+		d.Spec.Roles[0].Replicas = 1
+	})
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+		f.Spec.Sandbox.RunnerMode = workercore.ModelDeploymentForgerRunnerModeExternal
+		f.Spec.Sandbox.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+			Image:           "registry.local/runner:v1.0.0",
+			ImagePullPolicy: core.PullAlways,
+		}
+	})
+
+	captureCaps := modelkernelkey.OpCapabilities{
+		Manufacturer:      "nvidia",
+		Arch:              "sm_90a",
+		AllowCaptureUnits: true,
+	}
+	fxKeyObj, err := modelkernelkey.BuildWithCapabilities(modelkernelkey.BuildSpec{
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      modelkernelkey.OpFamilyFXSubgraph,
+		ConstAxes:     map[string]int64{"hidden_size": 4096},
+		InputDtypes:   []string{"bfloat16"},
+		OutputDtypes:  []string{"bfloat16"},
+	}, captureCaps)
+	require.NoError(t, err)
+	fxKey, err := modelkernelkey.FormatWithCapabilities(fxKeyObj, captureCaps)
+	require.NoError(t, err)
+
+	captureUnit := json.RawMessage(`{
+		"schemaVersion": "gpustack-forge-capture/v1",
+		"captureId": "cap_fx_01",
+		"kind": "fx_subgraph",
+		"localKernelKey": "` + fxKey + `",
+		"engine": "vllm",
+		"engineVersion": "0.8.5",
+		"manufacturer": "nvidia",
+		"architecture": "sm_90a",
+		"irHash16": "0123456789abcdef",
+		"nodes": [{"target": "aten.silu"}, {"target": "aten.mul"}]
+	}`)
+
+	payload := &runtimecontrol.ProbePayload{
+		SchemaVersion: "flashinfer-trace/v1",
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Architecture:  "sm_90a",
+		Bottlenecks: []runtimecontrol.ProbeBottleneck{{
+			LocalKernelKey:      fxKey,
+			OpFamily:            modelkernelkey.OpFamilyFXSubgraph,
+			GPUTimeUs:           120.0,
+			GPUTimeSharePercent: 45.0,
+			CallCount:           4,
+		}},
+		CaptureUnits: []json.RawMessage{captureUnit},
+		Diagnostics: runtimecontrol.ProbeDiagnostics{
+			EnginePluginActive:          true,
+			EnginePluginProtocolVersion: modelforger.ForgeEnginePluginProtocolVersion,
+		},
+	}
+
+	leaderPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-decode-0",
+			Namespace: md.Namespace,
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:        modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:    md.Name,
+				modelDeploymentLabelKeyComponent:   "decode",
+				modelDeploymentReplicaOrdinalLabel: "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0", Containers: []core.Container{{Name: modelDeploymentMainContainerName}}},
+	}
+
+	cli := newForgerTestFakeClient(node0, md, mdf, leaderPod)
+	markServingPodReadyEligible(t, cli, leaderPod, "node-0", "10.0.0.10", 8000)
+
+	r := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      ctrlrecord.NewFakeRecorder(32),
+		Now:           func() time.Time { return now },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ProbeClient: &stubProbeClient{
+			readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "b1"},
+			startResp: &runtimecontrol.ProbeResponse{State: runtimecontrol.ProbeStateCompleted, BootID: "b1", Payload: payload},
+		},
+	}
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	// Verify target ModelDeployment forger-binding annotation carries EnginePluginImage and PullPolicy.
+	var boundMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &boundMD))
+	binding, hasBinding, err := readForgerBinding(&boundMD)
+	require.NoError(t, err)
+	require.True(t, hasBinding)
+	assert.Equal(t, "registry.local/runner:v1.0.0", binding.EnginePluginImage)
+	assert.Equal(t, core.PullAlways, binding.EnginePluginImagePullPolicy)
+
+	// Verify ForgeSandbox Pod mounts stage-engine-plugin initContainer and input ConfigMap carries captureUnits.
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.ActiveSandbox)
+
+	var sbPod core.Pod
+	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: md.Namespace, Name: rs.ActiveSandbox.PodName}, &sbPod))
+	assert.True(t, slices.ContainsFunc(sbPod.Spec.InitContainers, func(c core.Container) bool {
+		return c.Name == modelforger.StageEnginePluginContainerName && c.Image == "registry.local/runner:v1.0.0"
+	}))
+
+	var inputCMName string
+	for _, v := range sbPod.Spec.Volumes {
+		if v.Name == modelforger.InputVolumeName && v.ConfigMap != nil {
+			inputCMName = v.ConfigMap.Name
+			break
+		}
+	}
+	require.NotEmpty(t, inputCMName)
+	var inputCM core.ConfigMap
+	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: md.Namespace, Name: inputCMName}, &inputCM))
+	require.Contains(t, inputCM.Data, "cu-cap_fx_01.json")
+	var forgeReq modelforger.ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(inputCM.Data[modelforger.ForgeRequestFileName]), &forgeReq))
+	require.Equal(t, []string{fxKey}, forgeReq.TargetKernelKeys)
+	require.Len(t, forgeReq.CaptureUnits, 1)
+	require.JSONEq(t, string(captureUnit), string(forgeReq.CaptureUnits[0]))
+
+	// Updating runner image on mdf refreshes EnginePluginImage in forger-binding.
+	liveMDF.Spec.Sandbox.Runner.Image = "registry.local/runner:v2.0.0"
+	require.NoError(t, cli.Update(context.Background(), &liveMDF))
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &boundMD))
+	binding2, hasBinding2, err := readForgerBinding(&boundMD)
+	require.NoError(t, err)
+	require.True(t, hasBinding2)
+	assert.Equal(t, "registry.local/runner:v2.0.0", binding2.EnginePluginImage)
+
+	// Disabling ForgerEnableEnginePlugin gates capture-unit selection and omits CaptureUnits from sandboxes.
+	settingtest.MergeDelegatedSettings(t, map[string]string{
+		settings.ForgerEnableEnginePlugin.Name(): "false",
+	})
+	mdDisabled := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Name = "qwen-md-disabled"
+		d.Spec.Engine.Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Engine.Version = "0.8.5"
+		d.Spec.Roles[0].Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Roles[0].EngineVersion = "0.8.5"
+		d.Spec.Roles[0].Replicas = 1
+	})
+	mdfDisabled := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Name = "qwen-forger-disabled"
+		f.Spec.TargetRef.Name = mdDisabled.Name
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+		f.Spec.Sandbox.RunnerMode = workercore.ModelDeploymentForgerRunnerModeExternal
+		f.Spec.Sandbox.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+			Image:           "registry.local/runner:v1.0.0",
+			ImagePullPolicy: core.PullAlways,
+		}
+	})
+	podDisabled := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-disabled-0",
+			Namespace: mdDisabled.Namespace,
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:        modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:    mdDisabled.Name,
+				modelDeploymentLabelKeyComponent:   "decode",
+				modelDeploymentReplicaOrdinalLabel: "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0", Containers: []core.Container{{Name: modelDeploymentMainContainerName}}},
+	}
+	cliDisabled := newForgerTestFakeClient(node0, mdDisabled, mdfDisabled, podDisabled)
+	markServingPodReadyEligible(t, cliDisabled, podDisabled, "node-0", "10.0.0.11", 8000)
+	rDisabled := &ModelDeploymentForgerReconciler{
+		Client:        cliDisabled,
+		APIReader:     cliDisabled,
+		Recorder:      ctrlrecord.NewFakeRecorder(32),
+		Now:           func() time.Time { return now },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ProbeClient: &stubProbeClient{
+			readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "b2"},
+			startResp: &runtimecontrol.ProbeResponse{State: runtimecontrol.ProbeStateCompleted, BootID: "b2", Payload: payload},
+		},
+	}
+	_, err = rDisabled.Reconcile(context.Background(), ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdfDisabled)})
+	require.NoError(t, err)
+	var liveDisabled workercore.ModelDeploymentForger
+	require.NoError(t, cliDisabled.Get(context.Background(), ctrlcli.ObjectKeyFromObject(mdfDisabled), &liveDisabled))
+	rsDisabled := findForgerRoleStatus(&liveDisabled, "decode")
+	require.NotNil(t, rsDisabled)
+	assert.Nil(t, rsDisabled.ActiveSandbox)
+	assert.Empty(t, rsDisabled.ObservedBottlenecks)
 }

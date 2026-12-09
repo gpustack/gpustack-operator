@@ -27,7 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from gpustack_engine_sentinel.plugin_host import (
+    LoadedEnginePlugin,
+    load_engine_plugin,
+)
 from gpustack_engine_sentinel.protocol import (
+    CAPTURE_UNIT_SCHEMA_VERSION,
     DEFAULT_PROBE_MIN_COOLDOWN_SECONDS,
     DEFAULT_PROBE_SHM_DIR,
     DEFAULT_SHM_SIZE_BYTES,
@@ -35,12 +40,14 @@ from gpustack_engine_sentinel.protocol import (
     ENV_PROBE_MIN_COOLDOWN_SECONDS,
     ENV_PROBE_SHM_DIR,
     ENV_PROBE_SHM_SIZE_BYTES,
+    FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
     MAX_RUNTIME_ENV_VALUE_LENGTH,
     PROBE_MAX_PAYLOAD_BYTES,
     PROBE_MAX_SHM_BYTES,
     PROBE_SHM_FRACTION,
     PROBE_STALE_AGE_SECONDS,
     PROBE_WALL_CLOCK_CAP_SECONDS,
+    EnginePluginLoadError,
     ProbeCooldownError,
     ProbeInProgressError,
     ProbeRequest,
@@ -81,6 +88,13 @@ ALLOWED_OP_FAMILIES: frozenset[str] = frozenset(
 )
 
 ALLOWED_LINEAR_ATTENTION_VARIANTS: frozenset[str] = frozenset({"gdn", "kda", "mamba2"})
+
+OP_CUSTOM_OP = "custom_op"
+OP_FX_SUBGRAPH = "fx_subgraph"
+CAPTURE_UNIT_OP_FAMILIES: frozenset[str] = frozenset({OP_CUSTOM_OP, OP_FX_SUBGRAPH})
+MIN_FX_SUBGRAPH_NODES = 2
+MAX_FX_SUBGRAPH_NODES = 5
+MAX_CAPTURE_ID_LENGTH = 128
 
 _GPU_EXEC_CATEGORIES: frozenset[str] = frozenset(
     {"kernel", "gpu_kernel", "hip_kernel", "gpu_op", "cuda_graph"}
@@ -185,6 +199,53 @@ _EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
 
 _EXCLUDED_TOKEN_RE = re.compile(
     r"(^|[^a-z0-9])(gemm|sgemm|hgemm|bgemm|igemm|dgemm|matmul|bmm|addmm|baddbmm|mm)([^a-z0-9]|$)"
+)
+
+_HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset(
+    {
+        "item",
+        "nonzero",
+        "aten::item",
+        "aten.item",
+        "tensor.item",
+        "aten::_local_scalar_dense",
+        "aten._local_scalar_dense",
+        "aten::nonzero",
+        "aten.nonzero",
+        "torch.nonzero",
+        "aten::tolist",
+        "aten.tolist",
+        "tensor.tolist",
+        "aten::numpy",
+        "tensor.numpy",
+        "aten::cpu",
+        "tensor.cpu",
+        "cudamemcpy",
+        "hipmemcpy",
+    }
+)
+_HOST_SYNC_ATEN_OVERLOAD_PREFIXES: tuple[str, ...] = tuple(
+    f"{op}." for op in sorted(_HOST_SYNC_EXACT_OPS) if op.startswith("aten")
+)
+_HOST_SYNC_SUBSTRINGS: tuple[str, ...] = (
+    "_local_scalar_dense",
+    "cuda.synchronize",
+    "torch.cuda.synchronize",
+    "cuda_synchronize",
+    "hip_synchronize",
+    "device_synchronize",
+    "stream_synchronize",
+    "cudadevicesynchronize",
+    "cudastreamsynchronize",
+    "hipdevicesynchronize",
+    "hipstreamsynchronize",
+    "memcpy_d2h",
+    "memcpy_h2d",
+    "host_sync",
+    "cpu_sync",
+)
+_HOST_SYNC_TOKEN_RE = re.compile(
+    r"(^|[^a-z0-9])(d2h|h2d|dtoh|htod|cudamemcpy|hipmemcpy)([^a-z0-9]|$)"
 )
 
 _OP_FAMILY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -618,12 +679,26 @@ def is_excluded_operator(
             allow_fp8_block_scaled
             and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
         )
-    if lower in _EXACT_EXCLUDED_OPS:
+    if (
+        lower in _EXACT_EXCLUDED_OPS
+        or lower in _HOST_SYNC_EXACT_OPS
+        or lower.startswith(_HOST_SYNC_ATEN_OVERLOAD_PREFIXES)
+    ):
         return True
     for needle in _EXCLUDED_SUBSTRINGS:
         if needle in lower:
             return True
-    return bool(_EXCLUDED_TOKEN_RE.search(lower))
+    for needle in _HOST_SYNC_SUBSTRINGS:
+        if needle in lower:
+            return True
+    return bool(_EXCLUDED_TOKEN_RE.search(lower) or _HOST_SYNC_TOKEN_RE.search(lower))
+
+
+def is_excluded_capture_target(name: str) -> bool:
+    """Return True if a CaptureUnit targetOp or FX node matches excluded collectives, GEMMs, or host-sync ops."""
+    if not isinstance(name, str) or not name.strip():
+        return True
+    return is_excluded_operator(name, allow_fp8_block_scaled=False)
 
 
 def classify_op_family(
@@ -821,6 +896,7 @@ def format_local_kernel_key(
     output_dtypes: list[str] | tuple[str, ...],
     constants: dict[str, Any] | None = None,
     allow_fp8_block_scaled: bool = False,
+    allow_capture_units: bool = False,
 ) -> str:
     """Format canonical LocalKernelKey: <engine>/<engineVersion>/<manufacturer>/<arch>/<opFamily>/<signatureHash16>."""
     eng = canonical_engine_name(engine)
@@ -836,8 +912,11 @@ def format_local_kernel_key(
         and allow_fp8_block_scaled
         and supports_fp8_block_scaled_gemm(architecture, manufacturer=mfr)
     )
+    is_allowed_capture = allow_capture_units and op_family in CAPTURE_UNIT_OP_FAMILIES
     if (
-        op_family not in ALLOWED_OP_FAMILIES and not is_allowed_m2
+        op_family not in ALLOWED_OP_FAMILIES
+        and not is_allowed_m2
+        and not is_allowed_capture
     ) or is_excluded_operator(
         op_family,
         arch=architecture,
@@ -863,6 +942,7 @@ def parse_local_kernel_key(
     key: str,
     *,
     allow_fp8_block_scaled: bool = False,
+    allow_capture_units: bool = False,
 ) -> dict[str, str]:
     """Parse and validate a canonical LocalKernelKey string."""
     if not isinstance(key, str) or not key.strip():
@@ -877,8 +957,11 @@ def parse_local_kernel_key(
         and allow_fp8_block_scaled
         and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
     )
+    is_allowed_capture = allow_capture_units and op_family in CAPTURE_UNIT_OP_FAMILIES
     if (
-        op_family not in ALLOWED_OP_FAMILIES and not is_allowed_m2
+        op_family not in ALLOWED_OP_FAMILIES
+        and not is_allowed_m2
+        and not is_allowed_capture
     ) or is_excluded_operator(
         op_family,
         arch=arch,
@@ -898,6 +981,106 @@ def parse_local_kernel_key(
         "op_family": op_family,
         "signature_hash16": sig,
     }
+
+
+def validate_capture_unit(unit: Any) -> dict[str, Any]:
+    """Validate a gpustack-forge-capture/v1 CaptureUnit dict fail-closed."""
+    if not isinstance(unit, dict):
+        raise ValueError("CaptureUnit must be a JSON object")
+    schema_version = unit.get("schemaVersion")
+    if schema_version != CAPTURE_UNIT_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported CaptureUnit schemaVersion: {schema_version!r}")
+
+    capture_id = unit.get("captureId")
+    if (
+        not isinstance(capture_id, str)
+        or not capture_id
+        or capture_id != capture_id.strip()
+        or len(capture_id) > MAX_CAPTURE_ID_LENGTH
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or c in "/\\ \t" for c in capture_id)
+        or ".." in capture_id
+    ):
+        raise ValueError(f"Invalid CaptureUnit captureId: {capture_id!r}")
+
+    kind = unit.get("kind")
+    if kind not in CAPTURE_UNIT_OP_FAMILIES:
+        raise ValueError(f"Unsupported CaptureUnit kind: {kind!r}")
+
+    raw_key = unit.get("localKernelKey")
+    parsed = parse_local_kernel_key(
+        str(raw_key or ""),
+        allow_fp8_block_scaled=True,
+        allow_capture_units=True,
+    )
+    if parsed["op_family"] != kind:
+        raise ValueError(
+            f"CaptureUnit kind {kind!r} does not match localKernelKey opFamily {parsed['op_family']!r}"
+        )
+
+    ir_hash = unit.get("irHash16")
+    if ir_hash not in (None, "") and (
+        not isinstance(ir_hash, str) or _HEX16_RE.match(ir_hash) is None
+    ):
+        raise ValueError(f"Invalid CaptureUnit irHash16: {ir_hash!r}")
+
+    elim_bytes = unit.get("eliminatedIntermediateBytes")
+    if elim_bytes is not None and (
+        isinstance(elim_bytes, bool)
+        or not isinstance(elim_bytes, int)
+        or elim_bytes < 0
+    ):
+        raise ValueError(
+            f"CaptureUnit eliminatedIntermediateBytes must be a non-negative integer, got {elim_bytes!r}"
+        )
+
+    if kind == OP_CUSTOM_OP:
+        target_op = unit.get("targetOp")
+        if not isinstance(target_op, str) or not target_op.strip():
+            raise ValueError("custom_op CaptureUnit requires non-empty targetOp")
+        if is_excluded_capture_target(target_op):
+            raise ValueError(f"custom_op targetOp {target_op!r} is excluded")
+    else:
+        nodes = unit.get("nodes")
+        if not isinstance(nodes, list) or not (
+            MIN_FX_SUBGRAPH_NODES <= len(nodes) <= MAX_FX_SUBGRAPH_NODES
+        ):
+            raise ValueError(
+                f"fx_subgraph CaptureUnit nodes length must be in [{MIN_FX_SUBGRAPH_NODES}, {MAX_FX_SUBGRAPH_NODES}]"
+            )
+        candidate_fields = (
+            "target",
+            "targetOp",
+            "target_op",
+            "op",
+            "opName",
+            "op_name",
+            "atenOp",
+            "aten_op",
+            "name",
+        )
+        for idx, node in enumerate(nodes):
+            if isinstance(node, str):
+                if not node.strip() or is_excluded_capture_target(node):
+                    raise ValueError(f"fx_subgraph nodes[{idx}] {node!r} is excluded")
+                continue
+            if not isinstance(node, dict):
+                raise ValueError(
+                    f"fx_subgraph nodes[{idx}] must be an object or string"
+                )
+            found_target = False
+            for fname in candidate_fields:
+                val = node.get(fname)
+                if isinstance(val, str) and val.strip():
+                    found_target = True
+                    if is_excluded_capture_target(val):
+                        raise ValueError(
+                            f"fx_subgraph nodes[{idx}].{fname} {val!r} is excluded"
+                        )
+            if not found_target:
+                raise ValueError(
+                    f"fx_subgraph nodes[{idx}] must specify a target or op name"
+                )
+    return dict(unit)
 
 
 def compute_shm_budget_bytes(
@@ -1804,10 +1987,14 @@ def _enforce_payload_budget(
         hotspots.pop()
         diagnostics["cuda_graph_hotspots"] = hotspots
 
-    # 5. Last resort: trim remaining workloads.
+    # 5. Last resort: trim remaining workloads and tail capture_units.
     while workloads and _size() > max_bytes:
         workloads.pop()
         payload["workloads"] = workloads
+    capture_units = list(payload.get("capture_units") or [])
+    while len(capture_units) > 1 and _size() > max_bytes:
+        capture_units.pop()
+        payload["capture_units"] = capture_units
 
     return payload
 
@@ -2784,6 +2971,24 @@ class ProbeManager:
                     cooldown_seconds=cooldown,
                 )
 
+            try:
+                active_plugin = load_engine_plugin()
+            except EnginePluginLoadError as exc:
+                raise SentinelError(
+                    500,
+                    "engine_plugin_load_error",
+                    f"Failed loading ForgeEnginePlugin/v1 bundle: {exc}",
+                    extra={"plugin_error_code": exc.code},
+                ) from exc
+
+            if active_plugin is not None:
+                return await self._run_plugin_probe(
+                    active_plugin,
+                    req=req,
+                    boot_id=snap.boot_id,
+                    now=now,
+                )
+
             start_fn = getattr(self._backend, "start_probe", None)
             if not callable(start_fn):
                 raise UnsupportedEngineVersionError(
@@ -2856,6 +3061,259 @@ class ProbeManager:
                 self._run_probe_lifecycle(probe_id, staging_dir, max_shm_bytes, now)
             )
             return 200, self._build_response()
+
+    async def _run_plugin_probe(
+        self,
+        plugin: LoadedEnginePlugin,
+        *,
+        req: ProbeRequest,
+        boot_id: str,
+        now: float,
+    ) -> tuple[int, dict[str, Any]]:
+        probe_id = str(uuid.uuid4())
+        staging_dir = self._staging_root / probe_id
+        max_shm_bytes = compute_shm_budget_bytes(
+            self._staging_root, shm_size_override=self._shm_size_override
+        )
+        staging_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(staging_dir, 0o700)
+
+        engine_name = canonical_engine_name(getattr(self._backend, "engine", ""))
+        engine_ctx: dict[str, Any] = {
+            "backend": self._backend,
+            "engine": engine_name,
+            "boot_id": boot_id,
+            "probe_id": probe_id,
+            "staging_dir": str(staging_dir),
+        }
+        budget: dict[str, Any] = {
+            "steps": req.steps,
+            "max_shm_bytes": max_shm_bytes,
+            "wall_clock_cap_seconds": self._wall_clock_cap_seconds,
+            "max_payload_bytes": PROBE_MAX_PAYLOAD_BYTES,
+            "engine_version": req.engine_version or "0.0.0",
+            "manufacturer": req.manufacturer or "nvidia",
+            "architecture": req.architecture or "unknown",
+            "metadata": dict(req.metadata),
+        }
+        started_wall = self._clock()
+        try:
+            if inspect.iscoroutinefunction(plugin.discover_and_probe):
+                plugin_res = await asyncio.wait_for(
+                    plugin.discover_and_probe(engine_ctx, budget),
+                    timeout=self._wall_clock_cap_seconds,
+                )
+            else:
+                raw_res = await asyncio.wait_for(
+                    asyncio.to_thread(plugin.discover_and_probe, engine_ctx, budget),
+                    timeout=self._wall_clock_cap_seconds,
+                )
+                if inspect.isawaitable(raw_res):
+                    remaining = max(
+                        0.001,
+                        self._wall_clock_cap_seconds
+                        - max(0.0, self._clock() - started_wall),
+                    )
+                    plugin_res = await asyncio.wait_for(raw_res, timeout=remaining)
+                else:
+                    plugin_res = raw_res
+        except TimeoutError as exc:
+            purge_probe_dir(staging_dir)
+            raise SentinelError(
+                500,
+                "probe_timeout",
+                f"Engine plugin probe exceeded {self._wall_clock_cap_seconds}s wall-clock cap",
+            ) from exc
+        except SentinelError:
+            purge_probe_dir(staging_dir)
+            raise
+        except Exception as exc:
+            purge_probe_dir(staging_dir)
+            raise SentinelError(
+                500,
+                "engine_plugin_probe_failed",
+                f"Engine plugin discover_and_probe failed: {exc}",
+            ) from exc
+        finally:
+            purge_probe_dir(staging_dir)
+
+        if not isinstance(plugin_res, dict):
+            raise SentinelError(
+                500,
+                "engine_plugin_probe_failed",
+                "Engine plugin discover_and_probe must return a mapping payload",
+            )
+
+        def _coerce_nonneg_float(val: Any) -> float:
+            if val is None or isinstance(val, bool):
+                return 0.0
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return 0.0
+            return f if math.isfinite(f) and f >= 0.0 else 0.0
+
+        def _coerce_nonneg_int(val: Any, *, minimum: int = 0) -> int:
+            if val is None or isinstance(val, bool):
+                return minimum
+            try:
+                iv = int(val)
+            except (TypeError, ValueError):
+                return minimum
+            return max(minimum, iv)
+
+        raw_defs = plugin_res.get("definitions")
+        if raw_defs is None:
+            norm_defs: list[Any] = []
+        elif isinstance(raw_defs, list):
+            norm_defs = list(raw_defs)
+        else:
+            raise SentinelError(
+                500,
+                "engine_plugin_probe_failed",
+                "Engine plugin probe 'definitions' must be a list",
+            )
+
+        raw_wls = plugin_res.get("workloads")
+        if raw_wls is None:
+            norm_wls: list[Any] = []
+        elif isinstance(raw_wls, list):
+            norm_wls = list(raw_wls)
+        else:
+            raise SentinelError(
+                500,
+                "engine_plugin_probe_failed",
+                "Engine plugin probe 'workloads' must be a list",
+            )
+
+        raw_units = plugin_res.get("capture_units")
+        if raw_units is None:
+            raw_units = plugin_res.get("captureUnits")
+        filtered_excluded = 0
+        valid_units: list[dict[str, Any]] = []
+        seen_capture_ids: set[str] = set()
+        if isinstance(raw_units, list):
+            for item in raw_units:
+                try:
+                    checked = validate_capture_unit(item)
+                except ValueError:
+                    filtered_excluded += 1
+                    continue
+                cid = str(checked["captureId"])
+                if cid in seen_capture_ids:
+                    continue
+                seen_capture_ids.add(cid)
+                valid_units.append(checked)
+
+        raw_bottlenecks = plugin_res.get("bottlenecks")
+        valid_bottlenecks: list[dict[str, Any]] = []
+        seen_bn_keys: set[str] = set()
+        if isinstance(raw_bottlenecks, list):
+            for bn in raw_bottlenecks:
+                if not isinstance(bn, dict):
+                    continue
+                b_key = str(bn.get("local_kernel_key") or "").strip()
+                b_fam = str(bn.get("op_family") or "").strip()
+                if not b_key or is_excluded_capture_target(b_fam or b_key):
+                    filtered_excluded += 1
+                    continue
+                try:
+                    parsed = parse_local_kernel_key(
+                        b_key, allow_fp8_block_scaled=True, allow_capture_units=True
+                    )
+                except ValueError:
+                    filtered_excluded += 1
+                    continue
+                bn_copy = dict(bn)
+                bn_copy["local_kernel_key"] = b_key
+                bn_copy["op_family"] = parsed["op_family"]
+                valid_bottlenecks.append(bn_copy)
+                seen_bn_keys.add(b_key)
+
+        for unit in valid_units:
+            ukey = str(unit["localKernelKey"])
+            if ukey in seen_bn_keys:
+                continue
+            valid_bottlenecks.append(
+                {
+                    "local_kernel_key": ukey,
+                    "op_family": str(unit["kind"]),
+                    "gpu_time_us": _coerce_nonneg_float(unit.get("observedDurationUs")),
+                    "gpu_time_share_percent": _coerce_nonneg_float(
+                        unit.get("gpuTimeSharePercent")
+                    ),
+                    "call_count": _coerce_nonneg_int(unit.get("callCount"), minimum=1),
+                    "hook_status": "serving_hooked",
+                }
+            )
+            seen_bn_keys.add(ukey)
+
+        raw_caps = plugin_res.get("capabilities")
+        op_hooks: dict[str, str] = {}
+        if isinstance(raw_caps, dict) and isinstance(raw_caps.get("op_hooks"), dict):
+            op_hooks = {
+                str(k): str(v) for k, v in raw_caps["op_hooks"].items() if str(k)
+            }
+        op_hooks.setdefault(OP_CUSTOM_OP, "serving_hooked")
+        op_hooks.setdefault(OP_FX_SUBGRAPH, "serving_hooked")
+
+        raw_diag = plugin_res.get("diagnostics")
+        diagnostics: dict[str, Any] = (
+            dict(raw_diag) if isinstance(raw_diag, dict) else {}
+        )
+        diagnostics["filtered_excluded_count"] = (
+            _coerce_nonneg_int(diagnostics.get("filtered_excluded_count"))
+            + filtered_excluded
+        )
+        diagnostics["max_shm_bytes"] = max_shm_bytes
+        diagnostics["wall_clock_cap_seconds"] = self._wall_clock_cap_seconds
+        diagnostics["wall_clock_seconds"] = round(
+            max(0.0, self._clock() - started_wall), 4
+        )
+        diagnostics["engine_plugin_active"] = True
+        diagnostics["engine_plugin_protocol_version"] = (
+            plugin.protocol_version or FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION
+        )
+
+        payload: dict[str, Any] = {
+            "schema_version": str(
+                plugin_res.get("schema_version") or "flashinfer-trace/v1"
+            ),
+            "engine": str(plugin_res.get("engine") or engine_name),
+            "engine_version": str(
+                plugin_res.get("engine_version") or req.engine_version or "0.0.0"
+            ),
+            "manufacturer": str(
+                plugin_res.get("manufacturer") or req.manufacturer or "nvidia"
+            ),
+            "architecture": str(
+                plugin_res.get("architecture") or req.architecture or "unknown"
+            ),
+            "definitions": norm_defs,
+            "workloads": norm_wls,
+            "bottlenecks": valid_bottlenecks,
+            "capture_units": valid_units,
+            "capabilities": {"op_hooks": op_hooks},
+            "diagnostics": diagnostics,
+        }
+        if isinstance(plugin_res.get("window_metrics"), dict):
+            payload["window_metrics"] = dict(plugin_res["window_metrics"])
+        if isinstance(plugin_res.get("runtime_environment"), dict):
+            payload["runtime_environment"] = dict(plugin_res["runtime_environment"])
+
+        self._last_started_monotonic = now
+        self._record = _ProbeRecord(
+            probe_id=probe_id,
+            state="completed",
+            steps=req.steps,
+            started_at=now,
+            finished_at=self._clock(),
+            staging_dir=None,
+            diagnostics=dict(diagnostics),
+            payload=_enforce_payload_budget(payload),
+        )
+        return 200, self._build_response()
 
     async def delete_probe(self) -> tuple[int, dict[str, Any]]:
         async with self._get_lock():

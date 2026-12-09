@@ -10946,6 +10946,21 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBinding(ref common
 							Format:      "int64",
 						},
 					},
+					"enginePluginImage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "EnginePluginImage optionally carries the sandbox runner image from which bound serving Pods stage an optional ForgeEnginePlugin/v1 bundle via a zero-GPU initContainer.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"enginePluginImagePullPolicy": {
+						SchemaProps: spec.SchemaProps{
+							Description: "EnginePluginImagePullPolicy optionally sets the image pull policy for EnginePluginImage.\n\n\nPossible enum values:\n - `\"Always\"` means that kubelet always attempts to pull the latest image. Container will fail If the pull fails.\n - `\"IfNotPresent\"` means that kubelet pulls if the image isn't present on disk. Container will fail if the image isn't present and the pull fails.\n - `\"Never\"` means that kubelet never pulls an image, but only uses a local image. Container will fail if the image isn't present",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"Always", "IfNotPresent", "Never"},
+						},
+					},
 				},
 				Required: []string{"forgerName", "forgerUID", "term"},
 			},

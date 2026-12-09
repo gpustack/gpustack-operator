@@ -24,6 +24,8 @@ const (
 	OpFamilyCustomElementwiseFusion  = "custom_elementwise_fusion"
 	OpFamilyMoEGroupedGEMM           = "moe_grouped_gemm"
 	OpFamilyFP8BlockScaledGEMM       = "fp8_block_scaled_gemm"
+	OpFamilyCustomOp                 = "custom_op"
+	OpFamilyFXSubgraph               = "fx_subgraph"
 
 	// Allowed canonical variant constants for linear_attention_recurrent.
 	LinearAttentionVariantGDN    = "gdn"
@@ -90,6 +92,7 @@ const (
 	OpCategoryExcludedDenseGEMM       OpCategory = "excluded_dense_gemm"
 	OpCategoryExcludedBlockScaledGEMM OpCategory = "excluded_block_scaled_gemm"
 	OpCategoryExcludedCollective      OpCategory = "excluded_collective"
+	OpCategoryExcludedHostSync        OpCategory = "excluded_host_sync"
 	OpCategoryUnknown                 OpCategory = "unknown"
 )
 
@@ -110,7 +113,8 @@ func (c OpClassification) Allowed() bool {
 func (c OpClassification) Excluded() bool {
 	return c.Category == OpCategoryExcludedDenseGEMM ||
 		c.Category == OpCategoryExcludedBlockScaledGEMM ||
-		c.Category == OpCategoryExcludedCollective
+		c.Category == OpCategoryExcludedCollective ||
+		c.Category == OpCategoryExcludedHostSync
 }
 
 // OpCapabilities describes target hardware and runtime capability advertisement
@@ -119,6 +123,7 @@ type OpCapabilities struct {
 	Manufacturer       string
 	Arch               string
 	FP8BlockScaledGEMM bool
+	AllowCaptureUnits  bool
 	OpHooks            map[string]string
 }
 
@@ -172,10 +177,50 @@ func (c OpCapabilities) AllowsFP8BlockScaledGEMM() bool {
 	return SupportsFP8BlockScaledGEMMArch(c.Manufacturer, c.Arch)
 }
 
+// IsCaptureUnitOpFamily reports whether opFamily is a capture-backed operator family
+// (custom_op or fx_subgraph).
+func IsCaptureUnitOpFamily(opFamily string) bool {
+	switch strings.ToLower(strings.TrimSpace(opFamily)) {
+	case OpFamilyCustomOp, OpFamilyFXSubgraph:
+		return true
+	default:
+		return false
+	}
+}
+
+// AllowsCaptureUnitOpFamily reports whether c permits the named capture-backed opFamily
+// (custom_op or fx_subgraph) via AllowCaptureUnits or an enabled OpHooks entry.
+func (c OpCapabilities) AllowsCaptureUnitOpFamily(opFamily string) bool {
+	norm := strings.ToLower(strings.TrimSpace(opFamily))
+	if !IsCaptureUnitOpFamily(norm) {
+		return false
+	}
+	if c.AllowCaptureUnits {
+		return true
+	}
+	if len(c.OpHooks) == 0 {
+		return false
+	}
+	return isHookCapabilityEnabled(c.OpHooks[norm])
+}
+
+// AllowsCaptureUnits reports whether c permits capture-backed operator families.
+func (c OpCapabilities) AllowsCaptureUnits() bool {
+	if c.AllowCaptureUnits {
+		return true
+	}
+	if len(c.OpHooks) == 0 {
+		return false
+	}
+	return isHookCapabilityEnabled(c.OpHooks[OpFamilyCustomOp]) ||
+		isHookCapabilityEnabled(c.OpHooks[OpFamilyFXSubgraph])
+}
+
 // IsCapabilityGatedOpFamily reports whether opFamily requires explicit hardware
 // and probe capability gating.
 func IsCapabilityGatedOpFamily(opFamily string) bool {
-	return strings.ToLower(strings.TrimSpace(opFamily)) == OpFamilyFP8BlockScaledGEMM
+	norm := strings.ToLower(strings.TrimSpace(opFamily))
+	return norm == OpFamilyFP8BlockScaledGEMM || IsCaptureUnitOpFamily(norm)
 }
 
 // AllowedOpFamilies returns a copy of all unconditionally supported single-GPU OpFamily names.
@@ -184,11 +229,18 @@ func AllowedOpFamilies() []string {
 }
 
 // AllowedOpFamiliesWithCapabilities returns all allowed single-GPU OpFamily names
-// for caps, adding fp8_block_scaled_gemm only when capability and arch gates pass.
+// for caps, adding fp8_block_scaled_gemm and capture-backed families only when their
+// respective capability and arch gates pass.
 func AllowedOpFamiliesWithCapabilities(caps OpCapabilities) []string {
 	out := slices.Clone(allowedOpFamilies)
 	if caps.AllowsFP8BlockScaledGEMM() {
 		out = append(out, OpFamilyFP8BlockScaledGEMM)
+	}
+	if caps.AllowsCaptureUnitOpFamily(OpFamilyCustomOp) {
+		out = append(out, OpFamilyCustomOp)
+	}
+	if caps.AllowsCaptureUnitOpFamily(OpFamilyFXSubgraph) {
+		out = append(out, OpFamilyFXSubgraph)
 	}
 	return out
 }
@@ -204,7 +256,10 @@ func IsAllowedOpFamilyWithCapabilities(opFamily string, caps OpCapabilities) boo
 	if IsAllowedOpFamily(opFamily) {
 		return true
 	}
-	return opFamily == OpFamilyFP8BlockScaledGEMM && caps.AllowsFP8BlockScaledGEMM()
+	if opFamily == OpFamilyFP8BlockScaledGEMM {
+		return caps.AllowsFP8BlockScaledGEMM()
+	}
+	return caps.AllowsCaptureUnitOpFamily(opFamily)
 }
 
 // ClassifyOp classifies an operator name, OpFamily, or kernel symbol into allowed,
@@ -286,6 +341,28 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 			Name:     name,
 			Category: OpCategoryExcludedDenseGEMM,
 			Reason:   reason,
+		}
+	}
+	if reason, ok := matchHostSyncExclusion(lower, tokens); ok {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryExcludedHostSync,
+			Reason:   reason,
+		}
+	}
+
+	if lower == OpFamilyCustomOp || lower == OpFamilyFXSubgraph {
+		if caps.AllowsCaptureUnitOpFamily(lower) {
+			return OpClassification{
+				Name:     name,
+				Category: OpCategoryAllowed,
+				OpFamily: lower,
+			}
+		}
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryUnknown,
+			Reason:   fmt.Sprintf("operator %q requires AllowCaptureUnits capability", name),
 		}
 	}
 
@@ -448,6 +525,45 @@ func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 	}
 	if strings.Contains(lower, "gemm") || strings.Contains(lower, "matmul") || strings.Contains(lower, "addmm") {
 		return "regular dense GEMM kernel", true
+	}
+	return "", false
+}
+
+func matchHostSyncExclusion(lower string, tokens []string) (string, bool) {
+	exactHostSyncOps := []string{
+		"item", "nonzero",
+		"aten::item", "aten.item", "tensor.item",
+		"aten::_local_scalar_dense", "aten._local_scalar_dense",
+		"aten::nonzero", "aten.nonzero", "torch.nonzero",
+		"aten::tolist", "aten.tolist", "tensor.tolist",
+		"aten::numpy", "tensor.numpy",
+		"aten::cpu", "tensor.cpu",
+		"cudamemcpy", "hipmemcpy",
+	}
+	for _, op := range exactHostSyncOps {
+		if lower == op || (strings.HasPrefix(op, "aten") && strings.HasPrefix(lower, op+".")) {
+			return "host-synchronizing operator (" + op + ")", true
+		}
+	}
+	fuzzyHostSyncSubstrings := []string{
+		"_local_scalar_dense",
+		"cuda.synchronize", "torch.cuda.synchronize",
+		"cuda_synchronize", "hip_synchronize",
+		"device_synchronize", "stream_synchronize",
+		"cudadevicesynchronize", "cudastreamsynchronize",
+		"hipdevicesynchronize", "hipstreamsynchronize",
+		"memcpy_d2h", "memcpy_h2d",
+		"host_sync", "cpu_sync",
+	}
+	for _, op := range fuzzyHostSyncSubstrings {
+		if strings.Contains(lower, op) {
+			return "host-synchronizing operator (" + op + ")", true
+		}
+	}
+	for _, tok := range []string{"d2h", "h2d", "dtoh", "htod", "cudamemcpy", "hipmemcpy"} {
+		if hasToken(tokens, tok) {
+			return "host-synchronizing transfer (" + tok + ")", true
+		}
 	}
 	return "", false
 }
