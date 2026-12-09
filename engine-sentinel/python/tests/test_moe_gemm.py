@@ -1537,8 +1537,23 @@ def test_m2_generator_isolation_and_per_token_grouped_oracle() -> None:
         def __mul__(self, _val: float) -> _FakeT:
             return self
 
-        def to(self, dt: str) -> _FakeT:
+        def to(self, dt: Any) -> _FakeT:
+            if not isinstance(dt, str):
+                raise TypeError(
+                    f"to() received an invalid combination of arguments - got ({type(dt).__name__})"
+                )
             return _FakeT(self.shape, dtype=dt)
+
+        def repeat(self, reps: int) -> _FakeT:
+            return _FakeT((self.shape[0] * reps,), dtype=self.dtype)
+
+        def __getitem__(self, sl: Any) -> _FakeT:
+            if isinstance(sl, slice) and sl.stop is not None:
+                return _FakeT((sl.stop,), dtype=self.dtype)
+            return self
+
+        def reshape(self, shape: tuple[int, ...]) -> _FakeT:
+            return _FakeT(shape, dtype=self.dtype)
 
         def contiguous(self) -> _FakeT:
             return self
@@ -1548,12 +1563,22 @@ def test_m2_generator_isolation_and_per_token_grouped_oracle() -> None:
             "generate_m2_synthetic_inputs must NOT call torch.manual_seed"
         )
 
+    def _strict_tensor(
+        vals: Any, dtype: Any = "float32", device: str = "cpu"
+    ) -> _FakeT:
+        if not isinstance(dtype, str):
+            raise TypeError(
+                f"tensor() received an invalid dtype - got ({type(dtype).__name__})"
+            )
+        return _FakeT((len(vals),), dtype=dtype)
+
     fake_torch = SimpleNamespace(
         float32="float32",
         bfloat16="bfloat16",
         float8_e4m3fn="float8_e4m3fn",
         Generator=_FakeGen,
         manual_seed=_fail_global_manual_seed,
+        tensor=_strict_tensor,
         empty=lambda shape, dtype="float32", device="cpu": _FakeT(
             shape, dtype=str(dtype)
         ),
@@ -1574,6 +1599,7 @@ def test_m2_generator_isolation_and_per_token_grouped_oracle() -> None:
         "inputs": {
             "a": {"shape": ["num_tokens", "hidden_size"], "dtype": "fp8_e4m3fn"},
             "b": {"shape": ["out_dim", "hidden_size"], "dtype": "bfloat16"},
+            "w_scale": {"shape": [64, 128], "dtype": "float32"},
         },
     }
     batches = generate_m2_inputs(
@@ -1586,7 +1612,8 @@ def test_m2_generator_isolation_and_per_token_grouped_oracle() -> None:
         manufacturer="nvidia",
         seed=7,
     )
-    assert len(batches) == 1 and len(batches[0]) == 2
+    assert len(batches) == 1 and len(batches[0]) == 3
+    assert [t.dtype for t in batches[0]] == ["float8_e4m3fn", "bfloat16", "float32"]
     assert len(gen_seeds) == 2
     assert all(isinstance(g, _FakeGen) for g in used_generators)
 
@@ -1604,7 +1631,11 @@ def test_m2_generator_isolation_and_per_token_grouped_oracle() -> None:
             return self
 
         def to(self, dt: Any) -> _MatTensor:
-            return _MatTensor(self.rows, dtype=str(dt))
+            if not isinstance(dt, str):
+                raise TypeError(
+                    f"to() received an invalid combination of arguments - got ({type(dt).__name__})"
+                )
+            return _MatTensor(self.rows, dtype=dt)
 
         def contiguous(self) -> _MatTensor:
             return self
