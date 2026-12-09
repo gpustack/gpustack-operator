@@ -1494,3 +1494,212 @@ def test_m2_round1_review_regressions(
     ]
     assert stats["compiled_hits"] == 1
     reset_process_kernel_registry()
+
+
+def test_m2_generator_isolation_and_per_token_grouped_oracle() -> None:
+    """PR #941 review: input gen uses private torch.Generator (no global manual_seed) and per-token oracle batches by expert."""
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.verifier_families.moe_gemm import (
+        _moe_grouped_gemm_oracle_torch,
+        generate_m2_inputs,
+    )
+
+    # 1. Verify generate_m2_synthetic_inputs uses private Generator instead of mutating torch.manual_seed.
+    gen_seeds: list[int] = []
+    used_generators: list[Any] = []
+
+    class _FakeGen:
+        def __init__(self, device: str = "cpu") -> None:
+            self.device = device
+            self.seed: int | None = None
+
+        def manual_seed(self, val: int) -> _FakeGen:
+            self.seed = val
+            gen_seeds.append(val)
+            return self
+
+    class _FakeT:
+        def __init__(self, shape: tuple[int, ...], dtype: str = "float32") -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+        def uniform_(self, _lo: float, _hi: float, generator: Any = None) -> _FakeT:
+            used_generators.append(generator)
+            return self
+
+        def abs(self) -> _FakeT:
+            return self
+
+        def __lt__(self, _val: float) -> _FakeT:
+            return self
+
+        def __mul__(self, _val: float) -> _FakeT:
+            return self
+
+        def to(self, dt: str) -> _FakeT:
+            return _FakeT(self.shape, dtype=dt)
+
+        def contiguous(self) -> _FakeT:
+            return self
+
+    def _fail_global_manual_seed(_seed: int) -> None:
+        raise AssertionError(
+            "generate_m2_synthetic_inputs must NOT call torch.manual_seed"
+        )
+
+    fake_torch = SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float8_e4m3fn="float8_e4m3fn",
+        Generator=_FakeGen,
+        manual_seed=_fail_global_manual_seed,
+        empty=lambda shape, dtype="float32", device="cpu": _FakeT(
+            shape, dtype=str(dtype)
+        ),
+        full_like=lambda t, _v: t,
+        where=lambda _c, _a, b: b,
+        randn=lambda shape, dtype="float32", device="cpu", generator=None: (
+            used_generators.append(generator) or _FakeT(shape, dtype=str(dtype))
+        ),
+    )
+
+    definition = {
+        "op_type": OP_FP8_BLOCK_SCALED_GEMM,
+        "axes": {
+            "num_tokens": {"type": "var"},
+            "hidden_size": {"type": "const", "value": 128},
+            "out_dim": {"type": "const", "value": 128},
+        },
+        "inputs": {
+            "a": {"shape": ["num_tokens", "hidden_size"], "dtype": "fp8_e4m3fn"},
+            "b": {"shape": ["out_dim", "hidden_size"], "dtype": "bfloat16"},
+        },
+    }
+    batches = generate_m2_inputs(
+        fake_torch,
+        definition,
+        [{"axes": {"num_tokens": 4}}],
+        device="cpu",
+        op_family=OP_FP8_BLOCK_SCALED_GEMM,
+        arch="sm_90a",
+        manufacturer="nvidia",
+        seed=7,
+    )
+    assert len(batches) == 1 and len(batches[0]) == 2
+    assert len(gen_seeds) == 2
+    assert all(isinstance(g, _FakeGen) for g in used_generators)
+
+    # 2. Verify per-token (group_offsets=None) torch oracle batches matmul by unique expert_id.
+    matmul_batch_sizes: list[int] = []
+
+    class _MatTensor:
+        def __init__(self, rows: list[list[float]], dtype: str = "float32") -> None:
+            self.rows = [list(r) for r in rows]
+            self.dtype = dtype
+            self.device = "cpu"
+            self.shape = (len(rows), len(rows[0]) if rows else 0)
+
+        def float(self) -> _MatTensor:
+            return self
+
+        def to(self, dt: Any) -> _MatTensor:
+            return _MatTensor(self.rows, dtype=str(dt))
+
+        def contiguous(self) -> _MatTensor:
+            return self
+
+        def __getitem__(self, idx: Any) -> _MatTensor:
+            if isinstance(idx, list):
+                return _MatTensor([self.rows[i] for i in idx], dtype=self.dtype)
+            return _MatTensor(self.rows[idx], dtype=self.dtype)
+
+        def __setitem__(self, idx: Any, val: _MatTensor) -> None:
+            assert isinstance(idx, list)
+            for dst_i, row in zip(idx, val.rows, strict=True):
+                self.rows[dst_i] = list(row)
+
+    class _W3D:
+        def __init__(self, mats: list[list[list[float]]]) -> None:
+            self.mats = mats
+            self.dtype = "float32"
+            self.device = "cpu"
+            self.shape = (len(mats), len(mats[0]), len(mats[0][0]))
+
+        def __getitem__(self, eid: int) -> Any:
+            mat = self.mats[eid]
+
+            class _W2D:
+                def float(self) -> _W2D:
+                    return self
+
+                def transpose(self, _a: int, _b: int) -> Any:
+                    n_out = len(mat)
+                    k_dim = len(mat[0])
+                    return [[mat[j][i] for j in range(n_out)] for i in range(k_dim)]
+
+            return _W2D()
+
+    class _IntVec:
+        def __init__(self, vals: list[int]) -> None:
+            self._vals = vals
+            self.dtype = "int64"
+            self.shape = (len(vals),)
+
+        def detach(self) -> _IntVec:
+            return self
+
+        def cpu(self) -> _IntVec:
+            return self
+
+        def reshape(self, _n: int) -> _IntVec:
+            return self
+
+        def tolist(self) -> list[int]:
+            return list(self._vals)
+
+    def _fake_matmul(a: _MatTensor, w_t: list[list[float]]) -> _MatTensor:
+        matmul_batch_sizes.append(len(a.rows))
+        n_out = len(w_t[0])
+        res: list[list[float]] = []
+        for row in a.rows:
+            res.append(
+                [sum(row[k] * w_t[k][j] for k in range(len(row))) for j in range(n_out)]
+            )
+        return _MatTensor(res)
+
+    oracle_torch = SimpleNamespace(
+        float32="float32",
+        int64="int64",
+        zeros=lambda shape, dtype="float32", device="cpu": _MatTensor(
+            [[0.0] * shape[1] for _ in range(shape[0])], dtype=str(dtype)
+        ),
+        tensor=lambda vals, dtype="int64", device="cpu": list(vals),
+        matmul=_fake_matmul,
+    )
+    x_t = _MatTensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
+    w_t = _W3D(
+        [
+            [[1.0, 0.0], [0.0, 1.0]],  # expert 0: identity
+            [[2.0, 0.0], [0.0, 2.0]],  # expert 1: 2x
+        ]
+    )
+    eids_t = _IntVec(
+        [0, 1, 0, 1]
+    )  # 4 tokens across 2 experts -> only 2 batched matmuls!
+    out = _moe_grouped_gemm_oracle_torch(
+        x_t,
+        w_t,
+        group_offsets=None,
+        expert_ids=eids_t,
+        routing_weights=None,
+        bias=None,
+        m_total=4,
+        n_out=2,
+        num_experts=2,
+        transpose_w=True,
+        eff_out_dt="float32",
+        torch_mod=oracle_torch,
+    )
+    assert sorted(matmul_batch_sizes) == [2, 2]
+    assert out.rows == [[1.0, 2.0], [6.0, 8.0], [5.0, 6.0], [14.0, 16.0]]

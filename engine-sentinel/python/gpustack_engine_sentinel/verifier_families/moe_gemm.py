@@ -672,6 +672,137 @@ def fp8_block_scaled_gemm_oracle(
     )
 
 
+def _moe_grouped_gemm_oracle_torch(
+    x: Any,
+    weights: Any,
+    *,
+    group_offsets: Any,
+    expert_ids: Any,
+    routing_weights: Any,
+    bias: Any,
+    m_total: int,
+    n_out: int,
+    num_experts: int,
+    transpose_w: bool,
+    eff_out_dt: str,
+    torch_mod: Any,
+) -> Any:
+    """GPU/PyTorch fast path for ``moe_grouped_gemm_oracle`` on real PyTorch tensors."""
+    out_torch_dt = resolve_torch_dtype(torch_mod, eff_out_dt)
+    x_dev = getattr(x, "device", "cuda")
+    out_t = torch_mod.zeros((m_total, n_out), dtype=torch_mod.float32, device=x_dev)
+    rw_t = None
+    if routing_weights is not None:
+        rw_shape = _tensor_shape(routing_weights)
+        if rw_shape not in ((m_total,), (m_total, 1)):
+            raise ValueError(
+                f"routing_weights shape {rw_shape} must be ({m_total},) or ({m_total}, 1)"
+            )
+        rw_t = routing_weights.float().reshape(m_total, 1)
+    bias_t = None
+    bias_per_expert_t = False
+    if bias is not None:
+        b_shape = _tensor_shape(bias)
+        if b_shape == (num_experts, n_out):
+            bias_per_expert_t = True
+            bias_t = bias.float()
+        elif b_shape == (n_out,):
+            bias_t = bias.float()
+        else:
+            raise ValueError(
+                f"Unsupported moe_grouped_gemm bias shape {b_shape}; expected ({num_experts}, {n_out}) or ({n_out},)"
+            )
+
+    if group_offsets is not None:
+        off_dt = _tensor_dtype(group_offsets)
+        if off_dt not in ("int32", "int64"):
+            raise ValueError(f"group_offsets must be int32 or int64, got {off_dt!r}")
+        offs = _tensor_flat_ints(group_offsets)
+        if len(offs) < 2:
+            raise ValueError(f"group_offsets must have length >= 2, got {len(offs)}")
+        if offs[0] != 0 or offs[-1] > m_total:
+            raise ValueError(
+                f"Invalid group_offsets bounds: start={offs[0]}, end={offs[-1]}, m_total={m_total}"
+            )
+        for idx in range(len(offs) - 1):
+            if offs[idx] > offs[idx + 1]:
+                raise ValueError(
+                    f"group_offsets must be monotonic non-decreasing, got {offs}"
+                )
+        num_groups = len(offs) - 1
+        if expert_ids is not None:
+            eid_dt = _tensor_dtype(expert_ids)
+            if eid_dt not in ("int32", "int64"):
+                raise ValueError(f"expert_ids must be int32 or int64, got {eid_dt!r}")
+            eids = _tensor_flat_ints(expert_ids)
+            if len(eids) != num_groups:
+                raise ValueError(
+                    f"expert_ids length {len(eids)} must equal num_groups {num_groups}"
+                )
+        else:
+            if num_groups > num_experts:
+                raise ValueError(
+                    f"num_groups {num_groups} exceeds num_experts {num_experts} without expert_ids"
+                )
+            eids = list(range(num_groups))
+
+        for g in range(num_groups):
+            row_start = offs[g]
+            row_end = offs[g + 1]
+            m_e = row_end - row_start
+            eid = eids[g]
+            if eid == -1:
+                if m_e != 0:
+                    raise ValueError(
+                        f"Inactive expert_id -1 at group {g} must have M_e == 0, got {m_e}"
+                    )
+                continue
+            if eid < 0 or eid >= num_experts:
+                raise ValueError(
+                    f"expert_ids[{g}]={eid} out of range [0, {num_experts})"
+                )
+            if m_e == 0:
+                continue
+            w_e = weights[eid].float()
+            if transpose_w:
+                w_e = w_e.transpose(-2, -1)
+            prod = torch_mod.matmul(x[row_start:row_end].float(), w_e)
+            if bias_t is not None:
+                prod = prod + (bias_t[eid] if bias_per_expert_t else bias_t)
+            if rw_t is not None:
+                prod = prod * rw_t[row_start:row_end]
+            out_t[row_start:row_end] = prod
+    else:
+        eid_dt = _tensor_dtype(expert_ids)
+        if eid_dt not in ("int32", "int64"):
+            raise ValueError(f"expert_ids must be int32 or int64, got {eid_dt!r}")
+        eids = _tensor_flat_ints(expert_ids)
+        if len(eids) != m_total:
+            raise ValueError(
+                f"Per-token expert_ids length {len(eids)} must equal M={m_total}"
+            )
+        rows_by_expert: dict[int, list[int]] = {}
+        for r, eid in enumerate(eids):
+            if eid < 0 or eid >= num_experts:
+                raise ValueError(
+                    f"expert_ids[{r}]={eid} out of range [0, {num_experts})"
+                )
+            rows_by_expert.setdefault(eid, []).append(r)
+        for eid, rows in rows_by_expert.items():
+            idx_t = torch_mod.tensor(rows, dtype=torch_mod.int64, device=x.device)
+            w_e = weights[eid].float()
+            if transpose_w:
+                w_e = w_e.transpose(-2, -1)
+            prod = torch_mod.matmul(x[idx_t].float(), w_e)
+            if bias_t is not None:
+                prod = prod + (bias_t[eid] if bias_per_expert_t else bias_t)
+            if rw_t is not None:
+                prod = prod * rw_t[idx_t]
+            out_t[idx_t] = prod
+
+    return out_t.to(out_torch_dt).contiguous()
+
+
 def moe_grouped_gemm_oracle(
     x: Any,
     weights: Any,
@@ -712,6 +843,35 @@ def moe_grouped_gemm_oracle(
     if k_x != k_w or num_experts <= 0:
         raise ValueError(
             f"Incompatible moe_grouped_gemm shapes x={x_shape}, weights={w_shape}"
+        )
+
+    if group_offsets is None and expert_ids is None:
+        raise ValueError("moe_grouped_gemm requires group_offsets and/or expert_ids")
+
+    # Fast GPU/PyTorch execution path when real PyTorch tensors are provided (avoids
+    # materializing 200M+ element expert weight tensors into Python float lists).
+    if (
+        torch_mod is not None
+        and not isinstance(x, M2EvalTensor)
+        and not isinstance(weights, M2EvalTensor)
+        and x_dt in ("float32", "float16", "bfloat16")
+        and w_dt in ("float32", "float16", "bfloat16")
+        and callable(getattr(torch_mod, "matmul", None))
+        and callable(getattr(torch_mod, "zeros", None))
+    ):
+        return _moe_grouped_gemm_oracle_torch(
+            x,
+            weights,
+            group_offsets=group_offsets,
+            expert_ids=expert_ids,
+            routing_weights=routing_weights,
+            bias=bias,
+            m_total=m_total,
+            n_out=n_out,
+            num_experts=num_experts,
+            transpose_w=transpose_w,
+            eff_out_dt=out_dtype or x_dt,
+            torch_mod=torch_mod,
         )
 
     if x_dt in FP8_DTYPE_NAMES:
@@ -1186,49 +1346,126 @@ def generate_m2_inputs(
                     )
                 )
             elif "scale" in lname:
-                if scale_stress:
-                    ladder = (0.03125, 0.25, 1.0, 3.5, 12.0, 0.0625)
-                    s_vals = [ladder[idx % len(ladder)] for idx in range(numel)]
-                else:
-                    s_vals = [0.125 + 0.0625 * (idx % 9) for idx in range(numel)]
-                tensors.append(
-                    _make_tensor_from_floats(
-                        torch_mod,
-                        s_vals,
-                        shape,
-                        canon_dtype=canon_dt,
+                if (
+                    torch_mod is not None
+                    and numel > 4096
+                    and callable(getattr(torch_mod, "tensor", None))
+                ):
+                    ladder = (
+                        (0.03125, 0.25, 1.0, 3.5, 12.0, 0.0625)
+                        if scale_stress
+                        else tuple(0.125 + 0.0625 * i for i in range(9))
+                    )
+                    base_t = torch_mod.tensor(
+                        list(ladder),
+                        dtype=resolve_torch_dtype(torch_mod, canon_dt),
                         device=device,
                     )
-                )
+                    reps = (numel + len(ladder) - 1) // len(ladder)
+                    tensors.append(
+                        base_t.repeat(reps)[:numel].reshape(shape).contiguous()
+                    )
+                else:
+                    if scale_stress:
+                        ladder = (0.03125, 0.25, 1.0, 3.5, 12.0, 0.0625)
+                        s_vals = [ladder[idx % len(ladder)] for idx in range(numel)]
+                    else:
+                        s_vals = [0.125 + 0.0625 * (idx % 9) for idx in range(numel)]
+                    tensors.append(
+                        _make_tensor_from_floats(
+                            torch_mod,
+                            s_vals,
+                            shape,
+                            canon_dtype=canon_dt,
+                            device=device,
+                        )
+                    )
             elif canon_dt in FP8_DTYPE_NAMES:
                 max_f = FP8_MAX_FINITE[canon_dt]
                 cap = min(max_f * 0.5, 32.0) if scale_stress else 3.5
-                f_vals: list[float] = []
-                for _ in range(numel):
-                    v = rng.uniform(-cap, cap)
-                    if abs(v) < 0.05:
-                        v = 0.25
-                    f_vals.append(v)
-                tensors.append(
-                    _make_tensor_from_floats(
-                        torch_mod,
-                        f_vals,
-                        shape,
-                        canon_dtype=canon_dt,
-                        device=device,
+                if (
+                    torch_mod is not None
+                    and callable(getattr(torch_mod, "empty", None))
+                    and callable(getattr(torch_mod, "where", None))
+                ):
+                    seed_val = 10_007 + seed * 97 + wl_idx * 31 + len(tensors) * 13
+                    gen = None
+                    gen_cls = getattr(torch_mod, "Generator", None)
+                    if callable(gen_cls):
+                        gen = gen_cls(device=device)
+                        gen.manual_seed(seed_val)
+                    t_fp32 = torch_mod.empty(
+                        shape, dtype=torch_mod.float32, device=device
                     )
-                )
+                    if gen is not None:
+                        t_fp32.uniform_(-cap, cap, generator=gen)
+                    else:
+                        t_fp32.uniform_(-cap, cap)
+                    t_fp32 = torch_mod.where(
+                        t_fp32.abs() < 0.05,
+                        torch_mod.full_like(t_fp32, 0.25),
+                        t_fp32,
+                    )
+                    tensors.append(
+                        t_fp32.to(resolve_torch_dtype(torch_mod, canon_dt)).contiguous()
+                    )
+                else:
+                    f_vals: list[float] = []
+                    for _ in range(numel):
+                        v = rng.uniform(-cap, cap)
+                        if abs(v) < 0.05:
+                            v = 0.25
+                        f_vals.append(v)
+                    tensors.append(
+                        _make_tensor_from_floats(
+                            torch_mod,
+                            f_vals,
+                            shape,
+                            canon_dtype=canon_dt,
+                            device=device,
+                        )
+                    )
             else:
-                f_vals = [rng.gauss(0.0, 0.75) for _ in range(numel)]
-                tensors.append(
-                    _make_tensor_from_floats(
-                        torch_mod,
-                        f_vals,
-                        shape,
-                        canon_dtype=canon_dt,
-                        device=device,
+                if torch_mod is not None and callable(
+                    getattr(torch_mod, "randn", None)
+                ):
+                    seed_val = 10_007 + seed * 97 + wl_idx * 31 + len(tensors) * 13
+                    gen = None
+                    gen_cls = getattr(torch_mod, "Generator", None)
+                    if callable(gen_cls):
+                        gen = gen_cls(device=device)
+                        gen.manual_seed(seed_val)
+                    if gen is not None:
+                        t_fp32 = (
+                            torch_mod.randn(
+                                shape,
+                                dtype=torch_mod.float32,
+                                device=device,
+                                generator=gen,
+                            )
+                            * 0.75
+                        )
+                    else:
+                        t_fp32 = (
+                            torch_mod.randn(
+                                shape, dtype=torch_mod.float32, device=device
+                            )
+                            * 0.75
+                        )
+                    tensors.append(
+                        t_fp32.to(resolve_torch_dtype(torch_mod, canon_dt)).contiguous()
                     )
-                )
+                else:
+                    f_vals = [rng.gauss(0.0, 0.75) for _ in range(numel)]
+                    tensors.append(
+                        _make_tensor_from_floats(
+                            torch_mod,
+                            f_vals,
+                            shape,
+                            canon_dtype=canon_dt,
+                            device=device,
+                        )
+                    )
         batches.append(tensors)
     return batches
 
@@ -1271,9 +1508,16 @@ def tensors_alias_or_overlap(a: Any, b: Any) -> bool:
 
 def _snapshot_tensor_bits(
     tensor: Any,
-) -> tuple[str, tuple[int, ...], list[float | int]]:
+) -> tuple[str, tuple[int, ...], Any]:
     dt = _tensor_dtype(tensor)
     shp = _tensor_shape(tensor)
+    if (
+        not isinstance(tensor, M2EvalTensor)
+        and callable(getattr(tensor, "detach", None))
+        and callable(getattr(tensor, "clone", None))
+        and callable(getattr(tensor, "eq", None))
+    ):
+        return dt, shp, tensor.detach().clone()
     if dt in INTEGER_DTYPE_NAMES or dt == "bool":
         return dt, shp, _tensor_flat_ints(tensor)
     return dt, shp, _tensor_flat_floats(tensor)
@@ -1281,12 +1525,34 @@ def _snapshot_tensor_bits(
 
 def _assert_snapshot_unchanged(
     tensor: Any,
-    snap: tuple[str, tuple[int, ...], list[float | int]],
+    snap: tuple[str, tuple[int, ...], Any],
     label: str,
 ) -> None:
-    cur_dt, cur_shp, cur_vals = _snapshot_tensor_bits(tensor)
     exp_dt, exp_shp, exp_vals = snap
-    if cur_dt != exp_dt or cur_shp != exp_shp or len(cur_vals) != len(exp_vals):
+    cur_dt = _tensor_dtype(tensor)
+    cur_shp = _tensor_shape(tensor)
+    if cur_dt != exp_dt or cur_shp != exp_shp:
+        raise RuntimeError(
+            f"Read-only input {label} metadata mutated: ({cur_dt}, {cur_shp}) != ({exp_dt}, {exp_shp})"
+        )
+    if (
+        not isinstance(exp_vals, list)
+        and callable(getattr(tensor, "eq", None))
+        and callable(getattr(exp_vals, "eq", None))
+    ):
+        same = tensor.eq(exp_vals)
+        if (
+            cur_dt not in INTEGER_DTYPE_NAMES
+            and cur_dt != "bool"
+            and callable(getattr(tensor, "isnan", None))
+        ):
+            same = same | (tensor.isnan() & exp_vals.isnan())
+        if not bool(same.all().item()):
+            raise RuntimeError(f"Read-only input {label} mutated in-place on GPU")
+        return
+
+    _, _, cur_vals = _snapshot_tensor_bits(tensor)
+    if len(cur_vals) != len(exp_vals):
         raise RuntimeError(
             f"Read-only input {label} metadata mutated: ({cur_dt}, {cur_shp}) != ({exp_dt}, {exp_shp})"
         )
