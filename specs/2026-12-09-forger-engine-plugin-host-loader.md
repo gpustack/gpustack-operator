@@ -1,7 +1,6 @@
 # Spec: ModelDeploymentForger ForgeEnginePlugin/v1 Host Loader and CaptureUnit Passthrough
 
-Status: Building
-Blocked on: Implementation of tasks T4-T5 on branch forge-engine-plugin-host-loader prior to shipping.
+Status: Shipped
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-11-30-forger-forgevo-runner-contract.md](2026-11-30-forger-forgevo-runner-contract.md) · [2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md](2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md)
@@ -274,7 +273,7 @@ Ordered as a dependency-aware DAG with disjoint `Owns:` globs (`T2` || `T3` can 
       Acceptance: `probe.py` delegates to `plugin.discover_and_probe` when loaded, enforces fail-closed collective/dense-GEMM/host-sync/node-count (`2..5`) checks on returned `CaptureUnit`s, and falls back cleanly when `load_engine_plugin()` is `None`; `forge_verifier.py` delegates `CaptureUnit`-backed candidates to `plugin.build_stock_callable` and `plugin.generate_inputs` while keeping `forge-verifier` as sole `verification-report.json` authority, and fixes the `< 5%` `EMPTY_OR_DEGENERATE_GRAPH` guard for fast real device kernels (`>= 1.0 us`) vs host-bound eager baselines (`host_bound_ratio >= 0.8`); `kernel_loader.py` delegates `install_dispatch` with a verified `DeviceLauncher` adapter and merges plugin stats into `/gpustack/v1/runtime_config`.
       Verify: `(cd engine-sentinel/python && uv run pytest) && make lint python`
 
-- [ ] **T5 · End-to-End Cross-Layer Verification, Docs Sync, & PR Readiness**
+- [x] **T5 · End-to-End Cross-Layer Verification, Docs Sync, & PR Readiness**
       Blocked by: T3, T4
       Owns: `docs/modules/model-deployment/`, `docs/README.md`, `specs/2026-12-09-forger-engine-plugin-host-loader.md`
       Acceptance: Document the `ForgeEnginePlugin/v1` host-loader contract, `GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN` setting, `GPUSTACK_FORGE_ENGINE_PLUGIN_DIR` / `GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE` env contract, and `CaptureUnit` passthrough in operator docs (keeping `docs/README.md` in sync); run full Go test suite on all touched packages, full `engine-sentinel` pytest suite, `make lint`, `make lint python`, and `make lint docs` with zero errors; flip spec `Status: Built`.
@@ -282,7 +281,7 @@ Ordered as a dependency-aware DAG with disjoint `Owns:` globs (`T2` || `T3` can 
 
 ### Test Plan
 
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 - Preserve all existing `281+` `engine-sentinel` pytest cases and all Go `modelkernelkey`/`modelforger`/`ingest`/`worker` table-driven tests unchanged for legacy non-plugin flows so backward compatibility is proven continuously.
