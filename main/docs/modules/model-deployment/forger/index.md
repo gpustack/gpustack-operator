@@ -132,6 +132,11 @@ target role's GPU architecture. `forge-runner` generates candidate kernels, and 
   or `BrokeredTemplateParameterized` for `Active` promotion. `DevOnly` blocks `Active` promotion.
 - **Hardened sandbox**: Containers run non-privileged with a read-only root filesystem, a bounded
   `/tmp` volume, and no container runtime. Images keep their default `USER`.
+- **Optional engine plugin**: When `forger-enable-engine-plugin` is `true` (default), a zero-GPU
+  `stage-engine-plugin` init container copies an optional SHA-256-verified `ForgeEnginePlugin/v1`
+  bundle from `GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE` (default `/opt/gpustack/engine-plugin`) into
+  read-only `/var/run/gpustack/forge/plugin` for `forge-verifier` and bound serving `Pod`s.
+  Runner images without `forge-engine-plugin.yaml` fall back cleanly to built-in sentinel logic.
 - **Mock testing**: Set *`sandbox.runnerMode`* to `Mock` and omit *`sandbox.runner`* to test
   forging without an external runner image.
 
@@ -411,7 +416,9 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
 ### Upgrade and downgrade
 
 Upgrading to an operator release with `ModelDeploymentForger` causes no rollout churn for existing
-`ModelDeployment`s that omit *`spec.roles[*].kernelArtifactRef`*.
+`ModelDeployment`s that omit *`spec.roles[*].kernelArtifactRef`* and have no `forger-binding`
+annotation. To disable `stage-engine-plugin` staging cluster-wide without unbinding forgers, set
+the `forger-enable-engine-plugin` `Setting` (`GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN`) to `false`.
 
 Before downgrading to a release without `ModelDeploymentForger`, run these steps in order:
 
@@ -431,6 +438,7 @@ Before downgrading to a release without `ModelDeploymentForger`, run these steps
 | Category | Status | Scope |
 |---|---|---|
 | Unconditional operators | Supported | `rmsnorm`, `layernorm`, `rope_kv_append`, `activation_quant`, `moe_router_topk`, `moe_permute_unpermute`, `paged_attention`, `ragged_prefill_attention`, `mla_local`, `speculative_verify`, `sampling_logits`, `custom_elementwise_fusion`, `moe_grouped_gemm` |
+| Plugin capture units | Supported | `custom_op` and `fx_subgraph` (`2`–`5` nodes) when a verified `ForgeEnginePlugin/v1` bundle is staged; host-sync calls remain excluded |
 | Capability-gated GEMM | Supported | `fp8_block_scaled_gemm` on `nvidia/sm_90a`, `nvidia/sm_100a`, `amd/gfx942`, and `amd/gfx950` only |
 | Dense and ungated GEMM | Excluded | `cublas*`, `hipblas*`, `rocblas*`, `aten::mm`, `deep_gemm*`, `mxfp8_gemm`, `nvfp4_gemm` |
 | Multi-GPU collectives | Excluded | `nccl*`, `rccl*`, `hccl*`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all` |

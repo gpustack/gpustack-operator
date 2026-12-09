@@ -1367,6 +1367,11 @@ prefixes; the operator injects input, output, state, engine image, and knowledge
 or <code>BrokeredTemplateParameterized</code> for <code>Active</code> promotion. <code>DevOnly</code> blocks <code>Active</code> promotion.</li>
 <li><strong>Hardened sandbox</strong>: Containers run non-privileged with a read-only root filesystem, a bounded
 <code>/tmp</code> volume, and no container runtime. Images keep their default <code>USER</code>.</li>
+<li><strong>Optional engine plugin</strong>: When <code>forger-enable-engine-plugin</code> is <code>true</code> (default), a zero-GPU
+<code>stage-engine-plugin</code> init container copies an optional SHA-256-verified <code>ForgeEnginePlugin/v1</code>
+bundle from <code>GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE</code> (default <code>/opt/gpustack/engine-plugin</code>) into
+read-only <code>/var/run/gpustack/forge/plugin</code> for <code>forge-verifier</code> and bound serving <code>Pod</code>s.
+Runner images without <code>forge-engine-plugin.yaml</code> fall back cleanly to built-in sentinel logic.</li>
 <li><strong>Mock testing</strong>: Set <em><code>sandbox.runnerMode</code></em> to <code>Mock</code> and omit <em><code>sandbox.runner</code></em> to test
 forging without an external runner image.</li>
 </ul>
@@ -1701,7 +1706,9 @@ usage summary.</li>
 </table>
 <h3 id="upgrade-and-downgrade">Upgrade and downgrade</h3>
 <p>Upgrading to an operator release with <code>ModelDeploymentForger</code> causes no rollout churn for existing
-<code>ModelDeployment</code>s that omit <em><code>spec.roles[*].kernelArtifactRef</code></em>.</p>
+<code>ModelDeployment</code>s that omit <em><code>spec.roles[*].kernelArtifactRef</code></em> and have no <code>forger-binding</code>
+annotation. To disable <code>stage-engine-plugin</code> staging cluster-wide without unbinding forgers, set
+the <code>forger-enable-engine-plugin</code> <code>Setting</code> (<code>GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN</code>) to <code>false</code>.</p>
 <p>Before downgrading to a release without <code>ModelDeploymentForger</code>, run these steps in order:</p>
 <ol>
 <li>Delete all <code>ModelDeploymentForger</code> resources in every namespace and verify all
@@ -1728,6 +1735,11 @@ for replicas to return to stock kernels.</li>
 					<td>Unconditional operators</td>
 					<td>Supported</td>
 					<td><code>rmsnorm</code>, <code>layernorm</code>, <code>rope_kv_append</code>, <code>activation_quant</code>, <code>moe_router_topk</code>, <code>moe_permute_unpermute</code>, <code>paged_attention</code>, <code>ragged_prefill_attention</code>, <code>mla_local</code>, <code>speculative_verify</code>, <code>sampling_logits</code>, <code>custom_elementwise_fusion</code>, <code>moe_grouped_gemm</code></td>
+			</tr>
+			<tr>
+					<td>Plugin capture units</td>
+					<td>Supported</td>
+					<td><code>custom_op</code> and <code>fx_subgraph</code> (<code>2</code>–<code>5</code> nodes) when a verified <code>ForgeEnginePlugin/v1</code> bundle is staged; host-sync calls remain excluded</td>
 			</tr>
 			<tr>
 					<td>Capability-gated GEMM</td>
