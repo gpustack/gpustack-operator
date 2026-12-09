@@ -2720,6 +2720,65 @@ func TestModelDeploymentReconciler_RenderVersionFloorAndPredicate(t *testing.T) 
 		newMD.Annotations = map[string]string{modelDeploymentMinRenderVersionAnnotation: "1"}
 		assert.True(t, pred.Update(ctrlevent.UpdateEvent{ObjectOld: oldMD, ObjectNew: newMD}))
 	})
+
+	t.Run("watch predicate wakes on forger-binding annotation change", func(t *testing.T) {
+		pred := modelDeploymentForgerBindingChangedPredicate()
+		baseMD := newRenderDeployment()
+
+		assert.False(t, pred.Create(ctrlevent.CreateEvent{Object: baseMD}))
+		assert.False(t, pred.Delete(ctrlevent.DeleteEvent{Object: baseMD}))
+		assert.False(t, pred.Generic(ctrlevent.GenericEvent{Object: baseMD}))
+		assert.False(t, pred.Update(ctrlevent.UpdateEvent{ObjectOld: nil, ObjectNew: baseMD}))
+		assert.False(t, pred.Update(ctrlevent.UpdateEvent{ObjectOld: baseMD, ObjectNew: nil}))
+
+		for _, tc := range []struct {
+			name   string
+			oldAnn map[string]string
+			newAnn map[string]string
+			want   bool
+		}{
+			{
+				name: "unchanged without annotation",
+				want: false,
+			},
+			{
+				name:   "unrelated annotation change ignored",
+				oldAnn: map[string]string{"example.com/a": "1"},
+				newAnn: map[string]string{"example.com/a": "2"},
+				want:   false,
+			},
+			{
+				name:   "unchanged forger-binding ignored",
+				oldAnn: map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: `{"term":1,"enginePluginImage":"gpustack/forgevo:v1"}`},
+				newAnn: map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: `{"term":1,"enginePluginImage":"gpustack/forgevo:v1"}`},
+				want:   false,
+			},
+			{
+				name:   "adding forger-binding wakes controller",
+				newAnn: map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: `{"term":1,"enginePluginImage":"gpustack/forgevo:v1"}`},
+				want:   true,
+			},
+			{
+				name:   "updating enginePluginImage in forger-binding wakes controller",
+				oldAnn: map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: `{"term":1,"enginePluginImage":"gpustack/forgevo:v1"}`},
+				newAnn: map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: `{"term":1,"enginePluginImage":"gpustack/forgevo:v2"}`},
+				want:   true,
+			},
+			{
+				name:   "clearing forger-binding wakes controller",
+				oldAnn: map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: `{"term":1,"enginePluginImage":"gpustack/forgevo:v1"}`},
+				want:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				oldMD := newRenderDeployment()
+				oldMD.Annotations = tc.oldAnn
+				newMD := newRenderDeployment()
+				newMD.Annotations = tc.newAnn
+				assert.Equal(t, tc.want, pred.Update(ctrlevent.UpdateEvent{ObjectOld: oldMD, ObjectNew: newMD}))
+			})
+		}
+	})
 }
 
 // TestModelDeploymentReconciler_MultiMemberRenderVersionUniformity verifies that a multi-member

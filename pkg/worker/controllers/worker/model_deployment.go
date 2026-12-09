@@ -3500,6 +3500,7 @@ func (r *ModelDeploymentReconciler) SetupController(ctx context.Context, opts co
 				ctrlpredicate.Or(
 					ctrlpredicate.GenerationChangedPredicate{},
 					modelDeploymentMinRenderVersionChangedPredicate(),
+					modelDeploymentForgerBindingChangedPredicate(),
 				),
 			),
 		).
@@ -3920,6 +3921,31 @@ func modelDeploymentMinRenderVersionChangedPredicate() ctrlpredicate.Predicate {
 			}
 			return e.ObjectOld.GetAnnotations()[modelDeploymentMinRenderVersionAnnotation] !=
 				e.ObjectNew.GetAnnotations()[modelDeploymentMinRenderVersionAnnotation]
+		},
+	}
+}
+
+// modelDeploymentForgerBindingChangedPredicate passes an update when the deployment's
+// modeldeployment.gpustack.ai/forger-binding annotation changes (for example when a
+// ModelDeploymentForger attaches, updates, or clears enginePluginImage so the serving
+// Pod rolls out stage-engine-plugin without waiting for a spec change or resync).
+func modelDeploymentForgerBindingChangedPredicate() ctrlpredicate.Predicate {
+	return ctrlpredicate.Funcs{
+		CreateFunc: func(ctrlevent.CreateEvent) bool {
+			return false
+		},
+		DeleteFunc: func(ctrlevent.DeleteEvent) bool {
+			return false
+		},
+		GenericFunc: func(ctrlevent.GenericEvent) bool {
+			return false
+		},
+		UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			return e.ObjectOld.GetAnnotations()[workercore.ModelDeploymentForgerBindingAnnotationKey] !=
+				e.ObjectNew.GetAnnotations()[workercore.ModelDeploymentForgerBindingAnnotationKey]
 		},
 	}
 }
