@@ -1131,3 +1131,320 @@ def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter): re
     art_dir.mkdir()
     status = load_kernel_dispatch_manifest(art_dir)
     assert status.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+
+
+def test_plugin_dispatch_wrapped_handle_unwrapping_and_empty_per_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unwrap handle from wrapped install_dispatch dicts and ignore empty perKey metadata."""
+    from gpustack_engine_sentinel.kernel_loader import _extract_plugin_handle_stats
+
+    reset_process_kernel_registry()
+    try:
+        key = format_local_kernel_key(
+            engine="vLLM",
+            engine_version="0.8.5",
+            manufacturer="nvidia",
+            arch="sm_90a",
+            op_family="fx_subgraph",
+            const_axes={"hidden_size": 128},
+            input_dtypes=["bfloat16"],
+            output_dtypes=["bfloat16"],
+            allow_capture_units=True,
+        )
+
+        # Direct _extract_plugin_handle_stats checks: empty perKey returns {} cleanly,
+        # never misinterpreting metadata fields as kernel keys.
+        empty_wrapper = {
+            "protocolVersion": FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+            "engine": "vLLM",
+            "perKey": {},
+        }
+        assert _extract_plugin_handle_stats(empty_wrapper) == {}
+
+        populated_wrapper = {
+            "protocolVersion": FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+            "engine": "vLLM",
+            "perKey": {
+                key: {
+                    "applicableInvocations": 3,
+                    "forgedExecutions": 2,
+                    "fallbackExecutions": 1,
+                }
+            },
+        }
+        extracted = _extract_plugin_handle_stats(populated_wrapper)
+        assert list(extracted.keys()) == [key]
+        assert extracted[key]["compiled_hits"] == 2
+        assert extracted[key]["runtime_fallbacks"] == 1
+        assert extracted[key]["applicable_invocations"] == 3
+
+        # End-to-end install_plugin_dispatch returning wrapped snapshot dict with live handle.
+        art_dir = tmp_path / "wrapped_art"
+        (art_dir / "kernels" / "fx_wrap").mkdir(parents=True)
+        (art_dir / "solutions").mkdir(parents=True)
+        cubin = art_dir / "kernels" / "fx_wrap" / "fused.cubin"
+        cubin.write_bytes(_make_elf64_cubin(sm=90))
+        lt_path = art_dir / "kernels" / "fx_wrap" / "launch_table.json"
+        lt_path.write_text(_make_capture_launch_table().to_json(), encoding="utf-8")
+        sol_path = art_dir / "solutions" / "fx_wrap.json"
+        sol_path.write_text(json.dumps({"name": "fx_wrap"}), encoding="utf-8")
+        (art_dir / "dispatch-manifest.json").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+                    "compatibility": {
+                        "engine": "vLLM",
+                        "engineVersion": "0.8.5",
+                        "manufacturer": "nvidia",
+                        "architecture": "sm_90a",
+                    },
+                    "checksums": {
+                        "kernels/fx_wrap/fused.cubin": _sha256_prefixed(
+                            cubin.read_bytes()
+                        ),
+                        "kernels/fx_wrap/launch_table.json": _sha256_prefixed(
+                            lt_path.read_bytes()
+                        ),
+                        "solutions/fx_wrap.json": _sha256_prefixed(
+                            sol_path.read_bytes()
+                        ),
+                    },
+                    "entries": [
+                        {
+                            "localKernelKey": key,
+                            "definition": "fx_wrap",
+                            "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                            "solutionPath": "solutions/fx_wrap.json",
+                            "solutionSha256": _sha256_prefixed(sol_path.read_bytes()),
+                            "deviceArtifact": {
+                                "sourceDsl": "triton",
+                                "deviceBinaryPath": "kernels/fx_wrap/fused.cubin",
+                                "deviceBinarySha256": _sha256_prefixed(
+                                    cubin.read_bytes()
+                                ),
+                                "launchTablePath": "kernels/fx_wrap/launch_table.json",
+                                "launchTableSha256": _sha256_prefixed(
+                                    lt_path.read_bytes()
+                                ),
+                                "maxWorkspaceBytes": 0,
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        plugin_code = f"""
+from __future__ import annotations
+
+class _LiveWrappedHandle:
+    def __init__(self, key: str):
+        self.key = key
+        self.forged = 0
+
+    def snapshot(self):
+        if self.forged == 0:
+            return {{
+                "protocolVersion": {FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION!r},
+                "engine": "vLLM",
+                "perKey": {{}},
+            }}
+        return {{
+            "protocolVersion": {FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION!r},
+            "engine": "vLLM",
+            "perKey": {{
+                self.key: {{
+                    "applicableInvocations": self.forged,
+                    "forgedExecutions": self.forged,
+                    "fallbackExecutions": 0,
+                }}
+            }},
+        }}
+
+def discover_and_probe(engine_ctx, budget):
+    return {{"capture_units": []}}
+
+def build_stock_callable(capture_unit):
+    return lambda x: x
+
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile="normal", device="cpu", seed=0):
+    return ([], {{}})
+
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
+    keys = device_launcher_adapter.list_keys()
+    live = _LiveWrappedHandle(keys[0])
+    engine_ctx["live_handle"] = live
+    return {{
+        "protocolVersion": {FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION!r},
+        "engine": "vLLM",
+        "handle": live,
+        "perKey": {{}},
+    }}
+"""
+        plugin_dir = _stage_plugin_bundle(
+            tmp_path / "wrapped_plugin",
+            package_name="wrapped_dispatch_plugin_1",
+            plugin_source=plugin_code,
+        )
+        monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_dir))
+        monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(art_dir))
+
+        reg = KernelDispatchRegistry()
+        status = reg.load_from_env(
+            engine="vLLM",
+            engine_version="0.8.5",
+            manufacturer="nvidia",
+            architecture="sm_90a",
+            force=True,
+        )
+        ctx: dict[str, Any] = {}
+        wrapped_ret = reg.install_plugin_dispatch(ctx)
+        assert isinstance(wrapped_ret, dict)
+        assert status.plugin_dispatch_handles == [ctx["live_handle"]]
+
+        # Before any hits, empty perKey leaves only the loaded kernel key with 0 counts.
+        rep0 = status.to_report()
+        assert list(rep0["kernel_dispatch_stats"].keys()) == [key]
+        assert rep0["kernel_dispatch_stats"][key]["compiled_hits"] == 0
+
+        # Live counter increment on unwrapped handle appears dynamically on next scrape.
+        ctx["live_handle"].forged = 2
+        rep1 = status.to_report()
+        assert list(rep1["kernel_dispatch_stats"].keys()) == [key]
+        assert rep1["kernel_dispatch_stats"][key]["compiled_hits"] == 2
+        assert rep1["kernel_dispatch_stats"][key]["applicable_invocations"] == 2
+        assert rep1["kernel_dispatch_stats"][key]["runtime_fallbacks"] == 0
+        # Passing the wrapped dict itself directly to _extract_plugin_handle_stats also polls live.
+        direct_live = _extract_plugin_handle_stats(wrapped_ret)
+        assert list(direct_live.keys()) == [key]
+        assert direct_live[key]["compiled_hits"] == 2
+    finally:
+        reset_process_kernel_registry()
+
+
+def test_forge_verifier_passes_normal_stress_profile_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure forge_verifier passes stress_profile='normal' (never None) by default."""
+    fake_torch_dir = _make_fake_torch_dir(tmp_path / "strict_stress_torch")
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(
+            p for p in [str(fake_torch_dir), str(REPO_PYTHON_ROOT), existing_pp] if p
+        ),
+    )
+    monkeypatch.setenv("GPUSTACK_FORGE_VERIFY_WARMUP_ITERS", "1")
+    monkeypatch.setenv("GPUSTACK_FORGE_VERIFY_BENCH_ITERS", "2")
+
+    cu = _make_sample_capture_unit(kind="fx_subgraph", capture_id="cap_fx_strict_sp")
+    key = cu["localKernelKey"]
+    seen_log = tmp_path / "seen_stress_profiles.jsonl"
+
+    plugin_code = f"""
+from __future__ import annotations
+import json, time
+from pathlib import Path
+
+_SEEN_LOG = Path({str(seen_log)!r})
+
+def discover_and_probe(engine_ctx, budget):
+    return {{"capture_units": []}}
+
+def build_stock_callable(capture_unit):
+    scale = float((capture_unit.get("scalars") or {{}}).get("scale", 2.0))
+    def _stock(x):
+        time.sleep(0.002)
+        return (x + 1.0) * scale
+    return _stock
+
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile: str = "normal", device="cpu", seed=0):
+    if not isinstance(stress_profile, str) or not stress_profile:
+        raise TypeError(f"stress_profile must be a non-empty str, got {{stress_profile!r}}")
+    with _SEEN_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(stress_profile) + "\\n")
+    import torch
+    x = torch.randn_seeded((4, 128), dtype=torch.bfloat16, device=device, seed=seed)
+    return ([x], {{}})
+
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
+    return None
+"""
+    plugin_dir = _stage_plugin_bundle(
+        tmp_path / "strict_sp_plugin",
+        package_name="strict_stress_profile_plugin_1",
+        plugin_source=plugin_code,
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_dir))
+
+    in_dir = tmp_path / "strict_in"
+    out_dir = tmp_path / "strict_out"
+    rep_path = tmp_path / "strict_verified" / "verification-report.json"
+    (in_dir / "capture-units").mkdir(parents=True)
+    (out_dir / "solutions").mkdir(parents=True)
+    (out_dir / "kernels" / "fx_sp").mkdir(parents=True)
+
+    (in_dir / "capture-units" / "cap_fx_strict_sp.json").write_text(
+        json.dumps(cu), encoding="utf-8"
+    )
+    (in_dir / "forge-request.json").write_text(
+        json.dumps(
+            {
+                "engine": "vLLM",
+                "engineVersion": "0.8.5",
+                "manufacturer": "nvidia",
+                "architecture": "sm_90a",
+                "minSpeedupRatio": 1.05,
+                "atol": 0.01,
+                "rtol": 0.01,
+                "targetKernelKeys": [key],
+                "captureUnits": [cu],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cand_py = out_dir / "kernels" / "fx_sp" / "kernel.py"
+    cand_py.write_text("def run(x):\n    return (x + 1.0) * 2.0\n", encoding="utf-8")
+    sol_json = out_dir / "solutions" / "fx_sp.json"
+    sol_json.write_text(json.dumps({"name": "fx_sp"}), encoding="utf-8")
+    (out_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": "gpustack-forge-dispatch/v1",
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8.5",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "entries": [
+                    {
+                        "localKernelKey": key,
+                        "definition": "cap_fx_strict_sp",
+                        "libraryPath": "kernels/fx_sp/kernel.py",
+                        "librarySha256": _sha256_prefixed(cand_py.read_bytes()),
+                        "solutionPath": "solutions/fx_sp.json",
+                        "solutionSha256": _sha256_prefixed(sol_json.read_bytes()),
+                        "entrypoint": "run",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+    )
+    assert res.overall_status == "PASSED", res.to_dict()
+    seen = [
+        json.loads(line)
+        for line in seen_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert "normal" in seen
+    assert all(isinstance(sp, str) and sp for sp in seen)

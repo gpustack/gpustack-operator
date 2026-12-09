@@ -991,6 +991,8 @@ def _extract_plugin_handle_stats(handle: Any) -> dict[str, dict[str, int]]:
     """Read per-key monotonic dispatch counters from a plugin DispatchStatsHandle."""
     if handle is None:
         return {}
+    if isinstance(handle, Mapping) and handle.get("handle") is not None:
+        handle = handle["handle"]
     payload: Any = handle
     for method_name in ("snapshot", "to_dict", "get_stats", "stats"):
         attr = getattr(handle, method_name, None)
@@ -1006,11 +1008,17 @@ def _extract_plugin_handle_stats(handle: Any) -> dict[str, dict[str, int]]:
 
     out: dict[str, dict[str, int]] = {}
     if isinstance(payload, Mapping):
-        nested_stats = payload.get("kernel_dispatch_stats") or payload.get(
-            "kernelDispatchStats"
-        )
-        if isinstance(nested_stats, Mapping):
-            payload = nested_stats
+        for container_key in (
+            "kernel_dispatch_stats",
+            "kernelDispatchStats",
+            "per_key",
+            "perKey",
+        ):
+            if container_key in payload and isinstance(payload[container_key], Mapping):
+                payload = payload[container_key]
+                if not payload:
+                    return {}
+                break
         single_key = payload.get("local_kernel_key") or payload.get("localKernelKey")
         if isinstance(single_key, str) and single_key.strip():
             out[single_key.strip()] = _normalize_plugin_stats_entry(payload)
@@ -2164,6 +2172,8 @@ class KernelDispatchRegistry:
     def register_plugin_dispatch_handle(self, handle: Any) -> None:
         if handle is None:
             return
+        if isinstance(handle, Mapping) and handle.get("handle") is not None:
+            handle = handle["handle"]
         with self._lock:
             if handle not in self._status.plugin_dispatch_handles:
                 self._status.plugin_dispatch_handles.append(handle)

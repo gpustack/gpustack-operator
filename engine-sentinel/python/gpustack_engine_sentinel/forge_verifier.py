@@ -4987,7 +4987,7 @@ def _evaluate_entry_with_isolated_candidate(
             raw = engine_plugin.generate_inputs(
                 capture_unit,
                 bucket_axes,
-                stress_profile=stress_profile,
+                stress_profile=stress_profile or "normal",
                 device=device,
                 seed=secrets.randbits(31),
             )
