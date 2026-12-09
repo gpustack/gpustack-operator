@@ -809,7 +809,9 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Args:                     mockVerifierArgs,
 				Resources:                *gpuResources.DeepCopy(),
 				SecurityContext:          sandboxContainerSecurityContext(),
-				VolumeMounts:             verifierVolumeMounts(stateEnabled, false, false),
+				// Mock mode runs the built-in Go verifier and intentionally omits
+				// forge-stage-sentinel and stage-engine-plugin regardless of EnableEnginePlugin.
+				VolumeMounts: verifierVolumeMounts(stateEnabled, false, false),
 			},
 		}
 	} else {

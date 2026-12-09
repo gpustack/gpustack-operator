@@ -40,6 +40,9 @@ const (
 	MaxFXSubgraphNodes = 5
 	// MaxCaptureIDLength bounds CaptureUnit captureId identifiers.
 	MaxCaptureIDLength = 128
+	// MaxCaptureUnitBytes caps a single CaptureUnit JSON payload to keep ForgeRequest and ConfigMap
+	// inputs bounded well below Kubernetes etcd object limits.
+	MaxCaptureUnitBytes = 64 * 1024
 
 	// ArtifactFormatPythonSource identifies single-file Python/Triton source dispatch entries.
 	ArtifactFormatPythonSource = "python_source"
@@ -646,6 +649,9 @@ func ValidateCaptureUnit(raw json.RawMessage, target *modelkernelkey.Compatibili
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return zero, errors.New("captureUnit must be a JSON object")
 	}
+	if len(trimmed) > MaxCaptureUnitBytes {
+		return zero, fmt.Errorf("captureUnit exceeds %d-byte limit (%d bytes)", MaxCaptureUnitBytes, len(trimmed))
+	}
 
 	var env captureUnitEnvelope
 	if err := json.Unmarshal(trimmed, &env); err != nil {
@@ -965,7 +971,12 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	}
 	if len(req.CaptureUnits) > 0 {
 		seenCaptureIDs := make(map[string]struct{}, len(req.CaptureUnits))
+		totalCaptureBytes := 0
 		for i, rawUnit := range req.CaptureUnits {
+			totalCaptureBytes += len(bytes.TrimSpace(rawUnit))
+			if totalCaptureBytes > MaxInputConfigMapBytes {
+				return fmt.Errorf("captureUnits aggregate size exceeds %d-byte budget", MaxInputConfigMapBytes)
+			}
 			meta, err := ValidateCaptureUnit(rawUnit, &target)
 			if err != nil {
 				return fmt.Errorf("captureUnits[%d]: %w", i, err)

@@ -169,7 +169,16 @@ func resolveModelDeploymentEnginePluginRender(
 		return "", ""
 	}
 	binding, ok, err := readForgerBinding(md)
-	if err != nil || !ok {
+	if err != nil {
+		ctrllog.FromContext(ctx).V(1).Info(
+			"skipping engine plugin render: forger binding annotation is unreadable",
+			"namespace", md.Namespace,
+			"name", md.Name,
+			"err", err,
+		)
+		return "", ""
+	}
+	if !ok {
 		return "", ""
 	}
 	img := strings.TrimSpace(binding.EnginePluginImage)

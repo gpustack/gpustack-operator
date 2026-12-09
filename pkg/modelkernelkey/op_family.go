@@ -531,30 +531,36 @@ func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 
 func matchHostSyncExclusion(lower string, tokens []string) (string, bool) {
 	exactHostSyncOps := []string{
+		"item", "nonzero",
 		"aten::item", "aten.item", "tensor.item",
-		"aten::_local_scalar_dense", "aten._local_scalar_dense", "_local_scalar_dense",
+		"aten::_local_scalar_dense", "aten._local_scalar_dense",
 		"aten::nonzero", "aten.nonzero", "torch.nonzero",
 		"aten::tolist", "aten.tolist", "tensor.tolist",
 		"aten::numpy", "tensor.numpy",
 		"aten::cpu", "tensor.cpu",
+		"cudamemcpy", "hipmemcpy",
+	}
+	for _, op := range exactHostSyncOps {
+		if lower == op || (strings.HasPrefix(op, "aten") && strings.HasPrefix(lower, op+".")) {
+			return "host-synchronizing operator (" + op + ")", true
+		}
+	}
+	fuzzyHostSyncSubstrings := []string{
+		"_local_scalar_dense",
 		"cuda.synchronize", "torch.cuda.synchronize",
 		"cuda_synchronize", "hip_synchronize",
 		"device_synchronize", "stream_synchronize",
 		"cudadevicesynchronize", "cudastreamsynchronize",
 		"hipdevicesynchronize", "hipstreamsynchronize",
-		"cudamemcpy", "hipmemcpy",
 		"memcpy_d2h", "memcpy_h2d",
 		"host_sync", "cpu_sync",
 	}
-	for _, op := range exactHostSyncOps {
-		if lower == op || strings.Contains(lower, op) {
+	for _, op := range fuzzyHostSyncSubstrings {
+		if strings.Contains(lower, op) {
 			return "host-synchronizing operator (" + op + ")", true
 		}
 	}
-	if lower == "item" || lower == "nonzero" {
-		return "host-synchronizing operator (" + lower + ")", true
-	}
-	for _, tok := range []string{"d2h", "h2d", "dtoh", "htod"} {
+	for _, tok := range []string{"d2h", "h2d", "dtoh", "htod", "cudamemcpy", "hipmemcpy"} {
 		if hasToken(tokens, tok) {
 			return "host-synchronizing transfer (" + tok + ")", true
 		}

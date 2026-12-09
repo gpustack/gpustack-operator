@@ -1529,4 +1529,12 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 
 	manifest.Entries[0].IRHash16 = "ABCDEF0123456789"
 	require.ErrorContains(t, ValidateDispatchManifest(manifest, 1.05), "irHash16")
+
+	// Oversized single CaptureUnit is rejected fail-closed before ConfigMap rendering.
+	oversizedUnit := json.RawMessage(
+		`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_huge","kind":"custom_op","localKernelKey":"` +
+			customKey + `","targetOp":"custom.op","padding":"` + strings.Repeat("x", MaxCaptureUnitBytes) + `"}`,
+	)
+	_, err = ValidateCaptureUnit(oversizedUnit, target)
+	require.ErrorContains(t, err, "exceeds")
 }

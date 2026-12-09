@@ -1046,8 +1046,14 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	maxKernels := effectiveMaxKernelsPerGeneration(roleSpec)
 	observedNow := meta.NewTime(now)
+	enableEnginePlugin := settings.ForgerEnableEnginePlugin.ShouldValueBool(ctx)
 	hookCapabilities := probeOpHookStatusMap(probeResp.Payload)
-	allowCaptureUnits := probeResp.Payload.Diagnostics.EnginePluginActive || len(probeResp.Payload.CaptureUnits) > 0
+	if !enableEnginePlugin && len(hookCapabilities) > 0 {
+		delete(hookCapabilities, modelkernelkey.OpFamilyCustomOp)
+		delete(hookCapabilities, modelkernelkey.OpFamilyFXSubgraph)
+	}
+	allowCaptureUnits := enableEnginePlugin &&
+		(probeResp.Payload.Diagnostics.EnginePluginActive || len(probeResp.Payload.CaptureUnits) > 0)
 	probeCaps := modelkernelkey.OpCapabilities{
 		Manufacturer: hw.Manufacturer,
 		Arch:         hw.Arch,
@@ -1254,6 +1260,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		}
 	}
 
+	enableDeviceAot := settings.ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx)
+	enableEnginePlugin := settings.ForgerEnableEnginePlugin.ShouldValueBool(ctx)
+	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
+
 	defs, workloads := buildSandboxDefinitionsAndWorkloads(payload, forgeKeys)
 	targetCompat := modelkernelkey.CompatibilityTarget{
 		Engine:        md.Spec.Engine.Name,
@@ -1261,7 +1271,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		Manufacturer:  hw.Manufacturer,
 		Arch:          hw.Arch,
 	}
-	captureUnits := buildSandboxCaptureUnits(payload, forgeKeys, targetCompat)
+	var captureUnits []json.RawMessage
+	if enableEnginePlugin {
+		captureUnits = buildSandboxCaptureUnits(ctx, payload, forgeKeys, targetCompat)
+	}
 	podName, cmName, err := newForgerSandboxObjectNames(mdf.Name, roleSpec.Name, rs.ActiveGeneration)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -1322,9 +1335,6 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		return ctrl.Result{}, err
 	}
 
-	enableDeviceAot := settings.ForgerEnableDeviceAotArtifacts.ShouldValueBool(ctx)
-	enableEnginePlugin := settings.ForgerEnableEnginePlugin.ShouldValueBool(ctx)
-	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
 	sandboxRuntimeClassName, rcErr := r.resolveSandboxRuntimeClassName(ctx, accType, hw.Manufacturer)
 	if rcErr != nil {
 		_ = r.Client.Delete(ctx, cm)
@@ -1445,6 +1455,7 @@ func (r *ModelDeploymentForgerReconciler) resolveSandboxRuntimeClassName(
 }
 
 func buildSandboxCaptureUnits(
+	ctx context.Context,
 	payload *runtimecontrol.ProbePayload,
 	selectedKeys []string,
 	target modelkernelkey.CompatibilityTarget,
@@ -1457,24 +1468,42 @@ func buildSandboxCaptureUnits(
 		selectedSet[k] = struct{}{}
 	}
 	seenIDs := make(map[string]struct{}, len(payload.CaptureUnits))
-	var out []json.RawMessage
+	var (
+		out             []json.RawMessage
+		invalidDropped  int
+		unselectedCount int
+		duplicateCount  int
+	)
 	for _, raw := range payload.CaptureUnits {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
+			invalidDropped++
 			continue
 		}
 		cuMeta, err := modelforger.ValidateCaptureUnit(trimmed, &target)
 		if err != nil {
+			invalidDropped++
 			continue
 		}
 		if _, ok := selectedSet[cuMeta.LocalKernelKey]; !ok {
+			unselectedCount++
 			continue
 		}
 		if _, dup := seenIDs[cuMeta.CaptureID]; dup {
+			duplicateCount++
 			continue
 		}
 		seenIDs[cuMeta.CaptureID] = struct{}{}
 		out = append(out, json.RawMessage(trimmed))
+	}
+	if invalidDropped > 0 || unselectedCount > 0 || duplicateCount > 0 {
+		ctrllog.FromContext(ctx).V(1).Info(
+			"filtered probed capture units for ForgeSandbox input",
+			"kept", len(out),
+			"invalid", invalidDropped,
+			"unselected", unselectedCount,
+			"duplicate", duplicateCount,
+		)
 	}
 	return out
 }

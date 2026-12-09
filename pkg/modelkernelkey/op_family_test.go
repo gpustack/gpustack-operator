@@ -436,9 +436,13 @@ func TestCaptureUnitOpFamiliesAndHostSyncExclusions(t *testing.T) {
 		wantCategory OpCategory
 	}{
 		{op: "aten::item", wantCategory: OpCategoryExcludedHostSync},
+		{op: "aten::item.default", wantCategory: OpCategoryExcludedHostSync},
 		{op: "aten._local_scalar_dense", wantCategory: OpCategoryExcludedHostSync},
 		{op: "aten::nonzero", wantCategory: OpCategoryExcludedHostSync},
+		{op: "aten::nonzero.default", wantCategory: OpCategoryExcludedHostSync},
 		{op: "torch.cuda.synchronize", wantCategory: OpCategoryExcludedHostSync},
+		{op: "cudaMemcpy", wantCategory: OpCategoryExcludedHostSync},
+		{op: "hipMemcpy", wantCategory: OpCategoryExcludedHostSync},
 		{op: "memcpy_d2h", wantCategory: OpCategoryExcludedHostSync},
 		{op: "tensor_h2d_copy", wantCategory: OpCategoryExcludedHostSync},
 		{op: "nccl_all_reduce", wantCategory: OpCategoryExcludedCollective},
@@ -449,6 +453,14 @@ func TestCaptureUnitOpFamiliesAndHostSyncExclusions(t *testing.T) {
 		cls := ClassifyOpWithCapabilities(tc.op, captureCaps)
 		if cls.Category != tc.wantCategory || !cls.Excluded() || cls.Allowed() {
 			t.Fatalf("ClassifyOpWithCapabilities(%q) = %+v, want excluded category %q", tc.op, cls, tc.wantCategory)
+		}
+	}
+
+	// Async device copies and distinct operator names must not be falsely matched as host-sync.
+	for _, nonSyncOp := range []string{"cudaMemcpyAsync", "hipMemcpyAsync", "aten::nonzero_numpy"} {
+		cls := ClassifyOpWithCapabilities(nonSyncOp, captureCaps)
+		if cls.Category == OpCategoryExcludedHostSync {
+			t.Fatalf("ClassifyOpWithCapabilities(%q) falsely excluded as host-sync: %+v", nonSyncOp, cls)
 		}
 	}
 }

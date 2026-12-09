@@ -70,9 +70,11 @@ import (
 	"gpustack.ai/gpustack/pkg/modelmanager/registryexport"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/system"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+	"gpustack.ai/gpustack/pkg/worker/settings"
 )
 
 func buildTestKernelKey(t *testing.T, opFamily string, hiddenSize int64) string {
@@ -11373,4 +11375,62 @@ func TestModelDeploymentForger_EnginePluginBindingAndCaptureUnitsPassthrough(t *
 	require.NoError(t, err)
 	require.True(t, hasBinding2)
 	assert.Equal(t, "registry.local/runner:v2.0.0", binding2.EnginePluginImage)
+
+	// Disabling ForgerEnableEnginePlugin gates capture-unit selection and omits CaptureUnits from sandboxes.
+	settingtest.MergeDelegatedSettings(t, map[string]string{
+		settings.ForgerEnableEnginePlugin.Name(): "false",
+	})
+	mdDisabled := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Name = "qwen-md-disabled"
+		d.Spec.Engine.Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Engine.Version = "0.8.5"
+		d.Spec.Roles[0].Image = "vllm/vllm-openai:v0.8.5"
+		d.Spec.Roles[0].EngineVersion = "0.8.5"
+		d.Spec.Roles[0].Replicas = 1
+	})
+	mdfDisabled := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Name = "qwen-forger-disabled"
+		f.Spec.TargetRef.Name = mdDisabled.Name
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+		f.Spec.Sandbox.RunnerMode = workercore.ModelDeploymentForgerRunnerModeExternal
+		f.Spec.Sandbox.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+			Image:           "registry.local/runner:v1.0.0",
+			ImagePullPolicy: core.PullAlways,
+		}
+	})
+	podDisabled := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-disabled-0",
+			Namespace: mdDisabled.Namespace,
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:        modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:    mdDisabled.Name,
+				modelDeploymentLabelKeyComponent:   "decode",
+				modelDeploymentReplicaOrdinalLabel: "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0", Containers: []core.Container{{Name: modelDeploymentMainContainerName}}},
+	}
+	cliDisabled := newForgerTestFakeClient(node0, mdDisabled, mdfDisabled, podDisabled)
+	markServingPodReadyEligible(t, cliDisabled, podDisabled, "node-0", "10.0.0.11", 8000)
+	rDisabled := &ModelDeploymentForgerReconciler{
+		Client:        cliDisabled,
+		APIReader:     cliDisabled,
+		Recorder:      ctrlrecord.NewFakeRecorder(32),
+		Now:           func() time.Time { return now },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ProbeClient: &stubProbeClient{
+			readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "b2"},
+			startResp: &runtimecontrol.ProbeResponse{State: runtimecontrol.ProbeStateCompleted, BootID: "b2", Payload: payload},
+		},
+	}
+	_, err = rDisabled.Reconcile(context.Background(), ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdfDisabled)})
+	require.NoError(t, err)
+	var liveDisabled workercore.ModelDeploymentForger
+	require.NoError(t, cliDisabled.Get(context.Background(), ctrlcli.ObjectKeyFromObject(mdfDisabled), &liveDisabled))
+	rsDisabled := findForgerRoleStatus(&liveDisabled, "decode")
+	require.NotNil(t, rsDisabled)
+	assert.Nil(t, rsDisabled.ActiveSandbox)
+	assert.Empty(t, rsDisabled.ObservedBottlenecks)
 }
