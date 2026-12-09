@@ -51,16 +51,22 @@ from gpustack_engine_sentinel.kernel_loader import (
     arch_compatible,
     is_device_aot_enabled,
 )
+from gpustack_engine_sentinel.plugin_host import (
+    LoadedEnginePlugin,
+    load_engine_plugin,
+)
 from gpustack_engine_sentinel.probe import (
     _OP_REFERENCES,
     ALLOWED_LINEAR_ATTENTION_VARIANTS,
     ALLOWED_OP_FAMILIES,
+    CAPTURE_UNIT_OP_FAMILIES,
     canonical_engine_name,
     get_op_reference,
     infer_linear_attention_variant,
     is_excluded_operator,
     normalize_engine_version,
     parse_local_kernel_key,
+    validate_capture_unit,
 )
 from gpustack_engine_sentinel.protocol import (
     ARTIFACT_FORMAT_DEVICE_AOT,
@@ -69,6 +75,7 @@ from gpustack_engine_sentinel.protocol import (
     DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     DISPATCH_MANIFEST_SCHEMA_VERSION,
     DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+    EnginePluginLoadError,
 )
 from gpustack_engine_sentinel.verifier_families import (
     CORE_STRESS_PROFILE_NAMES,
@@ -123,6 +130,7 @@ DEFAULT_OUTPUT_SIZE_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
 MAX_OUTPUT_TREE_DEPTH = 16
 _MAX_SAFE_JSON_TENSOR_BYTES = 256 * 1024 * 1024
 _SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
+_IR_HASH16_RE = re.compile(r"^[a-f0-9]{16}$")
 
 TIMING_MODE_COLD_L2_GRAPH = "cold_l2_graph"
 TIMING_MODE_GRAPH = "graph"
@@ -138,6 +146,9 @@ DEFAULT_L2_FLUSH_MIN_BYTES = 64 * 1024 * 1024
 DEFAULT_L2_FLUSH_MAX_BYTES = 256 * 1024 * 1024
 EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO = 0.05
 EMPTY_GRAPH_MIN_EAGER_PROBE_MS = 0.005
+EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US = 0.25
+EMPTY_GRAPH_HOST_BOUND_REAL_KERNEL_MIN_US = 1.0
+EMPTY_GRAPH_HOST_BOUND_RATIO_THRESHOLD = 0.8
 ROTATING_POINTER_BUFFER_COUNT = 4
 CHAINED_STATE_STEPS = 4
 ENGINE_BASELINE_SUBPROCESS_TIMEOUT_SECONDS = 90
@@ -1938,6 +1949,88 @@ def _load_definitions(input_dir: Path) -> dict[str, dict[str, Any]]:
     return defs
 
 
+def _load_capture_units(
+    input_dir: Path,
+    forge_request: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Load and validate optional CaptureUnit descriptors indexed by localKernelKey."""
+    units: dict[str, dict[str, Any]] = {}
+    if isinstance(forge_request, dict):
+        raw_units = forge_request.get("captureUnits")
+        if raw_units is not None:
+            if not isinstance(raw_units, list):
+                raise ValueError("forge-request.json captureUnits must be a list")
+            for idx, item in enumerate(raw_units):
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"forge-request.json captureUnits[{idx}] must be an object"
+                    )
+                validated = validate_capture_unit(item)
+                key = str(validated["localKernelKey"]).strip()
+                units[key] = validated
+
+    cu_dir = input_dir / "capture-units"
+    if cu_dir.is_dir():
+        for item in sorted(cu_dir.glob("*.json")):
+            if not item.is_file():
+                continue
+            obj = _load_json_file(item)
+            validated = validate_capture_unit(obj)
+            key = str(validated["localKernelKey"]).strip()
+            units[key] = validated
+    return units
+
+
+def _normalize_plugin_generated_inputs(
+    raw_inputs: Any,
+    capture_unit: dict[str, Any],
+) -> list[Any]:
+    """Normalize plugin.generate_inputs return value to a positional argument list."""
+    if (
+        isinstance(raw_inputs, tuple)
+        and len(raw_inputs) == 2
+        and isinstance(raw_inputs[0], (list, tuple))
+        and isinstance(raw_inputs[1], dict)
+    ):
+        pos_args = list(raw_inputs[0])
+        kw_args = raw_inputs[1]
+        if not kw_args:
+            return pos_args
+        cu_inputs = capture_unit.get("inputs")
+        ordered_names: list[str] = []
+        if isinstance(cu_inputs, list):
+            for entry in cu_inputs:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    ordered_names.append(entry["name"])
+        elif isinstance(cu_inputs, dict):
+            ordered_names = [str(k) for k in cu_inputs]
+        consumed: set[str] = set()
+        for name in ordered_names:
+            if name in kw_args:
+                pos_args.append(kw_args[name])
+                consumed.add(name)
+        for name, val in kw_args.items():
+            if name not in consumed:
+                pos_args.append(val)
+        return pos_args
+    if isinstance(raw_inputs, (list, tuple)):
+        return list(raw_inputs)
+    raise TypeError(
+        f"plugin.generate_inputs must return a list/tuple of args or (args, kwargs), got {type(raw_inputs).__name__}"
+    )
+
+
+def _capture_unit_first_output_dtype(capture_unit: dict[str, Any]) -> str:
+    outputs = capture_unit.get("outputs")
+    if isinstance(outputs, list) and outputs and isinstance(outputs[0], dict):
+        return str(outputs[0].get("dtype") or "bfloat16")
+    if isinstance(outputs, dict) and outputs:
+        first_out = next(iter(outputs.values()))
+        if isinstance(first_out, dict):
+            return str(first_out.get("dtype") or "bfloat16")
+    return "bfloat16"
+
+
 def _load_workloads(input_dir: Path) -> dict[str, list[dict[str, Any]]]:
     by_def: dict[str, list[dict[str, Any]]] = {}
     wl_dir = input_dir / "workloads"
@@ -3039,6 +3132,7 @@ def _make_call_timer(
                             cuda_sync()
 
                             eager_probe_ms = 0.0
+                            eager_host_bound_ratio = 0.0
                             if check_empty_graph:
                                 if clean_args is not None:
                                     for dst, src in zip(
@@ -3047,11 +3141,17 @@ def _make_call_timer(
                                         if callable(getattr(dst, "copy_", None)):
                                             dst.copy_(src)
                                 cuda_sync()
+                                t_eager0 = perf_counter()
                                 rec_start()
                                 _ = fn(*static_args)
                                 rec_end()
+                                eager_host_ms = (perf_counter() - t_eager0) * 1000.0
                                 sync_end()
                                 eager_probe_ms = float(elapsed_fn(end_ev))
+                                if eager_probe_ms > 0.0:
+                                    eager_host_bound_ratio = (
+                                        eager_host_ms / eager_probe_ms
+                                    )
 
                             if clean_args is not None:
                                 for dst, src in zip(
@@ -3079,6 +3179,7 @@ def _make_call_timer(
                                 static_out,
                                 fn,
                                 eager_probe_ms,
+                                eager_host_bound_ratio,
                             )
                         except RuntimeError as exc:
                             if "EMPTY_OR_DEGENERATE_GRAPH" in str(exc):
@@ -3097,9 +3198,14 @@ def _make_call_timer(
 
                     cached = graph_cache.get(sig)
                     if cached is not None:
-                        g, static_args, static_out, _retained_fn, eager_probe_ms = (
-                            cached
-                        )
+                        (
+                            g,
+                            static_args,
+                            static_out,
+                            _retained_fn,
+                            eager_probe_ms,
+                            eager_host_bound_ratio,
+                        ) = cached
                         for dst, src in zip(static_args, args, strict=True):
                             if callable(getattr(dst, "copy_", None)) and src is not dst:
                                 dst.copy_(src)
@@ -3120,14 +3226,29 @@ def _make_call_timer(
                         if (
                             check_empty_graph
                             and eager_probe_ms >= EMPTY_GRAPH_MIN_EAGER_PROBE_MS
-                            and elapsed_ms
-                            < eager_probe_ms * EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO
                         ):
-                            raise RuntimeError(
-                                f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
-                                f"< {EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO:.0%} of non-graph median "
-                                f"{eager_probe_ms:.6f}ms"
-                            )
+                            graph_us = elapsed_ms * 1000.0
+                            if graph_us < EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US:
+                                raise RuntimeError(
+                                    f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
+                                    f"({graph_us:.3f}us) < empty-graph floor "
+                                    f"{EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US:.2f}us"
+                                )
+                            if (
+                                elapsed_ms
+                                < eager_probe_ms * EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO
+                                and not (
+                                    graph_us
+                                    >= EMPTY_GRAPH_HOST_BOUND_REAL_KERNEL_MIN_US
+                                    and eager_host_bound_ratio
+                                    >= EMPTY_GRAPH_HOST_BOUND_RATIO_THRESHOLD
+                                )
+                            ):
+                                raise RuntimeError(
+                                    f"EMPTY_OR_DEGENERATE_GRAPH: graph replay {elapsed_ms:.6f}ms "
+                                    f"< {EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO:.0%} of non-graph median "
+                                    f"{eager_probe_ms:.6f}ms"
+                                )
                         _time_cuda.last_host_enqueue_ms = host_enqueue_ms / float(  # type: ignore[attr-defined]
                             eff_reps
                         )
@@ -4722,6 +4843,93 @@ def _verify_graph_gate_outputs(
     return graph_ok, max_abs, max_rel, report
 
 
+def _resolve_eval_reference_and_out_dtype(
+    torch_mod: Any,
+    op_family: str,
+    definition: dict[str, Any],
+    *,
+    capture_unit: dict[str, Any] | None,
+    engine_plugin: LoadedEnginePlugin | None,
+) -> tuple[Callable[..., Any], str]:
+    if capture_unit is not None:
+        if engine_plugin is None:
+            raise ValueError(
+                f"CaptureUnit verification for opFamily {op_family!r} requires an active ForgeEnginePlugin/v1"
+            )
+        ref_fn = engine_plugin.build_stock_callable(capture_unit)
+        if not callable(ref_fn):
+            raise TypeError("plugin.build_stock_callable must return a callable")
+        return ref_fn, _capture_unit_first_output_dtype(capture_unit)
+
+    ref_fn = _resolve_trusted_reference_callable(torch_mod, op_family, definition)
+    outputs_def = definition.get("outputs") or {}
+    first_out = (
+        next(iter(outputs_def.values()), {}) if isinstance(outputs_def, dict) else {}
+    )
+    out_dtype = (
+        str(first_out.get("dtype") or "bfloat16")
+        if isinstance(first_out, dict)
+        else "bfloat16"
+    )
+    return ref_fn, out_dtype
+
+
+def _validate_entry_op_and_capture_unit(
+    *,
+    raw_key: str,
+    parsed_key: dict[str, Any],
+    entry: dict[str, Any],
+    capture_units: Mapping[str, dict[str, Any]],
+    active_plugin: LoadedEnginePlugin | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    op_fam = parsed_key["op_family"]
+    is_capture_op = op_fam in CAPTURE_UNIT_OP_FAMILIES
+    entry_capture_unit: dict[str, Any] | None = None
+    if is_capture_op:
+        entry_capture_unit = capture_units.get(raw_key)
+        if entry_capture_unit is None:
+            raise ValueError(
+                f"CaptureUnit for localKernelKey {raw_key!r} not found in forge input"
+            )
+        if active_plugin is None:
+            raise ValueError(
+                f"opFamily {op_fam!r} requires an active ForgeEnginePlugin/v1"
+            )
+        if str(entry_capture_unit.get("kind") or "") != op_fam:
+            raise ValueError(
+                f"CaptureUnit kind {entry_capture_unit.get('kind')!r} does not match opFamily {op_fam!r}"
+            )
+    else:
+        is_valid_m2 = op_fam == OP_MOE_GROUPED_GEMM or (
+            op_fam == OP_FP8_BLOCK_SCALED_GEMM
+            and supports_fp8_block_scaled_gemm(
+                parsed_key["architecture"],
+                manufacturer=parsed_key["manufacturer"],
+            )
+        )
+        if (
+            (op_fam not in ALLOWED_OP_FAMILIES and not is_valid_m2)
+            or (op_fam not in _OP_REFERENCES and op_fam not in M2_OP_REFERENCES)
+            or is_excluded_operator(
+                op_fam,
+                arch=parsed_key["architecture"],
+                manufacturer=parsed_key["manufacturer"],
+                allow_fp8_block_scaled=is_valid_m2,
+            )
+        ):
+            raise ValueError(f"Excluded opFamily: {op_fam}")
+
+    raw_ir_hash = entry.get("irHash16")
+    if raw_ir_hash not in (None, "") and (
+        not isinstance(raw_ir_hash, str)
+        or not _IR_HASH16_RE.fullmatch(raw_ir_hash.strip())
+    ):
+        raise ValueError(
+            f"Entry irHash16 {raw_ir_hash!r} must be 16 lowercase hex characters"
+        )
+    return is_capture_op, entry_capture_unit
+
+
 def _evaluate_entry_with_isolated_candidate(
     *,
     lib_path: Path,
@@ -4738,20 +4946,19 @@ def _evaluate_entry_with_isolated_candidate(
     device_binary_path: Path | None = None,
     launch_table_path: Path | None = None,
     max_workspace_bytes: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
+    capture_unit: dict[str, Any] | None = None,
+    engine_plugin: LoadedEnginePlugin | None = None,
 ) -> dict[str, Any]:
     """Generate inputs & reference outputs in trusted process, run child, and verify outputs."""
     import torch
 
     validate_destination_passing_style(op_family, destination_passing_style)
-    ref_fn = _resolve_trusted_reference_callable(torch, op_family, definition)
-    outputs_def = definition.get("outputs") or {}
-    first_out = (
-        next(iter(outputs_def.values()), {}) if isinstance(outputs_def, dict) else {}
-    )
-    out_dtype = (
-        str(first_out.get("dtype") or "bfloat16")
-        if isinstance(first_out, dict)
-        else "bfloat16"
+    ref_fn, out_dtype = _resolve_eval_reference_and_out_dtype(
+        torch,
+        op_family,
+        definition,
+        capture_unit=capture_unit,
+        engine_plugin=engine_plugin,
     )
 
     device = resolve_verifier_device(torch)
@@ -4769,11 +4976,36 @@ def _evaluate_entry_with_isolated_candidate(
     )
     effective_workloads = list(workloads) if workloads else [{"axes": {}}]
 
+    def _gen_inputs(
+        wl_spec: dict[str, Any],
+        *,
+        stress_profile: str | None = None,
+    ) -> list[Any]:
+        if capture_unit is not None and engine_plugin is not None:
+            raw_axes = wl_spec.get("axes")
+            bucket_axes = dict(raw_axes) if isinstance(raw_axes, dict) else {}
+            raw = engine_plugin.generate_inputs(
+                capture_unit,
+                bucket_axes,
+                stress_profile=stress_profile,
+                device=device,
+                seed=secrets.randbits(31),
+            )
+            return _normalize_plugin_generated_inputs(raw, capture_unit)
+        return _generate_synthetic_inputs(
+            torch,
+            definition,
+            [wl_spec],
+            device,
+            op_family=op_family,
+            ref_fn=ref_fn,
+        )[0]
+
     # Probe engine-native baseline in an isolated short-lived subprocess BEFORE candidate spawn
     # so crashes/OOM fall back cleanly and GPU/Inductor caches release prior to candidate timing.
     engine_baseline_source = "unavailable"
     engine_baseline_ms: float | None = None
-    if _should_probe_engine_baseline(engine, device):
+    if capture_unit is None and _should_probe_engine_baseline(engine, device):
         engine_baseline_source, engine_baseline_ms = (
             _probe_engine_native_baseline_isolated(
                 engine=engine,
@@ -4806,18 +5038,11 @@ def _evaluate_entry_with_isolated_candidate(
     )
 
     # 3x reference self-reproducibility check (fail closed on non-deterministic references).
-    has_declared_inputs = isinstance(definition.get("inputs"), dict) and bool(
-        definition.get("inputs")
-    )
+    has_declared_inputs = (
+        isinstance(definition.get("inputs"), dict) and bool(definition.get("inputs"))
+    ) or capture_unit is not None
     if has_declared_inputs:
-        det_inputs = _generate_synthetic_inputs(
-            torch,
-            definition,
-            [effective_workloads[0]],
-            device,
-            op_family=op_family,
-            ref_fn=ref_fn,
-        )[0]
+        det_inputs = _gen_inputs(effective_workloads[0])
         _verify_reference_determinism(
             torch,
             ref_fn,
@@ -4877,14 +5102,7 @@ def _evaluate_entry_with_isolated_candidate(
         def _prepare_warmup_step(
             wl_idx: int, w_iter: int
         ) -> tuple[Path, Callable[[], None]]:
-            warm_in = _generate_synthetic_inputs(
-                torch,
-                definition,
-                [effective_workloads[wl_idx]],
-                device,
-                op_family=op_family,
-                ref_fn=ref_fn,
-            )[0]
+            warm_in = _gen_inputs(effective_workloads[wl_idx])
             warm_path = io_dir / f"workload_{wl_idx}_warm_{w_iter}_in.bin"
             _save_tensor_payload(torch, warm_in, warm_path)
             _track_wl_path(wl_idx, warm_path)
@@ -4899,18 +5117,10 @@ def _evaluate_entry_with_isolated_candidate(
         def _prepare_bench_attempt(
             wl_idx: int, attempt: int, capture_iter: int
         ) -> tuple[list[Path], Path, Callable[[int], float]]:
-            wl_spec = [effective_workloads[wl_idx]]
             bench_inputs: list[list[Any]] = []
             bench_paths: list[Path] = []
             for b_iter in range(bench_iters):
-                b_in = _generate_synthetic_inputs(
-                    torch,
-                    definition,
-                    wl_spec,
-                    device,
-                    op_family=op_family,
-                    ref_fn=ref_fn,
-                )[0]
+                b_in = _gen_inputs(effective_workloads[wl_idx])
                 b_path = io_dir / f"workload_{wl_idx}_bench_{attempt}_{b_iter}_in.bin"
                 _save_tensor_payload(torch, b_in, b_path)
                 _track_wl_path(wl_idx, b_path)
@@ -4929,14 +5139,7 @@ def _evaluate_entry_with_isolated_candidate(
             return bench_paths, out_path, _run_ref_bench_iter
 
         def _prepare_post_bench_verify(wl_idx: int) -> tuple[Path, Path]:
-            unseen_in = _generate_synthetic_inputs(
-                torch,
-                definition,
-                [effective_workloads[wl_idx]],
-                device,
-                op_family=op_family,
-                ref_fn=ref_fn,
-            )[0]
+            unseen_in = _gen_inputs(effective_workloads[wl_idx])
             in_path = io_dir / f"workload_{wl_idx}_unseen_in.bin"
             out_path = io_dir / f"workload_{wl_idx}_unseen_out.bin"
             _save_tensor_payload(torch, unseen_in, in_path)
@@ -4960,16 +5163,27 @@ def _evaluate_entry_with_isolated_candidate(
                 if wl_idx < STRESS_FULL_WORKLOAD_COUNT
                 else CORE_STRESS_PROFILE_NAMES
             )
-            stress_items = generate_stress_inputs(
-                torch,
-                definition,
-                effective_workloads[wl_idx],
-                device,
-                op_family=op_family,
-                ref_fn=ref_fn,
-                profiles=profiles,
-                max_var_dim=STRESS_MAX_VAR_DIM,
-            )
+            if capture_unit is not None:
+                stress_items: list[tuple[str, list[Any]]] = [
+                    (
+                        prof_name,
+                        _gen_inputs(
+                            effective_workloads[wl_idx], stress_profile=prof_name
+                        ),
+                    )
+                    for prof_name in profiles
+                ]
+            else:
+                stress_items = generate_stress_inputs(
+                    torch,
+                    definition,
+                    effective_workloads[wl_idx],
+                    device,
+                    op_family=op_family,
+                    ref_fn=ref_fn,
+                    profiles=profiles,
+                    max_var_dim=STRESS_MAX_VAR_DIM,
+                )
             steps: list[tuple[str, Path, Path]] = []
             checks: list[tuple[str, Path, list[Any]]] = []
             for prof_name, s_inputs in stress_items:
@@ -4990,14 +5204,7 @@ def _evaluate_entry_with_isolated_candidate(
             rot_outs: list[Path] = []
             checks: list[tuple[Path, list[Any]]] = []
             for r_idx in range(ROTATING_POINTER_BUFFER_COUNT):
-                r_inputs = _generate_synthetic_inputs(
-                    torch,
-                    definition,
-                    [effective_workloads[wl_idx]],
-                    device,
-                    op_family=op_family,
-                    ref_fn=ref_fn,
-                )[0]
+                r_inputs = _gen_inputs(effective_workloads[wl_idx])
                 in_p = io_dir / f"workload_{wl_idx}_rot_{r_idx}_in.bin"
                 out_p = io_dir / f"workload_{wl_idx}_rot_{r_idx}_out.bin"
                 _save_tensor_payload(torch, r_inputs, in_p)
@@ -5109,14 +5316,7 @@ def _evaluate_entry_with_isolated_candidate(
                     round_p: list[list[str]] = []
                     out_p: list[list[str]] = []
                     for buf_idx in range(MIN_MULTI_BUFFER_SETS):
-                        init_in = _generate_synthetic_inputs(
-                            torch,
-                            definition,
-                            [wl_item],
-                            device,
-                            op_family=op_family,
-                            ref_fn=ref_fn,
-                        )[0]
+                        init_in = _gen_inputs(wl_item)
                         ip = io_dir / f"graph_bk{bk_idx}_buf{buf_idx}_init.bin"
                         _save_tensor_payload(torch, init_in, ip)
                         init_p.append(str(ip))
@@ -5124,14 +5324,7 @@ def _evaluate_entry_with_isolated_candidate(
                         buf_rounds: list[str] = []
                         buf_outs: list[str] = []
                         for r_idx in range(MIN_GRAPH_REPLAY_ROUNDS):
-                            r_in = _generate_synthetic_inputs(
-                                torch,
-                                definition,
-                                [wl_item],
-                                device,
-                                op_family=op_family,
-                                ref_fn=ref_fn,
-                            )[0]
+                            r_in = _gen_inputs(wl_item)
                             rp = (
                                 io_dir
                                 / f"graph_bk{bk_idx}_buf{buf_idx}_r{r_idx}_in.bin"
@@ -5160,27 +5353,13 @@ def _evaluate_entry_with_isolated_candidate(
                 axes_def = definition.get("axes")
                 if isinstance(axes_def, dict) and "num_tokens" in axes_def:
                     with contextlib.suppress(Exception):
-                        z_in = _generate_synthetic_inputs(
-                            torch,
-                            definition,
-                            [{"axes": {"num_tokens": 0}}],
-                            device,
-                            op_family=op_family,
-                            ref_fn=ref_fn,
-                        )[0]
+                        z_in = _gen_inputs({"axes": {"num_tokens": 0}})
                         zp = io_dir / "graph_zero_tokens_in.bin"
                         _save_tensor_payload(torch, z_in, zp)
                         zero_in_path_str = str(zp)
                         graph_zero_token_out_path = io_dir / "graph_zero_tokens_out.bin"
 
-                nc_in = _generate_synthetic_inputs(
-                    torch,
-                    definition,
-                    [bucket_wls[0]],
-                    device,
-                    op_family=op_family,
-                    ref_fn=ref_fn,
-                )[0]
+                nc_in = _gen_inputs(bucket_wls[0])
                 nc_in_path = io_dir / "graph_non_contig_in.bin"
                 nc_out_path = io_dir / "graph_non_contig_out.bin"
                 _save_tensor_payload(torch, nc_in, nc_in_path)
@@ -5394,16 +5573,25 @@ def _default_live_gpu_executor(
     warmup_iters: int | None = None,
     bench_iters: int | None = None,
     max_workspace_bytes: int | None = None,
+    capture_unit: dict[str, Any] | None = None,
+    engine_plugin: LoadedEnginePlugin | None = None,
 ) -> dict[str, Any]:
     """Execute untrusted candidate inside an isolated child subprocess and verify in parent."""
     dps = _extract_destination_passing_style(entry, solution)
     parsed_key = parse_local_kernel_key(
         str(entry.get("localKernelKey") or ""),
         allow_fp8_block_scaled=True,
+        allow_capture_units=capture_unit is not None,
     )
     op_family = parsed_key["op_family"]
     validate_destination_passing_style(op_family, dps)
-    if op_family in M2_OP_FAMILIES:
+    if op_family in CAPTURE_UNIT_OP_FAMILIES:
+        if capture_unit is None or engine_plugin is None:
+            raise ValueError(
+                f"opFamily {op_family!r} requires both a validated CaptureUnit and active ForgeEnginePlugin/v1"
+            )
+        validate_capture_unit(capture_unit)
+    elif op_family in M2_OP_FAMILIES:
         validate_m2_definition_legality(
             op_family,
             definition,
@@ -5461,6 +5649,8 @@ def _default_live_gpu_executor(
             device_binary_path=device_binary_path,
             launch_table_path=launch_table_path,
             max_workspace_bytes=eff_ws_cap,
+            capture_unit=capture_unit,
+            engine_plugin=engine_plugin,
         )
 
     driver_payload: dict[str, Any] = {
@@ -5481,6 +5671,8 @@ def _default_live_gpu_executor(
         "bench_iters": eff_bench,
         "max_workspace_bytes": eff_ws_cap,
     }
+    if capture_unit is not None:
+        driver_payload["capture_unit"] = capture_unit
     if device_binary_path is not None:
         driver_payload["device_binary_path"] = str(device_binary_path)
     if launch_table_path is not None:
@@ -6037,6 +6229,32 @@ def verify_forge_output(
         manifest_checksums = raw_checksums if isinstance(raw_checksums, dict) else {}
         definitions = _load_definitions(in_root)
         workloads_by_def = _load_workloads(in_root)
+        try:
+            capture_units = _load_capture_units(in_root, forge_request)
+        except Exception as exc:
+            return _finalize(
+                VerificationResult(
+                    overall_status="FAILED",
+                    dispatch_manifest_digest=manifest_digest,
+                    passed_count=0,
+                    failed_count=0,
+                    thresholds=thresholds,
+                    error=f"Invalid capture unit: {exc}",
+                )
+            )
+        try:
+            active_plugin = load_engine_plugin()
+        except EnginePluginLoadError as exc:
+            return _finalize(
+                VerificationResult(
+                    overall_status="FAILED",
+                    dispatch_manifest_digest=manifest_digest,
+                    passed_count=0,
+                    failed_count=0,
+                    thresholds=thresholds,
+                    error=f"Engine plugin load failed: {exc}",
+                )
+            )
 
         # Phase A: Static validation + device-ELF audit on every entry BEFORE any GPU load.
         entry_reports: list[dict[str, Any] | None] = [None] * len(raw_entries)
@@ -6050,6 +6268,7 @@ def verify_forge_output(
                 dict[str, Any],
                 dict[str, Any],
                 list[dict[str, Any]],
+                dict[str, Any] | None,
             ]
         ] = []
         passed_count = 0
@@ -6070,27 +6289,17 @@ def verify_forge_output(
             def_name = str(entry.get("definition") or "").strip()
             try:
                 parsed_key = parse_local_kernel_key(
-                    raw_key, allow_fp8_block_scaled=True
+                    raw_key,
+                    allow_fp8_block_scaled=True,
+                    allow_capture_units=True,
                 )
-                op_fam = parsed_key["op_family"]
-                is_valid_m2 = op_fam == OP_MOE_GROUPED_GEMM or (
-                    op_fam == OP_FP8_BLOCK_SCALED_GEMM
-                    and supports_fp8_block_scaled_gemm(
-                        parsed_key["architecture"],
-                        manufacturer=parsed_key["manufacturer"],
-                    )
+                is_capture_op, entry_capture_unit = _validate_entry_op_and_capture_unit(
+                    raw_key=raw_key,
+                    parsed_key=parsed_key,
+                    entry=entry,
+                    capture_units=capture_units,
+                    active_plugin=active_plugin,
                 )
-                if (
-                    (op_fam not in ALLOWED_OP_FAMILIES and not is_valid_m2)
-                    or (op_fam not in _OP_REFERENCES and op_fam not in M2_OP_REFERENCES)
-                    or is_excluded_operator(
-                        op_fam,
-                        arch=parsed_key["architecture"],
-                        manufacturer=parsed_key["manufacturer"],
-                        allow_fp8_block_scaled=is_valid_m2,
-                    )
-                ):
-                    raise ValueError(f"Excluded opFamily: {op_fam}")
 
                 _validate_key_against_compatibility(parsed_key, manifest_compat)
 
@@ -6192,7 +6401,7 @@ def verify_forge_output(
                 definition_obj = (
                     definitions.get(def_name) or definitions.get(raw_key) or {}
                 )
-                if definitions and not definition_obj:
+                if not is_capture_op and definitions and not definition_obj:
                     raise ValueError(
                         f"Definition {def_name or raw_key!r} not found in forge input definitions"
                     )
@@ -6233,6 +6442,7 @@ def verify_forge_output(
                         definition_obj,
                         solution_obj,
                         held_out,
+                        entry_capture_unit,
                     )
                 )
             except Exception as exc:
@@ -6278,6 +6488,7 @@ def verify_forge_output(
             definition_obj: dict[str, Any],
             solution_obj: dict[str, Any],
             held_out: list[dict[str, Any]],
+            entry_capture_unit: dict[str, Any] | None,
         ) -> tuple[bool, dict[str, Any]]:
             try:
                 if executor is not None:
@@ -6295,6 +6506,8 @@ def verify_forge_output(
                         warmup_iters=warmup_iters,
                         bench_iters=bench_iters,
                         max_workspace_bytes=eff_max_ws,
+                        capture_unit=entry_capture_unit,
+                        engine_plugin=active_plugin,
                     )
                 ok, reason = _evaluate_candidate_verdict(evaluation, thresholds)
                 return ok, {
@@ -7039,6 +7252,11 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
         )
         dev_bin_raw = spec.get("device_binary_path")
         lt_raw = spec.get("launch_table_path")
+        raw_cu = spec.get("capture_unit")
+        capture_unit = (
+            validate_capture_unit(raw_cu) if isinstance(raw_cu, dict) else None
+        )
+        active_plugin = load_engine_plugin() if capture_unit is not None else None
         evaluation = _evaluate_entry_with_isolated_candidate(
             lib_path=Path(str(spec["library_path"])),
             entrypoint=str(spec.get("entrypoint") or "run"),
@@ -7060,6 +7278,8 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             max_workspace_bytes=int(
                 spec.get("max_workspace_bytes", DEFAULT_MAX_KERNEL_WORKSPACE_BYTES)
             ),
+            capture_unit=capture_unit,
+            engine_plugin=active_plugin,
         )
         _write_json_line(res_fd, evaluation)
         return 0

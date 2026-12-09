@@ -3796,3 +3796,130 @@ def test_engine_native_baseline_zero_clone_cached_outputs_and_torch_ops_c_silu(
     assert out_sa1 is out_sa2
     assert out_sa1.shape == (8, 64)
     assert len(empty_calls) == 2
+
+
+def test_degenerate_graph_guard_host_bound_microsecond_kernel_vs_empty_graph() -> None:
+    """Allow real >=1us device kernels vs host-bound eager while rejecting empty graphs."""
+    import contextlib
+    import time
+    import warnings
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        TIMING_MODE_COLD_L2_GRAPH,
+        _make_call_timer,
+    )
+
+    class _FakeTensor:
+        def __init__(self) -> None:
+            self.shape = (4, 64)
+            self.dtype = "bfloat16"
+            self.device = "cuda:0"
+
+        def stride(self) -> tuple[int, int]:
+            return (64, 1)
+
+        def data_ptr(self) -> int:
+            return 0x1000
+
+        def clone(self) -> _FakeTensor:
+            return _FakeTensor()
+
+        def copy_(self, _other: Any) -> None:
+            return None
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            return None
+
+    class _FakeEvent:
+        def __init__(self, *, enable_timing: bool, elapsed_seq: list[float]) -> None:
+            self._enable_timing = enable_timing
+            self._seq = elapsed_seq
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return self._seq.pop(0) if len(self._seq) > 1 else self._seq[0]
+
+    @contextlib.contextmanager
+    def _noop_ctx(_g: Any) -> Any:
+        yield
+
+    @contextlib.contextmanager
+    def _warn_empty_ctx(_g: Any) -> Any:
+        warnings.warn(
+            "CUDA graph is empty; no kernels were captured",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        yield
+
+    def _make_fake_torch(
+        elapsed_seq: list[float], *, ctx_fn: Any = _noop_ctx
+    ) -> SimpleNamespace:
+        seq = list(elapsed_seq)
+        return SimpleNamespace(
+            cuda=SimpleNamespace(
+                Event=lambda enable_timing=False: _FakeEvent(
+                    enable_timing=enable_timing, elapsed_seq=seq
+                ),
+                synchronize=lambda: None,
+                CUDAGraph=_FakeGraph,
+                graph=ctx_fn,
+            )
+        )
+
+    def _host_bound_fn(x: Any) -> Any:
+        time.sleep(0.0005)
+        return x
+
+    # 1. Host-bound eager (0.20ms GPU event, ~0.5ms host time -> ratio >= 0.8) with real
+    #    2.0us (0.002ms) graph kernel (< 5% ratio, >= 1.0us) MUST PASS.
+    ok_timer = _make_call_timer(
+        _make_fake_torch([0.20, 0.002]),
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    elapsed_ms, _ = ok_timer(_host_bound_fn, [_FakeTensor()])
+    assert elapsed_ms == pytest.approx(0.002)
+
+    # 2. Truly empty graph (< 0.25us, here 0.1us = 0.0001ms) MUST FAIL even if host-bound.
+    empty_timer = _make_call_timer(
+        _make_fake_torch([0.20, 0.0001]),
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        empty_timer(_host_bound_fn, [_FakeTensor()])
+
+    # 3. Non-host-bound eager (0.20ms GPU event, ~0.001ms host time -> ratio < 0.8) with
+    #    1.5us (0.0015ms) graph (< 5% ratio) MUST FAIL.
+    non_host_timer = _make_call_timer(
+        _make_fake_torch([0.20, 0.0015]),
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        non_host_timer(lambda x: x, [_FakeTensor()])
+
+    # 4. 'graph is empty' warning MUST FAIL closed even when elapsed time looks plausible.
+    warn_timer = _make_call_timer(
+        _make_fake_torch([0.20, 0.05], ctx_fn=_warn_empty_ctx),
+        "cuda",
+        mode=TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        fail_closed_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        warn_timer(_host_bound_fn, [_FakeTensor()])
