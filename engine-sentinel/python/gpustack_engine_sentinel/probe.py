@@ -1203,16 +1203,39 @@ def _extract_shapes_and_axes(
 
         if op_family == "rope_kv_append":
             cos_sin_shape = ["num_tokens", "head_dim"]
+            k_shape_ref = shape_ref
+            if len(primary_shape) >= 3:
+                for cand_shape in input_dims[1:]:
+                    if (
+                        isinstance(cand_shape, list)
+                        and len(cand_shape) >= 3
+                        and all(isinstance(d, int) and d > 0 for d in cand_shape)
+                        and cand_shape[-1] == head_dim
+                    ):
+                        cand_tokens = 1
+                        for dim in cand_shape[:-2]:
+                            cand_tokens *= dim
+                        if (
+                            cand_tokens == num_tokens
+                            and cand_shape[-2] != const_axes["num_heads_local"]
+                        ):
+                            const_axes["num_kv_heads_local"] = cand_shape[-2]
+                            k_shape_ref = [
+                                "num_tokens",
+                                "num_kv_heads_local",
+                                "head_dim",
+                            ]
+                            break
             return (
                 const_axes,
                 var_axes,
                 {
                     "q": shape_ref,
-                    "k": shape_ref,
+                    "k": k_shape_ref,
                     "cos": cos_sin_shape,
                     "sin": cos_sin_shape,
                 },
-                {"q_out": shape_ref, "k_out": shape_ref},
+                {"q_out": shape_ref, "k_out": k_shape_ref},
             )
         if op_family == "paged_attention":
             return (
@@ -1238,6 +1261,47 @@ def _extract_shapes_and_axes(
                 "k_pe": shape_ref,
             },
             {"out": shape_ref},
+        )
+
+    if op_family == OP_MOE_GROUPED_GEMM:
+        hidden_size = primary_shape[-1]
+        num_tokens = 1
+        for dim in primary_shape[:-1]:
+            num_tokens *= dim
+        num_experts_local = 0
+        out_features = 0
+        for cand_shape in input_dims[1:]:
+            if (
+                isinstance(cand_shape, list)
+                and len(cand_shape) == 3
+                and all(isinstance(d, int) and d > 0 for d in cand_shape)
+                and cand_shape[2] == hidden_size
+            ):
+                num_experts_local = cand_shape[0]
+                out_features = cand_shape[1]
+                break
+        if num_experts_local <= 0 and isinstance(constants, dict):
+            num_experts_local = _positive_int(constants.get("num_experts_local"))
+        if num_experts_local <= 0:
+            num_experts_local = 8
+        if out_features <= 0 and isinstance(constants, dict):
+            out_features = _positive_int(constants.get("out_features"))
+        if out_features <= 0:
+            out_features = hidden_size
+        return (
+            {
+                "num_experts_local": num_experts_local,
+                "num_experts_plus_one": num_experts_local + 1,
+                "out_features": out_features,
+                "hidden_size": hidden_size,
+            },
+            {"num_tokens": num_tokens},
+            {
+                "x": ["num_tokens", "hidden_size"],
+                "weights": ["num_experts_local", "out_features", "hidden_size"],
+                "group_offsets": ["num_experts_plus_one"],
+            },
+            {"out": ["num_tokens", "out_features"]},
         )
 
     if op_family in ("moe_router_topk", "moe_permute_unpermute"):
@@ -1771,8 +1835,12 @@ def _synthesize_input_dims_from_model_dims(
 
     hidden_size = _positive_int(model_dims.get("hidden_size"))
     intermediate_local = _positive_int(model_dims.get("intermediate_size_local"))
+    moe_intermediate_local = _positive_int(
+        model_dims.get("moe_intermediate_size_local")
+    )
     head_dim = _positive_int(model_dims.get("head_dim"))
     num_heads_local = _positive_int(model_dims.get("num_heads_local"))
+    num_kv_heads_local = _positive_int(model_dims.get("num_kv_heads_local"))
     num_experts_local = _positive_int(model_dims.get("num_experts_local"))
     vocab_size_local = _positive_int(model_dims.get("vocab_size_local"))
 
@@ -1812,8 +1880,25 @@ def _synthesize_input_dims_from_model_dims(
     ):
         if head_dim > 0:
             if num_heads_local > 0:
+                if (
+                    op_family == "rope_kv_append"
+                    and num_kv_heads_local > 0
+                    and num_kv_heads_local != num_heads_local
+                ):
+                    return [
+                        [num_tokens, num_heads_local, head_dim],
+                        [num_tokens, num_kv_heads_local, head_dim],
+                    ], dtypes
                 return [[num_tokens, num_heads_local, head_dim]], dtypes
             return [[num_tokens, head_dim]], dtypes
+        return [], []
+    if op_family == OP_MOE_GROUPED_GEMM:
+        if hidden_size > 0 and num_experts_local > 0:
+            out_features = moe_intermediate_local or intermediate_local or hidden_size
+            return [
+                [num_tokens, hidden_size],
+                [num_experts_local, out_features, hidden_size],
+            ], dtypes
         return [], []
     if op_family == "moe_router_topk":
         if num_experts_local > 0:
@@ -1992,13 +2077,26 @@ def distill_trace_events(
             eff_constants["variant"] = infer_linear_attention_variant(
                 name, eff_constants
             )
+        if (
+            op_family == "moe_router_topk"
+            and "top_k" not in eff_constants
+            and isinstance(model_dims, dict)
+        ):
+            model_topk = _positive_int(model_dims.get("num_experts_per_tok"))
+            if model_topk > 0:
+                eff_constants["top_k"] = model_topk
 
         const_axes, var_axes, in_shape_map, out_shape_map = _extract_shapes_and_axes(
             op_family, eff_input_dims, eff_constants
         )
         eff_in_dtypes_list: list[str] = []
         for idx, in_name in enumerate(in_shape_map):
-            if idx < len(eff_input_dtypes):
+            if op_family == OP_MOE_GROUPED_GEMM and in_name in (
+                "group_offsets",
+                "expert_ids",
+            ):
+                eff_in_dtypes_list.append("int32")
+            elif idx < len(eff_input_dtypes):
                 eff_in_dtypes_list.append(eff_input_dtypes[idx])
             elif op_family == "linear_attention_recurrent" and in_name in (
                 "state",

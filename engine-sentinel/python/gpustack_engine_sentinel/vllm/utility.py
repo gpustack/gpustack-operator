@@ -538,26 +538,47 @@ def _extract_worker_model_dims(worker: Any, observed_tokens: int) -> dict[str, A
     if head_dim > 0:
         dims["head_dim"] = head_dim
 
+    hf_cfg = getattr(model_cfg, "hf_config", None)
     if parallel_cfg is not None:
         num_heads = _call_or_attr(
             model_cfg, "get_num_attention_heads", "num_attention_heads", parallel_cfg
         )
         if num_heads > 0:
             dims["num_heads_local"] = num_heads
+        num_kv_heads = _call_or_attr(
+            model_cfg, "get_num_kv_heads", "num_key_value_heads", parallel_cfg
+        )
+        if num_kv_heads <= 0 and hf_cfg is not None:
+            raw_kv = getattr(hf_cfg, "num_key_value_heads", None)
+            if isinstance(raw_kv, int) and not isinstance(raw_kv, bool) and raw_kv > 0:
+                num_kv_heads = max(1, raw_kv // tp_size)
+        if num_kv_heads > 0:
+            dims["num_kv_heads_local"] = num_kv_heads
 
     vocab = _call_or_attr(model_cfg, "get_vocab_size", "vocab_size")
     if vocab > 0:
         dims["vocab_size_local"] = max(1, vocab // tp_size)
 
-    hf_cfg = getattr(model_cfg, "hf_config", None)
     if hf_cfg is not None:
         inter = getattr(hf_cfg, "intermediate_size", None)
         if isinstance(inter, int) and not isinstance(inter, bool) and inter > 0:
             dims["intermediate_size_local"] = max(1, inter // tp_size)
+        moe_inter = getattr(hf_cfg, "moe_intermediate_size", None)
+        if (
+            isinstance(moe_inter, int)
+            and not isinstance(moe_inter, bool)
+            and moe_inter > 0
+        ):
+            dims["moe_intermediate_size_local"] = max(1, moe_inter // tp_size)
         for exp_attr in ("num_local_experts", "num_experts", "n_routed_experts"):
             n_exp = getattr(hf_cfg, exp_attr, None)
             if isinstance(n_exp, int) and not isinstance(n_exp, bool) and n_exp > 0:
                 dims["num_experts_local"] = n_exp
+                break
+        for topk_attr in ("num_experts_per_tok", "moe_top_k", "top_k"):
+            tk = getattr(hf_cfg, topk_attr, None)
+            if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
+                dims["num_experts_per_tok"] = tk
                 break
         for lin_h_attr in ("linear_num_value_heads", "mamba_num_heads", "num_v_heads"):
             lin_h = getattr(hf_cfg, lin_h_attr, None)
