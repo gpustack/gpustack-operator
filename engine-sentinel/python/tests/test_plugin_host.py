@@ -1,0 +1,367 @@
+"""Tests for pure-stdlib fail-closed ForgeEnginePlugin/v1 host loader."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from gpustack_engine_sentinel import plugin_host
+from gpustack_engine_sentinel.plugin_host import (
+    PLUGIN_CHECKSUMS_FILENAME,
+    PLUGIN_MANIFEST_FILENAME,
+    LoadedEnginePlugin,
+    load_engine_plugin,
+)
+from gpustack_engine_sentinel.protocol import (
+    ENV_FORGE_ENGINE_PLUGIN_DIR,
+    FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+    EnginePluginLoadError,
+)
+
+_SAMPLE_PLUGIN_CODE = """
+def discover_and_probe(engine_ctx, budget):
+    return {"capture_units": [], "diagnostics": {"source": "sample"}}
+
+def build_stock_callable(capture_unit):
+    return lambda *args, **kwargs: args[0]
+
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile=None, device=None, seed=0):
+    return ((), {})
+
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
+    return {"installed": True}
+""".lstrip()
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _stage_plugin_bundle(
+    root: Path,
+    *,
+    pkg_name: str = "sample_engine_plugin",
+    module_code: str = _SAMPLE_PLUGIN_CODE,
+    manifest_format: str = "yaml",
+    include_spec_checksums: bool = True,
+    include_checksums_file: bool = True,
+    api_version: str = "forger.example.io/v1alpha1",
+    kind: str = "ForgeEnginePlugin",
+    protocol_version: str = FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+    methods: list[str] | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    pkg_dir = root / "python" / pkg_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    init_file = pkg_dir / "__init__.py"
+    entry_file = pkg_dir / "entry.py"
+    init_bytes = b'"""Sample plugin package."""\n'
+    entry_bytes = module_code.encode("utf-8")
+    init_file.write_bytes(init_bytes)
+    entry_file.write_bytes(entry_bytes)
+
+    rel_init = f"python/{pkg_name}/__init__.py"
+    rel_entry = f"python/{pkg_name}/entry.py"
+    init_hex = _sha256_hex(init_bytes)
+    entry_hex = _sha256_hex(entry_bytes)
+    method_list = (
+        methods
+        if methods is not None
+        else [
+            "discover_and_probe",
+            "build_stock_callable",
+            "generate_inputs",
+            "install_dispatch",
+        ]
+    )
+
+    if manifest_format == "json":
+        doc: dict[str, object] = {
+            "apiVersion": api_version,
+            "kind": kind,
+            "metadata": {"name": pkg_name, "version": "1.0.0"},
+            "spec": {
+                "protocolVersion": protocol_version,
+                "entrypoint": f"{pkg_name}.entry",
+                "methods": method_list,
+            },
+        }
+        if include_spec_checksums:
+            doc["spec"]["checksums"] = {  # type: ignore[index]
+                rel_init: f"sha256:{init_hex}",
+                rel_entry: f"sha256:{entry_hex}",
+            }
+        manifest_text = json.dumps(doc, indent=2) + "\n"
+    else:
+        lines = [
+            "---",
+            f"apiVersion: {api_version}",
+            f"kind: {kind}",
+            "metadata:",
+            f"  name: {pkg_name}",
+            '  version: "1.0.0" # quoted semver',
+            "spec:",
+            f"  protocolVersion: {protocol_version}",
+            f"  entrypoint: {pkg_name}.entry",
+            "  methods:",
+        ]
+        for m in method_list:
+            lines.append(f"    - {m}")
+        if include_spec_checksums:
+            lines.append("  checksums:")
+            lines.append(f"    {rel_init}: sha256:{init_hex}")
+            lines.append(f"    {rel_entry}: sha256:{entry_hex}")
+        manifest_text = "\n".join(lines) + "\n"
+
+    manifest_path = root / PLUGIN_MANIFEST_FILENAME
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+
+    if include_checksums_file:
+        cs_lines = [
+            f"{init_hex}  {rel_init}",
+            f"{entry_hex}  {rel_entry}",
+            f"{_sha256_hex(manifest_path.read_bytes())}  {PLUGIN_MANIFEST_FILENAME}",
+        ]
+        (root / PLUGIN_CHECKSUMS_FILENAME).write_text(
+            "\n".join(cs_lines) + "\n", encoding="utf-8"
+        )
+    return root
+
+
+def test_plugin_host_uses_pure_stdlib_only() -> None:
+    src_path = Path(plugin_host.__file__).resolve()
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    stdlib = set(sys.stdlib_module_names)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                assert top in stdlib, f"Non-stdlib import {top!r} in plugin_host.py"
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                continue
+            assert node.module is not None
+            top = node.module.split(".", 1)[0]
+            assert top in stdlib, f"Non-stdlib import {top!r} in plugin_host.py"
+
+
+def test_load_returns_none_when_unset_missing_or_empty(tmp_path: Path) -> None:
+    assert load_engine_plugin(env={}) is None
+    assert load_engine_plugin(env={ENV_FORGE_ENGINE_PLUGIN_DIR: "   "}) is None
+    assert load_engine_plugin(tmp_path / "does-not-exist") is None
+
+    empty_dir = tmp_path / "empty_staging"
+    empty_dir.mkdir()
+    assert load_engine_plugin(empty_dir) is None
+    assert load_engine_plugin(env={ENV_FORGE_ENGINE_PLUGIN_DIR: str(empty_dir)}) is None
+
+
+@pytest.mark.parametrize("manifest_format", ["yaml", "json"])
+def test_load_valid_bundle_yaml_and_json(tmp_path: Path, manifest_format: str) -> None:
+    pkg = f"valid_plugin_{manifest_format}"
+    root = _stage_plugin_bundle(
+        tmp_path / manifest_format,
+        pkg_name=pkg,
+        manifest_format=manifest_format,
+    )
+    loaded = load_engine_plugin(env={ENV_FORGE_ENGINE_PLUGIN_DIR: str(root)})
+    assert isinstance(loaded, LoadedEnginePlugin)
+    assert loaded.protocol_version == FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION
+    assert loaded.entrypoint == f"{pkg}.entry"
+    assert loaded.discover_and_probe(None, {})["diagnostics"]["source"] == "sample"
+    assert loaded.build_stock_callable({})(42) == 42
+    assert loaded.generate_inputs({}, {}) == ((), {})
+    assert loaded.install_dispatch(None, {}, None) == {"installed": True}
+
+    # Loading a second time must still succeed cleanly (no __pycache__/.pyc pollution).
+    loaded_again = load_engine_plugin(root)
+    assert loaded_again is not None
+    assert not list((root / "python").rglob("*.pyc"))
+
+
+def test_load_accepts_checksums_sha256_only_without_spec_checksums(
+    tmp_path: Path,
+) -> None:
+    root = _stage_plugin_bundle(
+        tmp_path / "sha_file_only",
+        pkg_name="sha_file_only_plugin",
+        include_spec_checksums=False,
+        include_checksums_file=True,
+    )
+    loaded = load_engine_plugin(root)
+    assert loaded is not None
+    assert loaded.entrypoint == "sha_file_only_plugin.entry"
+
+
+def test_load_fails_closed_on_protocol_and_schema_violations(tmp_path: Path) -> None:
+    bad_proto = _stage_plugin_bundle(
+        tmp_path / "bad_proto",
+        pkg_name="bad_proto_plugin",
+        protocol_version="gpustack-forge-engine-plugin/v2",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_proto:
+        load_engine_plugin(bad_proto)
+    assert exc_proto.value.code == "protocol_version_mismatch"
+
+    bad_kind = _stage_plugin_bundle(
+        tmp_path / "bad_kind",
+        pkg_name="bad_kind_plugin",
+        kind="WrongKind",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_kind:
+        load_engine_plugin(bad_kind)
+    assert exc_kind.value.code == "manifest_invalid"
+
+    missing_method = _stage_plugin_bundle(
+        tmp_path / "missing_method",
+        pkg_name="missing_method_plugin",
+        methods=["discover_and_probe", "build_stock_callable", "generate_inputs"],
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_method:
+        load_engine_plugin(missing_method)
+    assert exc_method.value.code == "missing_methods"
+
+    missing_callable = _stage_plugin_bundle(
+        tmp_path / "missing_callable",
+        pkg_name="missing_callable_plugin",
+        module_code="def discover_and_probe(a, b): return {}\n",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_call:
+        load_engine_plugin(missing_callable)
+    assert exc_call.value.code == "missing_methods"
+
+
+def test_load_fails_closed_on_yaml_security_hazards(tmp_path: Path) -> None:
+    # Tabs in indentation
+    tab_dir = tmp_path / "tabs"
+    tab_dir.mkdir()
+    (tab_dir / PLUGIN_MANIFEST_FILENAME).write_text(
+        "apiVersion: x.io/v1alpha1\nkind: ForgeEnginePlugin\nspec:\n\tprotocolVersion: gpustack-forge-engine-plugin/v1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_tab:
+        load_engine_plugin(tab_dir)
+    assert exc_tab.value.code == "manifest_invalid"
+
+    # YAML anchors/tags
+    tag_dir = tmp_path / "tags"
+    tag_dir.mkdir()
+    (tag_dir / PLUGIN_MANIFEST_FILENAME).write_text(
+        "apiVersion: x.io/v1alpha1\nkind: !!python/object:os.system\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_tag:
+        load_engine_plugin(tag_dir)
+    assert exc_tag.value.code == "manifest_invalid"
+
+    # __proto__ pollution key in JSON
+    proto_dir = tmp_path / "proto_key"
+    proto_dir.mkdir()
+    (proto_dir / PLUGIN_MANIFEST_FILENAME).write_text(
+        '{"__proto__": {}, "apiVersion": "x.io/v1alpha1", "kind": "ForgeEnginePlugin"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_proto_key:
+        load_engine_plugin(proto_dir)
+    assert exc_proto_key.value.code == "manifest_invalid"
+
+
+def test_load_fails_closed_on_checksum_tampering_and_unlisted_files(
+    tmp_path: Path,
+) -> None:
+    tampered = _stage_plugin_bundle(tmp_path / "tampered", pkg_name="tampered_plugin")
+    (tampered / "python" / "tampered_plugin" / "entry.py").write_text(
+        _SAMPLE_PLUGIN_CODE + "\n# tampered\n", encoding="utf-8"
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_tamper:
+        load_engine_plugin(tampered)
+    assert exc_tamper.value.code == "checksum_mismatch"
+
+    unlisted = _stage_plugin_bundle(tmp_path / "unlisted", pkg_name="unlisted_plugin")
+    (unlisted / "python" / "unlisted_plugin" / "extra.py").write_text(
+        "x = 1\n", encoding="utf-8"
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_unlisted:
+        load_engine_plugin(unlisted)
+    assert exc_unlisted.value.code == "unlisted_file"
+
+
+def test_load_fails_closed_on_symlinks_traversal_elf_and_forbidden_extensions(
+    tmp_path: Path,
+) -> None:
+    # Symlink inside python/
+    sym_root = _stage_plugin_bundle(tmp_path / "symlink", pkg_name="sym_plugin")
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    (sym_root / "python" / "sym_plugin" / "link.py").symlink_to(outside)
+    with pytest.raises(EnginePluginLoadError) as exc_sym:
+        load_engine_plugin(sym_root)
+    assert exc_sym.value.code == "symlink_forbidden"
+
+    # Path traversal in spec.checksums
+    trav_root = _stage_plugin_bundle(tmp_path / "trav", pkg_name="trav_plugin")
+    manifest = trav_root / PLUGIN_MANIFEST_FILENAME
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + f"    ../outside.py: sha256:{'a' * 64}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_trav:
+        load_engine_plugin(trav_root)
+    assert exc_trav.value.code == "path_traversal"
+
+    # ELF magic disguised as .py
+    elf_root = _stage_plugin_bundle(tmp_path / "elf", pkg_name="elf_plugin")
+    elf_file = elf_root / "python" / "elf_plugin" / "entry.py"
+    elf_bytes = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32
+    elf_file.write_bytes(elf_bytes)
+    elf_hex = _sha256_hex(elf_bytes)
+    init_hex = _sha256_hex(
+        (elf_root / "python" / "elf_plugin" / "__init__.py").read_bytes()
+    )
+    (elf_root / PLUGIN_MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "apiVersion": "forger.example.io/v1alpha1",
+                "kind": "ForgeEnginePlugin",
+                "spec": {
+                    "protocolVersion": FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+                    "entrypoint": "elf_plugin.entry",
+                    "methods": [
+                        "discover_and_probe",
+                        "build_stock_callable",
+                        "generate_inputs",
+                        "install_dispatch",
+                    ],
+                    "checksums": {
+                        "python/elf_plugin/__init__.py": f"sha256:{init_hex}",
+                        "python/elf_plugin/entry.py": f"sha256:{elf_hex}",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (elf_root / PLUGIN_CHECKSUMS_FILENAME).unlink()
+    with pytest.raises(EnginePluginLoadError) as exc_elf:
+        load_engine_plugin(elf_root)
+    assert exc_elf.value.code == "forbidden_binary"
+
+    # Forbidden extensions (.so, .db, .sqlite, .cubin, .hsaco, .pyc)
+    for ext in (".so", ".db", ".sqlite", ".cubin", ".hsaco", ".pyc"):
+        ext_root = _stage_plugin_bundle(
+            tmp_path / f"ext_{ext.lstrip('.')}",
+            pkg_name=f"ext_{ext.lstrip('.')}_plugin",
+        )
+        bad_file = (
+            ext_root / "python" / f"ext_{ext.lstrip('.')}_plugin" / f"artifact{ext}"
+        )
+        bad_file.write_bytes(b"payload")
+        with pytest.raises(EnginePluginLoadError) as exc_ext:
+            load_engine_plugin(ext_root)
+        assert exc_ext.value.code == "forbidden_binary"

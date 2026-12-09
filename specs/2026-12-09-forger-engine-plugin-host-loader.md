@@ -1,7 +1,7 @@
 # Spec: ModelDeploymentForger ForgeEnginePlugin/v1 Host Loader and CaptureUnit Passthrough
 
 Status: Building
-Blocked on: Implementation of tasks T2-T5 on branch forge-engine-plugin-host-loader prior to shipping.
+Blocked on: Implementation of tasks T3-T5 on branch forge-engine-plugin-host-loader prior to shipping.
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-11-30-forger-forgevo-runner-contract.md](2026-11-30-forger-forgevo-runner-contract.md) · [2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md](2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md)
@@ -255,7 +255,7 @@ Ordered as a dependency-aware DAG with disjoint `Owns:` globs (`T2` || `T3` can 
       Acceptance: `OpFamilyCustomOp` (`custom_op`) and `OpFamilyFXSubgraph` (`fx_subgraph`) validate cleanly under `AllowCaptureUnits` while collectives/dense-GEMMs/host-sync remain fail-closed; `ForgeRequest.CaptureUnits`, `DispatchManifestEntry.IRHash16`, and `ProbePayload.CaptureUnits` / `ProbeDiagnostics.{EnginePluginActive,EnginePluginProtocolVersion}` round-trip cleanly with full backward compatibility; `ingest` and `merge` validate and preserve `irHash16` and capture-backed entries.
       Verify: `go test ./pkg/modelkernelkey/... ./pkg/modelforger/... ./pkg/modelmanager/ingest/... ./pkg/worker/runtimecontrol/...`
 
-- [ ] **T2 · Pure-Stdlib `ForgeEnginePlugin/v1` Host Loader in `engine-sentinel`**
+- [x] **T2 · Pure-Stdlib `ForgeEnginePlugin/v1` Host Loader in `engine-sentinel`**
       Blocked by: None
       Owns: `engine-sentinel/python/gpustack_engine_sentinel/protocol.py`, `engine-sentinel/python/gpustack_engine_sentinel/plugin_host.py`, `engine-sentinel/python/tests/test_plugin_host.py`
       Gate: review

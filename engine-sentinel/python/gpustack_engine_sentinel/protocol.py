@@ -24,8 +24,10 @@ ENV_PROBE_SHM_SIZE_BYTES = "GPUSTACK_PROBE_SHM_SIZE_BYTES"
 ENV_KERNEL_ARTIFACT_DIR = "GPUSTACK_KERNEL_ARTIFACT_DIR"
 ENV_KERNEL_ENABLE_DEVICE_AOT = "GPUSTACK_KERNEL_ENABLE_DEVICE_AOT"
 ENV_KERNEL_MAX_WORKSPACE_BYTES = "GPUSTACK_KERNEL_MAX_WORKSPACE_BYTES"
+ENV_FORGE_ENGINE_PLUGIN_DIR = "GPUSTACK_FORGE_ENGINE_PLUGIN_DIR"
 
 DEFAULT_KERNEL_ARTIFACT_DIR = "/var/lib/gpustack/kernels"
+DEFAULT_FORGE_ENGINE_PLUGIN_DIR = "/var/run/gpustack/forge/plugin"
 DEFAULT_MAX_KERNEL_WORKSPACE_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_DISPATCH_FILE_BYTES = 64 * 1024 * 1024
 MAX_RUNTIME_ENV_VALUE_LENGTH = 64
@@ -44,6 +46,14 @@ DISPATCH_MANIFEST_SCHEMA_VERSION = "gpustack-forge-dispatch/v1"
 DISPATCH_MANIFEST_V2_SCHEMA_VERSION = "gpustack-forge-dispatch/v2"
 ARTIFACT_FORMAT_PYTHON_SOURCE = "python_source"
 ARTIFACT_FORMAT_DEVICE_AOT = "device_aot"
+FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION = "gpustack-forge-engine-plugin/v1"
+CAPTURE_UNIT_SCHEMA_VERSION = "gpustack-forge-capture/v1"
+REQUIRED_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
+    "discover_and_probe",
+    "build_stock_callable",
+    "generate_inputs",
+    "install_dispatch",
+)
 
 ENGINE_VLLM = "vllm"
 ENGINE_SGLANG = "sglang"
@@ -233,6 +243,22 @@ class UnsupportedEngineVersionError(SentinelError):
 
     def __init__(self, message: str, *, extra: dict[str, Any] | None = None) -> None:
         super().__init__(422, "unsupported_engine_version", message, extra=extra)
+
+
+class EnginePluginLoadError(Exception):
+    """Fail-closed error raised when a staged ForgeEnginePlugin/v1 bundle is invalid."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        plugin_dir: str | None = None,
+    ) -> None:
+        self.code = code
+        self.message = message
+        self.plugin_dir = plugin_dir
+        super().__init__(f"{code}: {message}")
 
 
 def normalize_field_name(raw_name: str) -> str:
