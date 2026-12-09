@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # hack/check/skills.sh -- the contract every in-project skill under .agents/skills/ must satisfy.
 #
-# Two things are asserted here because nothing else asserts them and both fail silently.
+# The assertions below are here because nothing else asserts them and they all fail silently.
 #
 # FRONTMATTER. A skill's name and description are the only part a host loads before the skill is
 # invoked, so they are what a session pays for on every turn. A description that grows past the
@@ -36,11 +36,37 @@
 # stale table rows, unindexed scripts, or out-of-order rows silently break discovery and audit
 # tooling, so both disk contiguity (1..N) and 1-to-1 SKILL.md table alignment are enforced here.
 #
+# PATH CITATIONS. A skill cites repository paths as evidence for its own instructions, and a
+# citation naming a path that does not exist fails silently -- the release skill cited
+# `pack/utils.mk`, a file this repository never had, and nothing reported it. Every backtick span
+# and markdown link target shaped like a repository path must resolve: relative paths against the
+# skill's own directory first, then the repository root; `../` paths against the skill directory
+# alone. Globs and {a,b} braces expand, so a citation matching nothing is dangling too. Shapes
+# that only look like paths are never flagged -- URLs, absolute and <placeholder> paths, a/ and
+# b/ diff prefixes, k8s namespace/name pairs, .claude/ state, domain-prefixed module-cache paths
+# such as sigs.k8s.io/kueue@<version>/pkg/..., and first segments that name nothing in the repo
+# or the skill -- because a gate that cries wolf on model ids and image refs is a gate that gets
+# silenced. A trailing-slash citation must resolve to an existing directory, exactly as a file
+# citation must. The only quiet tails are the workflow-output list the script carries and paths
+# the repo keeps out of git, which are never expected in a checkout. `bash hack/check/skills.sh
+# --selftest` exercises this assertion on a throwaway tree.
+#
 # EXIT: 0 nothing found, 1 findings reported, 2 the check could not run (its own diagnostic).
 
 set -o pipefail
 
-ROOT_DIR="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}"
+SELFTEST=0
+ROOT_DIR=""
+for arg in "$@"; do
+  case "${arg}" in
+  --selftest) SELFTEST=1 ;;
+  -*) printf 'check/skills: cannot run: unknown flag %s\n' "${arg}" >&2; exit 2 ;;
+  *) ROOT_DIR="${arg}" ;;
+  esac
+done
+if [[ -z "${ROOT_DIR}" ]]; then
+  ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+fi
 SKILLS_DIR="${ROOT_DIR}/.agents/skills"
 RULE_JSON="${ROOT_DIR}/.opencodereview/rule.json"
 COPILOT_MD="${ROOT_DIR}/.github/copilot-instructions.md"
@@ -56,6 +82,12 @@ DESC_MAX=247
 
 ALLOWED_KEYS="name description allowed-tools disable-model-invocation license compatibility metadata"
 
+# Directory tails a workflow writes at run time, cited before the first run creates them:
+# generate_priors writes gen/priors/snapshots/ and the priors skill cites it. The directory
+# stays out of git without a .gitignore entry, so the ignore rule cannot carry it. Entries are
+# repository-relative, as cited.
+WORKFLOW_OUTPUT_DIRS=(gen/priors/snapshots/)
+
 findings=0
 report() {
   printf 'check/skills: %s\n' "$1" >&2
@@ -67,6 +99,367 @@ cannot_run() {
 }
 
 [[ -d "${SKILLS_DIR}" ]] || cannot_run "no skills directory at ${SKILLS_DIR}"
+
+# --- path citations: helpers ------------------------------------------------------------------
+
+# Citations are backtick spans and markdown link targets shaped like repository paths. Every kept
+# candidate must resolve: relative paths against the skill directory first, then the repository
+# root; `../` paths against the skill directory alone. The helpers below pre-vet every pattern
+# (no whitespace, no shell metacharacters), so the unquoted expansions are intentional and safe.
+CIT_KEYS=()
+CIT_VALS=()
+CIT_LISTING=""
+CIT_ISSUES=""
+
+# shellcheck disable=SC2317 # reached through the EXIT trap
+cleanup_citations() {
+  if [[ -n "${CIT_LISTING}" ]]; then
+    rm -f "${CIT_LISTING}"
+  fi
+  if [[ -n "${CIT_ISSUES}" ]]; then
+    rm -f "${CIT_ISSUES}"
+  fi
+}
+trap cleanup_citations EXIT
+
+# glob_to_ere <pattern>: an ERE body matching what the glob matches, with ** crossing any number
+# of segments. Bash without globstar reads ** as one level, so ** patterns are matched against a
+# find listing instead of being globbed.
+glob_to_ere() {
+  local e="${1%/}"
+  e="${e//\*\*/$'\001'}"
+  e="${e//\*/$'\002'}"
+  e="$(printf '%s' "${e}" | sed -e 's/[][\\.^$+?{}()|]/\\&/g')"
+  e="${e//$'\001'/.*}"
+  e="${e//$'\002'/$'[^/]*'}"
+  printf '%s\n' "${e}"
+}
+
+# count_hits <base> <pattern>: sets CIT_N to how many paths under base match the pattern. The
+# result is returned in a global, never printed: command substitution would run this helper in a
+# subshell and neither the memo nor the listing below would survive a call. Only ** patterns are
+# memoized, because they are the only resolutions that cost a listing scan.
+CIT_N=0
+count_hits() {
+  local base="$1" pat="$2" key i f n=""
+  if [[ "${pat}" == *'**'* ]]; then
+    key="${base}::${pat}"
+    for i in "${!CIT_KEYS[@]}"; do
+      if [[ "${CIT_KEYS[i]}" == "${key}" ]]; then
+        n="${CIT_VALS[i]}"
+        break
+      fi
+    done
+  fi
+  if [[ -z "${n}" ]]; then
+    shopt -s nullglob
+    n=0
+    if [[ "${pat}" != *'**'* ]]; then
+      # shellcheck disable=SC2086 # the unquoted pattern is the point
+      for f in "${base}"/${pat}; do
+        if [[ ! -e "${f}" && ! -L "${f}" ]]; then
+          continue # a word with no glob characters is its own literal path, which may not exist
+        fi
+        n=$((n + 1))
+      done
+    elif [[ "${base}" == "${ROOT_DIR}" ]]; then
+      if [[ -z "${CIT_LISTING}" ]]; then
+        CIT_LISTING="$(mktemp "${TMPDIR:-/tmp}/skills-find.XXXXXX")"
+        (cd "${ROOT_DIR}" && find . -name .git -prune -o -print 2>/dev/null) >"${CIT_LISTING}"
+      fi
+      n="$(grep -cE "^\./$(glob_to_ere "${pat}")$" "${CIT_LISTING}")"
+    else
+      n="$(cd "${base}" 2>/dev/null && find . -name .git -prune -o -print 2>/dev/null |
+        grep -cE "^\./$(glob_to_ere "${pat}")$")"
+    fi
+    shopt -u nullglob
+    if [[ "${pat}" == *'**'* ]]; then
+      CIT_KEYS+=("${key}")
+      CIT_VALS+=("${n}")
+    fi
+  fi
+  CIT_N="${n}"
+}
+
+# expand_braces <pattern>: one level of {a,b} brace expansion, empty variants included.
+expand_braces() {
+  local s="$1"
+  if [[ "${s}" != *\{* || "${s}" != *\}* ]]; then
+    printf '%s\n' "${s}"
+    return 0
+  fi
+  local pre rest group post
+  pre="${s%%\{*}"
+  rest="${s#*\{}"
+  group="${rest%%\}*}"
+  post="${rest#*\}}"
+  if [[ "${group}" == *'{'* ]]; then
+    printf '%s\n' "${s}" # nested braces are not a citation shape
+    return 0
+  fi
+  local -a variants=()
+  local v
+  IFS=',' read -r -a variants <<<"${group}"
+  for v in "${variants[@]}"; do
+    expand_braces "${pre}${v}${post}"
+  done
+}
+
+# extract_citation_candidates <skill-md>: prints "<line-number><TAB><candidate>" for every
+# backtick span and markdown link target on the page. Anchors are stripped here, and anything
+# holding whitespace is dropped here: a span with spaces is a command line or a prose range,
+# never a path citation.
+extract_citation_candidates() {
+  awk '
+    function emit(cand) {
+      sub(/#.*/, "", cand)
+      if (cand == "" || cand ~ /[[:space:]]/) return
+      printf "%d\t%s\n", FNR, cand
+    }
+    {
+      s = $0
+      while (match(s, /`[^`]+`/)) {
+        emit(substr(s, RSTART + 1, RLENGTH - 2))
+        s = substr(s, RSTART + RLENGTH)
+      }
+      s = $0
+      while (match(s, /\]\([^)]*\)/)) {
+        emit(substr(s, RSTART + 2, RLENGTH - 3))
+        s = substr(s, RSTART + RLENGTH)
+      }
+    }
+  ' "$1"
+}
+
+# caps_to_glob <path>: a run of 1-3 uppercase letters is a placeholder (case-N.sh) and becomes a
+# single-level wildcard; a longer run is a real name (AGENTS.md, README.md) and stays literal.
+caps_to_glob() {
+  local s="$1" out="" run="" i c
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    if [[ "${c}" == [A-Z] ]]; then
+      run+="${c}"
+    else
+      if [[ -n "${run}" ]]; then
+        if [[ ${#run} -le 3 ]]; then out+='*'; else out+="${run}"; fi
+        run=""
+      fi
+      out+="${c}"
+    fi
+  done
+  if [[ -n "${run}" ]]; then
+    if [[ ${#run} -le 3 ]]; then out+='*'; else out+="${run}"; fi
+  fi
+  printf '%s\n' "${out}"
+}
+
+# process_citation_candidate <line> <candidate> <skill-dir>
+# Prints "<line><TAB><candidate>" when the candidate is a repository-path citation that resolves
+# to nothing; prints nothing for every shape that is not a citation.
+process_citation_candidate() {
+  local line="$1" cand="$2" skill_dir="$3"
+  local ch pat p n hits first rest last ext exts probe
+
+  # Characters a repository path never carries: placeholders, shell syntax, image refs, prose.
+  for ch in '<' '>' '$' '%' '(' ')' '|' ':' ';' '!' '=' '&' '"' '?' "\\" '[' ']'; do
+    if [[ "${cand}" == *"${ch}"* ]]; then
+      return 0
+    fi
+  done
+  case "${cand}" in
+  '/'*) return 0 ;;           # absolute path
+  '~'*) return 0 ;;           # home-relative path
+  '.claude/'*) return 0 ;;    # session state, not this repository
+  'a/'* | 'b/'*) return 0 ;;  # diff hunk prefixes
+  esac
+  cand="${cand#./}"
+  if [[ -z "${cand}" ]]; then
+    return 0
+  fi
+  case "${cand}" in
+  *'/'*) ;;
+  *) return 0 ;; # a citation is a multi-segment path; single words are prose
+  esac
+
+  # A short all-caps run is a placeholder (case-N.sh); it matches any spelling in its place.
+  pat="$(caps_to_glob "${cand}")"
+
+  # Resolve: the skill directory first, then the repository root. `../` paths resolve against
+  # the skill directory alone.
+  hits=0
+  while IFS= read -r p; do
+    if [[ -z "${p}" ]]; then
+      continue
+    fi
+    count_hits "${skill_dir}" "${p}"
+    n="${CIT_N}"
+    hits=$((hits + n))
+  done < <(expand_braces "${pat}")
+  if [[ "${hits}" -eq 0 && "${cand}" != '..'* ]]; then
+    while IFS= read -r p; do
+      if [[ -z "${p}" ]]; then
+        continue
+      fi
+      count_hits "${ROOT_DIR}" "${p}"
+      n="${CIT_N}"
+      hits=$((hits + n))
+    done < <(expand_braces "${pat}")
+  fi
+  if [[ "${hits}" -gt 0 ]]; then
+    return 0
+  fi
+  if [[ "${cand}" == '..'* ]]; then
+    printf '%s\t%s\n' "${line}" "${cand}"
+    return 0
+  fi
+
+  # Unresolved. The shapes below only look like paths; none of them is a citation.
+  first="${pat%%/*}"
+  if [[ "${first}" == *.* && ! -e "${ROOT_DIR}/${first}" ]]; then
+    return 0 # domain-prefixed: module cache, image registry, k8s resource
+  fi
+  if [[ ! -e "${ROOT_DIR}/${first}" && ! -e "${skill_dir}/${first}" ]]; then
+    return 0 # the first segment names nothing in the repo or the skill
+  fi
+  rest="${pat#*/}"
+  if [[ "${rest}" != */* && "${pat}" != *'*'* && "${pat}" != *'{'* ]]; then
+    if [[ "${first}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ &&
+      "${rest}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+      return 0 # k8s namespace/name, model id, owner/repo
+    fi
+  fi
+  if [[ "${pat}" != */ && "${pat}" != *'*'* ]]; then
+    last="${pat##*/}"
+    ext="${last##*.}"
+    exts=" go md sh mk yaml yml json txt patch py toml mod sum proto conf lock tpl "
+    if [[ "${exts}" != *" ${ext} "* ]]; then
+      return 0 # no extension a repository file would carry
+    fi
+  fi
+  # A directory a workflow writes at run time is cited before the first run creates it: a tail
+  # the list above names, or a tail git keeps out of the checkout. Every other trailing-slash
+  # citation must resolve to an existing directory, exactly as a file citation must.
+  if [[ "${pat}" == */ && "${pat}" != *'*'* ]]; then
+    for probe in "${WORKFLOW_OUTPUT_DIRS[@]}"; do
+      if [[ "${pat}" == "${probe}" ]]; then
+        return 0
+      fi
+    done
+  fi
+  # A path the repository keeps out of git on purpose is not expected to exist in a checkout.
+  probe="${pat}"
+  probe="${probe//\*/QQ}"
+  probe="${probe%/}"
+  if git -C "${ROOT_DIR}" check-ignore -q -- "${probe}" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\t%s\n' "${line}" "${cand}"
+}
+
+# citation_issues <skill-md> <skill-dir>
+# Prints one "<line-number><TAB><cited-path>" line per dangling citation. Candidates are fed
+# through a temp file rather than a pipe so the resolution memo below survives across skills.
+citation_issues() {
+  local skill_md="$1" skill_dir="$2" rec line cand key skip i tmp
+  local -a seen_keys=()
+  tmp="$(mktemp "${TMPDIR:-/tmp}/skills-cand.XXXXXX")"
+  extract_citation_candidates "${skill_md}" >"${tmp}"
+  while IFS= read -r rec; do
+    if [[ -z "${rec}" ]]; then
+      continue
+    fi
+    line="${rec%%$'\t'*}"
+    cand="${rec#*$'\t'}"
+    key="${line}"$'\t'"${cand}"
+    skip=0
+    for i in "${!seen_keys[@]}"; do
+      if [[ "${seen_keys[i]}" == "${key}" ]]; then
+        skip=1
+        break
+      fi
+    done
+    if [[ ${skip} -eq 1 ]]; then
+      continue
+    fi
+    seen_keys+=("${key}")
+    process_citation_candidate "${line}" "${cand}" "${skill_dir}"
+  done <"${tmp}"
+  rm -f "${tmp}"
+}
+
+# Exercise the citation assertion on a throwaway tree, independent of this repository's content.
+run_selftest() {
+  local work out rc=0 quiet
+  work="$(mktemp -d "${TMPDIR:-/tmp}/skills-selftest.XXXXXX")"
+  ROOT_DIR="${work}/repo"
+  local skill_dir="${ROOT_DIR}/.agents/skills/selftest-skill"
+  mkdir -p "${skill_dir}/scripts" "${skill_dir}/cases" \
+    "${ROOT_DIR}/.agents" "${ROOT_DIR}/pack" "${ROOT_DIR}/docs" "${ROOT_DIR}/pkg" \
+    "${ROOT_DIR}/gen/priors"
+  git -C "${ROOT_DIR}" init -q
+  : > "${ROOT_DIR}/pack/real.mk"
+  : > "${ROOT_DIR}/docs/guide.md"
+  : > "${ROOT_DIR}/pkg/a.go"
+  : > "${ROOT_DIR}/pkg/b.go"
+  : > "${ROOT_DIR}/.agents/AGENTS.md"
+  : > "${skill_dir}/scripts/helper.sh"
+  : > "${skill_dir}/cases/case-1.sh"
+  printf 'docs/reports\n' > "${ROOT_DIR}/.gitignore"
+  cat > "${skill_dir}/SKILL.md" <<'FIXTURE'
+---
+name: selftest-skill
+description: throwaway fixture for the citation assertion.
+disable-model-invocation: true
+---
+
+Dangling citations: `pack/utils.mk`, `docs/gone.md`, and `docs/gone-dir/` must all be named.
+Resolved: `pack/real.mk`, `docs/guide.md`, `scripts/helper.sh`, `../../AGENTS.md`,
+`cases/case-N.sh`, `pkg/{a,b}.go`, `gen/priors/snapshots/` (workflow output), and
+`docs/reports/` (gitignored) stay quiet.
+Shapes that are not citations: `sigs.k8s.io/kueue@v0.18.11/pkg/features/kube_features.go`,
+`pack/<name>/Dockerfile`, `/etc/gpustack/lib/engine-sentinel`, `.claude/reports/run.md`,
+`default/bench-driver`, `Qwen/Qwen3-32B`, `gpustack/gpustack-operator:dev`, `req/s`.
+[an anchor](docs/guide.md#section) and a command (`go run ./gen/priors`) also stay quiet.
+FIXTURE
+  out="$(citation_issues "${skill_dir}/SKILL.md" "${skill_dir}")"
+  rm -rf "${work}"
+  if [[ "$(grep -c . <<<"${out}")" -ne 3 ]]; then
+    printf 'selftest: expected exactly 3 dangling citations, got %s:\n%s\n' \
+      "$(grep -c . <<<"${out}")" "${out}" >&2
+    return 1
+  fi
+  if ! awk -F'\t' '$2 == "pack/utils.mk"' <<<"${out}" | grep -q .; then
+    printf 'selftest: pack/utils.mk was not reported\n' >&2
+    rc=1
+  fi
+  if ! awk -F'\t' '$2 == "docs/gone.md"' <<<"${out}" | grep -q .; then
+    printf 'selftest: docs/gone.md was not reported\n' >&2
+    rc=1
+  fi
+  if ! awk -F'\t' '$2 == "docs/gone-dir/"' <<<"${out}" | grep -q .; then
+    printf 'selftest: docs/gone-dir/ was not reported\n' >&2
+    rc=1
+  fi
+  for quiet in 'pack/real.mk' 'docs/guide.md' 'scripts/helper.sh' '../../AGENTS.md' \
+    'cases/case-N.sh' 'pkg/{a,b}.go' 'gen/priors/snapshots/' 'docs/reports/' \
+    'kube_features.go' '<name>' 'engine-sentinel' '.claude/reports' 'bench-driver' \
+    'Qwen' ':dev' 'req/s' 'go run'; do
+    if grep -qF -- "${quiet}" <<<"${out}"; then
+      printf 'selftest: %s is not a citation and must not be reported\n' "${quiet}" >&2
+      rc=1
+    fi
+  done
+  return "${rc}"
+}
+
+if [[ ${SELFTEST} -eq 1 ]]; then
+  if run_selftest; then
+    printf 'OK: skill contract selftest passed.\n'
+    exit 0
+  fi
+  printf 'FAIL: skill contract selftest failed.\n' >&2
+  exit 1
+fi
 
 # --- frontmatter and invocation policy -------------------------------------------------------
 
@@ -163,6 +556,35 @@ for skill_md in "${SKILLS_DIR}"/*/SKILL.md; do
 done
 
 [[ ${skill_count} -gt 0 ]] || cannot_run "no SKILL.md found under ${SKILLS_DIR}"
+
+# --- path citations ---------------------------------------------------------------------------
+
+# Every skill's SKILL.md may cite repository paths; _e2e-lib is shared case material, not a
+# skill, and is skipped whether or not it ever grows a SKILL.md of its own. Findings are read
+# back through a file, not a pipe: citation_issues must run in this shell for the resolution
+# memo and the path listing to survive across skills.
+CIT_ISSUES="$(mktemp "${TMPDIR:-/tmp}/skills-issues.XXXXXX")"
+for skill_md in "${SKILLS_DIR}"/*/SKILL.md; do
+  if [[ ! -f "${skill_md}" ]]; then
+    continue
+  fi
+  dir="$(dirname "${skill_md}")"
+  want_name="$(basename "${dir}")"
+  if [[ "${want_name}" == "_e2e-lib" ]]; then
+    continue
+  fi
+  citation_issues "${skill_md}" "${dir}" >"${CIT_ISSUES}"
+  while IFS= read -r rec; do
+    if [[ -z "${rec}" ]]; then
+      continue
+    fi
+    line="${rec%%$'\t'*}"
+    cand="${rec#*$'\t'}"
+    report ".agents/skills/${want_name}/SKILL.md:${line}: dangling citation '${cand}' -- the path does not exist"
+  done <"${CIT_ISSUES}"
+done
+rm -f "${CIT_ISSUES}"
+CIT_ISSUES=""
 
 # --- exclusion lists --------------------------------------------------------------------------
 

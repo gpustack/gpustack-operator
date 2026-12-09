@@ -99,6 +99,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           lfs: true
+          # Full history, not the default depth of one: the Check step names a base commit -- the
+          # pull request's base or the push's before-sha -- and merge-bases it against HEAD, so
+          # the checkout must reach both objects or the window is a loud failure on every run.
+          # agents-shell.yml runs the same mechanism on the same checkout shape.
+          fetch-depth: 0
           persist-credentials: false
       # Links and anchors, the "## Contents" list, each page's footer, the docs/README.md
       # index, the prose paragraph cap, the page line and "##" caps, every index label against its page's H1 -- and, over specs/,
@@ -118,10 +123,45 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           sudo update-alternatives --set awk /usr/bin/original-awk
           awk --version 2>&1 | head -1
-          make lint docs
+          # The added-spec index rule in check-specs.sh scopes its window with AGENTS_SHELL_BASE;
+          # unset, the window collapses to HEAD..HEAD, empty, and the rule judges nothing. The
+          # base is the pull request's base commit, or the commit before the push.
+          # workflow_dispatch carries none by design, so it checks the local tree. Every other
+          # shape that cannot name a base -- a null before-sha from a force-pushed branch, a base
+          # object the checkout's history no longer reaches -- is a loud failure, not a pass: a
+          # run that quietly judged nothing would be the vacuous green the rule exists to
+          # prevent.
+          BASE=""
+          case "${EVENT_NAME}" in
+            pull_request) BASE="${PR_BASE_SHA}" ;;
+            push)         BASE="${PUSH_BEFORE_SHA}" ;;
+          esac
+          NULL_SHA="0000000000000000000000000000000000000000"
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            make lint docs
+          elif [[ -z "${BASE}" || "${BASE}" == "${NULL_SHA}" ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "No usable base to diff against, so the added-spec index comparison cannot run." >&2
+            echo "Re-run on the pull request, or push a normal commit so the previous one names the base." >&2
+            exit 1
+          else
+            # The window is the fork point, so the base resolves through merge-base: if the base
+            # branch advanced since, its own spec additions stay outside the window instead of
+            # leaking into it. A merge-base that comes back empty -- rewritten histories, an
+            # orphan branch -- is the same loud failure as no base at all.
+            MERGE_BASE="$(git merge-base "${BASE}" HEAD 2>/dev/null || true)"
+            if [[ -z "${MERGE_BASE}" ]]; then
+              echo "The base and the head share no common ancestor, so the added-spec index comparison cannot run." >&2
+              exit 1
+            fi
+            AGENTS_SHELL_BASE="${MERGE_BASE}" make lint docs
+          fi
           # Run the fast auto-sync static checks here to validate shell/Python syntax, the suite and
           # taskpack YAML manifests, proposal/memory JSON schemas, holds schema, and auto-sync.yml syntax.
           bash hack/check/autosync-selftest.sh .

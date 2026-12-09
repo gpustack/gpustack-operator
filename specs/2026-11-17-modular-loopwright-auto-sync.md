@@ -1461,6 +1461,8 @@ assert_dockerfile_only_args() {
       Verify: `bash hack/check/autosync-selftest.sh workflow && bash hack/check/symbols.sh`
 
 - [x] **T11 · Integrate `autosync-selftest.sh` into `hack/lint.sh`, Stop-hook dispatch, and full repo qualification**
+      > Superseded by #927: `make lint` no longer runs `autosync-selftest.sh` (only
+      > `.github/workflows/docs.yml` does), and `hack/check/hook-dispatch.sh` was removed.
       Blocked by: T10
       Owns: `hack/lint.sh`, `.agents/hooks/gpustack-operator-lint.sh`, `hack/check/hook-dispatch.sh`
       Gate: review

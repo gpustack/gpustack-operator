@@ -34,6 +34,18 @@
 #      'moved to', 'parked', 'NOT DONE'), or a 'Blocked by:' naming an external blocker -- a list
 #      of the plan's own tasks is its ordering, not a deferral, and 'None' or a dash says nothing.
 #
+#   6. a specification added since the base that docs/README.md does not index and
+#      SPEC_INDEX_EXEMPTS does not excuse. The module map is where a reader meets a specification,
+#      and a specification can reach the tree without it: measured when
+#      specs/2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md merged with no page in
+#      docs/ referencing it, while its three sibling forger specifications were indexed, and every
+#      gate stayed green. The base is AGENTS_SHELL_BASE when that names a commit and HEAD
+#      otherwise, so the window is the pull request in CI and the uncommitted work of a local
+#      turn; arrivals still untracked are checkable without any base. Only arrivals are held to
+#      this: the module map is a routing table, not an exhaustive registry, and at the time this
+#      rule was written 33 of 95 specs on record were unindexed by curation -- every spec the base
+#      already carries is grandfathered and never flagged.
+#
 # Rule 3 reads the whole markdown corpus, not just specs/: the construct is a command someone
 # re-runs, and it goes stale wherever it is written.
 #
@@ -49,10 +61,27 @@
 # deleting the line would delete the coverage claim with it. Every exemption is printed and counted
 # in the summary -- an escape nobody can see is how a gate stops being one.
 #
-# Usage: bash .claude/skills/gpustack-operator-docs/scripts/check-specs.sh [repo-root]
+# Usage: bash .claude/skills/gpustack-operator-docs/scripts/check-specs.sh [--selftest] [repo-root]
+#
+# --selftest builds throwaway git trees, seeds each shape of the added-spec index rule, and
+# asserts the verdict and the report. It reads none of the repository's own content.
+#
+# Exit codes, the agents-shell convention: 0 nothing to report; 1 findings; 2 could not run --
+# AGENTS_SHELL_BASE is set and this tree resolves it to no commit, so the added-spec window is
+# unknown; 3 skipped -- no base is resolvable and no untracked spec exists to check, so rule 6
+# judged nothing. Findings outrank both: a run with problems exits 1 and prints the rule 6 state
+# beside them. 2 and 3 print their reason, and neither is a pass.
 set -euo pipefail
 
-ROOT="${1:-}"
+SELFTEST=0
+ROOT=""
+for arg in "$@"; do
+  case "$arg" in
+    --selftest) SELFTEST=1 ;;
+    -*) echo "unknown flag: $arg" >&2; exit 2 ;;
+    *) ROOT="$arg" ;;
+  esac
+done
 [ -n "$ROOT" ] || ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 cd "$ROOT"
 
@@ -81,6 +110,195 @@ done
 # deliberately named in the message below: it is the word a draft carries on a branch, and its
 # failure mode is that it is legal there and says nothing on main.
 STATUS_WORDS='Shipped Building Planned Built'
+
+# --- 6. the added-spec index rule's exemption list ----------------------------
+# One line per entry, "<file>|<reason>". A spec that arrives new is held to the module map, and an
+# entry here is the written reason one particular arrival does not have to be. The list starts
+# empty; rule 6 below reads it, and every applied entry is printed -- an exemption nobody can see
+# is how a gate stops being one.
+SPEC_INDEX_EXEMPTS=''
+
+# exempt_reason <name>: the reason the list carries for <name>, or nothing. The match is on the
+# whole name before the pipe, so a file whose name merely contains another entry's name cannot
+# borrow its reason.
+exempt_reason() {
+  local found=""
+  while IFS='|' read -r ename ereason; do
+    if [ "$ename" = "$1" ]; then
+      found="$ereason"
+      break
+    fi
+  done <<EXEMPTS
+$SPEC_INDEX_EXEMPTS
+EXEMPTS
+  printf '%s\n' "$found"
+}
+
+# --- selftest: the added-spec index rule on throwaway trees --------------------
+# Exercises rule 6 independently of the repository's own content. Each case builds a throwaway
+# git tree, seeds it, and runs this script against the tree, asserting the exit code and the
+# report: a spec added in the window that nobody indexes, the same shape indexed, a spec the base
+# already carried (grandfathered, never flagged), an untracked arrival with and without any base,
+# the no-base skip, a base that resolves to no commit, and the exemption lookup itself.
+selftest_seed_tree() {
+  mkdir -p "$1/docs" "$1/specs"
+  printf '# Tree\n' > "$1/README.md"
+  printf '# Agents\n' > "$1/AGENTS.md"
+  printf '# Docs\n' > "$1/docs/README.md"
+}
+
+# A minimal spec rules 1-5 accept, so a case's only report is rule 6's: Shipped on line 3, no
+# promise, no task box, and no other specification named by file name.
+selftest_seed_spec() {
+  printf '# %s\n\nStatus: Shipped\n\nThe body ticks no boxes and names no other specification by file name.\n' "$(basename "$1" .md)" > "$1"
+}
+
+selftest_init() {
+  git init -q -b main "$1"
+  git -C "$1" config user.email selftest@example.invalid
+  git -C "$1" config user.name selftest
+}
+
+selftest_commit() {
+  git -C "$1" add -A
+  git -C "$1" commit -q -m "$2"
+}
+
+# selftest_run <checker> <tree> <out-file> [base]: one checker run against a throwaway tree, its
+# combined output plus an "exit:" line written to the file. An empty base removes AGENTS_SHELL_BASE
+# from the environment, the shape of a local turn that set nothing.
+selftest_run() {
+  local checker="$1" tree="$2" outf="$3" base="${4-}" out rc args=()
+  if [ -n "$base" ]; then
+    args=("AGENTS_SHELL_BASE=$base")
+  else
+    args=("-u" "AGENTS_SHELL_BASE")
+  fi
+  set +e
+  out="$(env "${args[@]}" bash "$checker" "$tree" 2>&1)"
+  rc=$?
+  set -e
+  { printf '%s\n' "$out"; printf 'exit: %s\n' "$rc"; } > "$outf"
+}
+
+# selftest_expect <label> <want-rc> <want-grep> <refuse-grep> <out-file>: one verdict, one
+# report. The greps are fixed strings; empty means unasserted. On failure the label, the
+# expectation and the observed report go to stderr, and the case fails the self-test.
+selftest_expect() {
+  local label="$1" want_rc="$2" want="$3" refuse="$4" outf="$5" rc
+  rc="$(sed -n 's/^exit: //p' "$outf")"
+  if [ "$rc" != "$want_rc" ]; then
+    printf '%s: expected exit %s, got %s\n' "$label" "$want_rc" "$rc" >&2
+    sed 's/^/    /' "$outf" >&2
+    return 1
+  fi
+  if [ -n "$want" ] && ! grep -qF -- "$want" "$outf"; then
+    printf '%s: the report does not carry %s:\n' "$label" "$want" >&2
+    sed 's/^/    /' "$outf" >&2
+    return 1
+  fi
+  if [ -n "$refuse" ] && grep -qF -- "$refuse" "$outf"; then
+    printf '%s: the report carries %s and must not:\n' "$label" "$refuse" >&2
+    sed 's/^/    /' "$outf" >&2
+    return 1
+  fi
+}
+
+run_selftest() {
+  local checker tree base
+  checker="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+  # (a) a spec added in the window with no docs/README.md reference is flagged by name, and the
+  # unindexed spec the base already carried is never mentioned -- the grandfathering boundary.
+  tree="$WORK/case-flagged"
+  selftest_init "$tree"
+  selftest_seed_tree "$tree"
+  selftest_seed_spec "$tree/specs/2026-08-05-iluvatar-gpu-sliced-injection.md"
+  selftest_commit "$tree" base
+  base="$(git -C "$tree" rev-parse HEAD)"
+  selftest_seed_spec "$tree/specs/2099-01-01-selftest-unindexed.md"
+  selftest_commit "$tree" "adds an unindexed spec"
+  selftest_run "$checker" "$tree" "$WORK/case-a.out" "$base"
+  selftest_expect "case (a) added and unindexed" 1 "2099-01-01-selftest-unindexed.md" "2026-08-05-iluvatar-gpu-sliced-injection.md" "$WORK/case-a.out" || return 1
+
+  # (b) the same arrival, indexed from docs/README.md, passes the whole gate.
+  tree="$WORK/case-indexed"
+  selftest_init "$tree"
+  selftest_seed_tree "$tree"
+  printf -- '- Specs: [The selftest arrival](../specs/2099-01-02-selftest-indexed.md)\n' >> "$tree/docs/README.md"
+  selftest_commit "$tree" base
+  base="$(git -C "$tree" rev-parse HEAD)"
+  selftest_seed_spec "$tree/specs/2099-01-02-selftest-indexed.md"
+  selftest_commit "$tree" "adds an indexed spec"
+  selftest_run "$checker" "$tree" "$WORK/case-b.out" "$base"
+  selftest_expect "case (b) added and indexed" 0 "OK:" "" "$WORK/case-b.out" || return 1
+  grep -qF "added since" "$WORK/case-b.out" || {
+    printf 'case (b): the OK summary does not count the window:\n' >&2
+    sed 's/^/    /' "$WORK/case-b.out" >&2
+    return 1
+  }
+
+  # (d1) an untracked arrival under a base, with AGENTS_SHELL_BASE unset: the local-hook shape.
+  # HEAD falls back as the base and the untracked file is still caught.
+  tree="$WORK/case-untracked"
+  selftest_init "$tree"
+  selftest_seed_tree "$tree"
+  selftest_commit "$tree" base
+  selftest_seed_spec "$tree/specs/2099-01-03-selftest-untracked.md"
+  selftest_run "$checker" "$tree" "$WORK/case-d1.out" ""
+  selftest_expect "case (d1) untracked without an explicit base" 1 "2099-01-03-selftest-untracked.md" "" "$WORK/case-d1.out" || return 1
+
+  # (d2) an untracked arrival with no base at all: an untracked spec is checkable without one.
+  tree="$WORK/case-untracked-nobase"
+  selftest_init "$tree"
+  selftest_seed_tree "$tree"
+  selftest_seed_spec "$tree/specs/2099-01-04-selftest-untracked.md"
+  selftest_run "$checker" "$tree" "$WORK/case-d2.out" ""
+  selftest_expect "case (d2) untracked with no base at all" 1 "2099-01-04-selftest-untracked.md" "" "$WORK/case-d2.out" || return 1
+
+  # (e) no base is resolvable and no untracked spec exists to check: the skip, its own code.
+  tree="$WORK/case-nobase"
+  selftest_init "$tree"
+  selftest_seed_tree "$tree"
+  selftest_run "$checker" "$tree" "$WORK/case-e.out" ""
+  selftest_expect "case (e) no base and nothing to check" 3 "SKIPPED" "" "$WORK/case-e.out" || return 1
+
+  # (f) a base that is named but resolves to no commit is a loud stop, never an empty window.
+  tree="$WORK/case-badbase"
+  selftest_init "$tree"
+  selftest_seed_tree "$tree"
+  selftest_commit "$tree" base
+  selftest_run "$checker" "$tree" "$WORK/case-f.out" "0000000000000000000000000000000000000000"
+  selftest_expect "case (f) a base that resolves to no commit" 2 "COULD-NOT-RUN" "" "$WORK/case-f.out" || return 1
+
+  # (g) the exemption lookup, in process: the reason, a second entry, a name that only contains
+  # another entry's name, and a name the list does not carry.
+  SPEC_INDEX_EXEMPTS='2099-01-05-selftest-exempt.md|merged before the module map carried this module
+2099-01-06-selftest-exempt.md|second entry'
+  [ "$(exempt_reason 2099-01-05-selftest-exempt.md)" = "merged before the module map carried this module" ] || {
+    printf 'case (g): the exemption lookup returned the wrong reason for the first entry\n' >&2
+    return 1
+  }
+  [ "$(exempt_reason 2099-01-06-selftest-exempt.md)" = "second entry" ] || {
+    printf 'case (g): the exemption lookup returned the wrong reason for the second entry\n' >&2
+    return 1
+  }
+  [ -z "$(exempt_reason 2099-01-05-selftest-exempt.md.bak)" ] || {
+    printf 'case (g): a name that only contains another entry name borrowed its reason\n' >&2
+    return 1
+  }
+  [ -z "$(exempt_reason 2099-01-07-selftest-other.md)" ] || {
+    printf 'case (g): a name the list does not carry got a reason\n' >&2
+    return 1
+  }
+  SPEC_INDEX_EXEMPTS=''
+}
+
+if [ "$SELFTEST" -eq 1 ]; then
+  if run_selftest; then echo "OK: spec checker self-test passed."; exit 0; fi
+  echo "FAIL: spec checker self-test failed." >&2
+  exit 1
+fi
 
 # --- 1, 2. the Status line ---------------------------------------------------
 echo "==> spec Status"
@@ -445,14 +663,92 @@ for f in $SPECS; do
   done < "$WORK/unticked"
 done
 
+# --- 6. a spec added since the base is indexed from docs/README.md -------------
+echo "==> specs added since the base are indexed"
+
+# The window resolves the way agents-shell.sh resolves its base: AGENTS_SHELL_BASE names the base
+# commit in CI -- the pull request's base -- and a local turn falls back to HEAD, so the window
+# there is the uncommitted work. A base that is named but resolves to no commit is a loud stop,
+# never an empty window: a silently empty window is the vacuous green this file exists to prevent.
+base_state=resolved
+SPECS_BASE=""
+if [ -n "${AGENTS_SHELL_BASE:-}" ]; then
+  if git cat-file -e "${AGENTS_SHELL_BASE}^{commit}" 2>/dev/null; then
+    SPECS_BASE="$AGENTS_SHELL_BASE"
+  else
+    base_state=bad
+  fi
+elif ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+  base_state=none
+else
+  SPECS_BASE=HEAD
+fi
+
+added="$WORK/added"
+: > "$added"
+if [ "$base_state" = resolved ]; then
+  # Added in the window. git diff against one commit reads the working tree, so this covers
+  # commits and staged arrivals; a file added and then deleted before this run is not listed, and
+  # there is nothing left to index.
+  git diff --name-only --diff-filter=A "$SPECS_BASE" -- specs 2>/dev/null | grep -E '\.md$' >> "$added" || true
+fi
+# Untracked arrivals, read as NUL-terminated records the way agents-shell.sh reads its local mode,
+# so a path with a space in it stays one record. These are checkable without any base, which is
+# the shape of a local turn that just created a spec and has committed nothing.
+while IFS= read -r -d '' record; do
+  case "$record" in '??'*) ;; *) continue ;; esac
+  f="${record:3}"
+  case "$f" in specs/*.md) printf '%s\n' "$f" >> "$added" ;; esac
+done < <(git status --porcelain -z --untracked-files=all 2>/dev/null)
+sort -u -o "$added" "$added"
+
+window="$SPECS_BASE"
+[ -n "$window" ] || window="the working tree"
+arrival="added since $window"
+[ "$base_state" = resolved ] || arrival="untracked, with no resolvable base"
+
+added_n=0
+exempt_n=0
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  [ -f "$f" ] || continue
+  added_n=$((added_n + 1))
+  name="${f#specs/}"
+  reason="$(exempt_reason "$name")"
+  if [ -n "$reason" ]; then
+    printf '  exempt: %s is on the rule 6 exemption list: %s\n' "$name" "$reason"
+    exempt_n=$((exempt_n + 1))
+    continue
+  fi
+  # The module map indexes a spec through its file name, in ../specs/<name>.md links, so a bare
+  # name match is the same match a reader follows.
+  if [ -f docs/README.md ] && grep -qF -- "$name" docs/README.md; then
+    continue
+  fi
+  err "$f: $arrival, and docs/README.md does not index it. The module map is where a reader meets a specification, and a spec that arrives without an index line is discoverable by nobody but grep -- measured when specs/2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md merged with no page in docs/ referencing it, while its three sibling forger specifications were indexed, and every gate stayed green. Index it from docs/README.md, or list it in SPEC_INDEX_EXEMPTS with the reason it stays unindexed."
+done < "$added"
+
 echo
+if [ "$base_state" = bad ]; then
+  echo "COULD-NOT-RUN: AGENTS_SHELL_BASE is '${AGENTS_SHELL_BASE}', which this tree resolves to no commit, so the added-spec window is unknown."
+fi
 if [ "$errors" -gt 0 ]; then
   echo "FAIL: $errors problem(s)."
   exit 1
 fi
-printf 'OK: %s specs checked; %s "go test -run" command(s) matched against %s top-level test names,\n    of which %s are exempt as NOT RE-RUNNABLE and were not required to select anything;\n    %s spec-to-spec file reference(s) resolved.\n' \
+if [ "$base_state" = bad ]; then
+  exit 2
+fi
+if [ "$base_state" = none ] && [ "$added_n" -eq 0 ]; then
+  echo "SKIPPED: no base to diff against (AGENTS_SHELL_BASE is unset and HEAD does not resolve) and no untracked spec under specs/, so the added-spec index rule judged nothing."
+  exit 3
+fi
+window_note="$added_n spec(s) added since $window, of which $exempt_n exempt and the rest referenced from docs/README.md"
+[ "$base_state" = resolved ] || window_note="$added_n untracked spec(s) with no resolvable base, of which $exempt_n exempt and the rest referenced from docs/README.md"
+printf 'OK: %s specs checked; %s "go test -run" command(s) matched against %s top-level test names,\n    of which %s are exempt as NOT RE-RUNNABLE and were not required to select anything;\n    %s spec-to-spec file reference(s) resolved;\n    %s.\n' \
   "$(printf '%s\n' "$SPECS" | awk 'NF { n++ } END { print n + 0 }')" \
   "$checked" \
   "$(cut -f2 "$WORK/index" | sort -u | wc -l | tr -d ' ')" \
   "$exempted" \
-  "$named"
+  "$named" \
+  "$window_note"

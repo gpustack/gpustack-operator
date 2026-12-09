@@ -152,6 +152,10 @@ Each of these is a **required** finding, not a judgement call:
 - `model-transfer/contracts/` wire format or schema changes without matching updates in `pkg/modeltransfer/protocol`
   and `model-transfer/python/gpustack_model_transfer/core` (fixture-only regeneration does not require both), or `model-transfer/python/` / `engine-sentinel/python/` changes that fail
   `uv run ruff check .`, `uv run ruff format --check .`, or `uv run pytest -W error::ResourceWarning`.
+- `pkg/worker/settings/` registration added, removed, or changed (a `settings.New*` call's name, default,
+  env variable, constraint, or effect-window semantics) without the matching `docs/reference/settings.md`
+  row change in the same diff — a row added for a new setting, the row removed with the setting, or the
+  row's Default/Constraint/Usage/Effect-window cells updated.
 
 ### 5. Over-engineering pass
 

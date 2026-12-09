@@ -97,7 +97,9 @@ paths_beyond() { grep -qvE "$1" <<<"${dirty_paths}"; }
 # a path that is not markdown has already asked for this one. An enumeration here meant the
 # opposite, and it showed: a turn that touched only shell used to fire none of the branches.
 # Also trigger `make lint` when anything under `.auto-sync/` is dirty, including instruction
-# markdown files validated by `hack/check/autosync-selftest.sh` inside `make lint`.
+# markdown files that `hack/check/autosync-selftest.sh` validates. That script is not part of
+# `make lint`; only `.github/workflows/docs.yml` runs it. The routing below is a superset: dirty
+# `.auto-sync/` paths also fire the full code gate, and the instruction files' own check runs in CI.
 if paths_beyond '\.md$|^\.agents/skills/.*\.sh$' || paths_match '^\.auto-sync/'; then
   run_lint "make lint" make lint
 fi

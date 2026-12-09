@@ -12,7 +12,7 @@ Drive a full release from a version number to a published GitHub Release. Cuttin
 - `ci.yml` → multi-arch image + the **GitHub Release** object (published as a **pre-release** with a categorized baseline note).
 - `site.yml` → the Helm chart and versioned documentation, published together to `github-pages` and deployed once.
 
-The version propagates from the tag → binary (`pack/utils.mk` / `hack/lib/version.sh` → ldflags → `gpustack-operator --version`) and → chart, so **the git tag is the single source of truth** — there is no `VERSION` file to bump.
+The version propagates from the tag → binary (`hack/lib/version.sh` → ldflags → `gpustack-operator --version`) and → chart, so **the git tag is the single source of truth** — there is no `VERSION` file to bump.
 
 **Release-note contract.** `ci.yml`'s `release` job builds a categorized baseline note (`mikepenz/release-changelog-builder-action` in COMMIT mode, grouped by Conventional-Commit prefix) and publishes as `prerelease: true`. This skill's job: (a) produce a **better, highlight-focused** note and replace the baseline, and (b) **promote** the pre-release to the official release once CI is green. Nothing gets the GitHub **Latest** badge until you promote — that is the gate.
 
