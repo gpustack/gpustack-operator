@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import inspect
@@ -1396,14 +1397,6 @@ def load_kernel_dispatch_manifest(
 
     root = Path(str(artifact_dir).strip())
     status = KernelLoadStatus(configured=True, artifact_dir=str(root))
-    if allow_capture_units is None:
-        try:
-            capture_units_allowed = load_engine_plugin() is not None
-        except EnginePluginLoadError:
-            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
-            return status
-    else:
-        capture_units_allowed = bool(allow_capture_units)
     device_aot_allowed = (
         is_device_aot_enabled()
         if enable_device_aot is None
@@ -1481,6 +1474,26 @@ def load_kernel_dispatch_manifest(
         status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
         return status
     status.dispatch_manifest = manifest
+
+    if allow_capture_units is None:
+        has_capture_entry = any(
+            isinstance(e, dict)
+            and isinstance(e.get("localKernelKey"), str)
+            and len(e["localKernelKey"].strip().split("/")) == 6
+            and e["localKernelKey"].strip().split("/")[4].strip().lower()
+            in CAPTURE_UNIT_OP_FAMILIES
+            for e in entries
+        )
+        if has_capture_entry:
+            try:
+                capture_units_allowed = load_engine_plugin() is not None
+            except EnginePluginLoadError:
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                return status
+        else:
+            capture_units_allowed = False
+    else:
+        capture_units_allowed = bool(allow_capture_units)
 
     eff_mfr = (
         str(manufacturer or compat.get("manufacturer") or "").strip().lower() or None
@@ -2203,7 +2216,7 @@ class KernelDispatchRegistry:
                 return None
             if not status.loaded_kernel_keys:
                 return None
-            manifest_copy = dict(manifest)
+            manifest_copy = copy.deepcopy(manifest)
 
         adapter = (
             device_launcher_adapter

@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import sys
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -992,10 +993,27 @@ def _walk_and_verify_python_tree(
     return verified_files
 
 
+_PLUGIN_IMPORT_LOCK = threading.Lock()
+_LOADED_PLUGIN_DIGESTS: dict[str, tuple[str, str]] = {}
+
+
+def _compute_bundle_digest(
+    expected_checksums: Mapping[str, str], verified_files: set[str]
+) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(verified_files):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(expected_checksums.get(rel, "")).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def _import_verified_entrypoint(
     plugin_dir: Path,
     entrypoint: str,
     verified_files: set[str],
+    bundle_digest: str,
 ) -> Any:
     parts = entrypoint.split(".")
     rel_module = f"{PLUGIN_PYTHON_SUBDIR}/{'/'.join(parts)}.py"
@@ -1011,59 +1029,69 @@ def _import_verified_entrypoint(
     python_dir_str = str(python_dir)
     top_pkg = parts[0]
 
-    # Evict any stale module cache for the top-level plugin package if it came from a different dir.
-    for mod_name in list(sys.modules):
-        if mod_name == top_pkg or mod_name.startswith(f"{top_pkg}."):
-            mod_obj = sys.modules.get(mod_name)
-            mod_file = getattr(mod_obj, "__file__", None)
-            inside_dir = False
-            if mod_file:
-                try:
-                    Path(mod_file).resolve().relative_to(python_dir)
-                    inside_dir = True
-                except ValueError:
-                    inside_dir = False
-            if not inside_dir:
-                sys.modules.pop(mod_name, None)
+    with _PLUGIN_IMPORT_LOCK:
+        # Evict cached plugin modules if the top-level package came from a different dir
+        # or if the verified content digest at the same path changed.
+        content_changed = _LOADED_PLUGIN_DIGESTS.get(top_pkg) != (
+            python_dir_str,
+            bundle_digest,
+        )
+        for mod_name in list(sys.modules):
+            if mod_name == top_pkg or mod_name.startswith(f"{top_pkg}."):
+                if content_changed:
+                    sys.modules.pop(mod_name, None)
+                    continue
+                mod_obj = sys.modules.get(mod_name)
+                mod_file = getattr(mod_obj, "__file__", None)
+                inside_dir = False
+                if mod_file:
+                    try:
+                        Path(mod_file).resolve().relative_to(python_dir)
+                        inside_dir = True
+                    except ValueError:
+                        inside_dir = False
+                if not inside_dir:
+                    sys.modules.pop(mod_name, None)
 
-    prev_dont_write = sys.dont_write_bytecode
-    inserted_path = False
-    try:
-        sys.dont_write_bytecode = True
-        if python_dir_str not in sys.path:
-            sys.path.insert(0, python_dir_str)
-            inserted_path = True
-        importlib.invalidate_caches()
-        module = importlib.import_module(entrypoint)
-    except Exception as exc:
-        _fail(
-            "import_failed",
-            f"failed importing entrypoint {entrypoint!r}: {exc}",
-            plugin_dir,
-        )
-    finally:
-        sys.dont_write_bytecode = prev_dont_write
-        if inserted_path:
-            with contextlib.suppress(ValueError):
-                sys.path.remove(python_dir_str)
+        prev_dont_write = sys.dont_write_bytecode
+        inserted_path = False
+        try:
+            sys.dont_write_bytecode = True
+            if python_dir_str not in sys.path:
+                sys.path.insert(0, python_dir_str)
+                inserted_path = True
+            importlib.invalidate_caches()
+            module = importlib.import_module(entrypoint)
+        except Exception as exc:
+            _fail(
+                "import_failed",
+                f"failed importing entrypoint {entrypoint!r}: {exc}",
+                plugin_dir,
+            )
+        finally:
+            sys.dont_write_bytecode = prev_dont_write
+            if inserted_path:
+                with contextlib.suppress(ValueError):
+                    sys.path.remove(python_dir_str)
 
-    mod_file = getattr(module, "__file__", None)
-    if not mod_file:
-        _fail(
-            "entrypoint_invalid",
-            f"imported entrypoint {entrypoint!r} has no __file__ inside verified python/",
-            plugin_dir,
-        )
-    resolved_file = Path(mod_file).resolve()
-    try:
-        resolved_file.relative_to(python_dir)
-    except ValueError:
-        _fail(
-            "entrypoint_invalid",
-            f"imported entrypoint {entrypoint!r} resolved outside verified python/: {resolved_file}",
-            plugin_dir,
-        )
-    return module
+        mod_file = getattr(module, "__file__", None)
+        if not mod_file:
+            _fail(
+                "entrypoint_invalid",
+                f"imported entrypoint {entrypoint!r} has no __file__ inside verified python/",
+                plugin_dir,
+            )
+        resolved_file = Path(mod_file).resolve()
+        try:
+            resolved_file.relative_to(python_dir)
+        except ValueError:
+            _fail(
+                "entrypoint_invalid",
+                f"imported entrypoint {entrypoint!r} resolved outside verified python/: {resolved_file}",
+                plugin_dir,
+            )
+        _LOADED_PLUGIN_DIGESTS[top_pkg] = (python_dir_str, bundle_digest)
+        return module
 
 
 def load_engine_plugin(
@@ -1133,7 +1161,10 @@ def load_engine_plugin(
     verified_files = _walk_and_verify_python_tree(
         root, expected_checksums, manifest_raw
     )
-    module = _import_verified_entrypoint(root, entrypoint, verified_files)
+    bundle_digest = _compute_bundle_digest(expected_checksums, verified_files)
+    module = _import_verified_entrypoint(
+        root, entrypoint, verified_files, bundle_digest
+    )
 
     callables: dict[str, Callable[..., Any]] = {}
     missing_callables: list[str] = []

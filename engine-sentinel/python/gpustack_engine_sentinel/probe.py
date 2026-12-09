@@ -201,24 +201,34 @@ _EXCLUDED_TOKEN_RE = re.compile(
     r"(^|[^a-z0-9])(gemm|sgemm|hgemm|bgemm|igemm|dgemm|matmul|bmm|addmm|baddbmm|mm)([^a-z0-9]|$)"
 )
 
-_HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset({"item", "nonzero"})
+_HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset(
+    {
+        "item",
+        "nonzero",
+        "aten::item",
+        "aten.item",
+        "tensor.item",
+        "aten::_local_scalar_dense",
+        "aten._local_scalar_dense",
+        "aten::nonzero",
+        "aten.nonzero",
+        "torch.nonzero",
+        "aten::tolist",
+        "aten.tolist",
+        "tensor.tolist",
+        "aten::numpy",
+        "tensor.numpy",
+        "aten::cpu",
+        "tensor.cpu",
+        "cudamemcpy",
+        "hipmemcpy",
+    }
+)
+_HOST_SYNC_ATEN_OVERLOAD_PREFIXES: tuple[str, ...] = tuple(
+    f"{op}." for op in sorted(_HOST_SYNC_EXACT_OPS) if op.startswith("aten")
+)
 _HOST_SYNC_SUBSTRINGS: tuple[str, ...] = (
-    "aten::item",
-    "aten.item",
-    "tensor.item",
-    "aten::_local_scalar_dense",
-    "aten._local_scalar_dense",
     "_local_scalar_dense",
-    "aten::nonzero",
-    "aten.nonzero",
-    "torch.nonzero",
-    "aten::tolist",
-    "aten.tolist",
-    "tensor.tolist",
-    "aten::numpy",
-    "tensor.numpy",
-    "aten::cpu",
-    "tensor.cpu",
     "cuda.synchronize",
     "torch.cuda.synchronize",
     "cuda_synchronize",
@@ -229,14 +239,14 @@ _HOST_SYNC_SUBSTRINGS: tuple[str, ...] = (
     "cudastreamsynchronize",
     "hipdevicesynchronize",
     "hipstreamsynchronize",
-    "cudamemcpy",
-    "hipmemcpy",
     "memcpy_d2h",
     "memcpy_h2d",
     "host_sync",
     "cpu_sync",
 )
-_HOST_SYNC_TOKEN_RE = re.compile(r"(^|[^a-z0-9])(d2h|h2d|dtoh|htod)([^a-z0-9]|$)")
+_HOST_SYNC_TOKEN_RE = re.compile(
+    r"(^|[^a-z0-9])(d2h|h2d|dtoh|htod|cudamemcpy|hipmemcpy)([^a-z0-9]|$)"
+)
 
 _OP_FAMILY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -669,7 +679,11 @@ def is_excluded_operator(
             allow_fp8_block_scaled
             and supports_fp8_block_scaled_gemm(arch, manufacturer=manufacturer)
         )
-    if lower in _EXACT_EXCLUDED_OPS or lower in _HOST_SYNC_EXACT_OPS:
+    if (
+        lower in _EXACT_EXCLUDED_OPS
+        or lower in _HOST_SYNC_EXACT_OPS
+        or lower.startswith(_HOST_SYNC_ATEN_OVERLOAD_PREFIXES)
+    ):
         return True
     for needle in _EXCLUDED_SUBSTRINGS:
         if needle in lower:
@@ -3085,13 +3099,25 @@ class ProbeManager:
         }
         started_wall = self._clock()
         try:
-            raw_res = plugin.discover_and_probe(engine_ctx, budget)
-            if inspect.isawaitable(raw_res):
+            if inspect.iscoroutinefunction(plugin.discover_and_probe):
                 plugin_res = await asyncio.wait_for(
-                    raw_res, timeout=self._wall_clock_cap_seconds
+                    plugin.discover_and_probe(engine_ctx, budget),
+                    timeout=self._wall_clock_cap_seconds,
                 )
             else:
-                plugin_res = raw_res
+                raw_res = await asyncio.wait_for(
+                    asyncio.to_thread(plugin.discover_and_probe, engine_ctx, budget),
+                    timeout=self._wall_clock_cap_seconds,
+                )
+                if inspect.isawaitable(raw_res):
+                    remaining = max(
+                        0.001,
+                        self._wall_clock_cap_seconds
+                        - max(0.0, self._clock() - started_wall),
+                    )
+                    plugin_res = await asyncio.wait_for(raw_res, timeout=remaining)
+                else:
+                    plugin_res = raw_res
         except TimeoutError as exc:
             purge_probe_dir(staging_dir)
             raise SentinelError(
@@ -3117,6 +3143,48 @@ class ProbeManager:
                 500,
                 "engine_plugin_probe_failed",
                 "Engine plugin discover_and_probe must return a mapping payload",
+            )
+
+        def _coerce_nonneg_float(val: Any) -> float:
+            if val is None or isinstance(val, bool):
+                return 0.0
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return 0.0
+            return f if math.isfinite(f) and f >= 0.0 else 0.0
+
+        def _coerce_nonneg_int(val: Any, *, minimum: int = 0) -> int:
+            if val is None or isinstance(val, bool):
+                return minimum
+            try:
+                iv = int(val)
+            except (TypeError, ValueError):
+                return minimum
+            return max(minimum, iv)
+
+        raw_defs = plugin_res.get("definitions")
+        if raw_defs is None:
+            norm_defs: list[Any] = []
+        elif isinstance(raw_defs, list):
+            norm_defs = list(raw_defs)
+        else:
+            raise SentinelError(
+                500,
+                "engine_plugin_probe_failed",
+                "Engine plugin probe 'definitions' must be a list",
+            )
+
+        raw_wls = plugin_res.get("workloads")
+        if raw_wls is None:
+            norm_wls: list[Any] = []
+        elif isinstance(raw_wls, list):
+            norm_wls = list(raw_wls)
+        else:
+            raise SentinelError(
+                500,
+                "engine_plugin_probe_failed",
+                "Engine plugin probe 'workloads' must be a list",
             )
 
         raw_units = plugin_res.get("capture_units")
@@ -3171,11 +3239,11 @@ class ProbeManager:
                 {
                     "local_kernel_key": ukey,
                     "op_family": str(unit["kind"]),
-                    "gpu_time_us": float(unit.get("observedDurationUs", 0.0) or 0.0),
-                    "gpu_time_share_percent": float(
-                        unit.get("gpuTimeSharePercent", 0.0) or 0.0
+                    "gpu_time_us": _coerce_nonneg_float(unit.get("observedDurationUs")),
+                    "gpu_time_share_percent": _coerce_nonneg_float(
+                        unit.get("gpuTimeSharePercent")
                     ),
-                    "call_count": max(1, int(unit.get("callCount", 1) or 1)),
+                    "call_count": _coerce_nonneg_int(unit.get("callCount"), minimum=1),
                     "hook_status": "serving_hooked",
                 }
             )
@@ -3195,7 +3263,8 @@ class ProbeManager:
             dict(raw_diag) if isinstance(raw_diag, dict) else {}
         )
         diagnostics["filtered_excluded_count"] = (
-            int(diagnostics.get("filtered_excluded_count", 0) or 0) + filtered_excluded
+            _coerce_nonneg_int(diagnostics.get("filtered_excluded_count"))
+            + filtered_excluded
         )
         diagnostics["max_shm_bytes"] = max_shm_bytes
         diagnostics["wall_clock_cap_seconds"] = self._wall_clock_cap_seconds
@@ -3221,8 +3290,8 @@ class ProbeManager:
             "architecture": str(
                 plugin_res.get("architecture") or req.architecture or "unknown"
             ),
-            "definitions": list(plugin_res.get("definitions") or []),
-            "workloads": list(plugin_res.get("workloads") or []),
+            "definitions": norm_defs,
+            "workloads": norm_wls,
             "bottlenecks": valid_bottlenecks,
             "capture_units": valid_units,
             "capabilities": {"op_hooks": op_hooks},

@@ -1114,7 +1114,7 @@ def test_kernel_loader_fails_closed_on_tampered_plugin(
     plugin_code = """
 def discover_and_probe(engine_ctx, budget): return {}
 def build_stock_callable(capture_unit): return lambda x: x
-def generate_inputs(capture_unit, bucket_axes, *, stress_profile=None, device="cpu", seed=0): return ([], {})
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile="normal", device="cpu", seed=0): return ([], {})
 def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter): return None
 """
     plugin_dir = _stage_plugin_bundle(
@@ -1127,10 +1127,96 @@ def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter): re
     )
     monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_dir))
 
-    art_dir = tmp_path / "kl_art"
-    art_dir.mkdir()
-    status = load_kernel_dispatch_manifest(art_dir)
-    assert status.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+    # 1. Legacy-only manifest (rmsnorm) must NOT fail when a tampered plugin bundle is present.
+    legacy_dir = tmp_path / "kl_legacy"
+    (legacy_dir / "kernels" / "rms").mkdir(parents=True)
+    (legacy_dir / "solutions").mkdir(parents=True)
+    rms_key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 128},
+        input_dtypes=["bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    rms_py = legacy_dir / "kernels" / "rms" / "kernel.py"
+    rms_py.write_text("def run(x): return x\n", encoding="utf-8")
+    rms_sol = legacy_dir / "solutions" / "rms.json"
+    rms_sol.write_text(json.dumps({"name": "rms"}), encoding="utf-8")
+    (legacy_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": "gpustack-forge-dispatch/v1",
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8.5",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "entries": [
+                    {
+                        "localKernelKey": rms_key,
+                        "definition": "rms",
+                        "libraryPath": "kernels/rms/kernel.py",
+                        "librarySha256": _sha256_prefixed(rms_py.read_bytes()),
+                        "solutionPath": "solutions/rms.json",
+                        "solutionSha256": _sha256_prefixed(rms_sol.read_bytes()),
+                        "entrypoint": "run",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_status = load_kernel_dispatch_manifest(
+        legacy_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert legacy_status.kernel_load_error is None
+    assert legacy_status.loaded_kernel_keys == [rms_key]
+
+    # 2. Manifest containing a capture-unit entry fails closed on tampered plugin.
+    cu_dir = tmp_path / "kl_capture"
+    cu_dir.mkdir()
+    fx_key = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="fx_subgraph",
+        const_axes={"hidden_size": 128},
+        input_dtypes=["bfloat16"],
+        output_dtypes=["bfloat16"],
+        allow_capture_units=True,
+    )
+    (cu_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": "gpustack-forge-dispatch/v1",
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8.5",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "entries": [{"localKernelKey": fx_key}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cu_status = load_kernel_dispatch_manifest(
+        cu_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert cu_status.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
 
 
 def test_plugin_dispatch_wrapped_handle_unwrapping_and_empty_per_key(
@@ -1448,3 +1534,228 @@ def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
     ]
     assert "normal" in seen
     assert all(isinstance(sp, str) and sp for sp in seen)
+
+
+def test_review_hardening_capture_unit_conflicts_kwargs_probe_timeout_and_manifest_deepcopy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify conflict detection, strict kwarg placement, sync probe timeout, safe coercion, and deep copy."""
+    from gpustack_engine_sentinel.forge_verifier import (
+        _load_capture_units,
+        _normalize_plugin_generated_inputs,
+    )
+    from gpustack_engine_sentinel.probe import is_excluded_operator
+
+    # 1. Host-sync exclusion must not falsely exclude cudaMemcpyAsync / hipMemcpyAsync / aten::nonzero_numpy.
+    assert is_excluded_operator("cudaMemcpy") is True
+    assert is_excluded_operator("hipMemcpy") is True
+    assert is_excluded_operator("aten::nonzero") is True
+    assert is_excluded_operator("aten::nonzero.default") is True
+    assert is_excluded_operator("cudaMemcpyAsync") is False
+    assert is_excluded_operator("hipMemcpyAsync") is False
+    assert is_excluded_operator("aten::nonzero_numpy") is False
+
+    # 2. _load_capture_units allows identical duplicate (request + capture-units/) and rejects conflict.
+    cu_a = _make_sample_capture_unit(kind="fx_subgraph", capture_id="cap_dup")
+    cu_conflict = dict(
+        cu_a, captureId="cap_dup_conflict", eliminatedIntermediateBytes=9999
+    )
+    in_same = tmp_path / "cu_same"
+    (in_same / "capture-units").mkdir(parents=True)
+    (in_same / "capture-units" / "cap_dup.json").write_text(
+        json.dumps(cu_a), encoding="utf-8"
+    )
+    loaded_same = _load_capture_units(in_same, {"captureUnits": [cu_a]})
+    assert cu_a["localKernelKey"] in loaded_same
+
+    (in_same / "capture-units" / "cap_dup.json").write_text(
+        json.dumps(cu_conflict), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Conflicting duplicate CaptureUnit"):
+        _load_capture_units(in_same, {"captureUnits": [cu_a]})
+
+    # 3. _normalize_plugin_generated_inputs places kwargs at declared index and fails closed on errors.
+    cu_multi = {
+        "inputs": [
+            {"name": "x", "shape": [4], "dtype": "bf16"},
+            {"name": "weight", "shape": [4], "dtype": "bf16"},
+            {"name": "bias", "shape": [4], "dtype": "bf16"},
+        ]
+    }
+    assert _normalize_plugin_generated_inputs(
+        (["X"], {"bias": "B", "weight": "W"}), cu_multi
+    ) == ["X", "W", "B"]
+    with pytest.raises(ValueError, match="undeclared keyword"):
+        _normalize_plugin_generated_inputs((["X"], {"extra": 1}), cu_multi)
+    with pytest.raises(ValueError, match="collides with positional"):
+        _normalize_plugin_generated_inputs((["X", "W"], {"weight": "W2"}), cu_multi)
+    with pytest.raises(ValueError, match="omitted required positional"):
+        _normalize_plugin_generated_inputs((["X"], {"bias": "B"}), cu_multi)
+
+    # 4. Sync plugin discover_and_probe respects wall_clock_cap_seconds without blocking event loop.
+    slow_code = """
+import time
+def discover_and_probe(engine_ctx, budget):
+    time.sleep(0.5)
+    return {"capture_units": []}
+def build_stock_callable(capture_unit): return lambda x: x
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile="normal", device="cpu", seed=0): return ([], {})
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter): return None
+"""
+    slow_dir = _stage_plugin_bundle(
+        tmp_path / "slow_plugin",
+        package_name="slow_sync_plugin_1",
+        plugin_source=slow_code,
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(slow_dir))
+    latch = BootLatch(require_ack=False)
+    pm_slow = ProbeManager(
+        backend=_FakeProbeBackend(),
+        latch=latch,
+        staging_root=tmp_path / "slow_shm",
+        cooldown_seconds=0.0,
+        wall_clock_cap_seconds=0.05,
+        sweep_on_init=False,
+    )
+    with pytest.raises(SentinelError) as timeout_exc:
+        asyncio.run(
+            pm_slow.start_probe({"expected_boot_id": latch.boot_id, "steps": 3})
+        )
+    assert timeout_exc.value.error_code == "probe_timeout"
+
+    # 5. Malformed numeric telemetry coerces safely, and non-list definitions raises structured SentinelError.
+    cu_bad_nums = _make_sample_capture_unit(kind="fx_subgraph", capture_id="cap_nums")
+    cu_bad_nums["observedDurationUs"] = "high"
+    cu_bad_nums["gpuTimeSharePercent"] = "12%"
+    cu_bad_nums["callCount"] = "many"
+    bad_defs_code = f"""
+def discover_and_probe(engine_ctx, budget):
+    return {{"capture_units": [{cu_bad_nums!r}], "definitions": "not-a-list"}}
+def build_stock_callable(capture_unit): return lambda x: x
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile="normal", device="cpu", seed=0): return ([], {{}})
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter): return None
+"""
+    bad_defs_dir = _stage_plugin_bundle(
+        tmp_path / "bad_defs_plugin",
+        package_name="bad_defs_plugin_1",
+        plugin_source=bad_defs_code,
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(bad_defs_dir))
+    pm_bad = ProbeManager(
+        backend=_FakeProbeBackend(),
+        latch=latch,
+        staging_root=tmp_path / "bad_defs_shm",
+        cooldown_seconds=0.0,
+        sweep_on_init=False,
+    )
+    with pytest.raises(SentinelError) as bad_exc:
+        asyncio.run(pm_bad.start_probe({"expected_boot_id": latch.boot_id, "steps": 3}))
+    assert bad_exc.value.error_code == "engine_plugin_probe_failed"
+
+    ok_nums_code = f"""
+def discover_and_probe(engine_ctx, budget):
+    return {{
+        "capture_units": [{cu_bad_nums!r}],
+        "diagnostics": {{"filtered_excluded_count": "nan"}},
+    }}
+def build_stock_callable(capture_unit): return lambda x: x
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile="normal", device="cpu", seed=0): return ([], {{}})
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter): return None
+"""
+    ok_nums_dir = _stage_plugin_bundle(
+        tmp_path / "ok_nums_plugin",
+        package_name="ok_nums_plugin_1",
+        plugin_source=ok_nums_code,
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(ok_nums_dir))
+    pm_ok = ProbeManager(
+        backend=_FakeProbeBackend(),
+        latch=latch,
+        staging_root=tmp_path / "ok_nums_shm",
+        cooldown_seconds=0.0,
+        sweep_on_init=False,
+    )
+    code_ok, resp_ok = asyncio.run(
+        pm_ok.start_probe({"expected_boot_id": latch.boot_id, "steps": 3})
+    )
+    assert code_ok == 200
+    assert resp_ok["payload"]["bottlenecks"][0]["gpu_time_us"] == 0.0
+    assert resp_ok["payload"]["bottlenecks"][0]["call_count"] == 1
+
+    # 6. install_plugin_dispatch deep-copies dispatch_manifest so plugin mutation cannot corrupt status.
+    mutating_code = """
+def discover_and_probe(engine_ctx, budget): return {}
+def build_stock_callable(capture_unit): return lambda x: x
+def generate_inputs(capture_unit, bucket_axes, *, stress_profile="normal", device="cpu", seed=0): return ([], {})
+def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
+    dispatch_manifest["entries"].clear()
+    dispatch_manifest["compatibility"]["engine"] = "mutated"
+    return None
+"""
+    mut_dir = _stage_plugin_bundle(
+        tmp_path / "mut_plugin",
+        package_name="mut_dispatch_plugin_1",
+        plugin_source=mutating_code,
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(mut_dir))
+    art_dir = tmp_path / "mut_art"
+    (art_dir / "kernels" / "fx_m").mkdir(parents=True)
+    (art_dir / "solutions").mkdir(parents=True)
+    cubin = art_dir / "kernels" / "fx_m" / "fused.cubin"
+    cubin.write_bytes(_make_elf64_cubin(sm=90))
+    lt_path = art_dir / "kernels" / "fx_m" / "launch_table.json"
+    lt_path.write_text(_make_capture_launch_table().to_json(), encoding="utf-8")
+    sol_path = art_dir / "solutions" / "fx_m.json"
+    sol_path.write_text(json.dumps({"name": "fx_m"}), encoding="utf-8")
+    fx_k = cu_a["localKernelKey"]
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8.5",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "checksums": {
+                    "kernels/fx_m/fused.cubin": _sha256_prefixed(cubin.read_bytes()),
+                    "kernels/fx_m/launch_table.json": _sha256_prefixed(
+                        lt_path.read_bytes()
+                    ),
+                    "solutions/fx_m.json": _sha256_prefixed(sol_path.read_bytes()),
+                },
+                "entries": [
+                    {
+                        "localKernelKey": fx_k,
+                        "definition": "fx_m",
+                        "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                        "solutionPath": "solutions/fx_m.json",
+                        "solutionSha256": _sha256_prefixed(sol_path.read_bytes()),
+                        "deviceArtifact": {
+                            "sourceDsl": "triton",
+                            "deviceBinaryPath": "kernels/fx_m/fused.cubin",
+                            "deviceBinarySha256": _sha256_prefixed(cubin.read_bytes()),
+                            "launchTablePath": "kernels/fx_m/launch_table.json",
+                            "launchTableSha256": _sha256_prefixed(lt_path.read_bytes()),
+                            "maxWorkspaceBytes": 0,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(art_dir))
+    reg = KernelDispatchRegistry()
+    st = reg.load_from_env(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        force=True,
+    )
+    reg.install_plugin_dispatch({})
+    assert st.dispatch_manifest is not None
+    assert len(st.dispatch_manifest["entries"]) == 1
+    assert st.dispatch_manifest["compatibility"]["engine"] == "vLLM"

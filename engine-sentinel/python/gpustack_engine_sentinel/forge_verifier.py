@@ -1955,6 +1955,16 @@ def _load_capture_units(
 ) -> dict[str, dict[str, Any]]:
     """Load and validate optional CaptureUnit descriptors indexed by localKernelKey."""
     units: dict[str, dict[str, Any]] = {}
+
+    def _register(validated: dict[str, Any], source: str) -> None:
+        key = str(validated["localKernelKey"]).strip()
+        existing = units.get(key)
+        if existing is not None and existing != validated:
+            raise ValueError(
+                f"Conflicting duplicate CaptureUnit for localKernelKey {key!r} from {source}"
+            )
+        units[key] = validated
+
     if isinstance(forge_request, dict):
         raw_units = forge_request.get("captureUnits")
         if raw_units is not None:
@@ -1965,9 +1975,10 @@ def _load_capture_units(
                     raise ValueError(
                         f"forge-request.json captureUnits[{idx}] must be an object"
                     )
-                validated = validate_capture_unit(item)
-                key = str(validated["localKernelKey"]).strip()
-                units[key] = validated
+                _register(
+                    validate_capture_unit(item),
+                    f"forge-request.json captureUnits[{idx}]",
+                )
 
     cu_dir = input_dir / "capture-units"
     if cu_dir.is_dir():
@@ -1975,9 +1986,7 @@ def _load_capture_units(
             if not item.is_file():
                 continue
             obj = _load_json_file(item)
-            validated = validate_capture_unit(obj)
-            key = str(validated["localKernelKey"]).strip()
-            units[key] = validated
+            _register(validate_capture_unit(obj), f"capture-units/{item.name}")
     return units
 
 
@@ -2004,15 +2013,35 @@ def _normalize_plugin_generated_inputs(
                     ordered_names.append(entry["name"])
         elif isinstance(cu_inputs, dict):
             ordered_names = [str(k) for k in cu_inputs]
-        consumed: set[str] = set()
-        for name in ordered_names:
-            if name in kw_args:
-                pos_args.append(kw_args[name])
-                consumed.add(name)
+        if not ordered_names:
+            raise ValueError(
+                "plugin.generate_inputs returned keyword arguments but CaptureUnit declares no named inputs"
+            )
+        name_to_idx = {name: idx for idx, name in enumerate(ordered_names)}
+        unknown = sorted(k for k in kw_args if k not in name_to_idx)
+        if unknown:
+            raise ValueError(
+                f"plugin.generate_inputs returned undeclared keyword argument(s): {', '.join(unknown)}"
+            )
+        slots: dict[int, Any] = dict(enumerate(pos_args))
         for name, val in kw_args.items():
-            if name not in consumed:
-                pos_args.append(val)
-        return pos_args
+            idx = name_to_idx[name]
+            if idx in slots:
+                raise ValueError(
+                    f"plugin.generate_inputs keyword argument {name!r} collides with positional argument {idx}"
+                )
+            slots[idx] = val
+        max_idx = max(slots)
+        missing = [
+            ordered_names[i] if i < len(ordered_names) else str(i)
+            for i in range(max_idx + 1)
+            if i not in slots
+        ]
+        if missing:
+            raise ValueError(
+                f"plugin.generate_inputs omitted required positional input(s): {', '.join(missing)}"
+            )
+        return [slots[i] for i in range(max_idx + 1)]
     if isinstance(raw_inputs, (list, tuple)):
         return list(raw_inputs)
     raise TypeError(

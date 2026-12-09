@@ -365,3 +365,31 @@ def test_load_fails_closed_on_symlinks_traversal_elf_and_forbidden_extensions(
         with pytest.raises(EnginePluginLoadError) as exc_ext:
             load_engine_plugin(ext_root)
         assert exc_ext.value.code == "forbidden_binary"
+
+
+def test_load_evicts_stale_sys_modules_on_same_path_bundle_replacement(
+    tmp_path: Path,
+) -> None:
+    bundle_dir = tmp_path / "re_staged_plugin"
+    v1_code = (
+        "def discover_and_probe(ctx, budget): return {'version': 1}\n"
+        "def build_stock_callable(cu): return lambda x: x\n"
+        "def generate_inputs(cu, axes, **kw): return ([], {})\n"
+        "def install_dispatch(ctx, manifest, adapter): return None\n"
+    )
+    v2_code = (
+        "def discover_and_probe(ctx, budget): return {'version': 2}\n"
+        "def build_stock_callable(cu): return lambda x: x\n"
+        "def generate_inputs(cu, axes, **kw): return ([], {})\n"
+        "def install_dispatch(ctx, manifest, adapter): return None\n"
+    )
+    _stage_plugin_bundle(bundle_dir, pkg_name="hot_swap_plugin", module_code=v1_code)
+    p1 = load_engine_plugin(bundle_dir)
+    assert p1 is not None
+    assert p1.discover_and_probe({}, {}) == {"version": 1}
+
+    # Replace bundle content in-place at the exact same directory with updated checksums.
+    _stage_plugin_bundle(bundle_dir, pkg_name="hot_swap_plugin", module_code=v2_code)
+    p2 = load_engine_plugin(bundle_dir)
+    assert p2 is not None
+    assert p2.discover_and_probe({}, {}) == {"version": 2}
