@@ -9,8 +9,17 @@ source "${ROOT_DIR}/hack/lib/init.sh"
 cd "${ROOT_DIR}"
 
 function chart_lint() {
-  # A static assertion over rendered output, needing no cluster, so it belongs to lint
-  # rather than to test.
+  # Two static assertions, neither needing a cluster, so both belong to lint rather than to test:
+  # chart-tags checks the subchart image tags pinned in values.yaml against the versions the
+  # bundled subcharts declare and needs no helm at all, and verify_images asserts over rendered
+  # output.
+  local chart_tags_rc=0
+  bash "${ROOT_DIR}/hack/check/chart-tags.sh" "${ROOT_DIR}" || chart_tags_rc=$?
+  if [[ ${chart_tags_rc} -eq 1 ]]; then
+    gpustack::log::fatal "chart lint failed: chart-tags"
+  elif [[ ${chart_tags_rc} -gt 1 ]]; then
+    gpustack::log::fatal "the chart-tags check could not run; its diagnostic is above"
+  fi
   gpustack::helm::verify_images "${ROOT_DIR}/deploy/gpustack-operator/chart"
   HELM_BIN="$(gpustack::helm::helm::bin)" \
     bash "${ROOT_DIR}/deploy/gpustack-operator/chart/ci/test-topograph.sh"
