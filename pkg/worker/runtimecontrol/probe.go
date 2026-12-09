@@ -176,14 +176,14 @@ type ProbeHotspot struct {
 
 // ProbeDiagnostics captures bounded probe capture metadata and safety counters.
 type ProbeDiagnostics struct {
-	StepsCaptured         int            `json:"steps_captured,omitempty"`
-	FilteredExcludedCount int            `json:"filtered_excluded_count,omitempty"`
-	UnclassifiedCount     int            `json:"unclassified_count,omitempty"`
-	WarmupShapesExcluded  int            `json:"warmup_shapes_excluded,omitempty"`
-	RawBytesStaged        int64          `json:"raw_bytes_staged,omitempty"`
-	WallClockSeconds      float64        `json:"wall_clock_seconds,omitempty"`
-	MaxShmBytes           int64          `json:"max_shm_bytes,omitempty"`
-	WallClockCapSeconds   float64        `json:"wall_clock_cap_seconds,omitempty"`
+	StepsCaptured               int            `json:"steps_captured,omitempty"`
+	FilteredExcludedCount       int            `json:"filtered_excluded_count,omitempty"`
+	UnclassifiedCount           int            `json:"unclassified_count,omitempty"`
+	WarmupShapesExcluded        int            `json:"warmup_shapes_excluded,omitempty"`
+	RawBytesStaged              int64          `json:"raw_bytes_staged,omitempty"`
+	WallClockSeconds            float64        `json:"wall_clock_seconds,omitempty"`
+	MaxShmBytes                 int64          `json:"max_shm_bytes,omitempty"`
+	WallClockCapSeconds         float64        `json:"wall_clock_cap_seconds,omitempty"`
 	CUDAGraphHotspots           []ProbeHotspot `json:"cuda_graph_hotspots,omitempty"`
 	HasSyntheticShapes          bool           `json:"has_synthetic_shapes,omitempty"`
 	Truncated                   bool           `json:"truncated,omitempty"`

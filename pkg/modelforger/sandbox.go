@@ -160,7 +160,10 @@ const (
 	// StageEnginePluginScript copies an optional ForgeEnginePlugin/v1 bundle from
 	// GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE (default /opt/gpustack/engine-plugin) into
 	// EnginePluginMountPath and exits 0 cleanly when no manifest is present.
-	StageEnginePluginScript = `src="${` + EnvForgeEnginePluginSource + `:-` + DefaultEnginePluginSourceDir + `}"; if [ -f "$src/forge-engine-plugin.yaml" ]; then cp -R "$src/." ` + EnginePluginMountPath + `/; fi`
+	StageEnginePluginScript = `src="${` + EnvForgeEnginePluginSource +
+		`:-` + DefaultEnginePluginSourceDir +
+		`}"; if [ -f "$src/forge-engine-plugin.yaml" ]; then cp -R "$src/." ` +
+		EnginePluginMountPath + `/; fi`
 
 	// MinTmpSizeLimitBytes is the minimum allowed /tmp emptyDir size limit (2 GiB).
 	MinTmpSizeLimitBytes int64 = 2 << 30
@@ -173,16 +176,16 @@ const (
 	sandboxLabelValueComponent = "forge-sandbox"
 	sandboxLabelValueManagedBy = "gpustack-operator"
 
-	envForgeInputDir          = EnvForgeInputDir
-	envForgeOutputDir         = EnvForgeOutputDir
-	envForgeStateDir          = EnvForgeStateDir
-	envForgePreviousStateDir  = EnvForgePreviousStateDir
-	envForgeEngineImage       = EnvForgeEngineImage
-	envForgeKBDir             = EnvForgeKBDir
-	defaultTerminationLogPath = "/dev/termination-log"
-	reservedForgeEnvPrefix    = "GPUSTACK_FORGE_"
-	envEngineSentinelEnable   = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
-	envPythonPath             = "PYTHONPATH"
+	envForgeInputDir           = EnvForgeInputDir
+	envForgeOutputDir          = EnvForgeOutputDir
+	envForgeStateDir           = EnvForgeStateDir
+	envForgePreviousStateDir   = EnvForgePreviousStateDir
+	envForgeEngineImage        = EnvForgeEngineImage
+	envForgeKBDir              = EnvForgeKBDir
+	defaultTerminationLogPath  = "/dev/termination-log"
+	reservedForgeEnvPrefix     = "GPUSTACK_FORGE_"
+	envEngineSentinelEnable    = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
+	envPythonPath              = "PYTHONPATH"
 	configMapDefinitionPrefix  = "def-"
 	configMapWorkloadPrefix    = "wl-"
 	configMapCaptureUnitPrefix = "cu-"
