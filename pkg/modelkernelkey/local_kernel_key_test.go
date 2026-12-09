@@ -554,7 +554,7 @@ func TestBuildAndValidateEdgeErrors(t *testing.T) {
 	}
 }
 
-func TestM2MoEGroupedAndFP8BlockScaledKernelKeys(t *testing.T) {
+func TestMoEGroupedAndFP8BlockScaledKernelKeys(t *testing.T) {
 	moeSpec := BuildSpec{
 		Engine:        "vLLM",
 		EngineVersion: "0.34.0",
@@ -660,19 +660,20 @@ func TestM2MoEGroupedAndFP8BlockScaledKernelKeys(t *testing.T) {
 		})
 	}
 
-	rejectedArchs := []struct {
+	// Future and non-hardcoded architectures (sm_120, gfx1201, ascend/910b) are admitted
+	// when capability is advertised, while missing capability still fails closed.
+	openArchs := []struct {
 		manufacturer string
 		arch         string
 	}{
-		{manufacturer: "nvidia", arch: "sm_80"},
 		{manufacturer: "nvidia", arch: "sm_89"},
-		{manufacturer: "nvidia", arch: "sm_90"},
-		{manufacturer: "amd", arch: "gfx90a"},
+		{manufacturer: "nvidia", arch: "sm_120"},
+		{manufacturer: "amd", arch: "gfx1201"},
 		{manufacturer: "ascend", arch: "910b"},
 	}
 
-	for _, tc := range rejectedArchs {
-		t.Run("rejected_"+tc.manufacturer+"_"+tc.arch, func(t *testing.T) {
+	for _, tc := range openArchs {
+		t.Run("open_arch_"+tc.manufacturer+"_"+tc.arch, func(t *testing.T) {
 			caps := OpCapabilities{
 				Manufacturer:       tc.manufacturer,
 				Arch:               tc.arch,
@@ -688,19 +689,22 @@ func TestM2MoEGroupedAndFP8BlockScaledKernelKeys(t *testing.T) {
 				InputDtypes:   []string{"float8_e4m3fn"},
 				OutputDtypes:  []string{"bfloat16"},
 			}
-			if _, err := BuildWithCapabilities(spec, caps); err == nil {
-				t.Fatalf("BuildWithCapabilities(%s/%s) expected fail-closed error, got nil", tc.manufacturer, tc.arch)
+			built, err := BuildWithCapabilities(spec, caps)
+			if err != nil {
+				t.Fatalf("BuildWithCapabilities(%s/%s) unexpected error: %v", tc.manufacturer, tc.arch, err)
+			}
+			raw, err := FormatWithCapabilities(built, caps)
+			if err != nil {
+				t.Fatalf("FormatWithCapabilities(%s/%s) unexpected error: %v", tc.manufacturer, tc.arch, err)
+			}
+			if _, err := ParseWithCapabilities(raw, caps); err != nil {
+				t.Fatalf("ParseWithCapabilities(%q) unexpected error: %v", raw, err)
 			}
 
-			// Even if caller passes sm_90a in caps, a raw key encoding sm_80/gfx90a must still fail closed.
-			spoofedCaps := OpCapabilities{
-				Manufacturer:       "nvidia",
-				Arch:               "sm_90a",
-				FP8BlockScaledGEMM: true,
-			}
-			raw := "vllm/0.34/" + tc.manufacturer + "/" + tc.arch + "/fp8_block_scaled_gemm/0123456789abcdef"
-			if _, err := ParseWithCapabilities(raw, spoofedCaps); err == nil {
-				t.Fatalf("ParseWithCapabilities(%q) expected fail-closed error, got nil", raw)
+			// Without FP8BlockScaledGEMM capability advertised, parsing still fails closed.
+			noCaps := OpCapabilities{Manufacturer: tc.manufacturer, Arch: tc.arch}
+			if _, err := ParseWithCapabilities(raw, noCaps); err == nil {
+				t.Fatalf("ParseWithCapabilities(%q) without capability expected error, got nil", raw)
 			}
 		})
 	}

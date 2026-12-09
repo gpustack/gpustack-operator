@@ -55,7 +55,7 @@ func TestClassifyOpAndExclusions(t *testing.T) {
 		{name: "speculative_verify", op: "speculative_verify", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "sampling_logits", op: "sampling_logits", wantCategory: OpCategoryAllowed, wantAllowed: true},
 		{name: "custom_elementwise_fusion", op: "custom_elementwise_fusion", wantCategory: OpCategoryAllowed, wantAllowed: true},
-		{name: "moe_grouped_gemm mandatory M2", op: "moe_grouped_gemm", wantCategory: OpCategoryAllowed, wantAllowed: true},
+		{name: "moe_grouped_gemm allowed", op: "moe_grouped_gemm", wantCategory: OpCategoryAllowed, wantAllowed: true},
 
 		// Regular dense GEMM exclusions
 		{name: "dense gemm", op: "gemm", wantCategory: OpCategoryExcludedDenseGEMM, wantExcluded: true},
@@ -240,32 +240,25 @@ func TestFP8BlockScaledGEMMCapabilityAndArchGating(t *testing.T) {
 			wantFamilyCt: 15,
 		},
 		{
-			name:         "unsupported arch sm_80 fails closed even with capability",
-			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_80", FP8BlockScaledGEMM: true},
-			wantArchOK:   false,
-			wantAllowed:  false,
-			wantFamilyCt: 15,
+			name:         "future arch sm_120 with capability is admitted (no closed arch wall)",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_120", FP8BlockScaledGEMM: true},
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 16,
 		},
 		{
-			name:         "unsupported arch sm_89 fails closed even with capability",
+			name:         "arch sm_89 with capability is admitted",
 			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_89", FP8BlockScaledGEMM: true},
-			wantArchOK:   false,
-			wantAllowed:  false,
-			wantFamilyCt: 15,
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 16,
 		},
 		{
-			name:         "bare sm_90 without variant suffix fails closed",
-			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90", FP8BlockScaledGEMM: true},
-			wantArchOK:   false,
-			wantAllowed:  false,
-			wantFamilyCt: 15,
-		},
-		{
-			name:         "unsupported arch gfx90a fails closed even with capability",
-			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx90a", FP8BlockScaledGEMM: true},
-			wantArchOK:   false,
-			wantAllowed:  false,
-			wantFamilyCt: 15,
+			name:         "amd gfx1201 with capability is admitted",
+			caps:         OpCapabilities{Manufacturer: "amd", Arch: "gfx1201", FP8BlockScaledGEMM: true},
+			wantArchOK:   true,
+			wantAllowed:  true,
+			wantFamilyCt: 16,
 		},
 		{
 			name:         "mismatched manufacturer amd with sm_90a fails closed",
@@ -461,6 +454,28 @@ func TestCaptureUnitOpFamiliesAndHostSyncExclusions(t *testing.T) {
 		cls := ClassifyOpWithCapabilities(nonSyncOp, captureCaps)
 		if cls.Category == OpCategoryExcludedHostSync {
 			t.Fatalf("ClassifyOpWithCapabilities(%q) falsely excluded as host-sync: %+v", nonSyncOp, cls)
+		}
+	}
+
+	// Plugin mode (AllowCaptureUnits=true) accepts arbitrary valid non-excluded snake_case op slugs.
+	for _, slug := range []string{"situ_and_mul", "mla_absorb_decode", "nvfp4_moe_experts"} {
+		cls := ClassifyOpWithCapabilities(slug, captureCaps)
+		if !cls.Allowed() || cls.OpFamily != slug {
+			t.Fatalf("ClassifyOpWithCapabilities(%q, captureCaps) = %+v, want allowed", slug, cls)
+		}
+		if err := ValidateOpFamilyWithCapabilities(slug, captureCaps); err != nil {
+			t.Fatalf("ValidateOpFamilyWithCapabilities(%q, captureCaps) unexpected err: %v", slug, err)
+		}
+	}
+
+	// Degenerate plugin slugs with trailing or consecutive underscores must be rejected.
+	for _, badSlug := range []string{"a_", "custom__op", "op__v2_"} {
+		cls := ClassifyOpWithCapabilities(badSlug, captureCaps)
+		if cls.Allowed() {
+			t.Fatalf("ClassifyOpWithCapabilities(%q, captureCaps) unexpectedly allowed: %+v", badSlug, cls)
+		}
+		if err := ValidateOpFamilyWithCapabilities(badSlug, captureCaps); err == nil {
+			t.Fatalf("ValidateOpFamilyWithCapabilities(%q, captureCaps) expected error, got nil", badSlug)
 		}
 	}
 }

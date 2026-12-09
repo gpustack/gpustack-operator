@@ -827,10 +827,18 @@ func TestForgeRequestAdditiveWireRoundTripAndFingerprints(t *testing.T) {
 	}
 	require.NoError(t, ValidateForgeRequest(&fp8Req))
 
-	fp8Unsupported := fp8Req
-	fp8Unsupported.Architecture = "sm_80"
-	fp8Unsupported.TargetKernelKeys = []string{"vllm/0.8/nvidia/sm_80/fp8_block_scaled_gemm/" + fp8Key.SignatureHash16}
-	require.Error(t, ValidateForgeRequest(&fp8Unsupported))
+	// Any valid manufacturer/arch (e.g. future sm_120) is accepted when matching target;
+	// cross-manufacturer mismatch (amd with sm_90a) still fails closed.
+	fp8Future := fp8Req
+	fp8Future.Architecture = "sm_120"
+	fp8Future.TargetKernelKeys = []string{"vllm/0.8/nvidia/sm_120/fp8_block_scaled_gemm/" + fp8Key.SignatureHash16}
+	require.NoError(t, ValidateForgeRequest(&fp8Future))
+
+	fp8Mismatch := fp8Req
+	fp8Mismatch.Manufacturer = "amd"
+	fp8Mismatch.Architecture = "sm_90a"
+	fp8Mismatch.TargetKernelKeys = []string{"vllm/0.8/amd/sm_90a/fp8_block_scaled_gemm/" + fp8Key.SignatureHash16}
+	require.Error(t, ValidateForgeRequest(&fp8Mismatch))
 }
 
 func TestValidateDispatchManifestV2AndKillSwitch(t *testing.T) {
@@ -1402,6 +1410,31 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 		"outputs": [{"name": "out", "shape": ["num_tokens", 4096], "dtype": "bfloat16"}],
 		"scalars": {}
 	}`)
+	moeKeyObj, err := modelkernelkey.BuildWithCapabilities(modelkernelkey.BuildSpec{
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      "moe_grouped_gemm",
+		ConstAxes:     map[string]int64{"hidden_size": 2048},
+		InputDtypes:   []string{"bfloat16"},
+		OutputDtypes:  []string{"bfloat16"},
+	}, captureCaps)
+	require.NoError(t, err)
+	moeKey, err := modelkernelkey.FormatWithCapabilities(moeKeyObj, captureCaps)
+	require.NoError(t, err)
+	validSingleOpMoEUnit := json.RawMessage(`{
+		"schemaVersion": "gpustack-forge-capture/v1",
+		"captureId": "cap_moe_01",
+		"kind": "custom_op",
+		"localKernelKey": "` + moeKey + `",
+		"engine": "vllm",
+		"engineVersion": "0.8.5",
+		"manufacturer": "nvidia",
+		"architecture": "sm_90a",
+		"irHash16": "abcdef0123456789",
+		"targetOp": "vllm::fused_moe"
+	}`)
 
 	unitCases := []struct {
 		name    string
@@ -1409,6 +1442,7 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 		wantErr string
 	}{
 		{name: "valid custom_op capture unit", raw: validCustomUnit},
+		{name: "valid single-op custom_op capture unit with canonical moe_grouped_gemm key", raw: validSingleOpMoEUnit},
 		{name: "valid fx_subgraph capture unit", raw: validFXUnit},
 		{
 			name:    "rejects wrong schemaVersion",
