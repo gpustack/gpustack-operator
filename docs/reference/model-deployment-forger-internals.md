@@ -54,7 +54,7 @@ pipelines, SLO canary gating, store-local CSI isolation, pin union, conditions, 
 | Excluded collectives | `nccl*`, `rccl*`, `hccl*`, `nvshmem*`, `rocshmem*`, `msccl*`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `fused_all_reduce*` |
 | Excluded block-scaled GEMM | `deep_gemm*`, `fp8_blockwise_gemm`, `mxfp8_gemm`, `nvfp4_gemm`, `fp4_gemm`, `cutlass_block_scaled_gemm`, `block_scaled_gemm` (plus ungated `fp8_block_scaled_gemm`) |
 | Excluded dense GEMM | `cublas*`, `hipblas*`, `rocblas*`, `aten::mm`, `aten::addmm`, `aten::bmm`, `aten::matmul`, `aten::linear`, `gemm`, `matmul`, `bmm`, `addmm`, standalone `mm`, standalone `linear` |
-| Excluded host-sync | `cudaStreamSynchronize`, `cudaDeviceSynchronize`, `hipStreamSynchronize`, `hipDeviceSynchronize`, `torch.cuda.synchronize`, `.item()`, `.cpu()`, `.tolist()`, `.numpy()`, `non_blocking=False` |
+| Excluded host-sync | `cudaStreamSynchronize`, `cudaDeviceSynchronize`, `hipStreamSynchronize`, `hipDeviceSynchronize`, `torch.cuda.synchronize`, `aten::item`, `aten::nonzero`, `aten::tolist`, `aten::numpy`, `aten::cpu`, `cudaMemcpy`, `hipMemcpy`, `d2h`/`h2d` transfers |
 
 Collectives run first in `ClassifyOpWithCapabilities` so hybrid symbols such as
 `fused_all_reduce_rmsnorm` or `alltoall_moe_grouped_gemm` never bypass exclusion. Derived
