@@ -29,6 +29,17 @@ const (
 	DispatchManifestV2SchemaVersion = "gpustack-forge-dispatch/v2"
 	// VerificationReportSchemaVersion identifies the verification-report.json schema version.
 	VerificationReportSchemaVersion = "gpustack-forge-verification/v1"
+	// CaptureUnitSchemaVersion identifies live-captured custom_op and fx_subgraph CaptureUnit payloads.
+	CaptureUnitSchemaVersion = "gpustack-forge-capture/v1"
+	// ForgeEnginePluginProtocolVersion identifies the frozen ForgeEnginePlugin/v1 host protocol.
+	ForgeEnginePluginProtocolVersion = "gpustack-forge-engine-plugin/v1"
+
+	// MinFXSubgraphNodes is the minimum node count for a valid fx_subgraph CaptureUnit.
+	MinFXSubgraphNodes = 2
+	// MaxFXSubgraphNodes is the maximum node count for a valid fx_subgraph CaptureUnit.
+	MaxFXSubgraphNodes = 5
+	// MaxCaptureIDLength bounds CaptureUnit captureId identifiers.
+	MaxCaptureIDLength = 128
 
 	// ArtifactFormatPythonSource identifies single-file Python/Triton source dispatch entries.
 	ArtifactFormatPythonSource = "python_source"
@@ -103,7 +114,10 @@ const (
 	RunnerBudgetExhaustedPrefix = "BUDGET_EXHAUSTED"
 )
 
-var sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+var (
+	sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	irHash16Pattern     = regexp.MustCompile(`^[a-f0-9]{16}$`)
+)
 
 // ErrDeviceAOTDisabled reports that gpustack-forge-dispatch/v2 or device_aot artifacts are rejected
 // because cluster policy disabled device AOT admission.
@@ -385,6 +399,7 @@ type ForgeRequest struct {
 	PreviousStateAttestation *PreviousStateAttestation    `json:"previousStateAttestation,omitempty"`
 	CumulativeUsage          *ForgeRequestCumulativeUsage `json:"cumulativeUsage,omitempty"`
 	RuntimeEnvironment       *RuntimeEnvironment          `json:"runtimeEnvironment,omitempty"`
+	CaptureUnits             []json.RawMessage            `json:"captureUnits,omitempty"`
 }
 
 // AxisSpec describes one FlashInfer Trace Definition axis ("const" or "var").
@@ -538,6 +553,7 @@ type DispatchManifestEntry struct {
 	BaselineLatencyUs float64                 `json:"baselineLatencyUs"`
 	ForgedLatencyUs   float64                 `json:"forgedLatencyUs"`
 	SpeedupRatio      float64                 `json:"speedupRatio"`
+	IRHash16          string                  `json:"irHash16,omitempty"`
 }
 
 // DispatchManifestValidationOptions configures admission policy for ValidateDispatchManifestWithOptions.
@@ -585,6 +601,223 @@ type VerificationReport struct {
 func ValidateSHA256Digest(digest string) error {
 	if !sha256DigestPattern.MatchString(digest) {
 		return fmt.Errorf("digest %q must match sha256:<64 lowercase hex>", digest)
+	}
+	return nil
+}
+
+// ValidateIRHash16 checks that hash has the canonical 16 lowercase hex character format.
+func ValidateIRHash16(hash string) error {
+	if !irHash16Pattern.MatchString(hash) {
+		return fmt.Errorf("irHash16 %q must be 16 lowercase hex characters", hash)
+	}
+	return nil
+}
+
+// CaptureUnitMetadata holds validated identity fields extracted from a CaptureUnit JSON object.
+type CaptureUnitMetadata struct {
+	SchemaVersion  string
+	CaptureID      string
+	Kind           string
+	LocalKernelKey string
+	IRHash16       string
+}
+
+type captureUnitEnvelope struct {
+	SchemaVersion               string            `json:"schemaVersion"`
+	CaptureID                   string            `json:"captureId"`
+	Kind                        string            `json:"kind"`
+	LocalKernelKey              string            `json:"localKernelKey"`
+	Engine                      string            `json:"engine,omitempty"`
+	EngineVersion               string            `json:"engineVersion,omitempty"`
+	Manufacturer                string            `json:"manufacturer,omitempty"`
+	Architecture                string            `json:"architecture,omitempty"`
+	TargetOp                    string            `json:"targetOp,omitempty"`
+	IRHash16                    string            `json:"irHash16,omitempty"`
+	Nodes                       []json.RawMessage `json:"nodes,omitempty"`
+	EliminatedIntermediateBytes *int64            `json:"eliminatedIntermediateBytes,omitempty"`
+}
+
+// ValidateCaptureUnit validates a gpustack-forge-capture/v1 JSON object fail-closed, checking
+// schemaVersion, captureId, kind (custom_op or fx_subgraph), localKernelKey compatibility,
+// fx_subgraph node-count bounds (2..5), optional irHash16, and collective/GEMM/host-sync exclusions.
+func ValidateCaptureUnit(raw json.RawMessage, target *modelkernelkey.CompatibilityTarget) (CaptureUnitMetadata, error) {
+	var zero CaptureUnitMetadata
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return zero, errors.New("captureUnit must be a JSON object")
+	}
+
+	var env captureUnitEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return zero, fmt.Errorf("parse captureUnit: %w", err)
+	}
+	if env.SchemaVersion != CaptureUnitSchemaVersion {
+		return zero, fmt.Errorf("unsupported captureUnit schemaVersion %q", env.SchemaVersion)
+	}
+	if err := validateCaptureID(env.CaptureID); err != nil {
+		return zero, err
+	}
+	if env.Kind != modelkernelkey.OpFamilyCustomOp && env.Kind != modelkernelkey.OpFamilyFXSubgraph {
+		return zero, fmt.Errorf("unsupported captureUnit kind %q: want %q or %q",
+			env.Kind, modelkernelkey.OpFamilyCustomOp, modelkernelkey.OpFamilyFXSubgraph)
+	}
+
+	keyCaps := modelkernelkey.CapabilitiesFromRawKeyArch(env.LocalKernelKey)
+	parsedKey, err := modelkernelkey.ParseWithCapabilities(env.LocalKernelKey, keyCaps)
+	if err != nil {
+		return zero, fmt.Errorf("captureUnit localKernelKey: %w", err)
+	}
+	if parsedKey.OpFamily != env.Kind {
+		return zero, fmt.Errorf("captureUnit kind %q does not match localKernelKey opFamily %q",
+			env.Kind, parsedKey.OpFamily)
+	}
+	if target != nil {
+		targetCaps := modelkernelkey.CapabilitiesFromTargetArch(*target)
+		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsedKey, *target, targetCaps); err != nil {
+			return zero, fmt.Errorf("captureUnit compatibility: %w", err)
+		}
+	}
+	if err := validateCaptureUnitHardwareFields(env, parsedKey); err != nil {
+		return zero, err
+	}
+	if env.IRHash16 != "" {
+		if err := ValidateIRHash16(env.IRHash16); err != nil {
+			return zero, err
+		}
+	}
+	if env.EliminatedIntermediateBytes != nil && *env.EliminatedIntermediateBytes < 0 {
+		return zero, fmt.Errorf("eliminatedIntermediateBytes %d must not be negative", *env.EliminatedIntermediateBytes)
+	}
+
+	switch env.Kind {
+	case modelkernelkey.OpFamilyCustomOp:
+		targetOp := strings.TrimSpace(env.TargetOp)
+		if targetOp == "" {
+			return zero, errors.New("custom_op captureUnit requires non-empty targetOp")
+		}
+		if excluded, reason := modelkernelkey.IsExcluded(targetOp); excluded {
+			return zero, fmt.Errorf("custom_op targetOp %q is excluded (%s)", targetOp, reason)
+		}
+	case modelkernelkey.OpFamilyFXSubgraph:
+		if len(env.Nodes) < MinFXSubgraphNodes || len(env.Nodes) > MaxFXSubgraphNodes {
+			return zero, fmt.Errorf("fx_subgraph captureUnit nodes length %d must be in [%d, %d]",
+				len(env.Nodes), MinFXSubgraphNodes, MaxFXSubgraphNodes)
+		}
+		for i, nodeRaw := range env.Nodes {
+			if err := validateCaptureUnitNode(i, nodeRaw); err != nil {
+				return zero, err
+			}
+		}
+	}
+
+	return CaptureUnitMetadata{
+		SchemaVersion:  env.SchemaVersion,
+		CaptureID:      env.CaptureID,
+		Kind:           env.Kind,
+		LocalKernelKey: env.LocalKernelKey,
+		IRHash16:       env.IRHash16,
+	}, nil
+}
+
+func validateCaptureID(id string) error {
+	if err := validateBoundedCleanStringWithLimit(id, "captureId", MaxCaptureIDLength); err != nil {
+		return err
+	}
+	if id != strings.TrimSpace(id) {
+		return fmt.Errorf("captureId %q must not have surrounding whitespace", id)
+	}
+	if strings.ContainsAny(id, "/\\ \t") || strings.Contains(id, "..") {
+		return fmt.Errorf("captureId %q contains forbidden path or whitespace characters", id)
+	}
+	return nil
+}
+
+func validateCaptureUnitHardwareFields(env captureUnitEnvelope, parsedKey modelkernelkey.LocalKernelKey) error {
+	if env.Engine != "" {
+		norm, err := modelkernelkey.NormalizeEngine(env.Engine)
+		if err != nil {
+			return fmt.Errorf("captureUnit engine: %w", err)
+		}
+		if norm != parsedKey.Engine {
+			return fmt.Errorf("captureUnit engine %q does not match localKernelKey engine %q", env.Engine, parsedKey.Engine)
+		}
+	}
+	if env.EngineVersion != "" {
+		norm, err := modelkernelkey.NormalizeEngineVersion(env.EngineVersion)
+		if err != nil {
+			return fmt.Errorf("captureUnit engineVersion: %w", err)
+		}
+		if norm != parsedKey.EngineVersion {
+			return fmt.Errorf("captureUnit engineVersion %q does not match localKernelKey engineVersion %q",
+				env.EngineVersion, parsedKey.EngineVersion)
+		}
+	}
+	if env.Manufacturer != "" {
+		norm, err := modelkernelkey.NormalizeManufacturer(env.Manufacturer)
+		if err != nil {
+			return fmt.Errorf("captureUnit manufacturer: %w", err)
+		}
+		if norm != parsedKey.Manufacturer {
+			return fmt.Errorf("captureUnit manufacturer %q does not match localKernelKey manufacturer %q",
+				env.Manufacturer, parsedKey.Manufacturer)
+		}
+	}
+	if env.Architecture != "" {
+		ok, err := modelkernelkey.ArchCompatible(parsedKey.Manufacturer, parsedKey.Arch, env.Architecture)
+		if err != nil {
+			return fmt.Errorf("captureUnit architecture: %w", err)
+		}
+		if !ok {
+			return fmt.Errorf("captureUnit architecture %q is incompatible with localKernelKey arch %q",
+				env.Architecture, parsedKey.Arch)
+		}
+	}
+	return nil
+}
+
+func validateCaptureUnitNode(index int, raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("fx_subgraph nodes[%d] must not be null", index)
+	}
+	if trimmed[0] == '"' {
+		var op string
+		if err := json.Unmarshal(trimmed, &op); err != nil {
+			return fmt.Errorf("fx_subgraph nodes[%d]: %w", index, err)
+		}
+		if strings.TrimSpace(op) == "" {
+			return fmt.Errorf("fx_subgraph nodes[%d] must not be empty", index)
+		}
+		if excluded, reason := modelkernelkey.IsExcluded(op); excluded {
+			return fmt.Errorf("fx_subgraph nodes[%d] %q is excluded (%s)", index, op, reason)
+		}
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return fmt.Errorf("fx_subgraph nodes[%d] must be a JSON object or string", index)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return fmt.Errorf("fx_subgraph nodes[%d]: %w", index, err)
+	}
+	candidateFields := []string{"target", "targetOp", "target_op", "op", "opName", "op_name", "atenOp", "aten_op", "name"}
+	foundTarget := false
+	for _, field := range candidateFields {
+		val, ok := obj[field].(string)
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if val == "" {
+			continue
+		}
+		foundTarget = true
+		if excluded, reason := modelkernelkey.IsExcluded(val); excluded {
+			return fmt.Errorf("fx_subgraph nodes[%d].%s %q is excluded (%s)", index, field, val, reason)
+		}
+	}
+	if !foundTarget {
+		return fmt.Errorf("fx_subgraph nodes[%d] must specify a target or op name", index)
 	}
 	return nil
 }
@@ -728,6 +961,23 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if req.RuntimeEnvironment != nil {
 		if err := ValidateRuntimeEnvironment(req.RuntimeEnvironment); err != nil {
 			return fmt.Errorf("runtimeEnvironment: %w", err)
+		}
+	}
+	if len(req.CaptureUnits) > 0 {
+		seenCaptureIDs := make(map[string]struct{}, len(req.CaptureUnits))
+		for i, rawUnit := range req.CaptureUnits {
+			meta, err := ValidateCaptureUnit(rawUnit, &target)
+			if err != nil {
+				return fmt.Errorf("captureUnits[%d]: %w", i, err)
+			}
+			if _, dup := seenCaptureIDs[meta.CaptureID]; dup {
+				return fmt.Errorf("captureUnits[%d]: duplicate captureId %q", i, meta.CaptureID)
+			}
+			seenCaptureIDs[meta.CaptureID] = struct{}{}
+			if _, listed := seen[meta.LocalKernelKey]; !listed {
+				return fmt.Errorf("captureUnits[%d]: localKernelKey %q is not in targetKernelKeys",
+					i, meta.LocalKernelKey)
+			}
 		}
 	}
 	return nil
@@ -2065,6 +2315,11 @@ func validateDispatchManifestEntry(
 	if minSpeedupRatio > 0 && entry.SpeedupRatio < minSpeedupRatio {
 		return fmt.Errorf("entries[%d].speedupRatio %v is below minSpeedupRatio %v",
 			index, entry.SpeedupRatio, minSpeedupRatio)
+	}
+	if entry.IRHash16 != "" {
+		if err := ValidateIRHash16(entry.IRHash16); err != nil {
+			return fmt.Errorf("entries[%d].irHash16: %w", index, err)
+		}
 	}
 	return nil
 }

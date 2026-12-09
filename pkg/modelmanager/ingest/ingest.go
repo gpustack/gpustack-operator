@@ -95,6 +95,7 @@ const (
 var (
 	safeUIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 	safeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+	irHash16Pattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 )
 
 // TokenReviewer is the Kubernetes TokenReview API surface needed to authenticate ingest requests.
@@ -217,6 +218,7 @@ type dispatchManifest struct {
 		ArtifactFormat string                  `json:"artifactFormat,omitempty"`
 		LibraryPath    string                  `json:"libraryPath,omitempty"`
 		DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
+		IRHash16       string                  `json:"irHash16,omitempty"`
 	} `json:"entries"`
 }
 
@@ -904,6 +906,9 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 		}
 		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
 			return out, fmt.Errorf("entry %d localKernelKey compatibility: %w", i, err)
+		}
+		if e.IRHash16 != "" && !irHash16Pattern.MatchString(e.IRHash16) {
+			return out, fmt.Errorf("entry %d irHash16 %q must be 16 lowercase hex characters", i, e.IRHash16)
 		}
 
 		format := strings.TrimSpace(e.ArtifactFormat)

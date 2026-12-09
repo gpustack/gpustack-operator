@@ -339,3 +339,116 @@ func TestFP8BlockScaledGEMMCapabilityAndArchGating(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureUnitOpFamiliesAndHostSyncExclusions(t *testing.T) {
+	for _, op := range []string{OpFamilyCustomOp, OpFamilyFXSubgraph} {
+		if IsAllowedOpFamily(op) {
+			t.Fatalf("IsAllowedOpFamily(%q) = true without capabilities, want false", op)
+		}
+		if !IsCapabilityGatedOpFamily(op) {
+			t.Fatalf("IsCapabilityGatedOpFamily(%q) = false, want true", op)
+		}
+		if !IsCaptureUnitOpFamily(op) {
+			t.Fatalf("IsCaptureUnitOpFamily(%q) = false, want true", op)
+		}
+		if err := ValidateOpFamily(op); err == nil {
+			t.Fatalf("ValidateOpFamily(%q) expected fail-closed error, got nil", op)
+		}
+	}
+
+	cases := []struct {
+		name         string
+		op           string
+		caps         OpCapabilities
+		wantAllowed  bool
+		wantFamilyCt int
+	}{
+		{
+			name:         "custom_op admitted when AllowCaptureUnits is true",
+			op:           OpFamilyCustomOp,
+			caps:         OpCapabilities{AllowCaptureUnits: true},
+			wantAllowed:  true,
+			wantFamilyCt: 17,
+		},
+		{
+			name:         "fx_subgraph admitted when AllowCaptureUnits is true",
+			op:           OpFamilyFXSubgraph,
+			caps:         OpCapabilities{AllowCaptureUnits: true},
+			wantAllowed:  true,
+			wantFamilyCt: 17,
+		},
+		{
+			name:         "custom_op admitted via OpHooks",
+			op:           OpFamilyCustomOp,
+			caps:         OpCapabilities{OpHooks: map[string]string{OpFamilyCustomOp: "serving_hooked"}},
+			wantAllowed:  true,
+			wantFamilyCt: 16,
+		},
+		{
+			name:         "fx_subgraph denied when only custom_op hook enabled",
+			op:           OpFamilyFXSubgraph,
+			caps:         OpCapabilities{OpHooks: map[string]string{OpFamilyCustomOp: "serving_hooked"}},
+			wantAllowed:  false,
+			wantFamilyCt: 16,
+		},
+		{
+			name:         "custom_op denied with empty capabilities",
+			op:           OpFamilyCustomOp,
+			caps:         OpCapabilities{},
+			wantAllowed:  false,
+			wantFamilyCt: 15,
+		},
+		{
+			name:         "fx_subgraph denied with empty capabilities",
+			op:           OpFamilyFXSubgraph,
+			caps:         OpCapabilities{},
+			wantAllowed:  false,
+			wantFamilyCt: 15,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAllowedOpFamilyWithCapabilities(tc.op, tc.caps); got != tc.wantAllowed {
+				t.Fatalf("IsAllowedOpFamilyWithCapabilities(%q) = %v, want %v", tc.op, got, tc.wantAllowed)
+			}
+			if got := len(AllowedOpFamiliesWithCapabilities(tc.caps)); got != tc.wantFamilyCt {
+				t.Fatalf("AllowedOpFamiliesWithCapabilities len = %d, want %d", got, tc.wantFamilyCt)
+			}
+			cls := ClassifyOpWithCapabilities(tc.op, tc.caps)
+			if cls.Allowed() != tc.wantAllowed {
+				t.Fatalf("ClassifyOpWithCapabilities(%q).Allowed() = %v, want %v", tc.op, cls.Allowed(), tc.wantAllowed)
+			}
+			err := ValidateOpFamilyWithCapabilities(tc.op, tc.caps)
+			if tc.wantAllowed && err != nil {
+				t.Fatalf("ValidateOpFamilyWithCapabilities(%q) unexpected error: %v", tc.op, err)
+			}
+			if !tc.wantAllowed && err == nil {
+				t.Fatalf("ValidateOpFamilyWithCapabilities(%q) expected error, got nil", tc.op)
+			}
+		})
+	}
+
+	// Host-sync, collective, and dense-GEMM operators must remain fail-closed even when AllowCaptureUnits is true.
+	captureCaps := OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", AllowCaptureUnits: true}
+	excludedCases := []struct {
+		op           string
+		wantCategory OpCategory
+	}{
+		{op: "aten::item", wantCategory: OpCategoryExcludedHostSync},
+		{op: "aten._local_scalar_dense", wantCategory: OpCategoryExcludedHostSync},
+		{op: "aten::nonzero", wantCategory: OpCategoryExcludedHostSync},
+		{op: "torch.cuda.synchronize", wantCategory: OpCategoryExcludedHostSync},
+		{op: "memcpy_d2h", wantCategory: OpCategoryExcludedHostSync},
+		{op: "tensor_h2d_copy", wantCategory: OpCategoryExcludedHostSync},
+		{op: "nccl_all_reduce", wantCategory: OpCategoryExcludedCollective},
+		{op: "aten::mm", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "cublasLtMatmul", wantCategory: OpCategoryExcludedDenseGEMM},
+	}
+	for _, tc := range excludedCases {
+		cls := ClassifyOpWithCapabilities(tc.op, captureCaps)
+		if cls.Category != tc.wantCategory || !cls.Excluded() || cls.Allowed() {
+			t.Fatalf("ClassifyOpWithCapabilities(%q) = %+v, want excluded category %q", tc.op, cls, tc.wantCategory)
+		}
+	}
+}

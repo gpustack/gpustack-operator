@@ -1324,3 +1324,209 @@ func TestForgeRequestRuntimeEnvironmentValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
+	t.Parallel()
+
+	captureCaps := modelkernelkey.OpCapabilities{
+		Manufacturer:      "nvidia",
+		Arch:              "sm_90a",
+		AllowCaptureUnits: true,
+	}
+	customKeyObj, err := modelkernelkey.BuildWithCapabilities(modelkernelkey.BuildSpec{
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      modelkernelkey.OpFamilyCustomOp,
+		ConstAxes:     map[string]int64{"hidden_size": 4096},
+		InputDtypes:   []string{"bfloat16"},
+		OutputDtypes:  []string{"bfloat16"},
+	}, captureCaps)
+	require.NoError(t, err)
+	customKey, err := modelkernelkey.FormatWithCapabilities(customKeyObj, captureCaps)
+	require.NoError(t, err)
+
+	fxKeyObj, err := modelkernelkey.BuildWithCapabilities(modelkernelkey.BuildSpec{
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+		OpFamily:      modelkernelkey.OpFamilyFXSubgraph,
+		ConstAxes:     map[string]int64{"hidden_size": 4096},
+		InputDtypes:   []string{"bfloat16"},
+		OutputDtypes:  []string{"bfloat16"},
+	}, captureCaps)
+	require.NoError(t, err)
+	fxKey, err := modelkernelkey.FormatWithCapabilities(fxKeyObj, captureCaps)
+	require.NoError(t, err)
+
+	target := &modelkernelkey.CompatibilityTarget{
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_90a",
+	}
+
+	validCustomUnit := json.RawMessage(`{
+		"schemaVersion": "gpustack-forge-capture/v1",
+		"captureId": "cap_custom_01",
+		"kind": "custom_op",
+		"localKernelKey": "` + customKey + `",
+		"engine": "vllm",
+		"engineVersion": "0.8.5",
+		"manufacturer": "nvidia",
+		"architecture": "sm_90a",
+		"targetOp": "vllm::rms_norm",
+		"callSignature": {"args": ["out", "x", "weight"], "kwargs": {"epsilon": 1e-6}},
+		"inputs": [{"name": "x", "shape": ["num_tokens", 4096], "dtype": "bfloat16"}],
+		"outputs": [{"name": "out", "shape": ["num_tokens", 4096], "dtype": "bfloat16"}],
+		"scalars": {"epsilon": 1e-6}
+	}`)
+	validFXUnit := json.RawMessage(`{
+		"schemaVersion": "gpustack-forge-capture/v1",
+		"captureId": "cap_fx_01",
+		"kind": "fx_subgraph",
+		"localKernelKey": "` + fxKey + `",
+		"engine": "vllm",
+		"engineVersion": "0.8.5",
+		"manufacturer": "nvidia",
+		"architecture": "sm_90a",
+		"irHash16": "0123456789abcdef",
+		"eliminatedIntermediateBytes": 16384,
+		"nodes": [
+			{"name": "n0", "target": "aten.silu.default"},
+			{"name": "n1", "target": "aten.mul.Tensor"}
+		],
+		"inputs": [{"name": "gate", "shape": ["num_tokens", 4096], "dtype": "bfloat16"}],
+		"outputs": [{"name": "out", "shape": ["num_tokens", 4096], "dtype": "bfloat16"}],
+		"scalars": {}
+	}`)
+
+	unitCases := []struct {
+		name    string
+		raw     json.RawMessage
+		wantErr string
+	}{
+		{name: "valid custom_op capture unit", raw: validCustomUnit},
+		{name: "valid fx_subgraph capture unit", raw: validFXUnit},
+		{
+			name:    "rejects wrong schemaVersion",
+			raw:     json.RawMessage(`{"schemaVersion":"wrong/v1","captureId":"c1","kind":"custom_op","localKernelKey":"` + customKey + `","targetOp":"vllm::rms_norm"}`),
+			wantErr: "schemaVersion",
+		},
+		{
+			name:    "rejects path traversal captureId",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"../escape","kind":"custom_op","localKernelKey":"` + customKey + `","targetOp":"vllm::rms_norm"}`),
+			wantErr: "captureId",
+		},
+		{
+			name:    "rejects kind mismatch with localKernelKey",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + customKey + `","nodes":[{"target":"aten.silu"},{"target":"aten.mul"}]}`),
+			wantErr: "does not match localKernelKey opFamily",
+		},
+		{
+			name:    "rejects fx_subgraph with fewer than 2 nodes",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"aten.silu"}]}`),
+			wantErr: "nodes length 1 must be in [2, 5]",
+		},
+		{
+			name:    "rejects fx_subgraph with more than 5 nodes",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"a"},{"target":"b"},{"target":"c"},{"target":"d"},{"target":"e"},{"target":"f"}]}`),
+			wantErr: "nodes length 6 must be in [2, 5]",
+		},
+		{
+			name:    "rejects custom_op collective exclusion",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"custom_op","localKernelKey":"` + customKey + `","targetOp":"vllm::all_reduce"}`),
+			wantErr: "excluded",
+		},
+		{
+			name:    "rejects fx_subgraph dense GEMM node",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"aten.silu"},{"target":"aten::mm"}]}`),
+			wantErr: "excluded",
+		},
+		{
+			name:    "rejects fx_subgraph host-sync node",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"aten.silu"},{"target":"aten::item"}]}`),
+			wantErr: "excluded",
+		},
+		{
+			name:    "rejects invalid irHash16",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","irHash16":"NOTHEX16","nodes":[{"target":"aten.silu"},{"target":"aten.mul"}]}`),
+			wantErr: "irHash16",
+		},
+	}
+
+	for _, tc := range unitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ValidateCaptureUnit(tc.raw, target)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+
+	// ForgeRequest with CaptureUnits round-trips cleanly and rejects unlisted captureUnit keys.
+	req := &ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.8.5",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_90a",
+		TargetKernelKeys: []string{customKey, fxKey},
+		MinSpeedupRatio:  1.05,
+		Atol:             1e-2,
+		Rtol:             1e-2,
+		CaptureUnits:     []json.RawMessage{validCustomUnit, validFXUnit},
+	}
+	require.NoError(t, ValidateForgeRequest(req))
+	encodedReq, err := json.Marshal(req)
+	require.NoError(t, err)
+	var decodedReq ForgeRequest
+	require.NoError(t, json.Unmarshal(encodedReq, &decodedReq))
+	require.Len(t, decodedReq.CaptureUnits, 2)
+	require.NoError(t, ValidateForgeRequest(&decodedReq))
+
+	reqMissingKey := *req
+	reqMissingKey.TargetKernelKeys = []string{customKey}
+	require.ErrorContains(t, ValidateForgeRequest(&reqMissingKey), "not in targetKernelKeys")
+
+	// DispatchManifestEntry validates additive IRHash16 and accepts capture-backed op families.
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	digestC := "sha256:" + strings.Repeat("c", 64)
+	manifest := &DispatchManifest{
+		SchemaVersion: DispatchManifestSchemaVersion,
+		Compatibility: DispatchCompatibility{
+			Engine:        "vllm",
+			EngineVersion: "0.8.5",
+			Manufacturer:  "nvidia",
+			Architecture:  "sm_90a",
+		},
+		Entries: []DispatchManifestEntry{
+			{
+				LocalKernelKey:    fxKey,
+				Definition:        "fx_subgraph_0123456789abcdef",
+				SolutionPath:      "solutions/fx.json",
+				SolutionSHA256:    digestA,
+				LibraryPath:       "kernels/fx.py",
+				LibrarySHA256:     digestB,
+				Entrypoint:        "run",
+				TracePath:         "traces/fx.json",
+				TraceSHA256:       digestC,
+				BaselineLatencyUs: 100,
+				ForgedLatencyUs:   50,
+				SpeedupRatio:      2.0,
+				IRHash16:          "0123456789abcdef",
+			},
+		},
+	}
+	require.NoError(t, ValidateDispatchManifest(manifest, 1.05))
+
+	manifest.Entries[0].IRHash16 = "ABCDEF0123456789"
+	require.ErrorContains(t, ValidateDispatchManifest(manifest, 1.05), "irHash16")
+}

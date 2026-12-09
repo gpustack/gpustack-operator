@@ -1,7 +1,7 @@
 # Spec: ModelDeploymentForger ForgeEnginePlugin/v1 Host Loader and CaptureUnit Passthrough
 
-Status: Planned
-Blocked on: Implementation of tasks T1-T5 on branch forge-engine-plugin-host-loader prior to shipping.
+Status: Building
+Blocked on: Implementation of tasks T2-T5 on branch forge-engine-plugin-host-loader prior to shipping.
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-11-30-forger-forgevo-runner-contract.md](2026-11-30-forger-forgevo-runner-contract.md) · [2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md](2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md)
@@ -248,7 +248,7 @@ def load_engine_plugin(
 
 Ordered as a dependency-aware DAG with disjoint `Owns:` globs (`T2` || `T3` can proceed in parallel after `T1`, and `T4` || `T5` can proceed in parallel after their respective predecessors). Every commit MUST be signed-off (`git commit -s`) and leave its tests green.
 
-- [ ] **T1 · Additive Go Contracts (`modelkernelkey`, `modelforger`, `ingest`, `runtimecontrol`)**
+- [x] **T1 · Additive Go Contracts (`modelkernelkey`, `modelforger`, `ingest`, `runtimecontrol`)**
       Blocked by: None
       Owns: `pkg/modelkernelkey/op_family.go`, `pkg/modelkernelkey/op_family_test.go`, `pkg/modelkernelkey/local_kernel_key.go`, `pkg/modelkernelkey/local_kernel_key_test.go`, `pkg/modelforger/schema.go`, `pkg/modelforger/schema_test.go`, `pkg/modelmanager/ingest/ingest.go`, `pkg/modelmanager/ingest/ingest_test.go`, `pkg/modelmanager/ingest/merge.go`, `pkg/modelmanager/ingest/merge_test.go`, `pkg/worker/runtimecontrol/probe.go`, `pkg/worker/runtimecontrol/probe_test.go`
       Gate: review

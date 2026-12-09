@@ -373,3 +373,58 @@ func TestClient_ProbeValidationAndTimeout(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, IsAmbiguousOperation(err))
 }
+
+func TestProbePayload_EnginePluginAndCaptureUnitsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	// Legacy payloads omit plugin diagnostics and capture_units cleanly.
+	legacyRaw, err := json.Marshal(ProbePayload{
+		SchemaVersion: "flashinfer-trace/v1",
+		Engine:        "vllm",
+		EngineVersion: "0.8.5",
+		Manufacturer:  "nvidia",
+		Architecture:  "sm_90a",
+	})
+	require.NoError(t, err)
+	require.NotContains(t, string(legacyRaw), "capture_units")
+	require.NotContains(t, string(legacyRaw), "engine_plugin_active")
+	require.NotContains(t, string(legacyRaw), "engine_plugin_protocol_version")
+
+	// Plugin-backed payloads round-trip CaptureUnits and plugin diagnostics losslessly.
+	unit := json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"cap-1","kind":"fx_subgraph","localKernelKey":"vllm/0.8/nvidia/sm_90a/fx_subgraph/0123456789abcdef"}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ProbeResponse{
+			BootID: "boot-plugin",
+			State:  ProbeStateCompleted,
+			Diagnostics: ProbeDiagnostics{
+				EnginePluginActive:          true,
+				EnginePluginProtocolVersion: "gpustack-forge-engine-plugin/v1",
+			},
+			Payload: &ProbePayload{
+				SchemaVersion: "flashinfer-trace/v1",
+				Engine:        "vllm",
+				EngineVersion: "0.8.5",
+				Manufacturer:  "nvidia",
+				Architecture:  "sm_90a",
+				CaptureUnits:  []json.RawMessage{unit},
+				Diagnostics: ProbeDiagnostics{
+					EnginePluginActive:          true,
+					EnginePluginProtocolVersion: "gpustack-forge-engine-plugin/v1",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	resp, err := client.GetProbe(context.Background(), targetFromServer(t, srv))
+	require.NoError(t, err)
+	require.True(t, resp.Diagnostics.EnginePluginActive)
+	require.Equal(t, "gpustack-forge-engine-plugin/v1", resp.Diagnostics.EnginePluginProtocolVersion)
+	require.NotNil(t, resp.Payload)
+	require.True(t, resp.Payload.Diagnostics.EnginePluginActive)
+	require.Equal(t, "gpustack-forge-engine-plugin/v1", resp.Payload.Diagnostics.EnginePluginProtocolVersion)
+	require.Len(t, resp.Payload.CaptureUnits, 1)
+	require.JSONEq(t, string(unit), string(resp.Payload.CaptureUnits[0]))
+}
