@@ -688,7 +688,7 @@ def _moe_grouped_gemm_oracle_torch(
     torch_mod: Any,
 ) -> Any:
     """GPU/PyTorch fast path for ``moe_grouped_gemm_oracle`` on real PyTorch tensors."""
-    out_torch_dt = resolve_torch_dtype(torch_mod, eff_out_dt)
+    _, out_torch_dt = resolve_torch_dtype(torch_mod, eff_out_dt)
     x_dev = getattr(x, "device", "cuda")
     out_t = torch_mod.zeros((m_total, n_out), dtype=torch_mod.float32, device=x_dev)
     rw_t = None
@@ -1356,9 +1356,10 @@ def generate_m2_inputs(
                         if scale_stress
                         else tuple(0.125 + 0.0625 * i for i in range(9))
                     )
+                    _, scale_torch_dt = resolve_torch_dtype(torch_mod, canon_dt)
                     base_t = torch_mod.tensor(
                         list(ladder),
-                        dtype=resolve_torch_dtype(torch_mod, canon_dt),
+                        dtype=scale_torch_dt,
                         device=device,
                     )
                     reps = (numel + len(ladder) - 1) // len(ladder)
@@ -1406,9 +1407,8 @@ def generate_m2_inputs(
                         torch_mod.full_like(t_fp32, 0.25),
                         t_fp32,
                     )
-                    tensors.append(
-                        t_fp32.to(resolve_torch_dtype(torch_mod, canon_dt)).contiguous()
-                    )
+                    _, act_torch_dt = resolve_torch_dtype(torch_mod, canon_dt)
+                    tensors.append(t_fp32.to(act_torch_dt).contiguous())
                 else:
                     f_vals: list[float] = []
                     for _ in range(numel):
@@ -1452,9 +1452,8 @@ def generate_m2_inputs(
                             )
                             * 0.75
                         )
-                    tensors.append(
-                        t_fp32.to(resolve_torch_dtype(torch_mod, canon_dt)).contiguous()
-                    )
+                    _, act_torch_dt = resolve_torch_dtype(torch_mod, canon_dt)
+                    tensors.append(t_fp32.to(act_torch_dt).contiguous())
                 else:
                     f_vals = [rng.gauss(0.0, 0.75) for _ in range(numel)]
                     tensors.append(
