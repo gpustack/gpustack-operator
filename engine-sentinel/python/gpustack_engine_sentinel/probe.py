@@ -1262,6 +1262,7 @@ class ProbeManager:
         self._record = _ProbeRecord()
         self._last_started_monotonic: float | None = None
         self._active_task: asyncio.Task[None] | None = None
+        self._sync_defer_purge: dict[str, tuple[threading.Event, threading.Event]] = {}
         self._state_lock: asyncio.Lock | None = None
         self._state_lock_loop: asyncio.AbstractEventLoop | None = None
         self._swept_stale_dirs: list[str] = []
@@ -1395,7 +1396,14 @@ class ProbeManager:
             if rec.staging_dir is not None:
                 purge_probe_dir(rec.staging_dir)
 
-    def _finish_failed(self, probe_id: str, error_code: str, message: str) -> None:
+    def _finish_failed(
+        self,
+        probe_id: str,
+        error_code: str,
+        message: str,
+        *,
+        purge_now: bool = True,
+    ) -> None:
         rec = self._record
         if rec.probe_id != probe_id:
             return
@@ -1403,8 +1411,9 @@ class ProbeManager:
         rec.finished_at = self._clock()
         rec.error_code = error_code
         rec.error = message
-        if rec.staging_dir is not None:
+        if purge_now and rec.staging_dir is not None:
             purge_probe_dir(rec.staging_dir)
+            rec.staging_dir = None
 
     async def _abort_backend(self, probe_id: str, staging_dir: Path | None) -> None:
         abort_fn = getattr(self._backend, "abort_probe", None)
@@ -1535,6 +1544,7 @@ class ProbeManager:
                 os.chmod(staging_dir, 0o700)
 
             engine_name = canonical_engine_name(getattr(self._backend, "engine", ""))
+            self._last_started_monotonic = now
             self._record = _ProbeRecord(
                 probe_id=probe_id,
                 state="running",
@@ -1599,22 +1609,43 @@ class ProbeManager:
         coro: Any | None = None
         plugin_res: Any = None
         sync_task: asyncio.Task[Any] | None = None
+        worker_done = threading.Event()
+        defer_purge = threading.Event()
+
+        def _invoke_sync_plugin() -> Any:
+            try:
+                return plugin.discover_and_probe(engine_ctx, budget)
+            finally:
+                worker_done.set()
+                if defer_purge.is_set():
+                    purge_probe_dir(staging_dir)
+
+        async def _purge_or_defer() -> None:
+            if sync_task is not None and not worker_done.is_set():
+                defer_purge.set()
+                # Re-check after setting the flag to close the narrow race where the
+                # worker thread finished between the first check and defer_purge.set().
+                if worker_done.is_set():
+                    await asyncio.to_thread(purge_probe_dir, staging_dir)
+            else:
+                await asyncio.to_thread(purge_probe_dir, staging_dir)
+
         try:
             if inspect.iscoroutinefunction(plugin.discover_and_probe):
                 coro = plugin.discover_and_probe(engine_ctx, budget)
             else:
-                sync_task = asyncio.create_task(
-                    asyncio.to_thread(plugin.discover_and_probe, engine_ctx, budget)
-                )
+                sync_task = asyncio.create_task(asyncio.to_thread(_invoke_sync_plugin))
                 async with self._get_lock():
                     if (
                         self._record.probe_id != probe_id
                         or self._record.state != "running"
                     ):
                         sync_task.cancel()
-                        purge_probe_dir(staging_dir)
+                        self._record.staging_dir = None
+                        await _purge_or_defer()
                         return 200, self._build_response()
                     self._active_task = sync_task
+                    self._sync_defer_purge[probe_id] = (worker_done, defer_purge)
                 try:
                     raw_res = await asyncio.wait_for(
                         sync_task,
@@ -1624,17 +1655,20 @@ class ProbeManager:
                     async with self._get_lock():
                         if self._active_task is sync_task:
                             self._active_task = None
+                        self._sync_defer_purge.pop(probe_id, None)
                         if (
                             self._record.probe_id == probe_id
                             and self._record.state == "aborted"
                         ):
-                            purge_probe_dir(staging_dir)
+                            self._record.staging_dir = None
+                            await _purge_or_defer()
                             return 200, self._build_response()
                     raise
                 finally:
                     async with self._get_lock():
                         if self._active_task is sync_task:
                             self._active_task = None
+                        self._sync_defer_purge.pop(probe_id, None)
                 if inspect.isawaitable(raw_res):
                     coro = raw_res
                 else:
@@ -1645,8 +1679,11 @@ class ProbeManager:
                     probe_id,
                     "probe_timeout",
                     f"Engine plugin probe exceeded {self._wall_clock_cap_seconds}s wall-clock cap",
+                    purge_now=False,
                 )
-            purge_probe_dir(staging_dir)
+                self._record.staging_dir = None
+            await self._abort_backend(probe_id, staging_dir)
+            await _purge_or_defer()
             raise SentinelError(
                 500,
                 "probe_timeout",
@@ -1654,8 +1691,11 @@ class ProbeManager:
             ) from exc
         except SentinelError as exc:
             async with self._get_lock():
-                self._finish_failed(probe_id, exc.error_code, exc.message)
-            purge_probe_dir(staging_dir)
+                self._finish_failed(
+                    probe_id, exc.error_code, exc.message, purge_now=False
+                )
+                self._record.staging_dir = None
+            await _purge_or_defer()
             raise
         except Exception as exc:
             async with self._get_lock():
@@ -1663,8 +1703,10 @@ class ProbeManager:
                     probe_id,
                     "engine_plugin_probe_failed",
                     f"Engine plugin discover_and_probe failed: {exc}",
+                    purge_now=False,
                 )
-            purge_probe_dir(staging_dir)
+                self._record.staging_dir = None
+            await _purge_or_defer()
             raise SentinelError(
                 500,
                 "engine_plugin_probe_failed",
@@ -1677,7 +1719,8 @@ class ProbeManager:
                     close_fn = getattr(coro, "close", None)
                     if callable(close_fn):
                         close_fn()
-                    purge_probe_dir(staging_dir)
+                    self._record.staging_dir = None
+                    await asyncio.to_thread(purge_probe_dir, staging_dir)
                     return 200, self._build_response()
                 self._last_started_monotonic = now
 
@@ -1711,16 +1754,21 @@ class ProbeManager:
                             probe_id,
                             "probe_timeout",
                             f"Engine plugin probe exceeded {self._wall_clock_cap_seconds}s wall-clock cap",
+                            purge_now=False,
                         )
                     except SentinelError as exc:
-                        self._finish_failed(probe_id, exc.error_code, exc.message)
+                        self._finish_failed(
+                            probe_id, exc.error_code, exc.message, purge_now=False
+                        )
                     except Exception as exc:
                         self._finish_failed(
                             probe_id,
                             "engine_plugin_probe_failed",
                             f"Engine plugin discover_and_probe failed: {exc}",
+                            purge_now=False,
                         )
                     finally:
+                        self._record.staging_dir = None
                         await asyncio.to_thread(purge_probe_dir, staging_dir)
                         if self._active_task is asyncio.current_task():
                             self._active_task = None
@@ -1745,10 +1793,13 @@ class ProbeManager:
                 return 200, self._build_response()
         except SentinelError as exc:
             async with self._get_lock():
-                self._finish_failed(probe_id, exc.error_code, exc.message)
+                self._finish_failed(
+                    probe_id, exc.error_code, exc.message, purge_now=False
+                )
+                self._record.staging_dir = None
             raise
         finally:
-            purge_probe_dir(staging_dir)
+            await asyncio.to_thread(purge_probe_dir, staging_dir)
 
     def _finalize_plugin_probe_result(
         self,
@@ -1962,7 +2013,19 @@ class ProbeManager:
                 rec.state = "aborted"
                 rec.finished_at = self._clock()
             if rec.staging_dir is not None:
-                purge_probe_dir(rec.staging_dir)
+                staging_dir = rec.staging_dir
+                rec.staging_dir = None
+                defer_pair = (
+                    self._sync_defer_purge.get(rec.probe_id)
+                    if rec.probe_id is not None
+                    else None
+                )
+                if defer_pair is not None and not defer_pair[0].is_set():
+                    defer_pair[1].set()
+                    if defer_pair[0].is_set():
+                        await asyncio.to_thread(purge_probe_dir, staging_dir)
+                else:
+                    await asyncio.to_thread(purge_probe_dir, staging_dir)
             return 200, self._build_response()
 
 
