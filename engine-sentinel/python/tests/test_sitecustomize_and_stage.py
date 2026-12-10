@@ -330,3 +330,39 @@ def test_sitecustomize_broken_downstream_does_not_abort_bootstrap(tmp_path: Path
     )
     assert json.loads(res.stdout.strip())["finders"] == 1
     assert "boom in downstream sitecustomize" in res.stderr
+
+
+def test_isolate_compile_cache_for_forged_kernels_and_vllm_hook_targets(
+    tmp_path: Path, monkeypatch
+):
+    import gpustack_engine_sentinel as sentinel
+
+    assert "vllm.v1.worker.gpu_model_runner" in sentinel._HOOK_TARGETS
+    assert "vllm.v1.worker.gpu.model_runner" in sentinel._HOOK_TARGETS
+
+    art_dir = tmp_path / "kernels"
+    art_dir.mkdir()
+    (art_dir / "dispatch-manifest.json").write_text('{"entries":[]}', encoding="utf-8")
+    plugin_dir = tmp_path / "plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / "checksums.sha256").write_text("abc  entry.py\n", encoding="utf-8")
+
+    vllm_cache = tmp_path / "vllm-cache"
+    inductor_cache = tmp_path / "inductor-cache"
+    monkeypatch.setenv("GPUSTACK_KERNEL_ARTIFACT_DIR", str(art_dir))
+    monkeypatch.setenv("GPUSTACK_FORGE_ENGINE_PLUGIN_DIR", str(plugin_dir))
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(vllm_cache))
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(inductor_cache))
+
+    sentinel._isolate_compile_cache_for_forged_kernels()
+    scoped_vllm = Path(os.environ["VLLM_CACHE_ROOT"])
+    scoped_inductor = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"])
+    assert scoped_vllm.parent == vllm_cache
+    assert scoped_vllm.name.startswith("forge-")
+    assert scoped_vllm.is_dir()
+    assert scoped_inductor.parent == inductor_cache
+    assert scoped_inductor.name == scoped_vllm.name
+
+    # Idempotent on repeated invocation
+    sentinel._isolate_compile_cache_for_forged_kernels()
+    assert Path(os.environ["VLLM_CACHE_ROOT"]) == scoped_vllm

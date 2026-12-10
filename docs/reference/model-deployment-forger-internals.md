@@ -246,25 +246,29 @@ worker restarts without an extra CRD field. Unparseable messages release the hol
 
 ### Engine plugin host
 
-`gpustack-engine-sentinel` (`plugin_host.py`) loads an optional runner-agnostic
-`ForgeEnginePlugin/v1` bundle from `GPUSTACK_FORGE_ENGINE_PLUGIN_DIR` (default
-`/var/run/gpustack/forge/plugin`) using pure Python stdlib only:
+`gpustack-engine-sentinel` (`plugin_host.py`) is an op-agnostic CI slot harness that loads a
+runner-provided `ForgeEnginePlugin/v1` bundle from `GPUSTACK_FORGE_ENGINE_PLUGIN_DIR` (default
+`/var/run/gpustack/forge/plugin`) using pure Python stdlib only. All operator-family math oracles,
+synthetic input generators, and engine-specific layer hooks live inside the staged plugin:
 
 - **Fail-closed bundle audit**: Returns `None` when unset or missing `forge-engine-plugin.yaml`.
   When present, parses JSON or indented YAML, requires `gpustack-forge-engine-plugin/v1` and all
   four methods (`discover_and_probe`, `build_stock_callable`, `generate_inputs`,
   `install_dispatch`), verifies SHA-256 digests (`spec.checksums` / `checksums.sha256`) under
   `python/`, and rejects symlinks, traversal, ELF magic, forbidden extensions, and unlisted files.
-- **Probe and verifier delegation**: `probe.py` calls `discover_and_probe(engine_ctx, budget)`,
-  filters `CaptureUnit` records fail-closed against excluded ops and `2..5` node bounds, and sets
-  `diagnostics.engine_plugin_active: true`. `forge_verifier.py` delegates `CaptureUnit` candidates
-  to `build_stock_callable` and `generate_inputs` while keeping sole `verification-report.json`
-  authority.
-- **Serving-Pod dispatch**: `kernel_loader.py` calls `install_dispatch(engine_ctx,
-  dispatch_manifest, device_launcher_adapter)` with a `PluginDeviceLauncherAdapter` backed strictly
-  by verified `device_aot` `.cubin`/`.hsaco` launchers and merges `DispatchStatsHandle` counters
-  into `/gpustack/v1/runtime_config`. Bound non-`takeOver` serving `Pod`s stage the plugin via
-  `stage-engine-plugin` when `forger-binding` sets `enginePluginImage` and the setting is `true`.
+- **Probe delegation**: `probe.py` fails closed (`503 engine_plugin_required`) without a staged
+  plugin, invokes `discover_and_probe(engine_ctx, budget)`, filters `CaptureUnit` records
+  (`custom_op` and `fx_subgraph`) against hard security exclusions and `2..5` node bounds, and
+  sets `diagnostics.engine_plugin_active: true`.
+- **Verifier delegation**: `forge_verifier.py` requires a plugin and `CaptureUnit`
+  (`ENGINE_PLUGIN_REQUIRED` / `CAPTURE_UNIT_MISSING`), delegates replay/inputs via ~2 KB seeded
+  GPU recipe IPC (`>= 16 MiB`), checks outputs with op-agnostic `tensor_compare.py`, and keeps
+  sole `verification-report.json` authority.
+- **Serving-Pod dispatch**: `kernel_loader.py` (installed lazily via `__init__.py` bootstrap)
+  wraps worker `load_model` to call `install_plugin_dispatch` with a verified
+  `PluginDeviceLauncherAdapter` (`.cubin`/`.hsaco` only) and merges `DispatchStatsHandle` counters
+  into `/gpustack/v1/runtime_config`. Bound serving `Pod`s stage the plugin via
+  `stage-engine-plugin` when `forger-enable-engine-plugin` is `true`.
 
 ## Local emptyDir ingestion
 

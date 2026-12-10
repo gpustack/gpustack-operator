@@ -25,10 +25,11 @@ from gpustack_engine_sentinel.kernel_loader import (
 )
 from gpustack_engine_sentinel.latch import BootLatch
 from gpustack_engine_sentinel.probe import (
+    collect_raw_model_metadata,
     directory_size_bytes,
-    distill_probe_directory,
     purge_probe_dir,
     select_rank0_trace_file,
+    summarize_raw_probe_directory,
 )
 from gpustack_engine_sentinel.protocol import (
     ENGINE_SGLANG,
@@ -1332,96 +1333,15 @@ class SGLangSentinelBackend:
         }
 
     @staticmethod
-    def _extract_sglang_model_dims(tm: Any) -> dict[str, Any]:
-        """Extract static per-GPU model dimensions from SGLang TokenizerManager for CUDA-graph fallback."""
+    def _extract_sglang_raw_metadata(tm: Any) -> dict[str, Any]:
+        """Collect op-agnostic raw model metadata from SGLang TokenizerManager."""
         model_cfg = getattr(tm, "model_config", None) if tm is not None else None
-        if model_cfg is None:
-            return {}
-        server_args = getattr(tm, "server_args", None)
-        tp_size = 1
-        if server_args is not None:
-            raw_tp = getattr(server_args, "tp_size", None)
-            if isinstance(raw_tp, int) and not isinstance(raw_tp, bool) and raw_tp > 0:
-                tp_size = raw_tp
-
-        dims: dict[str, Any] = {"num_tokens": 1}
-
-        def _pos(obj: Any, attr: str) -> int:
-            val = getattr(obj, attr, None)
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                return val
-            return 0
-
-        hidden = _pos(model_cfg, "hidden_size")
-        if hidden > 0:
-            dims["hidden_size"] = hidden
-        head_dim = _pos(model_cfg, "head_dim")
-        if head_dim > 0:
-            dims["head_dim"] = head_dim
-        hf_cfg = getattr(model_cfg, "hf_config", None)
-        num_heads = _pos(model_cfg, "num_attention_heads")
-        if num_heads > 0:
-            dims["num_heads_local"] = max(1, num_heads // tp_size)
-        num_kv_heads = _pos(model_cfg, "num_key_value_heads") or (
-            _pos(hf_cfg, "num_key_value_heads") if hf_cfg is not None else 0
+        server_args = getattr(tm, "server_args", None) if tm is not None else None
+        return collect_raw_model_metadata(
+            model_config=model_cfg,
+            server_args=server_args,
+            observed_tokens=1,
         )
-        if num_kv_heads > 0:
-            dims["num_kv_heads_local"] = max(1, num_kv_heads // tp_size)
-        vocab = _pos(model_cfg, "vocab_size")
-        if vocab > 0:
-            dims["vocab_size_local"] = max(1, vocab // tp_size)
-        if hf_cfg is not None:
-            inter = _pos(hf_cfg, "intermediate_size")
-            if inter > 0:
-                dims["intermediate_size_local"] = max(1, inter // tp_size)
-            moe_inter = _pos(hf_cfg, "moe_intermediate_size")
-            if moe_inter > 0:
-                dims["moe_intermediate_size_local"] = max(1, moe_inter // tp_size)
-            for exp_attr in ("num_local_experts", "num_experts", "n_routed_experts"):
-                n_exp = _pos(hf_cfg, exp_attr)
-                if n_exp > 0:
-                    dims["num_experts_local"] = n_exp
-                    break
-            for topk_attr in ("num_experts_per_tok", "moe_top_k", "top_k"):
-                tk = _pos(hf_cfg, topk_attr)
-                if tk > 0:
-                    dims["num_experts_per_tok"] = tk
-                    break
-            for lin_h_attr in (
-                "linear_num_value_heads",
-                "mamba_num_heads",
-                "num_v_heads",
-            ):
-                lin_h = _pos(hf_cfg, lin_h_attr)
-                if lin_h > 0:
-                    dims["linear_num_value_heads"] = max(1, lin_h // tp_size)
-                    break
-            for lin_k_attr in (
-                "linear_key_head_dim",
-                "linear_head_dim",
-                "mamba_head_dim",
-            ):
-                lin_k = _pos(hf_cfg, lin_k_attr)
-                if lin_k > 0:
-                    dims["linear_key_head_dim"] = lin_k
-                    break
-            lin_v = _pos(hf_cfg, "linear_value_head_dim")
-            if lin_v > 0:
-                dims["linear_value_head_dim"] = lin_v
-            for ssm_attr in (
-                "ssm_state_size",
-                "mamba_d_state",
-                "d_state",
-                "state_size",
-            ):
-                ssm_s = _pos(hf_cfg, ssm_attr)
-                if ssm_s > 0:
-                    dims["ssm_state_size"] = ssm_s
-                    break
-        dtype = getattr(model_cfg, "dtype", None)
-        if dtype is not None:
-            dims["dtype"] = str(dtype)
-        return dims
 
     async def collect_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
         probe_id = str(spec.get("probe_id") or "")
@@ -1483,20 +1403,19 @@ class SGLangSentinelBackend:
             return {"ok": True, "status": "running", "probe_id": probe_id}
 
         try:
-            model_dims = self._extract_sglang_model_dims(tm)
-            runtime_hooked = await self._discover_worker_hooked_families(tm)
-            payload = await asyncio.to_thread(
-                distill_probe_directory,
+            raw_meta = self._extract_sglang_raw_metadata(tm)
+            raw_summary = await asyncio.to_thread(
+                summarize_raw_probe_directory,
                 output_dir,
-                engine="SGLang",
-                engine_version=active["engine_version"],
-                manufacturer=active["manufacturer"],
-                architecture=active["architecture"],
-                steps_captured=active["steps"],
-                wall_clock_seconds=elapsed,
-                model_dims=model_dims or None,
-                runtime_hooked_families=runtime_hooked,
             )
+            raw_probe = {
+                "raw_events": raw_summary["raw_events"],
+                "window_elapsed_us": raw_summary["window_elapsed_us"],
+                "raw_bytes_staged": raw_summary["raw_bytes_staged"],
+                "raw_model_metadata": raw_meta,
+                "steps_captured": active["steps"],
+                "wall_clock_seconds": round(elapsed, 4),
+            }
         except (json.JSONDecodeError, EOFError, gzip.BadGzipFile, zlib.error, OSError):
             # SGLang 0.5.x may open and flush/gzip the rank-0 trace over several seconds without
             # exposing TokenizerManager.is_profiling; keep polling without purging until complete
@@ -1507,14 +1426,14 @@ class SGLangSentinelBackend:
             self._active_probe = None
             raise
 
-        # Always delete ALL TP ranks' trace files immediately after distilling TP rank 0.
+        # Always delete ALL TP ranks' trace files immediately after reading TP rank 0.
         await asyncio.to_thread(purge_probe_dir, output_dir)
         self._active_probe = None
         return {
             "ok": True,
             "status": "completed",
             "probe_id": probe_id,
-            "payload": payload,
+            "raw_probe": raw_probe,
         }
 
     async def abort_probe(self, spec: dict[str, Any]) -> dict[str, Any]:

@@ -673,7 +673,12 @@ func ValidateCaptureUnit(raw json.RawMessage, target *modelkernelkey.Compatibili
 	if err != nil {
 		return zero, fmt.Errorf("captureUnit localKernelKey: %w", err)
 	}
-	if parsedKey.OpFamily != env.Kind {
+	if env.Kind == modelkernelkey.OpFamilyFXSubgraph {
+		if parsedKey.OpFamily != modelkernelkey.OpFamilyFXSubgraph {
+			return zero, fmt.Errorf("captureUnit kind %q does not match localKernelKey opFamily %q",
+				env.Kind, parsedKey.OpFamily)
+		}
+	} else if parsedKey.OpFamily == modelkernelkey.OpFamilyFXSubgraph {
 		return zero, fmt.Errorf("captureUnit kind %q does not match localKernelKey opFamily %q",
 			env.Kind, parsedKey.OpFamily)
 	}

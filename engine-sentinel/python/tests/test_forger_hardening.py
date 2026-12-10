@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import sys
 import types
 from types import SimpleNamespace
 from typing import Any
@@ -31,12 +30,7 @@ from gpustack_engine_sentinel.forge_verifier import (
     _verify_outputs_not_poisoned,
     _verify_reference_determinism,
 )
-from gpustack_engine_sentinel.probe import distill_trace_events
-from gpustack_engine_sentinel.verifier_families import (
-    HOOK_STATUS_NO_PRODUCTION_HOOK,
-    HOOK_STATUS_SERVING_HOOKED,
-    get_op_hook_capability,
-)
+from gpustack_engine_sentinel.probe import summarize_raw_trace_events
 
 
 class _FakeEvent:
@@ -517,212 +511,21 @@ def test_device_launcher_fresh_outputs_fast_path_and_negative_stride_guard() -> 
     assert bad_res.reason == "shape_mismatches"
 
 
-def test_dynamic_runtime_hook_introspection_tracks_live_engine_registries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from gpustack_engine_sentinel.kernel_loader import (
-        discover_runtime_hookable_op_families,
-    )
-
-    for mod_name in (
-        "vllm.model_executor.custom_op",
-        "vllm.model_executor.layers.layernorm",
-        "vllm.model_executor.layers.rotary_embedding",
-        "vllm.model_executor.layers.rotary_embedding.base",
-        "vllm.model_executor.layers.activation",
-        "vllm.v1.worker.gpu_model_runner",
-        "sglang.srt.model_executor.model_runner",
-        "sglang.srt.layers.layernorm",
-        "sglang.srt.layers.rotary_embedding",
-        "sglang.srt.layers.rotary_embedding.base",
-    ):
-        monkeypatch.delitem(sys.modules, mod_name, raising=False)
-
-    assert discover_runtime_hookable_op_families("vLLM") is None
-    # Offline fallback (no engine modules loaded): conservative RDNA3 guard still applies,
-    # while NVIDIA sm_89 falls back to spec defaults.
-    assert (
-        get_op_hook_capability(
-            "vLLM",
-            "0.34.0",
-            "paged_attention",
-            manufacturer="amd",
-            architecture="gfx1101",
-        )
-        == HOOK_STATUS_NO_PRODUCTION_HOOK
-    )
-    assert (
-        get_op_hook_capability(
-            "vLLM",
-            "0.34.0",
-            "paged_attention",
-            manufacturer="nvidia",
-            architecture="sm_89",
-        )
-        == HOOK_STATUS_SERVING_HOOKED
-    )
-
-    class _FakeRMSNorm:
-        def forward_hip(self, x: Any) -> Any:
-            return x
-
-    fake_custom_op = types.ModuleType("vllm.model_executor.custom_op")
-    fake_custom_op.op_registry = {"rms_norm": _FakeRMSNorm}  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "vllm.model_executor.custom_op", fake_custom_op)
-
-    assert discover_runtime_hookable_op_families("vLLM") == frozenset({"rmsnorm"})
-    assert (
-        get_op_hook_capability(
-            "vLLM",
-            "0.34.0",
-            "paged_attention",
-            manufacturer="amd",
-            architecture="gfx1101",
-        )
-        == HOOK_STATUS_NO_PRODUCTION_HOOK
-    )
-    assert (
-        get_op_hook_capability(
-            "vLLM",
-            "0.34.0",
-            "paged_attention",
-            manufacturer="nvidia",
-            architecture="sm_89",
-        )
-        == HOOK_STATUS_NO_PRODUCTION_HOOK
-    )
-    assert (
-        get_op_hook_capability(
-            "vLLM",
-            "0.34.0",
-            "rmsnorm",
-            manufacturer="amd",
-            architecture="gfx1101",
-        )
-        == HOOK_STATUS_SERVING_HOOKED
-    )
-
-    events = [
-        {
-            "ph": "X",
-            "cat": "kernel",
-            "name": "paged_attention_v1_kernel",
-            "dur": 500.0,
-            "args": {"Input Dims": [[4, 16, 128]], "Input type": ["c10::BFloat16"]},
-        },
-        {
-            "ph": "X",
-            "cat": "kernel",
-            "name": "rms_norm_kernel",
-            "dur": 200.0,
-            "args": {"Input Dims": [[4, 1024]], "Input type": ["c10::BFloat16"]},
-        },
-    ]
-    payload = distill_trace_events(
-        events,
-        engine="vLLM",
-        engine_version="0.34.0",
-        manufacturer="amd",
-        architecture="gfx1101",
-    )
-    assert (
-        payload["capabilities"]["op_hooks"]["paged_attention"]
-        == HOOK_STATUS_NO_PRODUCTION_HOOK
-    )
-    assert payload["capabilities"]["op_hooks"]["rmsnorm"] == HOOK_STATUS_SERVING_HOOKED
-    by_fam = {b["op_family"]: b["hook_status"] for b in payload["bottlenecks"]}
-    assert by_fam["paged_attention"] == HOOK_STATUS_NO_PRODUCTION_HOOK
-    assert by_fam["rmsnorm"] == HOOK_STATUS_SERVING_HOOKED
-
-    # A newer vLLM image registering paged_attention automatically reports serving_hooked.
-    class _FakePagedAttention:
-        def forward_hip(self, *args: Any) -> Any:
-            return args[0]
-
-    fake_custom_op.op_registry["paged_attention"] = _FakePagedAttention  # type: ignore[attr-defined]
-    assert discover_runtime_hookable_op_families("vLLM") == frozenset(
-        {"rmsnorm", "paged_attention"}
-    )
-    assert (
-        get_op_hook_capability(
-            "vLLM",
-            "0.35.0",
-            "paged_attention",
-            manufacturer="amd",
-            architecture="gfx1101",
-        )
-        == HOOK_STATUS_SERVING_HOOKED
-    )
-
-    # SGLang live layer module introspection + explicit worker-relayed hook set.
-    class _FakeSGLangRMSNorm:
-        def forward_cuda(self, x: Any) -> Any:
-            return x
-
-    fake_sgl_ln = types.ModuleType("sglang.srt.layers.layernorm")
-    fake_sgl_ln.RMSNorm = _FakeSGLangRMSNorm  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "sglang.srt.layers.layernorm", fake_sgl_ln)
-
-    assert discover_runtime_hookable_op_families("SGLang") == frozenset({"rmsnorm"})
-    sgl_payload = distill_trace_events(
-        events,
-        engine="SGLang",
-        engine_version="0.5.23",
-        manufacturer="nvidia",
-        architecture="sm_89",
-        runtime_hooked_families=["rmsnorm", "rope_kv_append"],
-    )
-    assert (
-        sgl_payload["capabilities"]["op_hooks"]["rmsnorm"] == HOOK_STATUS_SERVING_HOOKED
-    )
-    assert (
-        sgl_payload["capabilities"]["op_hooks"]["rope_kv_append"]
-        == HOOK_STATUS_SERVING_HOOKED
-    )
-    assert (
-        sgl_payload["capabilities"]["op_hooks"]["paged_attention"]
-        == HOOK_STATUS_NO_PRODUCTION_HOOK
-    )
-
-
-def test_engine_hook_module_specs_match_m1_bootstrap_targets() -> None:
-    """Guardrail: every M1 kernel-loader hook target in __init__._HOOK_TARGETS is introspected."""
+def test_bootstrap_hook_targets_contain_zero_layer_or_op_modules() -> None:
+    """Guardrail: __init__._HOOK_TARGETS only hooks engine lifecycle/control-plane modules."""
     import gpustack_engine_sentinel as sentinel_init
-    from gpustack_engine_sentinel.kernel_loader import _ENGINE_HOOK_MODULE_SPECS
-    from gpustack_engine_sentinel.moe_dispatch import MOE_HOOK_TARGETS
 
-    non_m1_targets = (
-        sentinel_init._VLLM_API_SERVER_TARGETS
-        | MOE_HOOK_TARGETS
-        | {
-            "vllm_omni.entrypoints.openai.api_server",
-            "vllm.v1.engine.core",
-            "sglang.srt.managers.scheduler",
-            "sglang.srt.managers.scheduler_components.internal_state",
-            "sglang.srt.entrypoints.http_server",
-            "torch.cuda.graphs",
-            "uvicorn.config",
-        }
-    )
-    m1_bootstrap_targets = sentinel_init._HOOK_TARGETS - non_m1_targets
-    introspected_targets = {
-        mod_name
-        for specs in _ENGINE_HOOK_MODULE_SPECS.values()
-        for mod_name, _ in specs
-    }
-    assert introspected_targets == m1_bootstrap_targets
+    for target in sentinel_init._HOOK_TARGETS:
+        assert ".layers." not in target, f"Unexpected layer hook in sentinel: {target}"
+        assert "custom_op" not in target, f"Unexpected op hook in sentinel: {target}"
+        assert "fused_moe" not in target, f"Unexpected MoE hook in sentinel: {target}"
 
 
-def test_probe_distills_gqa_rope_num_kv_heads_and_moe_grouped_gemm() -> None:
-    """Verify probe distills distinct GQA num_kv_heads_local for RoPE and MoE grouped GEMM shapes."""
-    import types
-
-    from gpustack_engine_sentinel.probe import distill_trace_events
+def test_raw_probe_metadata_and_event_summarization_are_op_agnostic() -> None:
+    """Verify vLLM/SGLang workers emit op-agnostic raw metadata and raw Kineto summaries."""
     from gpustack_engine_sentinel.sglang.hooks import SGLangSentinelBackend
-    from gpustack_engine_sentinel.verifier_families.moe_gemm import generate_m2_inputs
-    from gpustack_engine_sentinel.vllm.utility import _extract_worker_model_dims
+    from gpustack_engine_sentinel.vllm.utility import _extract_worker_raw_metadata
 
-    # 1. vLLM & SGLang model_dims extraction captures num_kv_heads_local, moe_intermediate_size_local, num_experts_per_tok
     hf_cfg = types.SimpleNamespace(
         intermediate_size=6144,
         moe_intermediate_size=768,
@@ -739,16 +542,34 @@ def test_probe_distills_gqa_rope_num_kv_heads_and_moe_grouped_gemm() -> None:
         get_num_attention_heads=lambda _pc: 32,
         get_num_kv_heads=lambda _pc: 4,
     )
+
+    class _FakeParam:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+
+    class _FakeMoE:
+        def __init__(self) -> None:
+            self.w13_weight = _FakeParam((128, 1536, 2048))
+            self.top_k = 8
+
+    class _FakeModel:
+        def named_modules(self) -> list[tuple[str, Any]]:
+            return [("layers.0.moe", _FakeMoE())]
+
     worker = types.SimpleNamespace(
         model_config=vllm_model_cfg,
         parallel_config=types.SimpleNamespace(tensor_parallel_size=1),
+        model_runner=types.SimpleNamespace(model=_FakeModel()),
     )
-    vllm_dims = _extract_worker_model_dims(worker, observed_tokens=8)
-    assert vllm_dims["num_heads_local"] == 32
-    assert vllm_dims["num_kv_heads_local"] == 4
-    assert vllm_dims["moe_intermediate_size_local"] == 768
-    assert vllm_dims["num_experts_local"] == 128
-    assert vllm_dims["num_experts_per_tok"] == 8
+    vllm_meta = _extract_worker_raw_metadata(worker, observed_tokens=8)
+    assert vllm_meta["observed_tokens"] == 8
+    assert vllm_meta["hf_config"]["num_experts"] == 128
+    assert vllm_meta["model_config"]["num_key_value_heads"] == 4
+    assert vllm_meta["live_modules"][0]["weight_shapes"]["w13_weight"] == [
+        128,
+        1536,
+        2048,
+    ]
 
     sgl_tm = types.SimpleNamespace(
         model_config=types.SimpleNamespace(
@@ -761,100 +582,21 @@ def test_probe_distills_gqa_rope_num_kv_heads_and_moe_grouped_gemm() -> None:
         ),
         server_args=types.SimpleNamespace(tp_size=1),
     )
-    sgl_dims = SGLangSentinelBackend._extract_sglang_model_dims(sgl_tm)
-    assert sgl_dims["num_heads_local"] == 32
-    assert sgl_dims["num_kv_heads_local"] == 8
-    assert sgl_dims["moe_intermediate_size_local"] == 768
-    assert sgl_dims["num_experts_per_tok"] == 8
+    sgl_meta = SGLangSentinelBackend._extract_sglang_raw_metadata(sgl_tm)
+    assert sgl_meta["model_config"]["num_key_value_heads"] == 8
+    assert sgl_meta["hf_config"]["moe_intermediate_size"] == 768
 
-    # 2. GQA rope_kv_append distillation from both model_dims fallback (CUDA Graph) and explicit input_dims
-    payload = distill_trace_events(
+    summary = summarize_raw_trace_events(
         [
-            {
-                "name": "rotary_embedding_kernel",
-                "dur_us": 120.0,
-                "input_dims": [],
-                "input_dtypes": ["bfloat16"],
-            },
-            {
-                "name": "fused_moe_kernel",
-                "dur_us": 850.0,
-                "input_dims": [],
-                "input_dtypes": ["bfloat16"],
-            },
-            {
-                "name": "topk_softmax",
-                "dur_us": 90.0,
-                "input_dims": [],
-                "input_dtypes": ["bfloat16"],
-            },
-        ],
-        engine="vLLM",
-        engine_version="0.34.0",
-        manufacturer="nvidia",
-        architecture="sm_89",
-        model_dims=vllm_dims,
+            {"name": "rotary_embedding_kernel", "dur": 120.0, "ts": 100.0},
+            {"name": "fused_moe_kernel", "dur": 850.0, "ts": 250.0},
+            {"name": "topk_softmax", "dur": 90.0, "ts": 1150.0},
+            {"name": "cpu_only_op", "cat": "cpu_op", "dur": 500.0},
+        ]
     )
-    defs_by_op = {d["op_type"]: d for d in payload["definitions"]}
-    rope_def = defs_by_op["rope_kv_append"]
-    assert rope_def["axes"]["num_heads_local"] == {"type": "const", "value": 32}
-    assert rope_def["axes"]["num_kv_heads_local"] == {"type": "const", "value": 4}
-    assert rope_def["inputs"]["q"]["shape"] == [
-        "num_tokens",
-        "num_heads_local",
-        "head_dim",
+    assert [e["name"] for e in summary["raw_events"]] == [
+        "fused_moe_kernel",
+        "rotary_embedding_kernel",
+        "topk_softmax",
     ]
-    assert rope_def["inputs"]["k"]["shape"] == [
-        "num_tokens",
-        "num_kv_heads_local",
-        "head_dim",
-    ]
-    assert rope_def["outputs"]["k_out"]["shape"] == [
-        "num_tokens",
-        "num_kv_heads_local",
-        "head_dim",
-    ]
-
-    # Explicit live input_dims (32Q/8KV) also distills num_kv_heads_local=8
-    payload_live = distill_trace_events(
-        [
-            {
-                "name": "apply_rotary_pos_emb",
-                "dur_us": 100.0,
-                "input_dims": [[16, 32, 128], [16, 8, 128]],
-                "input_dtypes": ["bfloat16"],
-            }
-        ],
-        engine="SGLang",
-        engine_version="1.0.0",
-        manufacturer="nvidia",
-        architecture="sm_89",
-    )
-    live_rope = payload_live["definitions"][0]
-    assert live_rope["axes"]["num_heads_local"] == {"type": "const", "value": 32}
-    assert live_rope["axes"]["num_kv_heads_local"] == {"type": "const", "value": 8}
-
-    # 3. moe_grouped_gemm & moe_router_topk definitions are valid and feed generate_m2_inputs cleanly
-    moe_def = defs_by_op["moe_grouped_gemm"]
-    assert moe_def["axes"]["num_experts_local"] == {"type": "const", "value": 128}
-    assert moe_def["axes"]["num_experts_plus_one"] == {"type": "const", "value": 129}
-    assert moe_def["axes"]["out_features"] == {"type": "const", "value": 768}
-    assert moe_def["axes"]["hidden_size"] == {"type": "const", "value": 2048}
-    assert moe_def["inputs"]["group_offsets"] == {
-        "shape": ["num_experts_plus_one"],
-        "dtype": "int32",
-    }
-    batches = generate_m2_inputs(
-        None,
-        moe_def,
-        [{"axes": {"num_tokens": 8}}],
-        op_family="moe_grouped_gemm",
-        arch="sm_89",
-        manufacturer="nvidia",
-    )
-    assert len(batches) == 1
-    assert len(batches[0]) == 3
-
-    router_def = defs_by_op["moe_router_topk"]
-    assert router_def["axes"]["num_experts_local"] == {"type": "const", "value": 128}
-    assert router_def["axes"]["top_k"] == {"type": "const", "value": 8}
+    assert summary["window_elapsed_us"] == 1140.0

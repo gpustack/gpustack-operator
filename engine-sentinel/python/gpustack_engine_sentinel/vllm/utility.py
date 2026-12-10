@@ -19,11 +19,13 @@ from gpustack_engine_sentinel.kernel_loader import (
     get_process_kernel_report,
 )
 from gpustack_engine_sentinel.probe import (
+    collect_raw_model_metadata,
     directory_size_bytes,
-    distill_trace_events,
     load_chrome_trace_events,
+    normalize_engine_version,
     purge_probe_dir,
     select_rank0_trace_file,
+    summarize_raw_trace_events,
 )
 from gpustack_engine_sentinel.protocol import (
     FIELD_CACHE_AWARE_THRESHOLD,
@@ -497,8 +499,8 @@ def _restore_worker_execute_model(worker: Any, session: _WorkerProbeSession) -> 
         worker.execute_model = session.orig_execute_model
 
 
-def _extract_worker_model_dims(worker: Any, observed_tokens: int) -> dict[str, Any]:
-    """Extract static per-GPU model dimensions from a vLLM worker for CUDA-graph fallback."""
+def _extract_worker_raw_metadata(worker: Any, observed_tokens: int) -> dict[str, Any]:
+    """Collect op-agnostic raw model metadata and loaded module weight shapes from a vLLM worker."""
     vllm_cfg = getattr(worker, "vllm_config", None)
     model_cfg = getattr(worker, "model_config", None) or getattr(
         vllm_cfg, "model_config", None
@@ -506,103 +508,18 @@ def _extract_worker_model_dims(worker: Any, observed_tokens: int) -> dict[str, A
     parallel_cfg = getattr(worker, "parallel_config", None) or getattr(
         vllm_cfg, "parallel_config", None
     )
-    if model_cfg is None:
-        return {}
-
-    dims: dict[str, Any] = {"num_tokens": max(1, int(observed_tokens or 1))}
-    tp_size = 1
-    if parallel_cfg is not None:
-        raw_tp = getattr(parallel_cfg, "tensor_parallel_size", None)
-        if isinstance(raw_tp, int) and not isinstance(raw_tp, bool) and raw_tp > 0:
-            tp_size = raw_tp
-
-    def _call_or_attr(obj: Any, method_name: str, attr_name: str, *args: Any) -> int:
-        fn = getattr(obj, method_name, None)
-        if callable(fn):
-            try:
-                val = fn(*args)
-                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                    return val
-            except Exception:
-                pass
-        val = getattr(obj, attr_name, None)
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-            return val
-        return 0
-
-    hidden = _call_or_attr(model_cfg, "get_hidden_size", "hidden_size")
-    if hidden > 0:
-        dims["hidden_size"] = hidden
-
-    head_dim = _call_or_attr(model_cfg, "get_head_size", "head_size")
-    if head_dim > 0:
-        dims["head_dim"] = head_dim
-
-    hf_cfg = getattr(model_cfg, "hf_config", None)
-    if parallel_cfg is not None:
-        num_heads = _call_or_attr(
-            model_cfg, "get_num_attention_heads", "num_attention_heads", parallel_cfg
-        )
-        if num_heads > 0:
-            dims["num_heads_local"] = num_heads
-        num_kv_heads = _call_or_attr(
-            model_cfg, "get_num_kv_heads", "num_key_value_heads", parallel_cfg
-        )
-        if num_kv_heads <= 0 and hf_cfg is not None:
-            raw_kv = getattr(hf_cfg, "num_key_value_heads", None)
-            if isinstance(raw_kv, int) and not isinstance(raw_kv, bool) and raw_kv > 0:
-                num_kv_heads = max(1, raw_kv // tp_size)
-        if num_kv_heads > 0:
-            dims["num_kv_heads_local"] = num_kv_heads
-
-    vocab = _call_or_attr(model_cfg, "get_vocab_size", "vocab_size")
-    if vocab > 0:
-        dims["vocab_size_local"] = max(1, vocab // tp_size)
-
-    if hf_cfg is not None:
-        inter = getattr(hf_cfg, "intermediate_size", None)
-        if isinstance(inter, int) and not isinstance(inter, bool) and inter > 0:
-            dims["intermediate_size_local"] = max(1, inter // tp_size)
-        moe_inter = getattr(hf_cfg, "moe_intermediate_size", None)
-        if (
-            isinstance(moe_inter, int)
-            and not isinstance(moe_inter, bool)
-            and moe_inter > 0
-        ):
-            dims["moe_intermediate_size_local"] = max(1, moe_inter // tp_size)
-        for exp_attr in ("num_local_experts", "num_experts", "n_routed_experts"):
-            n_exp = getattr(hf_cfg, exp_attr, None)
-            if isinstance(n_exp, int) and not isinstance(n_exp, bool) and n_exp > 0:
-                dims["num_experts_local"] = n_exp
-                break
-        for topk_attr in ("num_experts_per_tok", "moe_top_k", "top_k"):
-            tk = getattr(hf_cfg, topk_attr, None)
-            if isinstance(tk, int) and not isinstance(tk, bool) and tk > 0:
-                dims["num_experts_per_tok"] = tk
-                break
-        for lin_h_attr in ("linear_num_value_heads", "mamba_num_heads", "num_v_heads"):
-            lin_h = getattr(hf_cfg, lin_h_attr, None)
-            if isinstance(lin_h, int) and not isinstance(lin_h, bool) and lin_h > 0:
-                dims["linear_num_value_heads"] = max(1, lin_h // tp_size)
-                break
-        for lin_k_attr in ("linear_key_head_dim", "linear_head_dim", "mamba_head_dim"):
-            lin_k = getattr(hf_cfg, lin_k_attr, None)
-            if isinstance(lin_k, int) and not isinstance(lin_k, bool) and lin_k > 0:
-                dims["linear_key_head_dim"] = lin_k
-                break
-        lin_v = getattr(hf_cfg, "linear_value_head_dim", None)
-        if isinstance(lin_v, int) and not isinstance(lin_v, bool) and lin_v > 0:
-            dims["linear_value_head_dim"] = lin_v
-        for ssm_attr in ("ssm_state_size", "mamba_d_state", "d_state", "state_size"):
-            ssm_s = getattr(hf_cfg, ssm_attr, None)
-            if isinstance(ssm_s, int) and not isinstance(ssm_s, bool) and ssm_s > 0:
-                dims["ssm_state_size"] = ssm_s
-                break
-
-    dtype = getattr(model_cfg, "dtype", None)
-    if dtype is not None:
-        dims["dtype"] = str(dtype)
-    return dims
+    runner = getattr(worker, "model_runner", None)
+    model = (
+        getattr(runner, "model", None)
+        if runner is not None
+        else getattr(worker, "model", None)
+    )
+    return collect_raw_model_metadata(
+        model_config=model_cfg,
+        parallel_config=parallel_cfg,
+        model=model,
+        observed_tokens=max(1, int(observed_tokens or 1)),
+    )
 
 
 def _extract_scheduled_tokens(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int:
@@ -654,20 +571,23 @@ def _finalize_worker_probe(
             return
 
         try:
+            norm_ver = normalize_engine_version(session.engine_version)
             events = _extract_profiler_events(session.profiler, session.output_dir)
             wall = max(0.0, time.monotonic() - session.started_monotonic)
-            model_dims = _extract_worker_model_dims(worker, session.observed_tokens)
-            session.payload = distill_trace_events(
-                events,
-                engine="vLLM",
-                engine_version=session.engine_version,
-                manufacturer=session.manufacturer,
-                architecture=session.architecture,
-                steps_captured=session.steps_completed,
-                raw_bytes_staged=raw_bytes,
-                wall_clock_seconds=wall,
-                model_dims=model_dims or None,
-            )
+            raw_summary = summarize_raw_trace_events(events)
+            raw_meta = _extract_worker_raw_metadata(worker, session.observed_tokens)
+            session.payload = {
+                "engine": "vllm",
+                "engine_version": norm_ver,
+                "manufacturer": session.manufacturer,
+                "architecture": session.architecture,
+                "raw_events": raw_summary["raw_events"],
+                "window_elapsed_us": raw_summary["window_elapsed_us"],
+                "raw_model_metadata": raw_meta,
+                "steps_captured": session.steps_completed,
+                "raw_bytes_staged": raw_bytes,
+                "wall_clock_seconds": round(wall, 4),
+            }
             session.status = "completed"
         except Exception as exc:
             LOGGER.warning(
@@ -844,7 +764,7 @@ def vllm_worker_probe_collect(worker: Any, probe_id: str) -> dict[str, Any]:
         "steps_completed": session.steps_completed,
     }
     if session.payload is not None:
-        out["payload"] = session.payload
+        out["raw_probe"] = session.payload
     if session.error_code is not None:
         out["error_code"] = session.error_code
     if session.error_message is not None:

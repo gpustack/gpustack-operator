@@ -132,13 +132,14 @@ target role's GPU architecture. `forge-runner` generates candidate kernels, and 
   or `BrokeredTemplateParameterized` for `Active` promotion. `DevOnly` blocks `Active` promotion.
 - **Hardened sandbox**: Containers run non-privileged with a read-only root filesystem, a bounded
   `/tmp` volume, and no container runtime. Images keep their default `USER`.
-- **Optional engine plugin**: When `forger-enable-engine-plugin` is `true` (default), a zero-GPU
-  `stage-engine-plugin` init container copies an optional SHA-256-verified `ForgeEnginePlugin/v1`
-  bundle from `GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE` (default `/opt/gpustack/engine-plugin`) into
-  read-only `/var/run/gpustack/forge/plugin` for `forge-verifier` and bound serving `Pod`s.
-  Runner images without `forge-engine-plugin.yaml` fall back cleanly to built-in sentinel logic.
-- **Mock testing**: Set *`sandbox.runnerMode`* to `Mock` and omit *`sandbox.runner`* to test
-  forging without an external runner image.
+- **Engine plugin slot (`ForgeEnginePlugin/v1`)**: `gpustack-engine-sentinel` is an op-agnostic
+  slot harness. With `forger-enable-engine-plugin: true` (default), `stage-engine-plugin` copies
+  the runner's SHA-256-verified plugin from `/opt/gpustack/engine-plugin` to
+  `/var/run/gpustack/forge/plugin`. Absent plugins fail closed (`ENGINE_PLUGIN_REQUIRED`).
+- **Mock testing (test-only)**: `External` is the default and production runner mode. Set
+  *`sandbox.runnerMode`* to `Mock` and omit *`sandbox.runner`* strictly for Go/controller tests
+  without an external runner image; `Mock` exercises Go `model-forger mock` / `model-forger verify`
+  rather than the Python `ForgeEnginePlugin/v1` verifier.
 
 The runner reports results through its exit code and `/dev/termination-log`:
 

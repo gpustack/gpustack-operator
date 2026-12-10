@@ -2324,7 +2324,13 @@ def test_config_resolvers_tree_hygiene_rocm_and_seccomp_error_branches(
     assert any(
         f.code == "VERIFIER_UNSUPPORTED_ARCH"
         for f in audit_rocm_hsaco_binary(
-            binary_bytes=wrong_gfx, expected_arch="gfx999", invoke_tool=False
+            binary_bytes=wrong_gfx, expected_arch="not_a_gfx_arch", invoke_tool=False
+        )
+    )
+    assert not any(
+        f.code == "VERIFIER_UNSUPPORTED_ARCH"
+        for f in audit_rocm_hsaco_binary(
+            binary_bytes=wrong_gfx, expected_arch="gfx1202", invoke_tool=False
         )
     )
     tvm_hsaco = _make_elf64(
@@ -2686,27 +2692,40 @@ def test_zero_token_live_child_and_parent_graph_gate(
     # 3. Parent-side _evaluate_entry_with_isolated_candidate verifies zero_token_out_path.
     monkeypatch.setitem(sys.modules, "torch", torch_mod)
     monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cuda")
-    monkeypatch.setattr(
-        fv, "_resolve_trusted_reference_callable", lambda *_a: lambda x: x
-    )
 
-    def _fake_gen(
-        _t: Any,
-        _defn: Any,
-        wls: list[dict[str, Any]],
-        _dev: str,
-        **_kw: Any,
-    ) -> list[list[Any]]:
-        out_batches: list[list[Any]] = []
-        for wl in wls:
-            nt = int((wl.get("axes") or {}).get("num_tokens", 2))
+    class _StubZeroTokenPlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return lambda x: x
+
+        def generate_inputs(
+            self,
+            _cu: dict[str, Any],
+            bucket_axes: dict[str, Any],
+            *,
+            stress_profile: str | None = None,
+            device: str = "cpu",
+            seed: int = 0,
+        ) -> list[Any]:
+            del stress_profile, device, seed
+            nt = int(bucket_axes.get("num_tokens", 2))
             if nt == 0:
-                out_batches.append([_GraphFakeTensor([], (0, 4))])
-            else:
-                out_batches.append([_GraphFakeTensor([1.0] * (nt * 4), (nt, 4))])
-        return out_batches
+                return [_GraphFakeTensor([], (0, 4))]
+            return [_GraphFakeTensor([1.0] * (nt * 4), (nt, 4))]
 
-    monkeypatch.setattr(fv, "_generate_synthetic_inputs", _fake_gen)
+    stub_cu = {
+        "schemaVersion": "gpustack-forge-capture-unit/v1",
+        "captureId": "cap_zero_tok",
+        "kind": "custom_op",
+        "engine": "vllm",
+        "engineVersion": "0.8.5",
+        "localKernelKey": "nvidia/sm_89/vllm/0.8.5/fp32/rmsnorm/abcdef0123456789",
+        "irHash16": "abcdef0123456789",
+        "graphIr": "def forward(x): return x",
+        "inputs": [{"name": "x", "shape": ["num_tokens", 4], "dtype": "float32"}],
+        "outputs": [{"name": "y", "shape": ["num_tokens", 4], "dtype": "float32"}],
+        "axes": {"num_tokens": {"type": "var"}},
+    }
+    stub_plugin = _StubZeroTokenPlugin()
 
     for label, z_payload, want_ok in (
         ("empty_passes", _GraphFakeTensor([], (0, 4)), True),
@@ -2779,6 +2798,8 @@ def test_zero_token_live_child_and_parent_graph_gate(
             warmup_iters=1,
             bench_iters=1,
             artifact_format=ARTIFACT_FORMAT_DEVICE_AOT,
+            capture_unit=stub_cu,
+            engine_plugin=stub_plugin,  # type: ignore[arg-type]
         )
         gg = res["graph_gate"]
         assert gg["zero_token_ok"] is want_ok, label
@@ -2786,3 +2807,161 @@ def test_zero_token_live_child_and_parent_graph_gate(
         assert res["correctness"]["allclose_passed"] is want_ok, label
         if not want_ok:
             assert "num_tokens == 0" in gg["reason"]
+
+
+def test_allocate_device_aot_output_declarative_and_grouped_gemm_shapes() -> None:
+    """Output allocation honors declarative CaptureUnit shapes and 2D x 3D grouped weights."""
+    from gpustack_engine_sentinel.forge_verifier import (
+        _extract_output_shape_specs_and_const_axes,
+    )
+    from gpustack_engine_sentinel.kernel_loader import _allocate_device_aot_output
+
+    class _FakeAllocTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: str = "bfloat16") -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = "cpu"
+
+        def new_empty(
+            self, shape: tuple[int, ...], dtype: Any = None
+        ) -> _FakeAllocTensor:
+            return _FakeAllocTensor(tuple(shape), str(dtype or self.dtype))
+
+    x = _FakeAllocTensor((2048, 2048))
+    w3d = _FakeAllocTensor((128, 768, 2048))
+
+    # 1. Declarative CaptureUnit/definition output shape resolves op-agnostically.
+    specs, const_axes = _extract_output_shape_specs_and_const_axes(
+        {
+            "axes": {
+                "num_tokens": {"type": "var"},
+                "out_features": {"type": "const", "value": 768},
+            },
+            "outputs": {
+                "out": {"shape": ["num_tokens", "out_features"], "dtype": "bfloat16"}
+            },
+        }
+    )
+    out_decl = _allocate_device_aot_output(
+        "custom_vendor_op",
+        x,
+        "bf16",
+        scalars={},
+        torch_mod=None,
+        in_tensors=[x],
+        output_shape_spec=specs[0],
+        const_axes=const_axes,
+    )
+    assert out_decl.shape == (2048, 768)
+
+    # 2. Generic 2D x 3D [M, K] x [E, N, K] -> [M, N] works even without declarative spec for GEMM ops.
+    out_3d = _allocate_device_aot_output(
+        "moe_grouped_gemm",
+        x,
+        "bf16",
+        scalars={},
+        torch_mod=None,
+        in_tensors=[x, w3d],
+    )
+    assert out_3d.shape == (2048, 768)
+
+    # 3. Non-GEMM custom ops with a 3D auxiliary tensor must NOT be misallocated as [M, N].
+    out_elem = _allocate_device_aot_output(
+        "custom_bias_add",
+        x,
+        "bf16",
+        scalars={},
+        torch_mod=None,
+        in_tensors=[x, w3d],
+    )
+    assert out_elem.shape == (2048, 2048)
+
+    # 4. Only stale sentinel-owned forge-<16hex> dirs older than grace window are pruned;
+    #    fresh concurrent sibling caches and unrelated forge-* user dirs stay intact.
+    import os
+    import tempfile
+    import time
+
+    import gpustack_engine_sentinel as sentinel_pkg
+
+    with tempfile.TemporaryDirectory() as td:
+        art_dir = Path(td) / "art"
+        cache_dir = Path(td) / "vllm-cache"
+        art_dir.mkdir()
+        cache_dir.mkdir()
+        (art_dir / "dispatch-manifest.json").write_text(
+            '{"entries":[]}', encoding="utf-8"
+        )
+        stale = cache_dir / "forge-0000000000000000"
+        stale.mkdir()
+        (stale / "old.bin").write_text("x", encoding="utf-8")
+        old_ts = time.time() - 3600.0
+        os.utime(stale, (old_ts, old_ts))
+        fresh_sibling = cache_dir / "forge-1111111111111111"
+        fresh_sibling.mkdir()
+        (fresh_sibling / "live.bin").write_text("y", encoding="utf-8")
+        user_forge_dir = cache_dir / "forge-user-notes"
+        user_forge_dir.mkdir()
+        unrelated = cache_dir / "keep-me"
+        unrelated.mkdir()
+        old_env = {
+            k: os.environ.get(k)
+            for k in ("GPUSTACK_KERNEL_ARTIFACT_DIR", "VLLM_CACHE_ROOT")
+        }
+        try:
+            os.environ["GPUSTACK_KERNEL_ARTIFACT_DIR"] = str(art_dir)
+            os.environ["VLLM_CACHE_ROOT"] = str(cache_dir)
+            sentinel_pkg._isolate_compile_cache_for_forged_kernels()
+            assert not stale.exists()
+            assert fresh_sibling.is_dir()
+            assert user_forge_dir.is_dir()
+            assert unrelated.is_dir()
+            assert Path(os.environ["VLLM_CACHE_ROOT"]).is_dir()
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    # 5. ROCm unknown-target audit flags known-different mach as error and unmapped arch as info.
+    import struct
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        EM_AMDGPU,
+        ET_DYN,
+        ROCM_EF_AMDGPU_MACH,
+        audit_rocm_hsaco_binary,
+    )
+
+    def _fake_hsaco(mach: int) -> bytes:
+        hdr = bytearray(64)
+        hdr[0:4] = b"\x7fELF"
+        hdr[4] = 2  # ELFCLASS64
+        hdr[5] = 1  # ELFDATA2LSB
+        hdr[6] = 1  # EV_CURRENT
+        struct.pack_into("<HHI", hdr, 16, ET_DYN, EM_AMDGPU, 1)
+        struct.pack_into("<I", hdr, 48, mach)
+        return bytes(hdr)
+
+    with tempfile.TemporaryDirectory() as td:
+        known_bin = Path(td) / "gfx942.hsaco"
+        known_bin.write_bytes(_fake_hsaco(ROCM_EF_AMDGPU_MACH["gfx942"]))
+        findings_mismatch = audit_rocm_hsaco_binary(
+            known_bin, expected_arch="gfx1151", invoke_tool=False
+        )
+        assert any(
+            f.severity == "error" and f.code == "VERIFIER_ARCH_MISMATCH"
+            for f in findings_mismatch
+        )
+
+        future_bin = Path(td) / "gfx1151.hsaco"
+        future_bin.write_bytes(_fake_hsaco(0x55))
+        findings_info = audit_rocm_hsaco_binary(
+            future_bin, expected_arch="gfx1151", invoke_tool=False
+        )
+        assert not any(f.severity == "error" for f in findings_info)
+        assert any(
+            f.severity == "info" and f.code == "VERIFIER_UNMAPPED_ROCM_ARCH"
+            for f in findings_info
+        )

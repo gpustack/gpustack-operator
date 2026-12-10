@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.abc
 import importlib.machinery
 import importlib.metadata
+import os
+import re
+import shutil
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 
@@ -29,37 +36,19 @@ _VLLM_API_SERVER_TARGETS: frozenset[str] = frozenset(
     }
 )
 
+# Strictly engine control-plane and worker-lifecycle entrypoints.
+# Operator- and layer-specific kernel dispatch hooks are installed by the
+# verified ForgeEnginePlugin/v1 bundle via kernel_loader.install_plugin_dispatch().
 _HOOK_TARGETS: frozenset[str] = _VLLM_API_SERVER_TARGETS | frozenset(
     {
         "vllm_omni.entrypoints.openai.api_server",
         "vllm.v1.engine.core",
-        "vllm.model_executor.custom_op",
-        "vllm.model_executor.layers.layernorm",
-        "vllm.model_executor.layers.rotary_embedding",
-        "vllm.model_executor.layers.rotary_embedding.base",
-        "vllm.model_executor.layers.activation",
-        "vllm.model_executor.layers.mamba.mamba_mixer2",
-        "vllm.model_executor.layers.mamba.gdn",
-        "vllm.model_executor.layers.linear_attention",
-        "vllm.model_executor.layers.fused_moe",
-        "vllm.model_executor.layers.fused_moe.fused_moe",
-        "vllm.model_executor.layers.fused_moe.layer",
         "vllm.v1.worker.gpu_model_runner",
+        "vllm.v1.worker.gpu.model_runner",
         "sglang.srt.managers.scheduler",
         "sglang.srt.managers.scheduler_components.internal_state",
         "sglang.srt.entrypoints.http_server",
         "sglang.srt.model_executor.model_runner",
-        "sglang.srt.layers.layernorm",
-        "sglang.srt.layers.rotary_embedding",
-        "sglang.srt.layers.rotary_embedding.base",
-        "sglang.srt.layers.activation",
-        "sglang.srt.layers.attention.mamba.mamba2",
-        "sglang.srt.layers.attention.fla.gated_delta_net",
-        "sglang.srt.layers.linear_attention",
-        "sglang.srt.layers.moe.fused_moe_triton",
-        "sglang.srt.layers.moe.fused_moe_triton.fused_moe",
-        "sglang.srt.layers.moe.ep_moe.layer",
-        "sglang.srt.layers.moe.fused_moe_native",
         "torch.cuda.graphs",
         "uvicorn.config",
     }
@@ -85,40 +74,10 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
             )
 
             attach_engine_core_utility(engine_core_cls)
-    elif fullname == "vllm.model_executor.custom_op":
-        from gpustack_engine_sentinel.kernel_loader import patch_vllm_custom_op_module
-
-        patch_vllm_custom_op_module(module)
-    elif fullname == "vllm.model_executor.layers.layernorm":
-        from gpustack_engine_sentinel.kernel_loader import patch_vllm_layernorm_module
-
-        patch_vllm_layernorm_module(module)
     elif fullname in (
-        "vllm.model_executor.layers.rotary_embedding",
-        "vllm.model_executor.layers.rotary_embedding.base",
+        "vllm.v1.worker.gpu_model_runner",
+        "vllm.v1.worker.gpu.model_runner",
     ):
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_vllm_rotary_embedding_module,
-        )
-
-        patch_vllm_rotary_embedding_module(module)
-    elif fullname == "vllm.model_executor.layers.activation":
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_vllm_activation_module,
-        )
-
-        patch_vllm_activation_module(module)
-    elif fullname in (
-        "vllm.model_executor.layers.mamba.mamba_mixer2",
-        "vllm.model_executor.layers.mamba.gdn",
-        "vllm.model_executor.layers.linear_attention",
-    ):
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_vllm_linear_attention_module,
-        )
-
-        patch_vllm_linear_attention_module(module, target_name=fullname)
-    elif fullname == "vllm.v1.worker.gpu_model_runner":
         from gpustack_engine_sentinel.kernel_loader import (
             patch_vllm_gpu_model_runner_module,
         )
@@ -148,49 +107,6 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
         )
 
         patch_sglang_model_runner_module(module)
-    elif fullname == "sglang.srt.layers.layernorm":
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_sglang_layernorm_module,
-        )
-
-        patch_sglang_layernorm_module(module)
-    elif fullname in (
-        "sglang.srt.layers.rotary_embedding",
-        "sglang.srt.layers.rotary_embedding.base",
-    ):
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_sglang_rotary_embedding_module,
-        )
-
-        patch_sglang_rotary_embedding_module(module)
-    elif fullname == "sglang.srt.layers.activation":
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_sglang_activation_module,
-        )
-
-        patch_sglang_activation_module(module)
-    elif fullname in (
-        "sglang.srt.layers.attention.mamba.mamba2",
-        "sglang.srt.layers.attention.fla.gated_delta_net",
-        "sglang.srt.layers.linear_attention",
-    ):
-        from gpustack_engine_sentinel.kernel_loader import (
-            patch_sglang_linear_attention_module,
-        )
-
-        patch_sglang_linear_attention_module(module, target_name=fullname)
-    elif fullname in (
-        "vllm.model_executor.layers.fused_moe",
-        "vllm.model_executor.layers.fused_moe.fused_moe",
-        "vllm.model_executor.layers.fused_moe.layer",
-        "sglang.srt.layers.moe.fused_moe_triton",
-        "sglang.srt.layers.moe.fused_moe_triton.fused_moe",
-        "sglang.srt.layers.moe.ep_moe.layer",
-        "sglang.srt.layers.moe.fused_moe_native",
-    ):
-        from gpustack_engine_sentinel.moe_dispatch import apply_moe_target_hook
-
-        apply_moe_target_hook(fullname, module)
     elif fullname == "torch.cuda.graphs":
         from gpustack_engine_sentinel.kernel_loader import patch_torch_cuda_graph
 
@@ -202,7 +118,7 @@ def _apply_target_hook(fullname: str, module: Any) -> None:
 
 
 class _SentinelPostImportFinder(importlib.abc.MetaPathFinder):
-    """Lazily patches vLLM and SGLang modules on first import without eager framework imports."""
+    """Lazily patches vLLM and SGLang lifecycle modules on first import without eager framework imports."""
 
     def __init__(self) -> None:
         self._active: set[str] = set()
@@ -218,15 +134,69 @@ class _SentinelPostImportFinder(importlib.abc.MetaPathFinder):
         finally:
             self._active.discard(fullname)
         if spec is None or spec.loader is None:
-            return None
-        orig_exec = spec.loader.exec_module
+            return spec
+        orig_exec = getattr(spec.loader, "exec_module", None)
+        if callable(orig_exec):
 
-        def _exec_module(module: Any) -> None:
-            orig_exec(module)
-            _apply_target_hook(fullname, module)
+            def _wrapped_exec(module: Any) -> None:
+                orig_exec(module)
+                _apply_target_hook(fullname, module)
 
-        spec.loader.exec_module = _exec_module  # type: ignore[method-assign]
+            spec.loader.exec_module = _wrapped_exec  # type: ignore[method-assign]
         return spec
+
+
+_FORGE_CACHE_TAG_RE = re.compile(r"^forge-[0-9a-f]{16}$")
+_STALE_FORGE_CACHE_GRACE_SECONDS = 600.0
+
+
+def _isolate_compile_cache_for_forged_kernels() -> None:
+    """Scope VLLM_CACHE_ROOT / TORCHINDUCTOR_CACHE_DIR per manifest+plugin digest.
+
+    Prevents vLLM's persistent ``torch_aot_compile`` disk cache from replaying a stale
+    pre-forge compiled graph when a promoted kernel manifest or engine plugin changes.
+    """
+    art_dir = os.environ.get("GPUSTACK_KERNEL_ARTIFACT_DIR", "").strip()
+    if not art_dir:
+        return
+    manifest_path = Path(art_dir) / "dispatch-manifest.json"
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+    except OSError:
+        return
+    hasher = hashlib.sha256(manifest_bytes)
+    plugin_dir = os.environ.get("GPUSTACK_FORGE_ENGINE_PLUGIN_DIR", "").strip()
+    if plugin_dir:
+        checksum_path = Path(plugin_dir) / "checksums.sha256"
+        with contextlib.suppress(OSError):
+            hasher.update(checksum_path.read_bytes())
+    tag = f"forge-{hasher.hexdigest()[:16]}"
+    now = time.time()
+    for env_key in ("VLLM_CACHE_ROOT", "TORCHINDUCTOR_CACHE_DIR"):
+        base = os.environ.get(env_key, "").strip()
+        if not base:
+            continue
+        if Path(base).name == tag:
+            continue
+        scoped = os.path.join(base, tag)
+        try:
+            os.makedirs(scoped, exist_ok=True)
+        except OSError:
+            continue
+        # Best-effort prune only stale sentinel-owned forge-<16hex> dirs older than the grace window
+        # so concurrently running sibling processes with different digests keep their live caches.
+        with contextlib.suppress(OSError):
+            for entry in os.scandir(base):
+                if (
+                    entry.name != tag
+                    and _FORGE_CACHE_TAG_RE.fullmatch(entry.name)
+                    and entry.is_dir(follow_symlinks=False)
+                ):
+                    with contextlib.suppress(OSError):
+                        mtime = entry.stat(follow_symlinks=False).st_mtime
+                        if (now - mtime) > _STALE_FORGE_CACHE_GRACE_SECONDS:
+                            shutil.rmtree(entry.path, ignore_errors=True)
+        os.environ[env_key] = scoped
 
 
 def bootstrap_process() -> None:
@@ -235,12 +205,19 @@ def bootstrap_process() -> None:
     if _BOOTSTRAP_INSTALLED:
         return
     _BOOTSTRAP_INSTALLED = True
-    sys.meta_path.insert(0, _SentinelPostImportFinder())
-    for target_name in _HOOK_TARGETS:
-        loaded = sys.modules.get(target_name)
-        if loaded is not None:
-            _apply_target_hook(target_name, loaded)
 
+    _isolate_compile_cache_for_forged_kernels()
+
+    if not any(isinstance(f, _SentinelPostImportFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _SentinelPostImportFinder())
+
+    for target in tuple(_HOOK_TARGETS):
+        loaded = sys.modules.get(target)
+        if loaded is not None:
+            _apply_target_hook(target, loaded)
+
+
+install_bootstrap = bootstrap_process
 
 __all__ = [
     "__version__",

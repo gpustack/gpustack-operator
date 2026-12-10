@@ -15,7 +15,7 @@ import stat
 import sys
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -36,10 +36,8 @@ from gpustack_engine_sentinel.plugin_host import (
     load_engine_plugin,
 )
 from gpustack_engine_sentinel.probe import (
-    ALLOWED_OP_FAMILIES,
     CAPTURE_UNIT_OP_FAMILIES,
     canonical_engine_name,
-    classify_op_family,
     is_excluded_operator,
     normalize_arch,
     normalize_engine_version,
@@ -58,12 +56,6 @@ from gpustack_engine_sentinel.protocol import (
     ENV_KERNEL_MAX_WORKSPACE_BYTES,
     EnginePluginLoadError,
 )
-from gpustack_engine_sentinel.verifier_families.moe_gemm import (
-    M2_OP_FAMILIES,
-    OP_FP8_BLOCK_SCALED_GEMM,
-    OP_MOE_GROUPED_GEMM,
-    supports_fp8_block_scaled_gemm,
-)
 
 LOGGER = logging.getLogger(__name__)
 UNSUPPORTED_KERNEL_ARTIFACT_ERROR = "unsupported_kernel_artifact"
@@ -71,23 +63,10 @@ UNSUPPORTED_KERNEL_ARTIFACT_ERROR = "unsupported_kernel_artifact"
 _NVIDIA_DOT_COMCAP_RE = re.compile(r"^(\d+)\.(\d+)([a-z]*)$")
 _NVIDIA_SM_OR_COMPUTE_RE = re.compile(r"^(?:sm|compute)_(\d+)([a-z]*)$")
 _DEF_NUMERIC_SUFFIX_RE = re.compile(r"_(\d{1,6})$")
-_CAMEL_TO_SNAKE_1 = re.compile(r"(.)([A-Z][a-z]+)")
-_CAMEL_TO_SNAKE_2 = re.compile(r"([a-z0-9])([A-Z])")
-_DISPATCH_METHOD_NAMES: tuple[str, ...] = (
-    "forward_cuda",
-    "forward_hip",
-    "forward_oot",
-    "forward_native",
-)
-_DISPATCH_GUARD = threading.local()
 _GRAPH_CAPTURE_TLS = threading.local()
-_REGISTERED_CUSTOM_OPS: dict[str, Any] = {}
-_CUSTOM_OP_LOCK = threading.Lock()
-_COMPILED_FALLBACK = object()
 _ELF_MAGIC = b"\x7fELF"
 _SHA256_RE = re.compile(r"^sha256:[a-f0-9]{64}$")
 _IR_HASH16_RE = re.compile(r"^[a-f0-9]{16}$")
-CUSTOM_OP_SUPPORTED_FAMILIES: frozenset[str] = ALLOWED_OP_FAMILIES | M2_OP_FAMILIES
 
 
 class _DeviceAotShapeMismatch(Exception):
@@ -171,6 +150,26 @@ def _dlpack_to_torch_dtype(torch_mod: Any, dlpack_dtype: str) -> Any:
     }
     attr = mapping.get(dlpack_dtype)
     return getattr(torch_mod, attr, None) if attr and torch_mod is not None else None
+
+
+def _tensor_shape_tuple(obj: Any) -> tuple[int, ...] | None:
+    shape = getattr(obj, "shape", None)
+    if shape is None:
+        return None
+    try:
+        return tuple(int(d) for d in shape)
+    except Exception:
+        return None
+
+
+def _is_torch_compiling() -> bool:
+    fn = _get_torch_is_dynamo_compiling()
+    if fn is None:
+        return False
+    try:
+        return bool(fn())
+    except Exception:
+        return False
 
 
 def _tensors_bitwise_equal(a: Any, b: Any, torch_mod: Any | None) -> bool:
@@ -292,6 +291,56 @@ def _can_alias_fused_add_residual(
     return True
 
 
+def _resolve_declarative_output_shape(
+    shape_spec: Sequence[int | str] | None,
+    primary_shape: tuple[int, ...],
+    const_axes: Mapping[str, int] | None,
+    scalars: Mapping[str, int | float],
+) -> tuple[int, ...] | None:
+    """Resolve declarative output shape dims from ``const_axes``, ``scalars``, or primary dim 0."""
+    if not shape_spec:
+        return None
+    resolved: list[int] = []
+    for idx, dim in enumerate(shape_spec):
+        if isinstance(dim, int) and not isinstance(dim, bool):
+            if dim < 0:
+                return None
+            resolved.append(dim)
+            continue
+        if not isinstance(dim, str):
+            return None
+        key = dim.strip()
+        if not key:
+            return None
+        if key.isdigit():
+            resolved.append(int(key))
+            continue
+        if const_axes and key in const_axes:
+            val = const_axes[key]
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                resolved.append(val)
+                continue
+        if key in scalars:
+            val = int(scalars[key])
+            if val >= 0:
+                resolved.append(val)
+                continue
+        key_l = key.lower()
+        if (
+            idx == 0
+            and key_l
+            in ("num_tokens", "tokens", "m", "t", "batch", "batch_size", "seq_len")
+            and primary_shape
+        ):
+            resolved.append(primary_shape[0])
+            continue
+        if idx < len(primary_shape) and key_l in ("hidden_size", "d", "k", "head_dim"):
+            resolved.append(primary_shape[idx])
+            continue
+        return None
+    return tuple(resolved)
+
+
 def _allocate_device_aot_output(
     op_family: str,
     primary_input: Any,
@@ -301,6 +350,8 @@ def _allocate_device_aot_output(
     torch_mod: Any | None,
     output_name: str = "",
     in_tensors: tuple[Any, ...] | list[Any] = (),
+    output_shape_spec: Sequence[int | str] | None = None,
+    const_axes: Mapping[str, int] | None = None,
 ) -> Any:
     shape = _tensor_shape_tuple(primary_input)
     if shape is None:
@@ -308,9 +359,34 @@ def _allocate_device_aot_output(
             "Missing primary input shape for output allocation"
         )
     out_name_l = output_name.strip().lower()
-    if op_family == "activation_quant" and shape:
+    decl_shape = _resolve_declarative_output_shape(
+        output_shape_spec, shape, const_axes, scalars
+    )
+    if decl_shape is not None:
+        out_shape: tuple[int, ...] = decl_shape
+    elif (
+        "gemm" in op_family.lower()
+        and len(shape) == 2
+        and len(in_tensors) >= 2
+        and (w_shape := _tensor_shape_tuple(in_tensors[1])) is not None
+        and len(w_shape) == 3
+        and w_shape[2] == shape[1]
+    ):
+        # Fallback 2D activation [M, K] x 3D grouped weight [E, N, K] -> [M, N] when spec absent.
+        out_shape = (shape[0], w_shape[1])
+    elif (
+        "gemm" in op_family.lower()
+        and len(shape) == 2
+        and len(in_tensors) >= 4
+        and (w_shape := _tensor_shape_tuple(in_tensors[1])) is not None
+        and len(w_shape) == 2
+        and w_shape[1] == shape[1]
+    ):
+        # Fallback 2D scaled GEMM [M, K] x [N, K] with scale tensors -> [M, N] when spec absent.
+        out_shape = (shape[0], w_shape[0])
+    elif op_family == "activation_quant" and shape:
         half = shape[-1] // 2
-        out_shape: tuple[int, ...] = (*shape[:-1], half if half > 0 else shape[-1])
+        out_shape = (*shape[:-1], half if half > 0 else shape[-1])
     elif op_family == "rope_kv_append" and (
         out_name_l in ("k", "k_out", "key", "key_out") or out_name_l.startswith("k_")
     ):
@@ -614,6 +690,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
     min_driver_version: str = ""
     toolkit_version: str = ""
     max_workspace_cap: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES
+    output_shape_specs: tuple[tuple[int | str, ...], ...] = ()
 
     def create_launcher(
         self,
@@ -709,6 +786,8 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         alias_residual_state: dict[tuple[int, int], bool] = {}
         launch_table = self.launch_table
         bucket_axis_name = launch_table.buckets[0].axis
+        out_shape_specs = self.output_shape_specs
+        const_axes_map = self.const_axes
 
         def _resolve_alias_bucket_index(
             in_tensors: list[Any],
@@ -804,7 +883,14 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             capturing, _ = _is_stream_capturing(torch_module)
             if (
                 not kwargs
-                and n_inputs <= len(args) <= n_inputs + n_scalars
+                and (
+                    n_inputs <= len(args) <= n_inputs + n_scalars
+                    or (
+                        n_scalars == 0
+                        and len(args) == n_inputs + 1
+                        and isinstance(args[-1], (int, float))
+                    )
+                )
                 and has_simple_outputs
             ):
                 in_tensors = list(args[:n_inputs])
@@ -866,8 +952,14 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                             torch_mod=torch_module,
                             output_name=ob.name,
                             in_tensors=in_tensors,
+                            output_shape_spec=(
+                                out_shape_specs[out_idx]
+                                if out_idx < len(out_shape_specs)
+                                else None
+                            ),
+                            const_axes=const_axes_map,
                         )
-                        for ob in abi.outputs
+                        for out_idx, ob in enumerate(abi.outputs)
                     ]
                     fresh_outs = True
             else:
@@ -887,7 +979,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     if isinstance(dev_idx, int) and dev_idx >= 0:
                         dev_id = dev_idx
                 out_tensors = []
-                for ob in abi.outputs:
+                for out_idx, ob in enumerate(abi.outputs):
                     if ob.alias_of is not None:
                         out_tensors.append(in_tensors[ob.alias_of])
                     elif (
@@ -907,6 +999,12 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                                 torch_mod=torch_module,
                                 output_name=ob.name,
                                 in_tensors=in_tensors,
+                                output_shape_spec=(
+                                    out_shape_specs[out_idx]
+                                    if out_idx < len(out_shape_specs)
+                                    else None
+                                ),
+                                const_axes=const_axes_map,
                             )
                         )
 
@@ -1296,34 +1394,6 @@ def _extract_const_axes_for_entry(
                 parsed = _parse_const_axes_mapping(spec_obj.get(key))
                 if parsed:
                     return parsed
-
-    m = _DEF_NUMERIC_SUFFIX_RE.search(definition)
-    if m is not None:
-        dim_val = int(m.group(1))
-        if 0 < dim_val < 1_000_000:
-            if op_family in (
-                "rmsnorm",
-                "fused_add_rmsnorm",
-                "layernorm",
-                "activation_quant",
-                "moe_permute_unpermute",
-                "custom_elementwise_fusion",
-                OP_MOE_GROUPED_GEMM,
-                OP_FP8_BLOCK_SCALED_GEMM,
-            ):
-                return {"hidden_size": dim_val}
-            if op_family in (
-                "rope_kv_append",
-                "paged_attention",
-                "ragged_prefill_attention",
-                "mla_local",
-                "linear_attention_recurrent",
-            ):
-                return {"head_dim": dim_val}
-            if op_family == "moe_router_topk":
-                return {"num_experts_local": dim_val}
-            if op_family in ("sampling_logits", "speculative_verify"):
-                return {"vocab_size_local": dim_val}
     return {}
 
 
@@ -1499,7 +1569,6 @@ def load_kernel_dispatch_manifest(
         str(manufacturer or compat.get("manufacturer") or "").strip().lower() or None
     )
     eff_arch = str(architecture or compat.get("architecture") or "").strip() or None
-    fp8_arch_supported = supports_fp8_block_scaled_gemm(eff_arch, manufacturer=eff_mfr)
 
     for entry in entries:
         if not isinstance(entry, dict):
@@ -1536,7 +1605,6 @@ def load_kernel_dispatch_manifest(
         try:
             parsed = parse_local_kernel_key(
                 raw_key,
-                allow_fp8_block_scaled=fp8_arch_supported,
                 allow_capture_units=capture_units_allowed,
             )
         except ValueError:
@@ -1555,24 +1623,9 @@ def load_kernel_dispatch_manifest(
             ir_hash16 = raw_ir_hash.strip()
 
         op_fam = parsed["op_family"]
-        is_valid_capture = capture_units_allowed and op_fam in CAPTURE_UNIT_OP_FAMILIES
-        is_valid_m2 = op_fam == OP_MOE_GROUPED_GEMM or (
-            op_fam == OP_FP8_BLOCK_SCALED_GEMM
-            and fp8_arch_supported
-            and supports_fp8_block_scaled_gemm(
-                parsed["architecture"], manufacturer=parsed["manufacturer"]
-            )
-        )
         if (
-            op_fam not in ALLOWED_OP_FAMILIES
-            and not is_valid_m2
-            and not is_valid_capture
-        ) or is_excluded_operator(
-            op_fam,
-            arch=parsed["architecture"],
-            manufacturer=parsed["manufacturer"],
-            allow_fp8_block_scaled=fp8_arch_supported,
-        ):
+            op_fam in CAPTURE_UNIT_OP_FAMILIES and not capture_units_allowed
+        ) or is_excluded_operator(op_fam):
             status.skipped_kernel_keys.append(raw_key)
             continue
 
@@ -1646,10 +1699,6 @@ def load_kernel_dispatch_manifest(
             or (sol_obj or {}).get("destination_passing_style")
             or ((sol_obj or {}).get("spec") or {}).get("destination_passing_style")
         )
-        if dps and parsed["op_family"] not in M2_OP_FAMILIES:
-            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
-            status.skipped_kernel_keys.append(raw_key)
-            continue
         const_axes = _extract_const_axes_for_entry(
             entry, sol_obj, parsed["op_family"], definition_name
         )
@@ -2217,6 +2266,15 @@ class KernelDispatchRegistry:
             if not status.loaded_kernel_keys:
                 return None
             manifest_copy = copy.deepcopy(manifest)
+            entries = manifest_copy.get("entries")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    ekey = str(entry.get("localKernelKey") or "").strip()
+                    ov = status.overrides.get(ekey)
+                    if ov is not None and ov.const_axes and not entry.get("constAxes"):
+                        entry["constAxes"] = dict(ov.const_axes)
 
         adapter = (
             device_launcher_adapter
@@ -2252,8 +2310,6 @@ def get_process_kernel_registry() -> KernelDispatchRegistry:
 
 def reset_process_kernel_registry() -> None:
     _PROCESS_REGISTRY.reset()
-    with _CUSTOM_OP_LOCK:
-        _REGISTERED_CUSTOM_OPS.clear()
 
 
 def ensure_process_kernels_loaded(
@@ -2500,2188 +2556,142 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _safe_register_override(
-    register_fn: Callable[[str, LoadedKernelOverride], Any],
-    family: str,
-    override: LoadedKernelOverride,
-    target_name: str,
-) -> None:
-    try:
-        register_fn(family, override)
-    except Exception:
-        LOGGER.warning(
-            "Failed registering forged override %s on %s",
-            override.local_kernel_key,
-            target_name,
-            exc_info=True,
-        )
-
-
-def _tensor_shape_tuple(obj: Any) -> tuple[int, ...] | None:
-    shape = getattr(obj, "shape", None)
-    if shape is None:
-        return None
-    try:
-        dims = tuple(int(d) for d in shape)
-    except (TypeError, ValueError):
-        return None
-    return dims
-
-
-def _find_primary_tensor(
-    op_family: str, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> Any:
-    if op_family == "rope_kv_append":
-        if len(args) >= 2:
-            s0 = _tensor_shape_tuple(args[0])
-            s1 = _tensor_shape_tuple(args[1])
-            if s1 is not None and (s0 is None or len(s0) <= 1):
-                return args[1]
-        if "query" in kwargs and _tensor_shape_tuple(kwargs["query"]) is not None:
-            return kwargs["query"]
-        if "q" in kwargs and _tensor_shape_tuple(kwargs["q"]) is not None:
-            return kwargs["q"]
-    for item in args:
-        if _tensor_shape_tuple(item) is not None:
-            return item
-    for item in kwargs.values():
-        if _tensor_shape_tuple(item) is not None:
-            return item
+def discover_runtime_hookable_op_families(
+    engine: str | None,
+) -> frozenset[str] | None:
+    """Op-agnostic sentinel delegates hook discovery to the staged ForgeEnginePlugin/v1."""
+    del engine
     return None
 
 
-def _find_rope_key_tensor(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-    if len(args) >= 3:
-        s0 = _tensor_shape_tuple(args[0])
-        s2 = _tensor_shape_tuple(args[2])
-        if s2 is not None and (s0 is None or len(s0) <= 1):
-            return args[2]
-    if len(args) >= 2:
-        s0 = _tensor_shape_tuple(args[0])
-        s1 = _tensor_shape_tuple(args[1])
-        if s0 is not None and len(s0) >= 2 and s1 is not None:
-            return args[1]
-    if "key" in kwargs and _tensor_shape_tuple(kwargs["key"]) is not None:
-        return kwargs["key"]
-    if "k" in kwargs and _tensor_shape_tuple(kwargs["k"]) is not None:
-        return kwargs["k"]
-    return None
-
-
-def _tensor_matches_head_count(
-    t_shape: tuple[int, ...] | None, expected: int, hd: Any
-) -> bool:
-    if not t_shape:
-        return False
-    if len(t_shape) >= 3:
-        return t_shape[-2] == expected
-    return isinstance(hd, int) and hd > 0 and t_shape[-1] == expected * hd
-
-
-def _matches_const_axes(
-    override: LoadedKernelOverride,
-    op_family: str,
-    instance: Any,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> bool:
-    if not override.const_axes:
-        return True
-    primary = _find_primary_tensor(op_family, args, kwargs)
-    shape = _tensor_shape_tuple(primary)
-
-    for axis_name, expected in override.const_axes.items():
-        ax = axis_name.lower()
-        if ax in ("hidden_size", "num_experts_local", "vocab_size_local"):
-            if shape:
-                if shape[-1] != expected:
-                    return False
-            elif instance is not None:
-                attr_val = getattr(instance, ax, None)
-                if attr_val != expected:
-                    return False
-            else:
-                return False
-        elif ax == "head_dim":
-            if shape and len(shape) >= 3:
-                if shape[-1] != expected:
-                    return False
-            elif shape and len(shape) >= 1:
-                inst_hd = (
-                    getattr(
-                        instance,
-                        "head_size",
-                        getattr(instance, "head_dim", None),
-                    )
-                    if instance is not None
-                    else None
-                )
-                if shape[-1] == expected:
-                    continue
-                if inst_hd == expected and shape[-1] % expected == 0:
-                    continue
-                return False
-            elif instance is not None:
-                inst_hd = getattr(
-                    instance, "head_size", getattr(instance, "head_dim", None)
-                )
-                if inst_hd != expected:
-                    return False
-            else:
-                return False
-        elif ax == "num_heads_local":
-            hd = override.const_axes.get("head_dim")
-            if hd is None and instance is not None:
-                hd = getattr(instance, "head_size", getattr(instance, "head_dim", None))
-            if not _tensor_matches_head_count(shape, expected, hd):
-                return False
-            if op_family == "rope_kv_append" and not any(
-                k.lower() in ("num_kv_heads_local", "num_kv_heads")
-                for k in override.const_axes
-            ):
-                k_shape = _tensor_shape_tuple(_find_rope_key_tensor(args, kwargs))
-                if k_shape and not _tensor_matches_head_count(k_shape, expected, hd):
-                    return False
-        elif ax in ("num_kv_heads_local", "num_kv_heads"):
-            k_shape = _tensor_shape_tuple(_find_rope_key_tensor(args, kwargs))
-            hd = override.const_axes.get("head_dim")
-            if hd is None and instance is not None:
-                hd = getattr(instance, "head_size", getattr(instance, "head_dim", None))
-            if k_shape:
-                if not _tensor_matches_head_count(k_shape, expected, hd):
-                    return False
-            elif instance is None or getattr(instance, axis_name, None) != expected:
-                return False
-        elif ax == "half_hidden_size":
-            if shape and len(shape) >= 1:
-                if max(1, shape[-1] // 2) != expected:
-                    return False
-            elif instance is not None and hasattr(instance, "hidden_size"):
-                if max(1, int(instance.hidden_size) // 2) != expected:
-                    return False
-            else:
-                return False
-        elif ax == "top_k":
-            if instance is not None and hasattr(instance, "top_k"):
-                if getattr(instance, "top_k", None) != expected:
-                    return False
-            elif shape and len(shape) >= 1:
-                if expected > shape[-1]:
-                    return False
-            else:
-                return False
-        elif ax == "state_dim":
-            state_arg = args[3] if len(args) >= 4 else kwargs.get("state")
-            state_shp = _tensor_shape_tuple(state_arg)
-            if state_shp and len(state_shp) >= 4:
-                if state_shp[-1] != expected:
-                    return False
-            elif instance is not None:
-                inst_sd = getattr(
-                    instance,
-                    "state_dim",
-                    getattr(
-                        instance,
-                        "ssm_state_size",
-                        getattr(instance, "head_v_dim", None),
-                    ),
-                )
-                if inst_sd != expected:
-                    return False
-            else:
-                return False
-        else:
-            if instance is None or getattr(instance, axis_name, None) != expected:
-                return False
-    return True
-
-
-def _is_gemma_rmsnorm(instance: Any) -> bool:
-    """Return True for zero-centered GemmaRMSNorm / Qwen3.5RMSNorm layers (y = rms_norm(x) * (1 + w))."""
-    if instance is None:
-        return False
-    cls = type(instance)
-    cls_name = str(getattr(cls, "__name__", "") or "").lower()
-    op_name = str(getattr(cls, "name", "") or "").lower()
-    combined = f"{cls_name} {op_name}"
-    return "gemma" in combined or "qwen3_5" in combined or "qwen3next" in combined
-
-
-def _is_torch_compiling() -> bool:
-    is_compiling = _get_torch_is_compiling()
-    if is_compiling is None:
-        return False
-    try:
-        return bool(is_compiling())
-    except Exception:
-        return False
-
-
-def _effective_rmsnorm_weight(instance: Any, weight: Any) -> Any:
-    if weight is None or not _is_gemma_rmsnorm(instance):
-        return weight
-    cache_key = (
-        id(weight),
-        getattr(weight, "_version", None),
-        getattr(weight, "dtype", None),
-        getattr(weight, "device", None),
-    )
-    cached = getattr(instance, "_gpustack_rmsnorm_shifted_weight_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
-        return cached[1]
-    shifted = (weight.float() if hasattr(weight, "float") else weight) + 1.0
-    if not _is_torch_compiling():
-        with contextlib.suppress(Exception):
-            instance._gpustack_rmsnorm_shifted_weight_cache = (cache_key, shifted)
-    return shifted
-
-
-def _get_rope_cos_sin_full_tables(
-    instance: Any,
-    cos_sin_cache: Any,
-    head_size: int,
-    target_dtype: Any,
-) -> tuple[Any, Any] | None:
-    """Return cached (cos_full, sin_full) lookup tables for a 2D NeoX cos_sin_cache."""
-    half = head_size // 2
-    if (
-        half <= 0
-        or getattr(cos_sin_cache, "ndim", 0) != 2
-        or cos_sin_cache.shape[-1] != head_size
-    ):
-        return None
-    cache_key = (
-        id(cos_sin_cache),
-        getattr(cos_sin_cache, "_version", None),
-        target_dtype,
-        getattr(cos_sin_cache, "device", None),
-        head_size,
-    )
-    cached = getattr(instance, "_gpustack_rope_cos_sin_full_cache", None)
-    if isinstance(cached, tuple) and len(cached) == 3 and cached[0] == cache_key:
-        return cached[1], cached[2]
-    try:
-        c_half = cos_sin_cache[:, :half].to(target_dtype)
-        s_half = cos_sin_cache[:, half:].to(target_dtype)
-        cos_full_table = c_half.repeat(1, 2)
-        sin_full_table = s_half.repeat(1, 2)
-    except Exception:
-        return None
-    if not _is_torch_compiling():
-        with contextlib.suppress(Exception):
-            instance._gpustack_rope_cos_sin_full_cache = (
-                cache_key,
-                cos_full_table,
-                sin_full_table,
-            )
-    return cos_full_table, sin_full_table
-
-
-def _to_rope_3d_view(tensor: Any, head_size: int) -> tuple[Any, bool] | None:
-    """Return a zero-copy 3D ``(num_tokens, num_heads, head_size)`` view and ``was_2d`` flag."""
-    ndim = getattr(tensor, "ndim", 0)
-    if ndim == 3:
-        if tensor.shape[-1] != head_size:
-            return None
-        return tensor, False
-    if ndim == 2:
-        last_dim = tensor.shape[-1]
-        if last_dim < head_size or last_dim % head_size != 0:
-            return None
-        if hasattr(type(tensor), "unflatten"):
-            return tensor.unflatten(-1, (-1, head_size)), True
-        return tensor.view(tensor.shape[0], last_dim // head_size, head_size), True
-    return None
-
-
-def _prepare_rope_3d_views(
-    positions: Any,
-    query: Any,
-    key: Any,
-    head_size: int,
-) -> tuple[Any, Any, bool, bool] | None:
-    """Normalize 2D or 3D RoPE query/key tensors into zero-copy 3D views ``(T, H, D)``."""
-    if getattr(positions, "ndim", 0) != 1:
-        return None
-    q_res = _to_rope_3d_view(query, head_size)
-    if q_res is None:
-        return None
-    k_res = _to_rope_3d_view(key, head_size)
-    if k_res is None:
-        return None
-    q_3d, q_was_2d = q_res
-    k_3d, k_was_2d = k_res
-    if q_3d.shape[0] != k_3d.shape[0] or q_3d.shape[0] != positions.shape[0]:
-        return None
-    return q_3d, k_3d, q_was_2d, k_was_2d
-
-
-def _adapt_and_call_override(
-    fn: Callable[..., Any],
-    sig: inspect.Signature,
-    op_family: str,
-    instance: Any,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> tuple[bool, Any]:
-    pos_params = [
-        p
-        for p in sig.parameters.values()
-        if p.kind
-        in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
-    ]
-
-    if op_family == "fused_add_rmsnorm":
-        x = args[0] if args else kwargs.get("x")
-        residual = args[1] if len(args) > 1 else kwargs.get("residual")
-        if x is None or residual is None:
-            return False, None
-        if _is_gemma_rmsnorm(instance):
-            return False, None
-        weight = getattr(instance, "weight", None) if instance is not None else None
-        if weight is None:
-            return False, None
-        eps = (
-            getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
-            if instance is not None
-            else 1e-6
-        )
-        if len(pos_params) >= 4:
-            res = fn(x, residual, weight, eps)
-        elif len(pos_params) == 3:
-            res = fn(x, residual, weight)
-        else:
-            return False, None
-        if isinstance(res, tuple) and len(res) == 2:
-            out, residual_out = res
-            if residual_out is not residual and callable(
-                getattr(residual, "copy_", None)
-            ):
-                residual.copy_(residual_out)
-            return True, (out, residual)
-        return True, res
-
-    if op_family == "rmsnorm":
-        x = args[0] if args else kwargs.get("x")
-        residual = args[1] if len(args) > 1 else kwargs.get("residual")
-        if x is None:
-            return False, None
-        if residual is not None:
-            if _is_gemma_rmsnorm(instance):
-                return False, None
-            if "residual" in sig.parameters:
-                return True, fn(*args, **kwargs)
-            return False, None
-        weight = getattr(instance, "weight", None) if instance is not None else None
-        weight = _effective_rmsnorm_weight(instance, weight)
-        eps = (
-            getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
-            if instance is not None
-            else 1e-6
-        )
-        if len(pos_params) == 1:
-            if _is_gemma_rmsnorm(instance):
-                return False, None
-            return True, fn(x)
-        if len(pos_params) == 2:
-            if weight is None:
-                return False, None
-            return True, fn(x, weight)
-        if len(pos_params) >= 3:
-            if weight is None:
-                return False, None
-            return True, fn(x, weight, eps)
-
-    if op_family == "layernorm":
-        x = args[0] if args else kwargs.get("x")
-        if x is None:
-            return False, None
-        weight = getattr(instance, "weight", None) if instance is not None else None
-        bias = getattr(instance, "bias", None) if instance is not None else None
-        eps = (
-            getattr(instance, "eps", getattr(instance, "variance_epsilon", 1e-5))
-            if instance is not None
-            else 1e-5
-        )
-        if len(pos_params) == 1:
-            return True, fn(x)
-        if len(pos_params) == 2:
-            if weight is None:
-                return False, None
-            return True, fn(x, weight)
-        if len(pos_params) == 3:
-            if weight is None:
-                return False, None
-            return True, fn(x, weight, bias)
-        if len(pos_params) >= 4:
-            if weight is None:
-                return False, None
-            return True, fn(x, weight, bias, eps)
-
-    if op_family == "rope_kv_append":
-        param_names = set(sig.parameters.keys())
-        is_device_aot_rope = (
-            getattr(fn, "_gpustack_device_aot_op_family", None) == "rope_kv_append"
-            or bool(getattr(fn, "__forgevo_is_device_aot__", False))
-            or hasattr(fn, "_gpustack_device_launcher")
-        )
-        should_adapt_engine_rope = (
-            "cos" in param_names
-            and "sin" in param_names
-            and "positions" not in param_names
-        ) or (
-            is_device_aot_rope
-            and instance is not None
-            and len(args) >= 3
-            and getattr(args[0], "ndim", 0) == 1
-        )
-        if should_adapt_engine_rope:
-            # vLLM/SGLang RotaryEmbedding passes (positions, query, key[, offsets]).
-            # Accept both 3D (num_tokens, num_heads, head_dim) and 2D (num_tokens, num_heads * head_dim)
-            # tensors (including non-contiguous qkv.split views) when instance exposes a matching
-            # full-dim NeoX cos_sin_cache; otherwise fall back cleanly to stock RoPE.
-            if instance is None or len(args) < 3:
-                return False, None
-            positions, query, key = args[0], args[1], args[2]
-            cos_sin_cache = getattr(instance, "cos_sin_cache", None)
-            head_size = getattr(
-                instance, "head_size", getattr(instance, "head_dim", None)
-            )
-            rotary_dim = getattr(instance, "rotary_dim", head_size)
-            is_neox = getattr(instance, "is_neox_style", True)
-            if (
-                cos_sin_cache is None
-                or not is_neox
-                or not isinstance(head_size, int)
-                or head_size <= 0
-                or rotary_dim != head_size
-            ):
-                return False, None
-            views = _prepare_rope_3d_views(positions, query, key, head_size)
-            if views is None:
-                return False, None
-            q_3d, k_3d, q_was_2d, k_was_2d = views
-            try:
-                tables = _get_rope_cos_sin_full_tables(
-                    instance, cos_sin_cache, head_size, query.dtype
-                )
-                if tables is not None:
-                    cos_full = tables[0][positions]
-                    sin_full = tables[1][positions]
-                else:
-                    cs = cos_sin_cache[positions]
-                    half = head_size // 2
-                    if (
-                        getattr(cs, "ndim", 0) != 2
-                        or cs.shape[-1] != head_size
-                        or half <= 0
-                    ):
-                        return False, None
-                    c_half = cs[..., :half].to(query.dtype)
-                    s_half = cs[..., half:].to(query.dtype)
-                    cos_full = c_half.repeat(1, 2)
-                    sin_full = s_half.repeat(1, 2)
-            except Exception:
-                return False, None
-            res = fn(q_3d, k_3d, cos_full, sin_full)
-            if (q_was_2d or k_was_2d) and isinstance(res, tuple) and len(res) >= 2:
-                q_out, k_out = res[0], res[1]
-                if q_was_2d:
-                    if q_out is q_3d:
-                        q_out = query
-                    else:
-                        reshape_q = getattr(q_out, "reshape", None)
-                        q_out = (
-                            reshape_q(query.shape)
-                            if callable(reshape_q)
-                            else q_out.view(query.shape)
-                        )
-                if k_was_2d:
-                    if k_out is k_3d:
-                        k_out = key
-                    else:
-                        reshape_k = getattr(k_out, "reshape", None)
-                        k_out = (
-                            reshape_k(key.shape)
-                            if callable(reshape_k)
-                            else k_out.view(key.shape)
-                        )
-                return True, (q_out, k_out, *res[2:])
-            return True, res
-
-    try:
-        sig.bind(*args, **kwargs)
-    except TypeError:
-        return False, None
-    return True, fn(*args, **kwargs)
-
-
-def _get_torch_is_compiling() -> Callable[[], bool] | None:
-    """Return torch.compiler.is_compiling if torch is already imported, without importing torch."""
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is None:
-        return None
-    compiler_mod = getattr(torch_mod, "compiler", None)
-    fn = getattr(compiler_mod, "is_compiling", None)
-    if callable(fn):
-        return fn
-    dynamo_mod = getattr(torch_mod, "_dynamo", None)
-    fn = getattr(dynamo_mod, "is_compiling", None)
-    return fn if callable(fn) else None
-
-
-def _register_core_family_custom_op(
-    op_family: str,
-    qualname: str,
-    custom_op_fn: Callable[..., Any],
-    invoke_forged: Callable[[tuple[Any, ...]], tuple[bool, Any]],
-    torch_mod: Any,
-) -> Any | None:
-    if op_family == "fused_add_rmsnorm":
-
-        def _impl_fused_add_rms(x: Any, residual: Any, weight: Any, eps: float) -> Any:
-            ok, res = invoke_forged((x, residual, weight, eps))
-            if ok:
-                if isinstance(res, tuple) and len(res) == 2:
-                    out, residual_out = res
-                    if residual_out is not residual and callable(
-                        getattr(residual, "copy_", None)
-                    ):
-                        residual.copy_(residual_out)
-                    return out
-                return res
-            res_f = x.float() + residual.float()
-            out_f = (
-                res_f
-                * torch_mod.rsqrt(res_f.pow(2).mean(-1, keepdim=True) + float(eps))
-                * weight.float()
-            )
-            if callable(getattr(residual, "copy_", None)):
-                residual.copy_(res_f.to(residual.dtype))
-            return out_f.to(x.dtype)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_fused_add_rms,
-            mutates_args=("residual",),
-            schema="(Tensor x, Tensor(a!) residual, Tensor weight, float eps) -> Tensor",
-        )
-        op.register_fake(lambda x, residual, weight, eps: torch_mod.empty_like(x))
-        return op
-
-    if op_family == "rmsnorm":
-
-        def _impl_rms(x: Any, weight: Any, eps: float) -> Any:
-            ok, out = invoke_forged((x, weight, eps))
-            if ok:
-                return out
-            xf = x.float()
-            return (
-                xf
-                * torch_mod.rsqrt(xf.pow(2).mean(-1, keepdim=True) + float(eps))
-                * weight.float()
-            ).to(x.dtype)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_rms,
-            mutates_args=(),
-            schema="(Tensor x, Tensor weight, float eps) -> Tensor",
-        )
-        op.register_fake(lambda x, weight, eps: torch_mod.empty_like(x))
-        return op
-
-    if op_family == "layernorm":
-
-        def _impl_ln(x: Any, weight: Any, bias: Any, eps: float) -> Any:
-            ok, out = invoke_forged((x, weight, bias, eps))
-            if ok:
-                return out
-            return torch_mod.nn.functional.layer_norm(
-                x, (x.shape[-1],), weight, bias, float(eps)
-            )
-
-        op = custom_op_fn(
-            qualname,
-            _impl_ln,
-            mutates_args=(),
-            schema="(Tensor x, Tensor weight, Tensor? bias, float eps) -> Tensor",
-        )
-        op.register_fake(lambda x, weight, bias, eps: torch_mod.empty_like(x))
-        return op
-
-    if op_family == "activation_quant":
-
-        def _impl_act(x: Any) -> Any:
-            ok, out = invoke_forged((x,))
-            if ok:
-                return out
-            half = x.shape[-1] // 2
-            if half == 0:
-                return torch_mod.nn.functional.silu(x)
-            return torch_mod.nn.functional.silu(x[..., :half]) * x[..., half : 2 * half]
-
-        op = custom_op_fn(
-            qualname,
-            _impl_act,
-            mutates_args=(),
-            schema="(Tensor x) -> Tensor",
-        )
-
-        def _fake_act(x: Any) -> Any:
-            half = x.shape[-1] // 2
-            out_shape = (*x.shape[:-1], half if half > 0 else x.shape[-1])
-            return torch_mod.empty(out_shape, device=x.device, dtype=x.dtype)
-
-        op.register_fake(_fake_act)
-        return op
-
-    if op_family == "rope_kv_append":
-
-        def _impl_rope(q: Any, k: Any, cos: Any, sin: Any) -> None:
-            ok, out = invoke_forged((q, k, cos, sin))
-            if ok:
-                if isinstance(out, tuple) and len(out) >= 2:
-                    if out[0] is not q and callable(getattr(q, "copy_", None)):
-                        q.copy_(out[0])
-                    if out[1] is not k and callable(getattr(k, "copy_", None)):
-                        k.copy_(out[1])
-                return
-            c = (
-                cos.unsqueeze(-2)
-                if getattr(cos, "ndim", 0) < getattr(q, "ndim", 0)
-                else cos
-            )
-            s = (
-                sin.unsqueeze(-2)
-                if getattr(sin, "ndim", 0) < getattr(q, "ndim", 0)
-                else sin
-            )
-            half = q.shape[-1] // 2
-            if half > 0 and callable(getattr(torch_mod, "cat", None)):
-                q_rot = torch_mod.cat((-q[..., half : 2 * half], q[..., :half]), dim=-1)
-                k_rot = torch_mod.cat((-k[..., half : 2 * half], k[..., :half]), dim=-1)
-                q_new = (
-                    q[..., : 2 * half] * c[..., : 2 * half] + q_rot * s[..., : 2 * half]
-                )
-                k_new = (
-                    k[..., : 2 * half] * c[..., : 2 * half] + k_rot * s[..., : 2 * half]
-                )
-                if callable(getattr(q, "copy_", None)):
-                    q.copy_(q_new)
-                if callable(getattr(k, "copy_", None)):
-                    k.copy_(k_new)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_rope,
-            mutates_args=("q", "k"),
-            schema="(Tensor(a!) q, Tensor(b!) k, Tensor cos, Tensor sin) -> ()",
-        )
-        op.register_fake(lambda q, k, cos, sin: None)
-        return op
-
-    return None
-
-
-def _register_extended_family_custom_op(
-    op_family: str,
-    qualname: str,
-    custom_op_fn: Callable[..., Any],
-    invoke_forged: Callable[[tuple[Any, ...]], tuple[bool, Any]],
-    torch_mod: Any,
-) -> Any | None:
-    if op_family == "moe_router_topk":
-
-        def _impl_router(logits: Any, top_k: int) -> tuple[Any, Any]:
-            ok, out = invoke_forged((logits, int(top_k)))
-            if ok:
-                return out
-            k = max(1, min(int(top_k), logits.shape[-1]))
-            probs = torch_mod.softmax(logits, dim=-1)
-            vals, idx = torch_mod.topk(probs, k=k, dim=-1)
-            return vals, idx
-
-        op = custom_op_fn(
-            qualname,
-            _impl_router,
-            mutates_args=(),
-            schema="(Tensor logits, int top_k) -> (Tensor, Tensor)",
-        )
-
-        def _fake_router(logits: Any, top_k: int) -> tuple[Any, Any]:
-            k = max(1, min(int(top_k), logits.shape[-1]))
-            out_shape = (*logits.shape[:-1], k)
-            return (
-                torch_mod.empty(out_shape, device=logits.device, dtype=logits.dtype),
-                torch_mod.empty(out_shape, device=logits.device, dtype=torch_mod.int64),
-            )
-
-        op.register_fake(_fake_router)
-        return op
-
-    if op_family == "moe_permute_unpermute":
-
-        def _impl_perm(x: Any, indices: Any) -> Any:
-            ok, out = invoke_forged((x, indices))
-            if ok:
-                return out
-            if indices is None:
-                return x.clone() if callable(getattr(x, "clone", None)) else x
-            return x.index_select(0, indices)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_perm,
-            mutates_args=(),
-            schema="(Tensor x, Tensor? indices) -> Tensor",
-        )
-
-        def _fake_perm(x: Any, indices: Any) -> Any:
-            if indices is None:
-                return torch_mod.empty_like(x)
-            return torch_mod.empty(
-                (indices.shape[0], *x.shape[1:]), device=x.device, dtype=x.dtype
-            )
-
-        op.register_fake(_fake_perm)
-        return op
-
-    if op_family in ("paged_attention", "ragged_prefill_attention"):
-        schema_str = (
-            "(Tensor q, Tensor k_cache, Tensor v_cache) -> Tensor"
-            if op_family == "paged_attention"
-            else "(Tensor q, Tensor k, Tensor v) -> Tensor"
-        )
-
-        def _impl_attn(q: Any, k: Any, v: Any) -> Any:
-            ok, out = invoke_forged((q, k, v))
-            if ok:
-                return out
-            scale = q.shape[-1] ** -0.5
-            scores = torch_mod.matmul(q, k.transpose(-2, -1)) * scale
-            probs = torch_mod.softmax(scores, dim=-1)
-            return torch_mod.matmul(probs, v)
-
-        op = custom_op_fn(qualname, _impl_attn, mutates_args=(), schema=schema_str)
-        op.register_fake(lambda q, k, v: torch_mod.empty_like(q))
-        return op
-
-    if op_family == "mla_local":
-
-        def _impl_mla(q_nope: Any, q_pe: Any, kv_c: Any, k_pe: Any) -> Any:
-            ok, out = invoke_forged((q_nope, q_pe, kv_c, k_pe))
-            if ok:
-                return out
-            q_all = torch_mod.cat((q_nope, q_pe), dim=-1)
-            k_all = torch_mod.cat((kv_c, k_pe), dim=-1)
-            scale = q_all.shape[-1] ** -0.5
-            scores = torch_mod.matmul(q_all, k_all.transpose(-2, -1)) * scale
-            probs = torch_mod.softmax(scores, dim=-1)
-            return torch_mod.matmul(probs, kv_c)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_mla,
-            mutates_args=(),
-            schema="(Tensor q_nope, Tensor q_pe, Tensor kv_c, Tensor k_pe) -> Tensor",
-        )
-        op.register_fake(
-            lambda q_nope, q_pe, kv_c, k_pe: torch_mod.empty(
-                (*q_nope.shape[:-1], kv_c.shape[-1]),
-                device=q_nope.device,
-                dtype=q_nope.dtype,
-            )
-        )
-        return op
-
-    if op_family == "speculative_verify":
-
-        def _impl_spec(draft_probs: Any, target_probs: Any) -> Any:
-            ok, out = invoke_forged((draft_probs, target_probs))
-            if ok:
-                return out
-            return torch_mod.argmax(target_probs, dim=-1)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_spec,
-            mutates_args=(),
-            schema="(Tensor draft_probs, Tensor target_probs) -> Tensor",
-        )
-        op.register_fake(
-            lambda draft_probs, target_probs: torch_mod.empty(
-                draft_probs.shape[:-1],
-                device=draft_probs.device,
-                dtype=torch_mod.int64,
-            )
-        )
-        return op
-
-    if op_family == "sampling_logits":
-
-        def _impl_samp(logits: Any) -> Any:
-            ok, out = invoke_forged((logits,))
-            if ok:
-                return out
-            return torch_mod.softmax(logits, dim=-1)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_samp,
-            mutates_args=(),
-            schema="(Tensor logits) -> Tensor",
-        )
-        op.register_fake(lambda logits: torch_mod.empty_like(logits))
-        return op
-
-    if op_family == "custom_elementwise_fusion":
-
-        def _impl_elem(x: Any, other: Any) -> Any:
-            ok, out = invoke_forged((x,) if other is None else (x, other))
-            if ok:
-                return out
-            return x if other is None else (x + other)
-
-        op = custom_op_fn(
-            qualname,
-            _impl_elem,
-            mutates_args=(),
-            schema="(Tensor x, Tensor? other) -> Tensor",
-        )
-        op.register_fake(lambda x, other: torch_mod.empty_like(x))
-        return op
-
-    return None
-
-
-def _register_m2_family_custom_op(
-    op_family: str,
-    dps: bool,
-    qualname: str,
-    custom_op_fn: Callable[..., Any],
-    invoke_forged: Callable[[tuple[Any, ...]], tuple[bool, Any]],
-    torch_mod: Any,
-) -> Any:
-    if op_family == OP_MOE_GROUPED_GEMM:
-        if dps:
-
-            def _impl_moe_dps(
-                hidden_states: Any,
-                w1: Any,
-                w2: Any,
-                topk_weights: Any,
-                topk_ids: Any,
-                out: Any,
-            ) -> None:
-                ok, res = invoke_forged(
-                    (hidden_states, w1, w2, topk_weights, topk_ids, out)
-                )
-                if ok:
-                    if (
-                        res is not None
-                        and res is not out
-                        and callable(getattr(out, "copy_", None))
-                    ):
-                        out.copy_(res)
-                    return
-                if callable(getattr(out, "copy_", None)):
-                    out.copy_(hidden_states)
-
-            op = custom_op_fn(
-                qualname,
-                _impl_moe_dps,
-                mutates_args=("out",),
-                schema=(
-                    "(Tensor hidden_states, Tensor w1, Tensor w2, "
-                    "Tensor topk_weights, Tensor topk_ids, Tensor(a!) out) -> ()"
-                ),
-            )
-            op.register_fake(lambda *_args: None)
-            return op
-
-        def _impl_moe(
-            hidden_states: Any, w1: Any, w2: Any, topk_weights: Any, topk_ids: Any
-        ) -> Any:
-            ok, res = invoke_forged((hidden_states, w1, w2, topk_weights, topk_ids))
-            return res if ok else hidden_states
-
-        op = custom_op_fn(
-            qualname,
-            _impl_moe,
-            mutates_args=(),
-            schema=(
-                "(Tensor hidden_states, Tensor w1, Tensor w2, "
-                "Tensor topk_weights, Tensor topk_ids) -> Tensor"
-            ),
-        )
-        op.register_fake(
-            lambda hidden_states, *_rest: torch_mod.empty_like(hidden_states)
-        )
-        return op
-
-    if dps:
-
-        def _impl_fp8_dps(a: Any, b: Any, a_scale: Any, b_scale: Any, out: Any) -> None:
-            ok, res = invoke_forged((a, b, a_scale, b_scale, out))
-            if ok:
-                if (
-                    res is not None
-                    and res is not out
-                    and callable(getattr(out, "copy_", None))
-                ):
-                    out.copy_(res)
-                return
-            if callable(getattr(out, "zero_", None)):
-                out.zero_()
-
-        op = custom_op_fn(
-            qualname,
-            _impl_fp8_dps,
-            mutates_args=("out",),
-            schema="(Tensor a, Tensor b, Tensor a_scale, Tensor b_scale, Tensor(a!) out) -> ()",
-        )
-        op.register_fake(lambda *_args: None)
-        return op
-
-    def _impl_fp8(a: Any, b: Any, a_scale: Any, b_scale: Any) -> Any:
-        ok, res = invoke_forged((a, b, a_scale, b_scale))
-        if ok:
-            return res
-        return torch_mod.matmul(a.float(), b.float().transpose(-2, -1))
-
-    op = custom_op_fn(
-        qualname,
-        _impl_fp8,
-        mutates_args=(),
-        schema="(Tensor a, Tensor b, Tensor a_scale, Tensor b_scale) -> Tensor",
-    )
-    op.register_fake(
-        lambda a, b, a_scale, b_scale: torch_mod.empty(
-            (*a.shape[:-1], b.shape[0]), device=a.device, dtype=torch_mod.bfloat16
-        )
-    )
-    return op
-
-
-def _ensure_torch_custom_op(
-    override: LoadedKernelOverride,
-    op_family: str,
-    target_name: str,
-) -> Callable[..., Any] | None:
-    """Register a Dynamo/fullgraph-safe torch.library.custom_op for any allowlisted family."""
-    if op_family not in CUSTOM_OP_SUPPORTED_FAMILIES:
-        return None
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is None:
-        return None
-    lib_mod = getattr(torch_mod, "library", None)
-    custom_op_fn = getattr(lib_mod, "custom_op", None)
-    if not callable(custom_op_fn):
-        return None
-
-    key_hash = hashlib.sha256(override.local_kernel_key.encode("utf-8")).hexdigest()[
-        :16
-    ]
-    dps_suffix = (
-        "_dps"
-        if (override.destination_passing_style and op_family in M2_OP_FAMILIES)
-        else ""
-    )
-    qualname = f"gpustack_forged::{op_family}{dps_suffix}_{key_hash}"
-
-    with _CUSTOM_OP_LOCK:
-        existing = _REGISTERED_CUSTOM_OPS.get(qualname)
-        if existing is not None:
-            return existing
-
-        loaded_holder: list[Callable[..., Any] | None] = []
-        failed_holder = [False]
-
-        def _get_callable() -> Callable[..., Any] | None:
-            if failed_holder[0]:
-                return None
-            registry = get_process_kernel_registry()
-            if registry.is_override_disabled(override.local_kernel_key):
-                failed_holder[0] = True
-                return None
-            if not loaded_holder:
-                try:
-                    loaded_holder.append(override.load_callable())
-                except Exception:
-                    failed_holder[0] = True
-                    if registry.record_runtime_error(
-                        override.local_kernel_key,
-                        UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
-                    ):
-                        LOGGER.warning(
-                            "Failed lazily loading forged kernel %s for %s; falling back to stock op",
-                            override.local_kernel_key,
-                            target_name,
-                            exc_info=True,
-                        )
-                    return None
-            return loaded_holder[0]
-
-        def _invoke_forged(call_args: tuple[Any, ...]) -> tuple[bool, Any]:
-            fn = _get_callable()
-            registry = get_process_kernel_registry()
-            if fn is None:
-                registry.record_runtime_fallback(
-                    override.local_kernel_key, torch_mod=torch_mod
-                )
-                return False, None
-            try:
-                out = fn(*call_args)
-            except _DeviceAotShapeMismatch:
-                registry.record_shape_mismatch(override.local_kernel_key)
-                return False, None
-            except _DeviceAotRuntimeFallback:
-                registry.record_runtime_fallback(
-                    override.local_kernel_key, torch_mod=torch_mod
-                )
-                return False, None
-            except Exception:
-                failed_holder[0] = True
-                if registry.record_runtime_error(
-                    override.local_kernel_key,
-                    UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
-                ):
-                    LOGGER.warning(
-                        "Forged kernel %s raised during compiled %s call; disabling override and falling back to stock op",
-                        override.local_kernel_key,
-                        target_name,
-                        exc_info=True,
-                    )
-                registry.record_runtime_fallback(
-                    override.local_kernel_key, torch_mod=torch_mod
-                )
-                return False, None
-            registry.record_execution_hit(
-                override.local_kernel_key,
-                compiled=True,
-                torch_mod=torch_mod,
-            )
-            return True, out
-
-        try:
-            op = _register_core_family_custom_op(
-                op_family, qualname, custom_op_fn, _invoke_forged, torch_mod
-            )
-            if op is None:
-                op = _register_extended_family_custom_op(
-                    op_family, qualname, custom_op_fn, _invoke_forged, torch_mod
-                )
-            if op is None:
-                op = _register_m2_family_custom_op(
-                    op_family,
-                    override.destination_passing_style,
-                    qualname,
-                    custom_op_fn,
-                    _invoke_forged,
-                    torch_mod,
-                )
-        except Exception:
-            LOGGER.debug(
-                "Could not register torch custom_op for %s; compiled trace will use stock op",
-                qualname,
-                exc_info=True,
-            )
-            return None
-
-        _REGISTERED_CUSTOM_OPS[qualname] = op
-        return op
-
-
-ensure_torch_custom_op = _ensure_torch_custom_op
-
-
-def _build_core_compiled_dispatcher(
-    op_family: str,
-    op_entries: tuple[tuple[LoadedKernelOverride, Callable[..., Any]], ...],
-) -> Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None:
-    if op_family == "fused_add_rmsnorm":
-
-        def _dispatch_fused_add_rmsnorm(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            if instance is None or _is_gemma_rmsnorm(instance):
-                return _COMPILED_FALLBACK
-            x = None
-            residual = None
-            if len(args) == 2 and not kwargs:
-                x, residual = args[0], args[1]
-            elif len(args) == 1 and len(kwargs) == 1 and "residual" in kwargs:
-                x, residual = args[0], kwargs.get("residual")
-            if x is None or residual is None:
-                return _COMPILED_FALLBACK
-            weight = getattr(instance, "weight", None)
-            if weight is None:
-                return _COMPILED_FALLBACK
-            eps = float(
-                getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
-            )
-            last_dim = x.shape[-1]
-            for ov, custom_op in op_entries:
-                expected_dim = ov.const_axes.get("hidden_size")
-                if expected_dim is None or last_dim == expected_dim:
-                    out = custom_op(x, residual, weight, eps)
-                    return out, residual
-            return _COMPILED_FALLBACK
-
-        return _dispatch_fused_add_rmsnorm
-
-    if op_family == "rmsnorm":
-
-        def _dispatch_rmsnorm(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            x = None
-            if (
-                (len(args) == 1 and not kwargs)
-                or (len(args) == 2 and args[1] is None and not kwargs)
-                or (
-                    len(args) == 1
-                    and len(kwargs) == 1
-                    and "residual" in kwargs
-                    and kwargs.get("residual") is None
-                )
-            ):
-                x = args[0]
-            if x is None or instance is None:
-                return _COMPILED_FALLBACK
-            weight = getattr(instance, "weight", None)
-            if weight is None:
-                return _COMPILED_FALLBACK
-            weight = _effective_rmsnorm_weight(instance, weight)
-            eps = float(
-                getattr(instance, "variance_epsilon", getattr(instance, "eps", 1e-6))
-            )
-            last_dim = x.shape[-1]
-            for ov, custom_op in op_entries:
-                expected_dim = ov.const_axes.get("hidden_size")
-                if expected_dim is None or last_dim == expected_dim:
-                    return custom_op(x, weight, eps)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_rmsnorm
-
-    if op_family == "layernorm":
-
-        def _dispatch_layernorm(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            if len(args) != 1 or kwargs or instance is None:
-                return _COMPILED_FALLBACK
-            x = args[0]
-            weight = getattr(instance, "weight", None)
-            if weight is None:
-                return _COMPILED_FALLBACK
-            bias = getattr(instance, "bias", None)
-            eps = float(
-                getattr(instance, "eps", getattr(instance, "variance_epsilon", 1e-5))
-            )
-            last_dim = x.shape[-1]
-            for ov, custom_op in op_entries:
-                expected_dim = ov.const_axes.get("hidden_size")
-                if expected_dim is None or last_dim == expected_dim:
-                    return custom_op(x, weight, bias, eps)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_layernorm
-
-    if op_family == "activation_quant":
-
-        def _dispatch_act(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            del instance
-            if len(args) != 1 or kwargs:
-                return _COMPILED_FALLBACK
-            x = args[0]
-            last_dim = x.shape[-1]
-            for ov, custom_op in op_entries:
-                expected_dim = ov.const_axes.get("hidden_size")
-                if expected_dim is None or last_dim == expected_dim:
-                    return custom_op(x)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_act
-
-    if op_family == "rope_kv_append":
-
-        def _dispatch_rope(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            if kwargs or instance is None or len(args) < 3:
-                return _COMPILED_FALLBACK
-            positions, query, key = args[0], args[1], args[2]
-            cos_sin_cache = getattr(instance, "cos_sin_cache", None)
-            head_size = getattr(
-                instance, "head_size", getattr(instance, "head_dim", None)
-            )
-            rotary_dim = getattr(instance, "rotary_dim", head_size)
-            is_neox = getattr(instance, "is_neox_style", True)
-            if (
-                cos_sin_cache is None
-                or not is_neox
-                or not isinstance(head_size, int)
-                or head_size <= 0
-                or rotary_dim != head_size
-            ):
-                return _COMPILED_FALLBACK
-            views = _prepare_rope_3d_views(positions, query, key, head_size)
-            if views is None:
-                return _COMPILED_FALLBACK
-            q_3d, k_3d, _, _ = views
-            tables = _get_rope_cos_sin_full_tables(
-                instance, cos_sin_cache, head_size, query.dtype
-            )
-            if tables is None:
-                return _COMPILED_FALLBACK
-            cos_full = tables[0][positions]
-            sin_full = tables[1][positions]
-            for ov, custom_op in op_entries:
-                expected_hd = ov.const_axes.get("head_dim")
-                if expected_hd is not None and head_size != expected_hd:
-                    continue
-                expected_nh = ov.const_axes.get("num_heads_local")
-                if expected_nh is not None and q_3d.shape[1] != expected_nh:
-                    continue
-                expected_nkv = ov.const_axes.get("num_kv_heads_local")
-                if expected_nkv is None:
-                    expected_nkv = ov.const_axes.get("num_kv_heads")
-                if expected_nkv is not None:
-                    if k_3d.shape[1] != expected_nkv:
-                        continue
-                elif expected_nh is not None and k_3d.shape[1] != expected_nh:
-                    # Forged RoPE kernels distilled with a single num_heads_local axis assume
-                    # MHA (num_kv_heads == num_heads_local); fail closed to stock RoPE on GQA shapes.
-                    continue
-                custom_op(q_3d, k_3d, cos_full, sin_full)
-                return query, key
-            return _COMPILED_FALLBACK
-
-        return _dispatch_rope
-
-    return None
-
-
-def _build_extended_compiled_dispatcher(
-    op_family: str,
-    op_entries: tuple[tuple[LoadedKernelOverride, Callable[..., Any]], ...],
-) -> Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None:
-    if op_family == "moe_router_topk":
-
-        def _dispatch_router(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            if kwargs or not args:
-                return _COMPILED_FALLBACK
-            logits = args[0]
-            top_k = (
-                int(args[1])
-                if len(args) >= 2 and isinstance(args[1], int)
-                else int(getattr(instance, "top_k", 8))
-            )
-            last_dim = logits.shape[-1]
-            for ov, custom_op in op_entries:
-                expected = ov.const_axes.get("num_experts_local")
-                if expected is None or last_dim == expected:
-                    return custom_op(logits, top_k)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_router
-
-    if op_family in ("moe_permute_unpermute", "custom_elementwise_fusion"):
-
-        def _dispatch_opt2(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            del instance
-            if kwargs or not (1 <= len(args) <= 2):
-                return _COMPILED_FALLBACK
-            x = args[0]
-            second = args[1] if len(args) == 2 else None
-            last_dim = x.shape[-1]
-            for ov, custom_op in op_entries:
-                expected = ov.const_axes.get("hidden_size")
-                if expected is None or last_dim == expected:
-                    return custom_op(x, second)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_opt2
-
-    if op_family in (
-        "paged_attention",
-        "ragged_prefill_attention",
-        "mla_local",
-        "speculative_verify",
-        "sampling_logits",
-    ):
-        arity_axis = {
-            "paged_attention": (3, "head_dim"),
-            "ragged_prefill_attention": (3, "head_dim"),
-            "mla_local": (4, "head_dim"),
-            "speculative_verify": (2, "vocab_size_local"),
-            "sampling_logits": (1, "vocab_size_local"),
-        }
-        want_arity, axis_key = arity_axis[op_family]
-
-        def _dispatch_fixed(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            del instance
-            if kwargs or len(args) != want_arity:
-                return _COMPILED_FALLBACK
-            last_dim = args[0].shape[-1]
-            for ov, custom_op in op_entries:
-                expected = ov.const_axes.get(axis_key)
-                if expected is None or last_dim == expected:
-                    return custom_op(*args)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_fixed
-
-    if op_family in M2_OP_FAMILIES:
-        base_arity = 5 if op_family == OP_MOE_GROUPED_GEMM else 4
-
-        def _dispatch_m2(
-            instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-        ) -> Any:
-            del instance
-            if kwargs or len(args) not in (base_arity, base_arity + 1):
-                return _COMPILED_FALLBACK
-            last_dim = args[0].shape[-1]
-            for ov, custom_op in op_entries:
-                expected = ov.const_axes.get("hidden_size")
-                if expected is not None and last_dim != expected:
-                    continue
-                if ov.destination_passing_style and len(args) == base_arity + 1:
-                    custom_op(*args)
-                    return args[base_arity]
-                if not ov.destination_passing_style and len(args) == base_arity:
-                    return custom_op(*args)
-            return _COMPILED_FALLBACK
-
-        return _dispatch_m2
-
-    return None
-
-
-def _build_compiled_dispatcher(
-    op_family: str,
-    overrides: list[LoadedKernelOverride],
-    target_name: str,
-) -> Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None:
-    """Build a lock-free, Dynamo/fullgraph-safe dispatcher backed by torch.library.custom_op."""
-    entries: list[tuple[LoadedKernelOverride, Callable[..., Any]]] = []
-    for ov in overrides:
-        if not ov.dispatchable:
-            continue
-        custom_op = _ensure_torch_custom_op(ov, op_family, target_name)
-        if custom_op is not None:
-            entries.append((ov, custom_op))
-    if not entries:
-        return None
-    op_entries = tuple(entries)
-    return _build_core_compiled_dispatcher(
-        op_family, op_entries
-    ) or _build_extended_compiled_dispatcher(op_family, op_entries)
-
-
-def _instance_ineligible_cache_key(
-    instance: Any,
-    has_residual: bool,
-    manifest_digest: str | None,
-) -> tuple[str | None, bool, int, int] | None:
-    if instance is None:
-        return None
-    weight = getattr(instance, "weight", None)
-    if weight is None:
-        return None
-    w_shape = _tensor_shape_tuple(weight)
-    if not w_shape:
-        return None
-    return (manifest_digest, bool(has_residual), id(weight), int(w_shape[-1]))
-
-
-def _is_instance_permanently_incompatible(
-    instance: Any,
-    op_family: str,
-    overrides: list[LoadedKernelOverride],
-) -> bool:
-    """Return True only when an immutable layer weight/class can never match any override."""
-    if instance is None or not overrides:
-        return False
-    if op_family == "fused_add_rmsnorm" and _is_gemma_rmsnorm(instance):
-        return True
-    if op_family not in ("rmsnorm", "fused_add_rmsnorm", "layernorm"):
-        return False
-    weight = getattr(instance, "weight", None)
-    w_shape = _tensor_shape_tuple(weight)
-    if not w_shape:
-        return False
-    w_dim = int(w_shape[-1])
-    saw_dispatchable = False
-    for ov in overrides:
-        if not ov.dispatchable:
-            continue
-        saw_dispatchable = True
-        expected_dim = ov.const_axes.get("hidden_size")
-        if expected_dim is None or int(expected_dim) == w_dim:
-            return False
-    return saw_dispatchable
-
-
-def _check_or_record_instance_ineligible(
-    instance: Any,
-    active_fam: str,
-    active_overrides: list[LoadedKernelOverride],
-    has_residual: bool,
-    manifest_digest: str | None,
-) -> bool:
-    """Return True if instance is permanently incompatible, caching only when not compiling."""
-    fast_key = _instance_ineligible_cache_key(instance, has_residual, manifest_digest)
-    if fast_key is None:
-        return False
-    ineligible_cache = getattr(instance, "_gpustack_ineligible_cache", None)
-    if isinstance(ineligible_cache, set) and fast_key in ineligible_cache:
-        return True
-    if not _is_instance_permanently_incompatible(
-        instance, active_fam, active_overrides
-    ):
-        return False
-    if not _is_torch_compiling():
-        with contextlib.suppress(Exception):
-            if not isinstance(ineligible_cache, set):
-                ineligible_cache = set()
-                instance._gpustack_ineligible_cache = ineligible_cache
-            ineligible_cache.add(fast_key)
-    return True
-
-
-def _try_dispatch_for_family(
-    *,
-    active_fam: str,
-    active_overrides: list[LoadedKernelOverride],
-    has_residual: bool,
-    instance: Any,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    loaded_cache: dict[str, tuple[Callable[..., Any], inspect.Signature] | None],
-    target_name: str,
-) -> tuple[bool, Any]:
-    if getattr(_DISPATCH_GUARD, "active", False):
-        return False, None
-    registry = get_process_kernel_registry()
-    if _check_or_record_instance_ineligible(
-        instance,
-        active_fam,
-        active_overrides,
-        has_residual,
-        registry.status.dispatch_manifest_digest,
-    ):
-        return False, None
-
-    patch_torch_cuda_graph()
-    for override in active_overrides:
-        if not override.dispatchable:
-            continue
-        if not _matches_const_axes(override, active_fam, instance, args, kwargs):
-            registry.record_shape_mismatch(override.local_kernel_key)
-            continue
-        if registry.is_override_disabled(override.local_kernel_key):
-            registry.record_runtime_fallback(override.local_kernel_key)
-            continue
-        cached = loaded_cache.get(override.local_kernel_key)
-        if override.local_kernel_key not in loaded_cache:
-            try:
-                fn = override.load_callable()
-                cached = (fn, inspect.signature(fn))
-            except Exception:
-                first_err = registry.record_runtime_error(
-                    override.local_kernel_key,
-                    UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
-                )
-                if first_err:
-                    LOGGER.warning(
-                        "Failed lazily loading forged kernel %s for %s; falling back to stock op",
-                        override.local_kernel_key,
-                        target_name,
-                        exc_info=True,
-                    )
-                cached = None
-            loaded_cache[override.local_kernel_key] = cached
-        if cached is None:
-            registry.record_runtime_fallback(override.local_kernel_key)
-            continue
-        fn, sig = cached
-        _DISPATCH_GUARD.active = True
-        try:
-            ok, result = _adapt_and_call_override(
-                fn, sig, active_fam, instance, args, kwargs
-            )
-        except _DeviceAotShapeMismatch:
-            registry.record_shape_mismatch(override.local_kernel_key)
-            continue
-        except _DeviceAotRuntimeFallback:
-            registry.record_runtime_fallback(override.local_kernel_key)
-            continue
-        except Exception:
-            loaded_cache[override.local_kernel_key] = None
-            first_err = registry.record_runtime_error(
-                override.local_kernel_key,
-                UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
-            )
-            registry.record_runtime_fallback(override.local_kernel_key)
-            if first_err:
-                LOGGER.warning(
-                    "Forged kernel %s raised during %s forward call; disabling override and falling back to stock op",
-                    override.local_kernel_key,
-                    target_name,
-                    exc_info=True,
-                )
-            continue
-        finally:
-            _DISPATCH_GUARD.active = False
-        if ok:
-            registry.record_execution_hit(override.local_kernel_key, compiled=False)
-            return True, result
-        registry.record_shape_mismatch(override.local_kernel_key)
-    return False, None
-
-
-def _make_forged_method_wrapper(
-    orig_fn: Callable[..., Any],
-    *,
-    op_family: str | None = None,
-    overrides: list[LoadedKernelOverride] | None = None,
-    overrides_by_family: Mapping[str, list[LoadedKernelOverride]] | None = None,
-    is_static: bool,
-    target_name: str,
-) -> Callable[..., Any]:
-    fam_map: dict[str, list[LoadedKernelOverride]] = {}
-    if overrides_by_family:
-        for fam, ovs in overrides_by_family.items():
-            if ovs:
-                fam_map[str(fam)] = list(ovs)
-    elif op_family and overrides:
-        fam_map[str(op_family)] = list(overrides)
-    if not fam_map:
-        return orig_fn
-
-    family_keys = tuple(fam_map.keys())
-    is_rms_dual = "rmsnorm" in fam_map or "fused_add_rmsnorm" in fam_map
-    sole_family = family_keys[0] if len(family_keys) == 1 else None
-
-    loaded_cache: dict[str, tuple[Callable[..., Any], inspect.Signature] | None] = {}
-    patch_torch_cuda_graph()
-    is_compiling_fn = _get_torch_is_compiling()
-    is_dynamo_compiling_fn = _get_torch_is_dynamo_compiling()
-    compiled_dispatchers: dict[
-        str, Callable[[Any, tuple[Any, ...], dict[str, Any]], Any] | None
-    ] = {}
-
-    def _ensure_compiled_dispatchers() -> None:
-        for fam, ovs in fam_map.items():
-            if fam not in compiled_dispatchers:
-                compiled_dispatchers[fam] = _build_compiled_dispatcher(
-                    fam, ovs, target_name
-                )
-
-    if is_compiling_fn is not None:
-        _ensure_compiled_dispatchers()
-
-    def _select_active_family(
-        args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[str | None, bool]:
-        if is_rms_dual:
-            residual = args[1] if len(args) > 1 else kwargs.get("residual")
-            has_res = residual is not None
-            if has_res:
-                if "fused_add_rmsnorm" in fam_map:
-                    return "fused_add_rmsnorm", True
-                if "rmsnorm" in fam_map:
-                    return "rmsnorm", True
-                return None, True
-            if "rmsnorm" in fam_map:
-                return "rmsnorm", False
-            return None, False
-        return sole_family, False
-
-    def _record_compile_fallback_stats(
-        active_fam: str,
-        active_overrides: list[LoadedKernelOverride],
-        instance: Any,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> None:
-        registry = get_process_kernel_registry()
-        for override in active_overrides:
-            if not override.dispatchable:
-                continue
-            if _matches_const_axes(override, active_fam, instance, args, kwargs):
-                registry.record_compile_bypass(override.local_kernel_key)
-            else:
-                registry.record_shape_mismatch(override.local_kernel_key)
-
-    def _dispatch_call(
-        instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> tuple[bool, Any]:
-        nonlocal is_compiling_fn, is_dynamo_compiling_fn
-        active_fam, has_res = _select_active_family(args, kwargs)
-        if active_fam is None:
-            return False, None
-        active_overrides = fam_map[active_fam]
-        if is_compiling_fn is None and "torch" in sys.modules:
-            is_compiling_fn = _get_torch_is_compiling()
-            is_dynamo_compiling_fn = _get_torch_is_dynamo_compiling()
-            if is_compiling_fn is not None:
-                _ensure_compiled_dispatchers()
-        if is_compiling_fn is not None and is_compiling_fn():
-            comp = compiled_dispatchers.get(active_fam)
-            if comp is not None:
-                res = comp(instance, args, kwargs)
-                if res is not _COMPILED_FALLBACK:
-                    return True, res
-            if is_dynamo_compiling_fn is None or not is_dynamo_compiling_fn():
-                _record_compile_fallback_stats(
-                    active_fam, active_overrides, instance, args, kwargs
-                )
-            return False, None
-        return _try_dispatch_for_family(
-            active_fam=active_fam,
-            active_overrides=active_overrides,
-            has_residual=has_res,
-            instance=instance,
-            args=args,
-            kwargs=kwargs,
-            loaded_cache=loaded_cache,
-            target_name=target_name,
-        )
-
-    if is_static:
-
-        @wraps(orig_fn)
-        def _static_wrapper(*args: Any, **kwargs: Any) -> Any:
-            dispatched, result = _dispatch_call(None, args, kwargs)
-            return result if dispatched else orig_fn(*args, **kwargs)
-
-        _static_wrapper._gpustack_forged_wrapped = True  # type: ignore[attr-defined]
-        return _static_wrapper
-
-    @wraps(orig_fn)
-    def _method_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        dispatched, result = _dispatch_call(self, args, kwargs)
-        return result if dispatched else orig_fn(self, *args, **kwargs)
-
-    _method_wrapper._gpustack_forged_wrapped = True  # type: ignore[attr-defined]
-    return _method_wrapper
-
-
-def _camel_to_snake(name: str) -> str:
-    step1 = _CAMEL_TO_SNAKE_1.sub(r"\1_\2", name)
-    return _CAMEL_TO_SNAKE_2.sub(r"\1_\2", step1).lower()
-
-
-def _fn_accepts_param(fn: Callable[..., Any], param_name: str) -> bool:
-    try:
-        return param_name in inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
-
-def _class_dispatch_accepts_param(op_cls: type[Any], param_name: str) -> bool:
-    """Return True iff any wrappable dispatch method on op_cls accepts param_name."""
-    methods: list[Callable[..., Any]] = []
-    for method_name in _DISPATCH_METHOD_NAMES:
-        raw_attr = op_cls.__dict__.get(method_name)
-        if raw_attr is None:
-            continue
-        orig_fn = raw_attr.__func__ if isinstance(raw_attr, staticmethod) else raw_attr
-        if callable(orig_fn):
-            methods.append(orig_fn)
-    if not methods:
-        raw_fwd = op_cls.__dict__.get("forward")
-        if raw_fwd is not None:
-            orig_fn = raw_fwd.__func__ if isinstance(raw_fwd, staticmethod) else raw_fwd
-            if callable(orig_fn):
-                methods.append(orig_fn)
-    return any(_fn_accepts_param(fn, param_name) for fn in methods)
-
-
-def _resolve_op_families_for_class(
-    op_cls: type[Any], explicit_name: str | None = None
-) -> tuple[str, ...]:
-    """Resolve all canonical op families supported by op_cls (multi-family aware)."""
-    for candidate in (
-        explicit_name,
-        getattr(op_cls, "name", None),
-        getattr(op_cls, "__name__", None),
-    ):
-        if isinstance(candidate, str) and candidate.strip():
-            lowered = candidate.strip().lower()
-            # Gated / group RMSNorm layers (e.g. RMSNormGated) have different math
-            # (optional SiLU gating / group_size) and must not bind plain rmsnorm overrides,
-            # while GatedDeltaNet / GatedDeltaRule linear-attention layers remain discoverable.
-            if "gated" in lowered and "norm" in lowered:
-                return ()
-            # GeluAndMul computes GELU(x1)*x2 and must not bind SiLU-only activation_quant overrides.
-            if "gelu" in lowered:
-                return ()
-            family = classify_op_family(candidate)
-            if family is None:
-                snake = _camel_to_snake(candidate.strip())
-                family = classify_op_family(snake)
-            if family is not None:
-                if family == "rmsnorm":
-                    if _class_dispatch_accepts_param(op_cls, "residual"):
-                        return ("rmsnorm", "fused_add_rmsnorm")
-                    return ("rmsnorm",)
-                return (family,)
-    return ()
-
-
-def _resolve_op_family_for_class(
-    op_cls: type[Any], explicit_name: str | None = None
-) -> str | None:
-    families = _resolve_op_families_for_class(op_cls, explicit_name=explicit_name)
-    return families[0] if families else None
-
-
-def _wrap_class_dispatch_methods(
-    op_cls: type[Any],
-    *,
-    op_family: str | None = None,
-    overrides: list[LoadedKernelOverride] | None = None,
-    overrides_by_family: Mapping[str, list[LoadedKernelOverride]] | None = None,
-    target_name: str,
-) -> bool:
-    fam_map: dict[str, list[LoadedKernelOverride]] = {}
-    if overrides_by_family:
-        for fam, ovs in overrides_by_family.items():
-            if ovs:
-                fam_map[str(fam)] = list(ovs)
-    elif op_family and overrides:
-        fam_map[str(op_family)] = list(overrides)
-    if not isinstance(op_cls, type) or not fam_map:
-        return False
-
-    wrapped_any = False
-    has_platform_method = False
-    for method_name in _DISPATCH_METHOD_NAMES:
-        raw_attr = op_cls.__dict__.get(method_name)
-        if raw_attr is None:
-            continue
-        has_platform_method = True
-        is_static = isinstance(raw_attr, staticmethod)
-        orig_fn = raw_attr.__func__ if is_static else raw_attr
-        if not callable(orig_fn) or getattr(orig_fn, "_gpustack_forged_wrapped", False):
-            continue
-        wrapped = _make_forged_method_wrapper(
-            orig_fn,
-            overrides_by_family=fam_map,
-            is_static=is_static,
-            target_name=target_name,
-        )
-        setattr(op_cls, method_name, staticmethod(wrapped) if is_static else wrapped)
-        wrapped_any = True
-
-    if not has_platform_method:
-        raw_fwd = op_cls.__dict__.get("forward")
-        if raw_fwd is not None:
-            is_static = isinstance(raw_fwd, staticmethod)
-            orig_fn = raw_fwd.__func__ if is_static else raw_fwd
-            if callable(orig_fn) and not getattr(
-                orig_fn, "_gpustack_forged_wrapped", False
-            ):
-                wrapped = _make_forged_method_wrapper(
-                    orig_fn,
-                    overrides_by_family=fam_map,
-                    is_static=is_static,
-                    target_name=target_name,
-                )
-                op_cls.forward = (  # type: ignore[attr-defined]
-                    staticmethod(wrapped) if is_static else wrapped
-                )
-                wrapped_any = True
-    return wrapped_any
-
-
-def _bind_overrides_to_module_classes(
-    mod: Any,
-    *,
-    by_family: dict[str, list[LoadedKernelOverride]],
-    target_name: str,
-) -> None:
-    if not by_family:
-        return
-
-    def _bind_cls(op_cls: type[Any], explicit_name: str | None = None) -> None:
-        families = _resolve_op_families_for_class(op_cls, explicit_name=explicit_name)
-        matched = {fam: by_family[fam] for fam in families if fam in by_family}
-        if matched:
-            _wrap_class_dispatch_methods(
-                op_cls,
-                overrides_by_family=matched,
-                target_name=target_name,
-            )
-
-    # 1. Bind any classes already registered in vLLM's op_registry.
-    op_registry = getattr(mod, "op_registry", None)
-    if isinstance(op_registry, dict):
-        for reg_name, op_cls in list(op_registry.items()):
-            if not isinstance(op_cls, type):
-                continue
-            _bind_cls(op_cls, explicit_name=str(reg_name))
-
-    # 2. Wrap vLLM CustomOp.register and dispatch_forward so classes registered later are bound automatically.
-    custom_op_cls = getattr(mod, "CustomOp", None)
-    if isinstance(custom_op_cls, type):
-        raw_register = custom_op_cls.__dict__.get("register")
-        if isinstance(raw_register, classmethod) and not getattr(
-            raw_register.__func__, "_gpustack_forged_wrapped", False
-        ):
-            orig_register_fn = raw_register.__func__
-
-            @wraps(orig_register_fn)
-            def _wrapped_register(
-                cls: type[Any], name: str, *args: Any, **kwargs: Any
-            ) -> Any:
-                orig_decorator = orig_register_fn(cls, name, *args, **kwargs)
-
-                def _decorator(op_cls: type[Any]) -> type[Any]:
-                    registered_cls = orig_decorator(op_cls)
-                    _bind_cls(registered_cls, explicit_name=name)
-                    return registered_cls
-
-                return _decorator
-
-            _wrapped_register._gpustack_forged_wrapped = True  # type: ignore[attr-defined]
-            custom_op_cls.register = classmethod(_wrapped_register)
-
-        raw_dispatch = custom_op_cls.__dict__.get("dispatch_forward")
-        if callable(raw_dispatch) and not getattr(
-            raw_dispatch, "_gpustack_forged_wrapped", False
-        ):
-
-            @wraps(raw_dispatch)
-            def _wrapped_dispatch_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
-                _bind_cls(type(self))
-                return raw_dispatch(self, *args, **kwargs)
-
-            _wrapped_dispatch_forward._gpustack_forged_wrapped = True  # type: ignore[attr-defined]
-            custom_op_cls.dispatch_forward = _wrapped_dispatch_forward
-
-    # 3. Bind matching operator classes exposed directly on the module (SGLang/vLLM layer modules).
-    for attr_name in dir(mod):
-        if attr_name.startswith("_"):
-            continue
-        try:
-            attr_val = getattr(mod, attr_name)
-        except Exception:
-            continue
-        if not isinstance(attr_val, type) or attr_val is custom_op_cls:
-            continue
-        _bind_cls(attr_val, explicit_name=attr_name)
-
-
-def _attach_overrides_to_module(
+def _attach_plugin_lifecycle_hook(
     mod: Any,
     *,
     target_name: str,
     engine: str,
-    op_families: tuple[str, ...] | None = None,
+    class_names: tuple[str, ...],
 ) -> KernelLoadStatus:
-    """Attach verified lazy override hooks onto a target module without eager heavy imports."""
-    registry = get_process_kernel_registry()
-    if not os.environ.get(ENV_KERNEL_ARTIFACT_DIR, "").strip():
-        return registry.status
-
+    """Load manifest and wrap runner model-load lifecycle to delegate dispatch to ForgeEnginePlugin/v1."""
     status = ensure_process_kernels_loaded(engine=engine)
-    registry.mark_target_hooked(target_name)
-    if getattr(mod, "_gpustack_kernel_loader_patched", False):
+    if mod is None or not status.configured:
         return status
 
-    selected: dict[str, LoadedKernelOverride] = {}
-    by_family: dict[str, list[LoadedKernelOverride]] = {}
-    for override in status.overrides.values():
-        if not override.dispatchable:
+    try:
+        patch_torch_cuda_graph()
+    except Exception:
+        LOGGER.debug("CUDA graph capture hook setup skipped", exc_info=True)
+
+    if not status.loaded_kernel_keys or status.kernel_load_error:
+        return status
+
+    for cls_name in class_names:
+        runner_cls = getattr(mod, cls_name, None)
+        if not isinstance(runner_cls, type):
             continue
-        if op_families is None or override.op_family in op_families:
-            selected[override.op_family] = override
-            by_family.setdefault(override.op_family, []).append(override)
-
-    # Expose registry metadata cleanly on the module for custom-op / layer dispatch.
-    mod._gpustack_kernel_overrides = selected
-    mod._gpustack_dispatch_manifest_digest = status.dispatch_manifest_digest
-    mod._gpustack_loaded_kernel_keys = list(status.loaded_kernel_keys)
-
-    # Bind forged callables into real vLLM CustomOp / SGLang layer dispatch methods.
-    _bind_overrides_to_module_classes(mod, by_family=by_family, target_name=target_name)
-
-    # If the target module exposes a custom-op registration hook, register lazy shims.
-    register_fn = getattr(mod, "register_gpustack_override", None)
-    if callable(register_fn):
-        for family, override in selected.items():
-            _safe_register_override(register_fn, family, override, target_name)
-
-    mod._gpustack_kernel_loader_patched = True
-    return status
-
-
-_ENGINE_HOOK_MODULE_SPECS: dict[str, tuple[tuple[str, tuple[str, ...] | None], ...]] = {
-    "vllm": (
-        ("vllm.model_executor.custom_op", None),
-        (
-            "vllm.model_executor.layers.layernorm",
-            ("rmsnorm", "fused_add_rmsnorm", "layernorm"),
-        ),
-        ("vllm.model_executor.layers.rotary_embedding", ("rope_kv_append",)),
-        ("vllm.model_executor.layers.rotary_embedding.base", ("rope_kv_append",)),
-        ("vllm.model_executor.layers.activation", ("activation_quant",)),
-        (
-            "vllm.model_executor.layers.mamba.mamba_mixer2",
-            ("linear_attention_recurrent",),
-        ),
-        ("vllm.model_executor.layers.mamba.gdn", ("linear_attention_recurrent",)),
-        (
-            "vllm.model_executor.layers.linear_attention",
-            ("linear_attention_recurrent",),
-        ),
-        ("vllm.v1.worker.gpu_model_runner", None),
-    ),
-    "sglang": (
-        ("sglang.srt.model_executor.model_runner", None),
-        (
-            "sglang.srt.layers.layernorm",
-            ("rmsnorm", "fused_add_rmsnorm", "layernorm"),
-        ),
-        ("sglang.srt.layers.rotary_embedding", ("rope_kv_append",)),
-        ("sglang.srt.layers.rotary_embedding.base", ("rope_kv_append",)),
-        ("sglang.srt.layers.activation", ("activation_quant",)),
-        (
-            "sglang.srt.layers.attention.mamba.mamba2",
-            ("linear_attention_recurrent",),
-        ),
-        (
-            "sglang.srt.layers.attention.fla.gated_delta_net",
-            ("linear_attention_recurrent",),
-        ),
-        (
-            "sglang.srt.layers.linear_attention",
-            ("linear_attention_recurrent",),
-        ),
-    ),
-}
-
-
-def _class_has_wrappable_dispatch_method(op_cls: type[Any]) -> bool:
-    """Return True iff _wrap_class_dispatch_methods can wrap a dispatch method on op_cls."""
-    for method_name in _DISPATCH_METHOD_NAMES:
-        raw_attr = op_cls.__dict__.get(method_name)
-        if raw_attr is None:
+        orig_load = getattr(runner_cls, "load_model", None)
+        if not callable(orig_load) or getattr(
+            orig_load, "_gpustack_plugin_wrapped", False
+        ):
             continue
-        orig_fn = raw_attr.__func__ if isinstance(raw_attr, staticmethod) else raw_attr
-        if callable(orig_fn):
-            return True
-    raw_fwd = op_cls.__dict__.get("forward")
-    if raw_fwd is not None:
-        orig_fn = raw_fwd.__func__ if isinstance(raw_fwd, staticmethod) else raw_fwd
-        if callable(orig_fn):
-            return True
-    return False
 
+        def _make_wrapped(
+            orig_fn: Callable[..., Any],
+            eng: str,
+            tgt: str,
+        ) -> Callable[..., Any]:
+            def _wrapped_load_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+                try:
+                    preallocate_kernel_workspaces(
+                        _PROCESS_REGISTRY.status,
+                        registry=_PROCESS_REGISTRY,
+                    )
+                except Exception:
+                    LOGGER.debug(
+                        "Pre-load workspace preallocation skipped", exc_info=True
+                    )
+                try:
+                    install_plugin_dispatch(
+                        {
+                            "engine": eng,
+                            "target": tgt,
+                            "model_runner": self,
+                            "model": None,
+                            "phase": "pre_load",
+                            "torch_mod": sys.modules.get("torch"),
+                        }
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "ForgeEnginePlugin/v1 pre-load install_dispatch failed on %s; falling back to stock engine",
+                        tgt,
+                        exc_info=True,
+                    )
+                result = orig_fn(self, *args, **kwargs)
+                try:
+                    preallocate_kernel_workspaces(
+                        _PROCESS_REGISTRY.status,
+                        registry=_PROCESS_REGISTRY,
+                    )
+                except Exception:
+                    LOGGER.debug("Workspace preallocation skipped", exc_info=True)
+                try:
+                    install_plugin_dispatch(
+                        {
+                            "engine": eng,
+                            "target": tgt,
+                            "model_runner": self,
+                            "model": getattr(self, "model", None),
+                            "phase": "post_load",
+                            "torch_mod": sys.modules.get("torch"),
+                        }
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "ForgeEnginePlugin/v1 post-load install_dispatch failed on %s; falling back to stock engine",
+                        tgt,
+                        exc_info=True,
+                    )
+                return result
 
-def _collect_hookable_families_from_module(
-    mod: Any, allowed_families: tuple[str, ...] | None
-) -> set[str]:
-    """Inspect a loaded engine module using the same class-resolution rules as override binding."""
-    found: set[str] = set()
-    allowed_set = set(allowed_families) if allowed_families is not None else None
+            _wrapped_load_model._gpustack_plugin_wrapped = True  # type: ignore[attr-defined]
+            return _wrapped_load_model
 
-    def _record_many(families: tuple[str, ...]) -> None:
-        for family in families:
-            if family and (allowed_set is None or family in allowed_set):
-                found.add(family)
-
-    op_registry = getattr(mod, "op_registry", None)
-    if isinstance(op_registry, dict):
-        for reg_name, op_cls in list(op_registry.items()):
-            if not isinstance(op_cls, type):
-                continue
-            if not _class_has_wrappable_dispatch_method(op_cls):
-                continue
-            _record_many(
-                _resolve_op_families_for_class(op_cls, explicit_name=str(reg_name))
+        try:
+            runner_cls.load_model = _make_wrapped(orig_load, engine, target_name)  # type: ignore[attr-defined]
+            _PROCESS_REGISTRY.record_target(target_name)
+        except Exception:
+            LOGGER.debug(
+                "Could not wrap %s.load_model for plugin dispatch",
+                cls_name,
+                exc_info=True,
             )
 
-    custom_op_cls = getattr(mod, "CustomOp", None)
-    for attr_name in dir(mod):
-        if attr_name.startswith("_"):
-            continue
-        try:
-            attr_val = getattr(mod, attr_name)
-        except Exception:
-            continue
-        if not isinstance(attr_val, type) or attr_val is custom_op_cls:
-            continue
-        if not _class_has_wrappable_dispatch_method(attr_val):
-            continue
-        _record_many(_resolve_op_families_for_class(attr_val, explicit_name=attr_name))
-
-    existing_overrides = getattr(mod, "_gpustack_kernel_overrides", None)
-    if isinstance(existing_overrides, dict):
-        for fam in existing_overrides:
-            if isinstance(fam, str):
-                _record_many((fam.strip().lower(),))
-
-    return found
-
-
-def discover_runtime_hookable_op_families(engine: str | None) -> frozenset[str] | None:
-    """Introspect loaded engine modules in sys.modules to find truly hookable M1 op families.
-
-    Returns ``None`` when none of the engine's hooked modules are loaded in the current
-    process (e.g., offline CLI / unit tests), allowing callers to fall back to static
-    family defaults without eagerly importing heavy engine frameworks.
-    """
-    eng = (engine or "").strip().lower()
-    specs = _ENGINE_HOOK_MODULE_SPECS.get(eng)
-    if specs is None:
-        return None
-    found_any_module = False
-    discovered: set[str] = set()
-    for mod_name, allowed_families in specs:
-        mod = sys.modules.get(mod_name)
-        if mod is None:
-            continue
-        found_any_module = True
-        discovered.update(_collect_hookable_families_from_module(mod, allowed_families))
-    if not found_any_module:
-        return None
-    return frozenset(discovered)
-
-
-def patch_vllm_custom_op_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for vllm.model_executor.custom_op."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="vllm.model_executor.custom_op",
-        engine="vLLM",
-    )
-
-
-def patch_vllm_layernorm_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for vllm.model_executor.layers.layernorm."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="vllm.model_executor.layers.layernorm",
-        engine="vLLM",
-        op_families=("rmsnorm", "fused_add_rmsnorm", "layernorm"),
-    )
-
-
-def patch_vllm_rotary_embedding_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for vllm.model_executor.layers.rotary_embedding."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="vllm.model_executor.layers.rotary_embedding",
-        engine="vLLM",
-        op_families=("rope_kv_append",),
-    )
-
-
-def patch_vllm_activation_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for vllm.model_executor.layers.activation."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="vllm.model_executor.layers.activation",
-        engine="vLLM",
-        op_families=("activation_quant",),
-    )
-
-
-def patch_vllm_linear_attention_module(
-    mod: Any, *, target_name: str = "vllm.model_executor.layers.linear_attention"
-) -> KernelLoadStatus:
-    """Lazy post-import hook for vLLM linear-attention / GDN / Mamba2 layer modules."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name=target_name,
-        engine="vLLM",
-        op_families=("linear_attention_recurrent",),
-    )
+    return _PROCESS_REGISTRY.status
 
 
 def patch_vllm_gpu_model_runner_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for vllm.v1.worker.gpu_model_runner."""
-    return _attach_overrides_to_module(
+    """Lazy post-import lifecycle hook for vllm.v1.worker.gpu_model_runner."""
+    return _attach_plugin_lifecycle_hook(
         mod,
         target_name="vllm.v1.worker.gpu_model_runner",
         engine="vLLM",
+        class_names=("GPUModelRunner",),
     )
 
 
 def patch_sglang_model_runner_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for sglang.srt.model_executor.model_runner."""
-    return _attach_overrides_to_module(
+    """Lazy post-import lifecycle hook for sglang.srt.model_executor.model_runner."""
+    return _attach_plugin_lifecycle_hook(
         mod,
         target_name="sglang.srt.model_executor.model_runner",
         engine="SGLang",
-    )
-
-
-def patch_sglang_layernorm_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for sglang.srt.layers.layernorm."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="sglang.srt.layers.layernorm",
-        engine="SGLang",
-        op_families=("rmsnorm", "fused_add_rmsnorm", "layernorm"),
-    )
-
-
-def patch_sglang_rotary_embedding_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for sglang.srt.layers.rotary_embedding."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="sglang.srt.layers.rotary_embedding",
-        engine="SGLang",
-        op_families=("rope_kv_append",),
-    )
-
-
-def patch_sglang_activation_module(mod: Any) -> KernelLoadStatus:
-    """Lazy post-import hook for sglang.srt.layers.activation."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name="sglang.srt.layers.activation",
-        engine="SGLang",
-        op_families=("activation_quant",),
-    )
-
-
-def patch_sglang_linear_attention_module(
-    mod: Any, *, target_name: str = "sglang.srt.layers.linear_attention"
-) -> KernelLoadStatus:
-    """Lazy post-import hook for SGLang linear-attention / GDN / Mamba2 layer modules."""
-    return _attach_overrides_to_module(
-        mod,
-        target_name=target_name,
-        engine="SGLang",
-        op_families=("linear_attention_recurrent",),
+        class_names=("ModelRunner",),
     )
 
 
 __all__ = [
     "ARTIFACT_FORMAT_DEVICE_AOT",
     "ARTIFACT_FORMAT_PYTHON_SOURCE",
-    "CUSTOM_OP_SUPPORTED_FAMILIES",
     "DEFAULT_KERNEL_ARTIFACT_DIR",
     "DISPATCH_STAT_FIELDS",
     "ENV_KERNEL_ENABLE_DEVICE_AOT",
@@ -4697,25 +2707,15 @@ __all__ = [
     "arch_compatible",
     "discover_runtime_hookable_op_families",
     "ensure_process_kernels_loaded",
-    "ensure_torch_custom_op",
     "get_process_kernel_registry",
     "get_process_kernel_report",
     "install_plugin_dispatch",
     "is_device_aot_enabled",
     "load_kernel_dispatch_manifest",
     "normalize_arch",
-    "patch_sglang_activation_module",
-    "patch_sglang_layernorm_module",
-    "patch_sglang_linear_attention_module",
     "patch_sglang_model_runner_module",
-    "patch_sglang_rotary_embedding_module",
     "patch_torch_cuda_graph",
-    "patch_vllm_activation_module",
-    "patch_vllm_custom_op_module",
     "patch_vllm_gpu_model_runner_module",
-    "patch_vllm_layernorm_module",
-    "patch_vllm_linear_attention_module",
-    "patch_vllm_rotary_embedding_module",
     "preallocate_kernel_workspaces",
     "reset_process_kernel_registry",
 ]

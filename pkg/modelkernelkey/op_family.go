@@ -64,17 +64,6 @@ var allowedOpFamilies = []string{
 	OpFamilyMoEGroupedGEMM,
 }
 
-var fp8BlockScaledGEMMArchs = map[string]map[string]struct{}{
-	"nvidia": {
-		"sm_90a":  {},
-		"sm_100a": {},
-	},
-	"amd": {
-		"gfx942": {},
-		"gfx950": {},
-	},
-}
-
 var allowedOpFamilySet = func() map[string]struct{} {
 	m := make(map[string]struct{}, len(allowedOpFamilies))
 	for _, op := range allowedOpFamilies {
@@ -127,9 +116,10 @@ type OpCapabilities struct {
 	OpHooks            map[string]string
 }
 
-// SupportsFP8BlockScaledGEMMArch reports whether manufacturer and arch support
-// capability-gated fp8_block_scaled_gemm (sm_90a, sm_100a, gfx942, gfx950 only).
-// Unsupported or missing architectures fail closed.
+// SupportsFP8BlockScaledGEMMArch reports whether manufacturer and arch are valid
+// hardware coordinates for capability-gated fp8_block_scaled_gemm. The operator does
+// not hardcode a closed architecture allowlist; actual hardware support is determined
+// by the staged ForgeEnginePlugin/v1 and live GPU verification.
 func SupportsFP8BlockScaledGEMMArch(manufacturer, arch string) bool {
 	manu, err := NormalizeManufacturer(manufacturer)
 	if err != nil {
@@ -139,12 +129,13 @@ func SupportsFP8BlockScaledGEMMArch(manufacturer, arch string) bool {
 	if err != nil {
 		return false
 	}
-	archSet, ok := fp8BlockScaledGEMMArchs[manu]
-	if !ok {
+	if manu == "amd" && strings.HasPrefix(normArch, "sm_") {
 		return false
 	}
-	_, allowed := archSet[normArch]
-	return allowed
+	if manu == "nvidia" && strings.HasPrefix(normArch, "gfx") {
+		return false
+	}
+	return true
 }
 
 func isHookCapabilityEnabled(status string) bool {
@@ -169,7 +160,7 @@ func (c OpCapabilities) HasFP8BlockScaledGEMMCapability() bool {
 }
 
 // AllowsFP8BlockScaledGEMM reports whether c both advertises fp8_block_scaled_gemm
-// capability and targets a supported architecture (sm_90a, sm_100a, gfx942, gfx950).
+// capability and targets valid manufacturer/arch coordinates.
 func (c OpCapabilities) AllowsFP8BlockScaledGEMM() bool {
 	if !c.HasFP8BlockScaledGEMMCapability() {
 		return false
@@ -267,7 +258,7 @@ func IsAllowedOpFamilyWithCapabilities(opFamily string, caps OpCapabilities) boo
 // capability flags are advertised.
 //
 // Collectives are checked first so hybrid names such as "fused_all_reduce_rmsnorm"
-// or "alltoall_moe_grouped_gemm" never bypass exclusion. Mandatory M2 moe_grouped_gemm
+// or "alltoall_moe_grouped_gemm" never bypass exclusion. moe_grouped_gemm
 // is allowed, while fp8_block_scaled_gemm fails closed unless capability and arch
 // gates are satisfied via ClassifyOpWithCapabilities.
 func ClassifyOp(name string) OpClassification {
@@ -374,11 +365,42 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 		}
 	}
 
+	// Plugin mode (AllowCaptureUnits): accept any valid non-excluded snake_case opFamily slug
+	// so new model/engine operators never require operator-side allowlist churn.
+	if caps.AllowCaptureUnits && isSafePluginOpFamilySlug(lower) {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryAllowed,
+			OpFamily: lower,
+		}
+	}
+
 	return OpClassification{
 		Name:     name,
 		Category: OpCategoryUnknown,
 		Reason:   fmt.Sprintf("operator %q is not a recognized single-GPU opFamily", name),
 	}
+}
+
+func isSafePluginOpFamilySlug(s string) bool {
+	if len(s) < 2 || len(s) > 64 {
+		return false
+	}
+	if s[len(s)-1] == '_' || strings.Contains(s, "__") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLower {
+			return false
+		}
+		if !isLower && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func fp8BlockScaledGateReason(caps OpCapabilities) string {
@@ -389,7 +411,7 @@ func fp8BlockScaledGateReason(caps OpCapabilities) string {
 		return "block-scaled GEMM kernel (fp8_block_scaled_gemm target architecture absent)"
 	}
 	return fmt.Sprintf(
-		"block-scaled GEMM kernel (fp8_block_scaled_gemm unsupported on %s/%s; requires sm_90a, sm_100a, gfx942, or gfx950)",
+		"block-scaled GEMM kernel (fp8_block_scaled_gemm invalid manufacturer/architecture pairing %s/%s)",
 		strings.TrimSpace(caps.Manufacturer),
 		strings.TrimSpace(caps.Arch),
 	)

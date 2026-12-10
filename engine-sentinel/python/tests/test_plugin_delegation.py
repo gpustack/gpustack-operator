@@ -473,7 +473,7 @@ def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
         )
     assert exc_info.value.error_code == "engine_plugin_load_error"
 
-    # Absent plugin dir -> cleanly falls back to built-in backend start_probe.
+    # Absent plugin dir -> fails closed with 503 engine_plugin_required (zero legacy op fallback).
     monkeypatch.delenv(ENV_FORGE_ENGINE_PLUGIN_DIR, raising=False)
     fb_backend = _FakeProbeBackend()
     latch_none = BootLatch(require_ack=False)
@@ -484,12 +484,13 @@ def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
         cooldown_seconds=0.0,
         sweep_on_init=False,
     )
-    code_fb, resp_fb = asyncio.run(
-        pm_none.start_probe({"expected_boot_id": latch_none.boot_id, "steps": 3})
-    )
-    assert code_fb == 200
-    assert resp_fb["state"] == "completed"
-    assert fb_backend.builtin_called is True
+    with pytest.raises(SentinelError) as exc_absent:
+        asyncio.run(
+            pm_none.start_probe({"expected_boot_id": latch_none.boot_id, "steps": 3})
+        )
+    assert exc_absent.value.status_code == 503
+    assert exc_absent.value.error_code == "engine_plugin_required"
+    assert fb_backend.builtin_called is False
 
 
 # ---------------------------------------------------------------------------
@@ -1759,3 +1760,359 @@ def install_dispatch(engine_ctx, dispatch_manifest, device_launcher_adapter):
     assert st.dispatch_manifest is not None
     assert len(st.dispatch_manifest["entries"]) == 1
     assert st.dispatch_manifest["compatibility"]["engine"] == "vLLM"
+
+
+def test_seeded_gpu_recipe_ipc_avoids_large_tensor_serialization_and_materializes_deterministically(
+    tmp_path: Path,
+) -> None:
+    """201M-element MoE weights write a ~2 KB JSON recipe instead of 402 MB raw tensors."""
+    import types
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        SeededInputRecipe,
+        _estimate_capture_unit_input_bytes,
+        _load_tensor_payload,
+        _read_seeded_recipe_if_present,
+        _write_seeded_recipe,
+    )
+
+    moe_cu = _make_sample_capture_unit(
+        kind="custom_op",
+        capture_id="cap_moe_gemm",
+    )
+    moe_cu["localKernelKey"] = (
+        "vllm/0.34.0/nvidia/sm_89/moe_grouped_gemm/0123456789abcdef"
+    )
+    moe_cu["inputs"] = [
+        {"name": "x", "shape": ["num_tokens", 2048], "dtype": "bfloat16"},
+        {"name": "w1", "shape": [128, 768, 2048], "dtype": "bfloat16"},
+        {"name": "w2", "shape": [128, 2048, 768], "dtype": "bfloat16"},
+        {"name": "topk_ids", "shape": ["num_tokens", 8], "dtype": "int32"},
+        {"name": "topk_weights", "shape": ["num_tokens", 8], "dtype": "float32"},
+    ]
+    moe_cu["outputs"] = [
+        {"name": "y", "shape": ["num_tokens", 2048], "dtype": "bfloat16"}
+    ]
+    moe_cu["axes"] = {"num_tokens": {"type": "var", "default": 128}}
+    est = _estimate_capture_unit_input_bytes(moe_cu, {"num_tokens": 128})
+    # 2 * 128 * 768 * 2048 * 2 bytes = 768 MiB >> 16 MiB threshold.
+    assert est > 768 * 1024 * 1024
+
+    recipe = SeededInputRecipe(
+        capture_unit=moe_cu,
+        bucket_axes={"num_tokens": 128},
+        stress_profile="normal",
+        seed=424242,
+        estimated_bytes=est,
+    )
+    recipe_path = tmp_path / "moe_in.bin"
+    _write_seeded_recipe(recipe, recipe_path)
+    # File on disk must be tiny JSON (< 4 KB), never raw 800 MB tensors!
+    assert recipe_path.stat().st_size < 4096
+
+    parsed = _read_seeded_recipe_if_present(recipe_path)
+    assert parsed is not None
+    assert parsed.seed == 424242
+    assert parsed.estimated_bytes == est
+
+    seen_calls: list[tuple[str, int, str]] = []
+
+    class _RecipePlugin:
+        def generate_inputs(
+            self,
+            cu: dict[str, Any],
+            axes: dict[str, Any],
+            *,
+            stress_profile: str | None = None,
+            device: str = "cpu",
+            seed: int = 0,
+        ) -> list[Any]:
+            seen_calls.append((device, seed, str(stress_profile)))
+            # Deterministic synthetic return keyed by seed.
+            return [f"tensor:{cu['captureId']}:{axes['num_tokens']}:{device}:{seed}"]
+
+    fake_torch = types.SimpleNamespace()
+    mat_parent = _load_tensor_payload(
+        fake_torch,
+        recipe_path,
+        device="cuda",
+        engine_plugin=_RecipePlugin(),  # type: ignore[arg-type]
+    )
+    mat_child = _load_tensor_payload(
+        fake_torch,
+        recipe_path,
+        device="cuda",
+        engine_plugin=_RecipePlugin(),  # type: ignore[arg-type]
+    )
+    assert mat_parent == mat_child == ["tensor:cap_moe_gemm:128:cuda:424242"]
+    assert seen_calls == [("cuda", 424242, "normal"), ("cuda", 424242, "normal")]
+
+    # Without an active plugin, seeded recipe fails closed.
+    with pytest.raises(RuntimeError, match="ENGINE_PLUGIN_REQUIRED"):
+        _load_tensor_payload(fake_torch, recipe_path, device="cuda", engine_plugin=None)
+
+    # Parent output loads pass allow_recipe=False so candidate outputs cannot trigger recipe parsing.
+    _load_tensor_payload(
+        fake_torch,
+        recipe_path,
+        device="cpu",
+        engine_plugin=_RecipePlugin(),  # type: ignore[arg-type]
+        allow_recipe=False,
+    )
+    assert len(seen_calls) == 2
+
+    # Dict-form CaptureUnit inputs must estimate non-zero bytes identically to list-form inputs.
+    from gpustack_engine_sentinel.forge_verifier import (
+        _estimate_capture_unit_input_bytes,
+    )
+
+    dict_cu = {
+        "axes": {
+            "num_tokens": {"type": "var"},
+            "hidden_size": {"type": "const", "value": 2048},
+        },
+        "inputs": {
+            "x": {"shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"},
+            "weights": {"shape": [128, 768, 2048], "dtype": "bfloat16"},
+        },
+    }
+    assert (
+        _estimate_capture_unit_input_bytes(dict_cu, {"num_tokens": 128})
+        > 16 * 1024 * 1024
+    )
+
+    # ProbeManager._apply_backend_result accepts both "payload" and "raw_probe",
+    # and _enforce_payload_budget trims oversized raw_events / raw_model_metadata.
+    from gpustack_engine_sentinel.probe import ProbeManager, _enforce_payload_budget
+
+    pm = ProbeManager(
+        backend=types.SimpleNamespace(),
+        latch=types.SimpleNamespace(boot_id="boot-test"),
+        staging_root=tmp_path / "shm",
+    )
+    pm._apply_backend_result(
+        {
+            "status": "completed",
+            "raw_probe": {"raw_events": [{"name": "vllm::rms_norm"}]},
+        }
+    )
+    assert pm._record.state == "completed"
+    assert pm._record.payload is not None
+    assert pm._record.payload["raw_events"][0]["name"] == "vllm::rms_norm"
+
+    oversized_raw = {
+        "raw_events": [
+            {"name": f"vllm::op_{i}_" + ("x" * 120), "total_us": float(500 - i)}
+            for i in range(100)
+        ],
+        "raw_model_metadata": {
+            "live_modules": [
+                {"name": f"layers.{i}", "weight_shapes": {"w": [4096, 4096]}}
+                for i in range(100)
+            ],
+            "hf_config": {f"k{i}": i for i in range(100)},
+        },
+    }
+    trimmed_raw = _enforce_payload_budget(oversized_raw, max_bytes=2048)
+    assert len(json.dumps(trimmed_raw, separators=(",", ":")).encode("utf-8")) <= 2048
+    assert len(trimmed_raw["raw_events"]) < 100
+    assert len(trimmed_raw["raw_model_metadata"]["live_modules"]) < 100
+
+
+def test_delete_probe_aborts_blocked_sync_plugin_probe_without_lock_starvation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DELETE /gpustack/v1/probe must abort a slow sync plugin probe immediately without waiting for wall_clock_cap."""
+    import asyncio
+    import threading
+    import time
+    import types
+
+    from gpustack_engine_sentinel import probe as probe_mod
+    from gpustack_engine_sentinel.probe import ProbeManager
+
+    entered = threading.Event()
+    release = threading.Event()
+    aborted_ids: list[str] = []
+
+    class _SlowSyncPlugin:
+        protocol_version = "gpustack-forge-engine-plugin/v1"
+
+        def discover_and_probe(
+            self, engine_ctx: dict[str, Any], budget: dict[str, Any]
+        ) -> dict[str, Any]:
+            del engine_ctx, budget
+            entered.set()
+            release.wait(timeout=10.0)
+            return {"definitions": [], "workloads": [], "bottlenecks": []}
+
+    class _FakeBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, dict[str, Any]]:
+            return True, False, {}
+
+        async def abort_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
+            aborted_ids.append(str(spec.get("probe_id") or ""))
+            return {"ok": True}
+
+    class _FakeLatch:
+        boot_id = "boot-abort-test"
+
+        def check_expected_boot_id(self, expected: str | None) -> None:
+            del expected
+
+        def snapshot(self) -> Any:
+            return types.SimpleNamespace(boot_id=self.boot_id, paused=False)
+
+    monkeypatch.setattr(probe_mod, "load_engine_plugin", lambda: _SlowSyncPlugin())
+    pm = ProbeManager(
+        backend=_FakeBackend(),
+        latch=_FakeLatch(),
+        staging_root=tmp_path / "shm",
+        cooldown_seconds=0.0,
+        wall_clock_cap_seconds=10.0,
+    )
+
+    async def _run() -> None:
+        start_task = asyncio.create_task(
+            pm.start_probe({"expected_boot_id": "boot-abort-test", "steps": 3})
+        )
+        deadline = time.monotonic() + 2.0
+        while not entered.is_set():
+            if start_task.done():
+                # Surface any startup exception immediately instead of spinning forever.
+                await start_task
+                raise AssertionError("start_task finished before plugin entered")
+            assert time.monotonic() < deadline, (
+                "timed out waiting for sync plugin to enter"
+            )
+            await asyncio.sleep(0.01)
+
+        t0 = time.monotonic()
+        status, resp = await pm.delete_probe()
+        elapsed = time.monotonic() - t0
+        release.set()
+
+        assert status == 200
+        assert resp["state"] == "aborted"
+        assert elapsed < 2.0, f"delete_probe blocked on lock for {elapsed:.2f}s"
+        assert len(aborted_ids) == 1
+        await start_task
+
+    asyncio.run(_run())
+
+
+def test_single_op_custom_op_capture_unit_with_canonical_op_family_key_and_model_runner_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-op kind='custom_op' accepts canonical keys (e.g. moe_grouped_gemm) and
+    GPUModelRunner.load_model automatically installs plugin dispatch."""
+    import types
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        _validate_entry_op_and_capture_unit,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        patch_vllm_gpu_model_runner_module,
+    )
+    from gpustack_engine_sentinel.probe import parse_local_kernel_key
+
+    cu = _make_sample_capture_unit(
+        kind="custom_op",
+        capture_id="cap_single_moe",
+    )
+    cu["localKernelKey"] = "vllm/0.34.0/nvidia/sm_89/moe_grouped_gemm/fedcba9876543210"
+    key = cu["localKernelKey"]
+    parsed = parse_local_kernel_key(key, allow_capture_units=True)
+    stub_plugin = types.SimpleNamespace(manifest=types.SimpleNamespace(name="stub"))
+    is_cap, resolved_cu = _validate_entry_op_and_capture_unit(
+        raw_key=key,
+        parsed_key=parsed,
+        entry={"localKernelKey": key},
+        capture_units={key: cu},
+        active_plugin=stub_plugin,  # type: ignore[arg-type]
+        require_plugin=True,
+    )
+    assert is_cap is True
+    assert resolved_cu == cu
+
+    # Missing plugin fails closed when require_plugin=True.
+    with pytest.raises(ValueError, match="ENGINE_PLUGIN_REQUIRED"):
+        _validate_entry_op_and_capture_unit(
+            raw_key=key,
+            parsed_key=parsed,
+            entry={"localKernelKey": key},
+            capture_units={key: cu},
+            active_plugin=None,
+            require_plugin=True,
+        )
+
+    # Missing CaptureUnit fails closed when require_plugin=True.
+    with pytest.raises(ValueError, match="CAPTURE_UNIT_MISSING"):
+        _validate_entry_op_and_capture_unit(
+            raw_key=key,
+            parsed_key=parsed,
+            entry={"localKernelKey": key},
+            capture_units={},
+            active_plugin=stub_plugin,  # type: ignore[arg-type]
+            require_plugin=True,
+        )
+
+    # GPUModelRunner.load_model automatically triggers ensure_process_kernels_loaded + install_plugin_dispatch.
+    installed_ctxs: list[dict[str, Any]] = []
+    import gpustack_engine_sentinel.kernel_loader as kl
+
+    monkeypatch.setattr(
+        kl,
+        "ensure_process_kernels_loaded",
+        lambda **_kw: kl.KernelLoadStatus(configured=True, loaded_kernel_keys=[key]),
+    )
+    monkeypatch.setattr(
+        kl.get_process_kernel_registry(),
+        "install_plugin_dispatch",
+        lambda ctx, **_kw: installed_ctxs.append(dict(ctx)) or True,
+    )
+
+    class _DummyGPUModelRunner:
+        def __init__(self) -> None:
+            self.model: Any = None
+
+        def load_model(self) -> str:
+            self.model = object()
+            return "loaded"
+
+    fake_mod = types.ModuleType("vllm.v1.worker.gpu_model_runner")
+    fake_mod.GPUModelRunner = _DummyGPUModelRunner  # type: ignore[attr-defined]
+    patch_vllm_gpu_model_runner_module(fake_mod)
+
+    runner = _DummyGPUModelRunner()
+    assert runner.load_model() == "loaded"
+    assert len(installed_ctxs) == 2
+    assert installed_ctxs[0]["phase"] == "pre_load"
+    assert installed_ctxs[0]["engine"] == "vLLM"
+    assert installed_ctxs[0]["model_runner"] is runner
+    assert installed_ctxs[0]["model"] is None
+    assert installed_ctxs[1]["phase"] == "post_load"
+    assert installed_ctxs[1]["engine"] == "vLLM"
+    assert installed_ctxs[1]["model_runner"] is runner
+    assert installed_ctxs[1]["model"] is runner.model
+
+    # _normalize_plugin_generated_inputs admits declared CaptureUnit scalar kwargs (e.g. eps)
+    # while still rejecting truly undeclared kwargs.
+    from gpustack_engine_sentinel.forge_verifier import (
+        _normalize_plugin_generated_inputs,
+    )
+
+    cu_with_eps = {
+        "inputs": [{"name": "x"}, {"name": "weight"}],
+        "scalars": [{"name": "eps", "dtype": "float32", "value": 1e-6}],
+    }
+    assert _normalize_plugin_generated_inputs(
+        (["t_x", "t_w"], {"eps": 1e-6}), cu_with_eps
+    ) == [
+        "t_x",
+        "t_w",
+    ]
+    with pytest.raises(ValueError, match="undeclared keyword argument"):
+        _normalize_plugin_generated_inputs((["t_x", "t_w"], {"bogus": 1}), cu_with_eps)

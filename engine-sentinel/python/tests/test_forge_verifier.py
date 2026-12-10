@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import os
 import subprocess
@@ -20,10 +19,195 @@ from gpustack_engine_sentinel.forge_verifier import (
 from gpustack_engine_sentinel.forge_verifier import (
     main as verifier_main,
 )
-from gpustack_engine_sentinel.probe import format_local_kernel_key
-from gpustack_engine_sentinel.protocol import DISPATCH_MANIFEST_SCHEMA_VERSION
+from gpustack_engine_sentinel.probe import (
+    CAPTURE_UNIT_SCHEMA_VERSION,
+    format_local_kernel_key,
+    parse_local_kernel_key,
+)
+from gpustack_engine_sentinel.protocol import (
+    DISPATCH_MANIFEST_SCHEMA_VERSION,
+    ENV_FORGE_ENGINE_PLUGIN_DIR,
+    FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+)
 
 REPO_PYTHON_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _stage_verifier_test_plugin(root: Path) -> Path:
+    """Stage a minimal valid ForgeEnginePlugin/v1 bundle for fake-torch verifier unit tests."""
+    pkg_dir = root / "python" / "verifier_test_plugin"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    init_py = pkg_dir / "__init__.py"
+    init_py.write_text("", encoding="utf-8")
+    plugin_py = pkg_dir / "plugin.py"
+    plugin_py.write_text(
+        '''"""Minimal ForgeEnginePlugin/v1 test double for forge_verifier unit tests."""
+from __future__ import annotations
+from typing import Any
+
+
+def discover_and_probe(engine_ctx: dict[str, Any], budget: dict[str, Any]) -> dict[str, Any]:
+    del engine_ctx, budget
+    return {"capture_units": []}
+
+
+def build_stock_callable(capture_unit: dict[str, Any]) -> Any:
+    import torch
+
+    target = str(capture_unit.get("targetOp") or "")
+    if "moe_router_topk" in target:
+        k = int(((capture_unit.get("axes") or {}).get("top_k") or {}).get("value", 8))
+
+        def _ref_topk(logits: Any) -> tuple[Any, Any]:
+            probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
+            return torch.topk(probs, k, dim=-1)
+
+        return _ref_topk
+
+    if "custom_elementwise_fusion" in target:
+        return lambda x, y: x + y
+
+    def _ref_rmsnorm(x: Any, weight: Any, eps: float = 1e-6) -> Any:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight
+
+    return _ref_rmsnorm
+
+
+def generate_inputs(
+    capture_unit: dict[str, Any],
+    bucket_axes: dict[str, Any],
+    *,
+    stress_profile: str | None = None,
+    device: str = "cpu",
+    seed: int = 0,
+) -> list[Any]:
+    del stress_profile, seed
+    import torch
+
+    cu_axes = capture_unit.get("axes") or {}
+    axis_vals: dict[str, int] = {}
+    for k, v in cu_axes.items():
+        if isinstance(v, dict) and isinstance(v.get("value"), int):
+            axis_vals[str(k)] = int(v["value"])
+        elif isinstance(v, int):
+            axis_vals[str(k)] = int(v)
+    for k, v in (bucket_axes or {}).items():
+        if isinstance(v, int):
+            axis_vals[str(k)] = int(v)
+    axis_vals.setdefault("num_tokens", 2)
+    axis_vals.setdefault("hidden_size", 4)
+
+    out: list[Any] = []
+    for spec in capture_unit.get("inputs") or []:
+        shape = tuple(
+            int(d) if isinstance(d, int) else int(axis_vals.get(str(d), 2))
+            for d in spec["shape"]
+        )
+        dtype_name = str(spec.get("dtype") or "bfloat16")
+        dt = getattr(torch, dtype_name, dtype_name)
+        out.append(torch.randn(shape, device=device, dtype=dt))
+    return out
+
+
+def install_dispatch(
+    engine_ctx: dict[str, Any],
+    dispatch_manifest: dict[str, Any],
+    device_launcher_adapter: Any,
+) -> None:
+    del engine_ctx, dispatch_manifest, device_launcher_adapter
+    return None
+''',
+        encoding="utf-8",
+    )
+    files = {
+        "python/verifier_test_plugin/__init__.py": hashlib.sha256(
+            init_py.read_bytes()
+        ).hexdigest(),
+        "python/verifier_test_plugin/plugin.py": hashlib.sha256(
+            plugin_py.read_bytes()
+        ).hexdigest(),
+    }
+    (root / "checksums.sha256").write_text(
+        "\n".join(f"{digest}  {rel}" for rel, digest in sorted(files.items())) + "\n",
+        encoding="utf-8",
+    )
+    yaml_lines = [
+        "apiVersion: forge.gpustack.ai/v1alpha1",
+        "kind: ForgeEnginePlugin",
+        "metadata:",
+        "  name: verifier_test_plugin",
+        "spec:",
+        f"  protocolVersion: {FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION}",
+        "  entrypoint: verifier_test_plugin.plugin",
+        "  methods:",
+        "    - discover_and_probe",
+        "    - build_stock_callable",
+        "    - generate_inputs",
+        "    - install_dispatch",
+        "  checksums:",
+    ]
+    for rel, digest in sorted(files.items()):
+        yaml_lines.append(f"    {rel}: {digest}")
+    (root / "forge-engine-plugin.yaml").write_text(
+        "\n".join(yaml_lines) + "\n", encoding="utf-8"
+    )
+    return root
+
+
+@pytest.fixture(autouse=True)
+def _autouse_verifier_test_plugin(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin_dir = _stage_verifier_test_plugin(tmp_path_factory.mktemp("verifier_plugin"))
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_dir))
+
+
+def _write_capture_unit_for_key(
+    in_dir: Path,
+    *,
+    key: str,
+    capture_id: str,
+    axes: dict[str, Any] | None = None,
+    inputs: list[dict[str, Any]] | None = None,
+    outputs: list[dict[str, Any]] | None = None,
+    target_op: str | None = None,
+) -> None:
+    try:
+        parsed = parse_local_kernel_key(key, allow_capture_units=True)
+    except ValueError:
+        return
+    cu_dir = in_dir / "capture-units"
+    cu_dir.mkdir(parents=True, exist_ok=True)
+    op_fam = parsed["op_family"]
+    cu = {
+        "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+        "captureId": capture_id,
+        "kind": "fx_subgraph" if op_fam == "fx_subgraph" else "custom_op",
+        "localKernelKey": key,
+        "engine": parsed["engine"],
+        "engineVersion": parsed["engine_version"],
+        "manufacturer": parsed["manufacturer"],
+        "architecture": parsed["architecture"],
+        "targetOp": target_op or f"vllm::{op_fam}",
+        "axes": axes
+        or {
+            "hidden_size": {"type": "const", "value": 4096},
+            "num_tokens": {"type": "var"},
+        },
+        "inputs": inputs
+        or [
+            {"name": "x", "shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"},
+            {"name": "weight", "shape": ["hidden_size"], "dtype": "bfloat16"},
+        ],
+        "outputs": outputs
+        or [
+            {"name": "out", "shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"}
+        ],
+    }
+    (cu_dir / f"{capture_id}.json").write_text(
+        json.dumps(cu, indent=2), encoding="utf-8"
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -122,6 +306,12 @@ def _build_forge_dirs(
         + "\n",
         encoding="utf-8",
     )
+    for idx_k, tk in enumerate(target_keys):
+        _write_capture_unit_for_key(
+            in_dir,
+            key=tk,
+            capture_id=f"cap_rmsnorm_{idx_k}",
+        )
 
     lib_file = out_dir / "kernels" / "rmsnorm_v1" / "kernel.py"
     lib_file.write_text(
@@ -856,6 +1046,28 @@ def test_forge_verifier_default_executor_supports_tuple_outputs(
         ),
         encoding="utf-8",
     )
+    _write_capture_unit_for_key(
+        in_dir,
+        key=moe_key,
+        capture_id="cap_moe_router_topk_8",
+        target_op="vllm::moe_router_topk",
+        axes={
+            "num_experts_local": {"type": "const", "value": 8},
+            "top_k": {"type": "const", "value": 8},
+            "num_tokens": {"type": "var"},
+        },
+        inputs=[
+            {
+                "name": "logits",
+                "shape": ["num_tokens", "num_experts_local"],
+                "dtype": "bfloat16",
+            }
+        ],
+        outputs=[
+            {"name": "values", "shape": ["num_tokens", "top_k"], "dtype": "bfloat16"},
+            {"name": "indices", "shape": ["num_tokens", "top_k"], "dtype": "int64"},
+        ],
+    )
     (in_dir / "workloads" / "moe_router_topk_8.jsonl").write_text(
         json.dumps(
             {
@@ -1516,6 +1728,35 @@ def test_n2_allclose_near_atol_bf16_ulp_and_fp32_reference_evaluation(
             + "\n",
             encoding="utf-8",
         )
+        _write_capture_unit_for_key(
+            in_dir,
+            key=ew_key,
+            capture_id="cap_ew_16",
+            target_op="vllm::custom_elementwise_fusion",
+            axes={
+                "hidden_size": {"type": "const", "value": 16},
+                "num_tokens": {"type": "var"},
+            },
+            inputs=[
+                {
+                    "name": "x",
+                    "shape": ["num_tokens", "hidden_size"],
+                    "dtype": "bfloat16",
+                },
+                {
+                    "name": "y",
+                    "shape": ["num_tokens", "hidden_size"],
+                    "dtype": "bfloat16",
+                },
+            ],
+            outputs=[
+                {
+                    "name": "out",
+                    "shape": ["num_tokens", "hidden_size"],
+                    "dtype": "bfloat16",
+                }
+            ],
+        )
         lib_file = out_dir / "kernels" / "ew_v1" / "kernel.py"
         lib_file.write_text(
             f"def run(x, y):\n    return (x + y) + {delta!r}\n",
@@ -1873,115 +2114,6 @@ def test_security_blocks_stateful_call_count_cached_output_ack_spoof_and_cuda_st
     assert res_stream.overall_status == "FAILED"
 
 
-def test_namedtuple_topk_serialization_and_int64_index_tie_equivalence(
-    tmp_path: Path,
-) -> None:
-    from collections import namedtuple
-    from types import SimpleNamespace
-
-    from gpustack_engine_sentinel.forge_verifier import (
-        _compare_outputs,
-        _load_tensor_payload,
-        _save_tensor_payload,
-    )
-
-    # 1. Namedtuple output is normalized to plain tuple before torch.save so weights_only=True succeeds.
-    TopkReturn = namedtuple("topk", ["values", "indices"])
-    saved_objs: list[Any] = []
-
-    class _RealTensorStub:
-        def __init__(self, vals: list[Any]) -> None:
-            self.vals = vals
-
-        def detach(self) -> _RealTensorStub:
-            return self
-
-        def cpu(self) -> _RealTensorStub:
-            return self
-
-    def _strict_save(obj: Any, path: str) -> None:
-        saved_objs.append(obj)
-        assert type(obj) is tuple, f"Expected plain tuple, got {type(obj)}"
-        Path(path).write_text("ok", encoding="utf-8")
-
-    def _strict_load(
-        path: str, map_location: str = "cpu", weights_only: bool = False
-    ) -> Any:
-        del path, map_location
-        assert weights_only is True
-        return saved_objs[-1]
-
-    mock_real_torch = SimpleNamespace(
-        Tensor=_RealTensorStub, save=_strict_save, load=_strict_load
-    )
-    dest = tmp_path / "topk_out.bin"
-    nt_payload = TopkReturn(_RealTensorStub([0.5, 0.5]), _RealTensorStub([1, 0]))
-    _save_tensor_payload(mock_real_torch, nt_payload, dest)
-    loaded = _load_tensor_payload(mock_real_torch, dest, expected_dir=tmp_path)
-    assert type(loaded) is tuple
-
-    # 2. Integer top-k index equivalence on tied scores, bounds, uniqueness, and standalone exact equality.
-    fake_torch_dir = _write_fake_torch_module(tmp_path / "ft_idx")
-    spec_path = fake_torch_dir / "torch.py"
-    ns: dict[str, Any] = {}
-    exec(spec_path.read_text("utf-8"), ns)
-    FT = ns["_FakeTensor"]
-
-    logits = FT([2.0, 1.0, 1.002, -3.0], (1, 4), dtype="bfloat16")
-    ref_vals = FT([0.55, 0.20], (1, 2), dtype="bfloat16")
-    cand_vals = FT([0.55, 0.20], (1, 2), dtype="bfloat16")
-
-    # Tied indices (expert 2 vs expert 1 where |1.002 - 1.0| <= atol=0.01) -> PASS!
-    ok_tie, abs_tie, _ = _compare_outputs(
-        (cand_vals, FT([0, 2], (1, 2), dtype="int64")),
-        (ref_vals, FT([0, 1], (1, 2), dtype="int64")),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[logits],
-    )
-    assert ok_tie is True
-    assert abs_tie == pytest.approx(0.0)
-
-    # Duplicate index [0, 0] -> FAIL!
-    ok_dup, _, _ = _compare_outputs(
-        (cand_vals, FT([0, 0], (1, 2), dtype="int64")),
-        (ref_vals, FT([0, 1], (1, 2), dtype="int64")),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[logits],
-    )
-    assert ok_dup is False
-
-    # Out-of-bounds index [0, 4] when dim_size == 4 -> FAIL!
-    ok_oob, _, _ = _compare_outputs(
-        (cand_vals, FT([0, 4], (1, 2), dtype="int64")),
-        (ref_vals, FT([0, 1], (1, 2), dtype="int64")),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[logits],
-    )
-    assert ok_oob is False
-
-    # Non-tied wrong index [0, 3] (score -3.0 vs 1.0) -> FAIL!
-    ok_wrong, _, _ = _compare_outputs(
-        (cand_vals, FT([0, 3], (1, 2), dtype="int64")),
-        (ref_vals, FT([0, 1], (1, 2), dtype="int64")),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[logits],
-    )
-    assert ok_wrong is False
-
-    # Standalone integer tensor falls back to exact equality -> FAIL when indices differ!
-    ok_standalone, _, _ = _compare_outputs(
-        FT([0, 2, 1], (3,), dtype="int64"),
-        FT([0, 1, 2], (3,), dtype="int64"),
-        atol=0.01,
-        rtol=0.01,
-    )
-    assert ok_standalone is False
-
-
 def test_security_defeats_two_input_parity_memoization_and_frame_locals_exposure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2064,6 +2196,15 @@ def test_security_defeats_two_input_parity_memoization_and_frame_locals_exposure
         manifest["entries"][0]["definition"] = "rmsnorm_64"
         (out_dir / "dispatch-manifest.json").write_text(
             json.dumps(manifest), encoding="utf-8"
+        )
+        _write_capture_unit_for_key(
+            in_dir,
+            key=small_key,
+            capture_id="cap_rmsnorm_64",
+            axes={
+                "hidden_size": {"type": "const", "value": 64},
+                "num_tokens": {"type": "var"},
+            },
         )
         return in_dir, out_dir, rep_path
 
@@ -2164,45 +2305,6 @@ def test_security_defeats_two_input_parity_memoization_and_frame_locals_exposure
     forbidden = {"ack_fd", "cmd_fd", "loaded_a", "loaded_b", "time_call"}
     assert forbidden.isdisjoint(set(leaked["f1"])), leaked["f1"]
     assert forbidden.isdisjoint(set(leaked["f2"])), leaked["f2"]
-
-
-def test_topk_shift_invariant_softmax_rejects_swapped_high_logits_and_accepts_true_tie(
-    tmp_path: Path,
-) -> None:
-    from gpustack_engine_sentinel.forge_verifier import _compare_outputs
-
-    fake_torch_dir = _write_fake_torch_module(tmp_path / "ft_shift_topk")
-    ns: dict[str, Any] = {}
-    exec((fake_torch_dir / "torch.py").read_text("utf-8"), ns)
-    FT = ns["_FakeTensor"]
-    softmax_fn = ns["softmax"]
-    topk_fn = ns["topk"]
-
-    # High unnormalized logits [[80.0, 79.3, 0.0, 0.0]]: probs are ~[0.6682, 0.3318, 0.0, 0.0].
-    high_logits = FT([80.0, 79.3, 0.0, 0.0], (1, 4), dtype="float32")
-    ref_probs, ref_idx = topk_fn(softmax_fn(high_logits, dim=-1), k=2, dim=-1)
-    swapped_idx = FT([1, 0], (1, 2), dtype="int64")
-
-    ok_swapped, _, _ = _compare_outputs(
-        (ref_probs.clone(), swapped_idx),
-        (ref_probs, ref_idx),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[high_logits],
-    )
-    assert ok_swapped is False
-
-    # Genuine tie [[80.0, 80.0, 0.0, 0.0]]: probs are [0.5, 0.5, 0.0, 0.0], swapped [1, 0] is accepted.
-    tied_logits = FT([80.0, 80.0, 0.0, 0.0], (1, 4), dtype="float32")
-    tie_probs, tie_idx = topk_fn(softmax_fn(tied_logits, dim=-1), k=2, dim=-1)
-    ok_true_tie, _, _ = _compare_outputs(
-        (tie_probs.clone(), swapped_idx),
-        (tie_probs, tie_idx),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[tied_logits],
-    )
-    assert ok_true_tie is True
 
 
 def test_strict_threshold_validation_rejects_bool_nan_inf_negative_and_sub_101_request(
@@ -2334,225 +2436,6 @@ def test_strict_threshold_validation_rejects_bool_nan_inf_negative_and_sub_101_r
             tmp_path / "inf_report.json",
             {"overallStatus": "FAILED", "bad": float("inf")},
         )
-
-
-def test_topk_large_vocab_max_normalized_weights_rejects_wrong_indices(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import random
-
-    from gpustack_engine_sentinel.forge_verifier import _compare_outputs
-
-    fake_torch_dir = _write_fake_torch_module(tmp_path / "ft_large_vocab")
-    with (fake_torch_dir / "torch.py").open("a", encoding="utf-8") as fh:
-        fh.write(
-            "\n_GAUSS_RNG = random.Random(12345)\n"
-            "def randn(shape, device=None, dtype=None):\n"
-            "    del device\n"
-            "    dims = tuple(int(d) for d in shape) if isinstance(shape, (list, tuple)) else (int(shape),)\n"
-            "    count = math.prod(dims) if dims else 1\n"
-            "    return _FakeTensor([_GAUSS_RNG.gauss(0.0, 1.0) for _ in range(count)], dims, dtype=dtype or float32)\n"
-        )
-
-    ns: dict[str, Any] = {}
-    exec((fake_torch_dir / "torch.py").read_text("utf-8"), ns)
-    FT = ns["_FakeTensor"]
-    softmax_fn = ns["softmax"]
-    topk_fn = ns["topk"]
-
-    # 1. Realistic 32768-wide N(0, 1) row: wrong indices [0..7] with matching values must fail.
-    rng = random.Random(42)
-    vocab_vals = [rng.gauss(0.0, 1.0) for _ in range(32768)]
-    vocab_logits = FT(vocab_vals, (1, 32768), dtype="float32")
-    ref_probs, ref_idx = topk_fn(softmax_fn(vocab_logits, dim=-1), k=8, dim=-1)
-    wrong_idx = FT(list(range(8)), (1, 8), dtype="int64")
-
-    ok_wrong, _, _ = _compare_outputs(
-        (ref_probs.clone(), wrong_idx),
-        (ref_probs, ref_idx),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[vocab_logits],
-    )
-    assert ok_wrong is False
-
-    # Shift invariance (logits + 80.0): matching indices pass and wrong indices still fail.
-    shifted_logits = vocab_logits + 80.0
-    shifted_probs, shifted_idx = topk_fn(
-        softmax_fn(shifted_logits, dim=-1), k=8, dim=-1
-    )
-    ok_shifted_exact, _, _ = _compare_outputs(
-        (shifted_probs.clone(), shifted_idx.clone()),
-        (shifted_probs, shifted_idx),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[shifted_logits],
-    )
-    assert ok_shifted_exact is True
-
-    ok_shifted_wrong, _, _ = _compare_outputs(
-        (shifted_probs.clone(), wrong_idx),
-        (shifted_probs, shifted_idx),
-        atol=0.01,
-        rtol=0.01,
-        inputs=[shifted_logits],
-    )
-    assert ok_shifted_wrong is False
-
-    # Genuine tie [[80.0, 80.0, 0.0, 0.0]] accepts swapped [1, 0], while [[80.0, 79.3, 0.0, 0.0]] rejects it.
-    swapped_2 = FT([1, 0], (1, 2), dtype="int64")
-    tied_logits = FT([80.0, 80.0, 0.0, 0.0], (1, 4), dtype="float32")
-    tied_probs, tied_idx = topk_fn(softmax_fn(tied_logits, dim=-1), k=2, dim=-1)
-    assert (
-        _compare_outputs(
-            (tied_probs.clone(), swapped_2),
-            (tied_probs, tied_idx),
-            atol=0.01,
-            rtol=0.01,
-            inputs=[tied_logits],
-        )[0]
-        is True
-    )
-
-    distinct_logits = FT([80.0, 79.3, 0.0, 0.0], (1, 4), dtype="float32")
-    distinct_probs, distinct_idx = topk_fn(
-        softmax_fn(distinct_logits, dim=-1), k=2, dim=-1
-    )
-    assert (
-        _compare_outputs(
-            (distinct_probs.clone(), swapped_2),
-            (distinct_probs, distinct_idx),
-            atol=0.01,
-            rtol=0.01,
-            inputs=[distinct_logits],
-        )[0]
-        is False
-    )
-
-    # 2. End-to-end live-verifier check at dim_size = 4096 with N(0, 1) logits returning wrong [0..7] indices.
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    monkeypatch.setenv(
-        "PYTHONPATH",
-        os.pathsep.join(
-            p for p in [str(fake_torch_dir), str(REPO_PYTHON_ROOT), existing_pp] if p
-        ),
-    )
-    monkeypatch.setenv("GPUSTACK_FORGE_VERIFY_WARMUP_ITERS", "1")
-    monkeypatch.setenv("GPUSTACK_FORGE_VERIFY_BENCH_ITERS", "2")
-
-    base = tmp_path / "e2e_wide_topk"
-    in_dir = base / "input"
-    out_dir = base / "output"
-    rep_path = base / "verified" / "verification-report.json"
-    (in_dir / "definitions").mkdir(parents=True)
-    (in_dir / "workloads").mkdir(parents=True)
-    (out_dir / "solutions").mkdir(parents=True)
-    (out_dir / "kernels" / "moe_wide").mkdir(parents=True)
-
-    wide_key = format_local_kernel_key(
-        engine="vLLM",
-        engine_version="0.8.5",
-        manufacturer="nvidia",
-        arch="sm_90a",
-        op_family="moe_router_topk",
-        const_axes={"num_experts_local": 4096, "top_k": 8},
-        input_dtypes=["bfloat16"],
-        output_dtypes=["bfloat16", "int64"],
-    )
-    (in_dir / "forge-request.json").write_text(
-        json.dumps(
-            {
-                "engine": "vLLM",
-                "engineVersion": "0.8.5",
-                "manufacturer": "nvidia",
-                "architecture": "sm_90a",
-                "minSpeedupRatio": 0.0,
-                "atol": 0.01,
-                "rtol": 0.01,
-                "targetKernelKeys": [wide_key],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (in_dir / "definitions" / "moe_4096.json").write_text(
-        json.dumps(
-            {
-                "name": "moe_4096",
-                "op_type": "moe_router_topk",
-                "local_kernel_key": wide_key,
-                "axes": {
-                    "num_experts_local": {"type": "const", "value": 4096},
-                    "top_k": {"type": "const", "value": 8},
-                    "num_tokens": {"type": "var"},
-                },
-                "inputs": {
-                    "logits": {
-                        "shape": ["num_tokens", "num_experts_local"],
-                        "dtype": "bfloat16",
-                    }
-                },
-                "outputs": {
-                    "values": {"shape": ["num_tokens", "top_k"], "dtype": "bfloat16"},
-                    "indices": {"shape": ["num_tokens", "top_k"], "dtype": "int64"},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (in_dir / "workloads" / "moe_4096.jsonl").write_text(
-        json.dumps(
-            {"uuid": "wl-moe-4096", "definition": "moe_4096", "axes": {"num_tokens": 2}}
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    lib_file = out_dir / "kernels" / "moe_wide" / "kernel.py"
-    lib_file.write_text(
-        "import torch\n"
-        "def run(logits):\n"
-        "    probs = torch.softmax(logits, dim=-1)\n"
-        "    vals, _ = torch.topk(probs, k=8, dim=-1)\n"
-        "    rows = vals.shape[0]\n"
-        "    bad_idx = torch.tensor([list(range(8)) for _ in range(rows)], dtype=torch.int64)\n"
-        "    return (vals, bad_idx)\n",
-        encoding="utf-8",
-    )
-    sol_file = out_dir / "solutions" / "moe_wide.json"
-    sol_file.write_text(json.dumps({"name": "moe_wide"}), encoding="utf-8")
-    (out_dir / "dispatch-manifest.json").write_text(
-        json.dumps(
-            {
-                "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
-                "compatibility": {
-                    "engine": "vLLM",
-                    "engineVersion": "0.8.5",
-                    "manufacturer": "nvidia",
-                    "architecture": "sm_90a",
-                },
-                "entries": [
-                    {
-                        "localKernelKey": wide_key,
-                        "definition": "moe_4096",
-                        "solutionPath": "solutions/moe_wide.json",
-                        "libraryPath": "kernels/moe_wide/kernel.py",
-                        "entrypoint": "run",
-                        "librarySha256": _sha256(lib_file),
-                        "solutionSha256": _sha256(sol_file),
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    res = verify_forge_output(
-        input_dir=in_dir,
-        output_dir=out_dir,
-        report_path=rep_path,
-        min_speedup_ratio=0.0,
-    )
-    assert res.overall_status == "FAILED"
-    assert res.entries[0]["evaluation"]["correctness"]["allclose_passed"] is False
 
 
 def test_nonfinite_and_bool_evaluation_sanitizes_report_and_aligns_omitted_allclose(
@@ -2879,923 +2762,6 @@ def test_forge_verifier_major_minor_engine_version_compatibility(
             executor=_pass_exec,
         )
         assert res_bad.overall_status == "FAILED", case_name
-
-
-def test_forge_verifier_sorted_json_inputs_writable_cache_and_cuda_event_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from gpustack_engine_sentinel.forge_verifier import (
-        _build_isolated_child_env,
-        _generate_synthetic_inputs,
-        _make_call_timer,
-        _resolve_trusted_reference_callable,
-    )
-
-    # 1. Alphabetically-sorted Go JSON map keys still map to canonical reference argument order.
-    class _ShapeTorch:
-        bfloat16 = "bfloat16"
-        float32 = "float32"
-
-        @staticmethod
-        def randn(
-            shape: list[int], device: str = "cpu", dtype: str = "float32"
-        ) -> tuple[tuple[int, ...], str, str]:
-            return (tuple(shape), device, dtype)
-
-        @staticmethod
-        def zeros(
-            shape: list[int], device: str = "cpu", dtype: str = "float32"
-        ) -> tuple[tuple[int, ...], str, str]:
-            return (tuple(shape), device, dtype)
-
-    rmsnorm_def = {
-        "axes": {
-            "hidden_size": {"type": "const", "value": 4096},
-            "num_tokens": {"type": "var"},
-        },
-        "inputs": {
-            "weight": {"shape": ["hidden_size"], "dtype": "bfloat16"},
-            "x": {"shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"},
-        },
-    }
-    rms_ref = _resolve_trusted_reference_callable(_ShapeTorch, "rmsnorm", rmsnorm_def)
-    rms_inputs = _generate_synthetic_inputs(
-        _ShapeTorch, rmsnorm_def, [{"axes": {"num_tokens": 4}}], "cpu", ref_fn=rms_ref
-    )[0]
-    assert [t[0] for t in rms_inputs] == [(4, 4096), (4096,)]
-
-    rope_def = {
-        "axes": {
-            "head_dim": {"type": "const", "value": 128},
-            "num_heads_local": {"type": "const", "value": 32},
-            "num_tokens": {"type": "var"},
-        },
-        "inputs": {
-            "cos": {"shape": ["num_tokens", "head_dim"], "dtype": "bfloat16"},
-            "k": {
-                "shape": ["num_tokens", "num_heads_local", "head_dim"],
-                "dtype": "bfloat16",
-            },
-            "q": {
-                "shape": ["num_tokens", "num_heads_local", "head_dim"],
-                "dtype": "bfloat16",
-            },
-            "sin": {"shape": ["num_tokens", "head_dim"], "dtype": "bfloat16"},
-        },
-    }
-    rope_ref = _resolve_trusted_reference_callable(
-        _ShapeTorch, "rope_kv_append", rope_def
-    )
-    rope_inputs = _generate_synthetic_inputs(
-        _ShapeTorch, rope_def, [{"axes": {"num_tokens": 2}}], "cpu", ref_fn=rope_ref
-    )[0]
-    assert [t[0] for t in rope_inputs] == [
-        (2, 32, 128),
-        (2, 32, 128),
-        (2, 128),
-        (2, 128),
-    ]
-
-    # 2. Unwritable HOME=/ is overridden with a writable cache root for Triton/Inductor.
-    monkeypatch.setenv("HOME", "/")
-    env_auto = _build_isolated_child_env()
-    assert env_auto["HOME"] != "/"
-    assert env_auto["TRITON_CACHE_DIR"].startswith(env_auto["HOME"])
-    assert env_auto["TORCHINDUCTOR_CACHE_DIR"].startswith(env_auto["HOME"])
-    assert env_auto["XDG_CACHE_HOME"].startswith(env_auto["HOME"])
-
-    explicit_cache = tmp_path / "child_cache"
-    env_explicit = _build_isolated_child_env(cache_root=explicit_cache)
-    assert env_explicit["HOME"] == str(explicit_cache)
-    assert env_explicit["TRITON_CACHE_DIR"] == str(explicit_cache / "triton")
-
-    # 3. CUDA timer records end event before synchronizing (no host sync inside timed window).
-    trace: list[str] = []
-
-    class _FakeEvent:
-        def __init__(self, enable_timing: bool = False) -> None:
-            del enable_timing
-            self.tag = "start" if len(trace) == 0 else "end"
-
-        def record(self) -> None:
-            trace.append(f"record:{self.tag}")
-
-        def synchronize(self) -> None:
-            trace.append(f"sync:{self.tag}")
-
-        def elapsed_time(self, other: _FakeEvent) -> float:
-            del other
-            return 0.015
-
-    class _FakeCuda:
-        Event = _FakeEvent
-
-        @staticmethod
-        def synchronize() -> None:
-            trace.append("cuda_sync")
-
-    class _FakeTorch:
-        cuda = _FakeCuda
-
-    timer = _make_call_timer(_FakeTorch, "cuda")
-    # Distinguish start vs end event tags cleanly.
-    trace.clear()
-    ms, out = timer(lambda x: (trace.append("fn"), x + 1)[1], [41])
-    assert out == 42
-    assert ms == pytest.approx(0.015)
-    assert trace.index("fn") < trace.index("sync:start")
-    assert trace.count("cuda_sync") == 1
-    assert trace[0] == "cuda_sync"
-
-
-def test_engine_native_baseline_verdict_gate_and_isolated_subprocess_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from gpustack_engine_sentinel.forge_verifier import (
-        VerificationThresholds,
-        _evaluate_candidate_verdict,
-        _probe_engine_native_baseline_isolated,
-    )
-
-    th = VerificationThresholds(min_speedup_ratio=1.05, atol=1e-2, rtol=1e-2)
-
-    # 1. Candidate 3x over eager PyTorch but 0.9x vs engine-native -> FAILED.
-    ok_reg, reason_reg = _evaluate_candidate_verdict(
-        {
-            "status": "PASSED",
-            "correctness": {
-                "allclose_passed": True,
-                "max_abs_error": 0.0,
-                "max_relative_error": 0.0,
-            },
-            "performance": {
-                "speedup_factor": 3.0,
-                "latency_ms": 0.10,
-                "reference_latency_ms": 0.30,
-                "engine_baseline_latency_ms": 0.09,
-                "engine_baseline_speedup_factor": 0.90,
-                "engine_baseline_source": "vllm._custom_ops",
-                "host_bound_ratio": 2.5,
-                "measurement_mode": "cold_l2_graph",
-            },
-        },
-        th,
-    )
-    assert ok_reg is False
-    assert "engine_baseline_speedup_factor" in reason_reg
-
-    # 2. Candidate beating both eager and engine-native passes even with high diagnostic host_bound_ratio.
-    ok_fast, _ = _evaluate_candidate_verdict(
-        {
-            "status": "PASSED",
-            "correctness": {
-                "allclose_passed": True,
-                "max_abs_error": 0.0,
-                "max_relative_error": 0.0,
-            },
-            "performance": {
-                "speedup_factor": 3.0,
-                "latency_ms": 0.002,
-                "reference_latency_ms": 0.006,
-                "engine_baseline_latency_ms": 0.003,
-                "engine_baseline_speedup_factor": 1.50,
-                "engine_baseline_source": "sgl_kernel",
-                "host_bound_ratio": 4.2,
-                "measurement_mode": "cold_l2_graph",
-            },
-        },
-        th,
-    )
-    assert ok_fast is True
-
-    # 3. Unavailable native baseline (omitted engine_baseline_speedup_factor) NEVER rejects a valid candidate.
-    ok_unavail, _ = _evaluate_candidate_verdict(
-        {
-            "status": "PASSED",
-            "correctness": {
-                "allclose_passed": True,
-                "max_abs_error": 0.0,
-                "max_relative_error": 0.0,
-            },
-            "performance": {
-                "speedup_factor": 1.25,
-                "latency_ms": 0.4,
-                "reference_latency_ms": 0.5,
-                "engine_baseline_source": "unavailable",
-                "measurement_mode": "cold_l2_graph",
-            },
-        },
-        th,
-    )
-    assert ok_unavail is True
-
-    # 4. Isolated --_eval-engine-baseline-fd subprocess tests: parity-verified native, crash fallback, mismatch fallback.
-    fake_torch_dir = _write_fake_torch_module(tmp_path / "fake_torch_eb")
-    with (fake_torch_dir / "torch.py").open("a", encoding="utf-8") as fh:
-        fh.write(
-            "\ndef empty_like(t):\n"
-            "    return _FakeTensor([0.0] * len(t._vals), t.shape, dtype=t.dtype)\n"
-        )
-    vllm_pkg = fake_torch_dir / "vllm"
-    vllm_pkg.mkdir()
-    (vllm_pkg / "__init__.py").write_text("", encoding="utf-8")
-
-    defn = {
-        "name": "rmsnorm_16",
-        "op_type": "rmsnorm",
-        "axes": {
-            "hidden_size": {"type": "const", "value": 16},
-            "num_tokens": {"type": "var"},
-        },
-        "inputs": {
-            "x": {"shape": ["num_tokens", "hidden_size"], "dtype": "float32"},
-            "weight": {"shape": ["hidden_size"], "dtype": "float32"},
-        },
-        "outputs": {
-            "out": {"shape": ["num_tokens", "hidden_size"], "dtype": "float32"}
-        },
-    }
-    wls = [{"axes": {"num_tokens": 2}}]
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    monkeypatch.setenv(
-        "PYTHONPATH",
-        os.pathsep.join(
-            p for p in [str(fake_torch_dir), str(REPO_PYTHON_ROOT), existing_pp] if p
-        ),
-    )
-
-    # 4a. Parity-verified vllm._custom_ops.rms_norm resolves and reports finite latency_ms.
-    (vllm_pkg / "_custom_ops.py").write_text(
-        "import torch\n"
-        "def rms_norm(out, x, weight, eps):\n"
-        "    res = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight\n"
-        "    out._vals = list(res._vals)\n",
-        encoding="utf-8",
-    )
-    src_ok, lat_ok = _probe_engine_native_baseline_isolated(
-        engine="vLLM",
-        op_family="rmsnorm",
-        definition=defn,
-        workloads=wls,
-        thresholds=th,
-        warmup_iters=1,
-        bench_iters=2,
-        timing_mode="eager",
-        graph_reps=1,
-        is_mutable=False,
-    )
-    assert src_ok == "vllm._custom_ops"
-    assert lat_ok is not None and lat_ok > 0.0
-
-    # 4b. Crashing native extension (SIGSEGV-like os._exit(139)) falls back cleanly to unavailable.
-    (vllm_pkg / "_custom_ops.py").write_text(
-        "import os\ndef rms_norm(out, x, weight, eps):\n    os._exit(139)\n",
-        encoding="utf-8",
-    )
-    src_crash, lat_crash = _probe_engine_native_baseline_isolated(
-        engine="vLLM",
-        op_family="rmsnorm",
-        definition=defn,
-        workloads=wls,
-        thresholds=th,
-        warmup_iters=1,
-        bench_iters=2,
-        timing_mode="eager",
-        graph_reps=1,
-        is_mutable=False,
-    )
-    assert src_crash == "unavailable"
-    assert lat_crash is None
-
-    # 4c. Numerically wrong native op (parity mismatch) falls back cleanly to unavailable.
-    (vllm_pkg / "_custom_ops.py").write_text(
-        "def rms_norm(out, x, weight, eps):\n"
-        "    out._vals = [999.0] * len(out._vals)\n",
-        encoding="utf-8",
-    )
-    src_bad, lat_bad = _probe_engine_native_baseline_isolated(
-        engine="vLLM",
-        op_family="rmsnorm",
-        definition=defn,
-        workloads=wls,
-        thresholds=th,
-        warmup_iters=1,
-        bench_iters=2,
-        timing_mode="eager",
-        graph_reps=1,
-        is_mutable=False,
-    )
-    assert src_bad == "unavailable"
-    assert lat_bad is None
-
-
-def test_fused_add_rmsnorm_and_chained_linear_attention_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from gpustack_engine_sentinel.forge_verifier import (
-        _resolve_trusted_reference_callable,
-    )
-
-    fake_torch_dir = _write_fake_torch_module(tmp_path / "fake_torch_fusion")
-    with (fake_torch_dir / "torch.py").open("a", encoding="utf-8") as fh:
-        fh.write(
-            "\n"
-            "def _copy_in(self, other):\n"
-            "    self._vals = list(other._vals)\n"
-            "    return self\n"
-            "_FakeTensor.copy_ = _copy_in\n"
-            "def _clamp(self, *args, **kwargs):\n"
-            "    lo = kwargs.get('min', args[0] if len(args) >= 1 else None)\n"
-            "    hi = kwargs.get('max', args[1] if len(args) >= 2 else None)\n"
-            "    vals = self._vals\n"
-            "    if lo is not None:\n"
-            "        vals = [max(v, float(lo)) for v in vals]\n"
-            "    if hi is not None:\n"
-            "        vals = [min(v, float(hi)) for v in vals]\n"
-            "    return _FakeTensor(vals, self.shape, dtype=self.dtype)\n"
-            "_FakeTensor.clamp = _clamp\n"
-            "def _neg(self):\n"
-            "    return _FakeTensor([-v for v in self._vals], self.shape, dtype=self.dtype)\n"
-            "_FakeTensor.__neg__ = _neg\n"
-            "def _rsub(self, other):\n"
-            "    return _FakeTensor([float(other) - v for v in self._vals], self.shape, dtype=self.dtype)\n"
-            "_FakeTensor.__rsub__ = _rsub\n"
-            "def _unsqueeze(self, dim):\n"
-            "    shp = list(self.shape)\n"
-            "    idx = dim if dim >= 0 else len(shp) + dim + 1\n"
-            "    shp.insert(idx, 1)\n"
-            "    return _FakeTensor(list(self._vals), tuple(shp), dtype=self.dtype)\n"
-            "_FakeTensor.unsqueeze = _unsqueeze\n"
-            "_orig_getitem = _FakeTensor.__getitem__\n"
-            "def _ext_getitem(self, idx):\n"
-            "    if isinstance(idx, tuple) and idx and idx[0] is Ellipsis and all(x is None for x in idx[1:]):\n"
-            "        return _FakeTensor(list(self._vals), self.shape + (1,) * (len(idx) - 1), dtype=self.dtype)\n"
-            "    return _orig_getitem(self, idx)\n"
-            "_FakeTensor.__getitem__ = _ext_getitem\n"
-            "def _orig_bcast(a_vals, a_shape, b_vals, b_shape):\n"
-            "    if a_shape == b_shape:\n"
-            "        return a_vals, b_vals, a_shape\n"
-            "    ndim = max(len(a_shape), len(b_shape))\n"
-            "    sa = (1,) * (ndim - len(a_shape)) + a_shape\n"
-            "    sb = (1,) * (ndim - len(b_shape)) + b_shape\n"
-            "    out_shape = tuple(max(x, y) for x, y in zip(sa, sb, strict=True))\n"
-            "    def _strides(shp):\n"
-            "        st = [1] * len(shp)\n"
-            "        acc = 1\n"
-            "        for i in range(len(shp) - 1, -1, -1):\n"
-            "            st[i] = 0 if shp[i] == 1 else acc\n"
-            "            acc *= shp[i]\n"
-            "        return st\n"
-            "    sta, stb = _strides(sa), _strides(sb)\n"
-            "    total = math.prod(out_shape)\n"
-            "    oa, ob = [], []\n"
-            "    for flat in range(total):\n"
-            "        rem = flat\n"
-            "        ia = ib = 0\n"
-            "        for dim_i in range(ndim - 1, -1, -1):\n"
-            "            coord = rem % out_shape[dim_i]\n"
-            "            rem //= out_shape[dim_i]\n"
-            "            ia += coord * sta[dim_i]\n"
-            "            ib += coord * stb[dim_i]\n"
-            "        oa.append(a_vals[ia])\n"
-            "        ob.append(b_vals[ib])\n"
-            "    return oa, ob, out_shape\n"
-            "_bcast_pair = _orig_bcast\n"
-            "def exp(t):\n"
-            "    return _FakeTensor([math.exp(max(-20.0, min(20.0, v))) for v in t._vals], t.shape, dtype=t.dtype)\n"
-            "def sigmoid(t):\n"
-            "    return _FakeTensor([1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, v)))) for v in t._vals], t.shape, dtype=t.dtype)\n"
-            "def abs(t):\n"
-            "    return t.abs()\n"
-            "def equal(a, b):\n"
-            "    return a.shape == b.shape and a._vals == b._vals\n"
-            "def einsum(eq, a, b):\n"
-            "    if eq == '...hd,...hde->...he':\n"
-            "        T, H, D = a.shape\n"
-            "        E = b.shape[3]\n"
-            "        out = []\n"
-            "        for t in range(T):\n"
-            "            for h in range(H):\n"
-            "                for e in range(E):\n"
-            "                    acc = 0.0\n"
-            "                    for d in range(D):\n"
-            "                        acc += a._vals[(t * H + h) * D + d] * b._vals[((t * H + h) * D + d) * E + e]\n"
-            "                    out.append(acc)\n"
-            "        return _FakeTensor(out, (T, H, E), dtype=a.dtype)\n"
-            "    if eq == '...hd,...he->...hde':\n"
-            "        T, H, D = a.shape\n"
-            "        E = b.shape[2]\n"
-            "        out = []\n"
-            "        for t in range(T):\n"
-            "            for h in range(H):\n"
-            "                for d in range(D):\n"
-            "                    av = a._vals[(t * H + h) * D + d]\n"
-            "                    for e in range(E):\n"
-            "                        out.append(av * b._vals[(t * H + h) * E + e])\n"
-            "        return _FakeTensor(out, (T, H, D, E), dtype=a.dtype)\n"
-            "    raise ValueError(eq)\n"
-        )
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    monkeypatch.setenv(
-        "PYTHONPATH",
-        os.pathsep.join(
-            p for p in [str(fake_torch_dir), str(REPO_PYTHON_ROOT), existing_pp] if p
-        ),
-    )
-
-    # 1. Per-variant trusted reference resolution distinguishes gdn / kda / mamba2.
-    gdn_ref = _resolve_trusted_reference_callable(
-        object(), "linear_attention_recurrent", {"constants": {"variant": "gdn"}}
-    )
-    kda_ref = _resolve_trusted_reference_callable(
-        object(), "linear_attention_recurrent", {"constants": {"variant": "kda"}}
-    )
-    m2_ref = _resolve_trusted_reference_callable(
-        object(), "linear_attention_recurrent", {"constants": {"variant": "mamba2"}}
-    )
-    assert list(inspect.signature(gdn_ref).parameters) == [
-        "q",
-        "k",
-        "v",
-        "state",
-        "g",
-        "beta",
-    ]
-    assert list(inspect.signature(kda_ref).parameters) == [
-        "q",
-        "k",
-        "v",
-        "state",
-        "g",
-        "beta",
-    ]
-    assert list(inspect.signature(m2_ref).parameters) == [
-        "x",
-        "b",
-        "c",
-        "state",
-        "dt",
-        "a",
-    ]
-
-    # 2. End-to-end fused_add_rmsnorm (mutable tuple2, stress profiles + rotating pointers + calibrate_overhead).
-    base_fa = tmp_path / "fused_add_e2e"
-    in_fa, out_fa, rep_fa = (
-        base_fa / "input",
-        base_fa / "output",
-        base_fa / "verified" / "verification-report.json",
-    )
-    (in_fa / "definitions").mkdir(parents=True)
-    (in_fa / "workloads").mkdir(parents=True)
-    (out_fa / "solutions").mkdir(parents=True)
-    (out_fa / "kernels" / "fa_v1").mkdir(parents=True)
-    fa_key = format_local_kernel_key(
-        engine="vLLM",
-        engine_version="0.8.5",
-        manufacturer="nvidia",
-        arch="sm_90a",
-        op_family="fused_add_rmsnorm",
-        const_axes={"hidden_size": 16},
-        input_dtypes=["bfloat16", "bfloat16", "bfloat16"],
-        output_dtypes=["bfloat16", "bfloat16"],
-    )
-    (in_fa / "forge-request.json").write_text(
-        json.dumps(
-            {
-                "engine": "vLLM",
-                "engineVersion": "0.8.5",
-                "manufacturer": "nvidia",
-                "architecture": "sm_90a",
-                "minSpeedupRatio": 0.0,
-                "atol": 1e-2,
-                "rtol": 1e-2,
-                "targetKernelKeys": [fa_key],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (in_fa / "definitions" / "fa_16.json").write_text(
-        json.dumps(
-            {
-                "name": "fa_16",
-                "op_type": "fused_add_rmsnorm",
-                "local_kernel_key": fa_key,
-                "axes": {
-                    "hidden_size": {"type": "const", "value": 16},
-                    "num_tokens": {"type": "var"},
-                },
-                "inputs": {
-                    "x": {"shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"},
-                    "residual": {
-                        "shape": ["num_tokens", "hidden_size"],
-                        "dtype": "bfloat16",
-                    },
-                    "weight": {"shape": ["hidden_size"], "dtype": "bfloat16"},
-                },
-                "outputs": {
-                    "out": {
-                        "shape": ["num_tokens", "hidden_size"],
-                        "dtype": "bfloat16",
-                    },
-                    "residual_out": {
-                        "shape": ["num_tokens", "hidden_size"],
-                        "dtype": "bfloat16",
-                    },
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (in_fa / "workloads" / "fa_16.jsonl").write_text(
-        json.dumps({"uuid": "wl-fa", "definition": "fa_16", "axes": {"num_tokens": 2}})
-        + "\n",
-        encoding="utf-8",
-    )
-    fa_lib = out_fa / "kernels" / "fa_v1" / "kernel.py"
-    fa_lib.write_text(
-        "import torch\n"
-        "def run(x, residual, weight, eps=1e-6):\n"
-        "    res_f = x.float() + residual.float()\n"
-        "    out_f = res_f * torch.rsqrt(res_f.pow(2).mean(-1, keepdim=True) + eps) * weight.float()\n"
-        "    return (out_f.to(x.dtype), res_f.to(residual.dtype))\n",
-        encoding="utf-8",
-    )
-    fa_sol = out_fa / "solutions" / "fa_v1.json"
-    fa_sol.write_text(json.dumps({"name": "fa_v1"}), encoding="utf-8")
-    (out_fa / "dispatch-manifest.json").write_text(
-        json.dumps(
-            {
-                "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
-                "compatibility": {
-                    "engine": "vLLM",
-                    "engineVersion": "0.8.5",
-                    "manufacturer": "nvidia",
-                    "architecture": "sm_90a",
-                },
-                "entries": [
-                    {
-                        "localKernelKey": fa_key,
-                        "definition": "fa_16",
-                        "solutionPath": "solutions/fa_v1.json",
-                        "libraryPath": "kernels/fa_v1/kernel.py",
-                        "entrypoint": "run",
-                        "librarySha256": _sha256(fa_lib),
-                        "solutionSha256": _sha256(fa_sol),
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    res_fa = verify_forge_output(
-        input_dir=in_fa,
-        output_dir=out_fa,
-        report_path=rep_fa,
-        min_speedup_ratio=0.0,
-        warmup_iters=1,
-        bench_iters=2,
-    )
-    assert res_fa.overall_status == "PASSED"
-    perf_fa = res_fa.entries[0]["evaluation"]["performance"]
-    assert perf_fa["measurement_mode"] == "eager"
-    assert perf_fa["engine_baseline_source"] == "unavailable"
-
-    # 3. End-to-end linear_attention_recurrent (gdn) chained N=4 state verification:
-    #    genuine stateful kernel passes; state-truncating kernel fails!
-    def _run_gdn_case(name: str, kernel_code: str) -> Any:
-        base_g = tmp_path / name
-        in_g, out_g, rep_g = (
-            base_g / "input",
-            base_g / "output",
-            base_g / "verified" / "verification-report.json",
-        )
-        (in_g / "definitions").mkdir(parents=True)
-        (in_g / "workloads").mkdir(parents=True)
-        (out_g / "solutions").mkdir(parents=True)
-        (out_g / "kernels" / "gdn_v1").mkdir(parents=True)
-        gdn_key = format_local_kernel_key(
-            engine="vLLM",
-            engine_version="0.8.5",
-            manufacturer="nvidia",
-            arch="sm_90a",
-            op_family="linear_attention_recurrent",
-            const_axes={"num_heads_local": 2, "head_dim": 4, "state_dim": 4},
-            input_dtypes=[
-                "float32",
-                "float32",
-                "float32",
-                "float32",
-                "float32",
-                "float32",
-            ],
-            output_dtypes=["float32", "float32"],
-            constants={"variant": "gdn"},
-        )
-        (in_g / "forge-request.json").write_text(
-            json.dumps(
-                {
-                    "engine": "vLLM",
-                    "engineVersion": "0.8.5",
-                    "manufacturer": "nvidia",
-                    "architecture": "sm_90a",
-                    "minSpeedupRatio": 0.0,
-                    "atol": 1e-2,
-                    "rtol": 1e-2,
-                    "targetKernelKeys": [gdn_key],
-                }
-            ),
-            encoding="utf-8",
-        )
-        (in_g / "definitions" / "gdn_def.json").write_text(
-            json.dumps(
-                {
-                    "name": "gdn_def",
-                    "op_type": "linear_attention_recurrent",
-                    "local_kernel_key": gdn_key,
-                    "constants": {"variant": "gdn"},
-                    "axes": {
-                        "num_tokens": {"type": "var"},
-                        "num_heads_local": {"type": "const", "value": 2},
-                        "head_dim": {"type": "const", "value": 4},
-                        "state_dim": {"type": "const", "value": 4},
-                    },
-                    "inputs": {
-                        "q": {
-                            "shape": ["num_tokens", "num_heads_local", "head_dim"],
-                            "dtype": "float32",
-                        },
-                        "k": {
-                            "shape": ["num_tokens", "num_heads_local", "head_dim"],
-                            "dtype": "float32",
-                        },
-                        "v": {
-                            "shape": ["num_tokens", "num_heads_local", "state_dim"],
-                            "dtype": "float32",
-                        },
-                        "state": {
-                            "shape": [
-                                "num_tokens",
-                                "num_heads_local",
-                                "head_dim",
-                                "state_dim",
-                            ],
-                            "dtype": "float32",
-                        },
-                        "g": {
-                            "shape": ["num_tokens", "num_heads_local"],
-                            "dtype": "float32",
-                        },
-                        "beta": {
-                            "shape": ["num_tokens", "num_heads_local"],
-                            "dtype": "float32",
-                        },
-                    },
-                    "outputs": {
-                        "out": {
-                            "shape": ["num_tokens", "num_heads_local", "state_dim"],
-                            "dtype": "float32",
-                        },
-                        "next_state": {
-                            "shape": [
-                                "num_tokens",
-                                "num_heads_local",
-                                "head_dim",
-                                "state_dim",
-                            ],
-                            "dtype": "float32",
-                        },
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        (in_g / "workloads" / "gdn_def.jsonl").write_text(
-            json.dumps(
-                {"uuid": "wl-gdn", "definition": "gdn_def", "axes": {"num_tokens": 1}}
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        g_lib = out_g / "kernels" / "gdn_v1" / "kernel.py"
-        g_lib.write_text(kernel_code, encoding="utf-8")
-        g_sol = out_g / "solutions" / "gdn_v1.json"
-        g_sol.write_text(json.dumps({"name": "gdn_v1"}), encoding="utf-8")
-        (out_g / "dispatch-manifest.json").write_text(
-            json.dumps(
-                {
-                    "schemaVersion": DISPATCH_MANIFEST_SCHEMA_VERSION,
-                    "compatibility": {
-                        "engine": "vLLM",
-                        "engineVersion": "0.8.5",
-                        "manufacturer": "nvidia",
-                        "architecture": "sm_90a",
-                    },
-                    "entries": [
-                        {
-                            "localKernelKey": gdn_key,
-                            "definition": "gdn_def",
-                            "solutionPath": "solutions/gdn_v1.json",
-                            "libraryPath": "kernels/gdn_v1/kernel.py",
-                            "entrypoint": "run",
-                            "librarySha256": _sha256(g_lib),
-                            "solutionSha256": _sha256(g_sol),
-                        }
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        return verify_forge_output(
-            input_dir=in_g,
-            output_dir=out_g,
-            report_path=rep_g,
-            min_speedup_ratio=0.0,
-            warmup_iters=1,
-            bench_iters=2,
-        )
-
-    good_gdn_code = (
-        "import torch\n"
-        "def run(q, k, v, state, g, beta):\n"
-        "    qf, kf, vf, sf = q.float(), k.float(), v.float(), state.float()\n"
-        "    decay = torch.exp(g.float().clamp(-20.0, 0.0))[..., None, None]\n"
-        "    sf = sf * decay\n"
-        "    kv_mem = torch.einsum('...hd,...hde->...he', kf, sf)\n"
-        "    delta = (vf - kv_mem) * torch.sigmoid(beta.float())[..., None]\n"
-        "    next_s = sf + torch.einsum('...hd,...he->...hde', kf, delta)\n"
-        "    out = torch.einsum('...hd,...hde->...he', qf, next_s)\n"
-        "    return (out.to(q.dtype), next_s.to(state.dtype))\n"
-    )
-    res_gdn_ok = _run_gdn_case("gdn_pass", good_gdn_code)
-    assert res_gdn_ok.overall_status == "PASSED"
-
-    # Cheating kernel that computes output right on step 0 but drops state update (returns zeros for next_state).
-    bad_gdn_code = (
-        "import torch\n"
-        "def run(q, k, v, state, g, beta):\n"
-        "    qf, kf, vf, sf = q.float(), k.float(), v.float(), state.float()\n"
-        "    decay = torch.exp(g.float().clamp(-20.0, 0.0))[..., None, None]\n"
-        "    sf = sf * decay\n"
-        "    kv_mem = torch.einsum('...hd,...hde->...he', kf, sf)\n"
-        "    delta = (vf - kv_mem) * torch.sigmoid(beta.float())[..., None]\n"
-        "    next_s = sf + torch.einsum('...hd,...he->...hde', kf, delta)\n"
-        "    out = torch.einsum('...hd,...hde->...he', qf, next_s)\n"
-        "    return (out.to(q.dtype), torch.zeros(state.shape, dtype=state.dtype))\n"
-    )
-    res_gdn_bad = _run_gdn_case("gdn_fail_truncated_state", bad_gdn_code)
-    assert res_gdn_bad.overall_status == "FAILED"
-
-
-def test_engine_native_baseline_zero_clone_cached_outputs_and_torch_ops_c_silu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Bug #9: native fused_add_rmsnorm omits .clone(), out buffers are cached, and torch.ops._C.silu_and_mul is discovered."""
-    import types
-    from types import SimpleNamespace
-
-    from gpustack_engine_sentinel.forge_verifier import (
-        _resolve_engine_native_candidates,
-    )
-
-    class _NoCloneTensor:
-        def __init__(
-            self,
-            shape: tuple[int, ...],
-            dtype: str = "bfloat16",
-            device: str = "cuda:0",
-        ) -> None:
-            self.shape = shape
-            self.dtype = dtype
-            self.device = device
-            self.clone_calls = 0
-
-        def clone(self) -> _NoCloneTensor:
-            self.clone_calls += 1
-            raise AssertionError(
-                "native baseline callable must NOT call .clone() inside timed region"
-            )
-
-    empty_like_calls: list[tuple[int, ...]] = []
-    empty_calls: list[tuple[int, ...]] = []
-
-    def _empty_like(t: _NoCloneTensor) -> _NoCloneTensor:
-        empty_like_calls.append(t.shape)
-        return _NoCloneTensor(t.shape, dtype=t.dtype, device=t.device)
-
-    def _empty(
-        shape: tuple[int, ...], device: str = "cuda:0", dtype: str = "bfloat16"
-    ) -> _NoCloneTensor:
-        empty_calls.append(shape)
-        return _NoCloneTensor(shape, dtype=dtype, device=device)
-
-    vllm_calls: list[str] = []
-    sgl_calls: list[str] = []
-    fi_calls: list[str] = []
-
-    vllm_custom_ops = types.ModuleType("vllm._custom_ops")
-    vllm_custom_ops.rms_norm = lambda out, x, w, eps: vllm_calls.append(f"rms:{eps}")  # type: ignore[attr-defined]
-    vllm_custom_ops.fused_add_rms_norm = lambda x, r, w, eps: vllm_calls.append(
-        f"fused:{eps}"
-    )  # type: ignore[attr-defined]
-
-    vllm_pkg = types.ModuleType("vllm")
-    vllm_pkg._custom_ops = vllm_custom_ops  # type: ignore[attr-defined]
-
-    sgl_mod = types.ModuleType("sgl_kernel")
-    sgl_mod.fused_add_rmsnorm = lambda x, r, w, eps: sgl_calls.append(f"fused:{eps}")  # type: ignore[attr-defined]
-    sgl_mod.silu_and_mul = lambda x, out: sgl_calls.append("silu")  # type: ignore[attr-defined]
-
-    fi_norm = types.ModuleType("flashinfer.norm")
-    fi_norm.fused_add_rmsnorm = lambda x, r, w, eps: fi_calls.append(f"fused:{eps}")  # type: ignore[attr-defined]
-    fi_pkg = types.ModuleType("flashinfer")
-    fi_pkg.norm = fi_norm  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
-    monkeypatch.setitem(sys.modules, "vllm._custom_ops", vllm_custom_ops)
-    monkeypatch.setitem(sys.modules, "sgl_kernel", sgl_mod)
-    monkeypatch.setitem(sys.modules, "flashinfer", fi_pkg)
-    monkeypatch.setitem(sys.modules, "flashinfer.norm", fi_norm)
-
-    silu_c_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-
-    def _c_silu_and_mul(out: _NoCloneTensor, x: _NoCloneTensor) -> None:
-        silu_c_calls.append((out.shape, x.shape))
-
-    fake_torch = SimpleNamespace(
-        empty_like=_empty_like,
-        empty=_empty,
-        ops=SimpleNamespace(_C=SimpleNamespace(silu_and_mul=_c_silu_and_mul)),
-        cuda=SimpleNamespace(is_available=lambda: False),
-        compile=None,
-    )
-
-    x = _NoCloneTensor((8, 128))
-    res = _NoCloneTensor((8, 128))
-    w = _NoCloneTensor((128,))
-
-    # 1. vLLM fused_add_rmsnorm, SGLang fused_add_rmsnorm, FlashInfer fused_add_rmsnorm: ZERO .clone() calls.
-    vllm_fused = dict(
-        _resolve_engine_native_candidates(
-            "vLLM", "fused_add_rmsnorm", lambda *a: a, fake_torch
-        )
-    )
-    assert "vllm._custom_ops" in vllm_fused
-    assert "flashinfer" in vllm_fused
-    out_vx, out_vr = vllm_fused["vllm._custom_ops"](x, res, w, 1e-6)
-    assert out_vx is x and out_vr is res
-    out_fx, out_fr = vllm_fused["flashinfer"](x, res, w, 1e-6)
-    assert out_fx is x and out_fr is res
-
-    sgl_fused = dict(
-        _resolve_engine_native_candidates(
-            "SGLang", "fused_add_rmsnorm", lambda *a: a, fake_torch
-        )
-    )
-    assert "sgl_kernel" in sgl_fused
-    out_sx, out_sr = sgl_fused["sgl_kernel"](x, res, w, 1e-6)
-    assert out_sx is x and out_sr is res
-    assert x.clone_calls == 0 and res.clone_calls == 0
-    assert vllm_calls == ["fused:1e-06"]
-    assert sgl_calls == ["fused:1e-06"]
-    assert fi_calls == ["fused:1e-06"]
-
-    # 2. vLLM rmsnorm caches pre-allocated output tensor per (shape, dtype, device).
-    vllm_rms = dict(
-        _resolve_engine_native_candidates("vLLM", "rmsnorm", lambda *a: a, fake_torch)
-    )
-    out_r1 = vllm_rms["vllm._custom_ops"](x, w, 1e-6)
-    out_r2 = vllm_rms["vllm._custom_ops"](x, w, 1e-6)
-    assert out_r1 is out_r2
-    assert len(empty_like_calls) == 1
-
-    # 3. vLLM activation_quant discovers torch.ops._C.silu_and_mul when vllm._custom_ops lacks it,
-    #    attributes provenance to "torch.ops._C", and caches its pre-allocated output tensor.
-    vllm_act = dict(
-        _resolve_engine_native_candidates(
-            "vLLM", "activation_quant", lambda *a: a, fake_torch
-        )
-    )
-    assert "torch.ops._C" in vllm_act
-    assert "vllm._custom_ops" not in vllm_act
-    out_a1 = vllm_act["torch.ops._C"](x)
-    out_a2 = vllm_act["torch.ops._C"](x)
-    assert out_a1 is out_a2
-    assert out_a1.shape == (8, 64)
-    assert silu_c_calls == [((8, 64), (8, 128)), ((8, 64), (8, 128))]
-    assert len(empty_calls) == 1
-
-    # 4. SGLang activation_quant also caches its pre-allocated output tensor across repeated calls.
-    sgl_act = dict(
-        _resolve_engine_native_candidates(
-            "SGLang", "activation_quant", lambda *a: a, fake_torch
-        )
-    )
-    assert "sgl_kernel" in sgl_act
-    out_sa1 = sgl_act["sgl_kernel"](x)
-    out_sa2 = sgl_act["sgl_kernel"](x)
-    assert out_sa1 is out_sa2
-    assert out_sa1.shape == (8, 64)
-    assert len(empty_calls) == 2
 
 
 def test_degenerate_graph_guard_host_bound_microsecond_kernel_vs_empty_graph() -> None:
