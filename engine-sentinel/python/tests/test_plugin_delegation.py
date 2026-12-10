@@ -2003,6 +2003,94 @@ def test_delete_probe_aborts_blocked_sync_plugin_probe_without_lock_starvation(
     asyncio.run(_run())
 
 
+def test_sync_plugin_timeout_enforces_cooldown_and_defers_staging_purge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sync plugin timeout must keep staging_dir intact until the worker exits and still enforce cooldown."""
+    import asyncio
+    import threading
+    import time
+    import types
+
+    from gpustack_engine_sentinel import probe as probe_mod
+    from gpustack_engine_sentinel.probe import ProbeManager
+    from gpustack_engine_sentinel.protocol import ProbeCooldownError, SentinelError
+
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    observed_staging: list[Path] = []
+    dir_existed_before_exit: list[bool] = []
+
+    class _HangingSyncPlugin:
+        protocol_version = "gpustack-forge-engine-plugin/v1"
+
+        def discover_and_probe(
+            self, engine_ctx: dict[str, Any], budget: dict[str, Any]
+        ) -> dict[str, Any]:
+            del budget
+            sdir = Path(str(engine_ctx["staging_dir"]))
+            observed_staging.append(sdir)
+            (sdir / "trace.tmp").write_text("in-flight", encoding="utf-8")
+            entered.set()
+            release.wait(timeout=5.0)
+            dir_existed_before_exit.append(sdir.is_dir())
+            exited.set()
+            return {"definitions": [], "workloads": [], "bottlenecks": []}
+
+    class _FakeBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, dict[str, Any]]:
+            return True, False, {}
+
+        async def abort_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
+            del spec
+            return {"ok": True}
+
+    class _FakeLatch:
+        boot_id = "boot-timeout-test"
+
+        def check_expected_boot_id(self, expected: str | None) -> None:
+            del expected
+
+        def snapshot(self) -> Any:
+            return types.SimpleNamespace(boot_id=self.boot_id, paused=False)
+
+    monkeypatch.setattr(probe_mod, "load_engine_plugin", lambda: _HangingSyncPlugin())
+    pm = ProbeManager(
+        backend=_FakeBackend(),
+        latch=_FakeLatch(),
+        staging_root=tmp_path / "shm",
+        cooldown_seconds=60.0,
+        wall_clock_cap_seconds=0.1,
+    )
+
+    async def _run() -> None:
+        with pytest.raises(SentinelError) as exc_info:
+            await pm.start_probe({"expected_boot_id": "boot-timeout-test", "steps": 3})
+        assert exc_info.value.error_code == "probe_timeout"
+
+        # Cooldown MUST still be enforced immediately after a timed-out probe.
+        with pytest.raises(ProbeCooldownError):
+            await pm.start_probe({"expected_boot_id": "boot-timeout-test", "steps": 3})
+
+        # Worker is still running; staging_dir must not have been raced/deleted yet.
+        assert entered.is_set()
+        assert observed_staging and observed_staging[0].is_dir()
+
+        release.set()
+        assert exited.wait(timeout=2.0)
+        # Wait briefly for worker's finally block to finish deferred purge_probe_dir.
+        deadline = time.monotonic() + 2.0
+        while observed_staging[0].exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert dir_existed_before_exit == [True]
+        assert not observed_staging[0].exists()
+
+    asyncio.run(_run())
+
+
 def test_single_op_custom_op_capture_unit_with_canonical_op_family_key_and_model_runner_hook(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

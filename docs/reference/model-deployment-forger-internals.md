@@ -267,8 +267,8 @@ synthetic input generators, and engine-specific layer hooks live inside the stag
 - **Serving-Pod dispatch**: `kernel_loader.py` (installed lazily via `__init__.py` bootstrap)
   wraps worker `load_model` to call `install_plugin_dispatch` with a verified
   `PluginDeviceLauncherAdapter` (`.cubin`/`.hsaco` only) and merges `DispatchStatsHandle` counters
-  into `/gpustack/v1/runtime_config`. Bound serving `Pod`s stage the plugin via
-  `stage-engine-plugin` when `forger-enable-engine-plugin` is `true`.
+  into `/gpustack/v1/runtime_config`. Bound non-`takeOver` serving `Pod`s stage the plugin via
+  `stage-engine-plugin` when `forger-binding` sets `enginePluginImage` and plugin staging is on.
 
 ## Local emptyDir ingestion
 
