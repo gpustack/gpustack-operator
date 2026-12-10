@@ -135,7 +135,8 @@ target role's GPU architecture. `forge-runner` generates candidate kernels, and 
 - **Engine plugin slot (`ForgeEnginePlugin/v1`)**: `gpustack-engine-sentinel` is an op-agnostic
   slot harness. With `forger-enable-engine-plugin: true` (default), `stage-engine-plugin` copies
   the runner's SHA-256-verified plugin from `/opt/gpustack/engine-plugin` to
-  `/var/run/gpustack/forge/plugin`. Absent plugins fail closed (`ENGINE_PLUGIN_REQUIRED`).
+  `/var/run/gpustack/forge/plugin`. Without a staged plugin, probing and verification fail closed
+  (`ENGINE_PLUGIN_REQUIRED`), and serving dispatch skips forged kernels (using stock kernels).
 - **Mock testing (test-only)**: `External` is the default and production runner mode. Set
   *`sandbox.runnerMode`* to `Mock` and omit *`sandbox.runner`* strictly for Go/controller tests
   without an external runner image; `Mock` exercises Go `model-forger mock` / `model-forger verify`

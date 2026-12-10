@@ -1370,7 +1370,8 @@ or <code>BrokeredTemplateParameterized</code> for <code>Active</code> promotion.
 <li><strong>Engine plugin slot (<code>ForgeEnginePlugin/v1</code>)</strong>: <code>gpustack-engine-sentinel</code> is an op-agnostic
 slot harness. With <code>forger-enable-engine-plugin: true</code> (default), <code>stage-engine-plugin</code> copies
 the runner&rsquo;s SHA-256-verified plugin from <code>/opt/gpustack/engine-plugin</code> to
-<code>/var/run/gpustack/forge/plugin</code>. Absent plugins fail closed (<code>ENGINE_PLUGIN_REQUIRED</code>).</li>
+<code>/var/run/gpustack/forge/plugin</code>. Without a staged plugin, probing and verification fail closed
+(<code>ENGINE_PLUGIN_REQUIRED</code>), and serving dispatch skips forged kernels (using stock kernels).</li>
 <li><strong>Mock testing (test-only)</strong>: <code>External</code> is the default and production runner mode. Set
 <em><code>sandbox.runnerMode</code></em> to <code>Mock</code> and omit <em><code>sandbox.runner</code></em> strictly for Go/controller tests
 without an external runner image; <code>Mock</code> exercises Go <code>model-forger mock</code> / <code>model-forger verify</code>
