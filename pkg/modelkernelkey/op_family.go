@@ -283,6 +283,22 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 		}
 	}
 
+	if reason, ok := matchHostSyncExclusion(lower, tokens); ok {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryExcludedHostSync,
+			Reason:   reason,
+		}
+	}
+
+	if reason, ok := matchVendorOrUnscaledDenseGEMMExclusion(lower, tokens); ok {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryExcludedDenseGEMM,
+			Reason:   reason,
+		}
+	}
+
 	if lower == OpFamilyMoEGroupedGEMM {
 		return OpClassification{
 			Name:     name,
@@ -290,7 +306,7 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 			OpFamily: OpFamilyMoEGroupedGEMM,
 		}
 	}
-	if strings.HasPrefix(lower, OpFamilyMoEGroupedGEMM+"_") {
+	if strings.HasPrefix(lower, OpFamilyMoEGroupedGEMM+"_") && !caps.AllowCaptureUnits {
 		return OpClassification{
 			Name:     name,
 			Category: OpCategoryUnknown,
@@ -299,7 +315,7 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 	}
 
 	if lower == OpFamilyFP8BlockScaledGEMM {
-		if caps.AllowsFP8BlockScaledGEMM() {
+		if caps.AllowsFP8BlockScaledGEMM() || caps.AllowCaptureUnits {
 			return OpClassification{
 				Name:     name,
 				Category: OpCategoryAllowed,
@@ -312,7 +328,7 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 			Reason:   fp8BlockScaledGateReason(caps),
 		}
 	}
-	if strings.HasPrefix(lower, OpFamilyFP8BlockScaledGEMM+"_") && caps.AllowsFP8BlockScaledGEMM() {
+	if strings.HasPrefix(lower, OpFamilyFP8BlockScaledGEMM+"_") && caps.AllowsFP8BlockScaledGEMM() && !caps.AllowCaptureUnits {
 		return OpClassification{
 			Name:     name,
 			Category: OpCategoryUnknown,
@@ -320,24 +336,10 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 		}
 	}
 
-	if reason, ok := matchBlockScaledGEMMExclusion(lower, tokens); ok {
+	if cat, reason, excluded := classifyGenericGEMMTokens(lower, tokens, caps); excluded {
 		return OpClassification{
 			Name:     name,
-			Category: OpCategoryExcludedBlockScaledGEMM,
-			Reason:   reason,
-		}
-	}
-	if reason, ok := matchDenseGEMMExclusion(lower, tokens); ok {
-		return OpClassification{
-			Name:     name,
-			Category: OpCategoryExcludedDenseGEMM,
-			Reason:   reason,
-		}
-	}
-	if reason, ok := matchHostSyncExclusion(lower, tokens); ok {
-		return OpClassification{
-			Name:     name,
-			Category: OpCategoryExcludedHostSync,
+			Category: cat,
 			Reason:   reason,
 		}
 	}
@@ -471,6 +473,7 @@ func matchCollectiveExclusion(lower string, tokens []string) (string, bool) {
 		"reduce_scatter", "reducescatter",
 		"all_to_all", "alltoall",
 		"fused_all_reduce",
+		"c10d::", "dist::",
 	}
 	for _, sub := range collectiveSubstrings {
 		if strings.Contains(lower, sub) {
@@ -480,43 +483,28 @@ func matchCollectiveExclusion(lower string, tokens []string) (string, bool) {
 	return "", false
 }
 
-func matchBlockScaledGEMMExclusion(lower string, tokens []string) (string, bool) {
-	if strings.HasPrefix(lower, "deep_gemm") || strings.HasPrefix(lower, "deepgemm") ||
-		hasTokenPrefix(tokens, "deep_gemm") || hasTokenPrefix(tokens, "deepgemm") {
-		return "block-scaled GEMM kernel (deep_gemm)", true
+func matchNamespacedOp(lower, op string) bool {
+	if lower == op {
+		return true
 	}
-
-	blockScaledSubstrings := []string{
-		"fp8_blockwise_gemm",
-		"blockwise_fp8_gemm",
-		"blockwise_fp8_matmul",
-		"mxfp8_gemm",
-		"mxfp8_scaled_mm",
-		"mxfp8_matmul",
-		"nvfp4_gemm",
-		"nvfp4_matmul",
-		"fp4_gemm",
-		"cutlass_block_scaled_gemm",
-		"block_scaled_gemm",
-	}
-	for _, sub := range blockScaledSubstrings {
-		if strings.Contains(lower, sub) {
-			return "block-scaled GEMM kernel (" + sub + ")", true
+	searchFrom := 0
+	for {
+		idx := strings.Index(lower[searchFrom:], op)
+		if idx < 0 {
+			return false
 		}
+		pos := searchFrom + idx
+		end := pos + len(op)
+		startOK := pos == 0 || lower[pos-1] == '.' || lower[pos-1] == ':'
+		endOK := end == len(lower) || lower[end] == '.' || lower[end] == ':'
+		if startOK && endOK {
+			return true
+		}
+		searchFrom = pos + 1
 	}
-
-	if (strings.Contains(lower, "block_scaled") || strings.Contains(lower, "blockwise")) &&
-		(hasToken(tokens, "gemm") || hasToken(tokens, "matmul") || strings.Contains(lower, "gemm")) {
-		return "block-scaled GEMM kernel", true
-	}
-	if (hasToken(tokens, "mxfp8") || hasToken(tokens, "nvfp4")) &&
-		(hasToken(tokens, "gemm") || hasToken(tokens, "matmul") || hasToken(tokens, "mm")) {
-		return "block-scaled GEMM kernel", true
-	}
-	return "", false
 }
 
-func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
+func matchVendorOrUnscaledDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 	blasPrefixes := []string{"cublas", "hipblas", "rocblas"}
 	for _, prefix := range blasPrefixes {
 		if strings.HasPrefix(lower, prefix) || hasTokenPrefix(tokens, prefix) {
@@ -524,31 +512,94 @@ func matchDenseGEMMExclusion(lower string, tokens []string) (string, bool) {
 		}
 	}
 
-	if lower == "linear" {
-		return "regular dense GEMM operator (linear)", true
+	if strings.Contains(lower, "cutlass::gemm") || strings.Contains(lower, "cutlass_gemm") {
+		return "regular dense GEMM kernel (cutlass_gemm)", true
 	}
-	exactDenseOps := []string{
-		"aten::mm", "aten::addmm", "aten::bmm", "aten::matmul", "aten::linear",
-		"torch.mm", "torch.addmm", "torch.bmm", "torch.matmul", "torch.nn.functional.linear", "nn.linear",
+
+	exactBareDense := []string{
+		"gemm", "sgemm", "hgemm", "bgemm", "igemm", "dgemm",
+		"matmul", "bmm", "addmm", "baddbmm", "mm", "linear",
 	}
-	for _, op := range exactDenseOps {
-		if lower == op || strings.Contains(lower, op) {
-			return "regular dense GEMM operator (" + op + ")", true
+	for _, bare := range exactBareDense {
+		if lower == bare {
+			return "regular dense GEMM operator (" + bare + ")", true
 		}
 	}
 
-	if hasToken(tokens, "gemm") || hasToken(tokens, "matmul") || hasToken(tokens, "bmm") ||
-		hasToken(tokens, "addmm") {
-		return "regular dense GEMM kernel", true
+	exactDenseOps := []string{
+		"aten::mm", "aten.mm", "torch.mm",
+		"aten::addmm", "aten.addmm", "torch.addmm",
+		"aten::bmm", "aten.bmm", "torch.bmm",
+		"aten::baddbmm", "aten.baddbmm", "torch.baddbmm",
+		"aten::matmul", "aten.matmul", "torch.matmul",
+		"aten::linear", "aten.linear", "torch.nn.functional.linear", "nn.linear",
 	}
-	// Bare "mm" is matched only as a standalone token so names like "rmsnorm" are never matched.
-	if hasToken(tokens, "mm") {
-		return "regular dense GEMM kernel (mm)", true
-	}
-	if strings.Contains(lower, "gemm") || strings.Contains(lower, "matmul") || strings.Contains(lower, "addmm") {
-		return "regular dense GEMM kernel", true
+	for _, op := range exactDenseOps {
+		if matchNamespacedOp(lower, op) {
+			return "regular dense GEMM operator (" + op + ")", true
+		}
 	}
 	return "", false
+}
+
+func hasGroupedMoEQualifier(tokens []string) bool {
+	for _, tok := range []string{"grouped", "moe", "expert", "experts"} {
+		if hasToken(tokens, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchBlockScaledQualifier(lower string, tokens []string) (string, bool) {
+	for _, sub := range []string{"deep_gemm", "deepgemm", "block_scaled", "blockwise", "subchannel"} {
+		if strings.Contains(lower, sub) || hasTokenPrefix(tokens, sub) {
+			return "block-scaled GEMM kernel (" + sub + ")", true
+		}
+	}
+	for _, tok := range []string{"mxfp8", "mxfp4", "nvfp4", "fp4"} {
+		if hasToken(tokens, tok) {
+			return "block-scaled GEMM kernel (" + tok + ")", true
+		}
+	}
+	return "", false
+}
+
+func classifyGenericGEMMTokens(lower string, tokens []string, caps OpCapabilities) (OpCategory, string, bool) {
+	isGEMMLike := false
+	for _, tok := range []string{
+		"gemm", "sgemm", "hgemm", "bgemm", "igemm", "dgemm",
+		"matmul", "bmm", "addmm", "baddbmm", "mm",
+	} {
+		if hasToken(tokens, tok) {
+			isGEMMLike = true
+			break
+		}
+	}
+	if !isGEMMLike {
+		if strings.Contains(lower, "gemm") || strings.Contains(lower, "matmul") || strings.Contains(lower, "addmm") {
+			isGEMMLike = true
+		}
+	}
+	if !isGEMMLike {
+		return OpCategoryUnknown, "", false
+	}
+
+	// Grouped / MoE GEMMs are precision-agnostic and never excluded as dense BLAS.
+	if hasGroupedMoEQualifier(tokens) {
+		return OpCategoryUnknown, "", false
+	}
+
+	// Block-scaled GEMMs (FP8, MXFP8, NVFP4, MXFP4, deep_gemm, etc.) are admitted when
+	// CaptureUnit / plugin capability is enabled, and excluded when zero-cap legacy mode runs.
+	if reason, ok := matchBlockScaledQualifier(lower, tokens); ok {
+		if caps.AllowCaptureUnits {
+			return OpCategoryUnknown, "", false
+		}
+		return OpCategoryExcludedBlockScaledGEMM, reason, true
+	}
+
+	return OpCategoryExcludedDenseGEMM, "regular dense GEMM kernel", true
 }
 
 func matchHostSyncExclusion(lower string, tokens []string) (string, bool) {

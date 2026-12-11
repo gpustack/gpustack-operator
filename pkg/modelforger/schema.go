@@ -682,12 +682,15 @@ func ValidateCaptureUnit(raw json.RawMessage, target *modelkernelkey.Compatibili
 		return zero, fmt.Errorf("captureUnit kind %q does not match localKernelKey opFamily %q",
 			env.Kind, parsedKey.OpFamily)
 	}
+	effCaps := keyCaps
 	if target != nil {
 		targetCaps := modelkernelkey.CapabilitiesFromTargetArch(*target)
 		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsedKey, *target, targetCaps); err != nil {
 			return zero, fmt.Errorf("captureUnit compatibility: %w", err)
 		}
+		effCaps = targetCaps
 	}
+	effCaps.AllowCaptureUnits = true
 	if err := validateCaptureUnitHardwareFields(env, parsedKey); err != nil {
 		return zero, err
 	}
@@ -706,7 +709,7 @@ func ValidateCaptureUnit(raw json.RawMessage, target *modelkernelkey.Compatibili
 		if targetOp == "" {
 			return zero, errors.New("custom_op captureUnit requires non-empty targetOp")
 		}
-		if excluded, reason := modelkernelkey.IsExcluded(targetOp); excluded {
+		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(targetOp, effCaps); excluded {
 			return zero, fmt.Errorf("custom_op targetOp %q is excluded (%s)", targetOp, reason)
 		}
 	case modelkernelkey.OpFamilyFXSubgraph:
@@ -715,7 +718,7 @@ func ValidateCaptureUnit(raw json.RawMessage, target *modelkernelkey.Compatibili
 				len(env.Nodes), MinFXSubgraphNodes, MaxFXSubgraphNodes)
 		}
 		for i, nodeRaw := range env.Nodes {
-			if err := validateCaptureUnitNode(i, nodeRaw); err != nil {
+			if err := validateCaptureUnitNode(i, nodeRaw, effCaps); err != nil {
 				return zero, err
 			}
 		}
@@ -786,7 +789,7 @@ func validateCaptureUnitHardwareFields(env captureUnitEnvelope, parsedKey modelk
 	return nil
 }
 
-func validateCaptureUnitNode(index int, raw json.RawMessage) error {
+func validateCaptureUnitNode(index int, raw json.RawMessage, caps modelkernelkey.OpCapabilities) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return fmt.Errorf("fx_subgraph nodes[%d] must not be null", index)
@@ -799,7 +802,7 @@ func validateCaptureUnitNode(index int, raw json.RawMessage) error {
 		if strings.TrimSpace(op) == "" {
 			return fmt.Errorf("fx_subgraph nodes[%d] must not be empty", index)
 		}
-		if excluded, reason := modelkernelkey.IsExcluded(op); excluded {
+		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(op, caps); excluded {
 			return fmt.Errorf("fx_subgraph nodes[%d] %q is excluded (%s)", index, op, reason)
 		}
 		return nil
@@ -823,7 +826,7 @@ func validateCaptureUnitNode(index int, raw json.RawMessage) error {
 			continue
 		}
 		foundTarget = true
-		if excluded, reason := modelkernelkey.IsExcluded(val); excluded {
+		if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(val, caps); excluded {
 			return fmt.Errorf("fx_subgraph nodes[%d].%s %q is excluded (%s)", index, field, val, reason)
 		}
 	}

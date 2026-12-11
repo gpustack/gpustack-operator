@@ -1571,4 +1571,38 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 	)
 	_, err = ValidateCaptureUnit(oversizedUnit, target)
 	require.ErrorContains(t, err, "exceeds")
+
+	// Precision-agnostic grouped MoE and block-scaled GEMM targets admit cleanly in CaptureUnits.
+	moePrecKey := "vllm/0.8/nvidia/sm_90a/moe_grouped_gemm/0123456789abcdef"
+	for _, targetOp := range []string{
+		"vllm::cutlass_fp4_moe_mm",
+		"sgl_kernel::fp8_blockwise_scaled_grouped_mm",
+		"mxfp4_grouped_gemm",
+		"vllm::deep_gemm_fp8_nt",
+	} {
+		unit := json.RawMessage(
+			`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_moe_prec","kind":"custom_op","localKernelKey":"` +
+				moePrecKey + `","targetOp":"` + targetOp + `"}`,
+		)
+		cuMeta, cuErr := ValidateCaptureUnit(unit, target)
+		require.NoError(t, cuErr, "targetOp=%s", targetOp)
+		require.Equal(t, moePrecKey, cuMeta.LocalKernelKey)
+	}
+
+	// FX subgraph combining activation and precision-agnostic grouped MoE op admits, while collectives/dense BLAS fail closed.
+	fxGrouped := json.RawMessage(
+		`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_fx_moe","kind":"fx_subgraph","localKernelKey":"` +
+			fxKey + `","nodes":[{"target":"vllm::_C.silu_and_mul"},{"target":"sgl_kernel::fp8_blockwise_scaled_grouped_mm"}]}`,
+	)
+	_, err = ValidateCaptureUnit(fxGrouped, target)
+	require.NoError(t, err)
+
+	for _, badOp := range []string{"nccl_cutlass_fp4_moe_mm", "cublasLtMatmul", "torch.ops.aten.mm.default", "aten::item"} {
+		badUnit := json.RawMessage(
+			`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_bad_op","kind":"custom_op","localKernelKey":"` +
+				customKey + `","targetOp":"` + badOp + `"}`,
+		)
+		_, cuErr := ValidateCaptureUnit(badUnit, target)
+		require.ErrorContains(t, cuErr, "excluded", "badOp=%s", badOp)
+	}
 }

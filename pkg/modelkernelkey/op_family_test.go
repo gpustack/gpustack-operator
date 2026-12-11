@@ -479,3 +479,54 @@ func TestCaptureUnitOpFamiliesAndHostSyncExclusions(t *testing.T) {
 		}
 	}
 }
+
+func TestPrecisionAgnosticGroupedAndBlockScaledGEMMAdmission(t *testing.T) {
+	captureCaps := OpCapabilities{Manufacturer: "nvidia", Arch: "sm_100a", AllowCaptureUnits: true}
+
+	// Precision-agnostic grouped MoE and block-scaled GEMM targets admit in plugin mode with zero enum churn.
+	admittedTargets := []string{
+		"vllm::cutlass_fp4_moe_mm",
+		"sgl_kernel::fp8_blockwise_scaled_grouped_mm",
+		"mxfp4_grouped_gemm",
+		"nvfp4_grouped_gemm",
+		"mxfp8_moe_gemm",
+		"int4_grouped_mm",
+		"fp8_blockwise_gemm",
+		"mxfp8_gemm",
+		"nvfp4_gemm",
+		"mxfp4_gemm",
+		"block_scaled_gemm",
+		"vllm::deep_gemm_fp8_nt",
+	}
+	for _, op := range admittedTargets {
+		if excluded, reason := IsExcludedWithCapabilities(op, captureCaps); excluded {
+			t.Fatalf("IsExcludedWithCapabilities(%q, captureCaps) = true (%s), want false", op, reason)
+		}
+	}
+
+	// Collectives, host-sync, vendor dense BLAS, and unqualified dense GEMMs stay hard-excluded even with AllowCaptureUnits.
+	hardExcluded := []struct {
+		op           string
+		wantCategory OpCategory
+	}{
+		{op: "nccl_cutlass_fp4_moe_mm", wantCategory: OpCategoryExcludedCollective},
+		{op: "alltoall_moe_grouped_gemm", wantCategory: OpCategoryExcludedCollective},
+		{op: "c10d::allreduce_", wantCategory: OpCategoryExcludedCollective},
+		{op: "aten::item", wantCategory: OpCategoryExcludedHostSync},
+		{op: "cublas_moe_gemm", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "cublasLtMatmul", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "rocblas_gemm_ex", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "torch.ops.aten.mm.default", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "aten.addmm.default", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "aten::linear", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "cutlass::gemm::device::Gemm", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "custom_mm", wantCategory: OpCategoryExcludedDenseGEMM},
+		{op: "aten::_scaled_mm", wantCategory: OpCategoryExcludedDenseGEMM},
+	}
+	for _, tc := range hardExcluded {
+		cls := ClassifyOpWithCapabilities(tc.op, captureCaps)
+		if cls.Category != tc.wantCategory || !cls.Excluded() {
+			t.Fatalf("ClassifyOpWithCapabilities(%q, captureCaps) = %+v, want excluded %q", tc.op, cls, tc.wantCategory)
+		}
+	}
+}

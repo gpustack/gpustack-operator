@@ -157,25 +157,57 @@ _EXACT_EXCLUDED_OPS: frozenset[str] = frozenset(
     }
 )
 
-_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
-    "cublas",
-    "hipblas",
-    "rocblas",
-    "cutlass_gemm",
-    "cutlass::gemm",
+_VENDOR_BLAS_PREFIXES: tuple[str, ...] = ("cublas", "hipblas", "rocblas")
+_EXACT_NAMESPACED_DENSE_OPS: tuple[str, ...] = (
     "aten::mm",
+    "aten.mm",
+    "torch.mm",
     "aten::addmm",
+    "aten.addmm",
+    "torch.addmm",
     "aten::bmm",
+    "aten.bmm",
+    "torch.bmm",
+    "aten::baddbmm",
+    "aten.baddbmm",
+    "torch.baddbmm",
     "aten::matmul",
+    "aten.matmul",
+    "torch.matmul",
     "aten::linear",
+    "aten.linear",
     "nn.linear",
     "torch.nn.functional.linear",
 )
-_EXCLUDED_DENSE_BLAS_TOKEN_RE = re.compile(
-    r"(^|[^a-z0-9])(sgemm|hgemm|bgemm|igemm|dgemm|matmul|bmm|addmm|mm)([^a-z0-9]|$)"
+_GENERIC_GEMM_TOKENS: frozenset[str] = frozenset(
+    {
+        "gemm",
+        "sgemm",
+        "hgemm",
+        "bgemm",
+        "igemm",
+        "dgemm",
+        "matmul",
+        "bmm",
+        "addmm",
+        "baddbmm",
+        "mm",
+    }
 )
-_EXCLUDED_GEMM_TOKEN_RE = re.compile(r"(^|[^a-z0-9])gemm([^a-z0-9]|$)")
-_NON_DENSE_GEMM_COMPOUNDS: tuple[str, ...] = ("grouped_gemm", "block_scaled_gemm")
+_GROUPED_MOE_QUALIFIER_TOKENS: frozenset[str] = frozenset(
+    {"grouped", "moe", "expert", "experts"}
+)
+_BLOCK_SCALED_QUALIFIER_SUBSTRINGS: tuple[str, ...] = (
+    "deep_gemm",
+    "deepgemm",
+    "block_scaled",
+    "blockwise",
+    "subchannel",
+)
+_BLOCK_SCALED_QUALIFIER_TOKENS: frozenset[str] = frozenset(
+    {"mxfp8", "mxfp4", "nvfp4", "fp4"}
+)
+_IDENTIFIER_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 _HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset(
     {
@@ -262,35 +294,73 @@ _CANONICAL_ENGINE_VERSION_RE = re.compile(
 )
 
 
+def _match_namespaced_op(lower: str, op: str) -> bool:
+    if lower == op:
+        return True
+    search_from = 0
+    while True:
+        idx = lower.find(op, search_from)
+        if idx < 0:
+            return False
+        end = idx + len(op)
+        start_ok = idx == 0 or lower[idx - 1] in (".", ":")
+        end_ok = end == len(lower) or lower[end] in (".", ":")
+        if start_ok and end_ok:
+            return True
+        search_from = idx + 1
+
+
 def is_excluded_operator(name: str) -> bool:
-    """Return True if operator name violates hard security exclusions (collectives, host-sync, dense BLAS)."""
+    """Return True if operator name violates 4-step security exclusions (collectives, host-sync, dense BLAS)."""
     if not isinstance(name, str):
         return True
     lower = name.strip().lower()
     if not lower:
         return True
+    tokens = [tok for tok in _IDENTIFIER_SPLIT_RE.split(lower) if tok]
+    token_set = set(tokens)
+
+    # Step 1: Hard exclude multi-GPU collectives unconditionally.
     for col in _COLLECTIVE_SUBSTRINGS:
         if col in lower:
             return True
-    if (
-        lower in _EXACT_EXCLUDED_OPS
-        or lower in _HOST_SYNC_EXACT_OPS
-        or lower.startswith(_HOST_SYNC_ATEN_OVERLOAD_PREFIXES)
-    ):
-        return True
-    for needle in _EXCLUDED_SUBSTRINGS:
-        if needle in lower:
-            return True
-    if _EXCLUDED_DENSE_BLAS_TOKEN_RE.search(lower):
-        return True
-    if _EXCLUDED_GEMM_TOKEN_RE.search(lower) and not any(
-        allowed in lower for allowed in _NON_DENSE_GEMM_COMPOUNDS
+
+    # Step 2: Hard exclude host-sync and host-transfer ops unconditionally.
+    if lower in _HOST_SYNC_EXACT_OPS or lower.startswith(
+        _HOST_SYNC_ATEN_OVERLOAD_PREFIXES
     ):
         return True
     for needle in _HOST_SYNC_SUBSTRINGS:
         if needle in lower:
             return True
-    return bool(_HOST_SYNC_TOKEN_RE.search(lower))
+    if _HOST_SYNC_TOKEN_RE.search(lower):
+        return True
+
+    # Step 3: Hard exclude vendor dense BLAS and standard unscaled dense GEMMs unconditionally.
+    for prefix in _VENDOR_BLAS_PREFIXES:
+        if lower.startswith(prefix) or any(tok.startswith(prefix) for tok in tokens):
+            return True
+    if "cutlass::gemm" in lower or "cutlass_gemm" in lower:
+        return True
+    if lower in _EXACT_EXCLUDED_OPS:
+        return True
+    for op in _EXACT_NAMESPACED_DENSE_OPS:
+        if _match_namespaced_op(lower, op):
+            return True
+
+    # Step 4: Generic GEMM/MM tokens with structural grouped/MoE or block-scaled qualification.
+    is_gemm_like = bool(token_set & _GENERIC_GEMM_TOKENS) or any(
+        sub in lower for sub in ("gemm", "matmul", "addmm")
+    )
+    if not is_gemm_like:
+        return False
+    if token_set & _GROUPED_MOE_QUALIFIER_TOKENS:
+        return False
+    if any(sub in lower for sub in _BLOCK_SCALED_QUALIFIER_SUBSTRINGS) or bool(
+        token_set & _BLOCK_SCALED_QUALIFIER_TOKENS
+    ):
+        return False
+    return True
 
 
 def is_excluded_capture_target(name: str) -> bool:

@@ -75,16 +75,21 @@ def test_security_exclusion_fence_and_open_safe_slug_kernel_keys() -> None:
         "rccl_broadcast",
         "c10d::allreduce_",
         "cublas_gemm",
+        "cublas_moe_gemm",
         "hipblas_sgemm",
         "cutlass_gemm",
         "aten::mm",
+        "torch.ops.aten.mm.default",
         "aten::matmul",
+        "aten::_scaled_mm",
         "nn.linear",
         "gemm",
         "fused_gemm_tile",
         "my_matmul_v2",
         "custom_bmm",
         "fast_mm",
+        "nccl_cutlass_fp4_moe_mm",
+        "alltoall_moe_grouped_gemm",
         "cuda.synchronize",
         "aten::item",
         "memcpy_d2h",
@@ -92,6 +97,18 @@ def test_security_exclusion_fence_and_open_safe_slug_kernel_keys() -> None:
     ):
         assert is_excluded_operator(excluded) is True, excluded
         assert is_excluded_capture_target(excluded) is True, excluded
+
+    # Precision-agnostic grouped MoE and block-scaled GEMM targets admit in plugin mode
+    for target_op in (
+        "vllm::cutlass_fp4_moe_mm",
+        "sgl_kernel::fp8_blockwise_scaled_grouped_mm",
+        "mxfp4_grouped_gemm",
+        "nvfp4_grouped_gemm",
+        "vllm::deep_gemm_fp8_nt",
+        "int4_grouped_mm",
+    ):
+        assert is_excluded_operator(target_op) is False, target_op
+        assert is_excluded_capture_target(target_op) is False, target_op
 
     # Any future single-GPU op slug is accepted without operator allowlist churn
     for slug in (

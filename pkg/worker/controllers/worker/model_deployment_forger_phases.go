@@ -1058,7 +1058,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		Manufacturer: hw.Manufacturer,
 		Arch:         hw.Arch,
 		OpHooks:      hookCapabilities,
-		FP8BlockScaledGEMM: mode != workercore.ModelDeploymentForgerModeActive &&
+		FP8BlockScaledGEMM: (allowCaptureUnits || mode != workercore.ModelDeploymentForgerModeActive) &&
 			modelkernelkey.SupportsFP8BlockScaledGEMMArch(hw.Manufacturer, hw.Arch),
 		AllowCaptureUnits: allowCaptureUnits,
 	}
