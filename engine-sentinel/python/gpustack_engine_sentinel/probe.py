@@ -356,11 +356,10 @@ def is_excluded_operator(name: str) -> bool:
         return False
     if token_set & _GROUPED_MOE_QUALIFIER_TOKENS:
         return False
-    if any(sub in lower for sub in _BLOCK_SCALED_QUALIFIER_SUBSTRINGS) or bool(
-        token_set & _BLOCK_SCALED_QUALIFIER_TOKENS
-    ):
-        return False
-    return True
+    return not (
+        any(sub in lower for sub in _BLOCK_SCALED_QUALIFIER_SUBSTRINGS)
+        or bool(token_set & _BLOCK_SCALED_QUALIFIER_TOKENS)
+    )
 
 
 def is_excluded_capture_target(name: str) -> bool:
@@ -810,6 +809,9 @@ def load_chrome_trace_events(trace_path: Path) -> list[dict[str, Any]]:
     return []
 
 
+_RANK0_WORKER_SNAPSHOT_FILE = "rank0_worker_snapshot.json"
+
+
 def select_rank0_trace_file(probe_dir: Path) -> Path | None:
     """Select TP rank 0 trace file (*-TP-0*) if present, else first trace JSON file."""
     if not probe_dir.is_dir():
@@ -819,6 +821,10 @@ def select_rank0_trace_file(probe_dir: Path) -> Path | None:
         if not entry.is_file() or entry.is_symlink():
             continue
         lname = entry.name.lower()
+        if lname == _RANK0_WORKER_SNAPSHOT_FILE or lname.startswith(
+            f".{_RANK0_WORKER_SNAPSHOT_FILE}"
+        ):
+            continue
         if lname.endswith((".trace.json.gz", ".trace.json", ".json.gz", ".json")):
             candidates.append(entry)
     if not candidates:
@@ -959,8 +965,45 @@ def summarize_raw_probe_directory(
     return summary
 
 
+def _extract_homogeneous_primitive_list(
+    val: Any, *, max_list_len: int = 16, max_item_str_len: int = 128
+) -> list[Any] | None:
+    if not isinstance(val, (list, tuple)) or not val or len(val) > max_list_len:
+        return None
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in val):
+        return [int(x) for x in val]
+    if all(isinstance(x, str) for x in val):
+        return [x[:max_item_str_len] for x in val]
+    if all(
+        isinstance(x, (int, float))
+        and not isinstance(x, bool)
+        and math.isfinite(float(x))
+        for x in val
+    ):
+        return [float(x) if isinstance(x, float) else int(x) for x in val]
+    return None
+
+
+def _is_nested_config_object(val: Any) -> bool:
+    if isinstance(val, Mapping):
+        return True
+    if callable(val):
+        return False
+    if hasattr(val, "shape") or callable(getattr(val, "named_modules", None)):
+        return False
+    if callable(getattr(val, "to_dict", None)):
+        return True
+    return isinstance(getattr(val, "__dict__", None), Mapping)
+
+
 def _extract_primitive_mapping(
-    obj: Any, *, max_keys: int = _RAW_META_MAX_CONFIG_KEYS
+    obj: Any,
+    *,
+    max_keys: int = _RAW_META_MAX_CONFIG_KEYS,
+    max_depth: int = 2,
+    max_list_len: int = 16,
+    max_str_len: int = 256,
+    _depth: int = 0,
 ) -> dict[str, Any]:
     if obj is None:
         return {}
@@ -981,21 +1024,62 @@ def _extract_primitive_mapping(
     if not isinstance(raw_dict, Mapping):
         return {}
     out: dict[str, Any] = {}
+    nested_key_cap = min(max_keys, 64)
     for raw_k, val in raw_dict.items():
         if len(out) >= max_keys:
             break
         k = str(raw_k)
         if not k or k.startswith("_"):
             continue
-        if isinstance(val, (int, float, bool, str)):
-            if isinstance(val, float) and not math.isfinite(val):
-                continue
+        if isinstance(val, (bool, int)):
             out[k] = val
-        elif k == "text_config":
-            nested = _extract_primitive_mapping(val, max_keys=max_keys)
+        elif isinstance(val, float):
+            if math.isfinite(val):
+                out[k] = val
+        elif isinstance(val, str):
+            out[k] = val[:max_str_len]
+        elif isinstance(val, (list, tuple)):
+            prim_list = _extract_homogeneous_primitive_list(
+                val, max_list_len=max_list_len
+            )
+            if prim_list is not None:
+                out[k] = prim_list
+        elif _depth < max_depth and _is_nested_config_object(val):
+            nested = _extract_primitive_mapping(
+                val,
+                max_keys=nested_key_cap,
+                max_depth=max_depth,
+                max_list_len=max_list_len,
+                max_str_len=max_str_len,
+                _depth=_depth + 1,
+            )
             if nested:
                 out[k] = nested
     return out
+
+
+def _normalize_tensor_dtype_str(raw_dtype: Any) -> str:
+    if raw_dtype is None:
+        return ""
+    text = str(raw_dtype).strip()
+    if not text:
+        return ""
+    text = text.removeprefix("torch.")
+    text = text.removeprefix("c10::")
+    return text[:64]
+
+
+def _extract_tensor_shape_and_dtype(val: Any) -> tuple[list[int] | None, str]:
+    sh = getattr(val, "shape", None)
+    if sh is None or not isinstance(sh, (tuple, list)):
+        return None, ""
+    dims = [
+        int(d) for d in sh if isinstance(d, int) and not isinstance(d, bool) and d > 0
+    ]
+    if not dims:
+        return None, ""
+    dt = _normalize_tensor_dtype_str(getattr(val, "dtype", None))
+    return dims, dt
 
 
 def collect_raw_model_metadata(
@@ -1006,8 +1090,9 @@ def collect_raw_model_metadata(
     model: Any = None,
     observed_tokens: int = 0,
 ) -> dict[str, Any]:
-    """Collect op-agnostic raw model metadata (primitive config scalars + loaded module weight shapes)."""
+    """Collect op-agnostic raw model metadata (config scalars/dicts + loaded module shapes/dtypes)."""
     tp_size = 1
+    pp_size = 1
     for cfg in (parallel_config, server_args):
         if cfg is None:
             continue
@@ -1016,14 +1101,26 @@ def collect_raw_model_metadata(
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                 tp_size = val
                 break
+        for attr in ("pipeline_parallel_size", "pp_size"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                pp_size = val
+                break
 
     meta: dict[str, Any] = {"tp_size": tp_size}
+    if pp_size > 1:
+        meta["pp_size"] = pp_size
     if (
         isinstance(observed_tokens, int)
         and not isinstance(observed_tokens, bool)
         and observed_tokens > 0
     ):
         meta["observed_tokens"] = observed_tokens
+
+    if model is not None:
+        cls_name = type(model).__name__[:128]
+        if cls_name:
+            meta["model_class"] = cls_name
 
     if model_config is not None:
         dtype = getattr(model_config, "dtype", None)
@@ -1053,12 +1150,41 @@ def collect_raw_model_metadata(
                         v = fn(parallel_config)
                         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                             mcfg_map[key] = v * tp_size
-        if mcfg_map:
-            meta["model_config"] = mcfg_map
         hf_cfg = getattr(model_config, "hf_config", None)
         hf_map = _extract_primitive_mapping(hf_cfg)
         if hf_map:
             meta["hf_config"] = hf_map
+
+        # Extract total layer count: prefer hf_config, else PP-scaled get_num_layers (never TP-scaled).
+        hf_layers = hf_map.get("num_hidden_layers")
+        if not (
+            isinstance(hf_layers, int)
+            and not isinstance(hf_layers, bool)
+            and hf_layers > 0
+        ):
+            text_cfg = hf_map.get("text_config")
+            if isinstance(text_cfg, Mapping):
+                hf_layers = text_cfg.get("num_hidden_layers")
+        if (
+            isinstance(hf_layers, int)
+            and not isinstance(hf_layers, bool)
+            and hf_layers > 0
+        ):
+            mcfg_map.setdefault("num_hidden_layers", hf_layers)
+        elif parallel_config is not None:
+            get_layers = getattr(model_config, "get_num_layers", None)
+            if callable(get_layers):
+                with contextlib.suppress(Exception):
+                    local_layers = get_layers(parallel_config)
+                    if (
+                        isinstance(local_layers, int)
+                        and not isinstance(local_layers, bool)
+                        and local_layers > 0
+                    ):
+                        mcfg_map.setdefault("num_hidden_layers", local_layers * pp_size)
+
+        if mcfg_map:
+            meta["model_config"] = mcfg_map
 
     named_modules = getattr(model, "named_modules", None)
     if callable(named_modules):
@@ -1070,6 +1196,7 @@ def collect_raw_model_metadata(
                     break
                 cls_name = type(mod).__name__
                 w_shapes: dict[str, list[int]] = {}
+                w_dtypes: dict[str, str] = {}
                 attrs: dict[str, int] = {}
                 mod_dict = getattr(mod, "__dict__", None)
                 if isinstance(mod_dict, Mapping):
@@ -1077,34 +1204,38 @@ def collect_raw_model_metadata(
                         if isinstance(av, int) and not isinstance(av, bool) and av > 0:
                             attrs[str(ak)] = int(av)
                         else:
-                            sh = getattr(av, "shape", None)
-                            if sh is not None and isinstance(sh, (tuple, list)):
-                                dims = [
-                                    int(d) for d in sh if isinstance(d, int) and d > 0
-                                ]
-                                if dims:
-                                    w_shapes[str(ak)] = dims
-                params = getattr(mod, "_parameters", None)
-                if isinstance(params, Mapping):
-                    for pk, pv in params.items():
-                        sh = getattr(pv, "shape", None)
-                        if sh is not None and isinstance(sh, (tuple, list)):
-                            dims = [int(d) for d in sh if isinstance(d, int) and d > 0]
+                            dims, dt = _extract_tensor_shape_and_dtype(av)
+                            if dims:
+                                w_shapes[str(ak)] = dims
+                                if dt:
+                                    w_dtypes[str(ak)] = dt
+                for container_attr in ("_parameters", "_buffers"):
+                    container = getattr(mod, container_attr, None)
+                    if isinstance(container, Mapping):
+                        for pk, pv in container.items():
+                            dims, dt = _extract_tensor_shape_and_dtype(pv)
                             if dims:
                                 w_shapes[str(pk)] = dims
+                                if dt:
+                                    w_dtypes[str(pk)] = dt
                 if not w_shapes and not attrs:
                     continue
                 sig = (
                     cls_name,
                     tuple(sorted((k, tuple(v)) for k, v in w_shapes.items())),
+                    tuple(sorted(w_dtypes.items())),
                     tuple(sorted(attrs.items())),
                 )
                 if sig in seen_sig:
                     continue
                 seen_sig.add(sig)
-                live_mods.append(
-                    {"cls": cls_name, "weight_shapes": w_shapes, "attrs": attrs}
-                )
+                mod_entry: dict[str, Any] = {
+                    "cls": cls_name,
+                    "weight_shapes": w_shapes,
+                    "weight_dtypes": w_dtypes,
+                    "attrs": attrs,
+                }
+                live_mods.append(mod_entry)
         if live_mods:
             meta["live_modules"] = live_mods
 

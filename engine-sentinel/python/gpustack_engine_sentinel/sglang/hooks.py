@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import stat
 import time
 import uuid
 import zlib
@@ -32,7 +33,9 @@ from gpustack_engine_sentinel.probe import (
     summarize_raw_probe_directory,
 )
 from gpustack_engine_sentinel.protocol import (
+    DEFAULT_PROBE_SHM_DIR,
     ENGINE_SGLANG,
+    ENV_PROBE_SHM_DIR,
     FIELD_ACCEPT_THRESHOLD_ACC,
     FIELD_ACCEPT_THRESHOLD_SINGLE,
     FIELD_DRAFT_BUDGET_FRACTION,
@@ -61,6 +64,8 @@ from gpustack_engine_sentinel.server import (
 LOGGER = logging.getLogger(__name__)
 APPLY_BUNDLE_KEY = "gpustack_engine_sentinel_apply"
 ROLLBACK_BUNDLE_KEY = "gpustack_engine_sentinel_rollback"
+PROBE_SNAPSHOT_BUNDLE_KEY = "gpustack_engine_sentinel_probe_snapshot"
+RANK0_WORKER_SNAPSHOT_FILE = "rank0_worker_snapshot.json"
 STATE_NAMESPACE_KEY = "gpustack_engine_sentinel"
 _UNSET = object()
 
@@ -1000,6 +1005,125 @@ def patch_sglang_scheduler_module(mod: Any) -> None:
     scheduler_cls.get_num_allocatable_reqs = _wrapped_get_num_allocatable_reqs
 
 
+def _is_sglang_primary_rank0(scheduler: Any) -> bool:
+    par_ctx = _sglang_get_parallel()
+    for attr in ("tp_rank", "dp_rank", "pp_rank"):
+        val = getattr(scheduler, attr, None)
+        if not isinstance(val, int) or isinstance(val, bool):
+            val = getattr(par_ctx, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val != 0:
+            return False
+    return True
+
+
+def _resolve_validated_probe_dir(raw_probe_id: Any) -> Path:
+    if not isinstance(raw_probe_id, str) or not raw_probe_id.strip():
+        raise ValueError("probe_id must be a non-empty UUID string")
+    parsed_uuid = uuid.UUID(raw_probe_id.strip())
+    canonical_id = str(parsed_uuid)
+    if canonical_id != raw_probe_id.strip().lower():
+        raise ValueError("probe_id must be a canonical UUID")
+    staging_root_raw = (
+        os.environ.get(ENV_PROBE_SHM_DIR, DEFAULT_PROBE_SHM_DIR).strip()
+        or DEFAULT_PROBE_SHM_DIR
+    )
+    staging_root = Path(staging_root_raw).resolve()
+    target_dir = staging_root / canonical_id
+    st = os.lstat(target_dir)
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise ValueError("probe staging dir must be a real directory")
+    if st.st_uid != os.getuid():
+        raise ValueError("probe staging dir UID mismatch")
+    if (st.st_mode & 0o777) != 0o700:
+        raise ValueError("probe staging dir mode must be 0o700")
+    resolved_target = target_dir.resolve()
+    if resolved_target.parent != staging_root or resolved_target.name != canonical_id:
+        raise ValueError("probe staging dir resolved outside staging root")
+    return resolved_target
+
+
+def _extract_sglang_scheduler_worker_snapshot(scheduler: Any) -> dict[str, Any]:
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    runner = getattr(tp_worker, "model_runner", None) if tp_worker is not None else None
+    model = getattr(runner, "model", None) if runner is not None else None
+    model_cfg = getattr(runner, "model_config", None) or getattr(
+        scheduler, "model_config", None
+    )
+    server_args = getattr(runner, "server_args", None) or getattr(
+        scheduler, "server_args", None
+    )
+    raw_meta = collect_raw_model_metadata(
+        model_config=model_cfg,
+        server_args=server_args,
+        model=model,
+        observed_tokens=1,
+    )
+    return {
+        "raw_model_metadata": raw_meta,
+        "fx_graphs": [],
+    }
+
+
+def _handle_sglang_probe_snapshot(
+    scheduler: Any,
+    val: Any,
+    *,
+    dry_run: bool,
+    rejection_cls: type[Exception],
+) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise rejection_cls("probe_snapshot expects dict")
+    raw_probe_id = val.get("probe_id")
+    if not isinstance(raw_probe_id, str) or not raw_probe_id.strip():
+        raise rejection_cls("probe_snapshot requires probe_id")
+    try:
+        uuid.UUID(raw_probe_id.strip())
+    except ValueError as exc:
+        raise rejection_cls(f"invalid probe_id: {exc}") from exc
+
+    if dry_run or not _is_sglang_primary_rank0(scheduler):
+        return {}
+
+    try:
+        target_dir = _resolve_validated_probe_dir(raw_probe_id)
+    except (OSError, ValueError) as exc:
+        LOGGER.debug("SGLang rank-0 probe_snapshot validation skipped: %s", exc)
+        return {}
+
+    raw_max_shm = val.get("max_shm_bytes")
+    max_shm_bytes = (
+        int(raw_max_shm)
+        if isinstance(raw_max_shm, int)
+        and not isinstance(raw_max_shm, bool)
+        and raw_max_shm > 0
+        else PROBE_MAX_SHM_BYTES
+    )
+    snapshot = _extract_sglang_scheduler_worker_snapshot(scheduler)
+    encoded = json.dumps(snapshot, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    if directory_size_bytes(target_dir) + len(encoded) > max_shm_bytes:
+        LOGGER.debug(
+            "SGLang rank-0 probe_snapshot skipped: exceeds max_shm_bytes=%d",
+            max_shm_bytes,
+        )
+        return {}
+
+    dest = target_dir / RANK0_WORKER_SNAPSHOT_FILE
+    tmp = target_dir / f".{RANK0_WORKER_SNAPSHOT_FILE}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
+        os.replace(tmp, dest)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+    return {}
+
+
 def patch_sglang_internal_state_module(mod: Any) -> None:
     """Extend SchedulerInternalStateController with live readback and atomic sentinel handlers."""
     ctrl_cls = getattr(mod, "SchedulerInternalStateController", None)
@@ -1089,6 +1213,14 @@ def patch_sglang_internal_state_module(mod: Any) -> None:
                     _ensure_sglang_rank_state(self.scheduler), val, rejection_cls
                 ),
                 rejection_cls=rejection_cls,
+            ),
+        )
+        handlers[PROBE_SNAPSHOT_BUNDLE_KEY] = handler_cls(
+            lambda _k, val: _handle_sglang_probe_snapshot(
+                self.scheduler, val, dry_run=True, rejection_cls=rejection_cls
+            ),
+            lambda _k, val: _handle_sglang_probe_snapshot(
+                self.scheduler, val, dry_run=False, rejection_cls=rejection_cls
             ),
         )
         return handlers
@@ -1343,6 +1475,67 @@ class SGLangSentinelBackend:
             observed_tokens=1,
         )
 
+    @staticmethod
+    def _merge_worker_metadata(
+        tm_meta: dict[str, Any], worker_meta: dict[str, Any]
+    ) -> dict[str, Any]:
+        merged = dict(tm_meta)
+        for key in ("model_class", "live_modules", "dtype", "tp_size", "pp_size"):
+            if worker_meta.get(key):
+                merged[key] = worker_meta[key]
+        for map_key in ("model_config", "hf_config"):
+            w_sub = worker_meta.get(map_key)
+            if isinstance(w_sub, dict) and w_sub:
+                t_sub = merged.get(map_key)
+                if isinstance(t_sub, dict) and t_sub:
+                    combined = dict(t_sub)
+                    combined.update(w_sub)
+                    merged[map_key] = combined
+                else:
+                    merged[map_key] = dict(w_sub)
+        return merged
+
+    async def _collect_rank0_worker_snapshot(
+        self,
+        tm: Any,
+        *,
+        probe_id: str,
+        output_dir: Path,
+        max_shm_bytes: int,
+    ) -> dict[str, Any]:
+        set_state_fn = (
+            getattr(tm, "set_internal_state", None) if tm is not None else None
+        )
+        if not callable(set_state_fn):
+            return {}
+        try:
+            req = self._make_set_req(
+                {
+                    PROBE_SNAPSHOT_BUNDLE_KEY: {
+                        "probe_id": probe_id,
+                        "max_shm_bytes": max_shm_bytes,
+                    }
+                }
+            )
+            res = set_state_fn(req)
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=2.0)
+        except Exception:
+            LOGGER.debug(
+                "SGLang set_internal_state probe_snapshot skipped", exc_info=True
+            )
+            return {}
+
+        snap_path = output_dir / RANK0_WORKER_SNAPSHOT_FILE
+        try:
+            st = os.lstat(snap_path)
+            if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return {}
+            data = json.loads(snap_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
     async def collect_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
         probe_id = str(spec.get("probe_id") or "")
         active = self._active_probe
@@ -1408,11 +1601,22 @@ class SGLangSentinelBackend:
                 summarize_raw_probe_directory,
                 output_dir,
             )
+            worker_snap = await self._collect_rank0_worker_snapshot(
+                tm,
+                probe_id=active["probe_id"],
+                output_dir=output_dir,
+                max_shm_bytes=max_shm_bytes,
+            )
+            worker_meta = worker_snap.get("raw_model_metadata")
+            if isinstance(worker_meta, dict) and worker_meta:
+                raw_meta = self._merge_worker_metadata(raw_meta, worker_meta)
+            fx_graphs = worker_snap.get("fx_graphs")
             raw_probe = {
                 "raw_events": raw_summary["raw_events"],
                 "window_elapsed_us": raw_summary["window_elapsed_us"],
                 "raw_bytes_staged": raw_summary["raw_bytes_staged"],
                 "raw_model_metadata": raw_meta,
+                "fx_graphs": fx_graphs if isinstance(fx_graphs, list) else [],
                 "steps_captured": active["steps"],
                 "wall_clock_seconds": round(elapsed, 4),
             }
