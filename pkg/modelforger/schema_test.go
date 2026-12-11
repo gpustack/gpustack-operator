@@ -1606,3 +1606,71 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 		require.ErrorContains(t, cuErr, "excluded", "badOp=%s", badOp)
 	}
 }
+
+func TestModelProfileAndBucketBaselinesValidation(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "default", CanonicalBucketKey(nil))
+	require.Equal(t, "num_seqs=4,num_tokens=128", CanonicalBucketKey(map[string]int64{
+		"num_tokens": 128,
+		"num_seqs":   4,
+	}))
+
+	validKey := "vllm/0.34/nvidia/sm_89/rmsnorm/0123456789abcdef"
+	req := &ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.34.0",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_89",
+		TargetKernelKeys: []string{validKey},
+		BaselineLatenciesUs: map[string]float64{
+			validKey: 3.1,
+		},
+		BucketBaselineLatenciesUs: map[string]map[string]float64{
+			validKey: {
+				"num_tokens=1":   1.9,
+				"num_tokens=128": 4.4,
+			},
+		},
+		ModelProfile: &ForgeModelProfile{
+			ModelClass: "Qwen3MoeForCausalLM",
+			IsMoE:      true,
+			NumLayers:  48,
+			NumExperts: 128,
+			TopK:       8,
+			Quantization: &ForgeModelQuantization{
+				Method:          "fp8",
+				WeightDtype:     "float8_e4m3fn",
+				WeightBlockSize: []int{128, 128},
+			},
+			StepBreakdown: &ForgeStepBreakdown{
+				DenseGemmUs:    300,
+				MoEUs:          950,
+				TotalGPUTimeUs: 1500,
+			},
+		},
+		MinSpeedupRatio: 1.05,
+		Atol:            1e-2,
+		Rtol:            1e-2,
+	}
+	require.NoError(t, ValidateForgeRequest(req))
+
+	// Reject negative bucket latency.
+	badBucket := *req
+	badBucket.BucketBaselineLatenciesUs = map[string]map[string]float64{
+		validKey: {"num_tokens=1": -0.5},
+	}
+	require.ErrorContains(t, ValidateForgeRequest(&badBucket), "bucketBaselineLatenciesUs")
+
+	// Reject negative int or oversized weightBlockSize in ModelProfile.
+	badProf := *req
+	badProf.ModelProfile = &ForgeModelProfile{NumExperts: -1}
+	require.ErrorContains(t, ValidateForgeRequest(&badProf), "modelProfile")
+
+	badBlock := *req
+	badBlock.ModelProfile = &ForgeModelProfile{
+		Quantization: &ForgeModelQuantization{WeightBlockSize: []int{1, 2, 3, 4, 5}},
+	}
+	require.ErrorContains(t, ValidateForgeRequest(&badBlock), "weightBlockSize")
+}

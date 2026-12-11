@@ -421,6 +421,73 @@ func BuildInputConfigMap(spec InputConfigMapSpec) (*core.ConfigMap, []core.KeyTo
 		}
 	}
 
+	// Secondary eviction under tight 512 KiB budgets: drop TrafficSnapshot spans, then
+	// StageBucketRows, then unmatched BucketBaselineLatenciesUs, while keeping ModelProfile,
+	// BaselineLatenciesUs, and selected CaptureUnits intact.
+	reencodeRequest := func() error {
+		updatedReqBytes, err := marshalCompactJSON(reqCopy)
+		if err != nil {
+			return fmt.Errorf("re-encode forge request after budget trimming: %w", err)
+		}
+		totalBytes += len(updatedReqBytes) - len(data[ForgeRequestFileName])
+		data[ForgeRequestFileName] = string(updatedReqBytes)
+		return nil
+	}
+	if totalBytes > MaxInputConfigMapBytes && reqCopy.TrafficSnapshot != nil {
+		snapCopy := *reqCopy.TrafficSnapshot
+		changed := false
+		if len(snapCopy.StockSpans) > 0 {
+			snapCopy.StockSpans = []ForgeTimelineSpan{}
+			snapCopy.Truncated = ptr.To(true)
+			reqCopy.TrafficSnapshot = &snapCopy
+			changed = true
+			if err := reencodeRequest(); err != nil {
+				return nil, nil, err
+			}
+		}
+		if totalBytes > MaxInputConfigMapBytes && len(snapCopy.StageBucketRows) > 0 {
+			snapCopy.StageBucketRows = []ForgeStageBucketRow{}
+			snapCopy.Truncated = ptr.To(true)
+			reqCopy.TrafficSnapshot = &snapCopy
+			changed = true
+			if err := reencodeRequest(); err != nil {
+				return nil, nil, err
+			}
+		}
+		_ = changed
+	}
+	if totalBytes > MaxInputConfigMapBytes && len(reqCopy.BucketBaselineLatenciesUs) > 0 {
+		retainedBuckets := make(map[string]map[string]struct{})
+		for _, safeName := range wlGroupNames {
+			for _, entry := range workloadsByDef[safeName] {
+				k := strings.TrimSpace(entry.workload.LocalKernelKey)
+				if k == "" {
+					continue
+				}
+				if retainedBuckets[k] == nil {
+					retainedBuckets[k] = make(map[string]struct{})
+				}
+				retainedBuckets[k][CanonicalBucketKey(entry.workload.Axes)] = struct{}{}
+			}
+		}
+		pruned := make(map[string]map[string]float64, len(reqCopy.BucketBaselineLatenciesUs))
+		for k, bmap := range reqCopy.BucketBaselineLatenciesUs {
+			kept := retainedBuckets[k]
+			for bkey, lat := range bmap {
+				if _, ok := kept[bkey]; ok {
+					if pruned[k] == nil {
+						pruned[k] = make(map[string]float64)
+					}
+					pruned[k][bkey] = lat
+				}
+			}
+		}
+		reqCopy.BucketBaselineLatenciesUs = pruned
+		if err := reencodeRequest(); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	for _, safeName := range wlGroupNames {
 		var buf bytes.Buffer
 		for _, entry := range workloadsByDef[safeName] {

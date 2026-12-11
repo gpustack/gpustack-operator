@@ -236,6 +236,48 @@ type ProbeWindowMetrics struct {
 	HasSyntheticShapes         bool                  `json:"has_synthetic_shapes,omitempty"`
 }
 
+// ProbeModelQuantization describes optional model quantization metadata reported by a probe plugin.
+type ProbeModelQuantization struct {
+	Method           string `json:"method,omitempty"`
+	WeightDtype      string `json:"weight_dtype,omitempty"`
+	ActivationDtype  string `json:"activation_dtype,omitempty"`
+	ActivationScheme string `json:"activation_scheme,omitempty"`
+	WeightBlockSize  []int  `json:"weight_block_size,omitempty"`
+	GroupSize        int    `json:"group_size,omitempty"`
+}
+
+// ProbeStepBreakdown summarizes per-category GPU step time in microseconds.
+type ProbeStepBreakdown struct {
+	DenseGemmUs     float64 `json:"dense_gemm_us,omitempty"`
+	AttentionUs     float64 `json:"attention_us,omitempty"`
+	MoEUs           float64 `json:"moe_us,omitempty"`
+	ElementwiseUs   float64 `json:"elementwise_us,omitempty"`
+	CommunicationUs float64 `json:"communication_us,omitempty"`
+	OtherUs         float64 `json:"other_us,omitempty"`
+	TotalGPUTimeUs  float64 `json:"total_gpu_time_us,omitempty"`
+}
+
+// ProbeModelProfile carries optional bounded model architecture and step breakdown context.
+type ProbeModelProfile struct {
+	ModelClass          string                  `json:"model_class,omitempty"`
+	IsMoE               bool                    `json:"is_moe,omitempty"`
+	ActivationDtype     string                  `json:"activation_dtype,omitempty"`
+	NumLayers           int                     `json:"num_layers,omitempty"`
+	HiddenSize          int                     `json:"hidden_size,omitempty"`
+	IntermediateSize    int                     `json:"intermediate_size,omitempty"`
+	MoEIntermediateSize int                     `json:"moe_intermediate_size,omitempty"`
+	NumAttentionHeads   int                     `json:"num_attention_heads,omitempty"`
+	NumKVHeads          int                     `json:"num_kv_heads,omitempty"`
+	HeadDim             int                     `json:"head_dim,omitempty"`
+	NumExperts          int                     `json:"num_experts,omitempty"`
+	NumSharedExperts    int                     `json:"num_shared_experts,omitempty"`
+	TopK                int                     `json:"top_k,omitempty"`
+	TPSize              int                     `json:"tp_size,omitempty"`
+	EPSize              int                     `json:"ep_size,omitempty"`
+	Quantization        *ProbeModelQuantization `json:"quantization,omitempty"`
+	StepBreakdown       *ProbeStepBreakdown     `json:"step_breakdown,omitempty"`
+}
+
 // ProbePayload carries the distilled FlashInfer Trace definitions, workloads, and bottlenecks.
 type ProbePayload struct {
 	SchemaVersion      string              `json:"schema_version"`
@@ -250,6 +292,7 @@ type ProbePayload struct {
 	Capabilities       *ProbeCapabilities  `json:"capabilities,omitempty"`
 	WindowMetrics      *ProbeWindowMetrics `json:"window_metrics,omitempty"`
 	RuntimeEnvironment *RuntimeEnvironment `json:"runtime_environment,omitempty"`
+	ModelProfile       *ProbeModelProfile  `json:"model_profile,omitempty"`
 	Diagnostics        ProbeDiagnostics    `json:"diagnostics"`
 }
 

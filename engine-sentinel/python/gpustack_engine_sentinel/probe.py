@@ -77,6 +77,7 @@ _MAX_HOTSPOT_KERNEL_NAME_LEN = 160
 _RAW_EVENT_DEFAULT_CAP = 512
 _RAW_META_MAX_MODULES = 256
 _RAW_META_MAX_CONFIG_KEYS = 256
+MAX_MODEL_PROFILE_BYTES = 4096
 
 _GPU_EXEC_CATEGORIES: frozenset[str] = frozenset(
     {"kernel", "gpu_kernel", "hip_kernel", "gpu_op", "cuda_graph"}
@@ -1242,6 +1243,134 @@ def collect_raw_model_metadata(
     return meta
 
 
+def _pick_profile_field(mapping: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def _coerce_bounded_str(val: Any, max_len: int) -> str | None:
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _coerce_nonneg_int_opt(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return int(val)
+
+
+def _coerce_nonneg_float_opt(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
+def sanitize_model_profile(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize an optional plugin-emitted ModelProfile into bounded snake_case JSON."""
+    if not isinstance(raw, Mapping):
+        return None
+
+    out: dict[str, Any] = {}
+    mcls = _coerce_bounded_str(
+        _pick_profile_field(raw, "model_class", "modelClass"), 128
+    )
+    if mcls is not None:
+        out["model_class"] = mcls
+
+    is_moe = _pick_profile_field(raw, "is_moe", "isMoE")
+    if isinstance(is_moe, bool):
+        out["is_moe"] = is_moe
+
+    act_dt = _coerce_bounded_str(
+        _pick_profile_field(raw, "activation_dtype", "activationDtype"), 32
+    )
+    if act_dt is not None:
+        out["activation_dtype"] = act_dt
+
+    for snake, camel in (
+        ("num_layers", "numLayers"),
+        ("hidden_size", "hiddenSize"),
+        ("intermediate_size", "intermediateSize"),
+        ("moe_intermediate_size", "moeIntermediateSize"),
+        ("num_attention_heads", "numAttentionHeads"),
+        ("num_kv_heads", "numKvHeads"),
+        ("head_dim", "headDim"),
+        ("num_experts", "numExperts"),
+        ("num_shared_experts", "numSharedExperts"),
+        ("top_k", "topK"),
+        ("tp_size", "tpSize"),
+        ("ep_size", "epSize"),
+    ):
+        iv = _coerce_nonneg_int_opt(_pick_profile_field(raw, snake, camel))
+        if iv is not None:
+            out[snake] = iv
+
+    raw_quant = _pick_profile_field(raw, "quantization")
+    if isinstance(raw_quant, Mapping):
+        qout: dict[str, Any] = {}
+        for snake, camel, limit in (
+            ("method", "method", 64),
+            ("weight_dtype", "weightDtype", 32),
+            ("activation_dtype", "activationDtype", 32),
+            ("activation_scheme", "activationScheme", 32),
+        ):
+            sv = _coerce_bounded_str(
+                _pick_profile_field(raw_quant, snake, camel), limit
+            )
+            if sv is not None:
+                qout[snake] = sv
+        wbs = _pick_profile_field(raw_quant, "weight_block_size", "weightBlockSize")
+        if isinstance(wbs, (list, tuple)) and 0 < len(wbs) <= 4:
+            dims = [
+                int(d)
+                for d in wbs
+                if isinstance(d, int) and not isinstance(d, bool) and d > 0
+            ]
+            if len(dims) == len(wbs):
+                qout["weight_block_size"] = dims
+        gs = _coerce_nonneg_int_opt(
+            _pick_profile_field(raw_quant, "group_size", "groupSize")
+        )
+        if gs is not None:
+            qout["group_size"] = gs
+        if qout:
+            out["quantization"] = qout
+
+    raw_step = _pick_profile_field(raw, "step_breakdown", "stepBreakdown")
+    if isinstance(raw_step, Mapping):
+        sout: dict[str, float] = {}
+        for snake, camel in (
+            ("dense_gemm_us", "denseGemmUs"),
+            ("attention_us", "attentionUs"),
+            ("moe_us", "moeUs"),
+            ("elementwise_us", "elementwiseUs"),
+            ("communication_us", "communicationUs"),
+            ("other_us", "otherUs"),
+            ("total_gpu_time_us", "totalGpuTimeUs"),
+        ):
+            fv = _coerce_nonneg_float_opt(_pick_profile_field(raw_step, snake, camel))
+            if fv is not None:
+                sout[snake] = round(fv, 3)
+        if sout:
+            out["step_breakdown"] = sout
+
+    if not out:
+        return None
+    encoded = json.dumps(out, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(encoded) > MAX_MODEL_PROFILE_BYTES:
+        return None
+    return out
+
+
 def _enforce_payload_budget(
     payload: dict[str, Any], max_bytes: int = PROBE_MAX_PAYLOAD_BYTES
 ) -> dict[str, Any]:
@@ -2204,6 +2333,13 @@ class ProbeManager:
             payload["window_metrics"] = dict(plugin_res["window_metrics"])
         if isinstance(plugin_res.get("runtime_environment"), dict):
             payload["runtime_environment"] = dict(plugin_res["runtime_environment"])
+        san_profile = sanitize_model_profile(
+            plugin_res.get("model_profile")
+            if plugin_res.get("model_profile") is not None
+            else plugin_res.get("modelProfile")
+        )
+        if san_profile is not None:
+            payload["model_profile"] = san_profile
 
         self._last_started_monotonic = now
         self._record = _ProbeRecord(

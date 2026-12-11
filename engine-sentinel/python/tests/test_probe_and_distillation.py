@@ -717,3 +717,45 @@ def test_collect_raw_model_metadata_dtypes_buffers_nested_quant_and_pp_layers() 
     assert moe_entry["weight_dtypes"]["w13_weight"] == "float8_e4m3fn"
     assert moe_entry["weight_shapes"]["w13_weight_scale_inv"] == [128, 12, 16]
     assert moe_entry["weight_dtypes"]["w13_weight_scale_inv"] == "float32"
+
+
+def test_sanitize_model_profile_normalizes_camel_and_enforces_bounds() -> None:
+    prof = probe_mod.sanitize_model_profile(
+        {
+            "modelClass": "Qwen3MoeForCausalLM",
+            "isMoE": True,
+            "activationDtype": "bfloat16",
+            "numLayers": 48,
+            "hiddenSize": 2048,
+            "numExperts": 128,
+            "topK": 8,
+            "tpSize": 1,
+            "quantization": {
+                "method": "fp8",
+                "weightDtype": "float8_e4m3fn",
+                "activationScheme": "dynamic",
+                "weightBlockSize": [128, 128],
+            },
+            "stepBreakdown": {
+                "denseGemmUs": 310.5,
+                "attentionUs": 220.0,
+                "moeUs": 950.25,
+                "elementwiseUs": 180.0,
+                "otherUs": 40.0,
+                "totalGpuTimeUs": 1700.75,
+                "badNeg": -5.0,
+            },
+        }
+    )
+    assert prof is not None
+    assert prof["model_class"] == "Qwen3MoeForCausalLM"
+    assert prof["is_moe"] is True
+    assert prof["num_layers"] == 48
+    assert prof["num_experts"] == 128
+    assert prof["quantization"]["weight_block_size"] == [128, 128]
+    assert prof["step_breakdown"]["moe_us"] == 950.25
+    assert "badNeg" not in prof["step_breakdown"]
+
+    # Non-finite / negative / invalid types are stripped; empty profiles return None.
+    assert probe_mod.sanitize_model_profile({"numLayers": -1, "isMoE": "yes"}) is None
+    assert probe_mod.sanitize_model_profile("not-a-dict") is None

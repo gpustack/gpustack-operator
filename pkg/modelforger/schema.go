@@ -115,6 +115,13 @@ const (
 	// RunnerBudgetExhaustedPrefix is the machine-readable termination-message prefix emitted by a
 	// sandbox runner when it exits due to an exhausted budget.
 	RunnerBudgetExhaustedPrefix = "BUDGET_EXHAUSTED"
+
+	// MaxModelProfileBytes caps serialized modelProfile JSON inside forge-request.json.
+	MaxModelProfileBytes = 4 << 10
+	// MaxBucketBaselinesPerKey caps per-bucket baseline entries per LocalKernelKey.
+	MaxBucketBaselinesPerKey = 64
+	// MaxBucketKeyLength caps canonical bucket key string length (e.g. "num_tokens=128").
+	MaxBucketKeyLength = 128
 )
 
 var (
@@ -378,27 +385,71 @@ type RuntimeEnvironment struct {
 	PtxasMaxISA        string `json:"ptxasMaxIsa,omitempty"`
 }
 
+// ForgeModelQuantization carries optional quantization metadata inside ForgeModelProfile.
+type ForgeModelQuantization struct {
+	Method           string `json:"method,omitempty"`
+	WeightDtype      string `json:"weightDtype,omitempty"`
+	ActivationDtype  string `json:"activationDtype,omitempty"`
+	ActivationScheme string `json:"activationScheme,omitempty"`
+	WeightBlockSize  []int  `json:"weightBlockSize,omitempty"`
+	GroupSize        int    `json:"groupSize,omitempty"`
+}
+
+// ForgeStepBreakdown summarizes per-category GPU step time in microseconds.
+type ForgeStepBreakdown struct {
+	DenseGemmUs     float64 `json:"denseGemmUs,omitempty"`
+	AttentionUs     float64 `json:"attentionUs,omitempty"`
+	MoEUs           float64 `json:"moeUs,omitempty"`
+	ElementwiseUs   float64 `json:"elementwiseUs,omitempty"`
+	CommunicationUs float64 `json:"communicationUs,omitempty"`
+	OtherUs         float64 `json:"otherUs,omitempty"`
+	TotalGPUTimeUs  float64 `json:"totalGpuTimeUs,omitempty"`
+}
+
+// ForgeModelProfile carries optional bounded model architecture and step-time breakdown context.
+type ForgeModelProfile struct {
+	ModelClass          string                  `json:"modelClass,omitempty"`
+	IsMoE               bool                    `json:"isMoE,omitempty"`
+	ActivationDtype     string                  `json:"activationDtype,omitempty"`
+	NumLayers           int                     `json:"numLayers,omitempty"`
+	HiddenSize          int                     `json:"hiddenSize,omitempty"`
+	IntermediateSize    int                     `json:"intermediateSize,omitempty"`
+	MoEIntermediateSize int                     `json:"moeIntermediateSize,omitempty"`
+	NumAttentionHeads   int                     `json:"numAttentionHeads,omitempty"`
+	NumKVHeads          int                     `json:"numKvHeads,omitempty"`
+	HeadDim             int                     `json:"headDim,omitempty"`
+	NumExperts          int                     `json:"numExperts,omitempty"`
+	NumSharedExperts    int                     `json:"numSharedExperts,omitempty"`
+	TopK                int                     `json:"topK,omitempty"`
+	TPSize              int                     `json:"tpSize,omitempty"`
+	EPSize              int                     `json:"epSize,omitempty"`
+	Quantization        *ForgeModelQuantization `json:"quantization,omitempty"`
+	StepBreakdown       *ForgeStepBreakdown     `json:"stepBreakdown,omitempty"`
+}
+
 // ForgeRequest matches forge-request.json mounted into /var/run/gpustack/forge/input/.
 type ForgeRequest struct {
-	SchemaVersion           string             `json:"schemaVersion,omitempty"`
-	Engine                  string             `json:"engine"`
-	EngineVersion           string             `json:"engineVersion"`
-	Manufacturer            string             `json:"manufacturer"`
-	Architecture            string             `json:"architecture"`
-	TargetKernelKeys        []string           `json:"targetKernelKeys"`
-	BaselineLatenciesUs     map[string]float64 `json:"baselineLatenciesUs,omitempty"`
-	PerKernelTimeoutSeconds int32              `json:"perKernelTimeoutSeconds,omitempty"`
-	MinSpeedupRatio         float64            `json:"minSpeedupRatio"`
-	Atol                    float64            `json:"atol"`
-	Rtol                    float64            `json:"rtol"`
-	EvictedWorkloads        int                `json:"evictedWorkloads,omitempty"`
-	EngineImage             string             `json:"engineImage,omitempty"`
+	SchemaVersion             string                        `json:"schemaVersion,omitempty"`
+	Engine                    string                        `json:"engine"`
+	EngineVersion             string                        `json:"engineVersion"`
+	Manufacturer              string                        `json:"manufacturer"`
+	Architecture              string                        `json:"architecture"`
+	TargetKernelKeys          []string                      `json:"targetKernelKeys"`
+	BaselineLatenciesUs       map[string]float64            `json:"baselineLatenciesUs,omitempty"`
+	BucketBaselineLatenciesUs map[string]map[string]float64 `json:"bucketBaselineLatenciesUs,omitempty"`
+	PerKernelTimeoutSeconds   int32                         `json:"perKernelTimeoutSeconds,omitempty"`
+	MinSpeedupRatio           float64                       `json:"minSpeedupRatio"`
+	Atol                      float64                       `json:"atol"`
+	Rtol                      float64                       `json:"rtol"`
+	EvictedWorkloads          int                           `json:"evictedWorkloads,omitempty"`
+	EngineImage               string                        `json:"engineImage,omitempty"`
 	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
 	// digest-pinned, or sha256(trimmed EngineImage reference) for state-attestation equality checks.
 	EngineImageDigest        string                       `json:"engineImageDigest,omitempty"`
 	Topology                 *ForgeTopologyContext        `json:"topology,omitempty"`
 	SLO                      *ForgeSLOContext             `json:"slo,omitempty"`
 	TrafficSnapshot          *ForgeTrafficSnapshot        `json:"trafficSnapshot,omitempty"`
+	ModelProfile             *ForgeModelProfile           `json:"modelProfile,omitempty"`
 	PreviousStateAttestation *PreviousStateAttestation    `json:"previousStateAttestation,omitempty"`
 	CumulativeUsage          *ForgeRequestCumulativeUsage `json:"cumulativeUsage,omitempty"`
 	RuntimeEnvironment       *RuntimeEnvironment          `json:"runtimeEnvironment,omitempty"`
@@ -929,6 +980,11 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 			return fmt.Errorf("baselineLatenciesUs[%q] must be finite and >= 0", key)
 		}
 	}
+	if len(req.BucketBaselineLatenciesUs) > 0 {
+		if err := ValidateBucketBaselineLatenciesUs(req.BucketBaselineLatenciesUs); err != nil {
+			return fmt.Errorf("bucketBaselineLatenciesUs: %w", err)
+		}
+	}
 	if req.PerKernelTimeoutSeconds < 0 {
 		return fmt.Errorf("perKernelTimeoutSeconds %d must not be negative", req.PerKernelTimeoutSeconds)
 	}
@@ -960,6 +1016,11 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if req.TrafficSnapshot != nil {
 		if err := ValidateForgeTrafficSnapshot(req.TrafficSnapshot); err != nil {
 			return fmt.Errorf("trafficSnapshot: %w", err)
+		}
+	}
+	if req.ModelProfile != nil {
+		if err := ValidateModelProfile(req.ModelProfile); err != nil {
+			return fmt.Errorf("modelProfile: %w", err)
 		}
 	}
 	if req.PreviousStateAttestation != nil {
@@ -998,6 +1059,150 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 					i, meta.LocalKernelKey)
 			}
 		}
+	}
+	return nil
+}
+
+// CanonicalBucketKey formats a workload axes map into a deterministic sorted
+// "axis=val,axis2=val2" bucket key string.
+func CanonicalBucketKey(axes map[string]int64) string {
+	if len(axes) == 0 {
+		return "default"
+	}
+	names := make([]string, 0, len(axes))
+	for k := range axes {
+		trimmed := strings.TrimSpace(k)
+		if trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	if len(names) == 0 {
+		return "default"
+	}
+	slices.Sort(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", name, axes[name]))
+	}
+	return strings.Join(parts, ",")
+}
+
+// ValidateBucketBaselineLatenciesUs verifies per-(localKernelKey, bucketKey) latency bounds.
+func ValidateBucketBaselineLatenciesUs(m map[string]map[string]float64) error {
+	for key, buckets := range m {
+		if strings.TrimSpace(key) == "" {
+			return errors.New("contains empty kernel key")
+		}
+		if len(buckets) > MaxBucketBaselinesPerKey {
+			return fmt.Errorf("key %q has %d buckets exceeding limit %d", key, len(buckets), MaxBucketBaselinesPerKey)
+		}
+		for bucketKey, latency := range buckets {
+			if err := validateBoundedCleanStringWithLimit(bucketKey, "bucketKey", MaxBucketKeyLength); err != nil {
+				return fmt.Errorf("key %q: %w", key, err)
+			}
+			if math.IsNaN(latency) || math.IsInf(latency, 0) || latency < 0 {
+				return fmt.Errorf("key %q bucket %q latency %v must be finite and >= 0", key, bucketKey, latency)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateModelProfile verifies ForgeModelProfile bounds and 4 KiB serialization cap.
+func ValidateModelProfile(mp *ForgeModelProfile) error {
+	if mp == nil {
+		return nil
+	}
+	if mp.ModelClass != "" {
+		if err := validateBoundedCleanStringWithLimit(mp.ModelClass, "modelClass", 128); err != nil {
+			return err
+		}
+	}
+	if mp.ActivationDtype != "" {
+		if err := validateBoundedCleanStringWithLimit(mp.ActivationDtype, "activationDtype", 32); err != nil {
+			return err
+		}
+	}
+	intChecks := []struct {
+		name string
+		val  int
+	}{
+		{"numLayers", mp.NumLayers},
+		{"hiddenSize", mp.HiddenSize},
+		{"intermediateSize", mp.IntermediateSize},
+		{"moeIntermediateSize", mp.MoEIntermediateSize},
+		{"numAttentionHeads", mp.NumAttentionHeads},
+		{"numKvHeads", mp.NumKVHeads},
+		{"headDim", mp.HeadDim},
+		{"numExperts", mp.NumExperts},
+		{"numSharedExperts", mp.NumSharedExperts},
+		{"topK", mp.TopK},
+		{"tpSize", mp.TPSize},
+		{"epSize", mp.EPSize},
+	}
+	for _, c := range intChecks {
+		if c.val < 0 {
+			return fmt.Errorf("%s %d must not be negative", c.name, c.val)
+		}
+	}
+	if q := mp.Quantization; q != nil {
+		if q.Method != "" {
+			if err := validateBoundedCleanStringWithLimit(q.Method, "quantization.method", 64); err != nil {
+				return err
+			}
+		}
+		if q.WeightDtype != "" {
+			if err := validateBoundedCleanStringWithLimit(q.WeightDtype, "quantization.weightDtype", 32); err != nil {
+				return err
+			}
+		}
+		if q.ActivationDtype != "" {
+			if err := validateBoundedCleanStringWithLimit(q.ActivationDtype, "quantization.activationDtype", 32); err != nil {
+				return err
+			}
+		}
+		if q.ActivationScheme != "" {
+			if err := validateBoundedCleanStringWithLimit(q.ActivationScheme, "quantization.activationScheme", 32); err != nil {
+				return err
+			}
+		}
+		if len(q.WeightBlockSize) > 4 {
+			return fmt.Errorf("quantization.weightBlockSize length %d exceeds 4", len(q.WeightBlockSize))
+		}
+		for i, dim := range q.WeightBlockSize {
+			if dim <= 0 {
+				return fmt.Errorf("quantization.weightBlockSize[%d] %d must be positive", i, dim)
+			}
+		}
+		if q.GroupSize < 0 {
+			return fmt.Errorf("quantization.groupSize %d must not be negative", q.GroupSize)
+		}
+	}
+	if sb := mp.StepBreakdown; sb != nil {
+		floatChecks := []struct {
+			name string
+			val  float64
+		}{
+			{"stepBreakdown.denseGemmUs", sb.DenseGemmUs},
+			{"stepBreakdown.attentionUs", sb.AttentionUs},
+			{"stepBreakdown.moeUs", sb.MoEUs},
+			{"stepBreakdown.elementwiseUs", sb.ElementwiseUs},
+			{"stepBreakdown.communicationUs", sb.CommunicationUs},
+			{"stepBreakdown.otherUs", sb.OtherUs},
+			{"stepBreakdown.totalGpuTimeUs", sb.TotalGPUTimeUs},
+		}
+		for _, c := range floatChecks {
+			if err := validateNonNegativeFinite(c.val, c.name); err != nil {
+				return err
+			}
+		}
+	}
+	encoded, err := json.Marshal(mp)
+	if err != nil {
+		return fmt.Errorf("marshal modelProfile: %w", err)
+	}
+	if len(encoded) > MaxModelProfileBytes {
+		return fmt.Errorf("modelProfile exceeds %d-byte limit (%d bytes)", MaxModelProfileBytes, len(encoded))
 	}
 	return nil
 }
