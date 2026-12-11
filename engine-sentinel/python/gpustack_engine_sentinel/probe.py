@@ -1277,6 +1277,43 @@ def _enforce_payload_budget(
     diagnostics["truncated"] = True
     payload["diagnostics"] = diagnostics
 
+    # Evict raw in-process probe inputs FIRST before touching any distilled definitions/workloads.
+    if _size() > max_bytes and "fx_graphs" in payload:
+        payload.pop("fx_graphs", None)
+    if isinstance(payload.get("raw_events"), list) and _size() > max_bytes:
+        raw_events = list(payload["raw_events"])
+        while raw_events and _size() > max_bytes:
+            raw_events.pop()
+            payload["raw_events"] = raw_events
+        if _size() > max_bytes:
+            payload.pop("raw_events", None)
+    if isinstance(payload.get("raw_model_metadata"), dict) and _size() > max_bytes:
+        raw_meta = dict(payload["raw_model_metadata"])
+        if isinstance(raw_meta.get("live_modules"), list):
+            live_mods = list(raw_meta["live_modules"])
+            while live_mods and _size() > max_bytes:
+                live_mods.pop()
+                if live_mods:
+                    raw_meta["live_modules"] = live_mods
+                else:
+                    raw_meta.pop("live_modules", None)
+                if raw_meta:
+                    payload["raw_model_metadata"] = raw_meta
+                else:
+                    payload.pop("raw_model_metadata", None)
+        for cfg_key in ("hf_config", "model_config"):
+            if _size() > max_bytes and cfg_key in raw_meta:
+                raw_meta.pop(cfg_key, None)
+                if raw_meta:
+                    payload["raw_model_metadata"] = raw_meta
+                else:
+                    payload.pop("raw_model_metadata", None)
+        if _size() > max_bytes:
+            payload.pop("raw_model_metadata", None)
+
+    if _size() <= max_bytes:
+        return payload
+
     workloads = list(payload.get("workloads") or [])
     definitions = list(payload.get("definitions") or [])
     bottlenecks = list(payload.get("bottlenecks") or [])
@@ -1363,23 +1400,8 @@ def _enforce_payload_budget(
         capture_units.pop()
         payload["capture_units"] = capture_units
 
-    if isinstance(payload.get("raw_events"), list):
-        raw_events = list(payload["raw_events"])
-        while raw_events and _size() > max_bytes:
-            raw_events.pop()
-            payload["raw_events"] = raw_events
-    if isinstance(payload.get("raw_model_metadata"), dict) and _size() > max_bytes:
-        raw_meta = dict(payload["raw_model_metadata"])
-        if isinstance(raw_meta.get("live_modules"), list):
-            live_mods = list(raw_meta["live_modules"])
-            while live_mods and _size() > max_bytes:
-                live_mods.pop()
-                raw_meta["live_modules"] = live_mods
-                payload["raw_model_metadata"] = raw_meta
-        for cfg_key in ("hf_config", "model_config"):
-            if _size() > max_bytes and cfg_key in raw_meta:
-                raw_meta.pop(cfg_key, None)
-                payload["raw_model_metadata"] = raw_meta
+    if _size() > max_bytes and "model_profile" in payload:
+        payload.pop("model_profile", None)
 
     return payload
 

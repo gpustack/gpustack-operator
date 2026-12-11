@@ -12,6 +12,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from gpustack_engine_sentinel.fx_observer import collect_fx_graph_snapshots
 from gpustack_engine_sentinel.kernel_loader import (
     KernelKeyDispatchStats,
     aggregate_kernel_reports,
@@ -576,6 +577,13 @@ def _finalize_worker_probe(
             wall = max(0.0, time.monotonic() - session.started_monotonic)
             raw_summary = summarize_raw_trace_events(events)
             raw_meta = _extract_worker_raw_metadata(worker, session.observed_tokens)
+            runner = getattr(worker, "model_runner", None)
+            model = (
+                getattr(runner, "model", None)
+                if runner is not None
+                else getattr(worker, "model", None)
+            )
+            fx_graphs = collect_fx_graph_snapshots(model=model)
             session.payload = {
                 "engine": "vllm",
                 "engine_version": norm_ver,
@@ -584,6 +592,7 @@ def _finalize_worker_probe(
                 "raw_events": raw_summary["raw_events"],
                 "window_elapsed_us": raw_summary["window_elapsed_us"],
                 "raw_model_metadata": raw_meta,
+                "fx_graphs": fx_graphs,
                 "steps_captured": session.steps_completed,
                 "raw_bytes_staged": raw_bytes,
                 "wall_clock_seconds": round(wall, 4),

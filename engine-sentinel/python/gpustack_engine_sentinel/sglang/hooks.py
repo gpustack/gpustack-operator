@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from gpustack_engine_sentinel.fx_observer import collect_fx_graph_snapshots
 from gpustack_engine_sentinel.kernel_loader import (
     aggregate_kernel_reports,
     discover_runtime_hookable_op_families,
@@ -1060,7 +1061,7 @@ def _extract_sglang_scheduler_worker_snapshot(scheduler: Any) -> dict[str, Any]:
     )
     return {
         "raw_model_metadata": raw_meta,
-        "fx_graphs": [],
+        "fx_graphs": collect_fx_graph_snapshots(model=model),
     }
 
 
