@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/rest"
 	klog "k8s.io/klog/v2"
 
 	"gpustack.ai/gpustack/pkg/kubeappyaml"
@@ -16,7 +17,10 @@ import (
 
 const (
 	// cpuInfoNodeFeatureRuleName is the name of the rule the scheduling chain starts at. It
-	// is cluster-scoped and fixed, so every install mode converges on the same object.
+	// is fixed so every install mode converges on the same object; upstream NFD scopes the
+	// CRD at the cluster level, while distributions such as the OpenShift NFD Operator scope
+	// it per namespace, so Apply falls back to SystemNamespaceName only when discovery
+	// reports a namespaced CRD.
 	cpuInfoNodeFeatureRuleName = "gpustack-cpu-info"
 	// cpuInfoNodeFeatureRuleTimeout bounds the wait for Node Feature Discovery's
 	// NodeFeatureRule CRD. A chart install establishes it ahead of the release, since NFD
@@ -110,7 +114,7 @@ func InstallCPUInfoNodeFeatureRule(ctx context.Context, manufacturers []string) 
 	err = waitx.RetryUntilSuccessWithTimeout(ctx,
 		cpuInfoNodeFeatureRuleInterval, cpuInfoNodeFeatureRuleTimeout, true,
 		func(ctx context.Context) error {
-			err := kubeappyaml.Apply(ctx, content, restCfg)
+			err := applyCPUInfoNodeFeatureRule(ctx, content, restCfg)
 			if err != nil {
 				// Report every attempt. This wait runs before the server answers a probe, so
 				// a container can be killed inside it, and the error below only prints if the
@@ -126,6 +130,11 @@ func InstallCPUInfoNodeFeatureRule(ctx context.Context, manufacturers []string) 
 	}
 
 	return nil
+}
+
+func applyCPUInfoNodeFeatureRule(ctx context.Context, content string, restCfg rest.Config) error {
+	return kubeappyaml.Apply(ctx, content, restCfg,
+		kubeappyaml.WithDefaultNamespace(SystemNamespaceName))
 }
 
 // cpuInfoNodeFeatureRule renders the rule for the given manufacturers. A name no manufacturer
