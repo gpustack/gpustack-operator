@@ -1,7 +1,7 @@
 # Spec: Op-Agnostic Forger Probe Enrichment, Real FX Graph Export, Per-Bucket True Engine Baselines, and ModelProfile
 
-Status: Planned
-Blocked on: implementation PRs in `gpustack-operator` (Tasks 1–6) and companion `forgevo` Route 2 updates, plus real-hardware E2E verification on vLLM and SGLang.
+Status: Built
+Blocked on: live-hardware E2E verification with companion `forgevo` Route 2 updates across vLLM (CUDA/ROCm) and SGLang.
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-11-30-forger-forgevo-runner-contract.md](2026-11-30-forger-forgevo-runner-contract.md) · [2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md](2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md) · [2026-12-09-forger-engine-plugin-host-loader.md](2026-12-09-forger-engine-plugin-host-loader.md) · [2026-12-09-engine-sentinel-op-agnostic-slimming.md](2026-12-09-engine-sentinel-op-agnostic-slimming.md)
@@ -356,31 +356,31 @@ ModelProfile *ForgeModelProfile `json:"modelProfile,omitempty"`
 
 ### Implementation Plan
 
-- [ ] **Task 1 — Unified 4-step precision-agnostic GEMM admission & Go/Python key parity** (`pkg/modelkernelkey`, `pkg/modelforger/schema.go`, `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `probe.py`):
+- [x] **Task 1 — Unified 4-step precision-agnostic GEMM admission & Go/Python key parity** (`pkg/modelkernelkey`, `pkg/modelforger/schema.go`, `pkg/worker/controllers/worker/model_deployment_forger_phases.go`, `probe.py`):
   - Implement identical 4-step exclusion precedence in `pkg/modelkernelkey/op_family.go` and `engine-sentinel/python/gpustack_engine_sentinel/probe.py`.
   - Pass capability-aware `OpCapabilities` (`AllowCaptureUnits: true`) into `IsExcludedWithCapabilities` in `ValidateCaptureUnit` and `validateCaptureUnitNode`.
   - Scope `"variant"` allowlist validation in `pkg/modelkernelkey/local_kernel_key.go` strictly to `OpFamilyLinearAttentionRecurrent` and keep `ComputeSignatureHash` op-agnostic (updating the legacy `ComputeSignatureHash(variant=...)` assertion in `local_kernel_key_test.go`).
   - Update `model_deployment_forger_phases.go` so `Active` mode does not hard-block capability-gated block-scaled GEMMs when `allowCaptureUnits` is true.
-- [ ] **Task 2 — Enriched `raw_model_metadata` & SGLang GPU-side rank-0 snapshot** (`probe.py`, `sglang/hooks.py`):
+- [x] **Task 2 — Enriched `raw_model_metadata` & SGLang GPU-side rank-0 snapshot** (`probe.py`, `sglang/hooks.py`):
   - Extend `_extract_primitive_mapping()` to depth-2 dicts and bounded homogeneous primitive lists (`<= 16` items).
   - Add `model_class`, PP-aware `num_hidden_layers`, `_buffers` inspection, and `weight_dtypes` (included in `sig`) to `collect_raw_model_metadata()`.
   - Register `gpustack_engine_sentinel_probe_snapshot` in `sglang/hooks.py` with rank-0 gating and `uuid.UUID`/`lstat`/`0o700`/UID validation, invoked only inside `collect_probe()`.
-- [ ] **Task 3 — Passive `fx_observer.py` & worker-side `fx_graphs` export** (`fx_observer.py`, `kernel_loader.py`, `vllm/utility.py`, `sglang/hooks.py`, `probe.py`):
+- [x] **Task 3 — Passive `fx_observer.py` & worker-side `fx_graphs` export** (`fx_observer.py`, `kernel_loader.py`, `vllm/utility.py`, `sglang/hooks.py`, `probe.py`):
   - Implement `fx_observer.py` with compile-time ring buffer, `graph_hash16` structural dedup, strict privacy stripping, hard count/byte caps, and probe-time `torch.fx.GraphModule` fallback walk.
   - Activate lazily from `patch_vllm_gpu_model_runner_module` and `patch_sglang_model_runner_module`.
   - Attach `fx_graphs` in `vllm/utility.py:_finalize_worker_probe` and SGLang `rank0_worker_snapshot.json`; move raw fields (`fx_graphs`, `raw_events`, `raw_model_metadata`) to the front of `_enforce_payload_budget()` eviction.
-- [ ] **Task 4 — `ModelProfile` & `BucketBaselineLatenciesUs` wire passthrough** (`probe.py`, `pkg/worker/runtimecontrol/probe.go`, `pkg/modelforger/schema.go`, `pkg/modelforger/sandbox.go`, `pkg/worker/controllers/worker/model_deployment_forger_phases.go`):
+- [x] **Task 4 — `ModelProfile` & `BucketBaselineLatenciesUs` wire passthrough** (`probe.py`, `pkg/worker/runtimecontrol/probe.go`, `pkg/modelforger/schema.go`, `pkg/modelforger/sandbox.go`, `pkg/worker/controllers/worker/model_deployment_forger_phases.go`):
   - Add bounded `model_profile` sanitization in `probe.py:_finalize_plugin_probe_result`.
   - Add `ProbeModelProfile`, `ForgeModelProfile`, and `ForgeRequest.BucketBaselineLatenciesUs` with strict validation bounds (`<= 4 KiB` profile, finite non-negative floats, `<= 64` buckets/key).
   - Plumb `ModelProfile` and `BucketBaselineLatenciesUs` in `launchForgeSandbox` and update `BuildInputConfigMap` eviction priority.
-- [ ] **Task 5 — Pre-runner clean-engine `forge-baseline` initContainer & `baselineSource` honesty gate** (`forge_verifier.py`, `forge_baseline.py`, `protocol.py`, `pkg/modelforger/sandbox.go`, `pkg/modelforger/schema.go`, `pkg/modelmanager/ingest/ingest.go`):
+- [x] **Task 5 — Pre-runner clean-engine `forge-baseline` initContainer & `baselineSource` honesty gate** (`forge_verifier.py`, `forge_baseline.py`, `protocol.py`, `pkg/modelforger/sandbox.go`, `pkg/modelforger/schema.go`, `pkg/modelmanager/ingest/ingest.go`):
   - Extract shared `cold_l2_graph` timing driver from `forge_verifier.py` and implement fail-open `forge_baseline.py` writing `gpustack-forge-baseline/v1` to `GPUSTACK_FORGE_BASELINE_FILE` with `/tmp/forge-baseline-*` cleanup and wall-clock budget.
   - Update `BuildSandboxPod` (`External` + `EnableEnginePlugin`) to sequence `forge-stage-sentinel` -> `stage-engine-plugin` -> `forge-baseline` -> `forge-runner` (`forge-baseline` `RO`) -> `forge-verifier` (`forge-baseline` unmounted), injecting `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1` on `forge-baseline` and `forge-verifier`.
   - Implement `__gpustack_baseline_source__` honesty gate (`PYTORCH_FALLBACK_BASELINE_REJECTED`) in `forge_verifier.py`, `ValidateEvaluation`, and `ingest.go:readAndValidateVerificationReport`.
   - Update `pkg/modelforger/sandbox_test.go` External-mode container lookups from index `[0]` to name-based assertions.
 - [ ] **Task 6 — Documentation alignment & live-hardware E2E qualification**:
-  - Update `docs/modules/model-deployment/forger.md` and `docs/reference/model-deployment-forger-internals.md` to document `fx_graphs`, `ModelProfile`, `forge-baseline` (`engine-baselines.json`), `baselineSource` enforcement, and precision-agnostic GEMM admission.
-  - Validate with companion `forgevo` Route 2 updates on real CUDA (`sm_89` vLLM + SGLang, dense BF16 + sparse MoE FP8) and ROCm (`gfx1101` vLLM) hardware.
+  - Updated `docs/modules/model-deployment/forger.md` and `docs/reference/model-deployment-forger-internals.md` to document `fx_graphs`, `ModelProfile`, `forge-baseline` (`engine-baselines.json`), `baselineSource` enforcement, and precision-agnostic GEMM admission.
+  - Live-hardware E2E qualification with companion `forgevo` Route 2 updates on real CUDA (`sm_89` vLLM + SGLang, dense BF16 + sparse MoE FP8) and ROCm (`gfx1101` vLLM) hardware is deferred pending companion `forgevo` image build and cluster run (Blocked by: companion `forgevo` Route 2 build and live cluster run).
 
 ### Test Plan
 

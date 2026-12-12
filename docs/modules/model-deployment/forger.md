@@ -137,6 +137,12 @@ target role's GPU architecture. `forge-runner` generates candidate kernels, and 
   the runner's SHA-256-verified plugin from `/opt/gpustack/engine-plugin` to
   `/var/run/gpustack/forge/plugin`. Without a staged plugin, probing and verification fail closed
   (`ENGINE_PLUGIN_REQUIRED`), and serving dispatch skips forged kernels (using stock kernels).
+- **True engine baselines and baseline honesty**: In `External` mode with plugins enabled, a
+  fail-open `forge-baseline` init container measures clean-engine per-bucket latencies into a
+  read-only `GPUSTACK_FORGE_BASELINE_FILE` (`engine-baselines.json`) before `forge-runner` runs,
+  complementing live Kineto `bucketBaselineLatenciesUs` and `modelProfile` in `forge-request.json`.
+  `forge-verifier` never mounts `forge-baseline` and rejects any `pytorch_fallback` verification
+  baseline (`PYTORCH_FALLBACK_BASELINE_REJECTED`).
 - **Mock testing (test-only)**: `External` is the default and production runner mode. Set
   *`sandbox.runnerMode`* to `Mock` and omit *`sandbox.runner`* strictly for Go/controller tests
   without an external runner image; `Mock` exercises Go `model-forger mock` / `model-forger verify`
