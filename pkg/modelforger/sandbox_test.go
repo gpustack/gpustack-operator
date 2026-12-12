@@ -3,7 +3,9 @@ package modelforger
 import (
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -491,17 +493,21 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 			{Name: "runner-regcred"},
 		}, pod.Spec.ImagePullSecrets)
 
-		require.Len(t, pod.Spec.InitContainers, 4)
-		runnerCtr := pod.Spec.InitContainers[0]
-		stageCtr := pod.Spec.InitContainers[1]
-		stagePluginCtr := pod.Spec.InitContainers[2]
-		verifierCtr := pod.Spec.InitContainers[3]
+		require.Len(t, pod.Spec.InitContainers, 5)
+		stageCtr := pod.Spec.InitContainers[0]
+		stagePluginCtr := pod.Spec.InitContainers[1]
+		baselineCtr := pod.Spec.InitContainers[2]
+		runnerCtr := pod.Spec.InitContainers[3]
+		verifierCtr := pod.Spec.InitContainers[4]
 		holdCtr := pod.Spec.Containers[0]
 		require.Equal(t, StageEnginePluginContainerName, stagePluginCtr.Name)
 		require.Equal(t, "registry.local/forge-runner:v0.2.0", stagePluginCtr.Image)
 		require.Equal(t, core.PullAlways, stagePluginCtr.ImagePullPolicy)
 		require.Empty(t, stagePluginCtr.Resources.Limits)
 		require.Empty(t, stagePluginCtr.Resources.Requests)
+		require.Equal(t, BaselineContainerName, baselineCtr.Name)
+		require.Equal(t, "vllm/vllm-openai:v0.8.5", baselineCtr.Image)
+		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_baseline"}, baselineCtr.Command)
 
 		require.Equal(t, RunnerContainerName, runnerCtr.Name)
 		require.Equal(t, "registry.local/forge-runner:v0.2.0", runnerCtr.Image)
@@ -545,6 +551,7 @@ func TestBuildSandboxPod_MockAndExternalModes(t *testing.T) {
 					},
 				},
 			},
+			{Name: EnvForgeBaselineFile, Value: path.Join(BaselineMountPath, BaselineFileName)},
 		}, runnerCtr.Env)
 
 		// Mutating input slices after BuildSandboxPod must not mutate rendered container fields.
@@ -883,9 +890,9 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		require.NotNil(t, stepVol.EmptyDir)
 		require.True(t, stepSizeLimitQty.Equal(*stepVol.EmptyDir.SizeLimit))
 
-		runnerCtr := pod.Spec.InitContainers[0]
-		stageCtr := pod.Spec.InitContainers[1]
-		verifierCtr := pod.Spec.InitContainers[3]
+		stageCtr := pod.Spec.InitContainers[0]
+		runnerCtr := pod.Spec.InitContainers[3]
+		verifierCtr := pod.Spec.InitContainers[4]
 		require.Equal(t, RunnerContainerName, runnerCtr.Name)
 		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
 		require.True(t, ok, "runner must mount the state volume")
@@ -916,8 +923,11 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		}, verifierCtr.Args[:9])
 		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, verifierCtr.TerminationMessagePolicy)
 
-		// Verifier, stage-sentinel, and hold containers never mount the state volume; stage and hold never mount step.
-		for _, ctr := range pod.Spec.InitContainers[1:] {
+		// Verifier, stage-sentinel, baseline, and hold containers never mount the state volume; stage and hold never mount step.
+		for _, ctr := range pod.Spec.InitContainers {
+			if ctr.Name == RunnerContainerName {
+				continue
+			}
 			require.NotContains(t, mountByName(ctr), StateVolumeName)
 		}
 		require.NotContains(t, mountByName(stageCtr), StepVolumeName)
@@ -940,6 +950,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 			{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/inductor"},
 			{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
+			{Name: EnvForgeBaselineFile, Value: path.Join(BaselineMountPath, BaselineFileName)},
 		}, runnerCtr.Env)
 	})
 
@@ -1036,8 +1047,8 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 
 		require.NotContains(t, volumeByName(pod), StateVolumeName)
 		require.NotContains(t, volumeByName(pod), StepVolumeName)
-		runnerCtr := pod.Spec.InitContainers[0]
-		verifierCtr := pod.Spec.InitContainers[3]
+		runnerCtr := pod.Spec.InitContainers[3]
+		verifierCtr := pod.Spec.InitContainers[4]
 		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
 		require.NotContains(t, mountByName(runnerCtr), StepVolumeName)
 		require.NotContains(t, mountByName(verifierCtr), StepVolumeName)
@@ -1066,8 +1077,8 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 
 		require.NotContains(t, volumeByName(pod), StateVolumeName)
 		require.NotContains(t, volumeByName(pod), StepVolumeName)
-		runnerCtr := pod.Spec.InitContainers[0]
-		verifierCtr := pod.Spec.InitContainers[3]
+		runnerCtr := pod.Spec.InitContainers[3]
+		verifierCtr := pod.Spec.InitContainers[4]
 		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
 		require.NotContains(t, mountByName(runnerCtr), StepVolumeName)
 		require.Equal(t, []string{"forge-runner"}, runnerCtr.Command)
@@ -1094,7 +1105,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		pod, err := BuildSandboxPod(spec)
 		require.NoError(t, err)
 
-		runnerCtr := pod.Spec.InitContainers[0]
+		runnerCtr := pod.Spec.InitContainers[3]
 		// envFrom applies before env, so the explicit injected variable wins over any
 		// GPUSTACK_FORGE_STATE_DIR or GPUSTACK_FORGE_PREVIOUS_STATE_DIR key the source carries.
 		require.Len(t, runnerCtr.EnvFrom, 1)
@@ -1547,7 +1558,7 @@ func TestBuildSandboxPod_KnowledgePacksAndEngineImageEnv(t *testing.T) {
 	require.NoError(t, err)
 	assertRestrictedPSACompliant(t, pod)
 
-	runnerCtr := pod.Spec.InitContainers[0]
+	runnerCtr := pod.Spec.InitContainers[3]
 	envMap := make(map[string]string, len(runnerCtr.Env))
 	for _, ev := range runnerCtr.Env {
 		envMap[ev.Name] = ev.Value
@@ -1562,8 +1573,11 @@ func TestBuildSandboxPod_KnowledgePacksAndEngineImageEnv(t *testing.T) {
 	require.True(t, runnerMounts["/var/run/gpustack/forge/kb/hopper-hub"].ReadOnly)
 	require.True(t, runnerMounts["/var/run/gpustack/forge/kb/model-oci"].ReadOnly)
 
-	// Verifier, stage-sentinel, and hold containers must never mount knowledgePacks.
-	for _, ctr := range append(pod.Spec.InitContainers[1:], pod.Spec.Containers...) {
+	// Verifier, stage-sentinel, baseline, and hold containers must never mount knowledgePacks.
+	for _, ctr := range append(slices.Clone(pod.Spec.InitContainers), pod.Spec.Containers...) {
+		if ctr.Name == RunnerContainerName {
+			continue
+		}
 		for _, vm := range ctr.VolumeMounts {
 			require.False(t, strings.HasPrefix(vm.MountPath, KBMountBasePath),
 				"container %q must not mount knowledge pack %q", ctr.Name, vm.MountPath)
@@ -1767,7 +1781,7 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 		require.NotNil(t, tmpVol)
 		require.True(t, resource.MustParse("4Gi").Equal(*tmpVol.EmptyDir.SizeLimit))
 
-		verifier := pod.Spec.InitContainers[3]
+		verifier := pod.Spec.InitContainers[4]
 		require.Equal(t, VerifierContainerName, verifier.Name)
 		envMap := map[string]string{}
 		for _, ev := range verifier.Env {
@@ -1777,6 +1791,7 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 		require.Equal(t, "1", envMap[EnvKernelEnableDeviceAot])
 		require.Equal(t, "2147483648", envMap[EnvForgeOutputSizeLimitBytes])
 		require.Equal(t, EnginePluginMountPath, envMap[EnvForgeEnginePluginDir])
+		require.Equal(t, "1", envMap[EnvForgeRequireEngineNativeBaseline])
 	})
 
 	t.Run("custom tmpSizeLimit and explicit policy overrides wire cleanly", func(t *testing.T) {
@@ -1797,7 +1812,7 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 		require.NotNil(t, tmpVol)
 		require.True(t, resource.MustParse("16Gi").Equal(*tmpVol.EmptyDir.SizeLimit))
 
-		verifier := pod.Spec.InitContainers[3]
+		verifier := pod.Spec.InitContainers[4]
 		envMap := map[string]string{}
 		for _, ev := range verifier.Env {
 			envMap[ev.Name] = ev.Value
@@ -1897,7 +1912,7 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 				pod, err := BuildSandboxPod(spec)
 				require.NoError(t, err)
 
-				runner := pod.Spec.InitContainers[0]
+				runner := pod.Spec.InitContainers[3]
 				require.Equal(t, RunnerContainerName, runner.Name)
 				envMap := map[string]string{}
 				for _, ev := range runner.Env {
@@ -1905,7 +1920,7 @@ func TestBuildSandboxPod_TmpSizeLimitAndDeviceAotPolicy(t *testing.T) {
 				}
 				require.Equal(t, tc.wantRunnerEnv, envMap[EnvForgeEngineImage])
 
-				verifier := pod.Spec.InitContainers[3]
+				verifier := pod.Spec.InitContainers[4]
 				require.Equal(t, VerifierContainerName, verifier.Name)
 				require.Equal(t, tc.wantVerifierImage, verifier.Image)
 			})
@@ -2067,12 +2082,14 @@ func TestBuildSandboxPod_EnginePluginStagingAndKillSwitch(t *testing.T) {
 		}
 	}
 
-	// External mode enabled (default nil and explicit true): stages plugin volume, zero-GPU initContainer, and verifier env/mount.
+	// External mode enabled (default nil and explicit true): stages sentinel, plugin, and forge-baseline
+	// before forge-runner (RO baseline mount) and forge-verifier (baseline unmounted).
 	podEnabled, err := BuildSandboxPod(baseSpec(workercore.ModelDeploymentForgerRunnerModeExternal, nil))
 	require.NoError(t, err)
 	assertRestrictedPSACompliant(t, podEnabled)
-	require.Len(t, podEnabled.Spec.InitContainers, 4)
-	stageCtr := podEnabled.Spec.InitContainers[2]
+	require.Len(t, podEnabled.Spec.InitContainers, 5)
+	require.Equal(t, StageSentinelContainerName, podEnabled.Spec.InitContainers[0].Name)
+	stageCtr := podEnabled.Spec.InitContainers[1]
 	require.Equal(t, StageEnginePluginContainerName, stageCtr.Name)
 	require.Equal(t, "registry.local/runner:v1.0.0", stageCtr.Image)
 	require.Equal(t, []string{"/bin/sh", "-c", StageEnginePluginScript}, stageCtr.Command)
@@ -2082,29 +2099,56 @@ func TestBuildSandboxPod_EnginePluginStagingAndKillSwitch(t *testing.T) {
 	require.False(t, *stageCtr.SecurityContext.AllowPrivilegeEscalation)
 	require.Equal(t, []core.Capability{"ALL"}, stageCtr.SecurityContext.Capabilities.Drop)
 
+	baselineCtr := podEnabled.Spec.InitContainers[2]
+	require.Equal(t, BaselineContainerName, baselineCtr.Name)
+	require.Equal(t, "vllm/vllm-openai:v0.8.5", baselineCtr.Image)
+	require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_baseline"}, baselineCtr.Command)
+	require.Equal(t, "1", envValues(baselineCtr)[EnvForgeRequireEngineNativeBaseline])
+	require.Equal(t, "/tmp/forge-baseline-triton", envValues(baselineCtr)["TRITON_CACHE_DIR"])
+	require.Contains(t, mountByName(baselineCtr), BaselineVolumeName)
+	require.False(t, mountByName(baselineCtr)[BaselineVolumeName].ReadOnly)
+	require.NotContains(t, mountByName(baselineCtr), OutputVolumeName)
+	require.NotContains(t, mountByName(baselineCtr), VerifiedVolumeName)
+
+	baselineVol, ok := volumeByName(podEnabled)[BaselineVolumeName]
+	require.True(t, ok)
+	require.NotNil(t, baselineVol.EmptyDir)
+	require.True(t, resource.MustParse("16Mi").Equal(*baselineVol.EmptyDir.SizeLimit))
+
+	runnerCtr := podEnabled.Spec.InitContainers[3]
+	require.Equal(t, RunnerContainerName, runnerCtr.Name)
+	require.Equal(t, path.Join(BaselineMountPath, BaselineFileName), envValues(runnerCtr)[EnvForgeBaselineFile])
+	runnerBaselineMount, ok := mountByName(runnerCtr)[BaselineVolumeName]
+	require.True(t, ok)
+	require.True(t, runnerBaselineMount.ReadOnly)
+
 	pluginVol, ok := volumeByName(podEnabled)[EnginePluginVolumeName]
 	require.True(t, ok)
 	require.NotNil(t, pluginVol.EmptyDir)
 	require.True(t, resource.MustParse("32Mi").Equal(*pluginVol.EmptyDir.SizeLimit))
 
-	verifierCtr := podEnabled.Spec.InitContainers[3]
+	verifierCtr := podEnabled.Spec.InitContainers[4]
 	require.Equal(t, VerifierContainerName, verifierCtr.Name)
 	require.Equal(t, EnginePluginMountPath, envValues(verifierCtr)[EnvForgeEnginePluginDir])
+	require.Equal(t, "1", envValues(verifierCtr)[EnvForgeRequireEngineNativeBaseline])
+	require.NotContains(t, mountByName(verifierCtr), BaselineVolumeName)
 	verifierPluginMount, ok := mountByName(verifierCtr)[EnginePluginVolumeName]
 	require.True(t, ok)
 	require.True(t, verifierPluginMount.ReadOnly)
 	require.Equal(t, EnginePluginMountPath, verifierPluginMount.MountPath)
 
-	// External mode disabled (EnableEnginePlugin = false): omits volume, initContainer, and verifier env/mount.
+	// External mode disabled (EnableEnginePlugin = false): omits plugin & baseline volumes, initContainers, and verifier env/mount.
 	podDisabled, err := BuildSandboxPod(baseSpec(workercore.ModelDeploymentForgerRunnerModeExternal, ptr.To(false)))
 	require.NoError(t, err)
 	require.Len(t, podDisabled.Spec.InitContainers, 3)
 	require.NotContains(t, volumeByName(podDisabled), EnginePluginVolumeName)
+	require.NotContains(t, volumeByName(podDisabled), BaselineVolumeName)
 	require.NotContains(t, envValues(podDisabled.Spec.InitContainers[2]), EnvForgeEnginePluginDir)
 
-	// Mock mode: never stages engine plugin even when enabled.
+	// Mock mode: never stages engine plugin or forge-baseline even when enabled.
 	podMock, err := BuildSandboxPod(baseSpec(workercore.ModelDeploymentForgerRunnerModeMock, ptr.To(true)))
 	require.NoError(t, err)
 	require.Len(t, podMock.Spec.InitContainers, 2)
 	require.NotContains(t, volumeByName(podMock), EnginePluginVolumeName)
+	require.NotContains(t, volumeByName(podMock), BaselineVolumeName)
 }

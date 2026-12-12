@@ -2591,3 +2591,50 @@ func TestValidateDispatchManifestCaptureUnitsAndIRHash16(t *testing.T) {
 		})
 	}
 }
+
+func TestReadAndValidateVerificationReport_BaselineHonestyGate(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("a", 64)
+	cases := []struct {
+		name           string
+		baselineSource string
+		wantErr        string
+	}{
+		{name: "admits engine_native", baselineSource: "engine_native"},
+		{name: "admits plugin_stock_replay", baselineSource: "plugin_stock_replay"},
+		{name: "admits empty mock source", baselineSource: ""},
+		{name: "rejects pytorch_fallback", baselineSource: "pytorch_fallback", wantErr: "PYTORCH_FALLBACK_BASELINE_REJECTED"},
+		{name: "rejects unknown baseline source", baselineSource: "custom_untrusted", wantErr: "invalid engine_baseline_source"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			perfJSON := `{"latency_ms":0.02,"reference_latency_ms":0.05,"speedup_factor":2.5}`
+			if tc.baselineSource != "" {
+				perfJSON = `{"latency_ms":0.02,"reference_latency_ms":0.05,"speedup_factor":2.5,"engine_baseline_source":"` + tc.baselineSource + `"}`
+			}
+			reportJSON := `{
+				"schemaVersion":"` + VerificationReportSchemaVersion + `",
+				"overallStatus":"PASSED",
+				"dispatchManifestDigest":"` + digest + `",
+				"passedCount":1,
+				"failedCount":0,
+				"entries":[{
+					"passed":true,
+					"evaluation":{"status":"PASSED","performance":` + perfJSON + `}
+				}]
+			}`
+			require.NoError(t, os.WriteFile(filepath.Join(dir, verificationReportFileName), []byte(reportJSON), 0o600))
+			_, err := readAndValidateVerificationReport(dir)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}

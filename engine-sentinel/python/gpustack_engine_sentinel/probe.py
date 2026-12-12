@@ -1414,8 +1414,6 @@ def _enforce_payload_budget(
         while raw_events and _size() > max_bytes:
             raw_events.pop()
             payload["raw_events"] = raw_events
-        if _size() > max_bytes:
-            payload.pop("raw_events", None)
     if isinstance(payload.get("raw_model_metadata"), dict) and _size() > max_bytes:
         raw_meta = dict(payload["raw_model_metadata"])
         if isinstance(raw_meta.get("live_modules"), list):

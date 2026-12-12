@@ -244,7 +244,7 @@ def test_enforce_payload_budget_evicts_raw_fields_before_distilled_outputs() -> 
     }
     trimmed = probe_mod._enforce_payload_budget(payload, max_bytes=700)
     assert "fx_graphs" not in trimmed
-    assert "raw_events" not in trimmed
+    assert trimmed.get("raw_events") == []
     assert "raw_model_metadata" not in trimmed
     # Distilled outputs and model_profile stay intact after raw fields are dropped.
     assert len(trimmed["definitions"]) == 1

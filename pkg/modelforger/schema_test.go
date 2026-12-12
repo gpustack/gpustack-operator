@@ -462,12 +462,12 @@ func TestValidateDispatchManifestAndVerificationReport(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "unavailable engine baseline falls back to speedup_factor",
+			name: "plugin_stock_replay engine baseline falls back to speedup_factor",
 			perf: TracePerformance{
 				LatencyMs:            0.05,
 				ReferenceLatencyMs:   0.10,
 				SpeedupFactor:        2.0,
-				EngineBaselineSource: "unavailable",
+				EngineBaselineSource: "plugin_stock_replay",
 				MeasurementMode:      "cold_l2_graph",
 				HostBoundRatio:       f64Ptr(0.72),
 			},
@@ -480,10 +480,32 @@ func TestValidateDispatchManifestAndVerificationReport(t *testing.T) {
 				SpeedupFactor:               3.0,
 				EngineBaselineLatencyMs:     f64Ptr(0.06),
 				EngineBaselineSpeedupFactor: f64Ptr(1.2),
-				EngineBaselineSource:        "vllm._custom_ops.rms_norm",
+				EngineBaselineSource:        "engine_native",
 				MeasurementMode:             "cold_l2_graph",
 				HostBoundRatio:              f64Ptr(0.45),
 			},
+		},
+		{
+			name: "pytorch_fallback engine_baseline_source fails closed",
+			perf: TracePerformance{
+				LatencyMs:            0.05,
+				ReferenceLatencyMs:   0.15,
+				SpeedupFactor:        3.0,
+				EngineBaselineSource: "pytorch_fallback",
+				MeasurementMode:      "cold_l2_graph",
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown engine_baseline_source fails closed",
+			perf: TracePerformance{
+				LatencyMs:            0.05,
+				ReferenceLatencyMs:   0.15,
+				SpeedupFactor:        3.0,
+				EngineBaselineSource: "arbitrary_fake_source",
+				MeasurementMode:      "cold_l2_graph",
+			},
+			wantErr: true,
 		},
 		{
 			name: "beats eager 3x but regresses vs engine-native baseline 0.9x fails closed",

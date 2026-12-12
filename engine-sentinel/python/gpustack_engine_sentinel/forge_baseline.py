@@ -1,0 +1,437 @@
+"""Fail-open pre-runner clean-engine per-bucket baseline generator for ForgeSandbox.
+
+Pure standard library at module import time. Executes inside the clean serving-engine
+image before forge-runner using the same cold_l2_graph timing driver as forge_verifier,
+writes gpustack-forge-baseline/v1 atomically to GPUSTACK_FORGE_BASELINE_FILE, cleans its
+isolated /tmp/forge-baseline-* compiler caches before exit, and always exits 0 so
+partial or degraded calibration never blocks forge-runner.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import shutil
+import statistics
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from gpustack_engine_sentinel import forge_verifier as fv
+from gpustack_engine_sentinel.plugin_host import LoadedEnginePlugin, load_engine_plugin
+from gpustack_engine_sentinel.probe import parse_local_kernel_key
+from gpustack_engine_sentinel.protocol import (
+    DEFAULT_FORGE_BASELINE_FILE,
+    DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS,
+    ENV_FORGE_BASELINE_FILE,
+    ENV_FORGE_BASELINE_TIMEOUT_SECONDS,
+    FORGE_BASELINE_SCHEMA_VERSION,
+)
+from gpustack_engine_sentinel.tensor_compare import resolve_verifier_device
+
+DEFAULT_BASELINE_WARMUP_ITERS = 3
+DEFAULT_BASELINE_BENCH_ITERS = 10
+MIN_BASELINE_TIMEOUT_SECONDS = 5.0
+MAX_BASELINE_TIMEOUT_SECONDS = 300.0
+BASELINE_SCRATCH_DIRS: tuple[str, ...] = (
+    "/tmp/forge-baseline-triton",
+    "/tmp/forge-baseline-inductor",
+    "/tmp/forge-baseline-cache",
+)
+
+
+def canonical_bucket_key(axes: dict[str, Any]) -> str:
+    """Format a workload axes dict as sorted 'axis=val,axis2=val2' matching Go CanonicalBucketKey."""
+    if not isinstance(axes, dict) or not axes:
+        return "default"
+    parts: list[str] = []
+    for key in sorted(axes):
+        name = str(key).strip()
+        if not name:
+            continue
+        val = axes[key]
+        if isinstance(val, bool) or not isinstance(val, int):
+            continue
+        parts.append(f"{name}={val}")
+    return ",".join(parts) if parts else "default"
+
+
+def _resolve_timeout_seconds(override: float | None = None) -> float:
+    raw_val: Any = override
+    if raw_val is None:
+        env_raw = os.environ.get(ENV_FORGE_BASELINE_TIMEOUT_SECONDS, "").strip()
+        if env_raw:
+            try:
+                raw_val = float(env_raw)
+            except ValueError:
+                raw_val = DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS
+        else:
+            raw_val = DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw_val)
+    except (TypeError, ValueError):
+        parsed = DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS
+    if not math.isfinite(parsed):
+        parsed = DEFAULT_FORGE_BASELINE_TIMEOUT_SECONDS
+    return max(MIN_BASELINE_TIMEOUT_SECONDS, min(MAX_BASELINE_TIMEOUT_SECONDS, parsed))
+
+
+def _configure_isolated_scratch_dirs(
+    scratch_dirs: tuple[str, ...] = BASELINE_SCRATCH_DIRS,
+) -> None:
+    if len(scratch_dirs) >= 3:
+        os.environ["TRITON_CACHE_DIR"] = scratch_dirs[0]
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = scratch_dirs[1]
+        os.environ["XDG_CACHE_HOME"] = scratch_dirs[2]
+    for path_str in scratch_dirs:
+        with contextlib.suppress(OSError):
+            os.makedirs(path_str, exist_ok=True)
+
+
+def _cleanup_isolated_scratch_dirs(
+    scratch_dirs: tuple[str, ...] = BASELINE_SCRATCH_DIRS,
+) -> None:
+    for path_str in scratch_dirs:
+        with contextlib.suppress(OSError):
+            shutil.rmtree(path_str, ignore_errors=True)
+
+
+def _write_baseline_atomic(dest: Path, payload: dict[str, Any]) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}"
+    encoded = (
+        json.dumps(
+            fv._sanitize_json_value(payload),
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+        )
+        + "\n"
+    )
+    tmp.write_text(encoded, encoding="utf-8")
+    os.replace(tmp, dest)
+
+
+def _select_workloads_for_key(
+    key: str,
+    capture_unit: dict[str, Any],
+    workloads_by_def: dict[str, list[dict[str, Any]]],
+    definitions: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    if key in workloads_by_def:
+        candidates.extend(workloads_by_def[key])
+    else:
+        for def_name, def_obj in definitions.items():
+            if str(def_obj.get("local_kernel_key") or "").strip() == key:
+                candidates.extend(workloads_by_def.get(def_name, []))
+    if not candidates:
+        cu_def = str(capture_unit.get("definition") or "").strip()
+        if cu_def and cu_def in workloads_by_def:
+            candidates.extend(workloads_by_def[cu_def])
+
+    deduped: list[dict[str, Any]] = []
+    seen_buckets: set[str] = set()
+    for wl in candidates:
+        raw_axes = wl.get("axes")
+        axes = dict(raw_axes) if isinstance(raw_axes, dict) else {}
+        bkey = canonical_bucket_key(axes)
+        if bkey in seen_buckets:
+            continue
+        seen_buckets.add(bkey)
+        deduped.append({"axes": axes, "bucket_key": bkey})
+    if not deduped:
+        deduped.append({"axes": {}, "bucket_key": "default"})
+    return deduped
+
+
+def _measure_single_key(
+    *,
+    torch_mod: Any,
+    device: str,
+    plugin: LoadedEnginePlugin,
+    key: str,
+    capture_unit: dict[str, Any],
+    workloads: list[dict[str, Any]],
+    warmup_iters: int,
+    bench_iters: int,
+    deadline_monotonic: float,
+) -> tuple[dict[str, Any], str]:
+    parsed_key = parse_local_kernel_key(key, allow_capture_units=True)
+    op_family = parsed_key["op_family"]
+    capture_id = str(capture_unit.get("captureId") or "")
+
+    ref_fn = plugin.build_stock_callable(capture_unit)
+    if not callable(ref_fn):
+        raise TypeError("plugin.build_stock_callable must return a callable")
+    baseline_source, baseline_detail = fv.resolve_callable_baseline_source(ref_fn)
+
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    has_cuda_graph = (
+        cuda_mod is not None
+        and callable(getattr(cuda_mod, "CUDAGraph", None))
+        and callable(getattr(cuda_mod, "graph", None))
+    )
+    cu_mutable = bool(
+        capture_unit.get("mutable") or capture_unit.get("has_in_place_mutation")
+    )
+    timing_mode, graph_reps, is_mutable = fv._select_parent_timing_policy(
+        device=device,
+        has_cuda_graph=has_cuda_graph,
+        op_family=op_family,
+    )
+    is_mutable = is_mutable or cu_mutable
+    if is_mutable:
+        graph_reps = 1
+
+    l2_flush_buf = (
+        fv._allocate_l2_flush_buffer(torch_mod, device)
+        if timing_mode == fv.TIMING_MODE_COLD_L2_GRAPH
+        else None
+    )
+    time_call = fv._make_call_timer(
+        torch_mod,
+        device,
+        mode=timing_mode,
+        graph_reps=graph_reps,
+        mutable=is_mutable,
+        l2_flush_buf=l2_flush_buf,
+        fail_closed_graph=False,
+        check_empty_graph=False,
+    )
+
+    bucket_results: list[dict[str, Any]] = []
+    entry_degraded = False
+    for idx, wl in enumerate(workloads):
+        if time.monotonic() >= deadline_monotonic:
+            entry_degraded = True
+            bucket_results.append(
+                {
+                    "bucketKey": wl["bucket_key"],
+                    "axes": wl["axes"],
+                    "error": "baseline_timeout",
+                }
+            )
+            continue
+        try:
+            raw_inputs = plugin.generate_inputs(
+                capture_unit,
+                wl["axes"],
+                stress_profile="normal",
+                device=device,
+                seed=1337 + idx,
+            )
+            args = fv._normalize_plugin_generated_inputs(raw_inputs, capture_unit)
+            for _ in range(max(1, warmup_iters)):
+                if is_mutable:
+                    warm_args = fv._clone_tensors(torch_mod, args)
+                    ref_fn(*warm_args)
+                    del warm_args
+                else:
+                    ref_fn(*args)
+            samples_ms: list[float] = []
+            host_samples_ms: list[float] = []
+            for _ in range(max(1, bench_iters)):
+                call_args = fv._clone_tensors(torch_mod, args) if is_mutable else args
+                ms, _ = time_call(ref_fn, call_args)
+                samples_ms.append(float(ms))
+                host_samples_ms.append(
+                    float(getattr(time_call, "last_host_enqueue_ms", 0.0))
+                )
+            med_ms = float(statistics.median(samples_ms))
+            bucket_entry: dict[str, Any] = {
+                "bucketKey": wl["bucket_key"],
+                "axes": wl["axes"],
+                "latencyUs": round(med_ms * 1000.0, 4),
+            }
+            if device == "cuda" and host_samples_ms and med_ms > 0.0:
+                med_host_ms = float(statistics.median(host_samples_ms))
+                bucket_entry["hostBoundRatio"] = round(
+                    med_host_ms / max(med_ms, 1e-9), 4
+                )
+            bucket_results.append(bucket_entry)
+        except Exception as exc:
+            entry_degraded = True
+            bucket_results.append(
+                {
+                    "bucketKey": wl["bucket_key"],
+                    "axes": wl["axes"],
+                    "error": str(exc)[:256],
+                }
+            )
+
+    entry: dict[str, Any] = {
+        "localKernelKey": key,
+        "captureId": capture_id,
+        "status": "degraded" if entry_degraded else "ok",
+        "baselineSource": baseline_source,
+        "buckets": bucket_results,
+    }
+    if baseline_detail:
+        entry["baselineDetail"] = baseline_detail
+    return entry, timing_mode
+
+
+def run_forge_baseline(
+    *,
+    input_dir: Path | str = fv.DEFAULT_INPUT_DIR,
+    output_path: Path | str | None = None,
+    timeout_seconds: float | None = None,
+    warmup_iters: int = DEFAULT_BASELINE_WARMUP_ITERS,
+    bench_iters: int = DEFAULT_BASELINE_BENCH_ITERS,
+    plugin: LoadedEnginePlugin | None = None,
+    torch_mod: Any = None,
+    scratch_dirs: tuple[str, ...] = BASELINE_SCRATCH_DIRS,
+) -> dict[str, Any]:
+    """Measure clean-engine per-bucket baselines fail-open and write gpustack-forge-baseline/v1."""
+    started = time.monotonic()
+    eff_timeout = _resolve_timeout_seconds(timeout_seconds)
+    deadline = started + eff_timeout
+    dest = Path(
+        str(
+            output_path
+            if output_path is not None
+            else (
+                os.environ.get(ENV_FORGE_BASELINE_FILE, "").strip()
+                or DEFAULT_FORGE_BASELINE_FILE
+            )
+        )
+    )
+    in_root = Path(input_dir)
+    _configure_isolated_scratch_dirs(scratch_dirs)
+
+    report: dict[str, Any] = {
+        "schemaVersion": FORGE_BASELINE_SCHEMA_VERSION,
+        "status": "ok",
+        "timingMode": "unknown",
+        "wallClockSeconds": 0.0,
+        "entries": [],
+    }
+    try:
+        forge_request = fv._load_forge_request(in_root)
+        target_keys = [
+            str(k).strip()
+            for k in (forge_request.get("targetKernelKeys") or [])
+            if str(k).strip()
+        ]
+        definitions = fv._load_definitions(in_root)
+        workloads_by_def = fv._load_workloads(in_root)
+        capture_units = fv._load_capture_units(in_root, forge_request)
+
+        active_plugin = plugin if plugin is not None else load_engine_plugin()
+        if active_plugin is None:
+            report["status"] = "degraded"
+            report["error"] = "ENGINE_PLUGIN_REQUIRED: no ForgeEnginePlugin/v1 staged"
+            return report
+
+        if torch_mod is None:
+            import torch as _torch
+
+            tmod: Any = _torch
+        else:
+            tmod = torch_mod
+        device = resolve_verifier_device(tmod)
+
+        any_failed = False
+        entries: list[dict[str, Any]] = []
+        observed_mode = ""
+        for key in target_keys:
+            if time.monotonic() >= deadline:
+                any_failed = True
+                entries.append(
+                    {
+                        "localKernelKey": key,
+                        "status": "failed",
+                        "error": f"forge-baseline exceeded {eff_timeout:.1f}s timeout",
+                        "buckets": [],
+                    }
+                )
+                continue
+            cu = capture_units.get(key)
+            if cu is None:
+                any_failed = True
+                entries.append(
+                    {
+                        "localKernelKey": key,
+                        "status": "failed",
+                        "error": "CAPTURE_UNIT_MISSING",
+                        "buckets": [],
+                    }
+                )
+                continue
+            wls = _select_workloads_for_key(key, cu, workloads_by_def, definitions)
+            try:
+                entry, tmode = _measure_single_key(
+                    torch_mod=tmod,
+                    device=device,
+                    plugin=active_plugin,
+                    key=key,
+                    capture_unit=cu,
+                    workloads=wls,
+                    warmup_iters=warmup_iters,
+                    bench_iters=bench_iters,
+                    deadline_monotonic=deadline,
+                )
+                if not observed_mode:
+                    observed_mode = tmode
+                if entry.get("status") != "ok":
+                    any_failed = True
+                entries.append(entry)
+            except Exception as exc:
+                any_failed = True
+                entries.append(
+                    {
+                        "localKernelKey": key,
+                        "captureId": str(cu.get("captureId") or ""),
+                        "status": "failed",
+                        "error": str(exc)[:256],
+                        "buckets": [],
+                    }
+                )
+
+        report["timingMode"] = observed_mode or "unknown"
+        report["entries"] = entries
+        if any_failed or not entries:
+            report["status"] = "degraded"
+    except Exception as exc:
+        report["status"] = "degraded"
+        report["error"] = str(exc)[:256]
+    finally:
+        report["wallClockSeconds"] = round(max(0.0, time.monotonic() - started), 4)
+        with contextlib.suppress(OSError):
+            _write_baseline_atomic(dest, report)
+        _cleanup_isolated_scratch_dirs(scratch_dirs)
+
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Measure clean-engine per-bucket baseline latencies for ForgeSandbox."
+    )
+    parser.add_argument("--input-dir", default=fv.DEFAULT_INPUT_DIR)
+    parser.add_argument("--output-path", default=None)
+    parser.add_argument("--timeout-seconds", type=float, default=None)
+    parser.add_argument(
+        "--warmup-iters", type=int, default=DEFAULT_BASELINE_WARMUP_ITERS
+    )
+    parser.add_argument("--bench-iters", type=int, default=DEFAULT_BASELINE_BENCH_ITERS)
+    args = parser.parse_args(argv)
+    run_forge_baseline(
+        input_dir=args.input_dir,
+        output_path=args.output_path,
+        timeout_seconds=args.timeout_seconds,
+        warmup_iters=args.warmup_iters,
+        bench_iters=args.bench_iters,
+    )
+    # Fail-open by design: forge-baseline is a calibration hint for forge-runner,
+    # whereas forge-verifier remains the sole fail-closed verification authority.
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

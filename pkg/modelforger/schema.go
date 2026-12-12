@@ -2233,6 +2233,15 @@ func ValidateEvaluation(eval *TraceEvaluation, thresholds VerificationThresholds
 			return fmt.Errorf("evaluation.performance.host_bound_ratio %v must be finite and >= 0", hbr)
 		}
 	}
+	if src := strings.TrimSpace(eval.Performance.EngineBaselineSource); src != "" {
+		switch src {
+		case "engine_native", "plugin_stock_replay":
+		case "pytorch_fallback":
+			return errors.New("PYTORCH_FALLBACK_BASELINE_REJECTED: evaluation.performance.engine_baseline_source must not be pytorch_fallback")
+		default:
+			return fmt.Errorf("evaluation.performance.engine_baseline_source %q is invalid", src)
+		}
+	}
 	return nil
 }
 
