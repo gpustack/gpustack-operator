@@ -548,6 +548,9 @@ applies `gpustack-cpu-info`, so the existing NFD installation must satisfy six r
 2. Enable `system` worker discovery (`system-os_release.*`) if NVIDIA GPU Operator runs on the
    cluster.
 3. Evaluate `NodeFeature` objects from **all** namespaces so `<node>-gpustack-*` objects reach `Node`s.
+   If the cluster's `NodeFeatureRule` CRD is namespaced (such as the OpenShift NFD Operator), NFD
+   must also evaluate `NodeFeatureRule` objects across namespaces (including the operator's
+   namespace, where the worker applies `gpustack-cpu-info`).
 4. Set `restrictions.denyNodeFeatureLabels: false` and `disableExtendedResources: false`.
 5. Allow `acceleratable.feature.gpustack.ai` and `general.feature.gpustack.ai` in `denyLabelNs`.
 6. Keep a single Helm release owning the NFD CRDs (both GPUStack and NVIDIA vendor NFD 0.19.0).
