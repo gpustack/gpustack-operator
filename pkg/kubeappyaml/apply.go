@@ -24,22 +24,52 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/funcx"
 )
 
+type (
+	applyOptions struct {
+		defaultNamespace string
+	}
+
+	// ApplyOption configures an Apply or ApplyWithRestClientGetter call.
+	ApplyOption func(*applyOptions)
+)
+
+// WithDefaultNamespace sets the fallback namespace for namespaced resources whose YAML omits
+// metadata.namespace. Cluster-scoped resources and manifests that already specify a namespace
+// are left unchanged.
+func WithDefaultNamespace(namespace string) ApplyOption {
+	return func(o *applyOptions) {
+		o.defaultNamespace = namespace
+	}
+}
+
 // Apply applies the given YAML content to the cluster specified by the given REST config.
-func Apply(ctx context.Context, content string, restCfg rest.Config) error {
+func Apply(ctx context.Context, content string, restCfg rest.Config, opts ...ApplyOption) error {
 	restCliGetter := kubeconfig.ConvertRestConfigToRestClientGetter(&restCfg)
 
-	return ApplyWithRestClientGetter(ctx, content, restCliGetter)
+	return ApplyWithRestClientGetter(ctx, content, restCliGetter, opts...)
 }
 
 // ApplyWithRestClientGetter applies the given YAML content to the cluster specified by the given REST client getter.
-func ApplyWithRestClientGetter(ctx context.Context, content string, restCliGetter genericclioptions.RESTClientGetter) error {
+func ApplyWithRestClientGetter(ctx context.Context, content string, restCliGetter genericclioptions.RESTClientGetter, opts ...ApplyOption) error {
+	var options applyOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
 	restDisCli := funcx.NoError(restCliGetter.ToDiscoveryClient())
 
-	infos, err := resource.
+	builder := resource.
 		NewBuilder(restCliGetter).
 		Unstructured().
 		Flatten().
-		ContinueOnError().
+		ContinueOnError()
+	if options.defaultNamespace != "" {
+		builder = builder.NamespaceParam(options.defaultNamespace).DefaultNamespace()
+	}
+
+	infos, err := builder.
 		Stream(strings.NewReader(content), "MEMORY").
 		Do().
 		Infos()

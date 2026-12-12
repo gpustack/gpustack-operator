@@ -369,10 +369,11 @@ fi
 #    The fixed name only nominates; the part-of label is what confirms it. The worker puts that label
 #    on the rule, and so did the per-application NFD release of v0.5.x. A rule of that name without
 #    the label is somebody else's. Only this one rule is deleted: NFD itself and every other rule
-#    are left alone.
-if [ "$(kubectl get nodefeaturerules.nfd.k8s-sigs.io gpustack-cpu-info \
+#    are left alone. Pass -n "${NS}" so this reaches the rule both when the CRD is cluster-scoped
+#    (kubectl ignores -n) and when a cluster's NFD scopes NodeFeatureRule per namespace.
+if [ "$(kubectl -n "${NS}" get nodefeaturerules.nfd.k8s-sigs.io gpustack-cpu-info \
       -o jsonpath='{.metadata.labels.app\.kubernetes\.io/part-of}' 2>/dev/null)" = "gpustack-operator" ]; then
-  kubectl delete nodefeaturerules.nfd.k8s-sigs.io gpustack-cpu-info --ignore-not-found 2>/dev/null || true
+  kubectl -n "${NS}" delete nodefeaturerules.nfd.k8s-sigs.io gpustack-cpu-info --ignore-not-found 2>/dev/null || true
 fi
 
 # 10. Take this operator's labels off the Nodes. They come two ways, and each needs its own step.
