@@ -1303,11 +1303,11 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		RoleName:   roleSpec.Name,
 		Generation: rs.ActiveGeneration,
 		Request: modelforger.ForgeRequest{
-			SchemaVersion:            modelforger.ForgeRequestSchemaVersion,
-			Engine:                   md.Spec.Engine.Name,
-			EngineVersion:            normEngineVersion,
-			Manufacturer:             hw.Manufacturer,
-			Architecture:             hw.Arch,
+			SchemaVersion:             modelforger.ForgeRequestSchemaVersion,
+			Engine:                    md.Spec.Engine.Name,
+			EngineVersion:             normEngineVersion,
+			Manufacturer:              hw.Manufacturer,
+			Architecture:              hw.Arch,
 			TargetKernelKeys:          forgeKeys,
 			BaselineLatenciesUs:       baselineLatencies,
 			BucketBaselineLatenciesUs: bucketBaselines,
@@ -1322,9 +1322,9 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			TrafficSnapshot:           trafficSnap,
 			ModelProfile:              modelProfile,
 			PreviousStateAttestation:  prevStateAtt,
-			CumulativeUsage:          forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
-			RuntimeEnvironment:       runtimeEnv,
-			CaptureUnits:             captureUnits,
+			CumulativeUsage:           forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
+			RuntimeEnvironment:        runtimeEnv,
+			CaptureUnits:              captureUnits,
 		},
 		Definitions:  defs,
 		Workloads:    workloads,
@@ -1517,12 +1517,26 @@ func buildSandboxBucketBaselineLatencies(
 	for _, k := range selectedKeys {
 		selectedSet[k] = struct{}{}
 	}
+	defNameToKey := make(map[string]string, len(payload.Definitions))
+	for _, pd := range payload.Definitions {
+		if name := strings.TrimSpace(pd.Name); name != "" {
+			if key := strings.TrimSpace(pd.LocalKernelKey); key != "" {
+				defNameToKey[name] = key
+			}
+		}
+	}
 	out := make(map[string]map[string]float64)
 	record := func(key, bucketKey string, latencyUs float64) {
 		if _, ok := selectedSet[key]; !ok {
 			return
 		}
+		bucketKey = strings.TrimSpace(bucketKey)
 		if bucketKey == "" || math.IsNaN(latencyUs) || math.IsInf(latencyUs, 0) || latencyUs <= 0 {
+			return
+		}
+		if modelforger.ValidateBucketBaselineLatenciesUs(map[string]map[string]float64{
+			key: {bucketKey: latencyUs},
+		}) != nil {
 			return
 		}
 		if out[key] == nil {
@@ -1538,18 +1552,30 @@ func buildSandboxBucketBaselineLatencies(
 	}
 
 	for _, pw := range payload.Workloads {
-		if pw.LocalKernelKey == "" || pw.ObservedDurationUs <= 0 {
+		if pw.ObservedDurationUs <= 0 {
+			continue
+		}
+		wlKey := strings.TrimSpace(pw.LocalKernelKey)
+		if wlKey == "" {
+			wlKey = defNameToKey[strings.TrimSpace(pw.Definition)]
+		}
+		if wlKey == "" {
 			continue
 		}
 		perCall := pw.ObservedDurationUs
 		if pw.CallCount > 1 {
 			perCall = pw.ObservedDurationUs / float64(pw.CallCount)
 		}
-		record(pw.LocalKernelKey, modelforger.CanonicalBucketKey(pw.Axes), perCall)
+		record(wlKey, modelforger.CanonicalBucketKey(pw.Axes), perCall)
 	}
 	if payload.WindowMetrics != nil {
 		for _, row := range payload.WindowMetrics.StageBucketRows {
-			bkey := strings.TrimSpace(row.BucketID)
+			bkey := ""
+			if len(row.Axes) > 0 {
+				bkey = modelforger.CanonicalBucketKey(row.Axes)
+			} else {
+				bkey = strings.TrimSpace(row.BucketID)
+			}
 			if bkey == "" {
 				continue
 			}

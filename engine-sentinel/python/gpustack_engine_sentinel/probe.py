@@ -233,8 +233,27 @@ _HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset(
         "hipmemcpy",
     }
 )
-_HOST_SYNC_ATEN_OVERLOAD_PREFIXES: tuple[str, ...] = tuple(
-    f"{op}." for op in sorted(_HOST_SYNC_EXACT_OPS) if op.startswith("aten")
+_HOST_SYNC_NAMESPACED_OPS: tuple[str, ...] = (
+    "aten::item",
+    "aten.item",
+    "tensor.item",
+    "aten::_local_scalar_dense",
+    "aten._local_scalar_dense",
+    "aten::nonzero",
+    "aten.nonzero",
+    "torch.nonzero",
+    "aten::tolist",
+    "aten.tolist",
+    "tensor.tolist",
+    "aten::numpy",
+    "aten.numpy",
+    "tensor.numpy",
+    "aten::cpu",
+    "aten.cpu",
+    "tensor.cpu",
+)
+_HOST_SYNC_BARE_OPS: frozenset[str] = frozenset(
+    {"item", "nonzero", "cudamemcpy", "hipmemcpy"}
 )
 _HOST_SYNC_SUBSTRINGS: tuple[str, ...] = (
     "_local_scalar_dense",
@@ -327,10 +346,11 @@ def is_excluded_operator(name: str) -> bool:
             return True
 
     # Step 2: Hard exclude host-sync and host-transfer ops unconditionally.
-    if lower in _HOST_SYNC_EXACT_OPS or lower.startswith(
-        _HOST_SYNC_ATEN_OVERLOAD_PREFIXES
-    ):
+    if lower in _HOST_SYNC_BARE_OPS or lower in _HOST_SYNC_EXACT_OPS:
         return True
+    for op in _HOST_SYNC_NAMESPACED_OPS:
+        if _match_namespaced_op(lower, op):
+            return True
     for needle in _HOST_SYNC_SUBSTRINGS:
         if needle in lower:
             return True
@@ -1501,24 +1521,25 @@ def _enforce_payload_budget(
             wl_counts[dname] -= 1
         payload["workloads"] = workloads
 
-    while len(definitions) > 1 and _size() > max_bytes:
-        _drop_tail_definition()
-
-    if _size() > max_bytes and isinstance(payload.get("window_metrics"), dict):
-        wm = dict(payload["window_metrics"])
-        wm["stage_bucket_rows"] = []
-        wm["stock_spans"] = []
-        payload["window_metrics"] = wm
-    if _size() > max_bytes:
-        payload.pop("capabilities", None)
-    if _size() > max_bytes:
-        payload.pop("window_metrics", None)
-
+    # (4) Drop cuda_graph_hotspots before window_metrics or remaining definitions.
     hotspots = list(diagnostics.get("cuda_graph_hotspots") or [])
     while hotspots and _size() > max_bytes:
         hotspots.pop()
         diagnostics["cuda_graph_hotspots"] = hotspots
 
+    # (5) Drop window_metrics.stock_spans, then window_metrics.stage_bucket_rows.
+    if _size() > max_bytes and isinstance(payload.get("window_metrics"), dict):
+        wm = dict(payload["window_metrics"])
+        if wm.get("stock_spans"):
+            wm["stock_spans"] = []
+            payload["window_metrics"] = wm
+        if _size() > max_bytes and wm.get("stage_bucket_rows"):
+            wm["stage_bucket_rows"] = []
+            payload["window_metrics"] = wm
+
+    # (6) Drop tail definitions and capture_units down to 1 (and excess workloads if needed).
+    while len(definitions) > 1 and _size() > max_bytes:
+        _drop_tail_definition()
     while workloads and _size() > max_bytes:
         workloads.pop()
         payload["workloads"] = workloads
@@ -1527,6 +1548,11 @@ def _enforce_payload_budget(
         capture_units.pop()
         payload["capture_units"] = capture_units
 
+    # (7) Last resort: drop capabilities, window_metrics, and finally model_profile.
+    if _size() > max_bytes:
+        payload.pop("capabilities", None)
+    if _size() > max_bytes:
+        payload.pop("window_metrics", None)
     if _size() > max_bytes and "model_profile" in payload:
         payload.pop("model_profile", None)
 

@@ -452,12 +452,10 @@ func BuildInputConfigMap(spec InputConfigMapSpec) (*core.ConfigMap, []core.KeyTo
 	}
 	if totalBytes > MaxInputConfigMapBytes && reqCopy.TrafficSnapshot != nil {
 		snapCopy := *reqCopy.TrafficSnapshot
-		changed := false
 		if len(snapCopy.StockSpans) > 0 {
 			snapCopy.StockSpans = []ForgeTimelineSpan{}
 			snapCopy.Truncated = ptr.To(true)
 			reqCopy.TrafficSnapshot = &snapCopy
-			changed = true
 			if err := reencodeRequest(); err != nil {
 				return nil, nil, err
 			}
@@ -466,18 +464,27 @@ func BuildInputConfigMap(spec InputConfigMapSpec) (*core.ConfigMap, []core.KeyTo
 			snapCopy.StageBucketRows = []ForgeStageBucketRow{}
 			snapCopy.Truncated = ptr.To(true)
 			reqCopy.TrafficSnapshot = &snapCopy
-			changed = true
 			if err := reencodeRequest(); err != nil {
 				return nil, nil, err
 			}
 		}
-		_ = changed
 	}
 	if totalBytes > MaxInputConfigMapBytes && len(reqCopy.BucketBaselineLatenciesUs) > 0 {
+		defNameToKey := make(map[string]string, len(spec.Definitions))
+		for i := range spec.Definitions {
+			if name := strings.TrimSpace(spec.Definitions[i].Name); name != "" {
+				if key := strings.TrimSpace(spec.Definitions[i].LocalKernelKey); key != "" {
+					defNameToKey[name] = key
+				}
+			}
+		}
 		retainedBuckets := make(map[string]map[string]struct{})
 		for _, safeName := range wlGroupNames {
 			for _, entry := range workloadsByDef[safeName] {
 				k := strings.TrimSpace(entry.workload.LocalKernelKey)
+				if k == "" {
+					k = defNameToKey[strings.TrimSpace(entry.workload.Definition)]
+				}
 				if k == "" {
 					continue
 				}

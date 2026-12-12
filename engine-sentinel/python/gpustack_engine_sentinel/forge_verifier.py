@@ -5528,7 +5528,16 @@ def _evaluate_candidate_verdict(
             )
 
     raw_eb_source = performance.get("engine_baseline_source")
-    if raw_eb_source is not None and raw_eb_source != "":
+    if raw_eb_source is None or raw_eb_source == "":
+        if require_engine_native_baseline:
+            return (
+                False,
+                (
+                    "PYTORCH_FALLBACK_BASELINE_REJECTED: engine_native baseline is required "
+                    "(got missing engine_baseline_source)"
+                ),
+            )
+    else:
         if not isinstance(raw_eb_source, str):
             return False, "invalid engine_baseline_source"
         eb_source = raw_eb_source.strip()

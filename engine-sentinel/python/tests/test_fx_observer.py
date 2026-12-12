@@ -250,3 +250,59 @@ def test_enforce_payload_budget_evicts_raw_fields_before_distilled_outputs() -> 
     assert len(trimmed["definitions"]) == 1
     assert len(trimmed["capture_units"]) == 1
     assert trimmed["model_profile"]["model_class"] == "Qwen3ForCausalLM"
+
+
+def test_enforce_payload_budget_follows_spec_steps_4_through_7_order() -> None:
+    payload: dict[str, Any] = {
+        "definitions": [
+            {"name": "def_0", "local_kernel_key": "k0"},
+            {"name": "def_1", "local_kernel_key": "k1"},
+        ],
+        "workloads": [
+            {
+                "uuid": "w0",
+                "definition": "def_0",
+                "local_kernel_key": "k0",
+                "observed_duration_us": 20.0,
+            },
+            {
+                "uuid": "w1",
+                "definition": "def_1",
+                "local_kernel_key": "k1",
+                "observed_duration_us": 10.0,
+            },
+        ],
+        "bottlenecks": [
+            {"local_kernel_key": "k0", "op_family": "rmsnorm"},
+            {"local_kernel_key": "k1", "op_family": "rmsnorm"},
+        ],
+        "capture_units": [
+            {"captureId": "c0", "localKernelKey": "k0"},
+            {"captureId": "c1", "localKernelKey": "k1"},
+        ],
+        "capabilities": {"op_hooks": {"rmsnorm": "serving_hooked"}},
+        "window_metrics": {
+            "window_elapsed_us": 1000.0,
+            "stock_spans": [{"local_kernel_key": "k0", "total_gpu_time_us": 10.0}] * 6,
+            "stage_bucket_rows": [
+                {
+                    "local_kernel_key": "k0",
+                    "bucket_id": "num_tokens=1",
+                    "stock_latency_us": 2.0,
+                }
+            ]
+            * 4,
+        },
+        "model_profile": {"model_class": "Qwen3MoeForCausalLM", "is_moe": True},
+        "diagnostics": {
+            "cuda_graph_hotspots": [
+                {"name": f"hot_{i}_" + ("a" * 80)} for i in range(6)
+            ],
+        },
+    }
+    # Budget large enough to keep both definitions + stage_bucket_rows + model_profile once hotspots and stock_spans drop.
+    trimmed = probe_mod._enforce_payload_budget(payload, max_bytes=1250)
+    assert len(trimmed["definitions"]) == 2
+    assert trimmed["diagnostics"]["cuda_graph_hotspots"] == []
+    assert trimmed["window_metrics"]["stock_spans"] == []
+    assert trimmed["model_profile"]["model_class"] == "Qwen3MoeForCausalLM"

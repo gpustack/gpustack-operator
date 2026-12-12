@@ -1113,11 +1113,12 @@ def _handle_sglang_probe_snapshot(
     dest = target_dir / RANK0_WORKER_SNAPSHOT_FILE
     tmp = target_dir / f".{RANK0_WORKER_SNAPSHOT_FILE}.tmp.{os.getpid()}"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, encoded)
-        finally:
-            os.close(fd)
+        open_flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(tmp, open_flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
         os.replace(tmp, dest)
     except OSError:
         with contextlib.suppress(OSError):

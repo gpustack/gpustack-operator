@@ -92,6 +92,10 @@ def test_security_exclusion_fence_and_open_safe_slug_kernel_keys() -> None:
         "alltoall_moe_grouped_gemm",
         "cuda.synchronize",
         "aten::item",
+        "torch.ops.aten.item.default",
+        "torch.ops.aten.nonzero.default",
+        "torch.ops.aten.tolist.default",
+        "torch.ops.aten.cpu.default",
         "memcpy_d2h",
         "",
     ):

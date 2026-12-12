@@ -160,6 +160,7 @@ def _measure_single_key(
     warmup_iters: int,
     bench_iters: int,
     deadline_monotonic: float,
+    require_engine_native: bool = False,
 ) -> tuple[dict[str, Any], str]:
     parsed_key = parse_local_kernel_key(key, allow_capture_units=True)
     op_family = parsed_key["op_family"]
@@ -169,6 +170,25 @@ def _measure_single_key(
     if not callable(ref_fn):
         raise TypeError("plugin.build_stock_callable must return a callable")
     baseline_source, baseline_detail = fv.resolve_callable_baseline_source(ref_fn)
+    try:
+        fv.enforce_baseline_honesty(
+            key,
+            baseline_source,
+            baseline_detail,
+            require_engine_native=require_engine_native,
+        )
+    except ValueError as exc:
+        rejected: dict[str, Any] = {
+            "localKernelKey": key,
+            "captureId": capture_id,
+            "status": "failed",
+            "baselineSource": baseline_source,
+            "error": str(exc)[:256],
+            "buckets": [],
+        }
+        if baseline_detail:
+            rejected["baselineDetail"] = baseline_detail
+        return rejected, ""
 
     cuda_mod = getattr(torch_mod, "cuda", None)
     has_cuda_graph = (
@@ -193,16 +213,6 @@ def _measure_single_key(
         if timing_mode == fv.TIMING_MODE_COLD_L2_GRAPH
         else None
     )
-    time_call = fv._make_call_timer(
-        torch_mod,
-        device,
-        mode=timing_mode,
-        graph_reps=graph_reps,
-        mutable=is_mutable,
-        l2_flush_buf=l2_flush_buf,
-        fail_closed_graph=False,
-        check_empty_graph=False,
-    )
 
     bucket_results: list[dict[str, Any]] = []
     entry_degraded = False
@@ -217,7 +227,21 @@ def _measure_single_key(
                 }
             )
             continue
+        # Construct timer per bucket so CUDA/HIP graph_cache does not hoard N_buckets input clones in VRAM.
+        time_call: Any = None
+        raw_inputs: Any = None
+        args: Any = None
         try:
+            time_call = fv._make_call_timer(
+                torch_mod,
+                device,
+                mode=timing_mode,
+                graph_reps=graph_reps,
+                mutable=is_mutable,
+                l2_flush_buf=l2_flush_buf,
+                fail_closed_graph=False,
+                check_empty_graph=False,
+            )
             raw_inputs = plugin.generate_inputs(
                 capture_unit,
                 wl["axes"],
@@ -263,6 +287,8 @@ def _measure_single_key(
                     "error": str(exc)[:256],
                 }
             )
+        finally:
+            del time_call, args, raw_inputs
 
     entry: dict[str, Any] = {
         "localKernelKey": key,
@@ -286,11 +312,15 @@ def run_forge_baseline(
     plugin: LoadedEnginePlugin | None = None,
     torch_mod: Any = None,
     scratch_dirs: tuple[str, ...] = BASELINE_SCRATCH_DIRS,
+    require_engine_native_baseline: bool | None = None,
 ) -> dict[str, Any]:
     """Measure clean-engine per-bucket baselines fail-open and write gpustack-forge-baseline/v1."""
     started = time.monotonic()
     eff_timeout = _resolve_timeout_seconds(timeout_seconds)
     deadline = started + eff_timeout
+    eff_require_native = fv._resolve_require_engine_native_baseline(
+        require_engine_native_baseline
+    )
     dest = Path(
         str(
             output_path
@@ -375,6 +405,7 @@ def run_forge_baseline(
                     warmup_iters=warmup_iters,
                     bench_iters=bench_iters,
                     deadline_monotonic=deadline,
+                    require_engine_native=eff_require_native,
                 )
                 if not observed_mode:
                     observed_mode = tmode

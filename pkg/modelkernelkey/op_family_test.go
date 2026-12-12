@@ -513,6 +513,10 @@ func TestPrecisionAgnosticGroupedAndBlockScaledGEMMAdmission(t *testing.T) {
 		{op: "alltoall_moe_grouped_gemm", wantCategory: OpCategoryExcludedCollective},
 		{op: "c10d::allreduce_", wantCategory: OpCategoryExcludedCollective},
 		{op: "aten::item", wantCategory: OpCategoryExcludedHostSync},
+		{op: "torch.ops.aten.item.default", wantCategory: OpCategoryExcludedHostSync},
+		{op: "torch.ops.aten.nonzero.default", wantCategory: OpCategoryExcludedHostSync},
+		{op: "torch.ops.aten.tolist.default", wantCategory: OpCategoryExcludedHostSync},
+		{op: "torch.ops.aten.cpu.default", wantCategory: OpCategoryExcludedHostSync},
 		{op: "cublas_moe_gemm", wantCategory: OpCategoryExcludedDenseGEMM},
 		{op: "cublasLtMatmul", wantCategory: OpCategoryExcludedDenseGEMM},
 		{op: "rocblas_gemm_ex", wantCategory: OpCategoryExcludedDenseGEMM},
@@ -528,5 +532,11 @@ func TestPrecisionAgnosticGroupedAndBlockScaledGEMMAdmission(t *testing.T) {
 		if cls.Category != tc.wantCategory || !cls.Excluded() {
 			t.Fatalf("ClassifyOpWithCapabilities(%q, captureCaps) = %+v, want excluded %q", tc.op, cls, tc.wantCategory)
 		}
+	}
+
+	// Invalid manufacturer/arch pairing still fails closed for fp8_block_scaled_gemm even when AllowCaptureUnits is set.
+	badArchCaps := OpCapabilities{Manufacturer: "amd", Arch: "sm_90a", AllowCaptureUnits: true}
+	if cls := ClassifyOpWithCapabilities(OpFamilyFP8BlockScaledGEMM, badArchCaps); cls.Allowed() {
+		t.Fatalf("ClassifyOpWithCapabilities(%q, badArchCaps) unexpectedly allowed: %+v", OpFamilyFP8BlockScaledGEMM, cls)
 	}
 }

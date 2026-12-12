@@ -186,3 +186,121 @@ def test_forge_baseline_fail_open_exit_zero_on_plugin_error_or_missing_plugin(
     assert on_disk["schemaVersion"] == FORGE_BASELINE_SCHEMA_VERSION
     assert on_disk["status"] == "degraded"
     assert "ENGINE_PLUGIN_REQUIRED" in on_disk["error"]
+
+
+def test_forge_baseline_rejects_pytorch_fallback_unattributed_and_handles_timeout(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    in_dir, key = _setup_input_dir(tmp_path)
+    scratch = (
+        str(tmp_path / "fb2-triton"),
+        str(tmp_path / "fb2-inductor"),
+        str(tmp_path / "fb2-cache"),
+    )
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.002
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+        )
+    )
+
+    # 1. Explicit pytorch_fallback fails closed per entry (fail-open degraded report).
+    def _fallback_op(x: Any) -> Any:
+        return x
+
+    _fallback_op.__gpustack_baseline_source__ = "pytorch_fallback"  # type: ignore[attr-defined]
+    _fallback_op.__gpustack_baseline_detail__ = "eager fallback"  # type: ignore[attr-defined]
+
+    class _FallbackPlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return _fallback_op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    out_fb = tmp_path / "out_fallback.json"
+    rep_fb = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_fb,
+        plugin=_FallbackPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+        require_engine_native_baseline=False,
+    )
+    assert rep_fb["status"] == "degraded"
+    assert rep_fb["entries"][0]["localKernelKey"] == key
+    assert rep_fb["entries"][0]["status"] == "failed"
+    assert rep_fb["entries"][0]["baselineSource"] == "pytorch_fallback"
+    assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in rep_fb["entries"][0]["error"]
+
+    # 2. Unattributed callable rejected when require_engine_native_baseline=True.
+    class _UnattribPlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return lambda x: x
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    out_un = tmp_path / "out_unattrib.json"
+    rep_un = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_un,
+        plugin=_UnattribPlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+        require_engine_native_baseline=True,
+    )
+    assert rep_un["status"] == "degraded"
+    assert rep_un["entries"][0]["status"] == "failed"
+    assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in rep_un["entries"][0]["error"]
+
+    # 3. Wall-clock timeout degrades cleanly without raising.
+    def _native_op(x: Any) -> Any:
+        return x
+
+    _native_op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+
+    class _NativePlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return _native_op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    ticks = iter([100.0, 100.0, 100.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr(fb.time, "monotonic", lambda: next(ticks, 200.0))
+    out_to = tmp_path / "out_timeout.json"
+    rep_to = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_to,
+        timeout_seconds=5.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_NativePlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+        require_engine_native_baseline=True,
+    )
+    assert rep_to["status"] == "degraded"
+    assert rep_to["entries"][0]["status"] in ("degraded", "failed")

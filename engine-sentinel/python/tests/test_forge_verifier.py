@@ -2981,3 +2981,18 @@ def test_baseline_source_honesty_gate_enforces_engine_native_and_rejects_fallbac
     )
     assert ok_req is False
     assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in reason_req
+
+    # Omitted or empty engine_baseline_source must also fail closed when require_engine_native_baseline=True.
+    missing_eval = json.loads(json.dumps(base_eval))
+    missing_eval["performance"].pop("engine_baseline_source", None)
+    ok_miss, reason_miss = fv._evaluate_candidate_verdict(
+        missing_eval, thresholds, require_engine_native_baseline=True
+    )
+    assert ok_miss is False
+    assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in reason_miss
+    assert (
+        fv._evaluate_candidate_verdict(
+            missing_eval, thresholds, require_engine_native_baseline=False
+        )[0]
+        is True
+    )

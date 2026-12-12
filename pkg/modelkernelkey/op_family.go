@@ -306,7 +306,7 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 			OpFamily: OpFamilyMoEGroupedGEMM,
 		}
 	}
-	if strings.HasPrefix(lower, OpFamilyMoEGroupedGEMM+"_") && !caps.AllowCaptureUnits {
+	if strings.HasPrefix(lower, OpFamilyMoEGroupedGEMM+"_") && !caps.AllowsCaptureUnits() {
 		return OpClassification{
 			Name:     name,
 			Category: OpCategoryUnknown,
@@ -315,7 +315,8 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 	}
 
 	if lower == OpFamilyFP8BlockScaledGEMM {
-		if caps.AllowsFP8BlockScaledGEMM() || caps.AllowCaptureUnits {
+		if caps.AllowsFP8BlockScaledGEMM() ||
+			(caps.AllowsCaptureUnits() && SupportsFP8BlockScaledGEMMArch(caps.Manufacturer, caps.Arch)) {
 			return OpClassification{
 				Name:     name,
 				Category: OpCategoryAllowed,
@@ -328,7 +329,7 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 			Reason:   fp8BlockScaledGateReason(caps),
 		}
 	}
-	if strings.HasPrefix(lower, OpFamilyFP8BlockScaledGEMM+"_") && caps.AllowsFP8BlockScaledGEMM() && !caps.AllowCaptureUnits {
+	if strings.HasPrefix(lower, OpFamilyFP8BlockScaledGEMM+"_") && caps.AllowsFP8BlockScaledGEMM() && !caps.AllowsCaptureUnits() {
 		return OpClassification{
 			Name:     name,
 			Category: OpCategoryUnknown,
@@ -367,9 +368,9 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 		}
 	}
 
-	// Plugin mode (AllowCaptureUnits): accept any valid non-excluded snake_case opFamily slug
+	// Plugin mode (AllowsCaptureUnits): accept any valid non-excluded snake_case opFamily slug
 	// so new model/engine operators never require operator-side allowlist churn.
-	if caps.AllowCaptureUnits && isSafePluginOpFamilySlug(lower) {
+	if caps.AllowsCaptureUnits() && isSafePluginOpFamilySlug(lower) {
 		return OpClassification{
 			Name:     name,
 			Category: OpCategoryAllowed,
@@ -553,7 +554,7 @@ func hasGroupedMoEQualifier(tokens []string) bool {
 
 func matchBlockScaledQualifier(lower string, tokens []string) (string, bool) {
 	for _, sub := range []string{"deep_gemm", "deepgemm", "block_scaled", "blockwise", "subchannel"} {
-		if strings.Contains(lower, sub) || hasTokenPrefix(tokens, sub) {
+		if strings.Contains(lower, sub) {
 			return "block-scaled GEMM kernel (" + sub + ")", true
 		}
 	}
@@ -593,7 +594,7 @@ func classifyGenericGEMMTokens(lower string, tokens []string, caps OpCapabilitie
 	// Block-scaled GEMMs (FP8, MXFP8, NVFP4, MXFP4, deep_gemm, etc.) are admitted when
 	// CaptureUnit / plugin capability is enabled, and excluded when zero-cap legacy mode runs.
 	if reason, ok := matchBlockScaledQualifier(lower, tokens); ok {
-		if caps.AllowCaptureUnits {
+		if caps.AllowsCaptureUnits() {
 			return OpCategoryUnknown, "", false
 		}
 		return OpCategoryExcludedBlockScaledGEMM, reason, true
@@ -603,18 +604,22 @@ func classifyGenericGEMMTokens(lower string, tokens []string, caps OpCapabilitie
 }
 
 func matchHostSyncExclusion(lower string, tokens []string) (string, bool) {
-	exactHostSyncOps := []string{
-		"item", "nonzero",
+	exactBareHostSync := []string{"item", "nonzero", "cudamemcpy", "hipmemcpy"}
+	for _, op := range exactBareHostSync {
+		if lower == op {
+			return "host-synchronizing operator (" + op + ")", true
+		}
+	}
+	namespacedHostSyncOps := []string{
 		"aten::item", "aten.item", "tensor.item",
 		"aten::_local_scalar_dense", "aten._local_scalar_dense",
 		"aten::nonzero", "aten.nonzero", "torch.nonzero",
 		"aten::tolist", "aten.tolist", "tensor.tolist",
-		"aten::numpy", "tensor.numpy",
-		"aten::cpu", "tensor.cpu",
-		"cudamemcpy", "hipmemcpy",
+		"aten::numpy", "aten.numpy", "tensor.numpy",
+		"aten::cpu", "aten.cpu", "tensor.cpu",
 	}
-	for _, op := range exactHostSyncOps {
-		if lower == op || (strings.HasPrefix(op, "aten") && strings.HasPrefix(lower, op+".")) {
+	for _, op := range namespacedHostSyncOps {
+		if matchNamespacedOp(lower, op) {
 			return "host-synchronizing operator (" + op + ")", true
 		}
 	}
