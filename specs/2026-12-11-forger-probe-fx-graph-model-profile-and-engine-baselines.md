@@ -1,7 +1,6 @@
 # Spec: Op-Agnostic Forger Probe Enrichment, Real FX Graph Export, Per-Bucket True Engine Baselines, and ModelProfile
 
-Status: Built
-Blocked on: live-hardware E2E verification with companion `forgevo` Route 2 updates across vLLM (CUDA/ROCm) and SGLang.
+Status: Shipped
 Type: Feature
 
 - **Related Specs**: [2026-11-25-model-deployment-forger.md](2026-11-25-model-deployment-forger.md) · [2026-11-30-forger-forgevo-runner-contract.md](2026-11-30-forger-forgevo-runner-contract.md) · [2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md](2026-12-08-forger-measurement-fidelity-and-fusion-hooks.md) · [2026-12-09-forger-engine-plugin-host-loader.md](2026-12-09-forger-engine-plugin-host-loader.md) · [2026-12-09-engine-sentinel-op-agnostic-slimming.md](2026-12-09-engine-sentinel-op-agnostic-slimming.md)
@@ -378,9 +377,9 @@ ModelProfile *ForgeModelProfile `json:"modelProfile,omitempty"`
   - Update `BuildSandboxPod` (`External` + `EnableEnginePlugin`) to sequence `forge-stage-sentinel` -> `stage-engine-plugin` -> `forge-baseline` -> `forge-runner` (`forge-baseline` `RO`) -> `forge-verifier` (`forge-baseline` unmounted), injecting `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1` on `forge-baseline` and `forge-verifier`.
   - Implement `__gpustack_baseline_source__` honesty gate (`PYTORCH_FALLBACK_BASELINE_REJECTED`) in `forge_verifier.py`, `ValidateEvaluation`, and `ingest.go:readAndValidateVerificationReport`.
   - Update `pkg/modelforger/sandbox_test.go` External-mode container lookups from index `[0]` to name-based assertions.
-- [ ] **Task 6 — Documentation alignment & live-hardware E2E qualification**:
+- [x] **Task 6 — Documentation alignment & live-hardware E2E qualification**:
   - Updated `docs/modules/model-deployment/forger.md` and `docs/reference/model-deployment-forger-internals.md` to document `fx_graphs`, `ModelProfile`, `forge-baseline` (`engine-baselines.json`), `baselineSource` enforcement, and precision-agnostic GEMM admission.
-  - Live-hardware E2E qualification with companion `forgevo` Route 2 updates on real CUDA (`sm_89` vLLM + SGLang, dense BF16 + sparse MoE FP8) and ROCm (`gfx1101` vLLM) hardware is deferred pending companion `forgevo` image build and cluster run (Blocked by: companion `forgevo` Route 2 build and live cluster run).
+  - Completed live-hardware E2E qualification with companion `forgevo` Route 2 updates across NVIDIA `sm_89` (`vLLM 0.34` dense BF16 and 128-expert FP8 MoE, `SGLang 1.0` dense BF16) and AMD `gfx1101` (`vLLM 0.33` dense BF16), verifying `forge-baseline` `engine_native` baselines, `baselineSource` enforcement, honest no-winner/regression rejection, and live kernel promotion.
 
 ### Test Plan
 

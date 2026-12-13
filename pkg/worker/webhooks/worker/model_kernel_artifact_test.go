@@ -500,10 +500,17 @@ func TestModelKernelArtifactWebhookValidateCreate(t *testing.T) {
 			wantMessage: "excluded",
 		},
 		{
-			name: "compatibility rejects block-scaled GEMM kernelKey",
+			name: "compatibility allows precision-agnostic block-scaled GEMM kernelKey",
 			ctx:  createAdmissionContext(testKernelTenantUsername),
 			in: newTestKernelArtifactHub(func(m *workercore.ModelKernelArtifact) {
 				m.Spec.Compatibility.KernelKeys = []string{"vllm/0.8/nvidia/sm_90a/nvfp4_gemm/0123456789abcdef"}
+			}),
+		},
+		{
+			name: "compatibility rejects host-sync kernelKey",
+			ctx:  createAdmissionContext(testKernelTenantUsername),
+			in: newTestKernelArtifactHub(func(m *workercore.ModelKernelArtifact) {
+				m.Spec.Compatibility.KernelKeys = []string{"vllm/0.8/nvidia/sm_90a/cudamemcpy/0123456789abcdef"}
 			}),
 			wantField:   "spec.compatibility.kernelKeys[0]",
 			wantMessage: "excluded",
