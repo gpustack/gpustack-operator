@@ -11511,7 +11511,7 @@ func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
 	assert.Len(t, buckets[key], 2)
 	require.NoError(t, modelforger.ValidateBucketBaselineLatenciesUs(buckets))
 
-	prof := buildSandboxModelProfile(payload)
+	prof := buildSandboxModelProfile(context.Background(), payload)
 	require.NotNil(t, prof)
 	assert.Equal(t, "Qwen3MoeForCausalLM", prof.ModelClass)
 	assert.True(t, prof.IsMoE)
@@ -11525,5 +11525,5 @@ func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
 	badPayload := &runtimecontrol.ProbePayload{
 		ModelProfile: &runtimecontrol.ProbeModelProfile{NumExperts: -1},
 	}
-	assert.Nil(t, buildSandboxModelProfile(badPayload))
+	assert.Nil(t, buildSandboxModelProfile(context.Background(), badPayload))
 }

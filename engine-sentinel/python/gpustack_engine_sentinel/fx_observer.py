@@ -278,9 +278,48 @@ def serialize_fx_graph(
     }
 
 
+def _compute_graph_hash16(raw_nodes: Any) -> str | None:
+    """Compute a streaming structural graph hash without building arg/kwarg payloads."""
+    hasher = hashlib.sha256()
+    hasher.update(b"[")
+    count = 0
+    for node in raw_nodes:
+        op = _truncate_str(str(getattr(node, "op", "") or ""))
+        target = _normalize_target(op, getattr(node, "target", None))
+        tmeta = _extract_node_tensor_meta(node)
+        dt_sig, ndim_sig = _tensor_meta_sig(tmeta)
+        if count > 0:
+            hasher.update(b",")
+        hasher.update(
+            json.dumps(
+                [op, target, dt_sig, ndim_sig],
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+        )
+        count += 1
+    if count == 0:
+        return None
+    hasher.update(b"]")
+    return hasher.hexdigest()[:16]
+
+
 def record_fx_graph(gm: Any, *, source: str) -> None:
     """Passively serialize and deduplicate gm into the bounded process-local ring buffer."""
     try:
+        graph = getattr(gm, "graph", None)
+        raw_nodes = getattr(graph, "nodes", None) if graph is not None else None
+        if raw_nodes is None:
+            return
+        ghash = _compute_graph_hash16(raw_nodes)
+        if ghash is None:
+            return
+        with _LOCK:
+            existing = _OBSERVED_BY_HASH.get(ghash)
+            if existing is not None:
+                existing["repeat_count"] = int(existing.get("repeat_count", 1)) + 1
+                return
         serialized = serialize_fx_graph(gm, source=source)
     except Exception:
         return
@@ -320,6 +359,9 @@ def _wrap_compile_backend(backend: Callable[..., Any]) -> Callable[..., Any]:
     return _observed_backend
 
 
+_PATCHED_REFS: list[tuple[Any, str, Any]] = []
+
+
 def _patch_inductor_compile_fx(compile_fx_mod: Any) -> bool:
     orig_fn = getattr(compile_fx_mod, "compile_fx", None)
     if not callable(orig_fn) or getattr(orig_fn, "_gpustack_fx_observed", False):
@@ -331,6 +373,8 @@ def _patch_inductor_compile_fx(compile_fx_mod: Any) -> bool:
 
     _observed_compile_fx._gpustack_fx_observed = True  # type: ignore[attr-defined]
     compile_fx_mod.compile_fx = _observed_compile_fx
+    with _LOCK:
+        _PATCHED_REFS.append((compile_fx_mod, "compile_fx", orig_fn))
     return True
 
 
@@ -350,7 +394,26 @@ def _patch_torch_compile(torch_mod: Any) -> bool:
 
     _observed_torch_compile._gpustack_fx_observed = True  # type: ignore[attr-defined]
     torch_mod.compile = _observed_torch_compile
+    with _LOCK:
+        _PATCHED_REFS.append((torch_mod, "compile", orig_compile))
     return True
+
+
+def uninstall_fx_observer() -> int:
+    """Restore any patched ``torch.compile`` / ``compile_fx`` entrypoints."""
+    global _INSTALLED
+    with _LOCK:
+        refs = list(_PATCHED_REFS)
+        _PATCHED_REFS.clear()
+        _INSTALLED = False
+    restored = 0
+    for mod, attr, orig_fn in reversed(refs):
+        with contextlib.suppress(Exception):
+            cur = getattr(mod, attr, None)
+            if getattr(cur, "_gpustack_fx_observed", False):
+                setattr(mod, attr, orig_fn)
+                restored += 1
+    return restored
 
 
 def install_fx_observer(*, force: bool = False, torch_mod: Any = None) -> bool:
@@ -484,4 +547,5 @@ __all__ = [
     "record_fx_graph",
     "reset_fx_observer_state",
     "serialize_fx_graph",
+    "uninstall_fx_observer",
 ]

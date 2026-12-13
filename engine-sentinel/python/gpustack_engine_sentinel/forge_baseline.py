@@ -82,14 +82,25 @@ def _resolve_timeout_seconds(override: float | None = None) -> float:
 
 def _configure_isolated_scratch_dirs(
     scratch_dirs: tuple[str, ...] = BASELINE_SCRATCH_DIRS,
-) -> None:
+) -> dict[str, str | None]:
+    saved_env: dict[str, str | None] = {}
+    env_keys = ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "XDG_CACHE_HOME")
     if len(scratch_dirs) >= 3:
-        os.environ["TRITON_CACHE_DIR"] = scratch_dirs[0]
-        os.environ["TORCHINDUCTOR_CACHE_DIR"] = scratch_dirs[1]
-        os.environ["XDG_CACHE_HOME"] = scratch_dirs[2]
+        for idx, env_key in enumerate(env_keys):
+            saved_env[env_key] = os.environ.get(env_key)
+            os.environ[env_key] = scratch_dirs[idx]
     for path_str in scratch_dirs:
         with contextlib.suppress(OSError):
             os.makedirs(path_str, exist_ok=True)
+    return saved_env
+
+
+def _restore_scratch_env(saved_env: dict[str, str | None]) -> None:
+    for env_key, prev_val in saved_env.items():
+        if prev_val is None:
+            os.environ.pop(env_key, None)
+        else:
+            os.environ[env_key] = prev_val
 
 
 def _cleanup_isolated_scratch_dirs(
@@ -250,7 +261,11 @@ def _measure_single_key(
                 seed=1337 + idx,
             )
             args = fv._normalize_plugin_generated_inputs(raw_inputs, capture_unit)
+            timed_out = False
             for _ in range(max(1, warmup_iters)):
+                if time.monotonic() >= deadline_monotonic:
+                    timed_out = True
+                    break
                 if is_mutable:
                     warm_args = fv._clone_tensors(torch_mod, args)
                     ref_fn(*warm_args)
@@ -259,13 +274,31 @@ def _measure_single_key(
                     ref_fn(*args)
             samples_ms: list[float] = []
             host_samples_ms: list[float] = []
-            for _ in range(max(1, bench_iters)):
-                call_args = fv._clone_tensors(torch_mod, args) if is_mutable else args
-                ms, _ = time_call(ref_fn, call_args)
-                samples_ms.append(float(ms))
-                host_samples_ms.append(
-                    float(getattr(time_call, "last_host_enqueue_ms", 0.0))
+            if not timed_out:
+                for _ in range(max(1, bench_iters)):
+                    if time.monotonic() >= deadline_monotonic:
+                        timed_out = True
+                        break
+                    call_args = (
+                        fv._clone_tensors(torch_mod, args) if is_mutable else args
+                    )
+                    ms, _ = time_call(ref_fn, call_args)
+                    samples_ms.append(float(ms))
+                    host_samples_ms.append(
+                        float(getattr(time_call, "last_host_enqueue_ms", 0.0))
+                    )
+            if not samples_ms:
+                entry_degraded = True
+                bucket_results.append(
+                    {
+                        "bucketKey": wl["bucket_key"],
+                        "axes": wl["axes"],
+                        "error": "baseline_timeout",
+                    }
                 )
+                continue
+            if timed_out:
+                entry_degraded = True
             med_ms = float(statistics.median(samples_ms))
             bucket_entry: dict[str, Any] = {
                 "bucketKey": wl["bucket_key"],
@@ -332,7 +365,7 @@ def run_forge_baseline(
         )
     )
     in_root = Path(input_dir)
-    _configure_isolated_scratch_dirs(scratch_dirs)
+    saved_env = _configure_isolated_scratch_dirs(scratch_dirs)
 
     report: dict[str, Any] = {
         "schemaVersion": FORGE_BASELINE_SCHEMA_VERSION,
@@ -436,6 +469,7 @@ def run_forge_baseline(
         with contextlib.suppress(OSError):
             _write_baseline_atomic(dest, report)
         _cleanup_isolated_scratch_dirs(scratch_dirs)
+        _restore_scratch_env(saved_env)
 
     return report
 

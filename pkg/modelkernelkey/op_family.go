@@ -219,12 +219,19 @@ func AllowedOpFamilies() []string {
 	return slices.Clone(allowedOpFamilies)
 }
 
+// allowsFP8BlockScaledGEMMInAnyMode reports whether fp8_block_scaled_gemm is permitted
+// via explicit FP8 capability or CaptureUnit/plugin mode on a supported arch.
+func (c OpCapabilities) allowsFP8BlockScaledGEMMInAnyMode() bool {
+	return c.AllowsFP8BlockScaledGEMM() ||
+		(c.AllowsCaptureUnits() && SupportsFP8BlockScaledGEMMArch(c.Manufacturer, c.Arch))
+}
+
 // AllowedOpFamiliesWithCapabilities returns all allowed single-GPU OpFamily names
 // for caps, adding fp8_block_scaled_gemm and capture-backed families only when their
 // respective capability and arch gates pass.
 func AllowedOpFamiliesWithCapabilities(caps OpCapabilities) []string {
 	out := slices.Clone(allowedOpFamilies)
-	if caps.AllowsFP8BlockScaledGEMM() {
+	if caps.allowsFP8BlockScaledGEMMInAnyMode() {
 		out = append(out, OpFamilyFP8BlockScaledGEMM)
 	}
 	if caps.AllowsCaptureUnitOpFamily(OpFamilyCustomOp) {
@@ -248,7 +255,7 @@ func IsAllowedOpFamilyWithCapabilities(opFamily string, caps OpCapabilities) boo
 		return true
 	}
 	if opFamily == OpFamilyFP8BlockScaledGEMM {
-		return caps.AllowsFP8BlockScaledGEMM()
+		return caps.allowsFP8BlockScaledGEMMInAnyMode()
 	}
 	return caps.AllowsCaptureUnitOpFamily(opFamily)
 }
@@ -315,8 +322,7 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 	}
 
 	if lower == OpFamilyFP8BlockScaledGEMM {
-		if caps.AllowsFP8BlockScaledGEMM() ||
-			(caps.AllowsCaptureUnits() && SupportsFP8BlockScaledGEMMArch(caps.Manufacturer, caps.Arch)) {
+		if caps.allowsFP8BlockScaledGEMMInAnyMode() {
 			return OpClassification{
 				Name:     name,
 				Category: OpCategoryAllowed,

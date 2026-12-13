@@ -1069,20 +1069,34 @@ func CanonicalBucketKey(axes map[string]int64) string {
 	if len(axes) == 0 {
 		return "default"
 	}
-	names := make([]string, 0, len(axes))
-	for k := range axes {
+	type axisPair struct {
+		name string
+		val  int64
+	}
+	byName := make(map[string]int64, len(axes))
+	for k, v := range axes {
 		trimmed := strings.TrimSpace(k)
-		if trimmed != "" {
-			names = append(names, trimmed)
+		if trimmed == "" {
+			continue
+		}
+		// Prefer exact untrimmed key when both trimmed and whitespace-padded forms exist.
+		if _, exists := byName[trimmed]; !exists || k == trimmed {
+			byName[trimmed] = v
 		}
 	}
-	if len(names) == 0 {
+	if len(byName) == 0 {
 		return "default"
 	}
-	slices.Sort(names)
-	parts := make([]string, 0, len(names))
-	for _, name := range names {
-		parts = append(parts, fmt.Sprintf("%s=%d", name, axes[name]))
+	pairs := make([]axisPair, 0, len(byName))
+	for name, val := range byName {
+		pairs = append(pairs, axisPair{name: name, val: val})
+	}
+	slices.SortFunc(pairs, func(a, b axisPair) int {
+		return strings.Compare(a.name, b.name)
+	})
+	parts := make([]string, 0, len(pairs))
+	for _, p := range pairs {
+		parts = append(parts, fmt.Sprintf("%s=%d", p.name, p.val))
 	}
 	return strings.Join(parts, ",")
 }

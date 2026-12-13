@@ -1120,7 +1120,8 @@ def _handle_sglang_probe_snapshot(
         with os.fdopen(fd, "wb") as fh:
             fh.write(encoded)
         os.replace(tmp, dest)
-    except OSError:
+    except OSError as exc:
+        LOGGER.debug("SGLang rank-0 probe_snapshot write failed: %s", exc)
         with contextlib.suppress(OSError):
             tmp.unlink()
     return {}
@@ -1529,14 +1530,18 @@ class SGLangSentinelBackend:
             return {}
 
         snap_path = output_dir / RANK0_WORKER_SNAPSHOT_FILE
-        try:
-            st = os.lstat(snap_path)
-            if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+
+        def _read_snapshot() -> dict[str, Any]:
+            try:
+                st = os.lstat(snap_path)
+                if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    return {}
+                data = json.loads(snap_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except (OSError, json.JSONDecodeError):
                 return {}
-            data = json.loads(snap_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+
+        return await asyncio.to_thread(_read_snapshot)
 
     async def collect_probe(self, spec: dict[str, Any]) -> dict[str, Any]:
         probe_id = str(spec.get("probe_id") or "")

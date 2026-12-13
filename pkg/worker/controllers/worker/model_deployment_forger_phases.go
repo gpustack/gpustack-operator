@@ -1266,7 +1266,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 
 	defs, workloads := buildSandboxDefinitionsAndWorkloads(payload, forgeKeys)
 	bucketBaselines := buildSandboxBucketBaselineLatencies(payload, forgeKeys)
-	modelProfile := buildSandboxModelProfile(payload)
+	modelProfile := buildSandboxModelProfile(ctx, payload)
 	targetCompat := modelkernelkey.CompatibilityTarget{
 		Engine:        md.Spec.Engine.Name,
 		EngineVersion: normEngineVersion,
@@ -1458,7 +1458,9 @@ func (r *ModelDeploymentForgerReconciler) resolveSandboxRuntimeClassName(
 	return name, nil
 }
 
-func buildSandboxModelProfile(payload *runtimecontrol.ProbePayload) *modelforger.ForgeModelProfile {
+func buildSandboxModelProfile(
+	ctx context.Context, payload *runtimecontrol.ProbePayload,
+) *modelforger.ForgeModelProfile {
 	if payload == nil || payload.ModelProfile == nil {
 		return nil
 	}
@@ -1501,7 +1503,8 @@ func buildSandboxModelProfile(payload *runtimecontrol.ProbePayload) *modelforger
 			TotalGPUTimeUs:  src.StepBreakdown.TotalGPUTimeUs,
 		}
 	}
-	if modelforger.ValidateModelProfile(out) != nil {
+	if err := modelforger.ValidateModelProfile(out); err != nil {
+		ctrllog.FromContext(ctx).Info("dropping invalid probe model profile", "error", err.Error())
 		return nil
 	}
 	return out
@@ -1531,13 +1534,14 @@ func buildSandboxBucketBaselineLatencies(
 			return
 		}
 		bucketKey = strings.TrimSpace(bucketKey)
-		if bucketKey == "" || math.IsNaN(latencyUs) || math.IsInf(latencyUs, 0) || latencyUs <= 0 {
+		if bucketKey == "" || len(bucketKey) > modelforger.MaxBucketKeyLength ||
+			math.IsNaN(latencyUs) || math.IsInf(latencyUs, 0) || latencyUs <= 0 {
 			return
 		}
-		if modelforger.ValidateBucketBaselineLatenciesUs(map[string]map[string]float64{
-			key: {bucketKey: latencyUs},
-		}) != nil {
-			return
+		for _, r := range bucketKey {
+			if r < 0x20 || r == 0x7f {
+				return
+			}
 		}
 		if out[key] == nil {
 			out[key] = make(map[string]float64)
@@ -1583,6 +1587,9 @@ func buildSandboxBucketBaselineLatencies(
 		}
 	}
 	if len(out) == 0 {
+		return nil
+	}
+	if modelforger.ValidateBucketBaselineLatenciesUs(out) != nil {
 		return nil
 	}
 	return out
