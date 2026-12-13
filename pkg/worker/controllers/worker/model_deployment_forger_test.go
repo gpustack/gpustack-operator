@@ -11503,7 +11503,7 @@ func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
 		},
 	}
 
-	buckets := buildSandboxBucketBaselineLatencies(payload, []string{key})
+	buckets := buildSandboxBucketBaselineLatencies(context.Background(), payload, []string{key})
 	require.Contains(t, buckets, key)
 	require.NotContains(t, buckets, otherKey)
 	assert.InDelta(t, 3.2, buckets[key]["num_tokens=128"], 1e-6)

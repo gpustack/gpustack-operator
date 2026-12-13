@@ -1073,15 +1073,20 @@ func CanonicalBucketKey(axes map[string]int64) string {
 		name string
 		val  int64
 	}
+	rawKeys := make([]string, 0, len(axes))
+	for k := range axes {
+		rawKeys = append(rawKeys, k)
+	}
+	slices.Sort(rawKeys)
 	byName := make(map[string]int64, len(axes))
-	for k, v := range axes {
+	for _, k := range rawKeys {
 		trimmed := strings.TrimSpace(k)
 		if trimmed == "" {
 			continue
 		}
-		// Prefer exact untrimmed key when both trimmed and whitespace-padded forms exist.
+		// Deterministic tiebreak: prefer exact untrimmed key, else lexicographically first alias.
 		if _, exists := byName[trimmed]; !exists || k == trimmed {
-			byName[trimmed] = v
+			byName[trimmed] = axes[k]
 		}
 	}
 	if len(byName) == 0 {

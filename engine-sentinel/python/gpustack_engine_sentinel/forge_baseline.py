@@ -287,7 +287,7 @@ def _measure_single_key(
                     host_samples_ms.append(
                         float(getattr(time_call, "last_host_enqueue_ms", 0.0))
                     )
-            if not samples_ms:
+            if timed_out or not samples_ms:
                 entry_degraded = True
                 bucket_results.append(
                     {
@@ -297,8 +297,6 @@ def _measure_single_key(
                     }
                 )
                 continue
-            if timed_out:
-                entry_degraded = True
             med_ms = float(statistics.median(samples_ms))
             bucket_entry: dict[str, Any] = {
                 "bucketKey": wl["bucket_key"],

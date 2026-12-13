@@ -1265,7 +1265,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
 
 	defs, workloads := buildSandboxDefinitionsAndWorkloads(payload, forgeKeys)
-	bucketBaselines := buildSandboxBucketBaselineLatencies(payload, forgeKeys)
+	bucketBaselines := buildSandboxBucketBaselineLatencies(ctx, payload, forgeKeys)
 	modelProfile := buildSandboxModelProfile(ctx, payload)
 	targetCompat := modelkernelkey.CompatibilityTarget{
 		Engine:        md.Spec.Engine.Name,
@@ -1511,7 +1511,7 @@ func buildSandboxModelProfile(
 }
 
 func buildSandboxBucketBaselineLatencies(
-	payload *runtimecontrol.ProbePayload, selectedKeys []string,
+	ctx context.Context, payload *runtimecontrol.ProbePayload, selectedKeys []string,
 ) map[string]map[string]float64 {
 	if payload == nil || len(selectedKeys) == 0 {
 		return nil
@@ -1586,10 +1586,19 @@ func buildSandboxBucketBaselineLatencies(
 			record(row.LocalKernelKey, bkey, row.StockLatencyUs)
 		}
 	}
-	if len(out) == 0 {
-		return nil
+	for key, buckets := range out {
+		if err := modelforger.ValidateBucketBaselineLatenciesUs(map[string]map[string]float64{
+			key: buckets,
+		}); err != nil {
+			ctrllog.FromContext(ctx).Info(
+				"dropping invalid probe bucket baselines for kernel key",
+				"kernelKey", key,
+				"error", err.Error(),
+			)
+			delete(out, key)
+		}
 	}
-	if modelforger.ValidateBucketBaselineLatenciesUs(out) != nil {
+	if len(out) == 0 {
 		return nil
 	}
 	return out
