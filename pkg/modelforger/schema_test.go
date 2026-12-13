@@ -462,12 +462,12 @@ func TestValidateDispatchManifestAndVerificationReport(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "unavailable engine baseline falls back to speedup_factor",
+			name: "plugin_stock_replay engine baseline falls back to speedup_factor",
 			perf: TracePerformance{
 				LatencyMs:            0.05,
 				ReferenceLatencyMs:   0.10,
 				SpeedupFactor:        2.0,
-				EngineBaselineSource: "unavailable",
+				EngineBaselineSource: "plugin_stock_replay",
 				MeasurementMode:      "cold_l2_graph",
 				HostBoundRatio:       f64Ptr(0.72),
 			},
@@ -480,10 +480,32 @@ func TestValidateDispatchManifestAndVerificationReport(t *testing.T) {
 				SpeedupFactor:               3.0,
 				EngineBaselineLatencyMs:     f64Ptr(0.06),
 				EngineBaselineSpeedupFactor: f64Ptr(1.2),
-				EngineBaselineSource:        "vllm._custom_ops.rms_norm",
+				EngineBaselineSource:        "engine_native",
 				MeasurementMode:             "cold_l2_graph",
 				HostBoundRatio:              f64Ptr(0.45),
 			},
+		},
+		{
+			name: "pytorch_fallback engine_baseline_source fails closed",
+			perf: TracePerformance{
+				LatencyMs:            0.05,
+				ReferenceLatencyMs:   0.15,
+				SpeedupFactor:        3.0,
+				EngineBaselineSource: "pytorch_fallback",
+				MeasurementMode:      "cold_l2_graph",
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown engine_baseline_source fails closed",
+			perf: TracePerformance{
+				LatencyMs:            0.05,
+				ReferenceLatencyMs:   0.15,
+				SpeedupFactor:        3.0,
+				EngineBaselineSource: "arbitrary_fake_source",
+				MeasurementMode:      "cold_l2_graph",
+			},
+			wantErr: true,
 		},
 		{
 			name: "beats eager 3x but regresses vs engine-native baseline 0.9x fails closed",
@@ -1571,4 +1593,106 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 	)
 	_, err = ValidateCaptureUnit(oversizedUnit, target)
 	require.ErrorContains(t, err, "exceeds")
+
+	// Precision-agnostic grouped MoE and block-scaled GEMM targets admit cleanly in CaptureUnits.
+	moePrecKey := "vllm/0.8/nvidia/sm_90a/moe_grouped_gemm/0123456789abcdef"
+	for _, targetOp := range []string{
+		"vllm::cutlass_fp4_moe_mm",
+		"sgl_kernel::fp8_blockwise_scaled_grouped_mm",
+		"mxfp4_grouped_gemm",
+		"vllm::deep_gemm_fp8_nt",
+	} {
+		unit := json.RawMessage(
+			`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_moe_prec","kind":"custom_op","localKernelKey":"` +
+				moePrecKey + `","targetOp":"` + targetOp + `"}`,
+		)
+		cuMeta, cuErr := ValidateCaptureUnit(unit, target)
+		require.NoError(t, cuErr, "targetOp=%s", targetOp)
+		require.Equal(t, moePrecKey, cuMeta.LocalKernelKey)
+	}
+
+	// FX subgraph combining activation and precision-agnostic grouped MoE op admits, while collectives/dense BLAS fail closed.
+	fxGrouped := json.RawMessage(
+		`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_fx_moe","kind":"fx_subgraph","localKernelKey":"` +
+			fxKey + `","nodes":[{"target":"vllm::_C.silu_and_mul"},{"target":"sgl_kernel::fp8_blockwise_scaled_grouped_mm"}]}`,
+	)
+	_, err = ValidateCaptureUnit(fxGrouped, target)
+	require.NoError(t, err)
+
+	for _, badOp := range []string{"nccl_cutlass_fp4_moe_mm", "cublasLtMatmul", "torch.ops.aten.mm.default", "aten::item"} {
+		badUnit := json.RawMessage(
+			`{"schemaVersion":"` + CaptureUnitSchemaVersion + `","captureId":"cap_bad_op","kind":"custom_op","localKernelKey":"` +
+				customKey + `","targetOp":"` + badOp + `"}`,
+		)
+		_, cuErr := ValidateCaptureUnit(badUnit, target)
+		require.ErrorContains(t, cuErr, "excluded", "badOp=%s", badOp)
+	}
+}
+
+func TestModelProfileAndBucketBaselinesValidation(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "default", CanonicalBucketKey(nil))
+	require.Equal(t, "num_seqs=4,num_tokens=128", CanonicalBucketKey(map[string]int64{
+		"num_tokens": 128,
+		"num_seqs":   4,
+	}))
+
+	validKey := "vllm/0.34/nvidia/sm_89/rmsnorm/0123456789abcdef"
+	req := &ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.34.0",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_89",
+		TargetKernelKeys: []string{validKey},
+		BaselineLatenciesUs: map[string]float64{
+			validKey: 3.1,
+		},
+		BucketBaselineLatenciesUs: map[string]map[string]float64{
+			validKey: {
+				"num_tokens=1":   1.9,
+				"num_tokens=128": 4.4,
+			},
+		},
+		ModelProfile: &ForgeModelProfile{
+			ModelClass: "Qwen3MoeForCausalLM",
+			IsMoE:      true,
+			NumLayers:  48,
+			NumExperts: 128,
+			TopK:       8,
+			Quantization: &ForgeModelQuantization{
+				Method:          "fp8",
+				WeightDtype:     "float8_e4m3fn",
+				WeightBlockSize: []int{128, 128},
+			},
+			StepBreakdown: &ForgeStepBreakdown{
+				DenseGemmUs:    300,
+				MoEUs:          950,
+				TotalGPUTimeUs: 1500,
+			},
+		},
+		MinSpeedupRatio: 1.05,
+		Atol:            1e-2,
+		Rtol:            1e-2,
+	}
+	require.NoError(t, ValidateForgeRequest(req))
+
+	// Reject negative bucket latency.
+	badBucket := *req
+	badBucket.BucketBaselineLatenciesUs = map[string]map[string]float64{
+		validKey: {"num_tokens=1": -0.5},
+	}
+	require.ErrorContains(t, ValidateForgeRequest(&badBucket), "bucketBaselineLatenciesUs")
+
+	// Reject negative int or oversized weightBlockSize in ModelProfile.
+	badProf := *req
+	badProf.ModelProfile = &ForgeModelProfile{NumExperts: -1}
+	require.ErrorContains(t, ValidateForgeRequest(&badProf), "modelProfile")
+
+	badBlock := *req
+	badBlock.ModelProfile = &ForgeModelProfile{
+		Quantization: &ForgeModelQuantization{WeightBlockSize: []int{1, 2, 3, 4, 5}},
+	}
+	require.ErrorContains(t, ValidateForgeRequest(&badBlock), "weightBlockSize")
 }

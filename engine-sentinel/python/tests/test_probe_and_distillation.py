@@ -75,23 +75,44 @@ def test_security_exclusion_fence_and_open_safe_slug_kernel_keys() -> None:
         "rccl_broadcast",
         "c10d::allreduce_",
         "cublas_gemm",
+        "cublas_moe_gemm",
         "hipblas_sgemm",
         "cutlass_gemm",
         "aten::mm",
+        "torch.ops.aten.mm.default",
         "aten::matmul",
+        "aten::_scaled_mm",
         "nn.linear",
         "gemm",
         "fused_gemm_tile",
         "my_matmul_v2",
         "custom_bmm",
         "fast_mm",
+        "nccl_cutlass_fp4_moe_mm",
+        "alltoall_moe_grouped_gemm",
         "cuda.synchronize",
         "aten::item",
+        "torch.ops.aten.item.default",
+        "torch.ops.aten.nonzero.default",
+        "torch.ops.aten.tolist.default",
+        "torch.ops.aten.cpu.default",
         "memcpy_d2h",
         "",
     ):
         assert is_excluded_operator(excluded) is True, excluded
         assert is_excluded_capture_target(excluded) is True, excluded
+
+    # Precision-agnostic grouped MoE and block-scaled GEMM targets admit in plugin mode
+    for target_op in (
+        "vllm::cutlass_fp4_moe_mm",
+        "sgl_kernel::fp8_blockwise_scaled_grouped_mm",
+        "mxfp4_grouped_gemm",
+        "nvfp4_grouped_gemm",
+        "vllm::deep_gemm_fp8_nt",
+        "int4_grouped_mm",
+    ):
+        assert is_excluded_operator(target_op) is False, target_op
+        assert is_excluded_capture_target(target_op) is False, target_op
 
     # Any future single-GPU op slug is accepted without operator allowlist churn
     for slug in (
@@ -600,3 +621,145 @@ def test_async_plugin_probe_returns_202_immediately_and_completes_via_get(
         raise AssertionError("Async plugin probe did not complete")
 
     run_sync(_run())
+
+
+def test_collect_raw_model_metadata_dtypes_buffers_nested_quant_and_pp_layers() -> None:
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: str) -> None:
+            self.shape = shape
+            self.dtype = dtype
+
+    class _RMSNorm:
+        def __init__(self, dtype: str) -> None:
+            self._parameters = {"weight": _FakeTensor((2048,), dtype)}
+            self._buffers = {}
+
+    class _QuantMoE:
+        def __init__(self) -> None:
+            self.num_experts = 128
+            self.top_k = 8
+            self._parameters = {
+                "w13_weight": _FakeTensor((128, 1536, 2048), "torch.float8_e4m3fn"),
+            }
+            self._buffers = {
+                "w13_weight_scale_inv": _FakeTensor((128, 12, 16), "torch.float32"),
+            }
+
+    class Qwen3MoeForCausalLM:
+        def __init__(self) -> None:
+            self._mods = [
+                ("norm_bf16", _RMSNorm("torch.bfloat16")),
+                ("norm_fp16", _RMSNorm("torch.float16")),
+                ("moe", _QuantMoE()),
+            ]
+
+        def named_modules(self) -> list[tuple[str, Any]]:
+            return list(self._mods)
+
+    class _HFConfig:
+        def to_dict(self) -> dict[str, Any]:
+            return {
+                "model_type": "qwen3_moe",
+                "architectures": ["Qwen3MoeForCausalLM"],
+                "num_experts": 128,
+                "num_experts_per_tok": 8,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "activation_scheme": "dynamic",
+                    "fmt": "e4m3",
+                    "weight_block_size": [128, 128],
+                    "modules_to_not_convert": ["lm_head", "mlp.gate"],
+                    "deep_ignored": {"level3": {"level4": 1}},
+                },
+                "text_config": {
+                    "hidden_size": 2048,
+                    "quantization_config": {"group_size": 16, "fmt": "nvfp4"},
+                },
+            }
+
+    class _ModelConfig:
+        dtype = "torch.bfloat16"
+        hf_config = _HFConfig()
+
+        def get_hidden_size(self) -> int:
+            return 2048
+
+        def get_num_layers(self, _parallel_cfg: Any) -> int:
+            return 24
+
+    class _ParallelConfig:
+        tensor_parallel_size = 4
+        pipeline_parallel_size = 2
+
+    meta = probe_mod.collect_raw_model_metadata(
+        model_config=_ModelConfig(),
+        parallel_config=_ParallelConfig(),
+        model=Qwen3MoeForCausalLM(),
+        observed_tokens=32,
+    )
+    assert meta["model_class"] == "Qwen3MoeForCausalLM"
+    assert meta["tp_size"] == 4
+    assert meta["pp_size"] == 2
+    # PP-scaled (24 * 2 = 48), never TP-scaled (24 * 4 = 96)
+    assert meta["model_config"]["num_hidden_layers"] == 48
+    qcfg = meta["hf_config"]["quantization_config"]
+    assert qcfg["quant_method"] == "fp8"
+    assert qcfg["weight_block_size"] == [128, 128]
+    assert qcfg["modules_to_not_convert"] == ["lm_head", "mlp.gate"]
+    assert meta["hf_config"]["architectures"] == ["Qwen3MoeForCausalLM"]
+    assert meta["hf_config"]["text_config"]["quantization_config"]["fmt"] == "nvfp4"
+
+    live = meta["live_modules"]
+    rms_entries = [m for m in live if m["cls"] == "_RMSNorm"]
+    assert len(rms_entries) == 2
+    assert {m["weight_dtypes"]["weight"] for m in rms_entries} == {
+        "bfloat16",
+        "float16",
+    }
+    moe_entry = next(m for m in live if m["cls"] == "_QuantMoE")
+    assert moe_entry["weight_shapes"]["w13_weight"] == [128, 1536, 2048]
+    assert moe_entry["weight_dtypes"]["w13_weight"] == "float8_e4m3fn"
+    assert moe_entry["weight_shapes"]["w13_weight_scale_inv"] == [128, 12, 16]
+    assert moe_entry["weight_dtypes"]["w13_weight_scale_inv"] == "float32"
+
+
+def test_sanitize_model_profile_normalizes_camel_and_enforces_bounds() -> None:
+    prof = probe_mod.sanitize_model_profile(
+        {
+            "modelClass": "Qwen3MoeForCausalLM",
+            "isMoE": True,
+            "activationDtype": "bfloat16",
+            "numLayers": 48,
+            "hiddenSize": 2048,
+            "numExperts": 128,
+            "topK": 8,
+            "tpSize": 1,
+            "quantization": {
+                "method": "fp8",
+                "weightDtype": "float8_e4m3fn",
+                "activationScheme": "dynamic",
+                "weightBlockSize": [128, 128],
+            },
+            "stepBreakdown": {
+                "denseGemmUs": 310.5,
+                "attentionUs": 220.0,
+                "moeUs": 950.25,
+                "elementwiseUs": 180.0,
+                "otherUs": 40.0,
+                "totalGpuTimeUs": 1700.75,
+                "badNeg": -5.0,
+            },
+        }
+    )
+    assert prof is not None
+    assert prof["model_class"] == "Qwen3MoeForCausalLM"
+    assert prof["is_moe"] is True
+    assert prof["num_layers"] == 48
+    assert prof["num_experts"] == 128
+    assert prof["quantization"]["weight_block_size"] == [128, 128]
+    assert prof["step_breakdown"]["moe_us"] == 950.25
+    assert "badNeg" not in prof["step_breakdown"]
+
+    # Non-finite / negative / invalid types are stripped; empty profiles return None.
+    assert probe_mod.sanitize_model_profile({"numLayers": -1, "isMoE": "yes"}) is None
+    assert probe_mod.sanitize_model_profile("not-a-dict") is None

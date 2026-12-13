@@ -77,6 +77,7 @@ _MAX_HOTSPOT_KERNEL_NAME_LEN = 160
 _RAW_EVENT_DEFAULT_CAP = 512
 _RAW_META_MAX_MODULES = 256
 _RAW_META_MAX_CONFIG_KEYS = 256
+MAX_MODEL_PROFILE_BYTES = 4096
 
 _GPU_EXEC_CATEGORIES: frozenset[str] = frozenset(
     {"kernel", "gpu_kernel", "hip_kernel", "gpu_op", "cuda_graph"}
@@ -157,25 +158,57 @@ _EXACT_EXCLUDED_OPS: frozenset[str] = frozenset(
     }
 )
 
-_EXCLUDED_SUBSTRINGS: tuple[str, ...] = (
-    "cublas",
-    "hipblas",
-    "rocblas",
-    "cutlass_gemm",
-    "cutlass::gemm",
+_VENDOR_BLAS_PREFIXES: tuple[str, ...] = ("cublas", "hipblas", "rocblas")
+_EXACT_NAMESPACED_DENSE_OPS: tuple[str, ...] = (
     "aten::mm",
+    "aten.mm",
+    "torch.mm",
     "aten::addmm",
+    "aten.addmm",
+    "torch.addmm",
     "aten::bmm",
+    "aten.bmm",
+    "torch.bmm",
+    "aten::baddbmm",
+    "aten.baddbmm",
+    "torch.baddbmm",
     "aten::matmul",
+    "aten.matmul",
+    "torch.matmul",
     "aten::linear",
+    "aten.linear",
     "nn.linear",
     "torch.nn.functional.linear",
 )
-_EXCLUDED_DENSE_BLAS_TOKEN_RE = re.compile(
-    r"(^|[^a-z0-9])(sgemm|hgemm|bgemm|igemm|dgemm|matmul|bmm|addmm|mm)([^a-z0-9]|$)"
+_GENERIC_GEMM_TOKENS: frozenset[str] = frozenset(
+    {
+        "gemm",
+        "sgemm",
+        "hgemm",
+        "bgemm",
+        "igemm",
+        "dgemm",
+        "matmul",
+        "bmm",
+        "addmm",
+        "baddbmm",
+        "mm",
+    }
 )
-_EXCLUDED_GEMM_TOKEN_RE = re.compile(r"(^|[^a-z0-9])gemm([^a-z0-9]|$)")
-_NON_DENSE_GEMM_COMPOUNDS: tuple[str, ...] = ("grouped_gemm", "block_scaled_gemm")
+_GROUPED_MOE_QUALIFIER_TOKENS: frozenset[str] = frozenset(
+    {"grouped", "moe", "expert", "experts"}
+)
+_BLOCK_SCALED_QUALIFIER_SUBSTRINGS: tuple[str, ...] = (
+    "deep_gemm",
+    "deepgemm",
+    "block_scaled",
+    "blockwise",
+    "subchannel",
+)
+_BLOCK_SCALED_QUALIFIER_TOKENS: frozenset[str] = frozenset(
+    {"mxfp8", "mxfp4", "nvfp4", "fp4"}
+)
+_IDENTIFIER_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 _HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset(
     {
@@ -200,8 +233,27 @@ _HOST_SYNC_EXACT_OPS: frozenset[str] = frozenset(
         "hipmemcpy",
     }
 )
-_HOST_SYNC_ATEN_OVERLOAD_PREFIXES: tuple[str, ...] = tuple(
-    f"{op}." for op in sorted(_HOST_SYNC_EXACT_OPS) if op.startswith("aten")
+_HOST_SYNC_NAMESPACED_OPS: tuple[str, ...] = (
+    "aten::item",
+    "aten.item",
+    "tensor.item",
+    "aten::_local_scalar_dense",
+    "aten._local_scalar_dense",
+    "aten::nonzero",
+    "aten.nonzero",
+    "torch.nonzero",
+    "aten::tolist",
+    "aten.tolist",
+    "tensor.tolist",
+    "aten::numpy",
+    "aten.numpy",
+    "tensor.numpy",
+    "aten::cpu",
+    "aten.cpu",
+    "tensor.cpu",
+)
+_HOST_SYNC_BARE_OPS: frozenset[str] = frozenset(
+    {"item", "nonzero", "cudamemcpy", "hipmemcpy"}
 )
 _HOST_SYNC_SUBSTRINGS: tuple[str, ...] = (
     "_local_scalar_dense",
@@ -262,35 +314,73 @@ _CANONICAL_ENGINE_VERSION_RE = re.compile(
 )
 
 
+def _match_namespaced_op(lower: str, op: str) -> bool:
+    if lower == op:
+        return True
+    search_from = 0
+    while True:
+        idx = lower.find(op, search_from)
+        if idx < 0:
+            return False
+        end = idx + len(op)
+        start_ok = idx == 0 or lower[idx - 1] in (".", ":")
+        end_ok = end == len(lower) or lower[end] in (".", ":")
+        if start_ok and end_ok:
+            return True
+        search_from = idx + 1
+
+
 def is_excluded_operator(name: str) -> bool:
-    """Return True if operator name violates hard security exclusions (collectives, host-sync, dense BLAS)."""
+    """Return True if operator name violates 4-step security exclusions (collectives, host-sync, dense BLAS)."""
     if not isinstance(name, str):
         return True
     lower = name.strip().lower()
     if not lower:
         return True
+    tokens = [tok for tok in _IDENTIFIER_SPLIT_RE.split(lower) if tok]
+    token_set = set(tokens)
+
+    # Step 1: Hard exclude multi-GPU collectives unconditionally.
     for col in _COLLECTIVE_SUBSTRINGS:
         if col in lower:
             return True
-    if (
-        lower in _EXACT_EXCLUDED_OPS
-        or lower in _HOST_SYNC_EXACT_OPS
-        or lower.startswith(_HOST_SYNC_ATEN_OVERLOAD_PREFIXES)
-    ):
+
+    # Step 2: Hard exclude host-sync and host-transfer ops unconditionally.
+    if lower in _HOST_SYNC_BARE_OPS or lower in _HOST_SYNC_EXACT_OPS:
         return True
-    for needle in _EXCLUDED_SUBSTRINGS:
-        if needle in lower:
+    for op in _HOST_SYNC_NAMESPACED_OPS:
+        if _match_namespaced_op(lower, op):
             return True
-    if _EXCLUDED_DENSE_BLAS_TOKEN_RE.search(lower):
-        return True
-    if _EXCLUDED_GEMM_TOKEN_RE.search(lower) and not any(
-        allowed in lower for allowed in _NON_DENSE_GEMM_COMPOUNDS
-    ):
-        return True
     for needle in _HOST_SYNC_SUBSTRINGS:
         if needle in lower:
             return True
-    return bool(_HOST_SYNC_TOKEN_RE.search(lower))
+    if _HOST_SYNC_TOKEN_RE.search(lower):
+        return True
+
+    # Step 3: Hard exclude vendor dense BLAS and standard unscaled dense GEMMs unconditionally.
+    for prefix in _VENDOR_BLAS_PREFIXES:
+        if lower.startswith(prefix) or any(tok.startswith(prefix) for tok in tokens):
+            return True
+    if "cutlass::gemm" in lower or "cutlass_gemm" in lower:
+        return True
+    if lower in _EXACT_EXCLUDED_OPS:
+        return True
+    for op in _EXACT_NAMESPACED_DENSE_OPS:
+        if _match_namespaced_op(lower, op):
+            return True
+
+    # Step 4: Generic GEMM/MM tokens with structural grouped/MoE or block-scaled qualification.
+    is_gemm_like = bool(token_set & _GENERIC_GEMM_TOKENS) or any(
+        sub in lower for sub in ("gemm", "matmul", "addmm")
+    )
+    if not is_gemm_like:
+        return False
+    if token_set & _GROUPED_MOE_QUALIFIER_TOKENS:
+        return False
+    return not (
+        any(sub in lower for sub in _BLOCK_SCALED_QUALIFIER_SUBSTRINGS)
+        or bool(token_set & _BLOCK_SCALED_QUALIFIER_TOKENS)
+    )
 
 
 def is_excluded_capture_target(name: str) -> bool:
@@ -740,6 +830,9 @@ def load_chrome_trace_events(trace_path: Path) -> list[dict[str, Any]]:
     return []
 
 
+_RANK0_WORKER_SNAPSHOT_FILE = "rank0_worker_snapshot.json"
+
+
 def select_rank0_trace_file(probe_dir: Path) -> Path | None:
     """Select TP rank 0 trace file (*-TP-0*) if present, else first trace JSON file."""
     if not probe_dir.is_dir():
@@ -749,6 +842,10 @@ def select_rank0_trace_file(probe_dir: Path) -> Path | None:
         if not entry.is_file() or entry.is_symlink():
             continue
         lname = entry.name.lower()
+        if lname == _RANK0_WORKER_SNAPSHOT_FILE or lname.startswith(
+            f".{_RANK0_WORKER_SNAPSHOT_FILE}"
+        ):
+            continue
         if lname.endswith((".trace.json.gz", ".trace.json", ".json.gz", ".json")):
             candidates.append(entry)
     if not candidates:
@@ -889,8 +986,45 @@ def summarize_raw_probe_directory(
     return summary
 
 
+def _extract_homogeneous_primitive_list(
+    val: Any, *, max_list_len: int = 16, max_item_str_len: int = 128
+) -> list[Any] | None:
+    if not isinstance(val, (list, tuple)) or not val or len(val) > max_list_len:
+        return None
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in val):
+        return [int(x) for x in val]
+    if all(isinstance(x, str) for x in val):
+        return [x[:max_item_str_len] for x in val]
+    if all(
+        isinstance(x, (int, float))
+        and not isinstance(x, bool)
+        and math.isfinite(float(x))
+        for x in val
+    ):
+        return [float(x) if isinstance(x, float) else int(x) for x in val]
+    return None
+
+
+def _is_nested_config_object(val: Any) -> bool:
+    if isinstance(val, Mapping):
+        return True
+    if callable(val):
+        return False
+    if hasattr(val, "shape") or callable(getattr(val, "named_modules", None)):
+        return False
+    if callable(getattr(val, "to_dict", None)):
+        return True
+    return isinstance(getattr(val, "__dict__", None), Mapping)
+
+
 def _extract_primitive_mapping(
-    obj: Any, *, max_keys: int = _RAW_META_MAX_CONFIG_KEYS
+    obj: Any,
+    *,
+    max_keys: int = _RAW_META_MAX_CONFIG_KEYS,
+    max_depth: int = 2,
+    max_list_len: int = 16,
+    max_str_len: int = 256,
+    _depth: int = 0,
 ) -> dict[str, Any]:
     if obj is None:
         return {}
@@ -911,21 +1045,62 @@ def _extract_primitive_mapping(
     if not isinstance(raw_dict, Mapping):
         return {}
     out: dict[str, Any] = {}
+    nested_key_cap = min(max_keys, 64)
     for raw_k, val in raw_dict.items():
         if len(out) >= max_keys:
             break
         k = str(raw_k)
         if not k or k.startswith("_"):
             continue
-        if isinstance(val, (int, float, bool, str)):
-            if isinstance(val, float) and not math.isfinite(val):
-                continue
+        if isinstance(val, (bool, int)):
             out[k] = val
-        elif k == "text_config":
-            nested = _extract_primitive_mapping(val, max_keys=max_keys)
+        elif isinstance(val, float):
+            if math.isfinite(val):
+                out[k] = val
+        elif isinstance(val, str):
+            out[k] = val[:max_str_len]
+        elif isinstance(val, (list, tuple)):
+            prim_list = _extract_homogeneous_primitive_list(
+                val, max_list_len=max_list_len
+            )
+            if prim_list is not None:
+                out[k] = prim_list
+        elif _depth < max_depth and _is_nested_config_object(val):
+            nested = _extract_primitive_mapping(
+                val,
+                max_keys=nested_key_cap,
+                max_depth=max_depth,
+                max_list_len=max_list_len,
+                max_str_len=max_str_len,
+                _depth=_depth + 1,
+            )
             if nested:
                 out[k] = nested
     return out
+
+
+def _normalize_tensor_dtype_str(raw_dtype: Any) -> str:
+    if raw_dtype is None:
+        return ""
+    text = str(raw_dtype).strip()
+    if not text:
+        return ""
+    text = text.removeprefix("torch.")
+    text = text.removeprefix("c10::")
+    return text[:64]
+
+
+def _extract_tensor_shape_and_dtype(val: Any) -> tuple[list[int] | None, str]:
+    sh = getattr(val, "shape", None)
+    if sh is None or not isinstance(sh, (tuple, list)):
+        return None, ""
+    dims = [
+        int(d) for d in sh if isinstance(d, int) and not isinstance(d, bool) and d > 0
+    ]
+    if not dims:
+        return None, ""
+    dt = _normalize_tensor_dtype_str(getattr(val, "dtype", None))
+    return dims, dt
 
 
 def collect_raw_model_metadata(
@@ -936,8 +1111,9 @@ def collect_raw_model_metadata(
     model: Any = None,
     observed_tokens: int = 0,
 ) -> dict[str, Any]:
-    """Collect op-agnostic raw model metadata (primitive config scalars + loaded module weight shapes)."""
+    """Collect op-agnostic raw model metadata (config scalars/dicts + loaded module shapes/dtypes)."""
     tp_size = 1
+    pp_size = 1
     for cfg in (parallel_config, server_args):
         if cfg is None:
             continue
@@ -946,14 +1122,26 @@ def collect_raw_model_metadata(
             if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                 tp_size = val
                 break
+        for attr in ("pipeline_parallel_size", "pp_size"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                pp_size = val
+                break
 
     meta: dict[str, Any] = {"tp_size": tp_size}
+    if pp_size > 1:
+        meta["pp_size"] = pp_size
     if (
         isinstance(observed_tokens, int)
         and not isinstance(observed_tokens, bool)
         and observed_tokens > 0
     ):
         meta["observed_tokens"] = observed_tokens
+
+    if model is not None:
+        cls_name = type(model).__name__[:128]
+        if cls_name:
+            meta["model_class"] = cls_name
 
     if model_config is not None:
         dtype = getattr(model_config, "dtype", None)
@@ -983,12 +1171,41 @@ def collect_raw_model_metadata(
                         v = fn(parallel_config)
                         if isinstance(v, int) and not isinstance(v, bool) and v > 0:
                             mcfg_map[key] = v * tp_size
-        if mcfg_map:
-            meta["model_config"] = mcfg_map
         hf_cfg = getattr(model_config, "hf_config", None)
         hf_map = _extract_primitive_mapping(hf_cfg)
         if hf_map:
             meta["hf_config"] = hf_map
+
+        # Extract total layer count: prefer hf_config, else PP-scaled get_num_layers (never TP-scaled).
+        hf_layers = hf_map.get("num_hidden_layers")
+        if not (
+            isinstance(hf_layers, int)
+            and not isinstance(hf_layers, bool)
+            and hf_layers > 0
+        ):
+            text_cfg = hf_map.get("text_config")
+            if isinstance(text_cfg, Mapping):
+                hf_layers = text_cfg.get("num_hidden_layers")
+        if (
+            isinstance(hf_layers, int)
+            and not isinstance(hf_layers, bool)
+            and hf_layers > 0
+        ):
+            mcfg_map.setdefault("num_hidden_layers", hf_layers)
+        elif parallel_config is not None:
+            get_layers = getattr(model_config, "get_num_layers", None)
+            if callable(get_layers):
+                with contextlib.suppress(Exception):
+                    local_layers = get_layers(parallel_config)
+                    if (
+                        isinstance(local_layers, int)
+                        and not isinstance(local_layers, bool)
+                        and local_layers > 0
+                    ):
+                        mcfg_map.setdefault("num_hidden_layers", local_layers * pp_size)
+
+        if mcfg_map:
+            meta["model_config"] = mcfg_map
 
     named_modules = getattr(model, "named_modules", None)
     if callable(named_modules):
@@ -1000,6 +1217,7 @@ def collect_raw_model_metadata(
                     break
                 cls_name = type(mod).__name__
                 w_shapes: dict[str, list[int]] = {}
+                w_dtypes: dict[str, str] = {}
                 attrs: dict[str, int] = {}
                 mod_dict = getattr(mod, "__dict__", None)
                 if isinstance(mod_dict, Mapping):
@@ -1007,38 +1225,170 @@ def collect_raw_model_metadata(
                         if isinstance(av, int) and not isinstance(av, bool) and av > 0:
                             attrs[str(ak)] = int(av)
                         else:
-                            sh = getattr(av, "shape", None)
-                            if sh is not None and isinstance(sh, (tuple, list)):
-                                dims = [
-                                    int(d) for d in sh if isinstance(d, int) and d > 0
-                                ]
-                                if dims:
-                                    w_shapes[str(ak)] = dims
-                params = getattr(mod, "_parameters", None)
-                if isinstance(params, Mapping):
-                    for pk, pv in params.items():
-                        sh = getattr(pv, "shape", None)
-                        if sh is not None and isinstance(sh, (tuple, list)):
-                            dims = [int(d) for d in sh if isinstance(d, int) and d > 0]
+                            dims, dt = _extract_tensor_shape_and_dtype(av)
+                            if dims:
+                                w_shapes[str(ak)] = dims
+                                if dt:
+                                    w_dtypes[str(ak)] = dt
+                for container_attr in ("_parameters", "_buffers"):
+                    container = getattr(mod, container_attr, None)
+                    if isinstance(container, Mapping):
+                        for pk, pv in container.items():
+                            dims, dt = _extract_tensor_shape_and_dtype(pv)
                             if dims:
                                 w_shapes[str(pk)] = dims
+                                if dt:
+                                    w_dtypes[str(pk)] = dt
                 if not w_shapes and not attrs:
                     continue
                 sig = (
                     cls_name,
                     tuple(sorted((k, tuple(v)) for k, v in w_shapes.items())),
+                    tuple(sorted(w_dtypes.items())),
                     tuple(sorted(attrs.items())),
                 )
                 if sig in seen_sig:
                     continue
                 seen_sig.add(sig)
-                live_mods.append(
-                    {"cls": cls_name, "weight_shapes": w_shapes, "attrs": attrs}
-                )
+                mod_entry: dict[str, Any] = {
+                    "cls": cls_name,
+                    "weight_shapes": w_shapes,
+                    "weight_dtypes": w_dtypes,
+                    "attrs": attrs,
+                }
+                live_mods.append(mod_entry)
         if live_mods:
             meta["live_modules"] = live_mods
 
     return meta
+
+
+def _pick_profile_field(mapping: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def _coerce_bounded_str(val: Any, max_len: int) -> str | None:
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
+def _coerce_nonneg_int_opt(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return int(val)
+
+
+def _coerce_nonneg_float_opt(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
+def sanitize_model_profile(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize an optional plugin-emitted ModelProfile into bounded snake_case JSON."""
+    if not isinstance(raw, Mapping):
+        return None
+
+    out: dict[str, Any] = {}
+    mcls = _coerce_bounded_str(
+        _pick_profile_field(raw, "model_class", "modelClass"), 128
+    )
+    if mcls is not None:
+        out["model_class"] = mcls
+
+    is_moe = _pick_profile_field(raw, "is_moe", "isMoE")
+    if isinstance(is_moe, bool):
+        out["is_moe"] = is_moe
+
+    act_dt = _coerce_bounded_str(
+        _pick_profile_field(raw, "activation_dtype", "activationDtype"), 32
+    )
+    if act_dt is not None:
+        out["activation_dtype"] = act_dt
+
+    for snake, camel in (
+        ("num_layers", "numLayers"),
+        ("hidden_size", "hiddenSize"),
+        ("intermediate_size", "intermediateSize"),
+        ("moe_intermediate_size", "moeIntermediateSize"),
+        ("num_attention_heads", "numAttentionHeads"),
+        ("num_kv_heads", "numKvHeads"),
+        ("head_dim", "headDim"),
+        ("num_experts", "numExperts"),
+        ("num_shared_experts", "numSharedExperts"),
+        ("top_k", "topK"),
+        ("tp_size", "tpSize"),
+        ("ep_size", "epSize"),
+    ):
+        iv = _coerce_nonneg_int_opt(_pick_profile_field(raw, snake, camel))
+        if iv is not None:
+            out[snake] = iv
+
+    raw_quant = _pick_profile_field(raw, "quantization")
+    if isinstance(raw_quant, Mapping):
+        qout: dict[str, Any] = {}
+        for snake, camel, limit in (
+            ("method", "method", 64),
+            ("weight_dtype", "weightDtype", 32),
+            ("activation_dtype", "activationDtype", 32),
+            ("activation_scheme", "activationScheme", 32),
+        ):
+            sv = _coerce_bounded_str(
+                _pick_profile_field(raw_quant, snake, camel), limit
+            )
+            if sv is not None:
+                qout[snake] = sv
+        wbs = _pick_profile_field(raw_quant, "weight_block_size", "weightBlockSize")
+        if isinstance(wbs, (list, tuple)) and 0 < len(wbs) <= 4:
+            dims = [
+                int(d)
+                for d in wbs
+                if isinstance(d, int) and not isinstance(d, bool) and d > 0
+            ]
+            if len(dims) == len(wbs):
+                qout["weight_block_size"] = dims
+        gs = _coerce_nonneg_int_opt(
+            _pick_profile_field(raw_quant, "group_size", "groupSize")
+        )
+        if gs is not None:
+            qout["group_size"] = gs
+        if qout:
+            out["quantization"] = qout
+
+    raw_step = _pick_profile_field(raw, "step_breakdown", "stepBreakdown")
+    if isinstance(raw_step, Mapping):
+        sout: dict[str, float] = {}
+        for snake, camel in (
+            ("dense_gemm_us", "denseGemmUs"),
+            ("attention_us", "attentionUs"),
+            ("moe_us", "moeUs"),
+            ("elementwise_us", "elementwiseUs"),
+            ("communication_us", "communicationUs"),
+            ("other_us", "otherUs"),
+            ("total_gpu_time_us", "totalGpuTimeUs"),
+        ):
+            fv = _coerce_nonneg_float_opt(_pick_profile_field(raw_step, snake, camel))
+            if fv is not None:
+                sout[snake] = round(fv, 3)
+        if sout:
+            out["step_breakdown"] = sout
+
+    if not out:
+        return None
+    encoded = json.dumps(out, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(encoded) > MAX_MODEL_PROFILE_BYTES:
+        return None
+    return out
 
 
 def _enforce_payload_budget(
@@ -1075,6 +1425,41 @@ def _enforce_payload_budget(
     diagnostics = dict(payload.get("diagnostics") or {})
     diagnostics["truncated"] = True
     payload["diagnostics"] = diagnostics
+
+    # Evict raw in-process probe inputs FIRST before touching any distilled definitions/workloads.
+    if _size() > max_bytes and "fx_graphs" in payload:
+        payload.pop("fx_graphs", None)
+    if isinstance(payload.get("raw_events"), list) and _size() > max_bytes:
+        raw_events = list(payload["raw_events"])
+        while raw_events and _size() > max_bytes:
+            raw_events.pop()
+            payload["raw_events"] = raw_events
+    if isinstance(payload.get("raw_model_metadata"), dict) and _size() > max_bytes:
+        raw_meta = dict(payload["raw_model_metadata"])
+        if isinstance(raw_meta.get("live_modules"), list):
+            live_mods = list(raw_meta["live_modules"])
+            while live_mods and _size() > max_bytes:
+                live_mods.pop()
+                if live_mods:
+                    raw_meta["live_modules"] = live_mods
+                else:
+                    raw_meta.pop("live_modules", None)
+                if raw_meta:
+                    payload["raw_model_metadata"] = raw_meta
+                else:
+                    payload.pop("raw_model_metadata", None)
+        for cfg_key in ("hf_config", "model_config"):
+            if _size() > max_bytes and cfg_key in raw_meta:
+                raw_meta.pop(cfg_key, None)
+                if raw_meta:
+                    payload["raw_model_metadata"] = raw_meta
+                else:
+                    payload.pop("raw_model_metadata", None)
+        if _size() > max_bytes:
+            payload.pop("raw_model_metadata", None)
+
+    if _size() <= max_bytes:
+        return payload
 
     workloads = list(payload.get("workloads") or [])
     definitions = list(payload.get("definitions") or [])
@@ -1136,24 +1521,25 @@ def _enforce_payload_budget(
             wl_counts[dname] -= 1
         payload["workloads"] = workloads
 
-    while len(definitions) > 1 and _size() > max_bytes:
-        _drop_tail_definition()
-
-    if _size() > max_bytes and isinstance(payload.get("window_metrics"), dict):
-        wm = dict(payload["window_metrics"])
-        wm["stage_bucket_rows"] = []
-        wm["stock_spans"] = []
-        payload["window_metrics"] = wm
-    if _size() > max_bytes:
-        payload.pop("capabilities", None)
-    if _size() > max_bytes:
-        payload.pop("window_metrics", None)
-
+    # (4) Drop cuda_graph_hotspots before window_metrics or remaining definitions.
     hotspots = list(diagnostics.get("cuda_graph_hotspots") or [])
     while hotspots and _size() > max_bytes:
         hotspots.pop()
         diagnostics["cuda_graph_hotspots"] = hotspots
 
+    # (5) Drop window_metrics.stock_spans, then window_metrics.stage_bucket_rows.
+    if _size() > max_bytes and isinstance(payload.get("window_metrics"), dict):
+        wm = dict(payload["window_metrics"])
+        if wm.get("stock_spans"):
+            wm["stock_spans"] = []
+            payload["window_metrics"] = wm
+        if _size() > max_bytes and wm.get("stage_bucket_rows"):
+            wm["stage_bucket_rows"] = []
+            payload["window_metrics"] = wm
+
+    # (6) Drop tail definitions and capture_units down to 1 (and excess workloads if needed).
+    while len(definitions) > 1 and _size() > max_bytes:
+        _drop_tail_definition()
     while workloads and _size() > max_bytes:
         workloads.pop()
         payload["workloads"] = workloads
@@ -1162,23 +1548,13 @@ def _enforce_payload_budget(
         capture_units.pop()
         payload["capture_units"] = capture_units
 
-    if isinstance(payload.get("raw_events"), list):
-        raw_events = list(payload["raw_events"])
-        while raw_events and _size() > max_bytes:
-            raw_events.pop()
-            payload["raw_events"] = raw_events
-    if isinstance(payload.get("raw_model_metadata"), dict) and _size() > max_bytes:
-        raw_meta = dict(payload["raw_model_metadata"])
-        if isinstance(raw_meta.get("live_modules"), list):
-            live_mods = list(raw_meta["live_modules"])
-            while live_mods and _size() > max_bytes:
-                live_mods.pop()
-                raw_meta["live_modules"] = live_mods
-                payload["raw_model_metadata"] = raw_meta
-        for cfg_key in ("hf_config", "model_config"):
-            if _size() > max_bytes and cfg_key in raw_meta:
-                raw_meta.pop(cfg_key, None)
-                payload["raw_model_metadata"] = raw_meta
+    # (7) Last resort: drop capabilities, window_metrics, and finally model_profile.
+    if _size() > max_bytes:
+        payload.pop("capabilities", None)
+    if _size() > max_bytes:
+        payload.pop("window_metrics", None)
+    if _size() > max_bytes and "model_profile" in payload:
+        payload.pop("model_profile", None)
 
     return payload
 
@@ -1981,6 +2357,13 @@ class ProbeManager:
             payload["window_metrics"] = dict(plugin_res["window_metrics"])
         if isinstance(plugin_res.get("runtime_environment"), dict):
             payload["runtime_environment"] = dict(plugin_res["runtime_environment"])
+        san_profile = sanitize_model_profile(
+            plugin_res.get("model_profile")
+            if plugin_res.get("model_profile") is not None
+            else plugin_res.get("modelProfile")
+        )
+        if san_profile is not None:
+            payload["model_profile"] = san_profile
 
         self._last_started_monotonic = now
         self._record = _ProbeRecord(

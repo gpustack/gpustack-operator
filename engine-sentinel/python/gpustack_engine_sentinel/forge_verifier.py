@@ -65,10 +65,14 @@ from gpustack_engine_sentinel.probe import (
 from gpustack_engine_sentinel.protocol import (
     ARTIFACT_FORMAT_DEVICE_AOT,
     ARTIFACT_FORMAT_PYTHON_SOURCE,
+    BASELINE_SOURCE_ENGINE_NATIVE,
+    BASELINE_SOURCE_PLUGIN_STOCK_REPLAY,
+    BASELINE_SOURCE_PYTORCH_FALLBACK,
     DEFAULT_MAX_DISPATCH_FILE_BYTES,
     DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     DISPATCH_MANIFEST_SCHEMA_VERSION,
     DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+    ENV_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE,
     EnginePluginLoadError,
 )
 from gpustack_engine_sentinel.tensor_compare import (
@@ -4527,6 +4531,54 @@ def _verify_graph_gate_outputs(
     return graph_ok, max_abs, max_rel, report
 
 
+def resolve_callable_baseline_source(ref_fn: Callable[..., Any]) -> tuple[str, str]:
+    """Read optional __gpustack_baseline_source__ / __gpustack_baseline_detail__ from plugin stock callable."""
+    raw_source = getattr(ref_fn, "__gpustack_baseline_source__", None)
+    raw_detail = getattr(ref_fn, "__gpustack_baseline_detail__", "")
+    detail = str(raw_detail).strip()[:256] if isinstance(raw_detail, str) else ""
+    if raw_source is None or (isinstance(raw_source, str) and not raw_source.strip()):
+        return BASELINE_SOURCE_PLUGIN_STOCK_REPLAY, detail
+    if not isinstance(raw_source, str):
+        raise ValueError(
+            f"Invalid __gpustack_baseline_source__: expected string, got {type(raw_source).__name__}"
+        )
+    norm = raw_source.strip()
+    if norm in (BASELINE_SOURCE_ENGINE_NATIVE, BASELINE_SOURCE_PYTORCH_FALLBACK):
+        return norm, detail
+    raise ValueError(
+        f"Invalid __gpustack_baseline_source__ {raw_source!r}: expected "
+        f"{BASELINE_SOURCE_ENGINE_NATIVE!r} or {BASELINE_SOURCE_PYTORCH_FALLBACK!r}"
+    )
+
+
+def _resolve_require_engine_native_baseline(override: bool | None = None) -> bool:
+    if override is not None:
+        return bool(override)
+    raw = os.environ.get(ENV_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def enforce_baseline_honesty(
+    local_kernel_key: str,
+    baseline_source: str,
+    baseline_detail: str = "",
+    *,
+    require_engine_native: bool = False,
+) -> None:
+    """Fail closed when a stock baseline uses pytorch_fallback or lacks engine_native attestation."""
+    if baseline_source == BASELINE_SOURCE_PYTORCH_FALLBACK:
+        detail_clause = f" ({baseline_detail})" if baseline_detail else ""
+        raise ValueError(
+            f"PYTORCH_FALLBACK_BASELINE_REJECTED: stock baseline for {local_kernel_key} "
+            f"used pytorch_fallback{detail_clause}; engine_native baseline is required"
+        )
+    if require_engine_native and baseline_source != BASELINE_SOURCE_ENGINE_NATIVE:
+        raise ValueError(
+            f"PYTORCH_FALLBACK_BASELINE_REJECTED: plugin.build_stock_callable for {local_kernel_key} "
+            f"did not attest __gpustack_baseline_source__='engine_native' (got {baseline_source!r})"
+        )
+
+
 def _resolve_eval_reference_and_out_dtype(
     torch_mod: Any,
     op_family: str,
@@ -4626,6 +4678,7 @@ def _evaluate_entry_with_isolated_candidate(
     max_workspace_bytes: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES,
     capture_unit: dict[str, Any] | None = None,
     engine_plugin: LoadedEnginePlugin | None = None,
+    require_engine_native_baseline: bool | None = None,
 ) -> dict[str, Any]:
     """Generate inputs & reference outputs in trusted process, run child, and verify outputs."""
     del engine
@@ -4641,6 +4694,18 @@ def _evaluate_entry_with_isolated_candidate(
     )
     assert capture_unit is not None
     assert engine_plugin is not None
+
+    eff_require_native = _resolve_require_engine_native_baseline(
+        require_engine_native_baseline
+    )
+    baseline_source, baseline_detail = resolve_callable_baseline_source(ref_fn)
+    cu_key = str(capture_unit.get("localKernelKey") or op_family)
+    enforce_baseline_honesty(
+        cu_key,
+        baseline_source,
+        baseline_detail,
+        require_engine_native=eff_require_native,
+    )
 
     device = resolve_verifier_device(torch)
     cuda_mod = getattr(torch, "cuda", None)
@@ -5129,9 +5194,11 @@ def _evaluate_entry_with_isolated_candidate(
         "speedup_factor": speedup,
         "latency_ms": avg_cand_ms,
         "reference_latency_ms": avg_ref_ms,
-        "engine_baseline_source": "plugin_stock_replay",
+        "engine_baseline_source": baseline_source,
         "measurement_mode": str(telemetry_out.get("measurement_mode") or timing_mode),
     }
+    if baseline_detail:
+        perf_payload["engine_baseline_detail"] = baseline_detail
     raw_host_samples = telemetry_out.get("host_enqueue_ms")
     if (
         device == "cuda"
@@ -5240,6 +5307,7 @@ def _default_live_gpu_executor(
     max_workspace_bytes: int | None = None,
     capture_unit: dict[str, Any] | None = None,
     engine_plugin: LoadedEnginePlugin | None = None,
+    require_engine_native_baseline: bool | None = None,
 ) -> dict[str, Any]:
     """Execute untrusted candidate inside an isolated child subprocess and verify in parent."""
     dps = _extract_destination_passing_style(entry, solution)
@@ -5306,6 +5374,7 @@ def _default_live_gpu_executor(
             max_workspace_bytes=eff_ws_cap,
             capture_unit=capture_unit,
             engine_plugin=engine_plugin,
+            require_engine_native_baseline=require_engine_native_baseline,
         )
 
     driver_payload: dict[str, Any] = {
@@ -5325,6 +5394,9 @@ def _default_live_gpu_executor(
         "warmup_iters": eff_warmup,
         "bench_iters": eff_bench,
         "max_workspace_bytes": eff_ws_cap,
+        "require_engine_native_baseline": _resolve_require_engine_native_baseline(
+            require_engine_native_baseline
+        ),
     }
     if capture_unit is not None:
         driver_payload["capture_unit"] = capture_unit
@@ -5361,6 +5433,8 @@ def _parse_eval_numeric_field(
 def _evaluate_candidate_verdict(
     evaluation: dict[str, Any],
     thresholds: VerificationThresholds,
+    *,
+    require_engine_native_baseline: bool = False,
 ) -> tuple[bool, str]:
     """Assert status == PASSED, numerical error bounds, graph gate, and finite performance metrics."""
     if not isinstance(evaluation, dict):
@@ -5450,6 +5524,42 @@ def _evaluate_candidate_verdict(
                 (
                     f"engine_baseline_speedup_factor {eb_speedup} below minSpeedupRatio "
                     f"{thresholds.min_speedup_ratio}"
+                ),
+            )
+
+    raw_eb_source = performance.get("engine_baseline_source")
+    if raw_eb_source is None or raw_eb_source == "":
+        if require_engine_native_baseline:
+            return (
+                False,
+                (
+                    "PYTORCH_FALLBACK_BASELINE_REJECTED: engine_native baseline is required "
+                    "(got missing engine_baseline_source)"
+                ),
+            )
+    else:
+        if not isinstance(raw_eb_source, str):
+            return False, "invalid engine_baseline_source"
+        eb_source = raw_eb_source.strip()
+        if eb_source == BASELINE_SOURCE_PYTORCH_FALLBACK:
+            return (
+                False,
+                "PYTORCH_FALLBACK_BASELINE_REJECTED: evaluation used pytorch_fallback baseline",
+            )
+        if eb_source not in (
+            BASELINE_SOURCE_ENGINE_NATIVE,
+            BASELINE_SOURCE_PLUGIN_STOCK_REPLAY,
+        ):
+            return False, f"invalid engine_baseline_source: {eb_source!r}"
+        if (
+            require_engine_native_baseline
+            and eb_source != BASELINE_SOURCE_ENGINE_NATIVE
+        ):
+            return (
+                False,
+                (
+                    "PYTORCH_FALLBACK_BASELINE_REJECTED: engine_native baseline is required "
+                    f"(got {eb_source!r})"
                 ),
             )
 
@@ -5716,6 +5826,7 @@ def verify_forge_output(
     max_file_bytes: int = DEFAULT_MAX_DISPATCH_FILE_BYTES,
     output_size_limit_bytes: int | None = None,
     tool_output_provider: Callable[[Path, str], str | None] | None = None,
+    require_engine_native_baseline: bool | None = None,
 ) -> VerificationResult:
     """Validate dispatch-manifest.json (v1/v2), audit device ELFs & tree, execute candidates, and write report."""
     _unlink_report_if_exists(report_path)
@@ -5739,6 +5850,9 @@ def verify_forge_output(
         eff_max_ws = _resolve_max_workspace_bytes(max_workspace_bytes)
         eff_output_size_limit = _resolve_output_size_limit_bytes(
             output_size_limit_bytes
+        )
+        eff_require_native_baseline = _resolve_require_engine_native_baseline(
+            require_engine_native_baseline
         )
         if (
             isinstance(max_file_bytes, bool)
@@ -6154,8 +6268,13 @@ def verify_forge_output(
                         max_workspace_bytes=eff_max_ws,
                         capture_unit=entry_capture_unit,
                         engine_plugin=active_plugin,
+                        require_engine_native_baseline=eff_require_native_baseline,
                     )
-                ok, reason = _evaluate_candidate_verdict(evaluation, thresholds)
+                ok, reason = _evaluate_candidate_verdict(
+                    evaluation,
+                    thresholds,
+                    require_engine_native_baseline=eff_require_native_baseline,
+                )
                 return ok, {
                     "index": idx,
                     "localKernelKey": raw_key,
@@ -6963,6 +7082,7 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             ),
             capture_unit=capture_unit,
             engine_plugin=active_plugin,
+            require_engine_native_baseline=spec.get("require_engine_native_baseline"),
         )
         _write_json_line(res_fd, evaluation)
         return 0
@@ -7040,6 +7160,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Number of interleaved timed iterations per workload.",
     )
+    parser.add_argument(
+        "--require-engine-native-baseline",
+        action="store_true",
+        default=None,
+        help="Fail closed unless plugin.build_stock_callable attests __gpustack_baseline_source__='engine_native'.",
+    )
     args = parser.parse_args(argv)
     if args._eval_candidate_fd is not None:
         return _run_candidate_child_fd(
@@ -7058,6 +7184,9 @@ def main(argv: list[str] | None = None) -> int:
         rtol=args.rtol,
         warmup_iters=args.warmup_iters,
         bench_iters=args.bench_iters,
+        require_engine_native_baseline=True
+        if args.require_engine_native_baseline
+        else None,
     )
     if result.overall_status != "PASSED":
         failed_entries = [

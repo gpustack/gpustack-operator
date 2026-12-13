@@ -103,7 +103,7 @@ func BuildWithCapabilities(spec BuildSpec, caps OpCapabilities) (LocalKernelKey,
 	if err != nil {
 		return LocalKernelKey{}, err
 	}
-	constants, err := canonicalizeConstants(spec.Constants)
+	constants, err := canonicalizeConstantsForOpFamily(opFamily, spec.Constants)
 	if err != nil {
 		return LocalKernelKey{}, err
 	}
@@ -436,19 +436,28 @@ func canonicalizeConstants(constants map[string]any) (map[string]any, error) {
 		if trimmed == "" {
 			return nil, fmt.Errorf("constants contains an empty key")
 		}
-		if trimmed == "variant" {
+		out[trimmed] = cloneConstantValue(v)
+	}
+	return out, nil
+}
+
+func canonicalizeConstantsForOpFamily(opFamily string, constants map[string]any) (map[string]any, error) {
+	out, err := canonicalizeConstants(constants)
+	if err != nil {
+		return nil, err
+	}
+	if opFamily == OpFamilyLinearAttentionRecurrent {
+		if v, ok := out["variant"]; ok {
 			raw, ok := v.(string)
 			if !ok {
-				return nil, fmt.Errorf("constant %q must be a string, got %T", trimmed, v)
+				return nil, fmt.Errorf("constant %q must be a string, got %T", "variant", v)
 			}
 			norm := strings.ToLower(strings.TrimSpace(raw))
 			if !IsAllowedLinearAttentionVariant(norm) {
 				return nil, fmt.Errorf("unsupported constant variant %q: must be one of gdn, kda, mamba2", raw)
 			}
-			out[trimmed] = norm
-			continue
+			out["variant"] = norm
 		}
-		out[trimmed] = cloneConstantValue(v)
 	}
 	return out, nil
 }

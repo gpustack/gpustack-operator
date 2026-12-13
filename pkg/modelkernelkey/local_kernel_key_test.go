@@ -800,16 +800,36 @@ func TestFusedAddRMSNormAndLinearAttentionVariantKeys(t *testing.T) {
 		t.Fatal("Build(linear_attention_recurrent without variant) expected error, got nil")
 	}
 
-	// Disallowed variant values fail closed.
+	// Disallowed variant values fail closed for linear_attention_recurrent, while ComputeSignatureHash
+	// remains op-agnostic so other op families (custom_op, moe_grouped_gemm) can hash arbitrary variants.
 	for _, badVariant := range []any{"", "gla", "rwkv", 42, true} {
 		badSpec := missingVariantSpec
 		badSpec.Constants = map[string]any{"variant": badVariant}
 		if _, err := Build(badSpec); err == nil {
 			t.Fatalf("Build(linear_attention_recurrent, variant=%v) expected error, got nil", badVariant)
 		}
-		if _, err := ComputeSignatureHash(badSpec.ConstAxes, badSpec.InputDtypes, badSpec.OutputDtypes, badSpec.Constants); err == nil {
-			t.Fatalf("ComputeSignatureHash(variant=%v) expected error, got nil", badVariant)
+		if _, err := ComputeSignatureHash(badSpec.ConstAxes, badSpec.InputDtypes, badSpec.OutputDtypes, badSpec.Constants); err != nil {
+			t.Fatalf("ComputeSignatureHash(variant=%v) unexpected error: %v", badVariant, err)
 		}
+	}
+
+	// Non-linear-attention ops (e.g. moe_grouped_gemm) accept arbitrary constant variant strings.
+	moeWithVariant, err := Build(BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.34.0",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_100a",
+		OpFamily:      OpFamilyMoEGroupedGEMM,
+		ConstAxes:     map[string]int64{"hidden_size": 2048, "num_experts": 128},
+		InputDtypes:   []string{"float4_e2m1fn_x2"},
+		OutputDtypes:  []string{"bfloat16"},
+		Constants:     map[string]any{"variant": "nvfp4_block16"},
+	})
+	if err != nil {
+		t.Fatalf("Build(moe_grouped_gemm with custom variant) unexpected error: %v", err)
+	}
+	if err := moeWithVariant.Validate(); err != nil {
+		t.Fatalf("moeWithVariant.Validate() unexpected error: %v", err)
 	}
 
 	// Validate rejects a key with signature inputs when linear_attention_recurrent lacks variant.

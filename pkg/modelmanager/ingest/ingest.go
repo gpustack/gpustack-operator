@@ -184,7 +184,10 @@ type verificationReport struct {
 	Entries                []struct {
 		Passed     bool `json:"passed"`
 		Evaluation *struct {
-			Status string `json:"status"`
+			Status      string `json:"status"`
+			Performance *struct {
+				EngineBaselineSource string `json:"engine_baseline_source,omitempty"`
+			} `json:"performance,omitempty"`
 		} `json:"evaluation"`
 	} `json:"entries"`
 }
@@ -805,6 +808,17 @@ func readAndValidateVerificationReport(verifiedDir string) (verificationReport, 
 			if e.Evaluation != nil && strings.TrimSpace(e.Evaluation.Status) != "PASSED" {
 				return out, fmt.Errorf("verification report entry %d evaluation status is %q, want PASSED",
 					i, e.Evaluation.Status)
+			}
+			if e.Evaluation != nil && e.Evaluation.Performance != nil {
+				if src := strings.TrimSpace(e.Evaluation.Performance.EngineBaselineSource); src != "" {
+					switch src {
+					case "engine_native", "plugin_stock_replay":
+					case "pytorch_fallback":
+						return out, fmt.Errorf("verification report entry %d rejected: PYTORCH_FALLBACK_BASELINE_REJECTED", i)
+					default:
+						return out, fmt.Errorf("verification report entry %d has invalid engine_baseline_source %q", i, src)
+					}
+				}
 			}
 		}
 	}

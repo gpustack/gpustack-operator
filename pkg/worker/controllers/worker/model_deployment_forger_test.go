@@ -11434,3 +11434,96 @@ func TestModelDeploymentForger_EnginePluginBindingAndCaptureUnitsPassthrough(t *
 	assert.Nil(t, rsDisabled.ActiveSandbox)
 	assert.Empty(t, rsDisabled.ObservedBottlenecks)
 }
+
+func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
+	t.Parallel()
+
+	key := "vllm/0.34/nvidia/sm_89/rmsnorm/0123456789abcdef"
+	otherKey := "vllm/0.34/nvidia/sm_89/layernorm/fedcba9876543210"
+	payload := &runtimecontrol.ProbePayload{
+		Definitions: []runtimecontrol.ProbeDefinition{
+			{Name: "rmsnorm_def", LocalKernelKey: key},
+		},
+		Workloads: []runtimecontrol.ProbeWorkload{
+			// Definition-linked workload (empty LocalKernelKey) resolves via payload.Definitions.
+			{
+				UUID:               "wl-def-linked",
+				Definition:         "rmsnorm_def",
+				Axes:               map[string]int64{"num_tokens": 128},
+				ObservedDurationUs: 12.8,
+				CallCount:          4,
+			},
+			// Synthetic coverage workload (ObservedDurationUs == 0) is skipped from Kineto latencies.
+			{
+				UUID:               "wl-coverage",
+				LocalKernelKey:     key,
+				Axes:               map[string]int64{"num_tokens": 512},
+				ObservedDurationUs: 0,
+				CallCount:          0,
+			},
+		},
+		WindowMetrics: &runtimecontrol.ProbeWindowMetrics{
+			StageBucketRows: []runtimecontrol.ProbeStageBucketRow{
+				// Row with Axes uses CanonicalBucketKey instead of synthetic BucketID.
+				{
+					LocalKernelKey: key,
+					BucketID:       "wl-synthetic-id",
+					Axes:           map[string]int64{"num_tokens": 1},
+					StockLatencyUs: 1.9,
+				},
+				// Oversized BucketID without Axes is filtered out safely instead of failing BuildInputConfigMap.
+				{
+					LocalKernelKey: key,
+					BucketID:       strings.Repeat("x", modelforger.MaxBucketKeyLength+10),
+					StockLatencyUs: 5.0,
+				},
+				// Unselected key is ignored.
+				{
+					LocalKernelKey: otherKey,
+					BucketID:       "num_tokens=1",
+					StockLatencyUs: 9.0,
+				},
+			},
+		},
+		ModelProfile: &runtimecontrol.ProbeModelProfile{
+			ModelClass: "Qwen3MoeForCausalLM",
+			IsMoE:      true,
+			NumLayers:  48,
+			NumExperts: 128,
+			TopK:       8,
+			Quantization: &runtimecontrol.ProbeModelQuantization{
+				Method:          "fp8",
+				WeightDtype:     "float8_e4m3fn",
+				WeightBlockSize: []int{128, 128},
+			},
+			StepBreakdown: &runtimecontrol.ProbeStepBreakdown{
+				MoEUs:          920.5,
+				TotalGPUTimeUs: 1500.0,
+			},
+		},
+	}
+
+	buckets := buildSandboxBucketBaselineLatencies(context.Background(), payload, []string{key})
+	require.Contains(t, buckets, key)
+	require.NotContains(t, buckets, otherKey)
+	assert.InDelta(t, 3.2, buckets[key]["num_tokens=128"], 1e-6)
+	assert.InDelta(t, 1.9, buckets[key]["num_tokens=1"], 1e-6)
+	assert.Len(t, buckets[key], 2)
+	require.NoError(t, modelforger.ValidateBucketBaselineLatenciesUs(buckets))
+
+	prof := buildSandboxModelProfile(context.Background(), payload)
+	require.NotNil(t, prof)
+	assert.Equal(t, "Qwen3MoeForCausalLM", prof.ModelClass)
+	assert.True(t, prof.IsMoE)
+	assert.Equal(t, 128, prof.NumExperts)
+	require.NotNil(t, prof.Quantization)
+	assert.Equal(t, []int{128, 128}, prof.Quantization.WeightBlockSize)
+	require.NotNil(t, prof.StepBreakdown)
+	assert.InDelta(t, 920.5, prof.StepBreakdown.MoEUs, 1e-6)
+
+	// Invalid negative profile drops cleanly to nil rather than breaking sandbox launch.
+	badPayload := &runtimecontrol.ProbePayload{
+		ModelProfile: &runtimecontrol.ProbeModelProfile{NumExperts: -1},
+	}
+	assert.Nil(t, buildSandboxModelProfile(context.Background(), badPayload))
+}

@@ -53,6 +53,12 @@ const (
 	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
 	// EnginePluginMountPath is where the staged ForgeEnginePlugin/v1 bundle is mounted read-only.
 	EnginePluginMountPath = "/var/run/gpustack/forge/plugin"
+	// BaselineMountPath is where the clean-engine forge-baseline emptyDir is mounted.
+	BaselineMountPath = "/var/run/gpustack/forge/baseline"
+	// BaselineFileName names the gpustack-forge-baseline/v1 JSON written by forge-baseline.
+	BaselineFileName = "engine-baselines.json"
+	// BaselineSchemaVersion identifies engine-baselines.json emitted by forge-baseline.
+	BaselineSchemaVersion = "gpustack-forge-baseline/v1"
 	// DefaultEnginePluginSourceDir is the default directory inside a runner image carrying a plugin bundle.
 	DefaultEnginePluginSourceDir = "/opt/gpustack/engine-plugin"
 	// TmpMountPath is the writable scratch emptyDir mount path under ReadOnlyRootFilesystem.
@@ -79,6 +85,8 @@ const (
 	SentinelVolumeName = "forge-sentinel"
 	// EnginePluginVolumeName names the emptyDir volume staging an optional ForgeEnginePlugin/v1 bundle.
 	EnginePluginVolumeName = "forge-engine-plugin"
+	// BaselineVolumeName names the emptyDir volume carrying clean-engine per-bucket baselines.
+	BaselineVolumeName = "forge-baseline"
 	// TmpVolumeName names the bounded emptyDir scratch volume mounted at /tmp.
 	TmpVolumeName = "tmp"
 
@@ -106,6 +114,8 @@ const (
 	StageSentinelContainerName = "forge-stage-sentinel"
 	// StageEnginePluginContainerName names the zero-GPU initContainer staging an optional engine plugin.
 	StageEnginePluginContainerName = "stage-engine-plugin"
+	// BaselineContainerName names the pre-runner clean-engine baseline initContainer inside ForgeSandbox.
+	BaselineContainerName = "forge-baseline"
 	// VerifierContainerName names the independent verification initContainer inside ForgeSandbox.
 	VerifierContainerName = "forge-verifier"
 	// HoldContainerName names the bounded main container holding the Pod alive during ingestion.
@@ -156,6 +166,12 @@ const (
 	EnvForgeEnginePluginDir = "GPUSTACK_FORGE_ENGINE_PLUGIN_DIR"
 	// EnvForgeEnginePluginSource optionally overrides the source plugin directory inside runner images.
 	EnvForgeEnginePluginSource = "GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE"
+	// EnvForgeBaselineFile passes the read-only engine-baselines.json path to forge-runner and forge-baseline.
+	EnvForgeBaselineFile = "GPUSTACK_FORGE_BASELINE_FILE"
+	// EnvForgeBaselineTimeoutSeconds caps the internal wall-clock budget of forge-baseline.
+	EnvForgeBaselineTimeoutSeconds = "GPUSTACK_FORGE_BASELINE_TIMEOUT_SECONDS"
+	// EnvForgeRequireEngineNativeBaseline requires __gpustack_baseline_source__ == "engine_native" in verifier/baseline.
+	EnvForgeRequireEngineNativeBaseline = "GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE"
 
 	// StageEnginePluginScript copies an optional ForgeEnginePlugin/v1 bundle from
 	// GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE (default /opt/gpustack/engine-plugin) into
@@ -198,6 +214,7 @@ var (
 	verifiedSizeLimitQty           = resource.MustParse("16Mi")
 	sentinelSizeLimitQty           = resource.MustParse("16Mi")
 	enginePluginSizeLimitQty       = resource.MustParse("32Mi")
+	baselineSizeLimitQty           = resource.MustParse("16Mi")
 	stepSizeLimitQty               = resource.MustParse("1Mi")
 	safeConfigMapKeyCharRe         = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 	externalRunnerStepScript       = buildExternalRunnerStepScript(StepMountPath, defaultTerminationLogPath)
@@ -418,6 +435,80 @@ func BuildInputConfigMap(spec InputConfigMapSpec) (*core.ConfigMap, []core.KeyTo
 			}
 			totalBytes -= lineLen + 1
 			evictedWorkloads++
+		}
+	}
+
+	// Secondary eviction under tight 512 KiB budgets: drop TrafficSnapshot spans, then
+	// StageBucketRows, then unmatched BucketBaselineLatenciesUs, while keeping ModelProfile,
+	// BaselineLatenciesUs, and selected CaptureUnits intact.
+	reencodeRequest := func() error {
+		updatedReqBytes, err := marshalCompactJSON(reqCopy)
+		if err != nil {
+			return fmt.Errorf("re-encode forge request after budget trimming: %w", err)
+		}
+		totalBytes += len(updatedReqBytes) - len(data[ForgeRequestFileName])
+		data[ForgeRequestFileName] = string(updatedReqBytes)
+		return nil
+	}
+	if totalBytes > MaxInputConfigMapBytes && reqCopy.TrafficSnapshot != nil {
+		snapCopy := *reqCopy.TrafficSnapshot
+		if len(snapCopy.StockSpans) > 0 {
+			snapCopy.StockSpans = []ForgeTimelineSpan{}
+			snapCopy.Truncated = ptr.To(true)
+			reqCopy.TrafficSnapshot = &snapCopy
+			if err := reencodeRequest(); err != nil {
+				return nil, nil, err
+			}
+		}
+		if totalBytes > MaxInputConfigMapBytes && len(snapCopy.StageBucketRows) > 0 {
+			snapCopy.StageBucketRows = []ForgeStageBucketRow{}
+			snapCopy.Truncated = ptr.To(true)
+			reqCopy.TrafficSnapshot = &snapCopy
+			if err := reencodeRequest(); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if totalBytes > MaxInputConfigMapBytes && len(reqCopy.BucketBaselineLatenciesUs) > 0 {
+		defNameToKey := make(map[string]string, len(spec.Definitions))
+		for i := range spec.Definitions {
+			if name := strings.TrimSpace(spec.Definitions[i].Name); name != "" {
+				if key := strings.TrimSpace(spec.Definitions[i].LocalKernelKey); key != "" {
+					defNameToKey[name] = key
+				}
+			}
+		}
+		retainedBuckets := make(map[string]map[string]struct{})
+		for _, safeName := range wlGroupNames {
+			for _, entry := range workloadsByDef[safeName] {
+				k := strings.TrimSpace(entry.workload.LocalKernelKey)
+				if k == "" {
+					k = defNameToKey[strings.TrimSpace(entry.workload.Definition)]
+				}
+				if k == "" {
+					continue
+				}
+				if retainedBuckets[k] == nil {
+					retainedBuckets[k] = make(map[string]struct{})
+				}
+				retainedBuckets[k][CanonicalBucketKey(entry.workload.Axes)] = struct{}{}
+			}
+		}
+		pruned := make(map[string]map[string]float64, len(reqCopy.BucketBaselineLatenciesUs))
+		for k, bmap := range reqCopy.BucketBaselineLatenciesUs {
+			kept := retainedBuckets[k]
+			for bkey, lat := range bmap {
+				if _, ok := kept[bkey]; ok {
+					if pruned[k] == nil {
+						pruned[k] = make(map[string]float64)
+					}
+					pruned[k][bkey] = lat
+				}
+			}
+		}
+		reqCopy.BucketBaselineLatenciesUs = pruned
+		if err := reencodeRequest(); err != nil {
+			return nil, nil, err
 		}
 	}
 
@@ -824,9 +915,35 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			},
 		})
 		if enableEnginePlugin {
-			volumes = append(volumes, EnginePluginVolume())
+			volumes = append(volumes,
+				EnginePluginVolume(),
+				core.Volume{
+					Name: BaselineVolumeName,
+					VolumeSource: core.VolumeSource{
+						EmptyDir: &core.EmptyDirVolumeSource{
+							SizeLimit: ptr.To(baselineSizeLimitQty.DeepCopy()),
+						},
+					},
+				},
+			)
 		}
+		baselineFilePath := path.Join(BaselineMountPath, BaselineFileName)
 		runner := spec.SandboxSpec.Runner
+		runnerEnv := buildSandboxRunnerEnv(runner.Env, stateOutput, runnerEngineImageValue, kbDirValue)
+		if enableEnginePlugin {
+			runnerEnv = append(runnerEnv, core.EnvVar{
+				Name:  EnvForgeBaselineFile,
+				Value: baselineFilePath,
+			})
+		}
+		runnerMounts := runnerVolumeMounts(stateEnabled, kbMounts)
+		if enableEnginePlugin {
+			runnerMounts = append(runnerMounts, core.VolumeMount{
+				Name:      BaselineVolumeName,
+				MountPath: BaselineMountPath,
+				ReadOnly:  true,
+			})
+		}
 		runnerContainer := core.Container{
 			Name: RunnerContainerName,
 			// FallbackToLogsOnError keeps a reason in the termination message even when the
@@ -841,10 +958,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 					Protocol:      core.ProtocolTCP,
 				},
 			},
-			Env:             buildSandboxRunnerEnv(runner.Env, stateOutput, runnerEngineImageValue, kbDirValue),
+			Env:             runnerEnv,
 			Resources:       *gpuResources.DeepCopy(),
 			SecurityContext: sandboxContainerSecurityContext(),
-			VolumeMounts:    runnerVolumeMounts(stateEnabled, kbMounts),
+			VolumeMounts:    runnerMounts,
 		}
 		if stateEnabled {
 			runnerContainer.Command = []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}
@@ -899,27 +1016,27 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			{Name: "XDG_CACHE_HOME", Value: "/tmp/cache"},
 		}
 		if enableEnginePlugin {
-			verifierEnv = append(verifierEnv, core.EnvVar{
-				Name:  EnvForgeEnginePluginDir,
-				Value: EnginePluginMountPath,
-			})
-		}
-		initContainers = []core.Container{
-			runnerContainer,
-			{
-				Name:            StageSentinelContainerName,
-				Image:           operatorImage,
-				Command:         []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"},
-				SecurityContext: sandboxContainerSecurityContext(),
-				VolumeMounts: []core.VolumeMount{
-					{Name: SentinelVolumeName, MountPath: SentinelMountPath},
+			verifierEnv = append(verifierEnv,
+				core.EnvVar{
+					Name:  EnvForgeEnginePluginDir,
+					Value: EnginePluginMountPath,
 				},
+				core.EnvVar{
+					Name:  EnvForgeRequireEngineNativeBaseline,
+					Value: "1",
+				},
+			)
+		}
+		stageSentinelContainer := core.Container{
+			Name:            StageSentinelContainerName,
+			Image:           operatorImage,
+			Command:         []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"},
+			SecurityContext: sandboxContainerSecurityContext(),
+			VolumeMounts: []core.VolumeMount{
+				{Name: SentinelVolumeName, MountPath: SentinelMountPath},
 			},
 		}
-		if enableEnginePlugin {
-			initContainers = append(initContainers, BuildStageEnginePluginInitContainer(runner.Image, runner.ImagePullPolicy))
-		}
-		initContainers = append(initContainers, core.Container{
+		verifierContainer := core.Container{
 			Name:                     VerifierContainerName,
 			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 			Image:                    strings.TrimSpace(spec.EngineImage),
@@ -928,8 +1045,59 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Env:                      verifierEnv,
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          sandboxContainerSecurityContext(),
-			VolumeMounts:             verifierVolumeMounts(stateEnabled, true, enableEnginePlugin),
-		})
+			// forge-verifier intentionally NEVER mounts forge-baseline; it always re-measures stock latency independently.
+			VolumeMounts: verifierVolumeMounts(stateEnabled, true, enableEnginePlugin),
+		}
+		if enableEnginePlugin {
+			baselineTimeoutSec := min(int64(60), max(int64(15), deadlineSeconds/20))
+			baselineContainer := core.Container{
+				Name:                     BaselineContainerName,
+				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
+				Image:                    strings.TrimSpace(spec.EngineImage),
+				Command:                  []string{"python3", "-m", "gpustack_engine_sentinel.forge_baseline"},
+				Args: []string{
+					"--input-dir", InputMountPath,
+					"--output-path", baselineFilePath,
+					"--timeout-seconds", strconv.FormatInt(baselineTimeoutSec, 10),
+				},
+				Env: []core.EnvVar{
+					{Name: envPythonPath, Value: SentinelMountPath},
+					{Name: envEngineSentinelEnable, Value: "0"},
+					{Name: EnvForgeEnginePluginDir, Value: EnginePluginMountPath},
+					{Name: EnvForgeInputDir, Value: InputMountPath},
+					{Name: EnvForgeBaselineFile, Value: baselineFilePath},
+					{Name: EnvForgeBaselineTimeoutSeconds, Value: strconv.FormatInt(baselineTimeoutSec, 10)},
+					{Name: EnvForgeRequireEngineNativeBaseline, Value: "1"},
+					{Name: "HOME", Value: "/tmp"},
+					{Name: "TMPDIR", Value: "/tmp"},
+					{Name: "TRITON_CACHE_DIR", Value: "/tmp/forge-baseline-triton"},
+					{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/tmp/forge-baseline-inductor"},
+					{Name: "XDG_CACHE_HOME", Value: "/tmp/forge-baseline-cache"},
+				},
+				Resources:       *gpuResources.DeepCopy(),
+				SecurityContext: sandboxContainerSecurityContext(),
+				VolumeMounts: []core.VolumeMount{
+					{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
+					{Name: SentinelVolumeName, MountPath: SentinelMountPath, ReadOnly: true},
+					EnginePluginVolumeMountReadOnly(),
+					{Name: BaselineVolumeName, MountPath: BaselineMountPath},
+					{Name: TmpVolumeName, MountPath: TmpMountPath},
+				},
+			}
+			initContainers = []core.Container{
+				stageSentinelContainer,
+				BuildStageEnginePluginInitContainer(runner.Image, runner.ImagePullPolicy),
+				baselineContainer,
+				runnerContainer,
+				verifierContainer,
+			}
+		} else {
+			initContainers = []core.Container{
+				runnerContainer,
+				stageSentinelContainer,
+				verifierContainer,
+			}
+		}
 	}
 
 	holdContainer := core.Container{

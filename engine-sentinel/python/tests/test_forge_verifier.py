@@ -2889,3 +2889,110 @@ def test_degenerate_graph_guard_host_bound_microsecond_kernel_vs_empty_graph() -
     )
     with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
         warn_timer(_host_bound_fn, [_FakeTensor()])
+
+
+def test_baseline_source_honesty_gate_enforces_engine_native_and_rejects_fallback() -> (
+    None
+):
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    def _native(x: Any) -> Any:
+        return x
+
+    _native.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+    _native.__gpustack_baseline_detail__ = "vllm._custom_ops.rms_norm"  # type: ignore[attr-defined]
+
+    def _fallback(x: Any) -> Any:
+        return x
+
+    _fallback.__gpustack_baseline_source__ = "pytorch_fallback"  # type: ignore[attr-defined]
+    _fallback.__gpustack_baseline_detail__ = "eager rsqrt surrogate"  # type: ignore[attr-defined]
+
+    def _unattributed(x: Any) -> Any:
+        return x
+
+    def _invalid(x: Any) -> Any:
+        return x
+
+    _invalid.__gpustack_baseline_source__ = "bogus_source"  # type: ignore[attr-defined]
+
+    assert fv.resolve_callable_baseline_source(_native) == (
+        "engine_native",
+        "vllm._custom_ops.rms_norm",
+    )
+    assert fv.resolve_callable_baseline_source(_fallback) == (
+        "pytorch_fallback",
+        "eager rsqrt surrogate",
+    )
+    assert fv.resolve_callable_baseline_source(_unattributed) == (
+        "plugin_stock_replay",
+        "",
+    )
+    with pytest.raises(ValueError, match="Invalid __gpustack_baseline_source__"):
+        fv.resolve_callable_baseline_source(_invalid)
+
+    # pytorch_fallback fails closed unconditionally.
+    with pytest.raises(ValueError, match="PYTORCH_FALLBACK_BASELINE_REJECTED"):
+        fv.enforce_baseline_honesty(
+            "k0", "pytorch_fallback", "eager", require_engine_native=False
+        )
+
+    # Unattributed plugin_stock_replay passes offline when require_engine_native=False,
+    # but fails closed when require_engine_native=True (production External sandbox).
+    fv.enforce_baseline_honesty(
+        "k0", "plugin_stock_replay", require_engine_native=False
+    )
+    with pytest.raises(ValueError, match="PYTORCH_FALLBACK_BASELINE_REJECTED"):
+        fv.enforce_baseline_honesty(
+            "k0", "plugin_stock_replay", require_engine_native=True
+        )
+    fv.enforce_baseline_honesty("k0", "engine_native", require_engine_native=True)
+
+    # Verdict evaluator enforces defense-in-depth on evaluation payloads too.
+    thresholds = fv.VerificationThresholds(min_speedup_ratio=1.05, atol=1e-2, rtol=1e-2)
+    base_eval = {
+        "status": "PASSED",
+        "correctness": {
+            "allclose_passed": True,
+            "max_abs_error": 0.0,
+            "max_relative_error": 0.0,
+        },
+        "performance": {
+            "speedup_factor": 2.0,
+            "latency_ms": 0.01,
+            "reference_latency_ms": 0.02,
+            "engine_baseline_source": "pytorch_fallback",
+        },
+    }
+    ok, reason = fv._evaluate_candidate_verdict(base_eval, thresholds)
+    assert ok is False
+    assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in reason
+
+    unattrib_eval = json.loads(json.dumps(base_eval))
+    unattrib_eval["performance"]["engine_baseline_source"] = "plugin_stock_replay"
+    assert (
+        fv._evaluate_candidate_verdict(
+            unattrib_eval, thresholds, require_engine_native_baseline=False
+        )[0]
+        is True
+    )
+    ok_req, reason_req = fv._evaluate_candidate_verdict(
+        unattrib_eval, thresholds, require_engine_native_baseline=True
+    )
+    assert ok_req is False
+    assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in reason_req
+
+    # Omitted or empty engine_baseline_source must also fail closed when require_engine_native_baseline=True.
+    missing_eval = json.loads(json.dumps(base_eval))
+    missing_eval["performance"].pop("engine_baseline_source", None)
+    ok_miss, reason_miss = fv._evaluate_candidate_verdict(
+        missing_eval, thresholds, require_engine_native_baseline=True
+    )
+    assert ok_miss is False
+    assert "PYTORCH_FALLBACK_BASELINE_REJECTED" in reason_miss
+    assert (
+        fv._evaluate_candidate_verdict(
+            missing_eval, thresholds, require_engine_native_baseline=False
+        )[0]
+        is True
+    )

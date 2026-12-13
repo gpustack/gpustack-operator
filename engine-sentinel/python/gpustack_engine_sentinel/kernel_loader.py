@@ -2572,6 +2572,14 @@ def _attach_plugin_lifecycle_hook(
     class_names: tuple[str, ...],
 ) -> KernelLoadStatus:
     """Load manifest and wrap runner model-load lifecycle to delegate dispatch to ForgeEnginePlugin/v1."""
+    # Activate passive FX graph observer in GPU worker processes even before any kernel artifact exists.
+    try:
+        from gpustack_engine_sentinel.fx_observer import install_fx_observer
+
+        install_fx_observer()
+    except Exception:
+        LOGGER.debug("FX observer setup skipped", exc_info=True)
+
     status = ensure_process_kernels_loaded(engine=engine)
     if mod is None or not status.configured:
         return status

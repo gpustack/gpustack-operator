@@ -1058,7 +1058,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		Manufacturer: hw.Manufacturer,
 		Arch:         hw.Arch,
 		OpHooks:      hookCapabilities,
-		FP8BlockScaledGEMM: mode != workercore.ModelDeploymentForgerModeActive &&
+		FP8BlockScaledGEMM: (allowCaptureUnits || mode != workercore.ModelDeploymentForgerModeActive) &&
 			modelkernelkey.SupportsFP8BlockScaledGEMMArch(hw.Manufacturer, hw.Arch),
 		AllowCaptureUnits: allowCaptureUnits,
 	}
@@ -1265,6 +1265,8 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	maxWorkspaceBytes := settings.ForgerMaxKernelWorkspaceBytesValue(ctx)
 
 	defs, workloads := buildSandboxDefinitionsAndWorkloads(payload, forgeKeys)
+	bucketBaselines := buildSandboxBucketBaselineLatencies(ctx, payload, forgeKeys)
+	modelProfile := buildSandboxModelProfile(ctx, payload)
 	targetCompat := modelkernelkey.CompatibilityTarget{
 		Engine:        md.Spec.Engine.Name,
 		EngineVersion: normEngineVersion,
@@ -1301,26 +1303,28 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		RoleName:   roleSpec.Name,
 		Generation: rs.ActiveGeneration,
 		Request: modelforger.ForgeRequest{
-			SchemaVersion:            modelforger.ForgeRequestSchemaVersion,
-			Engine:                   md.Spec.Engine.Name,
-			EngineVersion:            normEngineVersion,
-			Manufacturer:             hw.Manufacturer,
-			Architecture:             hw.Arch,
-			TargetKernelKeys:         forgeKeys,
-			BaselineLatenciesUs:      baselineLatencies,
-			PerKernelTimeoutSeconds:  perKernelTimeoutSeconds,
-			MinSpeedupRatio:          thresholds.MinSpeedupRatio,
-			Atol:                     thresholds.Atol,
-			Rtol:                     thresholds.Rtol,
-			EngineImage:              engineImg,
-			EngineImageDigest:        engineImgDigest,
-			Topology:                 topo,
-			SLO:                      sloCtx,
-			TrafficSnapshot:          trafficSnap,
-			PreviousStateAttestation: prevStateAtt,
-			CumulativeUsage:          forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
-			RuntimeEnvironment:       runtimeEnv,
-			CaptureUnits:             captureUnits,
+			SchemaVersion:             modelforger.ForgeRequestSchemaVersion,
+			Engine:                    md.Spec.Engine.Name,
+			EngineVersion:             normEngineVersion,
+			Manufacturer:              hw.Manufacturer,
+			Architecture:              hw.Arch,
+			TargetKernelKeys:          forgeKeys,
+			BaselineLatenciesUs:       baselineLatencies,
+			BucketBaselineLatenciesUs: bucketBaselines,
+			PerKernelTimeoutSeconds:   perKernelTimeoutSeconds,
+			MinSpeedupRatio:           thresholds.MinSpeedupRatio,
+			Atol:                      thresholds.Atol,
+			Rtol:                      thresholds.Rtol,
+			EngineImage:               engineImg,
+			EngineImageDigest:         engineImgDigest,
+			Topology:                  topo,
+			SLO:                       sloCtx,
+			TrafficSnapshot:           trafficSnap,
+			ModelProfile:              modelProfile,
+			PreviousStateAttestation:  prevStateAtt,
+			CumulativeUsage:           forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
+			RuntimeEnvironment:        runtimeEnv,
+			CaptureUnits:              captureUnits,
 		},
 		Definitions:  defs,
 		Workloads:    workloads,
@@ -1452,6 +1456,152 @@ func (r *ModelDeploymentForgerReconciler) resolveSandboxRuntimeClassName(
 		return "", fmt.Errorf("lookup RuntimeClass %q: %w", name, err)
 	}
 	return name, nil
+}
+
+func buildSandboxModelProfile(
+	ctx context.Context, payload *runtimecontrol.ProbePayload,
+) *modelforger.ForgeModelProfile {
+	if payload == nil || payload.ModelProfile == nil {
+		return nil
+	}
+	src := payload.ModelProfile
+	out := &modelforger.ForgeModelProfile{
+		ModelClass:          strings.TrimSpace(src.ModelClass),
+		IsMoE:               src.IsMoE,
+		ActivationDtype:     strings.TrimSpace(src.ActivationDtype),
+		NumLayers:           src.NumLayers,
+		HiddenSize:          src.HiddenSize,
+		IntermediateSize:    src.IntermediateSize,
+		MoEIntermediateSize: src.MoEIntermediateSize,
+		NumAttentionHeads:   src.NumAttentionHeads,
+		NumKVHeads:          src.NumKVHeads,
+		HeadDim:             src.HeadDim,
+		NumExperts:          src.NumExperts,
+		NumSharedExperts:    src.NumSharedExperts,
+		TopK:                src.TopK,
+		TPSize:              src.TPSize,
+		EPSize:              src.EPSize,
+	}
+	if src.Quantization != nil {
+		out.Quantization = &modelforger.ForgeModelQuantization{
+			Method:           strings.TrimSpace(src.Quantization.Method),
+			WeightDtype:      strings.TrimSpace(src.Quantization.WeightDtype),
+			ActivationDtype:  strings.TrimSpace(src.Quantization.ActivationDtype),
+			ActivationScheme: strings.TrimSpace(src.Quantization.ActivationScheme),
+			WeightBlockSize:  slices.Clone(src.Quantization.WeightBlockSize),
+			GroupSize:        src.Quantization.GroupSize,
+		}
+	}
+	if src.StepBreakdown != nil {
+		out.StepBreakdown = &modelforger.ForgeStepBreakdown{
+			DenseGemmUs:     src.StepBreakdown.DenseGemmUs,
+			AttentionUs:     src.StepBreakdown.AttentionUs,
+			MoEUs:           src.StepBreakdown.MoEUs,
+			ElementwiseUs:   src.StepBreakdown.ElementwiseUs,
+			CommunicationUs: src.StepBreakdown.CommunicationUs,
+			OtherUs:         src.StepBreakdown.OtherUs,
+			TotalGPUTimeUs:  src.StepBreakdown.TotalGPUTimeUs,
+		}
+	}
+	if err := modelforger.ValidateModelProfile(out); err != nil {
+		ctrllog.FromContext(ctx).Info("dropping invalid probe model profile", "error", err.Error())
+		return nil
+	}
+	return out
+}
+
+func buildSandboxBucketBaselineLatencies(
+	ctx context.Context, payload *runtimecontrol.ProbePayload, selectedKeys []string,
+) map[string]map[string]float64 {
+	if payload == nil || len(selectedKeys) == 0 {
+		return nil
+	}
+	selectedSet := make(map[string]struct{}, len(selectedKeys))
+	for _, k := range selectedKeys {
+		selectedSet[k] = struct{}{}
+	}
+	defNameToKey := make(map[string]string, len(payload.Definitions))
+	for _, pd := range payload.Definitions {
+		if name := strings.TrimSpace(pd.Name); name != "" {
+			if key := strings.TrimSpace(pd.LocalKernelKey); key != "" {
+				defNameToKey[name] = key
+			}
+		}
+	}
+	out := make(map[string]map[string]float64)
+	record := func(key, bucketKey string, latencyUs float64) {
+		if _, ok := selectedSet[key]; !ok {
+			return
+		}
+		bucketKey = strings.TrimSpace(bucketKey)
+		if bucketKey == "" || len(bucketKey) > modelforger.MaxBucketKeyLength ||
+			math.IsNaN(latencyUs) || math.IsInf(latencyUs, 0) || latencyUs <= 0 {
+			return
+		}
+		for _, r := range bucketKey {
+			if r < 0x20 || r == 0x7f {
+				return
+			}
+		}
+		if out[key] == nil {
+			out[key] = make(map[string]float64)
+		}
+		if _, exists := out[key][bucketKey]; exists {
+			return
+		}
+		if len(out[key]) >= modelforger.MaxBucketBaselinesPerKey {
+			return
+		}
+		out[key][bucketKey] = latencyUs
+	}
+
+	for _, pw := range payload.Workloads {
+		if pw.ObservedDurationUs <= 0 {
+			continue
+		}
+		wlKey := strings.TrimSpace(pw.LocalKernelKey)
+		if wlKey == "" {
+			wlKey = defNameToKey[strings.TrimSpace(pw.Definition)]
+		}
+		if wlKey == "" {
+			continue
+		}
+		perCall := pw.ObservedDurationUs
+		if pw.CallCount > 1 {
+			perCall = pw.ObservedDurationUs / float64(pw.CallCount)
+		}
+		record(wlKey, modelforger.CanonicalBucketKey(pw.Axes), perCall)
+	}
+	if payload.WindowMetrics != nil {
+		for _, row := range payload.WindowMetrics.StageBucketRows {
+			bkey := ""
+			if len(row.Axes) > 0 {
+				bkey = modelforger.CanonicalBucketKey(row.Axes)
+			} else {
+				bkey = strings.TrimSpace(row.BucketID)
+			}
+			if bkey == "" {
+				continue
+			}
+			record(row.LocalKernelKey, bkey, row.StockLatencyUs)
+		}
+	}
+	for key, buckets := range out {
+		if err := modelforger.ValidateBucketBaselineLatenciesUs(map[string]map[string]float64{
+			key: buckets,
+		}); err != nil {
+			ctrllog.FromContext(ctx).Info(
+				"dropping invalid probe bucket baselines for kernel key",
+				"kernelKey", key,
+				"error", err.Error(),
+			)
+			delete(out, key)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func buildSandboxCaptureUnits(
