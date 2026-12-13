@@ -50,16 +50,17 @@ pipelines, SLO canary gating, store-local CSI isolation, pin union, conditions, 
 |---|---|
 | Unconditional `OpFamily` | `rmsnorm`, `layernorm`, `rope_kv_append`, `activation_quant`, `moe_router_topk`, `moe_permute_unpermute`, `paged_attention`, `ragged_prefill_attention`, `mla_local`, `speculative_verify`, `sampling_logits`, `custom_elementwise_fusion`, `moe_grouped_gemm` |
 | Capture-unit `OpFamily` | `custom_op`, `fx_subgraph` (`2..5` nodes; admitted when `AllowCaptureUnits` is set and an active verified `ForgeEnginePlugin/v1` bundle is staged; fails closed otherwise) |
-| Capability-gated `OpFamily` | `fp8_block_scaled_gemm` (requires explicit `OpCapabilities` advertisement via `FP8BlockScaledGEMM: true` or `OpHooks["fp8_block_scaled_gemm"]` in `serving_hooked`/`true`/`enabled`, and hardware in `nvidia/sm_90a`, `nvidia/sm_100a`, `amd/gfx942`, `amd/gfx950`; fails closed otherwise) |
-| Excluded collectives | `nccl*`, `rccl*`, `hccl*`, `nvshmem*`, `rocshmem*`, `msccl*`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `fused_all_reduce*` |
-| Excluded block-scaled GEMM | `deep_gemm*`, `fp8_blockwise_gemm`, `mxfp8_gemm`, `nvfp4_gemm`, `fp4_gemm`, `cutlass_block_scaled_gemm`, `block_scaled_gemm` (plus ungated `fp8_block_scaled_gemm`) |
-| Excluded dense GEMM | `cublas*`, `hipblas*`, `rocblas*`, `aten::mm`, `aten::addmm`, `aten::bmm`, `aten::matmul`, `aten::linear`, `gemm`, `matmul`, `bmm`, `addmm`, standalone `mm`, standalone `linear` |
+| Capability-gated `OpFamily` | `fp8_block_scaled_gemm` (requires explicit `OpCapabilities` advertisement via `FP8BlockScaledGEMM: true`, `AllowCaptureUnits: true`, or `OpHooks["fp8_block_scaled_gemm"]` in `serving_hooked`/`true`/`enabled`, and valid manufacturer/arch coordinates; fails closed otherwise) |
+| Precision-agnostic grouped & block-scaled GEMM | Grouped/MoE targets (`grouped`, `moe`, `expert`, `experts`, such as `vllm::cutlass_fp4_moe_mm`, `sgl_kernel::fp8_blockwise_scaled_grouped_mm`, `mxfp4_grouped_gemm`) and plugin-mode block-scaled targets (`block_scaled`, `blockwise`, `subchannel`, `deep_gemm`, `mxfp8`, `mxfp4`, `nvfp4`, `fp4` when `AllowCaptureUnits` is set) admit under `moe_grouped_gemm` / `custom_op` / `fx_subgraph` with zero dtype-specific Go `OpFamily` enums |
+| Excluded collectives | `nccl*`, `rccl*`, `hccl*`, `nvshmem*`, `rocshmem*`, `msccl*`, `c10d::`, `dist::`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `fused_all_reduce*` |
+| Excluded block-scaled GEMM | `deep_gemm*`, `fp8_blockwise_gemm`, `mxfp8_gemm`, `nvfp4_gemm`, `fp4_gemm`, `cutlass_block_scaled_gemm`, `block_scaled_gemm` when `AllowCaptureUnits` is false (plus ungated `fp8_block_scaled_gemm`) |
+| Excluded dense GEMM | `cublas*`, `hipblas*`, `rocblas*`, `cutlass::gemm`, `cutlass_gemm`, `aten::mm`/`aten.mm`, `aten::addmm`/`aten.addmm`, `aten::bmm`/`aten.bmm`, `aten::matmul`/`aten.matmul`, `aten::linear`/`aten.linear`, `nn.linear`, bare `gemm`/`matmul`/`bmm`/`addmm`/`mm`/`linear`, and unqualified `mm`/`gemm` targets |
 | Excluded host-sync | `cudaStreamSynchronize`, `cudaDeviceSynchronize`, `hipStreamSynchronize`, `hipDeviceSynchronize`, `torch.cuda.synchronize`, `aten::item`, `aten::nonzero`, `aten::tolist`, `aten::numpy`, `aten::cpu`, `cudaMemcpy`, `hipMemcpy`, `d2h`/`h2d` transfers |
 
-Collectives run first in `ClassifyOpWithCapabilities` so hybrid symbols such as
-`fused_all_reduce_rmsnorm` or `alltoall_moe_grouped_gemm` never bypass exclusion. Derived
-`moe_grouped_gemm_*` identifiers classify as `unknown`; `fp8_block_scaled_gemm_*` classifies as
-`unknown` when the capability and hardware gate is open and `excluded_block_scaled_gemm` otherwise.
+Go (`ClassifyOpWithCapabilities`) and Python (`probe.py:is_excluded_operator`) share one 4-step
+precedence order: collectives → host-sync → vendor dense BLAS and standard unscaled dense ops →
+generic GEMM/MM tokens with structural grouped/MoE or plugin-mode block-scaled qualification.
+Hybrid symbols such as `alltoall_moe_grouped_gemm` or `cublas_moe_gemm` always fail closed.
 
 ## FlashInfer Trace and manifests
 
@@ -71,10 +72,11 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 
 | File | Schema | Contents |
 |---|---|---|
-| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `captureUnits`, `topology`, `slo`, `trafficSnapshot`, `engineImage`, `previousStateAttestation`, `cumulativeUsage` (copied from `status.usage` when non-nil). |
+| `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, optional `bucketBaselineLatenciesUs` (`key -> canonicalBucket -> us`), `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `modelProfile` (`<= 4 KiB`), `captureUnits`, `topology`, `slo`, `trafficSnapshot`, `engineImage`, `previousStateAttestation`, `cumulativeUsage`. |
 | `definitions/<op>.json` | `flashinfer-trace/v1` `Definition` | `name`, `op_type`, `local_kernel_key`, `axes` (`const`/`var`), `inputs`, `outputs`, `reference` PyTorch specification. |
 | `workloads/<op>.jsonl` | `flashinfer-trace/v1` `Workload` | `uuid`, `definition`, `local_kernel_key`, `axes` (concrete `var` values), `inputs` (synthetic descriptors; never raw prompt tokens), `observed_duration_us`, `call_count`. |
 | `capture-units/<id>.json` | `gpustack-forge-capture/v1` `CaptureUnit` | Optional live-captured `custom_op` (`targetOp`, `callSignature`) or `fx_subgraph` (`2..5` `nodes`, `eliminatedIntermediateBytes`, `irHash16`) descriptor projected within the `512 KiB` `ConfigMap` budget. |
+| `engine-baselines.json` | `gpustack-forge-baseline/v1` | Written by pre-runner `initContainer: forge-baseline` into `/var/run/gpustack/forge/baseline/` (`16 MiB` `emptyDir`, `RO` in `forge-runner`, unmounted in `forge-verifier`) with per-bucket `cold_l2_graph` latencies and `baselineSource`. |
 
 ### Runner budget
 
@@ -141,24 +143,32 @@ on `< 0.25 us` or a `"graph is empty"` warning.
 
 ### Sandbox container pipeline
 
-`ForgeSandbox` runs sequential init containers before `forge-hold` (five containers in `External`
+`ForgeSandbox` runs sequential init containers before `forge-hold` (six containers in `External`
 mode when `forger-enable-engine-plugin` is `true`, four when disabled, and three in `Mock` mode):
 
-1. **`initContainer: forge-runner`**: Reads `forge-request.json`, `definitions/*.json`,
-   `workloads/*.jsonl`, and optional `capture-units/*.json` from `/var/run/gpustack/forge/input/`
-   and writes outputs into `forge-output`.
-2. **`initContainer: forge-stage-sentinel`** (`External` mode only): Copies built-in
-   `gpustack-engine-sentinel` into a read-only `forge-sentinel` `emptyDir` for `forge-verifier`.
-3. **`initContainer: stage-engine-plugin`** (`External` mode when `forger-enable-engine-plugin` is
+1. **`initContainer: forge-stage-sentinel`** (`External` mode): Copies built-in
+   `gpustack-engine-sentinel` into a read-only `forge-sentinel` `emptyDir` for `forge-baseline` and
+   `forge-verifier`.
+2. **`initContainer: stage-engine-plugin`** (`External` mode when `forger-enable-engine-plugin` is
    `true`): Zero-GPU PSA-`baseline` container running `sandbox.runner.image` that copies
    `GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE` (default `/opt/gpustack/engine-plugin`) into a `32 MiB`
    `forge-engine-plugin` `emptyDir` when `forge-engine-plugin.yaml` exists, or exits `0` cleanly.
-4. **`initContainer: forge-verifier`**: Mounts `forge-output` and `forge-engine-plugin`
-   (`GPUSTACK_FORGE_ENGINE_PLUGIN_DIR=/var/run/gpustack/forge/plugin`) read-only, validates file
-   integrity and checksums, re-executes candidate kernels on the sandbox GPU against held-out
-   workloads (or plugin stock-op replay for `CaptureUnit` entries), enforces *`minSpeedupRatio`*
-   and numerical tolerances, and writes `verification-report.json`.
-5. **`forge-hold` main container**: Runs `gpustack-operator model-forger hold` so the `Pod` stays
+3. **`initContainer: forge-baseline`** (`External` mode when `forger-enable-engine-plugin` is
+   `true`): Runs `python3 -m gpustack_engine_sentinel.forge_baseline` inside `spec.EngineImage` on
+   the sandbox GPU, sharing `forge-verifier`'s `cold_l2_graph` timing driver to measure per-bucket
+   engine baselines into a `16 MiB` `forge-baseline` `emptyDir` (`engine-baselines.json`). Enforces
+   an internal wall-clock cap (`min(60, max(15, activeDeadlineSeconds/20))`), cleans
+   `/tmp/forge-baseline-*`, and exits `0` fail-open on partial or degraded calibration.
+4. **`initContainer: forge-runner`**: Reads `forge-request.json`, `definitions/*.json`,
+   `workloads/*.jsonl`, optional `capture-units/*.json`, and read-only
+   `GPUSTACK_FORGE_BASELINE_FILE=/var/run/gpustack/forge/baseline/engine-baselines.json`, writing
+   outputs into `forge-output`.
+5. **`initContainer: forge-verifier`**: Mounts `forge-output` and `forge-engine-plugin` read-only
+   (never mounts `forge-baseline`), sets `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1`,
+   audits integrity and checksums, independently measures stock baselines and candidate kernels on
+   the sandbox GPU, rejects `pytorch_fallback` baselines (`PYTORCH_FALLBACK_BASELINE_REJECTED`),
+   enforces *`minSpeedupRatio`* and numerical tolerances, and writes `verification-report.json`.
+6. **`forge-hold` main container**: Runs `gpustack-operator model-forger hold` so the `Pod` stays
    `Running` after all init containers exit `0` while the seed `Node`'s `model-manager` ingests
    `forge-output` from kubelet's `emptyDir`.
 
@@ -233,10 +243,14 @@ worker restarts without an extra CRD field. Unparseable messages release the hol
 - **`/dev/shm` budget**: Temporary traces stage under `/dev/shm/gpustack-probe/<probe_id>/` with a
   wall-clock cap of `15 s` and byte cap `min(64 MiB, 5% of shmSize)`. All ranks unlink raw traces
   in a `finally` block; only the API-server latch sweeps orphaned directories older than `60 s`.
-- **Engine dispatch**: vLLM dispatches step-counted `torch.profiler.profile` to the rank-0 GPU
-  worker via `collective_rpc(..., unique_reply_rank=0)` (returning `422 unsupported_engine_version`
-  when absent). SGLang calls `TokenizerManager.start_profile` in-process with `record_shapes=True`
-  and removes every TP rank's `*-TP-<rank>*.trace.json.gz`.
+- **Engine dispatch**: vLLM dispatches step-counted `torch.profiler.profile` to rank 0 via
+  `collective_rpc(..., unique_reply_rank=0)` (returning `422 unsupported_engine_version` if absent)
+  with enriched `raw_model_metadata` (`weight_dtypes`, `_buffers`, depth-2 `quantization_config`,
+  `model_class`, PP-scaled `num_hidden_layers`) and `fx_graphs`.
+- **SGLang snapshot and FX observer**: SGLang calls `TokenizerManager.start_profile` and fetches
+  rank-0 `live_modules` and `fx_graphs` via an on-demand `/dev/shm` probe sidecar (zero bloat on
+  `get_internal_state`). `fx_observer.py` captures deduplicated, privacy-stripped FX graphs
+  (`<= 16` graphs, `<= 128` nodes, `<= 128 KiB`) without mutating graphs or retaining tensors.
 - **Startup kernel loader**: When `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels` is set,
   sentinel lazily loads `dispatch-manifest.json` before CUDA/HIP Graph capture without mutating
   `VLLM_PLUGINS` or `argv`. Each rank reports `loaded_kernel_keys`, `dispatch_manifest_digest`,
@@ -257,13 +271,18 @@ synthetic input generators, and engine-specific layer hooks live inside the stag
   `install_dispatch`), verifies SHA-256 digests (`spec.checksums` / `checksums.sha256`) under
   `python/`, and rejects symlinks, traversal, ELF magic, forbidden extensions, and unlisted files.
 - **Probe delegation**: `probe.py` fails closed (`503 engine_plugin_required`) without a staged
-  plugin, invokes `discover_and_probe(engine_ctx, budget)`, filters `CaptureUnit` records
-  (`custom_op` and `fx_subgraph`) against hard security exclusions and `2..5` node bounds, and
+  plugin, invokes `discover_and_probe(engine_ctx, budget)` with `raw_model_metadata` and in-process
+  `fx_graphs`, filters `CaptureUnit` records (`custom_op` and `fx_subgraph`) against 4-step
+  security exclusions and `2..5` node bounds, sanitizes optional `model_profile` (`<= 4 KiB`), and
   sets `diagnostics.engine_plugin_active: true`.
 - **Verifier delegation**: `forge_verifier.py` requires a plugin and `CaptureUnit`
-  (`ENGINE_PLUGIN_REQUIRED` / `CAPTURE_UNIT_MISSING`), delegates replay/inputs via ~2 KB seeded
-  GPU recipe IPC (`>= 16 MiB`), checks outputs with op-agnostic `tensor_compare.py`, and keeps
-  sole `verification-report.json` authority.
+  (`ENGINE_PLUGIN_REQUIRED` / `CAPTURE_UNIT_MISSING`), uses ~2 KB seeded GPU recipe IPC
+  (`>= 16 MiB`), compares outputs via `tensor_compare.py`, and keeps `verification-report.json`
+  authority.
+- **Baseline honesty gate**: `forge_verifier.py` and `model-manager` ingest reject
+  `pytorch_fallback` baselines (`PYTORCH_FALLBACK_BASELINE_REJECTED`). Production External
+  sandboxes set `GPUSTACK_FORGE_REQUIRE_ENGINE_NATIVE_BASELINE=1`, requiring explicit
+  `__gpustack_baseline_source__ == "engine_native"`.
 - **Serving-Pod dispatch**: `kernel_loader.py` (installed lazily via `__init__.py` bootstrap)
   wraps worker `load_model` to call `install_plugin_dispatch` with a verified
   `PluginDeviceLauncherAdapter` (`.cubin`/`.hsaco` only) and merges `DispatchStatsHandle` counters

@@ -1372,6 +1372,12 @@ slot harness. With <code>forger-enable-engine-plugin: true</code> (default), <co
 the runner&rsquo;s SHA-256-verified plugin from <code>/opt/gpustack/engine-plugin</code> to
 <code>/var/run/gpustack/forge/plugin</code>. Without a staged plugin, probing and verification fail closed
 (<code>ENGINE_PLUGIN_REQUIRED</code>), and serving dispatch skips forged kernels (using stock kernels).</li>
+<li><strong>True engine baselines and baseline honesty</strong>: In <code>External</code> mode with plugins enabled, a
+fail-open <code>forge-baseline</code> init container measures clean-engine per-bucket latencies into a
+read-only <code>GPUSTACK_FORGE_BASELINE_FILE</code> (<code>engine-baselines.json</code>) before <code>forge-runner</code> runs,
+complementing live Kineto <code>bucketBaselineLatenciesUs</code> and <code>modelProfile</code> in <code>forge-request.json</code>.
+<code>forge-verifier</code> never mounts <code>forge-baseline</code> and rejects any <code>pytorch_fallback</code> verification
+baseline (<code>PYTORCH_FALLBACK_BASELINE_REJECTED</code>).</li>
 <li><strong>Mock testing (test-only)</strong>: <code>External</code> is the default and production runner mode. Set
 <em><code>sandbox.runnerMode</code></em> to <code>Mock</code> and omit <em><code>sandbox.runner</code></em> strictly for Go/controller tests
 without an external runner image; <code>Mock</code> exercises Go <code>model-forger mock</code> / <code>model-forger verify</code>
