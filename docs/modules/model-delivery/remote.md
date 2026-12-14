@@ -166,8 +166,12 @@ replicas untouched when a source drains.
 ### Ascend
 
 Ascend (`hixl`) supports `vLLM` and `SGLang` on CANN `9.2+` images (remove stale preinstalled
-`gpustack_model_transfer` wheels so the host-staged wheel loads). On Ascend A5
-(*`status.detail.family`* `"950"`):
+`gpustack_model_transfer` wheels so the host-staged wheel loads). The CANN `9.3` `model-transfer`
+recipe requires `hixl.MemDesc.local_only` (failing closed with `VersionMismatchError` or
+`SourceLocalOnlyRefusedError` on pre-`9.3` bindings) and treats HIXL `9.3` `RESOURCE_EXHAUSTED`
+as a clean pre-post error without quarantining the source.
+
+On Ascend A5 (*`status.detail.family`* `"950"`):
 
 - **UB / UB H2H / UBG / UBoE**: Keep `modelTransfer.ascend.hostRoCE.enabled: false` and target
   `interface: 0`. Set `ASCEND_GLOBAL_RESOURCE_CONFIG` (`"comm_resource_config.protocol_desc"`:
@@ -177,15 +181,25 @@ Ascend (`hixl`) supports `vLLM` and `SGLang` on CANN `9.2+` images (remove stale
   [Ascend host prerequisites](../../getting-started/vendor-prerequisites.md#ascend), enable
   `modelTransfer.ascend.hostRoCE.enabled: true` on the source `DaemonSet`, and set
   `resources.interface >= 1` on `Server` or symmetric *prefill/decode (PD)* roles (`Encode` and
-  asymmetric *PD* are refused):
+  asymmetric *PD* are refused).
+- **Source `/host` inspection**: With `modelTransfer.hostRootMount.enabled: true` (default) and
+  `hostRoCE.enabled: true`, the Ascend `worker` container (never `broker`, `stage-libs`, `nvidia`,
+  or `amd`) mounts `/` read-only at `/host` and defaults `ASCEND_GLOBAL_RESOURCE_CONFIG` to
+  `roce:host`. Set `hostRootMount.enabled: false` when cluster policy forbids `hostPath: /`.
+- **Target endpoint probe**: Target engine `Pod`s never mount `/host`. `device-manager` mounts
+  `/etc/hixlep` read-only when present on the host, and `gpustack_model_transfer` probes
+  `/host/etc/hixlep` then `/etc/hixlep` (rejecting symlinks and failing closed on missing endpoint
+  files), falling back to CANN 9.3 `roce:host` auto-generation when absent.
 
 ```yaml
 modelTransfer:
   nodeSelector:
     ascend.gpustack.ai/generation: a5  # drain non-matching nodes before narrowing; applies to all vendors
+  hostRootMount:
+    enabled: true  # default: true; mounts / RO at /host on Ascend worker only when hostRoCE is true
   ascend:
     hostRoCE:
-      enabled: true  # mounts RO /etc/hixlep, enables hostNetwork, and defaults roce:host
+      enabled: true  # enables hostNetwork, defaults roce:host, and inspects /host/etc/hixlep
 ```
 
 ```yaml
@@ -208,7 +222,7 @@ spec:
       acceleratorType: atlas-950  # status.detail.family: "950"
       resources:
         accelerator: 1
-        interface: 1  # grants RDMA, RO /etc/hixlep, and roce:host default
+        interface: 1  # grants RDMA, defaults roce:host, and uses conditional /etc/hixlep or auto-gen
 ```
 
 ### NVIDIA

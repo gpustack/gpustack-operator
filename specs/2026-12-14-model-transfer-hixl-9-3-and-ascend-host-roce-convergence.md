@@ -1,7 +1,6 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
-Status: Building
-Blocked on: Remaining tasks (T8).
+Status: Shipped
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -354,7 +353,7 @@ Key conventions:
       Acceptance: Replaces mandatory `hostPath: /etc/hixlep (type: Directory)` in `member_workload.go` with read-only host `/` mounted at `/host` on CANN Host RoCE members (yielding if user `hostPaths` or `localDisks` overlaps `/host` or `/etc/hixlep`; retains exported `PathsOverlap` and `AscendHIXLEPPath`). Updates `kv_cache_backend.go` webhook to guard `localDisks[].path` against overlapping `/host` when mounted, and updates `api/worker/v1alpha1/kv_cache_backend.go` `FabricInterfaceCount` doc comment with `make generate`. Keeps defaulting `ASCEND_LOCAL_COMM_RES=""` in `renderMemberEnv` when absent from `extraEnv`. When `extraEnv` omits `ASCEND_GLOBAL_RESOURCE_CONFIG`, sets `Command` to `["sh", "-c", script, "sh"]` (preserving `Args` like `--port` / `-D` past `$0`): if `${ASCEND_LOCAL_COMM_RES:-}` is non-empty, skips probing and exports `{"comm_resource_config.protocol_desc":["roce:host"]}` without clobbering `ASCEND_LOCAL_COMM_RES`; otherwise probes `/etc/hixlep` then `/host/etc/hixlep` (rejecting symlinks on dir and `ub_endpoint_npu_0.json`, failing closed if dir exists without valid regular file, and exporting CANN 9.3 auto-gen config when absent) before `exec mc_store_rest_server "$@"`. Unit and shell-execution tests cover every branch.
       Verify: `go test -race -cover ./pkg/worker/kvcache/mooncake/... ./pkg/worker/webhooks/worker/...` exits 0.
 
-- [ ] **T8 · Documentation updates and full verification checkpoint**
+- [x] **T8 · Documentation updates and full verification checkpoint**
       Blocked by: T1, T2, T3, T4, T5, T6, T7
       Owns: `docs/reference/ascend-a5-matrix.md`, `docs/reference/model-deployment-parameters.md`, `docs/getting-started/vendor-prerequisites.md`, `docs/modules/kv-cache/local-disk-tier.md`, `docs/modules/kv-cache/backend.md`, `docs/modules/model-delivery/remote.md`, `docs/modules/model-deployment/prefill-decode.md`, `docs/assets/diagrams/model-deployment-transfer-decision.svg`
       Acceptance: Updates all listed docs and diagrams to reflect CANN 9.3 HIXL, unified `/host` Host RoCE detection across `ModelTransfer`, `ModelDeployment`, and `KVCacheBackend`, `/host` `localDisks` overlap guard, and `modelTransfer.hostRootMount.enabled`. Re-verifies combined `pack/model-transfer` CANN build (with `T3` wheel) and all lint, codegen, and unit test gates.
@@ -397,4 +396,4 @@ Baseline statement coverage measured on 2026-12-14 before implementation (target
 
 ## Open Questions
 
-1. **Exact `9.3.0-beta.2` symbol pairing with `cf861718`**: Does `quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12` (published 2026-12-09) ship a `libllm_datadist.so` compiled before or after `cann/hixl` commit `241737fe` (`TlsCertWatcher` removal / `WipeTlsKey` addition)? `T0` answers this deterministically before `T1` edits `pack/model-transfer/Dockerfile`.
+1. **Exact `9.3.0-beta.2` symbol pairing with `cf861718` (resolved by `T0`)**: Measured on `quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12` (`linux/arm64`) with `github.com/hicann/hixl` `cf8617188bbcc48e5eeca27572ea27bb80622da4` + `001_channel_generation.patch` (`--fuzz=0`): `HIXL_DATADIST_MISMATCH=0` (`5/5` symbols matched), `HIXL_PYTHON_MISMATCH=0` (`19/19` symbols matched), and `hixl.MemDesc(0, 0).local_only` is a readable/writable `bool` (`RESOURCE_EXHAUSTED == 203900`).

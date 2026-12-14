@@ -49,29 +49,47 @@ and name their target so the container never resolves an absolute host symlink i
 
 ### Host RoCE endpoints
 
-For Ascend A5 *Host RoCE* (`roce:host`) workloads, provision per-NPU endpoint JSON files at
-`/etc/hixlep/ub_endpoint_npu_<physical_id>.json` on each Host RoCE node. Operator-managed Host RoCE
-`Pod`s mount `/etc/hixlep` read-only (`HostPathDirectory`). A missing directory fails kubelet volume
-setup, and a missing endpoint file fails engine or SDK startup closed (`FileNotFoundError` or
-`SourceUnavailableError`).
+Ascend A5 *Host RoCE* (`roce:host`) supports two communication resource modes:
+
+- **CANN 9.3 auto-generation**: On A5 Server/PoD nodes with Huawei 1825 NICs (firmware
+  `>= SP560 1.0.1.1.B031`) and HDK `>= 26.2.RC1.B082`, HIXL auto-generates `roce:host`
+  `LocalCommRes` in memory via DCMI using
+  `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'` with no
+  `/etc/hixlep` directory required.
+- **Static endpoint files or `nic_topo_path`**: On third-party NICs (such as CX7), older HDKs, or
+  650/standard cards, provision per-NPU endpoint JSON files at
+  `/etc/hixlep/ub_endpoint_npu_<physical_id>.json` on the host, or pass
+  `comm_resource_config.nic_topo_path` (flat or nested) in `ASCEND_GLOBAL_RESOURCE_CONFIG`.
+
+No operator-managed workload declares a mandatory `hostPath: /etc/hixlep` (`Directory`) mount.
+Components inspect `/etc/hixlep` through read-only `/host` (or via `device-manager` on tenant
+`ModelDeployment` `Pod`s) and fall back to CANN 9.3 auto-generation when absent. When `/etc/hixlep`
+exists as a real non-symlink directory without the expected regular non-symlink endpoint file,
+startup fails closed (`SourceUnavailableError` or wrapper exit `1`).
 
 ## Conditional host mounts
 
 On Ascend A5 (`status.detail.family` equal to `"950"`), `device-manager` inspects host files through
-`/host` at `Allocate` time and conditionally mounts them read-only for `SGLang` MemFabric
-(`device_urma`) and legacy multi-node UB HCCL across `ascend-docker-runtime` releases:
+`/host` (`ReadOnlyHostFS`) at `Allocate` time and conditionally mounts valid entries read-only across
+`ascend-docker-runtime` releases:
 
-| Host file | Mount condition | Skip behavior |
+| Host path | Mount condition | Skip behavior |
 |---|---|---|
 | `/etc/hccl_rootinfo.json` | Regular non-symlink file (`<= 1 MiB`) containing JSON `"version": "2.0"` | Absent, symlinked, oversized, or non-`2.0` files are skipped with a diagnostic log; allocation succeeds |
 | `/lib/route.conf` | Regular non-symlink file; resolves merged-usr `/lib` → `/usr/lib` inside `/host` | Absent, symlinked, or non-regular files are skipped with a diagnostic log; allocation succeeds |
+| `/etc/hixlep` | Real non-symlink directory (read-only) | Absent, symlinked, non-directory, or overlapping paths are skipped with a diagnostic log; allocation succeeds |
 
-- **Non-A5 exclusion**: Ascend `910`, `910B`, `910C`, `310P` and `310B` never receive either mount.
-- **Collision handling**: Containers already declaring a mount at the same path receive no duplicate.
+- **Non-A5 exclusion**: Ascend `910`, `910B`, `910C`, `310P` and `310B` never receive any of the
+  three mounts.
+- **Overlap detection**: Path-component overlap checks (equal, ancestor, or descendant) run across
+  both container `volumeMounts` and earlier response mounts so `/etc` or
+  `/etc/hixlep/ub_endpoint_npu_0.json` mounts yield cleanly while non-colliding sibling paths (such
+  as `/etc/hixlep2`) still mount.
 - **Host-root confinement**: `deviceManager.hostRootMount.enabled` (default `true`) mounts `/`
   read-only at `/host` on the `main` container only (never `stage-libs`). `os.OpenRoot` confines
-  `etc`, `proc` and `usr` reads to `O_RDONLY` with `os.SameFile` checks and rejects leaf symlinks.
-  Setting `deviceManager.hostRootMount.enabled=false` skips both mounts without failing allocations.
+  `etc`, `proc` and `usr` reads to `O_RDONLY` with `os.SameFile` checks and rejects symlinks.
+  Setting `deviceManager.hostRootMount.enabled=false` skips all three mounts without failing
+  allocations.
 
 ## ModelDeployment matrix
 
@@ -85,22 +103,34 @@ versus Linux Host RDMA from the engine and *`roles[].resources.interface`*. Node
 | **UB (`ub_ctp`)**, intra-SuperPod | `0` (omitted) | Selects on-die UB/URMA defaults (`vLLM` `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`, `SGLang` `ASCEND_MF_TRANSFER_PROTOCOL=device_urma`) with no `/etc/hixlep` mount | Managed role; omit *`resources.interface`* |
 | **UBG (`ub_rtp:device`)**, cross-SuperPod | `0` (omitted) | Same on-die UB path with no `/etc/hixlep` mount | Pass `ASCEND_GLOBAL_RESOURCE_CONFIG` in *`roles[].env`* |
 | **UBoE (`uboe:device`)** | `0` (omitted) | Same on-die UB path with no `/etc/hixlep` mount | Pass `ASCEND_GLOBAL_RESOURCE_CONFIG` in *`roles[].env`* |
-| **Host RoCE (`roce:host`)** | `> 0` on both `Prefill` and `Decode`, or `KVCache` `Server` | Grants `device.gpustack.ai/rdma*`, sets outer `kv_connector_extra_config.ascend_local_comm_res_path: "/etc/hixlep"`, and mounts `/etc/hixlep` read-only (`gpustack-ascend-hixlep`) | `vLLM` only with converged `"950"`; provision `/etc/hixlep` endpoint files |
+| **Host RoCE (`roce:host`)** | `> 0` on both `Prefill` and `Decode`, or `KVCache` `Server` | Grants `device.gpustack.ai/rdma*`, defaults `ASCEND_GLOBAL_RESOURCE_CONFIG` to `roce:host`, and wraps `vLLM` startup to inject outer `ascend_local_comm_res_path: "/etc/hixlep"` only when `/etc/hixlep` is mounted | `vLLM` only with converged `"950"`; optional `/etc/hixlep` on CX7 or older HDKs |
 | **Aggregated `Server`** (no KV connector) | `0`, or `> 0` on multi-`Pod`/Elastic EP `vLLM` | Renders no KV connector or A5 transfer resources | Set `interface > 0` only on multi-`Pod` or Elastic EP `vLLM` `Server` roles |
 | **Constrained static-UB fallback** | `0` (omitted) | Skips operator CLI and KV/transfer env synthesis; sets `status.roles[].unmanaged: true` | Use *`roles[].command`* take-over and *`additionalVolumes`* with `instance-host-path-volume-allowed: "true"` |
 
 - **Symmetric pair interfaces**: Set *`resources.interface > 0`* on both `Prefill` and `Decode`;
   asymmetric requests fail admission.
-- **Outer connector path**: `ascend_local_comm_res_path` is set only on outer
-  `kv_connector_extra_config` (including `MultiConnector`), never on inner child connectors.
-- **Mount yielding**: User *`additionalVolumes`* at `/etc/hixlep` replaces `gpustack-ascend-hixlep`
-  while keeping `ascend_local_comm_res_path`.
+- **Tenant `/host` exclusion**: `ModelDeployment` tenant engine `Pod`s never mount `/host`. They
+  receive `/etc/hixlep` read-only from `device-manager` when present on the host, or from user
+  *`additionalVolumes`*.
+- **Startup wrapper**: For `vLLM` A5 Host RoCE KV connectors, the operator wraps `Command`
+  (`sh -c ... sh <origCmd...>`) and defaults
+  `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'`.
+- **Outer connector path**: At startup, the wrapper injects outer
+  `kv_connector_extra_config.ascend_local_comm_res_path: "/etc/hixlep"` (via
+  `GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S`, never touching inner `MultiConnector` children)
+  only when `/etc/hixlep` is a real non-symlink directory with no explicit override
+  (`ASCEND_LOCAL_COMM_RES`, `local_comm_res_path`, or flat/nested `nic_topo_path`). Otherwise it
+  runs `exec "$@"` directly in POSIX `sh`.
+- **Mount yielding**: `device-manager` skips `/etc/hixlep` when user *`additionalVolumes`* already
+  covers or overlaps `/etc/hixlep`, while the startup wrapper still applies unless suppressed by
+  explicit env overrides.
 - **Role and engine exclusions**: `RoleEncode` (`kind: Encode`) and `SGLang` never receive
   `/etc/hixlep` or `ASCEND_LOCAL_COMM_RES` on KV legs. `SGLang` A5 *PD* rejects
   *`resources.interface > 0`* unless a bound `KVCache` pool uses `RDMA` (or remote Host RoCE weight
   delivery applies).
-- **Host-path gate**: Operator-managed `/etc/hixlep` works with `instance-host-path-volume-allowed`
-  set to `false`; static-UB *`command`* take-over requires `true`.
+- **Host-path gate**: Conditional `device-manager` `/etc/hixlep` mounting works with
+  `instance-host-path-volume-allowed` set to `false`; static-UB *`command`* take-over requires
+  `true`.
 
 ## KVCacheBackend matrix
 
@@ -110,19 +140,25 @@ On `KVCacheBackend` member groups using `protocol: CANN` and `medium: DRAM`, omi
 
 | Scenario | Configuration | Resulting behavior |
 |---|---|---|
-| **A5 UB (`ub_ctp`)** | `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | On-die UB path; no Host RDMA grant, no `/etc/hixlep` mount, Mooncake defaults `ASCEND_LOCAL_COMM_RES` |
+| **A5 UB (`ub_ctp`)** | `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | On-die UB path; no Host RDMA grant, no `/host` mount, Mooncake defaults `ASCEND_LOCAL_COMM_RES` |
 | **A5 UBG (`ub_rtp:device`)** | `protocol: CANN`, omit *`fabricInterfaceCount`*, set *`extraEnv`* `ASCEND_GLOBAL_RESOURCE_CONFIG` | Same non-RDMA `Pod` template with `'{"comm_resource_config.protocol_desc":["ub_rtp:device"]}'` |
 | **A5 UBoE (`uboe:device`)** | `protocol: CANN`, omit *`fabricInterfaceCount`*, set *`extraEnv`* `ASCEND_GLOBAL_RESOURCE_CONFIG` | Same non-RDMA `Pod` template with `'{"comm_resource_config.protocol_desc":["uboe:device"]}'` |
-| **A5 Host RoCE (`roce:host`)** | `protocol: CANN`, `medium: DRAM`, *`fabricInterfaceCount: 1`* | Grants `hostNetwork`, `dnsPolicy: ClusterFirstWithHostNet`, `IPC_LOCK` + `SYS_RESOURCE`, `rdma.shared`/`rdma`, `/etc/hixlep` RO mount (`ascend-hixlep`), and defaulted `ASCEND_LOCAL_COMM_RES=""` + `ASCEND_GLOBAL_RESOURCE_CONFIG` |
-| **A5 Host RoCE override** | `protocol: CANN`, *`fabricInterfaceCount >= 1`*, user *`extraEnv`* or *`hostPaths`* at `/etc/hixlep` | Keeps Host RDMA grant; yields `/etc/hixlep` mount on path overlap and yields `ASCEND_*` defaults when declared |
-| **Non-A5 Ascend A2/A3** | `910B`/`910C`, `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | Legacy `ascend` rendering (`aclrtMallocHost`); no Host RDMA grant or `/etc/hixlep` mount |
+| **A5 Host RoCE (`roce:host`)** | `protocol: CANN`, `medium: DRAM`, *`fabricInterfaceCount: 1`* | Grants `hostNetwork`, `dnsPolicy: ClusterFirstWithHostNet`, `IPC_LOCK` + `SYS_RESOURCE`, `rdma.shared`/`rdma`, read-only `/` at `/host` (`ascend-host-root`), defaulted `ASCEND_LOCAL_COMM_RES=""`, and startup probe wrapper |
+| **A5 Host RoCE override** | `protocol: CANN`, *`fabricInterfaceCount >= 1`*, user *`extraEnv`* or overlapping *`hostPaths`*/*`localDisks`* | Keeps Host RDMA grant; yields `/host` mount on path overlap and yields `ASCEND_*` defaults and wrapper when declared |
+| **Non-A5 Ascend A2/A3** | `910B`/`910C`, `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | Legacy `ascend` rendering (`aclrtMallocHost`); no Host RDMA grant or `/host` mount |
 
-Defaulted Host RoCE environment on `CANN` members (`fabricInterfaceCount >= 1`):
+Defaulted Host RoCE behavior on `CANN` members (`fabricInterfaceCount >= 1`):
 
-- `ASCEND_LOCAL_COMM_RES=""`
-- `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep/ub_endpoint_npu_0.json"}'`
+- `ASCEND_LOCAL_COMM_RES=""` is defaulted when absent from *`extraEnv`*.
+- When `ASCEND_GLOBAL_RESOURCE_CONFIG` is omitted from *`extraEnv`*, the container runs
+  `["sh", "-c", <script>, "sh"]` (preserving `Args` past `$0` into `exec mc_store_rest_server "$@"`).
+  Non-empty `ASCEND_LOCAL_COMM_RES` skips probing and exports `roce:host`.
+- Otherwise the wrapper probes `/etc/hixlep` then `/host/etc/hixlep` (non-symlink directories,
+  including `/host/etc`). A present directory requires regular non-symlink `ub_endpoint_npu_0.json`
+  (failing closed otherwise) and exports `local_comm_res_path`; an absent directory exports
+  `'{"comm_resource_config.protocol_desc":["roce:host"]}'` for CANN 9.3 auto-generation.
 - Admission suppresses the idle *`fabricInterfaceCount`* warning on `CANN` and rejects
-  *`localDisks[].path`* overlapping `/etc/hixlep`.
+  *`localDisks[].path`* overlapping `/host` when the read-only host root is mounted.
 
 Illustrative Ascend A5 UBG `KVCacheBackend` manifest (use `uboe:device` for UBoE, or set
 `fabricInterfaceCount: 1` for Host RoCE):
@@ -164,10 +200,11 @@ spec:
 
 ## Remote delivery matrix
 
-On Ascend A5 remote weight delivery (`hixl`, CANN 9.2+ on `vLLM` and `SGLang`), source Helm value
-`modelTransfer.ascend.hostRoCE.enabled` (default `false`) opts `gpustack-operator-model-transfer-ascend`
-into Host RoCE, while `roles[].resources.interface > 0` enables Host RoCE on eligible target roles
-(`Server` and symmetric *PD* pairs; `Encode` and asymmetric *PD* pairs are rejected).
+On Ascend A5 remote weight delivery (`hixl`, CANN 9.2+ on `vLLM` and `SGLang`, with CANN 9.3
+`model-transfer` recipe support), source Helm value `modelTransfer.ascend.hostRoCE.enabled` (default
+`false`) opts `gpustack-operator-model-transfer-ascend` into Host RoCE, while
+`roles[].resources.interface > 0` enables Host RoCE on eligible target roles (`Server` and symmetric
+*PD* pairs; `Encode` and asymmetric *PD* pairs are rejected).
 
 | Scenario | Configuration | Resulting behavior |
 |---|---|---|
@@ -175,34 +212,47 @@ into Host RoCE, while `roles[].resources.interface > 0` enables Host RoCE on eli
 | **A5 UB H2H** | Set `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:host"]}'` on source and target | Pure Host-to-Host UB over `ub_ctp:host` using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
 | **A5 UBG** | Set `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_rtp:device"]}'` on source and target | Cross-SuperPod UBG over `ub_rtp:device` using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
 | **A5 UBoE** | Set `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'` on source and target | UBoE over `uboe:device` using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
-| **A5 Host RoCE** | Source `hostRoCE.enabled: true` + target `interface > 0` | Grants target `device.gpustack.ai/rdma*`, mounts `/etc/hixlep` RO, fails closed on physical NPU resolution, and uses `2 MiB`-aligned `mmap` |
-| **Non-A5 A2/A3** | `910B`/`910C`, `hostRoCE.enabled: false`, `interface: 0` | Legacy `hixl` path using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
+| **A5 Host RoCE** | Source `hostRoCE.enabled: true` + target `interface > 0` | Grants target `device.gpustack.ai/rdma*`, defaults `roce:host`, mounts `/host` RO on source `worker` (`hostRootMount.enabled: true`), conditionally mounts `/etc/hixlep` on target via `device-manager`, probes `/etc/hixlep` with CANN 9.3 auto-gen fallback, and uses `2 MiB`-aligned `mmap` |
+| **Non-A5 A2/A3** | `910B`/`910C`, `hostRoCE.enabled: false`, `interface: 0` | Legacy `hixl` path using `aclrtMallocHost`; no `/etc/hixlep`, `/host`, or `hostNetwork` |
 
 ### Source and SDK rules
 
 - **Host RoCE source `DaemonSet`**: `modelTransfer.ascend.hostRoCE.enabled: true` applies
-  `hostNetwork: true`, `ClusterFirstWithHostNet`, read-only `/etc/hixlep` (`HostPathDirectory`),
-  and default `ASCEND_GLOBAL_RESOURCE_CONFIG` (`roce:host` + `/etc/hixlep`) on
-  `gpustack-operator-model-transfer-ascend` only.
+  `hostNetwork: true`, `ClusterFirstWithHostNet`, default `ASCEND_GLOBAL_RESOURCE_CONFIG`
+  (`'{"comm_resource_config.protocol_desc":["roce:host"]}'`) on `worker`, and (when
+  `modelTransfer.hostRootMount.enabled` is `true`, the default) mounts host `/` read-only at
+  `/host` on `worker` only—never on `broker`, `stage-libs`, `nvidia`, or `amd`.
 - **Ports and UDS control**: Under `hostNetwork: true`, the broker exposes only `:9251` on the host
   namespace (CSI clients dial `<sourcePodIP>:9251` with TLS SNI `<daemonSetName>.<namespace>.svc`);
   broker-worker private HTTP control uses `/run/model-transfer-sockets/{control,worker}.sock` UDS
   (keeping `/run/model-transfer/bootstrap` read-only on `worker`) instead of loopback `9250`/`9252`,
   while HIXL rendezvous binds an ephemeral port on `status.podIP`.
 - **Same-image drained rollout**: Source `Pod` templates stamp `model-transfer.gpustack.ai/config-hash`
-  covering image, `hostNetwork`, `dnsPolicy`, `env` and `/etc/hixlep` so `ModelTransferImageReconciler`
-  drains and replaces `Pod`s when toggling `hostRoCE.enabled` at the same image tag.
+  covering image, `hostNetwork`, `dnsPolicy`, `env`, and `hostRootMount` (`host-root-dir`) so
+  `ModelTransferImageReconciler` drains and replaces `Pod`s when toggling `hostRoCE.enabled` or
+  `hostRootMount.enabled` at the same image tag.
 - **Mixed-fleet `nodeSelector`**: `modelTransfer.nodeSelector` applies to all vendor source
   `DaemonSet`s (`nvidia`, `amd`, `ascend`). Narrowing it on a running cluster deletes `Pod`s on
   excluded nodes immediately, bypassing `OnDelete` drain.
-- **Python SDK `Hixl.initialize()`**: Forwards `ASCEND_LOCAL_COMM_RES` (`LocalCommRes`) and
-  `ASCEND_GLOBAL_RESOURCE_CONFIG` (`GlobalResourceConfig`), preserves `"BufferPool": "0:0"`, and
-  normalizes nested `comm_resource_config.protocol_desc` to HIXL's flat dotted key
-  `"comm_resource_config.protocol_desc"`.
-- **Physical NPU lookup**: When `ASCEND_LOCAL_COMM_RES` is empty and `local_comm_res_path` is a
-  directory, the SDK resolves `aclrtGetDevice` and `aclrtGetPhyDevIdByUserDevId` to
-  `<dir>/ub_endpoint_npu_<phy_id>.json` and fails closed with `SourceUnavailableError` on missing
-  symbols, lookup errors, or absent files (never defaulting to NPU `0`).
+- **CANN 9.3 packaging and Stage A/B tags**: `pack/model-transfer/Dockerfile` and `hack/package.sh`
+  build the CANN `9.3` recipe (`CANN_VERSION=9.3`, `HIXL_COMMIT` `cf861718...` with
+  `001_channel_generation.patch`, producing `-cann9.3-a5` tags), enforcing build-time `nm -D`
+  symbol-pairing gates (`HIXL_DATADIST_MISMATCH` on `libllm_datadist.so`, `HIXL_PYTHON_MISMATCH` on
+  Python `hixl*.so`) and a `MemDesc(0, 0).local_only` check. Chart `modelTransfer.images.ascend`
+  remains on the published `v0.1.1-cann9.2-a5` default until multi-arch `cann9.3-a5` images ship.
+- **Python SDK HIXL 9.3 alignment**: `RealHixlAPI` checks writable boolean `MemDesc(0, 0).local_only`
+  (raising `VersionMismatchError` when absent). `HixlSourceBackend` treats HIXL 9.3
+  `RESOURCE_EXHAUSTED` (`203900`) on `transfer_async` as a clean pre-post `SourcePrePostError`
+  (`stage: "submit"`) without quarantining the generation.
+- **Python SDK `Hixl.initialize()`**: `build_hixl_init_options()` preserves `"BufferPool": "0:0"`,
+  normalizes nested `comm_resource_config.protocol_desc`, and honors explicit `ASCEND_LOCAL_COMM_RES`,
+  explicit file `local_comm_res_path`, and explicit `comm_resource_config.nic_topo_path` (flat or
+  nested).
+- **Host endpoint probe**: When none of those overrides is set under `roce:host`, the SDK probes
+  `/host/etc/hixlep` then `/etc/hixlep` (rejecting symlinks on directory and leaf file). If a
+  directory exists, it resolves `aclrtGetDevice` and `aclrtGetPhyDevIdByUserDevId` to
+  `<dir>/ub_endpoint_npu_<phy_id>.json` (failing closed with `SourceUnavailableError`, never
+  defaulting to NPU `0`); if absent, it omits `local_comm_res_path` for CANN 9.3 auto-generation.
 - **Host buffer allocation**: When `protocol_desc` selects `"roce:host"`, both source (`AclHostOwner`)
   and target (`BorrowedAclOwner`) allocate `2 MiB`-aligned private anonymous `mmap` buffers
   registered as `MEM_HOST`, release idempotently by allocator kind, and quarantine mappings if
@@ -220,7 +270,7 @@ modelTransfer:
     ascend.gpustack.ai/generation: a5  # admin-supplied node label
   ascend:
     hostRoCE:
-      enabled: false  # keeps hostNetwork and /etc/hixlep off for UB-family paths
+      enabled: false  # keeps hostNetwork and /host off for UB-family paths
   env:
     # ["ub_ctp:host"] for UB H2H, ["ub_rtp:device"] for UBG, ["uboe:device"] for UBoE
     ASCEND_GLOBAL_RESOURCE_CONFIG: '{"comm_resource_config.protocol_desc":["ub_ctp:host"]}'

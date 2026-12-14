@@ -163,14 +163,13 @@ test -e /etc/hccl_rootinfo.json && grep -o '"version"[^,]*' /etc/hccl_rootinfo.j
 
 Preflight reports this state as [`hccl-ranktable`](../modules/devices/preflight.md#ascend-a5-host-checks).
 
-**A5 conditional host mounts** — on Ascend A5 (`status.detail.family` `"950"`), `device-manager` inspects `/etc/hccl_rootinfo.json` (regular non-symlink file `<= 1 MiB` at version `"2.0"`) and `/lib/route.conf` (regular non-symlink file) through `/host` during `Allocate` and mounts valid files read-only.
-Absent, symlinked, invalid, or colliding paths are skipped cleanly, non-A5 hosts never receive either mount, and [`deviceManager.hostRootMount.enabled=false`](#device-manager-host-mount) disables both.
+**A5 conditional host mounts** — on Ascend A5 (`status.detail.family` `"950"`), `device-manager` inspects `/etc/hccl_rootinfo.json` (`<= 1 MiB`, JSON `"version": "2.0"`), `/lib/route.conf` (regular file), and `/etc/hixlep` (non-symlink directory) through `/host` during `Allocate`.
 
-**A5 Host RoCE endpoints** — for Ascend A5 *Host RoCE* (`roce:host`) `vLLM` workloads, create per-NPU
-endpoint files at `/etc/hixlep/ub_endpoint_npu_<physical_id>.json` on every Host RoCE node. Managed
-Host RoCE `Pod`s mount `/etc/hixlep` read-only (`HostPathDirectory`); a missing directory blocks
-kubelet volume setup, and a missing file fails `vllm-ascend` with `FileNotFoundError`. See
-[Ascend A5 topologies](../modules/model-deployment/prefill-decode.md#ascend-a5-topologies).
+Valid non-symlink paths mount read-only; absent, invalid, or overlapping paths skip cleanly, non-A5 hosts receive none, and [`deviceManager.hostRootMount.enabled=false`](#device-manager-host-mount) disables all three.
+
+**A5 Host RoCE endpoints** — on CANN 9.3 nodes with Huawei 1825 NICs (firmware `>= SP560 1.0.1.1.B031`) and HDK `>= 26.2.RC1.B082`, `/etc/hixlep` is optional because HIXL auto-generates `roce:host` endpoints in memory. On third-party NICs such as CX7, older HDKs, or 650/standard cards, create per-NPU files at `/etc/hixlep/ub_endpoint_npu_<physical_id>.json`.
+
+`device-manager`, `model-transfer`, and `KVCacheBackend` detect `/etc/hixlep` automatically through `/host` with no mandatory `hostPath: /etc/hixlep` mount. If `/etc/hixlep` exists as a directory without the expected endpoint file, startup fails closed. See [Ascend A5 topologies](../modules/model-deployment/prefill-decode.md#ascend-a5-topologies).
 
 ### Cambricon
 
@@ -570,7 +569,7 @@ The host reader enforces three boundaries:
 
 - **Root confinement**: `os.OpenRoot` confines lookups under `etc`, `proc`, and `usr`.
 - **Read-only access**: files open with `O_RDONLY` and `os.SameFile` checks, with zero write or exec paths.
-- **Symlink safety**: intermediate symlinks resolve inside `/host`, while A5 regular-file checks reject leaf symlinks.
+- **Symlink safety**: intermediate symlinks resolve inside `/host`, while A5 host-path checks reject symlinks.
 
 Set `deviceManager.hostRootMount.enabled=false` when cluster policy forbids `hostPath: /` mounts or
 when custom [`ascend-docker-runtime`](https://www.hiascend.com/eng/developer/software/mindcluster)

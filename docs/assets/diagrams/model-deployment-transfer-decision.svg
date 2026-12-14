@@ -68,7 +68,7 @@ text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(
 <text x="70" y="368" class="body">1. Ascend Pool (manufacturer: ascend)  -&gt;  protocol = ascend</text>
 <text x="70" y="389" class="tiny">vLLM:   MooncakeConnectorV1 (kv_port: 8998, tp_size/dp_size)</text>
 <text x="70" y="407" class="tiny">SGLang: --disaggregation-transfer-backend=mooncake</text>
-<text x="70" y="427" class="tinymuted">A5 vLLM: UB ASCEND_LOCAL_COMM_RES | RoCE /etc/hixlep (RO)</text>
+<text x="70" y="427" class="tinymuted">A5 vLLM: UB LOCAL_COMM_RES | RoCE roce:host (auto/hixlep)</text>
 <text x="70" y="445" class="tinymuted">Both mount /usr/local/Ascend/driver (RO)  ·  No MC_FORCE_TCP</text>
 
 <!-- Mooncake Case 2: EFA -->
@@ -164,9 +164,9 @@ text{font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif;fill:var(
 <text x="904" y="499" class="tinymuted">ASCEND_LOCAL_COMM_RES=</text>
 <text x="904" y="515" class="tinymuted">  '{&quot;version&quot;:&quot;1.3&quot;}' (defaulted)</text>
 <text x="904" y="538" class="tiny">A5 Host RoCE (interface &gt; 0):</text>
-<text x="904" y="555" class="tinymuted">ascend_local_comm_res_path:</text>
-<text x="904" y="571" class="tinymuted">  &quot;/etc/hixlep&quot; (outer config)</text>
-<text x="904" y="587" class="tinymuted">+ mount /etc/hixlep (RO)</text>
+<text x="904" y="555" class="tinymuted">Default roce:host; wrapper adds</text>
+<text x="904" y="571" class="tinymuted">outer ascend_local_comm_res_path</text>
+<text x="904" y="587" class="tinymuted">when /etc/hixlep is mounted</text>
 
 <!-- HIXL SGLang -->
 <rect x="888" y="620" width="260" height="196" rx="10" class="card"/>
