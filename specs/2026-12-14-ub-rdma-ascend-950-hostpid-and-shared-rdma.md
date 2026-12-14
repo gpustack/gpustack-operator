@@ -293,7 +293,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `allocator/rdma` opens one shared `*hostfs.ReadOnlyHostFS` from `opts.HostRoot` and closes it in `aggregated.Stop()` strictly after `lifecycle.Stop()`; `rdma_ub_driver.go` reads HCA `vendor`/`device`/`class_code` via `resolveInside` with hex normalization, parses host `rdma_devices.conf` and `<collection>.list` via `ReadRegularFile`, falls back per `(vendor, device)` to built-in `0xcc08:0x8200` `hrn5` library paths, validates canonical regular-file targets via `hostFS.Stat` (rejecting `/dev`, `/proc`, `/sys`, wildcards, and non-regular files), appends deduplicated read-only mounts, skips missing host paths or nil `hostFS` without failing `Allocate`, mounts zero `hrn5` files for non-matching HCAs (`mlx5_*`), and never sets `ASCEND_RDMA_DEVICES`.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/devicemanager/allocator/rdma/... ./pkg/deviceplugin/...`
 
-- [ ] **T6 · `PodWebhook` unified RDMA capability injection and `rdma.count` pinning**
+- [x] **T6 · `PodWebhook` unified RDMA capability injection and `rdma.count` pinning**
       Blocked by: T4
       Owns: `pkg/worker/webhooks/worker/pod.go`, `pkg/worker/webhooks/worker/pod_test.go`
       Gate: review
