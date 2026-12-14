@@ -2064,12 +2064,13 @@ func TestKVCacheBackendWebhook_AnInterfaceCountOffAHostFabricOnlyWarns(t *testin
 	}
 }
 
-func TestKVCacheBackendWebhook_CANNHostRoCELocalDiskHIXLEPOverlap(t *testing.T) {
+func TestKVCacheBackendWebhook_CANNHostRoCELocalDiskHostRootOverlap(t *testing.T) {
 	type state struct {
 		protocol      string
 		groupProtocol string
 		count         *int32
 		diskPath      string
+		hostPaths     []workercore.KVCacheBackendMemberHostPath
 	}
 
 	build := func(s state) *workercore.KVCacheBackend {
@@ -2077,6 +2078,7 @@ func TestKVCacheBackendWebhook_CANNHostRoCELocalDiskHIXLEPOverlap(t *testing.T) 
 		k.Spec.Transport.Protocol = s.protocol
 		m := &k.Spec.Connection.Managed.Members[0]
 		m.FabricInterfaceCount = s.count
+		m.HostPaths = s.hostPaths
 		if s.groupProtocol != "" {
 			m.Transport = &workercore.KVCacheBackendMemberTransport{Protocol: s.groupProtocol}
 		}
@@ -2093,54 +2095,81 @@ func TestKVCacheBackendWebhook_CANNHostRoCELocalDiskHIXLEPOverlap(t *testing.T) 
 		wantMsg string
 	}{
 		{
-			name:    "create rejects exact /etc/hixlep overlap on CANN Host RoCE",
-			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc/hixlep"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name:    "create rejects exact /host overlap on CANN Host RoCE",
+			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/host"},
+			wantMsg: "must not overlap /host",
 		},
 		{
-			name:    "create rejects trailing-slash /etc/hixlep/ overlap on CANN Host RoCE",
-			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc/hixlep/"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name:    "create rejects trailing-slash /host/ overlap on CANN Host RoCE",
+			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/host/"},
+			wantMsg: "must not overlap /host",
 		},
 		{
-			name:    "create rejects ancestor /etc overlap on CANN Host RoCE",
-			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name:    "create rejects descendant /host/tier overlap on group-override CANN Host RoCE",
+			new:     state{protocol: "TCP", groupProtocol: "CANN", count: ptr.To[int32](2), diskPath: "/host/tier"},
+			wantMsg: "must not overlap /host",
 		},
 		{
-			name:    "create rejects descendant /etc/hixlep/tier overlap on group-override CANN Host RoCE",
-			new:     state{protocol: "TCP", groupProtocol: "CANN", count: ptr.To[int32](2), diskPath: "/etc/hixlep/tier"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name: "create allows sibling /host2 on CANN Host RoCE",
+			new:  state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/host2"},
 		},
 		{
-			name: "create allows sibling /etc/hixlep2 on CANN Host RoCE",
-			new:  state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc/hixlep2"},
+			name: "create allows /host when hostPaths overlaps /etc/hixlep and yields /host mount",
+			new: state{
+				protocol: "CANN",
+				count:    ptr.To[int32](1),
+				diskPath: "/host/cache",
+				hostPaths: []workercore.KVCacheBackendMemberHostPath{{
+					Path:      "/etc/hixlep",
+					MountPath: "/etc/hixlep",
+					ReadOnly:  true,
+				}},
+			},
 		},
 		{
-			name: "create allows /etc/hixlep on CANN without fabricInterfaceCount",
-			new:  state{protocol: "CANN", diskPath: "/etc/hixlep"},
+			name: "create allows /etc/hixlep on CANN Host RoCE without mandatory /etc/hixlep mount",
+			new:  state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc/hixlep"},
 		},
 		{
-			name: "create allows /etc/hixlep on TCP with fabricInterfaceCount",
-			new:  state{protocol: "TCP", count: ptr.To[int32](1), diskPath: "/etc/hixlep"},
+			name: "create allows /host on CANN without fabricInterfaceCount",
+			new:  state{protocol: "CANN", diskPath: "/host"},
 		},
 		{
-			name:    "update switching from CANN UB to CANN Host RoCE rejects /etc/hixlep disk path",
-			old:     &state{protocol: "CANN", diskPath: "/etc/hixlep"},
-			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc/hixlep"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name: "create allows /host on TCP with fabricInterfaceCount",
+			new:  state{protocol: "TCP", count: ptr.To[int32](1), diskPath: "/host"},
 		},
 		{
-			name:    "update switching from TCP to CANN Host RoCE rejects ancestor /etc disk path",
-			old:     &state{protocol: "TCP", count: ptr.To[int32](1), diskPath: "/etc"},
-			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name:    "update switching from CANN UB to CANN Host RoCE rejects /host disk path",
+			old:     &state{protocol: "CANN", diskPath: "/host"},
+			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/host"},
+			wantMsg: "must not overlap /host",
 		},
 		{
-			name:    "update switching group transport to CANN Host RoCE rejects descendant disk path",
-			old:     &state{protocol: "TCP", count: ptr.To[int32](1), diskPath: "/etc/hixlep/cache"},
-			new:     state{protocol: "TCP", groupProtocol: "CANN", count: ptr.To[int32](1), diskPath: "/etc/hixlep/cache"},
-			wantMsg: "must not overlap /etc/hixlep",
+			name:    "update switching from TCP to CANN Host RoCE rejects /host/cache disk path",
+			old:     &state{protocol: "TCP", count: ptr.To[int32](1), diskPath: "/host/cache"},
+			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/host/cache"},
+			wantMsg: "must not overlap /host",
+		},
+		{
+			name:    "update switching group transport to CANN Host RoCE rejects descendant /host/cache disk path",
+			old:     &state{protocol: "TCP", count: ptr.To[int32](1), diskPath: "/host/cache"},
+			new:     state{protocol: "TCP", groupProtocol: "CANN", count: ptr.To[int32](1), diskPath: "/host/cache"},
+			wantMsg: "must not overlap /host",
+		},
+		{
+			name: "update removing yielding /etc/hixlep hostPath rejects /host/cache disk path",
+			old: &state{
+				protocol: "CANN",
+				count:    ptr.To[int32](1),
+				diskPath: "/host/cache",
+				hostPaths: []workercore.KVCacheBackendMemberHostPath{{
+					Path:      "/etc/hixlep",
+					MountPath: "/etc/hixlep",
+					ReadOnly:  true,
+				}},
+			},
+			new:     state{protocol: "CANN", count: ptr.To[int32](1), diskPath: "/host/cache"},
+			wantMsg: "must not overlap /host",
 		},
 		{
 			name: "update switching into CANN Host RoCE with non-overlapping disk path is admitted",

@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
 Status: Building
-Blocked on: Remaining tasks (T7, T8).
+Blocked on: Remaining tasks (T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -347,7 +347,7 @@ Key conventions:
       Acceptance: Removes mandatory `hostPath: /etc/hixlep (type: Directory)` volumes from `vllm.go` and `model_deployment_render.go` (tenant engine Pods never mount `/host`; user `additionalVolumes` at `/etc/hixlep` remain supported). Defaults `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'` for both A5 Host RoCE remote weight delivery (`applyModelTransfer`) and `vLLM` KV connectors (`vllm.go`) when unset in role env. Wraps `mainC.Command` as `["sh", "-c", script, "sh", <origCmd...>]` BEFORE `applyModelTransfer` / `staging.applyToContainer` (keeping engine flags as separate tokens in `mainC.Command` so `scanModelDeploymentParallelism` and `c.Args` passthrough stay intact). Wrapper executes `exec "$@"` directly in POSIX `sh` when `/etc/hixlep` is absent/symlinked or when user env sets `ASCEND_LOCAL_COMM_RES`, `local_comm_res_path`, or `nic_topo_path` (flat or nested); only when `/etc/hixlep` is a real non-symlink dir without explicit overrides, runs `GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S` to inject `"ascend_local_comm_res_path":"/etc/hixlep"` into the outer `--kv-transfer-config` (never inner `MultiConnector` children) before `exec "$@"`. Updates unit tests, shell-execution tests, and golden YAML fixtures.
       Verify: `go test -race -cover ./pkg/worker/kvcache/inject/... && go test -race ./pkg/worker/controllers/worker/...` exits 0.
 
-- [ ] **T7 · `KVCacheBackend` Mooncake Ascend A5 Host RoCE `/host` convergence**
+- [x] **T7 · `KVCacheBackend` Mooncake Ascend A5 Host RoCE `/host` convergence**
       Blocked by: None
       Owns: `pkg/worker/kvcache/mooncake/member_workload.go`, `pkg/worker/kvcache/mooncake/member_workload_test.go`, `pkg/worker/webhooks/worker/kv_cache_backend.go`, `pkg/worker/webhooks/worker/kv_cache_backend_test.go`, `api/worker/v1alpha1/kv_cache_backend.go`, `api/worker/v1alpha1/zz_generated.crds.go`, `api/worker/v1alpha1/generated.proto`, `api/worker/zz_generated.openapi.go`
       Gate: review
