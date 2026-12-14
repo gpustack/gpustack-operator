@@ -2201,7 +2201,7 @@ func TestFabricDeviceResource_NamesItsProtocols(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			assert.Equal(t, c.want, FabricDeviceResource(c.protocol, c.interfaceCount),
+			assert.Equal(t, c.want, FabricDeviceResource(c.protocol),
 				"a fallthrough here would hand an unnamed fabric the RDMA adapter it was never "+
 					"meant to hold, and nothing downstream would report the substitution")
 		})
@@ -2989,7 +2989,7 @@ func TestMemberWorkload_SharedRDMACountPinning(t *testing.T) {
 				},
 			},
 		}
-		pinMemberSharedRDMACount(spec, 2)
+		nodefeature.PinSharedRDMACount(spec, 2)
 		terms := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
 		require.Len(t, terms, 2)
 		assert.Len(t, terms[0].MatchExpressions, 2)

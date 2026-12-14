@@ -156,7 +156,7 @@ func TestReadRDMAHardwareID(t *testing.T) {
 			realRoot, err := filepath.EvalSymlinks(f.root)
 			require.NoError(t, err)
 
-			got, ok, err := readRDMAHardwareID(realRoot, c.hca)
+			got, ok, err := readRDMAHardwareID(logr.Discard(), realRoot, c.hca)
 			if c.wantErr {
 				require.Error(t, err)
 				assert.False(t, ok)
@@ -176,8 +176,15 @@ func TestValidateRDMADriverTargetPath(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "valid driver file", path: "/etc/libibverbs.d/hrn5.driver"},
-		{name: "valid shared library", path: "/usr/lib64/libhrn5.so.1"},
-		{name: "valid path starting with /devices is not /dev", path: "/devices/custom.so"},
+		{name: "valid shared library in usr lib64", path: "/usr/lib64/libhrn5.so.1"},
+		{name: "valid shared library in usr lib", path: "/usr/lib/aarch64-linux-gnu/libibverbs/libhrn5-rdmav34.so"},
+		{name: "valid shared library in lib64", path: "/lib64/libhrn5.so"},
+		{name: "valid ascend runtime library", path: "/usr/local/Ascend/driver/lib64/libhrn5.so"},
+		{name: "disallowed devices prefix", path: "/devices/custom.so", wantErr: true},
+		{name: "disallowed etc shadow", path: "/etc/shadow", wantErr: true},
+		{name: "disallowed etc ssh key", path: "/etc/ssh/ssh_host_rsa_key", wantErr: true},
+		{name: "disallowed root file", path: "/root/.ssh/id_rsa", wantErr: true},
+		{name: "disallowed allowlist dir itself", path: "/usr/lib64", wantErr: true},
 		{name: "empty path", path: "", wantErr: true},
 		{name: "relative path", path: "usr/lib64/libhrn5.so", wantErr: true},
 		{name: "root path", path: "/", wantErr: true},
@@ -412,10 +419,15 @@ func TestAppendRDMADriverMounts(t *testing.T) {
 						"/dev/null\n"+
 						"/proc/cpuinfo\n"+
 						"/sys/class/infiniband\n"+
+						"/etc/shadow\n"+
+						"/root/secret\n"+
 						"/usr/lib64/../lib/libgood.so\n"+
 						"/usr/lib64/lib*.so\n"+
 						"/usr/lib64\n"+
 						"/usr/lib64/escape.so\n"+
+						"/usr/lib64/proc_leak.so\n"+
+						"/usr/lib64/sys_leak.so\n"+
+						"/usr/lib64/shadow_leak.so\n"+
 						"/usr/lib64/dir_link\n"+
 						"/usr/lib64/libgood.so\n"+
 						"/usr/lib64/libgood.so\n",
@@ -423,6 +435,13 @@ func TestAppendRDMADriverMounts(t *testing.T) {
 				require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/lib64/subdir"), 0o755))
 				symlinkHostPath(t, root, "/usr/lib64/dir_link", "subdir")
 				symlinkHostPath(t, root, "/usr/lib64/escape.so", "../../../../../../../../"+outside)
+				writeHostFile(t, root, "/proc/1/environ", "secret")
+				symlinkHostPath(t, root, "/usr/lib64/proc_leak.so", "/proc/1/environ")
+				writeHostFile(t, root, "/sys/kernel/notes", "kernel")
+				symlinkHostPath(t, root, "/usr/lib64/sys_leak.so", "/sys/kernel/notes")
+				writeHostFile(t, root, "/etc/shadow", "root:*:0:0:::")
+				writeHostFile(t, root, "/root/secret", "secret")
+				symlinkHostPath(t, root, "/usr/lib64/shadow_leak.so", "/etc/shadow")
 				writeHostFile(t, root, "/usr/lib64/libgood.so", "elf")
 			},
 			wantMounts: []string{"ro:/usr/lib64/libgood.so"},

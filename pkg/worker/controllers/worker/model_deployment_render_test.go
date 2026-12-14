@@ -6757,6 +6757,55 @@ func TestModelDeploymentReconciler_RelaxedInterfacesAndAscendHostRoCEIsolation(t
 			wantQty:      "3",
 			wantPinValue: "2",
 		},
+		{
+			name:          "CPU-only command take-over ignores EFA KVCache protocol and renders rdma.shared with rdma.count pin",
+			awsEFAEnabled: false,
+			md: newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = workercore.ModelDeploymentEngineVLLM
+				m.Spec.KVCache = &workercore.ModelDeploymentKVCache{
+					PoolRef: core.LocalObjectReference{Name: "efa-binding"},
+				}
+				m.Spec.Roles[0].AcceleratorType = ""
+				m.Spec.Roles[0].Replicas = 1
+				m.Spec.Roles[0].Command = []string{"/bin/custom-server"}
+				m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
+					Interface: ptr.To(resource.MustParse("2")),
+				}
+			}),
+			extraObjs: []ctrlcli.Object{
+				&workercore.KVCachePoolBinding{
+					ObjectMeta: meta.ObjectMeta{Name: "efa-binding", Namespace: "team-a"},
+					Spec: workercore.KVCachePoolBindingSpec{
+						PoolRef: workercore.KVCachePoolBindingPoolReference{Name: "efa-pool"},
+						Domain: workercore.KVCachePoolBindingDomain{
+							Name:      "team-a-efa",
+							BlockSize: 16,
+							Dtype:     "bfloat16",
+						},
+						Quota: workercore.KVCachePoolBindingQuota{Ceiling: resource.MustParse("1Ti")},
+					},
+				},
+				func() *workercore.KVCachePool {
+					p := &workercore.KVCachePool{
+						ObjectMeta: meta.ObjectMeta{Name: "efa-pool"},
+						Spec:       workercore.KVCachePoolSpec{Backends: []string{"efa-backend"}},
+						Status:     workercore.KVCachePoolStatus{ClientEndpoint: "10.0.0.10:50051"},
+					}
+					KVCachePoolConditionQuotaLedgerAvailable.True(p, "Available", "ledger present")
+					return p
+				}(),
+				&workercore.KVCacheBackend{
+					ObjectMeta: meta.ObjectMeta{Name: "efa-backend"},
+					Spec: workercore.KVCacheBackendSpec{
+						Transport: workercore.KVCacheBackendTransport{Protocol: "EFA"},
+					},
+				},
+			},
+			wantResource:  rdmaShared,
+			wantQty:       "2",
+			wantPinValue:  "1",
+			wantUnmanaged: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -6828,13 +6877,16 @@ func TestRenderModelDeploymentPod_HostPID(t *testing.T) {
 	nvidiaType := newAccType("h20-8x", nodefeature.ManufacturerNVIDIA, "Hopper")
 
 	renderWith := func(
-		t *testing.T, engine string, accType *worker.AcceleratorType, hostPID *bool,
+		t *testing.T, engine string, accType *worker.AcceleratorType, hostPID *bool, command ...string,
 	) *core.Pod {
 		t.Helper()
 		md := newRenderDeployment(func(m *workercore.ModelDeployment) {
 			m.Spec.KVCache = nil
 			m.Spec.Engine.Name = engine
 			m.Spec.Roles[0].HostPID = hostPID
+			if len(command) > 0 {
+				m.Spec.Roles[0].Command = command
+			}
 			if accType == nil {
 				m.Spec.Roles[0].AcceleratorType = ""
 			} else {
@@ -6856,12 +6908,28 @@ func TestRenderModelDeploymentPod_HostPID(t *testing.T) {
 			engine      string
 			accType     *worker.AcceleratorType
 			hostPID     *bool
+			command     []string
 			wantHostPID bool
 		}{
 			{
 				name:        "unset on Ascend 950 vLLM defaults true",
 				engine:      workercore.ModelDeploymentEngineVLLM,
 				accType:     ascend950,
+				wantHostPID: true,
+			},
+			{
+				name:        "unset on Ascend 950 vLLM command take-over stays false",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend950,
+				command:     []string{"/bin/sh", "-c", "sleep infinity"},
+				wantHostPID: false,
+			},
+			{
+				name:        "explicit true on Ascend 950 vLLM command take-over opts in",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend950,
+				command:     []string{"/bin/sh", "-c", "vllm serve /model"},
+				hostPID:     ptr.To(true),
 				wantHostPID: true,
 			},
 			{
@@ -6940,10 +7008,14 @@ func TestRenderModelDeploymentPod_HostPID(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				role := &workercore.ModelDeploymentRole{Name: "server", HostPID: tc.hostPID}
+				role := &workercore.ModelDeploymentRole{
+					Name:    "server",
+					HostPID: tc.hostPID,
+					Command: tc.command,
+				}
 				assert.Equal(t, tc.wantHostPID, effectiveModelDeploymentHostPID(tc.engine, role, tc.accType))
 
-				pod := renderWith(t, tc.engine, tc.accType, tc.hostPID)
+				pod := renderWith(t, tc.engine, tc.accType, tc.hostPID, tc.command...)
 				assert.Equal(t, tc.wantHostPID, pod.Spec.HostPID)
 				assert.Nil(t, pod.Spec.ShareProcessNamespace, "role Pods must never set ShareProcessNamespace")
 			})

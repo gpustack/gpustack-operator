@@ -1,6 +1,7 @@
 package nodefeature
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -369,24 +370,78 @@ func rdmaLinkHealthOf(link *workercore.DeviceInterfaceLink) rdmaLinkHealth {
 	}
 }
 
-func rdmaLinkHealthFromPorts(ports []device.RDMAPort) rdmaLinkHealth {
+// RDMALinkStateFromPorts classifies a verbs device's observed port states into one link verdict:
+// OK when any port is ACTIVE with physical state LinkUp, Unverified when ports are empty or any
+// port could not be read, and Failed only when every observed port was read and none was active.
+func RDMALinkStateFromPorts(ports []device.RDMAPort) workercore.DeviceInterfaceLinkState {
 	if len(ports) == 0 {
-		return rdmaLinkHealthUnverified
+		return workercore.DeviceInterfaceLinkStateUnverified
 	}
 	unreadable := false
 	for i := range ports {
 		p := &ports[i]
 		if p.State == "ACTIVE" && p.PhysicalState == "LinkUp" {
-			return rdmaLinkHealthOK
+			return workercore.DeviceInterfaceLinkStateOK
 		}
 		if p.State == "" || p.PhysicalState == "" {
 			unreadable = true
 		}
 	}
 	if unreadable {
+		return workercore.DeviceInterfaceLinkStateUnverified
+	}
+	return workercore.DeviceInterfaceLinkStateFailed
+}
+
+// AddRequiredNodeAffinityRequirement appends req to every required NodeSelectorTerm on podSpec,
+// creating a term when none exists and deduplicating exact matches.
+func AddRequiredNodeAffinityRequirement(podSpec *core.PodSpec, req core.NodeSelectorRequirement) {
+	if podSpec.Affinity == nil {
+		podSpec.Affinity = &core.Affinity{}
+	}
+	if podSpec.Affinity.NodeAffinity == nil {
+		podSpec.Affinity.NodeAffinity = &core.NodeAffinity{}
+	}
+	na := podSpec.Affinity.NodeAffinity
+	if na.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		na.RequiredDuringSchedulingIgnoredDuringExecution = &core.NodeSelector{}
+	}
+	required := na.RequiredDuringSchedulingIgnoredDuringExecution
+	if len(required.NodeSelectorTerms) == 0 {
+		required.NodeSelectorTerms = []core.NodeSelectorTerm{{}}
+	}
+	for i := range required.NodeSelectorTerms {
+		term := &required.NodeSelectorTerms[i]
+		if !slices.ContainsFunc(term.MatchExpressions, func(e core.NodeSelectorRequirement) bool {
+			return e.Key == req.Key && e.Operator == req.Operator && slices.Equal(e.Values, req.Values)
+		}) {
+			term.MatchExpressions = append(term.MatchExpressions, req)
+		}
+	}
+}
+
+// PinSharedRDMACount confines a shared RDMA request of count >= 2 to nodes advertising at least
+// count usable whole-function RDMA HCAs via feature.gpustack.ai/rdma.count > count-1.
+func PinSharedRDMACount(podSpec *core.PodSpec, count int64) {
+	if count < 2 {
+		return
+	}
+	AddRequiredNodeAffinityRequirement(podSpec, core.NodeSelectorRequirement{
+		Key:      NodeRDMACountLabelKey,
+		Operator: core.NodeSelectorOpGt,
+		Values:   []string{strconv.FormatInt(count-1, 10)},
+	})
+}
+
+func rdmaLinkHealthFromPorts(ports []device.RDMAPort) rdmaLinkHealth {
+	switch RDMALinkStateFromPorts(ports) {
+	case workercore.DeviceInterfaceLinkStateOK:
+		return rdmaLinkHealthOK
+	case workercore.DeviceInterfaceLinkStateFailed:
+		return rdmaLinkHealthFailed
+	default:
 		return rdmaLinkHealthUnverified
 	}
-	return rdmaLinkHealthFailed
 }
 
 // rdmaWholeFunctionCount counts distinct usable whole-function RDMA HCAs across the union of

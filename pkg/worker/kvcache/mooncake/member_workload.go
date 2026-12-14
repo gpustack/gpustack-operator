@@ -1128,7 +1128,7 @@ func applyMemberFabric(ds *apps.DaemonSet, protocol string, interfaceCount int32
 	// that would put an empty key in the list, which is a request no node can satisfy and no
 	// message explains; skipping it leaves the member asking for no device, which is what the rest
 	// of this rendering already treats as the visible failure.
-	device := FabricDeviceResource(protocol, interfaceCount)
+	device := FabricDeviceResource(protocol)
 	if device == "" {
 		return
 	}
@@ -1138,44 +1138,8 @@ func applyMemberFabric(ds *apps.DaemonSet, protocol string, interfaceCount int32
 	}
 
 	container.Resources.Limits[device] = *resource.NewQuantity(int64(interfaceCount), resource.DecimalSI)
-	if device == nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared) && interfaceCount >= 2 {
-		pinMemberSharedRDMACount(podSpec, int64(interfaceCount))
-	}
-}
-
-// pinMemberSharedRDMACount adds a required NodeAffinity term pinning shared multi-interface RDMA
-// members to nodes advertising at least count whole-function HCAs. KVCacheBackend DaemonSet Pods
-// carry no Kueue queue label and bypass PodWebhook, so the renderer writes this pin directly.
-func pinMemberSharedRDMACount(podSpec *core.PodSpec, count int64) {
-	if count < 2 {
-		return
-	}
-	pin := core.NodeSelectorRequirement{
-		Key:      nodefeature.NodeRDMACountLabelKey,
-		Operator: core.NodeSelectorOpGt,
-		Values:   []string{strconv.FormatInt(count-1, 10)},
-	}
-	if podSpec.Affinity == nil {
-		podSpec.Affinity = &core.Affinity{}
-	}
-	if podSpec.Affinity.NodeAffinity == nil {
-		podSpec.Affinity.NodeAffinity = &core.NodeAffinity{}
-	}
-	na := podSpec.Affinity.NodeAffinity
-	if na.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		na.RequiredDuringSchedulingIgnoredDuringExecution = &core.NodeSelector{}
-	}
-	required := na.RequiredDuringSchedulingIgnoredDuringExecution
-	if len(required.NodeSelectorTerms) == 0 {
-		required.NodeSelectorTerms = []core.NodeSelectorTerm{{}}
-	}
-	for i := range required.NodeSelectorTerms {
-		term := &required.NodeSelectorTerms[i]
-		if !slices.ContainsFunc(term.MatchExpressions, func(e core.NodeSelectorRequirement) bool {
-			return e.Key == pin.Key && e.Operator == pin.Operator && slices.Equal(e.Values, pin.Values)
-		}) {
-			term.MatchExpressions = append(term.MatchExpressions, pin)
-		}
+	if device == nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared) {
+		nodefeature.PinSharedRDMACount(podSpec, int64(interfaceCount))
 	}
 }
 
@@ -1196,7 +1160,7 @@ func pinMemberSharedRDMACount(podSpec *core.PodSpec, count int64) {
 // positive RDMA interface count asks for the SHARED mode; rdmaServer spreads multi-token shared
 // allocations across distinct HCAs first, paired with feature.gpustack.ai/rdma.count pinning at
 // width >= 2 so concurrent workloads can share HCAs on multi-NIC nodes.
-func FabricDeviceResource(protocol string, _ int32) core.ResourceName {
+func FabricDeviceResource(protocol string) core.ResourceName {
 	switch protocol {
 	case memberProtocolRDMA:
 		return nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)

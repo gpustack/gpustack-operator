@@ -1457,6 +1457,81 @@ rdmaError: simulated unreadable RDMA class
 		"a failed inventory read removes the key rather than keeping a stale one")
 }
 
+// TestReportDevices_RDMACountPreservedOnTransientVerbsError verifies that a transient verbs read
+// failure neither drops a previously published feature.gpustack.ai/rdma.count nor overreports an
+// external-only node by falling back to interfaces alone.
+func TestReportDevices_RDMACountPreservedOnTransientVerbsError(t *testing.T) {
+	const nodeName = "node-rdma-count-transient"
+	t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+
+	node := &core.Node{
+		ObjectMeta: meta.ObjectMeta{
+			Name: nodeName,
+			UID:  types.UID("uid-" + nodeName),
+			Labels: map[string]string{
+				core.LabelOSStable:   "linux",
+				core.LabelArchStable: "amd64",
+			},
+		},
+	}
+	cli := configureFakeLoopbackClient(t, node)
+
+	specPath := writeTempMockSpec(t, `
+manufacturers:
+  nvidia:
+    preset: nvidia-h100
+    count: 1
+rdmaDevices:
+  - name: hrn5_0
+    driver: hrn5_core
+    ports:
+      - number: 1
+        state: ACTIVE
+        physicalState: LinkUp
+  - name: hrn5_1
+    driver: hrn5_core
+    ports:
+      - number: 1
+        state: ACTIVE
+        physicalState: LinkUp
+`)
+	d, err := New(&Config{
+		Manufacturers:   sets.New("nvidia"),
+		MonitorPeriod:   time.Hour,
+		MockDevicesFile: specPath,
+	})
+	require.NoError(t, err)
+
+	d.DetectRDMAInterfaces(context.Background())
+	grps, _ := d.DetectAccelerator(context.Background())
+	require.NoError(t, d.reportDevices(context.Background(), grps))
+
+	nfName := nodeName + "-gpustack-device-manager"
+	nf, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+		context.Background(), nfName, meta.GetOptions{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "2", nf.Spec.Labels[nodefeature.NodeRDMACountLabelKey])
+
+	// Simulate transient verbs enumeration failure while interface enumeration still succeeds.
+	atomicRewriteMockSpec(t, specPath, `
+manufacturers:
+  nvidia:
+    preset: nvidia-h100
+    count: 1
+rdmaError: simulated transient verbs error
+`)
+	d.DetectRDMAInterfaces(context.Background())
+	require.NoError(t, d.reportDevices(context.Background(), grps))
+
+	nf, err = cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+		context.Background(), nfName, meta.GetOptions{},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "2", nf.Spec.Labels[nodefeature.NodeRDMACountLabelKey],
+		"transient verbs read failure must preserve the last complete rdma.count")
+}
+
 func TestStart_MockDetectorLoopAndHotReload(t *testing.T) {
 	const nodeName = "node-mock-loop"
 	t.Setenv("KUBERNETES_NODE_NAME", nodeName)

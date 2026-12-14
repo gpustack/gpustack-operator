@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -444,32 +443,6 @@ func injectRDMACapabilities(pod *core.Pod) {
 	}
 }
 
-func addRequiredNodeAffinityRequirement(pod *core.Pod, pin core.NodeSelectorRequirement) {
-	if pod.Spec.Affinity == nil {
-		pod.Spec.Affinity = &core.Affinity{}
-	}
-	if pod.Spec.Affinity.NodeAffinity == nil {
-		pod.Spec.Affinity.NodeAffinity = &core.NodeAffinity{}
-	}
-	na := pod.Spec.Affinity.NodeAffinity
-	if na.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		na.RequiredDuringSchedulingIgnoredDuringExecution = &core.NodeSelector{}
-	}
-	required := na.RequiredDuringSchedulingIgnoredDuringExecution
-	// Terms are ORed, so the pin joins every one of them; a Pod requiring nothing gets one term.
-	if len(required.NodeSelectorTerms) == 0 {
-		required.NodeSelectorTerms = []core.NodeSelectorTerm{{}}
-	}
-	for i := range required.NodeSelectorTerms {
-		term := &required.NodeSelectorTerms[i]
-		if !slices.ContainsFunc(term.MatchExpressions, func(e core.NodeSelectorRequirement) bool {
-			return e.Key == pin.Key && e.Operator == pin.Operator && slices.Equal(e.Values, pin.Values)
-		}) {
-			term.MatchExpressions = append(term.MatchExpressions, pin)
-		}
-	}
-}
-
 // pinSharedRDMACount confines a shared RDMA request of N >= 2 to nodes carrying at least N
 // usable whole-function RDMA HCAs by requiring feature.gpustack.ai/rdma.count > N-1. N is
 // the largest container's request across init, sidecar, and app containers. Unlike
@@ -485,15 +458,7 @@ func pinSharedRDMACount(pod *core.Pod) {
 			}
 		}
 	}
-	if hcas < 2 {
-		return
-	}
-
-	addRequiredNodeAffinityRequirement(pod, core.NodeSelectorRequirement{
-		Key:      nodefeature.NodeRDMACountLabelKey,
-		Operator: core.NodeSelectorOpGt,
-		Values:   []string{strconv.FormatInt(hcas-1, 10)},
-	})
+	nodefeature.PinSharedRDMACount(&pod.Spec, hcas)
 }
 
 // pinSharedCardCount confines a shared request of N >= 2 to nodes carrying at least N cards of the
@@ -531,7 +496,7 @@ func (r *PodWebhook) pinSharedCardCount(ctx context.Context, pod *core.Pod) erro
 		return fmt.Errorf("%s %s names no accelerator group, so a shared request of %d cannot be pinned to nodes with that many cards",
 			pool.kind, pool.name, cards)
 	}
-	addRequiredNodeAffinityRequirement(pod, core.NodeSelectorRequirement{
+	nodefeature.AddRequiredNodeAffinityRequirement(&pod.Spec, core.NodeSelectorRequirement{
 		Key:      nodefeature.AcceleratableFeatureLabelPrefix + pool.acceleratorGroup + ".count",
 		Operator: core.NodeSelectorOpGt,
 		Values:   []string{strconv.FormatInt(cards-1, 10)},

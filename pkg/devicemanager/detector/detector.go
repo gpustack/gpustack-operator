@@ -742,6 +742,7 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 	// retained.
 	rdmaSnapshot := d.rdmaInterfaceSnapshot.Load()
 	var rdmaDevices []device.RDMADevice
+	preserveRDMACount := rdmaSnapshot != nil && !rdmaSnapshot.Complete
 	if rdmaSnapshot != nil && rdmaSnapshot.Complete {
 		rdmaDevices = rdmaSnapshot.Devices
 	}
@@ -762,15 +763,22 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 			nfs := nfd.NewNodeFeatureSpec()
 			nfs.Labels = nodeFeatureLabels(eGroups, nodeGroups, eInterfaces, rdmaDevices,
 				eInterfacesErr == nil, syncNodeWide, nodeWideEmptyAllowed(derr))
+			if preserveRDMACount {
+				// An incomplete verbs read cannot tell whether netdev-free, external, or
+				// SR-IOV-partitioned HCAs changed; withhold the partial count here so
+				// nodeFeatureAlignment preserves the last complete value.
+				delete(nfs.Labels, nodefeature.NodeRDMACountLabelKey)
+			}
 			return *nfs
 		}(),
 	}
 	kubemeta.ControlOnWithoutBlock(eNf, nd, core.SchemeGroupVersion.WithKind("Node"))
 	nfAlignment := nodeFeatureAlignment{
-		expected:       eNf,
-		node:           nd,
-		syncInterfaces: eInterfacesErr == nil,
-		syncFabric:     syncNodeWide,
+		expected:          eNf,
+		node:              nd,
+		syncInterfaces:    eInterfacesErr == nil,
+		preserveRDMACount: preserveRDMACount,
+		syncFabric:        syncNodeWide,
 	}
 
 	aNf, err := kubeclientset.Create(ctx, nfCli, eNf,
@@ -952,6 +960,11 @@ type nodeFeatureAlignment struct {
 	// because withholding one of them stops a flavor selecting this node, and a read that did not
 	// happen cannot support that.
 	syncInterfaces bool
+	// preserveRDMACount is true when the verbs inventory snapshot failed to refresh cleanly
+	// (Complete == false). Previously published feature.gpustack.ai/rdma.count is kept until
+	// a complete verbs read arrives, preventing transient read failures from dropping or
+	// overreporting HCA counts.
+	preserveRDMACount bool
 	// syncFabric is false when this pass could not read the node's other manufacturers' groups. The
 	// previously published fabric labels are then left untouched, for the same reason: the domain
 	// they name may still be true, and this pass cannot see enough of the node to say otherwise.
@@ -1003,7 +1016,8 @@ func (a nodeFeatureAlignment) apply(aNf *nfd.NodeFeature) (_ *nfd.NodeFeature, s
 	// a key this pass does not own — the accelerator keys beside them keep their existing add-only
 	// behavior, which is not this change to fix.
 	if a.syncInterfaces &&
-		removeUnreported(aNf.Spec.Labels, a.expected.Spec.Labels, nodefeature.RDMAFeatureLabelPrefix) {
+		removeUnreportedExcept(aNf.Spec.Labels, a.expected.Spec.Labels,
+			nodefeature.RDMAFeatureLabelPrefix, a.preservedRDMAKey()) {
 		skip = false
 	}
 	if a.syncFabric &&
@@ -1018,12 +1032,23 @@ func (a nodeFeatureAlignment) apply(aNf *nfd.NodeFeature) (_ *nfd.NodeFeature, s
 	return aNf, skip, err
 }
 
+func (a nodeFeatureAlignment) preservedRDMAKey() string {
+	if a.preserveRDMACount {
+		return nodefeature.NodeRDMACountLabelKey
+	}
+	return ""
+}
+
 // removeUnreported deletes from stored every key under prefix that reported does not carry, and says
 // whether it deleted anything. Keys outside the prefix are never touched, so one caller's withheld
 // key cannot take another's label with it.
 func removeUnreported(stored, reported map[string]string, prefix string) (removed bool) {
+	return removeUnreportedExcept(stored, reported, prefix, "")
+}
+
+func removeUnreportedExcept(stored, reported map[string]string, prefix, preserveKey string) (removed bool) {
 	for k := range stored {
-		if !strings.HasPrefix(k, prefix) {
+		if !strings.HasPrefix(k, prefix) || (preserveKey != "" && k == preserveKey) {
 			continue
 		}
 		if _, ok := reported[k]; !ok {

@@ -8,6 +8,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/device"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 )
 
 // rdmaAppliedSelection holds the active HCA candidate set resolved for this node.
@@ -319,30 +320,8 @@ func (s rdmaInterfaceSnapshot) isHCAEligible(hca string) bool {
 // rdmaLinkFromPorts derives the link verdict for a synthesized verbs device from its observed
 // ports, following the same rule the detector uses for netdev-bound RDMA links.
 func rdmaLinkFromPorts(ports []device.RDMAPort) *workercore.DeviceInterfaceLink {
-	if len(ports) == 0 {
-		return &workercore.DeviceInterfaceLink{
-			State: workercore.DeviceInterfaceLinkStateUnverified,
-		}
-	}
-	unreadable := false
-	for i := range ports {
-		p := &ports[i]
-		if p.State == "ACTIVE" && p.PhysicalState == "LinkUp" {
-			return &workercore.DeviceInterfaceLink{
-				State: workercore.DeviceInterfaceLinkStateOK,
-			}
-		}
-		if p.State == "" || p.PhysicalState == "" {
-			unreadable = true
-		}
-	}
-	if unreadable {
-		return &workercore.DeviceInterfaceLink{
-			State: workercore.DeviceInterfaceLinkStateUnverified,
-		}
-	}
 	return &workercore.DeviceInterfaceLink{
-		State: workercore.DeviceInterfaceLinkStateFailed,
+		State: nodefeature.RDMALinkStateFromPorts(ports),
 	}
 }
 

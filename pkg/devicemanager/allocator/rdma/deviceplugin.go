@@ -25,20 +25,6 @@ import (
 // does not have.
 const FamilyName = "rdma"
 
-func openHostRoot(logger klog.Logger, hostRoot string) *hostfs.ReadOnlyHostFS {
-	if hostRoot == "" {
-		logger.V(4).Info("host root unset, skipping host UB RDMA driver mounts")
-		return nil
-	}
-	hfs, err := hostfs.OpenHostRoot(hostRoot)
-	if err != nil {
-		logger.Info("host root unavailable, skipping host UB RDMA driver mounts",
-			"hostRoot", hostRoot, "error", err)
-		return nil
-	}
-	return hfs
-}
-
 // New returns the RDMA allocator: one device-plugin server per allocation-mode family the control
 // flags leave in place, each serving the resource name that family owns. The switches mean what
 // they mean for a vendor's families — a dropped family registers no resource with kubelet at all —
@@ -52,7 +38,7 @@ func openHostRoot(logger klog.Logger, hostRoot string) *hostfs.ReadOnlyHostFS {
 // if anything ever does is the length of modes against servers, which the tests assert on.
 func New(opts device.AllocatorOptions) device.Allocator {
 	logger := opts.Logger.WithName(FamilyName)
-	hostFS := openHostRoot(logger, opts.HostRoot)
+	hostFS := deviceplugin.OpenHostRoot(logger, opts.HostRoot, "host UB RDMA driver mounts")
 
 	modes := []workercore.DeviceAllocationMode{
 		workercore.DeviceAllocationModeExclusive,

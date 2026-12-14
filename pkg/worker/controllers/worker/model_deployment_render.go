@@ -849,7 +849,7 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 		if in.InterfaceResource == nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared) &&
 			role.Resources != nil && role.Resources.Interface != nil {
 			if count, whole := role.Resources.Interface.AsInt64(); whole && count >= 2 {
-				pinModelDeploymentSharedRDMACount(pod, count)
+				nodefeature.PinSharedRDMACount(&pod.Spec, count)
 			}
 		}
 	}
@@ -1987,42 +1987,6 @@ func modelDeploymentDefaultedArgs(groups [][]string, userArgs []string) []string
 	return out
 }
 
-// pinModelDeploymentSharedRDMACount adds a required NodeAffinity term pinning shared multi-interface
-// RDMA Pods to nodes carrying at least count whole-function HCAs. Used for CPU-only roles that carry
-// no Kueue queue label and bypass PodWebhook.
-func pinModelDeploymentSharedRDMACount(pod *core.Pod, count int64) {
-	if count < 2 {
-		return
-	}
-	pin := core.NodeSelectorRequirement{
-		Key:      nodefeature.NodeRDMACountLabelKey,
-		Operator: core.NodeSelectorOpGt,
-		Values:   []string{strconv.FormatInt(count-1, 10)},
-	}
-	if pod.Spec.Affinity == nil {
-		pod.Spec.Affinity = &core.Affinity{}
-	}
-	if pod.Spec.Affinity.NodeAffinity == nil {
-		pod.Spec.Affinity.NodeAffinity = &core.NodeAffinity{}
-	}
-	na := pod.Spec.Affinity.NodeAffinity
-	if na.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		na.RequiredDuringSchedulingIgnoredDuringExecution = &core.NodeSelector{}
-	}
-	required := na.RequiredDuringSchedulingIgnoredDuringExecution
-	if len(required.NodeSelectorTerms) == 0 {
-		required.NodeSelectorTerms = []core.NodeSelectorTerm{{}}
-	}
-	for i := range required.NodeSelectorTerms {
-		term := &required.NodeSelectorTerms[i]
-		if !slices.ContainsFunc(term.MatchExpressions, func(e core.NodeSelectorRequirement) bool {
-			return e.Key == pin.Key && e.Operator == pin.Operator && slices.Equal(e.Values, pin.Values)
-		}) {
-			term.MatchExpressions = append(term.MatchExpressions, pin)
-		}
-	}
-}
-
 // modelDeploymentRoleNeedsCapabilities reports whether the role requires IPC_LOCK and SYS_RESOURCE
 // capabilities when running unprivileged, checking fabric memory registration and Engram host DRAM
 // offload in turn.
@@ -2316,8 +2280,9 @@ type modelDeploymentRoleSiblingHashInput struct {
 }
 
 // effectiveModelDeploymentHostPID resolves whether a role Pod joins the host PID namespace.
-// An explicit role.HostPID wins; unset enables hostPID only for Ascend A5 (950) vLLM roles
-// so vllm-ascend CPU binding can locate and pin host uvb_poll_window_thread threads.
+// An explicit role.HostPID wins; unset enables hostPID only for managed Ascend A5 (950) vLLM
+// roles (excluding command take-over roles) so vllm-ascend CPU binding can locate and pin host
+// uvb_poll_window_thread threads.
 func effectiveModelDeploymentHostPID(
 	engine string,
 	role *workercore.ModelDeploymentRole,
@@ -2327,6 +2292,9 @@ func effectiveModelDeploymentHostPID(
 		return *role.HostPID
 	}
 	if accType == nil || engine != workercore.ModelDeploymentEngineVLLM {
+		return false
+	}
+	if role != nil && len(role.Command) > 0 {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(accType.Status.Detail.Manufacturer), nodefeature.ManufacturerAscend) &&

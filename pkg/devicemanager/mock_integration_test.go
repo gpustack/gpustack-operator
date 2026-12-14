@@ -494,6 +494,7 @@ rdmaDevices:
 	)
 	require.NoError(t, err)
 	assert.Equal(t, "true", nf.Spec.Labels[nodefeature.NodeRDMACapableLabelKey])
+	assert.Equal(t, "1", nf.Spec.Labels[nodefeature.NodeRDMACountLabelKey])
 	featKey := nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-" + grpID
 	assert.Equal(t, "2", nf.Spec.Labels[featKey+".count"])
 
@@ -562,6 +563,11 @@ rdmaDevices:
 	require.NoError(t, err)
 	defer func() { _ = rdmaConn.Close() }()
 	rdmaCli := kubeletdeviceplugin.NewDevicePluginClient(rdmaConn)
+
+	rdmaAdvertised := recvInitialListAndWatch(t, runCtx, rdmaCli)
+	require.Len(t, rdmaAdvertised, 1)
+	assert.Equal(t, "mlx5_0:mlx5_0:0000", rdmaAdvertised[0].ID)
+	assert.Equal(t, kubeletdeviceplugin.Healthy, rdmaAdvertised[0].Health)
 
 	rdmaAllocResp, err := rdmaCli.Allocate(runCtx, &kubeletdeviceplugin.AllocateRequest{
 		ContainerRequests: []*kubeletdeviceplugin.ContainerAllocateRequest{{

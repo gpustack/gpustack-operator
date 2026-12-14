@@ -182,11 +182,7 @@ func ModelDeploymentInterfaceResource(
 		return "", fmt.Errorf("no effective RDMA or EFA transfer leg uses the requested interfaces")
 	}
 
-	width := int32(1)
-	if count > 1 {
-		width = 2
-	}
-	return mooncake.FabricDeviceResource(fabric, width), nil
+	return mooncake.FabricDeviceResource(fabric), nil
 }
 
 func modelDeploymentAscendKVDirectProtocol(

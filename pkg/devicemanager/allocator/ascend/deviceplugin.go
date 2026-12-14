@@ -49,19 +49,6 @@ const (
 // paths are: a test cannot create /usr/local/Ascend/driver, so it redirects this to a fixture.
 var ascendDriverHostPath = "/usr/local/Ascend/driver"
 
-func openHostRoot(logger klog.Logger, hostRoot string) *hostfs.ReadOnlyHostFS {
-	if hostRoot == "" {
-		return nil
-	}
-	hfs, err := hostfs.OpenHostRoot(hostRoot)
-	if err != nil {
-		logger.Info("host root unavailable, skipping ascend A5 host file mounts",
-			"hostRoot", hostRoot, "error", err)
-		return nil
-	}
-	return hfs
-}
-
 func New(opts device.AllocatorOptions) device.Allocator {
 	logger := opts.Logger.WithName(Manufacturer)
 	// Every mode that can put a second container on one accelerator drives the same
@@ -71,7 +58,7 @@ func New(opts device.AllocatorOptions) device.Allocator {
 	// The A5 product is a node-level fact every mode injects a topology file from alike, so one
 	// resolver is shared by all of them and the node is read once rather than once per server.
 	product := productascend.NewResolver(newProductDriver(logger))
-	hostFS := openHostRoot(logger, opts.HostRoot)
+	hostFS := deviceplugin.OpenHostRoot(logger, opts.HostRoot, "ascend A5 host file mounts")
 
 	servers := []deviceplugin.Server{
 		newServer(logger, workercore.DeviceAllocationModeExclusive, nil, product, hostFS),

@@ -52,6 +52,7 @@ func TestExportedReadOnlyMethodSurface(t *testing.T) {
 		"ReadRegularFile",
 		"Readlink",
 		"Stat",
+		"StatResolved",
 	}
 	assert.Equal(t, want, got)
 }
@@ -942,4 +943,67 @@ func TestCloseAndNilReceiverLifecycle(t *testing.T) {
 		require.ErrorIs(t, err, fs.ErrClosed)
 		assert.False(t, ok)
 	})
+}
+
+func TestStatResolved(t *testing.T) {
+	root := newTestHostRoot(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "usr", "lib64"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "usr", "lib64", "libhrn5.so.1"), []byte("elf"), 0o644))
+	require.NoError(t, os.Symlink("libhrn5.so.1", filepath.Join(root, "usr", "lib64", "libhrn5.so")))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "proc", "environ"), []byte("secret"), 0o644))
+	require.NoError(t, os.Symlink("/proc/environ", filepath.Join(root, "usr", "lib64", "leak.so")))
+
+	h, err := OpenHostRoot(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.Close() })
+
+	cases := []struct {
+		name         string
+		hostPath     string
+		wantResolved string
+		wantRegular  bool
+		wantErr      bool
+	}{
+		{
+			name:         "root resolves to slash",
+			hostPath:     "/",
+			wantResolved: "/",
+		},
+		{
+			name:         "regular file returns canonical host path",
+			hostPath:     "/usr/lib64/libhrn5.so.1",
+			wantResolved: "/usr/lib64/libhrn5.so.1",
+			wantRegular:  true,
+		},
+		{
+			name:         "symlink returns resolved target path",
+			hostPath:     "/usr/lib64/libhrn5.so",
+			wantResolved: "/usr/lib64/libhrn5.so.1",
+			wantRegular:  true,
+		},
+		{
+			name:         "symlink to proc surfaces proc target path for caller validation",
+			hostPath:     "/usr/lib64/leak.so",
+			wantResolved: "/proc/environ",
+			wantRegular:  true,
+		},
+		{
+			name:     "missing path returns error",
+			hostPath: "/usr/lib64/missing.so",
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, info, err := h.StatResolved(tc.hostPath)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantResolved, resolved)
+			assert.Equal(t, tc.wantRegular, info.Mode().IsRegular())
+		})
+	}
 }

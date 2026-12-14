@@ -32,6 +32,21 @@ var (
 		"/etc/ascend-docker-runtime.d",
 	}
 
+	// rdmaDriverAllowedPrefixes restricts host RDMA user-space verbs provider mounts to
+	// standard Linux library and verbs/Ascend driver directories so host config entries
+	// cannot expose unrelated host files (such as /etc/shadow or /root) into containers.
+	rdmaDriverAllowedPrefixes = []string{
+		"/lib/",
+		"/lib64/",
+		"/usr/lib/",
+		"/usr/lib64/",
+		"/usr/local/lib/",
+		"/usr/local/lib64/",
+		"/etc/libibverbs.d/",
+		"/usr/local/Ascend/",
+		"/etc/ascend-docker-runtime.d/",
+	}
+
 	// builtinHuaweiUBRDMADriverPaths are the standard hrn5 user-space verbs provider paths
 	// used as a per-device fallback for vendor 0xcc08, device 0x8200 when host config has no rule.
 	builtinHuaweiUBRDMADriverPaths = []string{
@@ -151,7 +166,7 @@ func isValidRDMADriverCollection(name string) bool {
 
 // readRDMAHardwareID reads an HCA's parent hardware vendor, device, and optional class_code
 // attributes under <realRoot>/class/infiniband/<hca>/device/ while enforcing root containment.
-func readRDMAHardwareID(realRoot, hca string) (rdmaHardwareID, bool, error) {
+func readRDMAHardwareID(logger klog.Logger, realRoot, hca string) (rdmaHardwareID, bool, error) {
 	if hca == "" || hca == "." || hca == ".." || strings.ContainsAny(hca, "/\\") {
 		return rdmaHardwareID{}, false, fmt.Errorf("invalid RDMA device name %q", hca)
 	}
@@ -211,12 +226,20 @@ func readRDMAHardwareID(realRoot, hca string) (rdmaHardwareID, bool, error) {
 		if isOutsideRoot(err) {
 			return rdmaHardwareID{}, false, err
 		}
+		if !os.IsNotExist(err) {
+			logger.V(2).Info("unreadable RDMA class_code attribute, ignoring for rule matching",
+				"hca", hca, "error", err)
+		}
 		return id, true, nil
 	}
-	if classVal, parseErr := parseHexUint64(classRaw); parseErr == nil {
-		id.classCode = classVal
-		id.hasClassCode = true
+	classVal, parseErr := parseHexUint64(classRaw)
+	if parseErr != nil {
+		logger.V(2).Info("invalid RDMA class_code attribute, ignoring for rule matching",
+			"hca", hca, "raw", strings.TrimSpace(classRaw), "error", parseErr)
+		return id, true, nil
 	}
+	id.classCode = classVal
+	id.hasClassCode = true
 	return id, true, nil
 }
 
@@ -350,7 +373,7 @@ func readRDMADriverCollectionPaths(
 }
 
 // validateRDMADriverTargetPath enforces that a host driver target path is absolute, canonical,
-// free of wildcards and parent traversal, and outside disallowed system trees.
+// free of wildcards and parent traversal, and inside an allowed driver directory prefix.
 func validateRDMADriverTargetPath(p string) error {
 	if p == "" {
 		return errors.New("empty path")
@@ -364,21 +387,15 @@ func validateRDMADriverTargetPath(p string) error {
 	if strings.ContainsAny(p, "*?[") {
 		return fmt.Errorf("path %q contains wildcard characters", p)
 	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == ".." {
-			return fmt.Errorf("path %q contains '..' segment", p)
-		}
-	}
 	if filepath.Clean(p) != p {
 		return fmt.Errorf("path %q is not canonical", p)
 	}
-	if p == "/" ||
-		p == "/dev" || strings.HasPrefix(p, "/dev/") ||
-		p == "/proc" || strings.HasPrefix(p, "/proc/") ||
-		p == "/sys" || strings.HasPrefix(p, "/sys/") {
-		return fmt.Errorf("path %q is in a disallowed prefix", p)
+	for _, prefix := range rdmaDriverAllowedPrefixes {
+		if strings.HasPrefix(p, prefix) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("path %q is outside allowed RDMA driver prefixes", p)
 }
 
 // appendRDMADriverMounts inspects granted HCAs and appends deduplicated read-only mounts
@@ -426,7 +443,7 @@ func appendRDMADriverMounts(
 	)
 
 	for _, hca := range grants {
-		hwID, ok, err := readRDMAHardwareID(realSysfsRoot, hca)
+		hwID, ok, err := readRDMAHardwareID(logger, realSysfsRoot, hca)
 		if err != nil {
 			logger.V(2).Info("skipping RDMA driver inspection for HCA",
 				"hca", hca, "error", err)
@@ -478,7 +495,7 @@ func appendRDMADriverMounts(
 					"hca", hca, "path", target, "error", err)
 				continue
 			}
-			info, err := hfs.Stat(target)
+			resolvedTarget, info, err := hfs.StatResolved(target)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
 				logger.V(4).Info("skipping absent host RDMA driver file",
@@ -491,6 +508,11 @@ func appendRDMADriverMounts(
 			case !info.Mode().IsRegular():
 				logger.V(2).Info("skipping non-regular host RDMA driver path",
 					"hca", hca, "path", target, "mode", info.Mode().Type().String())
+				continue
+			}
+			if err := validateRDMADriverTargetPath(resolvedTarget); err != nil {
+				logger.V(2).Info("skipping host RDMA driver symlink resolving to disallowed path",
+					"hca", hca, "path", target, "resolved", resolvedTarget, "error", err)
 				continue
 			}
 
