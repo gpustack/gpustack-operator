@@ -22,10 +22,6 @@ const (
 	// pciOrderEnv aligns Level Zero device enumeration order inside the container with PCI ID
 	// order unless the container declares its own setting.
 	pciOrderEnv = "ZE_ENABLE_PCI_ID_DEVICE_ORDER"
-
-	// minRenderMinor is the first Linux DRM render-node minor (/dev/dri/renderD128).
-	// Primary card minors live below this boundary, while render minors start at 128.
-	minRenderMinor uint32 = 128
 )
 
 var (
@@ -131,7 +127,7 @@ func driverMinors(accel *workercore.Accelerator) (card, render uint32, err error
 	}
 
 	card, render = accel.PhysicalIndexes[0], accel.PhysicalIndexes[1]
-	if card >= minRenderMinor || render < minRenderMinor {
+	if !device.HasValidDRMMinors(accel.PhysicalIndexes) {
 		return 0, 0, fmt.Errorf("card %s records invalid drm minors (card=%d, render=%d)",
 			accel.ID, card, render)
 	}
