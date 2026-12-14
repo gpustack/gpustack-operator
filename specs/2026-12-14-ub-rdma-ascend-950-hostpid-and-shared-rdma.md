@@ -272,7 +272,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: Whole-function (`Exclusive`/`Shared`) and SR-IOV VF (`Partitioned`) endpoints key on `Resource{Group: rdmadev, Device: rdmadev}` producing `<hca>:<hca>:<index>` tokens; a single snapshot deduplication helper merges multi-netdev HCAs deterministically (`OK > Unverified/nil > Failed`); removing a netdev from `Devices.spec.interfaces` while the HCA remains in `inv.Devices` preserves the identical token ID across `ListAndWatch`, `GetPreferredAllocation`, and `Allocate`; netdev-free SR-IOV VFs round-trip `ParseResourceToken` cleanly; all RDMA plugin and mock allocator tests pass.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/deviceplugin/... ./pkg/devicemanager/allocator/mock/...`
 
-- [ ] **T4 · `feature.gpustack.ai/rdma.count` node feature label**
+- [x] **T4 · `feature.gpustack.ai/rdma.count` node feature label**
       Blocked by: None
       Owns: `pkg/nodefeature/rdma.go`, `pkg/nodefeature/rdma_test.go`, `pkg/devicemanager/detector/node_feature_sync_test.go`
       Gate: review

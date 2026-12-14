@@ -211,6 +211,55 @@ func TestNodeFeatureAlignmentWithholdsByRemoving(t *testing.T) {
 			wantStored:     map[string]string{nodefeature.NodeRDMADistanceLabelKey: "PIX"},
 		},
 		{
+			name: "stale rdma.count is removed when count drops to zero",
+			stored: map[string]string{
+				otherKey:                            "true",
+				nodefeature.NodeRDMACapableLabelKey: "true",
+				nodefeature.NodeRDMACountLabelKey:   "2",
+			},
+			reported: map[string]string{
+				otherKey:                            "true",
+				nodefeature.NodeRDMACapableLabelKey: "true",
+			},
+			syncInterfaces: true,
+			wantSkip:       false,
+			wantStored: map[string]string{
+				otherKey:                            "true",
+				nodefeature.NodeRDMACapableLabelKey: "true",
+			},
+		},
+		{
+			name: "rdma.count is updated when usable HCA count changes",
+			stored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "4",
+			},
+			reported: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+			syncInterfaces: true,
+			wantSkip:       false,
+			wantStored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+		},
+		{
+			name: "stale rdma.count is kept when interface enumeration fails",
+			stored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+			reported:       map[string]string{otherKey: "true"},
+			syncInterfaces: false,
+			wantSkip:       true,
+			wantStored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+		},
+		{
 			// The same criterion for the fabric set: a node moved out of its super pod stops
 			// reporting the domain, and a key that outlives the membership names a super pod this
 			// node has left — which a scheduler would read as co-location that no longer exists.

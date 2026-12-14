@@ -2,6 +2,7 @@ package nodefeature
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 
 	core "k8s.io/api/core/v1"
@@ -29,6 +30,12 @@ const (
 	// or shared accelerator the fraction handed out need not be the close one. A consumer needing
 	// the finer answer reads the Devices object, which carries the per-interface truth.
 	NodeRDMACapableLabelKey = RDMAFeatureLabelPrefix + "capable"
+
+	// NodeRDMACountLabelKey records the number of distinct usable whole-function RDMA HCAs on this
+	// node, reduced over the union of network interfaces and host verbs devices. SR-IOV-partitioned
+	// PFs and VFs, externally owned devices, and HCAs whose links are all failed are excluded.
+	// Omitted when zero so stale values under RDMAFeatureLabelPrefix are removed.
+	NodeRDMACountLabelKey = RDMAFeatureLabelPrefix + "count"
 
 	// NodeRDMADistanceLabelKey is the CLOSEST bus distance any accelerator on this node has to an
 	// RDMA-capable interface, as one of the distance vocabulary's words.
@@ -151,8 +158,8 @@ func GetRDMAResourceName(mode workercore.DeviceAllocationMode) core.ResourceName
 }
 
 // ConstructRDMANodeLabels constructs the RDMA feature labels from one detect pass's inventory.
-// The devices argument is the pass's host verbs inventory, and it decides one key alone: the
-// external-owner key, which is set on ownership evidence rather than on any usable endpoint.
+// The devices argument is the pass's host verbs inventory; it drives NodeRDMAExternalLabelKey and
+// joins interfaces to compute NodeRDMACountLabelKey so netdev-free HCAs are counted accurately.
 //
 // An endpoint counts as RDMA-capable when its link check did not conclude that the link is broken,
 // falling back to whether a device is bound only when no verdict was reached at all. So `failed` is
@@ -186,6 +193,9 @@ func ConstructRDMANodeLabels(
 			labels[NodeRDMAExternalLabelKey] = "true"
 			break
 		}
+	}
+	if count := rdmaWholeFunctionCount(interfaces, devices); count > 0 {
+		labels[NodeRDMACountLabelKey] = strconv.Itoa(count)
 	}
 	if len(capable) == 0 {
 		return labels
@@ -334,4 +344,140 @@ func closestAcceleratorDistance(
 		}
 	}
 	return closest, found
+}
+
+type rdmaLinkHealth uint8
+
+const (
+	rdmaLinkHealthNone rdmaLinkHealth = iota
+	rdmaLinkHealthFailed
+	rdmaLinkHealthUnverified
+	rdmaLinkHealthOK
+)
+
+func rdmaLinkHealthOf(link *workercore.DeviceInterfaceLink) rdmaLinkHealth {
+	if link == nil {
+		return rdmaLinkHealthUnverified
+	}
+	switch link.State {
+	case workercore.DeviceInterfaceLinkStateOK:
+		return rdmaLinkHealthOK
+	case workercore.DeviceInterfaceLinkStateFailed:
+		return rdmaLinkHealthFailed
+	default:
+		return rdmaLinkHealthUnverified
+	}
+}
+
+func rdmaLinkHealthFromPorts(ports []device.RDMAPort) rdmaLinkHealth {
+	if len(ports) == 0 {
+		return rdmaLinkHealthUnverified
+	}
+	unreadable := false
+	for i := range ports {
+		p := &ports[i]
+		if p.State == "ACTIVE" && p.PhysicalState == "LinkUp" {
+			return rdmaLinkHealthOK
+		}
+		if p.State == "" || p.PhysicalState == "" {
+			unreadable = true
+		}
+	}
+	if unreadable {
+		return rdmaLinkHealthUnverified
+	}
+	return rdmaLinkHealthFailed
+}
+
+// rdmaWholeFunctionCount counts distinct usable whole-function RDMA HCAs across the union of
+// interfaces and host verbs devices, excluding SR-IOV-partitioned PFs and VFs, externally owned
+// devices, and HCAs whose links are all failed.
+func rdmaWholeFunctionCount(interfaces []device.Interface, devices []device.RDMADevice) int {
+	excludedHCAs := make(map[string]struct{})
+	partitionedParentPCIs := make(map[string]struct{})
+
+	for i := range devices {
+		dev := &devices[i]
+		if dev.Name == "" {
+			continue
+		}
+		if dev.Owner == device.RDMADeviceOwnerExternal {
+			excludedHCAs[dev.Name] = struct{}{}
+			continue
+		}
+		if dev.VirtualFunction {
+			excludedHCAs[dev.Name] = struct{}{}
+			if dev.ParentPciBusID != "" {
+				partitionedParentPCIs[dev.ParentPciBusID] = struct{}{}
+			}
+		}
+	}
+
+	for i := range interfaces {
+		iface := &interfaces[i]
+		if iface.SRIOV && len(iface.VirtualFunctions) > 0 {
+			if iface.RDMADevice != "" {
+				excludedHCAs[iface.RDMADevice] = struct{}{}
+			}
+			if iface.PciBusID != "" {
+				partitionedParentPCIs[iface.PciBusID] = struct{}{}
+			}
+		}
+		for j := range iface.VirtualFunctions {
+			if vfHCA := iface.VirtualFunctions[j].RDMADevice; vfHCA != "" {
+				excludedHCAs[vfHCA] = struct{}{}
+			}
+		}
+	}
+
+	hcaHealth := make(map[string]rdmaLinkHealth)
+	ifaceHCAs := make(map[string]struct{})
+	for i := range interfaces {
+		iface := &interfaces[i]
+		if iface.RDMADevice == "" || (iface.SRIOV && len(iface.VirtualFunctions) > 0) {
+			continue
+		}
+		if iface.PciBusID != "" {
+			if _, partitioned := partitionedParentPCIs[iface.PciBusID]; partitioned {
+				excludedHCAs[iface.RDMADevice] = struct{}{}
+				continue
+			}
+		}
+		if _, excluded := excludedHCAs[iface.RDMADevice]; excluded {
+			continue
+		}
+		ifaceHCAs[iface.RDMADevice] = struct{}{}
+		if h := rdmaLinkHealthOf(iface.Link); h > hcaHealth[iface.RDMADevice] {
+			hcaHealth[iface.RDMADevice] = h
+		}
+	}
+
+	for i := range devices {
+		dev := &devices[i]
+		if dev.Name == "" || dev.Owner == device.RDMADeviceOwnerExternal || dev.VirtualFunction {
+			continue
+		}
+		if _, excluded := excludedHCAs[dev.Name]; excluded {
+			continue
+		}
+		if dev.PciBusID != "" {
+			if _, partitioned := partitionedParentPCIs[dev.PciBusID]; partitioned {
+				continue
+			}
+		}
+		if _, bound := ifaceHCAs[dev.Name]; bound {
+			continue
+		}
+		if h := rdmaLinkHealthFromPorts(dev.Ports); h > hcaHealth[dev.Name] {
+			hcaHealth[dev.Name] = h
+		}
+	}
+
+	count := 0
+	for _, h := range hcaHealth {
+		if h != rdmaLinkHealthFailed {
+			count++
+		}
+	}
+	return count
 }
