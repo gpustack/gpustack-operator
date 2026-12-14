@@ -111,11 +111,11 @@ for every positive interface count (with `feature.gpustack.ai/rdma.count > N-1` 
 | **Aggregated `Server`** (no KV connector) | `0`, or `> 0` on single-`Pod`, multi-`Pod`, or Elastic EP `Server` | Grants `device.gpustack.ai/rdma.shared` + `IPC_LOCK`/`SYS_RESOURCE` when `interface > 0`; renders no KV connector or Host RoCE wrapper | Single-`Pod` `Server` works on any engine without activating Host RoCE |
 | **Constrained static-UB / custom take-over** | `0` or `> 0` | Skips operator CLI, KV/transfer env, and Host RoCE wrapper synthesis; sets `status.roles[].unmanaged: true`; grants `device.gpustack.ai/rdma.shared` + `IPC_LOCK`/`SYS_RESOURCE` when `interface > 0` | Use *`roles[].command`* take-over and *`additionalVolumes`* with `instance-host-path-volume-allowed: "true"` |
 
-- **Ascend A5 `vLLM` `hostPID` default**: When *`roles[].hostPID`* is unset, Ascend A5 (`"950"`)
-  `vLLM` roles default `pod.spec.hostPID: true` so `vllm-ascend` CPU binding can locate and pin
-  host `uvb_poll_window_thread` threads. Ascend A2/A3, `SGLang`, and non-Ascend roles default
-  `false`. Set `roles[].hostPID: false` explicitly in namespaces enforcing `baseline` or
-  `restricted` Pod Security Standards.
+- **Ascend A5 `vLLM` `hostPID` default**: When *`roles[].hostPID`* is unset, managed Ascend A5
+  (`"950"`) `vLLM` roles default `pod.spec.hostPID: true` so `vllm-ascend` CPU binding can locate
+  and pin host `uvb_poll_window_thread` threads. Ascend A2/A3, `SGLang`, *`command`* take-over, and
+  non-Ascend roles default `false`. Set `roles[].hostPID` explicitly to override (`false` under
+  `baseline`/`restricted` Pod Security Standards, or `true` on take-over roles that run `vLLM`).
 - **Symmetric pair interfaces**: Set *`resources.interface > 0`* on both `Prefill` and `Decode`;
   asymmetric requests fail admission.
 - **Tenant `/host` exclusion**: `ModelDeployment` tenant engine `Pod`s never mount `/host`. They
@@ -221,7 +221,7 @@ On Ascend A5 remote weight delivery (`hixl`, CANN 9.2+ on `vLLM` and `SGLang`, w
 | **A5 UB H2H** | Set `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_ctp:host"]}'` on source and target | Pure Host-to-Host UB over `ub_ctp:host` using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
 | **A5 UBG** | Set `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["ub_rtp:device"]}'` on source and target | Cross-SuperPod UBG over `ub_rtp:device` using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
 | **A5 UBoE** | Set `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'` on source and target | UBoE over `uboe:device` using `aclrtMallocHost`; no `/etc/hixlep` or `hostNetwork` |
-| **A5 Host RoCE** | Source `hostRoCE.enabled: true` + target `interface > 0` | Grants target `device.gpustack.ai/rdma*`, defaults `roce:host`, mounts `/host` RO on source `worker` (`hostRootMount.enabled: true`), conditionally mounts `/etc/hixlep` on target via `device-manager`, probes `/etc/hixlep` with CANN 9.3 auto-gen fallback, and uses `2 MiB`-aligned `mmap` |
+| **A5 Host RoCE** | Source `hostRoCE.enabled: true` + target `interface > 0` | Grants target `device.gpustack.ai/rdma.shared` (with `rdma.count > N-1` affinity at `>= 2`), defaults `roce:host`, mounts `/host` RO on source `worker` (`hostRootMount.enabled: true`), conditionally mounts `/etc/hixlep` on target via `device-manager`, probes `/etc/hixlep` with CANN 9.3 auto-gen fallback, and uses `2 MiB`-aligned `mmap` |
 | **Non-A5 A2/A3** | `910B`/`910C`, `hostRoCE.enabled: false`, `interface: 0` | Legacy `hixl` path using `aclrtMallocHost`; no `/etc/hixlep`, `/host`, or `hostNetwork` |
 
 ### Source and SDK rules

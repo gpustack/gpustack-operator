@@ -257,8 +257,9 @@ legacy rendering.
   for UBG (`ub_rtp:device`) or UBoE (`uboe:device`).
 - **Host RoCE (`interface > 0`)**: Set *`resources.interface > 0`* on both *Prefill* and *Decode*
   (or `KVCache` *Server*) for vLLM roles with converged `"950"`. The operator requests
-  `device.gpustack.ai/rdma.shared` (`1`) or `device.gpustack.ai/rdma` (`> 1`) and defaults
-  `ASCEND_GLOBAL_RESOURCE_CONFIG` to `'{"comm_resource_config.protocol_desc":["roce:host"]}'`.
+  `device.gpustack.ai/rdma.shared` (with `feature.gpustack.ai/rdma.count > N-1` placement affinity
+  at `>= 2`) and defaults `ASCEND_GLOBAL_RESOURCE_CONFIG` to
+  `'{"comm_resource_config.protocol_desc":["roce:host"]}'`.
 - **Conditional `/etc/hixlep` vs auto-generation**: Tenant `Pod`s never mount `/host`.
   `device-manager` mounts `/etc/hixlep` read-only when present on the host, and the vLLM startup
   wrapper injects outer `ascend_local_comm_res_path: "/etc/hixlep"` only when `/etc/hixlep` exists
