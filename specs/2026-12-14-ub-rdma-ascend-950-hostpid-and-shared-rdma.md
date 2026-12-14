@@ -265,7 +265,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `readRDMAParent` resolves bus via `busFromSubsystem` (falling back to `classifyBus`) while enforcing `!virtual`; PCI parents keep `PciBusID` and `AllocationUnit`, UB parents leave `PciBusID` empty and set `AllocationUnit` to the UB bus device ID, virtual devices leave both empty; `pkg/device/rdma.go` documents UB `AllocationUnit`; table-driven unit tests cover PCI, UB, virtual, and `RDMASnapshotRevision` updates.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/devicemanager/detector/... ./pkg/device/...`
 
-- [ ] **T2 · HCA-keyed RDMA token identity and deduplication**
+- [x] **T2 · HCA-keyed RDMA token identity and deduplication**
       Blocked by: None
       Owns: `pkg/deviceplugin/rdma_endpoint.go`, `pkg/deviceplugin/rdma_endpoint_test.go`, `pkg/deviceplugin/rdma_selection.go`, `pkg/deviceplugin/rdma_selection_test.go`, `pkg/deviceplugin/rdma_selection_observer_test.go`, `pkg/deviceplugin/rdma_server.go`, `pkg/deviceplugin/rdma_server_test.go`, `pkg/deviceplugin/rdma_transition_listwatch_test.go`, `pkg/deviceplugin/rdma_transition_serving_test.go`, `pkg/deviceplugin/rdma_allocate.go`, `pkg/deviceplugin/rdma_allocate_test.go`, `pkg/devicemanager/allocator/mock/rdma_test.go`
       Gate: review

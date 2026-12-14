@@ -34,15 +34,12 @@ type rdmaEndpoint struct {
 	Link *workercore.DeviceInterfaceLink
 }
 
-// endpointOf returns the Resource naming one RDMA endpoint: its physical function, and the
-// endpoint itself. The two are equal for an interface serving a whole-function mode, and differ
-// for a virtual function, which is what lets one lookup reach both without a second key.
-//
-// It is a locator, not a record: everything a response needs — the RDMA device name, the NUMA
-// affinity, the link verdict — is read back out of the inventory capture the response started
-// from, so a token can never carry a stale copy of a fact the detector has since corrected.
-func endpointOf(iface *workercore.DeviceInterface, endpoint string) Resource {
-	return Resource{Group: iface.Name, Device: endpoint}
+// endpointOf returns the Resource naming one RDMA endpoint by its stable HCA name.
+// Both Group and Device carry the RDMA device name so whole-function and virtual-function
+// token IDs stay anchored on the HCA (<hca>:<hca>:<index>) even when host netdevs move
+// across network namespaces or a physical function has no host netdev.
+func endpointOf(rdmaDevice string) Resource {
+	return Resource{Group: rdmaDevice, Device: rdmaDevice}
 }
 
 // rdmaEndpoints returns the RDMA endpoints the interface advertises under the allocation mode,
@@ -81,12 +78,8 @@ func rdmaEndpoints(iface *workercore.DeviceInterface, mode workercore.DeviceAllo
 			if vf.RDMADevice == "" {
 				continue
 			}
-			vfName := vf.Name
-			if vfName == "" {
-				vfName = vf.RDMADevice
-			}
 			endpoints = append(endpoints, rdmaEndpoint{
-				Resource:   endpointOf(iface, vfName),
+				Resource:   endpointOf(vf.RDMADevice),
 				RDMADevice: vf.RDMADevice,
 				Topology:   numaTopologyOf(vf.NumaAffinity, iface.NumaAffinity),
 				Link:       vf.Link.DeepCopy(),
@@ -100,7 +93,7 @@ func rdmaEndpoints(iface *workercore.DeviceInterface, mode workercore.DeviceAllo
 			return nil
 		}
 		return []rdmaEndpoint{{
-			Resource:   endpointOf(iface, iface.Name),
+			Resource:   endpointOf(iface.RDMADevice),
 			RDMADevice: iface.RDMADevice,
 			Topology:   numaTopologyOf(iface.NumaAffinity, ""),
 			Link:       iface.Link.DeepCopy(),

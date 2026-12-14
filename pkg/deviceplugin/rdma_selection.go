@@ -258,6 +258,48 @@ func captureRDMAInterfaceSnapshotFrom(
 	return snap
 }
 
+// endpoints derives the deduplicated RDMA endpoints served under mode in first-seen hardware
+// order. Multiple netdevs bound to the same HCA collapse into one endpoint whose link verdict
+// merges deterministically with precedence OK > Unverified/nil > Failed.
+func (s rdmaInterfaceSnapshot) endpoints(mode workercore.DeviceAllocationMode) []rdmaEndpoint {
+	out := make([]rdmaEndpoint, 0, len(s.interfaces))
+	indexByRes := make(map[Resource]int, len(s.interfaces))
+	for i := range s.interfaces {
+		iface := &s.interfaces[i]
+		for _, ep := range rdmaEndpoints(iface, mode) {
+			if idx, dup := indexByRes[ep.Resource]; dup {
+				existing := &out[idx]
+				if rdmaLinkRank(ep.Link) > rdmaLinkRank(existing.Link) {
+					existing.Link = ep.Link
+				}
+				if existing.Topology == nil && ep.Topology != nil {
+					existing.Topology = ep.Topology
+				}
+				continue
+			}
+			indexByRes[ep.Resource] = len(out)
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+// rdmaLinkRank orders link verdicts so deduplication resolves deterministically:
+// OK > Unverified > nil > Failed.
+func rdmaLinkRank(link *workercore.DeviceInterfaceLink) int {
+	if link == nil {
+		return 1
+	}
+	switch link.State {
+	case workercore.DeviceInterfaceLinkStateOK:
+		return 3
+	case workercore.DeviceInterfaceLinkStateFailed:
+		return 0
+	default:
+		return 2
+	}
+}
+
 // isHCAEligible reports whether the named HCA is eligible for healthy advertisement, preferred
 // allocation, and container device injection under this snapshot.
 func (s rdmaInterfaceSnapshot) isHCAEligible(hca string) bool {

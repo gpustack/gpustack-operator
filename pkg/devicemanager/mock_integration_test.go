@@ -565,7 +565,7 @@ rdmaDevices:
 
 	rdmaAllocResp, err := rdmaCli.Allocate(runCtx, &kubeletdeviceplugin.AllocateRequest{
 		ContainerRequests: []*kubeletdeviceplugin.ContainerAllocateRequest{{
-			DevicesIds: []string{"eth-rdma0:eth-rdma0:0000"},
+			DevicesIds: []string{"mlx5_0:mlx5_0:0000"},
 		}},
 	})
 	require.NoError(t, err)

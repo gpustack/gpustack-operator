@@ -232,30 +232,28 @@ func (s *rdmaServer) getListAndWatchResponse(ctx context.Context) (*ListAndWatch
 	}
 	resp := &ListAndWatchResponse{}
 	snap := s.captureInterfaceSnapshot(devs)
-	endpoints := make([]advertisedEndpoint, 0)
-	for i := range snap.interfaces {
-		iface := &snap.interfaces[i]
-		for _, ep := range rdmaEndpoints(iface, s.AllocationMode) {
-			// A link verdict or policy exclusion withholds an endpoint's tokens from new Pods by
-			// marking them, never by withdrawing them: removing an advertised ID strands the
-			// kubelet's checkpointed allocation for whatever container holds it. No verdict at all
-			// is not a verdict of failure — an endpoint reached here carries a bound RDMA device,
-			// so a missing link record is the unverified case arriving by a different route.
-			health := deviceplugin.Healthy
-			if (ep.Link != nil && ep.Link.State == workercore.DeviceInterfaceLinkStateFailed) ||
-				!snap.isHCAEligible(ep.RDMADevice) {
-				health = deviceplugin.Unhealthy
-			}
-			// The partition family carries a NUMA hint too, where the accelerator partition
-			// pool carries none: an RDMA partition token names exactly one virtual function,
-			// whose affinity a hint can honor, while an accelerator partition token names no
-			// accelerator at all.
-			endpoints = append(endpoints, advertisedEndpoint{
-				health:   health,
-				ids:      rdmaDeviceIDs(ep.Resource, s.AllocationMode),
-				topology: ep.Topology,
-			})
+	snapEndpoints := snap.endpoints(s.AllocationMode)
+	endpoints := make([]advertisedEndpoint, 0, len(snapEndpoints))
+	for _, ep := range snapEndpoints {
+		// A link verdict or policy exclusion withholds an endpoint's tokens from new Pods by
+		// marking them, never by withdrawing them: removing an advertised ID strands the
+		// kubelet's checkpointed allocation for whatever container holds it. No verdict at all
+		// is not a verdict of failure — an endpoint reached here carries a bound RDMA device,
+		// so a missing link record is the unverified case arriving by a different route.
+		health := deviceplugin.Healthy
+		if (ep.Link != nil && ep.Link.State == workercore.DeviceInterfaceLinkStateFailed) ||
+			!snap.isHCAEligible(ep.RDMADevice) {
+			health = deviceplugin.Unhealthy
 		}
+		// The partition family carries a NUMA hint too, where the accelerator partition
+		// pool carries none: an RDMA partition token names exactly one virtual function,
+		// whose affinity a hint can honor, while an accelerator partition token names no
+		// accelerator at all.
+		endpoints = append(endpoints, advertisedEndpoint{
+			health:   health,
+			ids:      rdmaDeviceIDs(ep.Resource, s.AllocationMode),
+			topology: ep.Topology,
+		})
 	}
 
 	for round := 0; round < int(rdmaPoolSizeOf(s.AllocationMode)); round++ {
@@ -355,16 +353,14 @@ func (s *rdmaServer) GetPreferredAllocation(ctx context.Context, req *PreferredA
 // selection excludes — unselected or externally owned. The order is the inventory's hardware
 // order, which is the order the spread promises.
 func (s *rdmaServer) eligibleRDMAEndpoints(snap rdmaInterfaceSnapshot) []rdmaEndpoint {
-	endpoints := make([]rdmaEndpoint, 0)
-	for i := range snap.interfaces {
-		iface := &snap.interfaces[i]
-		for _, ep := range rdmaEndpoints(iface, s.AllocationMode) {
-			if (ep.Link != nil && ep.Link.State == workercore.DeviceInterfaceLinkStateFailed) ||
-				!snap.isHCAEligible(ep.RDMADevice) {
-				continue
-			}
-			endpoints = append(endpoints, ep)
+	snapEndpoints := snap.endpoints(s.AllocationMode)
+	endpoints := make([]rdmaEndpoint, 0, len(snapEndpoints))
+	for _, ep := range snapEndpoints {
+		if (ep.Link != nil && ep.Link.State == workercore.DeviceInterfaceLinkStateFailed) ||
+			!snap.isHCAEligible(ep.RDMADevice) {
+			continue
 		}
+		endpoints = append(endpoints, ep)
 	}
 	return endpoints
 }

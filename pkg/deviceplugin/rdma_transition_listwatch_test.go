@@ -182,21 +182,21 @@ func TestRDMAServingListWatchWithoutOwner(t *testing.T) {
 		{
 			name:      "exclusive",
 			mode:      workercore.DeviceAllocationModeExclusive,
-			oldPrefix: "ib0:ib0",
-			newPrefix: "eth1:eth1",
+			oldPrefix: "mlx5_1:mlx5_1",
+			newPrefix: "mlx5_2:mlx5_2",
 		},
 		{
 			name:      "shared",
 			mode:      workercore.DeviceAllocationModeShared,
-			oldPrefix: "ib0:ib0",
-			newPrefix: "eth1:eth1",
+			oldPrefix: "mlx5_1:mlx5_1",
+			newPrefix: "mlx5_2:mlx5_2",
 		},
 		{
 			name:        "partitioned",
 			mode:        workercore.DeviceAllocationModePartitioned,
 			partitioned: true,
-			oldPrefix:   "pf0:vf0",
-			newPrefix:   "pf0:vf1",
+			oldPrefix:   "mlx5_1:mlx5_1",
+			newPrefix:   "mlx5_2:mlx5_2",
 		},
 	}
 

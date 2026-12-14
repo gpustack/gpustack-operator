@@ -60,7 +60,7 @@ func TestRDMAEndpointsModeJudgment(t *testing.T) {
 					{Name: "vf1", RDMADevice: "mlx5_2"},
 				},
 			},
-			wantPartitioned: []string{"vf0", "vf1"},
+			wantPartitioned: []string{"mlx5_1", "mlx5_2"},
 		},
 		{
 			name: "a physical function with zero virtual functions serves the whole-function modes",
@@ -69,7 +69,7 @@ func TestRDMAEndpointsModeJudgment(t *testing.T) {
 				SRIOV:      true,
 				RDMADevice: "mlx5_0",
 			},
-			wantWhole: []string{"pf0"},
+			wantWhole: []string{"mlx5_0"},
 		},
 		{
 			name: "an interface that is not a physical function serves the whole-function modes",
@@ -77,7 +77,7 @@ func TestRDMAEndpointsModeJudgment(t *testing.T) {
 				Name:       "eth0",
 				RDMADevice: "rxe0_eth0",
 			},
-			wantWhole: []string{"eth0"},
+			wantWhole: []string{"rxe0_eth0"},
 		},
 		{
 			// Being a physical function and having virtual functions are separate facts in the
@@ -93,17 +93,29 @@ func TestRDMAEndpointsModeJudgment(t *testing.T) {
 					{Name: "vf1", RDMADevice: "mlx5_2"},
 				},
 			},
-			wantWhole: []string{"eth0"},
+			wantWhole: []string{"rxe0_eth0"},
+		},
+		{
+			name: "a netdev-free physical function with a PCI address name keys virtual functions on HCA",
+			iface: workercore.DeviceInterface{
+				Name:     "0000:20:00.0",
+				PciBusID: "0000:20:00.0",
+				SRIOV:    true,
+				VirtualFunctions: []workercore.DeviceInterfaceVirtualFunction{
+					{Name: "mlx5_1", RDMADevice: "mlx5_1"},
+				},
+			},
+			wantPartitioned: []string{"mlx5_1"},
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			for _, mode := range rdmaWholeFunctionModes {
-				assertRDMAEndpoints(t, mode.String(), c.iface.Name,
+				assertRDMAEndpoints(t, mode.String(),
 					rdmaEndpoints(&c.iface, mode), c.wantWhole)
 			}
-			assertRDMAEndpoints(t, workercore.DeviceAllocationModePartitioned.String(), c.iface.Name,
+			assertRDMAEndpoints(t, workercore.DeviceAllocationModePartitioned.String(),
 				rdmaEndpoints(&c.iface, workercore.DeviceAllocationModePartitioned), c.wantPartitioned)
 		})
 	}
@@ -132,17 +144,17 @@ func TestRDMAEndpointsRequireDeviceName(t *testing.T) {
 					{Name: "vf1", RDMADevice: "mlx5_2"},
 				},
 			},
-			wantPartitioned: []string{"vf1"},
+			wantPartitioned: []string{"mlx5_2"},
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			for _, mode := range rdmaWholeFunctionModes {
-				assertRDMAEndpoints(t, mode.String(), c.iface.Name,
+				assertRDMAEndpoints(t, mode.String(),
 					rdmaEndpoints(&c.iface, mode), nil)
 			}
-			assertRDMAEndpoints(t, workercore.DeviceAllocationModePartitioned.String(), c.iface.Name,
+			assertRDMAEndpoints(t, workercore.DeviceAllocationModePartitioned.String(),
 				rdmaEndpoints(&c.iface, workercore.DeviceAllocationModePartitioned), c.wantPartitioned)
 		})
 	}
@@ -282,18 +294,17 @@ func TestRDMAEndpointNumaTopology(t *testing.T) {
 }
 
 // assertRDMAEndpoints asserts the endpoint locators one mode advertises for one interface, and
-// that every advertised endpoint carries the RDMA device name an allocation resolves to a
-// character device.
+// that every advertised endpoint keys its Resource on its RDMA device name.
 func assertRDMAEndpoints(
-	t *testing.T, mode, group string, got []rdmaEndpoint, want []string,
+	t *testing.T, mode string, got []rdmaEndpoint, want []string,
 ) {
 	t.Helper()
 	require.Len(t, got, len(want), "%s: advertised endpoints", mode)
-	for i, name := range want {
-		assert.Equal(t, Resource{Group: group, Device: name}, got[i].Resource,
+	for i, hca := range want {
+		assert.Equal(t, Resource{Group: hca, Device: hca}, got[i].Resource,
 			"%s: endpoint locator", mode)
-		assert.NotEmpty(t, got[i].RDMADevice,
-			"%s: an advertised endpoint carries an RDMA device name", mode)
+		assert.Equal(t, hca, got[i].RDMADevice,
+			"%s: endpoint RDMA device name", mode)
 	}
 }
 

@@ -190,16 +190,16 @@ rdmaDevices:
 
 	prefResp, err := exCli.GetPreferredAllocation(ctx, &kubeletdeviceplugin.PreferredAllocationRequest{
 		ContainerRequests: []*kubeletdeviceplugin.ContainerPreferredAllocationRequest{{
-			AvailableDeviceIDs: []string{"eth0:eth0:0000"},
+			AvailableDeviceIDs: []string{"mlx5_0:mlx5_0:0000"},
 			AllocationSize:     1,
 		}},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"eth0:eth0:0000"}, prefResp.ContainerResponses[0].DeviceIDs)
+	assert.Equal(t, []string{"mlx5_0:mlx5_0:0000"}, prefResp.ContainerResponses[0].DeviceIDs)
 
 	allocResp, err := exCli.Allocate(ctx, &kubeletdeviceplugin.AllocateRequest{
 		ContainerRequests: []*kubeletdeviceplugin.ContainerAllocateRequest{{
-			DevicesIds: []string{"eth0:eth0:0000", "mlx5_1:mlx5_1:0000"},
+			DevicesIds: []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
 		}},
 	})
 	require.NoError(t, err)
@@ -229,7 +229,7 @@ rdmaDevices:
 
 	vfResp, err := partCli.Allocate(ctx, &kubeletdeviceplugin.AllocateRequest{
 		ContainerRequests: []*kubeletdeviceplugin.ContainerAllocateRequest{{
-			DevicesIds: []string{"eth1:eth1v0:0000"},
+			DevicesIds: []string{"mlx5_2:mlx5_2:0000"},
 		}},
 	})
 	require.NoError(t, err)
@@ -313,7 +313,7 @@ func TestRDMAServer_InventoryAugmentationExternalOwnerAndStop(t *testing.T) {
 	// Synthesized VF attached to pf0 plus orphan VF resolve cleanly with zero host devices/mounts.
 	resp, err := dpSrv.Allocate(ctx, &kubeletdeviceplugin.AllocateRequest{
 		ContainerRequests: []*kubeletdeviceplugin.ContainerAllocateRequest{{
-			DevicesIds: []string{"pf0:mlx5_vf0:0000", "mlx5_orphan_vf:mlx5_orphan_vf:0000"},
+			DevicesIds: []string{"mlx5_vf0:mlx5_vf0:0000", "mlx5_orphan_vf:mlx5_orphan_vf:0000"},
 		}},
 	})
 	require.NoError(t, err)
@@ -416,14 +416,14 @@ rdmaDevices:
 			name:            "default no-policy selects owned HCAs and excludes external owner",
 			mode:            workercore.DeviceAllocationModeExclusive,
 			useSpecStoreInv: true,
-			grantIDs:        []string{"ib0:ib0:0000", "eth1:eth1:0000"},
-			wantPreferred:   []string{"ib0:ib0:0000"},
+			grantIDs:        []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
+			wantPreferred:   []string{"mlx5_0:mlx5_0:0000"},
 			wantNCCL:        "=mlx5_0,mlx5_1",
 			wantRDMADevs:    "mlx5_0,mlx5_1",
 			wantMockDevs:    "mlx5_0,mlx5_1",
 			wantHealthByID: map[string]string{
-				"ib0:ib0:0000":   kubeletdeviceplugin.Healthy,
-				"eth1:eth1:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_0:mlx5_0:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_1:mlx5_1:0000": kubeletdeviceplugin.Healthy,
 			},
 		},
 		{
@@ -436,14 +436,14 @@ rdmaDevices:
 					Include:      []string{"mlx5_1"},
 				},
 			}},
-			grantIDs:      []string{"ib0:ib0:0000", "eth1:eth1:0000"},
-			wantPreferred: []string{"eth1:eth1:0000"},
+			grantIDs:      []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
+			wantPreferred: []string{"mlx5_1:mlx5_1:0000"},
 			wantNCCL:      "=mlx5_1",
 			wantRDMADevs:  "mlx5_1",
 			wantMockDevs:  "mlx5_1",
 			wantHealthByID: map[string]string{
-				"ib0:ib0:0000":   kubeletdeviceplugin.Unhealthy,
-				"eth1:eth1:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_0:mlx5_0:0000": kubeletdeviceplugin.Unhealthy,
+				"mlx5_1:mlx5_1:0000": kubeletdeviceplugin.Healthy,
 			},
 		},
 		{
@@ -456,14 +456,14 @@ rdmaDevices:
 					Exclude:      []string{"mlx5_0"},
 				},
 			}},
-			grantIDs:      []string{"ib0:ib0:0000"},
-			wantPreferred: []string{"eth1:eth1:0000"},
+			grantIDs:      []string{"mlx5_0:mlx5_0:0000"},
+			wantPreferred: []string{"mlx5_1:mlx5_1:0000"},
 			wantNCCL:      "",
 			wantRDMADevs:  "",
 			wantMockDevs:  "",
 			wantHealthByID: map[string]string{
-				"ib0:ib0:0000":   kubeletdeviceplugin.Unhealthy,
-				"eth1:eth1:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_0:mlx5_0:0000": kubeletdeviceplugin.Unhealthy,
+				"mlx5_1:mlx5_1:0000": kubeletdeviceplugin.Healthy,
 			},
 		},
 		{
@@ -478,14 +478,14 @@ rdmaDevices:
 					Port:         ptr.To(int32(1)),
 				},
 			}},
-			grantIDs:      []string{"ib0:ib0:0000", "eth1:eth1:0000"},
-			wantPreferred: []string{"ib0:ib0:0000"},
+			grantIDs:      []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
+			wantPreferred: []string{"mlx5_0:mlx5_0:0000"},
 			wantNCCL:      "=mlx5_0:1,mlx5_1:1",
 			wantRDMADevs:  "mlx5_0,mlx5_1",
 			wantMockDevs:  "mlx5_0,mlx5_1",
 			wantHealthByID: map[string]string{
-				"ib0:ib0:0000":   kubeletdeviceplugin.Healthy,
-				"eth1:eth1:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_0:mlx5_0:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_1:mlx5_1:0000": kubeletdeviceplugin.Healthy,
 			},
 		},
 		{
@@ -499,14 +499,14 @@ rdmaDevices:
 					Port:         ptr.To(int32(2)),
 				},
 			}},
-			grantIDs:      []string{"ib0:ib0:0000", "eth1:eth1:0000"},
-			wantPreferred: []string{"eth1:eth1:0000"},
+			grantIDs:      []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
+			wantPreferred: []string{"mlx5_1:mlx5_1:0000"},
 			wantNCCL:      "=mlx5_1:2",
 			wantRDMADevs:  "mlx5_1",
 			wantMockDevs:  "mlx5_1",
 			wantHealthByID: map[string]string{
-				"ib0:ib0:0000":   kubeletdeviceplugin.Unhealthy,
-				"eth1:eth1:0000": kubeletdeviceplugin.Healthy,
+				"mlx5_0:mlx5_0:0000": kubeletdeviceplugin.Unhealthy,
+				"mlx5_1:mlx5_1:0000": kubeletdeviceplugin.Healthy,
 			},
 		},
 		{
@@ -528,14 +528,14 @@ rdmaDevices:
 					},
 				},
 			},
-			grantIDs:      []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+			grantIDs:      []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
 			wantPreferred: nil,
 			wantNCCL:      "",
 			wantRDMADevs:  "",
 			wantMockDevs:  "",
 			wantHealthByID: map[string]string{
-				"ib0:ib0:0000":   kubeletdeviceplugin.Unhealthy,
-				"eth1:eth1:0000": kubeletdeviceplugin.Unhealthy,
+				"mlx5_0:mlx5_0:0000": kubeletdeviceplugin.Unhealthy,
+				"mlx5_1:mlx5_1:0000": kubeletdeviceplugin.Unhealthy,
 			},
 		},
 	}
@@ -617,7 +617,7 @@ rdmaDevices:
 			// Verify GetPreferredAllocation honors policy eligibility.
 			prefResp, err := dpSrv.GetPreferredAllocation(context.Background(), &kubeletdeviceplugin.PreferredAllocationRequest{
 				ContainerRequests: []*kubeletdeviceplugin.ContainerPreferredAllocationRequest{{
-					AvailableDeviceIDs: []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+					AvailableDeviceIDs: []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
 					AllocationSize:     1,
 				}},
 			})
