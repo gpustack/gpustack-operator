@@ -3,6 +3,9 @@ package rdma
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"gpustack.ai/gpustack/pkg/device"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/hostfs"
 )
 
 // The RDMA servers are deviceplugin's own unexported type behind its Server interface, so they are
@@ -274,4 +278,168 @@ func TestStop_EndsTheRun(t *testing.T) {
 		t.Fatal("Start did not return after Stop")
 	}
 	assert.Equal(t, 1, f.startCount())
+}
+
+func makeFakeHostRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	for _, dir := range []string{"etc", "proc", "usr"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o755))
+	}
+	return root
+}
+
+func TestNewAndStop_HostRootLifecycle(t *testing.T) {
+	cases := []struct {
+		name         string
+		hostRoot     func(t *testing.T) string
+		wantHostOpen bool
+	}{
+		{
+			name:         "valid host root opens shared hostFS and Stop closes it",
+			hostRoot:     makeFakeHostRoot,
+			wantHostOpen: true,
+		},
+		{
+			name:         "empty host root degrades cleanly with nil hostFS",
+			hostRoot:     func(t *testing.T) string { return "" },
+			wantHostOpen: false,
+		},
+		{
+			name: "missing host root degrades cleanly with nil hostFS",
+			hostRoot: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "missing")
+			},
+			wantHostOpen: false,
+		},
+		{
+			name: "invalid host root missing markers degrades cleanly with nil hostFS",
+			hostRoot: func(t *testing.T) string {
+				return t.TempDir()
+			},
+			wantHostOpen: false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			alloc, ok := New(device.AllocatorOptions{
+				Logger:   logr.Discard(),
+				HostRoot: c.hostRoot(t),
+			}).(*aggregated)
+			require.True(t, ok)
+			require.Len(t, alloc.servers, len(alloc.modes))
+
+			if !c.wantHostOpen {
+				assert.Nil(t, alloc.hostFS)
+				alloc.Stop()
+				return
+			}
+
+			require.NotNil(t, alloc.hostFS)
+			_, err := alloc.hostFS.Stat("/etc")
+			require.NoError(t, err)
+
+			alloc.Stop()
+			alloc.Stop()
+
+			_, err = alloc.hostFS.Stat("/etc")
+			require.Error(t, err)
+			assert.ErrorIs(t, err, fs.ErrClosed)
+		})
+	}
+}
+
+type shutdownHookServer struct {
+	started   chan struct{}
+	canceling chan struct{}
+	release   chan struct{}
+	statErr   chan error
+	hostFS    *hostfs.ReadOnlyHostFS
+}
+
+func (s *shutdownHookServer) Start(ctx context.Context, _ string) error {
+	close(s.started)
+	<-ctx.Done()
+	close(s.canceling)
+	<-s.release
+	_, err := s.hostFS.Stat("/etc")
+	s.statErr <- err
+	return nil
+}
+
+func (s *shutdownHookServer) Stop() {}
+
+func TestStop_ClosesHostFSAfterLifecycleStop(t *testing.T) {
+	hfs, err := hostfs.OpenHostRoot(makeFakeHostRoot(t))
+	require.NoError(t, err)
+
+	srv := &shutdownHookServer{
+		started:   make(chan struct{}),
+		canceling: make(chan struct{}),
+		release:   make(chan struct{}),
+		statErr:   make(chan error, 1),
+		hostFS:    hfs,
+	}
+	agg := &aggregated{
+		logger:  logr.Discard(),
+		servers: []deviceplugin.Server{srv},
+		hostFS:  hfs,
+	}
+
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- agg.Start(context.Background())
+	}()
+
+	select {
+	case <-srv.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not start")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		agg.Stop()
+	}()
+
+	select {
+	case <-srv.canceling:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not cancel server context")
+	}
+
+	// Verify Stop has not returned and hostFS remains usable while the server finishes teardown.
+	select {
+	case <-stopDone:
+		t.Fatal("Stop returned before server finished")
+	default:
+	}
+
+	close(srv.release)
+
+	select {
+	case err := <-srv.statErr:
+		require.NoError(t, err, "hostFS must remain open while server teardown is in flight")
+	case <-time.After(10 * time.Second):
+		t.Fatal("server did not report hostFS stat result")
+	}
+
+	select {
+	case <-stopDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not return after server exited")
+	}
+
+	select {
+	case err := <-startErrCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after Stop")
+	}
+
+	_, err = hfs.Stat("/etc")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, fs.ErrClosed)
 }

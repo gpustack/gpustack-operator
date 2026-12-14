@@ -17,6 +17,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/device"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/hostfs"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/utils/waitx"
 )
@@ -47,6 +48,14 @@ func WithRDMAInterfaceInventory(fn func() *device.RDMASnapshot) RDMAServerOption
 	}
 }
 
+// WithRDMAHostFS configures the read-only host root filesystem inspected during Allocate
+// for host-installed UB RDMA user-space verbs driver files.
+func WithRDMAHostFS(hfs *hostfs.ReadOnlyHostFS) RDMAServerOption {
+	return func(s *rdmaServer) {
+		s.hostFS = hfs
+	}
+}
+
 // rdmaServer serves one allocation mode's RDMA endpoints over the device-plugin gRPC API, driven
 // by the same reconciler inventory and the same serving lifecycle the accelerator servers use. It
 // holds no allocation state of its own: every response is recomputed from
@@ -63,6 +72,7 @@ type rdmaServer struct {
 
 	containerInjector RDMAContainerInjectFunc
 	inventoryFallback func() *device.RDMASnapshot
+	hostFS            *hostfs.ReadOnlyHostFS
 
 	serving
 }

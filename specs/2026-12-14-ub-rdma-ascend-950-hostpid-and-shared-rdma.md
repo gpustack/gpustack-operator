@@ -286,7 +286,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `ModelDeploymentRole.HostPID *bool` (tag `26`) and `InstanceResources.Interface *resource.Quantity` (tag `8`) are added with OpenAPI-safe doc comments; stale `ModelDeploymentRoleResources.Interface` exclusive-at-`>1` comment is updated; `make generate` (via `$HOME/.gpustack-gen/gpustack.ai/gpustack` worktree recipe) regenerates deepcopy, CRD, conversion, protobuf, OpenAPI, and client artifacts cleanly; `hack/check/api-descriptions.sh` and `go test ./api/...` pass.
       Verify: `bash hack/check/api-descriptions.sh && CGO_ENABLED=1 go test -race ./api/...`
 
-- [ ] **T3 · UB RDMA DPU hostfs read-only driver injection**
+- [x] **T3 · UB RDMA DPU hostfs read-only driver injection**
       Blocked by: T2
       Owns: `pkg/devicemanager/allocator/rdma/**`, `pkg/deviceplugin/rdma_ub_driver.go`, `pkg/deviceplugin/rdma_ub_driver_test.go`, `pkg/deviceplugin/rdma_allocate.go`, `pkg/deviceplugin/rdma_allocate_test.go`, `pkg/deviceplugin/rdma_server.go`
       Gate: review

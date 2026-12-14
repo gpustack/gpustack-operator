@@ -7,6 +7,7 @@ package rdma
 
 import (
 	"context"
+	"sync"
 
 	klog "k8s.io/klog/v2"
 
@@ -15,6 +16,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/controllers"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/utils/gox"
+	"gpustack.ai/gpustack/pkg/utils/hostfs"
 )
 
 // FamilyName names the resource family this allocator serves. A network interface belongs to the
@@ -22,6 +24,20 @@ import (
 // manufacturer's; it never reaches the detected-manufacturer loop, which is keyed on a fact RDMA
 // does not have.
 const FamilyName = "rdma"
+
+func openHostRoot(logger klog.Logger, hostRoot string) *hostfs.ReadOnlyHostFS {
+	if hostRoot == "" {
+		logger.V(4).Info("host root unset, skipping host UB RDMA driver mounts")
+		return nil
+	}
+	hfs, err := hostfs.OpenHostRoot(hostRoot)
+	if err != nil {
+		logger.Info("host root unavailable, skipping host UB RDMA driver mounts",
+			"hostRoot", hostRoot, "error", err)
+		return nil
+	}
+	return hfs
+}
 
 // New returns the RDMA allocator: one device-plugin server per allocation-mode family the control
 // flags leave in place, each serving the resource name that family owns. The switches mean what
@@ -36,6 +52,7 @@ const FamilyName = "rdma"
 // if anything ever does is the length of modes against servers, which the tests assert on.
 func New(opts device.AllocatorOptions) device.Allocator {
 	logger := opts.Logger.WithName(FamilyName)
+	hostFS := openHostRoot(logger, opts.HostRoot)
 
 	modes := []workercore.DeviceAllocationMode{
 		workercore.DeviceAllocationModeExclusive,
@@ -52,21 +69,31 @@ func New(opts device.AllocatorOptions) device.Allocator {
 
 	return &aggregated{
 		logger:     logger,
-		servers:    newServers(logger, modes),
+		servers:    newServers(logger, modes, hostFS),
 		modes:      modes,
 		kubeSocket: opts.KubeSocket,
+		hostFS:     hostFS,
 	}
 }
 
 // newServers builds one server per mode, resolving the reconciler once: the servers read the same
 // node inventory, and the constructor's refusal of a mode with no resource name is reported here
 // rather than ignored.
-func newServers(logger klog.Logger, modes []workercore.DeviceAllocationMode) []deviceplugin.Server {
+func newServers(
+	logger klog.Logger,
+	modes []workercore.DeviceAllocationMode,
+	hostFS *hostfs.ReadOnlyHostFS,
+) []deviceplugin.Server {
 	reconciler := controllers.Get[*deviceplugin.DevicesReconciler]()
 
 	servers := make([]deviceplugin.Server, 0, len(modes))
 	for _, mode := range modes {
-		server, err := deviceplugin.NewRDMAServer(logger, mode, reconciler)
+		server, err := deviceplugin.NewRDMAServer(
+			logger,
+			mode,
+			reconciler,
+			deviceplugin.WithRDMAHostFS(hostFS),
+		)
 		if err != nil {
 			logger.Error(err, "serving no resource for the allocation mode", "mode", mode.String())
 			continue
@@ -87,6 +114,9 @@ type aggregated struct {
 	// difference between "every mode is served" and "one was silently dropped".
 	modes      []workercore.DeviceAllocationMode
 	kubeSocket string
+	hostFS     *hostfs.ReadOnlyHostFS
+	// closeHostFS ensures the shared hostFS is closed at most once after lifecycle.Stop().
+	closeHostFS sync.Once
 	// lifecycle owns the context the servers run under, so that stopping this allocator ends
 	// every one of them.
 	lifecycle gox.Lifecycle
@@ -114,4 +144,9 @@ func (in *aggregated) Stop() {
 	in.logger.Info("stopping")
 
 	in.lifecycle.Stop()
+	in.closeHostFS.Do(func() {
+		if in.hostFS != nil {
+			_ = in.hostFS.Close()
+		}
+	})
 }

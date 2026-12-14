@@ -219,6 +219,8 @@ func (s *rdmaServer) allocateContainer(
 		}
 	}
 
+	appendRDMADriverMounts(s.Logger, s.hostFS, rdmaSysfsRoot, grants, ctrResp)
+
 	return ctrResp, nil
 }
 

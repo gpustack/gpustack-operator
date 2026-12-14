@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	deviceplugin "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -20,6 +21,7 @@ import (
 	"gpustack.ai/gpustack/pkg/device"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/hostfs"
 )
 
 // rdmaAllocateFixture stands everything an Allocate reads: a sysfs tree mapping RDMA device names
@@ -1411,4 +1413,172 @@ func TestRDMAServer_NetdevFreeSRIOVVFRoundTrip(t *testing.T) {
 		{HostPath: f.nodePath("uverbs2"), ContainerPath: f.nodePath("uverbs2"), Permissions: "rw"},
 		{HostPath: f.nodePath("rdma_cm"), ContainerPath: f.nodePath("rdma_cm"), Permissions: "rw"},
 	}, deviceSpecsOf(ctr))
+}
+
+func TestRDMAServer_Allocate_UBDriverInjection(t *testing.T) {
+	const nodeName = "node-rdma-ub-mixed"
+
+	cases := []struct {
+		name         string
+		ids          []string
+		ascendNode   bool
+		nilHostFS    bool
+		populateHost func(t *testing.T, root string)
+		wantMounts   []string
+		wantEnvs     map[string]string
+	}{
+		{
+			name: "allocating mlx5 on mixed node mounts zero hrn5 files",
+			ids:  []string{"mlx5_0:mlx5_0:0000"},
+			populateHost: func(t *testing.T, root string) {
+				writeHostFile(t, root, "/etc/libibverbs.d/hrn5.driver", "driver hrn5\n")
+				writeHostFile(t, root, "/usr/lib64/libhrn5.so.1", "elf")
+				symlinkHostPath(t, root, "/usr/lib64/libhrn5.so", "libhrn5.so.1")
+			},
+			wantMounts: nil,
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=mlx5_0",
+				"GPUSTACK_RDMA_DEVICES": "mlx5_0",
+			},
+		},
+		{
+			name: "allocating hrn5 mounts verified hrn5 files read-only without ASCEND_RDMA_DEVICES",
+			ids:  []string{"hrn5_0:hrn5_0:0000"},
+			populateHost: func(t *testing.T, root string) {
+				writeHostFile(t, root, "/etc/libibverbs.d/hrn5.driver", "driver hrn5\n")
+				writeHostFile(t, root, "/usr/lib64/libibverbs/libhrn5-rdmav34.so", "elf")
+				writeHostFile(t, root, "/usr/lib64/libhrn5.so.1", "elf")
+				symlinkHostPath(t, root, "/usr/lib64/libhrn5.so", "libhrn5.so.1")
+				writeHostFile(t, root, "/usr/lib64/libibv_extend.so.4.2.0", "elf")
+				symlinkHostPath(t, root, "/usr/lib64/libibv_extend.so.4", "libibv_extend.so.4.2.0")
+				symlinkHostPath(t, root, "/usr/lib64/libibv_extend.so", "libibv_extend.so.4")
+				writeHostFile(t, root, "/usr/lib64/libc_sec.so", "elf")
+			},
+			wantMounts: []string{
+				"ro:/etc/libibverbs.d/hrn5.driver",
+				"ro:/usr/lib64/libibverbs/libhrn5-rdmav34.so",
+				"ro:/usr/lib64/libhrn5.so",
+				"ro:/usr/lib64/libhrn5.so.1",
+				"ro:/usr/lib64/libibv_extend.so",
+				"ro:/usr/lib64/libibv_extend.so.4",
+				"ro:/usr/lib64/libibv_extend.so.4.2.0",
+				"ro:/usr/lib64/libc_sec.so",
+			},
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+			},
+		},
+		{
+			name:       "allocating multiple hrn5 HCAs on Ascend node deduplicates mounts alongside Ascend driver",
+			ids:        []string{"hrn5_0:hrn5_0:0000", "hrn5_1:hrn5_1:0000"},
+			ascendNode: true,
+			populateHost: func(t *testing.T, root string) {
+				writeHostFile(t, root, "/etc/libibverbs.d/hrn5.driver", "driver hrn5\n")
+				writeHostFile(t, root, "/usr/lib64/libhrn5.so.1", "elf")
+			},
+			wantMounts: []string{
+				"ro:ASCEND_DRIVER",
+				"ro:/etc/libibverbs.d/hrn5.driver",
+				"ro:/usr/lib64/libhrn5.so.1",
+			},
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0,hrn5_1",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0,hrn5_1",
+			},
+		},
+		{
+			name:         "missing host library files degrade cleanly without failing Allocate",
+			ids:          []string{"hrn5_0:hrn5_0:0000"},
+			populateHost: func(*testing.T, string) {},
+			wantMounts:   nil,
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+			},
+		},
+		{
+			name:       "nil hostFS degrades cleanly without failing Allocate",
+			ids:        []string{"hrn5_0:hrn5_0:0000"},
+			nilHostFS:  true,
+			wantMounts: nil,
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRdmaAllocateFixture(t)
+			f.mapVerbs("hrn5_0", "uverbs0")
+			f.mapVerbs("hrn5_1", "uverbs1")
+			f.mapVerbs("mlx5_0", "uverbs2")
+			addRDMADeviceHardwareID(f.sysfs, "hrn5_0", "devices/ub0/00015", "0xcc08\n", "0x8200\n", "0x0200\n")
+			addRDMADeviceHardwareID(f.sysfs, "hrn5_1", "devices/ub0/00016", "0xCC08\n", "8200\n", "")
+			addRDMADeviceHardwareID(f.sysfs, "mlx5_0", "devices/pci0/0000:02:00.0", "0x15b3\n", "0x1017\n", "")
+			f.writeNode("uverbs0")
+			f.writeNode("uverbs1")
+			f.writeNode("uverbs2")
+			f.writeNode("rdma_cm")
+
+			driverDir := filepath.Join(t.TempDir(), "driver")
+			if c.ascendNode {
+				require.NoError(t, os.MkdirAll(driverDir, 0o755))
+			}
+			origDriver := ascendDriverDir
+			ascendDriverDir = driverDir
+			t.Cleanup(func() { ascendDriverDir = origDriver })
+
+			var hfs *hostfs.ReadOnlyHostFS
+			if !c.nilHostFS {
+				root, opened := newTestHostRootFS(t)
+				hfs = opened
+				if c.populateHost != nil {
+					c.populateHost(t, root)
+				}
+			}
+
+			devs := rdmaDevices(nodeName,
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", nil),
+				wholeFunctionIface("ens0f1", "0", "hrn5_1", nil),
+				wholeFunctionIface("ib0", "1", "mlx5_0", nil),
+			)
+			if c.ascendNode {
+				devs.Spec.Groups = []workercore.DevicesGroup{{
+					ID:           "950",
+					Manufacturer: nodefeature.ManufacturerAscend,
+					Accelerators: []workercore.Accelerator{{ID: "accel-0", Index: 0}},
+				}}
+			}
+			rec := &DevicesReconciler{NodeName: nodeName, Client: nodeFixture(devs)}
+			srv, err := NewRDMAServer(logr.Discard(), workercore.DeviceAllocationModeShared, rec, WithRDMAHostFS(hfs))
+			require.NoError(t, err)
+			rdmaSrv, ok := srv.(*rdmaServer)
+			require.True(t, ok)
+
+			resp, err := rdmaSrv.Allocate(context.Background(), allocateRequest(c.ids...))
+			require.NoError(t, err)
+			require.Len(t, resp.ContainerResponses, 1)
+
+			ctr := resp.ContainerResponses[0]
+			assert.Equal(t, c.wantEnvs, ctr.Envs)
+			assert.NotContains(t, ctr.Envs, "ASCEND_RDMA_DEVICES")
+
+			wantMounts := make([]string, 0, len(c.wantMounts))
+			for _, m := range c.wantMounts {
+				if m == "ro:ASCEND_DRIVER" {
+					wantMounts = append(wantMounts, "ro:"+driverDir)
+					continue
+				}
+				wantMounts = append(wantMounts, m)
+			}
+			if len(wantMounts) == 0 {
+				assert.Empty(t, ctr.Mounts)
+			} else {
+				assert.Equal(t, wantMounts, mountSpecsOf(ctr))
+			}
+		})
+	}
 }
