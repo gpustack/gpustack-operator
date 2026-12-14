@@ -123,6 +123,7 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 		}
 		errs = append(errs, validateResourceRequests(instType, instRess)...)
 	}
+	errs = append(errs, validateInterfaceRequest(inst.Spec.Resources)...)
 	nodeErr, err := r.validateNodePin(ctx, inst.Spec.NodeName)
 	if err != nil {
 		return nil, err
@@ -315,6 +316,7 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 		// editable while it is stopped, and a malformed entry yields a Pod the API server refuses on
 		// every reconcile rather than one that merely stays Pending.
 		errs = append(errs, validateAdditionalVolumes(inst)...)
+		errs = append(errs, validateInterfaceRequest(inst.Spec.Resources)...)
 		// Re-validate the resources that will take effect on start with the SAME checks
 		// ValidateCreate applies (sign, accelerator/CPU caps, slice-percentage ranges, and
 		// per-unit RAM / local storage), not just the upper caps — a stopped Instance may have
@@ -963,6 +965,22 @@ func validateResourceRequests(instType *worker.InstanceType, instRess *workercor
 	}
 	errs = append(errs, capResourcesToInstanceType(instType, instRess)...)
 	return errs
+}
+
+// validateInterfaceRequest checks the RDMA network interface count independently of the
+// InstanceType so stopped creation and start re-validation enforce the same whole-number rule.
+func validateInterfaceRequest(instRess *workercore.InstanceResources) field.ErrorList {
+	if instRess == nil || instRess.Interface == nil {
+		return nil
+	}
+	count, whole := instRess.Interface.AsInt64()
+	if !whole || count < 0 {
+		return field.ErrorList{field.Invalid(
+			field.NewPath("spec.resources.interface"), instRess.Interface.String(),
+			"interface count must be a non-negative whole number",
+		)}
+	}
+	return nil
 }
 
 // cpuRequestRejection explains why a CPU request does not fit a non-accelerated InstanceType. A

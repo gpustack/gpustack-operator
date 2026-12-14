@@ -2234,3 +2234,192 @@ func TestInstanceReconciler_ResolvesCanonicalPoolClusterQueueForCustomInstanceTy
 	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), gotInst))
 	assert.True(t, gotInst.Spec.Stop, "HoldAndDrain on the canonical pool ClusterQueue stops the Instance")
 }
+
+func TestInstance_ConvertPodFromInstance_Interface(t *testing.T) {
+	rdmaShared := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+
+	qtyPtr := func(s string) *resource.Quantity {
+		q := qty(s)
+		return &q
+	}
+
+	cases := []struct {
+		name string
+
+		acceleratable bool
+		privileged    bool
+		iface         *resource.Quantity
+
+		wantRDMACount string // "" means rdma.shared must be absent
+		wantMainCaps  []core.Capability
+	}{
+		{
+			name:          "nil interface omits rdma.shared and capabilities",
+			acceleratable: true,
+			iface:         nil,
+		},
+		{
+			name:          "zero interface omits rdma.shared and capabilities",
+			acceleratable: true,
+			iface:         qtyPtr("0"),
+		},
+		{
+			name:          "one interface non-privileged grants rdma.shared and capabilities on main only",
+			acceleratable: true,
+			iface:         qtyPtr("1"),
+			wantRDMACount: "1",
+			wantMainCaps:  []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+		},
+		{
+			name:          "two interfaces non-privileged grants rdma.shared and capabilities on main only",
+			acceleratable: true,
+			iface:         qtyPtr("2"),
+			wantRDMACount: "2",
+			wantMainCaps:  []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+		},
+		{
+			name:          "two interfaces non-privileged on cpu-only type grants rdma.shared and capabilities",
+			acceleratable: false,
+			iface:         qtyPtr("2"),
+			wantRDMACount: "2",
+			wantMainCaps:  []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+		},
+		{
+			name:          "two interfaces privileged grants rdma.shared without extra capabilities",
+			acceleratable: true,
+			privileged:    true,
+			iface:         qtyPtr("2"),
+			wantRDMACount: "2",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cli := buildInstanceClient()
+			r := &InstanceReconciler{Client: cli, APIReader: cli}
+
+			inst := &workercore.Instance{
+				ObjectMeta: meta.ObjectMeta{Namespace: "default", Name: "inst", UID: types.UID("uid-1")},
+				Spec: workercore.InstanceSpec{
+					Type: "test-type",
+					InstanceTemplate: workercore.InstanceTemplate{
+						Image:      "img:latest",
+						Privileged: c.privileged,
+						Resources: &workercore.InstanceResources{
+							CPU:          qty("4"),
+							RAM:          qty("16Gi"),
+							LocalStorage: qty("32Gi"),
+							Interface:    c.iface,
+						},
+					},
+					SSHPublicKey: &core.LocalObjectReference{Name: "inst-ssh-key"},
+					Volume: workercore.InstanceVolume{
+						Ephemeral: &workercore.InstanceEphemeralVolume{Capacity: qty("10Gi")},
+					},
+				},
+			}
+			instType := &worker.InstanceType{
+				ObjectMeta: meta.ObjectMeta{Name: "test-type"},
+				Spec: workercore.InstanceTypeSpec{
+					Acceleratable: c.acceleratable,
+				},
+				Status: workercore.InstanceTypeStatus{
+					Entrance: "lq-test-type",
+				},
+			}
+			if c.acceleratable {
+				inst.Spec.Resources.Accelerator = qtyPtr("1")
+				instType.Status.Detail = slicedDetail(nodefeature.ManufacturerNVIDIA, false)
+			}
+
+			pod := r.convertPodFromInstance(context.Background(), inst, instType, nil)
+
+			assert.Equal(t, "lq-test-type", pod.Labels[kueuectrlconst.QueueLabel])
+			assert.False(t, pod.Spec.HostPID, "Instance Pod must never enable hostPID")
+			require.NotNil(t, pod.Spec.ShareProcessNamespace)
+			assert.True(t, *pod.Spec.ShareProcessNamespace, "Instance Pod must preserve ShareProcessNamespace")
+
+			require.Len(t, pod.Spec.Containers, 2, "SSH-enabled Instance renders main + sshd")
+			mainC, sshdC := &pod.Spec.Containers[0], &pod.Spec.Containers[1]
+			require.Equal(t, "main", mainC.Name)
+			require.Equal(t, "sshd", sshdC.Name)
+
+			// Main container RDMA resource requests and limits.
+			if c.wantRDMACount == "" {
+				_, hasReq := mainC.Resources.Requests[rdmaShared]
+				_, hasLim := mainC.Resources.Limits[rdmaShared]
+				assert.False(t, hasReq, "main requests must not include rdma.shared")
+				assert.False(t, hasLim, "main limits must not include rdma.shared")
+			} else {
+				reqQ, hasReq := mainC.Resources.Requests[rdmaShared]
+				limQ, hasLim := mainC.Resources.Limits[rdmaShared]
+				require.True(t, hasReq, "main requests must include rdma.shared")
+				require.True(t, hasLim, "main limits must include rdma.shared")
+				qtyEqual(t, qty(c.wantRDMACount), reqQ, "main.Resources.Requests[rdma.shared]")
+				qtyEqual(t, qty(c.wantRDMACount), limQ, "main.Resources.Limits[rdma.shared]")
+			}
+
+			// Main container SecurityContext.
+			require.NotNil(t, mainC.SecurityContext)
+			require.NotNil(t, mainC.SecurityContext.RunAsUser)
+			assert.Equal(t, int64(0), *mainC.SecurityContext.RunAsUser)
+			if c.privileged {
+				require.NotNil(t, mainC.SecurityContext.Privileged)
+				assert.True(t, *mainC.SecurityContext.Privileged)
+				assert.Nil(t, mainC.SecurityContext.Capabilities)
+			} else {
+				assert.Nil(t, mainC.SecurityContext.Privileged)
+				if len(c.wantMainCaps) == 0 {
+					assert.Nil(t, mainC.SecurityContext.Capabilities)
+				} else {
+					require.NotNil(t, mainC.SecurityContext.Capabilities)
+					assert.Equal(t, c.wantMainCaps, mainC.SecurityContext.Capabilities.Add)
+				}
+			}
+
+			// SSHD sidecar must never receive RDMA resources or IPC_LOCK/SYS_RESOURCE.
+			_, sshdHasReq := sshdC.Resources.Requests[rdmaShared]
+			_, sshdHasLim := sshdC.Resources.Limits[rdmaShared]
+			assert.False(t, sshdHasReq, "sshd requests must never include rdma.shared")
+			assert.False(t, sshdHasLim, "sshd limits must never include rdma.shared")
+			require.NotNil(t, sshdC.SecurityContext)
+			require.NotNil(t, sshdC.SecurityContext.Capabilities)
+			assert.Equal(t, []core.Capability{"SYS_ADMIN", "SYS_PTRACE"}, sshdC.SecurityContext.Capabilities.Add)
+		})
+	}
+}
+
+func TestInstance_AddContainerCapabilities(t *testing.T) {
+	cases := []struct {
+		name string
+
+		initial []core.Capability
+		add     []core.Capability
+
+		want []core.Capability
+	}{
+		{
+			name: "adds capabilities when nil",
+			add:  []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+			want: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+		},
+		{
+			name:    "deduplicates capabilities already present",
+			initial: []core.Capability{"IPC_LOCK"},
+			add:     []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+			want:    []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sc := &core.SecurityContext{}
+			if c.initial != nil {
+				sc.Capabilities = &core.Capabilities{Add: append([]core.Capability(nil), c.initial...)}
+			}
+			addContainerCapabilities(sc, c.add...)
+			require.NotNil(t, sc.Capabilities)
+			assert.Equal(t, c.want, sc.Capabilities.Add)
+		})
+	}
+}

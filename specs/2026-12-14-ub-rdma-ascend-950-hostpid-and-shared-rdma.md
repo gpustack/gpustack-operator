@@ -307,7 +307,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `FabricDeviceResource("rdma", width)` returns `device.gpustack.ai/rdma.shared` for all `width >= 1` while leaving EFA unchanged; `RenderMemberDaemonSet` and CPU-only `ModelDeployment` rendering inject `feature.gpustack.ai/rdma.count > N-1` when requesting `rdma.shared >= 2`; `ModelDeployment` allows `resources.interface > 0` on single-Pod `Server` (any engine, accelerated or CPU-only) and `command` take-over roles without flipping `modelDeploymentAscendHostRoCE` / `/etc/hixlep`, while preserving `RoleEncode` and Ascend A5 asymmetric P/D rejections; webhook lookup loads `AcceleratorType` whenever `role.AcceleratorType != ""` and keeps update rejudge logic in lockstep.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/worker/kvcache/mooncake/... ./pkg/worker/controllers/worker/... ./pkg/worker/webhooks/worker/...`
 
-- [ ] **T9 · `Instance` `resources.interface` validation and rendering**
+- [x] **T9 · `Instance` `resources.interface` validation and rendering**
       Blocked by: T5
       Owns: `pkg/worker/controllers/worker/instance.go`, `pkg/worker/controllers/worker/instance_test.go`, `pkg/worker/webhooks/worker/instance.go`, `pkg/worker/webhooks/worker/instance_test.go`
       Gate: review

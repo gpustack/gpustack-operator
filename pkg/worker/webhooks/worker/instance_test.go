@@ -2618,3 +2618,315 @@ func TestInstanceWebhook_InactiveInstanceType(t *testing.T) {
 		assert.Contains(t, err.Error(), "spec.type: Forbidden: instance type inactive-type is inactive")
 	})
 }
+
+func TestInstanceWebhook_ValidateCreate_Interface(t *testing.T) {
+	const accelTypeName = "accel-type"
+	const cpuTypeName = "cpu-type"
+
+	accelType := &worker.InstanceType{
+		ObjectMeta: meta.ObjectMeta{Name: accelTypeName},
+		Spec: workercore.InstanceTypeSpec{
+			Acceleratable: true,
+			UnitResources: workercore.InstanceTypeUnitResources{CPU: "4", RAM: "16Gi"},
+			LocalStorage:  "100Gi",
+		},
+		Status: workercore.InstanceTypeStatus{
+			Detail:      workercore.InstanceTypeDetail{Manufacturer: "nvidia"},
+			Accelerator: workercore.InstanceTypeResource{OnceMaxRequest: resource.MustParse("4"), Capacity: resource.MustParse("4")},
+		},
+	}
+	cpuType := &worker.InstanceType{
+		ObjectMeta: meta.ObjectMeta{Name: cpuTypeName},
+		Spec: workercore.InstanceTypeSpec{
+			Acceleratable: false,
+			UnitResources: workercore.InstanceTypeUnitResources{CPU: "1", RAM: "4Gi"},
+			LocalStorage:  "100Gi",
+		},
+		Status: workercore.InstanceTypeStatus{
+			CPU: workercore.InstanceTypeResource{OnceMaxRequest: resource.MustParse("16"), Capacity: resource.MustParse("16")},
+		},
+	}
+
+	qtyPtr := func(s string) *resource.Quantity {
+		q := resource.MustParse(s)
+		return &q
+	}
+
+	cases := []struct {
+		name string
+
+		instType string
+		stop     bool
+		iface    *resource.Quantity
+
+		wantErr    bool
+		wantErrSub string
+	}{
+		{
+			name:     "accelerated type with nil interface admitted",
+			instType: accelTypeName,
+		},
+		{
+			name:     "accelerated type with zero interface admitted",
+			instType: accelTypeName,
+			iface:    qtyPtr("0"),
+		},
+		{
+			name:     "accelerated type with one interface admitted",
+			instType: accelTypeName,
+			iface:    qtyPtr("1"),
+		},
+		{
+			name:     "accelerated type with two interfaces admitted",
+			instType: accelTypeName,
+			iface:    qtyPtr("2"),
+		},
+		{
+			name:       "accelerated type with negative interface rejected",
+			instType:   accelTypeName,
+			iface:      qtyPtr("-1"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+		{
+			name:       "accelerated type with fractional interface rejected",
+			instType:   accelTypeName,
+			iface:      qtyPtr("1500m"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+		{
+			name:     "cpu-only type with zero interface admitted",
+			instType: cpuTypeName,
+			iface:    qtyPtr("0"),
+		},
+		{
+			name:     "cpu-only type with positive interface admitted",
+			instType: cpuTypeName,
+			iface:    qtyPtr("2"),
+		},
+		{
+			name:       "cpu-only type with negative interface rejected",
+			instType:   cpuTypeName,
+			iface:      qtyPtr("-1"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+		{
+			name:       "cpu-only type with fractional interface rejected",
+			instType:   cpuTypeName,
+			iface:      qtyPtr("1500m"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+		{
+			name:     "stopped create with valid interface admitted even when type missing",
+			instType: "missing-type",
+			stop:     true,
+			iface:    qtyPtr("2"),
+		},
+		{
+			name:       "stopped create with negative interface rejected",
+			instType:   "missing-type",
+			stop:       true,
+			iface:      qtyPtr("-1"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+		{
+			name:       "stopped create with fractional interface rejected",
+			instType:   "missing-type",
+			stop:       true,
+			iface:      qtyPtr("1500m"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := newInstanceWebhook(accelType, cpuType)
+
+			inst := webhookInstance("a", c.instType)
+			inst.Spec.Stop = c.stop
+			inst.Spec.Resources = &workercore.InstanceResources{
+				CPU:          resource.MustParse("2"),
+				RAM:          resource.MustParse("4Gi"),
+				LocalStorage: resource.MustParse("10Gi"),
+				Interface:    c.iface,
+			}
+			if c.instType == accelTypeName {
+				inst.Spec.Resources.Accelerator = qtyPtr("1")
+			}
+
+			_, err := w.ValidateCreate(context.Background(), inst)
+			if c.wantErr {
+				require.Error(t, err)
+				if c.wantErrSub != "" {
+					assert.Contains(t, err.Error(), c.wantErrSub)
+				}
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestInstanceWebhook_ValidateUpdate_Interface(t *testing.T) {
+	const accelTypeName = "accel-type"
+	const cpuTypeName = "cpu-type"
+
+	accelType := &worker.InstanceType{
+		ObjectMeta: meta.ObjectMeta{Name: accelTypeName},
+		Spec: workercore.InstanceTypeSpec{
+			Acceleratable: true,
+			UnitResources: workercore.InstanceTypeUnitResources{CPU: "4", RAM: "16Gi"},
+			LocalStorage:  "100Gi",
+		},
+		Status: workercore.InstanceTypeStatus{
+			Detail:      workercore.InstanceTypeDetail{Manufacturer: "nvidia"},
+			Accelerator: workercore.InstanceTypeResource{OnceMaxRequest: resource.MustParse("4"), Capacity: resource.MustParse("4")},
+		},
+	}
+	cpuType := &worker.InstanceType{
+		ObjectMeta: meta.ObjectMeta{Name: cpuTypeName},
+		Spec: workercore.InstanceTypeSpec{
+			Acceleratable: false,
+			UnitResources: workercore.InstanceTypeUnitResources{CPU: "1", RAM: "4Gi"},
+			LocalStorage:  "100Gi",
+		},
+		Status: workercore.InstanceTypeStatus{
+			CPU: workercore.InstanceTypeResource{OnceMaxRequest: resource.MustParse("16"), Capacity: resource.MustParse("16")},
+		},
+	}
+
+	qtyPtr := func(s string) *resource.Quantity {
+		q := resource.MustParse(s)
+		return &q
+	}
+
+	cases := []struct {
+		name string
+
+		instType string
+		oldStop  bool
+		newStop  bool
+		oldIface *resource.Quantity
+		newIface *resource.Quantity
+
+		wantErr    bool
+		wantErrSub string
+	}{
+		{
+			name:     "running instance keeping interface unchanged admitted",
+			instType: accelTypeName,
+			oldIface: qtyPtr("1"),
+			newIface: qtyPtr("1"),
+		},
+		{
+			name:       "running instance adding interface rejected as immutable",
+			instType:   accelTypeName,
+			oldIface:   nil,
+			newIface:   qtyPtr("1"),
+			wantErr:    true,
+			wantErrSub: "spec.resources",
+		},
+		{
+			name:       "running instance changing interface rejected as immutable",
+			instType:   accelTypeName,
+			oldIface:   qtyPtr("1"),
+			newIface:   qtyPtr("2"),
+			wantErr:    true,
+			wantErrSub: "spec.resources",
+		},
+		{
+			name:     "stopped instance editing interface while staying stopped admitted",
+			instType: accelTypeName,
+			oldStop:  true,
+			newStop:  true,
+			oldIface: qtyPtr("1"),
+			newIface: qtyPtr("2"),
+		},
+		{
+			name:     "starting stopped instance with valid interface on accelerated type admitted",
+			instType: accelTypeName,
+			oldStop:  true,
+			newStop:  false,
+			oldIface: qtyPtr("2"),
+			newIface: qtyPtr("2"),
+		},
+		{
+			name:     "starting stopped instance with valid interface on cpu-only type admitted",
+			instType: cpuTypeName,
+			oldStop:  true,
+			newStop:  false,
+			oldIface: qtyPtr("2"),
+			newIface: qtyPtr("2"),
+		},
+		{
+			name:     "starting stopped instance with zero interface admitted",
+			instType: cpuTypeName,
+			oldStop:  true,
+			newStop:  false,
+			oldIface: qtyPtr("0"),
+			newIface: qtyPtr("0"),
+		},
+		{
+			name:       "starting stopped instance with negative interface rejected",
+			instType:   accelTypeName,
+			oldStop:    true,
+			newStop:    false,
+			oldIface:   qtyPtr("-1"),
+			newIface:   qtyPtr("-1"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+		{
+			name:       "starting stopped instance with fractional interface rejected",
+			instType:   cpuTypeName,
+			oldStop:    true,
+			newStop:    false,
+			oldIface:   qtyPtr("1500m"),
+			newIface:   qtyPtr("1500m"),
+			wantErr:    true,
+			wantErrSub: "spec.resources.interface",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := newInstanceWebhook(accelType, cpuType)
+
+			instOld := webhookInstance("a", c.instType)
+			instOld.Spec.Stop = c.oldStop
+			if c.oldStop {
+				instOld.Status.Phase = workerctrl.InstancePhaseStopped
+			} else {
+				instOld.Status.Phase = workerctrl.InstancePhaseReady
+			}
+			instOld.Spec.Resources = &workercore.InstanceResources{
+				CPU:          resource.MustParse("2"),
+				RAM:          resource.MustParse("4Gi"),
+				LocalStorage: resource.MustParse("10Gi"),
+				Interface:    c.oldIface,
+			}
+			if c.instType == accelTypeName {
+				instOld.Spec.Resources.Accelerator = qtyPtr("1")
+			}
+
+			instNew := instOld.DeepCopy()
+			instNew.Spec.Stop = c.newStop
+			instNew.Spec.Resources.Interface = c.newIface
+
+			_, err := w.ValidateUpdate(context.Background(), instOld, instNew)
+			if c.wantErr {
+				require.Error(t, err)
+				if c.wantErrSub != "" {
+					assert.Contains(t, err.Error(), c.wantErrSub)
+				}
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
