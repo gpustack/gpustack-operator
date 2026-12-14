@@ -24,6 +24,17 @@ ARG UBUNTU_IMAGE="ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49
 ARG LIB_UBS_VIRT_ENPU_COMMIT="8d66c6a63f6319d7581638d8dadb39c59faa749e"
 ARG LIB_HAMI_CORE_COMMIT="4314e0a7750eb53dbe865c86abe88b59143390cc"
 
+# Intel Level Zero user-space runtime libraries bundled on amd64 for discrete XPU detection.
+ARG INTEL_COMPUTE_RUNTIME_VERSION="26.40.40196.8"
+ARG INTEL_COMPUTE_RUNTIME_DEB="libze-intel-gpu1_26.40.40196.8-0_amd64.deb"
+ARG INTEL_COMPUTE_RUNTIME_SHA256="d9c86b2bb195baea6936c2708846cd1fceeadc39bc5e167f728858a5ca6fb86e"
+ARG INTEL_GMMLIB_VERSION="22.10.2"
+ARG INTEL_GMMLIB_DEB="libigdgmm12_22.10.2_amd64.deb"
+ARG INTEL_GMMLIB_SHA256="053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d"
+ARG INTEL_LEVEL_ZERO_VERSION="1.35.0"
+ARG INTEL_LEVEL_ZERO_DEB="libze1_1.35.0+u24.04_amd64.deb"
+ARG INTEL_LEVEL_ZERO_SHA256="8420f4fd710a44bed054afad2f7e0fbc408d8b3e266a2b5464bd4ab71a0dfcf3"
+
 # =============================================================================
 # Stage: tools
 # Download static-linked CLI binaries into
@@ -422,6 +433,86 @@ WORKDIR /out
 FROM xbuild-amd-rocm-${TARGETARCH} AS xbuild-amd-rocm
 
 # =============================================================================
+# Stages: intel-libs-* (Intel Level Zero runtime libraries)
+# Download, checksum-verify, and unpack the amd64 Intel Level Zero loader,
+# compute-runtime GPU driver, and gmmlib .deb packages so device-manager can
+# dlopen libze_loader.so.1 without host user-space packages or Intel graphics
+# compiler packages.
+#
+# Intel compute-runtime ships amd64 user space only, so the arm64 leg takes an
+# empty stand-in selected by TARGETARCH.
+# =============================================================================
+FROM ${UBUNTU_IMAGE} AS intel-libs-amd64
+SHELL ["/bin/bash", "-c"]
+
+ARG INTEL_COMPUTE_RUNTIME_VERSION
+ARG INTEL_COMPUTE_RUNTIME_DEB
+ARG INTEL_COMPUTE_RUNTIME_SHA256
+ARG INTEL_GMMLIB_VERSION
+ARG INTEL_GMMLIB_DEB
+ARG INTEL_GMMLIB_SHA256
+ARG INTEL_LEVEL_ZERO_VERSION
+ARG INTEL_LEVEL_ZERO_DEB
+ARG INTEL_LEVEL_ZERO_SHA256
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN <<EOF
+    set -exo pipefail
+
+    apt-get update -y
+    apt-get install -y --no-install-recommends ca-certificates curl
+    rm -rf /var/lib/apt/lists/*
+
+    mkdir -p /tmp/intel-debs /tmp/intel-root /out/x86_64-linux-gnu
+    cd /tmp/intel-debs
+
+    curl --retry 3 --retry-connrefused -fsSLO \
+        "https://github.com/intel/compute-runtime/releases/download/${INTEL_COMPUTE_RUNTIME_VERSION}/${INTEL_COMPUTE_RUNTIME_DEB}"
+    curl --retry 3 --retry-connrefused -fsSLO \
+        "https://github.com/intel/compute-runtime/releases/download/${INTEL_COMPUTE_RUNTIME_VERSION}/${INTEL_GMMLIB_DEB}"
+    curl --retry 3 --retry-connrefused -fsSLO \
+        "https://github.com/oneapi-src/level-zero/releases/download/v${INTEL_LEVEL_ZERO_VERSION}/${INTEL_LEVEL_ZERO_DEB}"
+
+    sha256sum -c <<EOT
+${INTEL_COMPUTE_RUNTIME_SHA256}  ${INTEL_COMPUTE_RUNTIME_DEB}
+${INTEL_GMMLIB_SHA256}  ${INTEL_GMMLIB_DEB}
+${INTEL_LEVEL_ZERO_SHA256}  ${INTEL_LEVEL_ZERO_DEB}
+EOT
+
+    dpkg-deb -x "${INTEL_COMPUTE_RUNTIME_DEB}" /tmp/intel-root
+    dpkg-deb -x "${INTEL_GMMLIB_DEB}" /tmp/intel-root
+    dpkg-deb -x "${INTEL_LEVEL_ZERO_DEB}" /tmp/intel-root
+
+    cp -a \
+        /tmp/intel-root/usr/lib/x86_64-linux-gnu/libze_loader.so* \
+        /tmp/intel-root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so* \
+        /tmp/intel-root/usr/lib/x86_64-linux-gnu/libigdgmm.so* \
+        /out/x86_64-linux-gnu/
+
+    ls -la /out/x86_64-linux-gnu/
+
+    ldd_out="$(LD_LIBRARY_PATH=/out/x86_64-linux-gnu ldd \
+        /out/x86_64-linux-gnu/libze_loader.so.1 \
+        /out/x86_64-linux-gnu/libze_intel_gpu.so.1 \
+        /out/x86_64-linux-gnu/libigdgmm.so.12)"
+    printf '%s\n' "${ldd_out}"
+    if grep -q "not found" <<< "${ldd_out}"; then
+        echo "unresolved shared library dependency in staged Intel Level Zero libraries" >&2
+        exit 1
+    fi
+
+    rm -rf /tmp/intel-debs /tmp/intel-root
+EOF
+
+# WORKDIR rather than a RUN: the directory has to exist for the final stage's
+# unconditional COPY, and nothing has to run to create it.
+FROM ${UBUNTU_IMAGE} AS intel-libs-arm64
+WORKDIR /out
+
+FROM intel-libs-${TARGETARCH} AS intel-libs
+
+# =============================================================================
 # Stage: gpustack (final)
 # Ubuntu 24.04 with only runtime packages — no Go, no build toolchain, no
 # download utilities, no -dev headers. Compiled binaries and CLI tools are
@@ -582,6 +673,10 @@ EOF
 
 # Runtime
 
+## Copy Intel Level Zero user-space runtime libraries on amd64 (/usr/lib/x86_64-linux-gnu).
+## Empty on arm64, by design.
+COPY --from=intel-libs /out/ /usr/lib/
+
 RUN --mount=type=bind,src=pack/gpustack-operator/rootfs,target=/rootfs <<EOF
     # Runtime
     set -exo pipefail
@@ -637,6 +732,8 @@ ENV CAMBRICON_VISIBLE_DEVICES="all" \
 ENV IX_VISIBLE_DEVICES="all" \
     COREX_HOME="/usr/local/corex" \
     LD_LIBRARY_PATH="/usr/local/corex/lib64:${LD_LIBRARY_PATH}"
+## Intel
+## -- Nothing to do.
 ## Metax
 ## -- Configure paths.
 ENV LD_LIBRARY_PATH="/opt/maca/lib:/opt/mxdriver/lib:${LD_LIBRARY_PATH}"
