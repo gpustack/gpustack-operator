@@ -712,6 +712,14 @@ if [[ "$(extract_config_hash "${no_host_root_amd_doc}")" != "${default_amd_hash}
   exit 1
 fi
 
+# A null/omitted hostRootMount.enabled under --skip-schema-validation must still default to true.
+null_host_root="$(render --skip-schema-validation --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=null --show-only templates/model-transfer/daemonset.yaml)"
+null_host_root_ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${null_host_root}")"
+if [[ "$(extract_config_hash "${null_host_root_ascend_doc}")" != "${roce_ascend_hash}" ]]; then
+  echo 'hostRoCE hostRootMount=null: must default to true and match default hostRoCE config-hash' >&2
+  exit 1
+fi
+
 # User override of ASCEND_GLOBAL_RESOURCE_CONFIG must suppress the default and never duplicate.
 host_roce_override="$(render --values - --show-only templates/model-transfer/daemonset.yaml <<'EOF'
 modelTransfer:

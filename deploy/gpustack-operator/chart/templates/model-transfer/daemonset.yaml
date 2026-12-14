@@ -44,9 +44,9 @@
 {{- $ascendCfg := $root.Values.modelTransfer.ascend | default dict }}
 {{- $ascendHostRoCECfg := $ascendCfg.hostRoCE | default dict }}
 {{- $ascendHostRoCE := and (eq $manufacturer "ascend") (eq ($ascendHostRoCECfg.enabled | default false) true) }}
-{{- $hostRootMountEnabled := false }}
-{{- if $root.Values.modelTransfer.hostRootMount }}
-{{-   $hostRootMountEnabled = $root.Values.modelTransfer.hostRootMount.enabled }}
+{{- $hostRootMountEnabled := true }}
+{{- if and (kindIs "map" $root.Values.modelTransfer.hostRootMount) (hasKey $root.Values.modelTransfer.hostRootMount "enabled") (not (kindIs "invalid" $root.Values.modelTransfer.hostRootMount.enabled)) }}
+{{-   $hostRootMountEnabled = eq $root.Values.modelTransfer.hostRootMount.enabled true }}
 {{- end }}
 {{- $ascendHostRootMount := and $ascendHostRoCE $hostRootMountEnabled }}
 {{- $defaultAscendGlobalResourceConfig := `{"comm_resource_config.protocol_desc":["roce:host"]}` }}
