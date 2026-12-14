@@ -687,6 +687,7 @@ func TestGetContainerAllocateResponse_Ascend950HostMounts_AllModesAndMergedUsr(t
 				absentAscendDriverHostPath(t)
 				root := makeFakeHostRoot(t)
 				require.NoError(t, os.WriteFile(filepath.Join(root, "etc", "hccl_rootinfo.json"), []byte(rankTableV20), 0o644))
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
 				layout.setup(t, root)
 
 				hfs, err := hostfs.OpenHostRoot(root)
@@ -721,7 +722,7 @@ func TestGetContainerAllocateResponse_Ascend950HostMounts_AllModesAndMergedUsr(t
 					map[deviceplugin.Resource]int32{{Group: "950", Device: testAccelID0}: 1})
 				require.NoError(t, err)
 
-				for _, wantPath := range []string{hcclRootInfoPath, routeConfPath} {
+				for _, wantPath := range []string{hcclRootInfoPath, routeConfPath, hixlepDirPath} {
 					ms := mountsMatching(resp, wantPath)
 					require.Len(t, ms, 1, "expected exactly one mount for %s", wantPath)
 					assert.Equal(t, wantPath, ms[0].HostPath)
@@ -1033,6 +1034,289 @@ func TestGetContainerAllocateResponse_Ascend950HostMounts_ZeroValueServerSafety(
 	require.NoError(t, err)
 	assert.Empty(t, mountsMatching(resp, hcclRootInfoPath))
 	assert.Empty(t, mountsMatching(resp, routeConfPath))
+	assert.Empty(t, mountsMatching(resp, hixlepDirPath))
+}
+
+func TestGetContainerAllocateResponse_Ascend950HostMounts_Hixlep(t *testing.T) {
+	cases := []struct {
+		name       string
+		family     string
+		nilHostFS  bool
+		setup      func(t *testing.T, root string, hfs *hostfs.ReadOnlyHostFS)
+		ctr        *core.Container
+		wantHixlep bool
+	}{
+		{
+			name:   "real non-symlink directory on 950 is mounted read-only",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			wantHixlep: true,
+		},
+		{
+			name:       "absent directory skips cleanly without failing allocation",
+			family:     family950,
+			setup:      func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {},
+			wantHixlep: false,
+		},
+		{
+			name:   "symlinked directory skips cleanly without failing allocation",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep-real"), 0o755))
+				require.NoError(t, os.Symlink("hixlep-real", filepath.Join(root, "etc", "hixlep")))
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "regular file at /etc/hixlep skips cleanly without failing allocation",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.WriteFile(filepath.Join(root, "etc", "hixlep"), []byte("not a dir"), 0o644))
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "inspect error on /etc/hixlep skips cleanly without failing allocation",
+			family: family950,
+			setup: func(t *testing.T, _ string, hfs *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, hfs.Close())
+			},
+			wantHixlep: false,
+		},
+		{
+			name:      "nil hostFS skips cleanly",
+			family:    family950,
+			nilHostFS: true,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "container mount at /etc overlaps /etc/hixlep and skips",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			ctr: &core.Container{
+				Name:         "app",
+				VolumeMounts: []core.VolumeMount{{Name: "etc", MountPath: "/etc"}},
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "container mount at /etc/hixlep skips",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			ctr: &core.Container{
+				Name:         "app",
+				VolumeMounts: []core.VolumeMount{{Name: "hixlep", MountPath: "/etc/hixlep"}},
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "container mount at /etc/hixlep/ with trailing slash skips",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			ctr: &core.Container{
+				Name:         "app",
+				VolumeMounts: []core.VolumeMount{{Name: "hixlep", MountPath: "/etc/hixlep/"}},
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "container mount at /etc/hixlep/ub_endpoint_npu_0.json overlaps and skips",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			ctr: &core.Container{
+				Name:         "app",
+				VolumeMounts: []core.VolumeMount{{Name: "ep", MountPath: "/etc/hixlep/ub_endpoint_npu_0.json"}},
+			},
+			wantHixlep: false,
+		},
+		{
+			name:   "container mount at sibling /etc/hixlep2 does not overlap and still mounts /etc/hixlep",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			ctr: &core.Container{
+				Name:         "app",
+				VolumeMounts: []core.VolumeMount{{Name: "sibling", MountPath: "/etc/hixlep2"}},
+			},
+			wantHixlep: true,
+		},
+		{
+			name:   "container mount at root / overlaps and skips",
+			family: family950,
+			setup: func(t *testing.T, root string, _ *hostfs.ReadOnlyHostFS) {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+			},
+			ctr: &core.Container{
+				Name:         "app",
+				VolumeMounts: []core.VolumeMount{{Name: "rootfs", MountPath: "/"}},
+			},
+			wantHixlep: false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			absentAscendDriverHostPath(t)
+			root := makeFakeHostRoot(t)
+			hfs, err := hostfs.OpenHostRoot(root)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = hfs.Close() })
+
+			c.setup(t, root, hfs)
+
+			serverHostFS := hfs
+			if c.nilHostFS {
+				serverHostFS = nil
+			}
+			s := &server{
+				ResourceServer: deviceplugin.ResourceServer{
+					Logger:         logr.Discard(),
+					Manufacturer:   Manufacturer,
+					AllocationMode: workercore.DeviceAllocationModeExclusive,
+				},
+				product: newFakeProductResolver(),
+				hostFS:  serverHostFS,
+			}
+			devs := ascend950DevicesFixture()
+			devs.Spec.Groups[0].Family = c.family
+
+			pod := &core.Pod{ObjectMeta: meta.ObjectMeta{UID: types.UID("uid-a5-hixlep")}}
+			resp, err := s.GetContainerAllocateResponse(context.Background(), pod, c.ctr, devs,
+				map[deviceplugin.Resource]int32{{Group: "950", Device: testAccelID0}: 1})
+			require.NoError(t, err)
+
+			ms := mountsMatching(resp, hixlepDirPath)
+			if !c.wantHixlep {
+				assert.Empty(t, ms)
+				return
+			}
+			require.Len(t, ms, 1)
+			assert.Equal(t, hixlepDirPath, ms[0].HostPath)
+			assert.Equal(t, hixlepDirPath, ms[0].ContainerPath)
+			assert.True(t, ms[0].ReadOnly)
+		})
+	}
+
+	t.Run("non-A5 families emit no /etc/hixlep mount", func(t *testing.T) {
+		absentAscendDriverHostPath(t)
+		root := makeFakeHostRoot(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+
+		hfs, err := hostfs.OpenHostRoot(root)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = hfs.Close() })
+
+		for _, family := range []string{"910", "910B", "910C", "310P", "310B"} {
+			t.Run(family, func(t *testing.T) {
+				s := &server{
+					ResourceServer: deviceplugin.ResourceServer{
+						Logger:         logr.Discard(),
+						Manufacturer:   Manufacturer,
+						AllocationMode: workercore.DeviceAllocationModeExclusive,
+					},
+					product: newFakeProductResolver(),
+					hostFS:  hfs,
+				}
+				devs := ascendDevicesFixture()
+				devs.Spec.Groups[0].Family = family
+
+				pod := &core.Pod{ObjectMeta: meta.ObjectMeta{UID: types.UID("uid-non-a5-hixlep-" + family)}}
+				resp, err := s.GetContainerAllocateResponse(context.Background(), pod, nil, devs,
+					map[deviceplugin.Resource]int32{{Group: "910b2", Device: testAccelID0}: 1})
+				require.NoError(t, err)
+				assert.Empty(t, mountsMatching(resp, hixlepDirPath))
+			})
+		}
+	})
+
+	t.Run("existing resp.Mounts overlap detection", func(t *testing.T) {
+		absentAscendDriverHostPath(t)
+		root := makeFakeHostRoot(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "etc", "hixlep"), 0o755))
+
+		hfs, err := hostfs.OpenHostRoot(root)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = hfs.Close() })
+
+		respCases := []struct {
+			name          string
+			containerPath string
+			wantAdded     bool
+		}{
+			{name: "/etc", containerPath: "/etc", wantAdded: false},
+			{name: "/etc/hixlep", containerPath: "/etc/hixlep", wantAdded: false},
+			{name: "/etc/hixlep/", containerPath: "/etc/hixlep/", wantAdded: false},
+			{name: "/etc/hixlep/ub_endpoint_npu_0.json", containerPath: "/etc/hixlep/ub_endpoint_npu_0.json", wantAdded: false},
+			{name: "sibling /etc/hixlep2", containerPath: "/etc/hixlep2", wantAdded: true},
+		}
+
+		accels := deviceplugin.AllocatedAccelerators(ascend950DevicesFixture(),
+			map[deviceplugin.Resource]int32{{Group: "950", Device: testAccelID0}: 1})
+
+		for _, rc := range respCases {
+			t.Run(rc.name, func(t *testing.T) {
+				s := &server{
+					ResourceServer: deviceplugin.ResourceServer{
+						Logger:         logr.Discard(),
+						Manufacturer:   Manufacturer,
+						AllocationMode: workercore.DeviceAllocationModeExclusive,
+					},
+					product: newFakeProductResolver(),
+					hostFS:  hfs,
+				}
+				resp := &deviceplugin.ContainerAllocateResponse{
+					Mounts: []*deviceplugin.Mount{
+						{HostPath: rc.containerPath, ContainerPath: rc.containerPath, ReadOnly: true},
+					},
+				}
+
+				s.appendAscend950HostMounts(resp, nil, accels)
+				if rc.wantAdded {
+					require.Len(t, resp.Mounts, 2)
+					ms := mountsMatching(resp, hixlepDirPath)
+					require.Len(t, ms, 1)
+					assert.True(t, ms[0].ReadOnly)
+				} else {
+					assert.Len(t, resp.Mounts, 1)
+				}
+			})
+		}
+	})
+}
+
+func TestMountPathsOverlap(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{a: "", b: "/etc/hixlep", want: false},
+		{a: "/etc/hixlep", b: "", want: false},
+		{a: "/", b: "/etc/hixlep", want: true},
+		{a: "/etc/hixlep", b: "/", want: true},
+		{a: "/etc", b: "/etc/hixlep", want: true},
+		{a: "/etc/hixlep", b: "/etc", want: true},
+		{a: "/etc/hixlep", b: "/etc/hixlep/", want: true},
+		{a: "/etc/hixlep/ub_endpoint_npu_0.json", b: "/etc/hixlep", want: true},
+		{a: "/etc/hixlep2", b: "/etc/hixlep", want: false},
+		{a: "/etc/hixlep/a", b: "/etc/hixlep/b", want: false},
+	}
+	for _, c := range cases {
+		assert.Equalf(t, c.want, mountPathsOverlap(c.a, c.b), "mountPathsOverlap(%q, %q)", c.a, c.b)
+	}
 }
 
 func TestNewAndStop_HostRootLifecycle(t *testing.T) {

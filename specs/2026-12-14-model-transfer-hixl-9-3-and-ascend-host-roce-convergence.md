@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
-Status: Planned
-Blocked on: T0 CANN 9.3 HIXL symbol-pairing PoC and execution of T1-T8 (`my-build`).
+Status: Building
+Blocked on: Remaining tasks (T0, T1, T2, T3, T5, T6, T7, T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -326,7 +326,7 @@ Key conventions:
       Acceptance: `RealHixlAPI._check_surface()` instantiates `hixl.MemDesc(0, 0)` and verifies `local_only` is readable and writable as a boolean (raising `VersionMismatchError` when absent, compatible with plain-class fakes) and updates `PINNED_COMMIT` provenance to `cf8617188bbcc48e5eeca27572ea27bb80622da4`. `HixlSourceBackend._post_write()` treats `hixl.RESOURCE_EXHAUSTED` (`203900`, resolved via `getattr`) as pre-post `SourcePrePostError` stamped with stage `"submit"`: when `owner is None` (`cached is None`), disconnects natively via `_disconnect_peer` (failing closed into `_uncertain_connections` if disconnect fails) and unwinds `_peers` + file refcount; when `owner is not None`, decrements `cached["active"]` and unwinds `_peers` + file refcount without recording `_uncertain_operations`. `build_hixl_init_options()` preserves explicit file `local_comm_res_path` verbatim and checks both flat and nested `comm_resource_config.nic_topo_path`; when none of those or `ASCEND_LOCAL_COMM_RES` is set under `roce:host`, probes `/host/etc/hixlep` then `/etc/hixlep` (rejecting symlinks on dir and leaf file, failing closed if dir exists without valid `ub_endpoint_npu_<phy_id>.json`, and omitting `local_comm_res_path` for CANN 9.3 auto-gen when absent). `hixl_init_options_need_acl_context()` mirrors the same probe rule. Unit tests cover every branch.
       Verify: `make -C model-transfer/python lint && make -C model-transfer/python test` exits 0.
 
-- [ ] **T4 · `device-manager` Ascend A5 conditional `/etc/hixlep` mount via `/host`**
+- [x] **T4 · `device-manager` Ascend A5 conditional `/etc/hixlep` mount via `/host`**
       Blocked by: None
       Owns: `pkg/devicemanager/allocator/ascend/**`
       Gate: review

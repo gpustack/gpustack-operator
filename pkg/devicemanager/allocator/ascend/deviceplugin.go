@@ -35,6 +35,9 @@ const (
 	// routeConfPath is the host route table file read by Ascend A5 communication stacks when present.
 	routeConfPath = "/lib/route.conf"
 
+	// hixlepDirPath is the host endpoint directory read by Ascend A5 Host RoCE stacks when present.
+	hixlepDirPath = "/etc/hixlep"
+
 	// maxRankTableBytes caps how much of /etc/hccl_rootinfo.json is read during allocation.
 	maxRankTableBytes int64 = 1 << 20
 )
@@ -212,9 +215,9 @@ func (s *server) GetContainerAllocateResponse(
 }
 
 // appendAscend950HostMounts conditionally mounts /etc/hccl_rootinfo.json (when it is a valid
-// version 2.0 regular file) and /lib/route.conf (when it is a regular file) read-only for A5
-// allocations. Any absence, collision, or validation error is logged and skipped without failing
-// container allocation.
+// version 2.0 regular file), /lib/route.conf (when it is a regular file), and /etc/hixlep
+// (when it is a real non-symlink directory) read-only for A5 allocations. Any absence,
+// collision, or validation error is logged and skipped without failing container allocation.
 func (s *server) appendAscend950HostMounts(
 	resp *deviceplugin.ContainerAllocateResponse,
 	ctr *core.Container,
@@ -270,25 +273,65 @@ func (s *server) appendAscend950HostMounts(
 			})
 		}
 	}
+
+	if !hasMountPath(ctr, resp, hixlepDirPath) {
+		info, err := s.hostFS.Lstat(hixlepDirPath)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			s.Logger.V(4).Info("skipping ascend A5 host mount, directory absent", "path", hixlepDirPath)
+		case err != nil:
+			s.Logger.V(2).Info("skipping ascend A5 host mount, directory inspect failed",
+				"path", hixlepDirPath, "error", err)
+		case !info.Mode().IsDir():
+			s.Logger.V(2).Info("skipping ascend A5 host mount, path is not a real directory",
+				"path", hixlepDirPath, "mode", info.Mode().Type().String())
+		default:
+			resp.Mounts = append(resp.Mounts, &deviceplugin.Mount{
+				HostPath:      hixlepDirPath,
+				ContainerPath: hixlepDirPath,
+				ReadOnly:      true,
+			})
+		}
+	} else {
+		s.Logger.V(4).Info("skipping ascend A5 host mount, existing mount overlaps path", "path", hixlepDirPath)
+	}
 }
 
+// hasMountPath reports whether ctr.VolumeMounts or resp.Mounts already covers or overlaps target.
 func hasMountPath(ctr *core.Container, resp *deviceplugin.ContainerAllocateResponse, target string) bool {
-	cleanTarget := path.Clean(target)
 	if ctr != nil {
 		for i := range ctr.VolumeMounts {
-			if path.Clean(ctr.VolumeMounts[i].MountPath) == cleanTarget {
+			if mountPathsOverlap(ctr.VolumeMounts[i].MountPath, target) {
 				return true
 			}
 		}
 	}
 	if resp != nil {
 		for _, m := range resp.Mounts {
-			if m != nil && path.Clean(m.ContainerPath) == cleanTarget {
+			if m != nil && mountPathsOverlap(m.ContainerPath, target) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// mountPathsOverlap reports whether two POSIX mount paths are equal or one is an ancestor of the other.
+func mountPathsOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	a, b = path.Clean(a), path.Clean(b)
+	if a == b {
+		return true
+	}
+	if a == "/" && strings.HasPrefix(b, "/") {
+		return true
+	}
+	if b == "/" && strings.HasPrefix(a, "/") {
+		return true
+	}
+	return strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
 // setHcclTopoFilePath names the file HCCL reads this node's fabric topology from, on the one
