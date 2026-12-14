@@ -388,6 +388,8 @@ RUN --mount=type=bind,src=pack/model-transfer/rootfs,target=/rootfs <<EOF
     nm -D --defined-only "${hixl_so}" | awk '$2 != "U" && $3 ~ /4hixl/ {print $3}' | sort -u > /tmp/hixl_defined.syms
     test -s /tmp/hixl_defined.syms
     echo "HIXL defined symbols in ${hixl_so}: $(wc -l < /tmp/hixl_defined.syms)"
+    datadist_sos="$(find "${ascend_root}" -name "libllm_datadist.so" -type f)"
+    test -n "${datadist_sos}"
     while IFS= read -r datadist_so; do
         nm -D --undefined-only "${datadist_so}" | awk '$1 == "U" && $2 ~ /4hixl/ {print $2}' | sort -u > /tmp/datadist_undef.syms
         echo "HIXL undefined symbols in ${datadist_so}: $(wc -l < /tmp/datadist_undef.syms)"
@@ -397,7 +399,7 @@ RUN --mount=type=bind,src=pack/model-transfer/rootfs,target=/rootfs <<EOF
             printf '%s\n' "${missing}" >&2
             exit 1
         fi
-    done < <(find "${ascend_root}" -name "libllm_datadist.so" -type f)
+    done <<< "${datadist_sos}"
     py_hixl_so="$(find "${ascend_root}" -name 'hixl*.so' -type f)"
     test -n "${py_hixl_so}"
     while IFS= read -r py_so; do
