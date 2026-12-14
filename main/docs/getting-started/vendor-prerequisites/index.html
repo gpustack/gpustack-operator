@@ -1539,6 +1539,24 @@ GPUStack.</li>
 </ol>
 <p>On software stacks older than v4.3.0, ix-GPU-Operator ships as static YAML without component switches.
 Delete that manifest and install the host driver and ix-Container-Toolkit directly.</p>
+<h3 id="intel">Intel</h3>
+<p>Checked against Linux kernel <code>xe</code> and <code>i915</code> DRM drivers and the Intel Device Plugins Operator
+(<a href="https://github.com/intel/intel-device-plugins-for-kubernetes/blob/main/cmd/gpu_plugin/README.md">GPU plugin</a>
+).</p>
+<p><strong>Install before GPUStack</strong> — load the Linux <code>xe</code> or <code>i915</code> kernel driver so <code>/dev/dri/card*</code> and
+<code>/dev/dri/renderD*</code> exist on the host. No vendor container runtime, <code>RuntimeClass</code>, CDI generator,
+or host Level Zero user-space package is required: <code>gpustack-operator</code> bundles checksummed <code>amd64</code>
+Level Zero runtime libraries for detection and injects each granted card&rsquo;s DRM nodes directly per
+<a href="#container-toolkit-requirements">Container toolkit requirements</a>
+.</p>
+<p>If a workload container runs as non-root, add the host <code>video</code> and <code>render</code> GIDs to
+<em><code>securityContext.supplementalGroups</code></em>. Kubernetes device plugins cannot grant supplementary groups,
+and non-root containers need both groups to open <code>/dev/dri/card*</code> and <code>/dev/dri/renderD*</code>.</p>
+<p><strong>Competing device plugins</strong> — disable or uninstall competing Intel GPU Kubernetes device plugins
+(such as the Intel Device Plugins Operator GPU plugin) on GPUStack-managed <code>Node</code>s so they do not
+compete with <code>gpustack-operator</code> for the same devices. If an existing plugin advertises
+<code>intel.com/gpu</code>, wait until <code>intel.com/gpu</code> leaves <code>Node</code> allocatable capacity before installing
+GPUStack.</p>
 <h3 id="metax">MetaX</h3>
 <p>Checked against <strong>MetaX Kubernetes GPU Operator v0.15.3</strong>
 (<a href="https://developer.metax-tech.com/api/client/document/preview/1411/k8s/00_overview.html">Overview</a>
@@ -1815,6 +1833,11 @@ kubelet:</p>
 					<td>Yes</td>
 			</tr>
 			<tr>
+					<td>Intel</td>
+					<td><code>/dev</code> nodes (<code>/dev/dri/card*</code>, <code>/dev/dri/renderD*</code>) plus <code>ZE_ENABLE_PCI_ID_DEVICE_ORDER=1</code></td>
+					<td>No</td>
+			</tr>
+			<tr>
 					<td>MetaX</td>
 					<td><code>/dev</code> nodes (<code>/dev/mxcd</code>, <code>/dev/mxnd</code>, <code>/dev/mxgd</code>, <code>/dev/dri/card*</code>, <code>/dev/dri/renderD*</code>)</td>
 					<td>No</td>
@@ -1931,6 +1954,7 @@ lifecycle)</li></ul>
         <li><a href="#cambricon">Cambricon</a></li>
         <li><a href="#hygon">Hygon</a></li>
         <li><a href="#iluvatar">Iluvatar</a></li>
+        <li><a href="#intel">Intel</a></li>
         <li><a href="#metax">MetaX</a></li>
         <li><a href="#moore-threads">Moore Threads</a></li>
         <li><a href="#nvidia">NVIDIA</a></li>

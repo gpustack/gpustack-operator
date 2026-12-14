@@ -1261,8 +1261,8 @@ See <a href="#pool-troubleshooting">Pool troubleshooting</a>
 <strong>only</strong> <code>&lt;base&gt;</code>, <code>.shared</code>, and <code>.sliced*</code> keys. Those populations map to the four <code>InstanceType</code>
 views (<code>EX</code>, <code>SH</code>, <code>SL</code>, and <code>PT</code>).</p>
 <h3 id="resource-keys">Resource keys</h3>
-<p><code>&lt;base&gt;</code> is the vendor extended resource (<code>nvidia.com/gpu</code>, <code>huawei.com/npu</code>, <code>amd.com/gpu</code>, and
-others in <a href="https://github.com/gpustack/gpustack-operator/blob/9bf9c6abf3ebdf2f027669d85dbb1993e3b11f54/README.md#accelerator-support">Accelerator Support</a>
+<p><code>&lt;base&gt;</code> is the vendor extended resource (<code>nvidia.com/gpu</code>, <code>huawei.com/npu</code>, <code>amd.com/gpu</code>,
+<code>intel.com/gpu</code>, and others in <a href="https://github.com/gpustack/gpustack-operator/blob/2b160e5f93ffbd5faac94d6f16fe9f14a8fb0e8e/README.md#accelerator-support">Accelerator Support</a>
 ):</p>
 <table>
 	<thead>
@@ -1360,6 +1360,9 @@ partition VRAM to charge Kueue <code>credits.gpustack.ai/&lt;manufacturer&gt;</c
 <li><strong>Token binding</strong>: <code>&lt;base&gt;</code>, <code>.shared</code>, and <code>.sliced</code> tokens bind specific cards in kubelet, while
 <code>.partitioned</code> and <code>.visibility</code> tokens are fungible counts resolved by Device Manager at
 <code>Allocate</code>.</li>
+<li><strong>Whole-card-only vendors</strong>: Intel (<code>intel.com/gpu</code>, <code>intel.com/gpu.shared</code>, and
+<code>device.gpustack.ai/intel.visibility</code>) supports exclusive, shared, and visibility modes only;
+<code>.sliced*</code> and <code>.partitioned*</code> keys are not advertised.</li>
 </ul>
 <h3 id="pod-request-examples">Pod request examples</h3>
 <p>Submit <code>Pod</code>s on a pool&rsquo;s namespace <code>LocalQueue</code> (<code>ENTRANCE</code> on <code>kubectl get instancetypes</code>).</p>
@@ -1403,6 +1406,27 @@ cards, the webhook injects <code>acceleratable.feature.gpustack.ai/&lt;group&gt;
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">nvidia.com/gpu.shared</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;2&#34;</span></span></span></code></pre></div>
+</div>
+<p><strong>Intel XPU</strong> (whole-card exclusive via <code>intel.com/gpu</code>, or <code>intel.com/gpu.shared</code> for shared mode;
+no <code>.sliced*</code> or <code>.partitioned*</code> keys):</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">Pod</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">intel-xpu-pod</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">labels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">kueue.x-k8s.io/queue-name</span><span class="p">:</span><span class="w"> </span><span class="l">&lt;local-queue&gt;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">containers</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">main</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">ubuntu:24.04</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">command</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">sleep</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="s2">&#34;3600&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">limits</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">intel.com/gpu</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1&#34;</span><span class="w">  </span><span class="c"># or intel.com/gpu.shared: &#34;1&#34;</span></span></span></code></pre></div>
 </div>
 <p><strong>Logical slice</strong> (<code>50%</code> VRAM and <code>40%</code> compute on one card):</p>
 <div class="code-block">
@@ -1883,6 +1907,8 @@ the only free MIG slot sits on another socket.</li>
 			</tr>
 	</tbody>
 </table>
+<p>Intel (<code>intel.com/gpu</code> and <code>intel.com/gpu.shared</code>) supports whole-card exclusive and shared modes
+only, with no <code>.sliced*</code> or <code>.partitioned*</code> keys.</p>
 <h3 id="inspecting-pools-and-quota">Inspecting pools and quota</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>

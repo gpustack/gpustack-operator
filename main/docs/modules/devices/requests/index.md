@@ -28,8 +28,8 @@ views (`EX`, `SH`, `SL`, and `PT`).
 
 ### Resource keys
 
-`<base>` is the vendor extended resource (`nvidia.com/gpu`, `huawei.com/npu`, `amd.com/gpu`, and
-others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/blob/9bf9c6abf3ebdf2f027669d85dbb1993e3b11f54/README.md#accelerator-support)):
+`<base>` is the vendor extended resource (`nvidia.com/gpu`, `huawei.com/npu`, `amd.com/gpu`,
+`intel.com/gpu`, and others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/blob/2b160e5f93ffbd5faac94d6f16fe9f14a8fb0e8e/README.md#accelerator-support)):
 
 | Key | Provider | Eligible cards | Request value | `Node` capacity |
 |---|---|---|---|---|
@@ -50,6 +50,9 @@ others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/bl
 - **Token binding**: `<base>`, `.shared`, and `.sliced` tokens bind specific cards in kubelet, while
   `.partitioned` and `.visibility` tokens are fungible counts resolved by Device Manager at
   `Allocate`.
+- **Whole-card-only vendors**: Intel (`intel.com/gpu`, `intel.com/gpu.shared`, and
+  `device.gpustack.ai/intel.visibility`) supports exclusive, shared, and visibility modes only;
+  `.sliced*` and `.partitioned*` keys are not advertised.
 
 ### Pod request examples
 
@@ -96,6 +99,28 @@ spec:
       resources:
         limits:
           nvidia.com/gpu.shared: "2"
+```
+
+**Intel XPU** (whole-card exclusive via `intel.com/gpu`, or `intel.com/gpu.shared` for shared mode;
+no `.sliced*` or `.partitioned*` keys):
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: intel-xpu-pod
+  labels:
+    kueue.x-k8s.io/queue-name: <local-queue>
+spec:
+  containers:
+    - name: main
+      image: ubuntu:24.04
+      command:
+        - sleep
+        - "3600"
+      resources:
+        limits:
+          intel.com/gpu: "1"  # or intel.com/gpu.shared: "1"
 ```
 
 **Logical slice** (`50%` VRAM and `40%` compute on one card):
@@ -507,6 +532,9 @@ Logical slicing mechanism and slice limits per manufacturer:
 | MetaX | sysfs `sgpu` subdevice | No | `16` |
 | MThreads | Host sGPU kmod | No | `16` |
 | Hygon | Host DTK `vdev.conf` | No | `4` |
+
+Intel (`intel.com/gpu` and `intel.com/gpu.shared`) supports whole-card exclusive and shared modes
+only, with no `.sliced*` or `.partitioned*` keys.
 
 ### Inspecting pools and quota
 

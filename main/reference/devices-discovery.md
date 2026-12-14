@@ -129,12 +129,18 @@ The rule marks PCI vendors managed by the worker as acceleratable. The chart's
 `global.manufacturers` map registers each manufacturer for labeling, detection and its Device
 Manager deployment.
 
+Intel (`8086`) is scoped to display-class PCI devices (`class` matching `^03`) in
+`gpustack-cpu-info` and emits `feature.gpustack.ai/pci-intel.present: "true"` alongside
+`has-acceleratable-devices: "true"`. Intel NICs (`02xx`) and NPUs (`12xx`) do not match that rule
+and keep `feature.gpustack.ai/acceleratable: "false"` on CPU-only `Node`s.
+
 ## Stage 2: Device Manager (DM)
 
 For each known manufacturer a `DaemonSet` `gpustack-operator-device-manager-${manufacturer}` is created
 with a node selector on the NFD PCI label: a node labeled
 `feature.node.kubernetes.io/pci-10de.present: "true"` gets a `Pod` from
-`gpustack-operator-device-manager-nvidia`.
+`gpustack-operator-device-manager-nvidia`. Intel is the class-scoped exception:
+`gpustack-operator-device-manager-intel` selects `feature.gpustack.ai/pci-intel.present: "true"`.
 
 The Helm chart normally renders them (`deviceManager.enabled=true`, the default). With
 `deviceManager.enabled=false` it renders none and does not hand the install back to the worker: a
@@ -164,7 +170,7 @@ label naming rules:
 
 `prefix` is `feature.gpustack.ai/`, so device labels live under the dedicated
 `acceleratable.feature.gpustack.ai/` key namespace. `manufacturer` is one of the supported names:
-NVIDIA, AMD, Ascend, Cambricon, Hygon, Iluvatar, MetaX, MThreads, T-Head — their PCI vendor IDs,
+NVIDIA, AMD, Ascend, Cambricon, Hygon, Iluvatar, Intel, MetaX, MThreads, T-Head — their PCI vendor IDs,
 resource names and runtime class names all overridable (see
 [Settings](settings.md#per-manufacturer-overrides)).
 
@@ -254,6 +260,34 @@ When a UnifiedBus-attached part such as `Ascend950DT` reports no PCIe address (`
 detector keeps the accelerator with empty PCI topology fields and reads CPU and NUMA affinity from
 DCMI when available.
 
+### Intel Level Zero Sysman
+
+Intel discovery runs through Level Zero Sysman (`binding/zes`), dynamically loading bundled `amd64`
+runtime libraries (`libze_loader.so.1`, `libze_intel_gpu.so.1`, `libigdgmm.so.12`) with
+`RTLD_NODELETE` so hosts need only the Linux `xe` or `i915` kernel driver. Unless `noPciCheck` is
+set, the detector pre-checks PCI devices with vendor `8086` and class prefix `03`.
+
+The detector enumerates root Intel GPUs (`vendorId == 0x8086`, `ZE_DEVICE_TYPE_GPU`, excluding
+subdevices) and sorts them by PCI BDF. Integrated GPUs (`ZE_DEVICE_FLAG_INTEGRATED`) are excluded
+from reported accelerators while each discrete card keeps its Level Zero PCI-order ordinal in
+`Accelerator.Index`.
+
+Each discrete card receives a CDI `machine` UUID (`<domain>-<bus>-<device>-<func>-0x<deviceId>`),
+product name with `(R)` and `(TM)` stripped before group normalization, DRM minors
+`[card, renderD]` read from `/sys/bus/pci/devices/<bdf>/drm`, and sysfs PCI/NUMA topology. Worst
+Sysman memory health of `CRITICAL` or `REPLACE` sets `status.unhealthy: true`; unreadable, unknown,
+OK, or degraded states read healthy.
+
+When Sysman initializes cleanly on a node with at least one integrated GPU and zero discrete GPUs,
+`ConfirmedEmpty()` returns `true` so `holdUntilFirstDetected` clears on pass 1 and publishes
+`feature.gpustack.ai/acceleratable: "false"`. If initialization fails or returns zero devices while
+`03xx:8086` PCI devices exist, the detector keeps retrying.
+
+A monotonic guard in `nodeFeatureLabels` and `nodeFeatureAlignment` prevents
+`feature.gpustack.ai/acceleratable: "false"` from overwriting `"true"` and withholds `"false"` when
+other manufacturers' groups or `acceleratable.feature.gpustack.ai/*` labels exist on a mixed-vendor
+node.
+
 ## Device-plugin allocator
 
 Alongside detection the Device Manager runs the **device-plugin allocator**: it registers per-mode
@@ -269,7 +303,7 @@ the kubelet cannot hand a partition request an accelerator that cannot host it.
 
 For most manufacturers the injection is the device-visibility env (`NVIDIA_VISIBLE_DEVICES` /
 `ASCEND_VISIBLE_DEVICES` / …), which their container runtime turns into device nodes. AMD, Cambricon,
-MetaX and Hygon inject the nodes themselves, so a node of theirs needs the vendor driver alone.
+Hygon, Intel and MetaX inject the nodes themselves, so a node of theirs needs the vendor driver alone.
 
 A shared grant of N is N [distinct accelerators on one node](../docs/modules/devices/requests/index.md#resource-keys):
 the allocation hint offers one token per accelerator, and the ledger charges one share per accelerator.
@@ -286,6 +320,14 @@ per-card nodes the host exposes, and the node-level control nodes once per respo
 own node is required — a card the host exposes none for fails the allocation rather than starting a
 container with no accelerator. `CAMBRICON_VISIBLE_DEVICES` is still set, for a deployment that does
 run the vendor runtime.
+
+Intel registers `Exclusive`, `Shared` (when enabled), and `Visibility` device-plugin servers only
+(no `.sliced` or `.partitioned` in Phase 1). On `Allocate`, it injects each granted card's
+`/dev/dri/card<N>` and `/dev/dri/renderD<M>` nodes directly, failing closed on missing card IDs,
+missing or invalid DRM minors, missing host nodes, or cross-card DRM path collisions.
+
+Intel also injects `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` unless the container already declares
+`ZE_ENABLE_PCI_ID_DEVICE_ORDER`. It never emits host-ordinal `ZE_AFFINITY_MASK` or CDI annotations.
 
 A manufacturer that publishes CDI specifications can carry the grant through CDI. The allocation
 response carries the values below; the injection channel determines which component applies them:
@@ -650,7 +692,7 @@ in its environment: the SSH session `nsenter`s into `main` and inherits that env
 injection.
 
 Wherever the grant travels as device nodes it is carried here too, because the same non-sliced
-responder serves this mode — AMD, Cambricon, Hygon and MetaX inject their control and DRM nodes for
+responder serves this mode — AMD, Cambricon, Hygon, Intel and MetaX inject their device nodes for
 the sidecar as they do for the owner. NVIDIA follows whichever channel its resolver settled on, so a
 CDI request appears here as well.
 

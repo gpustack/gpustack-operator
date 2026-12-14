@@ -296,6 +296,27 @@ helm install --wait ix-gpu-operator \
 On software stacks older than v4.3.0, ix-GPU-Operator ships as static YAML without component switches.
 Delete that manifest and install the host driver and ix-Container-Toolkit directly.
 
+### Intel
+
+Checked against Linux kernel `xe` and `i915` DRM drivers and the Intel Device Plugins Operator
+([GPU plugin](https://github.com/intel/intel-device-plugins-for-kubernetes/blob/main/cmd/gpu_plugin/README.md)).
+
+**Install before GPUStack** — load the Linux `xe` or `i915` kernel driver so `/dev/dri/card*` and
+`/dev/dri/renderD*` exist on the host. No vendor container runtime, `RuntimeClass`, CDI generator,
+or host Level Zero user-space package is required: `gpustack-operator` bundles checksummed `amd64`
+Level Zero runtime libraries for detection and injects each granted card's DRM nodes directly per
+[Container toolkit requirements](#container-toolkit-requirements).
+
+If a workload container runs as non-root, add the host `video` and `render` GIDs to
+*`securityContext.supplementalGroups`*. Kubernetes device plugins cannot grant supplementary groups,
+and non-root containers need both groups to open `/dev/dri/card*` and `/dev/dri/renderD*`.
+
+**Competing device plugins** — disable or uninstall competing Intel GPU Kubernetes device plugins
+(such as the Intel Device Plugins Operator GPU plugin) on GPUStack-managed `Node`s so they do not
+compete with `gpustack-operator` for the same devices. If an existing plugin advertises
+`intel.com/gpu`, wait until `intel.com/gpu` leaves `Node` allocatable capacity before installing
+GPUStack.
+
 ### MetaX
 
 Checked against **MetaX Kubernetes GPU Operator v0.15.3**
@@ -512,6 +533,7 @@ kubelet:
 | Cambricon | `/dev` nodes (`/dev/cambricon_dev*` and control nodes) plus `CAMBRICON_VISIBLE_DEVICES` | No |
 | Hygon | `/dev` nodes (`/dev/kfd`, `/dev/mkfd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Iluvatar | `IX_VISIBLE_DEVICES` | Yes |
+| Intel | `/dev` nodes (`/dev/dri/card*`, `/dev/dri/renderD*`) plus `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` | No |
 | MetaX | `/dev` nodes (`/dev/mxcd`, `/dev/mxnd`, `/dev/mxgd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Moore Threads | `MTHREADS_VISIBLE_DEVICES` | Yes |
 | NVIDIA | `NVIDIA_VISIBLE_DEVICES` by default, or CDI annotations ([NVIDIA](#nvidia)) | Yes |
