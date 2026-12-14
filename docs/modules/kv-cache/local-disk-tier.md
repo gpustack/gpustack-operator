@@ -69,7 +69,7 @@ install -d -o 65532 -g 0 -m 0750 /var/lib/kvcache
 
 - **Path validation**: Must be an absolute path without leading/trailing whitespace or `..`, not
   `/`, not overlapping `/dev/infiniband`, and (on `CANN` groups with *`fabricInterfaceCount`* when
-  the read-only `/host` mount is present) not overlapping `/host`.
+  the read-only `/host/etc` mount is present) not overlapping `/host/etc`.
 - **Tier immutability**: Adding, removing, or repathing *`localDisks`* on an existing group is
   refused (*`capacity`*, *`keyLimit`*, *`cleanAfterDelete`*, and *`eviction`* remain editable). To
   remove a tier without deleting the whole `KVCacheBackend`, place the tier on the **last** entry in

@@ -156,9 +156,9 @@ engine and does not use a store. Leader `Lease` election requires Mooncake `0.3.
 - **Ascend A5 Host RoCE (`roce:host`)**: Set `fabricInterfaceCount: 1` (or higher) on
   `protocol: CANN` after preparing
   [Ascend host prerequisites](../../getting-started/vendor-prerequisites.md#ascend). The operator
-  grants `hostNetwork`, `IPC_LOCK`, `SYS_RESOURCE`, `device.gpustack.ai/rdma*`, read-only host `/`
-  at `/host` (yielding when user *`hostPaths`* or *`localDisks`* overlaps `/host` or
-  `/etc/hixlep`), and defaulted `ASCEND_LOCAL_COMM_RES=""`.
+  grants `hostNetwork`, `IPC_LOCK`, `SYS_RESOURCE`, `device.gpustack.ai/rdma*`, read-only host
+  `/etc` at `/host/etc` (yielding when user *`hostPaths`* or *`localDisks`* overlaps `/host/etc`
+  or `/etc/hixlep`), and defaulted `ASCEND_LOCAL_COMM_RES=""`.
 - **Ascend Host RoCE startup probe**: When *`members[].extraEnv`* omits
   `ASCEND_GLOBAL_RESOURCE_CONFIG`, the operator wraps `mc_store_rest_server` in `sh`:
   non-empty `ASCEND_LOCAL_COMM_RES` skips probing; otherwise startup probes `/etc/hixlep` then

@@ -42,7 +42,7 @@ server's `CRDValidationRatcheting` feature gate:
 ## Member rendering
 
 Each `members[]` entry renders one `OnDelete` `DaemonSet` with no `ConfigMap`, no volume (beyond
-configured `hostPaths` / `localDisks` / conditional read-only `/host`), and no init container.
+configured `hostPaths` / `localDisks` / conditional read-only `/host/etc`), and no init container.
 
 ### Environment and argv mapping
 

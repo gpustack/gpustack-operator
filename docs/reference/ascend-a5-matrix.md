@@ -143,9 +143,9 @@ On `KVCacheBackend` member groups using `protocol: CANN` and `medium: DRAM`, omi
 | **A5 UB (`ub_ctp`)** | `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | On-die UB path; no Host RDMA grant, no `/host` mount, Mooncake defaults `ASCEND_LOCAL_COMM_RES` |
 | **A5 UBG (`ub_rtp:device`)** | `protocol: CANN`, omit *`fabricInterfaceCount`*, set *`extraEnv`* `ASCEND_GLOBAL_RESOURCE_CONFIG` | Same non-RDMA `Pod` template with `'{"comm_resource_config.protocol_desc":["ub_rtp:device"]}'` |
 | **A5 UBoE (`uboe:device`)** | `protocol: CANN`, omit *`fabricInterfaceCount`*, set *`extraEnv`* `ASCEND_GLOBAL_RESOURCE_CONFIG` | Same non-RDMA `Pod` template with `'{"comm_resource_config.protocol_desc":["uboe:device"]}'` |
-| **A5 Host RoCE (`roce:host`)** | `protocol: CANN`, `medium: DRAM`, *`fabricInterfaceCount: 1`* | Grants `hostNetwork`, `dnsPolicy: ClusterFirstWithHostNet`, `IPC_LOCK` + `SYS_RESOURCE`, `rdma.shared`/`rdma`, read-only `/` at `/host` (`ascend-host-root`), defaulted `ASCEND_LOCAL_COMM_RES=""`, and startup probe wrapper |
-| **A5 Host RoCE override** | `protocol: CANN`, *`fabricInterfaceCount >= 1`*, user *`extraEnv`* or overlapping *`hostPaths`*/*`localDisks`* | Keeps Host RDMA grant; yields `/host` mount on path overlap and yields `ASCEND_*` defaults and wrapper when declared |
-| **Non-A5 Ascend A2/A3** | `910B`/`910C`, `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | Legacy `ascend` rendering (`aclrtMallocHost`); no Host RDMA grant or `/host` mount |
+| **A5 Host RoCE (`roce:host`)** | `protocol: CANN`, `medium: DRAM`, *`fabricInterfaceCount: 1`* | Grants `hostNetwork`, `dnsPolicy: ClusterFirstWithHostNet`, `IPC_LOCK` + `SYS_RESOURCE`, `rdma.shared`/`rdma`, read-only `/etc` at `/host/etc` (`ascend-host-etc`), defaulted `ASCEND_LOCAL_COMM_RES=""`, and startup probe wrapper |
+| **A5 Host RoCE override** | `protocol: CANN`, *`fabricInterfaceCount >= 1`*, user *`extraEnv`* or overlapping *`hostPaths`*/*`localDisks`* | Keeps Host RDMA grant; yields `/host/etc` mount on path overlap and yields `ASCEND_*` defaults and wrapper when declared |
+| **Non-A5 Ascend A2/A3** | `910B`/`910C`, `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | Legacy `ascend` rendering (`aclrtMallocHost`); no Host RDMA grant or `/host/etc` mount |
 
 Defaulted Host RoCE behavior on `CANN` members (`fabricInterfaceCount >= 1`):
 
@@ -158,7 +158,7 @@ Defaulted Host RoCE behavior on `CANN` members (`fabricInterfaceCount >= 1`):
   (failing closed otherwise) and exports `local_comm_res_path`; an absent directory exports
   `'{"comm_resource_config.protocol_desc":["roce:host"]}'` for CANN 9.3 auto-generation.
 - Admission suppresses the idle *`fabricInterfaceCount`* warning on `CANN` and rejects
-  *`localDisks[].path`* overlapping `/host` when the read-only host root is mounted.
+  *`localDisks[].path`* overlapping `/host/etc` when the read-only host `/etc` mount is present.
 
 Illustrative Ascend A5 UBG `KVCacheBackend` manifest (use `uboe:device` for UBoE, or set
 `fabricInterfaceCount: 1` for Host RoCE):
