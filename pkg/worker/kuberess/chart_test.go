@@ -1159,7 +1159,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 		udsControlAddr       = "unix:///run/model-transfer-sockets/control.sock"
 		udsWorkerAddr        = "unix:///run/model-transfer-sockets/worker.sock"
 		controlSocketsPath   = "/run/model-transfer-sockets"
-		defaultGlobalResCfg  = `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}`
+		defaultGlobalResCfg  = `{"comm_resource_config.protocol_desc":["roce:host"]}`
 		customGlobalResCfg   = `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep/custom.json"}`
 	)
 
@@ -1221,15 +1221,19 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name               string
-		values             map[string]any
-		wantAscendHostRoCE bool
-		wantAscendEnv      *string
+		name                   string
+		values                 map[string]any
+		wantAscendHostRoCE     bool
+		wantHostRootMount      bool
+		wantDefaultHashForRest bool
+		wantAscendEnv          *string
 	}{
 		{
-			name:               "default disables ascend hostRoCE",
-			values:             nil,
-			wantAscendHostRoCE: false,
+			name:                   "default disables ascend hostRoCE",
+			values:                 nil,
+			wantAscendHostRoCE:     false,
+			wantHostRootMount:      false,
+			wantDefaultHashForRest: true,
 		},
 		{
 			name: "explicitly disabled matches default",
@@ -1240,10 +1244,12 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 					},
 				},
 			},
-			wantAscendHostRoCE: false,
+			wantAscendHostRoCE:     false,
+			wantHostRootMount:      false,
+			wantDefaultHashForRest: true,
 		},
 		{
-			name: "enabled wires ascend hostRoCE and default env",
+			name: "enabled wires ascend hostRoCE, /host RO mount, and default env",
 			values: map[string]any{
 				"modelTransfer": map[string]any{
 					"ascend": map[string]any{
@@ -1251,8 +1257,25 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 					},
 				},
 			},
-			wantAscendHostRoCE: true,
-			wantAscendEnv:      new(string(defaultGlobalResCfg)),
+			wantAscendHostRoCE:     true,
+			wantHostRootMount:      true,
+			wantDefaultHashForRest: true,
+			wantAscendEnv:          new(string(defaultGlobalResCfg)),
+		},
+		{
+			name: "enabled with hostRootMount disabled omits /host mount and updates config-hash",
+			values: map[string]any{
+				"modelTransfer": map[string]any{
+					"hostRootMount": map[string]any{"enabled": false},
+					"ascend": map[string]any{
+						"hostRoCE": map[string]any{"enabled": true},
+					},
+				},
+			},
+			wantAscendHostRoCE:     true,
+			wantHostRootMount:      false,
+			wantDefaultHashForRest: true,
+			wantAscendEnv:          new(string(defaultGlobalResCfg)),
 		},
 		{
 			name: "enabled respects custom ASCEND_GLOBAL_RESOURCE_CONFIG without duplicates",
@@ -1267,6 +1290,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 				},
 			},
 			wantAscendHostRoCE: true,
+			wantHostRootMount:  true,
 			wantAscendEnv:      new(string(customGlobalResCfg)),
 		},
 		{
@@ -1282,6 +1306,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 				},
 			},
 			wantAscendHostRoCE: true,
+			wantHostRootMount:  true,
 			wantAscendEnv:      new(string("")),
 		},
 	}
@@ -1294,6 +1319,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 				ds := parseVendorDS(t, objects, vendor)
 				podSpec := ds.Spec.Template.Spec
 				wantHostRoCE := vendor == "ascend" && tc.wantAscendHostRoCE
+				wantHostRootMount := wantHostRoCE && tc.wantHostRootMount
 				hash := ds.Spec.Template.Metadata.Annotations[configHashAnnotation]
 				require.Regexp(t, `^[0-9a-f]{64}$`, hash, "%s config-hash", vendor)
 
@@ -1301,36 +1327,43 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 					assert.True(t, podSpec.HostNetwork, "%s sets hostNetwork", vendor)
 					assert.Equal(t, "ClusterFirstWithHostNet", podSpec.DNSPolicy, "%s sets ClusterFirstWithHostNet", vendor)
 					assert.NotEqual(t, defaultHashes[vendor], hash, "%s config-hash changes when hostRoCE enabled", vendor)
-					if tc.name == "enabled wires ascend hostRoCE and default env" {
+					if tc.wantHostRootMount && tc.name == "enabled wires ascend hostRoCE, /host RO mount, and default env" {
 						enabledDefaultHash = hash
 					} else if enabledDefaultHash != "" {
-						assert.NotEqual(t, enabledDefaultHash, hash, "%s config-hash changes when env overrides default", vendor)
+						assert.NotEqual(t, enabledDefaultHash, hash, "%s config-hash changes when hostRootMount or env overrides default", vendor)
 					}
 				} else {
 					assert.False(t, podSpec.HostNetwork, "%s omits hostNetwork", vendor)
 					assert.Empty(t, podSpec.DNSPolicy, "%s omits dnsPolicy", vendor)
-					if tc.values == nil || tc.name == "explicitly disabled matches default" || tc.name == "enabled wires ascend hostRoCE and default env" {
+					if tc.wantDefaultHashForRest {
 						assert.Equal(t, defaultHashes[vendor], hash, "%s config-hash stays unchanged", vendor)
 					}
 				}
 
-				var hixlepVolumes, controlSocketsVolumes int
+				var hostRootVolumes, controlSocketsVolumes int
 				for _, v := range podSpec.Volumes {
-					if v.Name == "ascend-hixlep" {
-						hixlepVolumes++
-						require.NotNil(t, v.HostPath, "%s ascend-hixlep uses hostPath", vendor)
-						assert.Equal(t, "/etc/hixlep", v.HostPath.Path)
+					assert.NotEqual(t, "ascend-hixlep", v.Name, "%s must not declare mandatory ascend-hixlep volume", vendor)
+					if v.HostPath != nil {
+						assert.NotEqual(t, "/etc/hixlep", v.HostPath.Path, "%s must not declare mandatory /etc/hixlep hostPath", vendor)
+					}
+					if v.Name == "host-root-dir" {
+						hostRootVolumes++
+						require.NotNil(t, v.HostPath, "%s host-root-dir uses hostPath", vendor)
+						assert.Equal(t, "/", v.HostPath.Path)
 						assert.Equal(t, "Directory", v.HostPath.Type)
 					}
 					if v.Name == "control-sockets" {
 						controlSocketsVolumes++
 					}
 				}
+				if wantHostRootMount {
+					assert.Equal(t, 1, hostRootVolumes, "%s mounts host-root-dir volume", vendor)
+				} else {
+					assert.Zero(t, hostRootVolumes, "%s omits host-root-dir volume", vendor)
+				}
 				if wantHostRoCE {
-					assert.Equal(t, 1, hixlepVolumes, "%s mounts ascend-hixlep volume", vendor)
 					assert.Equal(t, 1, controlSocketsVolumes, "%s defines control-sockets volume", vendor)
 				} else {
-					assert.Zero(t, hixlepVolumes, "%s omits ascend-hixlep volume", vendor)
 					assert.Zero(t, controlSocketsVolumes, "%s omits control-sockets volume", vendor)
 				}
 
@@ -1338,19 +1371,23 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 					for _, vm := range ic.VolumeMounts {
 						assert.NotEqual(t, "ascend-hixlep", vm.Name)
 						assert.NotEqual(t, "/etc/hixlep", vm.MountPath)
+						assert.NotEqual(t, "host-root-dir", vm.Name)
+						assert.NotEqual(t, "/host", vm.MountPath)
 					}
 				}
 
 				var workerFound bool
 				for _, c := range podSpec.Containers {
-					var hixlepMounts int
+					var hostRootMounts int
 					for _, vm := range c.VolumeMounts {
-						if vm.Name == "ascend-hixlep" || vm.MountPath == "/etc/hixlep" {
-							hixlepMounts++
-							assert.True(t, wantHostRoCE && c.Name == "worker",
-								"%s container %s must mount /etc/hixlep only on ascend worker when enabled", vendor, c.Name)
-							assert.Equal(t, "ascend-hixlep", vm.Name)
-							assert.Equal(t, "/etc/hixlep", vm.MountPath)
+						assert.NotEqual(t, "ascend-hixlep", vm.Name, "%s container %s must not mount ascend-hixlep", vendor, c.Name)
+						assert.NotEqual(t, "/etc/hixlep", vm.MountPath, "%s container %s must not mount /etc/hixlep", vendor, c.Name)
+						if vm.Name == "host-root-dir" || vm.MountPath == "/host" {
+							hostRootMounts++
+							assert.True(t, wantHostRootMount && c.Name == "worker",
+								"%s container %s must mount /host only on ascend worker when enabled", vendor, c.Name)
+							assert.Equal(t, "host-root-dir", vm.Name)
+							assert.Equal(t, "/host", vm.MountPath)
 							require.NotNil(t, vm.ReadOnly)
 							assert.True(t, *vm.ReadOnly)
 						}
@@ -1378,7 +1415,7 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 								break
 							}
 						}
-						if tc.name == "enabled wires ascend hostRoCE and default env" {
+						if tc.name == "enabled wires ascend hostRoCE, /host RO mount, and default env" {
 							assert.Empty(t, globalResValues, "%s broker must not receive default ASCEND_GLOBAL_RESOURCE_CONFIG", vendor)
 						}
 						if wantHostRoCE {
@@ -1411,8 +1448,12 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 						require.NotNil(t, bootstrapMount, "%s worker mounts bootstrap volume", vendor)
 						require.NotNil(t, bootstrapMount.ReadOnly, "%s worker always keeps read-only bootstrap mount", vendor)
 						assert.True(t, *bootstrapMount.ReadOnly, "%s worker always keeps read-only bootstrap mount", vendor)
+						if wantHostRootMount {
+							assert.Equal(t, 1, hostRootMounts, "%s worker mounts /host once", vendor)
+						} else {
+							assert.Zero(t, hostRootMounts, "%s worker omits /host", vendor)
+						}
 						if wantHostRoCE {
-							assert.Equal(t, 1, hixlepMounts, "%s worker mounts /etc/hixlep once", vendor)
 							require.NotNil(t, tc.wantAscendEnv)
 							assert.Equal(t, []string{*tc.wantAscendEnv}, globalResValues,
 								"%s worker gets expected ASCEND_GLOBAL_RESOURCE_CONFIG without duplicates", vendor)
@@ -1425,7 +1466,6 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 							assert.True(t, socketsMount.ReadOnly == nil || !*socketsMount.ReadOnly,
 								"%s worker mounts %s writable for worker.sock", vendor, controlSocketsPath)
 						} else {
-							assert.Zero(t, hixlepMounts, "%s worker omits /etc/hixlep", vendor)
 							assert.Equal(t, []string{defaultControlAddr}, brokerAddrValues,
 								"%s worker keeps default loopback broker address", vendor)
 							assert.Empty(t, workerAddrValues,

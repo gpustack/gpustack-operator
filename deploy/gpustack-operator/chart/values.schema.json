@@ -1484,7 +1484,7 @@
               "properties": {
                 "enabled": {
                   "default": false,
-                  "description": "Enable Host RoCE (`roce:host`) on the Ascend source DaemonSet. When true, only the\n`ascend` source DaemonSet sets `hostNetwork: true` with\n`dnsPolicy: ClusterFirstWithHostNet`, mounts `/etc/hixlep` read-only\n(`hostPath.type: Directory`) on the `worker` container, and defaults\n`ASCEND_GLOBAL_RESOURCE_CONFIG` to\n`{\"comm_resource_config.protocol_desc\":[\"roce:host\"],\"local_comm_res_path\":\"/etc/hixlep\"}`\non the `worker` container when `modelTransfer.env` does not declare it.\nWhen enabled, broker-worker private HTTP control traffic uses Unix-domain sockets inside\na dedicated Pod-private `/run/model-transfer-sockets` volume (`control.sock` /\n`worker.sock`) while `/run/model-transfer/bootstrap` remains read-only on `worker`, so\namong the broker's HTTP/TLS listeners only the TLS session port `:9251` binds on the host\nnetwork namespace; HIXL's native rendezvous separately binds an ephemeral port on the\nhost IP. Both `GPUSTACK_MODEL_TRANSFER_BROKER_ADDRESS` and\n`GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS` are chart-managed and override any user entries\nin `modelTransfer.env`.\nPrerequisite: every Ascend node matched by the DaemonSet must already have `/etc/hixlep`\npresent (`hostPath.type: Directory` fails Pod creation on pre-A5 or unprepared Ascend\nnodes rather than creating an empty directory).\nWarning: `modelTransfer.nodeSelector` applies to ALL vendor source DaemonSets\n(`nvidia`, `amd`, `ascend`), and changing it causes the Kubernetes DaemonSet\ncontroller to delete Pods on excluded nodes immediately (bypassing `OnDelete` drain);\nuse it at fresh installation or only after draining excluded nodes.",
+                  "description": "Enable Host RoCE (`roce:host`) on the Ascend source DaemonSet. When true, only the\n`ascend` source DaemonSet sets `hostNetwork: true` with\n`dnsPolicy: ClusterFirstWithHostNet`, mounts the host root filesystem (`/`) read-only at\n`/host` on the `worker` container when `modelTransfer.hostRootMount.enabled` is true\n(never on `broker`, `stage-libs`, `nvidia`, or `amd`), and defaults\n`ASCEND_GLOBAL_RESOURCE_CONFIG` to\n`{\"comm_resource_config.protocol_desc\":[\"roce:host\"]}` on the `worker` container when\n`modelTransfer.env` does not declare it.\nAt runtime, `gpustack_model_transfer` inspects `/host/etc/hixlep` read-only for static\n`ub_endpoint_npu_\u003cphy_id\u003e.json` files (used on third-party NICs such as CX7 or older\nHDKs); when `/etc/hixlep` is absent on the host or `modelTransfer.hostRootMount.enabled` is\nfalse, it falls back to CANN 9.3 `roce:host` in-memory `LocalCommRes` auto-generation\nwithout requiring a mandatory `/etc/hixlep` `hostPath` mount.\nWhen enabled, broker-worker private HTTP control traffic uses Unix-domain sockets inside\na dedicated Pod-private `/run/model-transfer-sockets` volume (`control.sock` /\n`worker.sock`) while `/run/model-transfer/bootstrap` remains read-only on `worker`, so\namong the broker's HTTP/TLS listeners only the TLS session port `:9251` binds on the host\nnetwork namespace; HIXL's native rendezvous separately binds an ephemeral port on the\nhost IP. Both `GPUSTACK_MODEL_TRANSFER_BROKER_ADDRESS` and\n`GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS` are chart-managed and override any user entries\nin `modelTransfer.env`.\nWarning: `modelTransfer.nodeSelector` applies to ALL vendor source DaemonSets\n(`nvidia`, `amd`, `ascend`), and changing it causes the Kubernetes DaemonSet\ncontroller to delete Pods on excluded nodes immediately (bypassing `OnDelete` drain);\nuse it at fresh installation or only after draining excluded nodes.",
                   "title": "enabled",
                   "type": "boolean"
                 }
@@ -1557,6 +1557,19 @@
           },
           "title": "extraArgs",
           "type": "array"
+        },
+        "hostRootMount": {
+          "properties": {
+            "enabled": {
+              "default": true,
+              "description": "Mount the host root filesystem (/) read-only at /host on the Ascend model-transfer worker\ncontainer when `modelTransfer.ascend.hostRoCE.enabled` is true.\nSet to false on policy-restricted clusters that forbid hostPath \"/\" or when disabling host file\ninspection (CANN 9.3 Host RoCE falls back to in-memory LocalCommRes auto-generation).",
+              "title": "enabled",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "title": "hostRootMount",
+          "type": "object"
         },
         "images": {
           "additionalProperties": {

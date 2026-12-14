@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
 Status: Building
-Blocked on: Remaining tasks (T0, T1, T2, T5, T6, T7, T8).
+Blocked on: Remaining tasks (T0, T1, T2, T6, T7, T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -333,7 +333,7 @@ Key conventions:
       Acceptance: `appendAscend950HostMounts()` inspects `/etc/hixlep` via `s.hostFS.Lstat("/etc/hixlep")` and uses path-component overlap checking (equal, ancestor, or descendant) across both `ctr.VolumeMounts` and `resp.Mounts`. Appends `{HostPath: "/etc/hixlep", ContainerPath: "/etc/hixlep", ReadOnly: true}` only on Ascend `family == "950"` allocations when `/etc/hixlep` is a real non-symlink directory and does not overlap any existing mount. Absent, symlinked, non-directory, overlapping (`/etc`, `/etc/hixlep/ub_endpoint_npu_0.json`), `hostFS == nil`, and non-A5 cases skip cleanly without failing allocation. Table-driven unit tests cover every branch.
       Verify: `go test -race -cover ./pkg/devicemanager/allocator/ascend/...` exits 0.
 
-- [ ] **T5 · `ModelTransfer` Helm chart `/host` convergence**
+- [x] **T5 · `ModelTransfer` Helm chart `/host` convergence**
       Blocked by: None
       Owns: `deploy/gpustack-operator/chart/values.yaml`, `deploy/gpustack-operator/chart/values.schema.json`, `deploy/gpustack-operator/chart/README.md.gotmpl`, `deploy/gpustack-operator/chart/README.md`, `deploy/gpustack-operator/chart/templates/model-transfer/daemonset.yaml`, `deploy/gpustack-operator/chart/ci/test-model-transfer.sh`, `pkg/worker/kuberess/chart_test.go`
       Gate: review
