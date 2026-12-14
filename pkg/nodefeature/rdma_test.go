@@ -587,6 +587,24 @@ func TestConstructRDMANodeLabelsCount(t *testing.T) {
 			wantCount: "",
 		},
 		{
+			name: "partitioned UB PF (netdev-free and netdev-backed) with UB VF referencing ParentAllocationUnit is excluded",
+			interfaces: []device.Interface{
+				rdmaNICDevice("ens0f0", "hrn5_0", "", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				rdmaNICDevice("ens1f0", "hrn5_4", "", linkState(workercore.DeviceInterfaceLinkStateOK)),
+			},
+			devices: []device.RDMADevice{
+				// Netdev-backed UB PF partitioned into hrn5_1 VF.
+				{Name: "hrn5_0", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00015", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "hrn5_1", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00016", ParentAllocationUnit: "00015", VirtualFunction: true, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				// Netdev-free UB PF partitioned into hrn5_3 VF.
+				{Name: "hrn5_2", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00017", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "hrn5_3", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00018", ParentAllocationUnit: "00017", VirtualFunction: true, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				// Unpartitioned UB PF remains countable.
+				{Name: "hrn5_4", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00019", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+			},
+			wantCount: "1",
+		},
+		{
 			name: "external devices are excluded even if also named in interfaces",
 			interfaces: []device.Interface{
 				rdmaNICDevice("eth0", "efa_0", "0000:20:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),

@@ -444,17 +444,35 @@ func rdmaLinkHealthFromPorts(ports []device.RDMAPort) rdmaLinkHealth {
 	}
 }
 
+func rdmaDeviceAllocationUnit(dev *device.RDMADevice) string {
+	if dev.AllocationUnit != "" {
+		return dev.AllocationUnit
+	}
+	return dev.PciBusID
+}
+
+func rdmaDeviceParentAllocationUnit(dev *device.RDMADevice) string {
+	if dev.ParentAllocationUnit != "" {
+		return dev.ParentAllocationUnit
+	}
+	return dev.ParentPciBusID
+}
+
 // rdmaWholeFunctionCount counts distinct usable whole-function RDMA HCAs across the union of
 // interfaces and host verbs devices, excluding SR-IOV-partitioned PFs and VFs, externally owned
 // devices, and HCAs whose links are all failed.
 func rdmaWholeFunctionCount(interfaces []device.Interface, devices []device.RDMADevice) int {
 	excludedHCAs := make(map[string]struct{})
-	partitionedParentPCIs := make(map[string]struct{})
+	partitionedParentUnits := make(map[string]struct{})
+	unitByHCA := make(map[string]string, len(devices))
 
 	for i := range devices {
 		dev := &devices[i]
 		if dev.Name == "" {
 			continue
+		}
+		if unit := rdmaDeviceAllocationUnit(dev); unit != "" {
+			unitByHCA[dev.Name] = unit
 		}
 		if dev.Owner == device.RDMADeviceOwnerExternal {
 			excludedHCAs[dev.Name] = struct{}{}
@@ -462,8 +480,8 @@ func rdmaWholeFunctionCount(interfaces []device.Interface, devices []device.RDMA
 		}
 		if dev.VirtualFunction {
 			excludedHCAs[dev.Name] = struct{}{}
-			if dev.ParentPciBusID != "" {
-				partitionedParentPCIs[dev.ParentPciBusID] = struct{}{}
+			if parentUnit := rdmaDeviceParentAllocationUnit(dev); parentUnit != "" {
+				partitionedParentUnits[parentUnit] = struct{}{}
 			}
 		}
 	}
@@ -473,9 +491,12 @@ func rdmaWholeFunctionCount(interfaces []device.Interface, devices []device.RDMA
 		if iface.SRIOV && len(iface.VirtualFunctions) > 0 {
 			if iface.RDMADevice != "" {
 				excludedHCAs[iface.RDMADevice] = struct{}{}
+				if unit := unitByHCA[iface.RDMADevice]; unit != "" {
+					partitionedParentUnits[unit] = struct{}{}
+				}
 			}
 			if iface.PciBusID != "" {
-				partitionedParentPCIs[iface.PciBusID] = struct{}{}
+				partitionedParentUnits[iface.PciBusID] = struct{}{}
 			}
 		}
 		for j := range iface.VirtualFunctions {
@@ -492,8 +513,12 @@ func rdmaWholeFunctionCount(interfaces []device.Interface, devices []device.RDMA
 		if iface.RDMADevice == "" || (iface.SRIOV && len(iface.VirtualFunctions) > 0) {
 			continue
 		}
-		if iface.PciBusID != "" {
-			if _, partitioned := partitionedParentPCIs[iface.PciBusID]; partitioned {
+		parentUnit := iface.PciBusID
+		if parentUnit == "" {
+			parentUnit = unitByHCA[iface.RDMADevice]
+		}
+		if parentUnit != "" {
+			if _, partitioned := partitionedParentUnits[parentUnit]; partitioned {
 				excludedHCAs[iface.RDMADevice] = struct{}{}
 				continue
 			}
@@ -515,8 +540,8 @@ func rdmaWholeFunctionCount(interfaces []device.Interface, devices []device.RDMA
 		if _, excluded := excludedHCAs[dev.Name]; excluded {
 			continue
 		}
-		if dev.PciBusID != "" {
-			if _, partitioned := partitionedParentPCIs[dev.PciBusID]; partitioned {
+		if unit := rdmaDeviceAllocationUnit(dev); unit != "" {
+			if _, partitioned := partitionedParentUnits[unit]; partitioned {
 				continue
 			}
 		}
