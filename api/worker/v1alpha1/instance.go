@@ -258,6 +258,17 @@ type InstanceResources struct {
 	//
 	// +optional
 	AcceleratorPartitionedProfile string `json:"acceleratorPartitionedProfile,omitempty" protobuf:"bytes,7,opt,name=acceleratorPartitionedProfile"` // nolint: lll
+
+	// Interface is the number of RDMA network interfaces requested for the Instance, as a
+	// non-negative whole number (for example "1" or "2"). Unset or zero requests none. A
+	// positive count requests device.gpustack.ai/rdma.shared on the main container (with
+	// feature.gpustack.ai/rdma.count placement affinity when 2 or more interfaces are
+	// requested) and adds IPC_LOCK and SYS_RESOURCE for non-privileged Instances. Because
+	// those capabilities exceed the default set, positive values fail admission in
+	// namespaces enforcing Kubernetes baseline or restricted Pod Security Standards.
+	//
+	// +optional
+	Interface *resource.Quantity `json:"interface,omitempty" protobuf:"bytes,8,opt,name=interface"`
 }
 
 // InstanceVolume defines the volume to mount in the Instance,

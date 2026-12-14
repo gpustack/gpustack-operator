@@ -2215,6 +2215,20 @@ func crd_gpustack_api_worker_v1alpha1_Instance() *v1.CustomResourceDefinition {
 													},
 													XIntOrString: true,
 												},
+												"interface": {
+													Description: "Interface is the number of RDMA network interfaces requested for the Instance, as a\nnon-negative whole number (for example \"1\" or \"2\"). Unset or zero requests none. A\npositive count requests device.gpustack.ai/rdma.shared on the main container (with\nfeature.gpustack.ai/rdma.count placement affinity when 2 or more interfaces are\nrequested) and adds IPC_LOCK and SYS_RESOURCE for non-privileged Instances. Because\nthose capabilities exceed the default set, positive values fail admission in\nnamespaces enforcing Kubernetes baseline or restricted Pod Security Standards.",
+													Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+													AnyOf: []v1.JSONSchemaProps{
+														{
+															Type: "integer",
+														},
+														{
+															Type: "string",
+														},
+													},
+													Nullable:     true,
+													XIntOrString: true,
+												},
 												"localStorage": {
 													Description: "LocalStorage is the local storage resource requirement for the Instance, e.g. \"100G\", \"500G\".",
 													Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
@@ -5891,6 +5905,11 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeployment() *v1.CustomResourceDefini
 															Nullable:  true,
 															XListType: ptr.To[string]("atomic"),
 														},
+														"hostPID": {
+															Description: "HostPID controls whether this role's Pods share the host PID namespace.\nWhen omitted, hostPID is enabled automatically for managed Ascend 950 vLLM roles\n(excluding command take-over roles) so vllm-ascend CPU binding can locate and pin\nhost uvb_poll_window_thread threads, and disabled for all other roles. Set true or\nfalse explicitly to override the default, for example setting false in namespaces\nenforcing baseline or restricted Pod Security Standards.\nChanging the effective value triggers a rolling replacement of this role's replicas.",
+															Type:        "boolean",
+															Nullable:    true,
+														},
 														"image": {
 															Description: "Image is the container image to run. Leaving it empty is the ordinary case: the role then\nruns the deployment's engine image. Set it to run a private build, to pin this one role to\nan image different from the engine's, or to name a repository the engine image does not.",
 															Type:        "string",
@@ -6078,7 +6097,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeployment() *v1.CustomResourceDefini
 																	XIntOrString: true,
 																},
 																"interface": {
-																	Description: "Interface is the number of fabric interfaces one role Pod requests, as a whole number.\nUnset or zero requests none. A positive count selects the device-plugin resource of the\neffective cache or direct-transfer protocol. A single RDMA interface uses the shared\nresource; multiple RDMA interfaces use the exclusive resource. EFA uses its own plugin\nresource. Conflicting effective protocols are refused rather than assigned one of the\navailable device families. Admission enforces the whole number and the protocol rules,\nthe same as for accelerator; the schema carries no bound of its own.",
+																	Description: "Interface is the number of fabric interfaces one role Pod requests, as a whole number.\nUnset or zero requests none. A positive count selects the device-plugin resource of the\neffective fabric protocol: RDMA requests use device.gpustack.ai/rdma.shared, and counts\nof 2 or more additionally require nodes with enough RDMA HCAs via\nfeature.gpustack.ai/rdma.count placement affinity; EFA uses its own plugin resource.\nConflicting effective protocols are refused rather than assigned one of the available\ndevice families. Admission enforces the whole number and the protocol rules, the same as\nfor accelerator; the schema carries no bound of its own.",
 																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
 																	AnyOf: []v1.JSONSchemaProps{
 																		{

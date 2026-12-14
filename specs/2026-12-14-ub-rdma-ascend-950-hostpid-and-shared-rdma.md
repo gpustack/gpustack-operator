@@ -279,7 +279,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `NodeRDMACountLabelKey` (`feature.gpustack.ai/rdma.count`) counts distinct usable whole-function RDMA HCAs across the union of `interfaces` and `devices`, excluding SR-IOV-partitioned PFs/VFs, `External` devices, and `Failed` links; omitted when count is `0` and stale values are removed by `removeUnreported` under `RDMAFeatureLabelPrefix`.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/nodefeature/... ./pkg/devicemanager/detector/...`
 
-- [ ] **T5 · API schema and codegen for `ModelDeploymentRole.HostPID` and `InstanceResources.Interface`**
+- [x] **T5 · API schema and codegen for `ModelDeploymentRole.HostPID` and `InstanceResources.Interface`**
       Blocked by: None
       Owns: `api/worker/v1alpha1/model_deployment.go`, `api/worker/v1alpha1/instance.go`, `api/**/zz_generated.*`, `api/**/generated.*`, `pkg/kubeclients/**`, `pkg/worker/webhooks/worker/zz_generated.webhooks.go`
       Gate: review

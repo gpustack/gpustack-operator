@@ -1031,6 +1031,11 @@ func (in *InstanceResources) DeepCopyInto(out *InstanceResources) {
 		x := (*in).DeepCopy()
 		*out = &x
 	}
+	if in.Interface != nil {
+		in, out := &in.Interface, &out.Interface
+		x := (*in).DeepCopy()
+		*out = &x
+	}
 	return
 }
 
@@ -4175,6 +4180,11 @@ func (in *ModelDeploymentRole) DeepCopyInto(out *ModelDeploymentRole) {
 		in, out := &in.ImagePullSecrets, &out.ImagePullSecrets
 		*out = make([]corev1.LocalObjectReference, len(*in))
 		copy(*out, *in)
+	}
+	if in.HostPID != nil {
+		in, out := &in.HostPID, &out.HostPID
+		*out = new(bool)
+		**out = **in
 	}
 	if in.Ports != nil {
 		in, out := &in.Ports, &out.Ports

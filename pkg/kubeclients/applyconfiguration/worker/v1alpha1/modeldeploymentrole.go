@@ -146,6 +146,17 @@ type ModelDeploymentRoleApplyConfiguration struct {
 	// Privileged runs the container privileged.
 	//
 	Privileged *bool `json:"privileged,omitempty"`
+	// HostPID controls whether this role's Pods share the host PID namespace.
+	//
+	// When omitted, hostPID is enabled automatically for managed Ascend 950 vLLM roles
+	// (excluding command take-over roles) so vllm-ascend CPU binding can locate and pin
+	// host uvb_poll_window_thread threads, and disabled for all other roles. Set true or
+	// false explicitly to override the default, for example setting false in namespaces
+	// enforcing baseline or restricted Pod Security Standards.
+	//
+	// Changing the effective value triggers a rolling replacement of this role's replicas.
+	//
+	HostPID *bool `json:"hostPID,omitempty"`
 	// Ports are the container ports to expose in addition to the engine's own. They do not
 	// reserve or select the transfer engine's runtime port window.
 	//
@@ -338,6 +349,14 @@ func (b *ModelDeploymentRoleApplyConfiguration) WithImagePullSecrets(values ...*
 // If called multiple times, the Privileged field is set to the value of the last call.
 func (b *ModelDeploymentRoleApplyConfiguration) WithPrivileged(value bool) *ModelDeploymentRoleApplyConfiguration {
 	b.Privileged = &value
+	return b
+}
+
+// WithHostPID sets the HostPID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the HostPID field is set to the value of the last call.
+func (b *ModelDeploymentRoleApplyConfiguration) WithHostPID(value bool) *ModelDeploymentRoleApplyConfiguration {
+	b.HostPID = &value
 	return b
 }
 
