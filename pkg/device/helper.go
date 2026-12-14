@@ -200,3 +200,13 @@ func RuntimeMajor(runtimeVersion, fallback string) string {
 	}
 	return strings.SplitN(runtimeVersion, ".", 2)[0]
 }
+
+// DRMMinRenderMinor is the first Linux DRM render-node minor (/dev/dri/renderD128).
+// Primary card minors live below this boundary, while render minors start at 128.
+const DRMMinRenderMinor uint32 = 128
+
+// HasValidDRMMinors reports whether indexes starts with a valid Linux DRM card and
+// render-node minor pair (card < 128, render >= 128).
+func HasValidDRMMinors(indexes []uint32) bool {
+	return len(indexes) >= 2 && indexes[0] < DRMMinRenderMinor && indexes[1] >= DRMMinRenderMinor
+}

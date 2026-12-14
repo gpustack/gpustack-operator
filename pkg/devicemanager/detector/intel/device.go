@@ -22,9 +22,8 @@ import (
 )
 
 const (
-	Manufacturer   = nodefeature.ManufacturerIntel
-	intelVendorID  = 0x8086
-	minRenderMinor = uint32(128)
+	Manufacturer  = nodefeature.ManufacturerIntel
+	intelVendorID = 0x8086
 )
 
 var (
@@ -401,8 +400,13 @@ func (in *intel) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 		}
 
 		memory := device.ConvertBytesToMiB(totalBytes)
-		unhealthy := evaluateMemoryUnhealthy(worstHealth) ||
-			!hasValidDRMMinors(getPhysicalIndexes(in.sysfsPCIDevicesPath, card.bdf))
+		physicalIndexes := getPhysicalIndexes(in.sysfsPCIDevicesPath, card.bdf)
+		unhealthy := evaluateMemoryUnhealthy(worstHealth)
+		if !device.HasValidDRMMinors(physicalIndexes) {
+			unhealthy = true
+			logger.Info("intel card lacks valid DRM card/renderD minor pair, marking unhealthy",
+				"physicalIndexes", physicalIndexes)
+		}
 		name := cleanProductName(card.props.GetModelName(), card.props.Core.GetName())
 		drVer := strings.TrimSpace(card.props.GetDriverVersion())
 		cores := card.props.Core.NumSlices * card.props.Core.NumSubslicesPerSlice * card.props.Core.NumEUsPerSubslice
@@ -424,12 +428,6 @@ func (in *intel) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 
 		pciDev := pciDevs[card.bdf]
 		topo := in.constructTopology(card.bdf, pciDev.Root, pciDev.Class, pciDev.Switches)
-		physicalIndexes := getPhysicalIndexes(in.sysfsPCIDevicesPath, card.bdf)
-		if !hasValidDRMMinors(physicalIndexes) {
-			unhealthy = true
-			logger.Info("intel card lacks valid DRM card/renderD minor pair, marking unhealthy",
-				"physicalIndexes", physicalIndexes)
-		}
 
 		accel := device.Accelerator{
 			ID:              card.uid,
@@ -570,7 +568,7 @@ func (in *intel) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 		memoryUsage := device.ConvertBytesToMiB(usedBytes)
 		memoryUtilization := device.CalculateUtilization(memoryUsage, memory)
 		unhealthy := evaluateMemoryUnhealthy(worstHealth) ||
-			!hasValidDRMMinors(getPhysicalIndexes(in.sysfsPCIDevicesPath, card.bdf))
+			!device.HasValidDRMMinors(getPhysicalIndexes(in.sysfsPCIDevicesPath, card.bdf))
 		temperature := readTemperature(card.dev)
 		cardRates := rates[card.bdf]
 
@@ -863,10 +861,6 @@ func comparePciAddress(a, b zes.PciAddress) int {
 		cmp.Compare(a.Device, b.Device),
 		cmp.Compare(a.Function, b.Function),
 	)
-}
-
-func hasValidDRMMinors(indexes []uint32) bool {
-	return len(indexes) >= 2 && indexes[0] < minRenderMinor && indexes[1] >= minRenderMinor
 }
 
 func getPhysicalIndexes(sysfsPCIDevicesPath, bdf string) []uint32 {
