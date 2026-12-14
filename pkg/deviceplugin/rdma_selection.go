@@ -110,14 +110,14 @@ func captureRDMAInterfaceSnapshotFrom(
 		}
 
 		boundHCAs := make(map[string]struct{}, len(interfaces))
-		pfByPCI := make(map[string]int, len(interfaces))
+		pfByUnit := make(map[string]int, len(interfaces))
 		for i := range interfaces {
 			iface := &interfaces[i]
 			if iface.RDMADevice != "" {
 				boundHCAs[iface.RDMADevice] = struct{}{}
 			}
 			if iface.PciBusID != "" {
-				pfByPCI[iface.PciBusID] = i
+				pfByUnit[iface.PciBusID] = i
 			}
 			for j := range iface.VirtualFunctions {
 				vf := &iface.VirtualFunctions[j]
@@ -125,6 +125,19 @@ func captureRDMAInterfaceSnapshotFrom(
 					boundHCAs[vf.RDMADevice] = struct{}{}
 				}
 			}
+		}
+
+		unitOf := func(dev *device.RDMADevice) string {
+			if dev.AllocationUnit != "" {
+				return dev.AllocationUnit
+			}
+			return dev.PciBusID
+		}
+		parentUnitOf := func(dev *device.RDMADevice) string {
+			if dev.ParentAllocationUnit != "" {
+				return dev.ParentAllocationUnit
+			}
+			return dev.ParentPciBusID
 		}
 
 		for i := range inv.Devices {
@@ -142,12 +155,13 @@ func captureRDMAInterfaceSnapshotFrom(
 			if dev.VirtualFunction {
 				continue
 			}
+			unit := unitOf(dev)
 			if _, bound := boundHCAs[dev.Name]; bound {
-				if dev.PciBusID != "" {
-					if _, exists := pfByPCI[dev.PciBusID]; !exists {
+				if unit != "" {
+					if _, exists := pfByUnit[unit]; !exists {
 						for idx := range interfaces {
 							if interfaces[idx].RDMADevice == dev.Name {
-								pfByPCI[dev.PciBusID] = idx
+								pfByUnit[unit] = idx
 								break
 							}
 						}
@@ -165,9 +179,9 @@ func captureRDMAInterfaceSnapshotFrom(
 				Link:         linkFrom(dev.Ports),
 			})
 			boundHCAs[dev.Name] = struct{}{}
-			if dev.PciBusID != "" {
-				if _, exists := pfByPCI[dev.PciBusID]; !exists {
-					pfByPCI[dev.PciBusID] = len(interfaces) - 1
+			if unit != "" {
+				if _, exists := pfByUnit[unit]; !exists {
+					pfByUnit[unit] = len(interfaces) - 1
 				}
 			}
 		}
@@ -189,15 +203,16 @@ func captureRDMAInterfaceSnapshotFrom(
 				RDMADevice:   dev.Name,
 				Link:         linkFrom(dev.Ports),
 			}
-			if dev.ParentPciBusID != "" {
-				if pfIdx, ok := pfByPCI[dev.ParentPciBusID]; ok {
+			parentUnit := parentUnitOf(dev)
+			if parentUnit != "" {
+				if pfIdx, ok := pfByUnit[parentUnit]; ok {
 					interfaces[pfIdx].SRIOV = true
 					interfaces[pfIdx].VirtualFunctions = append(interfaces[pfIdx].VirtualFunctions, vf)
 					boundHCAs[dev.Name] = struct{}{}
 					continue
 				}
 			}
-			parentName := dev.ParentPciBusID
+			parentName := parentUnit
 			if parentName == "" {
 				parentName = dev.Name
 			}
@@ -209,8 +224,8 @@ func captureRDMAInterfaceSnapshotFrom(
 				RDMA:             true,
 				VirtualFunctions: []workercore.DeviceInterfaceVirtualFunction{vf},
 			})
-			if dev.ParentPciBusID != "" {
-				pfByPCI[dev.ParentPciBusID] = len(interfaces) - 1
+			if parentUnit != "" {
+				pfByUnit[parentUnit] = len(interfaces) - 1
 			}
 			boundHCAs[dev.Name] = struct{}{}
 		}

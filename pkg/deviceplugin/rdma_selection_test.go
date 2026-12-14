@@ -495,3 +495,42 @@ func TestRDMASnapshot_EndpointsStableAcrossNetdevRemoval(t *testing.T) {
 		assert.Equal(t, before[0].RDMADevice, after[0].RDMADevice)
 	}
 }
+
+func TestRDMASnapshot_PartitionedUBPFExcludesWholeFunctionAndAdvertisesVF(t *testing.T) {
+	inv := &device.RDMASnapshot{
+		Complete: true,
+		Revision: "rev-ub-sriov",
+		Devices: []device.RDMADevice{
+			{
+				Name:           "hrn5_0",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				AllocationUnit: "00015",
+				NumaAffinity:   "0",
+				Ports:          []device.RDMAPort{{Number: 1, State: "ACTIVE", PhysicalState: "LinkUp"}},
+			},
+			{
+				Name:                 "hrn5_1",
+				Owner:                device.RDMADeviceOwnerGPUStack,
+				AllocationUnit:       "00016",
+				ParentAllocationUnit: "00015",
+				VirtualFunction:      true,
+				NumaAffinity:         "0",
+				Ports:                []device.RDMAPort{{Number: 1, State: "ACTIVE", PhysicalState: "LinkUp"}},
+			},
+		},
+	}
+
+	for _, devRec := range []*workercore.Devices{
+		rdmaDevices("node-ub-sriov"),
+		rdmaDevices("node-ub-sriov", wholeFunctionIface("ens0f0", "0", "hrn5_0", &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK})),
+	} {
+		snap := captureRDMAInterfaceSnapshotFrom(devRec, inv, nil)
+		for _, mode := range rdmaWholeFunctionModes {
+			assert.Empty(t, snap.endpoints(mode), "partitioned UB PF must not advertise whole-function endpoints")
+		}
+		partEps := snap.endpoints(workercore.DeviceAllocationModePartitioned)
+		require.Len(t, partEps, 1)
+		assert.Equal(t, Resource{Group: "hrn5_1", Device: "hrn5_1"}, partEps[0].Resource)
+		assert.Equal(t, "hrn5_1", partEps[0].RDMADevice)
+	}
+}
