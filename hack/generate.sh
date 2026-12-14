@@ -95,7 +95,7 @@ function _generate_binding() {
   done
 
   # Generate
-  if [[ "${runtime}" == "amdsmi" ]] || [[ "${runtime}" == "amdgpu" ]] || [[ "${runtime}" == "cndev" ]] || [[ "${runtime}" == "hsa" ]] || [[ "${runtime}" == "rsmi" ]]; then
+  if [[ "${runtime}" == "amdsmi" ]] || [[ "${runtime}" == "amdgpu" ]] || [[ "${runtime}" == "cndev" ]] || [[ "${runtime}" == "hsa" ]] || [[ "${runtime}" == "rsmi" ]] || [[ "${runtime}" == "zes" ]]; then
     if ! gpustack::cgo::c_for_go_c99::validate; then
         gpustack::log::error "cannot execute c-for-go-c99 as it hasn't installed"
         return 1

@@ -1,0 +1,190 @@
+/*
+ *
+ * Copyright (C) 2019-2026 Intel Corporation
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * @file ze_api.h
+ * @version v1.20-r1.20.41
+ *
+ * Trimmed self-contained Level Zero core subset for Sysman bindings,
+ * matching oneapi-src/level-zero v1.35.0 ABI verbatim.
+ *
+ */
+#ifndef _ZE_API_H
+#define _ZE_API_H
+#if defined(__cplusplus)
+#pragma once
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#ifndef ZE_APICALL
+#if defined(_WIN32)
+#define ZE_APICALL __cdecl
+#else
+#define ZE_APICALL
+#endif
+#endif
+
+#ifndef ZE_APIEXPORT
+#if defined(_WIN32)
+#define ZE_APIEXPORT __declspec(dllexport)
+#elif __GNUC__ >= 4
+#define ZE_APIEXPORT __attribute__ ((visibility ("default")))
+#else
+#define ZE_APIEXPORT
+#endif
+#endif
+
+#ifndef ZE_BIT
+#define ZE_BIT(_i) (1 << _i)
+#endif
+
+typedef uint8_t ze_bool_t;
+
+typedef struct _ze_driver_handle_t *ze_driver_handle_t;
+typedef struct _ze_device_handle_t *ze_device_handle_t;
+
+typedef enum _ze_result_t
+{
+    ZE_RESULT_SUCCESS = 0,
+    ZE_RESULT_NOT_READY = 1,
+    ZE_RESULT_ERROR_DEVICE_LOST = 0x70000001,
+    ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY = 0x70000002,
+    ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY = 0x70000003,
+    ZE_RESULT_ERROR_MODULE_BUILD_FAILURE = 0x70000004,
+    ZE_RESULT_ERROR_MODULE_LINK_FAILURE = 0x70000005,
+    ZE_RESULT_ERROR_DEVICE_REQUIRES_RESET = 0x70000006,
+    ZE_RESULT_ERROR_DEVICE_IN_LOW_POWER_STATE = 0x70000007,
+    ZE_RESULT_EXP_ERROR_DEVICE_IS_NOT_VERTEX = 0x7ff00001,
+    ZE_RESULT_EXP_ERROR_VERTEX_IS_NOT_DEVICE = 0x7ff00002,
+    ZE_RESULT_EXP_ERROR_REMOTE_DEVICE = 0x7ff00003,
+    ZE_RESULT_EXP_ERROR_OPERANDS_INCOMPATIBLE = 0x7ff00004,
+    ZE_RESULT_EXP_RTAS_BUILD_RETRY = 0x7ff00005,
+    ZE_RESULT_EXP_RTAS_BUILD_DEFERRED = 0x7ff00006,
+    ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS = 0x70010000,
+    ZE_RESULT_ERROR_NOT_AVAILABLE = 0x70010001,
+    ZE_RESULT_ERROR_DEPENDENCY_UNAVAILABLE = 0x70020000,
+    ZE_RESULT_WARNING_DROPPED_DATA = 0x70020001,
+    ZE_RESULT_ERROR_UNINITIALIZED = 0x78000001,
+    ZE_RESULT_ERROR_UNSUPPORTED_VERSION = 0x78000002,
+    ZE_RESULT_ERROR_UNSUPPORTED_FEATURE = 0x78000003,
+    ZE_RESULT_ERROR_INVALID_ARGUMENT = 0x78000004,
+    ZE_RESULT_ERROR_INVALID_NULL_HANDLE = 0x78000005,
+    ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE = 0x78000006,
+    ZE_RESULT_ERROR_INVALID_NULL_POINTER = 0x78000007,
+    ZE_RESULT_ERROR_INVALID_SIZE = 0x78000008,
+    ZE_RESULT_ERROR_UNSUPPORTED_SIZE = 0x78000009,
+    ZE_RESULT_ERROR_UNSUPPORTED_ALIGNMENT = 0x7800000a,
+    ZE_RESULT_ERROR_INVALID_SYNCHRONIZATION_OBJECT = 0x7800000b,
+    ZE_RESULT_ERROR_INVALID_ENUMERATION = 0x7800000c,
+    ZE_RESULT_ERROR_UNSUPPORTED_ENUMERATION = 0x7800000d,
+    ZE_RESULT_ERROR_UNSUPPORTED_IMAGE_FORMAT = 0x7800000e,
+    ZE_RESULT_ERROR_INVALID_NATIVE_BINARY = 0x7800000f,
+    ZE_RESULT_ERROR_INVALID_GLOBAL_NAME = 0x78000010,
+    ZE_RESULT_ERROR_INVALID_KERNEL_NAME = 0x78000011,
+    ZE_RESULT_ERROR_INVALID_FUNCTION_NAME = 0x78000012,
+    ZE_RESULT_ERROR_INVALID_GROUP_SIZE_DIMENSION = 0x78000013,
+    ZE_RESULT_ERROR_INVALID_GLOBAL_WIDTH_DIMENSION = 0x78000014,
+    ZE_RESULT_ERROR_INVALID_KERNEL_ARGUMENT_INDEX = 0x78000015,
+    ZE_RESULT_ERROR_INVALID_KERNEL_ARGUMENT_SIZE = 0x78000016,
+    ZE_RESULT_ERROR_INVALID_KERNEL_ATTRIBUTE_VALUE = 0x78000017,
+    ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED = 0x78000018,
+    ZE_RESULT_ERROR_INVALID_COMMAND_LIST_TYPE = 0x78000019,
+    ZE_RESULT_ERROR_OVERLAPPING_REGIONS = 0x7800001a,
+    ZE_RESULT_WARNING_ACTION_REQUIRED = 0x7800001b,
+    ZE_RESULT_ERROR_INVALID_KERNEL_HANDLE = 0x7800001c,
+    ZE_RESULT_EXT_RTAS_BUILD_RETRY = 0x7800001d,
+    ZE_RESULT_EXT_RTAS_BUILD_DEFERRED = 0x7800001e,
+    ZE_RESULT_EXT_ERROR_OPERANDS_INCOMPATIBLE = 0x7800001f,
+    ZE_RESULT_ERROR_SURVIVABILITY_MODE_DETECTED = 0x78000020,
+    ZE_RESULT_ERROR_ADDRESS_NOT_FOUND = 0x78000021,
+    ZE_RESULT_QUERY_TRUE = 0x78000022,
+    ZE_RESULT_QUERY_FALSE = 0x78000023,
+    ZE_RESULT_ERROR_INVALID_GRAPH = 0x78000024,
+    ZE_RESULT_ERROR_GRAPH_CAPTURE_UNSUPPORTED = 0x78000025,
+    ZE_RESULT_ERROR_GRAPH_CAPTURE_INVALIDATED = 0x78000026,
+    ZE_RESULT_ERROR_GRAPH_CAPTURE_MERGE_ATTEMPT = 0x78000027,
+    ZE_RESULT_ERROR_COMMAND_LIST_NOT_CAPTURING = 0x78000028,
+    ZE_RESULT_ERROR_GRAPH_UNJOINED_FORKS = 0x78000029,
+    ZE_RESULT_ERROR_GRAPH_INTERNAL_EVENT = 0x7800002a,
+    ZE_RESULT_ERROR_UNKNOWN = 0x7ffffffe,
+    ZE_RESULT_FORCE_UINT32 = 0x7fffffff
+} ze_result_t;
+
+typedef enum _ze_structure_type_t
+{
+    ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x3,
+    ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2 = 0x00020006,
+    ZE_STRUCTURE_TYPE_FORCE_UINT32 = 0x7fffffff
+} ze_structure_type_t;
+
+typedef enum _ze_device_type_t
+{
+    ZE_DEVICE_TYPE_GPU = 1,
+    ZE_DEVICE_TYPE_CPU = 2,
+    ZE_DEVICE_TYPE_FPGA = 3,
+    ZE_DEVICE_TYPE_MCA = 4,
+    ZE_DEVICE_TYPE_VPU = 5,
+    ZE_DEVICE_TYPE_FORCE_UINT32 = 0x7fffffff
+} ze_device_type_t;
+
+#ifndef ZE_MAX_DEVICE_UUID_SIZE
+#define ZE_MAX_DEVICE_UUID_SIZE 16
+#endif
+
+typedef struct _ze_device_uuid_t
+{
+    uint8_t id[ZE_MAX_DEVICE_UUID_SIZE];
+} ze_device_uuid_t;
+
+#ifndef ZE_MAX_DEVICE_NAME
+#define ZE_MAX_DEVICE_NAME 256
+#endif
+
+typedef uint32_t ze_device_property_flags_t;
+typedef enum _ze_device_property_flag_t
+{
+    ZE_DEVICE_PROPERTY_FLAG_INTEGRATED = ZE_BIT(0),
+    ZE_DEVICE_PROPERTY_FLAG_SUBDEVICE = ZE_BIT(1),
+    ZE_DEVICE_PROPERTY_FLAG_ECC = ZE_BIT(2),
+    ZE_DEVICE_PROPERTY_FLAG_ONDEMANDPAGING = ZE_BIT(3),
+    ZE_DEVICE_PROPERTY_FLAG_FORCE_UINT32 = 0x7fffffff
+} ze_device_property_flag_t;
+
+typedef struct _ze_device_properties_t
+{
+    ze_structure_type_t stype;
+    void* pNext;
+    ze_device_type_t type;
+    uint32_t vendorId;
+    uint32_t deviceId;
+    ze_device_property_flags_t flags;
+    uint32_t subdeviceId;
+    uint32_t coreClockRate;
+    uint64_t maxMemAllocSize;
+    uint32_t maxHardwareContexts;
+    uint32_t maxCommandQueuePriority;
+    uint32_t numThreadsPerEU;
+    uint32_t physicalEUSimdWidth;
+    uint32_t numEUsPerSubslice;
+    uint32_t numSubslicesPerSlice;
+    uint32_t numSlices;
+    uint64_t timerResolution;
+    uint32_t timestampValidBits;
+    uint32_t kernelTimestampValidBits;
+    ze_device_uuid_t uuid;
+    char name[ZE_MAX_DEVICE_NAME];
+} ze_device_properties_t;
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif
