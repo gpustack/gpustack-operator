@@ -449,8 +449,8 @@ func TestModelDeploymentLegacyRender_GoldenPods(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rawManifest, &manifest))
 		assert.Equal(t, 6, manifest.RenderVersion,
 			"testdata/legacy-render/version.json must remain frozen at renderVersion=6")
-		assert.Equal(t, 7, modelDeploymentRenderVersion,
-			"modelDeploymentRenderVersion must advance to 7 while preserving v6 legacy-render currency")
+		assert.Equal(t, 8, modelDeploymentRenderVersion,
+			"modelDeploymentRenderVersion must advance to 8 while preserving v6 legacy-render currency")
 		assert.Equal(t, modelDeploymentMinSupportedRenderVersion, manifest.MinSupportedRenderVersion,
 			"modelDeploymentMinSupportedRenderVersion changed without updating %s; run with -update", manifestPath)
 	}

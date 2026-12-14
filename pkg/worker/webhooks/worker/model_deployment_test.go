@@ -8404,3 +8404,80 @@ func TestModelDeploymentWebhook_RelaxedInterfacesAndAscendTakeOver(t *testing.T)
 		assert.Contains(t, err.Error(), "missing-ascend")
 	})
 }
+
+func TestModelDeploymentWebhook_HostPID(t *testing.T) {
+	qty1 := resource.MustParse("1")
+	accType := servingAcceleratorType("atlas-950", 8, func(at *worker.AcceleratorType) {
+		at.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
+		at.Status.Detail.Family = nodefeature.AcceleratorFamilyAscend950
+	})
+
+	newMD := func(hostPID *bool) *workercore.ModelDeployment {
+		md := modelDeployment(workercore.ModelDeploymentEngineVLLM, role(func(r *workercore.ModelDeploymentRole) {
+			r.Name = "server"
+			r.AcceleratorType = "atlas-950"
+			r.HostPID = hostPID
+			r.Resources = &workercore.ModelDeploymentRoleResources{
+				Accelerator: ptr.To(qty1),
+			}
+		}))
+		md.Spec.KVCache = nil
+		return md
+	}
+
+	t.Run("create admits nil, true, and false regardless of instance-privileged-allowed", func(t *testing.T) {
+		cases := []struct {
+			name              string
+			hostPID           *bool
+			privilegedAllowed bool
+		}{
+			{name: "nil with privileged gate closed", hostPID: nil, privilegedAllowed: false},
+			{name: "true with privileged gate closed", hostPID: ptr.To(true), privilegedAllowed: false},
+			{name: "false with privileged gate closed", hostPID: ptr.To(false), privilegedAllowed: false},
+			{name: "true with privileged gate open", hostPID: ptr.To(true), privilegedAllowed: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				settingtest.MergeDelegatedSettings(t, map[string]string{
+					settings.InstancePrivilegedAllowed.Name(): strconv.FormatBool(tc.privilegedAllowed),
+				})
+				w := newModelDeploymentWebhookWith([]ctrlcli.Object{accType})
+				_, err := w.ValidateCreate(context.Background(), newMD(tc.hostPID))
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("update allows mutating hostPID with privileged gate closed", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			oldVal *bool
+			newVal *bool
+		}{
+			{name: "nil to true", oldVal: nil, newVal: ptr.To(true)},
+			{name: "nil to false", oldVal: nil, newVal: ptr.To(false)},
+			{name: "true to false", oldVal: ptr.To(true), newVal: ptr.To(false)},
+			{name: "false to true", oldVal: ptr.To(false), newVal: ptr.To(true)},
+			{name: "true to nil", oldVal: ptr.To(true), newVal: nil},
+			{name: "false to nil", oldVal: ptr.To(false), newVal: nil},
+		}
+
+		settingtest.MergeDelegatedSettings(t, map[string]string{
+			settings.InstancePrivilegedAllowed.Name(): "false",
+		})
+		w := newModelDeploymentWebhookWith([]ctrlcli.Object{accType})
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := w.ValidateUpdate(context.Background(), newMD(tc.oldVal), newMD(tc.newVal))
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("host access check ignores role.HostPID when privileged gate is closed", func(t *testing.T) {
+		md := newMD(ptr.To(true))
+		errs := validateModelDeploymentHostAccess(nil, md, false, false)
+		assert.Empty(t, errs)
+	})
+}

@@ -6,8 +6,8 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: ascend-a5-roce
     model-transfer.gpustack.ai/delivery: Remote
-    modeldeployment.gpustack.ai/pod-spec-hash: 6b9765305c511c946eb617913cea5e922348fd17951f713a9593560962bbdd25
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/pod-spec-hash: f56b4e186dee41c0d9693c1b589fe447734790bf6c72edfb0ad7872f80af2dd8
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: ascend-a5-roce
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -197,6 +197,7 @@ spec:
       name: gpustack-engine-sentinel
       readOnly: true
   enableServiceLinks: false
+  hostPID: true
   restartPolicy: Always
   runtimeClassName: ascend
   terminationGracePeriodSeconds: 30
@@ -247,8 +248,8 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: ascend-a5-ub
     model-transfer.gpustack.ai/delivery: Remote
-    modeldeployment.gpustack.ai/pod-spec-hash: 86bd41c02aa4ed09dd27fa625c96445096f365236de23bbeeca54af15e814a53
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/pod-spec-hash: 7264b9a012e72d64d7bb8a1c03f682b9c7d8d3dfbdc52c93cf8d9c17a4ff2262
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: ascend-a5-ub
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -437,6 +438,7 @@ spec:
       name: gpustack-engine-sentinel
       readOnly: true
   enableServiceLinks: false
+  hostPID: true
   restartPolicy: Always
   runtimeClassName: ascend
   terminationGracePeriodSeconds: 30

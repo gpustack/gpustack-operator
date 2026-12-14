@@ -2741,6 +2741,7 @@ func TestModelDeploymentPodSpecHash_CoversEverySpecField(t *testing.T) {
 		"ImagePullPolicy",
 		"ImagePullSecrets",
 		"Privileged",
+		"HostPID",
 		"Ports",
 		"AdditionalVolumes",
 		"ShmSize",
@@ -2836,6 +2837,12 @@ func TestModelDeploymentPodSpecHash_MovesWithEveryRenderedInput(t *testing.T) {
 			name: "the termination grace",
 			mutate: func(md *workercore.ModelDeployment) {
 				md.Spec.Roles[0].TerminationGracePeriodSeconds = ptr.To[int64](45)
+			},
+		},
+		{
+			name: "hostPID enabled",
+			mutate: func(md *workercore.ModelDeployment) {
+				md.Spec.Roles[0].HostPID = ptr.To(true)
 			},
 		},
 	}
@@ -3330,22 +3337,25 @@ func TestRenderModelDeploymentPod_Probes(t *testing.T) {
 // the read-only gpustack-engine-sentinel package, unified sentinel probes and sentinel PreStop drain
 // module across managed accelerated roles. The tenth re-baselining moves the two direct-decoder
 // cases and nothing else: the default routing sidecar image advanced onto the llm-d v1.1.0 recipe,
-// which is the only thing in those two Pods that carries the setting. Each case renders ORDINAL
+// which is the only thing in those two Pods that carries the setting. The eleventh re-baselining
+// moves every digest because modelDeploymentRenderVersion advanced from 7 to 8 when tri-state
+// role hostPID rendering was added (defaulting true on Ascend 950 vLLM roles while keeping
+// non-A5 pod-spec-hash values unchanged). Each case renders ORDINAL
 // ZERO -- the composite's zero value -- which is the one ordinal a digest can name without the
 // table growing a dimension. To re-baseline after an
 // intended rendering change: empty the table, run this case, and pin the digests the failures
 // print.
 func TestRenderModelDeploymentPod_SerializedOutputIsPinnedToThePreSplitRender(t *testing.T) {
 	pinned := map[string]string{
-		"a sole server role": "7ad675fa1d3551c0843ec690f1c0e994bf6df78e192e3341b619eced6cc9f09f",
-		"a sole server role with a synthesized cache connector":                              "41ec47248abc38a498e5821795203467fa339bb30634854fe98dbd9fb05a47b5",
-		"a take-over role carrying a connector it must be given no part of":                  "f3f26080d4924c1a2c7304f8560197b2cc0683b45751552e4c895fabe6376725",
-		"a direct decoder with a native routing sidecar":                                     "41b832778be911df910db2ee442edc44c8b641cb137a5f119638ea3a90766a86",
-		"a direct decoder with a classic routing sidecar":                                    "d83a9b533360174352fb78e206746bea38cfc9f9a4c203c480a68ebd79a83452",
-		"a role naming no image, which runs the engine's image":                              "7ad675fa1d3551c0843ec690f1c0e994bf6df78e192e3341b619eced6cc9f09f",
-		"a TLS-listening role with declared ports, privileges, a runtime class and a volume": "ad7ceeefffbc4cf541bd6babc80004d8a72d1a4ed8dc981fa6690b5aa02470d7",
-		"the prefill role of a two-role deployment":                                          "3df99cb5b902a54725480a6b4e2530878a9a17d1feed1c4f1efb70f27c59171f",
-		"the decode role of a two-role deployment":                                           "cbadbdca81a66b14e7f4ace397324680dae9b99aa0de122c13c864aa14a3c4c7",
+		"a sole server role": "c81bf2bc387047283a0f330367cb30338e283f82a99b1f03d2b2fd02803e6de3",
+		"a sole server role with a synthesized cache connector":                              "42bcc269f0a9043bb26db7a55849329f0295b1e4eaabd1b4b618b1fb696d063a",
+		"a take-over role carrying a connector it must be given no part of":                  "984deba42c435522fb68cb00acc0b24551454f0c87fb15c1c52dcc9c81f2724c",
+		"a direct decoder with a native routing sidecar":                                     "17c5b1e20f3c07390b4687d3a2b63f98ca5f3d939f81c5c6f6e3b2f503144bc5",
+		"a direct decoder with a classic routing sidecar":                                    "c6cc04ac8570041aec713ab1368e6f4b226a309cb0a715561324186a946a3619",
+		"a role naming no image, which runs the engine's image":                              "c81bf2bc387047283a0f330367cb30338e283f82a99b1f03d2b2fd02803e6de3",
+		"a TLS-listening role with declared ports, privileges, a runtime class and a volume": "e1dbf044441c2bda446b82500473df608cfd32be2ce317b06ff61fe375f8bdc9",
+		"the prefill role of a two-role deployment":                                          "8dd060f248cd1e2d9ce13ad056345e28bca6c26f30645d970782a3285ce04e05",
+		"the decode role of a two-role deployment":                                           "9b4298857606216ed4f71a326d9b51fba0c4d6d2577269f34519fb68d2f2d98b",
 	}
 
 	// newPinnedInput builds the render input the way the reconciler does: the deployment and its
@@ -4454,7 +4464,7 @@ func TestRenderModelDeploymentPod_CPUOnlyUnqueuedRole(t *testing.T) {
 }
 
 func TestRenderModelDeploymentPod_UpgradeHashStabilityWithFamily(t *testing.T) {
-	require.Equal(t, 7, modelDeploymentRenderVersion, "render version must match current baseline")
+	require.Equal(t, 8, modelDeploymentRenderVersion, "render version must match current baseline")
 
 	storeConnection := func(protocol string) *ModelDeploymentConnectorInput {
 		return &ModelDeploymentConnectorInput{
@@ -5781,7 +5791,7 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 	})
 
 	t.Run("pod-spec-hash stays stable on non-A5 and non-Remote renders and moves across A5 Remote modes", func(t *testing.T) {
-		assert.Equal(t, 7, modelDeploymentRenderVersion)
+		assert.Equal(t, 8, modelDeploymentRenderVersion)
 		md910 := newRenderDeployment(func(md *workercore.ModelDeployment) {
 			md.Spec.KVCache = nil
 			md.Spec.Roles[0].AcceleratorType = "atlas-910b"
@@ -6800,4 +6810,307 @@ func TestModelDeploymentReconciler_RelaxedInterfacesAndAscendHostRoCEIsolation(t
 			}}, terms[0].MatchExpressions)
 		})
 	}
+}
+
+func TestRenderModelDeploymentPod_HostPID(t *testing.T) {
+	newAccType := func(name, manufacturer, family string) *worker.AcceleratorType {
+		return newRenderAcceleratorType(func(at *worker.AcceleratorType) {
+			at.Name = name
+			at.Status.Entrance = "queue-for-" + name
+			at.Status.Detail.Manufacturer = manufacturer
+			at.Status.Detail.Family = family
+		})
+	}
+
+	ascend950 := newAccType("atlas-950", nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950)
+	ascend910B := newAccType("atlas-910b", nodefeature.ManufacturerAscend, "910B")
+	ascend910C := newAccType("atlas-910c", nodefeature.ManufacturerAscend, "910C")
+	nvidiaType := newAccType("h20-8x", nodefeature.ManufacturerNVIDIA, "Hopper")
+
+	renderWith := func(
+		t *testing.T, engine string, accType *worker.AcceleratorType, hostPID *bool,
+	) *core.Pod {
+		t.Helper()
+		md := newRenderDeployment(func(m *workercore.ModelDeployment) {
+			m.Spec.KVCache = nil
+			m.Spec.Engine.Name = engine
+			m.Spec.Roles[0].HostPID = hostPID
+			if accType == nil {
+				m.Spec.Roles[0].AcceleratorType = ""
+			} else {
+				m.Spec.Roles[0].AcceleratorType = accType.Name
+			}
+		})
+		pod, err := renderModelDeploymentPod(t.Context(), ModelDeploymentRenderInput{
+			Deployment:      md,
+			Role:            &md.Spec.Roles[0],
+			AcceleratorType: accType,
+		})
+		require.NoError(t, err)
+		return pod
+	}
+
+	t.Run("effective hostPID matrix", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			engine      string
+			accType     *worker.AcceleratorType
+			hostPID     *bool
+			wantHostPID bool
+		}{
+			{
+				name:        "unset on Ascend 950 vLLM defaults true",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend950,
+				wantHostPID: true,
+			},
+			{
+				name:        "unset on Ascend 950 SGLang stays false",
+				engine:      workercore.ModelDeploymentEngineSGLang,
+				accType:     ascend950,
+				wantHostPID: false,
+			},
+			{
+				name:        "unset on Ascend 910B vLLM stays false",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend910B,
+				wantHostPID: false,
+			},
+			{
+				name:        "unset on Ascend 910C vLLM stays false",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend910C,
+				wantHostPID: false,
+			},
+			{
+				name:        "unset on NVIDIA vLLM stays false",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     nvidiaType,
+				wantHostPID: false,
+			},
+			{
+				name:        "unset on CPU-only vLLM stays false",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     nil,
+				wantHostPID: false,
+			},
+			{
+				name:        "explicit false on Ascend 950 vLLM opts out",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend950,
+				hostPID:     ptr.To(false),
+				wantHostPID: false,
+			},
+			{
+				name:        "explicit true on Ascend 950 vLLM stays true",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     ascend950,
+				hostPID:     ptr.To(true),
+				wantHostPID: true,
+			},
+			{
+				name:        "explicit true on NVIDIA vLLM opts in",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     nvidiaType,
+				hostPID:     ptr.To(true),
+				wantHostPID: true,
+			},
+			{
+				name:        "explicit true on CPU-only vLLM opts in",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     nil,
+				hostPID:     ptr.To(true),
+				wantHostPID: true,
+			},
+			{
+				name:        "explicit true on Ascend 950 SGLang opts in",
+				engine:      workercore.ModelDeploymentEngineSGLang,
+				accType:     ascend950,
+				hostPID:     ptr.To(true),
+				wantHostPID: true,
+			},
+			{
+				name:        "explicit false on NVIDIA vLLM stays false",
+				engine:      workercore.ModelDeploymentEngineVLLM,
+				accType:     nvidiaType,
+				hostPID:     ptr.To(false),
+				wantHostPID: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				role := &workercore.ModelDeploymentRole{Name: "server", HostPID: tc.hostPID}
+				assert.Equal(t, tc.wantHostPID, effectiveModelDeploymentHostPID(tc.engine, role, tc.accType))
+
+				pod := renderWith(t, tc.engine, tc.accType, tc.hostPID)
+				assert.Equal(t, tc.wantHostPID, pod.Spec.HostPID)
+				assert.Nil(t, pod.Spec.ShareProcessNamespace, "role Pods must never set ShareProcessNamespace")
+			})
+		}
+	})
+
+	t.Run("binding hash and pod-spec-hash stability", func(t *testing.T) {
+		noopCases := []struct {
+			name     string
+			engine   string
+			accType  *worker.AcceleratorType
+			explicit bool
+		}{
+			{
+				name:     "explicit false on NVIDIA vLLM matches unset",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  nvidiaType,
+				explicit: false,
+			},
+			{
+				name:     "explicit false on Ascend 910B vLLM matches unset",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  ascend910B,
+				explicit: false,
+			},
+			{
+				name:     "explicit false on Ascend 950 SGLang matches unset",
+				engine:   workercore.ModelDeploymentEngineSGLang,
+				accType:  ascend950,
+				explicit: false,
+			},
+			{
+				name:     "explicit false on CPU-only vLLM matches unset",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  nil,
+				explicit: false,
+			},
+			{
+				name:     "explicit true on Ascend 950 vLLM matches unset",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  ascend950,
+				explicit: true,
+			},
+		}
+
+		for _, tc := range noopCases {
+			t.Run(tc.name, func(t *testing.T) {
+				podDefault := renderWith(t, tc.engine, tc.accType, nil)
+				podExplicit := renderWith(t, tc.engine, tc.accType, ptr.To(tc.explicit))
+				assert.Equal(t, podDefault.Spec.HostPID, podExplicit.Spec.HostPID)
+				assert.Equal(t,
+					podDefault.Annotations[modelDeploymentPodSpecHashAnnotation],
+					podExplicit.Annotations[modelDeploymentPodSpecHashAnnotation],
+					"no-op explicit hostPID override must keep pod-spec-hash stable",
+				)
+			})
+		}
+
+		flipCases := []struct {
+			name     string
+			engine   string
+			accType  *worker.AcceleratorType
+			override bool
+		}{
+			{
+				name:     "Ascend 950 vLLM flipping unset to false moves hash",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  ascend950,
+				override: false,
+			},
+			{
+				name:     "NVIDIA vLLM flipping unset to true moves hash",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  nvidiaType,
+				override: true,
+			},
+			{
+				name:     "CPU-only vLLM flipping unset to true moves hash",
+				engine:   workercore.ModelDeploymentEngineVLLM,
+				accType:  nil,
+				override: true,
+			},
+			{
+				name:     "Ascend 950 SGLang flipping unset to true moves hash",
+				engine:   workercore.ModelDeploymentEngineSGLang,
+				accType:  ascend950,
+				override: true,
+			},
+		}
+
+		for _, tc := range flipCases {
+			t.Run(tc.name, func(t *testing.T) {
+				podDefault := renderWith(t, tc.engine, tc.accType, nil)
+				podFlipped := renderWith(t, tc.engine, tc.accType, ptr.To(tc.override))
+				assert.NotEqual(t, podDefault.Spec.HostPID, podFlipped.Spec.HostPID)
+				assert.NotEqual(t,
+					podDefault.Annotations[modelDeploymentPodSpecHashAnnotation],
+					podFlipped.Annotations[modelDeploymentPodSpecHashAnnotation],
+					"changing effective hostPID must move pod-spec-hash",
+				)
+			})
+		}
+	})
+
+	t.Run("elastic-ep head pod keeps hostPID false with stable hash", func(t *testing.T) {
+		renderElastic := func(t *testing.T, accType *worker.AcceleratorType, hostPID *bool) (workerPod, headPod *core.Pod) {
+			t.Helper()
+			md := newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.KVCache = nil
+				m.Spec.Engine.Name = workercore.ModelDeploymentEngineVLLM
+				m.Spec.Roles = []workercore.ModelDeploymentRole{{
+					Name:            "main",
+					Kind:            workercore.ModelDeploymentRoleKindServer,
+					AcceleratorType: accType.Name,
+					Image:           "vllm/vllm-openai:v0.25.1",
+					Replicas:        2,
+					ReplicaSize:     1,
+					HostPID:         hostPID,
+					RuntimeControl: &workercore.ModelDeploymentRoleRuntimeControl{
+						Parameters: map[string]string{
+							runtimecontrol.ParamElasticDataParallelWidth: "2",
+						},
+					},
+					ExtraArgs: []string{"--tensor-parallel-size=1", "--enable-expert-parallel"},
+					Resources: &workercore.ModelDeploymentRoleResources{
+						Accelerator: ptr.To(resource.MustParse("1")),
+					},
+				}}
+			})
+			cli := newModelDeploymentClient(md, accType)
+			r := &ModelDeploymentReconciler{Client: cli, APIReader: cli}
+			desired, err := r.renderModelDeploymentPods(t.Context(), md, nil, nil, nil)
+			require.NoError(t, err)
+			headName := modelDeploymentElasticHeadName(md)
+			require.Contains(t, desired, "main")
+			require.Contains(t, desired, headName)
+			return desired["main"][0][0], desired[headName][0][0]
+		}
+
+		a5WorkerDefault, a5HeadDefault := renderElastic(t, ascend950, nil)
+		a5WorkerFalse, a5HeadFalse := renderElastic(t, ascend950, ptr.To(false))
+		a5WorkerTrue, a5HeadTrue := renderElastic(t, ascend950, ptr.To(true))
+
+		assert.True(t, a5WorkerDefault.Spec.HostPID)
+		assert.False(t, a5WorkerFalse.Spec.HostPID)
+		assert.True(t, a5WorkerTrue.Spec.HostPID)
+
+		assert.False(t, a5HeadDefault.Spec.HostPID)
+		assert.False(t, a5HeadFalse.Spec.HostPID)
+		assert.False(t, a5HeadTrue.Spec.HostPID)
+		assert.Nil(t, a5HeadDefault.Spec.ShareProcessNamespace)
+		assert.Equal(t,
+			a5HeadDefault.Annotations[modelDeploymentPodSpecHashAnnotation],
+			a5HeadFalse.Annotations[modelDeploymentPodSpecHashAnnotation],
+			"elastic-ep head pod hash must not churn when role.HostPID changes",
+		)
+		assert.Equal(t,
+			a5HeadDefault.Annotations[modelDeploymentPodSpecHashAnnotation],
+			a5HeadTrue.Annotations[modelDeploymentPodSpecHashAnnotation],
+		)
+		assert.Equal(t,
+			a5WorkerDefault.Annotations[modelDeploymentPodSpecHashAnnotation],
+			a5WorkerTrue.Annotations[modelDeploymentPodSpecHashAnnotation],
+		)
+		assert.NotEqual(t,
+			a5WorkerDefault.Annotations[modelDeploymentPodSpecHashAnnotation],
+			a5WorkerFalse.Annotations[modelDeploymentPodSpecHashAnnotation],
+		)
+	})
 }

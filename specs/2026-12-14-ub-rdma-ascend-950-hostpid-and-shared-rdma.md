@@ -314,7 +314,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `InstanceWebhook` validates `Spec.Resources.Interface` as a non-negative whole integer unconditionally on create (including `Stop: true`) and on start in `ValidateUpdate`, allows CPU-only `InstanceType`s, and keeps it immutable while running; `InstanceReconciler` renders `device.gpustack.ai/rdma.shared` (Requests & Limits) and non-privileged `IPC_LOCK` + `SYS_RESOURCE` on `main` only (preserving `RunAsUser: 0`, `ShareProcessNamespace: true`, `HostPID: false`) and leaves `sshd` untouched.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/worker/controllers/worker/... ./pkg/worker/webhooks/worker/...`
 
-- [ ] **T8 · `ModelDeploymentRole.HostPID` rendering, binding hash, and render version bump**
+- [x] **T8 · `ModelDeploymentRole.HostPID` rendering, binding hash, and render version bump**
       Blocked by: T5, T7
       Owns: `pkg/worker/controllers/worker/model_deployment_render.go`, `pkg/worker/controllers/worker/model_deployment_render_test.go`, `pkg/worker/controllers/worker/model_deployment_legacy_render_test.go`, `pkg/worker/controllers/worker/model_deployment_kernel_test.go`, `pkg/worker/controllers/worker/model_deployment_golden_yaml_test.go`, `pkg/worker/controllers/worker/testdata/golden-render/**`, `pkg/worker/webhooks/worker/model_deployment.go`, `pkg/worker/webhooks/worker/model_deployment_test.go`
       Gate: review

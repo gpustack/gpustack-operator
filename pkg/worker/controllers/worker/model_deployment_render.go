@@ -108,7 +108,7 @@ const (
 
 	// modelDeploymentRenderVersion is the current operator Pod rendering baseline. Bump this
 	// constant whenever a change modifies the rendered Pod output of any ModelDeployment shape.
-	modelDeploymentRenderVersion = 7
+	modelDeploymentRenderVersion = 8
 	// modelDeploymentMinSupportedRenderVersion is the lowest render version that remains compatible
 	// with the current controller without replacing running Pods.
 	modelDeploymentMinSupportedRenderVersion = 1
@@ -820,6 +820,7 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 			// IPC namespace nor a shared process namespace, and it never reads the API.
 			AutomountServiceAccountToken: ptr.To(false),
 			EnableServiceLinks:           ptr.To(false),
+			HostPID:                      effectiveModelDeploymentHostPID(md.Spec.Engine.Name, role, in.AcceleratorType),
 			// Recreate is the rollout policy, and a replica that exits is replaced by a newly
 			// created Pod rather than restarted in place with a stale spec.
 			RestartPolicy:    core.RestartPolicyAlways,
@@ -2314,12 +2315,35 @@ type modelDeploymentRoleSiblingHashInput struct {
 	Kind workercore.ModelDeploymentRoleKind `json:"kind,omitempty"`
 }
 
+// effectiveModelDeploymentHostPID resolves whether a role Pod joins the host PID namespace.
+// An explicit role.HostPID wins; unset enables hostPID only for Ascend A5 (950) vLLM roles
+// so vllm-ascend CPU binding can locate and pin host uvb_poll_window_thread threads.
+func effectiveModelDeploymentHostPID(
+	engine string,
+	role *workercore.ModelDeploymentRole,
+	accType *worker.AcceleratorType,
+) bool {
+	if role != nil && role.HostPID != nil {
+		return *role.HostPID
+	}
+	if accType == nil || engine != workercore.ModelDeploymentEngineVLLM {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(accType.Status.Detail.Manufacturer), nodefeature.ManufacturerAscend) &&
+		strings.TrimSpace(accType.Status.Detail.Family) == nodefeature.AcceleratorFamilyAscend950
+}
+
 // modelDeploymentBindingHash fingerprints the resolved external binding inputs that feed a role's
 // template render, excluding implicit operator defaults and cluster-wide settings.
 func modelDeploymentBindingHash(
 	in ModelDeploymentRenderInput, ress workercore.ModelDeploymentRoleResources,
 ) string {
 	takeOver := len(in.Role.Command) > 0
+	var engineName string
+	if in.Deployment != nil {
+		engineName = in.Deployment.Spec.Engine.Name
+	}
+	effectiveHostPID := effectiveModelDeploymentHostPID(engineName, in.Role, in.AcceleratorType)
 
 	var accType modelDeploymentAcceleratorTypeHashInput
 	if in.AcceleratorType != nil {
@@ -2409,6 +2433,7 @@ func modelDeploymentBindingHash(
 			AcceleratorType             modelDeploymentAcceleratorTypeHashInput `json:"acceleratorType"`
 			RuntimeClassName            string                                  `json:"runtimeClassName,omitempty"`
 			InterfaceResource           core.ResourceName                       `json:"interfaceResource,omitempty"`
+			EffectiveHostPID            bool                                    `json:"effectiveHostPID,omitempty"`
 			Artifact                    *ModelDeploymentArtifactRender          `json:"artifact,omitempty"`
 			KernelArtifactRef           *core.LocalObjectReference              `json:"kernelArtifactRef,omitempty"`
 			KernelManifestDigest        string                                  `json:"kernelManifestDigest,omitempty"`
@@ -2422,6 +2447,7 @@ func modelDeploymentBindingHash(
 			AcceleratorType:             accType,
 			RuntimeClassName:            in.RuntimeClassName,
 			InterfaceResource:           in.InterfaceResource,
+			EffectiveHostPID:            effectiveHostPID,
 			Artifact:                    artifact,
 			KernelArtifactRef:           kernelArtifactRef,
 			KernelManifestDigest:        kernelManifestDigest,
@@ -2548,6 +2574,7 @@ func modelDeploymentSpecHashWithRouter(
 	}
 	canonicalRole.Replicas = 0
 	canonicalRole.Pause = false
+	canonicalRole.HostPID = nil
 	if runtimecontrol.RoleHasElasticEP(&canonicalRole) {
 		canonicalRole.RuntimeControl = &workercore.ModelDeploymentRoleRuntimeControl{
 			Parameters: map[string]string{
