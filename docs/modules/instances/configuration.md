@@ -44,6 +44,7 @@ spec:
     acceleratorSlicedMemoryPercentage: 50  # optional, 0..100; copies to cores if cores omitted
     acceleratorSlicedCoresPercentage: 50  # optional, 0..100; copies to memory if memory omitted
     # acceleratorPartitionedProfile: 3g.40gb  # optional; mutually exclusive with slice percentages
+    # interface: "2"  # optional; non-negative whole RDMA interface count (requests rdma.shared on main)
     # cpu: "4"  # optional; capped by unitResources.cpu * unit share
     # ram: 32Gi  # optional; capped by unitResources.ram * unit share
     localStorage: 20Gi  # optional, default: 15Gi; capped by InstanceType spec.localStorage
@@ -56,6 +57,11 @@ spec:
 - **Running immutability**: *`spec.volume`* is permanently frozen. All other template fields,
   *`nodeName`*, and *`additionalVolumes`* freeze while running and become editable when `spec.stop: true`
   ([Workspace stop and restart](operations.md#workspace-stop-and-restart)).
+- **RDMA interfaces**: Set *`spec.resources.interface`* to a non-negative whole number on any
+  `InstanceType` (validated even when `spec.stop: true`, editable while stopped). Positive values
+  request `device.gpustack.ai/rdma.shared` on `main`, add `IPC_LOCK` and `SYS_RESOURCE` when
+  unprivileged (incompatible with `baseline`/`restricted` Pod Security Standards; never on `sshd`),
+  and pin `rdma.count > N-1` at `>= 2`. `Instance`s keep `shareProcessNamespace: true` (no `hostPID`).
 - **Privileged gate**: Requesting `spec.privileged: true` requires the `instance-privileged-allowed`
   `Setting` (`false` by default). Already-privileged `Instance`s stay editable if the `Setting` is
   disabled later.

@@ -1,7 +1,7 @@
 # Spec: UB-Bus RDMA DPU Management, Ascend 950 Host PID Support, and Unified Shared RDMA Alignment
 
-Status: Building
-Blocked on: implementation and verification on the ubx branch.
+Status: Built
+Blocked on: end-of-build review and PR submission.
 Type: Feature
 
 - **Related Specs**: [2026-09-20-rdma-extended-resource.md](2026-09-20-rdma-extended-resource.md) · [2026-09-22-fabric-interface-count.md](2026-09-22-fabric-interface-count.md) · [2026-10-30-rdma-network-selection.md](2026-10-30-rdma-network-selection.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -321,7 +321,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `effectiveModelDeploymentHostPID` defaults `true` strictly for Ascend `950` `vLLM` when `role.HostPID == nil` and honors explicit `true`/`false` everywhere; `role.HostPID` is mutable on update and not gated on `instance-privileged-allowed`; `canonicalRole.HostPID` is cleared in `modelDeploymentSpecHashWithRouter` while `EffectiveHostPID` (`omitempty`) is hashed in `modelDeploymentBindingHash` (keeping non-A5 digests, no-op overrides, and Elastic-EP `--num-gpus=0` head Pods stable); `modelDeploymentRenderVersion` is bumped from `7` to `8`; `TestModelDeploymentPodSpecHash_CoversEverySpecField` and all golden fixtures pass.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/worker/controllers/worker/... ./pkg/worker/webhooks/worker/...`
 
-- [ ] **T10 · Documentation updates and full post-lint verification**
+- [x] **T10 · Documentation updates and full post-lint verification**
       Blocked by: T1, T3, T6, T8, T9
       Owns: `docs/reference/rdma-network-topology.md`, `docs/modules/rdma/operations.md`, `docs/reference/ascend-a5-matrix.md`, `docs/modules/model-deployment/configuration.md`, `docs/modules/instances/configuration.md`, `docs/README.md`
       Acceptance: All five operator/reference guides document UB-bus RDMA DPU support, colon-delimited HCA-keyed token IDs, read-only host verbs driver injection, external `ub-host-device-cni` static-NAD boundary, `ModelDeploymentRole.hostPID` (default, opt-out, PSS), shared multi-interface RDMA, `feature.gpustack.ai/rdma.count` (including Kueue vs `kube-scheduler` and `PodWebhook` scope), `Instance` `resources.interface`, and `PodWebhook` capability injection; `make lint`, post-lint `make generate` parity check (if lint touched API/webhook sources), full affected package `-race` tests, and `make lint docs` all exit 0.

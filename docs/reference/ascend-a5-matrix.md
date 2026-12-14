@@ -90,23 +90,32 @@ On Ascend A5 (`status.detail.family` equal to `"950"`), `device-manager` inspect
   `etc`, `proc` and `usr` reads to `O_RDONLY` with `os.SameFile` checks and rejects symlinks.
   Setting `deviceManager.hostRootMount.enabled=false` skips all three mounts without failing
   allocations.
+- **UB RDMA user-space libraries**: The RDMA allocator reuses `/host` at `Allocate` time to mount
+  verified `0xcc08:0x8200` `hrn5` provider files read-only (from host `rdma_devices.conf` and
+  `<collection>.list` with built-in `hrn5` fallback), never emitting `ASCEND_RDMA_DEVICES`.
 
 ## ModelDeployment matrix
 
 On Ascend A5 (`AcceleratorType` *`status.detail.family`* `"950"`), `ModelDeployment` selects UB/URMA
 versus Linux Host RDMA from the engine and *`roles[].resources.interface`*. Nodes publishing
-`fabric.kind=ub` serve UB/URMA with `interface: 0`; Host RoCE grants `device.gpustack.ai/rdma.shared`
-(`1`) or `device.gpustack.ai/rdma` (`> 1`), never AWS EFA.
+`fabric.kind=ub` serve UB/URMA with `interface: 0`; Host RDMA grants `device.gpustack.ai/rdma.shared`
+for every positive interface count (with `feature.gpustack.ai/rdma.count > N-1` placement pinning at
+`>= 2`), never AWS EFA.
 
 | Scenario | Interface | Operator selection | User requirement |
 |---|---|---|---|
 | **UB (`ub_ctp`)**, intra-SuperPod | `0` (omitted) | Selects on-die UB/URMA defaults (`vLLM` `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`, `SGLang` `ASCEND_MF_TRANSFER_PROTOCOL=device_urma`) with no `/etc/hixlep` mount | Managed role; omit *`resources.interface`* |
 | **UBG (`ub_rtp:device`)**, cross-SuperPod | `0` (omitted) | Same on-die UB path with no `/etc/hixlep` mount | Pass `ASCEND_GLOBAL_RESOURCE_CONFIG` in *`roles[].env`* |
 | **UBoE (`uboe:device`)** | `0` (omitted) | Same on-die UB path with no `/etc/hixlep` mount | Pass `ASCEND_GLOBAL_RESOURCE_CONFIG` in *`roles[].env`* |
-| **Host RoCE (`roce:host`)** | `> 0` on both `Prefill` and `Decode`, or `KVCache` `Server` | Grants `device.gpustack.ai/rdma*`, defaults `ASCEND_GLOBAL_RESOURCE_CONFIG` to `roce:host`, and wraps `vLLM` startup to inject outer `ascend_local_comm_res_path: "/etc/hixlep"` only when `/etc/hixlep` is mounted | `vLLM` only with converged `"950"`; optional `/etc/hixlep` on CX7 or older HDKs |
-| **Aggregated `Server`** (no KV connector) | `0`, or `> 0` on multi-`Pod`/Elastic EP `vLLM` | Renders no KV connector or A5 transfer resources | Set `interface > 0` only on multi-`Pod` or Elastic EP `vLLM` `Server` roles |
-| **Constrained static-UB fallback** | `0` (omitted) | Skips operator CLI and KV/transfer env synthesis; sets `status.roles[].unmanaged: true` | Use *`roles[].command`* take-over and *`additionalVolumes`* with `instance-host-path-volume-allowed: "true"` |
+| **Host RoCE (`roce:host`)** | `> 0` on both `Prefill` and `Decode`, or `KVCache` `Server` | Grants `device.gpustack.ai/rdma.shared`, defaults `ASCEND_GLOBAL_RESOURCE_CONFIG` to `roce:host`, and wraps `vLLM` startup to inject outer `ascend_local_comm_res_path: "/etc/hixlep"` only when `/etc/hixlep` is mounted | `vLLM` only with converged `"950"`; optional `/etc/hixlep` on CX7 or older HDKs |
+| **Aggregated `Server`** (no KV connector) | `0`, or `> 0` on single-`Pod`, multi-`Pod`, or Elastic EP `Server` | Grants `device.gpustack.ai/rdma.shared` + `IPC_LOCK`/`SYS_RESOURCE` when `interface > 0`; renders no KV connector or Host RoCE wrapper | Single-`Pod` `Server` works on any engine without activating Host RoCE |
+| **Constrained static-UB / custom take-over** | `0` or `> 0` | Skips operator CLI, KV/transfer env, and Host RoCE wrapper synthesis; sets `status.roles[].unmanaged: true`; grants `device.gpustack.ai/rdma.shared` + `IPC_LOCK`/`SYS_RESOURCE` when `interface > 0` | Use *`roles[].command`* take-over and *`additionalVolumes`* with `instance-host-path-volume-allowed: "true"` |
 
+- **Ascend A5 `vLLM` `hostPID` default**: When *`roles[].hostPID`* is unset, Ascend A5 (`"950"`)
+  `vLLM` roles default `pod.spec.hostPID: true` so `vllm-ascend` CPU binding can locate and pin
+  host `uvb_poll_window_thread` threads. Ascend A2/A3, `SGLang`, and non-Ascend roles default
+  `false`. Set `roles[].hostPID: false` explicitly in namespaces enforcing `baseline` or
+  `restricted` Pod Security Standards.
 - **Symmetric pair interfaces**: Set *`resources.interface > 0`* on both `Prefill` and `Decode`;
   asymmetric requests fail admission.
 - **Tenant `/host` exclusion**: `ModelDeployment` tenant engine `Pod`s never mount `/host`. They
@@ -143,7 +152,7 @@ On `KVCacheBackend` member groups using `protocol: CANN` and `medium: DRAM`, omi
 | **A5 UB (`ub_ctp`)** | `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | On-die UB path; no Host RDMA grant, no `/host` mount, Mooncake defaults `ASCEND_LOCAL_COMM_RES` |
 | **A5 UBG (`ub_rtp:device`)** | `protocol: CANN`, omit *`fabricInterfaceCount`*, set *`extraEnv`* `ASCEND_GLOBAL_RESOURCE_CONFIG` | Same non-RDMA `Pod` template with `'{"comm_resource_config.protocol_desc":["ub_rtp:device"]}'` |
 | **A5 UBoE (`uboe:device`)** | `protocol: CANN`, omit *`fabricInterfaceCount`*, set *`extraEnv`* `ASCEND_GLOBAL_RESOURCE_CONFIG` | Same non-RDMA `Pod` template with `'{"comm_resource_config.protocol_desc":["uboe:device"]}'` |
-| **A5 Host RoCE (`roce:host`)** | `protocol: CANN`, `medium: DRAM`, *`fabricInterfaceCount: 1`* | Grants `hostNetwork`, `dnsPolicy: ClusterFirstWithHostNet`, `IPC_LOCK` + `SYS_RESOURCE`, `rdma.shared`/`rdma`, read-only `/etc` at `/host/etc` (`ascend-host-etc`), defaulted `ASCEND_LOCAL_COMM_RES=""`, and startup probe wrapper |
+| **A5 Host RoCE (`roce:host`)** | `protocol: CANN`, `medium: DRAM`, *`fabricInterfaceCount >= 1`* | Grants `hostNetwork`, `dnsPolicy: ClusterFirstWithHostNet`, `IPC_LOCK` + `SYS_RESOURCE`, `device.gpustack.ai/rdma.shared` (with `feature.gpustack.ai/rdma.count > N-1` affinity at `>= 2`), read-only `/etc` at `/host/etc` (`ascend-host-etc`), defaulted `ASCEND_LOCAL_COMM_RES=""`, and startup probe wrapper |
 | **A5 Host RoCE override** | `protocol: CANN`, *`fabricInterfaceCount >= 1`*, user *`extraEnv`* or overlapping *`hostPaths`*/*`localDisks`* | Keeps Host RDMA grant; yields `/host/etc` mount on path overlap and yields `ASCEND_*` defaults and wrapper when declared |
 | **Non-A5 Ascend A2/A3** | `910B`/`910C`, `protocol: CANN`, `medium: DRAM`, omit *`fabricInterfaceCount`* | Legacy `ascend` rendering (`aclrtMallocHost`); no Host RDMA grant or `/host/etc` mount |
 
