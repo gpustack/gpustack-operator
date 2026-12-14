@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "summary": "Pinned amd64 Intel Level Zero user-space runtime libraries (compute-runtime 26.40.40196.8, gmmlib 22.10.2, level-zero 1.35.0).",
+  "versions": {
+    "intel-compute-runtime": "26.40.40196.8",
+    "intel-gmmlib": "22.10.2",
+    "intel-level-zero": "1.35.0"
+  },
+  "packages": {
+    "intel-compute-runtime": {
+      "version": "26.40.40196.8",
+      "deb": "libze-intel-gpu1_26.40.40196.8-0_amd64.deb",
+      "sha256": "d9c86b2bb195baea6936c2708846cd1fceeadc39bc5e167f728858a5ca6fb86e"
+    },
+    "intel-gmmlib": {
+      "version": "22.10.2",
+      "deb": "libigdgmm12_22.10.2_amd64.deb",
+      "sha256": "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d"
+    },
+    "intel-level-zero": {
+      "version": "1.35.0",
+      "deb": "libze1_1.35.0+u24.04_amd64.deb",
+      "sha256": "8420f4fd710a44bed054afad2f7e0fbc408d8b3e266a2b5464bd4ab71a0dfcf3"
+    }
+  },
+  "subscriptions": [
+    {
+      "id": "intel-compute-runtime",
+      "source": "intel/compute-runtime",
+      "dockerfile_args": [
+        "INTEL_COMPUTE_RUNTIME_VERSION",
+        "INTEL_COMPUTE_RUNTIME_DEB",
+        "INTEL_COMPUTE_RUNTIME_SHA256",
+        "INTEL_GMMLIB_VERSION",
+        "INTEL_GMMLIB_DEB",
+        "INTEL_GMMLIB_SHA256"
+      ],
+      "version": "26.40.40196.8",
+      "gmmlib_version": "22.10.2"
+    },
+    {
+      "id": "intel-level-zero",
+      "source": "oneapi-src/level-zero",
+      "dockerfile_args": [
+        "INTEL_LEVEL_ZERO_VERSION",
+        "INTEL_LEVEL_ZERO_DEB",
+        "INTEL_LEVEL_ZERO_SHA256"
+      ],
+      "version": "1.35.0"
+    }
+  ]
+}

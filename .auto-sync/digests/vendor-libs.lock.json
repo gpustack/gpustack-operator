@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "taskpack": "vendor-libs-sync",
+  "entries": [
+    {
+      "path": ".auto-sync/checks",
+      "kind": "directory",
+      "sha256": "94c08294942612f340195390f228373b93580727326752297a425430911d300a"
+    },
+    {
+      "path": ".auto-sync/instructions/vendor-libs.md",
+      "kind": "file",
+      "sha256": "90466e8c85f1cb1c4d1b7abd33dca0c381731af336b5c380daf296730f465aa0"
+    },
+    {
+      "path": ".auto-sync/scripts/preflight-vendor-libs.sh",
+      "kind": "file",
+      "sha256": "2039cae71d9ecd69189aff41d5a9d9696efa7f10a12cdb1732f5401f6cfc1115"
+    }
+  ]
+}

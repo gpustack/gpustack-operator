@@ -386,7 +386,7 @@ FORBIDDEN_ENV_RE = re.compile(
     r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL)(?:$|_)"
 )
 FORBIDDEN_ENV_PREFIXES = ("LOOPWRIGHT_", "GITHUB_APP_", "INPUT_", "ACTIONS_", "RUNNER_", "GIT_")
-EXPECTED_DOMAINS = ["slicing", "kv-transfer", "router", "priors", "charts", "k8s-deps"]
+EXPECTED_DOMAINS = ["slicing", "kv-transfer", "router", "priors", "charts", "k8s-deps", "vendor-libs"]
 MAX_LOOPWRIGHT_PATTERNS = 128
 GITHUB_BUILT_IN_PROTECTED = {
     ".git",
@@ -400,8 +400,8 @@ GITHUB_BUILT_IN_PROTECTED = {
 }
 
 taskpacks = sorted(glob.glob(os.path.join(autosync_dir, "*-taskpack.yaml")))
-if len(taskpacks) != 6:
-    raise AssertionError(f"expected 6 *-taskpack.yaml files under .auto-sync, found {len(taskpacks)}")
+if len(taskpacks) != 7:
+    raise AssertionError(f"expected 7 *-taskpack.yaml files under .auto-sync, found {len(taskpacks)}")
 
 seen_lockfiles: set[str] = set()
 manifest_by_rel: dict[str, dict] = {}
@@ -579,8 +579,8 @@ suite_spec = suite_doc.get("spec")
 if not isinstance(suite_spec, dict):
     raise AssertionError(f"{suite_rel}: missing spec mapping")
 suite_domains = suite_spec.get("domains")
-if not isinstance(suite_domains, list) or len(suite_domains) != 6:
-    raise AssertionError(f"{suite_rel}: expected 6 spec.domains entries, got {suite_domains!r}")
+if not isinstance(suite_domains, list) or len(suite_domains) != 7:
+    raise AssertionError(f"{suite_rel}: expected 7 spec.domains entries, got {suite_domains!r}")
 
 suite_domain_ids: list[str] = []
 suite_schedules: set[str] = set()
@@ -670,8 +670,8 @@ for rel_tp, mdoc in manifest_by_rel.items():
 print(f"PASS  suite {suite_rel} (protected union={len(suite_union)}/{MAX_LOOPWRIGHT_PATTERNS})")
 
 proposals = sorted(glob.glob(os.path.join(autosync_dir, "proposals", "*.json")))
-if len(proposals) != 6:
-    raise AssertionError(f"expected 6 proposal JSON files under .auto-sync/proposals, found {len(proposals)}")
+if len(proposals) != 7:
+    raise AssertionError(f"expected 7 proposal JSON files under .auto-sync/proposals, found {len(proposals)}")
 for prop in proposals:
     rel_prop = os.path.relpath(prop, root).replace(os.sep, "/")
     with open(prop, "r", encoding="utf-8") as f:
@@ -744,6 +744,15 @@ if wf_crons != suite_schedules:
         f"auto-sync.yml: on.schedule crons {sorted(wf_crons)!r} != suite.yaml schedules {sorted(suite_schedules)!r}"
     )
 
+wf_dispatch = wf_on.get("workflow_dispatch") or {}
+wf_domain_input = (wf_dispatch.get("inputs") or {}).get("domain") or {}
+wf_domain_opts = [str(opt) for opt in (wf_domain_input.get("options") or [])]
+expected_dispatch_opts = ["all", *EXPECTED_DOMAINS]
+if set(wf_domain_opts) != set(expected_dispatch_opts):
+    raise AssertionError(
+        f"auto-sync.yml: workflow_dispatch domain options {wf_domain_opts!r} != expected {expected_dispatch_opts!r}"
+    )
+
 jobs = wf_doc.get("jobs") or {}
 resolve_job = jobs.get("resolve-domains") or {}
 resolve_steps = resolve_job.get("steps") or []
@@ -807,6 +816,15 @@ if lw_with.get("output") != "json,github-step-summary":
 for legacy_key in ("upstream-records", "source-revision"):
     if legacy_key in lw_with:
         raise AssertionError(f"auto-sync.yml: legacy input {legacy_key!r} must be removed under Taskpack 2.0")
+
+buildx_steps = [s for s in sync_steps if isinstance(s, dict) and s.get("name") == "Setup Buildx"]
+if len(buildx_steps) != 1:
+    raise AssertionError("auto-sync.yml: expected exactly one Setup Buildx step in auto-sync")
+buildx_if = str(buildx_steps[0].get("if") or "")
+for req_dom in ("slicing", "kv-transfer", "router", "vendor-libs"):
+    if f"'{req_dom}'" not in buildx_if:
+        raise AssertionError(f"auto-sync.yml: Setup Buildx step must include domain {req_dom!r}, got {buildx_if!r}")
+
 print("PASS  workflow .github/workflows/auto-sync.yml")
 PY
 then
@@ -1034,6 +1052,223 @@ then
   pass "kv-transfer pairing gate, CANN-minor alignment, and Stage A cann tag recommendation"
 else
   fail "kv-transfer pairing gate, CANN-minor alignment, and Stage A cann tag recommendation"
+fi
+
+
+if [[ "${FAILS}" -eq 0 ]]; then
+  echo "== vendor-libs verification gate self-test =="
+  if python3 -B - "${ROOT_DIR}" <<'PY'
+import hashlib
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+root = sys.argv[1]
+validate_script = os.path.join(root, ".auto-sync", "checks", "validate_vendor_libs.sh")
+orig_df = os.path.join(root, "pack", "gpustack-operator", "Dockerfile")
+orig_prop = os.path.join(root, ".auto-sync", "proposals", "vendor-libs.json")
+
+
+def run_validate(base_dir: str, cand_dir: str, stage_dir: str = "") -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["LOOPWRIGHT_BASE_DIR"] = base_dir
+    env["LOOPWRIGHT_CANDIDATE_DIR"] = cand_dir
+    env["AUTOSYNC_FAST_SELFTEST"] = "true"
+    if stage_dir:
+        env["AUTOSYNC_STAGE_DIR"] = stage_dir
+    else:
+        env.pop("AUTOSYNC_STAGE_DIR", None)
+    return subprocess.run(
+        ["bash", validate_script],
+        cwd=cand_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def make_elf_bytes(e_machine: int = 62) -> bytes:
+    # Minimal 64-byte ELF64 little-endian ET_DYN header.
+    hdr = bytearray(64)
+    hdr[0:4] = b"\x7fELF"
+    hdr[4] = 2  # ELFCLASS64
+    hdr[5] = 1  # ELFDATA2LSB
+    hdr[6] = 1  # EV_CURRENT
+    struct.pack_into("<HHI", hdr, 16, 3, e_machine, 1)  # ET_DYN, e_machine, EV_CURRENT
+    return bytes(hdr)
+
+
+def build_synthetic_deb(dest_path: str, lib_soname: str, real_name: str, elf_bytes: bytes) -> str:
+    # Build a valid ar-format .deb containing debian-binary, control.tar.gz, and data.tar.gz.
+    def make_tar_gz(entries: list[tuple[str, bytes | None, str | None]]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, payload, linktarget in entries:
+                ti = tarfile.TarInfo(name=name)
+                ti.mtime = 0
+                if linktarget is not None:
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = linktarget
+                    ti.mode = 0o777
+                    tf.addfile(ti)
+                else:
+                    assert payload is not None
+                    ti.size = len(payload)
+                    ti.mode = 0o644
+                    tf.addfile(ti, io.BytesIO(payload))
+        return buf.getvalue()
+
+    def ar_member(name: str, data: bytes) -> bytes:
+        header = f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode("ascii")
+        pad = b"\n" if len(data) % 2 == 1 else b""
+        return header + data + pad
+
+    deb_bin = b"2.0\n"
+    ctrl_tgz = make_tar_gz([("./control", b"Package: test\nVersion: 1.0\nArchitecture: amd64\n", None)])
+    data_entries: list[tuple[str, bytes | None, str | None]] = [
+        (f"./usr/lib/x86_64-linux-gnu/{real_name}", elf_bytes, None),
+    ]
+    if lib_soname != real_name:
+        data_entries.append((f"./usr/lib/x86_64-linux-gnu/{lib_soname}", None, real_name))
+    data_tgz = make_tar_gz(data_entries)
+    raw = b"!<arch>\n" + ar_member("debian-binary", deb_bin) + ar_member("control.tar.gz", ctrl_tgz) + ar_member("data.tar.gz", data_tgz)
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    with open(dest_path, "wb") as f:
+        f.write(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+# 1. Clean baseline must pass.
+res_clean = run_validate(root, root)
+if res_clean.returncode != 0:
+    raise AssertionError(f"clean baseline failed:\n{res_clean.stdout}\n{res_clean.stderr}")
+print("PASS  validate_vendor_libs clean baseline")
+
+with tempfile.TemporaryDirectory(prefix="autosync-vendor-libs-selftest-") as tmp_root:
+    base_dir = os.path.join(tmp_root, "base")
+    cand_dir = os.path.join(tmp_root, "cand")
+    for d in (base_dir, cand_dir):
+        os.makedirs(os.path.join(d, "pack", "gpustack-operator"), exist_ok=True)
+        os.makedirs(os.path.join(d, ".auto-sync", "proposals"), exist_ok=True)
+        shutil.copyfile(orig_df, os.path.join(d, "pack", "gpustack-operator", "Dockerfile"))
+        shutil.copyfile(orig_prop, os.path.join(d, ".auto-sync", "proposals", "vendor-libs.json"))
+
+    # 2. Out-of-scope Dockerfile edit (GO_VERSION) must be rejected.
+    cand_df = os.path.join(cand_dir, "pack", "gpustack-operator", "Dockerfile")
+    df_txt = open(orig_df, "r", encoding="utf-8").read()
+    bad_df = df_txt.replace('ARG GO_VERSION="', 'ARG GO_VERSION="9.', 1)
+    if bad_df == df_txt:
+        raise AssertionError("could not mutate GO_VERSION for negative test")
+    open(cand_df, "w", encoding="utf-8").write(bad_df)
+    res_bad_arg = run_validate(base_dir, cand_dir)
+    if res_bad_arg.returncode == 0:
+        raise AssertionError("validate_vendor_libs accepted out-of-scope GO_VERSION diff")
+    print("PASS  validate_vendor_libs rejects out-of-scope Dockerfile ARG diff")
+
+    # 3. Valid in-scope INTEL_LEVEL_ZERO_* bump + matching proposal + synthetic staged .deb must pass.
+    stage_dir = os.path.join(tmp_root, "stage")
+    os.makedirs(os.path.join(stage_dir, "baseline", "pack", "gpustack-operator"), exist_ok=True)
+    shutil.copyfile(orig_df, os.path.join(stage_dir, "baseline", "pack", "gpustack-operator", "Dockerfile"))
+    new_ver = "1.99.0"
+    new_deb = f"libze1_{new_ver}+u24.04_amd64.deb"
+    deb_path = os.path.join(stage_dir, "debs", new_deb)
+    new_sha = build_synthetic_deb(deb_path, "libze_loader.so.1", "libze_loader.so.1.99.0", make_elf_bytes(62))
+
+    prop_doc = json.load(open(orig_prop, "r", encoding="utf-8"))
+    old_ver = prop_doc["packages"]["intel-level-zero"]["version"]
+    old_deb = prop_doc["packages"]["intel-level-zero"]["deb"]
+    old_sha = prop_doc["packages"]["intel-level-zero"]["sha256"]
+
+    good_df = (
+        df_txt
+        .replace(f'ARG INTEL_LEVEL_ZERO_VERSION="{old_ver}"', f'ARG INTEL_LEVEL_ZERO_VERSION="{new_ver}"', 1)
+        .replace(f'ARG INTEL_LEVEL_ZERO_DEB="{old_deb}"', f'ARG INTEL_LEVEL_ZERO_DEB="{new_deb}"', 1)
+        .replace(f'ARG INTEL_LEVEL_ZERO_SHA256="{old_sha}"', f'ARG INTEL_LEVEL_ZERO_SHA256="{new_sha}"', 1)
+    )
+    open(cand_df, "w", encoding="utf-8").write(good_df)
+    prop_doc["versions"]["intel-level-zero"] = new_ver
+    prop_doc["packages"]["intel-level-zero"] = {"version": new_ver, "deb": new_deb, "sha256": new_sha}
+    for sub in prop_doc["subscriptions"]:
+        if isinstance(sub, dict) and sub.get("id") == "intel-level-zero":
+            sub["version"] = new_ver
+    open(os.path.join(cand_dir, ".auto-sync", "proposals", "vendor-libs.json"), "w", encoding="utf-8").write(
+        json.dumps(prop_doc, indent=2) + "\n"
+    )
+    res_good = run_validate(base_dir, cand_dir, stage_dir)
+    if res_good.returncode != 0:
+        raise AssertionError(f"valid in-scope bump with staged .deb failed:\n{res_good.stdout}\n{res_good.stderr}")
+    print("PASS  validate_vendor_libs accepts valid in-scope bump + staged x86-64 .deb")
+
+    # 4. Wrong ELF arch (aarch64=183) in staged .deb must be rejected.
+    bad_arch_sha = build_synthetic_deb(deb_path, "libze_loader.so.1", "libze_loader.so.1.99.0", make_elf_bytes(183))
+    bad_arch_df = good_df.replace(new_sha, bad_arch_sha, 1)
+    open(cand_df, "w", encoding="utf-8").write(bad_arch_df)
+    prop_doc["packages"]["intel-level-zero"]["sha256"] = bad_arch_sha
+    open(os.path.join(cand_dir, ".auto-sync", "proposals", "vendor-libs.json"), "w", encoding="utf-8").write(
+        json.dumps(prop_doc, indent=2) + "\n"
+    )
+    res_bad_arch = run_validate(base_dir, cand_dir, stage_dir)
+    if res_bad_arch.returncode == 0:
+        raise AssertionError("validate_vendor_libs accepted non-x86-64 ELF inside staged .deb")
+    print("PASS  validate_vendor_libs rejects non-x86-64 ELF in staged .deb")
+
+    # 5. Staged .deb SHA256 mismatch must be rejected.
+    build_synthetic_deb(deb_path, "libze_loader.so.1", "libze_loader.so.1.99.0", make_elf_bytes(62))
+    res_bad_sha = run_validate(base_dir, cand_dir, stage_dir)
+    if res_bad_sha.returncode == 0:
+        raise AssertionError("validate_vendor_libs accepted SHA256 mismatch for staged .deb")
+    print("PASS  validate_vendor_libs rejects staged .deb SHA256 mismatch")
+
+    # 6. Asset URL validator rejects non-HTTPS and unexpected hosts while allowing GitHub release hosts.
+    sys.path.insert(0, os.path.join(root, ".auto-sync", "checks"))
+    import vendor_libs_common  # noqa: E402
+    for ok_url in (
+        "https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1_26.40.40196.8-0_amd64.deb",
+        "https://objects.githubusercontent.com/github-production-release-asset-123/asset.deb",
+        "https://api.github.com/repos/intel/compute-runtime/releases/assets/1",
+    ):
+        vendor_libs_common.validate_asset_url(ok_url)
+    for bad_url in (
+        "http://github.com/intel/compute-runtime/releases/download/1/a.deb",
+        "https://evil.example.com/libze1_1.35.0+u24.04_amd64.deb",
+        "file:///etc/passwd",
+    ):
+        try:
+            vendor_libs_common.validate_asset_url(bad_url)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"validate_asset_url accepted untrusted URL: {bad_url}")
+    print("PASS  vendor_libs_common rejects untrusted asset URLs")
+
+    # 7. read_dt_needed must fail closed when readelf is absent from PATH.
+    old_path = os.environ.get("PATH")
+    try:
+        os.environ["PATH"] = ""
+        try:
+            vendor_libs_common.read_dt_needed("/nonexistent.so")
+        except RuntimeError as exc:
+            if "readelf" not in str(exc):
+                raise AssertionError(f"expected readelf error message, got: {exc}") from exc
+        else:
+            raise AssertionError("read_dt_needed silently succeeded when readelf was absent")
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
+    print("PASS  vendor_libs_common.read_dt_needed fails closed when readelf is absent")
+PY
+  then
+    pass "vendor-libs verification gate behavioral self-test"
+  else
+    fail "vendor-libs verification gate behavioral self-test"
+  fi
 fi
 
 echo

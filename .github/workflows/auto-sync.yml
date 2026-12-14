@@ -1,4 +1,4 @@
-# Unified Loopwright Taskpack 2.0 auto-sync workflow for all six external dependency domains.
+# Unified Loopwright Taskpack 2.0 auto-sync workflow for all seven external dependency domains.
 
 name: Auto Sync
 
@@ -23,6 +23,7 @@ on:
     - cron: '0 3 * * 2'
     - cron: '0 2 * * 3'
     - cron: '0 2 * * 4'
+    - cron: '0 2 * * 5'
   workflow_dispatch:
     inputs:
       domain:
@@ -38,6 +39,7 @@ on:
           - 'priors'
           - 'charts'
           - 'k8s-deps'
+          - 'vendor-libs'
       runner_profile:
         description: 'Runner size profile (normal -> vars.AUTOSYNC_RUNNER or ubuntu-24.04, 4x -> ubuntu-24.04-4x, 8x -> ubuntu-24.04-8x).'
         required: false
@@ -300,7 +302,7 @@ jobs:
           "${RUNNER_TEMP}/bin/crane" version
 
       - name: Setup Buildx
-        if: matrix.domainId == 'slicing' || matrix.domainId == 'kv-transfer' || matrix.domainId == 'router'
+        if: matrix.domainId == 'slicing' || matrix.domainId == 'kv-transfer' || matrix.domainId == 'router' || matrix.domainId == 'vendor-libs'
         uses: docker/setup-buildx-action@v3
 
       - name: Setup bubblewrap

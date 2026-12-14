@@ -1,0 +1,137 @@
+apiVersion: loopwright.dev/v1alpha1
+kind: Taskpack
+metadata:
+  name: vendor-libs-sync
+spec:
+  goal:
+    candidate: >-
+      Synchronize amd64 Intel Level Zero user-space runtime library pins in
+      pack/gpustack-operator/Dockerfile (INTEL_COMPUTE_RUNTIME_VERSION,
+      INTEL_COMPUTE_RUNTIME_DEB, INTEL_COMPUTE_RUNTIME_SHA256,
+      INTEL_GMMLIB_VERSION, INTEL_GMMLIB_DEB, INTEL_GMMLIB_SHA256,
+      INTEL_LEVEL_ZERO_VERSION, INTEL_LEVEL_ZERO_DEB, INTEL_LEVEL_ZERO_SHA256)
+      from verified intel/compute-runtime and oneapi-src/level-zero releases,
+      update .auto-sync/proposals/vendor-libs.json, and pass checksum, ELF/soname,
+      ldd closure, and isolated intel-libs Docker stage verification gates.
+    noChange: >-
+      Confirm all nine INTEL_* runtime library ARG pins in
+      pack/gpustack-operator/Dockerfile and .auto-sync/proposals/vendor-libs.json
+      already match eligible upstream releases with zero repository modifications.
+  execution:
+    mode: strict
+    capabilities:
+      allowHostPath: true
+      allowCheckNetwork: true
+    digests:
+      pinDigests: true
+      lockfile: .auto-sync/digests/vendor-libs.lock.json
+  preflight:
+    script: .auto-sync/scripts/preflight-vendor-libs.sh
+    timeoutSeconds: 600
+    env:
+      - AUTOSYNC_STAGE_DIR
+      - AUTOSYNC_FORCE
+      - COMMENT_COMMAND
+      - AUTOSYNC_WARM_TOOLS
+      - AUTOSYNC_SKIP_GO_MOD_DOWNLOAD
+      - AUTOSYNC_SKIP_LFS_FETCH
+      - AUTOSYNC_VENDOR_LIBS_FIXTURE_DIR
+      - GITHUB_EVENT_NAME
+      - GITHUB_STEP_SUMMARY
+  scope:
+    writable:
+      - pack/gpustack-operator/Dockerfile
+      - .auto-sync/proposals/vendor-libs.json
+    protected:
+      - pack/gpustack-operator/external/**
+      - csrc/**
+      - binding/**
+      - gen/binding/**
+      - pkg/devicemanager/**
+      - .claude/**
+      - .codex/**
+      - AGENTS.md
+  instructions:
+    - .auto-sync/instructions/vendor-libs.md
+  upstreams:
+    - id: intel-compute-runtime
+      kind: github-release
+      source: intel/compute-runtime
+      watchedPaths: []
+      allowPrerelease: false
+    - id: intel-level-zero
+      kind: github-release
+      source: oneapi-src/level-zero
+      watchedPaths: []
+      allowPrerelease: false
+  proposal:
+    path: .auto-sync/proposals/vendor-libs.json
+    requiredFields:
+      - schema_version
+      - summary
+      - versions
+      - subscriptions
+    schemaVersion: 1
+  verification:
+    localChecks:
+      - id: proposal-schema
+        implementation: json-artifact.v1
+      - id: scope-guard
+        implementation: scope.v1
+      - id: validate-vendor-libs
+        implementation: command.v1
+        parameters:
+          script: .auto-sync/checks/validate_vendor_libs.sh
+          timeoutSeconds: 1800
+          allowReadOnlyGitHubToken: false
+          env:
+            - AUTOSYNC_STAGE_DIR
+            - AUTOSYNC_FAST_SELFTEST
+            - AUTOSYNC_VENDOR_LIBS_FORCE_DOCKER
+            - AUTOSYNC_VENDOR_LIBS_SKIP_DOCKER
+            - AUTOSYNC_ALLOW_MISSING_STAGE_DIR
+            - GITHUB_ACTIONS
+          mounts:
+            - source: /var/run/docker.sock
+              mode: rw
+    externalGates: []
+  publication:
+    mode: pull_request
+    targetBranch: main
+    headBranchPrefix: auto-sync-vendor-libs/
+    titleTemplate: "chore(pack): sync intel level zero vendor runtime libraries"
+  memory:
+    directory: .auto-sync/memory/vendor-libs-sync
+    apply: inline-with-candidate
+    onNoModelBudget: deterministic-observations-only
+  triggers:
+    schedule: true
+    workflowDispatch: true
+    releasePublished: false
+    commentCommands:
+      - retry
+      - revise
+      - status
+    commentPrefixes:
+      - /loopwright
+      - /auto-sync
+  baselineAlignment:
+    policy: extract-context
+  models:
+    - provider: zai-coding-cn
+      id: glm-5.3
+      thinking: low
+      samplingParams:
+        temperature: 0.4
+        top_p: 0.9
+      apiKeyEnv: LOOPWRIGHT_PROVIDER_TOKEN
+  limits:
+    wallTimeSeconds: 3600
+    commandTimeoutSeconds: 1800
+    overlay:
+      maxFiles: 64
+      maxBytes: 16777216
+  output:
+    formats:
+      - json
+      - github-step-summary
