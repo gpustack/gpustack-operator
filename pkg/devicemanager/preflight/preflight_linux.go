@@ -9,6 +9,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/cambricon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/iluvatar"
+	"gpustack.ai/gpustack/pkg/devicemanager/allocator/intel"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/metax"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/mthreads"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/nvidia"
@@ -18,8 +19,8 @@ import (
 // supportedPreflighterCreators holds a creator for each manufacturer that has a preflighter, which
 // is now every manufacturer with an allocator.
 //
-// Having one is not the same as having something to read. Six of the nine read an allocation-time
-// precondition through a driver seam; the other three read no driver at all when they serve an
+// Having one is not the same as having something to read. Six of the ten read an allocation-time
+// precondition through a driver seam; the other four read no driver at all when they serve an
 // allocation, and say so in their own words rather than being left out — which would report them
 // through the caller's absence rather than their own answer, and would cost them the simulated and
 // measured depths too, since those need the injection their responder produces.
@@ -34,6 +35,7 @@ var supportedPreflighterCreators = map[string]func(device.PreflighterOptions) de
 	cambricon.Manufacturer: cambricon.NewPreflighter,
 	hygon.Manufacturer:     hygon.NewPreflighter,
 	iluvatar.Manufacturer:  iluvatar.NewPreflighter,
+	intel.Manufacturer:     intel.NewPreflighter,
 	metax.Manufacturer:     metax.NewPreflighter,
 	mthreads.Manufacturer:  mthreads.NewPreflighter,
 	nvidia.Manufacturer:    nvidia.NewPreflighter,

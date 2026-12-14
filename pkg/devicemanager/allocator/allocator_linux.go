@@ -9,6 +9,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/cambricon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/iluvatar"
+	"gpustack.ai/gpustack/pkg/devicemanager/allocator/intel"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/metax"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/mthreads"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/nvidia"
@@ -24,6 +25,7 @@ var supportedAllocatorCreators = map[string]func(device.AllocatorOptions) device
 	cambricon.Manufacturer: cambricon.New,
 	hygon.Manufacturer:     hygon.New,
 	iluvatar.Manufacturer:  iluvatar.New,
+	intel.Manufacturer:     intel.New,
 	metax.Manufacturer:     metax.New,
 	mthreads.Manufacturer:  mthreads.New,
 	nvidia.Manufacturer:    nvidia.New,
