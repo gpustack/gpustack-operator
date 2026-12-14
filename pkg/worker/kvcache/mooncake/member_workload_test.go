@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -1050,10 +1053,19 @@ func TestMemberDerivedEnvs_CoversEveryNameTheRendererEmits(t *testing.T) {
 	}
 
 	rendered := make(map[string]string)
+	wrapperExported := make(map[string]string)
 	for _, f := range fixtures {
 		kvcb := testMemberBackend(f.mutate...)
-		for _, e := range memberContainer(t, kvcb, "mooncake:v0.3.13").Env {
+		ctr := memberContainer(t, kvcb, "mooncake:v0.3.13")
+		for _, e := range ctr.Env {
 			rendered[e.Name] = f.name
+		}
+		if len(ctr.Command) >= 3 && ctr.Command[0] == "sh" && ctr.Command[1] == "-c" {
+			for _, name := range MemberDefaultedEnvs {
+				if strings.Contains(ctr.Command[2], "export "+name+"=") {
+					wrapperExported[name] = f.name
+				}
+			}
 		}
 	}
 
@@ -1071,9 +1083,10 @@ func TestMemberDerivedEnvs_CoversEveryNameTheRendererEmits(t *testing.T) {
 				"happen, or this test is missing the path that does", name)
 	}
 	for _, name := range MemberDefaultedEnvs {
-		_, ok := rendered[name]
-		assert.True(t, ok,
-			"%s is defaulted and no fixture here renders it: either the renderer stopped emitting it "+
+		_, inEnv := rendered[name]
+		_, inWrapper := wrapperExported[name]
+		assert.True(t, inEnv || inWrapper,
+			"%s is defaulted and no fixture here renders or exports it: either the renderer stopped supplying it "+
 				"or this test is missing the path that does", name)
 	}
 }
@@ -2264,7 +2277,7 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 	const (
 		rdmaSharedKey    core.ResourceName = "device.gpustack.ai/rdma.shared"
 		rdmaExclusiveKey core.ResourceName = "device.gpustack.ai/rdma"
-		wantGlobalCfg                      = `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep/ub_endpoint_npu_0.json"}`
+		autoGenGlobalCfg                   = `{"comm_resource_config.protocol_desc":["roce:host"]}`
 	)
 
 	t.Run("CANN fabricInterfaceCount nil, 1, 2 and protocol inheritance", func(t *testing.T) {
@@ -2350,6 +2363,7 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 					assert.Empty(t, ctr.Resources.Limits)
 					assert.Empty(t, podSpec.Volumes)
 					assert.Empty(t, ctr.VolumeMounts)
+					assert.Equal(t, []string{"mc_store_rest_server"}, ctr.Command)
 					assert.NotContains(t, env, "ASCEND_LOCAL_COMM_RES")
 					assert.NotContains(t, env, "ASCEND_GLOBAL_RESOURCE_CONFIG")
 					return
@@ -2368,51 +2382,61 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 
 				require.Len(t, podSpec.Volumes, 1)
 				vol := podSpec.Volumes[0]
-				assert.Equal(t, "ascend-hixlep", vol.Name)
+				assert.Equal(t, memberAscendHostEtcVolumeName, vol.Name)
 				require.NotNil(t, vol.HostPath)
-				assert.Equal(t, "/etc/hixlep", vol.HostPath.Path)
+				assert.Equal(t, ascendHostEtcSourcePath, vol.HostPath.Path)
 				require.NotNil(t, vol.HostPath.Type)
 				assert.Equal(t, core.HostPathDirectory, *vol.HostPath.Type)
 
 				require.Len(t, ctr.VolumeMounts, 1)
 				mount := ctr.VolumeMounts[0]
-				assert.Equal(t, "ascend-hixlep", mount.Name)
-				assert.Equal(t, "/etc/hixlep", mount.MountPath)
+				assert.Equal(t, memberAscendHostEtcVolumeName, mount.Name)
+				assert.Equal(t, AscendHostEtcPath, mount.MountPath)
 				assert.True(t, mount.ReadOnly)
 
 				val, ok := env["ASCEND_LOCAL_COMM_RES"]
 				require.True(t, ok, "ASCEND_LOCAL_COMM_RES must be emitted explicitly as empty string")
 				assert.Equal(t, "", val)
-				assert.Equal(t, wantGlobalCfg, env["ASCEND_GLOBAL_RESOURCE_CONFIG"])
+				assert.NotContains(t, env, "ASCEND_GLOBAL_RESOURCE_CONFIG",
+					"ASCEND_GLOBAL_RESOURCE_CONFIG is exported dynamically by the startup wrapper when omitted from extraEnv")
 
-				// Assert deterministic ordering: ASCEND_LOCAL_COMM_RES immediately before ASCEND_GLOBAL_RESOURCE_CONFIG.
-				idxLocal, idxGlobal := -1, -1
-				for i, e := range ctr.Env {
-					switch e.Name {
-					case "ASCEND_LOCAL_COMM_RES":
-						idxLocal = i
-					case "ASCEND_GLOBAL_RESOURCE_CONFIG":
-						idxGlobal = i
-					}
-				}
-				require.GreaterOrEqual(t, idxLocal, 0)
-				assert.Equal(t, idxLocal+1, idxGlobal, "ASCEND_LOCAL_COMM_RES must precede ASCEND_GLOBAL_RESOURCE_CONFIG")
+				require.Len(t, ctr.Command, 4, "startup wrapper must use sh -c <script> sh to preserve container Args past $0")
+				assert.Equal(t, "sh", ctr.Command[0])
+				assert.Equal(t, "-c", ctr.Command[1])
+				assert.Equal(t, "sh", ctr.Command[3])
+				assert.Equal(t, renderAscendHostRoCEMemberScript(AscendHIXLEPPath, AscendHostEtcPath+"/hixlep"), ctr.Command[2])
 			})
 		}
 	})
 
-	t.Run("hixlep mount yields on overlapping hostPaths", func(t *testing.T) {
+	t.Run("host etc mount yields on overlapping hostPaths or localDisks", func(t *testing.T) {
 		cases := []struct {
-			name           string
-			mountPath      string
-			wantAutoHIXLEP bool
+			name            string
+			hostPathMount   string
+			localDiskPath   string
+			wantAutoHostEtc bool
 		}{
-			{name: "exact match yields", mountPath: "/etc/hixlep", wantAutoHIXLEP: false},
-			{name: "exact match with trailing slash yields", mountPath: "/etc/hixlep/", wantAutoHIXLEP: false},
-			{name: "ancestor path yields", mountPath: "/etc", wantAutoHIXLEP: false},
-			{name: "descendant path yields", mountPath: "/etc/hixlep/ub_endpoint_npu_0.json", wantAutoHIXLEP: false},
-			{name: "non-overlapping sibling keeps auto mount", mountPath: "/etc/hixlep2", wantAutoHIXLEP: true},
-			{name: "unrelated hostPath keeps auto mount", mountPath: "/usr/local/Ascend/driver", wantAutoHIXLEP: true},
+			{name: "hostPath ancestor /host yields", hostPathMount: "/host", wantAutoHostEtc: false},
+			{name: "hostPath ancestor /host/ yields", hostPathMount: "/host/", wantAutoHostEtc: false},
+			{name: "hostPath exact /host/etc yields", hostPathMount: "/host/etc", wantAutoHostEtc: false},
+			{name: "hostPath descendant /host/etc/hixlep yields", hostPathMount: "/host/etc/hixlep", wantAutoHostEtc: false},
+			{name: "hostPath root / yields", hostPathMount: "/", wantAutoHostEtc: false},
+			{name: "hostPath exact /etc/hixlep yields", hostPathMount: "/etc/hixlep", wantAutoHostEtc: false},
+			{name: "hostPath trailing slash /etc/hixlep/ yields", hostPathMount: "/etc/hixlep/", wantAutoHostEtc: false},
+			{name: "hostPath ancestor /etc yields", hostPathMount: "/etc", wantAutoHostEtc: false},
+			{name: "hostPath descendant /etc/hixlep/ub_endpoint_npu_0.json yields", hostPathMount: "/etc/hixlep/ub_endpoint_npu_0.json", wantAutoHostEtc: false},
+			{name: "hostPath sibling /host/etc2 keeps auto /host/etc mount", hostPathMount: "/host/etc2", wantAutoHostEtc: true},
+			{name: "hostPath sibling /host/cache keeps auto /host/etc mount", hostPathMount: "/host/cache", wantAutoHostEtc: true},
+			{name: "hostPath sibling /etc/hixlep2 keeps auto /host/etc mount", hostPathMount: "/etc/hixlep2", wantAutoHostEtc: true},
+			{name: "hostPath unrelated keeps auto /host/etc mount", hostPathMount: "/usr/local/Ascend/driver", wantAutoHostEtc: true},
+			{name: "localDisk ancestor /host yields", localDiskPath: "/host", wantAutoHostEtc: false},
+			{name: "localDisk exact /host/etc yields", localDiskPath: "/host/etc", wantAutoHostEtc: false},
+			{name: "localDisk descendant /host/etc/cache yields", localDiskPath: "/host/etc/cache", wantAutoHostEtc: false},
+			{name: "localDisk sibling /host/cache keeps auto /host/etc mount", localDiskPath: "/host/cache", wantAutoHostEtc: true},
+			{name: "localDisk exact /etc/hixlep yields", localDiskPath: "/etc/hixlep", wantAutoHostEtc: false},
+			{name: "localDisk ancestor /etc yields", localDiskPath: "/etc", wantAutoHostEtc: false},
+			{name: "localDisk descendant /etc/hixlep/cache yields", localDiskPath: "/etc/hixlep/cache", wantAutoHostEtc: false},
+			{name: "localDisk unrelated /var/lib/kvcache keeps auto /host/etc mount", localDiskPath: "/var/lib/kvcache", wantAutoHostEtc: true},
 		}
 
 		for _, tc := range cases {
@@ -2421,63 +2445,82 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 					k.Spec.Transport.Protocol = "CANN"
 					m := &k.Spec.Connection.Managed.Members[0]
 					m.FabricInterfaceCount = ptr.To[int32](1)
-					m.HostPaths = []workercore.KVCacheBackendMemberHostPath{{
-						Path:      tc.mountPath,
-						MountPath: tc.mountPath,
-						ReadOnly:  true,
-					}}
+					if tc.hostPathMount != "" {
+						m.HostPaths = []workercore.KVCacheBackendMemberHostPath{{
+							Path:      tc.hostPathMount,
+							MountPath: tc.hostPathMount,
+							ReadOnly:  true,
+						}}
+					}
+					if tc.localDiskPath != "" {
+						m.LocalDisks = []workercore.KVCacheBackendMemberLocalDisk{{
+							Path:     tc.localDiskPath,
+							Capacity: resource.MustParse("1Ti"),
+						}}
+					}
 				})
 
 				podSpec := RenderMemberDaemonSet(kvcb, 0, "mooncake:v0.3.14").Spec.Template.Spec
 				var hasAutoVol, hasAutoMount bool
 				for _, v := range podSpec.Volumes {
-					if v.Name == "ascend-hixlep" {
+					if v.Name == memberAscendHostEtcVolumeName {
 						hasAutoVol = true
 					}
 				}
 				for _, m := range podSpec.Containers[0].VolumeMounts {
-					if m.Name == "ascend-hixlep" {
+					if m.Name == memberAscendHostEtcVolumeName {
 						hasAutoMount = true
 					}
 				}
-				assert.Equal(t, tc.wantAutoHIXLEP, hasAutoVol)
-				assert.Equal(t, tc.wantAutoHIXLEP, hasAutoMount)
+				assert.Equal(t, tc.wantAutoHostEtc, hasAutoVol)
+				assert.Equal(t, tc.wantAutoHostEtc, hasAutoMount)
 			})
 		}
 	})
 
-	t.Run("extraEnv overrides defaulted Ascend variables without duplicates", func(t *testing.T) {
+	t.Run("extraEnv overrides defaulted Ascend variables and wrapper without duplicates", func(t *testing.T) {
 		customGlobal := `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep/ub_endpoint_npu_6.json"}`
 		cases := []struct {
-			name       string
-			extraEnv   []workercore.InstanceEnvVar
-			wantLocal  string
-			wantGlobal string
+			name        string
+			extraEnv    []workercore.InstanceEnvVar
+			wantLocal   string
+			wantGlobal  *string
+			wantWrapper bool
 		}{
 			{
-				name: "non-empty overrides for both",
+				name: "non-empty overrides for both skip wrapper",
 				extraEnv: []workercore.InstanceEnvVar{
 					{Name: "ASCEND_LOCAL_COMM_RES", Value: `{"version":"1.3"}`},
 					{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: customGlobal},
 				},
-				wantLocal:  `{"version":"1.3"}`,
-				wantGlobal: customGlobal,
+				wantLocal:   `{"version":"1.3"}`,
+				wantGlobal:  ptr.To(customGlobal),
+				wantWrapper: false,
 			},
 			{
-				name: "empty string override yields cleanly for global config",
+				name: "empty string override yields cleanly for global config and skips wrapper",
 				extraEnv: []workercore.InstanceEnvVar{
 					{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: ""},
 				},
-				wantLocal:  "",
-				wantGlobal: "",
+				wantLocal:   "",
+				wantGlobal:  ptr.To(""),
+				wantWrapper: false,
 			},
 			{
-				name: "empty string override yields cleanly for local comm res",
+				name: "non-empty local comm res without global config preserves value and keeps wrapper",
+				extraEnv: []workercore.InstanceEnvVar{
+					{Name: "ASCEND_LOCAL_COMM_RES", Value: `{"version":"1.3"}`},
+				},
+				wantLocal:   `{"version":"1.3"}`,
+				wantWrapper: true,
+			},
+			{
+				name: "empty string override yields cleanly for local comm res and keeps wrapper",
 				extraEnv: []workercore.InstanceEnvVar{
 					{Name: "ASCEND_LOCAL_COMM_RES", Value: ""},
 				},
-				wantLocal:  "",
-				wantGlobal: wantGlobalCfg,
+				wantLocal:   "",
+				wantWrapper: true,
 			},
 		}
 
@@ -2498,9 +2541,24 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 					values[e.Name] = e.Value
 				}
 				assert.Equal(t, 1, counts["ASCEND_LOCAL_COMM_RES"], "no duplicate ASCEND_LOCAL_COMM_RES")
-				assert.Equal(t, 1, counts["ASCEND_GLOBAL_RESOURCE_CONFIG"], "no duplicate ASCEND_GLOBAL_RESOURCE_CONFIG")
 				assert.Equal(t, tc.wantLocal, values["ASCEND_LOCAL_COMM_RES"])
-				assert.Equal(t, tc.wantGlobal, values["ASCEND_GLOBAL_RESOURCE_CONFIG"])
+
+				if tc.wantGlobal != nil {
+					assert.Equal(t, 1, counts["ASCEND_GLOBAL_RESOURCE_CONFIG"], "no duplicate ASCEND_GLOBAL_RESOURCE_CONFIG")
+					assert.Equal(t, *tc.wantGlobal, values["ASCEND_GLOBAL_RESOURCE_CONFIG"])
+				} else {
+					assert.Equal(t, 0, counts["ASCEND_GLOBAL_RESOURCE_CONFIG"])
+				}
+
+				if tc.wantWrapper {
+					require.Len(t, ctr.Command, 4)
+					assert.Equal(t, "sh", ctr.Command[0])
+					assert.Equal(t, "-c", ctr.Command[1])
+					assert.Equal(t, "sh", ctr.Command[3])
+					assert.Contains(t, ctr.Command[2], autoGenGlobalCfg)
+				} else {
+					assert.Equal(t, []string{"mc_store_rest_server"}, ctr.Command)
+				}
 			})
 		}
 
@@ -2515,19 +2573,40 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 						},
 					},
 				},
-				{
-					Name: "ASCEND_GLOBAL_RESOURCE_CONFIG",
-					ValueFrom: &core.EnvVarSource{
-						ConfigMapKeyRef: &core.ConfigMapKeySelector{
-							LocalObjectReference: core.LocalObjectReference{Name: "hixlep-cm"},
-							Key:                  "global",
-						},
-					},
-				},
 			}
 			got := appendCANNHostRoCEDefaultEnvs(nil, declared)
-			assert.Empty(t, got, "both defaults must yield when declared via valueFrom")
+			assert.Empty(t, got, "default must yield when declared via valueFrom")
 		})
+	})
+
+	t.Run("group 1 preserves --port and -D args past wrapper $0", func(t *testing.T) {
+		kvcb := testMemberBackend(func(k *workercore.KVCacheBackend) {
+			k.Spec.Transport.Protocol = "CANN"
+			k.Spec.Connection.Managed.Members = []workercore.KVCacheBackendMember{
+				{
+					NodeSelector:      map[string]string{"tier": "a"},
+					Medium:            "DRAM",
+					CapacityPerMember: resource.MustParse("8Gi"),
+					LocalBufferSize:   resource.MustParse("1Gi"),
+				},
+				{
+					NodeSelector:         map[string]string{"tier": "b"},
+					Medium:               "DRAM",
+					CapacityPerMember:    resource.MustParse("8Gi"),
+					LocalBufferSize:      resource.MustParse("1Gi"),
+					FabricInterfaceCount: ptr.To[int32](1),
+					ExtraArgs:            []string{"-k=v"},
+				},
+			}
+		})
+
+		ds := RenderMemberDaemonSet(kvcb, 1, "mooncake:v0.3.14")
+		ctr := ds.Spec.Template.Spec.Containers[0]
+		require.Len(t, ctr.Command, 4)
+		assert.Equal(t, "sh", ctr.Command[0])
+		assert.Equal(t, "-c", ctr.Command[1])
+		assert.Equal(t, "sh", ctr.Command[3])
+		assert.Equal(t, []string{"--port", "8081", "-D", "k=v"}, ctr.Args)
 	})
 
 	t.Run("securityContext unions user capabilities with fabric IPC_LOCK and SYS_RESOURCE", func(t *testing.T) {
@@ -2604,4 +2683,204 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 		assert.Equal(t, []core.ContainerPort{{Name: "http", ContainerPort: 8081, HostPort: 8081, Protocol: core.ProtocolTCP}},
 			ds1.Spec.Template.Spec.Containers[0].Ports)
 	})
+}
+
+func TestMemberWorkload_AscendA5HostRoCEStartupWrapperExecution(t *testing.T) {
+	const autoGenCfg = `{"comm_resource_config.protocol_desc":["roce:host"]}`
+
+	binDir := t.TempDir()
+	fakeServer := filepath.Join(binDir, memberEntrypoint)
+	fakeScript := `#!/bin/sh
+printf 'GLOBAL=%s\n' "${ASCEND_GLOBAL_RESOURCE_CONFIG:-}"
+printf 'LOCAL=%s\n' "${ASCEND_LOCAL_COMM_RES:-}"
+printf 'ARGC=%s\n' "$#"
+for a in "$@"; do
+  printf 'ARG=%s\n' "$a"
+done
+`
+	require.NoError(t, os.WriteFile(fakeServer, []byte(fakeScript), 0o755))
+
+	writeEndpoint := func(t *testing.T, dir string) string {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		ep := filepath.Join(dir, "ub_endpoint_npu_0.json")
+		require.NoError(t, os.WriteFile(ep, []byte(`{"version":"1.3"}`), 0o644))
+		return ep
+	}
+
+	type execResult struct {
+		global string
+		local  string
+		args   []string
+	}
+	parseOutput := func(t *testing.T, out string) execResult {
+		t.Helper()
+		var res execResult
+		for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			switch {
+			case strings.HasPrefix(line, "GLOBAL="):
+				res.global = strings.TrimPrefix(line, "GLOBAL=")
+			case strings.HasPrefix(line, "LOCAL="):
+				res.local = strings.TrimPrefix(line, "LOCAL=")
+			case strings.HasPrefix(line, "ARG="):
+				res.args = append(res.args, strings.TrimPrefix(line, "ARG="))
+			}
+		}
+		return res
+	}
+
+	cases := []struct {
+		name           string
+		setup          func(t *testing.T, root, hixlepDir, hostHixlepDir string) (wantGlobal string)
+		localCommRes   string
+		containerArgs  []string
+		wantLocal      string
+		wantFailClosed bool
+	}{
+		{
+			name: "/etc/hixlep preferred over /host/etc/hixlep",
+			setup: func(t *testing.T, _, hixlepDir, hostHixlepDir string) string {
+				ep := writeEndpoint(t, hixlepDir)
+				writeEndpoint(t, hostHixlepDir)
+				return fmt.Sprintf(`{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":%q}`, ep)
+			},
+			containerArgs: []string{"--port", "8081", "-D", "k=v"},
+		},
+		{
+			name: "/host/etc/hixlep used when /etc/hixlep absent",
+			setup: func(t *testing.T, _, _, hostHixlepDir string) string {
+				ep := writeEndpoint(t, hostHixlepDir)
+				return fmt.Sprintf(`{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":%q}`, ep)
+			},
+		},
+		{
+			name: "symlinked /etc/hixlep skipped safely and falls through to /host/etc/hixlep",
+			setup: func(t *testing.T, root, hixlepDir, hostHixlepDir string) string {
+				target := filepath.Join(root, "real-hixlep")
+				writeEndpoint(t, target)
+				require.NoError(t, os.MkdirAll(filepath.Dir(hixlepDir), 0o755))
+				require.NoError(t, os.Symlink(target, hixlepDir))
+				ep := writeEndpoint(t, hostHixlepDir)
+				return fmt.Sprintf(`{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":%q}`, ep)
+			},
+		},
+		{
+			name: "symlinked /host/etc/hixlep skipped safely -> CANN 9.3 auto-gen",
+			setup: func(t *testing.T, root, _, hostHixlepDir string) string {
+				target := filepath.Join(root, "real-host-hixlep")
+				writeEndpoint(t, target)
+				require.NoError(t, os.MkdirAll(filepath.Dir(hostHixlepDir), 0o755))
+				require.NoError(t, os.Symlink(target, hostHixlepDir))
+				return autoGenCfg
+			},
+		},
+		{
+			name: "symlinked /host/etc skipped safely -> CANN 9.3 auto-gen",
+			setup: func(t *testing.T, root, _, hostHixlepDir string) string {
+				targetEtc := filepath.Join(root, "real-etc")
+				writeEndpoint(t, filepath.Join(targetEtc, "hixlep"))
+				hostEtc := filepath.Dir(hostHixlepDir)
+				require.NoError(t, os.MkdirAll(filepath.Dir(hostEtc), 0o755))
+				require.NoError(t, os.Symlink(targetEtc, hostEtc))
+				return autoGenCfg
+			},
+		},
+		{
+			name: "real /etc/hixlep with missing ub_endpoint_npu_0.json fails closed",
+			setup: func(t *testing.T, _, hixlepDir, _ string) string {
+				require.NoError(t, os.MkdirAll(hixlepDir, 0o755))
+				return ""
+			},
+			wantFailClosed: true,
+		},
+		{
+			name: "real /host/etc/hixlep with missing ub_endpoint_npu_0.json fails closed",
+			setup: func(t *testing.T, _, _, hostHixlepDir string) string {
+				require.NoError(t, os.MkdirAll(hostHixlepDir, 0o755))
+				return ""
+			},
+			wantFailClosed: true,
+		},
+		{
+			name: "real /etc/hixlep with symlinked ub_endpoint_npu_0.json fails closed",
+			setup: func(t *testing.T, root, hixlepDir, _ string) string {
+				require.NoError(t, os.MkdirAll(hixlepDir, 0o755))
+				target := filepath.Join(root, "escaped.json")
+				require.NoError(t, os.WriteFile(target, []byte(`{}`), 0o644))
+				require.NoError(t, os.Symlink(target, filepath.Join(hixlepDir, "ub_endpoint_npu_0.json")))
+				return ""
+			},
+			wantFailClosed: true,
+		},
+		{
+			name: "real /host/etc/hixlep with symlinked ub_endpoint_npu_0.json fails closed",
+			setup: func(t *testing.T, root, _, hostHixlepDir string) string {
+				require.NoError(t, os.MkdirAll(hostHixlepDir, 0o755))
+				target := filepath.Join(root, "escaped.json")
+				require.NoError(t, os.WriteFile(target, []byte(`{}`), 0o644))
+				require.NoError(t, os.Symlink(target, filepath.Join(hostHixlepDir, "ub_endpoint_npu_0.json")))
+				return ""
+			},
+			wantFailClosed: true,
+		},
+		{
+			name: "real /host/etc/hixlep with directory at ub_endpoint_npu_0.json fails closed",
+			setup: func(t *testing.T, _, _, hostHixlepDir string) string {
+				require.NoError(t, os.MkdirAll(filepath.Join(hostHixlepDir, "ub_endpoint_npu_0.json"), 0o755))
+				return ""
+			},
+			wantFailClosed: true,
+		},
+		{
+			name: "absent dirs fall back to CANN 9.3 auto-gen without local_comm_res_path",
+			setup: func(t *testing.T, _, _, _ string) string {
+				return autoGenCfg
+			},
+			containerArgs: []string{"--port", "8081", "-D", "k=v"},
+		},
+		{
+			name: "explicit non-empty ASCEND_LOCAL_COMM_RES skips probe and preserves value",
+			setup: func(t *testing.T, _, _, hostHixlepDir string) string {
+				// Even with an empty/broken host hixlep dir, probe must be skipped completely.
+				require.NoError(t, os.MkdirAll(hostHixlepDir, 0o755))
+				return autoGenCfg
+			},
+			localCommRes:  `{"version":"1.3","explicit":true}`,
+			wantLocal:     `{"version":"1.3","explicit":true}`,
+			containerArgs: []string{"--port", "8081", "-D", "k=v"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			hixlepDir := filepath.Join(root, "etc", "hixlep")
+			hostHixlepDir := filepath.Join(root, "host", "etc", "hixlep")
+			wantGlobal := tc.setup(t, root, hixlepDir, hostHixlepDir)
+
+			script := renderAscendHostRoCEMemberScript(hixlepDir, hostHixlepDir)
+			argv := append([]string{"-c", script, "sh"}, tc.containerArgs...)
+			cmd := exec.Command("sh", argv...)
+			cmd.Env = []string{
+				"PATH=" + binDir + ":" + os.Getenv("PATH"),
+				"ASCEND_LOCAL_COMM_RES=" + tc.localCommRes,
+			}
+
+			outBytes, err := cmd.CombinedOutput()
+			out := string(outBytes)
+
+			if tc.wantFailClosed {
+				require.Error(t, err, "wrapper must exit non-zero when endpoint file is invalid; output: %s", out)
+				assert.Contains(t, out, "ub_endpoint_npu_0.json")
+				assert.NotContains(t, out, "GLOBAL=", "mc_store_rest_server must not run on fail-closed exit")
+				return
+			}
+
+			require.NoError(t, err, "wrapper failed unexpectedly: %s", out)
+			got := parseOutput(t, out)
+			assert.Equal(t, wantGlobal, got.global)
+			assert.Equal(t, tc.wantLocal, got.local)
+			assert.Equal(t, tc.containerArgs, got.args)
+		})
+	}
 }

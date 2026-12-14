@@ -9,6 +9,7 @@ class TestRuntimeAvailability(unittest.TestCase):
 
         self.assertTrue(PINNED_VERSION)
         self.assertEqual(len(PINNED_COMMIT), 40)
+        self.assertEqual(PINNED_COMMIT, "cf8617188bbcc48e5eeca27572ea27bb80622da4")
 
     def test_injected_versions_do_not_control_admission(self):
         from gpustack_model_transfer.backends.hixl import load_runtime
@@ -114,6 +115,7 @@ class StubHixlModule:
         def __init__(self, addr, length):
             self.addr = addr
             self.len = length
+            self.local_only = False
 
     class MemType:
         MEM_HOST = "MEM_HOST"
@@ -142,6 +144,10 @@ class StubHixlModule:
 
         def initialize(self, local_engine, options):
             self.calls.append(("initialize", local_engine, dict(options)))
+            return StubHixlModule.SUCCESS
+
+        def finalize(self):
+            self.calls.append(("finalize",))
             return StubHixlModule.SUCCESS
 
         def register_mem(self, desc, mem_type):
@@ -213,6 +219,109 @@ class TestRealApiSurface(unittest.TestCase):
         with self.assertRaises(VersionMismatchError) as caught:
             api._check_surface(Partial())
         self.assertIn("register_mem", str(caught.exception))
+
+    def test_surface_check_accepts_valid_memdesc_local_only_plain_fakes(self):
+        from gpustack_model_transfer.backends.hixl.runtime import RealHixlAPI
+
+        api = RealHixlAPI()
+        api._check_surface(StubHixlModule())
+
+        class ClassAttrMemDesc:
+            local_only = False
+
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+
+        class ClassAttrModule(StubHixlModule):
+            MemDesc = ClassAttrMemDesc
+
+        api._check_surface(ClassAttrModule())
+
+    def test_surface_check_rejects_missing_or_invalid_memdesc_local_only(self):
+        from gpustack_model_transfer.backends.hixl.runtime import (
+            PINNED_COMMIT,
+            RealHixlAPI,
+            VersionMismatchError,
+        )
+
+        class SlottedNoLocalOnly:
+            __slots__ = ("addr", "len")
+
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+
+        class PlainNoLocalOnly:
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+
+        class NonBoolInitial:
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+                self.local_only = 0
+
+        class CoercingToInt:
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+                self._local_only = False
+
+            @property
+            def local_only(self):
+                return self._local_only
+
+            @local_only.setter
+            def local_only(self, value):
+                self._local_only = int(value)
+
+        class ReadOnlyLocalOnly:
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+
+            @property
+            def local_only(self):
+                return False
+
+        class DroppedWriteLocalOnly:
+            def __init__(self, addr, length):
+                self.addr = addr
+                self.len = length
+
+            @property
+            def local_only(self):
+                return False
+
+            @local_only.setter
+            def local_only(self, value):
+                return None
+
+        class BrokenCtor:
+            def __init__(self, addr, length):
+                raise TypeError("bad ctor")
+
+        api = RealHixlAPI()
+        for label, bad_mem_desc in (
+            ("slotted_missing", SlottedNoLocalOnly),
+            ("plain_missing", PlainNoLocalOnly),
+            ("non_bool_initial", NonBoolInitial),
+            ("coercing_int", CoercingToInt),
+            ("read_only", ReadOnlyLocalOnly),
+            ("dropped_write", DroppedWriteLocalOnly),
+            ("broken_ctor", BrokenCtor),
+        ):
+            with self.subTest(case=label):
+
+                class BadModule(StubHixlModule):
+                    MemDesc = bad_mem_desc
+
+                with self.assertRaises(VersionMismatchError) as caught:
+                    api._check_surface(BadModule())
+                self.assertIn("local_only", str(caught.exception))
+                self.assertIn(PINNED_COMMIT[:12], str(caught.exception))
 
     def test_create_agent_requires_a_local_engine_identity(self):
         api = self.api()

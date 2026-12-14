@@ -724,7 +724,22 @@ class HixlSourceBackend(_PagingBackend):
             _stamp_stage(exc, "submit")
             self._log_failed_stage("submit")
             raise
-        if int(status) != int(hixl.SUCCESS):
+        status_code = int(status)
+        if status_code != int(hixl.SUCCESS):
+            resource_exhausted = getattr(hixl, "RESOURCE_EXHAUSTED", None)
+            if resource_exhausted is not None and status_code == int(
+                resource_exhausted
+            ):
+                if cached is None:
+                    self._disconnect_peer(endpoint)
+                else:
+                    cached["active"] -= 1
+                self._peers.remove(endpoint)
+                self._release_file(name)
+                failure = SourcePrePostError("HIXL transfer slots exhausted")
+                _stamp_stage(failure, "submit")
+                self._log_failed_stage("submit")
+                raise failure
             self._uncertain_operations.append(handle)
             failure = SourceUnavailableError("HIXL post outcome unknown")
             _stamp_stage(failure, "submit")

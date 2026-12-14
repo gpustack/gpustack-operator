@@ -3142,11 +3142,12 @@ func TestModelDeploymentModelTransferAscendA5EnvDefaults(t *testing.T) {
 
 		globalVal, globalCount := countEnv(c, "ASCEND_GLOBAL_RESOURCE_CONFIG")
 		require.Equal(t, 1, globalCount)
-		assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}`, globalVal)
+		assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalVal)
 
 		var parsed map[string]any
 		require.NoError(t, json.Unmarshal([]byte(globalVal), &parsed))
 		assert.Equal(t, []any{"roce:host"}, parsed["comm_resource_config.protocol_desc"])
+		assert.NotContains(t, parsed, "local_comm_res_path", "must not hardcode local_comm_res_path")
 		assert.NotContains(t, parsed, "comm_resource_config", "must use flat dotted key rather than nested object")
 
 		_, localCount := countEnv(c, "ASCEND_LOCAL_COMM_RES")
@@ -3273,14 +3274,14 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 			ctr := &pod.Spec.Containers[0]
 			assert.Equal(t, string(workercore.ModelDeploymentModelDeliveryRemote), pod.Annotations[modelDeploymentModelTransferDeliveryAnnotation])
 			assert.Equal(t, qty1, ctr.Resources.Limits[rdmaShared])
-			hixlepVol := findVolume(pod, "gpustack-ascend-hixlep")
-			require.NotNil(t, hixlepVol)
-			require.NotNil(t, hixlepVol.HostPath)
-			require.NotNil(t, hixlepVol.HostPath.Type)
-			assert.Equal(t, core.HostPathDirectory, *hixlepVol.HostPath.Type)
+			assert.Nil(t, findVolume(pod, "gpustack-ascend-hixlep"))
+			for _, m := range ctr.VolumeMounts {
+				assert.NotEqual(t, "/etc/hixlep", m.MountPath)
+				assert.NotEqual(t, "/host", m.MountPath)
+			}
 			globalEnv := envByName(ctr.Env, "ASCEND_GLOBAL_RESOURCE_CONFIG")
 			require.NotNil(t, globalEnv)
-			assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}`, globalEnv.Value)
+			assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalEnv.Value)
 			assert.Nil(t, envByName(ctr.Env, "ASCEND_LOCAL_COMM_RES"))
 			backendEnv := envByName(ctr.Env, modelDeploymentModelTransferEnvBackend)
 			require.NotNil(t, backendEnv)

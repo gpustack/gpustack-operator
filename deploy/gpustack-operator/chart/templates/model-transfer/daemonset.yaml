@@ -44,7 +44,12 @@
 {{- $ascendCfg := $root.Values.modelTransfer.ascend | default dict }}
 {{- $ascendHostRoCECfg := $ascendCfg.hostRoCE | default dict }}
 {{- $ascendHostRoCE := and (eq $manufacturer "ascend") (eq ($ascendHostRoCECfg.enabled | default false) true) }}
-{{- $defaultAscendGlobalResourceConfig := `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}` }}
+{{- $hostRootMountEnabled := true }}
+{{- if and (kindIs "map" $root.Values.modelTransfer.hostRootMount) (hasKey $root.Values.modelTransfer.hostRootMount "enabled") (not (kindIs "invalid" $root.Values.modelTransfer.hostRootMount.enabled)) }}
+{{-   $hostRootMountEnabled = eq $root.Values.modelTransfer.hostRootMount.enabled true }}
+{{- end }}
+{{- $ascendHostRootMount := and $ascendHostRoCE $hostRootMountEnabled }}
+{{- $defaultAscendGlobalResourceConfig := `{"comm_resource_config.protocol_desc":["roce:host"]}` }}
 {{- $hasAscendGlobalResCfg := hasKey $mtEnv "ASCEND_GLOBAL_RESOURCE_CONFIG" }}
 {{- $controlAddr := "127.0.0.1:9250" }}
 {{- $workerAddr := "127.0.0.1:9252" }}
@@ -53,12 +58,14 @@
 {{- if $identity.runtimeInjectsDriver }}
 {{-   $workerRuntimeClass = $identity.runtimeName }}
 {{- end }}
-{{- $workerHixlep := dict }}
+{{- $workerHostRootMount := dict }}
 {{- if $ascendHostRoCE }}
 {{-   $controlAddr = "unix:///run/model-transfer-sockets/control.sock" }}
 {{-   $workerAddr = "unix:///run/model-transfer-sockets/worker.sock" }}
 {{-   $workerDNSPolicy = "ClusterFirstWithHostNet" }}
-{{-   $workerHixlep = dict "name" "ascend-hixlep" "path" "/etc/hixlep" "type" "Directory" "readOnly" true }}
+{{-   if $ascendHostRootMount }}
+{{-     $workerHostRootMount = dict "name" "host-root-dir" "path" "/" "mountPath" "/host" "type" "Directory" "readOnly" true }}
+{{-   end }}
 {{- end }}
 {{- $workerEnvHash := deepCopy $mtEnv }}
 {{- $_ := "" }}
@@ -93,7 +100,7 @@
       "brokerResources" ($root.Values.modelTransfer.brokerResources | default dict)
       "workerResources" $workerResources
       "env" $workerEnvHash
-      "hixlep" $workerHixlep
+      "hostRootMount" $workerHostRootMount
     | toJson | sha256sum }}
 ---
 apiVersion: apps/v1
@@ -394,9 +401,9 @@ spec:
             - name: ascend-dcmi
               mountPath: /usr/local/dcmi
               readOnly: true
-            {{- if $ascendHostRoCE }}
-            - name: ascend-hixlep
-              mountPath: /etc/hixlep
+            {{- if $ascendHostRootMount }}
+            - name: host-root-dir
+              mountPath: /host
               readOnly: true
             {{- end }}
             {{- end }}
@@ -445,10 +452,10 @@ spec:
           hostPath:
             path: /usr/local/dcmi
             type: DirectoryOrCreate
-        {{- if $ascendHostRoCE }}
-        - name: ascend-hixlep
+        {{- if $ascendHostRootMount }}
+        - name: host-root-dir
           hostPath:
-            path: /etc/hixlep
+            path: /
             type: Directory
         {{- end }}
         {{- end }}

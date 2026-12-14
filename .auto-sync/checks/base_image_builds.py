@@ -123,6 +123,25 @@ def _image_tag(image_ref: str) -> str:
     return image_ref.rsplit(":", 1)[1].strip()
 
 
+def normalize_cann_minor(raw: str) -> str:
+    """Normalize a CANN version string (e.g. '9.3.0', '9.3') to 'X.Y'."""
+    s = raw.strip()
+    if not s:
+        return ""
+    m = re.match(r"^v?(\d+\.\d+)(?:[.\-_+]|$)", s, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def extract_cann_minor_from_image(image_ref: str) -> str:
+    """Extract normalized 'X.Y' CANN minor from a CANN_RUNTIME_IMAGE reference."""
+    ref_no_digest = image_ref.split("@", 1)[0].strip()
+    tag = _image_tag(ref_no_digest)
+    if not tag:
+        return ""
+    m = re.match(r"^(?:cann[-_]?)?v?(\d+\.\d+)(?:[.\-_]|$)", tag, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
 def target_slug(target: str) -> str:
     """Mirror .github/workflows/base-image.yml Validate Inputs slug calculation."""
     slug = re.sub(r"[^a-z0-9.-]", "-", target.lower())
@@ -213,10 +232,29 @@ def _recommended_tag_for(
         vendor_key = {"cuda": "nvidia", "rocm": "amd", "cann": "ascend"}.get(target, "")
         cur_img = mt_imgs.get(vendor_key, "")
         cur_tag = _image_tag(cur_img)
+        cann_minor = ""
+        if target == "cann":
+            cann_img = _read_arg_safe(df_path, "CANN_RUNTIME_IMAGE", "")
+            cann_minor = extract_cann_minor_from_image(cann_img)
         if cur_tag:
             bumped = _bump_patch_semver(cur_tag, "")
             if bumped and target_slug(target) in bumped:
+                if target == "cann" and cann_minor:
+                    m_cann = re.search(r"cann(\d+\.\d+)", bumped)
+                    if m_cann:
+                        cur_minor_t = tuple(int(p) for p in m_cann.group(1).split("."))
+                        cand_minor_t = tuple(int(p) for p in cann_minor.split("."))
+                        if cand_minor_t > cur_minor_t:
+                            bumped = (
+                                bumped[: m_cann.start()]
+                                + f"cann{cann_minor}"
+                                + bumped[m_cann.end() :]
+                            )
+                    else:
+                        bumped = re.sub(r"cann\b", f"cann{cann_minor}", bumped, count=1)
                 return bumped
+        if target == "cann" and cann_minor:
+            return f"v0.1.0-cann{cann_minor}-a5"
         return f"v0.1.0-{target_slug(target)}"
 
     return "dev"

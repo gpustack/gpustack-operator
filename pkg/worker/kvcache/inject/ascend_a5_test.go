@@ -221,6 +221,8 @@ func TestRender_VLLMAscendA5UB(t *testing.T) {
 			assert.Equal(t, tc.wantDefaultedEnv, result.DefaultedEnv)
 			assert.NotContains(t, envNames(result.Env), "ASCEND_LOCAL_COMM_RES",
 				"ASCEND_LOCAL_COMM_RES must be defaulted rather than owned so user role env overrides work")
+			assert.NotContains(t, envNames(result.Env), "ASCEND_GLOBAL_RESOURCE_CONFIG")
+			assert.NotContains(t, envNames(result.DefaultedEnv), "ASCEND_GLOBAL_RESOURCE_CONFIG")
 			assertNoForbiddenAscendA5Artifacts(t, result)
 
 			assert.NotContains(t, volumeNames(result.Volumes), "gpustack-ascend-hixlep")
@@ -279,11 +281,13 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 				"kv_port": 8998,
 				"kv_connector_extra_config": {
 					"prefill": {"tp_size": 2, "dp_size": 1},
-					"decode": {"tp_size": 1, "dp_size": 2},
-					"ascend_local_comm_res_path": "/etc/hixlep"
+					"decode": {"tp_size": 1, "dp_size": 2}
 				}
 			}`,
-			wantDefaultedEnv: []core.EnvVar{{Name: "ASCEND_AUTO_CONNECT", Value: "1"}},
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_AUTO_CONNECT", Value: "1"},
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
 		},
 		{
 			name: "standalone MooncakeConnectorV1 decode Mooncake",
@@ -303,10 +307,12 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 				"kv_port": 8998,
 				"kv_connector_extra_config": {
 					"prefill": {"tp_size": 2, "dp_size": 1},
-					"decode": {"tp_size": 1, "dp_size": 2},
-					"ascend_local_comm_res_path": "/etc/hixlep"
+					"decode": {"tp_size": 1, "dp_size": 2}
 				}
 			}`,
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
 		},
 		{
 			name: "standalone MooncakeConnectorV1 decode HIXL with store",
@@ -327,11 +333,13 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 				"kv_port": 8998,
 				"kv_connector_extra_config": {
 					"prefill": {"tp_size": 2, "dp_size": 1},
-					"decode": {"tp_size": 1, "dp_size": 2},
-					"ascend_local_comm_res_path": "/etc/hixlep"
+					"decode": {"tp_size": 1, "dp_size": 2}
 				}
 			}`,
-			wantDefaultedEnv: []core.EnvVar{{Name: "ASCEND_AUTO_CONNECT", Value: "1"}},
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_AUTO_CONNECT", Value: "1"},
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
 		},
 		{
 			name: "standalone AscendStoreConnector RoleNone",
@@ -345,11 +353,11 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 			wantConnector: "AscendStoreConnector",
 			wantJSON: `{
 				"kv_connector": "AscendStoreConnector",
-				"kv_role": "kv_both",
-				"kv_connector_extra_config": {
-					"ascend_local_comm_res_path": "/etc/hixlep"
-				}
+				"kv_role": "kv_both"
 			}`,
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
 		},
 		{
 			name: "standalone AscendStoreConnector RolePrefill",
@@ -363,14 +371,14 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 			wantConnector: "AscendStoreConnector",
 			wantJSON: `{
 				"kv_connector": "AscendStoreConnector",
-				"kv_role": "kv_producer",
-				"kv_connector_extra_config": {
-					"ascend_local_comm_res_path": "/etc/hixlep"
-				}
+				"kv_role": "kv_producer"
 			}`,
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
 		},
 		{
-			name: "MultiConnector prefill HIXL plus KVCache sets path on outer config only",
+			name: "MultiConnector prefill HIXL plus KVCache omits static ascend_local_comm_res_path",
 			in: Input{
 				Engine:            EngineVLLMAscend,
 				Role:              RolePrefill,
@@ -400,15 +408,17 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 							"kv_connector": "AscendStoreConnector",
 							"kv_role": "kv_both"
 						}
-					],
-					"ascend_local_comm_res_path": "/etc/hixlep"
+					]
 				}
 			}`,
-			wantDefaultedEnv: []core.EnvVar{{Name: "ASCEND_AUTO_CONNECT", Value: "1"}},
-			wantMulti:        true,
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_AUTO_CONNECT", Value: "1"},
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
+			wantMulti: true,
 		},
 		{
-			name: "MultiConnector prefill Mooncake plus KVCache sets path on outer config only",
+			name: "MultiConnector prefill Mooncake plus KVCache omits static ascend_local_comm_res_path",
 			in: Input{
 				Engine:            EngineVLLMAscend,
 				Role:              RolePrefill,
@@ -438,10 +448,12 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 							"kv_connector": "AscendStoreConnector",
 							"kv_role": "kv_both"
 						}
-					],
-					"ascend_local_comm_res_path": "/etc/hixlep"
+					]
 				}
 			}`,
+			wantDefaultedEnv: []core.EnvVar{
+				{Name: "ASCEND_GLOBAL_RESOURCE_CONFIG", Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`},
+			},
 			wantMulti: true,
 		},
 	}
@@ -452,30 +464,17 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, tc.wantDefaultedEnv, result.DefaultedEnv)
+			assert.NotContains(t, envNames(result.Env), "ASCEND_GLOBAL_RESOURCE_CONFIG",
+				"ASCEND_GLOBAL_RESOURCE_CONFIG must be defaulted rather than owned so user role env overrides work")
 			assert.NotContains(t, envNames(result.Env), "ASCEND_LOCAL_COMM_RES")
 			assert.NotContains(t, envNames(result.DefaultedEnv), "ASCEND_LOCAL_COMM_RES")
 			assertNoForbiddenAscendA5Artifacts(t, result)
 
-			// Verify /etc/hixlep HostPathDirectory read-only mount.
-			var hixlepVol *core.Volume
-			for i := range result.Volumes {
-				if result.Volumes[i].Name == "gpustack-ascend-hixlep" {
-					hixlepVol = &result.Volumes[i]
-					break
-				}
+			assert.NotContains(t, volumeNames(result.Volumes), "gpustack-ascend-hixlep")
+			for _, m := range result.VolumeMounts {
+				assert.NotEqual(t, "/etc/hixlep", m.MountPath)
+				assert.NotEqual(t, "/host", m.MountPath)
 			}
-			require.NotNil(t, hixlepVol, "expected gpustack-ascend-hixlep volume in %v", volumeNames(result.Volumes))
-			require.NotNil(t, hixlepVol.HostPath)
-			assert.Equal(t, "/etc/hixlep", hixlepVol.HostPath.Path)
-			require.NotNil(t, hixlepVol.HostPath.Type)
-			assert.Equal(t, core.HostPathDirectory, *hixlepVol.HostPath.Type)
-			assert.NotEqual(t, core.HostPathDirectoryOrCreate, *hixlepVol.HostPath.Type)
-
-			assert.Contains(t, result.VolumeMounts, core.VolumeMount{
-				Name:      "gpustack-ascend-hixlep",
-				MountPath: "/etc/hixlep",
-				ReadOnly:  true,
-			})
 
 			at := slices.Index(result.Args, vllmTransferConfigArg)
 			require.NotEqual(t, -1, at)
@@ -483,20 +482,19 @@ func TestRender_VLLMAscendA5HostRoCE(t *testing.T) {
 
 			doc := vllmTransferDoc(t, result)
 			assert.Equal(t, tc.wantConnector, doc["kv_connector"])
-			outerExtra, ok := doc["kv_connector_extra_config"].(map[string]any)
-			require.True(t, ok)
-			assert.Equal(t, "/etc/hixlep", outerExtra["ascend_local_comm_res_path"])
-
-			if tc.wantMulti {
-				children, ok := outerExtra["connectors"].([]any)
-				require.True(t, ok)
-				require.Len(t, children, 2)
-				for idx, raw := range children {
-					child, ok := raw.(map[string]any)
+			if outerExtra, ok := doc["kv_connector_extra_config"].(map[string]any); ok {
+				assert.NotContains(t, outerExtra, "ascend_local_comm_res_path")
+				if tc.wantMulti {
+					children, ok := outerExtra["connectors"].([]any)
 					require.True(t, ok)
-					if childExtra, hasExtra := child["kv_connector_extra_config"].(map[string]any); hasExtra {
-						assert.NotContains(t, childExtra, "ascend_local_comm_res_path",
-							"child connector %d must not carry ascend_local_comm_res_path", idx)
+					require.Len(t, children, 2)
+					for idx, raw := range children {
+						child, ok := raw.(map[string]any)
+						require.True(t, ok)
+						if childExtra, hasExtra := child["kv_connector_extra_config"].(map[string]any); hasExtra {
+							assert.NotContains(t, childExtra, "ascend_local_comm_res_path",
+								"child connector %d must not carry ascend_local_comm_res_path", idx)
+						}
 					}
 				}
 			}
@@ -770,4 +768,37 @@ func TestRender_AscendLegacyAndNonAscendAreByteIdentical(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRender_VLLMAscendA5Boundaries(t *testing.T) {
+	t.Run("RendersStore returns false for unknown engine", func(t *testing.T) {
+		assert.False(t, RendersStore(Input{
+			Engine:     Engine("unknown"),
+			Connection: testConnectionFor(EngineVLLMAscend),
+		}))
+	})
+
+	t.Run("vllmConnectorFor refuses unknown engine", func(t *testing.T) {
+		_, err := vllmConnectorFor(Engine("unknown"))
+		require.Error(t, err)
+		var refusal *RefusalError
+		require.ErrorAs(t, err, &refusal)
+		assert.Equal(t, ReasonEngineUnknown, refusal.Reason)
+	})
+
+	t.Run("vllm-ascend A5 Host RoCE refuses invalid EngineVersion", func(t *testing.T) {
+		_, err := Render(Input{
+			Engine:            EngineVLLMAscend,
+			EngineVersion:     "not-a-semver",
+			Role:              RolePrefill,
+			KVTransfer:        true,
+			KVTransferBackend: KVTransferBackendHIXL,
+			AcceleratorFamily: nodefeature.AcceleratorFamilyAscend950,
+			AscendHostRoCE:    true,
+		})
+		require.Error(t, err)
+		var refusal *RefusalError
+		require.ErrorAs(t, err, &refusal)
+		assert.Equal(t, ReasonEngineVersionInvalid, refusal.Reason)
+	})
 }

@@ -578,8 +578,8 @@ for vendor_hash in "${default_amd_hash}" "${default_ascend_hash}" "${default_nvi
     exit 1
   fi
 done
-if grep -qE 'hostNetwork|ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG|unix:///run/model-transfer-sockets/|control-sockets|GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS|--worker-addr=' <<<"${default_fleets}"; then
-  echo 'hostRoCE default: disabled by default must omit hostNetwork, /etc/hixlep, ASCEND_GLOBAL_RESOURCE_CONFIG, and UDS control wiring' >&2
+if grep -qE 'hostNetwork|host-root-dir|/host|ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG|unix:///run/model-transfer-sockets/|control-sockets|GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS|--worker-addr=' <<<"${default_fleets}"; then
+  echo 'hostRoCE default: disabled by default must omit hostNetwork, /host, /etc/hixlep, ASCEND_GLOBAL_RESOURCE_CONFIG, and UDS control wiring' >&2
   exit 1
 fi
 
@@ -590,7 +590,7 @@ roce_nvidia_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer
 
 # AMD and NVIDIA stay completely isolated when Ascend Host RoCE is enabled.
 for other_doc in "${roce_amd_doc}" "${roce_nvidia_doc}"; do
-  if grep -qE 'hostNetwork|dnsPolicy|ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG|unix:///run/model-transfer-sockets/|control-sockets|GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS|--worker-addr=' <<<"${other_doc}"; then
+  if grep -qE 'hostNetwork|dnsPolicy|host-root-dir|/host|ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG|unix:///run/model-transfer-sockets/|control-sockets|GPUSTACK_MODEL_TRANSFER_WORKER_ADDRESS|--worker-addr=' <<<"${other_doc}"; then
     echo 'hostRoCE isolation: non-ascend source DaemonSets must stay unaffected' >&2
     exit 1
   fi
@@ -616,12 +616,21 @@ if ! grep -q '^      hostNetwork: true$' <<<"${roce_ascend_doc}" \
   echo 'hostRoCE enabled: ascend source Pod must set hostNetwork and ClusterFirstWithHostNet' >&2
   exit 1
 fi
+if grep -qE 'ascend-hixlep|/etc/hixlep' <<<"${roce_ascend_doc}"; then
+  echo 'hostRoCE enabled: ascend source Pod must not declare mandatory /etc/hixlep hostPath mount' >&2
+  exit 1
+fi
 
+roce_ascend_init="$(sed -n '/^      initContainers:/,/^      containers:/p' <<<"${roce_ascend_doc}")"
 roce_ascend_broker="$(sed -n '/^        - name: broker$/,/^        - name: worker$/p' <<<"${roce_ascend_doc}")"
 roce_ascend_worker="$(sed -n '/^        - name: worker$/,/^      volumes:/p' <<<"${roce_ascend_doc}")"
 roce_ascend_volumes="$(sed -n '/^      volumes:/,$p' <<<"${roce_ascend_doc}")"
-if grep -qE 'ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG' <<<"${roce_ascend_broker}"; then
-  echo 'hostRoCE enabled: broker must not receive /etc/hixlep mount or default ASCEND_GLOBAL_RESOURCE_CONFIG' >&2
+if grep -qE 'host-root-dir|/host' <<<"${roce_ascend_init}"; then
+  echo 'hostRoCE enabled: stage-libs initContainer must not receive /host mount' >&2
+  exit 1
+fi
+if grep -qE 'host-root-dir|/host|ascend-hixlep|/etc/hixlep|ASCEND_GLOBAL_RESOURCE_CONFIG' <<<"${roce_ascend_broker}"; then
+  echo 'hostRoCE enabled: broker must not receive /host mount or default ASCEND_GLOBAL_RESOURCE_CONFIG' >&2
   exit 1
 fi
 if ! grep -q '^            - --control-addr=unix:///run/model-transfer-sockets/control\.sock$' <<<"${roce_ascend_broker}" \
@@ -650,27 +659,64 @@ if ! grep -q '^              mountPath: /run/model-transfer-sockets$' <<<"${roce
   echo 'hostRoCE enabled: broker and worker must mount dedicated writable control-sockets volume at /run/model-transfer-sockets' >&2
   exit 1
 fi
-if ! grep -q '^            - name: ascend-hixlep$' <<<"${roce_ascend_worker}" \
-  || ! grep -q '^              mountPath: /etc/hixlep$' <<<"${roce_ascend_worker}"; then
-  echo 'hostRoCE enabled: ascend worker must mount ascend-hixlep at /etc/hixlep' >&2
+if ! grep -q '^            - name: host-root-dir$' <<<"${roce_ascend_worker}" \
+  || ! grep -q '^              mountPath: /host$' <<<"${roce_ascend_worker}"; then
+  echo 'hostRoCE enabled: ascend worker must mount host-root-dir at /host' >&2
   exit 1
 fi
-hixlep_mount_block="$(grep -A2 '^            - name: ascend-hixlep$' <<<"${roce_ascend_worker}")"
-if ! grep -q '^              readOnly: true$' <<<"${hixlep_mount_block}"; then
-  echo 'hostRoCE enabled: /etc/hixlep mount on worker must be readOnly: true' >&2
+host_root_mount_block="$(grep -A2 '^            - name: host-root-dir$' <<<"${roce_ascend_worker}")"
+if ! grep -q '^              readOnly: true$' <<<"${host_root_mount_block}"; then
+  echo 'hostRoCE enabled: /host mount on worker must be readOnly: true' >&2
   exit 1
 fi
-hixlep_vol_block="$(grep -A3 '^        - name: ascend-hixlep$' <<<"${roce_ascend_volumes}")"
-if ! grep -q '^            path: /etc/hixlep$' <<<"${hixlep_vol_block}" \
-  || ! grep -q '^            type: Directory$' <<<"${hixlep_vol_block}" \
-  || grep -q 'DirectoryOrCreate' <<<"${hixlep_vol_block}"; then
-  echo 'hostRoCE enabled: ascend-hixlep volume must be hostPath type Directory (never DirectoryOrCreate)' >&2
+host_root_vol_block="$(grep -A3 '^        - name: host-root-dir$' <<<"${roce_ascend_volumes}")"
+if ! grep -q '^            path: /$' <<<"${host_root_vol_block}" \
+  || ! grep -q '^            type: Directory$' <<<"${host_root_vol_block}" \
+  || grep -q 'DirectoryOrCreate' <<<"${host_root_vol_block}"; then
+  echo 'hostRoCE enabled: host-root-dir volume must be hostPath "/" type Directory (never DirectoryOrCreate)' >&2
   exit 1
 fi
 if [[ "$(grep -c '^            - name: ASCEND_GLOBAL_RESOURCE_CONFIG$' <<<"${roce_ascend_worker}")" -ne 1 ]] \
-  || ! grep -Fq '{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}' <<<"${roce_ascend_worker}" \
+  || ! grep -Fq '{"comm_resource_config.protocol_desc":["roce:host"]}' <<<"${roce_ascend_worker}" \
+  || grep -q 'local_comm_res_path' <<<"${roce_ascend_worker}" \
   || grep -q 'ASCEND_LOCAL_COMM_RES' <<<"${roce_ascend_worker}"; then
-  echo 'hostRoCE enabled: ascend worker must emit default flat-key ASCEND_GLOBAL_RESOURCE_CONFIG once and leave ASCEND_LOCAL_COMM_RES unset' >&2
+  echo 'hostRoCE enabled: ascend worker must emit default flat-key ASCEND_GLOBAL_RESOURCE_CONFIG without local_comm_res_path once and leave ASCEND_LOCAL_COMM_RES unset' >&2
+  exit 1
+fi
+
+# Disabling hostRootMount omits /host on ascend worker while keeping CANN 9.3 auto-generation env and updates config-hash.
+host_roce_no_host_root="$(render --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=false --show-only templates/model-transfer/daemonset.yaml)"
+no_host_root_amd_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-amd$/{on=1} on' <<<"${host_roce_no_host_root}")"
+no_host_root_ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${host_roce_no_host_root}")"
+no_host_root_nvidia_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-nvidia$/{on=1} on' <<<"${host_roce_no_host_root}")"
+if grep -qE 'host-root-dir|/host|ascend-hixlep|/etc/hixlep' <<<"${no_host_root_ascend_doc}"; then
+  echo 'hostRoCE hostRootMount=false: ascend DaemonSet must omit /host and /etc/hixlep mounts' >&2
+  exit 1
+fi
+no_host_root_ascend_worker="$(sed -n '/^        - name: worker$/,/^      volumes:/p' <<<"${no_host_root_ascend_doc}")"
+if [[ "$(grep -c '^            - name: ASCEND_GLOBAL_RESOURCE_CONFIG$' <<<"${no_host_root_ascend_worker}")" -ne 1 ]] \
+  || ! grep -Fq '{"comm_resource_config.protocol_desc":["roce:host"]}' <<<"${no_host_root_ascend_worker}"; then
+  echo 'hostRoCE hostRootMount=false: ascend worker must still emit default CANN 9.3 ASCEND_GLOBAL_RESOURCE_CONFIG' >&2
+  exit 1
+fi
+no_host_root_ascend_hash="$(extract_config_hash "${no_host_root_ascend_doc}")"
+if [[ ! "${no_host_root_ascend_hash}" =~ ^[0-9a-f]{64}$ ]] \
+  || [[ "${no_host_root_ascend_hash}" == "${roce_ascend_hash}" ]] \
+  || [[ "${no_host_root_ascend_hash}" == "${default_ascend_hash}" ]]; then
+  echo 'hostRoCE hostRootMount=false: config-hash must differ from both hostRootMount=true and hostRoCE=false' >&2
+  exit 1
+fi
+if [[ "$(extract_config_hash "${no_host_root_amd_doc}")" != "${default_amd_hash}" ]] \
+  || [[ "$(extract_config_hash "${no_host_root_nvidia_doc}")" != "${default_nvidia_hash}" ]]; then
+  echo 'hostRoCE hostRootMount=false: non-ascend config-hash must stay unchanged' >&2
+  exit 1
+fi
+
+# A null/omitted hostRootMount.enabled under --skip-schema-validation must still default to true.
+null_host_root="$(render --skip-schema-validation --set modelTransfer.ascend.hostRoCE.enabled=true --set modelTransfer.hostRootMount.enabled=null --show-only templates/model-transfer/daemonset.yaml)"
+null_host_root_ascend_doc="$(awk '/^---$/{on=0} /^  name: gpustack-operator-model-transfer-ascend$/{on=1} on' <<<"${null_host_root}")"
+if [[ "$(extract_config_hash "${null_host_root_ascend_doc}")" != "${roce_ascend_hash}" ]]; then
+  echo 'hostRoCE hostRootMount=null: must default to true and match default hostRoCE config-hash' >&2
   exit 1
 fi
 
@@ -759,5 +805,9 @@ fi
 expect_failure invalid-host-roce-type \
   'got string, want boolean' \
   --set-string modelTransfer.ascend.hostRoCE.enabled=yes
+
+expect_failure invalid-host-root-mount-type \
+  'got string, want boolean' \
+  --set-string modelTransfer.hostRootMount.enabled=yes
 
 echo 'model-transfer: all static renders pass'

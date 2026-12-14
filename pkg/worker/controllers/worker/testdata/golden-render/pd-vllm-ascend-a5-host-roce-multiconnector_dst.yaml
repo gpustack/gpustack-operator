@@ -5,7 +5,7 @@ metadata:
     kueue.x-k8s.io/pod-group-serving: "true"
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: decode
-    modeldeployment.gpustack.ai/pod-spec-hash: 7aeaf1e9384f17b6d4839993ab2a89dacddbf128e19db85816b2ef5061441cec
+    modeldeployment.gpustack.ai/pod-spec-hash: 53929a69a0b3a576373829cdfacee0955ba70387ad437b2c3cc0ce215a483900
     modeldeployment.gpustack.ai/render-version: "7"
     note.gpustack.ai/role: decode
     prometheus.io/path: /metrics
@@ -37,11 +37,45 @@ spec:
   automountServiceAccountToken: false
   containers:
   - command:
+    - sh
+    - -c
+    - |-
+      set -e
+      if [ -n "${ASCEND_LOCAL_COMM_RES:-}" ] || [ ! -d "/etc/hixlep" ] || [ -L "/etc/hixlep" ]; then
+        exec "$@"
+      fi
+      case "${ASCEND_GLOBAL_RESOURCE_CONFIG:-}" in
+        *'"local_comm_res_path"'*|*'"comm_resource_config.nic_topo_path"'*|*'"nic_topo_path"'*)
+          exec "$@"
+          ;;
+      esac
+      _rw() {
+        GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S -c 'import json,sys;d=json.loads(sys.argv[1]);e=d.get("kv_connector_extra_config");e=e if isinstance(e,dict) else {};e.setdefault("ascend_local_comm_res_path",sys.argv[2]);d["kv_connector_extra_config"]=e;print(json.dumps(d,separators=(",",":")))' "$1" "/etc/hixlep"
+      }
+      _n=$#
+      _next=0
+      while [ "$_n" -gt 0 ]; do
+        _a=$1
+        shift
+        _n=$((_n - 1))
+        if [ "$_next" -eq 1 ]; then
+          _next=0
+          _a=$(_rw "$_a")
+        else
+          case "$_a" in
+            --kv-transfer-config) _next=1 ;;
+            --kv-transfer-config=*) _a="--kv-transfer-config=$(_rw "${_a#--kv-transfer-config=}")" ;;
+          esac
+        fi
+        set -- "$@" "$_a"
+      done
+      exec "$@"
+    - sh
     - vllm
     - serve
     - Qwen/Qwen2.5-72B-Instruct
     - --kv-transfer-config
-    - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":8998,"kv_connector_extra_config":{"prefill":{"tp_size":1,"dp_size":1},"decode":{"tp_size":1,"dp_size":1},"ascend_local_comm_res_path":"/etc/hixlep"}}'
+    - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":8998,"kv_connector_extra_config":{"prefill":{"tp_size":1,"dp_size":1},"decode":{"tp_size":1,"dp_size":1}}}'
     - --kv-cache-dtype
     - bfloat16
     - --host
@@ -53,6 +87,8 @@ spec:
       value: "1"
     - name: ASCEND_AUTO_CONNECT
       value: "1"
+    - name: ASCEND_GLOBAL_RESOURCE_CONFIG
+      value: '{"comm_resource_config.protocol_desc":["roce:host"]}'
     - name: VLLM_CACHE_ROOT
       value: /var/lib/gpustack/cache
     - name: HF_HUB_CACHE
@@ -133,9 +169,6 @@ spec:
     - mountPath: /usr/local/Ascend/driver
       name: gpustack-ascend-driver
       readOnly: true
-    - mountPath: /etc/hixlep
-      name: gpustack-ascend-hixlep
-      readOnly: true
     - mountPath: /var/lib/gpustack/cache
       name: gpustack-compile-cache
     - mountPath: /dev/shm
@@ -176,10 +209,6 @@ spec:
       type: Directory
     name: gpustack-ascend-driver
   - hostPath:
-      path: /etc/hixlep
-      type: Directory
-    name: gpustack-ascend-hixlep
-  - hostPath:
       path: /var/lib/gpustack/cache/ascend-vllm/m-1a67e1afa7075ef35646bfd3ee97d8de/tp1-pp1-dp1-ep1-cp1_1-415ae14e
       type: DirectoryOrCreate
     name: gpustack-compile-cache
@@ -201,7 +230,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: prefill
     kvcache.gpustack.ai/client-config: '{"metadata_server":"P2PHANDSHAKE","master_server_address":"shared-kv-master.gpustack-system.svc:50051","protocol":"ascend","device_name":"","mode":"standalone-store","global_segment_size":0,"local_buffer_size":134217728,"tenant_id":"chat"}'
-    modeldeployment.gpustack.ai/pod-spec-hash: 772825531dab0893b27c657cb58f2f8335395ea898b8938f77dae17e6e677cab
+    modeldeployment.gpustack.ai/pod-spec-hash: dc32c321455429f2fa47de6896a73a52005f8c7ca2b3a3d94a376ebe2435177b
     modeldeployment.gpustack.ai/render-version: "7"
     note.gpustack.ai/role: prefill
     prometheus.io/path: /metrics
@@ -233,11 +262,45 @@ spec:
   automountServiceAccountToken: false
   containers:
   - command:
+    - sh
+    - -c
+    - |-
+      set -e
+      if [ -n "${ASCEND_LOCAL_COMM_RES:-}" ] || [ ! -d "/etc/hixlep" ] || [ -L "/etc/hixlep" ]; then
+        exec "$@"
+      fi
+      case "${ASCEND_GLOBAL_RESOURCE_CONFIG:-}" in
+        *'"local_comm_res_path"'*|*'"comm_resource_config.nic_topo_path"'*|*'"nic_topo_path"'*)
+          exec "$@"
+          ;;
+      esac
+      _rw() {
+        GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S -c 'import json,sys;d=json.loads(sys.argv[1]);e=d.get("kv_connector_extra_config");e=e if isinstance(e,dict) else {};e.setdefault("ascend_local_comm_res_path",sys.argv[2]);d["kv_connector_extra_config"]=e;print(json.dumps(d,separators=(",",":")))' "$1" "/etc/hixlep"
+      }
+      _n=$#
+      _next=0
+      while [ "$_n" -gt 0 ]; do
+        _a=$1
+        shift
+        _n=$((_n - 1))
+        if [ "$_next" -eq 1 ]; then
+          _next=0
+          _a=$(_rw "$_a")
+        else
+          case "$_a" in
+            --kv-transfer-config) _next=1 ;;
+            --kv-transfer-config=*) _a="--kv-transfer-config=$(_rw "${_a#--kv-transfer-config=}")" ;;
+          esac
+        fi
+        set -- "$@" "$_a"
+      done
+      exec "$@"
+    - sh
     - vllm
     - serve
     - Qwen/Qwen2.5-72B-Instruct
     - --kv-transfer-config
-    - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":8998,"kv_connector_extra_config":{"prefill":{"tp_size":1,"dp_size":1},"decode":{"tp_size":1,"dp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_both"}],"ascend_local_comm_res_path":"/etc/hixlep"}}'
+    - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":8998,"kv_connector_extra_config":{"prefill":{"tp_size":1,"dp_size":1},"decode":{"tp_size":1,"dp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_both"}]}}'
     - --kv-cache-dtype
     - bfloat16
     - --kv-events-config
@@ -253,6 +316,8 @@ spec:
       value: "1"
     - name: ASCEND_AUTO_CONNECT
       value: "1"
+    - name: ASCEND_GLOBAL_RESOURCE_CONFIG
+      value: '{"comm_resource_config.protocol_desc":["roce:host"]}'
     - name: VLLM_CACHE_ROOT
       value: /var/lib/gpustack/cache
     - name: HF_HUB_CACHE
@@ -345,9 +410,6 @@ spec:
     - mountPath: /usr/local/Ascend/driver
       name: gpustack-ascend-driver
       readOnly: true
-    - mountPath: /etc/hixlep
-      name: gpustack-ascend-hixlep
-      readOnly: true
     - mountPath: /var/lib/gpustack/cache
       name: gpustack-compile-cache
     - mountPath: /dev/shm
@@ -370,10 +432,6 @@ spec:
       path: /usr/local/Ascend/driver
       type: Directory
     name: gpustack-ascend-driver
-  - hostPath:
-      path: /etc/hixlep
-      type: Directory
-    name: gpustack-ascend-hixlep
   - hostPath:
       path: /var/lib/gpustack/cache/ascend-vllm/m-1a67e1afa7075ef35646bfd3ee97d8de/tp1-pp1-dp1-ep1-cp1_1-415ae14e
       type: DirectoryOrCreate

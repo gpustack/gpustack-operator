@@ -664,8 +664,7 @@ func (a *ModelDeploymentArtifactRender) modelTransferFallbackRenderFor(
 	}
 }
 
-const modelDeploymentModelTransferAscendHostRoCEGlobalResourceConfig = `{"comm_resource_config.protocol_desc":["roce:host"],` +
-	`"local_comm_res_path":"/etc/hixlep"}`
+const modelDeploymentModelTransferAscendHostRoCEGlobalResourceConfig = inject.AscendHostRoCEGlobalResourceConfigValue
 
 // applyModelTransfer decorates a rendered main container for a remote delivery: the
 // bootstrap that installs the staged wheel before the engine starts, the

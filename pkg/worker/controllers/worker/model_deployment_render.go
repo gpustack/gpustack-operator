@@ -27,7 +27,6 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/kuberequest"
 	"gpustack.ai/gpustack/pkg/worker/kvcache/inject"
-	"gpustack.ai/gpustack/pkg/worker/kvcache/mooncake"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/settings"
 )
@@ -618,7 +617,8 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 	// delivery can read the same digest a mount was skipped for.
 	var compileCacheSubPath string
 	if !takeOver {
-		vols, mounts = appendModelDeploymentConnectorVolumes(vols, mounts, in.Connector, artifact)
+		vols = append(vols, in.Connector.Volumes...)
+		mounts = append(mounts, in.Connector.VolumeMounts...)
 		// THE COMPILATION CACHE IS MOUNTED AT ONE PATH FOR EVERY MANAGED ROLE UNLESS THE ROLE'S
 		// OWN VOLUMES ALREADY COVER IT, and each role's own subdirectory of it is what the default
 		// volume carries. The path is therefore a constant to the engine -- which is what lets one
@@ -747,6 +747,9 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 		StartupProbe:    startupProbe,
 		ReadinessProbe:  readinessProbe,
 		LivenessProbe:   livenessProbe,
+	}
+	if !takeOver && in.Connector.usesAscendHostRoCEKVWrapper() {
+		mainC.Command = ascendHostRoCEKVWrapCommand(mainC.Command)
 	}
 	if artifact != nil {
 		artifact.raiseEphemeralStorageLimit(&mainC, takeOver)
@@ -1044,58 +1047,58 @@ func normalizeModelDeploymentArtifactForRole(
 	return &a
 }
 
-// appendModelDeploymentConnectorVolumes appends connector-synthesized and Ascend A5 remote Host
-// RoCE volumes and mounts onto the Pod, mounting /etc/hixlep at most once. Legacy KV-only renders
-// preserve exact-path yielding so existing sub-mounts keep their pod-spec-hash, while Ascend A5
-// remote Host RoCE yields whenever user additionalVolumes overlap /etc/hixlep.
-func appendModelDeploymentConnectorVolumes(
-	vols []core.Volume, mounts []core.VolumeMount,
-	connector ModelDeploymentConnectorRender, artifact *ModelDeploymentArtifactRender,
-) ([]core.Volume, []core.VolumeMount) {
-	remoteHostRoCE := artifact != nil && artifact.ModelTransferAscendHostRoCE
-	hixlepOverridden := slices.ContainsFunc(mounts, func(m core.VolumeMount) bool {
-		if m.MountPath == "" {
-			return false
-		}
-		if remoteHostRoCE {
-			return mooncake.PathsOverlap(m.MountPath, inject.AscendHIXLEPPath)
-		}
-		return path.Clean(m.MountPath) == inject.AscendHIXLEPPath
-	})
-	hixlepMounted := hixlepOverridden
-	for _, v := range connector.Volumes {
-		if hixlepOverridden && v.Name == inject.AscendHIXLEPVolumeName {
-			continue
-		}
-		if v.Name == inject.AscendHIXLEPVolumeName {
-			hixlepMounted = true
-		}
-		vols = append(vols, v)
-	}
-	for _, m := range connector.VolumeMounts {
-		if hixlepOverridden && m.Name == inject.AscendHIXLEPVolumeName {
-			continue
-		}
-		mounts = append(mounts, m)
-	}
-	if !hixlepMounted && remoteHostRoCE {
-		hostPathDirectory := core.HostPathDirectory
-		vols = append(vols, core.Volume{
-			Name: inject.AscendHIXLEPVolumeName,
-			VolumeSource: core.VolumeSource{
-				HostPath: &core.HostPathVolumeSource{
-					Path: inject.AscendHIXLEPPath,
-					Type: &hostPathDirectory,
-				},
-			},
-		})
-		mounts = append(mounts, core.VolumeMount{
-			Name:      inject.AscendHIXLEPVolumeName,
-			MountPath: inject.AscendHIXLEPPath,
-			ReadOnly:  true,
-		})
-	}
-	return vols, mounts
+// renderAscendHostRoCEKVWrapper renders the POSIX sh startup wrapper for Ascend A5 Host RoCE vLLM
+// KV connectors. When /etc/hixlep is absent or symlinked, or when user env sets an explicit
+// communication resource override, it runs exec "$@" directly with zero Python overhead. Only when
+// hixlepPath is a real non-symlink directory without explicit overrides does it rewrite the outer
+// --kv-transfer-config JSON via GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S before exec "$@".
+func renderAscendHostRoCEKVWrapper(hixlepPath string) string {
+	return fmt.Sprintf(`set -e
+if [ -n "${ASCEND_LOCAL_COMM_RES:-}" ] || [ ! -d "%[1]s" ] || [ -L "%[1]s" ]; then
+  exec "$@"
+fi
+case "${ASCEND_GLOBAL_RESOURCE_CONFIG:-}" in
+  *'"local_comm_res_path"'*|*'"comm_resource_config.nic_topo_path"'*|*'"nic_topo_path"'*)
+    exec "$@"
+    ;;
+esac
+_rw() {
+  GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S -c '`+
+		`import json,sys;`+
+		`d=json.loads(sys.argv[1]);`+
+		`e=d.get("kv_connector_extra_config");`+
+		`e=e if isinstance(e,dict) else {};`+
+		`e.setdefault("ascend_local_comm_res_path",sys.argv[2]);`+
+		`d["kv_connector_extra_config"]=e;`+
+		`print(json.dumps(d,separators=(",",":")))`+
+		`' "$1" "%[1]s"
+}
+_n=$#
+_next=0
+while [ "$_n" -gt 0 ]; do
+  _a=$1
+  shift
+  _n=$((_n - 1))
+  if [ "$_next" -eq 1 ]; then
+    _next=0
+    _a=$(_rw "$_a")
+  else
+    case "$_a" in
+      --kv-transfer-config) _next=1 ;;
+      --kv-transfer-config=*) _a="--kv-transfer-config=$(_rw "${_a#--kv-transfer-config=}")" ;;
+    esac
+  fi
+  set -- "$@" "$_a"
+done
+exec "$@"`, hixlepPath)
+}
+
+// ascendHostRoCEKVWrapCommand wraps a vLLM argv behind the Ascend A5 Host RoCE KV startup wrapper,
+// keeping engine flags as separate tokens and preserving c.Args passthrough via trailing "sh".
+func ascendHostRoCEKVWrapCommand(argv []string) []string {
+	out := make([]string, 0, len(argv)+4)
+	out = append(out, "sh", "-c", renderAscendHostRoCEKVWrapper(inject.AscendHIXLEPPath), "sh")
+	return append(out, argv...)
 }
 
 // modelDeploymentSharedMemoryVolumes adds the role's default mount unless one is explicit.

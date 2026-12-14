@@ -48,10 +48,14 @@ fi
 FAILS=0
 PASSES=0
 TMP_PYCACHE=""
+TMP_SELFTEST_ROOT=""
 
 cleanup_on_exit() {
   if [[ -n "${TMP_PYCACHE}" && -d "${TMP_PYCACHE}" ]]; then
     rm -rf "${TMP_PYCACHE}"
+  fi
+  if [[ -n "${TMP_SELFTEST_ROOT}" && -d "${TMP_SELFTEST_ROOT}" ]]; then
+    rm -rf "${TMP_SELFTEST_ROOT}"
   fi
 }
 trap cleanup_on_exit EXIT
@@ -809,6 +813,227 @@ then
   pass "TaskpackSuite, Taskpack 2.0 manifests, digests, memory, proposals, holds, and workflow static checks"
 else
   fail "TaskpackSuite, Taskpack 2.0 manifests, digests, memory, proposals, holds, and workflow static checks"
+fi
+
+echo "== kv-transfer pairing gate, CANN-minor alignment, and Stage A cann tag recommendation =="
+TMP_SELFTEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/autosync-kv-selftest.XXXXXXXX")"
+if python3 -B - "${ROOT_DIR}" "${TMP_SELFTEST_ROOT}" <<'PY'
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+root = sys.argv[1]
+tmp_root = sys.argv[2]
+sys.path.insert(0, os.path.join(root, ".auto-sync", "checks"))
+from base_image_builds import recommend_for_preflight, recommend_from_diff
+from dockerfile_arg import read_dockerfile_arg
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def write_text(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def replace_arg(df_txt: str, name: str, value: str) -> str:
+    out, n = re.subn(
+        rf'^(ARG {re.escape(name)}=)(?:"[^"]*"|\'[^\']*\'|\S+)',
+        rf'\g<1>"{value}"',
+        df_txt,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if n != 1:
+        raise AssertionError(f"could not replace ARG {name} in Dockerfile")
+    return out
+
+
+# 1. base_image_builds.py derives Stage A cann9.3-a5 tag while values.yaml stays at cann9.2-a5.
+mt_df_orig = read_text(os.path.join(root, "pack/model-transfer/Dockerfile"))
+values_orig = read_text(os.path.join(root, "deploy/gpustack-operator/chart/values.yaml"))
+values_92, n_sub = re.subn(
+    r"(ascend:\s*gpustack/model-transfer:)v0\.1\.1-cann\S+",
+    r"\g<1>v0.1.1-cann9.2-a5",
+    values_orig,
+    count=1,
+)
+if n_sub != 1:
+    raise AssertionError("could not normalize modelTransfer.images.ascend fixture in values.yaml")
+
+bib_base = os.path.join(tmp_root, "bib-base")
+bib_cand = os.path.join(tmp_root, "bib-cand")
+for d in (bib_base, bib_cand):
+    write_text(os.path.join(d, "deploy/gpustack-operator/chart/values.yaml"), values_92)
+
+df_92 = replace_arg(
+    mt_df_orig,
+    "CANN_RUNTIME_IMAGE",
+    "quay.io/ascend/cann:9.2.0-950-ubuntu22.04-py3.12",
+)
+df_92 = replace_arg(df_92, "HIXL_COMMIT", "60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a")
+df_93 = replace_arg(
+    mt_df_orig,
+    "CANN_RUNTIME_IMAGE",
+    "quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12",
+)
+df_93 = replace_arg(df_93, "HIXL_COMMIT", "cf8617188bbcc48e5eeca27572ea27bb80622da4")
+write_text(os.path.join(bib_base, "pack/model-transfer/Dockerfile"), df_92)
+write_text(os.path.join(bib_cand, "pack/model-transfer/Dockerfile"), df_93)
+
+diff_builds = recommend_from_diff(bib_base, bib_cand, domain="kv-transfer")
+if len(diff_builds) != 1 or diff_builds[0]["target"] != "cann":
+    raise AssertionError(f"expected single cann diff build, got {diff_builds!r}")
+if diff_builds[0]["recommended_tag"] != "v0.1.2-cann9.3-a5":
+    raise AssertionError(f"expected v0.1.2-cann9.3-a5 from diff, got {diff_builds[0]!r}")
+
+pf_builds = recommend_for_preflight(
+    bib_cand,
+    "kv-transfer",
+    "recipe_sync",
+    {"gpustack-runner": True},
+    {},
+)
+if len(pf_builds) != 1 or pf_builds[0]["recommended_tag"] != "v0.1.2-cann9.3-a5":
+    raise AssertionError(f"expected v0.1.2-cann9.3-a5 from preflight, got {pf_builds!r}")
+print("PASS  base_image_builds.py Stage A cann9.3-a5 tag recommendation")
+
+
+# 2. validate_kv_transfer.sh pairing gate & CANN-minor alignment checks.
+SHARED_FILES = (
+    "pkg/worker/settings/value.go",
+    "docs/reference/settings.md",
+    "docs/modules/model-delivery/remote.md",
+    "deploy/gpustack-operator/chart/values.yaml",
+    "pack/mirrored-mooncake/Dockerfile",
+    "pack/model-transfer/patches/hixl/001_channel_generation.patch",
+    "pack/mirrored-modelexpress-server/Dockerfile",
+    ".auto-sync/setting-image-holds.json",
+)
+mx_ver = read_dockerfile_arg(
+    read_text(os.path.join(root, "pack/mirrored-modelexpress-server/Dockerfile")),
+    "MODELEXPRESS_VERSION",
+).lstrip("v")
+prop_template = json.loads(read_text(os.path.join(root, ".auto-sync/proposals/kv-transfer.json")))
+prop_template["base_image_builds"] = []
+
+
+def run_validate(case_name: str, mt_df_txt: str, runner_df_txt: str) -> subprocess.CompletedProcess:
+    case_dir = os.path.join(tmp_root, f"val-{case_name}")
+    base_dir = os.path.join(case_dir, "baseline")
+    cand_dir = os.path.join(case_dir, "candidate")
+    stage_dir = os.path.join(case_dir, "stage")
+
+    for target_root in (base_dir, cand_dir):
+        for rel in SHARED_FILES:
+            src = os.path.join(root, rel)
+            dst = os.path.join(target_root, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+        write_text(os.path.join(target_root, "pack/model-transfer/Dockerfile"), mt_df_txt)
+
+    shutil.copytree(
+        os.path.join(root, ".auto-sync/checks"),
+        os.path.join(cand_dir, ".auto-sync/checks"),
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    prop = json.loads(json.dumps(prop_template))
+    prop["versions"]["hixl"] = read_dockerfile_arg(mt_df_txt, "HIXL_COMMIT")
+    write_text(
+        os.path.join(cand_dir, ".auto-sync/proposals/kv-transfer.json"),
+        json.dumps(prop, indent=2) + "\n",
+    )
+
+    write_text(
+        os.path.join(stage_dir, "kv-transfer-preflight-report.json"),
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "stage": "recipe_sync",
+                "enforce_runner_hixl_parity": True,
+                "stage_a_recipe_files": ["pack/model-transfer/Dockerfile"],
+            }
+        )
+        + "\n",
+    )
+    write_text(
+        os.path.join(stage_dir, "modelexpress/Cargo.toml"),
+        f'[workspace.package]\nversion = "{mx_ver}"\n',
+    )
+    write_text(
+        os.path.join(stage_dir, "gpustack-runner/pack/cann/Dockerfile.vllm"),
+        runner_df_txt,
+    )
+    runner_patch = os.path.join(stage_dir, "gpustack-runner/pack/cann/patches/hixl/001_channel_generation.patch")
+    os.makedirs(os.path.dirname(runner_patch), exist_ok=True)
+    shutil.copy2(
+        os.path.join(root, "pack/model-transfer/patches/hixl/001_channel_generation.patch"),
+        runner_patch,
+    )
+
+    env = {
+        **os.environ,
+        "AUTOSYNC_STAGE_DIR": stage_dir,
+        "LOOPWRIGHT_BASE_DIR": base_dir,
+        "LOOPWRIGHT_CANDIDATE_DIR": cand_dir,
+        "AUTOSYNC_FAST_SELFTEST": "true",
+    }
+    return subprocess.run(
+        ["bash", os.path.join(root, ".auto-sync/checks/validate_kv_transfer.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+hixl_93 = "cf8617188bbcc48e5eeca27572ea27bb80622da4"
+runner_with_93 = f'ARG CANN_VERSION="9.3.0"\nARG VLLM_HIXL_COMMIT="{hixl_93}"\n'
+runner_minimal = f'ARG VLLM_HIXL_COMMIT="{hixl_93}"\n'
+
+res_ok = run_validate("ok", df_93, runner_with_93)
+if res_ok.returncode != 0:
+    raise AssertionError(f"valid 9.3 pairing + CANN_VERSION failed: {res_ok.stderr}")
+print("PASS  validate_kv_transfer.sh valid pairing markers and matching CANN minor")
+
+res_min = run_validate("minimal", df_93, runner_minimal)
+if res_min.returncode != 0:
+    raise AssertionError(f"minimal runner fixture without CANN_VERSION failed: {res_min.stderr}")
+print("PASS  validate_kv_transfer.sh tolerates runner fixture without CANN_VERSION")
+
+for marker, repl in (
+    ("libllm_datadist", "libother_datadist"),
+    ("HIXL_DATADIST_MISMATCH", "HIXL_OTHER_DATADIST_ERR"),
+    ("HIXL_PYTHON_MISMATCH", "HIXL_OTHER_PYTHON_ERR"),
+):
+    mutated = df_93.replace(marker, repl)
+    res_m = run_validate(f"drop-{marker}", mutated, runner_with_93)
+    if res_m.returncode == 0:
+        raise AssertionError(f"expected failure when {marker} is dropped")
+    if marker not in res_m.stderr:
+        raise AssertionError(f"expected stderr to mention {marker}, got: {res_m.stderr}")
+    print(f"PASS  validate_kv_transfer.sh rejects missing marker {marker}")
+
+df_92_mismatch = replace_arg(df_93, "CANN_RUNTIME_IMAGE", "quay.io/ascend/cann:9.2.0-950-ubuntu22.04-py3.12")
+df_92_mismatch = replace_arg(df_92_mismatch, "HIXL_COMMIT", "60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a")
+res_cm = run_validate("cross-minor", df_92_mismatch, runner_with_93)
+if res_cm.returncode == 0:
+    raise AssertionError("expected failure on CANN 9.2 vs 9.3 cross-minor mismatch")
+if "9.2" not in res_cm.stderr or "9.3" not in res_cm.stderr or "CANN" not in res_cm.stderr:
+    raise AssertionError(f"expected explicit CANN minor mismatch error, got: {res_cm.stderr}")
+print("PASS  validate_kv_transfer.sh rejects cross-minor CANN mismatch before HIXL_COMMIT check")
+PY
+then
+  pass "kv-transfer pairing gate, CANN-minor alignment, and Stage A cann tag recommendation"
+else
+  fail "kv-transfer pairing gate, CANN-minor alignment, and Stage A cann tag recommendation"
 fi
 
 echo

@@ -257,8 +257,13 @@ legacy rendering.
   for UBG (`ub_rtp:device`) or UBoE (`uboe:device`).
 - **Host RoCE (`interface > 0`)**: Set *`resources.interface > 0`* on both *Prefill* and *Decode*
   (or `KVCache` *Server*) for vLLM roles with converged `"950"`. The operator requests
-  `device.gpustack.ai/rdma.shared` (`1`) or `device.gpustack.ai/rdma` (`> 1`), mounts `/etc/hixlep`
-  read-only and sets `ascend_local_comm_res_path`. Provision host endpoint files first
+  `device.gpustack.ai/rdma.shared` (`1`) or `device.gpustack.ai/rdma` (`> 1`) and defaults
+  `ASCEND_GLOBAL_RESOURCE_CONFIG` to `'{"comm_resource_config.protocol_desc":["roce:host"]}'`.
+- **Conditional `/etc/hixlep` vs auto-generation**: Tenant `Pod`s never mount `/host`.
+  `device-manager` mounts `/etc/hixlep` read-only when present on the host, and the vLLM startup
+  wrapper injects outer `ascend_local_comm_res_path: "/etc/hixlep"` only when `/etc/hixlep` exists
+  as a real non-symlink directory without explicit user overrides; otherwise CANN 9.3 runs
+  `roce:host` auto-generation
   ([Ascend prerequisites](../../getting-started/vendor-prerequisites.md#ascend)).
 - **Constraints**: Asymmetric *PD* interfaces fail admission. *Encode* and SGLang never receive
   `/etc/hixlep` on KV paths (SGLang A5 *PD* rejects *`interface > 0`* unless a bound `KVCache` pool
@@ -275,7 +280,7 @@ spec:
   model:
     name: Qwen/Qwen2.5-72B-Instruct
   engine:
-    name: vLLM  # Host RoCE /etc/hixlep applies to vLLM only
+    name: vLLM  # Host RoCE KV wrapper applies to vLLM only
     image: <vllm-ascend runner image>
   kvCache:
     poolRef:
@@ -301,9 +306,10 @@ spec:
         interface: 1  # grants device.gpustack.ai/rdma.shared
 ```
 
-An explicit `/etc/hixlep` entry in *`additionalVolumes`* replaces the operator mount while keeping
-the connector path. Operator-managed `/etc/hixlep` works with `instance-host-path-volume-allowed`
-set to `false`.
+An explicit `/etc/hixlep` entry in *`additionalVolumes`* suppresses the `device-manager` mount
+while keeping the startup wrapper's outer `ascend_local_comm_res_path` injection unless explicit env
+overrides apply. Conditional `device-manager` `/etc/hixlep` mounting works with
+`instance-host-path-volume-allowed` set to `false`.
 
 ### AWS EFA
 

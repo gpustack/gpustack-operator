@@ -533,9 +533,9 @@ func validateKVCacheBackendManaged(
 		if oldManaged != nil && i < len(oldManaged.Members) {
 			oldMember = &oldManaged.Members[i]
 		}
-		usesCANNHostRoCE := mooncake.MemberGroupUsesCANNHostRoCE(kvcb, managed.Members[i])
+		mountsAscendHostEtc := mooncake.MemberGroupMountsAscendHostEtc(kvcb, managed.Members[i])
 		errs = append(errs, validateKVCacheBackendMember(&managed.Members[i], oldMember,
-			usesCANNHostRoCE, fldPath.Child("members").Index(i))...)
+			mountsAscendHostEtc, fldPath.Child("members").Index(i))...)
 	}
 
 	errs = append(errs, validateKVCacheBackendLocalDiskUniqueness(managed, fldPath)...)
@@ -645,7 +645,7 @@ var memberBucketSize = *resource.NewQuantity(mooncake.MemberBucketSizeLimit, res
 // string.
 func validateKVCacheBackendMember(
 	member, oldMember *workercore.KVCacheBackendMember,
-	usesCANNHostRoCE bool, fldPath *field.Path,
+	mountsAscendHostEtc bool, fldPath *field.Path,
 ) field.ErrorList {
 	var errs field.ErrorList
 
@@ -663,7 +663,7 @@ func validateKVCacheBackendMember(
 			oldDisk = &oldMember.LocalDisks[i]
 		}
 		errs = append(errs, validateKVCacheBackendLocalDisk(&member.LocalDisks[i], oldDisk,
-			usesCANNHostRoCE, fldPath.Child("localDisks").Index(i))...)
+			mountsAscendHostEtc, fldPath.Child("localDisks").Index(i))...)
 	}
 
 	errs = append(errs, validateKVCacheBackendMemberHostPaths(member, fldPath.Child("hostPaths"))...)
@@ -906,7 +906,7 @@ func validateExtraEnvs(
 // be unclosable — every entry invites a reader to trust that what is missing from it is safe.
 func validateKVCacheBackendLocalDisk(
 	disk, oldDisk *workercore.KVCacheBackendMemberLocalDisk,
-	usesCANNHostRoCE bool, fldPath *field.Path,
+	mountsAscendHostEtc bool, fldPath *field.Path,
 ) field.ErrorList {
 	if disk == nil {
 		return nil
@@ -961,12 +961,12 @@ func validateKVCacheBackendLocalDisk(
 				"the transport can be switched to one after this path is set",
 			mooncake.RDMADevicePath,
 		)))
-	case usesCANNHostRoCE && mooncake.PathsOverlap(path, mooncake.AscendHIXLEPPath):
+	case mountsAscendHostEtc && mooncake.PathsOverlap(path, mooncake.AscendHostEtcPath):
 		errs = append(errs, field.Invalid(pathPath, disk.Path, fmt.Sprintf(
 			"must not overlap %s on a CANN member group with fabricInterfaceCount set: Ascend A5 "+
-				"Host RoCE mounts %s read-only into the same container, so choose a different "+
-				"localDisks path or unset fabricInterfaceCount",
-			mooncake.AscendHIXLEPPath, mooncake.AscendHIXLEPPath,
+				"Host RoCE mounts host /etc read-only at %s into the same container, so choose a "+
+				"different localDisks path or unset fabricInterfaceCount",
+			mooncake.AscendHostEtcPath, mooncake.AscendHostEtcPath,
 		)))
 	}
 

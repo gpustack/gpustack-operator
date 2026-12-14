@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "stage": "recipe_sync",
-  "summary": "Stage A recipe sync: only ucx-rocm drifted, so pack/model-transfer/Dockerfile bumps NIXL_ROCM_UCX_REF from v1.23.0 to the stable openucx/ucx release tag v1.23.2 (non-prerelease, numeric SemVer patch upgrade verified as ucx_rocm.target_ref in kv-transfer-preflight-report.json, newer than v1.23.0 so no older-branch downgrade). All other recipe pins stay put: NIXL_VERSION 1.5.2 with NIXL_ROCM_VERSION 1.5.2 and NIXL_ROCM_REF v1.5.2 aligned to the staged nixl-rocm pyproject.toml [project].version 1.5.2, HIXL_COMMIT held at gpustack/runner VLLM_HIXL_COMMIT 60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a with patches/hixl/001_channel_generation.patch byte-identical to runner's channel-generation patch, Mooncake MOONCAKE_VERSION 0.3.14 already admitted by all four release guards plus the explicit 0.3.14 arm of the fifth context_manager.cpp block, and MODELEXPRESS_VERSION v0.8.0 matching the staged Cargo.toml [workspace.package].version 0.8.0 (no bump, no docker buildx builder rerun). stage_b_flags are all false and stage: recipe_sync with image_published: false, so pkg/worker/settings/value.go, value_test.go, model_deployment_transfer_test.go, docs/reference/settings.md, docs/modules/model-delivery/remote.md and deploy/gpustack-operator/chart/** are untouched, and kv-cache-backend-image remains held at gpustack/mirrored-mooncake:0.3.13.post1-cpu per .auto-sync/setting-image-holds.json even though 0.3.14-cpu is published. Only the rocm target is affected, so after merge dispatch the recommended Base Image build: gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-rocm7.2 -f target=rocm.",
+  "summary": "Stage A recipe sync: pack/model-transfer/Dockerfile upgrades CANN_RUNTIME_IMAGE to quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12 and HIXL_COMMIT to cf8617188bbcc48e5eeca27572ea27bb80622da4 with the build-time nm -D symbol-pairing gate (libllm_datadist, HIXL_DATADIST_MISMATCH, HIXL_PYTHON_MISMATCH) and MemDesc.local_only smoke check, while hack/package.sh defaults CANN_VERSION to 9.3. Other pins stay put: Mooncake 0.3.14, NIXL 1.5.2 (NIXL_ROCM_VERSION 1.5.2, NIXL_ROCM_REF v1.5.2), NIXL_ROCM_UCX_REF v1.23.2, and MODELEXPRESS_VERSION v0.8.0. Stage B promotion is pending image publication, so deploy/gpustack-operator/chart/values.yaml retains published v0.1.1-cann9.2-a5 until Stage B. After merge, dispatch the recommended Base Image build: gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-cann9.3-a5 -f target=cann.",
   "versions": {
     "mooncake": "0.3.14",
     "nixl-pypi": "1.5.2",
     "nixl-rocm": "v1.5.2",
     "ucx-rocm": "v1.23.2",
-    "hixl": "60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a",
+    "hixl": "cf8617188bbcc48e5eeca27572ea27bb80622da4",
     "modelexpress": "v0.8.0",
     "gpustack-runner": "aligned"
   },
@@ -23,10 +23,10 @@
   "base_image_builds": [
     {
       "repository": "gpustack/model-transfer",
-      "target": "rocm",
-      "recommended_tag": "v0.1.2-rocm7.2",
-      "reason": "Stage A recipe sync for pack/model-transfer/Dockerfile target rocm (NIXL_ROCM_UCX_REF=v1.23.2)",
-      "command": "gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-rocm7.2 -f target=rocm"
+      "target": "cann",
+      "recommended_tag": "v0.1.2-cann9.3-a5",
+      "reason": "Stage A recipe sync for pack/model-transfer/Dockerfile target cann (CANN_RUNTIME_IMAGE=quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12, HIXL_COMMIT=cf8617188bbcc48e5eeca27572ea27bb80622da4)",
+      "command": "gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-cann9.3-a5 -f target=cann"
     }
   ]
 }

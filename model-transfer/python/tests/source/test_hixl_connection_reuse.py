@@ -1,14 +1,22 @@
 """Session-owned HIXL connections, exercised through the source journal."""
 
+import logging
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 from gpustack_model_transfer.core.descriptors import FileDescriptor, TensorDescriptor
+from gpustack_model_transfer.core.errors import SourceUnavailableError
 from gpustack_model_transfer.core.manifest import Manifest
-from gpustack_model_transfer.source.backend import HixlSourceBackend, SourceRegistration
+from gpustack_model_transfer.source.backend import (
+    HixlSourceBackend,
+    SourcePrePostError,
+    SourceRegistration,
+)
 from gpustack_model_transfer.source.transfer_service import OperationRegistry, Refused
+
+RESOURCE_EXHAUSTED = 203900
 
 
 class Engine:
@@ -369,3 +377,187 @@ def test_late_acknowledgement_does_not_release_the_next_use_of_a_window():
     worker.registry.step(worker)
     assert close_session(worker, second) == {"state": "closed"}
     assert worker.native_operations == 0
+
+
+class _SequenceEngine(Engine):
+    """Engine returning a scripted sequence of transfer_async statuses."""
+
+    def __init__(self, post_statuses, *, disconnect_result=0):
+        super().__init__()
+        self._post_statuses = list(post_statuses)
+        self._disconnect_result = disconnect_result
+
+    def transfer_async(self, endpoint, direction, descriptors):
+        self.calls.append(("write", endpoint, threading.get_ident()))
+        status = self._post_statuses.pop(0) if self._post_statuses else 0
+        return status, len(self.calls)
+
+    def disconnect(self, endpoint):
+        self.calls.append(("disconnect", endpoint, threading.get_ident()))
+        if isinstance(self._disconnect_result, BaseException):
+            raise self._disconnect_result
+        return int(self._disconnect_result)
+
+
+def _backend_with_resource_exhausted(engine, *, include_constant=True):
+    backend = HixlSourceBackend()
+    backend._engine = engine
+    attrs = {
+        "SUCCESS": 0,
+        "TransferOp": SimpleNamespace(WRITE="WRITE"),
+        "TransferStatus": SimpleNamespace(COMPLETED="completed", FAILED="failed"),
+        "TransferOpDesc": lambda *args: args,
+    }
+    if include_constant:
+        attrs["RESOURCE_EXHAUSTED"] = RESOURCE_EXHAUSTED
+    backend._hixl = SimpleNamespace(**attrs)
+    block = SimpleNamespace(data_ptr=lambda: 1000, byte_size=64)
+    registration = SourceRegistration("hixl", {"file": 1}, {"file": block})
+    target = {"endpoint": "127.0.0.1:1234", "address": 2000, "length": 64}
+    return backend, registration, target
+
+
+def test_non_session_resource_exhausted_disconnects_and_unwinds_without_quarantine(
+    caplog,
+):
+    engine = _SequenceEngine([RESOURCE_EXHAUSTED, 0])
+    backend, registration, target = _backend_with_resource_exhausted(engine)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gpustack_model_transfer.source"),
+        pytest.raises(SourcePrePostError) as exc_info,
+    ):
+        backend.post_write(registration, "file", 0, 8, target)
+
+    assert getattr(exc_info.value, "gpustack_native_stage", None) == "submit"
+    assert "hixl source operation failed at stage submit" in caplog.text
+    assert [call[0] for call in engine.calls] == ["connect", "write", "disconnect"]
+    assert backend._peers == []
+    assert backend._in_use_counts == {}
+    assert backend._uncertain_operations == []
+    assert backend._uncertain_connections == set()
+    assert not backend.has_active_peers()
+
+    op = backend.post_write(registration, "file", 0, 8, target)
+    assert backend.poll_write(op) == "succeeded"
+    backend.close_write(op)
+    backend.revoke(registration)
+    assert [call[0] for call in engine.calls] == [
+        "connect",
+        "write",
+        "disconnect",
+        "connect",
+        "write",
+        "disconnect",
+        "revoke",
+    ]
+
+
+@pytest.mark.parametrize(
+    "disconnect_result,expected_exc",
+    [
+        (1, SourceUnavailableError),
+        (RuntimeError("disconnect crashed"), RuntimeError),
+    ],
+)
+def test_non_session_resource_exhausted_disconnect_failure_records_uncertain_connection(
+    disconnect_result, expected_exc
+):
+    engine = _SequenceEngine([RESOURCE_EXHAUSTED], disconnect_result=disconnect_result)
+    backend, registration, target = _backend_with_resource_exhausted(engine)
+
+    with pytest.raises(expected_exc) as exc_info:
+        backend.post_write(registration, "file", 0, 8, target)
+
+    assert getattr(exc_info.value, "gpustack_native_stage", None) == "disconnect"
+    assert target["endpoint"] in backend._uncertain_connections
+    assert backend._uncertain_operations == []
+    assert backend.has_active_peers()
+    with pytest.raises(SourceUnavailableError, match="connection release"):
+        backend.post_write(registration, "file", 0, 8, target)
+
+
+def test_session_resource_exhausted_keeps_cached_peer_for_retry_and_close(caplog):
+    engine = _SequenceEngine([RESOURCE_EXHAUSTED, 0])
+    backend, registration, target = _backend_with_resource_exhausted(engine)
+    session = ("source", "process", "generation", "lease", "session")
+    owner = ("target", "process", "registration", "window")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gpustack_model_transfer.source"),
+        pytest.raises(SourcePrePostError) as exc_info,
+    ):
+        backend.post_session_write(registration, "file", 0, 8, target, session, owner)
+
+    assert getattr(exc_info.value, "gpustack_native_stage", None) == "submit"
+    assert "hixl source operation failed at stage submit" in caplog.text
+    assert [call[0] for call in engine.calls] == ["connect", "write"]
+    assert backend._cached_peers[(session, owner)]["active"] == 0
+    assert backend._peers == []
+    assert backend._in_use_counts == {}
+    assert backend._uncertain_operations == []
+    assert backend._uncertain_connections == set()
+    assert not backend.has_active_peers()
+
+    op = backend.post_session_write(registration, "file", 0, 8, target, session, owner)
+    assert [call[0] for call in engine.calls] == ["connect", "write", "write"]
+    assert backend.poll_write(op) == "succeeded"
+    backend.close_write(op)
+    backend.close_session_connections(session)
+    assert [call[0] for call in engine.calls] == [
+        "connect",
+        "write",
+        "write",
+        "disconnect",
+    ]
+    assert backend._cached_peers == {}
+    assert backend._peer_owners == {}
+
+
+def test_session_resource_exhausted_in_registry_retries_without_quarantine():
+    engine = _SequenceEngine([RESOURCE_EXHAUSTED, 0])
+    worker = Worker(engine)
+    worker.backend._hixl.RESOURCE_EXHAUSTED = RESOURCE_EXHAUSTED
+
+    assert transfer(worker, request(0)) == "not-posted"
+    assert worker.state == "serving"
+    assert worker.native_operations == 0
+    assert worker.backend._uncertain_operations == []
+    assert [call[0] for call in engine.calls] == ["connect", "write"]
+
+    assert transfer(worker, request(1)) == "succeeded"
+    assert worker.state == "serving"
+    assert [call[0] for call in engine.calls] == ["connect", "write", "write"]
+
+    assert close_session(worker, request(1)) == {"state": "closed"}
+    assert [call[0] for call in engine.calls] == [
+        "connect",
+        "write",
+        "write",
+        "disconnect",
+    ]
+    assert worker.native_operations == 0
+
+
+@pytest.mark.parametrize(
+    "status,include_constant",
+    [
+        (1, True),
+        (RESOURCE_EXHAUSTED, False),
+    ],
+)
+def test_non_resource_exhausted_or_unexposed_status_retains_unknown_quarantine(
+    status, include_constant
+):
+    engine = _SequenceEngine([status])
+    backend, registration, target = _backend_with_resource_exhausted(
+        engine, include_constant=include_constant
+    )
+
+    with pytest.raises(SourceUnavailableError) as exc_info:
+        backend.post_write(registration, "file", 0, 8, target)
+
+    assert getattr(exc_info.value, "gpustack_native_stage", None) == "submit"
+    assert len(backend._uncertain_operations) == 1
+    assert backend.has_active_peers()
+    assert [call[0] for call in engine.calls] == ["connect", "write"]
