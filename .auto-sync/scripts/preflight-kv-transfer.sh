@@ -61,6 +61,7 @@ import urllib.request
 
 repo_root, stage_dir, fixture_dir, discovery_path, probe_list_path, base_sha = sys.argv[1:7]
 sys.path.insert(0, os.path.join(repo_root, ".auto-sync", "checks"))
+from base_image_builds import extract_cann_minor_from_image, normalize_cann_minor
 from dockerfile_arg import has_dockerfile_arg, read_dockerfile_arg
 from setting_image_holds import (
     domain_holds,
@@ -661,6 +662,13 @@ def parse_pyproject_version(pyproject_raw: str) -> str:
         return ""
 
 
+cann_runtime_image = (
+    read_dockerfile_arg(mt_df, "CANN_RUNTIME_IMAGE", "pack/model-transfer/Dockerfile")
+    if has_dockerfile_arg(mt_df, "CANN_RUNTIME_IMAGE")
+    else ""
+)
+recipe_cann_minor = extract_cann_minor_from_image(cann_runtime_image) if cann_runtime_image else ""
+
 recipe = {
     "mooncake_version": read_dockerfile_arg(mooncake_df, "MOONCAKE_VERSION", "pack/mirrored-mooncake/Dockerfile"),
     "nixl_version": read_dockerfile_arg(mt_df, "NIXL_VERSION", "pack/model-transfer/Dockerfile"),
@@ -668,6 +676,8 @@ recipe = {
     "nixl_rocm_ref": read_dockerfile_arg(mt_df, "NIXL_ROCM_REF", "pack/model-transfer/Dockerfile"),
     "ucx_rocm_ref": read_dockerfile_arg(mt_df, "NIXL_ROCM_UCX_REF", "pack/model-transfer/Dockerfile"),
     "hixl_commit": read_dockerfile_arg(mt_df, "HIXL_COMMIT", "pack/model-transfer/Dockerfile"),
+    "cann_runtime_image": cann_runtime_image,
+    "cann_minor": recipe_cann_minor,
     "modelexpress_version": read_dockerfile_arg(mx_df, "MODELEXPRESS_VERSION", "pack/mirrored-modelexpress-server/Dockerfile"),
 }
 defaults = {
@@ -856,14 +866,26 @@ if os.path.isdir(os.path.join(mx_stage, ".git")):
 if not mx_workspace_version and os.path.isfile(os.path.join(mx_stage, "Cargo.toml")):
     mx_workspace_version = parse_cargo_workspace_version(read_text(os.path.join(mx_stage, "Cargo.toml")))
 
-# Inspect gpustack/runner HIXL commit and patch parity.
+# Inspect gpustack/runner HIXL commit, optional CANN_VERSION minor, and patch parity.
 runner_hixl_commit = ""
+runner_cann_version = ""
+runner_cann_minor = ""
 runner_patch_match = True
 runner_cann_df = os.path.join(runner_stage, "pack/cann/Dockerfile.vllm")
 if os.path.isfile(runner_cann_df):
     runner_cann_txt = read_text(runner_cann_df)
     if has_dockerfile_arg(runner_cann_txt, "VLLM_HIXL_COMMIT"):
         runner_hixl_commit = read_dockerfile_arg(runner_cann_txt, "VLLM_HIXL_COMMIT", runner_cann_df)
+    if has_dockerfile_arg(runner_cann_txt, "CANN_VERSION"):
+        runner_cann_version = read_dockerfile_arg(
+            runner_cann_txt, "CANN_VERSION", runner_cann_df, allow_empty=True
+        )
+        if runner_cann_version:
+            runner_cann_minor = normalize_cann_minor(runner_cann_version)
+            if not runner_cann_minor:
+                raise SystemExit(
+                    f"FAIL: unable to normalize gpustack/runner CANN_VERSION={runner_cann_version!r} to X.Y in {runner_cann_df}"
+                )
 if not fixture_dir and re.fullmatch(r"[0-9a-f]{40}", runner_hixl_commit):
     has_runner_commit = (
         subprocess.run(
@@ -1229,6 +1251,8 @@ discovery = {
     "runner": {
         "hixl_commit": runner_hixl_commit,
         "patch_match": runner_patch_match,
+        "cann_version": runner_cann_version,
+        "cann_minor": runner_cann_minor,
     },
     "nixl_rocm_project_version": nixl_rocm_project_version,
     "modelexpress_workspace_version": mx_workspace_version,
@@ -1322,6 +1346,9 @@ targets = disc["targets"]
 
 runner_hixl_drift = bool(runner["hixl_commit"] and runner["hixl_commit"] != recipe["hixl_commit"])
 runner_patch_drift = not bool(runner["patch_match"])
+runner_cann_minor = str(runner.get("cann_minor") or "")
+recipe_cann_minor = str(recipe.get("cann_minor") or "")
+runner_cann_minor_drift = bool(runner_cann_minor and runner_cann_minor != recipe_cann_minor)
 effective_hixl_target = runner["hixl_commit"] if runner["hixl_commit"] else up["hixl"]
 hixl_upstream_held_by_runner = bool(runner["hixl_commit"] and up["hixl"] and up["hixl"] != runner["hixl_commit"])
 
@@ -1336,8 +1363,21 @@ stage_a_drifts = {
     "ucx-rocm": up["ucx_rocm"] != recipe["ucx_rocm_ref"],
     "hixl": effective_hixl_target != recipe["hixl_commit"],
     "modelexpress": up["modelexpress"] != recipe["modelexpress_version"],
-    "gpustack-runner": runner_hixl_drift or runner_patch_drift,
+    "gpustack-runner": runner_hixl_drift or runner_patch_drift or runner_cann_minor_drift,
 }
+
+runner_drift_reasons = []
+if runner_cann_minor_drift:
+    runner_drift_reasons.append(
+        f"CANN minor drift (runner CANN_VERSION={runner.get('cann_version') or runner_cann_minor} -> {runner_cann_minor} vs Dockerfile CANN_RUNTIME_IMAGE {recipe_cann_minor or 'unknown'})"
+    )
+if runner_hixl_drift:
+    runner_drift_reasons.append(
+        f"VLLM_HIXL_COMMIT={runner['hixl_commit'][:12]} vs HIXL_COMMIT={recipe['hixl_commit'][:12]}"
+    )
+if runner_patch_drift:
+    runner_drift_reasons.append("001_channel_generation.patch differs")
+runner_drift_reason = "; ".join(runner_drift_reasons)
 
 has_stage_a = any(stage_a_drifts.values())
 kv_holds = disc.get("held_setting_images") or {}
@@ -1507,6 +1547,7 @@ elif has_stage_a:
             "status": "available" if stage_a_drifts["gpustack-runner"] else "up_to_date",
             "version": up["gpustack_runner"] if stage_a_drifts["gpustack-runner"] else "aligned",
             **({"currentVersion": "aligned"} if stage_a_drifts["gpustack-runner"] else {}),
+            **({"reason": runner_drift_reason} if stage_a_drifts["gpustack-runner"] and runner_drift_reason else {}),
         },
     ]
 else:
@@ -1577,6 +1618,8 @@ report = {
     "hixl_upstream_head": up["hixl"],
     "hixl_upstream_held_by_runner": hixl_upstream_held_by_runner,
     "runner_patch_drift": runner_patch_drift,
+    "runner_cann_minor_drift": runner_cann_minor_drift,
+    "cann_minor_aligned": not runner_cann_minor_drift,
     "has_stage_a": has_stage_a,
     "stage_a_drifts": stage_a_drifts,
     "stage_a_recipe_files": stage_a_recipe_files,

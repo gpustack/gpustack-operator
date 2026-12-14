@@ -661,11 +661,65 @@ MT_DF="${AUTOSYNC_CANDIDATE_ROOT}/pack/model-transfer/Dockerfile"
 HIXL_PATCH="${AUTOSYNC_CANDIDATE_ROOT}/pack/model-transfer/patches/hixl/001_channel_generation.patch"
 CAND_HIXL_COMMIT="$(read_dockerfile_arg_from_file "${MT_DF}" "HIXL_COMMIT")"
 
+# Require the build-time symbol-pairing gate whenever HIXL_COMMIT is pinned.
+if [[ -n "${CAND_HIXL_COMMIT}" ]]; then
+  python3 -B - "${MT_DF}" "${CAND_HIXL_COMMIT}" <<'PY'
+import sys
+
+df_path, hixl_commit = sys.argv[1:3]
+with open(df_path, "r", encoding="utf-8") as f:
+    executable_lines = [
+        ln for ln in f.read().splitlines() if not ln.lstrip().startswith("#")
+    ]
+executable_text = "\n".join(executable_lines)
+
+for marker in ("libllm_datadist", "HIXL_DATADIST_MISMATCH", "HIXL_PYTHON_MISMATCH"):
+    if marker not in executable_text:
+        raise SystemExit(
+            f"FAIL: {df_path} carries HIXL_COMMIT={hixl_commit} without required symbol-pairing gate marker {marker!r}"
+        )
+PY
+fi
+
 # Stage B tag_promotion leaves pack/model-transfer/** untouched, so deferred gpustack/runner drift waits for Stage A.
 if [[ "${ENFORCE_RUNNER_PARITY}" == "true" && "${PREFLIGHT_STAGE}" != "tag_promotion" && -d "${STAGE_DIR}/gpustack-runner" ]]; then
   RUNNER_CANN_DF="${STAGE_DIR}/gpustack-runner/pack/cann/Dockerfile.vllm"
   RUNNER_PATCH="${STAGE_DIR}/gpustack-runner/pack/cann/patches/hixl/001_channel_generation.patch"
   if [[ -f "${RUNNER_CANN_DF}" ]]; then
+    python3 -B - "${MT_DF}" "${RUNNER_CANN_DF}" "${SCRIPT_DIR}" <<'PY'
+import sys
+
+mt_df_p, runner_df_p, checks_dir = sys.argv[1:4]
+sys.path.insert(0, checks_dir)
+from base_image_builds import extract_cann_minor_from_image, normalize_cann_minor
+from dockerfile_arg import has_dockerfile_arg, read_dockerfile_arg
+
+with open(runner_df_p, "r", encoding="utf-8") as f:
+    runner_txt = f.read()
+
+if has_dockerfile_arg(runner_txt, "CANN_VERSION"):
+    runner_cann_ver = read_dockerfile_arg(runner_txt, "CANN_VERSION", runner_df_p, allow_empty=True)
+    if runner_cann_ver:
+        runner_cann_minor = normalize_cann_minor(runner_cann_ver)
+        if not runner_cann_minor:
+            raise SystemExit(
+                f"FAIL: unable to normalize gpustack/runner CANN_VERSION={runner_cann_ver!r} to X.Y in {runner_df_p}"
+            )
+        with open(mt_df_p, "r", encoding="utf-8") as f:
+            mt_txt = f.read()
+        cand_cann_img = read_dockerfile_arg(mt_txt, "CANN_RUNTIME_IMAGE", mt_df_p)
+        cand_cann_minor = extract_cann_minor_from_image(cand_cann_img)
+        if not cand_cann_minor:
+            raise SystemExit(
+                f"FAIL: unable to parse CANN minor X.Y from CANN_RUNTIME_IMAGE={cand_cann_img!r} in {mt_df_p}"
+            )
+        if cand_cann_minor != runner_cann_minor:
+            raise SystemExit(
+                f"FAIL: pack/model-transfer/Dockerfile CANN_RUNTIME_IMAGE minor ({cand_cann_minor} from {cand_cann_img}) "
+                f"!= gpustack/runner CANN_VERSION minor ({runner_cann_minor} from {runner_cann_ver}); "
+                "align CANN minor before enforcing HIXL_COMMIT parity"
+            )
+PY
     RUNNER_HIXL_COMMIT="$(read_dockerfile_arg_from_file "${RUNNER_CANN_DF}" "VLLM_HIXL_COMMIT" "false")"
     if [[ -n "${RUNNER_HIXL_COMMIT}" && "${CAND_HIXL_COMMIT}" != "${RUNNER_HIXL_COMMIT}" ]]; then
       printf 'FAIL: HIXL_COMMIT (%s) != gpustack/runner VLLM_HIXL_COMMIT (%s)\n' \

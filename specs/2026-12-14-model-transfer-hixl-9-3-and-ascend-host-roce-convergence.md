@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
 Status: Building
-Blocked on: Remaining tasks (T2, T6, T7, T8).
+Blocked on: Remaining tasks (T6, T7, T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -312,7 +312,7 @@ Key conventions:
       Acceptance: `pack/model-transfer/Dockerfile` sets `CANN_RUNTIME_IMAGE="quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12"`, sets `HIXL_COMMIT` to the `T0`-verified `9.3.0` pin (`cf8617188bbcc48e5eeca27572ea27bb80622da4`), retains `001_channel_generation.patch` (`--fuzz=0`), enforces build-time `HIXL_DATADIST_MISMATCH` (`libllm_datadist.so`) and `HIXL_PYTHON_MISMATCH` (`hixl*.so`) `nm -D` gates against `libcann_hixl.so` (running in `hixl-host-builder` if the runtime base lacks `nm`), and asserts `hixl.MemDesc(0, 0).local_only` readable/writable in the import smoke check. `hack/package.sh` defaults `CANN_VERSION` to `9.3`.
       Verify: `PACKAGE_ARCH=arm64 PACKAGE_TAG=dev MODEL_TRANSFER_BUILD_FLAVOR=cann make package model-transfer` exits 0 locally with both symbol-pairing gates and the `MemDesc.local_only` check passing.
 
-- [ ] **T2 · Auto-sync offline HIXL pairing, CANN-minor gates, and lockfiles**
+- [x] **T2 · Auto-sync offline HIXL pairing, CANN-minor gates, and lockfiles**
       Blocked by: T1
       Owns: `.auto-sync/checks/validate_kv_transfer.sh`, `.auto-sync/checks/base_image_builds.py`, `.auto-sync/scripts/preflight-kv-transfer.sh`, `.auto-sync/instructions/kv-transfer.md`, `.auto-sync/digests/*.lock.json`, `.auto-sync/proposals/kv-transfer.json`, `hack/check/autosync-selftest.sh`
       Gate: review
