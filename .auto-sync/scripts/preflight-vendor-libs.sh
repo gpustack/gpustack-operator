@@ -128,7 +128,7 @@ def load_releases(fixture_name: str, repo_slug: str) -> list[dict]:
         with open(fp, "r", encoding="utf-8") as f:
             raw = json.load(f)
         return raw if isinstance(raw, list) else [raw]
-    raw = fetch_json_with_retry(f"https://api.github.com/repos/{repo_slug}/releases?per_page=20")
+    raw = fetch_json_with_retry(f"https://api.github.com/repos/{repo_slug}/releases?per_page=50")
     if not isinstance(raw, list):
         raise SystemExit(f"FAIL: unexpected GitHub releases response for {repo_slug}")
     return raw
@@ -355,6 +355,11 @@ if not cr_has_update and cr_skipped:
         f"newer intel/compute-runtime release(s) lack required amd64 .deb assets: "
         f"{', '.join(s['version'] for s in cr_skipped)}"
     )
+elif not cr_has_update and cr_selected is None:
+    cr_reason = (
+        f"no eligible intel/compute-runtime release found in inspected window; "
+        f"staying on {cur_cr_ver} (gmmlib {cur_gmm_ver})"
+    )
 
 lz_status = "up_to_date"
 lz_reason = f"already at latest eligible oneapi-src/level-zero {cur_lz_ver}"
@@ -363,6 +368,11 @@ if not lz_has_update and lz_skipped:
     lz_reason = (
         f"newer oneapi-src/level-zero release(s) lack required Ubuntu 24.04 amd64 .deb asset: "
         f"{', '.join(s['version'] for s in lz_skipped)}"
+    )
+elif not lz_has_update and lz_selected is None:
+    lz_reason = (
+        f"no eligible oneapi-src/level-zero release found in inspected window; "
+        f"staying on {cur_lz_ver}"
     )
 
 staged_debs_dir = os.path.join(stage_dir, "debs")
@@ -386,6 +396,7 @@ if need_stage_debs:
         gmm_asset_url = str(cr_selected["gmm_asset"].get("browser_download_url") or "")
         cr_dst = os.path.join(staged_debs_dir, cr_asset_name)
         gmm_dst = os.path.join(staged_debs_dir, gmm_asset_name)
+        sum_dst = ""
         try:
             if not download_asset(cr_asset_url, cr_dst, cr_asset_name):
                 raise RuntimeError(f"missing asset {cr_asset_name}")
@@ -446,8 +457,8 @@ if need_stage_debs:
         except Exception as exc:
             cr_status = "held_back"
             cr_reason = f"candidate intel/compute-runtime {cr_selected['version']} failed preflight verification: {exc}"
-            for p in (cr_dst, gmm_dst):
-                if os.path.exists(p):
+            for p in (cr_dst, gmm_dst, sum_dst):
+                if p and os.path.exists(p):
                     os.unlink(p)
     else:
         # Stage current pinned compute-runtime + gmmlib when available so validate can run full ldd closure.
@@ -485,6 +496,7 @@ if need_stage_debs:
         lz_asset_name = str(lz_selected["lz_asset"]["name"])
         lz_asset_url = str(lz_selected["lz_asset"].get("browser_download_url") or "")
         lz_dst = os.path.join(staged_debs_dir, lz_asset_name)
+        lz_sum_dst = ""
         try:
             if not download_asset(lz_asset_url, lz_dst, lz_asset_name):
                 raise RuntimeError(f"missing asset {lz_asset_name}")
@@ -494,10 +506,10 @@ if need_stage_debs:
             if lz_selected["sum_asset"]:
                 sum_name = str(lz_selected["sum_asset"]["name"])
                 sum_url = str(lz_selected["sum_asset"].get("browser_download_url") or "")
-                sum_dst = os.path.join(staged_debs_dir, sum_name)
-                if download_asset(sum_url, sum_dst, sum_name):
+                lz_sum_dst = os.path.join(staged_debs_dir, sum_name)
+                if download_asset(sum_url, lz_sum_dst, sum_name):
                     sum_info["sum_file"] = sum_name
-                    sum_map = parse_sum_file(sum_dst)
+                    sum_map = parse_sum_file(lz_sum_dst)
                     if lz_asset_name in sum_map:
                         if sum_map[lz_asset_name] != lz_sha:
                             raise RuntimeError(
@@ -525,8 +537,9 @@ if need_stage_debs:
         except Exception as exc:
             lz_status = "held_back"
             lz_reason = f"candidate oneapi-src/level-zero {lz_selected['version']} failed preflight verification: {exc}"
-            if os.path.exists(lz_dst):
-                os.unlink(lz_dst)
+            for p in (lz_dst, lz_sum_dst):
+                if p and os.path.exists(p):
+                    os.unlink(p)
     else:
         lz_url = (
             str(lz_stage_item["lz_asset"].get("browser_download_url") or "")
