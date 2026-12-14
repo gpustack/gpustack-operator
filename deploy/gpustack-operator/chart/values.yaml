@@ -192,6 +192,9 @@ global:
       resourceName: iluvatar.com/gpu
       runtimeName: iluvatar
       runtimeInjectsDevices: true
+    intel:
+      pciVendorID: "8086"
+      resourceName: intel.com/gpu
     metax:
       pciVendorID: "9999"
       resourceName: metax-tech.com/gpu

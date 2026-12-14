@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,33 +31,60 @@ import (
 // The render is decoded into NFD's own types, strictly, so a misspelled field fails the test
 // rather than the cluster.
 func TestCPUInfoNodeFeatureRule(t *testing.T) {
+	intelVendorID := nodefeature.GetPciVendorID(nodefeature.ManufacturerIntel)
+	allDefaultVendorIDs := make([]string, 0, len(nodefeature.GetAcceleratablePciVendorIDs()))
+	for _, id := range nodefeature.GetAcceleratablePciVendorIDs() {
+		if id == intelVendorID {
+			continue
+		}
+		allDefaultVendorIDs = append(allDefaultVendorIDs, id)
+	}
+
 	testCases := []struct {
-		name          string
-		manufacturers []string
-		wantVendorIDs []string
+		name                 string
+		manufacturers        []string
+		wantDefaultVendorIDs []string
+		wantIntelVendorID    string
 	}{
 		{
-			name:          "every known manufacturer",
-			manufacturers: nodefeature.GetKnownAcceleratableManufacturers(),
-			wantVendorIDs: nodefeature.GetAcceleratablePciVendorIDs(),
+			name:                 "every known manufacturer",
+			manufacturers:        nodefeature.GetKnownAcceleratableManufacturers(),
+			wantDefaultVendorIDs: allDefaultVendorIDs,
+			wantIntelVendorID:    intelVendorID,
 		},
 		{
-			name:          "a single manufacturer",
-			manufacturers: []string{nodefeature.ManufacturerNVIDIA},
-			wantVendorIDs: []string{"10de"},
+			name:                 "a single non-intel manufacturer",
+			manufacturers:        []string{nodefeature.ManufacturerNVIDIA},
+			wantDefaultVendorIDs: []string{"10de"},
+		},
+		{
+			name:              "intel-only subset",
+			manufacturers:     []string{nodefeature.ManufacturerIntel},
+			wantIntelVendorID: intelVendorID,
 		},
 		{
 			name: "repeats and unknown names collapse",
 			manufacturers: []string{
-				nodefeature.ManufacturerNVIDIA, nodefeature.ManufacturerNVIDIA, "not-a-manufacturer",
+				nodefeature.ManufacturerNVIDIA, nodefeature.ManufacturerNVIDIA,
+				nodefeature.ManufacturerIntel, nodefeature.ManufacturerIntel,
+				"not-a-manufacturer",
 			},
-			wantVendorIDs: []string{"10de"},
+			wantDefaultVendorIDs: []string{"10de"},
+			wantIntelVendorID:    intelVendorID,
+		},
+		{
+			name:          "empty or unknown manufacturer subset omits both pci rules",
+			manufacturers: []string{"not-a-manufacturer"},
 		},
 	}
 
-	wantClasses := make([]string, 0, len(nodefeature.GetAcceleratablePciClassPrefixes()))
+	wantDefaultClasses := make([]string, 0, len(nodefeature.GetAcceleratablePciClassPrefixes()))
 	for _, prefix := range nodefeature.GetAcceleratablePciClassPrefixes() {
-		wantClasses = append(wantClasses, "^"+prefix)
+		wantDefaultClasses = append(wantDefaultClasses, "^"+prefix)
+	}
+	wantIntelClasses := make([]string, 0, len(nodefeature.GetPciClassPrefixes(nodefeature.ManufacturerIntel)))
+	for _, prefix := range nodefeature.GetPciClassPrefixes(nodefeature.ManufacturerIntel) {
+		wantIntelClasses = append(wantIntelClasses, "^"+prefix)
 	}
 
 	for _, tc := range testCases {
@@ -68,7 +97,11 @@ func TestCPUInfoNodeFeatureRule(t *testing.T) {
 				"the render is a NodeFeatureRule NFD accepts")
 			assert.Equal(t, cpuInfoNodeFeatureRuleName, rule.Name)
 
-			var vendors, classes []string
+			var (
+				defaultVendors, defaultClasses []string
+				intelVendors, intelClasses     []string
+				intelPresentLabel              string
+			)
 			for _, r := range rule.Spec.Rules {
 				for _, term := range r.MatchFeatures {
 					if term.Feature != "pci.device" {
@@ -78,17 +111,212 @@ func TestCPUInfoNodeFeatureRule(t *testing.T) {
 					vendor, ok := (*term.MatchExpressions)["vendor"]
 					require.True(t, ok, "the pci.device term matches a vendor")
 					assert.Equal(t, nfdv1alpha1.MatchIn, vendor.Op)
-					vendors = vendor.Value
+					require.NotEmpty(t, vendor.Value, "vendor matcher must not be empty")
 
 					class, ok := (*term.MatchExpressions)["class"]
 					require.True(t, ok, "the pci.device term matches a class")
 					assert.Equal(t, nfdv1alpha1.MatchInRegexp, class.Op)
-					classes = class.Value
+					require.NotEmpty(t, class.Value, "class matcher must not be empty")
+
+					if val, hasIntelLabel := r.Labels[nodefeature.NodeIntelPCIPresentLabelKey]; hasIntelLabel {
+						intelVendors = vendor.Value
+						intelClasses = class.Value
+						intelPresentLabel = val
+						assert.Equal(t, "true", r.Vars["has-acceleratable-devices"])
+					} else {
+						defaultVendors = vendor.Value
+						defaultClasses = class.Value
+						assert.Equal(t, "true", r.Vars["has-acceleratable-devices"])
+					}
 				}
 			}
 
-			assert.Equal(t, tc.wantVendorIDs, vendors, "the managed manufacturers' vendor IDs")
-			assert.Equal(t, wantClasses, classes, "the acceleratable device classes")
+			if len(tc.wantDefaultVendorIDs) > 0 {
+				assert.Equal(t, tc.wantDefaultVendorIDs, defaultVendors, "default managed manufacturers' vendor IDs")
+				assert.Equal(t, wantDefaultClasses, defaultClasses, "default acceleratable device classes")
+			} else {
+				assert.Empty(t, defaultVendors, "default pci rule omitted when no non-intel vendor is managed")
+			}
+
+			if tc.wantIntelVendorID != "" {
+				assert.Equal(t, []string{tc.wantIntelVendorID}, intelVendors, "intel vendor ID")
+				assert.Equal(t, wantIntelClasses, intelClasses, "intel display-only device classes")
+				assert.Equal(t, "true", intelPresentLabel, "intel presence label")
+			} else {
+				assert.Empty(t, intelVendors, "intel pci rule omitted when intel is not managed")
+			}
+		})
+	}
+}
+
+type fakePCIDevice struct {
+	class  string
+	vendor string
+}
+
+// evalCPUInfoPCIRules evaluates the PCI and rule.matched rules of a decoded NodeFeatureRule
+// against a node's PCI devices using NFD's single-instance matchExpressions semantics.
+func evalCPUInfoPCIRules(t *testing.T, rule nfdv1alpha1.NodeFeatureRule, devices []fakePCIDevice) map[string]string {
+	t.Helper()
+
+	labels := map[string]string{}
+	vars := map[string]string{}
+
+	for _, r := range rule.Spec.Rules {
+		if len(r.MatchFeatures) == 0 {
+			continue
+		}
+		matched := true
+		for _, term := range r.MatchFeatures {
+			switch term.Feature {
+			case "cpu.model":
+				matched = false
+			case "pci.device":
+				require.NotNil(t, term.MatchExpressions)
+				deviceMatched := false
+				for _, dev := range devices {
+					if pciDeviceMatches(t, dev, *term.MatchExpressions) {
+						deviceMatched = true
+						break
+					}
+				}
+				if !deviceMatched {
+					matched = false
+				}
+			case "rule.matched":
+				require.NotNil(t, term.MatchExpressions)
+				for key, expr := range *term.MatchExpressions {
+					_, exists := vars[key]
+					switch expr.Op {
+					case nfdv1alpha1.MatchDoesNotExist:
+						if exists {
+							matched = false
+						}
+					case nfdv1alpha1.MatchExists:
+						if !exists {
+							matched = false
+						}
+					default:
+						t.Fatalf("unsupported rule.matched op %q", expr.Op)
+					}
+				}
+			default:
+				t.Fatalf("unexpected feature %q", term.Feature)
+			}
+		}
+		if !matched {
+			continue
+		}
+		for k, v := range r.Labels {
+			labels[k] = v
+		}
+		for k, v := range r.Vars {
+			vars[k] = v
+		}
+	}
+
+	return labels
+}
+
+func pciDeviceMatches(t *testing.T, dev fakePCIDevice, exprs nfdv1alpha1.MatchExpressionSet) bool {
+	t.Helper()
+
+	attrs := map[string]string{
+		"class":  dev.class,
+		"vendor": dev.vendor,
+	}
+	for field, expr := range exprs {
+		val := attrs[field]
+		switch expr.Op {
+		case nfdv1alpha1.MatchIn:
+			if !slices.Contains(expr.Value, val) {
+				return false
+			}
+		case nfdv1alpha1.MatchInRegexp:
+			reMatched := false
+			for _, pattern := range expr.Value {
+				if regexp.MustCompile(pattern).MatchString(val) {
+					reMatched = true
+					break
+				}
+			}
+			if !reMatched {
+				return false
+			}
+		default:
+			t.Fatalf("unsupported pci.device op %q", expr.Op)
+		}
+	}
+	return true
+}
+
+func TestCPUInfoNodeFeatureRule_IntelClassScoping(t *testing.T) {
+	content, err := cpuInfoNodeFeatureRule(nodefeature.GetKnownAcceleratableManufacturers())
+	require.NoError(t, err)
+
+	var rule nfdv1alpha1.NodeFeatureRule
+	require.NoError(t, kyaml.UnmarshalStrict([]byte(content), &rule))
+
+	intelVendor := nodefeature.GetPciVendorID(nodefeature.ManufacturerIntel)
+	nvidiaVendor := nodefeature.GetPciVendorID(nodefeature.ManufacturerNVIDIA)
+
+	cases := []struct {
+		name       string
+		devices    []fakePCIDevice
+		wantLabels map[string]string
+	}{
+		{
+			name:    "cpu-only node with intel nic stays non-acceleratable",
+			devices: []fakePCIDevice{{class: "0200", vendor: intelVendor}},
+			wantLabels: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+		},
+		{
+			name:    "cpu-only node with intel npu stays non-acceleratable",
+			devices: []fakePCIDevice{{class: "1200", vendor: intelVendor}},
+			wantLabels: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+		},
+		{
+			name: "cpu-only node with intel nic and non-intel vga stays non-acceleratable",
+			devices: []fakePCIDevice{
+				{class: "0200", vendor: intelVendor},
+				{class: "0300", vendor: "1a03"},
+			},
+			wantLabels: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+		},
+		{
+			name:    "intel vga display controller sets pci-intel.present and suppresses acceleratable=false",
+			devices: []fakePCIDevice{{class: "0300", vendor: intelVendor}},
+			wantLabels: map[string]string{
+				nodefeature.NodeIntelPCIPresentLabelKey: "true",
+			},
+		},
+		{
+			name:    "intel display controller class 0380 sets pci-intel.present and suppresses acceleratable=false",
+			devices: []fakePCIDevice{{class: "0380", vendor: intelVendor}},
+			wantLabels: map[string]string{
+				nodefeature.NodeIntelPCIPresentLabelKey: "true",
+			},
+		},
+		{
+			name: "nvidia gpu alongside intel nic never triggers pci-intel.present",
+			devices: []fakePCIDevice{
+				{class: "0302", vendor: nvidiaVendor},
+				{class: "0200", vendor: intelVendor},
+			},
+			wantLabels: map[string]string{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evalCPUInfoPCIRules(t, rule, tc.devices)
+			assert.Equal(t, tc.wantLabels, got)
 		})
 	}
 }

@@ -40,6 +40,83 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	// outside the accelerator families, so admission does not read it as a mode.
 	assert.Equal(t, core.ResourceName("device.gpustack.ai/nvidia.visibility"),
 		GetAcceleratableResourceName(ManufacturerNVIDIA, workercore.DeviceAllocationModeVisibility))
+
+	// Intel registers whole-card and shared resource keys with no runtimeName or partitionKind.
+	assert.Equal(t, core.ResourceName("intel.com/gpu"),
+		GetAcceleratableResourceName(ManufacturerIntel, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("intel.com/gpu.shared"),
+		GetAcceleratableResourceName(ManufacturerIntel, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/intel.visibility"),
+		GetAcceleratableResourceName(ManufacturerIntel, workercore.DeviceAllocationModeVisibility))
+	assert.Empty(t, GetAcceleratableRuntimeName(ManufacturerIntel))
+	assert.Empty(t, GetPartitionKind(ManufacturerIntel))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerIntel, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerIntel))
+}
+
+func TestGetPciClassPrefixes(t *testing.T) {
+	defaultPrefixes := []string{"02", "03", "0b", "12"}
+	assert.Equal(t, defaultPrefixes, GetAcceleratablePciClassPrefixes())
+	assert.Equal(t, "8086", GetPciVendorID(ManufacturerIntel))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerIntel))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "8086")
+
+	cases := []struct {
+		name         string
+		manufacturer string
+		want         []string
+	}{
+		{
+			name:         "intel restricts matching to display controllers",
+			manufacturer: ManufacturerIntel,
+			want:         []string{"03"},
+		},
+		{
+			name:         "nvidia keeps the default acceleratable class prefixes",
+			manufacturer: ManufacturerNVIDIA,
+			want:         defaultPrefixes,
+		},
+		{
+			name:         "amd keeps the default acceleratable class prefixes",
+			manufacturer: ManufacturerAMD,
+			want:         defaultPrefixes,
+		},
+		{
+			name:         "ascend keeps the default acceleratable class prefixes",
+			manufacturer: ManufacturerAscend,
+			want:         defaultPrefixes,
+		},
+		{
+			name:         "unknown manufacturer returns nil",
+			manufacturer: "not-a-manufacturer",
+			want:         nil,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := GetPciClassPrefixes(c.manufacturer)
+			assert.Equal(t, c.want, got)
+			// Mutating the returned slice must not affect subsequent calls.
+			if len(got) > 0 {
+				got[0] = "ff"
+				assert.Equal(t, c.want, GetPciClassPrefixes(c.manufacturer))
+			}
+		})
+	}
+
+	// Every known manufacturer other than intel keeps all four default PCI class prefixes.
+	for _, m := range GetKnownAcceleratableManufacturers() {
+		if m == ManufacturerIntel {
+			assert.Equal(t, []string{"03"}, GetPciClassPrefixes(m))
+		} else {
+			assert.Equal(t, defaultPrefixes, GetPciClassPrefixes(m), "manufacturer %s", m)
+		}
+	}
+
+	assert.Equal(t, NodeIntelPCIPresentLabelKey, GetPciPresentLabelKey(ManufacturerIntel))
+	assert.Equal(t, "feature.gpustack.ai/pci-nvidia.present", GetPciPresentLabelKey(ManufacturerNVIDIA))
+	assert.Empty(t, GetPciPresentLabelKey("not-a-manufacturer"))
 }
 
 func TestAcceleratablePartitionedResourceNames(t *testing.T) {
@@ -299,6 +376,9 @@ func TestResourceFamilyOf(t *testing.T) {
 	}{
 		{"exclusive", "nvidia.com/gpu", ResourceFamilyExclusive},
 		{"exclusive ascend", "huawei.com/npu", ResourceFamilyExclusive},
+		{"exclusive intel", "intel.com/gpu", ResourceFamilyExclusive},
+		{"shared intel", "intel.com/gpu.shared", ResourceFamilyShared},
+		{"visibility intel", "device.gpustack.ai/intel.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},
 		{"sliced units", "nvidia.com/gpu.sliced.units", ResourceFamilySliced},

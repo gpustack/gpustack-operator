@@ -734,6 +734,7 @@ func TestNodeFlavorReconciler_PresetPipeline(t *testing.T) {
 		{"metax", nodefeature.ManufacturerMetaX, "MXC500", 65536, "8", "64Gi"},
 		{"mthreads", nodefeature.ManufacturerMThreads, "MTT S4000", 49152, "8", "64Gi"},
 		{"iluvatar", nodefeature.ManufacturerIluvatar, "Iluvatar BI-V150", 32768, "8", "64Gi"},
+		{"intel arc pro b60", nodefeature.ManufacturerIntel, "Intel Arc Pro B60 Graphics", 24576, "8", "64Gi"},
 		{"thead", nodefeature.ManufacturerTHead, "PPU-ZW810E", 98304, "8", "64Gi"},
 		{"an unrecognized product", nodefeature.ManufacturerNVIDIA, "NVIDIA Contoso 9000", 8192, "4", "16Gi"},
 	}

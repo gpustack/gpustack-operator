@@ -25,6 +25,7 @@ const (
 	ManufacturerCambricon = "cambricon"
 	ManufacturerHygon     = "hygon"
 	ManufacturerIluvatar  = "iluvatar"
+	ManufacturerIntel     = "intel"
 	ManufacturerMetaX     = "metax"
 	ManufacturerMThreads  = "mthreads"
 	ManufacturerNVIDIA    = "nvidia"
@@ -40,6 +41,12 @@ const (
 	// GeneralManufacturerGeneric is the fallback general(CPU) manufacturer used
 	// when the NFD cpu-model labels are absent or unrecognizable.
 	GeneralManufacturerGeneric = "generic"
+
+	// NodeIntelPCIPresentLabelKey is the class-scoped presence label emitted by the
+	// gpustack-cpu-info NodeFeatureRule when a node carries a display-class Intel PCI device
+	// (class 03xx, vendor 8086). Scoping prevents Intel NICs and NPUs under vendor 8086 from
+	// scheduling device-manager-intel.
+	NodeIntelPCIPresentLabelKey = FeatureLabelPrefix + "pci-intel.present"
 )
 
 const (
@@ -124,6 +131,7 @@ const (
 
 var (
 	_ManufacturerPciVendorIDMap               map[string]string
+	_ManufacturerPciClassPrefixesMap          map[string][]string
 	_ManufacturerAcceleratableResourceNameMap map[string]core.ResourceName
 	_ManufacturerAcceleratableRuntimeNameMap  map[string]string
 	_ManufacturerPartitionKindMap             map[string]string
@@ -147,6 +155,7 @@ func init() {
 		ManufacturerCambricon: "cabc",
 		ManufacturerHygon:     "1d94",
 		ManufacturerIluvatar:  "1e3e",
+		ManufacturerIntel:     "8086",
 		ManufacturerMetaX:     "9999",
 		ManufacturerMThreads:  "1ed5",
 		ManufacturerNVIDIA:    "10de",
@@ -164,6 +173,12 @@ func init() {
 		}
 	}
 
+	// Restrict per-manufacturer PCI class prefixes where a vendor shares its PCI vendor ID
+	// with non-accelerator devices (such as Intel NICs under class 02 and NPUs under class 12).
+	_ManufacturerPciClassPrefixesMap = map[string][]string{
+		ManufacturerIntel: {"03"},
+	}
+
 	// Map manufacturer to resource name,
 	// the resource name is usually used as the prefix of the accelerator resource name in Kubernetes.
 	_ManufacturerAcceleratableResourceNameMap = map[string]core.ResourceName{
@@ -172,6 +187,7 @@ func init() {
 		ManufacturerCambricon: "cambricon.com/mlu",
 		ManufacturerHygon:     "hygon.com/dcu",
 		ManufacturerIluvatar:  "iluvatar.com/gpu",
+		ManufacturerIntel:     "intel.com/gpu",
 		ManufacturerMetaX:     "metax-tech.com/gpu",
 		ManufacturerMThreads:  "mthreads.com/gpu",
 		ManufacturerNVIDIA:    "nvidia.com/gpu",
@@ -323,6 +339,30 @@ func GetAcceleratablePciVendorIDs() []string {
 // (see https://admin.pci-ids.ucw.cz/read/PD).
 func GetAcceleratablePciClassPrefixes() []string {
 	return slices.Clone(_AcceleratablePciClassPrefixes)
+}
+
+// GetPciClassPrefixes returns the PCI device-class prefixes for the given manufacturer.
+// Manufacturers with a narrower class restriction (such as Intel, limited to display
+// controllers "03") return their specific prefixes; all other known accelerator manufacturers
+// return the default acceleratable PCI class prefixes. Unknown manufacturers return nil.
+func GetPciClassPrefixes(manufacturer string) []string {
+	if !IsKnownAcceleratableManufacturer(manufacturer) {
+		return nil
+	}
+	if prefixes, ok := _ManufacturerPciClassPrefixesMap[manufacturer]; ok {
+		return slices.Clone(prefixes)
+	}
+	return slices.Clone(_AcceleratablePciClassPrefixes)
+}
+
+// GetPciPresentLabelKey returns the class-scoped presence label key emitted by the
+// gpustack-cpu-info NodeFeatureRule for a known accelerator manufacturer (for example,
+// "feature.gpustack.ai/pci-intel.present"). Unknown manufacturers return "".
+func GetPciPresentLabelKey(manufacturer string) string {
+	if !IsKnownAcceleratableManufacturer(manufacturer) {
+		return ""
+	}
+	return FeatureLabelPrefix + "pci-" + manufacturer + ".present"
 }
 
 // GetAcceleratableResourceName returns the resource name advertised by the device-plugin

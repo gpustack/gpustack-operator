@@ -120,6 +120,7 @@ func TestVisibleDevicesEnv(t *testing.T) {
 		{manufacturer: nodefeature.ManufacturerCambricon, want: "CAMBRICON_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerHygon, want: "HIP_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerIluvatar, want: "IX_VISIBLE_DEVICES"},
+		{manufacturer: nodefeature.ManufacturerIntel, want: "INTEL_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerMetaX, want: "MACA_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerMThreads, want: "MTHREADS_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerTHead, want: "PPU_VISIBLE_DEVICES"},
@@ -191,6 +192,17 @@ func TestNewAllocator_ServerModes(t *testing.T) {
 		{
 			name:         "ascend skips partitioned because ascend has no partition kind",
 			manufacturer: nodefeature.ManufacturerAscend,
+			wantModes: []workercore.DeviceAllocationMode{
+				workercore.DeviceAllocationModeExclusive,
+				workercore.DeviceAllocationModeShared,
+				workercore.DeviceAllocationModeSliced,
+				workercore.DeviceAllocationModeVisibility,
+			},
+			wantPart: false,
+		},
+		{
+			name:         "intel skips partitioned because intel has no partition kind",
+			manufacturer: nodefeature.ManufacturerIntel,
 			wantModes: []workercore.DeviceAllocationMode{
 				workercore.DeviceAllocationModeExclusive,
 				workercore.DeviceAllocationModeShared,
