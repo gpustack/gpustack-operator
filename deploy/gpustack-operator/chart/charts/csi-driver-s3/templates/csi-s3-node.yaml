@@ -57,7 +57,7 @@ spec:
             - name: ADDRESS
               value: /csi/csi.sock
             - name: DRIVER_REG_SOCK_PATH
-              value: {{ .Values.kubeletDir }}/plugins/ru.yandex.s3.csi/csi.sock
+              value: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}/csi.sock
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -155,7 +155,7 @@ spec:
             type: DirectoryOrCreate
         - name: plugin-dir
           hostPath:
-            path: {{ .Values.kubeletDir }}/plugins/ru.yandex.s3.csi
+            path: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}
             type: DirectoryOrCreate
         - name: stage-dir
           hostPath:

@@ -662,6 +662,187 @@ func TestChartNFDWorkerCreatesFeaturesDOnTheHost(t *testing.T) {
 	}
 }
 
+// TestChartCSIPluginsOwnTheirHostResources pins the coexistence the chart's values.yaml
+// claims for each bundled CSI driver's name: the bundled driver and a cluster's own install
+// of the same upstream chart share every node's host network and its kubelet plugin
+// directory, so they coexist only while the host resources stay distinct. The node plugin's
+// socket directory is derived from the driver name (upstream hardcodes one shared path —
+// "csi-nfsplugin" and "ru.yandex.s3.csi" — and so did these charts before the
+// host-coexistence patches), and the health ports the host-networked pods bind sit off
+// upstream's defaults: 29673 and 29672 for NFS, not 29653 and 29652; 29683 for S3, not
+// 29663. Reverting either fails no install that runs one driver: both come up alone, and
+// only the second one on a shared node crash-loops on the bind or dials a socket the other
+// driver owns. A render states what the pods actually ask for, which is why the guard lives
+// here rather than in the patch files alone.
+func TestChartCSIPluginsOwnTheirHostResources(t *testing.T) {
+	// controllerHealthPort zero means the controller takes no host network at all, so the
+	// case asserts that instead of a port.
+	testCases := []struct {
+		name                 string
+		daemonSet            string
+		driver               string
+		socketVolume         string
+		plugin               string
+		nodeHealthPort       int
+		controller           string
+		controllerHealthPort int
+	}{
+		{
+			name:                 "csi-driver-nfs",
+			daemonSet:            "csi-nfs-node",
+			driver:               CSIProvisionerNFS,
+			socketVolume:         "socket-dir",
+			plugin:               "nfs",
+			nodeHealthPort:       29673,
+			controller:           "csi-nfs-controller",
+			controllerHealthPort: 29672,
+		},
+		{
+			name:           "csi-driver-s3",
+			daemonSet:      "csi-s3-node",
+			driver:         CSIProvisionerS3,
+			socketVolume:   "plugin-dir",
+			plugin:         "s3",
+			nodeHealthPort: 29683,
+			controller:     "csi-s3-controller",
+		},
+	}
+
+	objects := renderChart(t, nil)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			node, ok := objects["DaemonSet/"+SystemNamespaceName+"/"+tc.daemonSet]
+			require.True(t, ok, "the render carries the bundled %s node DaemonSet", tc.name)
+
+			var daemonSet struct {
+				Spec struct {
+					Template struct {
+						Spec struct {
+							Volumes []struct {
+								Name     string `yaml:"name"`
+								HostPath *struct {
+									Path string `yaml:"path"`
+									Type string `yaml:"type"`
+								} `yaml:"hostPath"`
+							} `yaml:"volumes"`
+							Containers []struct {
+								Name string `yaml:"name"`
+								Env  []struct {
+									Name  string `yaml:"name"`
+									Value string `yaml:"value"`
+								} `yaml:"env"`
+								Args          []string `yaml:"args"`
+								LivenessProbe *struct {
+									HTTPGet *struct {
+										Port int `yaml:"port"`
+									} `yaml:"httpGet"`
+								} `yaml:"livenessProbe"`
+							} `yaml:"containers"`
+						} `yaml:"spec"`
+					} `yaml:"template"`
+				} `yaml:"spec"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(node.manifest), &daemonSet))
+			spec := daemonSet.Spec.Template.Spec
+
+			// The kubelet plugin directory the volume exposes, derived from the driver name
+			// rather than upstream's shared literal, so a cluster's own install owns a
+			// different one.
+			socketDir := "/var/lib/kubelet/plugins/" + tc.driver
+
+			socketDirVolume := -1
+			for i, volume := range spec.Volumes {
+				if volume.Name == tc.socketVolume {
+					socketDirVolume = i
+				}
+			}
+			require.GreaterOrEqual(t, socketDirVolume, 0, "the node plugin mounts its socket directory")
+			require.NotNil(t, spec.Volumes[socketDirVolume].HostPath, "%s is a hostPath volume", tc.socketVolume)
+			assert.Equal(t, socketDir, spec.Volumes[socketDirVolume].HostPath.Path,
+				"the socket directory is named after the driver, not upstream's shared literal")
+			assert.Equal(t, "DirectoryOrCreate", spec.Volumes[socketDirVolume].HostPath.Type,
+				"kubelet creates the plugin directory on first use so a fresh node starts the plugin")
+
+			registrar := -1
+			for i, container := range spec.Containers {
+				if container.Name == "node-driver-registrar" {
+					registrar = i
+				}
+			}
+			require.GreaterOrEqual(t, registrar, 0, "the node plugin runs node-driver-registrar")
+			registrationPath := ""
+			for _, env := range spec.Containers[registrar].Env {
+				if env.Name == "DRIVER_REG_SOCK_PATH" {
+					registrationPath = env.Value
+				}
+			}
+			assert.Equal(t, socketDir+"/csi.sock", registrationPath,
+				"kubelet dials the socket the volume exposes — the two paths are one contract")
+
+			sidecarEndpoint := "localhost:" + strconv.Itoa(tc.nodeHealthPort)
+			sidecar := -1
+			for i, container := range spec.Containers {
+				if container.Name == "liveness-probe" {
+					sidecar = i
+				}
+			}
+			require.GreaterOrEqual(t, sidecar, 0, "the node plugin runs the liveness-probe sidecar")
+			assert.Contains(t, spec.Containers[sidecar].Args, "--http-endpoint="+sidecarEndpoint,
+				"the sidecar binds the chart's own node health port, off upstream's default")
+
+			plugin := -1
+			for i, container := range spec.Containers {
+				if container.Name == tc.plugin {
+					plugin = i
+				}
+			}
+			require.GreaterOrEqual(t, plugin, 0, "the node plugin runs its driver container")
+			require.NotNil(t, spec.Containers[plugin].LivenessProbe, "the driver container states a liveness probe")
+			require.NotNil(t, spec.Containers[plugin].LivenessProbe.HTTPGet, "the probe is an HTTP probe")
+			assert.Equal(t, tc.nodeHealthPort, spec.Containers[plugin].LivenessProbe.HTTPGet.Port,
+				"kubelet probes the port the sidecar binds, off upstream's default")
+
+			var deployment struct {
+				Spec struct {
+					Template struct {
+						Spec struct {
+							HostNetwork bool `yaml:"hostNetwork"`
+							Containers  []struct {
+								Name string   `yaml:"name"`
+								Args []string `yaml:"args"`
+							} `yaml:"containers"`
+						} `yaml:"spec"`
+					} `yaml:"template"`
+				} `yaml:"spec"`
+			}
+
+			controller, ok := objects["Deployment/"+SystemNamespaceName+"/"+tc.controller]
+			require.True(t, ok, "the render carries the bundled %s controller Deployment", tc.name)
+			require.NoError(t, yaml.Unmarshal([]byte(controller.manifest), &deployment))
+
+			if tc.controllerHealthPort == 0 {
+				// A controller that binds nothing owns no host resource a cluster's own
+				// install could collide with; drifting onto the host network would need a
+				// port plan to stay true to that.
+				assert.False(t, deployment.Spec.Template.Spec.HostNetwork,
+					"the %s controller takes no host network, so it owns no host resource", tc.name)
+				return
+			}
+
+			controllerSidecar := -1
+			for i, container := range deployment.Spec.Template.Spec.Containers {
+				if container.Name == "liveness-probe" {
+					controllerSidecar = i
+				}
+			}
+			require.GreaterOrEqual(t, controllerSidecar, 0, "the controller runs the liveness-probe sidecar")
+			assert.Contains(t, deployment.Spec.Template.Spec.Containers[controllerSidecar].Args,
+				"--http-endpoint=localhost:"+strconv.Itoa(tc.controllerHealthPort),
+				"the controller binds the chart's own health port, off upstream's default")
+		})
+	}
+}
+
 // renderedWorkload is one workload of a rendered chart, and whether Helm runs it as a hook —
 // which decides whether the placement contract covers it at all.
 type renderedWorkload struct {

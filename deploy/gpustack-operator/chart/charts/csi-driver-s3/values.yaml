@@ -58,7 +58,10 @@ controller:
         memory: 20Mi
 
 nodeDriverRegistrar:
-  healthPort: 19819
+  # Off upstream's 19819 for the same reason as the node health port below: the node
+  # pods run on the host network. The parent chart leaves this probe off, but a user
+  # who turns it back on must not collide with a cluster's own driver.
+  healthPort: 19919
   livenessProbe:
     enabled: true
     initialDelaySeconds: 20
@@ -72,7 +75,9 @@ node:
   maxUnavailable: 1
   logLevel: 5
   livenessProbe:
-    healthPort: 29663
+    # Off upstream's 29663: node pods run on the host network on every node, and a
+    # cluster's own csi-driver-s3 binds that port on each of them.
+    healthPort: 29683
   affinity: {}
   nodeSelector: {}
   priorityClassName: system-cluster-critical

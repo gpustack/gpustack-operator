@@ -45,6 +45,7 @@ Run as a **test-orchestration lead** (main agent) coordinating read-only **domai
 | 6 | Image mode: the worker installs the bundled chart itself | `pkg/worker/kuberess/**`, `pkg/kubeapp/**`, `pack/gpustack-operator/Dockerfile` | `cases/case-6.sh` | yes (confirm) |
 | 7 | A live older install rolls forward onto this build | `pkg/worker/kuberess/**`, `pkg/kubeapp/**`, `deploy/gpustack-operator/chart/templates/migrate/**`, `deploy/gpustack-operator/chart/files/migrate-*.sh` | `cases/case-7.sh` | yes (confirm) |
 | 8 | Topograph AWS API uses EKS Pod Identity and brokers complete IMDS discovery | `deploy/gpustack-operator/chart/charts/topograph/**`, `deploy/gpustack-operator/chart/values.yaml`, `testing/infra/clusters/eks/**` | `cases/case-8.sh` | no |
+| 9 | The bundled CSI drivers coexist with default upstream installs | `deploy/gpustack-operator/chart/charts/csi-driver-nfs/**`, `deploy/gpustack-operator/chart/charts/csi-driver-s3/**` | `cases/case-9.sh` | yes (confirm) |
 
 **CASES 6 and 7 need a cluster with no chart release** — the two install modes are exclusive, because
 both renders carry cluster-scoped objects, the Kueue CRDs and ClusterRoles among them, and Helm refuses
@@ -120,6 +121,9 @@ bash .claude/skills/gpustack-operator-chart-e2e/cases/case-3.sh              2>&
 # HA and adoption, one at a time (confirm each) — both upgrade the release and restore it on exit:
 bash .claude/skills/gpustack-operator-chart-e2e/cases/case-4.sh "$NS" 2      2>&1 | tee "$RPT"/raw/12-case4.txt
 bash .claude/skills/gpustack-operator-chart-e2e/cases/case-5.sh "$NS"        2>&1 | tee "$RPT"/raw/13-case5.txt
+# real default upstream csi-driver-nfs and csi-s3 beside the release, in their own
+# namespace; needs outbound network, and never touches the operator release itself (confirm):
+bash .claude/skills/gpustack-operator-chart-e2e/cases/case-9.sh "$NS"        2>&1 | tee "$RPT"/raw/16-case9.txt
 ```
 
 CASE 6 (image mode) and CASE 7 (the upgrade onto it) are the cases that cannot share the cluster with

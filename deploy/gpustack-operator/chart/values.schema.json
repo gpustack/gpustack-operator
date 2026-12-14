@@ -109,7 +109,7 @@
           "properties": {
             "name": {
               "default": "nfs.csi.gpustack.ai",
-              "description": "CSI driver name. Namespaced to gpustack so this driver coexists with a cluster's own\ncsi-driver-nfs, and matched by `kuberess.CSIProvisionerNFS`, which the worker writes into\nthe StorageClasses it provisions.",
+              "description": "CSI driver name. Namespaced to gpustack so this driver coexists with a cluster's own\ncsi-driver-nfs, and matched by `kuberess.CSIProvisionerNFS`, which the worker writes into\nthe StorageClasses it provisions. The name carries the coexistence further than the\nCSIDriver object: the node pods run on the host network, so the subchart also derives its\nkubelet plugin socket directory from this name and defaults its health ports off\nupstream's (node 29673, controller 29672, registrar 19909 — not 29653, 29652, 19809).\nA default upstream install then shares no host port and no socket path with this one;\nsharing either crash-loops whichever driver starts second on a node.",
               "title": "name",
               "type": "string"
             }
@@ -391,7 +391,7 @@
           "properties": {
             "name": {
               "default": "s3.csi.gpustack.ai",
-              "description": "CSI driver name. Namespaced to gpustack so this driver coexists with a cluster's own\nS3 CSI driver, and matched by `kuberess.CSIProvisionerS3`, which the worker writes into\nthe StorageClasses it provisions.",
+              "description": "CSI driver name. Namespaced to gpustack so this driver coexists with a cluster's own\nS3 CSI driver, and matched by `kuberess.CSIProvisionerS3`, which the worker writes into\nthe StorageClasses it provisions. The name carries the coexistence further than the\nCSIDriver object: the node pods run on the host network, so the subchart also derives its\nkubelet plugin socket directory from this name and defaults its health ports off\nupstream's (node 29683, registrar 19919 — not 29663, 19819), while the controller takes\nno host network at all. A default upstream install then shares no host port and no\nsocket path with this one; sharing either crash-loops whichever driver starts second on\na node.",
               "title": "name",
               "type": "string"
             }

@@ -73,7 +73,7 @@ spec:
 {{- end }}
           env:
             - name: DRIVER_REG_SOCK_PATH
-              value: {{ .Values.kubeletDir }}/plugins/csi-nfsplugin/csi.sock
+              value: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}/csi.sock
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -152,7 +152,7 @@ spec:
       volumes:
         - name: socket-dir
           hostPath:
-            path: {{ .Values.kubeletDir }}/plugins/csi-nfsplugin
+            path: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}
             type: DirectoryOrCreate
         - name: pods-mount-dir
           hostPath:

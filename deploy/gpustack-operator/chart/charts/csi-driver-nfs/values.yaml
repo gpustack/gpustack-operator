@@ -61,7 +61,9 @@ controller:
   useTarCommandInSnapshot: false
   enableSnapshotCompression: true
   livenessProbe:
-    healthPort: 29652
+    # Off upstream's 29652: controller pods run on the host network, and a cluster's
+    # own csi-driver-nfs binds that port when its controller lands on the same node.
+    healthPort: 29672
   logLevel: 5
   workingMountDir: /tmp
   dnsPolicy: ClusterFirstWithHostNet  # available values: Default, ClusterFirstWithHostNet, ClusterFirst
@@ -119,7 +121,10 @@ controller:
 
 nodeDriverRegistrar:
   timeout: 60
-  healthPort: 19809
+  # Off upstream's 19809 for the same reason as the healthPort defaults around it:
+  # the node pods run on the host network. The parent chart leaves this probe off,
+  # but a user who turns it back on must not collide with a cluster's own driver.
+  healthPort: 19909
   livenessProbe:
     enabled: true
     initialDelaySeconds: 20
@@ -134,7 +139,9 @@ node:
   maxUnavailable: 1
   logLevel: 5
   livenessProbe:
-    healthPort: 29653
+    # Off upstream's 29653: node pods run on the host network on every node, and a
+    # cluster's own csi-driver-nfs binds that port on each of them.
+    healthPort: 29673
   affinity: {}
   nodeSelector: {}
   priorityClassName: system-cluster-critical

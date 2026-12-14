@@ -1128,7 +1128,12 @@ csi-driver-nfs:
   driver:
     # -- CSI driver name. Namespaced to gpustack so this driver coexists with a cluster's own
     # csi-driver-nfs, and matched by `kuberess.CSIProvisionerNFS`, which the worker writes into
-    # the StorageClasses it provisions.
+    # the StorageClasses it provisions. The name carries the coexistence further than the
+    # CSIDriver object: the node pods run on the host network, so the subchart also derives its
+    # kubelet plugin socket directory from this name and defaults its health ports off
+    # upstream's (node 29673, controller 29672, registrar 19909 — not 29653, 29652, 19809).
+    # A default upstream install then shares no host port and no socket path with this one;
+    # sharing either crash-loops whichever driver starts second on a node.
     name: nfs.csi.gpustack.ai
   # -- Mirrored images. `baseRepo` is joined with each leading-slash `repository`. Every tag is
   # stated rather than inherited from the chart, so what this release pulls is readable here and a
@@ -1268,7 +1273,13 @@ csi-driver-s3:
   driver:
     # -- CSI driver name. Namespaced to gpustack so this driver coexists with a cluster's own
     # S3 CSI driver, and matched by `kuberess.CSIProvisionerS3`, which the worker writes into
-    # the StorageClasses it provisions.
+    # the StorageClasses it provisions. The name carries the coexistence further than the
+    # CSIDriver object: the node pods run on the host network, so the subchart also derives its
+    # kubelet plugin socket directory from this name and defaults its health ports off
+    # upstream's (node 29683, registrar 19919 — not 29663, 19819), while the controller takes
+    # no host network at all. A default upstream install then shares no host port and no
+    # socket path with this one; sharing either crash-loops whichever driver starts second on
+    # a node.
     name: s3.csi.gpustack.ai
   # -- Mirrored images. This chart stores whole `registry/namespace/name:tag` references with
   # no separate tag key. The three sidecars are the same images, at the same tags, that
