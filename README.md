@@ -402,6 +402,7 @@ enabled by an administrator; its availability depends on the device and its curr
 | Huawei Ascend | NPU | `huawei.com/npu` | Yes | — |
 | Hygon | DCU | `hygon.com/dcu` | Yes | Yes (MIG) |
 | Iluvatar | GPU | `iluvatar.com/gpu` | Yes | — |
+| Intel | XPU | `intel.com/gpu` | — | — |
 | MetaX | GPU | `metax-tech.com/gpu` | Yes | — |
 | Moore Threads | GPU | `mthreads.com/gpu` | Yes | — |
 | NVIDIA | GPU | `nvidia.com/gpu` | Yes | Yes (MIG) |
