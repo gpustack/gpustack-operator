@@ -80,8 +80,12 @@ type RDMADevice struct {
 	PciBusID string
 
 	// ParentPciBusID is the physical function's PCI address when VirtualFunction is set and
-	// its physfn link resolved.
+	// its physfn link resolved to a PCI parent.
 	ParentPciBusID string
+
+	// ParentAllocationUnit is the physical function's bus coordinate (PCI BDF or UB bus device
+	// ID) when VirtualFunction is set and its physfn link resolved to a PCI or UB parent.
+	ParentAllocationUnit string
 
 	// VirtualFunction reports that this device serves a SR-IOV virtual function, read from
 	// the physfn link's presence.

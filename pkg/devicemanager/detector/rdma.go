@@ -265,8 +265,14 @@ func readRDMAParent(s *sysfsTree, resolved string, dev *device.RDMADevice, notes
 		return
 	}
 	if pfRel, err := s.relTo(pfResolved); err == nil {
-		if bus, virtual := rdmaParentBus(s, pfResolved, pfRel); bus == "pci" && !virtual {
-			dev.ParentPciBusID = filepath.Base(pfRel)
+		if bus, virtual := rdmaParentBus(s, pfResolved, pfRel); !virtual {
+			switch bus {
+			case "pci":
+				dev.ParentPciBusID = filepath.Base(pfRel)
+				dev.ParentAllocationUnit = dev.ParentPciBusID
+			case "ub":
+				dev.ParentAllocationUnit = filepath.Base(pfRel)
+			}
 		}
 	}
 }

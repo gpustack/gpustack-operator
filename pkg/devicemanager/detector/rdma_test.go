@@ -367,22 +367,24 @@ func TestEnumerateRDMADevicesShape(t *testing.T) {
 					PciBusID:       "0000:05:00.0",
 				},
 				{
-					Name:            "mlx5_6",
-					AllocationUnit:  "0000:05:00.2",
-					Owner:           device.RDMADeviceOwnerGPUStack,
-					Driver:          "mlx5_core",
-					PciBusID:        "0000:05:00.2",
-					ParentPciBusID:  "0000:05:00.0",
-					VirtualFunction: true,
+					Name:                 "mlx5_6",
+					AllocationUnit:       "0000:05:00.2",
+					Owner:                device.RDMADeviceOwnerGPUStack,
+					Driver:               "mlx5_core",
+					PciBusID:             "0000:05:00.2",
+					ParentPciBusID:       "0000:05:00.0",
+					ParentAllocationUnit: "0000:05:00.0",
+					VirtualFunction:      true,
 				},
 				{
-					Name:            "mlx5_7",
-					AllocationUnit:  "0000:05:00.3",
-					Owner:           device.RDMADeviceOwnerGPUStack,
-					Driver:          "mlx5_core",
-					PciBusID:        "0000:05:00.3",
-					ParentPciBusID:  "0000:05:00.0",
-					VirtualFunction: true,
+					Name:                 "mlx5_7",
+					AllocationUnit:       "0000:05:00.3",
+					Owner:                device.RDMADeviceOwnerGPUStack,
+					Driver:               "mlx5_core",
+					PciBusID:             "0000:05:00.3",
+					ParentPciBusID:       "0000:05:00.0",
+					ParentAllocationUnit: "0000:05:00.0",
+					VirtualFunction:      true,
 				},
 			},
 		},
@@ -1017,6 +1019,32 @@ func TestEnumerateRDMADevicesParentBus(t *testing.T) {
 				Owner:  device.RDMADeviceOwnerGPUStack,
 				Driver: "usbrd",
 			}},
+		},
+		{
+			name: "UB VF physfn populates ParentAllocationUnit while leaving ParentPciBusID empty",
+			build: func(f *sysfsFixture) {
+				pfRel := filepath.Join("devices", "ubc0", "00015")
+				vfRel := filepath.Join("devices", "ubc0", "00016")
+				plantRDMA(f, "hrn5_0", pfRel, "hrn5_core", "ub", nil, nil)
+				plantRDMA(f, "hrn5_1", vfRel, "hrn5_core", "ub", nil, nil)
+				f.symlink(pfRel, filepath.Join(vfRel, "physfn"))
+			},
+			want: []device.RDMADevice{
+				{
+					Name:           "hrn5_0",
+					AllocationUnit: "00015",
+					Owner:          device.RDMADeviceOwnerGPUStack,
+					Driver:         "hrn5_core",
+				},
+				{
+					Name:                 "hrn5_1",
+					AllocationUnit:       "00016",
+					Owner:                device.RDMADeviceOwnerGPUStack,
+					Driver:               "hrn5_core",
+					ParentAllocationUnit: "00015",
+					VirtualFunction:      true,
+				},
+			},
 		},
 		{
 			name: "virtual parent leaves PciBusID and AllocationUnit empty even with UB subsystem",
