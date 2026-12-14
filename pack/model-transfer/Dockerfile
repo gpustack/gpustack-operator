@@ -2,7 +2,7 @@
 # Build targets:
 #   cuda: NIXL CUDA 12.9 wheels and Torch; linux/amd64 and linux/arm64.
 #   rocm: source-built NIXL and UCX with ROCm 7.2; linux/amd64.
-#   cann: CANN 9.2 with a patched HIXL host library; linux/amd64 and linux/arm64.
+#   cann: CANN 9.3 with a patched HIXL host library; linux/amd64 and linux/arm64.
 # Select a target explicitly. The packaging script defaults to cuda; a direct
 # Docker build without --target reaches the final cann stage.
 #
@@ -13,14 +13,14 @@
 #     make package model-transfer
 #   PACKAGE_ARCH=arm64 PACKAGE_TAG=dev MODEL_TRANSFER_BUILD_FLAVOR=cann \
 #     make package model-transfer
-# Output tags: gpustack/model-transfer:dev-cuda12.9, :dev-rocm7.2, :dev-cann9.2-a5.
+# Output tags: gpustack/model-transfer:dev-cuda12.9, :dev-rocm7.2, :dev-cann9.3-a5.
 # PACKAGE_NAMESPACE selects the image namespace; PACKAGE_PUSH=true publishes.
 # CUDA_VERSION, ROCM_VERSION and CANN_VERSION change tag suffixes only.
 #
 # CANN defaults to Atlas A5 / 950. For Atlas A2 / 910B:
 #   PACKAGE_ARCH=arm64 PACKAGE_TAG=dev MODEL_TRANSFER_BUILD_FLAVOR=cann \
 #     MODEL_TRANSFER_VARIANT=910b \
-#     CANN_RUNTIME_IMAGE=quay.io/ascend/cann:9.2.0-910b-ubuntu22.04-py3.12 \
+#     CANN_RUNTIME_IMAGE=quay.io/ascend/cann:9.3.0-beta.2-910b-ubuntu22.04-py3.12 \
 #     make package model-transfer
 # For Atlas A3, replace 910b with a3 in the variant and the base-image tag.
 #
@@ -60,7 +60,7 @@ ARG NIXL_ROCM_UCX_REF="v1.23.2"
 ARG NIXL_ROCM_TORCH_VERSION="2.13.0+rocm7.2"
 
 # CANN toolkit and runtime.
-ARG CANN_RUNTIME_IMAGE="quay.io/ascend/cann:9.2.0-950-ubuntu22.04-py3.12"
+ARG CANN_RUNTIME_IMAGE="quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12"
 
 # =============================================================================
 # Stage: wheel-builder
@@ -317,7 +317,7 @@ CMD ["python3", "-m", "gpustack_model_transfer.source"]
 FROM ${CANN_RUNTIME_IMAGE} AS hixl-host-builder
 SHELL ["/bin/bash", "-c"]
 
-ARG HIXL_COMMIT="60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a"
+ARG HIXL_COMMIT="cf8617188bbcc48e5eeca27572ea27bb80622da4"
 ARG HIXL_CMAKE_COMMIT="3c4a9da4a0e81faa47dcc1c8e11db63ec7ff6231"
 ARG CMAKE_MAX_JOBS="8"
 ENV DEBIAN_FRONTEND=noninteractive
@@ -326,7 +326,7 @@ RUN <<EOF
     set -exo pipefail
     apt-get update -y
     apt-get install -y --no-install-recommends \
-        build-essential ca-certificates cmake curl patch
+        build-essential ca-certificates cmake curl patch pkg-config
     rm -rf /var/lib/apt/lists/*
 EOF
 
@@ -355,7 +355,7 @@ EOF
 
 # =============================================================================
 # Stage: cann
-# Ascend CANN 9.2 runtime image with HIXL and gpustack_model_transfer.
+# Ascend CANN 9.3 runtime image with HIXL and gpustack_model_transfer.
 # Host Ascend driver and DCMI libraries are mounted at runtime under
 # /usr/local/Ascend/driver and /usr/local/dcmi so the image's own CANN toolkit
 # is never shadowed.
@@ -378,10 +378,40 @@ COPY --from=hixl-host-builder /out/hixl /tmp/hixl-host
 RUN --mount=type=bind,src=pack/model-transfer/rootfs,target=/rootfs <<EOF
     set -exo pipefail
     test -f /usr/local/Ascend/cann/lib64/libcann_hixl.so
-    install -m 0644 /tmp/hixl-host/libcann_hixl.so \
-        "$(readlink -f /usr/local/Ascend/cann/lib64/libcann_hixl.so)"
+    hixl_so="$(readlink -f /usr/local/Ascend/cann/lib64/libcann_hixl.so)"
+    ascend_root="$(readlink -f "${ASCEND_HOME_PATH}")"
+    install -m 0644 /tmp/hixl-host/libcann_hixl.so "${hixl_so}"
     install -Dm644 /tmp/hixl-host/LICENSE /usr/local/share/licenses/hixl/LICENSE
     rm -rf /tmp/hixl-host
+    # Verify rebuilt libcann_hixl.so satisfies all hixl symbols required by
+    # base-image native consumers (libllm_datadist.so and Python hixl*.so).
+    nm -D --defined-only "${hixl_so}" | awk '$2 != "U" && $3 ~ /4hixl/ {print $3}' | sort -u > /tmp/hixl_defined.syms
+    test -s /tmp/hixl_defined.syms
+    echo "HIXL defined symbols in ${hixl_so}: $(wc -l < /tmp/hixl_defined.syms)"
+    while IFS= read -r datadist_so; do
+        nm -D --undefined-only "${datadist_so}" | awk '$1 == "U" && $2 ~ /4hixl/ {print $2}' | sort -u > /tmp/datadist_undef.syms
+        echo "HIXL undefined symbols in ${datadist_so}: $(wc -l < /tmp/datadist_undef.syms)"
+        missing="$(comm -23 /tmp/datadist_undef.syms /tmp/hixl_defined.syms)"
+        if [[ -n "${missing}" ]]; then
+            echo "HIXL_DATADIST_MISMATCH: ${datadist_so} requires symbols missing from ${hixl_so}:" >&2
+            printf '%s\n' "${missing}" >&2
+            exit 1
+        fi
+    done < <(find "${ascend_root}" -name "libllm_datadist.so" -type f)
+    py_hixl_so="$(find "${ascend_root}" -name 'hixl*.so' -type f)"
+    test -n "${py_hixl_so}"
+    while IFS= read -r py_so; do
+        nm -D --undefined-only "${py_so}" | awk '$1 == "U" && $2 ~ /4hixl/ {print $2}' | sort -u > /tmp/py_hixl_undef.syms
+        test -s /tmp/py_hixl_undef.syms
+        echo "HIXL undefined symbols in ${py_so}: $(wc -l < /tmp/py_hixl_undef.syms)"
+        missing="$(comm -23 /tmp/py_hixl_undef.syms /tmp/hixl_defined.syms)"
+        if [[ -n "${missing}" ]]; then
+            echo "HIXL_PYTHON_MISMATCH: ${py_so} requires symbols missing from ${hixl_so}:" >&2
+            printf '%s\n' "${missing}" >&2
+            exit 1
+        fi
+    done <<< "${py_hixl_so}"
+    rm -f /tmp/hixl_defined.syms /tmp/datadist_undef.syms /tmp/py_hixl_undef.syms
     pip_flags=(--no-cache-dir)
     if python3 -m pip install --help | grep -q -- '--break-system-packages'; then
         pip_flags+=(--break-system-packages)
@@ -396,8 +426,20 @@ RUN --mount=type=bind,src=pack/model-transfer/rootfs,target=/rootfs <<EOF
     # This checks the Python ABI and adapter API, not NPU initialization or I/O.
     mkdir -p /tmp/hixl-driver-stub
     ln -s /usr/local/Ascend/cann/devlib/libascend_hal.so /tmp/hixl-driver-stub/libascend_hal.so
-    LD_LIBRARY_PATH="/tmp/hixl-driver-stub:${LD_LIBRARY_PATH}" \
-        python3 -c 'from gpustack_model_transfer.backends.hixl.runtime import RealHixlAPI; RealHixlAPI()._require(); print("HIXL Python ABI and API surface checks passed with vendor driver stub")'
+    LD_LIBRARY_PATH="/tmp/hixl-driver-stub:${LD_LIBRARY_PATH}" python3 - <<'PY'
+import hixl
+
+from gpustack_model_transfer.backends.hixl.runtime import RealHixlAPI
+
+RealHixlAPI()._require()
+d = hixl.MemDesc(0, 0)
+assert isinstance(d.local_only, bool), type(d.local_only)
+d.local_only = True
+assert d.local_only is True
+d.local_only = False
+assert d.local_only is False
+print("HIXL Python ABI, MemDesc.local_only, and API surface checks passed with vendor driver stub")
+PY
     rm -rf /tmp/hixl-driver-stub
     python3 -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('gpustack_model_transfer') and importlib.util.find_spec('hixl') else 1)"
 EOF

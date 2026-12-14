@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
 Status: Building
-Blocked on: Remaining tasks (T0, T1, T2, T6, T7, T8).
+Blocked on: Remaining tasks (T2, T6, T7, T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -298,14 +298,14 @@ Key conventions:
 
 > Dependency DAG: `T0 -> T1 -> T2` runs sequentially (PoC gates packaging, packaging gates `.auto-sync`); `T3`, `T4`, `T5`, `T6`, and `T7` have disjoint `Owns:` sets and can execute in parallel alongside `T0`–`T2`; `T8` is the final documentation and cross-component verification checkpoint.
 
-- [ ] **T0 · CANN 9.3 HIXL symbol-pairing PoC**
+- [x] **T0 · CANN 9.3 HIXL symbol-pairing PoC**
       Blocked by: None
       Owns: None (read-only spike; writes no repository files)
       Gate: review
       Acceptance: Empirically verify against `quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12` and `github.com/hicann/hixl` commit `cf8617188bbcc48e5eeca27572ea27bb80622da4` (with `001_channel_generation.patch`) that: (1) `nm` availability in the runtime vs builder stage is confirmed, (2) `nm -D` `comm -23` finds zero missing `4hixl` symbols in both `libllm_datadist.so` and the Python `hixl*.so` extension against the rebuilt `libcann_hixl.so`, and (3) `hixl.MemDesc(0, 0).local_only` is readable and writable as a boolean. If `9.3.0-beta.2` fails symbol pairing with `cf861718`, stop and report the exact missing symbols to the user before proceeding to `T1`.
       Verify: Local `docker buildx` throwaway build or container inspection of `quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12` exits 0 with zero `HIXL_DATADIST_MISMATCH` / `HIXL_PYTHON_MISMATCH` lines and `MemDesc.local_only` assertion passing.
 
-- [ ] **T1 · ModelTransfer CANN 9.3 Dockerfile and packaging update**
+- [x] **T1 · ModelTransfer CANN 9.3 Dockerfile and packaging update**
       Blocked by: T0
       Owns: `pack/model-transfer/Dockerfile`, `hack/package.sh`
       Gate: review

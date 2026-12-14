@@ -110,7 +110,7 @@ function pack() {
           model_transfer_args+=(ROCM_RUNTIME_IMAGE NIXL_ROCM_VERSION NIXL_ROCM_REF NIXL_ROCM_UCX_REF NIXL_ROCM_TORCH_VERSION)
           ;;
         cann)
-          model_transfer_suffix="cann${CANN_VERSION:-9.2}-${MODEL_TRANSFER_VARIANT:-a5}"
+          model_transfer_suffix="cann${CANN_VERSION:-9.3}-${MODEL_TRANSFER_VARIANT:-a5}"
           model_transfer_args+=(CANN_RUNTIME_IMAGE HIXL_COMMIT HIXL_CMAKE_COMMIT CMAKE_MAX_JOBS)
           ;;
         *) gpustack::log::fatal "Unknown model-transfer build flavor: ${model_transfer_flavor}"; return 1 ;;
