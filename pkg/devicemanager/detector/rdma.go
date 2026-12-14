@@ -225,17 +225,22 @@ func rdmaOptionalAttr(s *sysfsTree, rel, what string, notes *[]string) string {
 }
 
 // readRDMAParent fills the parent-derived identity of one verbs device from the resolved device
-// directory: PCI coordinates, bound driver, NUMA and CPU affinity, and the physical-function
-// relation for a virtual function.
+// directory: PCI or UB allocation coordinates, bound driver, NUMA and CPU affinity, and the
+// physical-function relation for a virtual function.
 func readRDMAParent(s *sysfsTree, resolved string, dev *device.RDMADevice, notes *[]string) {
 	rel, err := s.relTo(resolved)
 	if err != nil {
 		*notes = append(*notes, fmt.Sprintf("device path: %v", err))
 		return
 	}
-	if bus, virtual := s.classifyBus(resolved); bus == "pci" && !virtual {
-		dev.PciBusID = filepath.Base(rel)
-		dev.AllocationUnit = dev.PciBusID
+	if bus, virtual := rdmaParentBus(s, resolved, rel); !virtual {
+		switch bus {
+		case "pci":
+			dev.PciBusID = filepath.Base(rel)
+			dev.AllocationUnit = dev.PciBusID
+		case "ub":
+			dev.AllocationUnit = filepath.Base(rel)
+		}
 	}
 	dev.Driver = rdmaDriverOf(s, rel, notes)
 	if numa := rdmaOptionalAttr(s, filepath.Join(rel, "numa_node"), "numa_node", notes); numa != "" && numa != "-1" {
@@ -260,10 +265,23 @@ func readRDMAParent(s *sysfsTree, resolved string, dev *device.RDMADevice, notes
 		return
 	}
 	if pfRel, err := s.relTo(pfResolved); err == nil {
-		if bus, virtual := s.classifyBus(pfResolved); bus == "pci" && !virtual {
+		if bus, virtual := rdmaParentBus(s, pfResolved, pfRel); bus == "pci" && !virtual {
 			dev.ParentPciBusID = filepath.Base(pfRel)
 		}
 	}
+}
+
+// rdmaParentBus determines the parent device's bus from its subsystem symlink, falling back to
+// path-based classification while preserving the virtual device guard.
+func rdmaParentBus(s *sysfsTree, resolved, rel string) (bus string, virtual bool) {
+	bus, virtual = s.classifyBus(resolved)
+	if virtual {
+		return bus, true
+	}
+	if subBus := s.busFromSubsystem(rel); subBus != "" {
+		bus = subBus
+	}
+	return bus, false
 }
 
 // rdmaDriverOf names the driver bound to the device directory, read from its driver symlink.
