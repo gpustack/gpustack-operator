@@ -19,14 +19,15 @@ configurations.
 
 | Engine | Configuration | Minimum | Mooncake client | Store members |
 |---|---|---|---|---|
-| vLLM | alone | `0.29.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0`+ | `0.3.13.post1`, on the `cuda12.9` and the `cuda13.0` tag | — |
-| vLLM | *prefill/decode*, direct transfer over `tcp` | `0.29.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0`+ | `0.3.13.post1` | — |
-| vLLM | with a Mooncake store, alone or as a pair | `0.29.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0`+ | `0.3.13.post1` | the 0.3.13 line; the [default store image](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#backend-images) is one |
-| vLLM-Ascend | alone | `0.23.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1`, the NPU build | — |
-| vLLM-Ascend | *prefill/decode*, direct transfer | `0.23.0`, behind `llm-d-router`; `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1`, the NPU build | — |
-| SGLang | alone | `0.5.18`, run as the halves of a pair | `0.3.12.post1` | — |
-| SGLang | *prefill/decode*, direct transfer over `tcp` | `0.5.18` | `0.3.12.post1` | — |
-| SGLang | with a Mooncake store | `0.5.18`, run as a pair | `0.3.12.post1` | the 0.3.12 line, such as `kvcacheai/mooncake:0.3.12.post1` |
+| vLLM | alone | `0.29.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0`+ | `0.3.13.post1` (`0.29.0`–`0.33.0`); `0.3.14` (`>= 0.34.0`) | — |
+| vLLM | *prefill/decode*, direct transfer over `tcp` | `0.29.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0`+ | `0.3.13.post1` (`0.29.0`–`0.33.0`); `0.3.14` (`>= 0.34.0`) | — |
+| vLLM | with a Mooncake store, alone or as a pair | `0.29.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0`+ | `0.3.13.post1` (`0.29.0`–`0.33.0`); `0.3.14` (`>= 0.34.0`) | `0.3.14` for `>= 0.34.0` ([default store image](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#backend-images)); `0.3.13.post1` for `0.29.0`–`0.33.0` |
+| vLLM-Ascend | alone | `0.23.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1` (`0.23.0`–`0.30.0`); `0.3.14` (`0.32.0`); `0.3.14.post1` (`>= 0.34.0`) | — |
+| vLLM-Ascend | *prefill/decode*, direct transfer | `0.23.0`, behind `llm-d-router`; `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1` (`0.23.0`–`0.30.0`); `0.3.14` (`0.32.0`); `0.3.14.post1` (`>= 0.34.0`) | — |
+| vLLM-Ascend | with a Mooncake store, alone or as a pair | `0.23.0`; behind `llm-d-router`, `--enable-scale-out` is also required on `0.30.0rc1`+ | `0.3.11.post1` (`0.23.0`–`0.30.0`); `0.3.14` (`0.32.0`); `0.3.14.post1` (`>= 0.34.0`) | matching `-cann` store image (`0.3.11.post1-cann*` or `0.3.14-cann*`) |
+| SGLang | alone | `0.5.18`, run as the halves of a pair | `0.3.12.post1`–`0.3.13.post1` (`0.5.18`–`0.5.23`); `0.3.14` (`>= 1.0.0`) | — |
+| SGLang | *prefill/decode*, direct transfer over `tcp` | `0.5.18` | `0.3.12.post1`–`0.3.13.post1` (`0.5.18`–`0.5.23`); `0.3.14` (`>= 1.0.0`) | — |
+| SGLang | with a Mooncake store | `0.5.18`, run as a pair | `0.3.12.post1`–`0.3.13.post1` (`0.5.18`–`0.5.23`); `0.3.14` (`>= 1.0.0`) | `0.3.14` for `>= 1.0.0` ([default store image](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#backend-images)); `0.3.13.post1` for `0.5.22`–`0.5.23`; `0.3.12.post1` for `0.5.18`–`0.5.20` |
 | vLLM | *encode/prefill/decode*, direct transfer over NIXL (`ECCPUConnector`) | `0.30.0`, behind `llm-d-router` or `vllm-router`: NVIDIA CUDA or AMD ROCm | compiles its own | — |
 | vLLM-Ascend | *encode/prefill/decode*, direct transfer (`ECExampleConnector`) | `0.30.0rc1`, behind `llm-d-router` | `0.3.11.post1`, the NPU build | — |
 | SGLang | *encode/prefill/decode*, transfer by address (`encoder-urls`) | `0.5.10`, behind `sgl-router`, `llm-d-router`, or deprecated `sglang-gateway` | `0.3.12.post1` | — |
@@ -38,8 +39,10 @@ configurations.
   ([Router token counting](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md#router-token-counting)). Earlier `0.29.0`/`0.23.0`
   floors predate that dependency.
 - **Mooncake client and store**: Each runner image embeds its Mooncake client (ROCm images compile
-  their own). Match `KVCacheBackend` members to the client's minor line
-  ([Version compatibility](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#version-compatibility)).
+  their own). Match `KVCacheBackend` members to the client's minor line: the default store image
+  (`gpustack/mirrored-mooncake:0.3.14-cpu`) pairs with `vLLM >= 0.34.0` and `SGLang >= 1.0.0`, while
+  older `0.3.13.post1` engines (`vLLM 0.29.0`–`0.33.0`, `SGLang 0.5.22`–`0.5.23`) pin
+  `0.3.13.post1-cpu` ([Version compatibility](/gpustack-operator/main/docs/modules/kv-cache/backend/index.md#version-compatibility)).
 - **Direct transport defaults**: Listed runs moved KV over `tcp`, or `ascend` on vLLM-Ascend (which
   does not support direct `tcp`; see [Role links and connectors](/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/index.md#role-links-and-connectors)).
 - **Encoder floor**: Pick an image meeting the [supported serving configurations](/gpustack-operator/main/docs/modules/model-deployment/encode-prefill-decode/index.md#supported-serving-configurations)

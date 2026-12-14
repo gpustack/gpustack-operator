@@ -1245,58 +1245,66 @@ configurations.</p>
 					<td>vLLM</td>
 					<td>alone</td>
 					<td><code>0.29.0</code>; behind <code>llm-d-router</code>, <code>--enable-scale-out</code> is also required on <code>0.30.0</code>+</td>
-					<td><code>0.3.13.post1</code>, on the <code>cuda12.9</code> and the <code>cuda13.0</code> tag</td>
+					<td><code>0.3.13.post1</code> (<code>0.29.0</code>–<code>0.33.0</code>); <code>0.3.14</code> (<code>&gt;= 0.34.0</code>)</td>
 					<td>—</td>
 			</tr>
 			<tr>
 					<td>vLLM</td>
 					<td><em>prefill/decode</em>, direct transfer over <code>tcp</code></td>
 					<td><code>0.29.0</code>; behind <code>llm-d-router</code>, <code>--enable-scale-out</code> is also required on <code>0.30.0</code>+</td>
-					<td><code>0.3.13.post1</code></td>
+					<td><code>0.3.13.post1</code> (<code>0.29.0</code>–<code>0.33.0</code>); <code>0.3.14</code> (<code>&gt;= 0.34.0</code>)</td>
 					<td>—</td>
 			</tr>
 			<tr>
 					<td>vLLM</td>
 					<td>with a Mooncake store, alone or as a pair</td>
 					<td><code>0.29.0</code>; behind <code>llm-d-router</code>, <code>--enable-scale-out</code> is also required on <code>0.30.0</code>+</td>
-					<td><code>0.3.13.post1</code></td>
-					<td>the 0.3.13 line; the <a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#backend-images">default store image</a>
- is one</td>
+					<td><code>0.3.13.post1</code> (<code>0.29.0</code>–<code>0.33.0</code>); <code>0.3.14</code> (<code>&gt;= 0.34.0</code>)</td>
+					<td><code>0.3.14</code> for <code>&gt;= 0.34.0</code> (<a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#backend-images">default store image</a>
+); <code>0.3.13.post1</code> for <code>0.29.0</code>–<code>0.33.0</code></td>
 			</tr>
 			<tr>
 					<td>vLLM-Ascend</td>
 					<td>alone</td>
 					<td><code>0.23.0</code>; behind <code>llm-d-router</code>, <code>--enable-scale-out</code> is also required on <code>0.30.0rc1</code>+</td>
-					<td><code>0.3.11.post1</code>, the NPU build</td>
+					<td><code>0.3.11.post1</code> (<code>0.23.0</code>–<code>0.30.0</code>); <code>0.3.14</code> (<code>0.32.0</code>); <code>0.3.14.post1</code> (<code>&gt;= 0.34.0</code>)</td>
 					<td>—</td>
 			</tr>
 			<tr>
 					<td>vLLM-Ascend</td>
 					<td><em>prefill/decode</em>, direct transfer</td>
 					<td><code>0.23.0</code>, behind <code>llm-d-router</code>; <code>--enable-scale-out</code> is also required on <code>0.30.0rc1</code>+</td>
-					<td><code>0.3.11.post1</code>, the NPU build</td>
+					<td><code>0.3.11.post1</code> (<code>0.23.0</code>–<code>0.30.0</code>); <code>0.3.14</code> (<code>0.32.0</code>); <code>0.3.14.post1</code> (<code>&gt;= 0.34.0</code>)</td>
 					<td>—</td>
+			</tr>
+			<tr>
+					<td>vLLM-Ascend</td>
+					<td>with a Mooncake store, alone or as a pair</td>
+					<td><code>0.23.0</code>; behind <code>llm-d-router</code>, <code>--enable-scale-out</code> is also required on <code>0.30.0rc1</code>+</td>
+					<td><code>0.3.11.post1</code> (<code>0.23.0</code>–<code>0.30.0</code>); <code>0.3.14</code> (<code>0.32.0</code>); <code>0.3.14.post1</code> (<code>&gt;= 0.34.0</code>)</td>
+					<td>matching <code>-cann</code> store image (<code>0.3.11.post1-cann*</code> or <code>0.3.14-cann*</code>)</td>
 			</tr>
 			<tr>
 					<td>SGLang</td>
 					<td>alone</td>
 					<td><code>0.5.18</code>, run as the halves of a pair</td>
-					<td><code>0.3.12.post1</code></td>
+					<td><code>0.3.12.post1</code>–<code>0.3.13.post1</code> (<code>0.5.18</code>–<code>0.5.23</code>); <code>0.3.14</code> (<code>&gt;= 1.0.0</code>)</td>
 					<td>—</td>
 			</tr>
 			<tr>
 					<td>SGLang</td>
 					<td><em>prefill/decode</em>, direct transfer over <code>tcp</code></td>
 					<td><code>0.5.18</code></td>
-					<td><code>0.3.12.post1</code></td>
+					<td><code>0.3.12.post1</code>–<code>0.3.13.post1</code> (<code>0.5.18</code>–<code>0.5.23</code>); <code>0.3.14</code> (<code>&gt;= 1.0.0</code>)</td>
 					<td>—</td>
 			</tr>
 			<tr>
 					<td>SGLang</td>
 					<td>with a Mooncake store</td>
 					<td><code>0.5.18</code>, run as a pair</td>
-					<td><code>0.3.12.post1</code></td>
-					<td>the 0.3.12 line, such as <code>kvcacheai/mooncake:0.3.12.post1</code></td>
+					<td><code>0.3.12.post1</code>–<code>0.3.13.post1</code> (<code>0.5.18</code>–<code>0.5.23</code>); <code>0.3.14</code> (<code>&gt;= 1.0.0</code>)</td>
+					<td><code>0.3.14</code> for <code>&gt;= 1.0.0</code> (<a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#backend-images">default store image</a>
+); <code>0.3.13.post1</code> for <code>0.5.22</code>–<code>0.5.23</code>; <code>0.3.12.post1</code> for <code>0.5.18</code>–<code>0.5.20</code></td>
 			</tr>
 			<tr>
 					<td>vLLM</td>
@@ -1329,8 +1337,10 @@ starting at vLLM <code>0.30.0</code> or vLLM-Ascend <code>0.30.0rc1</code>
 ). Earlier <code>0.29.0</code>/<code>0.23.0</code>
 floors predate that dependency.</li>
 <li><strong>Mooncake client and store</strong>: Each runner image embeds its Mooncake client (ROCm images compile
-their own). Match <code>KVCacheBackend</code> members to the client&rsquo;s minor line
-(<a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#version-compatibility">Version compatibility</a>
+their own). Match <code>KVCacheBackend</code> members to the client&rsquo;s minor line: the default store image
+(<code>gpustack/mirrored-mooncake:0.3.14-cpu</code>) pairs with <code>vLLM &gt;= 0.34.0</code> and <code>SGLang &gt;= 1.0.0</code>, while
+older <code>0.3.13.post1</code> engines (<code>vLLM 0.29.0</code>–<code>0.33.0</code>, <code>SGLang 0.5.22</code>–<code>0.5.23</code>) pin
+<code>0.3.13.post1-cpu</code> (<a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#version-compatibility">Version compatibility</a>
 ).</li>
 <li><strong>Direct transport defaults</strong>: Listed runs moved KV over <code>tcp</code>, or <code>ascend</code> on vLLM-Ascend (which
 does not support direct <code>tcp</code>; see <a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#role-links-and-connectors">Role links and connectors</a>

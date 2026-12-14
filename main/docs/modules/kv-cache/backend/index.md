@@ -120,7 +120,7 @@ settings across the leader and all member groups.
 ### GPUStack build variants
 
 GPUStack publishes `mirrored-mooncake` variants tagged `<mooncake-version>-<variant><toolchain>`
-(such as `0.3.13.post1-cuda13.0`). All official builds set `USE_VRAM_SEGMENT=OFF`, allocate Host RAM
+(such as `0.3.14-cuda13.0`). All official builds set `USE_VRAM_SEGMENT=OFF`, allocate Host RAM
 (`DRAM`) only, and compile Kubernetes `Lease` [high availability](/gpustack-operator/main/docs/modules/kv-cache/leader/index.md#high-availability):
 
 - **`-cpu` default**: Bundles `libibverbs` and AWS `libfabric` for `TCP`, `RDMA`, and `EFA` Host-RAM
@@ -135,9 +135,14 @@ GPUStack publishes `mirrored-mooncake` variants tagged `<mooncake-version>-<vari
 ### Version compatibility
 
 **Match the store image and the engine's embedded Mooncake client to the same minor line.** The wire
-handshake reports `2.0.0` across `0.3.x` releases, so mismatched lines (such as `0.3.12` and
-`0.3.13`) pass probes and fail transfers with `RPC_FAIL (-900)`. Check runner pairings in
-[Engine Compatibility](/gpustack-operator/main/docs/modules/model-deployment/engine-versions/index.md).
+handshake reports `2.0.0` across `0.3.x` releases, so mismatched lines (such as `0.3.13` and
+`0.3.14`) pass probes and fail transfers with `RPC_FAIL (-900)`.
+
+The default `-cpu` store image (`gpustack/mirrored-mooncake:0.3.14-cpu`) matches the Mooncake
+`0.3.14` line used by current engines (`vLLM >= 0.34.0`, `SGLang >= 1.0.0`). Clusters running older
+`0.3.13.post1` engines (`vLLM 0.29.0`–`0.33.0`, `SGLang 0.5.22`–`0.5.23`) pin *`spec.image`* or the
+`kv-cache-backend-image` `Setting` to `gpustack/mirrored-mooncake:0.3.13.post1-cpu`. Check full
+runner pairings in [Engine Compatibility](/gpustack-operator/main/docs/modules/model-deployment/engine-versions/index.md).
 
 Direct *prefill/decode (PD)* transfer (`MooncakeConnector` without *`spec.kvCache`*) runs engine to
 engine and does not use a store. Leader `Lease` election requires Mooncake `0.3.12` or newer.

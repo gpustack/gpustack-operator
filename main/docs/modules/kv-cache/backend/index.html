@@ -1345,7 +1345,7 @@ empty; clearing the <code>Setting</code> later does not block unrelated updates 
 settings across the leader and all member groups.</p>
 <h3 id="gpustack-build-variants">GPUStack build variants</h3>
 <p>GPUStack publishes <code>mirrored-mooncake</code> variants tagged <code>&lt;mooncake-version&gt;-&lt;variant&gt;&lt;toolchain&gt;</code>
-(such as <code>0.3.13.post1-cuda13.0</code>). All official builds set <code>USE_VRAM_SEGMENT=OFF</code>, allocate Host RAM
+(such as <code>0.3.14-cuda13.0</code>). All official builds set <code>USE_VRAM_SEGMENT=OFF</code>, allocate Host RAM
 (<code>DRAM</code>) only, and compile Kubernetes <code>Lease</code> <a href="/gpustack-operator/main/docs/modules/kv-cache/leader/#high-availability">high availability</a>
 :</p>
 <ul>
@@ -1361,9 +1361,13 @@ ACL/HIXL Host RAM.</li>
 </ul>
 <h3 id="version-compatibility">Version compatibility</h3>
 <p><strong>Match the store image and the engine&rsquo;s embedded Mooncake client to the same minor line.</strong> The wire
-handshake reports <code>2.0.0</code> across <code>0.3.x</code> releases, so mismatched lines (such as <code>0.3.12</code> and
-<code>0.3.13</code>) pass probes and fail transfers with <code>RPC_FAIL (-900)</code>. Check runner pairings in
-<a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/">Engine Compatibility</a>
+handshake reports <code>2.0.0</code> across <code>0.3.x</code> releases, so mismatched lines (such as <code>0.3.13</code> and
+<code>0.3.14</code>) pass probes and fail transfers with <code>RPC_FAIL (-900)</code>.</p>
+<p>The default <code>-cpu</code> store image (<code>gpustack/mirrored-mooncake:0.3.14-cpu</code>) matches the Mooncake
+<code>0.3.14</code> line used by current engines (<code>vLLM &gt;= 0.34.0</code>, <code>SGLang &gt;= 1.0.0</code>). Clusters running older
+<code>0.3.13.post1</code> engines (<code>vLLM 0.29.0</code>–<code>0.33.0</code>, <code>SGLang 0.5.22</code>–<code>0.5.23</code>) pin <em><code>spec.image</code></em> or the
+<code>kv-cache-backend-image</code> <code>Setting</code> to <code>gpustack/mirrored-mooncake:0.3.13.post1-cpu</code>. Check full
+runner pairings in <a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versions/">Engine Compatibility</a>
 .</p>
 <p>Direct <em>prefill/decode (PD)</em> transfer (<code>MooncakeConnector</code> without <em><code>spec.kvCache</code></em>) runs engine to
 engine and does not use a store. Leader <code>Lease</code> election requires Mooncake <code>0.3.12</code> or newer.</p>
