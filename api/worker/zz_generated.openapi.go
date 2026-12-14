@@ -7036,6 +7036,12 @@ func schema_gpustack_api_worker_v1alpha1_InstanceResources(ref common.ReferenceC
 							Format:      "",
 						},
 					},
+					"interface": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Interface is the number of RDMA network interfaces requested for the Instance, as a non-negative whole number (for example \"1\" or \"2\"). Unset or zero requests none. A positive count requests device.gpustack.ai/rdma.shared on the main container (with feature.gpustack.ai/rdma.count placement affinity when 2 or more interfaces are requested) and adds IPC_LOCK and SYS_RESOURCE for non-privileged Instances. Because those capabilities exceed the default set, positive values fail admission in namespaces enforcing Kubernetes baseline or restricted Pod Security Standards.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"cpu", "ram", "localStorage"},
 			},
@@ -14238,6 +14244,13 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentRole(ref common.Referenc
 							Format:      "",
 						},
 					},
+					"hostPID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "HostPID controls whether this role's Pods share the host PID namespace.\n\nWhen omitted, hostPID is enabled automatically for managed Ascend 950 vLLM roles (excluding command take-over roles) so vllm-ascend CPU binding can locate and pin host uvb_poll_window_thread threads, and disabled for all other roles. Set true or false explicitly to override the default, for example setting false in namespaces enforcing baseline or restricted Pod Security Standards.\n\nChanging the effective value triggers a rolling replacement of this role's replicas.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
 					"ports": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
@@ -14588,7 +14601,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentRoleResources(ref common
 					},
 					"interface": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Interface is the number of fabric interfaces one role Pod requests, as a whole number. Unset or zero requests none. A positive count selects the device-plugin resource of the effective cache or direct-transfer protocol. A single RDMA interface uses the shared resource; multiple RDMA interfaces use the exclusive resource. EFA uses its own plugin resource. Conflicting effective protocols are refused rather than assigned one of the available device families. Admission enforces the whole number and the protocol rules, the same as for accelerator; the schema carries no bound of its own.",
+							Description: "Interface is the number of fabric interfaces one role Pod requests, as a whole number. Unset or zero requests none. A positive count selects the device-plugin resource of the effective fabric protocol: RDMA requests use device.gpustack.ai/rdma.shared, and counts of 2 or more additionally require nodes with enough RDMA HCAs via feature.gpustack.ai/rdma.count placement affinity; EFA uses its own plugin resource. Conflicting effective protocols are refused rather than assigned one of the available device families. Admission enforces the whole number and the protocol rules, the same as for accelerator; the schema carries no bound of its own.",
 							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},

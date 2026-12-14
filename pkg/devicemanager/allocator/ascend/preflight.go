@@ -163,7 +163,7 @@ func (p *preflighter) PreflightResponder(
 		return nil, nil, err
 	}
 
-	hostFS := openHostRoot(p.logger, p.hostRoot)
+	hostFS := deviceplugin.OpenHostRoot(p.logger, p.hostRoot, "ascend A5 host file mounts")
 	restore := func() {
 		if hostFS != nil {
 			_ = hostFS.Close()

@@ -339,7 +339,7 @@ rdmaDevices:
 	rdmaConn, err := grpc.NewClient("unix://"+rdmaSock, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rdmaConn.Close() })
-	rdmaToken := deviceplugin.Resource{Group: "eth0", Device: "eth0"}.DeviceIDs(
+	rdmaToken := deviceplugin.Resource{Group: "mlx5_0", Device: "mlx5_0"}.DeviceIDs(
 		workercore.DeviceAllocationModeExclusive, 0,
 	)[0]
 	rdmaResp, err := kubeletdeviceplugin.NewDevicePluginClient(rdmaConn).Allocate(ctx, &kubeletdeviceplugin.AllocateRequest{

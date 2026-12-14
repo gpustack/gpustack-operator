@@ -41,6 +41,15 @@ type InstanceResourcesApplyConfiguration struct {
 	// both apply to one accelerator. It is ignored by InstanceTypes offering no partition.
 	//
 	AcceleratorPartitionedProfile *string `json:"acceleratorPartitionedProfile,omitempty"`
+	// Interface is the number of RDMA network interfaces requested for the Instance, as a
+	// non-negative whole number (for example "1" or "2"). Unset or zero requests none. A
+	// positive count requests device.gpustack.ai/rdma.shared on the main container (with
+	// feature.gpustack.ai/rdma.count placement affinity when 2 or more interfaces are
+	// requested) and adds IPC_LOCK and SYS_RESOURCE for non-privileged Instances. Because
+	// those capabilities exceed the default set, positive values fail admission in
+	// namespaces enforcing Kubernetes baseline or restricted Pod Security Standards.
+	//
+	Interface *resource.Quantity `json:"interface,omitempty"`
 }
 
 // InstanceResourcesApplyConfiguration constructs a declarative configuration of the InstanceResources type for use with
@@ -102,5 +111,13 @@ func (b *InstanceResourcesApplyConfiguration) WithAcceleratorSlicedCoresPercenta
 // If called multiple times, the AcceleratorPartitionedProfile field is set to the value of the last call.
 func (b *InstanceResourcesApplyConfiguration) WithAcceleratorPartitionedProfile(value string) *InstanceResourcesApplyConfiguration {
 	b.AcceleratorPartitionedProfile = &value
+	return b
+}
+
+// WithInterface sets the Interface field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Interface field is set to the value of the last call.
+func (b *InstanceResourcesApplyConfiguration) WithInterface(value resource.Quantity) *InstanceResourcesApplyConfiguration {
+	b.Interface = &value
 	return b
 }

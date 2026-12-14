@@ -5,8 +5,8 @@ metadata:
     kueue.x-k8s.io/pod-group-serving: "true"
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: decode
-    modeldeployment.gpustack.ai/pod-spec-hash: 5f0e019a124975aa0d9fce7aadb5881a7d2e527163df19c3aed1bb191cfefdcb
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/pod-spec-hash: e8c6043ee5d587cc8d73e763e7c7888e0d4cfc445f0d893cb7ca53715cca3d73
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: decode
     prometheus.io/path: /metrics
     prometheus.io/port: "8200"
@@ -135,6 +135,7 @@ spec:
       name: gpustack-engine-sentinel
       readOnly: true
   enableServiceLinks: false
+  hostPID: true
   initContainers:
   - args:
     - --port=8000
@@ -187,8 +188,8 @@ metadata:
     kueue.x-k8s.io/pod-group-serving: "true"
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: prefill
-    modeldeployment.gpustack.ai/pod-spec-hash: 7af003b536af7bbaf051c13da4fb529b59066d35f822fba0028fa55bcb191c1e
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/pod-spec-hash: 034b7c5b4ed74a854774baa228184949a7addc33c22b2ebb5da50b07692a0fff
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: prefill
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -328,6 +329,7 @@ spec:
       name: gpustack-engine-sentinel
       readOnly: true
   enableServiceLinks: false
+  hostPID: true
   restartPolicy: Always
   runtimeClassName: ascend
   terminationGracePeriodSeconds: 30

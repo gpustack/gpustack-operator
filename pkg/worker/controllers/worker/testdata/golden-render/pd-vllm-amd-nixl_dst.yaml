@@ -6,7 +6,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: decode
     modeldeployment.gpustack.ai/pod-spec-hash: 1cc7e4b7d0096f52e1e03b7f20d68fc1f79dd2d1cdd780705b1abb2e60472675
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: decode
     prometheus.io/path: /metrics
     prometheus.io/port: "8200"
@@ -185,7 +185,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: prefill
     modeldeployment.gpustack.ai/pod-spec-hash: 747ed59cbf329057100acdec5d66ee17da7c4c75822fa981fdee54a515875d42
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: prefill
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"

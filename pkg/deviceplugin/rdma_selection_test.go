@@ -165,7 +165,7 @@ func TestRDMASnapshot_IsolatesEndpointsFromLaterInventoryChanges(t *testing.T) {
 			for _, mode := range rdmaWholeFunctionModes {
 				eps := rdmaEndpoints(&snap.interfaces[0], mode)
 				require.Len(t, eps, 1, "%s: whole-function endpoints under %s", c.name, mode)
-				assert.Equal(t, Resource{Group: "ib0", Device: "ib0"}, eps[0].Resource,
+				assert.Equal(t, Resource{Group: "mlx5_0", Device: "mlx5_0"}, eps[0].Resource,
 					"%s: whole-function locator under %s", c.name, mode)
 				assert.Equal(t, "mlx5_0", eps[0].RDMADevice,
 					"%s: whole-function HCA under %s", c.name, mode)
@@ -178,7 +178,7 @@ func TestRDMASnapshot_IsolatesEndpointsFromLaterInventoryChanges(t *testing.T) {
 
 			eps := rdmaEndpoints(&snap.interfaces[1], workercore.DeviceAllocationModePartitioned)
 			require.Len(t, eps, 1, "%s: partitioned endpoints", c.name)
-			assert.Equal(t, Resource{Group: "pf0", Device: "vf0"}, eps[0].Resource,
+			assert.Equal(t, Resource{Group: "mlx5_1", Device: "mlx5_1"}, eps[0].Resource,
 				"%s: partitioned locator", c.name)
 			assert.Equal(t, "mlx5_1", eps[0].RDMADevice, "%s: partitioned HCA", c.name)
 			assert.Equal(t, []int64{1}, rdmaNumaNodeIDs(eps[0].Topology),
@@ -315,4 +315,222 @@ func TestRDMASnapshot_PortPinnedVerdicts(t *testing.T) {
 		assert.Nil(t, snap.port)
 		assert.False(t, snap.selectionKnown)
 	})
+}
+
+func TestRDMASnapshot_EndpointsDeduplicatesByHCAAndMergesLinkHealth(t *testing.T) {
+	linkOK := &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK}
+	linkUnverified := &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateUnverified}
+	linkFailed := &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateFailed}
+
+	cases := []struct {
+		name      string
+		ifaces    []workercore.DeviceInterface
+		wantLink  *workercore.DeviceInterfaceLink
+		wantNuma  []int64
+		wantOrder []string
+	}{
+		{
+			name: "failed then OK merges to OK",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "", "hrn5_0", linkFailed),
+				wholeFunctionIface("ens0f0d1", "1", "hrn5_0", linkOK),
+			},
+			wantLink:  linkOK,
+			wantNuma:  []int64{1},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "OK then failed keeps OK",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkOK),
+				wholeFunctionIface("ens0f0d1", "1", "hrn5_0", linkFailed),
+			},
+			wantLink:  linkOK,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "unverified then OK merges to OK",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkUnverified),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkOK),
+			},
+			wantLink:  linkOK,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "nil then OK merges to OK",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", nil),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkOK),
+			},
+			wantLink:  linkOK,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "failed then unverified merges to unverified",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkFailed),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkUnverified),
+			},
+			wantLink:  linkUnverified,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "unverified then failed keeps unverified",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkUnverified),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkFailed),
+			},
+			wantLink:  linkUnverified,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "failed then nil merges to nil",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkFailed),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", nil),
+			},
+			wantLink:  nil,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "nil then failed keeps nil",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", nil),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkFailed),
+			},
+			wantLink:  nil,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "nil then unverified merges to unverified",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", nil),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkUnverified),
+			},
+			wantLink:  linkUnverified,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "failed then failed stays failed",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkFailed),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkFailed),
+			},
+			wantLink:  linkFailed,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0"},
+		},
+		{
+			name: "preserves first-seen hardware order across interleaved duplicates",
+			ifaces: []workercore.DeviceInterface{
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", linkFailed),
+				wholeFunctionIface("ens1f0", "1", "hrn5_1", linkOK),
+				wholeFunctionIface("ens0f0d1", "0", "hrn5_0", linkOK),
+			},
+			wantLink:  linkOK,
+			wantNuma:  []int64{0},
+			wantOrder: []string{"hrn5_0", "hrn5_1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := captureRDMAInterfaceSnapshot(rdmaDevices("node-dedup", tc.ifaces...))
+			for _, mode := range rdmaWholeFunctionModes {
+				eps := snap.endpoints(mode)
+				require.Len(t, eps, len(tc.wantOrder))
+				for i, hca := range tc.wantOrder {
+					assert.Equal(t, Resource{Group: hca, Device: hca}, eps[i].Resource)
+					assert.Equal(t, hca, eps[i].RDMADevice)
+				}
+				assert.Equal(t, tc.wantNuma, rdmaNumaNodeIDs(eps[0].Topology))
+				if tc.wantLink == nil {
+					assert.Nil(t, eps[0].Link)
+				} else {
+					require.NotNil(t, eps[0].Link)
+					assert.Equal(t, tc.wantLink.State, eps[0].Link.State)
+				}
+			}
+		})
+	}
+}
+
+func TestRDMASnapshot_EndpointsStableAcrossNetdevRemoval(t *testing.T) {
+	inv := &device.RDMASnapshot{
+		Complete: true,
+		Revision: "rev-ub-1",
+		Devices: []device.RDMADevice{{
+			Name:           "hrn5_0",
+			Owner:          device.RDMADeviceOwnerGPUStack,
+			AllocationUnit: "00015",
+			NumaAffinity:   "0",
+			Ports: []device.RDMAPort{{
+				Number:        1,
+				State:         "ACTIVE",
+				PhysicalState: "LinkUp",
+			}},
+		}},
+	}
+	withNetdev := rdmaDevices("node-ub",
+		wholeFunctionIface("ens0f0", "0", "hrn5_0", &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK}),
+	)
+	withoutNetdev := rdmaDevices("node-ub")
+
+	for _, mode := range rdmaWholeFunctionModes {
+		before := captureRDMAInterfaceSnapshotFrom(withNetdev, inv, nil).endpoints(mode)
+		after := captureRDMAInterfaceSnapshotFrom(withoutNetdev, inv, nil).endpoints(mode)
+		require.Len(t, before, 1)
+		require.Len(t, after, 1)
+		assert.Equal(t, Resource{Group: "hrn5_0", Device: "hrn5_0"}, before[0].Resource)
+		assert.Equal(t, before[0].Resource, after[0].Resource)
+		assert.Equal(t, before[0].RDMADevice, after[0].RDMADevice)
+	}
+}
+
+func TestRDMASnapshot_PartitionedUBPFExcludesWholeFunctionAndAdvertisesVF(t *testing.T) {
+	inv := &device.RDMASnapshot{
+		Complete: true,
+		Revision: "rev-ub-sriov",
+		Devices: []device.RDMADevice{
+			{
+				Name:           "hrn5_0",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				AllocationUnit: "00015",
+				NumaAffinity:   "0",
+				Ports:          []device.RDMAPort{{Number: 1, State: "ACTIVE", PhysicalState: "LinkUp"}},
+			},
+			{
+				Name:                 "hrn5_1",
+				Owner:                device.RDMADeviceOwnerGPUStack,
+				AllocationUnit:       "00016",
+				ParentAllocationUnit: "00015",
+				VirtualFunction:      true,
+				NumaAffinity:         "0",
+				Ports:                []device.RDMAPort{{Number: 1, State: "ACTIVE", PhysicalState: "LinkUp"}},
+			},
+		},
+	}
+
+	for _, devRec := range []*workercore.Devices{
+		rdmaDevices("node-ub-sriov"),
+		rdmaDevices("node-ub-sriov", wholeFunctionIface("ens0f0", "0", "hrn5_0", &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK})),
+	} {
+		snap := captureRDMAInterfaceSnapshotFrom(devRec, inv, nil)
+		for _, mode := range rdmaWholeFunctionModes {
+			assert.Empty(t, snap.endpoints(mode), "partitioned UB PF must not advertise whole-function endpoints")
+		}
+		partEps := snap.endpoints(workercore.DeviceAllocationModePartitioned)
+		require.Len(t, partEps, 1)
+		assert.Equal(t, Resource{Group: "hrn5_1", Device: "hrn5_1"}, partEps[0].Resource)
+		assert.Equal(t, "hrn5_1", partEps[0].RDMADevice)
+	}
 }

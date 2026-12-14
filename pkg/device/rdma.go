@@ -61,10 +61,11 @@ type RDMADevice struct {
 	// Name is the kernel's RDMA device name, e.g. mlx5_0, as observed this pass.
 	Name string
 
-	// AllocationUnit is the observed coordinate of the verbs function this record describes.
-	// For a PCI device it is the function's own BDF, a VF's own included. It collides for two
-	// verbs devices sharing one parent — the records stay distinct by Name — and it is empty
-	// for a device with no PCI coordinate. It is not an allocation identity by itself.
+	// AllocationUnit is the observed bus coordinate of the verbs function this record describes.
+	// For a PCI device it is the function's PCI bus ID (BDF), a VF's own included; for a UB bus
+	// device it is the UB bus device ID (for example "00015"). It collides for two verbs devices
+	// sharing one parent (the records stay distinct by Name), and it is empty for virtual
+	// devices or devices without a PCI or UB parent. It is not an allocation identity by itself.
 	AllocationUnit string
 
 	// Owner is who allocates the device, judged on Driver evidence.
@@ -79,8 +80,12 @@ type RDMADevice struct {
 	PciBusID string
 
 	// ParentPciBusID is the physical function's PCI address when VirtualFunction is set and
-	// its physfn link resolved.
+	// its physfn link resolved to a PCI parent.
 	ParentPciBusID string
+
+	// ParentAllocationUnit is the physical function's bus coordinate (PCI BDF or UB bus device
+	// ID) when VirtualFunction is set and its physfn link resolved to a PCI or UB parent.
+	ParentAllocationUnit string
 
 	// VirtualFunction reports that this device serves a SR-IOV virtual function, read from
 	// the physfn link's presence.

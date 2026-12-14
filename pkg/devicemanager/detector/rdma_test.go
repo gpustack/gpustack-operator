@@ -367,22 +367,24 @@ func TestEnumerateRDMADevicesShape(t *testing.T) {
 					PciBusID:       "0000:05:00.0",
 				},
 				{
-					Name:            "mlx5_6",
-					AllocationUnit:  "0000:05:00.2",
-					Owner:           device.RDMADeviceOwnerGPUStack,
-					Driver:          "mlx5_core",
-					PciBusID:        "0000:05:00.2",
-					ParentPciBusID:  "0000:05:00.0",
-					VirtualFunction: true,
+					Name:                 "mlx5_6",
+					AllocationUnit:       "0000:05:00.2",
+					Owner:                device.RDMADeviceOwnerGPUStack,
+					Driver:               "mlx5_core",
+					PciBusID:             "0000:05:00.2",
+					ParentPciBusID:       "0000:05:00.0",
+					ParentAllocationUnit: "0000:05:00.0",
+					VirtualFunction:      true,
 				},
 				{
-					Name:            "mlx5_7",
-					AllocationUnit:  "0000:05:00.3",
-					Owner:           device.RDMADeviceOwnerGPUStack,
-					Driver:          "mlx5_core",
-					PciBusID:        "0000:05:00.3",
-					ParentPciBusID:  "0000:05:00.0",
-					VirtualFunction: true,
+					Name:                 "mlx5_7",
+					AllocationUnit:       "0000:05:00.3",
+					Owner:                device.RDMADeviceOwnerGPUStack,
+					Driver:               "mlx5_core",
+					PciBusID:             "0000:05:00.3",
+					ParentPciBusID:       "0000:05:00.0",
+					ParentAllocationUnit: "0000:05:00.0",
+					VirtualFunction:      true,
 				},
 			},
 		},
@@ -817,6 +819,354 @@ func TestReadRDMAParentPhysfnStatFailureIsDiagnosed(t *testing.T) {
 		diagnosed = diagnosed || strings.Contains(note, "physfn")
 	}
 	assert.True(t, diagnosed, "the physfn stat failure must be named in the diagnostics: %v", notes)
+}
+
+// TestEnumerateRDMADevicesParentBus verifies parent bus classification across PCI, UB, non-PCI/UB,
+// and virtual sysfs layouts.
+func TestEnumerateRDMADevicesParentBus(t *testing.T) {
+	plantRDMA := func(f *sysfsFixture, rdmaName, devRel, driver, subsystem string, attrs map[string]string, ndevs []string) {
+		f.mkdir(devRel)
+		for k, v := range attrs {
+			f.write(filepath.Join(devRel, k), v)
+		}
+		if subsystem != "" {
+			busDir := filepath.Join("bus", subsystem)
+			f.mkdir(busDir)
+			f.symlink(busDir, filepath.Join(devRel, "subsystem"))
+			if driver != "" {
+				drvDir := filepath.Join(busDir, "drivers", driver)
+				f.mkdir(drvDir)
+				f.symlink(drvDir, filepath.Join(devRel, "driver"))
+			}
+		} else if driver != "" {
+			drvDir := filepath.Join("bus", "pci", "drivers", driver)
+			f.mkdir(drvDir)
+			f.symlink(drvDir, filepath.Join(devRel, "driver"))
+		}
+		rdmaRel := filepath.Join(devRel, "infiniband", rdmaName)
+		f.mkdir(rdmaRel)
+		f.symlink(devRel, filepath.Join(rdmaRel, "device"))
+		if len(ndevs) > 0 {
+			portRel := filepath.Join(rdmaRel, "ports", "1")
+			f.write(filepath.Join(portRel, "link_layer"), "Ethernet")
+			f.write(filepath.Join(portRel, "state"), "4: ACTIVE")
+			for i, nd := range ndevs {
+				f.write(filepath.Join(portRel, "gid_attrs", "ndevs", strconv.Itoa(i)), nd)
+			}
+		}
+		f.symlink(rdmaRel, filepath.Join("class", "infiniband", rdmaName))
+	}
+
+	testCases := []struct {
+		name  string
+		build func(f *sysfsFixture)
+		want  []device.RDMADevice
+	}{
+		{
+			name: "PCI parent with subsystem symlink",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"mlx5_0",
+					filepath.Join("devices", "pci0000:00", "0000:01:00.0"),
+					"mlx5_core",
+					"pci",
+					map[string]string{"numa_node": "0", "local_cpulist": "0-15"},
+					[]string{"eth0"},
+				)
+			},
+			want: []device.RDMADevice{{
+				Name:           "mlx5_0",
+				AllocationUnit: "0000:01:00.0",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "mlx5_core",
+				PciBusID:       "0000:01:00.0",
+				NumaAffinity:   "0",
+				CpuAffinity:    "0-15",
+				Ports: []device.RDMAPort{{
+					Number:    1,
+					NetDevs:   []string{"eth0"},
+					LinkLayer: "Ethernet",
+					State:     "ACTIVE",
+				}},
+			}},
+		},
+		{
+			name: "PCI parent without subsystem symlink falls back to path",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"mlx5_1",
+					filepath.Join("devices", "pci0000:00", "0000:01:00.1"),
+					"mlx5_core",
+					"",
+					nil,
+					nil,
+				)
+			},
+			want: []device.RDMADevice{{
+				Name:           "mlx5_1",
+				AllocationUnit: "0000:01:00.1",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "mlx5_core",
+				PciBusID:       "0000:01:00.1",
+			}},
+		},
+		{
+			name: "UB parent under devices with subsystem symlink and bus link",
+			build: func(f *sysfsFixture) {
+				devRel := filepath.Join("devices", "ubc0", "00015")
+				plantRDMA(
+					f,
+					"hrn5_0",
+					devRel,
+					"hrn5_core",
+					"ub",
+					map[string]string{"numa_node": "1", "local_cpulist": "16-31"},
+					[]string{"ens0f0"},
+				)
+				f.symlink(devRel, filepath.Join("bus", "ub", "devices", "00015"))
+			},
+			want: []device.RDMADevice{{
+				Name:           "hrn5_0",
+				AllocationUnit: "00015",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "hrn5_core",
+				NumaAffinity:   "1",
+				CpuAffinity:    "16-31",
+				Ports: []device.RDMAPort{{
+					Number:    1,
+					NetDevs:   []string{"ens0f0"},
+					LinkLayer: "Ethernet",
+					State:     "ACTIVE",
+				}},
+			}},
+		},
+		{
+			name: "UB parent directly under bus/ub/devices with subsystem symlink",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"hrn5_1",
+					filepath.Join("bus", "ub", "devices", "00015"),
+					"hrn5_core",
+					"ub",
+					nil,
+					nil,
+				)
+			},
+			want: []device.RDMADevice{{
+				Name:           "hrn5_1",
+				AllocationUnit: "00015",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "hrn5_core",
+			}},
+		},
+		{
+			name: "UB parent without subsystem symlink falls back to path",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"hrn5_2",
+					filepath.Join("devices", "ub", "00016"),
+					"",
+					"",
+					nil,
+					nil,
+				)
+			},
+			want: []device.RDMADevice{{
+				Name:           "hrn5_2",
+				AllocationUnit: "00016",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+			}},
+		},
+		{
+			name: "UB parent under PCI path prefers subsystem over path",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"hrn5_3",
+					filepath.Join("devices", "pci0000:00", "0000:00:01.0", "00017"),
+					"hrn5_core",
+					"ub",
+					nil,
+					nil,
+				)
+			},
+			want: []device.RDMADevice{{
+				Name:           "hrn5_3",
+				AllocationUnit: "00017",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "hrn5_core",
+			}},
+		},
+		{
+			name: "non-PCI non-UB device under PCI path leaves coordinates empty",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"usb_0",
+					filepath.Join("devices", "pci0000:00", "0000:00:14.0", "usb1", "1-1", "1-1:1.0"),
+					"usbrd",
+					"usb",
+					nil,
+					nil,
+				)
+			},
+			want: []device.RDMADevice{{
+				Name:   "usb_0",
+				Owner:  device.RDMADeviceOwnerGPUStack,
+				Driver: "usbrd",
+			}},
+		},
+		{
+			name: "UB VF physfn populates ParentAllocationUnit while leaving ParentPciBusID empty",
+			build: func(f *sysfsFixture) {
+				pfRel := filepath.Join("devices", "ubc0", "00015")
+				vfRel := filepath.Join("devices", "ubc0", "00016")
+				plantRDMA(f, "hrn5_0", pfRel, "hrn5_core", "ub", nil, nil)
+				plantRDMA(f, "hrn5_1", vfRel, "hrn5_core", "ub", nil, nil)
+				f.symlink(pfRel, filepath.Join(vfRel, "physfn"))
+			},
+			want: []device.RDMADevice{
+				{
+					Name:           "hrn5_0",
+					AllocationUnit: "00015",
+					Owner:          device.RDMADeviceOwnerGPUStack,
+					Driver:         "hrn5_core",
+				},
+				{
+					Name:                 "hrn5_1",
+					AllocationUnit:       "00016",
+					Owner:                device.RDMADeviceOwnerGPUStack,
+					Driver:               "hrn5_core",
+					ParentAllocationUnit: "00015",
+					VirtualFunction:      true,
+				},
+			},
+		},
+		{
+			name: "virtual parent leaves PciBusID and AllocationUnit empty even with UB subsystem",
+			build: func(f *sysfsFixture) {
+				plantRDMA(
+					f,
+					"virt_ub_0",
+					filepath.Join("devices", "virtual", "net", "veth0"),
+					"",
+					"ub",
+					nil,
+					nil,
+				)
+				plantRDMA(
+					f,
+					"virt_pci_0",
+					filepath.Join("devices", "virtual", "net", "veth1"),
+					"",
+					"pci",
+					nil,
+					nil,
+				)
+			},
+			want: []device.RDMADevice{
+				{
+					Name:  "virt_pci_0",
+					Owner: device.RDMADeviceOwnerGPUStack,
+				},
+				{
+					Name:  "virt_ub_0",
+					Owner: device.RDMADeviceOwnerGPUStack,
+				},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSysfsFixture(t)
+			tc.build(f)
+			got, err := enumerateRDMAInterfaces(f.root)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestRDMASnapshotRevisionUBAllocationUnit verifies that RDMASnapshotRevision and
+// rdmaInterfacesChanged react to UB AllocationUnit population and changes.
+func TestRDMASnapshotRevisionUBAllocationUnit(t *testing.T) {
+	base := []device.RDMADevice{{
+		Name:           "hrn5_0",
+		AllocationUnit: "00015",
+		Owner:          device.RDMADeviceOwnerGPUStack,
+		Driver:         "hrn5_core",
+	}}
+	baseSnap := &device.RDMASnapshot{
+		Complete: true,
+		Revision: device.RDMASnapshotRevision(base),
+		Devices:  base,
+	}
+
+	testCases := []struct {
+		name        string
+		next        []device.RDMADevice
+		wantChanged bool
+	}{
+		{
+			name: "identical UB device keeps revision stable",
+			next: []device.RDMADevice{{
+				Name:           "hrn5_0",
+				AllocationUnit: "00015",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "hrn5_core",
+			}},
+			wantChanged: false,
+		},
+		{
+			name: "diagnostic-only difference keeps UB revision stable",
+			next: []device.RDMADevice{{
+				Name:           "hrn5_0",
+				AllocationUnit: "00015",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "hrn5_core",
+				Message:        "transient diagnostic",
+			}},
+			wantChanged: false,
+		},
+		{
+			name: "empty AllocationUnit differs from populated UB AllocationUnit",
+			next: []device.RDMADevice{{
+				Name:   "hrn5_0",
+				Owner:  device.RDMADeviceOwnerGPUStack,
+				Driver: "hrn5_core",
+			}},
+			wantChanged: true,
+		},
+		{
+			name: "different UB AllocationUnit changes revision",
+			next: []device.RDMADevice{{
+				Name:           "hrn5_0",
+				AllocationUnit: "00016",
+				Owner:          device.RDMADeviceOwnerGPUStack,
+				Driver:         "hrn5_core",
+			}},
+			wantChanged: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			nextRev := device.RDMASnapshotRevision(tc.next)
+			if tc.wantChanged {
+				assert.NotEqual(t, baseSnap.Revision, nextRev)
+			} else {
+				assert.Equal(t, baseSnap.Revision, nextRev)
+			}
+			assert.Equal(t, tc.wantChanged, rdmaInterfacesChanged(baseSnap, tc.next, nil))
+		})
+	}
 }
 
 // TestRDMAInventoryChanged pins the monitor trigger: an RDMA-class change takes a detect round on

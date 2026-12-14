@@ -457,6 +457,19 @@ type ModelDeploymentRole struct {
 	// +optional
 	Privileged bool `json:"privileged,omitempty" protobuf:"varint,11,opt,name=privileged"`
 
+	// HostPID controls whether this role's Pods share the host PID namespace.
+	//
+	// When omitted, hostPID is enabled automatically for managed Ascend 950 vLLM roles
+	// (excluding command take-over roles) so vllm-ascend CPU binding can locate and pin
+	// host uvb_poll_window_thread threads, and disabled for all other roles. Set true or
+	// false explicitly to override the default, for example setting false in namespaces
+	// enforcing baseline or restricted Pod Security Standards.
+	//
+	// Changing the effective value triggers a rolling replacement of this role's replicas.
+	//
+	// +optional
+	HostPID *bool `json:"hostPID,omitempty" protobuf:"varint,26,opt,name=hostPID"`
+
 	// Ports are the container ports to expose in addition to the engine's own. They do not
 	// reserve or select the transfer engine's runtime port window.
 	//
@@ -780,11 +793,12 @@ type ModelDeploymentRoleResources struct {
 
 	// Interface is the number of fabric interfaces one role Pod requests, as a whole number.
 	// Unset or zero requests none. A positive count selects the device-plugin resource of the
-	// effective cache or direct-transfer protocol. A single RDMA interface uses the shared
-	// resource; multiple RDMA interfaces use the exclusive resource. EFA uses its own plugin
-	// resource. Conflicting effective protocols are refused rather than assigned one of the
-	// available device families. Admission enforces the whole number and the protocol rules,
-	// the same as for accelerator; the schema carries no bound of its own.
+	// effective fabric protocol: RDMA requests use device.gpustack.ai/rdma.shared, and counts
+	// of 2 or more additionally require nodes with enough RDMA HCAs via
+	// feature.gpustack.ai/rdma.count placement affinity; EFA uses its own plugin resource.
+	// Conflicting effective protocols are refused rather than assigned one of the available
+	// device families. Admission enforces the whole number and the protocol rules, the same as
+	// for accelerator; the schema carries no bound of its own.
 	//
 	// +optional
 	Interface *resource.Quantity `json:"interface,omitempty" protobuf:"bytes,5,opt,name=interface"`

@@ -71,9 +71,9 @@ group; see [Engine Compatibility](../model-deployment/engine-versions.md#transpo
 
 - **TCP**: Needs no host privileges, but copies payloads through the kernel network stack.
 - **Host fabrics (`RDMA`, `EFA`)**: Enable `hostNetwork: true`, `IPC_LOCK`, `SYS_RESOURCE`, and
-  fabric resource requests (`device.gpustack.ai/rdma.shared` for `1`, `device.gpustack.ai/rdma` for
-  `> 1`, or `vpc.amazonaws.com/efa`) sized by *`members[].fabricInterfaceCount`* (default `1`). Do
-  not mount `/dev/infiniband` manually.
+  fabric resource requests (`device.gpustack.ai/rdma.shared` paired with
+  `feature.gpustack.ai/rdma.count > N-1` node affinity at `>= 2`, or `vpc.amazonaws.com/efa`) sized
+  by *`members[].fabricInterfaceCount`* (default `1`). Do not mount `/dev/infiniband` manually.
 - **Ports**: Group `<i>` serves HTTP on `8080 + <i>` (bound on the host network when `hostNetwork`
   is active). Data transfers use ephemeral ports negotiated via `P2PHANDSHAKE`, so open ephemeral
   port ranges in firewalls and `NetworkPolicy` rules.
@@ -153,12 +153,11 @@ engine and does not use a store. Leader `Lease` election requires Mooncake `0.3.
 - **Ascend A2/A3 and A5 UB/UBG/UBoE**: Omit *`fabricInterfaceCount`*. For A5 UBG or UBoE, set
   `ASCEND_GLOBAL_RESOURCE_CONFIG` in *`members[].extraEnv`* with `"comm_resource_config.protocol_desc"`
   set to `["ub_rtp:device"]` or `["uboe:device"]`.
-- **Ascend A5 Host RoCE (`roce:host`)**: Set `fabricInterfaceCount: 1` (or higher) on
-  `protocol: CANN` after preparing
+- **Ascend A5 Host RoCE (`roce:host`)**: Set `fabricInterfaceCount >= 1` on `protocol: CANN` after
   [Ascend host prerequisites](../../getting-started/vendor-prerequisites.md#ascend). The operator
-  grants `hostNetwork`, `IPC_LOCK`, `SYS_RESOURCE`, `device.gpustack.ai/rdma*`, read-only host
-  `/etc` at `/host/etc` (yielding when user *`hostPaths`* or *`localDisks`* overlaps `/host/etc`
-  or `/etc/hixlep`), and defaulted `ASCEND_LOCAL_COMM_RES=""`.
+  grants `hostNetwork`, `IPC_LOCK`, `SYS_RESOURCE`, `device.gpustack.ai/rdma.shared` (`rdma.count >
+  N-1` at `>= 2`), read-only `/host/etc` (yielding on *`hostPaths`*/*`localDisks`* overlap), and
+  defaulted `ASCEND_LOCAL_COMM_RES=""`.
 - **Ascend Host RoCE startup probe**: When *`members[].extraEnv`* omits
   `ASCEND_GLOBAL_RESOURCE_CONFIG`, the operator wraps `mc_store_rest_server` in `sh`:
   non-empty `ASCEND_LOCAL_COMM_RES` skips probing; otherwise startup probes `/etc/hixlep` then

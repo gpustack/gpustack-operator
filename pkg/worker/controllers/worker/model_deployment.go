@@ -2605,18 +2605,18 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 		// fields below are set unconditionally rather than behind a test.
 		encoderLeg := modelDeploymentEPDEncoderLeg(md, role, manufacturer)
 		encoderURLs := modelDeploymentEPDEncoderURLs(md)
-		efaActive := awsEFAEnabled || slices.Contains(interfaceProtocols, "efa")
+		var protocols []string
+		if len(role.Command) == 0 &&
+			roleKind != workercore.ModelDeploymentRoleKindEncode {
+			protocols = interfaceProtocols
+		}
+		efaActive := awsEFAEnabled || slices.Contains(protocols, "efa")
 		if in.Artifact != nil && manufacturer != nodefeature.ManufacturerAscend {
 			in.Artifact.ModelTransferEFA = efaActive
 		}
 		remoteDelivery := in.Artifact != nil &&
 			in.Artifact.Delivery == workercore.ModelDeploymentModelDeliveryRemote
 		kvDirectProtocol := modelDeploymentAscendKVDirectProtocol(md, role, manufacturer, family)
-		var protocols []string
-		if len(role.Command) == 0 &&
-			ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindEncode {
-			protocols = interfaceProtocols
-		}
 		rdmaStoreCovered := len(protocols) > 0 &&
 			!slices.ContainsFunc(protocols, func(p string) bool { return p != "rdma" })
 		remoteInterfaceEligible := remoteDelivery
@@ -2624,6 +2624,7 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			modelDeploymentRoleRequestsInterfaces(role) &&
 			kvDirectProtocol == "" &&
 			!rdmaStoreCovered &&
+			ModelDeploymentStandaloneInterfaceProtocol(md, role, manufacturer, efaActive) == "" &&
 			manufacturer == nodefeature.ManufacturerAscend &&
 			family == nodefeature.AcceleratorFamilyAscend950 &&
 			in.Artifact != nil &&
@@ -2640,8 +2641,8 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			remoteInterfaceEligible = remotePolicy == settings.ModelArtifactRemoteDeliveryPrefer ||
 				remotePolicy == settings.ModelArtifactRemoteDeliveryRequire
 		}
-		directProtocol := ModelDeploymentDirectInterfaceProtocol(
-			md, role, manufacturer, family, remoteInterfaceEligible, efaActive,
+		directProtocol := ModelDeploymentRoleInterfaceProtocol(
+			md, role, manufacturer, family, protocols, remoteInterfaceEligible, efaActive,
 		)
 		var interfaceResource core.ResourceName
 		if modelDeploymentRoleRequestsInterfaces(role) {

@@ -8,6 +8,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/device"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 )
 
 // rdmaAppliedSelection holds the active HCA candidate set resolved for this node.
@@ -109,14 +110,14 @@ func captureRDMAInterfaceSnapshotFrom(
 		}
 
 		boundHCAs := make(map[string]struct{}, len(interfaces))
-		pfByPCI := make(map[string]int, len(interfaces))
+		pfByUnit := make(map[string]int, len(interfaces))
 		for i := range interfaces {
 			iface := &interfaces[i]
 			if iface.RDMADevice != "" {
 				boundHCAs[iface.RDMADevice] = struct{}{}
 			}
 			if iface.PciBusID != "" {
-				pfByPCI[iface.PciBusID] = i
+				pfByUnit[iface.PciBusID] = i
 			}
 			for j := range iface.VirtualFunctions {
 				vf := &iface.VirtualFunctions[j]
@@ -124,6 +125,19 @@ func captureRDMAInterfaceSnapshotFrom(
 					boundHCAs[vf.RDMADevice] = struct{}{}
 				}
 			}
+		}
+
+		unitOf := func(dev *device.RDMADevice) string {
+			if dev.AllocationUnit != "" {
+				return dev.AllocationUnit
+			}
+			return dev.PciBusID
+		}
+		parentUnitOf := func(dev *device.RDMADevice) string {
+			if dev.ParentAllocationUnit != "" {
+				return dev.ParentAllocationUnit
+			}
+			return dev.ParentPciBusID
 		}
 
 		for i := range inv.Devices {
@@ -141,12 +155,13 @@ func captureRDMAInterfaceSnapshotFrom(
 			if dev.VirtualFunction {
 				continue
 			}
+			unit := unitOf(dev)
 			if _, bound := boundHCAs[dev.Name]; bound {
-				if dev.PciBusID != "" {
-					if _, exists := pfByPCI[dev.PciBusID]; !exists {
+				if unit != "" {
+					if _, exists := pfByUnit[unit]; !exists {
 						for idx := range interfaces {
 							if interfaces[idx].RDMADevice == dev.Name {
-								pfByPCI[dev.PciBusID] = idx
+								pfByUnit[unit] = idx
 								break
 							}
 						}
@@ -164,9 +179,9 @@ func captureRDMAInterfaceSnapshotFrom(
 				Link:         linkFrom(dev.Ports),
 			})
 			boundHCAs[dev.Name] = struct{}{}
-			if dev.PciBusID != "" {
-				if _, exists := pfByPCI[dev.PciBusID]; !exists {
-					pfByPCI[dev.PciBusID] = len(interfaces) - 1
+			if unit != "" {
+				if _, exists := pfByUnit[unit]; !exists {
+					pfByUnit[unit] = len(interfaces) - 1
 				}
 			}
 		}
@@ -188,15 +203,16 @@ func captureRDMAInterfaceSnapshotFrom(
 				RDMADevice:   dev.Name,
 				Link:         linkFrom(dev.Ports),
 			}
-			if dev.ParentPciBusID != "" {
-				if pfIdx, ok := pfByPCI[dev.ParentPciBusID]; ok {
+			parentUnit := parentUnitOf(dev)
+			if parentUnit != "" {
+				if pfIdx, ok := pfByUnit[parentUnit]; ok {
 					interfaces[pfIdx].SRIOV = true
 					interfaces[pfIdx].VirtualFunctions = append(interfaces[pfIdx].VirtualFunctions, vf)
 					boundHCAs[dev.Name] = struct{}{}
 					continue
 				}
 			}
-			parentName := dev.ParentPciBusID
+			parentName := parentUnit
 			if parentName == "" {
 				parentName = dev.Name
 			}
@@ -208,8 +224,8 @@ func captureRDMAInterfaceSnapshotFrom(
 				RDMA:             true,
 				VirtualFunctions: []workercore.DeviceInterfaceVirtualFunction{vf},
 			})
-			if dev.ParentPciBusID != "" {
-				pfByPCI[dev.ParentPciBusID] = len(interfaces) - 1
+			if parentUnit != "" {
+				pfByUnit[parentUnit] = len(interfaces) - 1
 			}
 			boundHCAs[dev.Name] = struct{}{}
 		}
@@ -258,6 +274,48 @@ func captureRDMAInterfaceSnapshotFrom(
 	return snap
 }
 
+// endpoints derives the deduplicated RDMA endpoints served under mode in first-seen hardware
+// order. Multiple netdevs bound to the same HCA collapse into one endpoint whose link verdict
+// merges deterministically with precedence OK > Unverified/nil > Failed.
+func (s rdmaInterfaceSnapshot) endpoints(mode workercore.DeviceAllocationMode) []rdmaEndpoint {
+	out := make([]rdmaEndpoint, 0, len(s.interfaces))
+	indexByRes := make(map[Resource]int, len(s.interfaces))
+	for i := range s.interfaces {
+		iface := &s.interfaces[i]
+		for _, ep := range rdmaEndpoints(iface, mode) {
+			if idx, dup := indexByRes[ep.Resource]; dup {
+				existing := &out[idx]
+				if rdmaLinkRank(ep.Link) > rdmaLinkRank(existing.Link) {
+					existing.Link = ep.Link
+				}
+				if existing.Topology == nil && ep.Topology != nil {
+					existing.Topology = ep.Topology
+				}
+				continue
+			}
+			indexByRes[ep.Resource] = len(out)
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+// rdmaLinkRank orders link verdicts so deduplication resolves deterministically:
+// OK > Unverified > nil > Failed.
+func rdmaLinkRank(link *workercore.DeviceInterfaceLink) int {
+	if link == nil {
+		return 1
+	}
+	switch link.State {
+	case workercore.DeviceInterfaceLinkStateOK:
+		return 3
+	case workercore.DeviceInterfaceLinkStateFailed:
+		return 0
+	default:
+		return 2
+	}
+}
+
 // isHCAEligible reports whether the named HCA is eligible for healthy advertisement, preferred
 // allocation, and container device injection under this snapshot.
 func (s rdmaInterfaceSnapshot) isHCAEligible(hca string) bool {
@@ -277,30 +335,8 @@ func (s rdmaInterfaceSnapshot) isHCAEligible(hca string) bool {
 // rdmaLinkFromPorts derives the link verdict for a synthesized verbs device from its observed
 // ports, following the same rule the detector uses for netdev-bound RDMA links.
 func rdmaLinkFromPorts(ports []device.RDMAPort) *workercore.DeviceInterfaceLink {
-	if len(ports) == 0 {
-		return &workercore.DeviceInterfaceLink{
-			State: workercore.DeviceInterfaceLinkStateUnverified,
-		}
-	}
-	unreadable := false
-	for i := range ports {
-		p := &ports[i]
-		if p.State == "ACTIVE" && p.PhysicalState == "LinkUp" {
-			return &workercore.DeviceInterfaceLink{
-				State: workercore.DeviceInterfaceLinkStateOK,
-			}
-		}
-		if p.State == "" || p.PhysicalState == "" {
-			unreadable = true
-		}
-	}
-	if unreadable {
-		return &workercore.DeviceInterfaceLink{
-			State: workercore.DeviceInterfaceLinkStateUnverified,
-		}
-	}
 	return &workercore.DeviceInterfaceLink{
-		State: workercore.DeviceInterfaceLinkStateFailed,
+		State: nodefeature.RDMALinkStateFromPorts(ports),
 	}
 }
 

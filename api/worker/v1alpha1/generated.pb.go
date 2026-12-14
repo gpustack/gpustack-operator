@@ -2927,6 +2927,18 @@ func (m *InstanceResources) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.Interface != nil {
+		{
+			size, err := m.Interface.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x42
+	}
 	i -= len(m.AcceleratorPartitionedProfile)
 	copy(dAtA[i:], m.AcceleratorPartitionedProfile)
 	i = encodeVarintGenerated(dAtA, i, uint64(len(m.AcceleratorPartitionedProfile)))
@@ -10012,6 +10024,18 @@ func (m *ModelDeploymentRole) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if m.HostPID != nil {
+		i--
+		if *m.HostPID {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0xd0
+	}
 	if m.KernelArtifactRef != nil {
 		{
 			size, err := m.KernelArtifactRef.MarshalToSizedBuffer(dAtA[:i])
@@ -17440,6 +17464,10 @@ func (m *InstanceResources) Size() (n int) {
 	n += 1 + sovGenerated(uint64(m.AcceleratorSlicedCoresPercentage))
 	l = len(m.AcceleratorPartitionedProfile)
 	n += 1 + l + sovGenerated(uint64(l))
+	if m.Interface != nil {
+		l = m.Interface.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -20085,6 +20113,9 @@ func (m *ModelDeploymentRole) Size() (n int) {
 	if m.KernelArtifactRef != nil {
 		l = m.KernelArtifactRef.Size()
 		n += 2 + l + sovGenerated(uint64(l))
+	}
+	if m.HostPID != nil {
+		n += 3
 	}
 	return n
 }
@@ -23047,6 +23078,7 @@ func (this *InstanceResources) String() string {
 		`AcceleratorSlicedMemoryPercentage:` + fmt.Sprintf("%v", this.AcceleratorSlicedMemoryPercentage) + `,`,
 		`AcceleratorSlicedCoresPercentage:` + fmt.Sprintf("%v", this.AcceleratorSlicedCoresPercentage) + `,`,
 		`AcceleratorPartitionedProfile:` + fmt.Sprintf("%v", this.AcceleratorPartitionedProfile) + `,`,
+		`Interface:` + strings.Replace(fmt.Sprintf("%v", this.Interface), "Quantity", "resource.Quantity", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -25040,6 +25072,7 @@ func (this *ModelDeploymentRole) String() string {
 		`RuntimeControl:` + strings.Replace(this.RuntimeControl.String(), "ModelDeploymentRoleRuntimeControl", "ModelDeploymentRoleRuntimeControl", 1) + `,`,
 		`EngineVersion:` + fmt.Sprintf("%v", this.EngineVersion) + `,`,
 		`KernelArtifactRef:` + strings.Replace(fmt.Sprintf("%v", this.KernelArtifactRef), "LocalObjectReference", "v12.LocalObjectReference", 1) + `,`,
+		`HostPID:` + valueToStringGenerated(this.HostPID) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -34329,6 +34362,42 @@ func (m *InstanceResources) Unmarshal(dAtA []byte) error {
 				return io.ErrUnexpectedEOF
 			}
 			m.AcceleratorPartitionedProfile = string(dAtA[iNdEx:postIndex])
+			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Interface", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Interface == nil {
+				m.Interface = &resource.Quantity{}
+			}
+			if err := m.Interface.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
@@ -57887,6 +57956,27 @@ func (m *ModelDeploymentRole) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 26:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field HostPID", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			b := bool(v != 0)
+			m.HostPID = &b
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])

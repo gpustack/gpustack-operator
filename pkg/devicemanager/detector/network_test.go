@@ -1131,6 +1131,7 @@ func TestEnumerateInterfacesJoinsSoftwareRDMAByNetdev(t *testing.T) {
 			},
 			wantLabels: map[string]string{
 				nodefeature.NodeRDMACapableLabelKey:  "true",
+				nodefeature.NodeRDMACountLabelKey:    "1",
 				nodefeature.NodeRDMANumaLabelKey:     "0",
 				nodefeature.NodeRDMADistanceLabelKey: "PIX",
 			},
@@ -1201,6 +1202,7 @@ func TestEnumerateInterfacesJoinsSoftwareRDMAByNetdev(t *testing.T) {
 			},
 			wantLabels: map[string]string{
 				nodefeature.NodeRDMACapableLabelKey:  "true",
+				nodefeature.NodeRDMACountLabelKey:    "1",
 				nodefeature.NodeRDMANumaLabelKey:     "0",
 				nodefeature.NodeRDMADistanceLabelKey: "PIX",
 			},

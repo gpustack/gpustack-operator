@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -34,7 +33,10 @@ import (
 //     .sliced.memory-mib) is folded into the credit-counting .sliced.units, while a partition
 //     request folds the profile's VRAM into .partitioned.units. Any client-supplied units value is
 //     ignored and recomputed, since it is webhook-derived only. A shared request of two or more
-//     cards is pinned to nodes carrying that many cards (see pinSharedCardCount).
+//     cards is pinned to nodes carrying that many cards (see pinSharedCardCount), a shared RDMA
+//     request of two or more HCAs is pinned to nodes carrying that many HCAs (see
+//     pinSharedRDMACount), and non-privileged containers requesting RDMA receive IPC_LOCK and
+//     SYS_RESOURCE unless dropped (see injectRDMACapabilities).
 //   - Validating: it enforces the normative accelerator request rules (see
 //     validatePodAcceleratorRequest) plus the per-family shape checks.
 //
@@ -349,7 +351,114 @@ func (r *PodWebhook) Default(ctx context.Context, obj runtime.Object) error {
 		}
 	}
 
-	return r.pinSharedCardCount(ctx, pod)
+	injectRDMACapabilities(pod)
+
+	if err := r.pinSharedCardCount(ctx, pod); err != nil {
+		return err
+	}
+	pinSharedRDMACount(pod)
+	return nil
+}
+
+var (
+	rdmaResourceNames = [3]core.ResourceName{
+		nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeExclusive),
+		nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared),
+		nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModePartitioned),
+	}
+	rdmaDefaultCapabilities = [2]core.Capability{"IPC_LOCK", "SYS_RESOURCE"}
+)
+
+// containerHasPositiveRDMA reports whether ctr requests a positive quantity of any
+// operator-managed RDMA resource in Requests or Limits.
+func containerHasPositiveRDMA(ctr *core.Container) bool {
+	for _, key := range rdmaResourceNames {
+		if q, ok := ctr.Resources.Requests[key]; ok && q.Sign() > 0 {
+			return true
+		}
+		if q, ok := ctr.Resources.Limits[key]; ok && q.Sign() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCapability(c core.Capability) string {
+	s := strings.ToUpper(strings.TrimSpace(string(c)))
+	return strings.TrimPrefix(s, "CAP_")
+}
+
+// injectRDMACapabilities appends IPC_LOCK and SYS_RESOURCE to every non-privileged
+// container (init, native sidecar, or app) requesting a positive RDMA resource,
+// respecting explicit Capabilities.Drop entries (including ALL) and deduplicating
+// against Capabilities.Add.
+func injectRDMACapabilities(pod *core.Pod) {
+	for _, pc := range podContainers(pod) {
+		ctr := pc.ctr
+		if !containerHasPositiveRDMA(ctr) {
+			continue
+		}
+		if ctr.SecurityContext != nil && ctr.SecurityContext.Privileged != nil && *ctr.SecurityContext.Privileged {
+			continue
+		}
+
+		var dropped, added sets.Set[string]
+		if ctr.SecurityContext != nil && ctr.SecurityContext.Capabilities != nil {
+			caps := ctr.SecurityContext.Capabilities
+			if len(caps.Drop) > 0 {
+				dropped = sets.New[string]()
+				for _, c := range caps.Drop {
+					dropped.Insert(normalizeCapability(c))
+				}
+			}
+			if len(caps.Add) > 0 {
+				added = sets.New[string]()
+				for _, c := range caps.Add {
+					added.Insert(normalizeCapability(c))
+				}
+			}
+		}
+		if dropped.Has("ALL") {
+			continue
+		}
+
+		var toAdd []core.Capability
+		for _, capName := range rdmaDefaultCapabilities {
+			norm := string(capName)
+			if dropped.Has(norm) || added.Has(norm) {
+				continue
+			}
+			toAdd = append(toAdd, capName)
+		}
+		if len(toAdd) == 0 {
+			continue
+		}
+		if ctr.SecurityContext == nil {
+			ctr.SecurityContext = &core.SecurityContext{}
+		}
+		if ctr.SecurityContext.Capabilities == nil {
+			ctr.SecurityContext.Capabilities = &core.Capabilities{}
+		}
+		ctr.SecurityContext.Capabilities.Add = append(ctr.SecurityContext.Capabilities.Add, toAdd...)
+	}
+}
+
+// pinSharedRDMACount confines a shared RDMA request of N >= 2 to nodes carrying at least N
+// usable whole-function RDMA HCAs by requiring feature.gpustack.ai/rdma.count > N-1. N is
+// the largest container's request across init, sidecar, and app containers. Unlike
+// pinSharedCardCount, this uses the fixed RDMA count label key and never calls frontingPool,
+// so CPU-only queue Pods work with zero extra API reads.
+func pinSharedRDMACount(pod *core.Pod) {
+	sharedRDMA := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+	var hcas int64
+	for _, pc := range podContainers(pod) {
+		for _, rl := range []core.ResourceList{pc.ctr.Resources.Requests, pc.ctr.Resources.Limits} {
+			if q, ok := rl[sharedRDMA]; ok && q.Sign() > 0 {
+				hcas = max(hcas, q.Value())
+			}
+		}
+	}
+	nodefeature.PinSharedRDMACount(&pod.Spec, hcas)
 }
 
 // pinSharedCardCount confines a shared request of N >= 2 to nodes carrying at least N cards of the
@@ -387,35 +496,11 @@ func (r *PodWebhook) pinSharedCardCount(ctx context.Context, pod *core.Pod) erro
 		return fmt.Errorf("%s %s names no accelerator group, so a shared request of %d cannot be pinned to nodes with that many cards",
 			pool.kind, pool.name, cards)
 	}
-	pin := core.NodeSelectorRequirement{
+	nodefeature.AddRequiredNodeAffinityRequirement(&pod.Spec, core.NodeSelectorRequirement{
 		Key:      nodefeature.AcceleratableFeatureLabelPrefix + pool.acceleratorGroup + ".count",
 		Operator: core.NodeSelectorOpGt,
 		Values:   []string{strconv.FormatInt(cards-1, 10)},
-	}
-
-	if pod.Spec.Affinity == nil {
-		pod.Spec.Affinity = &core.Affinity{}
-	}
-	if pod.Spec.Affinity.NodeAffinity == nil {
-		pod.Spec.Affinity.NodeAffinity = &core.NodeAffinity{}
-	}
-	na := pod.Spec.Affinity.NodeAffinity
-	if na.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		na.RequiredDuringSchedulingIgnoredDuringExecution = &core.NodeSelector{}
-	}
-	required := na.RequiredDuringSchedulingIgnoredDuringExecution
-	// Terms are ORed, so the pin joins every one of them; a Pod requiring nothing gets one term.
-	if len(required.NodeSelectorTerms) == 0 {
-		required.NodeSelectorTerms = []core.NodeSelectorTerm{{}}
-	}
-	for i := range required.NodeSelectorTerms {
-		term := &required.NodeSelectorTerms[i]
-		if !slices.ContainsFunc(term.MatchExpressions, func(e core.NodeSelectorRequirement) bool {
-			return e.Key == pin.Key && e.Operator == pin.Operator && slices.Equal(e.Values, pin.Values)
-		}) {
-			term.MatchExpressions = append(term.MatchExpressions, pin)
-		}
-	}
+	})
 	return nil
 }
 

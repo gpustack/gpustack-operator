@@ -6,8 +6,8 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: main
     kvcache.gpustack.ai/client-config: '{"metadata_server":"P2PHANDSHAKE","master_server_address":"shared-kv-master.gpustack-system.svc:50051","protocol":"ascend","device_name":"","mode":"standalone-store","global_segment_size":0,"local_buffer_size":134217728,"tenant_id":"chat"}'
-    modeldeployment.gpustack.ai/pod-spec-hash: 94ed1bc09c8130ed940997e8f3d6cbc8c977044a47e8d02c3a2162785369fbe2
-    modeldeployment.gpustack.ai/render-version: "7"
+    modeldeployment.gpustack.ai/pod-spec-hash: 880571cc03c26302cb5ef4aa852e00bc5cfdcb487bfac93437195b6ce26638e3
+    modeldeployment.gpustack.ai/render-version: "8"
     note.gpustack.ai/role: main
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -182,6 +182,7 @@ spec:
       name: gpustack-engine-sentinel
       readOnly: true
   enableServiceLinks: false
+  hostPID: true
   restartPolicy: Always
   runtimeClassName: ascend
   terminationGracePeriodSeconds: 30

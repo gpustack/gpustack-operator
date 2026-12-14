@@ -29,26 +29,30 @@ func TestRDMAServingWithoutOwner(t *testing.T) {
 	cases := []struct {
 		name        string
 		mode        workercore.DeviceAllocationMode
-		id          string
+		oldID       string
+		newID       string
 		env         string
 		partitioned bool
 	}{
 		{
-			name: "exclusive",
-			mode: workercore.DeviceAllocationModeExclusive,
-			id:   "ib0:ib0:0000",
-			env:  "GPUSTACK_RDMA_DEVICES",
+			name:  "exclusive",
+			mode:  workercore.DeviceAllocationModeExclusive,
+			oldID: "mlx5_1:mlx5_1:0000",
+			newID: "mlx5_2:mlx5_2:0000",
+			env:   "GPUSTACK_RDMA_DEVICES",
 		},
 		{
-			name: "shared",
-			mode: workercore.DeviceAllocationModeShared,
-			id:   "ib0:ib0:0000",
-			env:  "GPUSTACK_RDMA_DEVICES",
+			name:  "shared",
+			mode:  workercore.DeviceAllocationModeShared,
+			oldID: "mlx5_1:mlx5_1:0000",
+			newID: "mlx5_2:mlx5_2:0000",
+			env:   "GPUSTACK_RDMA_DEVICES",
 		},
 		{
 			name:        "partitioned",
 			mode:        workercore.DeviceAllocationModePartitioned,
-			id:          "pf0:vf0:0000",
+			oldID:       "mlx5_1:mlx5_1:0000",
+			newID:       "mlx5_2:mlx5_2:0000",
 			env:         "GPUSTACK_RDMA_DEVICES",
 			partitioned: true,
 		},
@@ -121,14 +125,14 @@ func TestRDMAServingWithoutOwner(t *testing.T) {
 			t.Cleanup(func() { _ = oldConn.Close() })
 			oldClient := deviceplugin.NewDevicePluginClient(oldConn)
 
-			allocate := func(client deviceplugin.DevicePluginClient) (*AllocateResponse, error) {
+			allocate := func(client deviceplugin.DevicePluginClient, id string) (*AllocateResponse, error) {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				return client.Allocate(ctx, allocateRequest(tc.id))
+				return client.Allocate(ctx, allocateRequest(id))
 			}
-			checkGrant := func(client deviceplugin.DevicePluginClient, hca, node string) {
+			checkGrant := func(client deviceplugin.DevicePluginClient, id, hca, node string) {
 				t.Helper()
-				resp, err := allocate(client)
+				resp, err := allocate(client, id)
 				require.NoError(t, err)
 				require.Len(t, resp.ContainerResponses, 1)
 				grant := resp.ContainerResponses[0]
@@ -138,7 +142,7 @@ func TestRDMAServingWithoutOwner(t *testing.T) {
 					HostPath: f.nodePath(node), ContainerPath: f.nodePath(node), Permissions: "rw",
 				}}, deviceSpecsOf(grant))
 			}
-			checkGrant(oldClient, "mlx5_1", "uverbs1")
+			checkGrant(oldClient, tc.oldID, "mlx5_1", "uverbs1")
 
 			replacement := newServer("mlx5_2")
 			start(replacement)
@@ -151,16 +155,16 @@ func TestRDMAServingWithoutOwner(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = newConn.Close() })
 			newClient := deviceplugin.NewDevicePluginClient(newConn)
-			checkGrant(newClient, "mlx5_2", "uverbs2")
-			checkGrant(oldClient, "mlx5_1", "uverbs1")
+			checkGrant(newClient, tc.newID, "mlx5_2", "uverbs2")
+			checkGrant(oldClient, tc.oldID, "mlx5_1", "uverbs1")
 			require.EqualValues(t, 1, oldDials.Load())
 
 			// Stopping the old server is a negative control for the old connection.
 			// It must not disturb the replacement's already established connection.
 			stopOld()
-			_, err = allocate(oldClient)
+			_, err = allocate(oldClient, tc.oldID)
 			require.Error(t, err)
-			checkGrant(newClient, "mlx5_2", "uverbs2")
+			checkGrant(newClient, tc.newID, "mlx5_2", "uverbs2")
 		})
 	}
 }

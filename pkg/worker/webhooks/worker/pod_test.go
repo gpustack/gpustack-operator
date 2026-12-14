@@ -1283,3 +1283,613 @@ func TestPodWebhook_SequentialInitContainers(t *testing.T) {
 		})
 	}
 }
+
+func TestPodWebhook_DefaultRDMACapabilities(t *testing.T) {
+	rdmaExclusive := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeExclusive)
+	rdmaShared := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+	rdmaPartitioned := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModePartitioned)
+	nvidiaExclusive := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeExclusive)
+	always := core.ContainerRestartPolicyAlways
+
+	boolPtr := func(v bool) *bool { return &v }
+	rl := func(m map[core.ResourceName]string) core.ResourceList {
+		if m == nil {
+			return nil
+		}
+		out := core.ResourceList{}
+		for k, v := range m {
+			out[k] = resource.MustParse(v)
+		}
+		return out
+	}
+	podWithContainers := func(inits, apps []core.Container) *core.Pod {
+		return &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "default",
+				Name:      "p",
+				Labels:    map[string]string{kueuectrlconst.QueueLabel: testLocalQueueName},
+			},
+			Spec: core.PodSpec{
+				InitContainers: inits,
+				Containers:     apps,
+			},
+		}
+	}
+
+	cases := []struct {
+		name     string
+		pod      *core.Pod
+		runs     int
+		wantInit []*core.SecurityContext
+		wantApp  []*core.SecurityContext
+	}{
+		{
+			name: "exclusive RDMA in requests and limits injects IPC_LOCK and SYS_RESOURCE",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaExclusive: "1"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaExclusive: "1"}),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "shared RDMA in requests only injects capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "partitioned RDMA in limits only injects capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaPartitioned: "1"}),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "zero request with positive limit still injects capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "0"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "zero RDMA quantity does not inject capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaExclusive: "0", rdmaShared: "0", rdmaPartitioned: "0"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaExclusive: "0", rdmaShared: "0", rdmaPartitioned: "0"}),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{nil},
+		},
+		{
+			name: "non-RDMA resources do not inject capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{
+						core.ResourceCPU:               "1",
+						nvidiaExclusive:                "1",
+						"vpc.amazonaws.com/efa":        "1",
+						"device.gpustack.ai/rdma.fake": "1",
+					}),
+					Limits: rl(map[core.ResourceName]string{
+						core.ResourceCPU:               "1",
+						nvidiaExclusive:                "1",
+						"vpc.amazonaws.com/efa":        "1",
+						"device.gpustack.ai/rdma.fake": "1",
+					}),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{nil},
+		},
+		{
+			name: "injects across init container, native sidecar, and app container while skipping non-RDMA sibling",
+			pod: podWithContainers(
+				[]core.Container{
+					{
+						Name: "init-rdma",
+						Resources: core.ResourceRequirements{
+							Limits: rl(map[core.ResourceName]string{rdmaExclusive: "1"}),
+						},
+					},
+					{
+						Name:          "sidecar-rdma",
+						RestartPolicy: &always,
+						Resources: core.ResourceRequirements{
+							Requests: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+						},
+					},
+				},
+				[]core.Container{
+					{
+						Name: "app-rdma",
+						Resources: core.ResourceRequirements{
+							Limits: rl(map[core.ResourceName]string{rdmaPartitioned: "1"}),
+						},
+					},
+					{
+						Name: "app-cpu",
+						Resources: core.ResourceRequirements{
+							Requests: rl(map[core.ResourceName]string{core.ResourceCPU: "100m"}),
+						},
+					},
+				},
+			),
+			wantInit: []*core.SecurityContext{
+				{Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}}},
+				{Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}}},
+			},
+			wantApp: []*core.SecurityContext{
+				{Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}}},
+				nil,
+			},
+		},
+		{
+			name: "privileged true skips capability injection",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Privileged: boolPtr(true),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Privileged: boolPtr(true),
+			}},
+		},
+		{
+			name: "privileged false injects capabilities and preserves allowPrivilegeEscalation",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Privileged:               boolPtr(false),
+					AllowPrivilegeEscalation: boolPtr(false),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Privileged:               boolPtr(false),
+				AllowPrivilegeEscalation: boolPtr(false),
+				Capabilities:             &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "allowPrivilegeEscalation true is preserved without mutating privileged",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					AllowPrivilegeEscalation: boolPtr(true),
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				AllowPrivilegeEscalation: boolPtr(true),
+				Capabilities:             &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "drop IPC_LOCK adds only SYS_RESOURCE",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Drop: []core.Capability{"IPC_LOCK"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{
+					Add:  []core.Capability{"SYS_RESOURCE"},
+					Drop: []core.Capability{"IPC_LOCK"},
+				},
+			}},
+		},
+		{
+			name: "drop cap_ipc_lock is normalized case-insensitively with CAP_ prefix stripped",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Drop: []core.Capability{"cap_ipc_lock"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{
+					Add:  []core.Capability{"SYS_RESOURCE"},
+					Drop: []core.Capability{"cap_ipc_lock"},
+				},
+			}},
+		},
+		{
+			name: "drop SYS_RESOURCE adds only IPC_LOCK",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Drop: []core.Capability{"SYS_RESOURCE"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{
+					Add:  []core.Capability{"IPC_LOCK"},
+					Drop: []core.Capability{"SYS_RESOURCE"},
+				},
+			}},
+		},
+		{
+			name: "drop CAP_SYS_RESOURCE adds only IPC_LOCK",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Drop: []core.Capability{"CAP_SYS_RESOURCE"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{
+					Add:  []core.Capability{"IPC_LOCK"},
+					Drop: []core.Capability{"CAP_SYS_RESOURCE"},
+				},
+			}},
+		},
+		{
+			name: "drop ALL skips both capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Drop: []core.Capability{"ALL"}},
+			}},
+		},
+		{
+			name: "drop cap_all skips both capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Drop: []core.Capability{"cap_all"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Drop: []core.Capability{"cap_all"}},
+			}},
+		},
+		{
+			name: "existing Add CAP_IPC_LOCK deduplicates and appends only SYS_RESOURCE",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Add: []core.Capability{"CAP_IPC_LOCK"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"CAP_IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "existing Add ipc_lock deduplicates and preserves other capabilities",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+				SecurityContext: &core.SecurityContext{
+					Capabilities: &core.Capabilities{Add: []core.Capability{"NET_BIND_SERVICE", "ipc_lock"}},
+				},
+			}}),
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"NET_BIND_SERVICE", "ipc_lock", "SYS_RESOURCE"}},
+			}},
+		},
+		{
+			name: "defaulting twice is idempotent",
+			pod: podWithContainers(nil, []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+			}}),
+			runs: 2,
+			wantApp: []*core.SecurityContext{{
+				Capabilities: &core.Capabilities{Add: []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}},
+			}},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := &PodWebhook{}
+			pod := c.pod.DeepCopy()
+			for range max(c.runs, 1) {
+				assert.NoError(t, w.Default(context.Background(), pod))
+			}
+			for i, want := range c.wantInit {
+				assert.Equal(t, want, pod.Spec.InitContainers[i].SecurityContext, "init container %d", i)
+			}
+			for i, want := range c.wantApp {
+				assert.Equal(t, want, pod.Spec.Containers[i].SecurityContext, "app container %d", i)
+			}
+		})
+	}
+}
+
+func TestPodWebhook_DefaultSharedRDMAPinsCount(t *testing.T) {
+	rdmaExclusive := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeExclusive)
+	rdmaShared := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+	rdmaPartitioned := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModePartitioned)
+	sharedCard := nodefeature.GetAcceleratableResourceName(nodefeature.ManufacturerNVIDIA, workercore.DeviceAllocationModeShared)
+	always := core.ContainerRestartPolicyAlways
+
+	rdmaPin := func(gt string) core.NodeSelectorRequirement {
+		return core.NodeSelectorRequirement{
+			Key:      nodefeature.NodeRDMACountLabelKey,
+			Operator: core.NodeSelectorOpGt,
+			Values:   []string{gt},
+		}
+	}
+	zone := core.NodeSelectorRequirement{Key: core.LabelTopologyZone, Operator: core.NodeSelectorOpIn, Values: []string{"a"}}
+	host := core.NodeSelectorRequirement{Key: core.LabelHostname, Operator: core.NodeSelectorOpNotIn, Values: []string{"h"}}
+
+	required := func(terms ...[]core.NodeSelectorRequirement) *core.Affinity {
+		sel := &core.NodeSelector{}
+		for _, term := range terms {
+			sel.NodeSelectorTerms = append(sel.NodeSelectorTerms, core.NodeSelectorTerm{MatchExpressions: term})
+		}
+		return &core.Affinity{NodeAffinity: &core.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: sel}}
+	}
+	rl := func(m map[core.ResourceName]string) core.ResourceList {
+		if m == nil {
+			return nil
+		}
+		out := core.ResourceList{}
+		for k, v := range m {
+			out[k] = resource.MustParse(v)
+		}
+		return out
+	}
+
+	cases := []struct {
+		name     string
+		inits    []core.Container
+		apps     []core.Container
+		affinity *core.Affinity
+		runs     int
+		want     *core.Affinity
+	}{
+		{
+			name: "zero shared RDMA is not pinned",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "0"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaShared: "0"}),
+				},
+			}},
+			want: nil,
+		},
+		{
+			name: "one shared RDMA is not pinned",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "1"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaShared: "1"}),
+				},
+			}},
+			want: nil,
+		},
+		{
+			name: "two shared RDMA pins rdma.count > 1 on CPU-only queue without API calls",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "2"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaShared: "2"}),
+				},
+			}},
+			want: required([]core.NodeSelectorRequirement{rdmaPin("1")}),
+		},
+		{
+			name: "four shared RDMA pins rdma.count > 3",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "4"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaShared: "4"}),
+				},
+			}},
+			want: required([]core.NodeSelectorRequirement{rdmaPin("3")}),
+		},
+		{
+			name: "exclusive and partitioned RDMA >= 2 are not pinned",
+			apps: []core.Container{
+				{
+					Name: "excl",
+					Resources: core.ResourceRequirements{
+						Requests: rl(map[core.ResourceName]string{rdmaExclusive: "4"}),
+						Limits:   rl(map[core.ResourceName]string{rdmaExclusive: "4"}),
+					},
+				},
+				{
+					Name: "part",
+					Resources: core.ResourceRequirements{
+						Requests: rl(map[core.ResourceName]string{rdmaPartitioned: "4"}),
+						Limits:   rl(map[core.ResourceName]string{rdmaPartitioned: "4"}),
+					},
+				},
+			},
+			want: nil,
+		},
+		{
+			name: "pins max across init, native sidecar, and app containers rather than sum",
+			inits: []core.Container{
+				{
+					Name: "init",
+					Resources: core.ResourceRequirements{
+						Requests: rl(map[core.ResourceName]string{rdmaShared: "2"}),
+					},
+				},
+				{
+					Name:          "sidecar",
+					RestartPolicy: &always,
+					Resources: core.ResourceRequirements{
+						Limits: rl(map[core.ResourceName]string{rdmaShared: "4"}),
+					},
+				},
+			},
+			apps: []core.Container{
+				{
+					Name: "main",
+					Resources: core.ResourceRequirements{
+						Requests: rl(map[core.ResourceName]string{rdmaShared: "3"}),
+					},
+				},
+			},
+			want: required([]core.NodeSelectorRequirement{rdmaPin("3")}),
+		},
+		{
+			name: "checks both Requests and Limits when Requests is zero and Limits is positive",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Requests: rl(map[core.ResourceName]string{rdmaShared: "0"}),
+					Limits:   rl(map[core.ResourceName]string{rdmaShared: "3"}),
+				},
+			}},
+			want: required([]core.NodeSelectorRequirement{rdmaPin("2")}),
+		},
+		{
+			name: "empty NodeAffinity gets a new NodeSelectorTerm with the pin",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "2"}),
+				},
+			}},
+			affinity: &core.Affinity{NodeAffinity: &core.NodeAffinity{}},
+			want:     required([]core.NodeSelectorRequirement{rdmaPin("1")}),
+		},
+		{
+			name: "pin is appended to every existing NodeSelectorTerm",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "2"}),
+				},
+			}},
+			affinity: required([]core.NodeSelectorRequirement{zone}, []core.NodeSelectorRequirement{host}),
+			want:     required([]core.NodeSelectorRequirement{zone, rdmaPin("1")}, []core.NodeSelectorRequirement{host, rdmaPin("1")}),
+		},
+		{
+			name: "defaulting twice deduplicates the pin idempotently",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "2"}),
+				},
+			}},
+			runs: 2,
+			want: required([]core.NodeSelectorRequirement{rdmaPin("1")}),
+		},
+		{
+			name: "pre-existing identical rdma.count pin is not duplicated",
+			apps: []core.Container{{
+				Name: "main",
+				Resources: core.ResourceRequirements{
+					Limits: rl(map[core.ResourceName]string{rdmaShared: "2"}),
+				},
+			}},
+			affinity: required([]core.NodeSelectorRequirement{zone, rdmaPin("1")}),
+			want:     required([]core.NodeSelectorRequirement{zone, rdmaPin("1")}),
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// Nil Client and APIReader guarantees pinSharedRDMACount performs zero API calls.
+			w := &PodWebhook{}
+			pod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{
+					Namespace: "default",
+					Name:      "p",
+					Labels:    map[string]string{kueuectrlconst.QueueLabel: "cpu-only-lq"},
+				},
+				Spec: core.PodSpec{
+					InitContainers: c.inits,
+					Containers:     c.apps,
+					Affinity:       c.affinity.DeepCopy(),
+				},
+			}
+			for range max(c.runs, 1) {
+				assert.NoError(t, w.Default(context.Background(), pod))
+			}
+			assert.Equal(t, c.want, pod.Spec.Affinity)
+		})
+	}
+
+	t.Run("shared GPU and shared RDMA >= 2 both pin onto every term", func(t *testing.T) {
+		it := instanceTypeWithEntrance("")
+		it.Spec.AcceleratorGroup = "nvidia-g0"
+		w := newPodWebhook(it)
+		pod := slicedPod(map[core.ResourceName]string{
+			sharedCard: "2",
+			rdmaShared: "4",
+		})
+		pod.Spec.Affinity = required([]core.NodeSelectorRequirement{zone})
+
+		assert.NoError(t, w.Default(context.Background(), pod))
+		gpuPin := core.NodeSelectorRequirement{
+			Key:      nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-g0.count",
+			Operator: core.NodeSelectorOpGt,
+			Values:   []string{"1"},
+		}
+		assert.Equal(t, required([]core.NodeSelectorRequirement{zone, gpuPin, rdmaPin("3")}), pod.Spec.Affinity)
+	})
+}

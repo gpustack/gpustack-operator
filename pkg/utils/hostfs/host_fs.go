@@ -144,18 +144,29 @@ func (h *ReadOnlyHostFS) ReadRegularFile(hostPath string, maxBytes int64) ([]byt
 // Stat returns FileInfo for hostPath inside the host root, following both
 // intermediate and leaf symbolic links within the root boundary.
 func (h *ReadOnlyHostFS) Stat(hostPath string) (fs.FileInfo, error) {
+	_, info, err := h.StatResolved(hostPath)
+	return info, err
+}
+
+// StatResolved returns the canonical host path (starting with "/") and FileInfo for
+// hostPath inside the host root, following both intermediate and leaf symbolic links
+// strictly within the root boundary.
+func (h *ReadOnlyHostFS) StatResolved(hostPath string) (string, fs.FileInfo, error) {
 	if err := h.checkOpen(); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	resolved, err := h.resolve(hostPath, true)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	info, err := h.root.Stat(resolved)
 	if err != nil {
-		return nil, fmt.Errorf("hostfs: stat %q: %w", hostPath, err)
+		return "", nil, fmt.Errorf("hostfs: stat %q: %w", hostPath, err)
 	}
-	return info, nil
+	if resolved == "." {
+		return "/", info, nil
+	}
+	return "/" + resolved, info, nil
 }
 
 // Lstat returns FileInfo for hostPath inside the host root, resolving intermediate

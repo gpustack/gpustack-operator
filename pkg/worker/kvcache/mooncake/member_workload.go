@@ -1128,7 +1128,7 @@ func applyMemberFabric(ds *apps.DaemonSet, protocol string, interfaceCount int32
 	// that would put an empty key in the list, which is a request no node can satisfy and no
 	// message explains; skipping it leaves the member asking for no device, which is what the rest
 	// of this rendering already treats as the visible failure.
-	device := FabricDeviceResource(protocol, interfaceCount)
+	device := FabricDeviceResource(protocol)
 	if device == "" {
 		return
 	}
@@ -1138,6 +1138,9 @@ func applyMemberFabric(ds *apps.DaemonSet, protocol string, interfaceCount int32
 	}
 
 	container.Resources.Limits[device] = *resource.NewQuantity(int64(interfaceCount), resource.DecimalSI)
+	if device == nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared) {
+		nodefeature.PinSharedRDMACount(podSpec, int64(interfaceCount))
+	}
 }
 
 // FabricDeviceResource is the extended resource one host-fabric protocol asks for, and it NAMES ITS
@@ -1153,16 +1156,13 @@ func applyMemberFabric(ds *apps.DaemonSet, protocol string, interfaceCount int32
 //
 // Deriving the RDMA name rather than writing it here keeps one spelling in the repository: the
 // Device Manager serves whatever GetRDMAResourceName returns, so a member asking for a literal
-// would stop matching the day that function's keys moved and nothing would report it. One interface
-// asks for the SHARED mode because a member wants a seat on an adapter rather than the whole
-// adapter. More than one asks for EXCLUSIVE mode because shared tokens can repeat one endpoint,
-// silently satisfying the quantity without granting distinct interfaces.
-func FabricDeviceResource(protocol string, interfaceCount int32) core.ResourceName {
+// would stop matching the day that function's keys moved and nothing would report it. Every
+// positive RDMA interface count asks for the SHARED mode; rdmaServer spreads multi-token shared
+// allocations across distinct HCAs first, paired with feature.gpustack.ai/rdma.count pinning at
+// width >= 2 so concurrent workloads can share HCAs on multi-NIC nodes.
+func FabricDeviceResource(protocol string) core.ResourceName {
 	switch protocol {
 	case memberProtocolRDMA:
-		if interfaceCount > 1 {
-			return nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeExclusive)
-		}
 		return nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
 	case memberProtocolEFA:
 		return efaDeviceResource

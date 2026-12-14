@@ -51,12 +51,12 @@ spec:
 | *`model.name`* | Supply the weights from the hub, role volumes or *`model.artifactRef`* ([Model Artifact](../model-delivery/artifact.md)). |
 | *`resources`* | Mirrors [Accelerator Requests](../devices/requests.md). The operator injects only the `cpu`, `ram` and `localStorage` values you set, with no unit preset. |
 | *`acceleratorType`* | If omitted, kube-scheduler places the `Pod`s directly without Kueue, and admission rejects accelerator requests. |
-| *`resources.interface`* | Optional. Requests `device.gpustack.ai/rdma.shared` for `1`, `device.gpustack.ai/rdma` for `> 1`, or `vpc.amazonaws.com/efa`, per `Pod`. A role that writes to a pool whose every transport is `rdma`, `efa` or Ascend A5 Host RoCE needs it, and admission warns when it is unset or `0` on such a role. |
+| *`resources.interface`* | Optional. Requests `device.gpustack.ai/rdma.shared` for every positive RDMA count (paired with `feature.gpustack.ai/rdma.count > N-1` placement affinity at `>= 2`, injected by `PodWebhook` on Kueue-queued roles and rendered directly on CPU-only roles), or `vpc.amazonaws.com/efa` on non-Ascend EFA paths, per `Pod`. Supported on KV/direct-transfer/remote-delivery roles as well as single-`Pod` `Server` and *`command`* take-over roles (accelerated or CPU-only); `Encode` roles and asymmetric Ascend A5 *PD* pairs remain rejected. A role that writes to a pool whose every transport is `rdma`, `efa` or Ascend A5 Host RoCE needs it, and admission warns when it is unset or `0` on such a role. |
+| *`roles[].hostPID`* | Optional tri-state boolean controlling `pod.spec.hostPID`. When omitted, defaults to `true` for managed Ascend A5 (`950`) `vLLM` roles (excluding *`command`* take-over roles, for `vllm-ascend` host `uvb_poll_window_thread` CPU binding) and `false` otherwise. Set `true` or `false` explicitly to override (for example `false` in namespaces enforcing `baseline` or `restricted` Pod Security Standards). Mutable on update and not gated on `instance-privileged-allowed`. |
 
-See [Rollout behavior](#rollout-behavior) for how edits to *`replicas`* and *`size`* apply. Request
-*`resources.interface`* only when an effective RDMA or EFA transfer path exists; see
-[RDMA Operations](../rdma/operations.md). On Ascend A5 (`family` `"950"`), follow
-[Ascend A5 topologies](prefill-decode.md#ascend-a5-topologies).
+See [Rollout behavior](#rollout-behavior) for how edits to *`replicas`*, *`size`*, and *`hostPID`*
+apply. See [RDMA Operations](../rdma/operations.md) for RDMA scheduling and capability injection.
+On Ascend A5 (`family` `"950"`), follow [Ascend A5 topologies](prefill-decode.md#ascend-a5-topologies).
 
 ### Multi-member instances
 
@@ -166,6 +166,7 @@ spec:
       imagePullPolicy: IfNotPresent
       imagePullSecrets: []
       privileged: false
+      # hostPID: false  # optional; unset defaults true only for Ascend A5 (950) vLLM roles
       ports: []
       additionalVolumes: []
       shmSize: 32Gi  # optional; see Shared memory
@@ -242,10 +243,10 @@ A change to *`replicas`* adds or removes instances and leaves survivors running.
 that changes the rendered `Pod` rolls that role's replicas.
 
 These fields are *`size`*, *`acceleratorType`*, *`resources`*, *`command`*, *`image`*,
-*`extraArgs`*, *`env`*, *`ports`*, *`additionalVolumes`*, *`shmSize`*,
-*`terminationGracePeriodSeconds`*, *`startupTimeoutSeconds`*, and *`kernelArtifactRef`*
-([Model Deployment Forger](forger.md), mounting verified kernels read-only at
-`/var/lib/gpustack/kernels`).
+*`extraArgs`*, *`env`*, *`hostPID`* (when its effective value changes), *`ports`*,
+*`additionalVolumes`*, *`shmSize`*, *`terminationGracePeriodSeconds`*, *`startupTimeoutSeconds`*,
+and *`kernelArtifactRef`* ([Model Deployment Forger](forger.md), mounting verified kernels
+read-only at `/var/lib/gpustack/kernels`).
 
 Each rollout deletes and recreates **one replica per role per pass**. It waits for fresh Kueue
 admission before it deletes the next healthy replica.
@@ -318,6 +319,7 @@ spec:
       extraArgs: []  # Editable
       env: []  # Editable
       image: example/engine:tag  # Editable
+      hostPID: false  # Editable; rolls replicas when effective hostPID changes
       shmSize: 32Gi  # Editable
       terminationGracePeriodSeconds: 30  # Editable
       startupTimeoutSeconds: 1800  # Editable

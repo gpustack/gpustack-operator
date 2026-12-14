@@ -1769,9 +1769,9 @@ func TestRDMASelectionObserver_ActiveReconcilerPublishesAndActivatesSelection(t 
 		healthByID[d.ID] = d.Health
 	}
 	assert.Equal(t, map[string]string{
-		"ib0:ib0:0000": "Healthy",
-		"ib1:ib1:0000": "Healthy",
-		"ib2:ib2:0000": "Unhealthy",
+		"mlx5_0:mlx5_0:0000": "Healthy",
+		"mlx5_4:mlx5_4:0000": "Healthy",
+		"mlx5_5:mlx5_5:0000": "Unhealthy",
 	}, healthByID)
 
 	// An invalid policy edit fails closed: the reference moves to the offending policy's new
@@ -1874,9 +1874,9 @@ func TestRDMASelectionObserver_StatusPublishFailureStillAppliesSelection(t *test
 		healthByID[d.ID] = d.Health
 	}
 	assert.Equal(t, map[string]string{
-		"ib0:ib0:0000": "Healthy",
-		"ib1:ib1:0000": "Healthy",
-		"ib2:ib2:0000": "Unhealthy",
+		"mlx5_0:mlx5_0:0000": "Healthy",
+		"mlx5_4:mlx5_4:0000": "Healthy",
+		"mlx5_5:mlx5_5:0000": "Unhealthy",
 	}, healthByID)
 
 	// A later pass whose write succeeds settles the stored status on the selection already

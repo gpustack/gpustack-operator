@@ -273,11 +273,11 @@ func TestRDMAServer_ListAndWatch_Counts(t *testing.T) {
 			return got
 		}
 
-		// Each whole-function endpoint names itself; a virtual function is named under its
-		// physical function. Spelled out rather than rebuilt from the endpoint record, so a
-		// wrong group or device component cannot pass against its own source.
-		assert.Equal(t, []string{"ib0:ib0:0000", "eth1:eth1:0000"}, ids(t, workercore.DeviceAllocationModeExclusive))
-		assert.Equal(t, []string{"pf0:vf0:0000", "pf0:vf1:0000"}, ids(t, workercore.DeviceAllocationModePartitioned))
+		// Whole-function and virtual-function endpoints both key on their RDMA HCA name.
+		// Spelled out rather than rebuilt from the endpoint record, so a wrong group or
+		// device component cannot pass against its own source.
+		assert.Equal(t, []string{"mlx5_0:mlx5_0:0000", "rxe0_eth1:rxe0_eth1:0000"}, ids(t, workercore.DeviceAllocationModeExclusive))
+		assert.Equal(t, []string{"mlx5_1:mlx5_1:0000", "mlx5_2:mlx5_2:0000"}, ids(t, workercore.DeviceAllocationModePartitioned))
 
 		// The shared family steps one index across every endpoint before the next index, so the
 		// advertisement interleaves its endpoints in hardware order: the first tokens kubelet
@@ -288,22 +288,22 @@ func TestRDMAServer_ListAndWatch_Counts(t *testing.T) {
 		shared := ids(t, workercore.DeviceAllocationModeShared)
 		require.GreaterOrEqual(t, len(shared), 4)
 		assert.Equal(t, []string{
-			"ib0:ib0:0000", "eth1:eth1:0000", "ib0:ib0:0001", "eth1:eth1:0001",
+			"mlx5_0:mlx5_0:0000", "rxe0_eth1:rxe0_eth1:0000", "mlx5_0:mlx5_0:0001", "rxe0_eth1:rxe0_eth1:0001",
 		}, shared[:4])
 
-		ib0 := make([]string, 0, nodefeature.RDMAEndpointPoolSize)
+		mlx5 := make([]string, 0, nodefeature.RDMAEndpointPoolSize)
 		for _, id := range shared {
-			if strings.HasPrefix(id, "ib0:") {
-				ib0 = append(ib0, id)
+			if strings.HasPrefix(id, "mlx5_0:") {
+				mlx5 = append(mlx5, id)
 			}
 		}
-		require.Len(t, ib0, nodefeature.RDMAEndpointPoolSize)
-		assert.Equal(t, []string{"ib0:ib0:0000", "ib0:ib0:0001", "ib0:ib0:0002"}, ib0[:3])
-		assert.Equal(t, "ib0:ib0:0063", ib0[len(ib0)-1])
+		require.Len(t, mlx5, nodefeature.RDMAEndpointPoolSize)
+		assert.Equal(t, []string{"mlx5_0:mlx5_0:0000", "mlx5_0:mlx5_0:0001", "mlx5_0:mlx5_0:0002"}, mlx5[:3])
+		assert.Equal(t, "mlx5_0:mlx5_0:0063", mlx5[len(mlx5)-1])
 
 		// Distinct, because kubelet keys its checkpoint on the string: a repeated ID silently
 		// collapses two tokens into one and the count above would not notice.
-		assert.Len(t, sets.New(ib0...), len(ib0), "the shared family advertises a repeated device ID")
+		assert.Len(t, sets.New(mlx5...), len(mlx5), "the shared family advertises a repeated device ID")
 	})
 }
 
@@ -458,7 +458,7 @@ func TestRDMAServer_ListAndWatch_Topology(t *testing.T) {
 		require.Len(t, devices, 2*nodefeature.RDMAEndpointPoolSize)
 		for _, d := range devices {
 			want := int64(1)
-			if strings.HasPrefix(d.ID, "ib0:") {
+			if strings.HasPrefix(d.ID, "mlx5_0:") {
 				want = 0
 			}
 			assert.Equal(t, []int64{want}, numaIDs(t, d.Topology))
@@ -522,9 +522,9 @@ func TestRDMAServer_ListAndWatch_IgnoresAllocationState(t *testing.T) {
 	// names the endpoint itself, in the shared family:
 	hold := workercore.DevicesStatus{
 		Groups: []workercore.DevicesAllocationGroup{{
-			ID: "ib0",
+			ID: "mlx5_0",
 			Accelerators: []workercore.AcceleratorAllocation{{
-				ID:   "ib0",
+				ID:   "mlx5_0",
 				Mode: workercore.DeviceAllocationModeShared,
 			}},
 		}},
@@ -543,7 +543,7 @@ func TestRDMAServer_ListAndWatch_IgnoresAllocationState(t *testing.T) {
 	require.NoError(t, err)
 
 	// ...an in-process reservation of the same shape, which also fires the notifier broadcast...
-	rec.reserveDevices(types.UID("pod-hold"), "worker", hold, []string{"ib0:ib0:0000"})
+	rec.reserveDevices(types.UID("pod-hold"), "worker", hold, []string{"mlx5_0:mlx5_0:0000"})
 
 	// ...and a live-pod sweep, seeded directly so no Pod object is needed.
 	rec.notifiersMutex.Lock()
@@ -764,7 +764,7 @@ func TestRDMAServer_ListAndWatch_InFlightRevisionPublication(t *testing.T) {
 	// The complete literal contract of the shared family over these two interfaces: every token
 	// of both pools, no more, no fewer.
 	wantIDs := sets.New[string]()
-	for _, prefix := range []string{"ib0:ib0:", "eth1:eth1:"} {
+	for _, prefix := range []string{"mlx5_0:mlx5_0:", "rxe0_eth1:rxe0_eth1:"} {
 		for i := int32(0); i < nodefeature.RDMAEndpointPoolSize; i++ {
 			wantIDs.Insert(fmt.Sprintf("%s%04d", prefix, i))
 		}
@@ -790,7 +790,7 @@ func TestRDMAServer_ListAndWatch_InFlightRevisionPublication(t *testing.T) {
 				gotIDs.Insert(d.ID)
 
 				wantNuma := int64(1)
-				if strings.HasPrefix(d.ID, "ib0:") {
+				if strings.HasPrefix(d.ID, "mlx5_0:") {
 					wantNuma = 0
 				}
 				assert.Equal(t, []int64{wantNuma}, numaIDs(t, d.Topology),
@@ -951,9 +951,17 @@ func TestRDMAServer_ListAndWatch_SynthesizesNetdevFreeVerbsEndpoints(t *testing.
 		getListAndWatchResponse(context.Background())
 	require.NoError(t, err)
 	require.Len(t, part.Devices, 1)
-	assert.Equal(t, "0000:20:00.0:mlx5_1:0000", part.Devices[0].ID)
+	assert.Equal(t, "mlx5_1:mlx5_1:0000", part.Devices[0].ID)
 	assert.Equal(t, deviceplugin.Healthy, part.Devices[0].Health)
 	assert.Equal(t, []int64{1}, numaIDs(t, part.Devices[0].Topology))
+
+	// Netdev-free SR-IOV VF token IDs must round-trip ParseResourceToken cleanly even though
+	// the synthesized parent PF carries a colon-bearing PCI bus ID.
+	tok, err := ParseResourceToken(part.Devices[0].ID)
+	require.NoError(t, err)
+	assert.Equal(t, Resource{Group: "mlx5_1", Device: "mlx5_1"}, tok.Resource)
+	assert.Equal(t, uint64(0), tok.Index)
+	assert.Equal(t, part.Devices[0].ID, tok.String())
 }
 
 // TestRDMAServer_GetPreferredAllocation pins the spread the hint promises: a claim of N shared
@@ -1015,10 +1023,10 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 		{
 			name:      "four units spread one per HCA",
 			ifaces:    fourHCAs(nil),
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib1:ib1:0000", "ib2:ib2:0000", "ib3:ib3:0000",
+				"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000",
 			},
 		},
 		{
@@ -1026,10 +1034,10 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			// round and lands on 0001 of each HCA, never four tokens of one.
 			name:      "a consumed first round pushes the spread to the next index",
 			ifaces:    fourHCAs(nil),
-			available: sharedPoolFrom(1, "ib0", "ib1", "ib2", "ib3"),
+			available: sharedPoolFrom(1, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0001", "ib1:ib1:0001", "ib2:ib2:0001", "ib3:ib3:0001",
+				"mlx5_0:mlx5_0:0001", "mlx5_1:mlx5_1:0001", "mlx5_2:mlx5_2:0001", "mlx5_3:mlx5_3:0001",
 			},
 		},
 		{
@@ -1037,23 +1045,23 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			// everywhere, then reaches into the second round of the hardware order.
 			name:      "six units fill the first round and reach into the second",
 			ifaces:    fourHCAs(nil),
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
 			size:      6,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib1:ib1:0000", "ib2:ib2:0000", "ib3:ib3:0000",
-				"ib0:ib0:0001", "ib1:ib1:0001",
+				"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000",
+				"mlx5_0:mlx5_0:0001", "mlx5_1:mlx5_1:0001",
 			},
 		},
 		{
 			// The named token is taken ahead of the walk, and the rounds then avoid its HCA:
-			// the remaining three picks are one per remaining HCA, never a second token of ib0.
+			// the remaining three picks are one per remaining HCA, never a second token of mlx5_0.
 			name:      "a must-include token takes its HCA out of the round",
 			ifaces:    fourHCAs(nil),
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
-			mustIDs:   []string{"ib0:ib0:0000"},
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
+			mustIDs:   []string{"mlx5_0:mlx5_0:0000"},
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib1:ib1:0000", "ib2:ib2:0000", "ib3:ib3:0000",
+				"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000",
 			},
 		},
 		{
@@ -1063,10 +1071,10 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			ifaces: fourHCAs(&workercore.DeviceInterfaceLink{
 				State: workercore.DeviceInterfaceLinkStateFailed,
 			}),
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib2:ib2:0000", "ib3:ib3:0000", "ib0:ib0:0001",
+				"mlx5_0:mlx5_0:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000", "mlx5_0:mlx5_0:0001",
 			},
 		},
 		{
@@ -1075,10 +1083,10 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			name:      "a policy-excluded HCA takes its endpoint out of the spread",
 			ifaces:    fourHCAs(nil),
 			selected:  []string{"mlx5_0", "mlx5_2", "mlx5_3"},
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib2:ib2:0000", "ib3:ib3:0000", "ib0:ib0:0001",
+				"mlx5_0:mlx5_0:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000", "mlx5_0:mlx5_0:0001",
 			},
 		},
 		{
@@ -1086,7 +1094,7 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			// is the answer, leaving the choice, and the reason, to Allocate.
 			name:      "a claim the available tokens cannot satisfy hints nothing",
 			ifaces:    fourHCAs(nil),
-			available: []string{"ib0:ib0:0000", "ib1:ib1:0000"},
+			available: []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
 			size:      4,
 			wantIDs:   nil,
 		},
@@ -1097,11 +1105,11 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			ifaces: fourHCAs(&workercore.DeviceInterfaceLink{
 				State: workercore.DeviceInterfaceLinkStateFailed,
 			}),
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
-			mustIDs:   []string{"ib1:ib1:0000"},
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
+			mustIDs:   []string{"mlx5_1:mlx5_1:0000"},
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib2:ib2:0000", "ib3:ib3:0000", "ib0:ib0:0001",
+				"mlx5_0:mlx5_0:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000", "mlx5_0:mlx5_0:0001",
 			},
 		},
 		{
@@ -1110,11 +1118,11 @@ func TestRDMAServer_GetPreferredAllocation(t *testing.T) {
 			name:      "a must-include on a policy-excluded endpoint is skipped and replaced",
 			ifaces:    fourHCAs(nil),
 			selected:  []string{"mlx5_0", "mlx5_2", "mlx5_3"},
-			available: sharedPoolFrom(0, "ib0", "ib1", "ib2", "ib3"),
-			mustIDs:   []string{"ib1:ib1:0000"},
+			available: sharedPoolFrom(0, "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"),
+			mustIDs:   []string{"mlx5_1:mlx5_1:0000"},
 			size:      4,
 			wantIDs: []string{
-				"ib0:ib0:0000", "ib2:ib2:0000", "ib3:ib3:0000", "ib0:ib0:0001",
+				"mlx5_0:mlx5_0:0000", "mlx5_2:mlx5_2:0000", "mlx5_3:mlx5_3:0000", "mlx5_0:mlx5_0:0001",
 			},
 		},
 	}
@@ -1208,7 +1216,7 @@ func TestRDMAServer_ListAndWatch_PortPinnedHealth(t *testing.T) {
 		require.Len(t, resp.Devices, 2*nodefeature.RDMAEndpointPoolSize)
 		for _, d := range resp.Devices {
 			switch {
-			case strings.HasPrefix(d.ID, "ib0:"):
+			case strings.HasPrefix(d.ID, "mlx5_0:"):
 				assert.Equal(t, deviceplugin.Unhealthy, d.Health, "token %s", d.ID)
 			case strings.HasPrefix(d.ID, "mlx5_9:"):
 				assert.Equal(t, deviceplugin.Healthy, d.Health, "token %s: no observation of the pinned port is unverified, not failed", d.ID)
@@ -1267,7 +1275,7 @@ func TestRDMAServer_Options(t *testing.T) {
 		rs := srv.(*rdmaServer)
 
 		// Mixed grant: mlx5_0 is withheld by policy, mlx5_1 carries port 2 in NCCL_IB_HCA and zero host nodes/mounts.
-		resp, err := rs.Allocate(context.Background(), allocateRequest("ib0:ib0:0000", "eth1:eth1:0000"))
+		resp, err := rs.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"))
 		require.NoError(t, err)
 		require.Len(t, resp.ContainerResponses, 1)
 		ctr := resp.ContainerResponses[0]
@@ -1280,7 +1288,7 @@ func TestRDMAServer_Options(t *testing.T) {
 		}, ctr.Envs)
 
 		// Fully withheld grant still invokes custom injector with empty grants.
-		withheldResp, err := rs.Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+		withheldResp, err := rs.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 		require.NoError(t, err)
 		require.Len(t, withheldResp.ContainerResponses, 1)
 		assert.Equal(t, map[string]string{
@@ -1304,7 +1312,7 @@ func TestRDMAServer_Options(t *testing.T) {
 			}),
 		)
 		require.NoError(t, err)
-		_, err = srv.(*rdmaServer).Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+		_, err = srv.(*rdmaServer).Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 		require.ErrorContains(t, err, "injector boom")
 	})
 
@@ -1364,4 +1372,160 @@ func TestRDMAServer_Options(t *testing.T) {
 		require.Len(t, lwPrimary.Devices, 1)
 		assert.Equal(t, "mlx5_primary:mlx5_primary:0000", lwPrimary.Devices[0].ID)
 	})
+}
+
+func TestRDMAServer_MultiNetdevDeduplicationHealthPrecedence(t *testing.T) {
+	const nodeName = "node-rdma-multi-netdev"
+
+	linkOK := &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK}
+	linkUnverified := &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateUnverified}
+	linkFailed := &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateFailed}
+
+	cases := []struct {
+		name         string
+		firstLink    *workercore.DeviceInterfaceLink
+		secondLink   *workercore.DeviceInterfaceLink
+		wantHealth   string
+		wantEligible bool
+	}{
+		{
+			name:         "failed then OK advertises healthy and eligible",
+			firstLink:    linkFailed,
+			secondLink:   linkOK,
+			wantHealth:   deviceplugin.Healthy,
+			wantEligible: true,
+		},
+		{
+			name:         "OK then failed advertises healthy and eligible",
+			firstLink:    linkOK,
+			secondLink:   linkFailed,
+			wantHealth:   deviceplugin.Healthy,
+			wantEligible: true,
+		},
+		{
+			name:         "failed then unverified advertises healthy and eligible",
+			firstLink:    linkFailed,
+			secondLink:   linkUnverified,
+			wantHealth:   deviceplugin.Healthy,
+			wantEligible: true,
+		},
+		{
+			name:         "failed then nil advertises healthy and eligible",
+			firstLink:    linkFailed,
+			secondLink:   nil,
+			wantHealth:   deviceplugin.Healthy,
+			wantEligible: true,
+		},
+		{
+			name:         "failed then failed advertises unhealthy and ineligible",
+			firstLink:    linkFailed,
+			secondLink:   linkFailed,
+			wantHealth:   deviceplugin.Unhealthy,
+			wantEligible: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &DevicesReconciler{
+				NodeName: nodeName,
+				Client: nodeFixture(rdmaDevices(nodeName,
+					wholeFunctionIface("ens0f0", "0", "hrn5_0", tc.firstLink),
+					wholeFunctionIface("ens0f0d1", "0", "hrn5_0", tc.secondLink),
+				)),
+			}
+
+			exclSrv := rdmaTestServer(t, workercore.DeviceAllocationModeExclusive, rec)
+			exclResp, err := exclSrv.getListAndWatchResponse(context.Background())
+			require.NoError(t, err)
+			require.Len(t, exclResp.Devices, 1, "two netdevs sharing one HCA must advertise one endpoint")
+			assert.Equal(t, "hrn5_0:hrn5_0:0000", exclResp.Devices[0].ID)
+			assert.Equal(t, tc.wantHealth, exclResp.Devices[0].Health)
+
+			sharedSrv := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec)
+			sharedResp, err := sharedSrv.getListAndWatchResponse(context.Background())
+			require.NoError(t, err)
+			require.Len(t, sharedResp.Devices, nodefeature.RDMAEndpointPoolSize)
+			for _, d := range sharedResp.Devices {
+				assert.True(t, strings.HasPrefix(d.ID, "hrn5_0:hrn5_0:"))
+				assert.Equal(t, tc.wantHealth, d.Health)
+			}
+
+			prefResp, err := sharedSrv.GetPreferredAllocation(context.Background(), &PreferredAllocationRequest{
+				ContainerRequests: []*ContainerPreferredAllocationRequest{{
+					AvailableDeviceIDs: []string{"hrn5_0:hrn5_0:0000"},
+					AllocationSize:     1,
+				}},
+			})
+			require.NoError(t, err)
+			require.Len(t, prefResp.ContainerResponses, 1)
+			if tc.wantEligible {
+				assert.Equal(t, []string{"hrn5_0:hrn5_0:0000"}, prefResp.ContainerResponses[0].DeviceIDs)
+			} else {
+				assert.Empty(t, prefResp.ContainerResponses[0].DeviceIDs)
+			}
+		})
+	}
+}
+
+func TestRDMAServer_NetdevRemovalPreservesTokenIdentity(t *testing.T) {
+	const nodeName = "node-rdma-netdev-move"
+
+	inv := &device.RDMASnapshot{
+		Complete: true,
+		Revision: "rev-ub",
+		Devices: []device.RDMADevice{{
+			Name:           "hrn5_0",
+			Owner:          device.RDMADeviceOwnerGPUStack,
+			AllocationUnit: "00015",
+			NumaAffinity:   "0",
+			Ports: []device.RDMAPort{{
+				Number:        1,
+				State:         "ACTIVE",
+				PhysicalState: "LinkUp",
+			}},
+		}},
+	}
+	devs := rdmaDevices(nodeName,
+		wholeFunctionIface("ens0f0", "0", "hrn5_0", &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK}),
+	)
+	rec := &DevicesReconciler{
+		NodeName:               nodeName,
+		Client:                 nodeFixture(devs),
+		RDMAInterfaceInventory: func() *device.RDMASnapshot { return inv },
+	}
+	excl := rdmaTestServer(t, workercore.DeviceAllocationModeExclusive, rec)
+
+	beforeLW, err := excl.getListAndWatchResponse(context.Background())
+	require.NoError(t, err)
+	require.Len(t, beforeLW.Devices, 1)
+	assert.Equal(t, "hrn5_0:hrn5_0:0000", beforeLW.Devices[0].ID)
+
+	beforePref, err := excl.GetPreferredAllocation(context.Background(), &PreferredAllocationRequest{
+		ContainerRequests: []*ContainerPreferredAllocationRequest{{
+			AvailableDeviceIDs: []string{beforeLW.Devices[0].ID},
+			AllocationSize:     1,
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"hrn5_0:hrn5_0:0000"}, beforePref.ContainerResponses[0].DeviceIDs)
+
+	// Simulate external ub-host-device-cni moving ens0f0 out of the host netns while hrn5_0 stays in inv.Devices.
+	devs.Spec.Interfaces = nil
+	require.NoError(t, rec.Client.Update(context.Background(), devs))
+
+	afterLW, err := excl.getListAndWatchResponse(context.Background())
+	require.NoError(t, err)
+	require.Len(t, afterLW.Devices, 1)
+	assert.Equal(t, beforeLW.Devices[0].ID, afterLW.Devices[0].ID)
+	assert.Equal(t, deviceplugin.Healthy, afterLW.Devices[0].Health)
+
+	afterPref, err := excl.GetPreferredAllocation(context.Background(), &PreferredAllocationRequest{
+		ContainerRequests: []*ContainerPreferredAllocationRequest{{
+			AvailableDeviceIDs: []string{beforeLW.Devices[0].ID},
+			AllocationSize:     1,
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"hrn5_0:hrn5_0:0000"}, afterPref.ContainerResponses[0].DeviceIDs)
 }

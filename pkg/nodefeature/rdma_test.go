@@ -108,6 +108,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			},
 			want: map[string]string{
 				NodeRDMACapableLabelKey:  "true",
+				NodeRDMACountLabelKey:    "1",
 				NodeRDMANumaLabelKey:     "0",
 				NodeRDMADistanceLabelKey: "PIX",
 			},
@@ -134,6 +135,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			},
 			want: map[string]string{
 				NodeRDMACapableLabelKey:  "true",
+				NodeRDMACountLabelKey:    "1",
 				NodeRDMANumaLabelKey:     "0",
 				NodeRDMADistanceLabelKey: "PIX",
 			},
@@ -205,6 +207,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			},
 			want: map[string]string{
 				NodeRDMACapableLabelKey:  "true",
+				NodeRDMACountLabelKey:    "1",
 				NodeRDMANumaLabelKey:     "1",
 				NodeRDMADistanceLabelKey: "SYS",
 			},
@@ -289,6 +292,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			},
 			want: map[string]string{
 				NodeRDMACapableLabelKey:  "true",
+				NodeRDMACountLabelKey:    "1",
 				NodeRDMANumaLabelKey:     "0_1",
 				NodeRDMADistanceLabelKey: "PIX",
 			},
@@ -304,6 +308,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			},
 			want: map[string]string{
 				NodeRDMACapableLabelKey: "true",
+				NodeRDMACountLabelKey:   "1",
 				NodeRDMANumaLabelKey:    "0",
 			},
 		},
@@ -316,7 +321,10 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 				rdmaNIC("eth0", "0000:02:00.0", "0000:00:01.0", "", []string{"0000:00:01.0"},
 					linkState(workercore.DeviceInterfaceLinkStateOK)),
 			},
-			want: map[string]string{NodeRDMACapableLabelKey: "true"},
+			want: map[string]string{
+				NodeRDMACapableLabelKey: "true",
+				NodeRDMACountLabelKey:   "1",
+			},
 		},
 		{
 			name:       "no RDMA anywhere emits nothing",
@@ -350,6 +358,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			},
 			want: map[string]string{
 				NodeRDMACapableLabelKey:  "true",
+				NodeRDMACountLabelKey:    "1",
 				NodeRDMANumaLabelKey:     "0",
 				NodeRDMADistanceLabelKey: "PIX",
 			},
@@ -408,6 +417,7 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 			devices: []device.RDMADevice{externalRDMA("efa_0")},
 			want: map[string]string{
 				NodeRDMACapableLabelKey:  "true",
+				NodeRDMACountLabelKey:    "1",
 				NodeRDMANumaLabelKey:     "0",
 				NodeRDMADistanceLabelKey: "PIX",
 				NodeRDMAExternalLabelKey: "true",
@@ -435,6 +445,215 @@ func TestConstructRDMANodeLabels(t *testing.T) {
 				if got[k] != v {
 					t.Errorf("label %s = %q, want %q", k, got[k], v)
 				}
+			}
+		})
+	}
+}
+
+func rdmaNICDevice(name, hca, pciBusID string, link *workercore.DeviceInterfaceLink) device.Interface {
+	return device.Interface{
+		Name: name, Bus: "pci", PciBusID: pciBusID,
+		RDMA: true, RDMADevice: hca, Link: link,
+	}
+}
+
+func rdmaPortActive(num uint32) device.RDMAPort {
+	return device.RDMAPort{Number: num, State: "ACTIVE", PhysicalState: "LinkUp"}
+}
+
+func rdmaPortDown(num uint32) device.RDMAPort {
+	return device.RDMAPort{Number: num, State: "DOWN", PhysicalState: "Disabled"}
+}
+
+// TestConstructRDMANodeLabelsCount verifies feature.gpustack.ai/rdma.count across interfaces and
+// host verbs devices, including deduplication, link health precedence, exclusions, and omission at 0.
+func TestConstructRDMANodeLabelsCount(t *testing.T) {
+	if NodeRDMACountLabelKey != "feature.gpustack.ai/rdma.count" {
+		t.Fatalf("NodeRDMACountLabelKey = %q, want %q", NodeRDMACountLabelKey, "feature.gpustack.ai/rdma.count")
+	}
+
+	testCases := []struct {
+		name       string
+		interfaces []device.Interface
+		devices    []device.RDMADevice
+		wantCount  string
+	}{
+		{
+			name: "multiple distinct HCAs in interfaces",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				rdmaNICDevice("eth1", "mlx5_1", "0000:02:00.0", linkState(workercore.DeviceInterfaceLinkStateUnverified)),
+				rdmaNICDevice("eth2", "mlx5_2", "0000:03:00.0", nil),
+			},
+			wantCount: "3",
+		},
+		{
+			name: "union of interfaces and netdev-free devices",
+			interfaces: []device.Interface{
+				rdmaNICDevice("ens0f0", "hrn5_0", "", linkState(workercore.DeviceInterfaceLinkStateOK)),
+			},
+			devices: []device.RDMADevice{
+				{Name: "hrn5_1", Owner: device.RDMADeviceOwnerGPUStack, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "hrn5_2", Owner: device.RDMADeviceOwnerGPUStack},
+			},
+			wantCount: "3",
+		},
+		{
+			name: "netdev-free devices alone still emit count",
+			devices: []device.RDMADevice{
+				{Name: "hrn5_0", Owner: device.RDMADeviceOwnerGPUStack, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "hrn5_1", Owner: device.RDMADeviceOwnerGPUStack},
+			},
+			wantCount: "2",
+		},
+		{
+			name: "same HCA present in interfaces and devices is counted once",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+			},
+			devices: []device.RDMADevice{
+				{Name: "mlx5_0", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:01:00.0", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+			},
+			wantCount: "1",
+		},
+		{
+			name: "multi-netdev HCA merges OK over Failed when Failed comes first",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+				rdmaNICDevice("eth1", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+			},
+			wantCount: "1",
+		},
+		{
+			name: "multi-netdev HCA merges OK over Failed when OK comes first",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				rdmaNICDevice("eth1", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+			},
+			wantCount: "1",
+		},
+		{
+			name: "multi-netdev HCA merges Unverified and nil over Failed",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+				rdmaNICDevice("eth1", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateUnverified)),
+				rdmaNICDevice("eth2", "mlx5_1", "0000:02:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+				rdmaNICDevice("eth3", "mlx5_1", "0000:02:00.0", nil),
+			},
+			wantCount: "2",
+		},
+		{
+			name: "multi-netdev HCA with all Failed links is excluded",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+				rdmaNICDevice("eth1", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+			},
+			wantCount: "",
+		},
+		{
+			name: "failed interface verdict is not overridden by devices entry with empty ports",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+			},
+			devices: []device.RDMADevice{
+				{Name: "mlx5_0", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:01:00.0"},
+			},
+			wantCount: "",
+		},
+		{
+			name: "SR-IOV partitioned PF and VFs are excluded while unpartitioned PF counts",
+			interfaces: []device.Interface{
+				withVFs(
+					rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+					vfRDMA("0000:01:00.1", "0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				),
+				withVFs(
+					rdmaNICDevice("eth1", "mlx5_2", "0000:02:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				),
+			},
+			devices: []device.RDMADevice{
+				{Name: "mlx5_0", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:01:00.0", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "mlx5_1", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:01:00.1", ParentPciBusID: "0000:01:00.0", VirtualFunction: true, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "mlx5_2", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:02:00.0", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+			},
+			wantCount: "1",
+		},
+		{
+			name: "netdev-free PF with VF referencing ParentPciBusID is excluded",
+			devices: []device.RDMADevice{
+				{Name: "mlx5_0", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:10:00.0", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "mlx5_1", Owner: device.RDMADeviceOwnerGPUStack, PciBusID: "0000:10:00.1", ParentPciBusID: "0000:10:00.0", VirtualFunction: true, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+			},
+			wantCount: "",
+		},
+		{
+			name: "partitioned UB PF (netdev-free and netdev-backed) with UB VF referencing ParentAllocationUnit is excluded",
+			interfaces: []device.Interface{
+				rdmaNICDevice("ens0f0", "hrn5_0", "", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				rdmaNICDevice("ens1f0", "hrn5_4", "", linkState(workercore.DeviceInterfaceLinkStateOK)),
+			},
+			devices: []device.RDMADevice{
+				// Netdev-backed UB PF partitioned into hrn5_1 VF.
+				{Name: "hrn5_0", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00015", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "hrn5_1", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00016", ParentAllocationUnit: "00015", VirtualFunction: true, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				// Netdev-free UB PF partitioned into hrn5_3 VF.
+				{Name: "hrn5_2", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00017", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				{Name: "hrn5_3", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00018", ParentAllocationUnit: "00017", VirtualFunction: true, Ports: []device.RDMAPort{rdmaPortActive(1)}},
+				// Unpartitioned UB PF remains countable.
+				{Name: "hrn5_4", Owner: device.RDMADeviceOwnerGPUStack, AllocationUnit: "00019", Ports: []device.RDMAPort{rdmaPortActive(1)}},
+			},
+			wantCount: "1",
+		},
+		{
+			name: "external devices are excluded even if also named in interfaces",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "efa_0", "0000:20:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				rdmaNICDevice("eth1", "mlx5_0", "0000:21:00.0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+			},
+			devices: []device.RDMADevice{
+				externalRDMA("efa_0"),
+			},
+			wantCount: "1",
+		},
+		{
+			name: "netdev-free devices link health from ports excludes Failed and keeps active or unreadable",
+			devices: []device.RDMADevice{
+				{Name: "mlx5_0", Owner: device.RDMADeviceOwnerGPUStack, Ports: []device.RDMAPort{rdmaPortDown(1)}},
+				{Name: "mlx5_1", Owner: device.RDMADeviceOwnerGPUStack, Ports: []device.RDMAPort{rdmaPortDown(1), rdmaPortActive(2)}},
+				{Name: "mlx5_2", Owner: device.RDMADeviceOwnerGPUStack, Ports: []device.RDMAPort{rdmaPortDown(1), {Number: 2, State: "", PhysicalState: ""}}},
+			},
+			wantCount: "2",
+		},
+		{
+			name: "zero usable whole-function HCAs omits label",
+			interfaces: []device.Interface{
+				rdmaNICDevice("eth0", "mlx5_0", "0000:01:00.0", linkState(workercore.DeviceInterfaceLinkStateFailed)),
+				withVFs(
+					plainNIC("eth1", "0000:02:00.0", "0000:00:01.0", "0", nil),
+					vfRDMA("0000:02:00.1", "0", linkState(workercore.DeviceInterfaceLinkStateOK)),
+				),
+			},
+			devices: []device.RDMADevice{
+				externalRDMA("efa_0"),
+				{Name: "mlx5_2", Owner: device.RDMADeviceOwnerGPUStack, Ports: []device.RDMAPort{rdmaPortDown(1)}},
+			},
+			wantCount: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ConstructRDMANodeLabels(nil, tc.interfaces, tc.devices)
+			val, ok := got[NodeRDMACountLabelKey]
+			if tc.wantCount == "" {
+				if ok {
+					t.Fatalf("label %s = %q, want absent (all labels: %v)", NodeRDMACountLabelKey, val, got)
+				}
+				return
+			}
+			if !ok || val != tc.wantCount {
+				t.Fatalf("label %s = %q (present=%v), want %q (all labels: %v)",
+					NodeRDMACountLabelKey, val, ok, tc.wantCount, got)
 			}
 		})
 	}
@@ -490,6 +709,7 @@ func TestRDMALabelBudget(t *testing.T) {
 func TestRDMALabelsAreNotPoolDiscriminators(t *testing.T) {
 	labels := PoolScheduleLabels(true, true, "amd-25-1", "nvidia-h100", "linux", "amd64")
 	labels[NodeRDMACapableLabelKey] = "true"
+	labels[NodeRDMACountLabelKey] = "2"
 	labels[NodeRDMASoftwareLabelKey] = "true"
 	labels[NodeRDMAExternalLabelKey] = "true"
 	labels[NodeRDMADistanceLabelKey] = "PIX"
@@ -497,7 +717,8 @@ func TestRDMALabelsAreNotPoolDiscriminators(t *testing.T) {
 
 	selector := PoolFlavorSelector(labels)
 	for k := range selector {
-		if k == NodeRDMACapableLabelKey || k == NodeRDMASoftwareLabelKey ||
+		if k == NodeRDMACapableLabelKey || k == NodeRDMACountLabelKey ||
+			k == NodeRDMASoftwareLabelKey ||
 			k == NodeRDMAExternalLabelKey ||
 			k == NodeRDMADistanceLabelKey || k == NodeRDMANumaLabelKey {
 			t.Errorf("%s reached the pool selector; a link going down would then move nodes "+

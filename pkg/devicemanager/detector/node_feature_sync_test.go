@@ -130,6 +130,8 @@ func TestNodeFeatureAlignmentWithholdsByRemoving(t *testing.T) {
 		stored, reported map[string]string
 		// syncInterfaces is false when the pass could not enumerate at all.
 		syncInterfaces bool
+		// preserveRDMACount is true when the verbs inventory snapshot failed to refresh cleanly.
+		preserveRDMACount bool
 		// syncFabric is false when the pass could not read the node's other manufacturers' groups.
 		syncFabric bool
 		wantSkip   bool
@@ -211,6 +213,55 @@ func TestNodeFeatureAlignmentWithholdsByRemoving(t *testing.T) {
 			wantStored:     map[string]string{nodefeature.NodeRDMADistanceLabelKey: "PIX"},
 		},
 		{
+			name: "stale rdma.count is removed when count drops to zero",
+			stored: map[string]string{
+				otherKey:                            "true",
+				nodefeature.NodeRDMACapableLabelKey: "true",
+				nodefeature.NodeRDMACountLabelKey:   "2",
+			},
+			reported: map[string]string{
+				otherKey:                            "true",
+				nodefeature.NodeRDMACapableLabelKey: "true",
+			},
+			syncInterfaces: true,
+			wantSkip:       false,
+			wantStored: map[string]string{
+				otherKey:                            "true",
+				nodefeature.NodeRDMACapableLabelKey: "true",
+			},
+		},
+		{
+			name: "rdma.count is updated when usable HCA count changes",
+			stored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "4",
+			},
+			reported: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+			syncInterfaces: true,
+			wantSkip:       false,
+			wantStored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+		},
+		{
+			name: "stale rdma.count is kept when interface enumeration fails",
+			stored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+			reported:       map[string]string{otherKey: "true"},
+			syncInterfaces: false,
+			wantSkip:       true,
+			wantStored: map[string]string{
+				otherKey:                          "true",
+				nodefeature.NodeRDMACountLabelKey: "2",
+			},
+		},
+		{
 			// The same criterion for the fabric set: a node moved out of its super pod stops
 			// reporting the domain, and a key that outlives the membership names a super pod this
 			// node has left — which a scheduler would read as co-location that no longer exists.
@@ -257,16 +308,36 @@ func TestNodeFeatureAlignmentWithholdsByRemoving(t *testing.T) {
 				nodefeature.NodeFabricDomainLabelKey: "ub-7",
 			},
 		},
+		{
+			name: "incomplete verbs read preserves rdma.count while still syncing other RDMA keys",
+			stored: map[string]string{
+				nodefeature.NodeRDMACapableLabelKey:  "true",
+				nodefeature.NodeRDMACountLabelKey:    "4",
+				nodefeature.NodeRDMAExternalLabelKey: "true",
+			},
+			reported: map[string]string{
+				nodefeature.NodeRDMACapableLabelKey: "true",
+			},
+			syncInterfaces:    true,
+			preserveRDMACount: true,
+			syncFabric:        false,
+			wantSkip:          false,
+			wantStored: map[string]string{
+				nodefeature.NodeRDMACapableLabelKey: "true",
+				nodefeature.NodeRDMACountLabelKey:   "4",
+			},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			stored, node := nodeFeatureFixture(tc.stored)
 			alignment := nodeFeatureAlignment{
-				expected:       &nfd.NodeFeature{Spec: nfd.NodeFeatureSpec{Labels: tc.reported}},
-				node:           node,
-				syncInterfaces: tc.syncInterfaces,
-				syncFabric:     tc.syncFabric,
+				expected:          &nfd.NodeFeature{Spec: nfd.NodeFeatureSpec{Labels: tc.reported}},
+				node:              node,
+				syncInterfaces:    tc.syncInterfaces,
+				preserveRDMACount: tc.preserveRDMACount,
+				syncFabric:        tc.syncFabric,
 			}
 
 			got, skip, err := alignment.apply(stored)

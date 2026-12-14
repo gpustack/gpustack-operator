@@ -219,6 +219,8 @@ func (s *rdmaServer) allocateContainer(
 		}
 	}
 
+	appendRDMADriverMounts(s.Logger, s.hostFS, rdmaSysfsRoot, grants, ctrResp)
+
 	return ctrResp, nil
 }
 
@@ -281,20 +283,17 @@ func (s *rdmaServer) grantedEndpoints(
 	return endpoints, nil
 }
 
-// grantedEndpoint finds the endpoint a locator names in the captured interface inventory, under
-// the family being served. It reads the capture the response started from: nothing an earlier
-// allocation did can change the answer, because no earlier allocation wrote anything, and
-// nothing a detector writes after the capture reaches this one.
+// grantedEndpoint finds the deduplicated endpoint a locator names in the captured interface
+// inventory, under the family being served. It reads the capture the response started from:
+// nothing an earlier allocation did can change the answer, because no earlier allocation wrote
+// anything, and nothing a detector writes after the capture reaches this one.
 func (s *rdmaServer) grantedEndpoint(
 	snap rdmaInterfaceSnapshot,
 	res Resource,
 ) (rdmaEndpoint, bool) {
-	for i := range snap.interfaces {
-		iface := &snap.interfaces[i]
-		for _, endpoint := range rdmaEndpoints(iface, s.AllocationMode) {
-			if endpoint.Resource == res {
-				return endpoint, true
-			}
+	for _, endpoint := range snap.endpoints(s.AllocationMode) {
+		if endpoint.Resource == res {
+			return endpoint, true
 		}
 	}
 	return rdmaEndpoint{}, false

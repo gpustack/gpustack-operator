@@ -1006,7 +1006,7 @@ func TestModelDeploymentConnector_CacheFabricReachesPod(t *testing.T) {
 		resource core.ResourceName
 	}{
 		{name: "one RDMA", protocol: "RDMA", count: "1", resource: "device.gpustack.ai/rdma.shared"},
-		{name: "two RDMA", protocol: "RDMA", count: "2", resource: "device.gpustack.ai/rdma"},
+		{name: "two RDMA", protocol: "RDMA", count: "2", resource: "device.gpustack.ai/rdma.shared"},
 		{name: "two EFA", protocol: "EFA", count: "2", resource: "vpc.amazonaws.com/efa"},
 	}
 	for _, tc := range tests {

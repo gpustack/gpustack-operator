@@ -213,14 +213,16 @@ func TestModelDeploymentWebhook_InterfaceProtocol(t *testing.T) {
 		pureDirect    bool
 		custom        bool
 		artifact      bool
+		roleKind      workercore.ModelDeploymentRoleKind
 		wantErr       string
 	}{
 		{name: "cache RDMA", store: []string{"rdma"}},
 		{name: "pure direct EFA", awsEFAEnabled: true, pureDirect: true},
 		{name: "mixed cache groups", store: []string{"tcp", "rdma"}, wantErr: "conflicting protocols"},
 		{name: "mixed legs", store: []string{"rdma"}, awsEFAEnabled: true, wantErr: "rdma and efa"},
-		{name: "no fabric", store: []string{"tcp"}, wantErr: "no effective RDMA or EFA"},
-		{name: "custom command has no managed fabric", store: []string{"rdma"}, custom: true, wantErr: "no effective RDMA or EFA"},
+		{name: "no fabric on non-standalone Prefill role", store: []string{"tcp"}, roleKind: workercore.ModelDeploymentRoleKindPrefill, wantErr: "no effective RDMA or EFA"},
+		{name: "single-Pod Server with TCP cache grants standalone RDMA", store: []string{"tcp"}},
+		{name: "custom command take-over grants standalone RDMA", store: []string{"rdma"}, custom: true},
 		{name: "artifact with RDMA cache pool and declared EFA", store: []string{"rdma"}, awsEFAEnabled: true, artifact: true, wantErr: "rdma and efa"},
 	}
 	for _, tc := range tests {
@@ -239,6 +241,9 @@ func TestModelDeploymentWebhook_InterfaceProtocol(t *testing.T) {
 			}
 			if tc.custom {
 				md.Spec.Roles[0].Command = []string{"custom-server"}
+			}
+			if tc.roleKind != "" {
+				md.Spec.Roles[0].Kind = tc.roleKind
 			}
 			objs := []ctrlcli.Object{servingInstanceType("h20-8x", 8)}
 			if tc.pureDirect || (tc.awsEFAEnabled && !tc.artifact) {
@@ -3405,6 +3410,9 @@ func TestModelDeploymentWebhook_ValidateUpdateRechecksInterfaceRequests(t *testi
 
 	t.Run("a new request is judged against the leg that renders", func(t *testing.T) {
 		objs, old := build("TCP")
+		// An unrouted Prefill role is not a standalone single-Pod Server, so a TCP store cannot
+		// justify its positive interface request.
+		old.Spec.Roles[0].Kind = workercore.ModelDeploymentRoleKindPrefill
 		r := newModelDeploymentWebhookWith(objs)
 
 		md := old.DeepCopy()
@@ -3618,6 +3626,8 @@ func TestModelDeploymentWebhook_InterfaceRecheckJudgesOnlyTheMovedRoles(t *testi
 
 	t.Run("the moved role's own request is judged against the drifted fabric", func(t *testing.T) {
 		r, old := build(t)
+		old.Spec.Roles[0].Kind = workercore.ModelDeploymentRoleKindPrefill
+		old.Spec.Roles[1].Kind = workercore.ModelDeploymentRoleKindDecode
 
 		md := old.DeepCopy()
 		md.Spec.Roles[1].Resources.Interface = ptr.To(resource.MustParse("1"))
@@ -3630,12 +3640,22 @@ func TestModelDeploymentWebhook_InterfaceRecheckJudgesOnlyTheMovedRoles(t *testi
 
 	t.Run("the requesting role's command edit rejudges its own request", func(t *testing.T) {
 		r, old := build(t)
-
+		// Adding a take-over command on a Server role keeps standalone RDMA eligibility.
 		md := old.DeepCopy()
 		md.Spec.Roles[0].Command = []string{"/bin/serve"}
-
 		_, err := r.ValidateUpdate(context.Background(), old, md)
-		require.Error(t, err, "a takeover command renders no managed leg for the request")
+		require.NoError(t, err, "a takeover command on a non-Encode role is allowed to request interfaces")
+
+		// Removing a take-over command on an unrouted Prefill role against a drifted TCP fabric
+		// rejudges and rejects.
+		oldTakeOver := old.DeepCopy()
+		oldTakeOver.Spec.Roles[0].Kind = workercore.ModelDeploymentRoleKindPrefill
+		oldTakeOver.Spec.Roles[1].Kind = workercore.ModelDeploymentRoleKindDecode
+		oldTakeOver.Spec.Roles[0].Command = []string{"/bin/serve"}
+		dropTakeOver := oldTakeOver.DeepCopy()
+		dropTakeOver.Spec.Roles[0].Command = nil
+		_, err = r.ValidateUpdate(context.Background(), oldTakeOver, dropTakeOver)
+		require.Error(t, err, "dropping command on an unrouted Prefill role rejudges against the drifted TCP store")
 		assert.True(t, errsContain(err.Error(), "spec.roles[0].resources.interface"), err.Error())
 	})
 
@@ -6229,7 +6249,27 @@ func TestModelDeploymentWebhook_AscendA5InterfaceCreate(t *testing.T) {
 			},
 		},
 		{
-			name:          "A3 910C vLLM Server with CANN KVCache requesting interface rejected",
+			name:          "A3 910C vLLM single-Pod Server with CANN KVCache requesting interface accepted via standalone RDMA",
+			family:        "910C",
+			withCANNStore: true,
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineVLLM,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "server"
+						r.Kind = workercore.ModelDeploymentRoleKindServer
+						r.AcceleratorType = "ascend-pool"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+				)
+				md.Spec.KVCache.PoolRef.Name = "chat"
+				return md
+			},
+		},
+		{
+			name:          "A3 910C vLLM multi-Pod Server with CANN KVCache requesting interface rejected",
 			family:        "910C",
 			withCANNStore: true,
 			wantErrField:  "spec.roles[0].resources.interface",
@@ -6238,6 +6278,7 @@ func TestModelDeploymentWebhook_AscendA5InterfaceCreate(t *testing.T) {
 					role(func(r *workercore.ModelDeploymentRole) {
 						r.Name = "server"
 						r.Kind = workercore.ModelDeploymentRoleKindServer
+						r.ReplicaSize = 2
 						r.AcceleratorType = "ascend-pool"
 						r.Resources = &workercore.ModelDeploymentRoleResources{
 							Accelerator: ptr.To(qty1),
@@ -6361,35 +6402,99 @@ func TestModelDeploymentWebhook_AscendA5InterfaceCreate(t *testing.T) {
 			md:            singlePodA5ArtifactServer(workercore.ModelDeploymentEngineSGLang),
 		},
 		{
-			name:         "A5 vLLM single-Pod Server with PVC ArtifactRef rejected",
+			name:         "A5 vLLM single-Pod Server with PVC ArtifactRef accepted via standalone RDMA",
+			family:       nodefeature.AcceleratorFamilyAscend950,
+			remotePolicy: settings.ModelArtifactRemoteDeliveryPrefer,
+			artifact:     pvcArtifact(),
+			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
+		},
+		{
+			name:         "A5 vLLM single-Pod Server with OCI Image ArtifactRef accepted via standalone RDMA",
+			family:       nodefeature.AcceleratorFamilyAscend950,
+			remotePolicy: settings.ModelArtifactRemoteDeliveryPrefer,
+			artifact:     imageArtifact(),
+			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
+		},
+		{
+			name:         "A5 vLLM single-Pod Server with missing ArtifactRef accepted via standalone RDMA",
+			family:       nodefeature.AcceleratorFamilyAscend950,
+			remotePolicy: settings.ModelArtifactRemoteDeliveryPrefer,
+			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
+		},
+		{
+			name:         "A5 vLLM single-Pod Server with Hub ArtifactRef when remote delivery policy disabled accepted via standalone RDMA",
+			family:       nodefeature.AcceleratorFamilyAscend950,
+			remotePolicy: settings.ModelArtifactRemoteDeliveryDisabled,
+			artifact:     hubArtifact(),
+			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
+		},
+		{
+			name:         "A5 SGLang symmetric P/D with PVC ArtifactRef rejected",
 			family:       nodefeature.AcceleratorFamilyAscend950,
 			remotePolicy: settings.ModelArtifactRemoteDeliveryPrefer,
 			artifact:     pvcArtifact(),
 			wantErrField: "spec.roles[0].resources.interface",
-			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineSGLang,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "prefill"
+						r.Kind = workercore.ModelDeploymentRoleKindPrefill
+						r.AcceleratorType = "ascend-pool"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "decode"
+						r.Kind = workercore.ModelDeploymentRoleKindDecode
+						r.AcceleratorType = "ascend-pool"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+				)
+				md.Spec.KVCache = nil
+				md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+				md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterSGLang}
+				md.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
+				return md
+			},
 		},
 		{
-			name:         "A5 vLLM single-Pod Server with OCI Image ArtifactRef rejected",
-			family:       nodefeature.AcceleratorFamilyAscend950,
-			remotePolicy: settings.ModelArtifactRemoteDeliveryPrefer,
-			artifact:     imageArtifact(),
-			wantErrField: "spec.roles[0].resources.interface",
-			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
-		},
-		{
-			name:         "A5 vLLM single-Pod Server with missing ArtifactRef rejected",
-			family:       nodefeature.AcceleratorFamilyAscend950,
-			remotePolicy: settings.ModelArtifactRemoteDeliveryPrefer,
-			wantErrField: "spec.roles[0].resources.interface",
-			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
-		},
-		{
-			name:         "A5 vLLM single-Pod Server with Hub ArtifactRef when remote delivery policy disabled rejected",
+			name:         "A5 SGLang symmetric P/D with Hub ArtifactRef when remote delivery policy disabled rejected",
 			family:       nodefeature.AcceleratorFamilyAscend950,
 			remotePolicy: settings.ModelArtifactRemoteDeliveryDisabled,
 			artifact:     hubArtifact(),
 			wantErrField: "spec.roles[0].resources.interface",
-			md:           singlePodA5ArtifactServer(workercore.ModelDeploymentEngineVLLM),
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineSGLang,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "prefill"
+						r.Kind = workercore.ModelDeploymentRoleKindPrefill
+						r.AcceleratorType = "ascend-pool"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "decode"
+						r.Kind = workercore.ModelDeploymentRoleKindDecode
+						r.AcceleratorType = "ascend-pool"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+				)
+				md.Spec.KVCache = nil
+				md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+				md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterSGLang}
+				md.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
+				return md
+			},
 		},
 		{
 			name:          "A5 SGLang symmetric P/D with Hub ArtifactRef accepted",
@@ -6597,10 +6702,9 @@ func TestModelDeploymentWebhook_AscendA5InterfaceCreate(t *testing.T) {
 			},
 		},
 		{
-			name:         "A5 vLLM single-Pod Server with ArtifactRef and conflicting load-format rejected",
-			family:       nodefeature.AcceleratorFamilyAscend950,
-			artifact:     hubArtifact(),
-			wantErrField: "spec.roles[0].resources.interface",
+			name:     "A5 vLLM single-Pod Server with ArtifactRef and conflicting load-format accepted via standalone RDMA",
+			family:   nodefeature.AcceleratorFamilyAscend950,
+			artifact: hubArtifact(),
 			md: func() *workercore.ModelDeployment {
 				md := modelDeployment(workercore.ModelDeploymentEngineVLLM,
 					role(func(r *workercore.ModelDeploymentRole) {
@@ -6620,7 +6724,28 @@ func TestModelDeploymentWebhook_AscendA5InterfaceCreate(t *testing.T) {
 			},
 		},
 		{
-			name:         "A2 910B Server with ArtifactRef requesting interface rejected",
+			name:     "A2 910B single-Pod Server with ArtifactRef requesting interface accepted via standalone RDMA",
+			family:   "910B",
+			artifact: hubArtifact(),
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineVLLM,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "server"
+						r.Kind = workercore.ModelDeploymentRoleKindServer
+						r.AcceleratorType = "ascend-pool"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+				)
+				md.Spec.KVCache = nil
+				md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+				return md
+			},
+		},
+		{
+			name:         "A2 910B multi-Pod Server with ArtifactRef requesting interface rejected",
 			family:       "910B",
 			artifact:     hubArtifact(),
 			wantErrField: "spec.roles[0].resources.interface",
@@ -6629,6 +6754,7 @@ func TestModelDeploymentWebhook_AscendA5InterfaceCreate(t *testing.T) {
 					role(func(r *workercore.ModelDeploymentRole) {
 						r.Name = "server"
 						r.Kind = workercore.ModelDeploymentRoleKindServer
+						r.ReplicaSize = 2
 						r.AcceleratorType = "ascend-pool"
 						r.Resources = &workercore.ModelDeploymentRoleResources{
 							Accelerator: ptr.To(qty1),
@@ -6835,12 +6961,21 @@ func TestModelDeploymentWebhook_AscendA5InterfaceUpdateRejudge(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("adding conflicting load-format on A5 remote Server rejudges and rejects interface", func(t *testing.T) {
+	t.Run("adding conflicting load-format on A5 SGLang remote symmetric P/D rejudges and rejects interface", func(t *testing.T) {
 		w := newModelDeploymentWebhookWith(objs)
-		old := modelDeployment(workercore.ModelDeploymentEngineVLLM,
+		old := modelDeployment(workercore.ModelDeploymentEngineSGLang,
 			role(func(r *workercore.ModelDeploymentRole) {
-				r.Name = "server"
-				r.Kind = workercore.ModelDeploymentRoleKindServer
+				r.Name = "prefill"
+				r.Kind = workercore.ModelDeploymentRoleKindPrefill
+				r.AcceleratorType = "atlas-950"
+				r.Resources = &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(qty1),
+					Interface:   ptr.To(qty1),
+				}
+			}),
+			role(func(r *workercore.ModelDeploymentRole) {
+				r.Name = "decode"
+				r.Kind = workercore.ModelDeploymentRoleKindDecode
 				r.AcceleratorType = "atlas-950"
 				r.Resources = &workercore.ModelDeploymentRoleResources{
 					Accelerator: ptr.To(qty1),
@@ -6850,6 +6985,8 @@ func TestModelDeploymentWebhook_AscendA5InterfaceUpdateRejudge(t *testing.T) {
 		)
 		old.Spec.KVCache = nil
 		old.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+		old.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterSGLang}
+		old.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
 		_, err := w.ValidateCreate(context.Background(), old)
 		require.NoError(t, err)
 
@@ -6904,22 +7041,14 @@ func TestModelDeploymentWebhook_AscendA5InterfaceUpdateRejudge(t *testing.T) {
 		assert.Contains(t, err.Error(), "spec.roles[1].resources.interface")
 	})
 
-	t.Run("resizing PVC-backed A5 vLLM Server from size 2 to 1 with interface=1 rejudges and rejects", func(t *testing.T) {
-		pvcWeights := &workercore.ModelArtifact{
-			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "pvc-weights"},
-			Spec: workercore.ModelArtifactSpec{
-				Source: workercore.ModelArtifactSource{
-					PersistentVolumeClaim: &workercore.ModelArtifactPersistentVolumeClaimSource{ClaimName: "model-pvc"},
-				},
-			},
-		}
-		w := newModelDeploymentWebhookWith([]ctrlcli.Object{ascendA5, pvcWeights})
-		old := modelDeployment(workercore.ModelDeploymentEngineVLLM,
+	t.Run("resizing single-Pod SGLang Server from size 1 to 2 with interface=1 rejudges and rejects", func(t *testing.T) {
+		w := newModelDeploymentWebhookWith([]ctrlcli.Object{ascendA5})
+		old := modelDeployment(workercore.ModelDeploymentEngineSGLang,
 			role(func(r *workercore.ModelDeploymentRole) {
 				r.Name = "server"
 				r.Kind = workercore.ModelDeploymentRoleKindServer
 				r.AcceleratorType = "atlas-950"
-				r.ReplicaSize = 2
+				r.ReplicaSize = 1
 				r.Resources = &workercore.ModelDeploymentRoleResources{
 					Accelerator: ptr.To(qty1),
 					Interface:   ptr.To(qty1),
@@ -6927,14 +7056,13 @@ func TestModelDeploymentWebhook_AscendA5InterfaceUpdateRejudge(t *testing.T) {
 			}),
 		)
 		old.Spec.KVCache = nil
-		old.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "pvc-weights"}
 		_, err := w.ValidateCreate(context.Background(), old)
-		require.NoError(t, err, "size=2 collective leg grants RDMA on create even with PVC artifact")
+		require.NoError(t, err, "single-Pod Server grants standalone RDMA on create")
 
 		newer := old.DeepCopy()
-		newer.Spec.Roles[0].ReplicaSize = 1
+		newer.Spec.Roles[0].ReplicaSize = 2
 		_, err = w.ValidateUpdate(context.Background(), old, newer)
-		require.Error(t, err, "dropping size from 2 to 1 removes the collective leg and PVC artifact is ineligible")
+		require.Error(t, err, "growing SGLang Server from size 1 to 2 drops standalone RDMA eligibility")
 		assert.Contains(t, err.Error(), "spec.roles[0].resources.interface")
 		assert.Contains(t, err.Error(), "no effective RDMA or EFA")
 	})
@@ -6979,7 +7107,40 @@ func TestModelDeploymentWebhook_AscendA5RemotePolicyReadFailClosed(t *testing.T)
 		)
 	}
 
-	t.Run("weight-only Ascend A5 Hub Server fails closed on transient policy read error", func(t *testing.T) {
+	t.Run("weight-only Ascend A5 SGLang symmetric P/D fails closed on transient policy read error", func(t *testing.T) {
+		policyReadCalls = 0
+		md := modelDeployment(workercore.ModelDeploymentEngineSGLang,
+			role(func(r *workercore.ModelDeploymentRole) {
+				r.Name = "prefill"
+				r.Kind = workercore.ModelDeploymentRoleKindPrefill
+				r.AcceleratorType = "atlas-950"
+				r.Resources = &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(qty1),
+					Interface:   ptr.To(qty1),
+				}
+			}),
+			role(func(r *workercore.ModelDeploymentRole) {
+				r.Name = "decode"
+				r.Kind = workercore.ModelDeploymentRoleKindDecode
+				r.AcceleratorType = "atlas-950"
+				r.Resources = &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(qty1),
+					Interface:   ptr.To(qty1),
+				}
+			}),
+		)
+		md.Spec.KVCache = nil
+		md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+		md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterSGLang}
+		md.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
+
+		_, err := w.ValidateCreate(context.Background(), md)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read remote delivery policy")
+		assert.Equal(t, 1, policyReadCalls)
+	})
+
+	t.Run("standalone single-Pod Ascend A5 Hub Server succeeds without reading remote policy", func(t *testing.T) {
 		policyReadCalls = 0
 		md := modelDeployment(workercore.ModelDeploymentEngineVLLM,
 			role(func(r *workercore.ModelDeploymentRole) {
@@ -6996,9 +7157,8 @@ func TestModelDeploymentWebhook_AscendA5RemotePolicyReadFailClosed(t *testing.T)
 		md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
 
 		_, err := w.ValidateCreate(context.Background(), md)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "read remote delivery policy")
-		assert.Equal(t, 1, policyReadCalls)
+		require.NoError(t, err)
+		assert.Zero(t, policyReadCalls)
 	})
 
 	t.Run("independent Ascend A5 KV leg succeeds without reading remote policy", func(t *testing.T) {
@@ -8060,5 +8220,264 @@ func TestValidateModelDeploymentForgerBoundReservedMountScope(t *testing.T) {
 		w := modelDeploymentFenceWebhookWithObjects(servingAcceleratorType("h20-8x", 8))
 		_, err := w.ValidateUpdate(modelDeploymentFenceContext("alice"), old, updated)
 		require.NoError(t, err)
+	})
+}
+
+func TestModelDeploymentWebhook_RelaxedInterfacesAndAscendTakeOver(t *testing.T) {
+	qty1 := resource.MustParse("1")
+	qty2 := resource.MustParse("2")
+	nvidiaType := servingInstanceType("h20-8x", 8)
+	ascendA5 := servingInstanceType("atlas-950", 8, func(it *worker.InstanceType) {
+		it.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
+		it.Status.Detail.Family = nodefeature.AcceleratorFamilyAscend950
+	})
+
+	cases := []struct {
+		name          string
+		awsEFAEnabled bool
+		md            *workercore.ModelDeployment
+		wantErr       string
+		wantField     string
+	}{
+		{
+			name: "single-Pod vLLM Server on NVIDIA accepts interface=2",
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineVLLM, role(func(r *workercore.ModelDeploymentRole) {
+					r.Name = "server"
+					r.AcceleratorType = "h20-8x"
+					r.Resources = &workercore.ModelDeploymentRoleResources{
+						Accelerator: ptr.To(qty1),
+						Interface:   ptr.To(qty2),
+					}
+				}))
+				md.Spec.KVCache = nil
+				return md
+			}(),
+		},
+		{
+			name: "single-Pod CPU-only Server accepts interface=2",
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineVLLM, role(func(r *workercore.ModelDeploymentRole) {
+					r.Name = "server"
+					r.AcceleratorType = ""
+					r.Resources = &workercore.ModelDeploymentRoleResources{
+						Interface: ptr.To(qty2),
+					}
+				}))
+				md.Spec.KVCache = nil
+				return md
+			}(),
+		},
+		{
+			name:          "single-Pod Ascend A5 SGLang Server accepts interface=2 when awsEFAEnabled is true",
+			awsEFAEnabled: true,
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineSGLang, role(func(r *workercore.ModelDeploymentRole) {
+					r.Name = "server"
+					r.AcceleratorType = "atlas-950"
+					r.Resources = &workercore.ModelDeploymentRoleResources{
+						Accelerator: ptr.To(qty1),
+						Interface:   ptr.To(qty2),
+					}
+				}))
+				md.Spec.KVCache = nil
+				return md
+			}(),
+		},
+		{
+			name:          "command take-over Ascend A5 custom engine accepts interface=2 when awsEFAEnabled is true",
+			awsEFAEnabled: true,
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment("Custom", role(func(r *workercore.ModelDeploymentRole) {
+					r.Name = "worker"
+					r.AcceleratorType = "atlas-950"
+					r.Command = []string{"/bin/custom-serve"}
+					r.Resources = &workercore.ModelDeploymentRoleResources{
+						Accelerator: ptr.To(qty1),
+						Interface:   ptr.To(qty2),
+					}
+				}))
+				md.Spec.KVCache = nil
+				return md
+			}(),
+		},
+		{
+			name: "command take-over CPU-only role accepts interface=2",
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment("Custom", role(func(r *workercore.ModelDeploymentRole) {
+					r.Name = "worker"
+					r.AcceleratorType = ""
+					r.Command = []string{"/bin/custom-serve"}
+					r.Resources = &workercore.ModelDeploymentRoleResources{
+						Interface: ptr.To(qty2),
+					}
+				}))
+				md.Spec.KVCache = nil
+				return md
+			}(),
+		},
+		{
+			name:      "Encode role with command take-over still rejects interface",
+			wantErr:   "no effective RDMA or EFA",
+			wantField: "spec.roles[0].resources.interface",
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineVLLM, role(func(r *workercore.ModelDeploymentRole) {
+					r.Name = "encode"
+					r.Kind = workercore.ModelDeploymentRoleKindEncode
+					r.AcceleratorType = "h20-8x"
+					r.Command = []string{"/bin/custom-encode"}
+					r.Resources = &workercore.ModelDeploymentRoleResources{
+						Accelerator: ptr.To(qty1),
+						Interface:   ptr.To(qty1),
+					}
+				}))
+				md.Spec.KVCache = nil
+				return md
+			}(),
+		},
+		{
+			name:      "Ascend A5 asymmetric P/D still rejects interface",
+			wantErr:   "no effective RDMA or EFA",
+			wantField: "spec.roles[0].resources.interface",
+			md: func() *workercore.ModelDeployment {
+				md := modelDeployment(workercore.ModelDeploymentEngineVLLM,
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "prefill"
+						r.Kind = workercore.ModelDeploymentRoleKindPrefill
+						r.AcceleratorType = "atlas-950"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						}
+					}),
+					role(func(r *workercore.ModelDeploymentRole) {
+						r.Name = "decode"
+						r.Kind = workercore.ModelDeploymentRoleKindDecode
+						r.AcceleratorType = "atlas-950"
+						r.Resources = &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+						}
+					}),
+				)
+				md.Spec.KVCache = nil
+				md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
+				return md
+			}(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settingtest.MergeDelegatedSettings(t, map[string]string{
+				"aws-efa-enabled": strconv.FormatBool(tc.awsEFAEnabled),
+			})
+			w := newModelDeploymentWebhookWith([]ctrlcli.Object{nvidiaType, ascendA5})
+			errs, err := w.validateModelDeploymentInterfaceRequests(context.Background(), nil, tc.md)
+			require.NoError(t, err)
+			if tc.wantErr == "" {
+				assert.Empty(t, errs)
+				return
+			}
+			require.NotEmpty(t, errs)
+			assert.Equal(t, tc.wantField, errs[0].Field)
+			assert.Contains(t, errs[0].Error(), tc.wantErr)
+		})
+	}
+
+	t.Run("custom-engine Ascend take-over looks up AcceleratorType and fails if missing", func(t *testing.T) {
+		settingtest.MergeDelegatedSettings(t, map[string]string{
+			"aws-efa-enabled": "true",
+		})
+		md := modelDeployment("Custom", role(func(r *workercore.ModelDeploymentRole) {
+			r.Name = "worker"
+			r.AcceleratorType = "missing-ascend"
+			r.Command = []string{"/bin/custom-serve"}
+			r.Resources = &workercore.ModelDeploymentRoleResources{
+				Accelerator: ptr.To(qty1),
+				Interface:   ptr.To(qty1),
+			}
+		}))
+		md.Spec.KVCache = nil
+		w := newModelDeploymentWebhookWith([]ctrlcli.Object{nvidiaType})
+		_, err := w.validateModelDeploymentInterfaceRequests(context.Background(), nil, md)
+		require.Error(t, err, "AcceleratorType must be looked up for custom-engine take-over roles")
+		assert.Contains(t, err.Error(), "missing-ascend")
+	})
+}
+
+func TestModelDeploymentWebhook_HostPID(t *testing.T) {
+	qty1 := resource.MustParse("1")
+	accType := servingAcceleratorType("atlas-950", 8, func(at *worker.AcceleratorType) {
+		at.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
+		at.Status.Detail.Family = nodefeature.AcceleratorFamilyAscend950
+	})
+
+	newMD := func(hostPID *bool) *workercore.ModelDeployment {
+		md := modelDeployment(workercore.ModelDeploymentEngineVLLM, role(func(r *workercore.ModelDeploymentRole) {
+			r.Name = "server"
+			r.AcceleratorType = "atlas-950"
+			r.HostPID = hostPID
+			r.Resources = &workercore.ModelDeploymentRoleResources{
+				Accelerator: ptr.To(qty1),
+			}
+		}))
+		md.Spec.KVCache = nil
+		return md
+	}
+
+	t.Run("create admits nil, true, and false regardless of instance-privileged-allowed", func(t *testing.T) {
+		cases := []struct {
+			name              string
+			hostPID           *bool
+			privilegedAllowed bool
+		}{
+			{name: "nil with privileged gate closed", hostPID: nil, privilegedAllowed: false},
+			{name: "true with privileged gate closed", hostPID: ptr.To(true), privilegedAllowed: false},
+			{name: "false with privileged gate closed", hostPID: ptr.To(false), privilegedAllowed: false},
+			{name: "true with privileged gate open", hostPID: ptr.To(true), privilegedAllowed: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				settingtest.MergeDelegatedSettings(t, map[string]string{
+					settings.InstancePrivilegedAllowed.Name(): strconv.FormatBool(tc.privilegedAllowed),
+				})
+				w := newModelDeploymentWebhookWith([]ctrlcli.Object{accType})
+				_, err := w.ValidateCreate(context.Background(), newMD(tc.hostPID))
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("update allows mutating hostPID with privileged gate closed", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			oldVal *bool
+			newVal *bool
+		}{
+			{name: "nil to true", oldVal: nil, newVal: ptr.To(true)},
+			{name: "nil to false", oldVal: nil, newVal: ptr.To(false)},
+			{name: "true to false", oldVal: ptr.To(true), newVal: ptr.To(false)},
+			{name: "false to true", oldVal: ptr.To(false), newVal: ptr.To(true)},
+			{name: "true to nil", oldVal: ptr.To(true), newVal: nil},
+			{name: "false to nil", oldVal: ptr.To(false), newVal: nil},
+		}
+
+		settingtest.MergeDelegatedSettings(t, map[string]string{
+			settings.InstancePrivilegedAllowed.Name(): "false",
+		})
+		w := newModelDeploymentWebhookWith([]ctrlcli.Object{accType})
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := w.ValidateUpdate(context.Background(), newMD(tc.oldVal), newMD(tc.newVal))
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("host access check ignores role.HostPID when privileged gate is closed", func(t *testing.T) {
+		md := newMD(ptr.To(true))
+		errs := validateModelDeploymentHostAccess(nil, md, false, false)
+		assert.Empty(t, errs)
 	})
 }

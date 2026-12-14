@@ -40,9 +40,28 @@ kubectl get nodes -o json |
 
 Prefer `device.gpustack.ai/rdma.shared` unless the workload requires exclusive family reservations
 (hardware queue pairs isolate concurrent processes on one adapter). On managed `ModelDeployment`s,
-set *`spec.roles[].resources.interface`* instead of raw `Pod` keys
-([Model Deployment Configuration](../model-deployment/configuration.md)); EFA paths also require a
-custom engine image ([EFA engine images](#efa-engine-images)).
+`KVCacheBackend`s, and `Instance`s, multi-interface RDMA requests use
+`device.gpustack.ai/rdma.shared` paired with a `feature.gpustack.ai/rdma.count > N-1` required node
+affinity when requesting `2` or more interfaces:
+
+- **Kueue-queued `Pod`s** (`kueue.x-k8s.io/queue-name`, including `Instance` and accelerated
+  `ModelDeployment` `Pod`s): `PodWebhook` injects `feature.gpustack.ai/rdma.count > N-1` when max
+  `rdma.shared >= 2`, and adds `IPC_LOCK` and `SYS_RESOURCE` to non-privileged init, sidecar, and
+  app containers requesting any `device.gpustack.ai/rdma*` key (respecting `capabilities.drop`,
+  including `ALL`).
+- **Non-Kueue workloads**: `KVCacheBackend` member `DaemonSet`s and CPU-only `ModelDeployment`
+  roles carry no `kueue.x-k8s.io/queue-name` label and bypass `PodWebhook`, so their renderers emit
+  `feature.gpustack.ai/rdma.count > N-1` directly. Bare non-queued `Pod`s manage their own
+  capabilities and node affinity.
+- **Upgrade ordering**: Upgrade `device-manager` before scheduling `rdma.shared >= 2` workloads so
+  NFD publishes `feature.gpustack.ai/rdma.count` first. Because whole-function and VF token IDs now
+  anchor on HCA names (`<hca>:<hca>:<index>`), recreate pre-existing RDMA `Pod`s if any ran across
+  the upgrade.
+
+On managed `ModelDeployment`s, set *`spec.roles[].resources.interface`* instead of raw `Pod` keys
+([Model Deployment Configuration](../model-deployment/configuration.md)); on `Instance`s, set
+*`spec.resources.interface`* ([GPU Instance Configuration](../instances/configuration.md)); EFA
+paths also require a custom engine image ([EFA engine images](#efa-engine-images)).
 
 ### Endpoints per accelerator
 
@@ -96,6 +115,7 @@ devices and HCA environment variables into the container:
 | `/dev/infiniband/rdma_cm` | At most one connection-manager device per allocation response, when present on the host. |
 | `NCCL_IB_HCA` | Sorted, comma-joined HCA names prefixed with `=` (such as `=mlx5_1,mlx5_10`, or `=mlx5_1:1,mlx5_10:1` when a selection policy pins `port`). |
 | `GPUSTACK_RDMA_DEVICES` | Sorted, comma-joined bare HCA names without `=` or port suffixes (`mlx5_1,mlx5_10`). |
+| UB RDMA user-space libraries | Read-only mounts of verified regular host provider files (such as `hrn5` libraries for Huawei `0xcc08:0x8200` DPUs) via `/host` when granted HCAs match; never emits `ASCEND_RDMA_DEVICES`, and mounts nothing for non-matching HCAs such as `mlx5_*`. |
 
 ```bash
 ls /dev/infiniband
@@ -108,12 +128,21 @@ echo "$GPUSTACK_RDMA_DEVICES"
   `GPUSTACK_RDMA_DEVICES=""` with no character devices; already-running containers are untouched.
 - **Consumer adapters**: `Pod` `env[].value` cannot expand plugin-injected variables, and HIXL or
   NIXL consumers require their own startup adapters.
+- **Container netns and external `ub-host-device-cni`**: The operator does not bundle or invoke
+  `ub-host-device-cni` or Multus. Without CNI netdev passthrough, non-`hostNetwork` `Pod`s rely on
+  out-of-band QP exchange under `ib_core.netns_mode=1`; `rdma_cm` or container-visible NIC IPs need
+  `hostNetwork: true` or external CNI.
+- **Static NAD stability**: Because tokens are HCA-keyed (`<hca>:<hca>:<index>`), bare `Pod`s using
+  external `ub-host-device-cni` in static NAD (`"device": "<netdev>"`) mode keep stable token IDs
+  after netns moves; dynamic Multus `capabilities.deviceID: true` mode remains unsupported.
 
 ### RDMA quota limits
 
 Kueue's `ResourceFlavor`s and `gpustack-node-devices` check do not meter `device.gpustack.ai/rdma*`
-or `vpc.amazonaws.com/efa`. Over-subscribed `Workload`s therefore become `Admitted` in Kueue while
-their `Pod`s wait `Pending` in kube-scheduler:
+or `vpc.amazonaws.com/efa`, and RDMA labels (including `feature.gpustack.ai/rdma.count`) are not
+placed in `ResourceFlavor.spec.nodeLabels`. Over-subscribed `Workload`s — or `rdma.shared >= 2`
+`Workload`s in a pool mixing 1-HCA and multi-HCA nodes — therefore become `Admitted` in Kueue while
+their `Pod`s wait `Pending` in `kube-scheduler` until a node with enough HCAs opens up:
 
 - **Match GPU and RDMA ratios**: Requesting `1` endpoint per accelerator keeps accelerator quota aligned
   with physical NIC count (exclusive `rdma` exhausts in `1` claim per NIC versus `64` on

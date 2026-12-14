@@ -665,6 +665,18 @@ func (r *InstanceReconciler) convertPodFromInstance(
 
 	additionalVols, additionalMounts := convertAdditionalVolumes(inst.Spec.AdditionalVolumes, models)
 
+	requestRDMA := inst.Spec.Resources != nil &&
+		inst.Spec.Resources.Interface != nil &&
+		inst.Spec.Resources.Interface.Sign() > 0
+
+	mainRes := getResourceRequirements(inst.Spec.Resources, instType, true, overcommit, true, false)
+	if requestRDMA {
+		rdmaResName := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+		rdmaQ := inst.Spec.Resources.Interface.DeepCopy()
+		mainRes.Limits[rdmaResName] = rdmaQ
+		mainRes.Requests[rdmaResName] = rdmaQ.DeepCopy()
+	}
+
 	// Construct containers.
 	// Main container.
 	mainC := core.Container{
@@ -678,10 +690,12 @@ func (r *InstanceReconciler) convertPodFromInstance(
 			}
 			if inst.Spec.Privileged {
 				sc.Privileged = ptr.To(true)
+			} else if requestRDMA {
+				addContainerCapabilities(sc, "IPC_LOCK", "SYS_RESOURCE")
 			}
 			return sc
 		}(),
-		Resources: getResourceRequirements(inst.Spec.Resources, instType, true, overcommit, true, false),
+		Resources: mainRes,
 		Ports: slicex.Transform(inst.Spec.Ports, func(p workercore.InstancePort) core.ContainerPort {
 			return core.ContainerPort{
 				Name:          getPortName(p),
@@ -1360,6 +1374,19 @@ func (r *InstanceReconciler) enqueueInstancesWhenClusterQueueChanged(
 // and converting it to lower case to ensure it meets Kubernetes naming requirements.
 func getPortName(port workercore.InstancePort) string {
 	return strings.ToLower(fmt.Sprintf("%s-%d", port.Protocol, port.Port))
+}
+
+// addContainerCapabilities appends each capability to sc.Capabilities.Add without duplicating
+// entries that are already present.
+func addContainerCapabilities(sc *core.SecurityContext, caps ...core.Capability) {
+	if sc.Capabilities == nil {
+		sc.Capabilities = &core.Capabilities{}
+	}
+	for _, c := range caps {
+		if !slices.Contains(sc.Capabilities.Add, c) {
+			sc.Capabilities.Add = append(sc.Capabilities.Add, c)
+		}
+	}
 }
 
 // getResourceRequirements builds the Kubernetes ResourceRequirements for a

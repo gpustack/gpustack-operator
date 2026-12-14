@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	deviceplugin "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -17,8 +18,10 @@ import (
 	ctrlintercept "sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/device"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/utils/hostfs"
 )
 
 // rdmaAllocateFixture stands everything an Allocate reads: a sysfs tree mapping RDMA device names
@@ -127,7 +130,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 				wholeFunctionIface("ib0", "0", "mlx5_0", nil),
 				wholeFunctionIface("eth1", "1", "rxe0_eth1", nil),
 			},
-			ids:       []string{"ib0:ib0:0000"},
+			ids:       []string{"mlx5_0:mlx5_0:0000"},
 			verbs:     map[string]string{"mlx5_0": "uverbs1", "rxe0_eth1": "uverbs0"},
 			nodes:     []string{"uverbs0", "uverbs1", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "rdma_cm"},
@@ -145,7 +148,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 				wholeFunctionIface("ib0", "0", "mlx5_0", nil),
 				wholeFunctionIface("eth1", "1", "rxe0_eth1", nil),
 			},
-			ids:       []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+			ids:       []string{"mlx5_0:mlx5_0:0000", "rxe0_eth1:rxe0_eth1:0000"},
 			verbs:     map[string]string{"mlx5_0": "uverbs1", "rxe0_eth1": "uverbs0"},
 			nodes:     []string{"uverbs0", "uverbs1", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "uverbs0", "rdma_cm"},
@@ -162,7 +165,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 			ifaces: []workercore.DeviceInterface{
 				wholeFunctionIface("ib0", "0", "mlx5_0", nil),
 			},
-			ids:       []string{"ib0:ib0:0001", "ib0:ib0:0000"},
+			ids:       []string{"mlx5_0:mlx5_0:0001", "mlx5_0:mlx5_0:0000"},
 			verbs:     map[string]string{"mlx5_0": "uverbs1"},
 			nodes:     []string{"uverbs1", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "rdma_cm"},
@@ -172,16 +175,16 @@ func TestRDMAServer_Allocate(t *testing.T) {
 			},
 		},
 		{
-			// The granted IDs sort eth1's token first, so the resolved names arrive in the order
-			// mlx5_10, mlx5_1 and the sorted name list is observable in the value itself: an
-			// implementation trusting the grant order emits the pair the other way round.
+			// The granted IDs arrive in reverse lexical order, and the sorted name list is
+			// observable in the value itself: an implementation trusting the grant order emits
+			// the pair the other way round.
 			name: "granted names come out sorted whatever order the IDs arrived in",
 			mode: workercore.DeviceAllocationModeShared,
 			ifaces: []workercore.DeviceInterface{
 				wholeFunctionIface("ib0", "0", "mlx5_1", nil),
 				wholeFunctionIface("eth1", "1", "mlx5_10", nil),
 			},
-			ids:       []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+			ids:       []string{"mlx5_10:mlx5_10:0000", "mlx5_1:mlx5_1:0000"},
 			verbs:     map[string]string{"mlx5_1": "uverbs1", "mlx5_10": "uverbs10"},
 			nodes:     []string{"uverbs1", "uverbs10", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "uverbs10", "rdma_cm"},
@@ -200,7 +203,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 				wholeFunctionIface("ib0", "0", "mlx5_1", nil),
 				wholeFunctionIface("eth1", "1", "mlx5_10", nil),
 			},
-			ids:       []string{"ib0:ib0:0000"},
+			ids:       []string{"mlx5_1:mlx5_1:0000"},
 			verbs:     map[string]string{"mlx5_1": "uverbs1", "mlx5_10": "uverbs10"},
 			nodes:     []string{"uverbs1", "uverbs10", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "rdma_cm"},
@@ -210,15 +213,15 @@ func TestRDMAServer_Allocate(t *testing.T) {
 			},
 		},
 		{
-			// Two endpoints of the record bound to one HCA: the name and its node are carried
-			// once, whatever claimed them twice.
-			name: "two endpoints bound to one HCA inject it once",
+			// Two netdevs of the record bound to one HCA deduplicate to one endpoint and inject
+			// the HCA once even when multiple tokens are granted.
+			name: "two netdevs bound to one HCA inject it once",
 			mode: workercore.DeviceAllocationModeShared,
 			ifaces: []workercore.DeviceInterface{
 				wholeFunctionIface("ib0", "0", "mlx5_0", nil),
 				wholeFunctionIface("ib1", "0", "mlx5_0", nil),
 			},
-			ids:       []string{"ib0:ib0:0000", "ib1:ib1:0000"},
+			ids:       []string{"mlx5_0:mlx5_0:0000", "mlx5_0:mlx5_0:0001"},
 			verbs:     map[string]string{"mlx5_0": "uverbs1"},
 			nodes:     []string{"uverbs1", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "rdma_cm"},
@@ -233,7 +236,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 			ifaces: []workercore.DeviceInterface{
 				wholeFunctionIface("ib0", "0", "mlx5_0", nil),
 			},
-			ids:       []string{"ib0:ib0:0000"},
+			ids:       []string{"mlx5_0:mlx5_0:0000"},
 			verbs:     map[string]string{"mlx5_0": "uverbs1"},
 			nodes:     []string{"uverbs1"},
 			wantPaths: []string{"uverbs1"},
@@ -248,7 +251,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 			ifaces: []workercore.DeviceInterface{
 				wholeFunctionIface("ib0", "0", "mlx5_0", nil),
 			},
-			ids:       []string{"ib0:ib0:0000"},
+			ids:       []string{"mlx5_0:mlx5_0:0000"},
 			verbs:     map[string]string{"mlx5_0": "uverbs1"},
 			nodes:     []string{"uverbs1", "rdma_cm"},
 			wantPaths: []string{"uverbs1", "rdma_cm"},
@@ -267,7 +270,7 @@ func TestRDMAServer_Allocate(t *testing.T) {
 					rdmaVF("vf0", "", "mlx5_1", nil),
 					rdmaVF("vf1", "", "mlx5_2", nil)),
 			},
-			ids:       []string{"pf0:vf0:0000"},
+			ids:       []string{"mlx5_1:mlx5_1:0000"},
 			verbs:     map[string]string{"mlx5_1": "uverbs2", "mlx5_2": "uverbs3"},
 			nodes:     []string{"uverbs2", "uverbs3", "rdma_cm"},
 			wantPaths: []string{"uverbs2", "rdma_cm"},
@@ -342,12 +345,12 @@ func TestRDMAServer_Allocate_Refuses(t *testing.T) {
 			name:   "a device id naming no endpoint of the inventory",
 			mode:   workercore.DeviceAllocationModeShared,
 			ifaces: []workercore.DeviceInterface{wholeFunctionIface("ib0", "0", "mlx5_0", nil)},
-			ids:    []string{"ib9:ib9:0000"},
+			ids:    []string{"mlx5_9:mlx5_9:0000"},
 			verbs:  map[string]string{"mlx5_0": "uverbs1"},
 			nodes:  []string{"uverbs1"},
 			wantErr: []string{
 				"names no RDMA endpoint",
-				`"ib9:ib9:0000"`,
+				`"mlx5_9:mlx5_9:0000"`,
 			},
 		},
 		{
@@ -358,10 +361,10 @@ func TestRDMAServer_Allocate_Refuses(t *testing.T) {
 			ifaces: []workercore.DeviceInterface{
 				sriovPF("pf0", "0", rdmaVF("vf0", "", "mlx5_1", nil)),
 			},
-			ids:     []string{"pf0:vf0:0000"},
+			ids:     []string{"mlx5_1:mlx5_1:0000"},
 			verbs:   map[string]string{"mlx5_1": "uverbs2"},
 			nodes:   []string{"uverbs2"},
-			wantErr: []string{"names no RDMA endpoint", `"pf0:vf0:0000"`},
+			wantErr: []string{"names no RDMA endpoint", `"mlx5_1:mlx5_1:0000"`},
 		},
 		{
 			// The resolution's own refusal names both layouts it tried, so an operator can tell
@@ -369,7 +372,7 @@ func TestRDMAServer_Allocate_Refuses(t *testing.T) {
 			name:   "a name resolving under neither sysfs layout fails naming both",
 			mode:   workercore.DeviceAllocationModeShared,
 			ifaces: []workercore.DeviceInterface{wholeFunctionIface("ib0", "0", "mlx5_gone", nil)},
-			ids:    []string{"ib0:ib0:0000"},
+			ids:    []string{"mlx5_gone:mlx5_gone:0000"},
 			verbs:  map[string]string{"mlx5_0": "uverbs1"},
 			nodes:  []string{"uverbs1"},
 			wantErr: []string{
@@ -386,7 +389,7 @@ func TestRDMAServer_Allocate_Refuses(t *testing.T) {
 			name:   "a resolved endpoint with no device node on the host",
 			mode:   workercore.DeviceAllocationModeShared,
 			ifaces: []workercore.DeviceInterface{wholeFunctionIface("ib0", "0", "mlx5_0", nil)},
-			ids:    []string{"ib0:ib0:0000"},
+			ids:    []string{"mlx5_0:mlx5_0:0000"},
 			verbs:  map[string]string{"mlx5_0": "uverbs1"},
 			nodes:  []string{"uverbs0"},
 			wantErr: []string{
@@ -507,7 +510,7 @@ func TestRDMAServer_Allocate_NoCrossModeExclusion(t *testing.T) {
 		}
 
 		// The allocation crossing the family boundary, for real.
-		resp, err := allocatingServer.Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+		resp, err := allocatingServer.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 		require.NoError(t, err, "the allocation must really succeed: an errored Allocate crosses no boundary")
 		require.Equal(t, map[string]string{
 			"NCCL_IB_HCA": "=mlx5_0",
@@ -567,16 +570,19 @@ func TestRDMAServer_Allocate_ReadsCurrentInventory(t *testing.T) {
 	rec := &DevicesReconciler{NodeName: nodeName, Client: nodeFixture(devs)}
 	s := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec)
 
-	first, err := s.Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+	first, err := s.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 	require.NoError(t, err)
 	assert.Equal(t, "=mlx5_0", first.ContainerResponses[0].Envs["NCCL_IB_HCA"])
 
-	// The detector rebinds the interface to another device; the next allocation hands over the
-	// new one, not the remembered old one.
+	// The detector rebinds the interface to another HCA: the old HCA token is now refused
+	// and the new HCA token resolves from the updated inventory, because nothing was remembered.
 	devs.Spec.Interfaces[0].RDMADevice = "mlx5_9"
 	require.NoError(t, rec.Client.Update(context.Background(), devs))
 
-	second, err := s.Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+	_, err = s.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
+	require.Error(t, err)
+
+	second, err := s.Allocate(context.Background(), allocateRequest("mlx5_9:mlx5_9:0000"))
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{
 		"NCCL_IB_HCA":           "=mlx5_9",
@@ -606,7 +612,7 @@ func TestRDMAServer_Allocate_WritesNothing(t *testing.T) {
 	rec := &DevicesReconciler{NodeName: nodeName, Client: nodeFixture(devs)}
 	s := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec)
 
-	_, err := s.Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+	_, err := s.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 	require.NoError(t, err)
 
 	after := &workercore.Devices{}
@@ -732,7 +738,7 @@ func TestRDMAServer_Allocate_InjectsAscendDriver(t *testing.T) {
 			rec := &DevicesReconciler{NodeName: nodeName, Client: nodeFixture(devs)}
 
 			resp, err := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec).
-				Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+				Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 			require.NoError(t, err)
 			require.Len(t, resp.ContainerResponses, 1)
 
@@ -846,7 +852,7 @@ func TestRDMAServer_Allocate_BindsOneSnapshotRevision(t *testing.T) {
 
 	rec := &DevicesReconciler{NodeName: nodeName, Client: cli}
 	resp, err := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec).
-		Allocate(context.Background(), allocateRequest("ib0:ib0:0000", "eth1:eth1:0000"))
+		Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000", "rxe0_eth1:rxe0_eth1:0000"))
 	require.NoError(t, err)
 	require.Len(t, resp.ContainerResponses, 1)
 
@@ -899,7 +905,7 @@ func TestRDMAServer_Allocate_MidConstructionFailureRefusesWholeResponse(t *testi
 				wholeFunctionIface("ib0", "0", "mlx5_1", nil),
 				wholeFunctionIface("eth1", "1", "mlx5_2", nil),
 			},
-			ids:   []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+			ids:   []string{"mlx5_1:mlx5_1:0000", "mlx5_2:mlx5_2:0000"},
 			verbs: map[string]string{"mlx5_1": "uverbs1"},
 			nodes: []string{"uverbs1", "rdma_cm"},
 			wantErr: []string{
@@ -917,7 +923,7 @@ func TestRDMAServer_Allocate_MidConstructionFailureRefusesWholeResponse(t *testi
 				wholeFunctionIface("ib0", "0", "mlx5_1", nil),
 				wholeFunctionIface("eth1", "1", "mlx5_2", nil),
 			},
-			ids:   []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+			ids:   []string{"mlx5_1:mlx5_1:0000", "mlx5_2:mlx5_2:0000"},
 			verbs: map[string]string{"mlx5_1": "uverbs1", "mlx5_2": "uverbs2"},
 			nodes: []string{"uverbs1", "rdma_cm"},
 			wantErr: []string{
@@ -986,11 +992,13 @@ func TestRDMAServer_Allocate_InFlightRevisionPublication(t *testing.T) {
 
 	rounds := []struct {
 		name      string
+		ids       []string
 		wantEnvs  map[string]string
 		wantNodes []string
 	}{
 		{
 			name: "the in-flight request completes entirely on its read revision",
+			ids:  []string{"mlx5_0:mlx5_0:0000", "rxe0_eth1:rxe0_eth1:0000"},
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "=mlx5_0,rxe0_eth1",
 				"GPUSTACK_RDMA_DEVICES": "mlx5_0,rxe0_eth1",
@@ -999,6 +1007,7 @@ func TestRDMAServer_Allocate_InFlightRevisionPublication(t *testing.T) {
 		},
 		{
 			name: "the next request is served the published revision",
+			ids:  []string{"mlx5_9:mlx5_9:0000", "rxe0_eth1:rxe0_eth1:0000"},
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "=mlx5_9,rxe0_eth1",
 				"GPUSTACK_RDMA_DEVICES": "mlx5_9,rxe0_eth1",
@@ -1008,8 +1017,7 @@ func TestRDMAServer_Allocate_InFlightRevisionPublication(t *testing.T) {
 	}
 	for _, round := range rounds {
 		t.Run(round.name, func(t *testing.T) {
-			resp, err := s.Allocate(context.Background(),
-				allocateRequest("ib0:ib0:0000", "eth1:eth1:0000"))
+			resp, err := s.Allocate(context.Background(), allocateRequest(round.ids...))
 			require.NoError(t, err)
 			require.Len(t, resp.ContainerResponses, 1)
 
@@ -1035,6 +1043,9 @@ func TestRDMAServer_Allocate_InFlightRevisionPublication(t *testing.T) {
 			}
 		})
 	}
+	// Revision B no longer carries mlx5_0, so requesting the revision-A token is refused.
+	_, err := s.Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
+	require.Error(t, err)
 }
 
 // TestRDMAServer_Allocate_MixedFamilyResponsesCarryTheUnifiedKey pins that each family's response
@@ -1072,7 +1083,7 @@ func TestRDMAServer_Allocate_MixedFamilyResponsesCarryTheUnifiedKey(t *testing.T
 		{
 			name: "the exclusive family names the unified key",
 			mode: workercore.DeviceAllocationModeExclusive,
-			id:   "ib0:ib0:0000",
+			id:   "mlx5_0:mlx5_0:0000",
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "=mlx5_0",
 				"GPUSTACK_RDMA_DEVICES": "mlx5_0",
@@ -1082,7 +1093,7 @@ func TestRDMAServer_Allocate_MixedFamilyResponsesCarryTheUnifiedKey(t *testing.T
 		{
 			name: "the shared family names the unified key",
 			mode: workercore.DeviceAllocationModeShared,
-			id:   "ib0:ib0:0000",
+			id:   "mlx5_0:mlx5_0:0000",
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "=mlx5_0",
 				"GPUSTACK_RDMA_DEVICES": "mlx5_0",
@@ -1092,7 +1103,7 @@ func TestRDMAServer_Allocate_MixedFamilyResponsesCarryTheUnifiedKey(t *testing.T
 		{
 			name: "the partitioned family names the unified key",
 			mode: workercore.DeviceAllocationModePartitioned,
-			id:   "pf0:vf0:0000",
+			id:   "mlx5_1:mlx5_1:0000",
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "=mlx5_1",
 				"GPUSTACK_RDMA_DEVICES": "mlx5_1",
@@ -1148,7 +1159,7 @@ func TestRDMAServer_Allocate_PortPinnedEnv(t *testing.T) {
 		})
 
 		resp, err := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec).
-			Allocate(context.Background(), allocateRequest("ib0:ib0:0000", "eth1:eth1:0000"))
+			Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"))
 		require.NoError(t, err)
 		require.Len(t, resp.ContainerResponses, 1)
 
@@ -1178,7 +1189,7 @@ func TestRDMAServer_Allocate_PortPinnedEnv(t *testing.T) {
 		})
 
 		resp, err := rdmaTestServer(t, workercore.DeviceAllocationModeShared, rec).
-			Allocate(context.Background(), allocateRequest("ib0:ib0:0000"))
+			Allocate(context.Background(), allocateRequest("mlx5_0:mlx5_0:0000"))
 		require.NoError(t, err)
 		require.Len(t, resp.ContainerResponses, 1)
 
@@ -1213,7 +1224,7 @@ func TestRDMAServer_Allocate_SelectionPolicyFiltering(t *testing.T) {
 		{
 			name:     "a grant of nothing but an unselected HCA carries the variables empty",
 			selected: []string{"mlx5_1"},
-			ids:      []string{"ib0:ib0:0000"},
+			ids:      []string{"mlx5_0:mlx5_0:0000"},
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "",
 				"GPUSTACK_RDMA_DEVICES": "",
@@ -1225,7 +1236,7 @@ func TestRDMAServer_Allocate_SelectionPolicyFiltering(t *testing.T) {
 			// node are withheld, and the surviving grant is the selected HCA alone.
 			name:     "a grant spanning a selected and an unselected HCA carries the selected one",
 			selected: []string{"mlx5_1"},
-			ids:      []string{"ib0:ib0:0000", "eth1:eth1:0000"},
+			ids:      []string{"mlx5_0:mlx5_0:0000", "mlx5_1:mlx5_1:0000"},
 			wantEnvs: map[string]string{
 				"NCCL_IB_HCA":           "=mlx5_1",
 				"GPUSTACK_RDMA_DEVICES": "mlx5_1",
@@ -1268,6 +1279,306 @@ func TestRDMAServer_Allocate_SelectionPolicyFiltering(t *testing.T) {
 				})
 			}
 			assert.Equal(t, want, deviceSpecsOf(ctrResp))
+		})
+	}
+}
+
+func TestRDMAServer_Allocate_StableAcrossNetdevRemoval(t *testing.T) {
+	const nodeName = "node-rdma-netdev-removal-alloc"
+
+	f := newRdmaAllocateFixture(t)
+	f.mapVerbs("hrn5_0", "uverbs0")
+	f.writeNode("uverbs0")
+	f.writeNode("rdma_cm")
+
+	inv := &device.RDMASnapshot{
+		Complete: true,
+		Revision: "rev-ub",
+		Devices: []device.RDMADevice{{
+			Name:           "hrn5_0",
+			Owner:          device.RDMADeviceOwnerGPUStack,
+			AllocationUnit: "00015",
+			NumaAffinity:   "0",
+			Ports: []device.RDMAPort{{
+				Number:        1,
+				State:         "ACTIVE",
+				PhysicalState: "LinkUp",
+			}},
+		}},
+	}
+	devs := rdmaDevices(nodeName,
+		wholeFunctionIface("ens0f0", "0", "hrn5_0", &workercore.DeviceInterfaceLink{State: workercore.DeviceInterfaceLinkStateOK}),
+	)
+	rec := &DevicesReconciler{
+		NodeName:               nodeName,
+		Client:                 nodeFixture(devs),
+		RDMAInterfaceInventory: func() *device.RDMASnapshot { return inv },
+	}
+	srv := rdmaTestServer(t, workercore.DeviceAllocationModeExclusive, rec)
+
+	lwBefore, err := srv.getListAndWatchResponse(context.Background())
+	require.NoError(t, err)
+	require.Len(t, lwBefore.Devices, 1)
+	tokenID := lwBefore.Devices[0].ID
+	assert.Equal(t, "hrn5_0:hrn5_0:0000", tokenID)
+
+	allocBefore, err := srv.Allocate(context.Background(), allocateRequest(tokenID))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"NCCL_IB_HCA":           "=hrn5_0",
+		"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+	}, allocBefore.ContainerResponses[0].Envs)
+
+	// Simulate external ub-host-device-cni moving ens0f0 into a Pod netns.
+	devs.Spec.Interfaces = nil
+	require.NoError(t, rec.Client.Update(context.Background(), devs))
+
+	lwAfter, err := srv.getListAndWatchResponse(context.Background())
+	require.NoError(t, err)
+	require.Len(t, lwAfter.Devices, 1)
+	assert.Equal(t, tokenID, lwAfter.Devices[0].ID)
+
+	allocAfter, err := srv.Allocate(context.Background(), allocateRequest(tokenID))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"NCCL_IB_HCA":           "=hrn5_0",
+		"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+	}, allocAfter.ContainerResponses[0].Envs)
+	assert.Equal(t, []rdmaDeviceSpec{
+		{HostPath: f.nodePath("uverbs0"), ContainerPath: f.nodePath("uverbs0"), Permissions: "rw"},
+		{HostPath: f.nodePath("rdma_cm"), ContainerPath: f.nodePath("rdma_cm"), Permissions: "rw"},
+	}, deviceSpecsOf(allocAfter.ContainerResponses[0]))
+}
+
+func TestRDMAServer_NetdevFreeSRIOVVFRoundTrip(t *testing.T) {
+	const nodeName = "node-rdma-netdev-free-vf"
+
+	f := newRdmaAllocateFixture(t)
+	f.mapVerbs("mlx5_1", "uverbs2")
+	f.writeNode("uverbs2")
+	f.writeNode("rdma_cm")
+
+	inv := &device.RDMASnapshot{
+		Complete: true,
+		Revision: "rev-vf",
+		Devices: []device.RDMADevice{{
+			Name:            "mlx5_1",
+			Owner:           device.RDMADeviceOwnerGPUStack,
+			PciBusID:        "0000:20:00.1",
+			ParentPciBusID:  "0000:20:00.0",
+			VirtualFunction: true,
+			NumaAffinity:    "1",
+			Ports: []device.RDMAPort{{
+				Number:        1,
+				State:         "ACTIVE",
+				PhysicalState: "LinkUp",
+			}},
+		}},
+	}
+	rec := &DevicesReconciler{
+		NodeName:               nodeName,
+		Client:                 nodeFixture(rdmaDevices(nodeName)),
+		RDMAInterfaceInventory: func() *device.RDMASnapshot { return inv },
+	}
+	srv := rdmaTestServer(t, workercore.DeviceAllocationModePartitioned, rec)
+
+	lwResp, err := srv.getListAndWatchResponse(context.Background())
+	require.NoError(t, err)
+	require.Len(t, lwResp.Devices, 1)
+	tokenID := lwResp.Devices[0].ID
+	assert.Equal(t, "mlx5_1:mlx5_1:0000", tokenID)
+
+	tok, err := ParseResourceToken(tokenID)
+	require.NoError(t, err)
+	assert.Equal(t, Resource{Group: "mlx5_1", Device: "mlx5_1"}, tok.Resource)
+	assert.Equal(t, tokenID, tok.String())
+
+	prefResp, err := srv.GetPreferredAllocation(context.Background(), &PreferredAllocationRequest{
+		ContainerRequests: []*ContainerPreferredAllocationRequest{{
+			AvailableDeviceIDs: []string{tokenID},
+			AllocationSize:     1,
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{tokenID}, prefResp.ContainerResponses[0].DeviceIDs)
+
+	allocResp, err := srv.Allocate(context.Background(), allocateRequest(tokenID))
+	require.NoError(t, err)
+	ctr := allocResp.ContainerResponses[0]
+	assert.Equal(t, map[string]string{
+		"NCCL_IB_HCA":           "=mlx5_1",
+		"GPUSTACK_RDMA_DEVICES": "mlx5_1",
+	}, ctr.Envs)
+	assert.Equal(t, []rdmaDeviceSpec{
+		{HostPath: f.nodePath("uverbs2"), ContainerPath: f.nodePath("uverbs2"), Permissions: "rw"},
+		{HostPath: f.nodePath("rdma_cm"), ContainerPath: f.nodePath("rdma_cm"), Permissions: "rw"},
+	}, deviceSpecsOf(ctr))
+}
+
+func TestRDMAServer_Allocate_UBDriverInjection(t *testing.T) {
+	const nodeName = "node-rdma-ub-mixed"
+
+	cases := []struct {
+		name         string
+		ids          []string
+		ascendNode   bool
+		nilHostFS    bool
+		populateHost func(t *testing.T, root string)
+		wantMounts   []string
+		wantEnvs     map[string]string
+	}{
+		{
+			name: "allocating mlx5 on mixed node mounts zero hrn5 files",
+			ids:  []string{"mlx5_0:mlx5_0:0000"},
+			populateHost: func(t *testing.T, root string) {
+				writeHostFile(t, root, "/etc/libibverbs.d/hrn5.driver", "driver hrn5\n")
+				writeHostFile(t, root, "/usr/lib64/libhrn5.so.1", "elf")
+				symlinkHostPath(t, root, "/usr/lib64/libhrn5.so", "libhrn5.so.1")
+			},
+			wantMounts: nil,
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=mlx5_0",
+				"GPUSTACK_RDMA_DEVICES": "mlx5_0",
+			},
+		},
+		{
+			name: "allocating hrn5 mounts verified hrn5 files read-only without ASCEND_RDMA_DEVICES",
+			ids:  []string{"hrn5_0:hrn5_0:0000"},
+			populateHost: func(t *testing.T, root string) {
+				writeHostFile(t, root, "/etc/libibverbs.d/hrn5.driver", "driver hrn5\n")
+				writeHostFile(t, root, "/usr/lib64/libibverbs/libhrn5-rdmav34.so", "elf")
+				writeHostFile(t, root, "/usr/lib64/libhrn5.so.1", "elf")
+				symlinkHostPath(t, root, "/usr/lib64/libhrn5.so", "libhrn5.so.1")
+				writeHostFile(t, root, "/usr/lib64/libibv_extend.so.4.2.0", "elf")
+				symlinkHostPath(t, root, "/usr/lib64/libibv_extend.so.4", "libibv_extend.so.4.2.0")
+				symlinkHostPath(t, root, "/usr/lib64/libibv_extend.so", "libibv_extend.so.4")
+				writeHostFile(t, root, "/usr/lib64/libc_sec.so", "elf")
+			},
+			wantMounts: []string{
+				"ro:/etc/libibverbs.d/hrn5.driver",
+				"ro:/usr/lib64/libibverbs/libhrn5-rdmav34.so",
+				"ro:/usr/lib64/libhrn5.so",
+				"ro:/usr/lib64/libhrn5.so.1",
+				"ro:/usr/lib64/libibv_extend.so",
+				"ro:/usr/lib64/libibv_extend.so.4",
+				"ro:/usr/lib64/libibv_extend.so.4.2.0",
+				"ro:/usr/lib64/libc_sec.so",
+			},
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+			},
+		},
+		{
+			name:       "allocating multiple hrn5 HCAs on Ascend node deduplicates mounts alongside Ascend driver",
+			ids:        []string{"hrn5_0:hrn5_0:0000", "hrn5_1:hrn5_1:0000"},
+			ascendNode: true,
+			populateHost: func(t *testing.T, root string) {
+				writeHostFile(t, root, "/etc/libibverbs.d/hrn5.driver", "driver hrn5\n")
+				writeHostFile(t, root, "/usr/lib64/libhrn5.so.1", "elf")
+			},
+			wantMounts: []string{
+				"ro:ASCEND_DRIVER",
+				"ro:/etc/libibverbs.d/hrn5.driver",
+				"ro:/usr/lib64/libhrn5.so.1",
+			},
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0,hrn5_1",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0,hrn5_1",
+			},
+		},
+		{
+			name:         "missing host library files degrade cleanly without failing Allocate",
+			ids:          []string{"hrn5_0:hrn5_0:0000"},
+			populateHost: func(*testing.T, string) {},
+			wantMounts:   nil,
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+			},
+		},
+		{
+			name:       "nil hostFS degrades cleanly without failing Allocate",
+			ids:        []string{"hrn5_0:hrn5_0:0000"},
+			nilHostFS:  true,
+			wantMounts: nil,
+			wantEnvs: map[string]string{
+				"NCCL_IB_HCA":           "=hrn5_0",
+				"GPUSTACK_RDMA_DEVICES": "hrn5_0",
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRdmaAllocateFixture(t)
+			f.mapVerbs("hrn5_0", "uverbs0")
+			f.mapVerbs("hrn5_1", "uverbs1")
+			f.mapVerbs("mlx5_0", "uverbs2")
+			addRDMADeviceHardwareID(f.sysfs, "hrn5_0", "devices/ub0/00015", "0xcc08\n", "0x8200\n", "0x0200\n")
+			addRDMADeviceHardwareID(f.sysfs, "hrn5_1", "devices/ub0/00016", "0xCC08\n", "8200\n", "")
+			addRDMADeviceHardwareID(f.sysfs, "mlx5_0", "devices/pci0/0000:02:00.0", "0x15b3\n", "0x1017\n", "")
+			f.writeNode("uverbs0")
+			f.writeNode("uverbs1")
+			f.writeNode("uverbs2")
+			f.writeNode("rdma_cm")
+
+			driverDir := filepath.Join(t.TempDir(), "driver")
+			if c.ascendNode {
+				require.NoError(t, os.MkdirAll(driverDir, 0o755))
+			}
+			origDriver := ascendDriverDir
+			ascendDriverDir = driverDir
+			t.Cleanup(func() { ascendDriverDir = origDriver })
+
+			var hfs *hostfs.ReadOnlyHostFS
+			if !c.nilHostFS {
+				root, opened := newTestHostRootFS(t)
+				hfs = opened
+				if c.populateHost != nil {
+					c.populateHost(t, root)
+				}
+			}
+
+			devs := rdmaDevices(nodeName,
+				wholeFunctionIface("ens0f0", "0", "hrn5_0", nil),
+				wholeFunctionIface("ens0f1", "0", "hrn5_1", nil),
+				wholeFunctionIface("ib0", "1", "mlx5_0", nil),
+			)
+			if c.ascendNode {
+				devs.Spec.Groups = []workercore.DevicesGroup{{
+					ID:           "950",
+					Manufacturer: nodefeature.ManufacturerAscend,
+					Accelerators: []workercore.Accelerator{{ID: "accel-0", Index: 0}},
+				}}
+			}
+			rec := &DevicesReconciler{NodeName: nodeName, Client: nodeFixture(devs)}
+			srv, err := NewRDMAServer(logr.Discard(), workercore.DeviceAllocationModeShared, rec, WithRDMAHostFS(hfs))
+			require.NoError(t, err)
+			rdmaSrv, ok := srv.(*rdmaServer)
+			require.True(t, ok)
+
+			resp, err := rdmaSrv.Allocate(context.Background(), allocateRequest(c.ids...))
+			require.NoError(t, err)
+			require.Len(t, resp.ContainerResponses, 1)
+
+			ctr := resp.ContainerResponses[0]
+			assert.Equal(t, c.wantEnvs, ctr.Envs)
+			assert.NotContains(t, ctr.Envs, "ASCEND_RDMA_DEVICES")
+
+			wantMounts := make([]string, 0, len(c.wantMounts))
+			for _, m := range c.wantMounts {
+				if m == "ro:ASCEND_DRIVER" {
+					wantMounts = append(wantMounts, "ro:"+driverDir)
+					continue
+				}
+				wantMounts = append(wantMounts, m)
+			}
+			if len(wantMounts) == 0 {
+				assert.Empty(t, ctr.Mounts)
+			} else {
+				assert.Equal(t, wantMounts, mountSpecsOf(ctr))
+			}
 		})
 	}
 }

@@ -2344,6 +2344,10 @@ func alignMemberDaemonSetFn(
 			aPod.NodeSelector = ePod.NodeSelector
 			skip = false
 		}
+		if !kubemeta.DeepEqual(aPod.Affinity, ePod.Affinity) {
+			aPod.Affinity = ePod.Affinity
+			skip = false
+		}
 
 		if aPod.HostNetwork != ePod.HostNetwork {
 			aPod.HostNetwork = ePod.HostNetwork

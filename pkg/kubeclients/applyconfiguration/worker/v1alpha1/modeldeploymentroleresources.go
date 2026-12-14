@@ -42,11 +42,12 @@ type ModelDeploymentRoleResourcesApplyConfiguration struct {
 	AcceleratorPartitionedProfile *string `json:"acceleratorPartitionedProfile,omitempty"`
 	// Interface is the number of fabric interfaces one role Pod requests, as a whole number.
 	// Unset or zero requests none. A positive count selects the device-plugin resource of the
-	// effective cache or direct-transfer protocol. A single RDMA interface uses the shared
-	// resource; multiple RDMA interfaces use the exclusive resource. EFA uses its own plugin
-	// resource. Conflicting effective protocols are refused rather than assigned one of the
-	// available device families. Admission enforces the whole number and the protocol rules,
-	// the same as for accelerator; the schema carries no bound of its own.
+	// effective fabric protocol: RDMA requests use device.gpustack.ai/rdma.shared, and counts
+	// of 2 or more additionally require nodes with enough RDMA HCAs via
+	// feature.gpustack.ai/rdma.count placement affinity; EFA uses its own plugin resource.
+	// Conflicting effective protocols are refused rather than assigned one of the available
+	// device families. Admission enforces the whole number and the protocol rules, the same as
+	// for accelerator; the schema carries no bound of its own.
 	//
 	Interface *resource.Quantity `json:"interface,omitempty"`
 	// CPU is the host CPU request and limit for one role Pod, such as "8" or "16". When omitted,
