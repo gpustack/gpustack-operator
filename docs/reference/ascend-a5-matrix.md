@@ -248,7 +248,7 @@ On Ascend A5 remote weight delivery (`hixl`, CANN 9.2+ on `vLLM` and `SGLang`, w
   `001_channel_generation.patch`, producing `-cann9.3-a5` tags), enforcing build-time `nm -D`
   symbol-pairing gates (`HIXL_DATADIST_MISMATCH` on `libllm_datadist.so`, `HIXL_PYTHON_MISMATCH` on
   Python `hixl*.so`) and a `MemDesc(0, 0).local_only` check. Chart `modelTransfer.images.ascend`
-  remains on the published `v0.1.1-cann9.2-a5` default until multi-arch `cann9.3-a5` images ship.
+  defaults to the published multi-arch `gpustack/model-transfer:v0.1.1-cann9.3-a5` image.
 - **Python SDK HIXL 9.3 alignment**: `RealHixlAPI` checks writable boolean `MemDesc(0, 0).local_only`
   (raising `VersionMismatchError` when absent). `HixlSourceBackend` treats HIXL 9.3
   `RESOURCE_EXHAUSTED` (`203900`) on `transfer_async` as a clean pre-post `SourcePrePostError`

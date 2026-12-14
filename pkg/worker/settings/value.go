@@ -356,7 +356,7 @@ var (
 	KVCacheBackendImage = settings.NewEditable(
 		"kv-cache-backend-image",
 		"Indicates the image to run a KV cache backend, when the backend does not name one.",
-		setting.InitializeFromEnv("gpustack/mirrored-mooncake:0.3.13.post1-cpu"),
+		setting.InitializeFromEnv("gpustack/mirrored-mooncake:0.3.14-cpu"),
 		setting.AllowBlank(),
 		setting.AllowContainerImageReference(),
 	)

@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
-  "stage": "recipe_sync",
-  "summary": "Stage A recipe sync: pack/model-transfer/Dockerfile upgrades CANN_RUNTIME_IMAGE to quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12 and HIXL_COMMIT to cf8617188bbcc48e5eeca27572ea27bb80622da4 with the build-time nm -D symbol-pairing gate (libllm_datadist, HIXL_DATADIST_MISMATCH, HIXL_PYTHON_MISMATCH) and MemDesc.local_only smoke check, while hack/package.sh defaults CANN_VERSION to 9.3. Other pins stay put: Mooncake 0.3.14, NIXL 1.5.2 (NIXL_ROCM_VERSION 1.5.2, NIXL_ROCM_REF v1.5.2), NIXL_ROCM_UCX_REF v1.23.2, and MODELEXPRESS_VERSION v0.8.0. Stage B promotion is pending image publication, so deploy/gpustack-operator/chart/values.yaml retains published v0.1.1-cann9.2-a5 until Stage B. After merge, dispatch the recommended Base Image build: gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-cann9.3-a5 -f target=cann.",
+  "stage": "tag_promotion",
+  "summary": "Stage B tag promotion: promoted kv-cache-backend-image to the published gpustack/mirrored-mooncake:0.3.14-cpu (lifting the mooncake hold in .auto-sync/setting-image-holds.json and aligning engine-versions.md, kv-cache/backend.md, settings.md, and API docs) and promoted modelTransfer.images.ascend to the published multi-arch gpustack/model-transfer:v0.1.1-cann9.3-a5 across deploy/gpustack-operator/chart/{values.yaml,values.schema.json,README.md.gotmpl,README.md} and docs. Stage A recipes remain aligned (Mooncake 0.3.14, NIXL 1.5.2, NIXL_ROCM_UCX_REF v1.23.2, HIXL cf8617188bbcc48e5eeca27572ea27bb80622da4 on CANN 9.3, ModelExpress v0.8.0).",
   "versions": {
-    "mooncake": "0.3.14",
+    "mooncake": "0.3.14+stage-b",
     "nixl-pypi": "1.5.2",
     "nixl-rocm": "v1.5.2",
     "ucx-rocm": "v1.23.2",
     "hixl": "cf8617188bbcc48e5eeca27572ea27bb80622da4",
     "modelexpress": "v0.8.0",
-    "gpustack-runner": "aligned"
+    "gpustack-runner": "aligned+stage-b"
   },
   "subscriptions": [
     "mooncake",
@@ -20,13 +20,5 @@
     "modelexpress",
     "gpustack-runner"
   ],
-  "base_image_builds": [
-    {
-      "repository": "gpustack/model-transfer",
-      "target": "cann",
-      "recommended_tag": "v0.1.2-cann9.3-a5",
-      "reason": "Stage A recipe sync for pack/model-transfer/Dockerfile target cann (CANN_RUNTIME_IMAGE=quay.io/ascend/cann:9.3.0-beta.2-950-ubuntu22.04-py3.12, HIXL_COMMIT=cf8617188bbcc48e5eeca27572ea27bb80622da4)",
-      "command": "gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-cann9.3-a5 -f target=cann"
-    }
-  ]
+  "base_image_builds": []
 }

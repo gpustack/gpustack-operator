@@ -1882,8 +1882,8 @@ message KVCacheBackendLeader {
   //
   // IT DEFAULTS TO TRUE, because the ledger is what makes the rest of this API mean what it says:
   // without it a KVCachePoolBinding's ceiling is recorded but not enforced, and a master serves one
-  // reuse domain only, so a second Binding on it is refused. Mooncake has taken the switch since
-  // 0.3.12, and the default store image is on 0.3.13.post1.
+  // reuse domain only, so a second Binding on it is refused. Mooncake supports the switch on
+  // >= 0.3.12.
   //
   // OMITTING THIS KEY AND WRITING `multiTenancy: false` ARE DIFFERENT — the first takes the
   // default, the second declines the ledger: only the explicit false renders no switch. A store
