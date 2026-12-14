@@ -40,6 +40,7 @@ import (
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting"
 	"gpustack.ai/gpustack/pkg/system"
+	"gpustack.ai/gpustack/pkg/worker/kvcache/inject"
 	"gpustack.ai/gpustack/pkg/worker/settings"
 )
 
@@ -3373,7 +3374,7 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("PVC Image and Disabled-policy Hub artifacts do not grant Ascend A5 remote RDMA interfaces", func(t *testing.T) {
+	t.Run("PVC Image and Disabled-policy Hub artifacts grant standalone RDMA on single-Pod A5 Server without hixlep and reject non-standalone A5 SGLang P/D", func(t *testing.T) {
 		baseMD := func() *workercore.ModelDeployment {
 			return newRenderDeployment(func(m *workercore.ModelDeployment) {
 				m.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
@@ -3385,13 +3386,46 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 				}
 			})
 		}
+		sglangPDMD := func() *workercore.ModelDeployment {
+			return newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
+				m.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+				m.Spec.KVCache = nil
+				m.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterSGLang}
+				m.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
+				m.Spec.Roles = []workercore.ModelDeploymentRole{
+					{
+						Name:            "prefill",
+						Kind:            workercore.ModelDeploymentRoleKindPrefill,
+						AcceleratorType: m.Spec.Roles[0].AcceleratorType,
+						Image:           m.Spec.Engine.Image,
+						Replicas:        1,
+						Resources: &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						},
+					},
+					{
+						Name:            "decode",
+						Kind:            workercore.ModelDeploymentRoleKindDecode,
+						AcceleratorType: m.Spec.Roles[0].AcceleratorType,
+						Image:           m.Spec.Engine.Image,
+						Replicas:        1,
+						Resources: &workercore.ModelDeploymentRoleResources{
+							Accelerator: ptr.To(qty1),
+							Interface:   ptr.To(qty1),
+						},
+					},
+				}
+			})
+		}
 		a5Type := newRenderAcceleratorType(func(it *worker.AcceleratorType) {
 			it.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
 			it.Status.Detail.Family = nodefeature.AcceleratorFamilyAscend950
 		})
 		csi := &storage.CSIDriver{ObjectMeta: meta.ObjectMeta{Name: modelstore.DriverName}}
 
-		t.Run("PVC ModelArtifact under Prefer rejected", func(t *testing.T) {
+		t.Run("PVC ModelArtifact under Prefer grants standalone RDMA without hixlep on single-Pod Server and rejects SGLang P/D", func(t *testing.T) {
 			modelTransferPolicyStub(t, settings.ModelArtifactRemoteDeliveryPrefer)
 			pvcArtifact := &workercore.ModelArtifact{
 				ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "weights", UID: "artifact-pvc"},
@@ -3409,15 +3443,34 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 			}
 			pvc := &core.PersistentVolumeClaim{
 				ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "model-pvc"},
-				Spec:       core.PersistentVolumeClaimSpec{AccessModes: []core.PersistentVolumeAccessMode{core.ReadOnlyMany}},
+				Spec: core.PersistentVolumeClaimSpec{
+					VolumeName:  "model-pv",
+					AccessModes: []core.PersistentVolumeAccessMode{core.ReadOnlyMany},
+				},
+				Status: core.PersistentVolumeClaimStatus{
+					Phase:       core.ClaimBound,
+					AccessModes: []core.PersistentVolumeAccessMode{core.ReadOnlyMany},
+				},
 			}
-			cli := newModelDeploymentClient(baseMD(), a5Type, pvcArtifact, pvc, csi, jointCheckObject())
+			pv := &core.PersistentVolume{
+				ObjectMeta: meta.ObjectMeta{Name: "model-pv"},
+			}
+			cli := newModelDeploymentClient(baseMD(), a5Type, pvcArtifact.DeepCopy(), pvc.DeepCopy(), pv.DeepCopy(), csi.DeepCopy(), jointCheckObject())
 			_, err := reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+			pods := replicaPods(t, cli)
+			require.Len(t, pods, 1)
+			assert.Equal(t, qty1, pods[0].Spec.Containers[0].Resources.Limits[rdmaShared])
+			assert.Nil(t, findVolume(&pods[0], "gpustack-ascend-hixlep"))
+			assert.Nil(t, envByName(pods[0].Spec.Containers[0].Env, inject.AscendGlobalResourceConfigEnv))
+
+			pdCli := newModelDeploymentClient(sglangPDMD(), a5Type, pvcArtifact.DeepCopy(), pvc.DeepCopy(), pv.DeepCopy(), csi.DeepCopy(), jointCheckObject())
+			_, err = reconcileModelDeployment(t, pdCli)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "no effective RDMA or EFA")
 		})
 
-		t.Run("Image ModelArtifact under Prefer rejected", func(t *testing.T) {
+		t.Run("Image ModelArtifact under Prefer grants standalone RDMA without hixlep on single-Pod Server and rejects SGLang P/D", func(t *testing.T) {
 			modelTransferPolicyStub(t, settings.ModelArtifactRemoteDeliveryPrefer)
 			imgArtifact := &workercore.ModelArtifact{
 				ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "weights", UID: "artifact-img"},
@@ -3435,17 +3488,35 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 					}},
 				},
 			}
-			cli := newModelDeploymentClient(baseMD(), a5Type, imgArtifact, csi, jointCheckObject())
+			cli := newModelDeploymentClient(baseMD(), a5Type, imgArtifact.DeepCopy(), csi.DeepCopy(), jointCheckObject())
 			_, err := reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+			pods := replicaPods(t, cli)
+			require.Len(t, pods, 1)
+			assert.Equal(t, qty1, pods[0].Spec.Containers[0].Resources.Limits[rdmaShared])
+			assert.Nil(t, findVolume(&pods[0], "gpustack-ascend-hixlep"))
+			assert.Nil(t, envByName(pods[0].Spec.Containers[0].Env, inject.AscendGlobalResourceConfigEnv))
+
+			pdCli := newModelDeploymentClient(sglangPDMD(), a5Type, imgArtifact.DeepCopy(), csi.DeepCopy(), jointCheckObject())
+			_, err = reconcileModelDeployment(t, pdCli)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "no effective RDMA or EFA")
 		})
 
-		t.Run("Hub ModelArtifact with Disabled remote policy rejected", func(t *testing.T) {
+		t.Run("Hub ModelArtifact with Disabled remote policy grants standalone RDMA without hixlep on single-Pod Server and rejects SGLang P/D", func(t *testing.T) {
 			modelTransferPolicyStub(t, settings.ModelArtifactRemoteDeliveryDisabled)
 			modelTransferSourceReadyStub(t, false)
 			cli := newA5Client(t, baseMD())
 			_, err := reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+			pods := replicaPods(t, cli)
+			require.Len(t, pods, 1)
+			assert.Equal(t, qty1, pods[0].Spec.Containers[0].Resources.Limits[rdmaShared])
+			assert.Nil(t, findVolume(&pods[0], "gpustack-ascend-hixlep"))
+			assert.Nil(t, envByName(pods[0].Spec.Containers[0].Env, inject.AscendGlobalResourceConfigEnv))
+
+			pdCli := newA5Client(t, sglangPDMD())
+			_, err = reconcileModelDeployment(t, pdCli)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "no effective RDMA or EFA")
 		})
@@ -3465,7 +3536,7 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 		})
 	})
 
-	t.Run("transient remote policy read error fails closed on A5 Hub Server with or without prepared source while non-Hub A5 KV leg succeeds", func(t *testing.T) {
+	t.Run("transient remote policy read error fails closed on remote-only A5 SGLang P/D while non-Hub A5 KV leg succeeds", func(t *testing.T) {
 		setting.InvalidateCache()
 		defaultPolicy, err := readModelDeploymentModelTransferPolicyStrict(context.Background())
 		require.NoError(t, err, "missing settings secret must resolve default Prefer cleanly")
@@ -3490,12 +3561,34 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 			t.Run(fmt.Sprintf("sourceReady=%t", ready), func(t *testing.T) {
 				modelTransferSourceReadyStub(t, ready)
 				weightOnlyMD := newRenderDeployment(func(m *workercore.ModelDeployment) {
+					m.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
 					m.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
 					m.Spec.KVCache = nil
-					m.Spec.Roles[0].Replicas = 1
-					m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
-						Accelerator: ptr.To(qty1),
-						Interface:   ptr.To(qty1),
+					m.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterSGLang}
+					m.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
+					m.Spec.Roles = []workercore.ModelDeploymentRole{
+						{
+							Name:            "prefill",
+							Kind:            workercore.ModelDeploymentRoleKindPrefill,
+							AcceleratorType: m.Spec.Roles[0].AcceleratorType,
+							Image:           m.Spec.Engine.Image,
+							Replicas:        1,
+							Resources: &workercore.ModelDeploymentRoleResources{
+								Accelerator: ptr.To(qty1),
+								Interface:   ptr.To(qty1),
+							},
+						},
+						{
+							Name:            "decode",
+							Kind:            workercore.ModelDeploymentRoleKindDecode,
+							AcceleratorType: m.Spec.Roles[0].AcceleratorType,
+							Image:           m.Spec.Engine.Image,
+							Replicas:        1,
+							Resources: &workercore.ModelDeploymentRoleResources{
+								Accelerator: ptr.To(qty1),
+								Interface:   ptr.To(qty1),
+							},
+						},
 					}
 				})
 				weightOnlyCli := newA5Client(t, weightOnlyMD)
@@ -3639,4 +3732,101 @@ func TestModelDeploymentModelTransferAscendA5PreferLifecycle(t *testing.T) {
 		require.NotNil(t, weightsCond)
 		assert.Equal(t, modelWeightsReasonAwaitingSource, weightsCond.Reason)
 	})
+}
+
+func TestModelDeploymentModelTransferEFA_EncodeAndTakeOverNarrowing(t *testing.T) {
+	accType := newRenderAcceleratorType()
+	cli := modelTransferTestEnv(t, accType)
+	r := &ModelDeploymentReconciler{Client: cli}
+
+	cases := []struct {
+		name              string
+		roleKind          workercore.ModelDeploymentRoleKind
+		command           []string
+		interfaceQty      string
+		awsEFAEnabled     bool
+		wantNIXLBackend   string
+		wantInterfaceKey  core.ResourceName
+		forbidInterfaceKw core.ResourceName
+	}{
+		{
+			name:            "encode role ignores EFA KV pool protocol when awsEFAEnabled is false",
+			roleKind:        workercore.ModelDeploymentRoleKindEncode,
+			awsEFAEnabled:   false,
+			wantNIXLBackend: "UCX",
+		},
+		{
+			name:            "encode role still uses LIBFABRIC when awsEFAEnabled is true",
+			roleKind:        workercore.ModelDeploymentRoleKindEncode,
+			awsEFAEnabled:   true,
+			wantNIXLBackend: "LIBFABRIC",
+		},
+		{
+			name:            "managed server role uses LIBFABRIC from EFA KV pool protocol",
+			roleKind:        workercore.ModelDeploymentRoleKindServer,
+			awsEFAEnabled:   false,
+			wantNIXLBackend: "LIBFABRIC",
+		},
+		{
+			name:              "command take-over role ignores EFA KV pool protocol when awsEFAEnabled is false",
+			roleKind:          workercore.ModelDeploymentRoleKindServer,
+			command:           []string{"/bin/sh", "-c", "sleep infinity"},
+			interfaceQty:      "1",
+			awsEFAEnabled:     false,
+			wantInterfaceKey:  nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared),
+			forbidInterfaceKw: core.ResourceName("vpc.amazonaws.com/efa"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.KVCache = nil
+				m.Spec.Roles[0].Kind = tc.roleKind
+				m.Spec.Roles[0].Command = tc.command
+				m.Spec.Roles[0].AcceleratorType = accType.Name
+				if tc.interfaceQty != "" {
+					if m.Spec.Roles[0].Resources == nil {
+						m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{}
+					}
+					qty := resource.MustParse(tc.interfaceQty)
+					m.Spec.Roles[0].Resources.Interface = &qty
+				}
+			})
+			render := modelTransferRemoteRender()
+			render.ModelTransferBackend = "nixl"
+			render.ModelTransferConfigMap = "model-transfer-cm"
+			render.ModelTransferPolicy = settings.ModelArtifactRemoteDeliveryRequire
+			render.SourceReady = true
+			weights := &modelArtifactWeights{
+				Render:          render,
+				RoleSourceReady: map[string]bool{md.Spec.Roles[0].Name: true},
+			}
+
+			podsByRole, err := r.renderModelDeploymentRolePodsWithKernels(
+				t.Context(), md, nil, []string{"efa"}, weights, nil,
+				tc.awsEFAEnabled, ptr.To(false), false,
+			)
+			require.NoError(t, err)
+			pods := podsByRole[md.Spec.Roles[0].Name][0]
+			require.Len(t, pods, 1)
+			mainC := pods[0].Spec.Containers[0]
+
+			if tc.wantNIXLBackend != "" {
+				var gotBackend string
+				for _, e := range mainC.Env {
+					if e.Name == modelDeploymentModelTransferEnvNIXLBackend {
+						gotBackend = e.Value
+					}
+				}
+				assert.Equal(t, tc.wantNIXLBackend, gotBackend)
+			}
+			if tc.wantInterfaceKey != "" {
+				assert.Contains(t, mainC.Resources.Limits, tc.wantInterfaceKey)
+			}
+			if tc.forbidInterfaceKw != "" {
+				assert.NotContains(t, mainC.Resources.Limits, tc.forbidInterfaceKw)
+			}
+		})
+	}
 }

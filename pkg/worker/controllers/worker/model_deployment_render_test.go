@@ -20,6 +20,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	kueuectrlconst "sigs.k8s.io/kueue/pkg/controller/constants"
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
@@ -1482,7 +1483,7 @@ func TestRenderModelDeploymentPod_InterfaceRequest(t *testing.T) {
 	}{
 		{name: "absent"},
 		{name: "one RDMA interface", count: "1", resource: "device.gpustack.ai/rdma.shared"},
-		{name: "two RDMA interfaces", count: "2", resource: "device.gpustack.ai/rdma"},
+		{name: "two RDMA interfaces", count: "2", resource: "device.gpustack.ai/rdma.shared"},
 		{name: "two EFA interfaces", count: "2", resource: "vpc.amazonaws.com/efa"},
 	}
 	for _, tc := range tests {
@@ -1520,7 +1521,7 @@ func TestModelDeploymentInterfaceResource(t *testing.T) {
 		wantErr string
 	}{
 		{name: "store RDMA shared", store: []string{"rdma"}, count: 1, want: "device.gpustack.ai/rdma.shared"},
-		{name: "store RDMA exclusive", store: []string{"rdma"}, count: 2, want: "device.gpustack.ai/rdma"},
+		{name: "store RDMA multi-interface shared", store: []string{"rdma"}, count: 2, want: "device.gpustack.ai/rdma.shared"},
 		{name: "pure direct EFA", direct: "efa", count: 2, want: "vpc.amazonaws.com/efa"},
 		{name: "same fabric once", store: []string{"efa"}, direct: "efa", count: 1, want: "vpc.amazonaws.com/efa"},
 		{name: "TCP group with direct fabric", store: []string{"tcp"}, direct: "rdma", count: 1, want: "device.gpustack.ai/rdma.shared"},
@@ -6448,6 +6449,355 @@ func TestAscendHostRoCEKVWrapper_CompositionWithModelTransferAndParallelism(t *t
 					assert.NotContains(t, childExtra, "ascend_local_comm_res_path")
 				}
 			}
+		})
+	}
+}
+
+func TestModelDeploymentRoleInterfaceProtocol(t *testing.T) {
+	cases := []struct {
+		name           string
+		engine         string
+		role           workercore.ModelDeploymentRole
+		manufacturer   string
+		family         string
+		storeProtocols []string
+		remoteDelivery bool
+		awsEFAEnabled  bool
+		want           string
+	}{
+		{
+			name:         "single-Pod vLLM Server on NVIDIA grants rdma",
+			engine:       workercore.ModelDeploymentEngineVLLM,
+			role:         workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 1},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			want:         "rdma",
+		},
+		{
+			name:          "single-Pod SGLang Server on NVIDIA with EFA grants efa",
+			engine:        workercore.ModelDeploymentEngineSGLang,
+			role:          workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 1},
+			manufacturer:  nodefeature.ManufacturerNVIDIA,
+			awsEFAEnabled: true,
+			want:          "efa",
+		},
+		{
+			name:   "single-Pod custom-engine CPU-only Server grants rdma",
+			engine: "Custom",
+			role:   workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 1},
+			want:   "rdma",
+		},
+		{
+			name:          "single-Pod CPU-only Server with EFA grants efa",
+			engine:        "Custom",
+			role:          workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 1},
+			awsEFAEnabled: true,
+			want:          "efa",
+		},
+		{
+			name:          "single-Pod Ascend A5 Server keeps rdma even when awsEFAEnabled is true",
+			engine:        workercore.ModelDeploymentEngineVLLM,
+			role:          workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 1},
+			manufacturer:  nodefeature.ManufacturerAscend,
+			family:        nodefeature.AcceleratorFamilyAscend950,
+			awsEFAEnabled: true,
+			want:          "rdma",
+		},
+		{
+			name:          "command take-over Ascend A5 custom-engine role keeps rdma when awsEFAEnabled is true",
+			engine:        "Custom",
+			role:          workercore.ModelDeploymentRole{Name: "worker", Command: []string{"/bin/serve"}},
+			manufacturer:  nodefeature.ManufacturerAscend,
+			family:        nodefeature.AcceleratorFamilyAscend950,
+			awsEFAEnabled: true,
+			want:          "rdma",
+		},
+		{
+			name:   "command take-over CPU-only role grants rdma",
+			engine: "Custom",
+			role:   workercore.ModelDeploymentRole{Name: "worker", Command: []string{"/bin/serve"}},
+			want:   "rdma",
+		},
+		{
+			name:          "command take-over non-Ascend role with EFA grants efa",
+			engine:        "Custom",
+			role:          workercore.ModelDeploymentRole{Name: "worker", Command: []string{"/bin/serve"}},
+			manufacturer:  nodefeature.ManufacturerNVIDIA,
+			awsEFAEnabled: true,
+			want:          "efa",
+		},
+		{
+			name:         "Encode role remains excluded",
+			engine:       workercore.ModelDeploymentEngineVLLM,
+			role:         workercore.ModelDeploymentRole{Name: "encode", Kind: workercore.ModelDeploymentRoleKindEncode},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			want:         "",
+		},
+		{
+			name:         "Encode role with command remains excluded",
+			engine:       workercore.ModelDeploymentEngineVLLM,
+			role:         workercore.ModelDeploymentRole{Name: "encode", Kind: workercore.ModelDeploymentRoleKindEncode, Command: []string{"/bin/encode"}},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			want:         "",
+		},
+		{
+			name:         "multi-Pod SGLang Server without store or remote remains excluded",
+			engine:       workercore.ModelDeploymentEngineSGLang,
+			role:         workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 2},
+			manufacturer: nodefeature.ManufacturerNVIDIA,
+			want:         "",
+		},
+		{
+			name:           "single-Pod NVIDIA Server with RDMA store and awsEFAEnabled defers to store RDMA",
+			engine:         workercore.ModelDeploymentEngineVLLM,
+			role:           workercore.ModelDeploymentRole{Name: "server", Kind: workercore.ModelDeploymentRoleKindServer, ReplicaSize: 1},
+			manufacturer:   nodefeature.ManufacturerNVIDIA,
+			storeProtocols: []string{"rdma"},
+			awsEFAEnabled:  true,
+			want:           "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = tc.engine
+				m.Spec.KVCache = nil
+				m.Spec.Roles = []workercore.ModelDeploymentRole{tc.role}
+			})
+			got := ModelDeploymentRoleInterfaceProtocol(
+				md, &md.Spec.Roles[0], tc.manufacturer, tc.family,
+				tc.storeProtocols, tc.remoteDelivery, tc.awsEFAEnabled,
+			)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestRenderModelDeploymentPod_CPUOnlySharedRDMACountPinning(t *testing.T) {
+	rdmaShared := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+	cases := []struct {
+		name         string
+		accelerated  bool
+		ifaceCount   string
+		resource     core.ResourceName
+		wantPinValue string
+	}{
+		{
+			name:       "CPU-only with 1 shared RDMA omits rdma.count pin",
+			ifaceCount: "1",
+			resource:   rdmaShared,
+		},
+		{
+			name:         "CPU-only with 2 shared RDMA pins rdma.count > 1",
+			ifaceCount:   "2",
+			resource:     rdmaShared,
+			wantPinValue: "1",
+		},
+		{
+			name:         "CPU-only with 4 shared RDMA pins rdma.count > 3",
+			ifaceCount:   "4",
+			resource:     rdmaShared,
+			wantPinValue: "3",
+		},
+		{
+			name:       "CPU-only with 2 EFA omits rdma.count pin",
+			ifaceCount: "2",
+			resource:   "vpc.amazonaws.com/efa",
+		},
+		{
+			name:        "accelerated role with 2 shared RDMA defers rdma.count pin to PodWebhook",
+			accelerated: true,
+			ifaceCount:  "2",
+			resource:    rdmaShared,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.KVCache = nil
+				m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
+					Interface: ptr.To(resource.MustParse(tc.ifaceCount)),
+				}
+				if !tc.accelerated {
+					m.Spec.Roles[0].AcceleratorType = ""
+				}
+			})
+			var accType *worker.AcceleratorType
+			if tc.accelerated {
+				accType = newRenderAcceleratorType()
+			}
+			pod, err := renderModelDeploymentPod(context.Background(), ModelDeploymentRenderInput{
+				Deployment:        md,
+				Role:              &md.Spec.Roles[0],
+				AcceleratorType:   accType,
+				InterfaceResource: tc.resource,
+			})
+			require.NoError(t, err)
+			qtyEqual(t, qty(tc.ifaceCount), pod.Spec.Containers[0].Resources.Limits[tc.resource], "requested interface count")
+			require.NotNil(t, pod.Spec.Containers[0].SecurityContext)
+			require.NotNil(t, pod.Spec.Containers[0].SecurityContext.Capabilities)
+			assert.Equal(t, []core.Capability{"IPC_LOCK", "SYS_RESOURCE"},
+				pod.Spec.Containers[0].SecurityContext.Capabilities.Add)
+
+			if tc.wantPinValue == "" {
+				if pod.Spec.Affinity != nil {
+					assert.Nil(t, pod.Spec.Affinity.NodeAffinity)
+				}
+				return
+			}
+			require.NotNil(t, pod.Spec.Affinity)
+			require.NotNil(t, pod.Spec.Affinity.NodeAffinity)
+			require.NotNil(t, pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 1)
+			assert.Equal(t, []core.NodeSelectorRequirement{{
+				Key:      nodefeature.NodeRDMACountLabelKey,
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{tc.wantPinValue},
+			}}, terms[0].MatchExpressions)
+		})
+	}
+}
+
+func TestModelDeploymentReconciler_RelaxedInterfacesAndAscendHostRoCEIsolation(t *testing.T) {
+	rdmaShared := nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)
+	atlas950 := newRenderAcceleratorType(func(it *worker.AcceleratorType) {
+		it.Name = "atlas-950"
+		it.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
+		it.Status.Detail.Family = nodefeature.AcceleratorFamilyAscend950
+	})
+
+	cases := []struct {
+		name          string
+		awsEFAEnabled bool
+		md            *workercore.ModelDeployment
+		extraObjs     []ctrlcli.Object
+		wantResource  core.ResourceName
+		wantQty       string
+		wantPinValue  string
+		wantUnmanaged bool
+	}{
+		{
+			name:          "single-Pod Ascend A5 vLLM Server with interface=2 grants rdma.shared without AscendHostRoCE or hixlep",
+			awsEFAEnabled: true,
+			md: newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = workercore.ModelDeploymentEngineVLLM
+				m.Spec.KVCache = nil
+				m.Spec.Roles[0].AcceleratorType = "atlas-950"
+				m.Spec.Roles[0].Replicas = 1
+				m.Spec.Roles[0].ReplicaSize = 1
+				m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(resource.MustParse("1")),
+					Interface:   ptr.To(resource.MustParse("2")),
+				}
+			}),
+			extraObjs:    []ctrlcli.Object{atlas950},
+			wantResource: rdmaShared,
+			wantQty:      "2",
+		},
+		{
+			name:          "command take-over Ascend A5 custom-engine role with interface=2 grants rdma.shared and stays unmanaged",
+			awsEFAEnabled: true,
+			md: newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = "Custom"
+				m.Spec.KVCache = nil
+				m.Spec.Roles[0].AcceleratorType = "atlas-950"
+				m.Spec.Roles[0].Replicas = 1
+				m.Spec.Roles[0].Command = []string{"/bin/custom-server"}
+				m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(resource.MustParse("1")),
+					Interface:   ptr.To(resource.MustParse("2")),
+				}
+			}),
+			extraObjs:     []ctrlcli.Object{atlas950},
+			wantResource:  rdmaShared,
+			wantQty:       "2",
+			wantUnmanaged: true,
+		},
+		{
+			name: "CPU-only single-Pod Server with interface=2 grants rdma.shared and pins rdma.count > 1",
+			md: newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = "Custom"
+				m.Spec.KVCache = nil
+				m.Spec.Roles[0].AcceleratorType = ""
+				m.Spec.Roles[0].Replicas = 1
+				m.Spec.Roles[0].Command = []string{"/bin/cpu-server"}
+				m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
+					Interface: ptr.To(resource.MustParse("2")),
+				}
+			}),
+			wantResource:  rdmaShared,
+			wantQty:       "2",
+			wantPinValue:  "1",
+			wantUnmanaged: true,
+		},
+		{
+			name: "CPU-only managed single-Pod vLLM Server with interface=3 grants rdma.shared and pins rdma.count > 2",
+			md: newRenderDeployment(func(m *workercore.ModelDeployment) {
+				m.Spec.Engine.Name = workercore.ModelDeploymentEngineVLLM
+				m.Spec.KVCache = nil
+				m.Spec.Roles[0].AcceleratorType = ""
+				m.Spec.Roles[0].Replicas = 1
+				m.Spec.Roles[0].Resources = &workercore.ModelDeploymentRoleResources{
+					Interface: ptr.To(resource.MustParse("3")),
+				}
+			}),
+			wantResource: rdmaShared,
+			wantQty:      "3",
+			wantPinValue: "2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settingtest.MergeDelegatedSettings(t, map[string]string{
+				settings.AWSEFAEnabled.Name(): strconv.FormatBool(tc.awsEFAEnabled),
+			})
+			objs := append([]ctrlcli.Object{tc.md}, tc.extraObjs...)
+			cli := newModelDeploymentClient(objs...)
+			_, err := reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+
+			pods := replicaPods(t, cli)
+			require.Len(t, pods, 1)
+			pod := &pods[0]
+			c := pod.Spec.Containers[0]
+			qtyEqual(t, qty(tc.wantQty), c.Resources.Limits[tc.wantResource], "requested interface count")
+			assert.NotContains(t, c.Resources.Limits, core.ResourceName("device.gpustack.ai/rdma"))
+			require.NotNil(t, c.SecurityContext)
+			require.NotNil(t, c.SecurityContext.Capabilities)
+			assert.Equal(t, []core.Capability{"IPC_LOCK", "SYS_RESOURCE"}, c.SecurityContext.Capabilities.Add)
+
+			assert.False(t, slices.ContainsFunc(pod.Spec.Volumes, func(v core.Volume) bool {
+				return v.Name == inject.AscendHIXLEPVolumeName
+			}), "relaxed interface grants must not mount /etc/hixlep")
+			assert.Nil(t, envByName(c.Env, inject.AscendGlobalResourceConfigEnv),
+				"relaxed interface grants must not inject Ascend Host RoCE env")
+
+			if tc.wantUnmanaged {
+				assert.Equal(t, []string{tc.md.Spec.Roles[0].Command[0]}, c.Command)
+				assert.Nil(t, c.Lifecycle)
+				assert.Nil(t, c.ReadinessProbe)
+			}
+
+			if tc.wantPinValue == "" {
+				if pod.Spec.Affinity != nil {
+					assert.Nil(t, pod.Spec.Affinity.NodeAffinity)
+				}
+				return
+			}
+			assert.Empty(t, pod.Labels[kueuectrlconst.QueueLabel])
+			require.NotNil(t, pod.Spec.Affinity)
+			require.NotNil(t, pod.Spec.Affinity.NodeAffinity)
+			require.NotNil(t, pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 1)
+			assert.Equal(t, []core.NodeSelectorRequirement{{
+				Key:      nodefeature.NodeRDMACountLabelKey,
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{tc.wantPinValue},
+			}}, terms[0].MatchExpressions)
 		})
 	}
 }

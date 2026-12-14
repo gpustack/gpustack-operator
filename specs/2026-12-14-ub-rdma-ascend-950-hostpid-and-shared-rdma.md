@@ -300,7 +300,7 @@ Four dependency waves with disjoint `Owns:` sets enable parallel execution in Wa
       Acceptance: `PodWebhook.Default` injects `IPC_LOCK` and `SYS_RESOURCE` on every non-privileged init container, native sidecar, and app container requesting a positive quantity (in Requests or Limits) of any exact `nodefeature.GetRDMAResourceName` key, respecting normalized `Capabilities.Drop` (`IPC_LOCK`, `SYS_RESOURCE`, `ALL`/`CAP_ALL`) and deduplicating existing `Add`; when max positive `device.gpustack.ai/rdma.shared` across containers is `N >= 2`, `pinSharedRDMACount` injects `feature.gpustack.ai/rdma.count > N-1` into every `NodeSelectorTerm` without calling `frontingPool`.
       Verify: `CGO_ENABLED=1 go test -race ./pkg/worker/webhooks/worker/...`
 
-- [ ] **T7 · Unified shared RDMA in `KVCacheBackend` and `ModelDeployment` interface relaxation**
+- [x] **T7 · Unified shared RDMA in `KVCacheBackend` and `ModelDeployment` interface relaxation**
       Blocked by: T4
       Owns: `pkg/worker/kvcache/mooncake/member_workload.go`, `pkg/worker/kvcache/mooncake/member_workload_test.go`, `pkg/worker/controllers/worker/kv_cache_backend_test.go`, `pkg/worker/controllers/worker/model_deployment_fabric.go`, `pkg/worker/controllers/worker/model_deployment.go`, `pkg/worker/controllers/worker/model_deployment_render.go`, `pkg/worker/controllers/worker/model_deployment_render_test.go`, `pkg/worker/controllers/worker/model_deployment_connector_test.go`, `pkg/worker/webhooks/worker/model_deployment.go`, `pkg/worker/webhooks/worker/model_deployment_test.go`
       Gate: review

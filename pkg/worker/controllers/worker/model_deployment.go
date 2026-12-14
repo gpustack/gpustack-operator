@@ -2624,6 +2624,7 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			modelDeploymentRoleRequestsInterfaces(role) &&
 			kvDirectProtocol == "" &&
 			!rdmaStoreCovered &&
+			ModelDeploymentStandaloneInterfaceProtocol(md, role, manufacturer, efaActive) == "" &&
 			manufacturer == nodefeature.ManufacturerAscend &&
 			family == nodefeature.AcceleratorFamilyAscend950 &&
 			in.Artifact != nil &&
@@ -2640,8 +2641,8 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 			remoteInterfaceEligible = remotePolicy == settings.ModelArtifactRemoteDeliveryPrefer ||
 				remotePolicy == settings.ModelArtifactRemoteDeliveryRequire
 		}
-		directProtocol := ModelDeploymentDirectInterfaceProtocol(
-			md, role, manufacturer, family, remoteInterfaceEligible, efaActive,
+		directProtocol := ModelDeploymentRoleInterfaceProtocol(
+			md, role, manufacturer, family, protocols, remoteInterfaceEligible, efaActive,
 		)
 		var interfaceResource core.ResourceName
 		if modelDeploymentRoleRequestsInterfaces(role) {

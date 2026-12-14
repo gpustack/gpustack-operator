@@ -525,7 +525,7 @@ func TestActualElasticRenderCarriesExecutionFacts(t *testing.T) {
 			"member %s is an operator-built replica and must not read as a takeover", member.Name)
 		assert.Equal(t, modelDeploymentReplicaShapeComplete,
 			modelDeploymentDeployedReplicaShape(view).State, "member %s", member.Name)
-		rdmaLimit := member.Spec.Containers[0].Resources.Limits[nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeExclusive)]
+		rdmaLimit := member.Spec.Containers[0].Resources.Limits[nodefeature.GetRDMAResourceName(workercore.DeviceAllocationModeShared)]
 		assert.Equal(t, int64(2), rdmaLimit.Value(), "member %s should carry the RDMA interface limit", member.Name)
 	}
 	assert.GreaterOrEqual(t, workers, 2, "the elastic render produced a master and at least one Ray worker")

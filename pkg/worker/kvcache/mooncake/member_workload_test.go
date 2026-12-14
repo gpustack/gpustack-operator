@@ -20,6 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
 )
 
@@ -2016,9 +2017,9 @@ func TestMemberWorkload_FabricGrantFollowsTheProtocol(t *testing.T) {
 			want: rdmaSharedKey, wantCount: 1,
 		},
 		{
-			name:     "multiple interfaces ask for exclusive RDMA resources",
+			name:     "multiple interfaces ask for shared RDMA resources",
 			protocol: "RDMA", medium: "DRAM", interfaceCount: ptr.To[int32](2),
-			want: rdmaExclusiveKey, wantCount: 2,
+			want: rdmaSharedKey, wantCount: 2,
 		},
 		{
 			name:     "a VRAM group on RDMA is granted exactly what a DRAM one is",
@@ -2066,9 +2067,9 @@ func TestMemberWorkload_FabricGrantFollowsTheProtocol(t *testing.T) {
 			want: rdmaSharedKey, wantCount: 1,
 		},
 		{
-			name:     "CANN with fabricInterfaceCount 2 grants exclusive RDMA for Ascend A5 Host RoCE",
+			name:     "CANN with fabricInterfaceCount 2 grants shared RDMA for Ascend A5 Host RoCE",
 			protocol: "CANN", medium: "DRAM", interfaceCount: ptr.To[int32](2),
-			want: rdmaExclusiveKey, wantCount: 2,
+			want: rdmaSharedKey, wantCount: 2,
 		},
 		{
 			name:     "group-override CANN with fabricInterfaceCount 1 grants shared RDMA",
@@ -2185,8 +2186,11 @@ func TestFabricDeviceResource_NamesItsProtocols(t *testing.T) {
 		want           core.ResourceName
 	}{
 		{name: "rdma asks for the shared key", protocol: "rdma", want: "device.gpustack.ai/rdma.shared"},
-		{name: "multiple RDMA interfaces ask for the exclusive key", protocol: "rdma", interfaceCount: 2, want: "device.gpustack.ai/rdma"},
+		{name: "one RDMA interface asks for the shared key", protocol: "rdma", interfaceCount: 1, want: "device.gpustack.ai/rdma.shared"},
+		{name: "multiple RDMA interfaces ask for the shared key", protocol: "rdma", interfaceCount: 2, want: "device.gpustack.ai/rdma.shared"},
+		{name: "four RDMA interfaces ask for the shared key", protocol: "rdma", interfaceCount: 4, want: "device.gpustack.ai/rdma.shared"},
 		{name: "efa asks for the name AWS's plugin advertises", protocol: "efa", want: "vpc.amazonaws.com/efa"},
+		{name: "multiple EFA interfaces keep the EFA key", protocol: "efa", interfaceCount: 2, want: "vpc.amazonaws.com/efa"},
 		{
 			name:     "a host fabric this function does not name is granted nothing, never RDMA's key",
 			protocol: "ub",
@@ -2307,11 +2311,11 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 				wantWireProtocol: "ascend",
 			},
 			{
-				name:             "CANN with fabricInterfaceCount 2 enables Host RoCE with exclusive RDMA",
+				name:             "CANN with fabricInterfaceCount 2 enables Host RoCE with shared RDMA",
 				backendProtocol:  "CANN",
 				interfaceCount:   ptr.To[int32](2),
 				wantHostRoCE:     true,
-				wantRDMAKey:      rdmaExclusiveKey,
+				wantRDMAKey:      rdmaSharedKey,
 				wantRDMACount:    2,
 				wantWireProtocol: "ascend",
 			},
@@ -2883,4 +2887,117 @@ done
 			assert.Equal(t, tc.containerArgs, got.args)
 		})
 	}
+}
+
+func TestMemberWorkload_SharedRDMACountPinning(t *testing.T) {
+	cases := []struct {
+		name           string
+		protocol       string
+		interfaceCount *int32
+		wantPinValue   string
+	}{
+		{
+			name:     "RDMA omitted count adds no rdma.count pin",
+			protocol: "RDMA",
+		},
+		{
+			name:           "RDMA count 1 adds no rdma.count pin",
+			protocol:       "RDMA",
+			interfaceCount: ptr.To[int32](1),
+		},
+		{
+			name:           "RDMA count 2 pins rdma.count > 1",
+			protocol:       "RDMA",
+			interfaceCount: ptr.To[int32](2),
+			wantPinValue:   "1",
+		},
+		{
+			name:           "RDMA count 4 pins rdma.count > 3",
+			protocol:       "RDMA",
+			interfaceCount: ptr.To[int32](4),
+			wantPinValue:   "3",
+		},
+		{
+			name:           "CANN Host RoCE count 1 adds no rdma.count pin",
+			protocol:       "CANN",
+			interfaceCount: ptr.To[int32](1),
+		},
+		{
+			name:           "CANN Host RoCE count 3 pins rdma.count > 2",
+			protocol:       "CANN",
+			interfaceCount: ptr.To[int32](3),
+			wantPinValue:   "2",
+		},
+		{
+			name:           "EFA count 2 adds no rdma.count pin",
+			protocol:       "EFA",
+			interfaceCount: ptr.To[int32](2),
+		},
+		{
+			name:           "TCP count 2 adds no rdma.count pin",
+			protocol:       "TCP",
+			interfaceCount: ptr.To[int32](2),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvcb := testMemberBackend(func(k *workercore.KVCacheBackend) {
+				k.Spec.Transport.Protocol = tc.protocol
+				k.Spec.Connection.Managed.Members[0].FabricInterfaceCount = tc.interfaceCount
+			})
+			podSpec := RenderMemberDaemonSet(kvcb, 0, "mooncake:v0.3.14").Spec.Template.Spec
+			if tc.wantPinValue == "" {
+				assert.Nil(t, podSpec.Affinity)
+				return
+			}
+			require.NotNil(t, podSpec.Affinity)
+			require.NotNil(t, podSpec.Affinity.NodeAffinity)
+			require.NotNil(t, podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 1)
+			assert.Equal(t, []core.NodeSelectorRequirement{{
+				Key:      nodefeature.NodeRDMACountLabelKey,
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{tc.wantPinValue},
+			}}, terms[0].MatchExpressions)
+		})
+	}
+
+	t.Run("pinMemberSharedRDMACount joins every existing term and deduplicates", func(t *testing.T) {
+		spec := &core.PodSpec{
+			Affinity: &core.Affinity{
+				NodeAffinity: &core.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &core.NodeSelector{
+						NodeSelectorTerms: []core.NodeSelectorTerm{
+							{
+								MatchExpressions: []core.NodeSelectorRequirement{{
+									Key:      "zone",
+									Operator: core.NodeSelectorOpIn,
+									Values:   []string{"a"},
+								}},
+							},
+							{
+								MatchExpressions: []core.NodeSelectorRequirement{{
+									Key:      nodefeature.NodeRDMACountLabelKey,
+									Operator: core.NodeSelectorOpGt,
+									Values:   []string{"1"},
+								}},
+							},
+						},
+					},
+				},
+			},
+		}
+		pinMemberSharedRDMACount(spec, 2)
+		terms := spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		require.Len(t, terms, 2)
+		assert.Len(t, terms[0].MatchExpressions, 2)
+		assert.Equal(t, core.NodeSelectorRequirement{
+			Key:      nodefeature.NodeRDMACountLabelKey,
+			Operator: core.NodeSelectorOpGt,
+			Values:   []string{"1"},
+		}, terms[0].MatchExpressions[1])
+		assert.Len(t, terms[1].MatchExpressions, 1, "existing identical requirement must not be duplicated")
+	})
 }

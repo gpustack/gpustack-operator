@@ -31,6 +31,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/systemmeta"
 	"gpustack.ai/gpustack/pkg/worker/kuberess"
@@ -5630,4 +5631,130 @@ func TestKVCacheBackendReconciler_ExpectedStatusWriteFailuresAreQuiet(t *testing
 			assert.Equal(t, KVCacheBackendPhaseProvisioning, got.Status.Phase)
 		})
 	}
+}
+
+func TestKVCacheBackendReconciler_SharedMultiInterfaceRDMAAndCountPin(t *testing.T) {
+	cases := []struct {
+		name           string
+		protocol       string
+		interfaceCount *int32
+		wantResource   core.ResourceName
+		wantQty        int64
+		wantPinValue   string
+	}{
+		{
+			name:           "RDMA count 2 requests shared RDMA and pins rdma.count > 1",
+			protocol:       "RDMA",
+			interfaceCount: ptr.To[int32](2),
+			wantResource:   "device.gpustack.ai/rdma.shared",
+			wantQty:        2,
+			wantPinValue:   "1",
+		},
+		{
+			name:           "RDMA count 1 requests shared RDMA without rdma.count pin",
+			protocol:       "RDMA",
+			interfaceCount: ptr.To[int32](1),
+			wantResource:   "device.gpustack.ai/rdma.shared",
+			wantQty:        1,
+		},
+		{
+			name:           "EFA count 2 requests EFA without rdma.count pin",
+			protocol:       "EFA",
+			interfaceCount: ptr.To[int32](2),
+			wantResource:   "vpc.amazonaws.com/efa",
+			wantQty:        2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvcb := newKVCacheBackendObject()
+			kvcb.Spec.Transport.Protocol = tc.protocol
+			kvcb.Spec.Connection.Managed.Members[0].FabricInterfaceCount = tc.interfaceCount
+			cli := newKVCacheBackendClient(kvcb)
+
+			require.NotNil(t, reconcileKVCacheBackend(t, cli, kvcb.Name))
+
+			ds := new(apps.DaemonSet)
+			require.NoError(t, cli.Get(context.Background(), memberObjectKey(kvcb, 0), ds))
+			podSpec := ds.Spec.Template.Spec
+			limits := podSpec.Containers[0].Resources.Limits
+			gotQty := limits[tc.wantResource]
+			assert.Equal(t, tc.wantQty, gotQty.Value())
+			assert.NotContains(t, limits, core.ResourceName("device.gpustack.ai/rdma"))
+			if tc.wantPinValue == "" {
+				assert.Nil(t, podSpec.Affinity)
+				return
+			}
+			require.NotNil(t, podSpec.Affinity)
+			require.NotNil(t, podSpec.Affinity.NodeAffinity)
+			require.NotNil(t, podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+			terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+			require.Len(t, terms, 1)
+			assert.Equal(t, []core.NodeSelectorRequirement{{
+				Key:      nodefeature.NodeRDMACountLabelKey,
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{tc.wantPinValue},
+			}}, terms[0].MatchExpressions)
+		})
+	}
+
+	t.Run("updating fabricInterfaceCount and protocol converges rdma.count NodeAffinity in both directions", func(t *testing.T) {
+		kvcb := newKVCacheBackendObject()
+		kvcb.Spec.Transport.Protocol = "RDMA"
+		kvcb.Spec.Connection.Managed.Members[0].FabricInterfaceCount = ptr.To[int32](1)
+		cli := newKVCacheBackendClient(kvcb)
+		ctx := context.Background()
+
+		require.NotNil(t, reconcileKVCacheBackend(t, cli, kvcb.Name))
+		memberPod := func() core.PodSpec {
+			ds := new(apps.DaemonSet)
+			require.NoError(t, cli.Get(ctx, memberObjectKey(kvcb, 0), ds))
+			return ds.Spec.Template.Spec
+		}
+		updateMember := func(protocol string, count *int32) {
+			got := new(workercore.KVCacheBackend)
+			require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: kvcb.Name}, got))
+			got.Spec.Transport.Protocol = protocol
+			got.Spec.Connection.Managed.Members[0].FabricInterfaceCount = count
+			require.NoError(t, cli.Update(ctx, got))
+			require.NotNil(t, reconcileKVCacheBackend(t, cli, kvcb.Name))
+		}
+
+		assert.Nil(t, memberPod().Affinity, "width=1 starts without rdma.count NodeAffinity")
+
+		updateMember("RDMA", ptr.To[int32](2))
+		pinned2 := memberPod()
+		rdma2 := pinned2.Containers[0].Resources.Limits["device.gpustack.ai/rdma.shared"]
+		assert.Equal(t, int64(2), rdma2.Value())
+		require.NotNil(t, pinned2.Affinity)
+		require.NotNil(t, pinned2.Affinity.NodeAffinity)
+		require.NotNil(t, pinned2.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
+		assert.Equal(t, []core.NodeSelectorTerm{{
+			MatchExpressions: []core.NodeSelectorRequirement{{
+				Key:      nodefeature.NodeRDMACountLabelKey,
+				Operator: core.NodeSelectorOpGt,
+				Values:   []string{"1"},
+			}},
+		}}, pinned2.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms)
+
+		updateMember("RDMA", ptr.To[int32](4))
+		pinned4 := memberPod()
+		require.NotNil(t, pinned4.Affinity)
+		assert.Equal(t, []string{"3"},
+			pinned4.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions[0].Values)
+
+		updateMember("RDMA", ptr.To[int32](1))
+		assert.Nil(t, memberPod().Affinity, "dropping back to width=1 clears rdma.count NodeAffinity")
+
+		updateMember("RDMA", ptr.To[int32](2))
+		require.NotNil(t, memberPod().Affinity)
+		updateMember("EFA", ptr.To[int32](2))
+		assert.Nil(t, memberPod().Affinity, "switching from RDMA(2) to EFA(2) clears rdma.count NodeAffinity")
+
+		updateMember("RDMA", ptr.To[int32](2))
+		require.NotNil(t, memberPod().Affinity)
+		updateMember("TCP", nil)
+		assert.Nil(t, memberPod().Affinity, "switching from RDMA(2) to TCP clears rdma.count NodeAffinity")
+	})
 }

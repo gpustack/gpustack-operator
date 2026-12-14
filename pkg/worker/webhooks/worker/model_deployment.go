@@ -536,27 +536,39 @@ func modelDeploymentPoolTransportInputsChanged(old, md *workercore.ModelDeployme
 	return false
 }
 
-// modelDeploymentDirectLegProbe evaluates one role's direct-transfer leg on both non-Ascend and
-// Ascend A5 reference hardware with and without remote weight delivery. Equal probes mean the edit
-// cannot change the direct leg for any manufacturer, family or artifact eligibility, avoiding an
-// unnecessary AcceleratorType read on updates.
+type modelDeploymentInterfaceProbe struct {
+	managed    [4]string
+	standalone [3]string
+}
+
+// modelDeploymentDirectLegProbe evaluates one role's managed direct-transfer leg and standalone
+// interface eligibility across reference hardware (CPU-only, non-Ascend, Ascend A5) with and
+// without remote weight delivery. Equal probes mean the edit cannot change the direct or
+// standalone fabric eligibility, avoiding unnecessary AcceleratorType reads on updates.
 func modelDeploymentDirectLegProbe(
 	md *workercore.ModelDeployment, role *workercore.ModelDeploymentRole, awsEFAEnabled bool,
-) [4]string {
+) modelDeploymentInterfaceProbe {
 	remoteDelivery := md.Spec.Model.ArtifactRef != nil
-	return [4]string{
-		workerctrl.ModelDeploymentDirectInterfaceProtocol(
-			md, role, nodefeature.ManufacturerNVIDIA, "", false, awsEFAEnabled,
-		),
-		workerctrl.ModelDeploymentDirectInterfaceProtocol(
-			md, role, nodefeature.ManufacturerNVIDIA, "", remoteDelivery, awsEFAEnabled,
-		),
-		workerctrl.ModelDeploymentDirectInterfaceProtocol(
-			md, role, nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950, false, awsEFAEnabled,
-		),
-		workerctrl.ModelDeploymentDirectInterfaceProtocol(
-			md, role, nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950, remoteDelivery, awsEFAEnabled,
-		),
+	return modelDeploymentInterfaceProbe{
+		managed: [4]string{
+			workerctrl.ModelDeploymentDirectInterfaceProtocol(
+				md, role, nodefeature.ManufacturerNVIDIA, "", false, awsEFAEnabled,
+			),
+			workerctrl.ModelDeploymentDirectInterfaceProtocol(
+				md, role, nodefeature.ManufacturerNVIDIA, "", remoteDelivery, awsEFAEnabled,
+			),
+			workerctrl.ModelDeploymentDirectInterfaceProtocol(
+				md, role, nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950, false, awsEFAEnabled,
+			),
+			workerctrl.ModelDeploymentDirectInterfaceProtocol(
+				md, role, nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950, remoteDelivery, awsEFAEnabled,
+			),
+		},
+		standalone: [3]string{
+			workerctrl.ModelDeploymentStandaloneInterfaceProtocol(md, role, "", awsEFAEnabled),
+			workerctrl.ModelDeploymentStandaloneInterfaceProtocol(md, role, nodefeature.ManufacturerNVIDIA, awsEFAEnabled),
+			workerctrl.ModelDeploymentStandaloneInterfaceProtocol(md, role, nodefeature.ManufacturerAscend, awsEFAEnabled),
+		},
 	}
 }
 
@@ -682,12 +694,11 @@ func (r *ModelDeploymentWebhook) modelDeploymentRoleNeedsInterfaceRejudge(
 		return false, nil
 	}
 	// The probes differ, so compare the rendered legs at the role's actual manufacturer and family
-	// before rejudging.
+	// before rejudging. Always load AcceleratorType whenever set so custom-engine and take-over
+	// roles resolve Ascend accurately instead of falling back to EFA when awsEFAEnabled is true.
 	manufacturer := ""
 	family := ""
-	if role.AcceleratorType != "" && (md.Spec.Engine.Name == workercore.ModelDeploymentEngineVLLM ||
-		md.Spec.Engine.Name == workercore.ModelDeploymentEngineSGLang ||
-		old.Spec.Model.ArtifactRef != nil || md.Spec.Model.ArtifactRef != nil) {
+	if role.AcceleratorType != "" {
 		accType, err := r.getAcceleratorType(ctx, role.AcceleratorType, i)
 		if err != nil {
 			return false, err
@@ -698,6 +709,15 @@ func (r *ModelDeploymentWebhook) modelDeploymentRoleNeedsInterfaceRejudge(
 	if workerctrl.ModelDeploymentAscendA5AsymmetricPair(old, was, manufacturer, family) !=
 		workerctrl.ModelDeploymentAscendA5AsymmetricPair(md, role, manufacturer, family) {
 		return true, nil
+	}
+	oldStandalone := workerctrl.ModelDeploymentStandaloneInterfaceProtocol(old, was, manufacturer, awsEFAEnabled)
+	newStandalone := workerctrl.ModelDeploymentStandaloneInterfaceProtocol(md, role, manufacturer, awsEFAEnabled)
+	if oldStandalone != newStandalone {
+		return true, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(manufacturer), nodefeature.ManufacturerAscend) &&
+		oldStandalone != "" && newStandalone != "" {
+		return false, nil
 	}
 	errPath := field.NewPath("spec", "roles").Index(i).Child("resources", "interface")
 	oldDirect, err := r.modelDeploymentResolvedDirectProtocol(
@@ -832,8 +852,7 @@ func (r *ModelDeploymentWebhook) validateModelDeploymentInterfaceRequests(
 		}
 		manufacturer := ""
 		family := ""
-		if role.AcceleratorType != "" && (md.Spec.Engine.Name == workercore.ModelDeploymentEngineVLLM ||
-			md.Spec.Engine.Name == workercore.ModelDeploymentEngineSGLang || md.Spec.Model.ArtifactRef != nil) {
+		if role.AcceleratorType != "" {
 			accType, err := r.getAcceleratorType(ctx, role.AcceleratorType, i)
 			if err != nil {
 				return nil, err
@@ -854,12 +873,25 @@ func (r *ModelDeploymentWebhook) validateModelDeploymentInterfaceRequests(
 		} else if !(manufacturer == nodefeature.ManufacturerAscend &&
 			len(roleProtocols) > 0 &&
 			!slices.ContainsFunc(roleProtocols, func(p string) bool { return p != "rdma" })) {
-			var err error
-			directProtocol, err = r.modelDeploymentResolvedDirectProtocol(
-				md, role, manufacturer, family, efaActive, resolveRemotePolicy, resolveRemoteArtifact, rolePath,
+			storeHasFabric := slices.ContainsFunc(roleProtocols, func(p string) bool {
+				return p == "rdma" || p == "efa"
+			})
+			directProtocol = workerctrl.ModelDeploymentDirectInterfaceProtocol(
+				md, role, manufacturer, family, false, efaActive,
 			)
-			if err != nil {
-				return nil, err
+			if directProtocol == "" && !storeHasFabric {
+				directProtocol = workerctrl.ModelDeploymentStandaloneInterfaceProtocol(
+					md, role, manufacturer, efaActive,
+				)
+			}
+			if directProtocol == "" {
+				var err error
+				directProtocol, err = r.modelDeploymentResolvedDirectProtocol(
+					md, role, manufacturer, family, efaActive, resolveRemotePolicy, resolveRemoteArtifact, rolePath,
+				)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		_, err := workerctrl.ModelDeploymentInterfaceResource(roleProtocols, directProtocol, count)

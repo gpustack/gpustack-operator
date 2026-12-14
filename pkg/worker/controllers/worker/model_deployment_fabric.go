@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	core "k8s.io/api/core/v1"
@@ -91,6 +92,60 @@ func ModelDeploymentDirectInterfaceProtocol(
 		return ""
 	}
 	return directProtocol
+}
+
+// ModelDeploymentStandaloneInterfaceProtocol returns the fabric protocol ("rdma" or "efa") for
+// roles allowed to request fabric interfaces without a managed KV, collective, or remote transfer
+// leg: single-Pod Server roles (any engine, accelerated or CPU-only) and command take-over roles
+// (accelerated or CPU-only). Encode roles remain excluded. Ascend roles always resolve "rdma"
+// even when awsEFAEnabled is true.
+func ModelDeploymentStandaloneInterfaceProtocol(
+	md *workercore.ModelDeployment, role *workercore.ModelDeploymentRole, manufacturer string,
+	awsEFAEnabled bool,
+) string {
+	if md == nil || role == nil {
+		return ""
+	}
+	kind := ModelDeploymentEffectiveRoleKind(role)
+	if kind == workercore.ModelDeploymentRoleKindEncode {
+		return ""
+	}
+	standalone := len(role.Command) > 0 ||
+		(kind == workercore.ModelDeploymentRoleKindServer &&
+			modelDeploymentRoleSize(role) <= 1 &&
+			!runtimecontrol.RoleHasElasticEP(role))
+	if !standalone {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(manufacturer), nodefeature.ManufacturerAscend) {
+		return "rdma"
+	}
+	if awsEFAEnabled {
+		return "efa"
+	}
+	return "rdma"
+}
+
+// ModelDeploymentRoleInterfaceProtocol resolves the effective direct or standalone fabric protocol
+// for a role's positive resources.interface request. Managed direct-transfer and collective legs
+// from ModelDeploymentDirectInterfaceProtocol win when present; otherwise, if storeProtocols do
+// not already carry an RDMA or EFA leg, standalone single-Pod Server and command take-over roles
+// fall back to ModelDeploymentStandaloneInterfaceProtocol.
+func ModelDeploymentRoleInterfaceProtocol(
+	md *workercore.ModelDeployment, role *workercore.ModelDeploymentRole,
+	manufacturer, family string, storeProtocols []string, remoteDelivery, awsEFAEnabled bool,
+) string {
+	if protocol := ModelDeploymentDirectInterfaceProtocol(
+		md, role, manufacturer, family, remoteDelivery, awsEFAEnabled,
+	); protocol != "" {
+		return protocol
+	}
+	if slices.ContainsFunc(storeProtocols, func(p string) bool {
+		return p == "rdma" || p == "efa"
+	}) {
+		return ""
+	}
+	return ModelDeploymentStandaloneInterfaceProtocol(md, role, manufacturer, awsEFAEnabled)
 }
 
 // ModelDeploymentInterfaceResource selects one device-plugin key for a positive role interface
