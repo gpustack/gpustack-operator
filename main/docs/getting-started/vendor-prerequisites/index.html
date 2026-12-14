@@ -1415,14 +1415,11 @@ multi-card jobs with <code>Config_Error_Ranktable</code> (<code>EI0014</code>):<
 </div>
 <p>Preflight reports this state as <a href="/gpustack-operator/main/docs/modules/devices/preflight/#ascend-a5-host-checks"><code>hccl-ranktable</code></a>
 .</p>
-<p><strong>A5 conditional host mounts</strong> — on Ascend A5 (<code>status.detail.family</code> <code>&quot;950&quot;</code>), <code>device-manager</code> inspects <code>/etc/hccl_rootinfo.json</code> (regular non-symlink file <code>&lt;= 1 MiB</code> at version <code>&quot;2.0&quot;</code>) and <code>/lib/route.conf</code> (regular non-symlink file) through <code>/host</code> during <code>Allocate</code> and mounts valid files read-only.
-Absent, symlinked, invalid, or colliding paths are skipped cleanly, non-A5 hosts never receive either mount, and <a href="#device-manager-host-mount"><code>deviceManager.hostRootMount.enabled=false</code></a>
- disables both.</p>
-<p><strong>A5 Host RoCE endpoints</strong> — for Ascend A5 <em>Host RoCE</em> (<code>roce:host</code>) <code>vLLM</code> workloads, create per-NPU
-endpoint files at <code>/etc/hixlep/ub_endpoint_npu_&lt;physical_id&gt;.json</code> on every Host RoCE node. Managed
-Host RoCE <code>Pod</code>s mount <code>/etc/hixlep</code> read-only (<code>HostPathDirectory</code>); a missing directory blocks
-kubelet volume setup, and a missing file fails <code>vllm-ascend</code> with <code>FileNotFoundError</code>. See
-<a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#ascend-a5-topologies">Ascend A5 topologies</a>
+<p><strong>A5 conditional host mounts</strong> — on Ascend A5 (<code>status.detail.family</code> <code>&quot;950&quot;</code>), <code>device-manager</code> inspects <code>/etc/hccl_rootinfo.json</code> (<code>&lt;= 1 MiB</code>, JSON <code>&quot;version&quot;: &quot;2.0&quot;</code>), <code>/lib/route.conf</code> (regular file), and <code>/etc/hixlep</code> (non-symlink directory) through <code>/host</code> during <code>Allocate</code>.</p>
+<p>Valid non-symlink paths mount read-only; absent, invalid, or overlapping paths skip cleanly, non-A5 hosts receive none, and <a href="#device-manager-host-mount"><code>deviceManager.hostRootMount.enabled=false</code></a>
+ disables all three.</p>
+<p><strong>A5 Host RoCE endpoints</strong> — on CANN 9.3 nodes with Huawei 1825 NICs (firmware <code>&gt;= SP560 1.0.1.1.B031</code>) and HDK <code>&gt;= 26.2.RC1.B082</code>, <code>/etc/hixlep</code> is optional because HIXL auto-generates <code>roce:host</code> endpoints in memory. On third-party NICs such as CX7, older HDKs, or 650/standard cards, create per-NPU files at <code>/etc/hixlep/ub_endpoint_npu_&lt;physical_id&gt;.json</code>.</p>
+<p><code>device-manager</code>, <code>model-transfer</code>, and <code>KVCacheBackend</code> detect <code>/etc/hixlep</code> automatically through <code>/host</code> with no mandatory <code>hostPath: /etc/hixlep</code> mount. If <code>/etc/hixlep</code> exists as a directory without the expected endpoint file, startup fails closed. See <a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#ascend-a5-topologies">Ascend A5 topologies</a>
 .</p>
 <h3 id="cambricon">Cambricon</h3>
 <p>Checked against <strong>Cambricon driver 5.10.22</strong> (Neuware SDK 1.15.0,
@@ -1884,7 +1881,7 @@ The host reader enforces three boundaries:</p>
 <ul>
 <li><strong>Root confinement</strong>: <code>os.OpenRoot</code> confines lookups under <code>etc</code>, <code>proc</code>, and <code>usr</code>.</li>
 <li><strong>Read-only access</strong>: files open with <code>O_RDONLY</code> and <code>os.SameFile</code> checks, with zero write or exec paths.</li>
-<li><strong>Symlink safety</strong>: intermediate symlinks resolve inside <code>/host</code>, while A5 regular-file checks reject leaf symlinks.</li>
+<li><strong>Symlink safety</strong>: intermediate symlinks resolve inside <code>/host</code>, while A5 host-path checks reject symlinks.</li>
 </ul>
 <p>Set <code>deviceManager.hostRootMount.enabled=false</code> when cluster policy forbids <code>hostPath: /</code> mounts or
 when custom <a href="https://www.hiascend.com/eng/developer/software/mindcluster"><code>ascend-docker-runtime</code></a>

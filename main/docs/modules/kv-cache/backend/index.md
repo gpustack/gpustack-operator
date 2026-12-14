@@ -156,8 +156,15 @@ engine and does not use a store. Leader `Lease` election requires Mooncake `0.3.
 - **Ascend A5 Host RoCE (`roce:host`)**: Set `fabricInterfaceCount: 1` (or higher) on
   `protocol: CANN` after preparing
   [Ascend host prerequisites](/gpustack-operator/main/docs/getting-started/vendor-prerequisites/index.md#ascend). The operator
-  grants `hostNetwork`, `IPC_LOCK`, `SYS_RESOURCE`, `device.gpustack.ai/rdma*`, read-only
-  `/etc/hixlep`, and defaulted `ASCEND_LOCAL_COMM_RES=""` plus `ASCEND_GLOBAL_RESOURCE_CONFIG`.
+  grants `hostNetwork`, `IPC_LOCK`, `SYS_RESOURCE`, `device.gpustack.ai/rdma*`, read-only host
+  `/etc` at `/host/etc` (yielding when user *`hostPaths`* or *`localDisks`* overlaps `/host/etc`
+  or `/etc/hixlep`), and defaulted `ASCEND_LOCAL_COMM_RES=""`.
+- **Ascend Host RoCE startup probe**: When *`members[].extraEnv`* omits
+  `ASCEND_GLOBAL_RESOURCE_CONFIG`, the operator wraps `mc_store_rest_server` in `sh`:
+  non-empty `ASCEND_LOCAL_COMM_RES` skips probing; otherwise startup probes `/etc/hixlep` then
+  `/host/etc/hixlep`. A real non-symlink directory fails closed unless `ub_endpoint_npu_0.json` is a
+  regular non-symlink file; absent directories export `roce:host` for CANN 9.3 auto-generation.
+  Declaring `ASCEND_GLOBAL_RESOURCE_CONFIG` in *`extraEnv`* bypasses the wrapper.
 
 ```yaml
 apiVersion: worker.gpustack.ai/v1

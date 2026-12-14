@@ -1547,8 +1547,13 @@ legacy rendering.</p>
 for UBG (<code>ub_rtp:device</code>) or UBoE (<code>uboe:device</code>).</li>
 <li><strong>Host RoCE (<code>interface &gt; 0</code>)</strong>: Set <em><code>resources.interface &gt; 0</code></em> on both <em>Prefill</em> and <em>Decode</em>
 (or <code>KVCache</code> <em>Server</em>) for vLLM roles with converged <code>&quot;950&quot;</code>. The operator requests
-<code>device.gpustack.ai/rdma.shared</code> (<code>1</code>) or <code>device.gpustack.ai/rdma</code> (<code>&gt; 1</code>), mounts <code>/etc/hixlep</code>
-read-only and sets <code>ascend_local_comm_res_path</code>. Provision host endpoint files first
+<code>device.gpustack.ai/rdma.shared</code> (<code>1</code>) or <code>device.gpustack.ai/rdma</code> (<code>&gt; 1</code>) and defaults
+<code>ASCEND_GLOBAL_RESOURCE_CONFIG</code> to <code>'{&quot;comm_resource_config.protocol_desc&quot;:[&quot;roce:host&quot;]}'</code>.</li>
+<li><strong>Conditional <code>/etc/hixlep</code> vs auto-generation</strong>: Tenant <code>Pod</code>s never mount <code>/host</code>.
+<code>device-manager</code> mounts <code>/etc/hixlep</code> read-only when present on the host, and the vLLM startup
+wrapper injects outer <code>ascend_local_comm_res_path: &quot;/etc/hixlep&quot;</code> only when <code>/etc/hixlep</code> exists
+as a real non-symlink directory without explicit user overrides; otherwise CANN 9.3 runs
+<code>roce:host</code> auto-generation
 (<a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#ascend">Ascend prerequisites</a>
 ).</li>
 <li><strong>Constraints</strong>: Asymmetric <em>PD</em> interfaces fail admission. <em>Encode</em> and SGLang never receive
@@ -1567,7 +1572,7 @@ uses <code>RDMA</code>). Static-UB take-over via <em><code>roles[].command</code
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">model</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">Qwen/Qwen2.5-72B-Instruct</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">engine</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">vLLM </span><span class="w"> </span><span class="c"># Host RoCE /etc/hixlep applies to vLLM only</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">vLLM </span><span class="w"> </span><span class="c"># Host RoCE KV wrapper applies to vLLM only</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">&lt;vllm-ascend runner image&gt;</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">kvCache</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">poolRef</span><span class="p">:</span><span class="w">
@@ -1592,9 +1597,10 @@ uses <code>RDMA</code>). Static-UB take-over via <em><code>roles[].command</code
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">interface</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">  </span><span class="c"># grants device.gpustack.ai/rdma.shared</span></span></span></code></pre></div>
 </div>
-<p>An explicit <code>/etc/hixlep</code> entry in <em><code>additionalVolumes</code></em> replaces the operator mount while keeping
-the connector path. Operator-managed <code>/etc/hixlep</code> works with <code>instance-host-path-volume-allowed</code>
-set to <code>false</code>.</p>
+<p>An explicit <code>/etc/hixlep</code> entry in <em><code>additionalVolumes</code></em> suppresses the <code>device-manager</code> mount
+while keeping the startup wrapper&rsquo;s outer <code>ascend_local_comm_res_path</code> injection unless explicit env
+overrides apply. Conditional <code>device-manager</code> <code>/etc/hixlep</code> mounting works with
+<code>instance-host-path-volume-allowed</code> set to <code>false</code>.</p>
 <h3 id="aws-efa">AWS EFA</h3>
 <p>For AWS EFA, set an EFA-enabled runner in <em><code>spec.engine.image</code></em> or <em><code>roles[].image</code></em>, and an
 EFA-enabled <code>model-transfer</code> image in Helm <code>modelTransfer.images.nvidia</code> for remote weight loading.

@@ -1303,8 +1303,8 @@ admission refuses both keys in <em><code>leader.extraArgs</code></em>.</p>
 </div>
 <ul>
 <li><strong>Path validation</strong>: Must be an absolute path without leading/trailing whitespace or <code>..</code>, not
-<code>/</code>, not overlapping <code>/dev/infiniband</code>, and (on <code>CANN</code> groups with <em><code>fabricInterfaceCount</code></em>) not
-overlapping <code>/etc/hixlep</code>.</li>
+<code>/</code>, not overlapping <code>/dev/infiniband</code>, and (on <code>CANN</code> groups with <em><code>fabricInterfaceCount</code></em> when
+the read-only <code>/host/etc</code> mount is present) not overlapping <code>/host/etc</code>.</li>
 <li><strong>Tier immutability</strong>: Adding, removing, or repathing <em><code>localDisks</code></em> on an existing group is
 refused (<em><code>capacity</code></em>, <em><code>keyLimit</code></em>, <em><code>cleanAfterDelete</code></em>, and <em><code>eviction</code></em> remain editable). To
 remove a tier without deleting the whole <code>KVCacheBackend</code>, place the tier on the <strong>last</strong> entry in

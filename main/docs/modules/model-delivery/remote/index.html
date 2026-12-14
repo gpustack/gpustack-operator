@@ -1426,8 +1426,11 @@ replicas untouched when a source drains.</p>
 <h2 id="hardware-requirements">Hardware requirements</h2>
 <h3 id="ascend">Ascend</h3>
 <p>Ascend (<code>hixl</code>) supports <code>vLLM</code> and <code>SGLang</code> on CANN <code>9.2+</code> images (remove stale preinstalled
-<code>gpustack_model_transfer</code> wheels so the host-staged wheel loads). On Ascend A5
-(<em><code>status.detail.family</code></em> <code>&quot;950&quot;</code>):</p>
+<code>gpustack_model_transfer</code> wheels so the host-staged wheel loads). The CANN <code>9.3</code> <code>model-transfer</code>
+recipe requires <code>hixl.MemDesc.local_only</code> (failing closed with <code>VersionMismatchError</code> or
+<code>SourceLocalOnlyRefusedError</code> on pre-<code>9.3</code> bindings) and treats HIXL <code>9.3</code> <code>RESOURCE_EXHAUSTED</code>
+as a clean pre-post error without quarantining the source.</p>
+<p>On Ascend A5 (<em><code>status.detail.family</code></em> <code>&quot;950&quot;</code>):</p>
 <ul>
 <li><strong>UB / UB H2H / UBG / UBoE</strong>: Keep <code>modelTransfer.ascend.hostRoCE.enabled: false</code> and target
 <code>interface: 0</code>. Set <code>ASCEND_GLOBAL_RESOURCE_CONFIG</code> (<code>&quot;comm_resource_config.protocol_desc&quot;</code>:
@@ -1438,16 +1441,26 @@ replicas untouched when a source drains.</p>
 , enable
 <code>modelTransfer.ascend.hostRoCE.enabled: true</code> on the source <code>DaemonSet</code>, and set
 <code>resources.interface &gt;= 1</code> on <code>Server</code> or symmetric <em>prefill/decode (PD)</em> roles (<code>Encode</code> and
-asymmetric <em>PD</em> are refused):</li>
+asymmetric <em>PD</em> are refused).</li>
+<li><strong>Source <code>/host</code> inspection</strong>: With <code>modelTransfer.hostRootMount.enabled: true</code> (default) and
+<code>hostRoCE.enabled: true</code>, the Ascend <code>worker</code> container (never <code>broker</code>, <code>stage-libs</code>, <code>nvidia</code>,
+or <code>amd</code>) mounts <code>/</code> read-only at <code>/host</code> and defaults <code>ASCEND_GLOBAL_RESOURCE_CONFIG</code> to
+<code>roce:host</code>. Set <code>hostRootMount.enabled: false</code> when cluster policy forbids <code>hostPath: /</code>.</li>
+<li><strong>Target endpoint probe</strong>: Target engine <code>Pod</code>s never mount <code>/host</code>. <code>device-manager</code> mounts
+<code>/etc/hixlep</code> read-only when present on the host, and <code>gpustack_model_transfer</code> probes
+<code>/host/etc/hixlep</code> then <code>/etc/hixlep</code> (rejecting symlinks and failing closed on missing endpoint
+files), falling back to CANN 9.3 <code>roce:host</code> auto-generation when absent.</li>
 </ul>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">modelTransfer</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">nodeSelector</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">ascend.gpustack.ai/generation</span><span class="p">:</span><span class="w"> </span><span class="l">a5 </span><span class="w"> </span><span class="c"># drain non-matching nodes before narrowing; applies to all vendors</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">hostRootMount</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">  </span><span class="c"># default: true; mounts / RO at /host on Ascend worker only when hostRoCE is true</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">ascend</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">hostRoCE</span><span class="p">:</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">  </span><span class="c"># mounts RO /etc/hixlep, enables hostNetwork, and defaults roce:host</span></span></span></code></pre></div>
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">  </span><span class="c"># enables hostNetwork, defaults roce:host, and inspects /host/etc/hixlep</span></span></span></code></pre></div>
 </div>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1470,7 +1483,7 @@ asymmetric <em>PD</em> are refused):</li>
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">acceleratorType</span><span class="p">:</span><span class="w"> </span><span class="l">atlas-950 </span><span class="w"> </span><span class="c"># status.detail.family: &#34;950&#34;</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">resources</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">interface</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">  </span><span class="c"># grants RDMA, RO /etc/hixlep, and roce:host default</span></span></span></code></pre></div>
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">interface</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">  </span><span class="c"># grants RDMA, defaults roce:host, and uses conditional /etc/hixlep or auto-gen</span></span></span></code></pre></div>
 </div>
 <h3 id="nvidia">NVIDIA</h3>
 <p>NVIDIA (<code>nixl</code>) supports <code>vLLM</code> and <code>SGLang</code>, choosing <code>LIBFABRIC</code> when <code>aws-efa-enabled</code> is <code>true</code>

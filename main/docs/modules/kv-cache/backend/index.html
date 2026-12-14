@@ -1380,8 +1380,15 @@ set to <code>[&quot;ub_rtp:device&quot;]</code> or <code>[&quot;uboe:device&quot
 <code>protocol: CANN</code> after preparing
 <a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#ascend">Ascend host prerequisites</a>
 . The operator
-grants <code>hostNetwork</code>, <code>IPC_LOCK</code>, <code>SYS_RESOURCE</code>, <code>device.gpustack.ai/rdma*</code>, read-only
-<code>/etc/hixlep</code>, and defaulted <code>ASCEND_LOCAL_COMM_RES=&quot;&quot;</code> plus <code>ASCEND_GLOBAL_RESOURCE_CONFIG</code>.</li>
+grants <code>hostNetwork</code>, <code>IPC_LOCK</code>, <code>SYS_RESOURCE</code>, <code>device.gpustack.ai/rdma*</code>, read-only host
+<code>/etc</code> at <code>/host/etc</code> (yielding when user <em><code>hostPaths</code></em> or <em><code>localDisks</code></em> overlaps <code>/host/etc</code>
+or <code>/etc/hixlep</code>), and defaulted <code>ASCEND_LOCAL_COMM_RES=&quot;&quot;</code>.</li>
+<li><strong>Ascend Host RoCE startup probe</strong>: When <em><code>members[].extraEnv</code></em> omits
+<code>ASCEND_GLOBAL_RESOURCE_CONFIG</code>, the operator wraps <code>mc_store_rest_server</code> in <code>sh</code>:
+non-empty <code>ASCEND_LOCAL_COMM_RES</code> skips probing; otherwise startup probes <code>/etc/hixlep</code> then
+<code>/host/etc/hixlep</code>. A real non-symlink directory fails closed unless <code>ub_endpoint_npu_0.json</code> is a
+regular non-symlink file; absent directories export <code>roce:host</code> for CANN 9.3 auto-generation.
+Declaring <code>ASCEND_GLOBAL_RESOURCE_CONFIG</code> in <em><code>extraEnv</code></em> bypasses the wrapper.</li>
 </ul>
 <div class="code-block">
   <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
