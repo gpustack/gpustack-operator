@@ -243,6 +243,16 @@ type ModelDeploymentConnectorRender struct {
 	// explicit Pod spec hash can fingerprint the binding without hashing synthesized flags or
 	// defaulted environment variables.
 	binding *modelDeploymentConnectorBinding
+
+	// ascendHostRoCE marks an Ascend A5 Host RoCE vLLM KV connector that needs the runtime
+	// /etc/hixlep startup wrapper. Unexported so raw connector JSON hashing stays unchanged.
+	ascendHostRoCE bool
+}
+
+// usesAscendHostRoCEKVWrapper reports whether this connector render belongs to an Ascend A5
+// Host RoCE vLLM KV connector requiring the runtime /etc/hixlep startup wrapper.
+func (c ModelDeploymentConnectorRender) usesAscendHostRoCEKVWrapper() bool {
+	return c.ascendHostRoCE || (c.binding != nil && c.binding.AscendLocalCommRes == "host-roce")
 }
 
 type modelDeploymentConnectorBinding struct {
@@ -943,12 +953,14 @@ func SynthesizeModelDeploymentConnector(in ModelDeploymentConnectorInput) (Model
 	// hashes are unchanged across upgrades. They are populated only when Family "950" alters the
 	// synthesized connector output.
 	ascendLocalCommRes, ascendTransferProtocol := "", ""
+	ascendHostRoCE := false
 	if in.Manufacturer == nodefeature.ManufacturerAscend &&
 		in.AcceleratorFamily == nodefeature.AcceleratorFamilyAscend950 {
 		if engine == inject.EngineVLLMAscend && role != inject.RoleEncode &&
 			(in.MasterServerAddress != "" || res.KVTransfer) {
 			if in.AscendHostRoCE {
-				ascendLocalCommRes = "hixlep"
+				ascendLocalCommRes = "host-roce"
+				ascendHostRoCE = true
 			} else {
 				ascendLocalCommRes = "autogen"
 			}
@@ -991,6 +1003,7 @@ func SynthesizeModelDeploymentConnector(in ModelDeploymentConnectorInput) (Model
 		// Passed through rather than derived: the renderer has no way to tell which router is in
 		// front, and deriving it from the transfer leg is exactly the inheritance this split ends.
 		RoutingSidecar: in.RoutingSidecar,
+		ascendHostRoCE: ascendHostRoCE,
 		binding: &modelDeploymentConnectorBinding{
 			Domain:                 domainFingerprint,
 			Dtype:                  in.Dtype,

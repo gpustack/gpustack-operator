@@ -111,7 +111,7 @@ spec:
     - name: GPUSTACK_MODEL_TRANSFER_TIMEOUT
       value: "1800"
     - name: ASCEND_GLOBAL_RESOURCE_CONFIG
-      value: '{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}'
+      value: '{"comm_resource_config.protocol_desc":["roce:host"]}'
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE
@@ -189,9 +189,6 @@ spec:
     - mountPath: /var/run/gpustack/model-transfer
       name: gpustack-model-transfer-config
       readOnly: true
-    - mountPath: /etc/hixlep
-      name: gpustack-ascend-hixlep
-      readOnly: true
     - mountPath: /var/lib/gpustack/cache
       name: gpustack-compile-cache
     - mountPath: /dev/shm
@@ -228,10 +225,6 @@ spec:
   - configMap:
       name: model-transfer-7c9215a3effc01f698e1bd6e
     name: gpustack-model-transfer-config
-  - hostPath:
-      path: /etc/hixlep
-      type: Directory
-    name: gpustack-ascend-hixlep
   - hostPath:
       path: /var/lib/gpustack/cache/ascend-vllm/m-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/tp1-pp1-dp1-ep1-cp1_1-415ae14e
       type: DirectoryOrCreate

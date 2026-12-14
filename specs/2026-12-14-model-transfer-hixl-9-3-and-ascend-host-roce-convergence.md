@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
 Status: Building
-Blocked on: Remaining tasks (T6, T7, T8).
+Blocked on: Remaining tasks (T7, T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -340,7 +340,7 @@ Key conventions:
       Acceptance: Removes mandatory `hostPath: /etc/hixlep (type: Directory)` from `daemonset.yaml`; adds `modelTransfer.hostRootMount.enabled` (default `true`, evaluated directly without Sprig `default true` so explicit `false` works); mounts host `/` read-only at `/host` on the Ascend `worker` container ONLY when `ascend.hostRoCE.enabled=true` and `hostRootMount.enabled=true` (never on `broker`, `stage-libs`, `nvidia`, or `amd`) and includes `hostRootMount` in `model-transfer.gpustack.ai/config-hash`; defaults `ASCEND_GLOBAL_RESOURCE_CONFIG` to `{"comm_resource_config.protocol_desc":["roce:host"]}` without `local_comm_res_path`. Regenerates `values.schema.json` and `README.md`, and updates `test-model-transfer.sh` (including `hostRootMount.enabled=false`) and `chart_test.go`.
       Verify: `make lint chart && go test -race ./pkg/worker/kuberess/...` exits 0.
 
-- [ ] **T6 · `ModelDeployment` Ascend A5 Host RoCE `/host` convergence**
+- [x] **T6 · `ModelDeployment` Ascend A5 Host RoCE `/host` convergence**
       Blocked by: None
       Owns: `pkg/worker/kvcache/inject/vllm.go`, `pkg/worker/kvcache/inject/ascend_a5_test.go`, `pkg/worker/controllers/worker/model_deployment_render.go`, `pkg/worker/controllers/worker/model_deployment_transfer.go`, `pkg/worker/controllers/worker/model_deployment_connector.go`, `pkg/worker/controllers/worker/model_deployment_artifact.go`, `pkg/worker/controllers/worker/model_deployment_render_test.go`, `pkg/worker/controllers/worker/model_deployment_transfer_test.go`, `pkg/worker/controllers/worker/model_deployment_connector_test.go`, `pkg/worker/controllers/worker/testdata/golden-render/**`
       Gate: review

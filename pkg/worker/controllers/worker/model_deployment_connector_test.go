@@ -2346,7 +2346,7 @@ func TestSynthesizeModelDeploymentConnector_AscendA5(t *testing.T) {
 		assert.Empty(t, got.binding.AscendTransferProtocol)
 	})
 
-	t.Run("vLLM A5 Host RoCE mounts hixlep and sets outer ascend_local_comm_res_path on MultiConnector", func(t *testing.T) {
+	t.Run("vLLM A5 Host RoCE defaults roce:host env without hixlep mount or static path on MultiConnector", func(t *testing.T) {
 		in := connectorInputForKind(
 			workercore.ModelDeploymentEngineVLLM,
 			nodefeature.ManufacturerAscend,
@@ -2360,24 +2360,31 @@ func TestSynthesizeModelDeploymentConnector_AscendA5(t *testing.T) {
 		got, err := SynthesizeModelDeploymentConnector(in)
 		require.NoError(t, err)
 		assert.Nil(t, envByName(got.DefaultedEnv, inject.AscendLocalCommResEnv))
+		assert.Contains(t, got.DefaultedEnv, core.EnvVar{
+			Name:  inject.AscendGlobalResourceConfigEnv,
+			Value: `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+		})
 		require.Len(t, got.Args, 2)
 		var doc map[string]any
 		require.NoError(t, json.Unmarshal([]byte(got.Args[1]), &doc))
 		assert.Equal(t, "MultiConnector", doc["kv_connector"])
 		extra := doc["kv_connector_extra_config"].(map[string]any)
-		assert.Equal(t, inject.AscendHIXLEPPath, extra["ascend_local_comm_res_path"])
+		assert.NotContains(t, extra, "ascend_local_comm_res_path")
 		for _, child := range extra["connectors"].([]any) {
 			childMap := child.(map[string]any)
 			if childExtra, ok := childMap["kv_connector_extra_config"].(map[string]any); ok {
 				assert.NotContains(t, childExtra, "ascend_local_comm_res_path")
 			}
 		}
-		hasHIXLEP := slices.ContainsFunc(got.Volumes, func(v core.Volume) bool {
-			return v.Name == inject.AscendHIXLEPVolumeName
-		})
-		assert.True(t, hasHIXLEP)
+		for _, v := range got.Volumes {
+			assert.NotEqual(t, inject.AscendHIXLEPVolumeName, v.Name)
+		}
+		for _, m := range got.VolumeMounts {
+			assert.NotEqual(t, inject.AscendHIXLEPPath, m.MountPath)
+			assert.NotEqual(t, "/host", m.MountPath)
+		}
 		require.NotNil(t, got.binding)
-		assert.Equal(t, "hixlep", got.binding.AscendLocalCommRes)
+		assert.Equal(t, "host-roce", got.binding.AscendLocalCommRes)
 		assert.Empty(t, got.binding.AscendTransferProtocol)
 	})
 

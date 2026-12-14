@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -4735,27 +4736,33 @@ func TestRenderModelDeploymentPod_AscendA5HIXLEPYield(t *testing.T) {
 			for _, roleName := range []string{"prefill", "decode"} {
 				pod := pods[roleName][0][0]
 				ctr := &pod.Spec.Containers[0]
-				assert.Contains(t, strings.Join(ctr.Command, " "), `"ascend_local_comm_res_path":"/etc/hixlep"`)
+				require.GreaterOrEqual(t, len(ctr.Command), 6)
+				assert.Equal(t, []string{"sh", "-c"}, ctr.Command[:2])
+				assert.Equal(t, "sh", ctr.Command[3])
+				assert.Equal(t, "vllm", ctr.Command[4])
+				assert.Contains(t, ctr.Command[2], "GPUSTACK_ENGINE_SENTINEL_ENABLE=0 python3 -S")
+				assert.Contains(t, ctr.Command[2], inject.AscendHIXLEPPath)
+				// Static --kv-transfer-config must not hardcode ascend_local_comm_res_path.
+				kvIdx := slices.Index(ctr.Command, "--kv-transfer-config")
+				require.NotEqual(t, -1, kvIdx)
+				assert.NotContains(t, ctr.Command[kvIdx+1], "ascend_local_comm_res_path")
 				assert.Nil(t, envByName(ctr.Env, inject.AscendLocalCommResEnv))
+				globalEnv := envByName(ctr.Env, inject.AscendGlobalResourceConfigEnv)
+				require.NotNil(t, globalEnv)
+				assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalEnv.Value)
 				assert.NotNil(t, findVolume(pod, "gpustack-ascend-driver"))
 				if roleName == "prefill" {
 					assert.NotNil(t, findVolume(pod, inject.ConfigVolumeName))
 				}
 
-				if mountPath == "" {
-					vol := findVolume(pod, inject.AscendHIXLEPVolumeName)
-					require.NotNil(t, vol)
-					require.NotNil(t, vol.HostPath)
-					assert.Equal(t, inject.AscendHIXLEPPath, vol.HostPath.Path)
-					mnt := findMount(ctr, inject.AscendHIXLEPVolumeName)
-					require.NotNil(t, mnt)
-					assert.Equal(t, inject.AscendHIXLEPPath, mnt.MountPath)
-					assert.True(t, mnt.ReadOnly)
-				} else {
-					assert.Nil(t, findVolume(pod, inject.AscendHIXLEPVolumeName),
-						"operator must omit gpustack-ascend-hixlep volume when user mounts %q", mountPath)
-					assert.Nil(t, findMount(ctr, inject.AscendHIXLEPVolumeName),
-						"operator must omit gpustack-ascend-hixlep volumeMount when user mounts %q", mountPath)
+				assert.Nil(t, findVolume(pod, inject.AscendHIXLEPVolumeName),
+					"operator must never inject mandatory gpustack-ascend-hixlep hostPath volume")
+				assert.Nil(t, findMount(ctr, inject.AscendHIXLEPVolumeName),
+					"operator must never inject mandatory gpustack-ascend-hixlep mount")
+				for _, m := range ctr.VolumeMounts {
+					assert.NotEqual(t, "/host", m.MountPath, "tenant engine Pod must never mount /host")
+				}
+				if mountPath != "" {
 					userVol := findVolume(pod, "additional-0")
 					require.NotNil(t, userVol)
 					require.NotNil(t, userVol.ConfigMap)
@@ -4790,7 +4797,7 @@ func TestRenderModelDeploymentPod_AscendA5HIXLEPYield(t *testing.T) {
 		assert.NotContains(t, strings.Join(ctr.Command, " "), "ascend_local_comm_res_path")
 	})
 
-	t.Run("legacy KV-only sub-mount under /etc/hixlep keeps operator mount while A5 remote Host RoCE yields", func(t *testing.T) {
+	t.Run("user sub-mount under /etc/hixlep is preserved without operator hostPath volume on both KV-only and remote Host RoCE", func(t *testing.T) {
 		subMount := []workercore.ModelDeploymentAdditionalVolume{{
 			MountPath: "/etc/hixlep/custom.json",
 			ReadOnly:  true,
@@ -4827,9 +4834,8 @@ func TestRenderModelDeploymentPod_AscendA5HIXLEPYield(t *testing.T) {
 		kvOnlyPods, err := r.renderModelDeploymentRolePods(t.Context(), md, storeConn, []string{"ascend"}, nil, false)
 		require.NoError(t, err)
 		kvPod := kvOnlyPods["prefill"][0][0]
-		assert.NotNil(t, findVolume(kvPod, inject.AscendHIXLEPVolumeName),
-			"KV-only render must preserve exact-path yielding so sub-mounts keep gpustack-ascend-hixlep")
-		assert.NotNil(t, findMount(&kvPod.Spec.Containers[0], inject.AscendHIXLEPVolumeName))
+		assert.Nil(t, findVolume(kvPod, inject.AscendHIXLEPVolumeName))
+		assert.Nil(t, findMount(&kvPod.Spec.Containers[0], inject.AscendHIXLEPVolumeName))
 		assert.NotNil(t, findVolume(kvPod, "additional-0"))
 
 		remoteRender := modelTransferRemoteRender()
@@ -4839,8 +4845,7 @@ func TestRenderModelDeploymentPod_AscendA5HIXLEPYield(t *testing.T) {
 		)
 		require.NoError(t, err)
 		remotePod := remotePods["prefill"][0][0]
-		assert.Nil(t, findVolume(remotePod, inject.AscendHIXLEPVolumeName),
-			"A5 remote Host RoCE must yield gpustack-ascend-hixlep on sub-mount overlap")
+		assert.Nil(t, findVolume(remotePod, inject.AscendHIXLEPVolumeName))
 		assert.Nil(t, findMount(&remotePod.Spec.Containers[0], inject.AscendHIXLEPVolumeName))
 		assert.NotNil(t, findVolume(remotePod, "additional-0"))
 	})
@@ -5572,7 +5577,7 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 		}
 	})
 
-	t.Run("A5 Host RoCE weights-only vLLM Server mounts hixlep and sets flat ASCEND_GLOBAL_RESOURCE_CONFIG without KV args", func(t *testing.T) {
+	t.Run("A5 Host RoCE weights-only vLLM Server sets flat ASCEND_GLOBAL_RESOURCE_CONFIG without hixlep or KV wrapper", func(t *testing.T) {
 		md := newRenderDeployment(func(md *workercore.ModelDeployment) {
 			md.Spec.KVCache = nil
 			md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
@@ -5595,26 +5600,21 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 
 		assert.Equal(t, qty1, ctr.Resources.Limits[rdmaShared])
 		assert.NotContains(t, strings.Join(ctr.Command, " "), "ascend_local_comm_res_path",
-			"weights-only Host RoCE must not alter vLLM KV connector args")
+			"weights-only Host RoCE must not alter vLLM KV connector args or add KV wrapper")
 		volCount, mountCount := countHIXLEP(pod)
-		assert.Equal(t, 1, volCount)
-		assert.Equal(t, 1, mountCount)
-		vol := findVolume(pod, inject.AscendHIXLEPVolumeName)
-		require.NotNil(t, vol)
-		require.NotNil(t, vol.HostPath)
-		require.NotNil(t, vol.HostPath.Type)
-		assert.Equal(t, core.HostPathDirectory, *vol.HostPath.Type)
-		mnt := findMount(ctr, inject.AscendHIXLEPVolumeName)
-		require.NotNil(t, mnt)
-		assert.True(t, mnt.ReadOnly)
+		assert.Zero(t, volCount)
+		assert.Zero(t, mountCount)
+		for _, m := range ctr.VolumeMounts {
+			assert.NotEqual(t, "/host", m.MountPath)
+		}
 
 		globalEnv := envByName(ctr.Env, inject.AscendGlobalResourceConfigEnv)
 		require.NotNil(t, globalEnv)
-		assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}`, globalEnv.Value)
+		assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalEnv.Value)
 		assert.Nil(t, envByName(ctr.Env, inject.AscendLocalCommResEnv))
 	})
 
-	t.Run("A5 Host RoCE remote SGLang symmetric P/D mounts hixlep and preserves device_urma KV env", func(t *testing.T) {
+	t.Run("A5 Host RoCE remote SGLang symmetric P/D omits hixlep mount and preserves device_urma KV env", func(t *testing.T) {
 		md := newRenderDeployment(func(md *workercore.ModelDeployment) {
 			md.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
 			md.Spec.KVCache = nil
@@ -5651,31 +5651,32 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 			assertNoDuplicateEnvNames(t, ctr.Env)
 			assert.Equal(t, qty1, ctr.Resources.Limits[rdmaShared])
 			volCount, mountCount := countHIXLEP(pod)
-			assert.Equal(t, 1, volCount)
-			assert.Equal(t, 1, mountCount)
+			assert.Zero(t, volCount)
+			assert.Zero(t, mountCount)
+			for _, m := range ctr.VolumeMounts {
+				assert.NotEqual(t, "/host", m.MountPath)
+			}
 			mfEnv := envByName(ctr.Env, inject.AscendMFTransferProtocolEnv)
 			require.NotNil(t, mfEnv)
 			assert.Equal(t, inject.AscendMFTransferProtocolDeviceURMA, mfEnv.Value)
 			globalEnv := envByName(ctr.Env, inject.AscendGlobalResourceConfigEnv)
 			require.NotNil(t, globalEnv)
-			assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}`, globalEnv.Value)
+			assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalEnv.Value)
 			assert.Nil(t, envByName(ctr.Env, inject.AscendLocalCommResEnv))
 		}
 	})
 
-	t.Run("A5 Host RoCE KV plus weights mounts /etc/hixlep once and yields on exact ancestor and descendant overlaps", func(t *testing.T) {
+	t.Run("A5 Host RoCE KV plus weights omits mandatory hixlep mount and preserves user additionalVolumes", func(t *testing.T) {
 		overlapCases := []struct {
-			name        string
-			userPath    string
-			wantYielded bool
+			name     string
+			userPath string
 		}{
-			{name: "no_user_mount", userPath: "", wantYielded: false},
-			{name: "exact_hixlep", userPath: "/etc/hixlep", wantYielded: true},
-			{name: "trailing_slash_hixlep", userPath: "/etc/hixlep/", wantYielded: true},
-			{name: "ancestor_etc", userPath: "/etc", wantYielded: true},
-			{name: "ancestor_root", userPath: "/", wantYielded: true},
-			{name: "descendant_file", userPath: "/etc/hixlep/ub_endpoint_npu_0.json", wantYielded: true},
-			{name: "sibling_non_overlapping", userPath: "/etc/hixlep2", wantYielded: false},
+			{name: "no_user_mount", userPath: ""},
+			{name: "exact_hixlep", userPath: "/etc/hixlep"},
+			{name: "trailing_slash_hixlep", userPath: "/etc/hixlep/"},
+			{name: "ancestor_etc", userPath: "/etc"},
+			{name: "descendant_file", userPath: "/etc/hixlep/ub_endpoint_npu_0.json"},
+			{name: "sibling_non_overlapping", userPath: "/etc/hixlep2"},
 		}
 		for _, oc := range overlapCases {
 			t.Run(oc.name, func(t *testing.T) {
@@ -5721,20 +5722,29 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 					pod := pods[roleName][0][0]
 					ctr := &pod.Spec.Containers[0]
 					assertNoDuplicateEnvNames(t, ctr.Env)
-					assert.Contains(t, strings.Join(ctr.Command, " "), `"ascend_local_comm_res_path":"/etc/hixlep"`)
+					// Composed wrappers: model-transfer bootstrap outer, A5 Host RoCE KV wrapper inner.
+					require.GreaterOrEqual(t, len(ctr.Command), 10)
+					assert.Equal(t, []string{"sh", "-c"}, ctr.Command[:2])
+					assert.Equal(t, "sh", ctr.Command[3])
+					assert.Equal(t, []string{"sh", "-c"}, ctr.Command[4:6])
+					assert.Equal(t, "sh", ctr.Command[7])
+					assert.Equal(t, "vllm", ctr.Command[8])
+					kvIdx := slices.Index(ctr.Command, "--kv-transfer-config")
+					require.NotEqual(t, -1, kvIdx)
+					assert.NotContains(t, ctr.Command[kvIdx+1], "ascend_local_comm_res_path")
 					globalEnv := envByName(ctr.Env, inject.AscendGlobalResourceConfigEnv)
 					require.NotNil(t, globalEnv)
-					assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}`, globalEnv.Value)
+					assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalEnv.Value)
 					assert.Nil(t, envByName(ctr.Env, inject.AscendLocalCommResEnv))
 
 					volCount, mountCount := countHIXLEP(pod)
-					if oc.wantYielded {
-						assert.Zero(t, volCount, "must yield gpustack-ascend-hixlep volume when user mounts %q", oc.userPath)
-						assert.Zero(t, mountCount, "must yield gpustack-ascend-hixlep mount when user mounts %q", oc.userPath)
+					assert.Zero(t, volCount)
+					assert.Zero(t, mountCount)
+					for _, m := range ctr.VolumeMounts {
+						assert.NotEqual(t, "/host", m.MountPath)
+					}
+					if oc.userPath != "" {
 						assert.NotNil(t, findVolume(pod, "additional-0"))
-					} else {
-						assert.Equal(t, 1, volCount, "must mount gpustack-ascend-hixlep once")
-						assert.Equal(t, 1, mountCount, "must mount gpustack-ascend-hixlep once")
 					}
 				}
 			})
@@ -5863,9 +5873,6 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 		assert.False(t, norm.ModelTransferAscendHostRoCE,
 			"Host RoCE must stay false when InterfaceResource is empty even if role.Resources.Interface is 1")
 
-		vols, mounts := appendModelDeploymentConnectorVolumes(nil, nil, ModelDeploymentConnectorRender{}, norm)
-		assert.Empty(t, vols)
-		assert.Empty(t, mounts)
 		ctr := core.Container{
 			Name:    modelDeploymentMainContainerName,
 			Command: []string{"vllm", "serve", "/var/lib/gpustack/model"},
@@ -5992,10 +5999,18 @@ func TestModelDeploymentScaler_AscendA5ConnectorIgnoresRemoteWeightLeg(t *testin
 			nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950,
 		)
 		require.NoError(t, err)
-		assert.True(t, slices.ContainsFunc(symConn.Volumes, func(v core.Volume) bool {
+		assert.False(t, slices.ContainsFunc(symConn.Volumes, func(v core.Volume) bool {
 			return v.Name == inject.AscendHIXLEPVolumeName
 		}))
 		assert.Nil(t, envByName(symConn.DefaultedEnv, inject.AscendLocalCommResEnv))
+		globalEnv := envByName(symConn.DefaultedEnv, inject.AscendGlobalResourceConfigEnv)
+		require.NotNil(t, globalEnv)
+		assert.Equal(t, `{"comm_resource_config.protocol_desc":["roce:host"]}`, globalEnv.Value)
+		assert.True(t, symConn.usesAscendHostRoCEKVWrapper())
+		require.NoError(t, modelDeploymentScalerOperatorEnvGateWithManufacturer(
+			workercore.ModelDeploymentEngineVLLM, md, &md.Spec.Roles[0],
+			nodefeature.ManufacturerAscend, nodefeature.AcceleratorFamilyAscend950,
+		))
 	})
 }
 
@@ -6034,4 +6049,405 @@ func TestRenderModelDeploymentPod_EnginePluginPreservesNativeSidecarInitOrdering
 	require.Len(t, pod.Spec.InitContainers, 2)
 	assert.Equal(t, "stage-engine-plugin", pod.Spec.InitContainers[0].Name)
 	assert.Equal(t, "routing-proxy", pod.Spec.InitContainers[1].Name)
+}
+
+func TestAscendHostRoCEKVStartupWrapper_Execution(t *testing.T) {
+	probeScript := filepath.Join(t.TempDir(), "dump_argv.sh")
+	require.NoError(t, os.WriteFile(probeScript, []byte("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"), 0o755))
+
+	multiConnectorJSON := `{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":8998,"kv_connector_extra_config":{"prefill":{"tp_size":2,"dp_size":1},"decode":{"tp_size":1,"dp_size":2}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_both"}]}}`
+	storeOnlyJSON := `{"kv_connector":"AscendStoreConnector","kv_role":"kv_both"}`
+	explicitOuterJSON := `{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"ascend_local_comm_res_path":"/custom/hixlep"}}`
+
+	testCases := []struct {
+		name           string
+		setupHixlep    func(t *testing.T) string
+		env            map[string]string
+		kvArgInline    bool
+		kvJSON         string
+		extraArgs      []string
+		forbidPython   bool
+		wantInjected   bool
+		wantCustomPath string
+	}{
+		{
+			name: "present real dir injects outer ascend_local_comm_res_path on MultiConnector only",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:       multiConnectorJSON,
+			extraArgs:    []string{"--tensor-parallel-size", "2", "--chat-template", "a b 'c'", "--load-format", "model-transfer"},
+			wantInjected: true,
+		},
+		{
+			name: "present real dir creates kv_connector_extra_config on standalone store connector",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			wantInjected: true,
+		},
+		{
+			name: "present real dir handles inline --kv-transfer-config= form",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvArgInline:  true,
+			kvJSON:       storeOnlyJSON,
+			wantInjected: true,
+		},
+		{
+			name: "present real dir preserves explicit outer ascend_local_comm_res_path",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:         explicitOuterJSON,
+			wantInjected:   false,
+			wantCustomPath: "/custom/hixlep",
+		},
+		{
+			name: "absent dir takes POSIX fast path with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				return filepath.Join(t.TempDir(), "missing-hixlep")
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:       multiConnectorJSON,
+			extraArgs:    []string{"--load-format", "model-transfer"},
+			forbidPython: true,
+			wantInjected: false,
+		},
+		{
+			name: "symlinked dir takes POSIX fast path with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				base := t.TempDir()
+				realDir := filepath.Join(base, "real-hixlep")
+				linkDir := filepath.Join(base, "hixlep")
+				require.NoError(t, os.MkdirAll(realDir, 0o755))
+				require.NoError(t, os.Symlink(realDir, linkDir))
+				return linkDir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			forbidPython: true,
+			wantInjected: false,
+		},
+		{
+			name: "regular file at hixlep path takes POSIX fast path with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				f := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.WriteFile(f, []byte("not-a-dir"), 0o600))
+				return f
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			forbidPython: true,
+			wantInjected: false,
+		},
+		{
+			name: "explicit ASCEND_LOCAL_COMM_RES suppresses rewrite with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_LOCAL_COMM_RES":         `{"version":"1.3"}`,
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"]}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			forbidPython: true,
+			wantInjected: false,
+		},
+		{
+			name: "explicit local_comm_res_path suppresses rewrite with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/custom/ep.json"}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			forbidPython: true,
+			wantInjected: false,
+		},
+		{
+			name: "explicit flat comm_resource_config.nic_topo_path suppresses rewrite with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config.protocol_desc":["roce:host"],"comm_resource_config.nic_topo_path":"/etc/nic_topo.json"}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			forbidPython: true,
+			wantInjected: false,
+		},
+		{
+			name: "explicit nested comm_resource_config.nic_topo_path suppresses rewrite with zero python overhead",
+			setupHixlep: func(t *testing.T) string {
+				dir := filepath.Join(t.TempDir(), "hixlep")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				return dir
+			},
+			env: map[string]string{
+				"ASCEND_GLOBAL_RESOURCE_CONFIG": `{"comm_resource_config":{"protocol_desc":["roce:host"],"nic_topo_path":"/etc/nic_topo.json"}}`,
+			},
+			kvJSON:       storeOnlyJSON,
+			forbidPython: true,
+			wantInjected: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hixlepDir := tc.setupHixlep(t)
+			script := renderAscendHostRoCEKVWrapper(hixlepDir)
+
+			argv := []string{"-c", script, "sh", probeScript, "serve", "Qwen/Qwen2.5-72B-Instruct"}
+			if tc.kvArgInline {
+				argv = append(argv, "--kv-transfer-config="+tc.kvJSON)
+			} else {
+				argv = append(argv, "--kv-transfer-config", tc.kvJSON)
+			}
+			argv = append(argv, tc.extraArgs...)
+
+			cmd := exec.Command("sh", argv...)
+			env := append([]string{}, os.Environ()...)
+			if tc.forbidPython {
+				poisonBin := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(poisonBin, "python3"), []byte("#!/bin/sh\nexit 99\n"), 0o755))
+				env = append(env, "PATH="+poisonBin+":"+os.Getenv("PATH"))
+			}
+			for k, v := range tc.env {
+				env = append(env, k+"="+v)
+			}
+			cmd.Env = env
+
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "wrapper failed: %s", string(out))
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+			require.GreaterOrEqual(t, len(lines), 3)
+			assert.Equal(t, "serve", lines[0])
+			assert.Equal(t, "Qwen/Qwen2.5-72B-Instruct", lines[1])
+
+			var gotKVJSON string
+			var rest []string
+			if tc.kvArgInline {
+				require.True(t, strings.HasPrefix(lines[2], "--kv-transfer-config="))
+				gotKVJSON = strings.TrimPrefix(lines[2], "--kv-transfer-config=")
+				rest = lines[3:]
+			} else {
+				assert.Equal(t, "--kv-transfer-config", lines[2])
+				require.GreaterOrEqual(t, len(lines), 4)
+				gotKVJSON = lines[3]
+				rest = lines[4:]
+			}
+			if len(tc.extraArgs) > 0 {
+				assert.Equal(t, tc.extraArgs, rest)
+			}
+
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal([]byte(gotKVJSON), &doc))
+			switch {
+			case tc.wantInjected:
+				extra, ok := doc["kv_connector_extra_config"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, hixlepDir, extra["ascend_local_comm_res_path"])
+				if children, ok := extra["connectors"].([]any); ok {
+					for idx, raw := range children {
+						child := raw.(map[string]any)
+						if childExtra, hasExtra := child["kv_connector_extra_config"].(map[string]any); hasExtra {
+							assert.NotContains(t, childExtra, "ascend_local_comm_res_path",
+								"inner connector %d must never be modified", idx)
+						}
+					}
+				}
+			case tc.wantCustomPath != "":
+				extra, ok := doc["kv_connector_extra_config"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, tc.wantCustomPath, extra["ascend_local_comm_res_path"])
+			default:
+				if extra, ok := doc["kv_connector_extra_config"].(map[string]any); ok {
+					assert.NotContains(t, extra, "ascend_local_comm_res_path")
+				}
+			}
+		})
+	}
+
+	t.Run("engine-sentinel sitecustomize is not invoked during wrapper python3 -S rewrite", func(t *testing.T) {
+		hixlepDir := filepath.Join(t.TempDir(), "hixlep")
+		require.NoError(t, os.MkdirAll(hixlepDir, 0o755))
+
+		sentinelDir := t.TempDir()
+		markerFile := filepath.Join(sentinelDir, "triggered")
+		sitecustomize := fmt.Sprintf("import os, sys\nopen(%q, 'w').write(os.environ.get('GPUSTACK_ENGINE_SENTINEL_ENABLE', ''))\nsys.exit(97)\n", markerFile)
+		require.NoError(t, os.WriteFile(filepath.Join(sentinelDir, "sitecustomize.py"), []byte(sitecustomize), 0o600))
+
+		envDumpScript := filepath.Join(t.TempDir(), "dump_env.sh")
+		require.NoError(t, os.WriteFile(envDumpScript, []byte("#!/bin/sh\nprintf 'SENTINEL=%s\\n' \"${GPUSTACK_ENGINE_SENTINEL_ENABLE:-}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"), 0o755))
+
+		script := renderAscendHostRoCEKVWrapper(hixlepDir)
+		cmd := exec.Command("sh", "-c", script, "sh", envDumpScript, "--kv-transfer-config", storeOnlyJSON)
+		cmd.Env = append(os.Environ(),
+			"PYTHONPATH="+sentinelDir,
+			"GPUSTACK_ENGINE_SENTINEL_ENABLE=1",
+			`ASCEND_GLOBAL_RESOURCE_CONFIG={"comm_resource_config.protocol_desc":["roce:host"]}`,
+		)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "wrapper must bypass sitecustomize: %s", string(out))
+		_, statErr := os.Stat(markerFile)
+		assert.True(t, os.IsNotExist(statErr), "sitecustomize.py must not execute inside wrapper")
+		assert.Contains(t, string(out), "SENTINEL=1\n", "exec'd engine must inherit GPUSTACK_ENGINE_SENTINEL_ENABLE=1")
+		assert.Contains(t, string(out), `"ascend_local_comm_res_path":"`+hixlepDir+`"`)
+	})
+}
+
+func TestAscendHostRoCEKVWrapper_CompositionWithModelTransferAndParallelism(t *testing.T) {
+	qty4 := resource.MustParse("4")
+	qty1 := resource.MustParse("1")
+	atlas950 := newRenderAcceleratorType(func(at *worker.AcceleratorType) {
+		at.Name = "atlas-950"
+		at.Status.Entrance = "queue-for-atlas-950"
+		at.Status.Detail.Manufacturer = nodefeature.ManufacturerAscend
+		at.Status.Detail.Family = nodefeature.AcceleratorFamilyAscend950
+	})
+	storeConn := &ModelDeploymentConnectorInput{
+		Domain:              "chat",
+		Dtype:               "bfloat16",
+		MasterServerAddress: "shared-kv-master.gpustack-system.svc:50051",
+		Protocols:           []string{"ascend"},
+	}
+	remoteRender := modelTransferRemoteRender()
+	remoteRender.SourceReady = true
+
+	md := newRenderDeployment(func(md *workercore.ModelDeployment) {
+		md.Spec.Model.ArtifactRef = &core.LocalObjectReference{Name: "weights"}
+		md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
+		md.Spec.KVTransfer = &workercore.ModelDeploymentKVTransfer{Backend: workercore.ModelDeploymentKVTransferBackendHIXL}
+		md.Spec.Roles = []workercore.ModelDeploymentRole{
+			{
+				Name: "prefill", Kind: workercore.ModelDeploymentRoleKindPrefill,
+				AcceleratorType: "atlas-950", Image: md.Spec.Engine.Image, Replicas: 1, ReplicaSize: 1,
+				ExtraArgs: []string{"--tensor-parallel-size", "4", "--data-parallel-size", "2"},
+				Resources: &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(qty4),
+					Interface:   ptr.To(qty1),
+				},
+			},
+			{
+				Name: "decode", Kind: workercore.ModelDeploymentRoleKindDecode,
+				AcceleratorType: "atlas-950", Image: md.Spec.Engine.Image, Replicas: 1, ReplicaSize: 1,
+				ExtraArgs: []string{"--tensor-parallel-size", "2"},
+				Resources: &workercore.ModelDeploymentRoleResources{
+					Accelerator: ptr.To(qty4),
+					Interface:   ptr.To(qty1),
+				},
+			},
+		}
+	})
+	cli := newModelDeploymentClient(md, atlas950)
+	r := &ModelDeploymentReconciler{Client: cli, APIReader: cli}
+	pods, err := r.renderModelDeploymentRolePods(
+		t.Context(), md, storeConn, []string{"ascend"}, &modelArtifactWeights{Render: remoteRender}, false,
+	)
+	require.NoError(t, err)
+
+	pod := pods["prefill"][0][0]
+	ctr := &pod.Spec.Containers[0]
+
+	// 1. Parallelism scanners must see --tensor-parallel-size 4 and --data-parallel-size 2.
+	reading, err := scanModelDeploymentParallelism(
+		workercore.ModelDeploymentEngineVLLM, ctr.Command, modelDeploymentContainerEnv(ctr),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 4, reading.declared.TensorParallel)
+	assert.Equal(t, 2, reading.declared.DataParallel)
+
+	stripped := stripModelDeploymentRuntimeControlCommandWrappers(slices.Concat(ctr.Command, ctr.Args))
+	require.NotEmpty(t, stripped)
+	assert.Equal(t, "vllm", stripped[0])
+
+	// 2. Execute the exact rendered two-layer wrapper (model-transfer outer + KV wrapper inner) + Args.
+	stubPyDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(stubPyDir, "gpustack_model_transfer.py"), []byte(""), 0o600))
+	probeScript := filepath.Join(t.TempDir(), "fake_vllm.sh")
+	require.NoError(t, os.WriteFile(probeScript, []byte("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"), 0o755))
+
+	for _, present := range []bool{true, false} {
+		t.Run(fmt.Sprintf("hixlep_present=%t", present), func(t *testing.T) {
+			hixlepDir := filepath.Join(t.TempDir(), "hixlep")
+			if present {
+				require.NoError(t, os.MkdirAll(hixlepDir, 0o755))
+			}
+			fullArgv := slices.Concat(ctr.Command, ctr.Args)
+			// Rewrite only the hixlep probe path in the inner rendered script and replace "vllm" with probeScript.
+			fullArgv[6] = strings.ReplaceAll(fullArgv[6], inject.AscendHIXLEPPath, hixlepDir)
+			vllmIdx := slices.Index(fullArgv, "vllm")
+			require.NotEqual(t, -1, vllmIdx)
+			fullArgv[vllmIdx] = probeScript
+
+			cmd := exec.Command(fullArgv[0], fullArgv[1:]...)
+			cmd.Env = append(os.Environ(),
+				"PYTHONPATH="+stubPyDir,
+				`ASCEND_GLOBAL_RESOURCE_CONFIG={"comm_resource_config.protocol_desc":["roce:host"]}`,
+			)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "composed wrappers failed: %s", string(out))
+			lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+
+			// Verify trailing ctr.Args (--load-format model-transfer) reached the engine intact.
+			lfIdx := slices.Index(lines, "--load-format")
+			require.NotEqual(t, -1, lfIdx, "missing --load-format in %v", lines)
+			require.Less(t, lfIdx+1, len(lines))
+			assert.Equal(t, "model-transfer", lines[lfIdx+1])
+
+			kvIdx := slices.Index(lines, "--kv-transfer-config")
+			require.NotEqual(t, -1, kvIdx)
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal([]byte(lines[kvIdx+1]), &doc))
+			assert.Equal(t, "MultiConnector", doc["kv_connector"])
+			extra := doc["kv_connector_extra_config"].(map[string]any)
+			if present {
+				assert.Equal(t, hixlepDir, extra["ascend_local_comm_res_path"])
+			} else {
+				assert.NotContains(t, extra, "ascend_local_comm_res_path")
+			}
+			for _, raw := range extra["connectors"].([]any) {
+				child := raw.(map[string]any)
+				if childExtra, ok := child["kv_connector_extra_config"].(map[string]any); ok {
+					assert.NotContains(t, childExtra, "ascend_local_comm_res_path")
+				}
+			}
+		})
+	}
 }

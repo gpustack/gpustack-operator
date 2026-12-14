@@ -91,8 +91,8 @@ type ModelDeploymentArtifactRender struct {
 	ModelTransferAscendA5 bool `json:"modelTransferAscendA5,omitempty"`
 
 	// ModelTransferAscendHostRoCE reports that an Ascend A5 Remote hixl delivery also requests
-	// positive fabric interfaces, mounting /etc/hixlep read-only and defaulting flat-key
-	// ASCEND_GLOBAL_RESOURCE_CONFIG for roce:host.
+	// positive fabric interfaces, defaulting flat-key ASCEND_GLOBAL_RESOURCE_CONFIG for
+	// roce:host without injecting a mandatory /etc/hixlep hostPath mount.
 	ModelTransferAscendHostRoCE bool `json:"modelTransferAscendHostRoCE,omitempty"`
 
 	// ModelTransferConfigMap holds public source endpoints and trust anchors in
