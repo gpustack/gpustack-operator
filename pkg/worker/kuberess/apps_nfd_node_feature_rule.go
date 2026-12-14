@@ -181,12 +181,16 @@ func cpuInfoNodeFeatureRule(manufacturers []string) (string, error) {
 			continue
 		}
 		prefixes := nodefeature.GetPciClassPrefixes(manufacturer)
+		labelKey := nodefeature.GetPciPresentLabelKey(manufacturer)
+		if len(prefixes) == 0 || labelKey == "" {
+			continue
+		}
 		if !slices.Equal(prefixes, defaultPrefixes) {
 			scopedByManu[manufacturer] = scopedPciRule{
 				Manufacturer:    manufacturer,
 				VendorID:        id,
 				ClassPrefixes:   prefixes,
-				PresentLabelKey: nodefeature.GetPciPresentLabelKey(manufacturer),
+				PresentLabelKey: labelKey,
 			}
 			continue
 		}
