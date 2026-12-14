@@ -42,6 +42,7 @@ strip:
   - quadro
   - radeon
   - instinct
+  - data-center-gpu
 
 families:
   nvidia:
@@ -179,3 +180,12 @@ families:
   thead:
     - {prefix: ppu-zw810e, family: thead-ppu-zw810e, tier: medium}
     - {prefix: ppu-zwm890, family: thead-ppu-zwm890, tier: medium}
+
+  intel:
+    # Gaudi AI accelerators and Data Center GPU Max parts.
+    - {prefix: gaudi2, family: intel-gaudi2, tier: medium}
+    - {prefix: gaudi3, family: intel-gaudi3, tier: medium}
+    - {prefix: max-1550, family: intel-max-1550, tier: large}
+    - {prefix: max-1100, family: intel-max-1100, tier: medium}
+    # Arc Pro workstation/inference GPUs (Battlemage, 24 GiB VRAM band).
+    - {prefix: arc-pro-b60, family: intel-arc-pro-b60, tier: medium}

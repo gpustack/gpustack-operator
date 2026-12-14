@@ -417,11 +417,16 @@ func (d *Detector) Start(ctx context.Context) error {
 		// an empty first result instead of holding it.
 		if holdUntilFirstDetected {
 			if manufacturers.Len() == 0 {
-				err := fmt.Errorf("manufacturer %s is expected but not detected", d.manufacturers.UnsortedList()[0])
-				logger.Error(err, "not reporting a node with no accelerators, detecting again")
-				return err
+				if d.isConfirmedEmpty(unmeasuredByDetect) {
+					holdUntilFirstDetected = false
+				} else {
+					err := fmt.Errorf("manufacturer %s is expected but not detected", d.manufacturers.UnsortedList()[0])
+					logger.Error(err, "not reporting a node with no accelerators, detecting again")
+					return err
+				}
+			} else {
+				holdUntilFirstDetected = false
 			}
-			holdUntilFirstDetected = false
 		}
 
 		// Publish detected devices groups.
@@ -756,7 +761,7 @@ func (d *Detector) reportDevices(ctx context.Context, eGroups device.DevicesGrou
 		Spec: func() nfd.NodeFeatureSpec {
 			nfs := nfd.NewNodeFeatureSpec()
 			nfs.Labels = nodeFeatureLabels(eGroups, nodeGroups, eInterfaces, rdmaDevices,
-				eInterfacesErr == nil, syncNodeWide)
+				eInterfacesErr == nil, syncNodeWide, nodeWideEmptyAllowed(derr))
 			return *nfs
 		}(),
 	}
@@ -865,6 +870,14 @@ func nodeWideReadSynced(err error) bool {
 	return err == nil
 }
 
+// nodeWideEmptyAllowed reports whether a node-wide Devices lookup authorizes publishing
+// feature.gpustack.ai/acceleratable="false" when nodeGroups is empty. Both a successful read and
+// NotFound (first pass on a fresh node) qualify; a transient API error withholds "false" rather
+// than contradicting another manufacturer's accelerators that could not be read.
+func nodeWideEmptyAllowed(err error) bool {
+	return err == nil || kerrors.IsNotFound(err)
+}
+
 // nodeFeatureLabels reduces one detect pass into the feature labels it publishes.
 //
 // It is a function rather than the inline closure it replaced because which group set each label is
@@ -880,11 +893,19 @@ func nodeWideReadSynced(err error) bool {
 func nodeFeatureLabels(
 	ownGroups, nodeGroups device.DevicesGroupList, interfaces []device.Interface,
 	rdmaDevices []device.RDMADevice,
-	syncInterfaces, syncNodeWide bool,
+	syncInterfaces, syncNodeWide, allowEmptyAcceleratable bool,
 ) map[string]string {
 	// Accelerator labels describe what this pass detected, and each manufacturer's pass contributes
 	// its own keys, so they are reduced over this pass's groups alone.
 	labels := nodefeature.ConstructAcceleratableNodeLabels(ownGroups)
+
+	// When no manufacturer on the node reports any device group and the node-wide Devices lookup
+	// did not fail transiently, publish acceleratable="false" so a node whose display-class PCI
+	// device scheduled a device-manager (such as an Intel iGPU-only host) still converges as
+	// non-acceleratable. Withhold "false" whenever nodeGroups is non-empty or the lookup failed.
+	if allowEmptyAcceleratable && len(nodeGroups) == 0 && labels[nodefeature.NodeAcceleratableLabelKey] == "" {
+		labels[nodefeature.NodeAcceleratableLabelKey] = "false"
+	}
 
 	// The fabric domain is reduced over the node-wide set for the same reason the RDMA distance is:
 	// the key claims something about every accelerator the node has, and one device-manager
@@ -953,7 +974,15 @@ func (a nodeFeatureAlignment) apply(aNf *nfd.NodeFeature) (_ *nfd.NodeFeature, s
 		}
 	}
 	// Update spec labels if not contained.
+	//
+	// Monotonic guard: feature.gpustack.ai/acceleratable="false" must never overwrite "true" and
+	// must be withheld whenever the NodeFeature already carries any
+	// acceleratable.feature.gpustack.ai/* key.
 	for k, v := range a.expected.Spec.Labels {
+		if k == nodefeature.NodeAcceleratableLabelKey && v == "false" &&
+			(aNf.Spec.Labels[k] == "true" || hasAcceleratableFeatureLabel(aNf.Spec.Labels)) {
+			continue
+		}
 		if aNf.Spec.Labels[k] != v {
 			aNf.Spec.Labels[k] = v
 			skip = false
@@ -1003,6 +1032,28 @@ func removeUnreported(stored, reported map[string]string, prefix string) (remove
 		}
 	}
 	return removed
+}
+
+func (d *Detector) isConfirmedEmpty(unmeasured sets.Set[string]) bool {
+	if len(d.detectors) == 0 || unmeasured.Len() != 0 {
+		return false
+	}
+	for i := range d.detectors {
+		ce, ok := d.detectors[i].(device.ConfirmedEmptyDetector)
+		if !ok || !ce.ConfirmedEmpty() {
+			return false
+		}
+	}
+	return true
+}
+
+func hasAcceleratableFeatureLabel(labels map[string]string) bool {
+	for k := range labels {
+		if strings.HasPrefix(k, nodefeature.AcceleratableFeatureLabelPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // devicesAlignment reconciles an existing Devices object towards what this detect pass produced,

@@ -28,3 +28,7 @@ spec:
       taskpack: .auto-sync/k8s-deps-taskpack.yaml
       schedules:
         - '0 2 * * 4'
+    - id: vendor-libs
+      taskpack: .auto-sync/vendor-libs-taskpack.yaml
+      schedules:
+        - '0 2 * * 5'

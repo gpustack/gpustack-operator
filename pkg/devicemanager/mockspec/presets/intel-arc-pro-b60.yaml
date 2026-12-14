@@ -1,0 +1,36 @@
+manufacturer: intel
+groups:
+  - name: Intel Arc Pro B60 Graphics
+    memory: 24576
+    cores: 160
+    driverVersion: "26.40.40196"
+    family: "Battlemage"
+    accelerators:
+      - id: 0000-03-00-0-0xe211
+        index: 0
+        physicalIndexes: [1, 128]
+        topology:
+          pciBusId: "0000:03:00.0"
+          pciRootId: "0000:00:01.0"
+          pciClass: "0300"
+          numaAffinity: "0"
+          cpuAffinity: "0-15"
+        metrics:
+          memoryUsage: 256
+          coresUtilization: 0
+          temperature: 42
+          powerUsage: 28
+      - id: 0000-06-00-0-0xe211
+        index: 1
+        physicalIndexes: [2, 129]
+        topology:
+          pciBusId: "0000:06:00.0"
+          pciRootId: "0000:00:03.0"
+          pciClass: "0300"
+          numaAffinity: "0"
+          cpuAffinity: "0-15"
+        metrics:
+          memoryUsage: 256
+          coresUtilization: 0
+          temperature: 44
+          powerUsage: 29

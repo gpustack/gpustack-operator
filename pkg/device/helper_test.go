@@ -90,3 +90,24 @@ func TestRuntimeMajor(t *testing.T) {
 		assert.Equal(t, c.want, RuntimeMajor(c.ver, c.fallback))
 	}
 }
+
+func TestHasValidDRMMinors(t *testing.T) {
+	cases := []struct {
+		name    string
+		indexes []uint32
+		want    bool
+	}{
+		{name: "valid pair", indexes: []uint32{1, 128}, want: true},
+		{name: "highest card and first render", indexes: []uint32{127, 128}, want: true},
+		{name: "nil slice", indexes: nil, want: false},
+		{name: "missing render node", indexes: []uint32{1}, want: false},
+		{name: "card at render boundary", indexes: []uint32{128, 129}, want: false},
+		{name: "render below boundary", indexes: []uint32{1, 127}, want: false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, HasValidDRMMinors(c.indexes))
+		})
+	}
+}

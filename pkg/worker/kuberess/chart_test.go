@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,6 +168,8 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"the chart creates a RuntimeClass exactly where a container cannot do without the runtime")
 	assert.Empty(t, sorted(useOnly.Intersection(got)),
 		"a runtime this chart does not install is never conjured, only used where it exists")
+	assert.NotContains(t, got, nodefeature.ManufacturerIntel,
+		"intel needs no container runtime class and must not render one")
 }
 
 // TestChartPciClassWhitelistMatchesNodeFeature ties the PCI device classes the chart tells NFD
@@ -568,11 +571,13 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 	// The label the device managers select on, spelled the way the chart spells it.
 	present := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
 		nodefeature.GetPciVendorID("nvidia"))
+	intelPresent := nodefeature.NodeIntelPCIPresentLabelKey
 
 	selectors := workloadNodeSelectors(t, map[string]any{
 		"global": map[string]any{"nodeSelector": map[string]any{
 			"kubernetes.io/os": "windows",
 			present:            "false",
+			intelPresent:       "false",
 		}},
 	})
 
@@ -586,6 +591,41 @@ func TestChartNodeSelectorRequirementsOutrankTheGlobalOne(t *testing.T) {
 	} {
 		assert.Equal(t, "true", selectors[name].nodeSelector[present],
 			"%s keeps the PCI-presence requirement", name)
+	}
+	assert.Equal(t, "true",
+		selectors["gpustack-operator-device-manager-intel"].nodeSelector[intelPresent],
+		"gpustack-operator-device-manager-intel keeps the class-scoped PCI-presence requirement")
+	assert.NotContains(t,
+		selectors["gpustack-operator-device-manager-intel"].nodeSelector,
+		fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
+			nodefeature.GetPciVendorID(nodefeature.ManufacturerIntel)),
+		"gpustack-operator-device-manager-intel does not select on the unscoped vendor label")
+}
+
+// TestChartDeviceManagerPlacementSelectors pins that every class-scoped manufacturer
+// (such as Intel) selects on nodefeature.GetPciPresentLabelKey(manu) while every
+// default-prefix manufacturer keeps feature.node.kubernetes.io/pci-<pciVendorID>.present.
+// Driving the partition from nodefeature.GetPciClassPrefixes ensures a future class-scoped
+// manufacturer cannot silently drift from the DaemonSet template.
+func TestChartDeviceManagerPlacementSelectors(t *testing.T) {
+	selectors := workloadNodeSelectors(t, nil)
+	defaultPrefixes := nodefeature.GetAcceleratablePciClassPrefixes()
+
+	for _, manu := range nodefeature.GetKnownAcceleratableManufacturers() {
+		name := "gpustack-operator-device-manager-" + manu
+		workload, ok := selectors[name]
+		require.True(t, ok, "the render carries %s", name)
+		if !slices.Equal(nodefeature.GetPciClassPrefixes(manu), defaultPrefixes) {
+			assert.Equal(t, map[string]string{
+				nodefeature.GetPciPresentLabelKey(manu): "true",
+			}, workload.nodeSelector, "%s uses its class-scoped presence label", name)
+		} else {
+			wantKey := fmt.Sprintf("feature.node.kubernetes.io/pci-%s.present",
+				nodefeature.GetPciVendorID(manu))
+			assert.Equal(t, map[string]string{
+				wantKey: "true",
+			}, workload.nodeSelector, "%s keeps the vendor-only NFD label", name)
+		}
 	}
 }
 

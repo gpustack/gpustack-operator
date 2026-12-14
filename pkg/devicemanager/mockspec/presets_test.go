@@ -14,12 +14,13 @@ import (
 
 func TestBuiltInPresets(t *testing.T) {
 	testCases := []struct {
-		name         string
-		manufacturer string
-		wantProduct  string
-		wantMemory   uint64
-		wantCount    int
-		wantMIG      bool
+		name          string
+		manufacturer  string
+		wantProduct   string
+		wantMemory    uint64
+		wantCount     int
+		wantMIG       bool
+		wantWholeOnly bool
 	}{
 		{
 			name:         "nvidia-h100",
@@ -157,6 +158,14 @@ func TestBuiltInPresets(t *testing.T) {
 			wantMemory:   32768,
 			wantCount:    8,
 		},
+		{
+			name:          "intel-arc-pro-b60",
+			manufacturer:  nodefeature.ManufacturerIntel,
+			wantProduct:   "Intel Arc Pro B60 Graphics",
+			wantMemory:    24576,
+			wantCount:     2,
+			wantWholeOnly: true,
+		},
 	}
 
 	names := PresetNames()
@@ -195,11 +204,15 @@ func TestBuiltInPresets(t *testing.T) {
 				assert.NotEmpty(t, accel.ID)
 				assert.Equal(t, uint32(i), accel.Index)
 				assert.NotEmpty(t, accel.PhysicalIndexes)
-				if tc.wantMIG {
+				switch {
+				case tc.wantMIG:
 					assert.True(t, device.IsPartitioned(accel.Status))
 					assert.False(t, device.IsLogicallySliceable(accel.Status))
 					assert.NotEmpty(t, accel.Status.PhysicalSliced.Profiles)
-				} else {
+				case tc.wantWholeOnly:
+					assert.False(t, device.IsLogicallySliceable(accel.Status))
+					assert.False(t, device.IsPartitioned(accel.Status))
+				default:
 					assert.True(t, device.IsLogicallySliceable(accel.Status))
 					assert.False(t, device.IsPartitioned(accel.Status))
 				}

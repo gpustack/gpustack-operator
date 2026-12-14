@@ -3,6 +3,7 @@ package kuberess
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -69,6 +70,7 @@ spec:
           matchExpressions:
             vendor_id:
               op: Exists
+    {{- if $.DefaultPciVendorIDs }}
     - name: "detect whether the node has acceleratable devices"
       vars:
         has-acceleratable-devices: "true"
@@ -78,15 +80,36 @@ spec:
             class:
               op: InRegexp
               value:
-              {{- range $.PciClassPrefixes }}
+              {{- range $.DefaultPciClassPrefixes }}
                 - {{ printf "^%s" . | quote }}
               {{- end }}
             vendor:
               op: In
               value:
-              {{- range $.PciVendorIDs }}
+              {{- range $.DefaultPciVendorIDs }}
                 - {{ . | quote }}
               {{- end }}
+    {{- end }}
+    {{- range $.ScopedRules }}
+    - name: {{ printf "detect whether the node has %s class-scoped acceleratable devices" .Manufacturer | quote }}
+      labels:
+        {{ .PresentLabelKey }}: "true"
+      vars:
+        has-acceleratable-devices: "true"
+      matchFeatures:
+        - feature: pci.device
+          matchExpressions:
+            class:
+              op: InRegexp
+              value:
+              {{- range .ClassPrefixes }}
+                - {{ printf "^%s" . | quote }}
+              {{- end }}
+            vendor:
+              op: In
+              value:
+                - {{ .VendorID | quote }}
+    {{- end }}
     - name: "identify the node without any acceleratable device"
       labels:
         feature.gpustack.ai/acceleratable: "false"
@@ -137,19 +160,56 @@ func applyCPUInfoNodeFeatureRule(ctx context.Context, content string, restCfg re
 		kubeappyaml.WithDefaultNamespace(SystemNamespaceName))
 }
 
+type scopedPciRule struct {
+	Manufacturer    string
+	VendorID        string
+	ClassPrefixes   []string
+	PresentLabelKey string
+}
+
 // cpuInfoNodeFeatureRule renders the rule for the given manufacturers. A name no manufacturer
 // answers to contributes no vendor ID, so an unknown one narrows the match instead of
-// rendering an empty matcher.
+// rendering an empty matcher. Manufacturers whose PCI class prefixes are narrower than the
+// default set in pkg/nodefeature receive dedicated class-scoped rules.
 func cpuInfoNodeFeatureRule(manufacturers []string) (string, error) {
-	vendorIDs := sets.New[string]()
+	defaultPrefixes := nodefeature.GetAcceleratablePciClassPrefixes()
+	defaultVendorIDs := sets.New[string]()
+	scopedByManu := map[string]scopedPciRule{}
 	for _, manufacturer := range manufacturers {
-		if id := nodefeature.GetPciVendorID(manufacturer); id != "" {
-			vendorIDs.Insert(id)
+		id := nodefeature.GetPciVendorID(manufacturer)
+		if id == "" {
+			continue
 		}
+		prefixes := nodefeature.GetPciClassPrefixes(manufacturer)
+		labelKey := nodefeature.GetPciPresentLabelKey(manufacturer)
+		if len(prefixes) == 0 || labelKey == "" {
+			continue
+		}
+		if !slices.Equal(prefixes, defaultPrefixes) {
+			scopedByManu[manufacturer] = scopedPciRule{
+				Manufacturer:    manufacturer,
+				VendorID:        id,
+				ClassPrefixes:   prefixes,
+				PresentLabelKey: labelKey,
+			}
+			continue
+		}
+		defaultVendorIDs.Insert(id)
+	}
+
+	scopedNames := make([]string, 0, len(scopedByManu))
+	for name := range scopedByManu {
+		scopedNames = append(scopedNames, name)
+	}
+	slices.Sort(scopedNames)
+	scopedRules := make([]scopedPciRule, 0, len(scopedNames))
+	for _, name := range scopedNames {
+		scopedRules = append(scopedRules, scopedByManu[name])
 	}
 
 	return kubeappyaml.Template(cpuInfoNodeFeatureRuleTemplate).Render(map[string]any{
-		"PciClassPrefixes": nodefeature.GetAcceleratablePciClassPrefixes(),
-		"PciVendorIDs":     sets.List(vendorIDs),
+		"DefaultPciClassPrefixes": defaultPrefixes,
+		"DefaultPciVendorIDs":     sets.List(defaultVendorIDs),
+		"ScopedRules":             scopedRules,
 	}, nil)
 }
