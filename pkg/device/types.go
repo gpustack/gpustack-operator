@@ -323,6 +323,16 @@ type (
 		MonitorAccelerator(noPciCheck bool) (MetricsGroupList, error)
 	}
 
+	// ConfirmedEmptyDetector is an optional companion to Detector. A detector implements it when
+	// an empty DetectAccelerator pass can confirm that this manufacturer has no allocatable
+	// discrete accelerators on the host (for example, an Intel node carrying only an integrated
+	// GPU), as opposed to a driver or library that has not answered yet.
+	ConfirmedEmptyDetector interface {
+		// ConfirmedEmpty reports whether the most recent DetectAccelerator pass cleanly confirmed
+		// that no allocatable accelerators exist for this manufacturer.
+		ConfirmedEmpty() bool
+	}
+
 	// AcceleratorProcessDetector is an optional companion to Detector, implemented only by the
 	// manufacturers whose library answers which processes hold a device and how much of it.
 	//

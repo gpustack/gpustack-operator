@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,10 +18,13 @@ import (
 	"github.com/stretchr/testify/require"
 	yaml "gopkg.in/yaml.v3"
 	core "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
+	nfd "sigs.k8s.io/node-feature-discovery/api/nfd/v1alpha1"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/device"
@@ -1742,4 +1746,408 @@ presets:
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "--mock-devices-file")
 	})
+}
+
+type confirmedEmptyScriptedDetector struct {
+	*scriptedDetector
+	confirmedEmpty atomic.Bool
+}
+
+func (f *confirmedEmptyScriptedDetector) ConfirmedEmpty() bool {
+	return f.confirmedEmpty.Load()
+}
+
+func TestStart_ConfirmedEmptyDetector(t *testing.T) {
+	const manufacturer = nodefeature.ManufacturerIntel
+
+	testCases := []struct {
+		name           string
+		detect         []scriptedPass
+		confirmedEmpty bool
+		wantPublishes  bool
+		wantKeepDetect bool
+	}{
+		{
+			name:           "iGPU-only confirmed empty clears holdUntilFirstDetected on pass 1",
+			detect:         []scriptedPass{{}},
+			confirmedEmpty: true,
+			wantPublishes:  true,
+			wantKeepDetect: false,
+		},
+		{
+			name:           "driver not ready keeps holdUntilFirstDetected and retries",
+			detect:         []scriptedPass{{}},
+			confirmedEmpty: false,
+			wantPublishes:  false,
+			wantKeepDetect: true,
+		},
+		{
+			name:           "detect error keeps holdUntilFirstDetected even when confirmedEmpty flag is true",
+			detect:         []scriptedPass{{err: errDetectorPass}},
+			confirmedEmpty: true,
+			wantPublishes:  false,
+			wantKeepDetect: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newScriptedDetector(manufacturer, tc.detect, []scriptedPass{{}})
+			det := &confirmedEmptyScriptedDetector{scriptedDetector: base}
+			det.confirmedEmpty.Store(tc.confirmedEmpty)
+
+			publishedCh := make(chan sets.Set[string], 8)
+			d := &Detector{
+				manufacturers:           sets.New(manufacturer),
+				noFastFailed:            false,
+				detectors:               []device.Detector{det},
+				monitorPeriod:           10 * time.Millisecond,
+				detectedManufacturersCh: publishedCh,
+			}
+			if interfaces, err := DetectInterfaces(); err == nil {
+				d.reportedInterfaces = interfaces
+				d.reportedInterfacesKnown = true
+			}
+
+			t.Setenv("KUBERNETES_NODE_NAME", "")
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = d.Start(ctx)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+
+			if tc.wantKeepDetect {
+				awaitPasses(t, base.detected, 2, "detect")
+			} else {
+				awaitPasses(t, base.detected, 1, "detect")
+				awaitPasses(t, base.monitored, 2, "monitor")
+			}
+
+			var published bool
+			select {
+			case set := <-publishedCh:
+				published = true
+				assert.Empty(t, set.UnsortedList())
+			default:
+			}
+			assert.Equal(t, tc.wantPublishes, published)
+
+			calls := base.detectCalls.Load()
+			if tc.wantKeepDetect {
+				assert.Greater(t, calls, int64(1))
+			} else {
+				assert.Equal(t, int64(1), calls)
+			}
+		})
+	}
+}
+
+func TestNodeFeatureLabels_AcceleratableFalseGuard(t *testing.T) {
+	nvidiaGrp := device.DevicesGroup{
+		ID:           "h100",
+		Manufacturer: nodefeature.ManufacturerNVIDIA,
+		Name:         "NVIDIA H100",
+		Memory:       81920,
+		Accelerators: []device.Accelerator{{ID: "gpu-0"}},
+	}
+
+	testCases := []struct {
+		name        string
+		ownGroups   device.DevicesGroupList
+		nodeGroups  device.DevicesGroupList
+		allowEmpty  bool
+		wantVal     string
+		wantPresent bool
+	}{
+		{
+			name:        "empty own and empty node groups with readable Devices emits acceleratable=false",
+			ownGroups:   nil,
+			nodeGroups:  nil,
+			allowEmpty:  true,
+			wantVal:     "false",
+			wantPresent: true,
+		},
+		{
+			name:        "empty own and empty node groups with transient Devices read failure withholds acceleratable=false",
+			ownGroups:   nil,
+			nodeGroups:  nil,
+			allowEmpty:  false,
+			wantPresent: false,
+		},
+		{
+			name:        "empty own with other manufacturer in node groups withholds acceleratable=false",
+			ownGroups:   nil,
+			nodeGroups:  device.DevicesGroupList{nvidiaGrp},
+			allowEmpty:  true,
+			wantPresent: false,
+		},
+		{
+			name:        "non-empty own groups emits acceleratable=true",
+			ownGroups:   device.DevicesGroupList{nvidiaGrp},
+			nodeGroups:  device.DevicesGroupList{nvidiaGrp},
+			allowEmpty:  false,
+			wantVal:     "true",
+			wantPresent: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			labels := nodeFeatureLabels(tc.ownGroups, tc.nodeGroups, nil, nil, false, false, tc.allowEmpty)
+			got, ok := labels[nodefeature.NodeAcceleratableLabelKey]
+			assert.Equal(t, tc.wantPresent, ok)
+			if tc.wantPresent {
+				assert.Equal(t, tc.wantVal, got)
+			}
+		})
+	}
+
+	assert.True(t, nodeWideEmptyAllowed(nil))
+	assert.True(t, nodeWideEmptyAllowed(kerrors.NewNotFound(schema.GroupResource{Resource: "devices"}, "node-1")))
+	assert.False(t, nodeWideEmptyAllowed(errors.New("apiserver timeout")))
+}
+
+func TestNodeFeatureAlignment_MonotonicAcceleratableGuard(t *testing.T) {
+	testCases := []struct {
+		name       string
+		stored     map[string]string
+		reported   map[string]string
+		wantSkip   bool
+		wantStored map[string]string
+	}{
+		{
+			name: "false never overwrites true",
+			stored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "true",
+			},
+			reported: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			wantSkip: true,
+			wantStored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "true",
+			},
+		},
+		{
+			name: "false is withheld when any acceleratable manufacturer label exists",
+			stored: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia": "true",
+			},
+			reported: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			wantSkip: true,
+			wantStored: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia": "true",
+			},
+		},
+		{
+			name: "false is withheld when any acceleratable product label exists",
+			stored: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x": "true",
+			},
+			reported: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			wantSkip: true,
+			wantStored: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x": "true",
+			},
+		},
+		{
+			name: "true upgrades previously written false",
+			stored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			reported: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey:                  "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia": "true",
+			},
+			wantSkip: false,
+			wantStored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey:                  "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia": "true",
+			},
+		},
+		{
+			name:   "empty NodeFeature accepts false",
+			stored: map[string]string{},
+			reported: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			wantSkip: false,
+			wantStored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+		},
+		{
+			name: "existing false stays unchanged without API write",
+			stored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			reported: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+			wantSkip: true,
+			wantStored: map[string]string{
+				nodefeature.NodeAcceleratableLabelKey: "false",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stored, node := nodeFeatureFixture(tc.stored)
+			alignment := nodeFeatureAlignment{
+				expected: &nfd.NodeFeature{Spec: nfd.NodeFeatureSpec{Labels: tc.reported}},
+				node:     node,
+			}
+
+			got, skip, err := alignment.apply(stored)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantSkip, skip)
+			assert.Equal(t, tc.wantStored, got.Spec.Labels)
+		})
+	}
+}
+
+func TestReportDevices_MixedVendorAndIGPUOnly(t *testing.T) {
+	const nodeName = "node-intel-igpu-mixed"
+	nfName := nodeName + "-gpustack-device-manager"
+	node := &core.Node{
+		ObjectMeta: meta.ObjectMeta{
+			Name: nodeName,
+			UID:  types.UID("uid-" + nodeName),
+			Labels: map[string]string{
+				core.LabelOSStable:   "linux",
+				core.LabelArchStable: "amd64",
+			},
+		},
+	}
+	nvidiaGroups := device.DevicesGroupList{{
+		ID:           "h100",
+		Manufacturer: nodefeature.ManufacturerNVIDIA,
+		Name:         "NVIDIA H100",
+		Memory:       81920,
+		Accelerators: []device.Accelerator{{ID: "gpu-0", Index: 0}},
+	}}
+
+	t.Run("iGPU-only node writes acceleratable=false", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		cli := configureFakeLoopbackClient(t, node)
+		intelDet := &Detector{
+			manufacturers:           sets.New(nodefeature.ManufacturerIntel),
+			reportedInterfacesKnown: true,
+		}
+		require.NoError(t, intelDet.reportDevices(context.Background(), nil))
+
+		nf, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+			context.Background(), nfName, meta.GetOptions{},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "false", nf.Spec.Labels[nodefeature.NodeAcceleratableLabelKey])
+	})
+
+	t.Run("mixed-vendor node preserves nvidia acceleratable=true after intel empty pass", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		cli := configureFakeLoopbackClient(t, node)
+
+		nvidiaDet := &Detector{
+			manufacturers:           sets.New(nodefeature.ManufacturerNVIDIA),
+			reportedInterfacesKnown: true,
+		}
+		require.NoError(t, nvidiaDet.reportDevices(context.Background(), nvidiaGroups))
+
+		intelDet := &Detector{
+			manufacturers:           sets.New(nodefeature.ManufacturerIntel),
+			reportedInterfacesKnown: true,
+		}
+		require.NoError(t, intelDet.reportDevices(context.Background(), nil))
+
+		nf, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+			context.Background(), nfName, meta.GetOptions{},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "true", nf.Spec.Labels[nodefeature.NodeAcceleratableLabelKey])
+		assert.Equal(t, "true", nf.Spec.Labels[nodefeature.AcceleratableFeatureLabelPrefix+"nvidia"])
+
+		devs, err := cli.WorkerV1alpha1().Devices().Get(context.Background(), nodeName, meta.GetOptions{})
+		require.NoError(t, err)
+		require.Len(t, devs.Spec.Groups, 1)
+		assert.Equal(t, nodefeature.ManufacturerNVIDIA, devs.Spec.Groups[0].Manufacturer)
+	})
+
+	t.Run("mixed-vendor race before nvidia writes Devices still preserves acceleratable=true", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		cli := configureFakeLoopbackClient(t, node)
+
+		// Simulate NVIDIA having written NodeFeature before Devices exists.
+		existingNF := &nfd.NodeFeature{
+			ObjectMeta: meta.ObjectMeta{
+				Name:      nfName,
+				Namespace: kuberess.SystemNamespaceName,
+			},
+			Spec: nfd.NodeFeatureSpec{
+				Labels: map[string]string{
+					nodefeature.NodeAcceleratableLabelKey:                  "true",
+					nodefeature.AcceleratableFeatureLabelPrefix + "nvidia": "true",
+				},
+			},
+		}
+		_, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Create(
+			context.Background(), existingNF, meta.CreateOptions{},
+		)
+		require.NoError(t, err)
+
+		intelDet := &Detector{
+			manufacturers:           sets.New(nodefeature.ManufacturerIntel),
+			reportedInterfacesKnown: true,
+		}
+		require.NoError(t, intelDet.reportDevices(context.Background(), nil))
+
+		nf, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+			context.Background(), nfName, meta.GetOptions{},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "true", nf.Spec.Labels[nodefeature.NodeAcceleratableLabelKey])
+	})
+
+	t.Run("mixed-vendor reverse order upgrades intel false to nvidia true", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		cli := configureFakeLoopbackClient(t, node)
+
+		intelDet := &Detector{
+			manufacturers:           sets.New(nodefeature.ManufacturerIntel),
+			reportedInterfacesKnown: true,
+		}
+		require.NoError(t, intelDet.reportDevices(context.Background(), nil))
+
+		nvidiaDet := &Detector{
+			manufacturers:           sets.New(nodefeature.ManufacturerNVIDIA),
+			reportedInterfacesKnown: true,
+		}
+		require.NoError(t, nvidiaDet.reportDevices(context.Background(), nvidiaGroups))
+
+		nf, err := cli.NfdV1alpha1().NodeFeatures(kuberess.SystemNamespaceName).Get(
+			context.Background(), nfName, meta.GetOptions{},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "true", nf.Spec.Labels[nodefeature.NodeAcceleratableLabelKey])
+		assert.Equal(t, "true", nf.Spec.Labels[nodefeature.AcceleratableFeatureLabelPrefix+"nvidia"])
+	})
+}
+
+func TestGetAllowedManufacturers_IncludesIntelOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux-only detector registry check")
+	}
+	known := sets.New(nodefeature.GetKnownAcceleratableManufacturers()...)
+	allowed := getAllowedManufacturers(known)
+	assert.True(t, allowed.Has(nodefeature.ManufacturerIntel), "intel detector must be registered on linux")
+	assert.Equal(t, known, allowed, "all known acceleratable manufacturers must have linux detectors")
 }
