@@ -619,11 +619,11 @@ type KVCacheBackendMember struct {
 	// It applies when the group's effective protocol is RDMA, EFA, or CANN. Left unset on RDMA or
 	// EFA it counts as one interface. Left unset on CANN the group stays off Host RDMA (for Ascend
 	// A2/A3 and Ascend A5 UB/UBG/UBoE); setting fabricInterfaceCount >= 1 on a CANN member group
-	// enables Ascend A5 Host RoCE, granting Host RDMA resources, a read-only /host mount of host
-	// "/" (yielding to overlapping hostPaths or localDisks), an overridable ASCEND_LOCAL_COMM_RES
-	// default, and a startup wrapper (when ASCEND_GLOBAL_RESOURCE_CONFIG is omitted from extraEnv)
-	// that inspects /etc/hixlep and /host/etc/hixlep for static endpoint files and falls back to
-	// CANN 9.3 Host RoCE auto-generation when absent. Every other protocol grants no fabric device,
+	// enables Ascend A5 Host RoCE, granting Host RDMA resources, a read-only /host/etc mount of
+	// host "/etc" (yielding to overlapping hostPaths or localDisks), an overridable
+	// ASCEND_LOCAL_COMM_RES default, and a startup wrapper (when ASCEND_GLOBAL_RESOURCE_CONFIG is
+	// omitted from extraEnv) that inspects /etc/hixlep and /host/etc/hixlep for static endpoint
+	// files and falls back to CANN 9.3 Host RoCE auto-generation when absent. Every other protocol grants no fabric device,
 	// so a count written on such a group has no effect, and admission warns rather than refuses:
 	// the update that moves a group back to TCP usually still carries it. Zero is not a count: a
 	// written value is at least one.

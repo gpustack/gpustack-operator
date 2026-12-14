@@ -103,16 +103,20 @@ const (
 
 	// AscendHIXLEPPath is the optional host directory carrying static Ascend A5 Host RoCE endpoint
 	// JSON files. Retained as an exported constant because member startup probes it directly (when
-	// user-mounted via hostPaths) and under AscendHostRootPath.
+	// user-mounted via hostPaths) and under AscendHostEtcPath.
 	AscendHIXLEPPath = "/etc/hixlep"
 
-	// AscendHostRootPath is the container mount point for the read-only host root filesystem used
-	// by Ascend A5 Host RoCE members to inspect /etc/hixlep at startup. Exported so admission
-	// rejects localDisks overlapping it on CANN Host RoCE groups.
-	AscendHostRootPath = "/host"
+	// AscendHostEtcPath is the container mount point for the read-only host /etc directory used by
+	// Ascend A5 Host RoCE members to inspect /etc/hixlep at startup without exposing host root
+	// trees such as /var/lib/kubelet/pki. Exported so admission rejects localDisks overlapping it
+	// on CANN Host RoCE groups.
+	AscendHostEtcPath = "/host/etc"
 
-	// memberAscendHostRootVolumeName names the read-only hostPath volume for AscendHostRootPath.
-	memberAscendHostRootVolumeName = "ascend-host-root"
+	// ascendHostEtcSourcePath is the host directory mounted read-only at AscendHostEtcPath.
+	ascendHostEtcSourcePath = "/etc"
+
+	// memberAscendHostEtcVolumeName names the read-only hostPath volume for AscendHostEtcPath.
+	memberAscendHostEtcVolumeName = "ascend-host-etc"
 
 	// efaDeviceResource is the extended resource AWS's EFA device plugin advertises. EFA is AWS's own
 	// fabric and its plugin advertises exactly one name, so the protocol selects the resource family.
@@ -393,24 +397,24 @@ func MemberGroupUsesCANNHostRoCE(
 		*group.FabricInterfaceCount > 0
 }
 
-// memberHostPathsYieldAscendHostRoot reports whether any declared hostPaths entry overlaps
-// AscendHostRootPath or AscendHIXLEPPath, causing the renderer to omit the read-only /host mount.
-func memberHostPathsYieldAscendHostRoot(member workercore.KVCacheBackendMember) bool {
+// memberHostPathsYieldAscendHostEtc reports whether any declared hostPaths entry overlaps
+// AscendHostEtcPath or AscendHIXLEPPath, causing the renderer to omit the read-only /host/etc mount.
+func memberHostPathsYieldAscendHostEtc(member workercore.KVCacheBackendMember) bool {
 	for _, hp := range member.HostPaths {
-		if PathsOverlap(hp.MountPath, AscendHostRootPath) || PathsOverlap(hp.MountPath, AscendHIXLEPPath) {
+		if PathsOverlap(hp.MountPath, AscendHostEtcPath) || PathsOverlap(hp.MountPath, AscendHIXLEPPath) {
 			return true
 		}
 	}
 	return false
 }
 
-// MemberGroupMountsAscendHostRoot reports whether a CANN Host RoCE member group would mount host
-// "/" read-only at AscendHostRootPath based on protocol and hostPaths, ignoring localDisks so
-// admission can guard localDisks[].path against colliding with the rendered /host mount.
-func MemberGroupMountsAscendHostRoot(
+// MemberGroupMountsAscendHostEtc reports whether a CANN Host RoCE member group would mount host
+// "/etc" read-only at AscendHostEtcPath based on protocol and hostPaths, ignoring localDisks so
+// admission can guard localDisks[].path against colliding with the rendered /host/etc mount.
+func MemberGroupMountsAscendHostEtc(
 	kvcb *workercore.KVCacheBackend, group workercore.KVCacheBackendMember,
 ) bool {
-	return MemberGroupUsesCANNHostRoCE(kvcb, group) && !memberHostPathsYieldAscendHostRoot(group)
+	return MemberGroupUsesCANNHostRoCE(kvcb, group) && !memberHostPathsYieldAscendHostEtc(group)
 }
 
 // PathsOverlap reports whether two cleaned POSIX paths are equal or one contains the other.
@@ -591,7 +595,7 @@ func RenderMemberDaemonSet(
 	applyMemberLocalDisk(ds, kvcb, member, group)
 	applyMemberHostPaths(ds, member)
 	if cannHostRoCE {
-		applyMemberAscendHostRoot(ds, member)
+		applyMemberAscendHostEtc(ds, member)
 	}
 	// Last, because it merges onto whatever the fabric path put there and so has to see the
 	// finished context rather than race it.
@@ -853,7 +857,7 @@ func renderMemberCommand(
 	return []string{
 		"sh",
 		"-c",
-		renderAscendHostRoCEMemberScript(AscendHIXLEPPath, AscendHostRootPath+AscendHIXLEPPath),
+		renderAscendHostRoCEMemberScript(AscendHIXLEPPath, path.Join(AscendHostEtcPath, "hixlep")),
 		"sh",
 	}
 }
@@ -892,7 +896,7 @@ exec %[5]s "$@"`,
 		shellQuote(hostEtcDir),
 		shellQuote(hostHixlepDir),
 		memberAscendHostRoCEAutoGenGlobalResourceConfig,
-		memberEntrypoint,
+		shellQuote(memberEntrypoint),
 	)
 }
 
@@ -1204,24 +1208,24 @@ func applyMemberHostPaths(ds *apps.DaemonSet, member workercore.KVCacheBackendMe
 	}
 }
 
-// applyMemberAscendHostRoot mounts host "/" read-only at /host for Ascend A5 Host RoCE members
-// unless a declared hostPaths or localDisks entry already overlaps /host or /etc/hixlep.
-func applyMemberAscendHostRoot(ds *apps.DaemonSet, member workercore.KVCacheBackendMember) {
-	if memberHostPathsYieldAscendHostRoot(member) {
+// applyMemberAscendHostEtc mounts host "/etc" read-only at /host/etc for Ascend A5 Host RoCE
+// members unless a declared hostPaths or localDisks entry already overlaps /host/etc or /etc/hixlep.
+func applyMemberAscendHostEtc(ds *apps.DaemonSet, member workercore.KVCacheBackendMember) {
+	if memberHostPathsYieldAscendHostEtc(member) {
 		return
 	}
 	for _, disk := range member.LocalDisks {
-		if PathsOverlap(disk.Path, AscendHostRootPath) || PathsOverlap(disk.Path, AscendHIXLEPPath) {
+		if PathsOverlap(disk.Path, AscendHostEtcPath) || PathsOverlap(disk.Path, AscendHIXLEPPath) {
 			return
 		}
 	}
 
 	podSpec := &ds.Spec.Template.Spec
 	podSpec.Volumes = append(podSpec.Volumes, core.Volume{
-		Name: memberAscendHostRootVolumeName,
+		Name: memberAscendHostEtcVolumeName,
 		VolumeSource: core.VolumeSource{
 			HostPath: &core.HostPathVolumeSource{
-				Path: "/",
+				Path: ascendHostEtcSourcePath,
 				Type: ptr.To(core.HostPathDirectory),
 			},
 		},
@@ -1229,8 +1233,8 @@ func applyMemberAscendHostRoot(ds *apps.DaemonSet, member workercore.KVCacheBack
 
 	container := &podSpec.Containers[0]
 	container.VolumeMounts = append(container.VolumeMounts, core.VolumeMount{
-		Name:      memberAscendHostRootVolumeName,
-		MountPath: AscendHostRootPath,
+		Name:      memberAscendHostEtcVolumeName,
+		MountPath: AscendHostEtcPath,
 		ReadOnly:  true,
 	})
 }

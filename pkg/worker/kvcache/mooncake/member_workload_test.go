@@ -2382,16 +2382,16 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 
 				require.Len(t, podSpec.Volumes, 1)
 				vol := podSpec.Volumes[0]
-				assert.Equal(t, memberAscendHostRootVolumeName, vol.Name)
+				assert.Equal(t, memberAscendHostEtcVolumeName, vol.Name)
 				require.NotNil(t, vol.HostPath)
-				assert.Equal(t, "/", vol.HostPath.Path)
+				assert.Equal(t, ascendHostEtcSourcePath, vol.HostPath.Path)
 				require.NotNil(t, vol.HostPath.Type)
 				assert.Equal(t, core.HostPathDirectory, *vol.HostPath.Type)
 
 				require.Len(t, ctr.VolumeMounts, 1)
 				mount := ctr.VolumeMounts[0]
-				assert.Equal(t, memberAscendHostRootVolumeName, mount.Name)
-				assert.Equal(t, AscendHostRootPath, mount.MountPath)
+				assert.Equal(t, memberAscendHostEtcVolumeName, mount.Name)
+				assert.Equal(t, AscendHostEtcPath, mount.MountPath)
 				assert.True(t, mount.ReadOnly)
 
 				val, ok := env["ASCEND_LOCAL_COMM_RES"]
@@ -2404,35 +2404,39 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 				assert.Equal(t, "sh", ctr.Command[0])
 				assert.Equal(t, "-c", ctr.Command[1])
 				assert.Equal(t, "sh", ctr.Command[3])
-				assert.Equal(t, renderAscendHostRoCEMemberScript(AscendHIXLEPPath, AscendHostRootPath+AscendHIXLEPPath), ctr.Command[2])
+				assert.Equal(t, renderAscendHostRoCEMemberScript(AscendHIXLEPPath, AscendHostEtcPath+"/hixlep"), ctr.Command[2])
 			})
 		}
 	})
 
-	t.Run("host root mount yields on overlapping hostPaths or localDisks", func(t *testing.T) {
+	t.Run("host etc mount yields on overlapping hostPaths or localDisks", func(t *testing.T) {
 		cases := []struct {
-			name             string
-			hostPathMount    string
-			localDiskPath    string
-			wantAutoHostRoot bool
+			name            string
+			hostPathMount   string
+			localDiskPath   string
+			wantAutoHostEtc bool
 		}{
-			{name: "hostPath exact /host yields", hostPathMount: "/host", wantAutoHostRoot: false},
-			{name: "hostPath trailing slash /host/ yields", hostPathMount: "/host/", wantAutoHostRoot: false},
-			{name: "hostPath descendant /host/etc yields", hostPathMount: "/host/etc", wantAutoHostRoot: false},
-			{name: "hostPath root / yields", hostPathMount: "/", wantAutoHostRoot: false},
-			{name: "hostPath exact /etc/hixlep yields", hostPathMount: "/etc/hixlep", wantAutoHostRoot: false},
-			{name: "hostPath trailing slash /etc/hixlep/ yields", hostPathMount: "/etc/hixlep/", wantAutoHostRoot: false},
-			{name: "hostPath ancestor /etc yields", hostPathMount: "/etc", wantAutoHostRoot: false},
-			{name: "hostPath descendant /etc/hixlep/ub_endpoint_npu_0.json yields", hostPathMount: "/etc/hixlep/ub_endpoint_npu_0.json", wantAutoHostRoot: false},
-			{name: "hostPath sibling /host2 keeps auto /host mount", hostPathMount: "/host2", wantAutoHostRoot: true},
-			{name: "hostPath sibling /etc/hixlep2 keeps auto /host mount", hostPathMount: "/etc/hixlep2", wantAutoHostRoot: true},
-			{name: "hostPath unrelated keeps auto /host mount", hostPathMount: "/usr/local/Ascend/driver", wantAutoHostRoot: true},
-			{name: "localDisk exact /host yields", localDiskPath: "/host", wantAutoHostRoot: false},
-			{name: "localDisk descendant /host/cache yields", localDiskPath: "/host/cache", wantAutoHostRoot: false},
-			{name: "localDisk exact /etc/hixlep yields", localDiskPath: "/etc/hixlep", wantAutoHostRoot: false},
-			{name: "localDisk ancestor /etc yields", localDiskPath: "/etc", wantAutoHostRoot: false},
-			{name: "localDisk descendant /etc/hixlep/cache yields", localDiskPath: "/etc/hixlep/cache", wantAutoHostRoot: false},
-			{name: "localDisk unrelated /var/lib/kvcache keeps auto /host mount", localDiskPath: "/var/lib/kvcache", wantAutoHostRoot: true},
+			{name: "hostPath ancestor /host yields", hostPathMount: "/host", wantAutoHostEtc: false},
+			{name: "hostPath ancestor /host/ yields", hostPathMount: "/host/", wantAutoHostEtc: false},
+			{name: "hostPath exact /host/etc yields", hostPathMount: "/host/etc", wantAutoHostEtc: false},
+			{name: "hostPath descendant /host/etc/hixlep yields", hostPathMount: "/host/etc/hixlep", wantAutoHostEtc: false},
+			{name: "hostPath root / yields", hostPathMount: "/", wantAutoHostEtc: false},
+			{name: "hostPath exact /etc/hixlep yields", hostPathMount: "/etc/hixlep", wantAutoHostEtc: false},
+			{name: "hostPath trailing slash /etc/hixlep/ yields", hostPathMount: "/etc/hixlep/", wantAutoHostEtc: false},
+			{name: "hostPath ancestor /etc yields", hostPathMount: "/etc", wantAutoHostEtc: false},
+			{name: "hostPath descendant /etc/hixlep/ub_endpoint_npu_0.json yields", hostPathMount: "/etc/hixlep/ub_endpoint_npu_0.json", wantAutoHostEtc: false},
+			{name: "hostPath sibling /host/etc2 keeps auto /host/etc mount", hostPathMount: "/host/etc2", wantAutoHostEtc: true},
+			{name: "hostPath sibling /host/cache keeps auto /host/etc mount", hostPathMount: "/host/cache", wantAutoHostEtc: true},
+			{name: "hostPath sibling /etc/hixlep2 keeps auto /host/etc mount", hostPathMount: "/etc/hixlep2", wantAutoHostEtc: true},
+			{name: "hostPath unrelated keeps auto /host/etc mount", hostPathMount: "/usr/local/Ascend/driver", wantAutoHostEtc: true},
+			{name: "localDisk ancestor /host yields", localDiskPath: "/host", wantAutoHostEtc: false},
+			{name: "localDisk exact /host/etc yields", localDiskPath: "/host/etc", wantAutoHostEtc: false},
+			{name: "localDisk descendant /host/etc/cache yields", localDiskPath: "/host/etc/cache", wantAutoHostEtc: false},
+			{name: "localDisk sibling /host/cache keeps auto /host/etc mount", localDiskPath: "/host/cache", wantAutoHostEtc: true},
+			{name: "localDisk exact /etc/hixlep yields", localDiskPath: "/etc/hixlep", wantAutoHostEtc: false},
+			{name: "localDisk ancestor /etc yields", localDiskPath: "/etc", wantAutoHostEtc: false},
+			{name: "localDisk descendant /etc/hixlep/cache yields", localDiskPath: "/etc/hixlep/cache", wantAutoHostEtc: false},
+			{name: "localDisk unrelated /var/lib/kvcache keeps auto /host/etc mount", localDiskPath: "/var/lib/kvcache", wantAutoHostEtc: true},
 		}
 
 		for _, tc := range cases {
@@ -2459,17 +2463,17 @@ func TestMemberWorkload_AscendA5HostRoCE(t *testing.T) {
 				podSpec := RenderMemberDaemonSet(kvcb, 0, "mooncake:v0.3.14").Spec.Template.Spec
 				var hasAutoVol, hasAutoMount bool
 				for _, v := range podSpec.Volumes {
-					if v.Name == memberAscendHostRootVolumeName {
+					if v.Name == memberAscendHostEtcVolumeName {
 						hasAutoVol = true
 					}
 				}
 				for _, m := range podSpec.Containers[0].VolumeMounts {
-					if m.Name == memberAscendHostRootVolumeName {
+					if m.Name == memberAscendHostEtcVolumeName {
 						hasAutoMount = true
 					}
 				}
-				assert.Equal(t, tc.wantAutoHostRoot, hasAutoVol)
-				assert.Equal(t, tc.wantAutoHostRoot, hasAutoMount)
+				assert.Equal(t, tc.wantAutoHostEtc, hasAutoVol)
+				assert.Equal(t, tc.wantAutoHostEtc, hasAutoMount)
 			})
 		}
 	})
