@@ -1055,3 +1055,288 @@ class TestSourceWorkerPreflightVsQuarantine:
         )
         backend.on_finalized = lambda: released.append("released")
         return backend
+
+
+class TestHostHixlepProbe:
+    @staticmethod
+    def _roce_env(**extra):
+        payload = {"comm_resource_config.protocol_desc": ["roce:host"]}
+        payload.update(extra)
+        return {"ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps(payload)}
+
+    @staticmethod
+    def _resolver(phy_id: int = 6):
+        acl = FakeAclLib({0: phy_id}, default_dev=0)
+        return lambda: hixl_runtime._resolve_acl_physical_device_id(
+            loader=lambda _: acl
+        )
+
+    def test_prefers_host_etc_hixlep_over_container_etc_hixlep(self, tmp_path):
+        host_dir = tmp_path / "host" / "etc" / "hixlep"
+        local_dir = tmp_path / "etc" / "hixlep"
+        host_dir.mkdir(parents=True)
+        local_dir.mkdir(parents=True)
+        (host_dir / "ub_endpoint_npu_6.json").write_text('{"src":"host"}')
+        (local_dir / "ub_endpoint_npu_6.json").write_text('{"src":"local"}')
+
+        env = self._roce_env()
+        dirs = (str(host_dir), str(local_dir))
+        assert hixl_runtime.hixl_init_options_need_acl_context(env, hixlep_dirs=dirs)
+        opts = hixl_runtime.build_hixl_init_options(
+            env, phy_id_resolver=self._resolver(6), hixlep_dirs=dirs
+        )
+        parsed = json.loads(opts["GlobalResourceConfig"])
+        assert parsed == {
+            "comm_resource_config.protocol_desc": ["roce:host"],
+            "local_comm_res_path": str(host_dir / "ub_endpoint_npu_6.json"),
+        }
+
+    def test_falls_back_to_container_etc_hixlep_when_host_absent(self, tmp_path):
+        missing_host = tmp_path / "host" / "etc" / "hixlep"
+        local_dir = tmp_path / "etc" / "hixlep"
+        local_dir.mkdir(parents=True)
+        (local_dir / "ub_endpoint_npu_3.json").write_text('{"src":"local"}')
+
+        env = self._roce_env()
+        dirs = (str(missing_host), str(local_dir))
+        assert hixl_runtime.hixl_init_options_need_acl_context(env, hixlep_dirs=dirs)
+        opts = hixl_runtime.build_hixl_init_options(
+            env, phy_id_resolver=self._resolver(3), hixlep_dirs=dirs
+        )
+        parsed = json.loads(opts["GlobalResourceConfig"])
+        assert parsed == {
+            "comm_resource_config.protocol_desc": ["roce:host"],
+            "local_comm_res_path": str(local_dir / "ub_endpoint_npu_3.json"),
+        }
+
+    def test_skips_symlinked_probe_dir_and_falls_back_or_omits(self, tmp_path):
+        target_dir = tmp_path / "real_elsewhere"
+        target_dir.mkdir()
+        (target_dir / "ub_endpoint_npu_6.json").write_text('{"src":"target"}')
+
+        host_link = tmp_path / "host_hixlep_link"
+        host_link.symlink_to(target_dir)
+
+        local_dir = tmp_path / "local_hixlep"
+        local_dir.mkdir()
+        (local_dir / "ub_endpoint_npu_6.json").write_text('{"src":"local"}')
+
+        env = self._roce_env()
+        # Symlinked first dir is skipped; real second dir is used.
+        dirs_with_fallback = (str(host_link), str(local_dir))
+        assert hixl_runtime.hixl_init_options_need_acl_context(
+            env, hixlep_dirs=dirs_with_fallback
+        )
+        opts = hixl_runtime.build_hixl_init_options(
+            env, phy_id_resolver=self._resolver(6), hixlep_dirs=dirs_with_fallback
+        )
+        assert json.loads(opts["GlobalResourceConfig"])["local_comm_res_path"] == str(
+            local_dir / "ub_endpoint_npu_6.json"
+        )
+
+        # When both probe dirs are symlinked (or trailing-slash symlinked), skip both
+        # and leave local_comm_res_path unset for CANN 9.3 auto-generation.
+        local_link = tmp_path / "local_hixlep_link"
+        local_link.symlink_to(target_dir)
+        dirs_all_symlinks = (f"{host_link}/", str(local_link))
+        assert not hixl_runtime.hixl_init_options_need_acl_context(
+            env, hixlep_dirs=dirs_all_symlinks
+        )
+        opts_autogen = hixl_runtime.build_hixl_init_options(
+            env,
+            phy_id_resolver=lambda: (_ for _ in ()).throw(
+                AssertionError("ACL lookup must not run when only symlinks exist")
+            ),
+            hixlep_dirs=dirs_all_symlinks,
+        )
+        assert json.loads(opts_autogen["GlobalResourceConfig"]) == {
+            "comm_resource_config.protocol_desc": ["roce:host"]
+        }
+
+    def test_skips_non_directory_probe_path(self, tmp_path):
+        not_a_dir = tmp_path / "hixlep_file"
+        not_a_dir.write_text("not a dir")
+        env = self._roce_env()
+        dirs = (str(not_a_dir), str(tmp_path / "missing"))
+        assert not hixl_runtime.hixl_init_options_need_acl_context(
+            env, hixlep_dirs=dirs
+        )
+        opts = hixl_runtime.build_hixl_init_options(
+            env,
+            phy_id_resolver=lambda: (_ for _ in ()).throw(
+                AssertionError("ACL lookup must not run for regular file probe path")
+            ),
+            hixlep_dirs=dirs,
+        )
+        assert "local_comm_res_path" not in json.loads(opts["GlobalResourceConfig"])
+
+    @pytest.mark.parametrize("leaf_kind", ["missing", "symlink", "directory"])
+    def test_real_probed_dir_with_invalid_leaf_fails_closed(self, tmp_path, leaf_kind):
+        host_dir = tmp_path / "host" / "etc" / "hixlep"
+        local_dir = tmp_path / "etc" / "hixlep"
+        host_dir.mkdir(parents=True)
+        local_dir.mkdir(parents=True)
+        # Keep npu_0 in host_dir and npu_6 in local_dir to prove fail-closed never
+        # guesses npu_0 or silently falls through to a second dir / auto-generation.
+        (host_dir / "ub_endpoint_npu_0.json").write_text('{"phy":0}')
+        (local_dir / "ub_endpoint_npu_6.json").write_text('{"phy":6}')
+
+        if leaf_kind == "symlink":
+            outside = tmp_path / "outside.json"
+            outside.write_text('{"phy":6}')
+            (host_dir / "ub_endpoint_npu_6.json").symlink_to(outside)
+        elif leaf_kind == "directory":
+            (host_dir / "ub_endpoint_npu_6.json").mkdir()
+
+        env = self._roce_env()
+        dirs = (str(host_dir), str(local_dir))
+        assert hixl_runtime.hixl_init_options_need_acl_context(env, hixlep_dirs=dirs)
+        with pytest.raises(SourceUnavailableError) as exc_info:
+            hixl_runtime.build_hixl_init_options(
+                env, phy_id_resolver=self._resolver(6), hixlep_dirs=dirs
+            )
+        assert "ub_endpoint_npu_6.json" in str(exc_info.value)
+
+    def test_explicit_dir_with_symlinked_leaf_fails_closed(self, tmp_path):
+        explicit_dir = tmp_path / "explicit_hixlep"
+        explicit_dir.mkdir()
+        outside = tmp_path / "outside.json"
+        outside.write_text('{"phy":6}')
+        (explicit_dir / "ub_endpoint_npu_6.json").symlink_to(outside)
+
+        env = self._roce_env(local_comm_res_path=str(explicit_dir))
+        assert hixl_runtime.hixl_init_options_need_acl_context(env)
+        with pytest.raises(SourceUnavailableError) as exc_info:
+            hixl_runtime.build_hixl_init_options(env, phy_id_resolver=self._resolver(6))
+        assert "ub_endpoint_npu_6.json" in str(exc_info.value)
+
+    def test_absent_probe_dirs_leave_local_comm_res_path_unset_for_autogen(
+        self, tmp_path
+    ):
+        env = self._roce_env()
+        dirs = (str(tmp_path / "no_host"), str(tmp_path / "no_local"))
+        assert not hixl_runtime.hixl_init_options_need_acl_context(
+            env, hixlep_dirs=dirs
+        )
+        opts = hixl_runtime.build_hixl_init_options(
+            env,
+            phy_id_resolver=lambda: (_ for _ in ()).throw(
+                AssertionError("ACL lookup must not run when probe dirs are absent")
+            ),
+            hixlep_dirs=dirs,
+        )
+        assert json.loads(opts["GlobalResourceConfig"]) == {
+            "comm_resource_config.protocol_desc": ["roce:host"]
+        }
+
+    def test_explicit_overrides_suppress_probing(self, tmp_path):
+        host_dir = tmp_path / "host" / "etc" / "hixlep"
+        host_dir.mkdir(parents=True)
+        (host_dir / "ub_endpoint_npu_6.json").write_text('{"src":"host"}')
+        dirs = (str(host_dir),)
+
+        explicit_file = tmp_path / "custom_ep.json"
+        explicit_file.write_text('{"custom":true}')
+
+        def fail_resolver():
+            raise AssertionError("ACL lookup must not run when probing is suppressed")
+
+        cases = [
+            (
+                "local_comm_res_env",
+                {
+                    "ASCEND_LOCAL_COMM_RES": '{"version":"1.3"}',
+                    "ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps(
+                        {"comm_resource_config.protocol_desc": ["roce:host"]}
+                    ),
+                },
+                None,
+            ),
+            (
+                "explicit_file",
+                self._roce_env(local_comm_res_path=str(explicit_file)),
+                str(explicit_file),
+            ),
+            (
+                "explicit_nonexistent_file",
+                self._roce_env(local_comm_res_path="/custom/unmounted/ep.json"),
+                "/custom/unmounted/ep.json",
+            ),
+            (
+                "flat_nic_topo_path",
+                {
+                    "ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps(
+                        {
+                            "comm_resource_config.protocol_desc": ["roce:host"],
+                            "comm_resource_config.nic_topo_path": "/etc/nic_topo.json",
+                        }
+                    )
+                },
+                None,
+            ),
+            (
+                "nested_nic_topo_path",
+                {
+                    "ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps(
+                        {
+                            "comm_resource_config": {
+                                "protocol_desc": ["roce:host"],
+                                "nic_topo_path": "/etc/nic_topo.json",
+                            }
+                        }
+                    )
+                },
+                None,
+            ),
+            (
+                "non_roce_host_protocol",
+                {
+                    "ASCEND_GLOBAL_RESOURCE_CONFIG": json.dumps(
+                        {"comm_resource_config.protocol_desc": ["ub_ctp:host"]}
+                    )
+                },
+                None,
+            ),
+        ]
+
+        for label, env, expected_local_path in cases:
+            assert not hixl_runtime.hixl_init_options_need_acl_context(
+                env, hixlep_dirs=dirs
+            ), f"need_acl_context should be False for {label}"
+            opts = hixl_runtime.build_hixl_init_options(
+                env, phy_id_resolver=fail_resolver, hixlep_dirs=dirs
+            )
+            parsed = json.loads(opts["GlobalResourceConfig"])
+            assert parsed.get("local_comm_res_path") == expected_local_path, label
+            if label == "flat_nic_topo_path":
+                assert parsed["comm_resource_config.nic_topo_path"] == (
+                    "/etc/nic_topo.json"
+                )
+            elif label == "nested_nic_topo_path":
+                assert parsed["comm_resource_config"]["nic_topo_path"] == (
+                    "/etc/nic_topo.json"
+                )
+
+    def test_default_probe_dirs_monkeypatch_and_backend_preflight_acl_mirror(
+        self, monkeypatch, tmp_path
+    ):
+        host_dir = tmp_path / "host_etc_hixlep"
+        host_dir.mkdir()
+        (host_dir / "ub_endpoint_npu_5.json").write_text('{"phy":5}')
+        monkeypatch.setattr(hixl_runtime, "_DEFAULT_HIXLEP_DIRS", (str(host_dir),))
+        monkeypatch.setenv(
+            "ASCEND_GLOBAL_RESOURCE_CONFIG",
+            json.dumps({"comm_resource_config.protocol_desc": ["roce:host"]}),
+        )
+
+        backend = HixlSourceBackend()
+        assert backend.needs_acl_preflight_context() is True
+        opts = hixl_runtime.build_hixl_init_options(phy_id_resolver=self._resolver(5))
+        assert json.loads(opts["GlobalResourceConfig"])["local_comm_res_path"] == str(
+            host_dir / "ub_endpoint_npu_5.json"
+        )
+
+        monkeypatch.setattr(
+            hixl_runtime, "_DEFAULT_HIXLEP_DIRS", (str(tmp_path / "absent"),)
+        )
+        assert backend.needs_acl_preflight_context() is False

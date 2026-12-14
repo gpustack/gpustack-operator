@@ -15,8 +15,9 @@ import ctypes
 import importlib.util
 import json
 import os
+import stat
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import metadata
 from typing import Protocol
@@ -31,6 +32,8 @@ from gpustack_model_transfer.core.errors import SourceUnavailableError
 from gpustack_model_transfer.envs import get_envs
 
 _FLAT_PROTOCOL_DESC_KEY = "comm_resource_config.protocol_desc"
+_FLAT_NIC_TOPO_PATH_KEY = "comm_resource_config.nic_topo_path"
+_DEFAULT_HIXLEP_DIRS = ("/host/etc/hixlep", "/etc/hixlep")
 _ACL_LIB_CANDIDATES = ("libacl_rt.so", "libascendcl.so")
 _COMM_RES_REMEDIATION = (
     "set local_comm_res_path to an explicit endpoint file or set ASCEND_LOCAL_COMM_RES"
@@ -38,7 +41,7 @@ _COMM_RES_REMEDIATION = (
 
 # Source-review provenance only; runtime admission does not compare versions.
 PINNED_VERSION = "0.0.1"
-PINNED_COMMIT = "cd4c5e86f5ca5a654226b0a677eb07915540e03c"
+PINNED_COMMIT = "cf8617188bbcc48e5eeca27572ea27bb80622da4"
 
 # The pieces the real-host path needs. torch must be imported before
 # torch_npu (the npu backend registers onto the running torch), and hixl
@@ -309,11 +312,144 @@ def _resolve_acl_physical_device_id(*, loader=None) -> int:
     return int(phy_dev.value)
 
 
+def _normalized_config_uses_roce_host(normalized: Mapping[str, object]) -> bool:
+    protocol_desc = normalized.get(_FLAT_PROTOCOL_DESC_KEY)
+    if isinstance(protocol_desc, str):
+        return protocol_desc == "roce:host"
+    if isinstance(protocol_desc, list):
+        return any(
+            isinstance(item, str) and item == "roce:host" for item in protocol_desc
+        )
+    return False
+
+
+def _has_explicit_nic_topo_path(normalized: Mapping[str, object]) -> bool:
+    flat = normalized.get(_FLAT_NIC_TOPO_PATH_KEY)
+    if isinstance(flat, str) and flat.strip():
+        return True
+    nested = normalized.get("comm_resource_config")
+    if isinstance(nested, Mapping):
+        nested_val = nested.get("nic_topo_path")
+        if isinstance(nested_val, str) and nested_val.strip():
+            return True
+    return False
+
+
+def _is_non_symlink_dir(path: str) -> bool:
+    """Return True iff path exists as an accessible real non-symlink directory."""
+    if not isinstance(path, str) or not path:
+        return False
+    clean = path.rstrip("/") or "/"
+    try:
+        st = os.lstat(clean)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if clean.startswith("/host/"):
+        cur = "/host"
+        for part in clean[len("/host/") :].split("/"):
+            if not part:
+                continue
+            cur = f"{cur}/{part}"
+            try:
+                part_st = os.lstat(cur)
+            except OSError:
+                return False
+            if stat.S_ISLNK(part_st.st_mode) or not stat.S_ISDIR(part_st.st_mode):
+                return False
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(clean, flags)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def _probe_hixlep_dir(hixlep_dirs: Sequence[str] | None = None) -> str | None:
+    """Return the first real non-symlink hixlep directory from the search order."""
+    candidates = _DEFAULT_HIXLEP_DIRS if hixlep_dirs is None else hixlep_dirs
+    for candidate in candidates:
+        if _is_non_symlink_dir(candidate):
+            return candidate.rstrip("/") or "/"
+    return None
+
+
+def _is_non_symlink_regular_file(
+    dir_path: str, filename: str, *, strict_dir_nofollow: bool
+) -> bool:
+    """Return True iff <dir_path>/<filename> is a regular non-symlink file."""
+    clean_dir = dir_path.rstrip("/") or "/"
+    file_flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if strict_dir_nofollow:
+        dir_flags |= getattr(os, "O_NOFOLLOW", 0)
+    if os.open in os.supports_dir_fd:
+        try:
+            dir_fd = os.open(clean_dir, dir_flags)
+        except OSError:
+            return False
+        try:
+            try:
+                file_fd = os.open(filename, file_flags, dir_fd=dir_fd)
+            except OSError:
+                return False
+            try:
+                st = os.fstat(file_fd)
+            finally:
+                os.close(file_fd)
+            return stat.S_ISREG(st.st_mode)
+        finally:
+            os.close(dir_fd)
+    endpoint_file = os.path.join(clean_dir, filename)
+    try:
+        dir_st = os.lstat(clean_dir) if strict_dir_nofollow else os.stat(clean_dir)
+        file_st = os.lstat(endpoint_file)
+    except OSError:
+        return False
+    return (
+        not (strict_dir_nofollow and stat.S_ISLNK(dir_st.st_mode))
+        and stat.S_ISDIR(dir_st.st_mode)
+        and not stat.S_ISLNK(file_st.st_mode)
+        and stat.S_ISREG(file_st.st_mode)
+    )
+
+
+def _select_comm_res_dir(
+    normalized: Mapping[str, object],
+    *,
+    has_local_comm_res: bool,
+    hixlep_dirs: Sequence[str] | None = None,
+) -> tuple[str | None, bool]:
+    """Select the directory requiring NPU endpoint file resolution, if any."""
+    if has_local_comm_res:
+        return None, False
+    local_path = normalized.get("local_comm_res_path")
+    if isinstance(local_path, str) and local_path:
+        if os.path.isdir(local_path):
+            return local_path, False
+        return None, False
+    if local_path is not None and not isinstance(local_path, str):
+        return None, False
+    if _has_explicit_nic_topo_path(normalized):
+        return None, False
+    if not _normalized_config_uses_roce_host(normalized):
+        return None, False
+    probed = _probe_hixlep_dir(hixlep_dirs)
+    if probed is not None:
+        return probed, True
+    return None, False
+
+
 def _resolve_global_resource_config(
     global_cfg: str,
     *,
     has_local_comm_res: bool,
     phy_id_resolver: Callable[[], int] | None = None,
+    hixlep_dirs: Sequence[str] | None = None,
 ) -> str:
     try:
         parsed = json.loads(global_cfg)
@@ -323,13 +459,12 @@ def _resolve_global_resource_config(
         return global_cfg
 
     normalized = _normalize_global_resource_dict(parsed)
-    local_path = normalized.get("local_comm_res_path")
-    if (
-        not has_local_comm_res
-        and isinstance(local_path, str)
-        and local_path
-        and os.path.isdir(local_path)
-    ):
+    target_dir, strict_dir_nofollow = _select_comm_res_dir(
+        normalized,
+        has_local_comm_res=has_local_comm_res,
+        hixlep_dirs=hixlep_dirs,
+    )
+    if target_dir is not None:
         resolver = phy_id_resolver or _resolve_acl_physical_device_id
         try:
             phy_id = resolver()
@@ -337,19 +472,22 @@ def _resolve_global_resource_config(
             raise
         except Exception as exc:
             raise SourceUnavailableError(
-                f"failed to resolve physical NPU ID for {local_path!r} "
+                f"failed to resolve physical NPU ID for {target_dir!r} "
                 f"({type(exc).__name__}); {_COMM_RES_REMEDIATION}"
             ) from None
         if isinstance(phy_id, bool) or not isinstance(phy_id, int) or phy_id < 0:
             raise SourceUnavailableError(
-                f"invalid physical NPU ID {phy_id!r} resolved for {local_path!r}; "
+                f"invalid physical NPU ID {phy_id!r} resolved for {target_dir!r}; "
                 f"{_COMM_RES_REMEDIATION}"
             )
-        endpoint_file = os.path.join(local_path, f"ub_endpoint_npu_{phy_id}.json")
-        if not os.path.isfile(endpoint_file):
+        leaf_name = f"ub_endpoint_npu_{phy_id}.json"
+        endpoint_file = os.path.join(target_dir, leaf_name)
+        if not _is_non_symlink_regular_file(
+            target_dir, leaf_name, strict_dir_nofollow=strict_dir_nofollow
+        ):
             raise SourceUnavailableError(
-                f"Ascend communication resource file {endpoint_file!r} does not exist "
-                f"or is not a regular file; {_COMM_RES_REMEDIATION}"
+                f"Ascend communication resource file {endpoint_file!r} does not exist, "
+                f"is a symlink, or is not a regular file; {_COMM_RES_REMEDIATION}"
             )
         normalized["local_comm_res_path"] = endpoint_file
 
@@ -360,14 +498,16 @@ def build_hixl_init_options(
     env: Mapping[str, str] | None = None,
     *,
     phy_id_resolver: Callable[[], int] | None = None,
+    hixlep_dirs: Sequence[str] | None = None,
 ) -> dict[str, str]:
     """Build Hixl.initialize() options from Ascend communication env vars.
 
     Always preserves BufferPool=0:0, normalizes nested comm_resource_config
     protocol_desc to HIXL's literal dotted key, forwards LocalCommRes and
-    GlobalResourceConfig when set, and fail-closed resolves a directory
-    local_comm_res_path to <dir>/ub_endpoint_npu_<phy_id>.json when
-    LocalCommRes is absent.
+    GlobalResourceConfig when set, resolves an explicit directory
+    local_comm_res_path or probed /host/etc/hixlep / /etc/hixlep directory
+    under roce:host to <dir>/ub_endpoint_npu_<phy_id>.json, and omits
+    local_comm_res_path when absent so CANN 9.3 auto-generation runs.
     """
     cfg = get_envs(env)
     options: dict[str, str] = {"BufferPool": "0:0"}
@@ -380,6 +520,7 @@ def build_hixl_init_options(
             global_cfg,
             has_local_comm_res=bool(local_comm_res),
             phy_id_resolver=phy_id_resolver,
+            hixlep_dirs=hixlep_dirs,
         )
     return options
 
@@ -393,15 +534,7 @@ def _global_config_uses_roce_host(global_cfg: str) -> bool:
         return False
     if not isinstance(parsed, dict):
         return False
-    normalized = _normalize_global_resource_dict(parsed)
-    protocol_desc = normalized.get(_FLAT_PROTOCOL_DESC_KEY)
-    if isinstance(protocol_desc, str):
-        return protocol_desc == "roce:host"
-    if isinstance(protocol_desc, list):
-        return any(
-            isinstance(item, str) and item == "roce:host" for item in protocol_desc
-        )
-    return False
+    return _normalized_config_uses_roce_host(_normalize_global_resource_dict(parsed))
 
 
 def uses_roce_host_protocol(env: Mapping[str, str] | None = None) -> bool:
@@ -417,7 +550,11 @@ def options_use_roce_host(options: Mapping[str, str] | None) -> bool:
     return _global_config_uses_roce_host(raw if isinstance(raw, str) else "")
 
 
-def hixl_init_options_need_acl_context(env: Mapping[str, str] | None = None) -> bool:
+def hixl_init_options_need_acl_context(
+    env: Mapping[str, str] | None = None,
+    *,
+    hixlep_dirs: Sequence[str] | None = None,
+) -> bool:
     """Return True iff build_hixl_init_options() queries the active ACL thread."""
     cfg = get_envs(env)
     if cfg.ASCEND_LOCAL_COMM_RES:
@@ -432,10 +569,12 @@ def hixl_init_options_need_acl_context(env: Mapping[str, str] | None = None) -> 
     if not isinstance(parsed, dict):
         return False
     normalized = _normalize_global_resource_dict(parsed)
-    local_path = normalized.get("local_comm_res_path")
-    return bool(
-        isinstance(local_path, str) and local_path and os.path.isdir(local_path)
+    target_dir, _ = _select_comm_res_dir(
+        normalized,
+        has_local_comm_res=False,
+        hixlep_dirs=hixlep_dirs,
     )
+    return target_dir is not None
 
 
 def load_runtime(api=None) -> HixlAPI:
@@ -636,7 +775,7 @@ class RealHixlAPI:
 
     Every vendor import happens inside a method, so probing or importing
     this module on a host without the stack costs nothing and refuses
-    cleanly. The pinned binding (hixl 0.0.1, commit cd4c5e86) exposes one
+    cleanly. The pinned binding (hixl 0.0.1, commit cf861718) exposes one
     client constructed as Hixl() and driven through
     initialize(local_engine, options), register_mem(MemDesc, MemType) ->
     (status, handle) per buffer, status-returning connect/disconnect,
@@ -688,6 +827,27 @@ class RealHixlAPI:
             raise VersionMismatchError(
                 "the installed hixl binding lacks the required API surface "
                 f"({', '.join(missing)}); source-review baseline: {PINNED_VERSION} "
+                f"commit {PINNED_COMMIT[:12]}"
+            )
+        try:
+            desc = hixl.MemDesc(0, 0)
+            initial = desc.local_only
+            if not isinstance(initial, bool):
+                raise TypeError("MemDesc.local_only must be bool")
+            desc.local_only = not initial
+            toggled = desc.local_only
+            desc.local_only = initial
+            restored = desc.local_only
+        except Exception:
+            raise VersionMismatchError(
+                "the installed hixl binding lacks a readable/writable boolean "
+                f"MemDesc.local_only; source-review baseline: {PINNED_VERSION} "
+                f"commit {PINNED_COMMIT[:12]}"
+            ) from None
+        if toggled is not (not initial) or restored is not initial:
+            raise VersionMismatchError(
+                "the installed hixl binding lacks a readable/writable boolean "
+                f"MemDesc.local_only; source-review baseline: {PINNED_VERSION} "
                 f"commit {PINNED_COMMIT[:12]}"
             )
 

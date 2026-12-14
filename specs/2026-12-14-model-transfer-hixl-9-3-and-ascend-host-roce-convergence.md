@@ -1,7 +1,7 @@
 # Spec: Upgrade ModelTransfer HIXL to CANN 9.3 and Converge Ascend A5 Host RoCE onto `/host`
 
 Status: Building
-Blocked on: Remaining tasks (T0, T1, T2, T3, T5, T6, T7, T8).
+Blocked on: Remaining tasks (T0, T1, T2, T5, T6, T7, T8).
 Type: Feature
 
 - **Related Specs**: [2026-11-17-modular-loopwright-auto-sync.md](2026-11-17-modular-loopwright-auto-sync.md) · [2026-11-19-model-deployment-ascend-a5-comm-res.md](2026-11-19-model-deployment-ascend-a5-comm-res.md) · [2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md](2026-11-20-ascend-a5-kvcache-modeltransfer-and-dram-normalization.md)
@@ -319,7 +319,7 @@ Key conventions:
       Acceptance: `validate_kv_transfer.sh` rejects any `pack/model-transfer/Dockerfile` carrying `HIXL_COMMIT` without `libllm_datadist`, `HIXL_DATADIST_MISMATCH`, and `HIXL_PYTHON_MISMATCH`; both `validate_kv_transfer.sh` and `preflight-kv-transfer.sh` check that the normalized `X.Y` CANN minor from `CANN_RUNTIME_IMAGE` matches `gpustack/runner`'s optional `CANN_VERSION` before enforcing `HIXL_COMMIT` parity; `base_image_builds.py` derives Stage A `cann9.3-a5` tag recommendations from `CANN_RUNTIME_IMAGE`'s CANN minor; `instructions/kv-transfer.md` documents both gates; all 6 `.auto-sync/digests/*.lock.json` lockfiles and `.auto-sync/proposals/kv-transfer.json` (`versions.hixl`) are updated; `autosync-selftest.sh` adds clean-up-registered throwaway tests covering dropped pairing markers, cross-minor mismatch refusal, and `cann9.3-a5` tag recommendation.
       Verify: `bash hack/check/autosync-selftest.sh` exits 0.
 
-- [ ] **T3 · Python SDK HIXL 9.3 alignment and `/host` probe**
+- [x] **T3 · Python SDK HIXL 9.3 alignment and `/host` probe**
       Blocked by: None
       Owns: `model-transfer/python/gpustack_model_transfer/backends/hixl/**`, `model-transfer/python/gpustack_model_transfer/source/backend.py`, `model-transfer/python/tests/hixl/**`, `model-transfer/python/tests/source/test_hixl_*.py`
       Gate: review
