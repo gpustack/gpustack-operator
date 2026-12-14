@@ -1277,10 +1277,30 @@ Adapter (EFA) devices use the AWS plugin key <code>vpc.amazonaws.com/efa</code>.
 </div>
 <p>Prefer <code>device.gpustack.ai/rdma.shared</code> unless the workload requires exclusive family reservations
 (hardware queue pairs isolate concurrent processes on one adapter). On managed <code>ModelDeployment</code>s,
-set <em><code>spec.roles[].resources.interface</code></em> instead of raw <code>Pod</code> keys
+<code>KVCacheBackend</code>s, and <code>Instance</code>s, multi-interface RDMA requests use
+<code>device.gpustack.ai/rdma.shared</code> paired with a <code>feature.gpustack.ai/rdma.count &gt; N-1</code> required node
+affinity when requesting <code>2</code> or more interfaces:</p>
+<ul>
+<li><strong>Kueue-queued <code>Pod</code>s</strong> (<code>kueue.x-k8s.io/queue-name</code>, including <code>Instance</code> and accelerated
+<code>ModelDeployment</code> <code>Pod</code>s): <code>PodWebhook</code> injects <code>feature.gpustack.ai/rdma.count &gt; N-1</code> when max
+<code>rdma.shared &gt;= 2</code>, and adds <code>IPC_LOCK</code> and <code>SYS_RESOURCE</code> to non-privileged init, sidecar, and
+app containers requesting any <code>device.gpustack.ai/rdma*</code> key (respecting <code>capabilities.drop</code>,
+including <code>ALL</code>).</li>
+<li><strong>Non-Kueue workloads</strong>: <code>KVCacheBackend</code> member <code>DaemonSet</code>s and CPU-only <code>ModelDeployment</code>
+roles carry no <code>kueue.x-k8s.io/queue-name</code> label and bypass <code>PodWebhook</code>, so their renderers emit
+<code>feature.gpustack.ai/rdma.count &gt; N-1</code> directly. Bare non-queued <code>Pod</code>s manage their own
+capabilities and node affinity.</li>
+<li><strong>Upgrade ordering</strong>: Upgrade <code>device-manager</code> before scheduling <code>rdma.shared &gt;= 2</code> workloads so
+NFD publishes <code>feature.gpustack.ai/rdma.count</code> first. Because whole-function and VF token IDs now
+anchor on HCA names (<code>&lt;hca&gt;:&lt;hca&gt;:&lt;index&gt;</code>), recreate pre-existing RDMA <code>Pod</code>s if any ran across
+the upgrade.</li>
+</ul>
+<p>On managed <code>ModelDeployment</code>s, set <em><code>spec.roles[].resources.interface</code></em> instead of raw <code>Pod</code> keys
 (<a href="/gpustack-operator/main/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
-); EFA paths also require a
-custom engine image (<a href="#efa-engine-images">EFA engine images</a>
+); on <code>Instance</code>s, set
+<em><code>spec.resources.interface</code></em> (<a href="/gpustack-operator/main/docs/modules/instances/configuration/">GPU Instance Configuration</a>
+); EFA
+paths also require a custom engine image (<a href="#efa-engine-images">EFA engine images</a>
 ).</p>
 <h3 id="endpoints-per-accelerator">Endpoints per accelerator</h3>
 <p>Request <strong>one RDMA endpoint per requested accelerator</strong> (<code>N</code> accelerators and <code>N</code> endpoints in the
@@ -1346,6 +1366,10 @@ devices and HCA environment variables into the container:</p>
 					<td><code>GPUSTACK_RDMA_DEVICES</code></td>
 					<td>Sorted, comma-joined bare HCA names without <code>=</code> or port suffixes (<code>mlx5_1,mlx5_10</code>).</td>
 			</tr>
+			<tr>
+					<td>UB RDMA user-space libraries</td>
+					<td>Read-only mounts of verified regular host provider files (such as <code>hrn5</code> libraries for Huawei <code>0xcc08:0x8200</code> DPUs) via <code>/host</code> when granted HCAs match; never emits <code>ASCEND_RDMA_DEVICES</code>, and mounts nothing for non-matching HCAs such as <code>mlx5_*</code>.</td>
+			</tr>
 	</tbody>
 </table>
 <div class="code-block">
@@ -1360,11 +1384,20 @@ endpoints of a new grant, the response injects empty <code>NCCL_IB_HCA=&quot;&qu
 <code>GPUSTACK_RDMA_DEVICES=&quot;&quot;</code> with no character devices; already-running containers are untouched.</li>
 <li><strong>Consumer adapters</strong>: <code>Pod</code> <code>env[].value</code> cannot expand plugin-injected variables, and HIXL or
 NIXL consumers require their own startup adapters.</li>
+<li><strong>Container netns and external <code>ub-host-device-cni</code></strong>: The operator does not bundle or invoke
+<code>ub-host-device-cni</code> or Multus. Without CNI netdev passthrough, non-<code>hostNetwork</code> <code>Pod</code>s rely on
+out-of-band QP exchange under <code>ib_core.netns_mode=1</code>; <code>rdma_cm</code> or container-visible NIC IPs need
+<code>hostNetwork: true</code> or external CNI.</li>
+<li><strong>Static NAD stability</strong>: Because tokens are HCA-keyed (<code>&lt;hca&gt;:&lt;hca&gt;:&lt;index&gt;</code>), bare <code>Pod</code>s using
+external <code>ub-host-device-cni</code> in static NAD (<code>&quot;device&quot;: &quot;&lt;netdev&gt;&quot;</code>) mode keep stable token IDs
+after netns moves; dynamic Multus <code>capabilities.deviceID: true</code> mode remains unsupported.</li>
 </ul>
 <h3 id="rdma-quota-limits">RDMA quota limits</h3>
 <p>Kueue&rsquo;s <code>ResourceFlavor</code>s and <code>gpustack-node-devices</code> check do not meter <code>device.gpustack.ai/rdma*</code>
-or <code>vpc.amazonaws.com/efa</code>. Over-subscribed <code>Workload</code>s therefore become <code>Admitted</code> in Kueue while
-their <code>Pod</code>s wait <code>Pending</code> in kube-scheduler:</p>
+or <code>vpc.amazonaws.com/efa</code>, and RDMA labels (including <code>feature.gpustack.ai/rdma.count</code>) are not
+placed in <code>ResourceFlavor.spec.nodeLabels</code>. Over-subscribed <code>Workload</code>s — or <code>rdma.shared &gt;= 2</code>
+<code>Workload</code>s in a pool mixing 1-HCA and multi-HCA nodes — therefore become <code>Admitted</code> in Kueue while
+their <code>Pod</code>s wait <code>Pending</code> in <code>kube-scheduler</code> until a node with enough HCAs opens up:</p>
 <ul>
 <li><strong>Match GPU and RDMA ratios</strong>: Requesting <code>1</code> endpoint per accelerator keeps accelerator quota aligned
 with physical NIC count (exclusive <code>rdma</code> exhausts in <code>1</code> claim per NIC versus <code>64</code> on

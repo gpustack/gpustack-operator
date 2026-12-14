@@ -1261,6 +1261,7 @@ pinning, SSH or registry credentials, and workspace or model volumes.</p>
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">acceleratorSlicedMemoryPercentage</span><span class="p">:</span><span class="w"> </span><span class="m">50</span><span class="w">  </span><span class="c"># optional, 0..100; copies to cores if cores omitted</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">acceleratorSlicedCoresPercentage</span><span class="p">:</span><span class="w"> </span><span class="m">50</span><span class="w">  </span><span class="c"># optional, 0..100; copies to memory if memory omitted</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="c"># acceleratorPartitionedProfile: 3g.40gb  # optional; mutually exclusive with slice percentages</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="c"># interface: &#34;2&#34;  # optional; non-negative whole RDMA interface count (requests rdma.shared on main)</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="c"># cpu: &#34;4&#34;  # optional; capped by unitResources.cpu * unit share</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="c"># ram: 32Gi  # optional; capped by unitResources.ram * unit share</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">localStorage</span><span class="p">:</span><span class="w"> </span><span class="l">20Gi </span><span class="w"> </span><span class="c"># optional, default: 15Gi; capped by InstanceType spec.localStorage</span><span class="w">
@@ -1274,6 +1275,11 @@ pinning, SSH or registry credentials, and workspace or model volumes.</p>
 <em><code>nodeName</code></em>, and <em><code>additionalVolumes</code></em> freeze while running and become editable when <code>spec.stop: true</code>
 (<a href="/gpustack-operator/main/docs/modules/instances/operations/#workspace-stop-and-restart">Workspace stop and restart</a>
 ).</li>
+<li><strong>RDMA interfaces</strong>: Set <em><code>spec.resources.interface</code></em> to a non-negative whole number on any
+<code>InstanceType</code> (validated even when <code>spec.stop: true</code>, editable while stopped). Positive values
+request <code>device.gpustack.ai/rdma.shared</code> on <code>main</code>, add <code>IPC_LOCK</code> and <code>SYS_RESOURCE</code> when
+unprivileged (incompatible with <code>baseline</code>/<code>restricted</code> Pod Security Standards; never on <code>sshd</code>),
+and pin <code>rdma.count &gt; N-1</code> at <code>&gt;= 2</code>. <code>Instance</code>s keep <code>shareProcessNamespace: true</code> (no <code>hostPID</code>).</li>
 <li><strong>Privileged gate</strong>: Requesting <code>spec.privileged: true</code> requires the <code>instance-privileged-allowed</code>
 <code>Setting</code> (<code>false</code> by default). Already-privileged <code>Instance</code>s stay editable if the <code>Setting</code> is
 disabled later.</li>

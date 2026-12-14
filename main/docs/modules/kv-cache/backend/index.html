@@ -1300,9 +1300,9 @@ group; see <a href="/gpustack-operator/main/docs/modules/model-deployment/engine
 <ul>
 <li><strong>TCP</strong>: Needs no host privileges, but copies payloads through the kernel network stack.</li>
 <li><strong>Host fabrics (<code>RDMA</code>, <code>EFA</code>)</strong>: Enable <code>hostNetwork: true</code>, <code>IPC_LOCK</code>, <code>SYS_RESOURCE</code>, and
-fabric resource requests (<code>device.gpustack.ai/rdma.shared</code> for <code>1</code>, <code>device.gpustack.ai/rdma</code> for
-<code>&gt; 1</code>, or <code>vpc.amazonaws.com/efa</code>) sized by <em><code>members[].fabricInterfaceCount</code></em> (default <code>1</code>). Do
-not mount <code>/dev/infiniband</code> manually.</li>
+fabric resource requests (<code>device.gpustack.ai/rdma.shared</code> paired with
+<code>feature.gpustack.ai/rdma.count &gt; N-1</code> node affinity at <code>&gt;= 2</code>, or <code>vpc.amazonaws.com/efa</code>) sized
+by <em><code>members[].fabricInterfaceCount</code></em> (default <code>1</code>). Do not mount <code>/dev/infiniband</code> manually.</li>
 <li><strong>Ports</strong>: Group <code>&lt;i&gt;</code> serves HTTP on <code>8080 + &lt;i&gt;</code> (bound on the host network when <code>hostNetwork</code>
 is active). Data transfers use ephemeral ports negotiated via <code>P2PHANDSHAKE</code>, so open ephemeral
 port ranges in firewalls and <code>NetworkPolicy</code> rules.</li>
@@ -1376,13 +1376,11 @@ engine and does not use a store. Leader <code>Lease</code> election requires Moo
 <li><strong>Ascend A2/A3 and A5 UB/UBG/UBoE</strong>: Omit <em><code>fabricInterfaceCount</code></em>. For A5 UBG or UBoE, set
 <code>ASCEND_GLOBAL_RESOURCE_CONFIG</code> in <em><code>members[].extraEnv</code></em> with <code>&quot;comm_resource_config.protocol_desc&quot;</code>
 set to <code>[&quot;ub_rtp:device&quot;]</code> or <code>[&quot;uboe:device&quot;]</code>.</li>
-<li><strong>Ascend A5 Host RoCE (<code>roce:host</code>)</strong>: Set <code>fabricInterfaceCount: 1</code> (or higher) on
-<code>protocol: CANN</code> after preparing
+<li><strong>Ascend A5 Host RoCE (<code>roce:host</code>)</strong>: Set <code>fabricInterfaceCount &gt;= 1</code> on <code>protocol: CANN</code> after
 <a href="/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#ascend">Ascend host prerequisites</a>
 . The operator
-grants <code>hostNetwork</code>, <code>IPC_LOCK</code>, <code>SYS_RESOURCE</code>, <code>device.gpustack.ai/rdma*</code>, read-only host
-<code>/etc</code> at <code>/host/etc</code> (yielding when user <em><code>hostPaths</code></em> or <em><code>localDisks</code></em> overlaps <code>/host/etc</code>
-or <code>/etc/hixlep</code>), and defaulted <code>ASCEND_LOCAL_COMM_RES=&quot;&quot;</code>.</li>
+grants <code>hostNetwork</code>, <code>IPC_LOCK</code>, <code>SYS_RESOURCE</code>, <code>device.gpustack.ai/rdma.shared</code> (<code>rdma.count &gt; N-1</code> at <code>&gt;= 2</code>), read-only <code>/host/etc</code> (yielding on <em><code>hostPaths</code></em>/<em><code>localDisks</code></em> overlap), and
+defaulted <code>ASCEND_LOCAL_COMM_RES=&quot;&quot;</code>.</li>
 <li><strong>Ascend Host RoCE startup probe</strong>: When <em><code>members[].extraEnv</code></em> omits
 <code>ASCEND_GLOBAL_RESOURCE_CONFIG</code>, the operator wraps <code>mc_store_rest_server</code> in <code>sh</code>:
 non-empty <code>ASCEND_LOCAL_COMM_RES</code> skips probing; otherwise startup probes <code>/etc/hixlep</code> then

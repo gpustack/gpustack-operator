@@ -29,15 +29,23 @@ Such an interface reports its own bus in `bus` and leaves every PCI field empty,
 reads as a **kind** of interface rather than as a failed lookup.
 
 The Device Manager also discovers verbs *host channel adapters (HCAs)* from
-`/sys/class/infiniband`, independently of `/sys/class/net`. Its local *RDMA* snapshot includes
-GPUStack-owned physical functions (PFs) and *SR-IOV* virtual functions (VFs), even without an IP over
-InfiniBand (IPoIB) or Ethernet netdev. These observations supplement the allocation inventory without
-adding synthetic netdevs to *`Devices.spec.interfaces`*.
+`/sys/class/infiniband`, independently of `/sys/class/net`, recognizing both PCI functions and
+UnifiedBus (*UB*) Host RoCE DPUs (such as Huawei HiNIC5 `hrn5_*` under `/sys/bus/ub/devices`, whose
+`AllocationUnit` records the UB bus ID while `PciBusID` stays empty).
 
-Netdev-free endpoints use the HCA name as their identity. A whole-function token is
-`<hca>:<hca>:0000`; a VF under a synthesized parent uses `<parentPCI>:<hca>:0000`.
-HCAs already associated with netdevs are not added again. Externally owned devices, such as `efa`,
-remain outside GPUStack allocation.
+On-die UB/URMA scale-up interconnects (`/dev/ummu`, `/dev/uburma`, `topology.fabric`) expose no
+`/sys/class/infiniband` entries and stay outside `device.gpustack.ai/rdma*`. The local *RDMA*
+snapshot includes GPUStack-owned PFs and *SR-IOV* VFs even without an IPoIB or Ethernet netdev,
+supplementing allocation without adding synthetic netdevs to *`Devices.spec.interfaces`*.
+
+Both whole-function (`Exclusive`/`Shared`) and *SR-IOV* VF (`Partitioned`) endpoints use
+colon-delimited HCA-keyed token IDs (`<hca>:<hca>:<index>`, such as `hrn5_0:hrn5_0:0000` or
+`mlx5_0:mlx5_0:0000`). Multiple netdevs bound to one HCA deduplicate into one endpoint with
+deterministic link-health precedence (`OK > Unverified/nil > Failed`).
+
+Moving a netdev out of the host netns (for example, via external `ub-host-device-cni` in static
+`NetworkAttachmentDefinition` mode) preserves the exact token ID without flipping or
+double-allocating. Externally owned devices, such as `efa`, remain outside GPUStack allocation.
 
 **Every sysfs read is capped, and its resolved path is validated.** A sysfs path is a chain of
 symlinks, so a read resolves the chain and then checks where it lands: a path that ends outside the
@@ -145,15 +153,17 @@ that had a reason to run. See [Preflight Checks](../docs/modules/devices/preflig
 | Label | Value | Selectable |
 |---|---|---|
 | `feature.gpustack.ai/rdma.capable` | `true` | **yes** — the link gate, for a nodeSelector or affinity you write |
+| `feature.gpustack.ai/rdma.count` | positive integer count of distinct usable whole-function *RDMA* HCAs across `interfaces` and host verbs `devices` (excluding *SR-IOV*-partitioned PFs/VFs, external devices, and failed links; omitted at `0`) | **yes** — used with `Gt` (`> N-1`) to pin multi-interface `device.gpustack.ai/rdma.shared` requests to nodes with enough HCAs |
 | `feature.gpustack.ai/rdma.software` | `true` when every usable *RDMA* endpoint is software-carried | **yes** — to keep a hardware pool off software *RDMA*, for a nodeSelector or affinity you write |
 | `feature.gpustack.ai/rdma.external` | `true` when the node has an *RDMA* device under another owner's allocation, one GPUStack never allocates | no — informational |
 | `feature.gpustack.ai/rdma.distance` | the closest bus distance any accelerator has to an *RDMA*-capable interface | no — informational |
 | `feature.gpustack.ai/rdma.numa` | the *NUMA* nodes carrying one, joined with `_` | no — informational |
 
-No operator-generated `ResourceFlavor` pins any of these keys: a flavor selects on accelerator and pool
-labels only, so withholding `rdma.capable` removes a node from the workloads that select on it, not
-from a queue. None of the keys says whether *RDMA* traffic passes between two nodes; that is a check
-you run between them, see [Fabric check between nodes](../docs/modules/rdma/operations/index.md#fabric-check-between-nodes).
+No operator-generated `ResourceFlavor` pins any of these keys (Kueue caps
+`ResourceFlavor.spec.nodeLabels` at 8 keys): withholding `rdma.capable` removes a node only from
+workloads selecting it, and `rdma.count` is enforced by `kube-scheduler` (and DaemonSet scheduling)
+rather than Kueue flavor assignment. None of the keys verifies inter-node traffic; see
+[Fabric check between nodes](../docs/modules/rdma/operations/index.md#fabric-check-between-nodes).
 
 `rdma.software` means software ONLY. A node with a usable hardware adapter beside a software device
 does not carry it, and a node with no usable endpoint carries neither key. A software-carried
@@ -315,7 +325,12 @@ local verbs observations and the active selection policy. The container receives
   were granted, and only where the host has one;
 - `GPUSTACK_RDMA_DEVICES`, the sorted, unique comma-joined HCA names without `=`, and an exact
   `NCCL_IB_HCA` filter with one leading `=`, in all modes
-  ([values and startup use](../docs/modules/rdma/operations/index.md#injected-devices)).
+  ([values and startup use](../docs/modules/rdma/operations/index.md#injected-devices));
+- read-only host user-space verbs driver mounts for matched UB-bus *RDMA* DPUs (such as Huawei
+  `0xcc08:0x8200` `hrn5` libraries), read via `/host` from `rdma_devices.conf` under
+  `/usr/local/Ascend/Ascend-Docker-Runtime` or `/etc/ascend-docker-runtime.d` with per-device
+  built-in `hrn5` fallback. Targets must be canonical regular files outside `/dev`, `/proc`, and
+  `/sys`; absent files degrade gracefully, non-matching HCAs get none, and `ASCEND_RDMA_DEVICES` is never set.
 
 When no granted endpoint remains eligible under the active selection policy, the response sets
 `GPUSTACK_RDMA_DEVICES=""` and `NCCL_IB_HCA=""` and injects no character device nodes. Existing

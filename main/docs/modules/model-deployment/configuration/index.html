@@ -1283,16 +1283,19 @@ admission still applies.</p>
 			</tr>
 			<tr>
 					<td><em><code>resources.interface</code></em></td>
-					<td>Optional. Requests <code>device.gpustack.ai/rdma.shared</code> for <code>1</code>, <code>device.gpustack.ai/rdma</code> for <code>&gt; 1</code>, or <code>vpc.amazonaws.com/efa</code>, per <code>Pod</code>. A role that writes to a pool whose every transport is <code>rdma</code>, <code>efa</code> or Ascend A5 Host RoCE needs it, and admission warns when it is unset or <code>0</code> on such a role.</td>
+					<td>Optional. Requests <code>device.gpustack.ai/rdma.shared</code> for every positive RDMA count (paired with <code>feature.gpustack.ai/rdma.count &gt; N-1</code> placement affinity at <code>&gt;= 2</code>, injected by <code>PodWebhook</code> on Kueue-queued roles and rendered directly on CPU-only roles), or <code>vpc.amazonaws.com/efa</code> on non-Ascend EFA paths, per <code>Pod</code>. Supported on KV/direct-transfer/remote-delivery roles as well as single-<code>Pod</code> <code>Server</code> and <em><code>command</code></em> take-over roles (accelerated or CPU-only); <code>Encode</code> roles and asymmetric Ascend A5 <em>PD</em> pairs remain rejected. A role that writes to a pool whose every transport is <code>rdma</code>, <code>efa</code> or Ascend A5 Host RoCE needs it, and admission warns when it is unset or <code>0</code> on such a role.</td>
+			</tr>
+			<tr>
+					<td><em><code>roles[].hostPID</code></em></td>
+					<td>Optional tri-state boolean controlling <code>pod.spec.hostPID</code>. When omitted, defaults to <code>true</code> for managed Ascend A5 (<code>950</code>) <code>vLLM</code> roles (excluding <em><code>command</code></em> take-over roles, for <code>vllm-ascend</code> host <code>uvb_poll_window_thread</code> CPU binding) and <code>false</code> otherwise. Set <code>true</code> or <code>false</code> explicitly to override (for example <code>false</code> in namespaces enforcing <code>baseline</code> or <code>restricted</code> Pod Security Standards). Mutable on update and not gated on <code>instance-privileged-allowed</code>.</td>
 			</tr>
 	</tbody>
 </table>
 <p>See <a href="#rollout-behavior">Rollout behavior</a>
- for how edits to <em><code>replicas</code></em> and <em><code>size</code></em> apply. Request
-<em><code>resources.interface</code></em> only when an effective RDMA or EFA transfer path exists; see
-<a href="/gpustack-operator/main/docs/modules/rdma/operations/">RDMA Operations</a>
-. On Ascend A5 (<code>family</code> <code>&quot;950&quot;</code>), follow
-<a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#ascend-a5-topologies">Ascend A5 topologies</a>
+ for how edits to <em><code>replicas</code></em>, <em><code>size</code></em>, and <em><code>hostPID</code></em>
+apply. See <a href="/gpustack-operator/main/docs/modules/rdma/operations/">RDMA Operations</a>
+ for RDMA scheduling and capability injection.
+On Ascend A5 (<code>family</code> <code>&quot;950&quot;</code>), follow <a href="/gpustack-operator/main/docs/modules/model-deployment/prefill-decode/#ascend-a5-topologies">Ascend A5 topologies</a>
 .</p>
 <h3 id="multi-member-instances">Multi-member instances</h3>
 <p>If <em><code>size</code></em> is greater than <code>1</code>, <code>Pod</code>s are named <code>&lt;deployment&gt;-&lt;role&gt;-r&lt;replica&gt;-m&lt;member&gt;</code>. Each
@@ -1415,6 +1418,7 @@ see <a href="/gpustack-operator/main/docs/modules/model-deployment/engine-versio
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">imagePullPolicy</span><span class="p">:</span><span class="w"> </span><span class="l">IfNotPresent</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">imagePullSecrets</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">privileged</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="c"># hostPID: false  # optional; unset defaults true only for Ascend A5 (950) vLLM roles</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">ports</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">additionalVolumes</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">shmSize</span><span class="p">:</span><span class="w"> </span><span class="l">32Gi </span><span class="w"> </span><span class="c"># optional; see Shared memory</span><span class="w">
@@ -1493,11 +1497,11 @@ SGLang roles behind <code>sgl-router</code> render <code>--kv-events-config</cod
 <p>A change to <em><code>replicas</code></em> adds or removes instances and leaves survivors running. An edit to any field
 that changes the rendered <code>Pod</code> rolls that role&rsquo;s replicas.</p>
 <p>These fields are <em><code>size</code></em>, <em><code>acceleratorType</code></em>, <em><code>resources</code></em>, <em><code>command</code></em>, <em><code>image</code></em>,
-<em><code>extraArgs</code></em>, <em><code>env</code></em>, <em><code>ports</code></em>, <em><code>additionalVolumes</code></em>, <em><code>shmSize</code></em>,
-<em><code>terminationGracePeriodSeconds</code></em>, <em><code>startupTimeoutSeconds</code></em>, and <em><code>kernelArtifactRef</code></em>
-(<a href="/gpustack-operator/main/docs/modules/model-deployment/forger/">Model Deployment Forger</a>
-, mounting verified kernels read-only at
-<code>/var/lib/gpustack/kernels</code>).</p>
+<em><code>extraArgs</code></em>, <em><code>env</code></em>, <em><code>hostPID</code></em> (when its effective value changes), <em><code>ports</code></em>,
+<em><code>additionalVolumes</code></em>, <em><code>shmSize</code></em>, <em><code>terminationGracePeriodSeconds</code></em>, <em><code>startupTimeoutSeconds</code></em>,
+and <em><code>kernelArtifactRef</code></em> (<a href="/gpustack-operator/main/docs/modules/model-deployment/forger/">Model Deployment Forger</a>
+, mounting verified kernels
+read-only at <code>/var/lib/gpustack/kernels</code>).</p>
 <p>Each rollout deletes and recreates <strong>one replica per role per pass</strong>. It waits for fresh Kueue
 admission before it deletes the next healthy replica.</p>
 <p>A user spec edit changes <code>pod-spec-hash</code> and rolls at once. An operator rendering upgrade changes
@@ -1565,6 +1569,7 @@ editable:</p>
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">extraArgs</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="w">  </span><span class="c"># Editable</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">env</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="w">  </span><span class="c"># Editable</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">example/engine:tag </span><span class="w"> </span><span class="c"># Editable</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">hostPID</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="w">  </span><span class="c"># Editable; rolls replicas when effective hostPID changes</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">shmSize</span><span class="p">:</span><span class="w"> </span><span class="l">32Gi </span><span class="w"> </span><span class="c"># Editable</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">terminationGracePeriodSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">30</span><span class="w">  </span><span class="c"># Editable</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">startupTimeoutSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">1800</span><span class="w">  </span><span class="c"># Editable</span><span class="w">

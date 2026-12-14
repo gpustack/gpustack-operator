@@ -52,6 +52,17 @@ The divisor is the pool's per-card memory, resolved from an operator-owned `Acce
 `MutatingWebhookConfiguration` sorts before `kueue-mutating-webhook-configuration`, so the fold precedes
 Kueue's resource hash.
 
+For Kueue-queued `Pod`s requesting RDMA (`device.gpustack.ai/rdma`, `device.gpustack.ai/rdma.shared`,
+or `device.gpustack.ai/rdma.partitioned`), the `Pod` webhook also applies two mutations:
+
+- **RDMA capabilities**: Appends `IPC_LOCK` and `SYS_RESOURCE` to `securityContext.capabilities.add`
+  on every non-privileged init, native sidecar, and app container with a positive RDMA request,
+  honoring normalized `capabilities.drop` entries (including `CAP_` prefixes and `ALL`/`CAP_ALL`).
+- **Shared RDMA HCA count pin**: Without querying `frontingPool` (supporting CPU-only queues), takes
+  the maximum positive `device.gpustack.ai/rdma.shared` count `N` across all containers and, when
+  `N >= 2`, joins `feature.gpustack.ai/rdma.count > N-1` (`Gt`) onto every required `nodeAffinity`
+  `nodeSelectorTerm` (creating one when absent and deduplicating existing terms).
+
 ### Gate 2: Kueue credits
 
 Coarse total admission by fractional scoring (`capacity × M`); a scalar total cannot see per-accelerator
