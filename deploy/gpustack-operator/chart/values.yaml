@@ -1471,8 +1471,10 @@ observability:
         pullPolicy: IfNotPresent
       # -- Scrape interval for the worker HTTPS /metrics endpoint.
       scrapeInterval: 15s
+      # -- TSDB retention duration for standalone Prometheus (emptyDir storage).
+      retention: 24h
       # -- Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in
-      # standalone dev/test clusters with self-signed certificates.
+      # standalone dev/test clusters with self-signed certificates. When false, caConfigMapName must be set.
       insecureSkipVerify: true
       # -- Optional ConfigMap name containing a worker CA bundle at key ca.crt when
       # insecureSkipVerify is false.
@@ -1500,6 +1502,8 @@ observability:
         pullPolicy: IfNotPresent
       # -- Service port exposed by standalone Grafana.
       port: 3000
+      # -- Enable anonymous Viewer access in standalone dev/test Grafana. Set false to require login.
+      anonymousAuth: true
       # -- Resource requests and limits for standalone Grafana.
       resources:
         requests:

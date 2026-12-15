@@ -2153,6 +2153,12 @@
             },
             "grafana": {
               "properties": {
+                "anonymousAuth": {
+                  "default": true,
+                  "description": "Enable anonymous Viewer access in standalone dev/test Grafana. Set false to require login.",
+                  "title": "anonymousAuth",
+                  "type": "boolean"
+                },
                 "image": {
                   "properties": {
                     "pullPolicy": {
@@ -2276,7 +2282,7 @@
                 },
                 "insecureSkipVerify": {
                   "default": true,
-                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates.",
+                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates. When false, caConfigMapName must be set.",
                   "title": "insecureSkipVerify",
                   "type": "boolean"
                 },
@@ -2327,6 +2333,12 @@
                   "required": [],
                   "title": "resources",
                   "type": "object"
+                },
+                "retention": {
+                  "default": "24h",
+                  "description": "TSDB retention duration for standalone Prometheus (emptyDir storage).",
+                  "title": "retention",
+                  "type": "string"
                 },
                 "scrapeInterval": {
                   "default": "15s",

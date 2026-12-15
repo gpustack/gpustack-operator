@@ -42,9 +42,11 @@ spec:
           imagePullPolicy: {{ default $graf.image.pullPolicy .Values.global.imagePullPolicy }}
           env:
             - name: GF_AUTH_ANONYMOUS_ENABLED
-              value: "true"
+              value: {{ $graf.anonymousAuth | toString | quote }}
+            {{- if $graf.anonymousAuth }}
             - name: GF_AUTH_ANONYMOUS_ORG_ROLE
               value: Viewer
+            {{- end }}
             - name: GF_USERS_DEFAULT_THEME
               value: dark
           ports:

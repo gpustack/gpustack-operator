@@ -1,4 +1,7 @@
 {{- if .Values.observability.standaloneMonitoring.enabled }}
+{{- if and (not .Values.observability.standaloneMonitoring.prometheus.insecureSkipVerify) (not .Values.observability.standaloneMonitoring.prometheus.caConfigMapName) }}
+{{- fail "observability.standaloneMonitoring.prometheus: insecureSkipVerify=false requires caConfigMapName to be set" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

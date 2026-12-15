@@ -88,4 +88,34 @@ if ! grep -Fq -- '- name: string-pull-secret' <<<"${string_secret}"; then
   exit 1
 fi
 
+# 5. TLS guard: insecureSkipVerify=false without caConfigMapName must fail template rendering.
+if render \
+  --set observability.standaloneMonitoring.enabled=true \
+  --set observability.standaloneMonitoring.prometheus.insecureSkipVerify=false >/dev/null 2>&1; then
+  echo "expected render failure when insecureSkipVerify=false and caConfigMapName is empty" >&2
+  exit 1
+fi
+
+# 6. Custom CA, retention, and anonymousAuth=false must render cleanly.
+hardened="$(render \
+  --set observability.standaloneMonitoring.enabled=true \
+  --set observability.standaloneMonitoring.prometheus.insecureSkipVerify=false \
+  --set observability.standaloneMonitoring.prometheus.caConfigMapName=worker-ca \
+  --set observability.standaloneMonitoring.prometheus.retention=7d \
+  --set observability.standaloneMonitoring.grafana.anonymousAuth=false)"
+for needle in \
+  'ca_file: /etc/prometheus/ca/ca.crt' \
+  'insecure_skip_verify: false' \
+  '--storage.tsdb.retention.time=7d' \
+  'value: "false"'; do
+  if ! grep -Fq -- "${needle}" <<<"${hardened}"; then
+    echo "hardened opt-in render missing expected fragment: ${needle}" >&2
+    exit 1
+  fi
+done
+if grep -Fq 'GF_AUTH_ANONYMOUS_ORG_ROLE' <<<"${hardened}"; then
+  echo "anonymousAuth=false unexpectedly rendered GF_AUTH_ANONYMOUS_ORG_ROLE" >&2
+  exit 1
+fi
+
 echo "test-standalone-monitoring: OK"

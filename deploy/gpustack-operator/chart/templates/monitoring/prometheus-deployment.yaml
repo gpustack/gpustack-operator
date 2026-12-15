@@ -44,7 +44,7 @@ spec:
           args:
             - --config.file=/etc/prometheus/prometheus.yml
             - --storage.tsdb.path=/prometheus
-            - --storage.tsdb.retention.time=24h
+            - --storage.tsdb.retention.time={{ $prom.retention | default "24h" }}
           ports:
             - name: http
               containerPort: 9090
