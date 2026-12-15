@@ -89,7 +89,7 @@ spec:
         - configMapRef:
             name: forger-config
     priorityClassName: forge-batch  # optional Kueue priority class
-    activeDeadlineSeconds: 1800  # optional, default: 1800; range 60..14400
+    activeDeadlineSeconds: 3600  # optional, default: 3600; range 60..14400
     outputSizeLimit: 2Gi  # optional, default: 2Gi; range 64Mi..16Gi
     imagePullSecrets:  # optional; merged after target role imagePullSecrets
       - name: runner-regcred
@@ -370,6 +370,23 @@ a readiness gate:
   quarantine the `ModelKernelArtifact`. Inconclusive windows revert without quarantining.
 - **Bounded reopen**: Changing *`roles[].slo`* or observing sustained Goodput deficit reopens
   covered kernels up to *`maxReopenAttempts`* times per *`reopenWindowSeconds`*.
+
+### SLO canary gate
+
+When *`rollout.sloGate.enabled`* is `true`, the operator does **not** inject synthetic requests.
+After `forge-verifier` clears a `ModelKernelArtifact`, the operator mounts it onto replacement
+slot 1, joins that replica to the serving Service, and lets `engine-sentinel` observe real
+incoming traffic (or your own benchmark driver) for *`observationWindowSeconds`*.
+
+| Environment | Recommended setting | Low-traffic behavior |
+| --- | --- | --- |
+| **Production with steady traffic** | `rollout.sloGate.enabled: true` | Protects live serving against regressions; genuine SLO failures roll back and quarantine the artifact. |
+| **Low-traffic window** | `enabled: true`, lower *`minSamples`* or longer *`observationWindowSeconds`* | If samples stay below *`minSamples`*, the canary retries up to *`maxInconclusiveWindows`*, then reverts safely with `CanarySLOInconclusive` **without quarantining** the artifact. |
+| **Offline or manual benchmark** | `rollout.sloGate.enabled: false` | Promotes immediately after `forge-verifier` passes and the replacement replica becomes `Ready`, without waiting for a traffic window. |
+
+Because inconclusive traffic windows never quarantine the `ModelKernelArtifact`, a verified kernel
+is not discarded just because traffic paused during rollout; it remains available for promotion
+once traffic resumes or via explicit *`roles[*].kernelArtifactRef`*.
 
 ### Runtime coexistence
 

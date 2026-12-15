@@ -1325,7 +1325,7 @@ Replace them with your external runner image and provider settings:</p>
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">configMapRef</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">forger-config</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">priorityClassName</span><span class="p">:</span><span class="w"> </span><span class="l">forge-batch </span><span class="w"> </span><span class="c"># optional Kueue priority class</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">activeDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">1800</span><span class="w">  </span><span class="c"># optional, default: 1800; range 60..14400</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">activeDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">3600</span><span class="w">  </span><span class="c"># optional, default: 3600; range 60..14400</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">outputSizeLimit</span><span class="p">:</span><span class="w"> </span><span class="l">2Gi </span><span class="w"> </span><span class="c"># optional, default: 2Gi; range 64Mi..16Gi</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">imagePullSecrets</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; merged after target role imagePullSecrets</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">      </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">runner-regcred</span><span class="w">
@@ -1635,6 +1635,40 @@ quarantine the <code>ModelKernelArtifact</code>. Inconclusive windows revert wit
 <li><strong>Bounded reopen</strong>: Changing <em><code>roles[].slo</code></em> or observing sustained Goodput deficit reopens
 covered kernels up to <em><code>maxReopenAttempts</code></em> times per <em><code>reopenWindowSeconds</code></em>.</li>
 </ul>
+<h3 id="slo-canary-gate">SLO canary gate</h3>
+<p>When <em><code>rollout.sloGate.enabled</code></em> is <code>true</code>, the operator does <strong>not</strong> inject synthetic requests.
+After <code>forge-verifier</code> clears a <code>ModelKernelArtifact</code>, the operator mounts it onto replacement
+slot 1, joins that replica to the serving Service, and lets <code>engine-sentinel</code> observe real
+incoming traffic (or your own benchmark driver) for <em><code>observationWindowSeconds</code></em>.</p>
+<table>
+	<thead>
+			<tr>
+					<th>Environment</th>
+					<th>Recommended setting</th>
+					<th>Low-traffic behavior</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><strong>Production with steady traffic</strong></td>
+					<td><code>rollout.sloGate.enabled: true</code></td>
+					<td>Protects live serving against regressions; genuine SLO failures roll back and quarantine the artifact.</td>
+			</tr>
+			<tr>
+					<td><strong>Low-traffic window</strong></td>
+					<td><code>enabled: true</code>, lower <em><code>minSamples</code></em> or longer <em><code>observationWindowSeconds</code></em></td>
+					<td>If samples stay below <em><code>minSamples</code></em>, the canary retries up to <em><code>maxInconclusiveWindows</code></em>, then reverts safely with <code>CanarySLOInconclusive</code> <strong>without quarantining</strong> the artifact.</td>
+			</tr>
+			<tr>
+					<td><strong>Offline or manual benchmark</strong></td>
+					<td><code>rollout.sloGate.enabled: false</code></td>
+					<td>Promotes immediately after <code>forge-verifier</code> passes and the replacement replica becomes <code>Ready</code>, without waiting for a traffic window.</td>
+			</tr>
+	</tbody>
+</table>
+<p>Because inconclusive traffic windows never quarantine the <code>ModelKernelArtifact</code>, a verified kernel
+is not discarded just because traffic paused during rollout; it remains available for promotion
+once traffic resumes or via explicit <em><code>roles[*].kernelArtifactRef</code></em>.</p>
 <h3 id="runtime-coexistence">Runtime coexistence</h3>
 <p><code>ModelDeploymentForger</code> and <code>ModelDeploymentScaler</code> can bind the same <code>ModelDeployment</code> together:</p>
 <ul>
@@ -1956,6 +1990,7 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
     <li><a href="#rollout-and-coexistence">Rollout and coexistence</a>
       <ul>
         <li><a href="#canary-rollout">Canary rollout</a></li>
+        <li><a href="#slo-canary-gate">SLO canary gate</a></li>
         <li><a href="#runtime-coexistence">Runtime coexistence</a></li>
       </ul>
     </li>
