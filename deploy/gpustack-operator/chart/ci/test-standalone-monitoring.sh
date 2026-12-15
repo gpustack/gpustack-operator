@@ -25,6 +25,11 @@ for p in doc["panels"]:
     for t in p.get("targets", []):
         assert t["datasource"]["uid"] == "prometheus"
         assert "max by (" in t["expr"], f"panel {p['title']} missing defensive max by"
+active_panel = doc["panels"][0]
+assert active_panel["title"] == "Active Forgers"
+assert len(active_panel["targets"]) == 1, "Active Forgers table must use a single joined query"
+assert "group_left (mode, engine, arch)" in active_panel["targets"][0]["expr"]
+assert "group_left (phase)" in active_panel["targets"][0]["expr"]
 PY
 
 # 2. Default render must emit ZERO Prometheus or Grafana workloads/resources.
@@ -43,6 +48,10 @@ for needle in \
   'image: grafana/grafana:12.2.4' \
   'scheme: https' \
   'honor_labels: false' \
+  'kubernetes_sd_configs:' \
+  'role: endpoints' \
+  'kind: Role' \
+  'kind: RoleBinding' \
   'uid: prometheus' \
   'path: /etc/dashboards' \
   'foldersFromFilesStructure: true' \
@@ -53,7 +62,7 @@ for needle in \
   fi
 done
 
-# 4. Global image registry / namespace / pullPolicy / pullSecrets must reach standalone monitoring images.
+# 4. Global image registry / namespace / pullPolicy / pullSecrets (object and string forms) must reach standalone monitoring images.
 mirrored="$(render \
   --set observability.standaloneMonitoring.enabled=true \
   --set global.imageRegistry=reg.local \
@@ -69,5 +78,14 @@ for needle in \
     exit 1
   fi
 done
+
+string_secret="$(render \
+  --set node-feature-discovery.enabled=false \
+  --set observability.standaloneMonitoring.enabled=true \
+  --set global.imagePullSecrets[0]=string-pull-secret)"
+if ! grep -Fq -- '- name: string-pull-secret' <<<"${string_secret}"; then
+  echo "string global.imagePullSecrets entry was not rendered as LocalObjectReference" >&2
+  exit 1
+fi
 
 echo "test-standalone-monitoring: OK"

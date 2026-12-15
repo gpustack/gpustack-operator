@@ -141,6 +141,12 @@ func TestParseIngestUsageSummary(t *testing.T) {
 	assert.Nil(t, parsed.CachedTokens)
 	assert.Nil(t, parsed.ByModel[0].CachedTokens)
 
+	// Explicit cachedTokens: 0 alone still counts as reported data.
+	onlyZeroCached, ok := ParseIngestUsageSummary([]byte(`{"inputTokens": 0, "outputTokens": 0, "cachedTokens": 0, "totalTokens": 0}`))
+	require.True(t, ok)
+	require.NotNil(t, onlyZeroCached.CachedTokens)
+	assert.Equal(t, int64(0), *onlyZeroCached.CachedTokens)
+
 	posA := int64(300)
 	posB := int64(450)
 	mergedCached := NormalizeIngestModelUsageList([]IngestModelUsage{

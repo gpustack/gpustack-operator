@@ -690,5 +690,87 @@ func TestModelDeploymentForgerMetrics_GoldenWireContractFixtures(t *testing.T) {
 		_, h1HasSLOMet := h1["sloMet"]
 		assert.False(t, h1HasSLOMet, "nil sloMet must be omitted from JSON")
 		assert.Equal(t, true, h2["sloMet"])
+
+		// Verify explicit zero/false scalar fields serialize cleanly on HistorySample and CanaryProgress.
+		zeroHistory := worker.ModelDeploymentForgerHistorySample{
+			Timestamp: meta.NewTime(time.Date(2026, 12, 15, 6, 0, 0, 0, time.UTC)),
+			Phase:     "Idle",
+		}
+		zhBytes, err := stdjson.Marshal(&zeroHistory)
+		require.NoError(t, err)
+		var zhWire map[string]any
+		require.NoError(t, stdjson.Unmarshal(zhBytes, &zhWire))
+		for _, k := range []string{"outerGeneration", "innerGeneration", "totalTokens", "cumulativeTokens", "bestSpeedup", "attentionCount"} {
+			assert.Contains(t, zhWire, k, "HistorySample must emit explicit zero key %s", k)
+		}
+
+		zeroCanary := worker.ModelDeploymentForgerCanaryProgress{Active: false}
+		zcBytes, err := stdjson.Marshal(&zeroCanary)
+		require.NoError(t, err)
+		var zcWire map[string]any
+		require.NoError(t, stdjson.Unmarshal(zcBytes, &zcWire))
+		for _, k := range []string{"active", "windowSeconds", "elapsedSeconds", "sampleCount"} {
+			assert.Contains(t, zcWire, k, "CanaryProgress must emit explicit zero/false key %s", k)
+		}
 	})
+}
+
+func TestModelDeploymentForgerMetricsHandler_SkipsScrapeOutsideForgingPhase(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, "closed", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	for _, phase := range []workercore.ModelDeploymentForgerRolePhase{
+		workercore.ModelDeploymentForgerRolePhaseVerifying,
+		workercore.ModelDeploymentForgerRolePhasePublishing,
+		workercore.ModelDeploymentForgerRolePhasePromoting,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "forger-" + string(phase), Namespace: "team-a", UID: "uid-1"},
+				Spec:       workercore.ModelDeploymentForgerSpec{TargetRef: core.LocalObjectReference{Name: "md-1"}},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{
+							Name:             "Server",
+							Phase:            phase,
+							ActiveGeneration: 2,
+							ActiveSandbox: &workercore.ModelDeploymentForgerSandboxStatus{
+								PodName: "sb-1",
+								PodUID:  "pod-uid-1",
+							},
+						},
+					},
+				},
+			}
+			pod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{Name: "sb-1", Namespace: "team-a", UID: "pod-uid-1"},
+				Status:     core.PodStatus{Phase: core.PodPending, PodIP: host},
+			}
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf, pod).Build()
+			handler := &ModelDeploymentForgerMetricsHandler{
+				APIReader:   cli,
+				HTTPClient:  srv.Client(),
+				MetricsPort: port,
+			}
+
+			obj, err := handler.OnGet(context.Background(), types.NamespacedName{Namespace: "team-a", Name: mdf.Name}, ctrlcli.GetOptions{})
+			require.NoError(t, err)
+			got := obj.(*worker.ModelDeploymentForgerMetrics)
+			require.Len(t, got.Roles, 1)
+			assert.Nil(t, got.Roles[0].LiveSandbox, "non-Forging phases must not attach or scrape liveSandbox")
+			assert.Empty(t, got.Roles[0].Attention, "non-Forging phases must not emit false-positive ScrapeError alerts")
+		})
+	}
+	assert.Equal(t, int64(0), hits.Load(), "handler must not dial :9095 outside Forging phase")
 }

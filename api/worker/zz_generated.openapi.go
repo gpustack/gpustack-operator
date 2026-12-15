@@ -3116,6 +3116,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerCanaryProgress(ref commo
 					"active": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Active reports whether a canary promotion observation window is currently in progress.",
+							Default:     false,
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
@@ -3123,6 +3124,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerCanaryProgress(ref commo
 					"windowSeconds": {
 						SchemaProps: spec.SchemaProps{
 							Description: "WindowSeconds is the configured canary observation window duration in seconds.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
@@ -3130,6 +3132,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerCanaryProgress(ref commo
 					"elapsedSeconds": {
 						SchemaProps: spec.SchemaProps{
 							Description: "ElapsedSeconds is the elapsed duration in seconds since the canary window started.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -3137,6 +3140,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerCanaryProgress(ref commo
 					"sampleCount": {
 						SchemaProps: spec.SchemaProps{
 							Description: "SampleCount is the number of completed requests observed in the latest baseline or canary window.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -3156,6 +3160,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerCanaryProgress(ref commo
 						},
 					},
 				},
+				Required: []string{"active", "windowSeconds", "elapsedSeconds", "sampleCount"},
 			},
 		},
 	}
@@ -3191,6 +3196,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerHistorySample(ref common
 					"outerGeneration": {
 						SchemaProps: spec.SchemaProps{
 							Description: "OuterGeneration is the role's activeGeneration counter at capture time.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -3198,6 +3204,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerHistorySample(ref common
 					"innerGeneration": {
 						SchemaProps: spec.SchemaProps{
 							Description: "InnerGeneration is the active sandbox runner's internal generation counter at capture time.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -3205,6 +3212,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerHistorySample(ref common
 					"totalTokens": {
 						SchemaProps: spec.SchemaProps{
 							Description: "TotalTokens is the active sandbox's live total token count at capture time (0 when idle).",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -3212,6 +3220,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerHistorySample(ref common
 					"cumulativeTokens": {
 						SchemaProps: spec.SchemaProps{
 							Description: "CumulativeTokens is the deployment-wide restart-safe cumulative total token count at capture time.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -3219,6 +3228,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerHistorySample(ref common
 					"bestSpeedup": {
 						SchemaProps: spec.SchemaProps{
 							Description: "BestSpeedup is the maximum best speedup observed across targeted kernels at capture time.",
+							Default:     0,
 							Type:        []string{"number"},
 							Format:      "double",
 						},
@@ -3233,11 +3243,13 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerHistorySample(ref common
 					"attentionCount": {
 						SchemaProps: spec.SchemaProps{
 							Description: "AttentionCount is the number of active attention items for this role at capture time.",
+							Default:     0,
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
 					},
 				},
+				Required: []string{"outerGeneration", "innerGeneration", "totalTokens", "cumulativeTokens", "bestSpeedup", "attentionCount"},
 			},
 		},
 		Dependencies: []string{
@@ -3714,6 +3726,11 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerLiveSandboxMetrics(ref c
 						},
 					},
 					"kbPacks": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "KBPacks lists up to 16 knowledge packs loaded by the active runner.",
 							Type:        []string{"array"},
@@ -3746,6 +3763,11 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerLiveSandboxMetrics(ref c
 						},
 					},
 					"targetKernels": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "TargetKernels lists up to 32 targeted kernels and their live synthesis progress.",
 							Type:        []string{"array"},
@@ -3759,6 +3781,11 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerLiveSandboxMetrics(ref c
 						},
 					},
 					"recentEvents": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "RecentEvents lists up to 20 chronological, sanitized recent runner events.",
 							Type:        []string{"array"},
@@ -3999,6 +4026,14 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerMetrics(ref common.Refer
 						},
 					},
 					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "Conditions carries the forger's current status conditions (Bound, Active, Blocked, Ready, and RunnerMisconfigured).",
 							Type:        []string{"array"},
@@ -4073,6 +4108,11 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerRoleMetrics(ref common.R
 						},
 					},
 					"observedBottlenecks": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "ObservedBottlenecks lists the hottest eligible single-GPU operator bottlenecks from the latest probe pass.",
 							Type:        []string{"array"},
@@ -4100,6 +4140,14 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerRoleMetrics(ref common.R
 						},
 					},
 					"kernelDispatchByFormat": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"artifactFormat",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "KernelDispatchByFormat summarizes observed serving kernel dispatch hits and fallbacks by artifact format.",
 							Type:        []string{"array"},
@@ -4119,6 +4167,11 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerRoleMetrics(ref common.R
 						},
 					},
 					"attention": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "Attention lists up to 16 active actionable warnings and critical alerts for this role.",
 							Type:        []string{"array"},
@@ -4139,6 +4192,11 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerRoleMetrics(ref common.R
 						},
 					},
 					"history": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
 						SchemaProps: spec.SchemaProps{
 							Description: "History holds up to 256 chronological short-window samples retained by the operator poller.",
 							Type:        []string{"array"},

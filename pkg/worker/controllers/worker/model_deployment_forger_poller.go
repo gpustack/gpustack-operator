@@ -153,13 +153,28 @@ type ForgerLiveSandboxEntry struct {
 	Metrics     *worker.ModelDeploymentForgerLiveSandboxMetrics
 }
 
+// ForgerUnbilledGenUsage carries unbilled usage for an active generation that has exited Forging
+// (Verifying, Publishing, or Promoting) before commitGenerationOutcome persists it to status.usage.
+type ForgerUnbilledGenUsage struct {
+	Generation int64
+	Usage      *workercore.ModelDeploymentForgerGenerationUsage
+}
+
+type forgerGenKey struct {
+	Namespace  string
+	Forger     string
+	Role       string
+	Generation int64
+}
+
 // ForgerLiveRound is an immutable polling round published atomically through datax.Snapshot.
 // Callers reading from Snapshot.Load() must treat every map and slice in this struct as read-only.
 type ForgerLiveRound struct {
-	CollectedAt time.Time
-	Sandboxes   map[ForgerHistoryKey]*ForgerLiveSandboxEntry
-	Histories   map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample
-	RoleMeta    map[ForgerHistoryKey]ForgerRoleTargetMeta
+	CollectedAt   time.Time
+	Sandboxes     map[ForgerHistoryKey]*ForgerLiveSandboxEntry
+	UnbilledUsage map[ForgerHistoryKey]ForgerUnbilledGenUsage
+	Histories     map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample
+	RoleMeta      map[ForgerHistoryKey]ForgerRoleTargetMeta
 }
 
 // DeploymentCumulativeTokens holds deployment-wide restart-safe cumulative token totals across
@@ -184,8 +199,9 @@ type ModelDeploymentForgerPoller struct {
 
 	round datax.Snapshot[ForgerLiveRound]
 
-	// rings is owned exclusively by the single poller loop goroutine (zero concurrent readers).
-	rings map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]
+	// rings and lastLiveUsage are owned exclusively by the single poller loop goroutine.
+	rings         map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]
+	lastLiveUsage map[forgerGenKey]*workercore.ModelDeploymentForgerGenerationUsage
 }
 
 var (
@@ -256,9 +272,10 @@ func NewModelDeploymentForgerPoller(
 				return http.ErrUseLastResponse
 			},
 		},
-		period: forgerPollerDefaultPeriod,
-		now:    time.Now,
-		rings:  make(map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]),
+		period:        forgerPollerDefaultPeriod,
+		now:           time.Now,
+		rings:         make(map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]),
+		lastLiveUsage: make(map[forgerGenKey]*workercore.ModelDeploymentForgerGenerationUsage),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -405,7 +422,8 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 		}
 	}
 
-	// Lazily load Node list only if at least one role needs hardware arch fallback.
+	// Lazily load Nodes, ModelKernelArtifacts, and ModelDeploymentForgerStateArtifacts from local
+	// informer caches when needed for stable hardware arch or unbilled generation usage lookup.
 	var cachedNodes []core.Node
 	nodesLoaded := false
 	loadNodes := func() []core.Node {
@@ -414,19 +432,119 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 			nl := &core.NodeList{}
 			if err := p.client.List(ctx, nl); err == nil {
 				cachedNodes = nl.Items
+				slices.SortFunc(cachedNodes, func(a, b core.Node) int {
+					return strings.Compare(a.Name, b.Name)
+				})
 			}
 		}
 		return cachedNodes
 	}
 
+	var mkaByKey map[types.NamespacedName]*workercore.ModelKernelArtifact
+	loadMKA := func(ns, name string) *workercore.ModelKernelArtifact {
+		if strings.TrimSpace(name) == "" {
+			return nil
+		}
+		if mkaByKey == nil {
+			mkaByKey = make(map[types.NamespacedName]*workercore.ModelKernelArtifact)
+			list := &workercore.ModelKernelArtifactList{}
+			if err := p.client.List(ctx, list); err == nil {
+				for i := range list.Items {
+					a := &list.Items[i]
+					mkaByKey[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}] = a
+				}
+			}
+		}
+		return mkaByKey[types.NamespacedName{Namespace: ns, Name: name}]
+	}
+
+	var saByKey map[types.NamespacedName]*workercore.ModelDeploymentForgerStateArtifact
+	loadStateArtifact := func(ns, name string) *workercore.ModelDeploymentForgerStateArtifact {
+		if strings.TrimSpace(name) == "" {
+			return nil
+		}
+		if saByKey == nil {
+			saByKey = make(map[types.NamespacedName]*workercore.ModelDeploymentForgerStateArtifact)
+			list := &workercore.ModelDeploymentForgerStateArtifactList{}
+			if err := p.client.List(ctx, list); err == nil {
+				for i := range list.Items {
+					a := &list.Items[i]
+					saByKey[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}] = a
+				}
+			}
+		}
+		return saByKey[types.NamespacedName{Namespace: ns, Name: name}]
+	}
+
 	activeKeys := make(map[ForgerHistoryKey]struct{})
+	activeGenKeys := make(map[forgerGenKey]struct{})
+	unbilledUsage := make(map[ForgerHistoryKey]ForgerUnbilledGenUsage)
 	roleMeta := make(map[ForgerHistoryKey]ForgerRoleTargetMeta)
 	histories := make(map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample)
+
+	// First pass: capture latest live usage for Forging roles and resolve unbilled usage across
+	// Verifying, Publishing, and Promoting so deployment-wide cumulative tokens never drop backwards.
+	for i := range forgerList.Items {
+		mdf := &forgerList.Items[i]
+		roles := EffectiveForgerRoleStatuses(mdf)
+		for j := range roles {
+			rs := &roles[j]
+			key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
+			if rs.ActiveGeneration <= 0 || isForgerGenerationAlreadyBilled(rs) {
+				continue
+			}
+			genKey := forgerGenKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name, Generation: rs.ActiveGeneration}
+			if rs.Phase == workercore.ModelDeploymentForgerRolePhaseForging {
+				activeGenKeys[genKey] = struct{}{}
+				if entry := sandboxes[key]; entry != nil && entry.Metrics != nil && entry.Metrics.Usage != nil {
+					p.lastLiveUsage[genKey] = entry.Metrics.Usage.DeepCopy()
+				} else if cached := p.lastLiveUsage[genKey]; cached != nil {
+					unbilledUsage[key] = ForgerUnbilledGenUsage{
+						Generation: rs.ActiveGeneration,
+						Usage:      cached.DeepCopy(),
+					}
+				}
+				continue
+			}
+			if rs.Phase == workercore.ModelDeploymentForgerRolePhaseVerifying ||
+				rs.Phase == workercore.ModelDeploymentForgerRolePhasePublishing ||
+				rs.Phase == workercore.ModelDeploymentForgerRolePhasePromoting {
+				activeGenKeys[genKey] = struct{}{}
+				var u *workercore.ModelDeploymentForgerGenerationUsage
+				if mka := loadMKA(mdf.Namespace, forgerArtifactName(mdf.Name, rs.Name, rs.ActiveGeneration)); mka != nil {
+					u = decodeGenerationUsageAnnotation(mka.Annotations)
+				}
+				if u == nil && rs.ForgeStateRef != nil && rs.ForgeStateRef.Generation == rs.ActiveGeneration {
+					if sa := loadStateArtifact(mdf.Namespace, rs.ForgeStateRef.Name); sa != nil {
+						u = decodeGenerationUsageAnnotation(sa.Annotations)
+					}
+				}
+				if u == nil {
+					if cached := p.lastLiveUsage[genKey]; cached != nil {
+						u = cached.DeepCopy()
+					}
+				}
+				if u != nil {
+					unbilledUsage[key] = ForgerUnbilledGenUsage{
+						Generation: rs.ActiveGeneration,
+						Usage:      u,
+					}
+				}
+			}
+		}
+	}
+
+	// Prune stale cached live usages for deleted, billed, or superseded generations.
+	for gk := range p.lastLiveUsage {
+		if _, alive := activeGenKeys[gk]; !alive {
+			delete(p.lastLiveUsage, gk)
+		}
+	}
 
 	for i := range forgerList.Items {
 		mdf := &forgerList.Items[i]
 		md := mdByKey[types.NamespacedName{Namespace: mdf.Namespace, Name: mdf.Spec.TargetRef.Name}]
-		cumTokens := ComputeDeploymentCumulativeTokens(mdf, sandboxes)
+		cumTokens := ComputeDeploymentCumulativeTokensForRound(mdf, sandboxes, unbilledUsage)
 
 		roles := EffectiveForgerRoleStatuses(mdf)
 		for j := range roles {
@@ -439,7 +557,9 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 				live = entry.Metrics
 			}
 
-			metaInfo := ResolveForgerRoleTargetMeta(md, rs, live, loadNodes)
+			metaInfo := ResolveForgerRoleTargetMetaWithArtifacts(md, rs, live, loadNodes, func(name string) *workercore.ModelKernelArtifact {
+				return loadMKA(mdf.Namespace, name)
+			})
 			roleMeta[key] = metaInfo
 
 			roleSpec := FindForgerRoleSpec(mdf, rs.Name)
@@ -482,10 +602,11 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 	}
 
 	p.round.Store(&ForgerLiveRound{
-		CollectedAt: now,
-		Sandboxes:   sandboxes,
-		Histories:   histories,
-		RoleMeta:    roleMeta,
+		CollectedAt:   now,
+		Sandboxes:     sandboxes,
+		UnbilledUsage: unbilledUsage,
+		Histories:     histories,
+		RoleMeta:      roleMeta,
 	})
 }
 
@@ -565,12 +686,25 @@ func EffectiveForgerModeName(mdf *workercore.ModelDeploymentForger) string {
 }
 
 // ResolveForgerRoleTargetMeta derives stable modelName, engine, and arch labels for a role so
-// Prometheus identity labels never churn when a role transitions between Idle and Forging.
+// Prometheus identity labels never churn when a role transitions between Idle and Forging and
+// never accept unbounded strings from untrusted :9095 payloads.
 func ResolveForgerRoleTargetMeta(
 	md *workercore.ModelDeployment,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
 	loadNodes func() []core.Node,
+) ForgerRoleTargetMeta {
+	return ResolveForgerRoleTargetMetaWithArtifacts(md, rs, live, loadNodes, nil)
+}
+
+// ResolveForgerRoleTargetMetaWithArtifacts resolves stable engine and arch metadata using bounded
+// canonical allowlists and deterministic artifact/node lookups.
+func ResolveForgerRoleTargetMetaWithArtifacts(
+	md *workercore.ModelDeployment,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
+	loadNodes func() []core.Node,
+	loadMKA func(name string) *workercore.ModelKernelArtifact,
 ) ForgerRoleTargetMeta {
 	metaInfo := ForgerRoleTargetMeta{
 		Engine: "unknown",
@@ -578,16 +712,16 @@ func ResolveForgerRoleTargetMeta(
 	}
 	if md != nil {
 		metaInfo.ModelName = strings.TrimSpace(md.Spec.Model.Name)
-		if eng := strings.ToLower(strings.TrimSpace(md.Spec.Engine.Name)); eng != "" {
+		if eng, err := modelkernelkey.NormalizeEngine(md.Spec.Engine.Name); err == nil {
 			metaInfo.Engine = eng
 		}
 	} else if live != nil && live.Target != nil {
-		if eng := strings.ToLower(strings.TrimSpace(live.Target.Engine)); eng != "" {
+		if eng, err := modelkernelkey.NormalizeEngine(live.Target.Engine); err == nil {
 			metaInfo.Engine = eng
 		}
 	}
 
-	// Prefer observed bottlenecks (canonical LocalKernelKey carries stable hardware arch).
+	// 1. Prefer observed bottlenecks (canonical LocalKernelKey carries stable hardware arch).
 	if rs != nil {
 		caps := modelkernelkey.OpCapabilities{AllowCaptureUnits: true, FP8BlockScaledGEMM: true}
 		for i := range rs.ObservedBottlenecks {
@@ -598,21 +732,29 @@ func ResolveForgerRoleTargetMeta(
 		}
 	}
 
-	// Fall back to Node metadata matching the sandbox NodeName or cluster accelerator Nodes.
-	if loadNodes != nil {
-		nodes := loadNodes()
-		if rs != nil && rs.ActiveSandbox != nil && rs.ActiveSandbox.NodeName != "" {
-			for i := range nodes {
-				if nodes[i].Name == rs.ActiveSandbox.NodeName {
-					if hw := modelkernelkey.ExtractNodeHardwareFromNode(&nodes[i]); len(hw) > 0 && hw[0].Arch != "" {
-						metaInfo.Arch = hw[0].Arch
-						return metaInfo
-					}
+	// 2. Check persisted active/previous ModelKernelArtifact compatibility metadata.
+	if rs != nil && loadMKA != nil {
+		for _, artName := range []string{rs.ActiveKernelArtifact, rs.PreviousKernelArtifact} {
+			if mka := loadMKA(artName); mka != nil {
+				if arch, err := modelkernelkey.NormalizeArch(
+					mka.Spec.Compatibility.Manufacturer,
+					mka.Spec.Compatibility.Architecture,
+				); err == nil && arch != "" {
+					metaInfo.Arch = arch
+					return metaInfo
 				}
 			}
 		}
-		if md != nil {
-			for i := range nodes {
+	}
+
+	// 3. Check exact sandbox NodeName in cluster Node metadata (never pick an arbitrary unsorted Node).
+	var nodes []core.Node
+	if loadNodes != nil {
+		nodes = loadNodes()
+	}
+	if rs != nil && rs.ActiveSandbox != nil && rs.ActiveSandbox.NodeName != "" {
+		for i := range nodes {
+			if nodes[i].Name == rs.ActiveSandbox.NodeName {
 				if hw := modelkernelkey.ExtractNodeHardwareFromNode(&nodes[i]); len(hw) > 0 && hw[0].Arch != "" {
 					metaInfo.Arch = hw[0].Arch
 					return metaInfo
@@ -621,11 +763,21 @@ func ResolveForgerRoleTargetMeta(
 		}
 	}
 
-	if live != nil && live.Target != nil {
-		if arch := strings.ToLower(strings.TrimSpace(live.Target.GPUArch)); arch != "" {
-			metaInfo.Arch = arch
+	// 4. Accept live.Target.GPUArch ONLY when normalized and corroborated by cluster NodeHardware,
+	// preventing untrusted :9095 payloads from injecting unbounded Prometheus label cardinality.
+	if live != nil && live.Target != nil && len(nodes) > 0 {
+		if manu, err := modelkernelkey.NormalizeManufacturer(live.Target.Manufacturer); err == nil {
+			if arch, err := modelkernelkey.NormalizeArch(manu, live.Target.GPUArch); err == nil && arch != "" {
+				for i := range nodes {
+					if _, matched := modelkernelkey.MatchNodeLabels(manu, arch, nodes[i].Labels); matched {
+						metaInfo.Arch = arch
+						return metaInfo
+					}
+				}
+			}
 		}
 	}
+
 	return metaInfo
 }
 
@@ -635,6 +787,17 @@ func ResolveForgerRoleTargetMeta(
 func ComputeDeploymentCumulativeTokens(
 	mdf *workercore.ModelDeploymentForger,
 	sandboxes map[ForgerHistoryKey]*ForgerLiveSandboxEntry,
+) DeploymentCumulativeTokens {
+	return ComputeDeploymentCumulativeTokensForRound(mdf, sandboxes, nil)
+}
+
+// ComputeDeploymentCumulativeTokensForRound computes deployment-wide cumulative tokens across
+// persisted status.usage, unbilled active Forging sandboxes (deduped by PodUID), and unbilled
+// post-Forging active generations (Verifying, Publishing, Promoting) before terminal billing.
+func ComputeDeploymentCumulativeTokensForRound(
+	mdf *workercore.ModelDeploymentForger,
+	sandboxes map[ForgerHistoryKey]*ForgerLiveSandboxEntry,
+	unbilled map[ForgerHistoryKey]ForgerUnbilledGenUsage,
 ) DeploymentCumulativeTokens {
 	var totals DeploymentCumulativeTokens
 	if mdf == nil {
@@ -647,35 +810,54 @@ func ComputeDeploymentCumulativeTokens(
 		totals.Cached = modelstore.CloneOptionalNonNegativeInt64(mdf.Status.Usage.CachedTokens)
 		totals.Total = mdf.Status.Usage.TotalTokens
 	}
-	if len(sandboxes) == 0 {
+	if len(sandboxes) == 0 && len(unbilled) == 0 {
 		return totals
 	}
 
-	seenPodUIDs := make(map[string]struct{}, len(mdf.Status.Roles))
-	for i := range mdf.Status.Roles {
-		rs := &mdf.Status.Roles[i]
-		if rs.ActiveSandbox == nil || strings.TrimSpace(rs.ActiveSandbox.PodUID) == "" {
-			continue
+	addUsage := func(u *workercore.ModelDeploymentForgerGenerationUsage) {
+		if u == nil {
+			return
 		}
-		podUID := strings.TrimSpace(rs.ActiveSandbox.PodUID)
-		if _, dup := seenPodUIDs[podUID]; dup {
-			continue
-		}
-		if isForgerGenerationAlreadyBilled(rs) {
-			continue
-		}
-		key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
-		entry := sandboxes[key]
-		if entry == nil || entry.PodUID != podUID || entry.Metrics == nil || entry.Metrics.Usage == nil {
-			continue
-		}
-		seenPodUIDs[podUID] = struct{}{}
-		u := entry.Metrics.Usage
 		totals.Input = modelstore.SaturatingAddInt64(totals.Input, u.InputTokens)
 		totals.Output = modelstore.SaturatingAddInt64(totals.Output, u.OutputTokens)
 		totals.Reasoning = modelstore.SaturatingAddInt64(totals.Reasoning, u.ReasoningTokens)
 		totals.Cached = modelstore.SaturatingAddOptionalInt64(totals.Cached, u.CachedTokens)
 		totals.Total = modelstore.SaturatingAddInt64(totals.Total, u.TotalTokens)
+	}
+
+	seenPodUIDs := make(map[string]struct{}, len(mdf.Status.Roles))
+	seenRoleGens := make(map[forgerGenKey]struct{}, len(mdf.Status.Roles))
+	for i := range mdf.Status.Roles {
+		rs := &mdf.Status.Roles[i]
+		if isForgerGenerationAlreadyBilled(rs) {
+			continue
+		}
+		key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
+		roleGen := forgerGenKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name, Generation: rs.ActiveGeneration}
+		if _, dup := seenRoleGens[roleGen]; dup {
+			continue
+		}
+
+		if rs.ActiveSandbox != nil && strings.TrimSpace(rs.ActiveSandbox.PodUID) != "" {
+			podUID := strings.TrimSpace(rs.ActiveSandbox.PodUID)
+			if _, dup := seenPodUIDs[podUID]; dup {
+				continue
+			}
+			if entry := sandboxes[key]; entry != nil && entry.PodUID == podUID &&
+				entry.Metrics != nil && entry.Metrics.Usage != nil {
+				seenPodUIDs[podUID] = struct{}{}
+				seenRoleGens[roleGen] = struct{}{}
+				addUsage(entry.Metrics.Usage)
+				continue
+			}
+		}
+
+		if rs.ActiveGeneration > 0 && unbilled != nil {
+			if ub, ok := unbilled[key]; ok && ub.Generation == rs.ActiveGeneration && ub.Usage != nil {
+				seenRoleGens[roleGen] = struct{}{}
+				addUsage(ub.Usage)
+			}
+		}
 	}
 	return totals
 }
@@ -782,12 +964,25 @@ func ScrapeSandboxPodMetrics(
 	podIP := strings.TrimSpace(pod.Status.PodIP)
 	out.PodIP = podIP
 	if podIP == "" {
-		out.ScrapeError = "sandbox Pod has no PodIP assigned yet"
+		// Pod is awaiting scheduling or Kueue admission; leave Active=false without raising a
+		// false-positive ScrapeError alert.
 		return out
 	}
 	if pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed {
 		out.ScrapeError = fmt.Sprintf("sandbox Pod is %s", pod.Status.Phase)
 		return out
+	}
+	// If initContainer statuses are populated and forge-runner is not yet Running (for example
+	// image pull or pre-runner initContainers) or has already terminated, skip dialing :9095
+	// rather than raising a false-positive ScrapeError.
+	for i := range pod.Status.InitContainerStatuses {
+		st := &pod.Status.InitContainerStatuses[i]
+		if st.Name == modelforger.RunnerContainerName {
+			if st.State.Running == nil {
+				return out
+			}
+			break
+		}
 	}
 
 	scrapeCtx, cancel := context.WithTimeout(ctx, forgerPollerScrapeTimeout)
@@ -1409,7 +1604,19 @@ func EvaluateForgerRoleAttention(
 	}
 	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeReady]; ok &&
 		c.status == meta.ConditionFalse && c.reason == workercore.ModelDeploymentForgerReasonDegraded {
-		add("critical", "Degraded", c.message, c.at)
+		// Scope Degraded to roles whose latest generation failed when any role failed, so healthy
+		// sibling roles on a multi-role forger do not inherit a false-positive Degraded alert.
+		anyRoleFailed := false
+		for i := range mdf.Status.Roles {
+			gens := mdf.Status.Roles[i].Generations
+			if len(gens) > 0 && gens[len(gens)-1].Outcome == workercore.ModelDeploymentForgerGenerationOutcomeFailed {
+				anyRoleFailed = true
+				break
+			}
+		}
+		if !anyRoleFailed || (lastGen != nil && lastGen.Outcome == workercore.ModelDeploymentForgerGenerationOutcomeFailed) {
+			add("critical", "Degraded", c.message, c.at)
+		}
 	}
 	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBlocked]; ok &&
 		c.status == meta.ConditionTrue && c.reason == workercore.ModelDeploymentForgerReasonPinnedCapacityExceeded {
@@ -1445,7 +1652,17 @@ func EvaluateForgerRoleAttention(
 	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBlocked]; ok && c.status == meta.ConditionTrue {
 		switch c.reason {
 		case workercore.ModelDeploymentForgerReasonSandboxQuotaPending:
-			add("warning", "SandboxQuotaPending", c.message, c.at)
+			anyActiveSandbox := false
+			for i := range mdf.Status.Roles {
+				if mdf.Status.Roles[i].ActiveSandbox != nil &&
+					mdf.Status.Roles[i].Phase == workercore.ModelDeploymentForgerRolePhaseForging {
+					anyActiveSandbox = true
+					break
+				}
+			}
+			if !anyActiveSandbox || (rs != nil && rs.ActiveSandbox != nil && rs.Phase == workercore.ModelDeploymentForgerRolePhaseForging) {
+				add("warning", "SandboxQuotaPending", c.message, c.at)
+			}
 		case workercore.ModelDeploymentForgerReasonKnowledgePackNotReady:
 			add("warning", "KnowledgePackNotReady", c.message, c.at)
 		case workercore.ModelDeploymentForgerReasonRolePaused:

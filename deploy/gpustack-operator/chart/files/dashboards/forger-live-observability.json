@@ -27,7 +27,7 @@
         "type": "prometheus",
         "uid": "prometheus"
       },
-      "description": "All targeted ModelDeploymentForger roles with mode, engine, architecture, active phase, and outer/inner generations.",
+      "description": "All targeted ModelDeploymentForger roles with mode, engine, architecture, active phase, and outer generation joined into one row per role.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -65,33 +65,11 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (forger_namespace, forger, target, role, mode, engine, arch) (gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
-          "format": "table",
-          "instant": true,
-          "legendFormat": "info",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "max by (forger_namespace, forger, target, role, phase) (gpustack_forger_role_phase{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"} == 1)",
-          "format": "table",
-          "instant": true,
-          "legendFormat": "phase",
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "max by (forger_namespace, forger, target, role) (gpustack_forger_active_generation{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "expr": "max by (forger_namespace, forger, target, role) (gpustack_forger_active_generation{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"}) * on (forger_namespace, forger, target, role) group_left (mode, engine, arch) max by (forger_namespace, forger, target, role, mode, engine, arch) (gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"}) * on (forger_namespace, forger, target, role) group_left (phase) max by (forger_namespace, forger, target, role, phase) (gpustack_forger_role_phase{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"} == 1)",
           "format": "table",
           "instant": true,
           "legendFormat": "outer_gen",
-          "refId": "C"
+          "refId": "A"
         }
       ],
       "title": "Active Forgers",

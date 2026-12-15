@@ -129,7 +129,7 @@ func (u *IngestUsageSummary) HasData() bool {
 		u.InputTokens > 0 ||
 		u.OutputTokens > 0 ||
 		u.ReasoningTokens > 0 ||
-		(u.CachedTokens != nil && *u.CachedTokens > 0) ||
+		u.CachedTokens != nil ||
 		u.TotalTokens > 0 ||
 		u.ModelCalls > 0 ||
 		u.CostMicrousd > 0 ||

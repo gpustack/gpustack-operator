@@ -1131,6 +1131,8 @@ message ModelDeploymentForgerLiveSandboxMetrics {
   optional bool coldStart = 20;
 
   // KBPacks lists up to 16 knowledge packs loaded by the active runner.
+  //
+  // +listType=atomic
   repeated ModelDeploymentForgerLiveKBPack kbPacks = 21;
 
   // KBPacksTruncated reports whether the runner loaded more than 16 knowledge packs.
@@ -1143,9 +1145,13 @@ message ModelDeploymentForgerLiveSandboxMetrics {
   optional ModelDeploymentForgerLiveSLO slo = 24;
 
   // TargetKernels lists up to 32 targeted kernels and their live synthesis progress.
+  //
+  // +listType=atomic
   repeated ModelDeploymentForgerLiveTargetKernel targetKernels = 25;
 
   // RecentEvents lists up to 20 chronological, sanitized recent runner events.
+  //
+  // +listType=atomic
   repeated ModelDeploymentForgerLiveEvent recentEvents = 26;
 }
 
@@ -1240,6 +1246,9 @@ message ModelDeploymentForgerMetrics {
 
   // Conditions carries the forger's current status conditions (Bound, Active, Blocked, Ready,
   // and RunnerMisconfigured).
+  //
+  // +listType=map
+  // +listMapKey=type
   repeated .gpustack.ai.gpustack.api.v1.Condition conditions = 9;
 }
 
@@ -1270,6 +1279,8 @@ message ModelDeploymentForgerRoleMetrics {
 
   // ObservedBottlenecks lists the hottest eligible single-GPU operator bottlenecks from the latest
   // probe pass.
+  //
+  // +listType=atomic
   repeated .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerBottleneck observedBottlenecks = 8;
 
   // ActiveKernelArtifact names the ModelKernelArtifact currently promoted or staged for this role.
@@ -1280,18 +1291,25 @@ message ModelDeploymentForgerRoleMetrics {
 
   // KernelDispatchByFormat summarizes observed serving kernel dispatch hits and fallbacks by
   // artifact format.
+  //
+  // +listType=map
+  // +listMapKey=artifactFormat
   repeated .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerArtifactFormatDispatch kernelDispatchByFormat = 11;
 
   // CanaryProgress summarizes the active or recently evaluated replacement-slot canary SLO window.
   optional ModelDeploymentForgerCanaryProgress canaryProgress = 12;
 
   // Attention lists up to 16 active actionable warnings and critical alerts for this role.
+  //
+  // +listType=atomic
   repeated ModelDeploymentForgerAttentionItem attention = 13;
 
   // HistorySource identifies where History samples came from ("ring_buffer" or empty when absent).
   optional string historySource = 14;
 
   // History holds up to 256 chronological short-window samples retained by the operator poller.
+  //
+  // +listType=atomic
   repeated ModelDeploymentForgerHistorySample history = 15;
 }
 

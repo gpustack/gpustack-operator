@@ -24,11 +24,23 @@ data:
           type: Bearer
           credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
         tls_config:
+          server_name: {{ include "gpustack-operator.worker.fullname" . }}.{{ include "gpustack-operator.namespace" . }}.svc
           {{- if .Values.observability.standaloneMonitoring.prometheus.caConfigMapName }}
           ca_file: /etc/prometheus/ca/ca.crt
           {{- end }}
           insecure_skip_verify: {{ .Values.observability.standaloneMonitoring.prometheus.insecureSkipVerify }}
-        static_configs:
-          - targets:
-              - {{ include "gpustack-operator.worker.fullname" . }}.{{ include "gpustack-operator.namespace" . }}.svc:443
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - {{ include "gpustack-operator.namespace" . }}
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_service_name
+            action: keep
+            regex: {{ include "gpustack-operator.worker.fullname" . }}
+          - source_labels:
+              - __meta_kubernetes_endpoint_port_name
+            action: keep
+            regex: https
 {{- end }}

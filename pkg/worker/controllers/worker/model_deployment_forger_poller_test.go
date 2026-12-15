@@ -22,10 +22,12 @@ import (
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	gpustack "gpustack.ai/gpustack/api/v1"
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelforger"
+	"gpustack.ai/gpustack/pkg/nodefeature"
 )
 
 func TestModelDeploymentForgerPoller_ActiveOnlyScrapingAndPruning(t *testing.T) {
@@ -431,4 +433,383 @@ func TestModelDeploymentForgerPoller_CumulativeTokensBillingBoundaryDedupe(t *te
 	sandboxes[ForgerHistoryKey{Namespace: "team-a", Forger: "pd-forger", Role: "Prefill"}].PodUID = "stale-uid"
 	gotStale := ComputeDeploymentCumulativeTokens(mdf, sandboxes)
 	assert.Equal(t, int64(1500), gotStale.Total)
+}
+
+func TestModelDeploymentForgerPoller_TargetMetaAllowlistAndDeterminism(t *testing.T) {
+	t.Parallel()
+
+	nvidiaH100Node := core.Node{
+		ObjectMeta: meta.ObjectMeta{
+			Name: "node-b-h100",
+			Labels: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100":        "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "nvidia-h100.comcap": "9.0",
+			},
+		},
+	}
+	amdNode := core.Node{
+		ObjectMeta: meta.ObjectMeta{
+			Name: "node-a-amd",
+			Labels: map[string]string{
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x":        "true",
+				nodefeature.AcceleratableFeatureLabelPrefix + "amd-mi300x.family": "gfx942",
+			},
+		},
+	}
+	loadNodes := func() []core.Node { return []core.Node{amdNode, nvidiaH100Node} }
+	loadMKA := func(name string) *workercore.ModelKernelArtifact {
+		if name == "art-gen-1" {
+			return &workercore.ModelKernelArtifact{
+				ObjectMeta: meta.ObjectMeta{Name: name, Namespace: "team-a"},
+				Spec: workercore.ModelKernelArtifactSpec{
+					Compatibility: workercore.ModelKernelArtifactCompatibility{
+						Manufacturer: "nvidia",
+						Architecture: "sm_90a",
+					},
+				},
+			}
+		}
+		return nil
+	}
+
+	cases := []struct {
+		name       string
+		md         *workercore.ModelDeployment
+		rs         *workercore.ModelDeploymentForgerRoleStatus
+		live       *worker.ModelDeploymentForgerLiveSandboxMetrics
+		wantEngine string
+		wantArch   string
+	}{
+		{
+			name: "untrusted engine and gpuArch from live payload clamp to unknown",
+			live: &worker.ModelDeploymentForgerLiveSandboxMetrics{
+				Target: &worker.ModelDeploymentForgerLiveTarget{
+					Engine:       "evil-engine-9999",
+					Manufacturer: "nvidia",
+					GPUArch:      "sm_999_injected",
+				},
+			},
+			wantEngine: "unknown",
+			wantArch:   "unknown",
+		},
+		{
+			name: "uncorroborated live gpuArch clamps to unknown even when syntactically valid",
+			md: &workercore.ModelDeployment{
+				Spec: workercore.ModelDeploymentSpec{
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+				},
+			},
+			live: &worker.ModelDeploymentForgerLiveSandboxMetrics{
+				Target: &worker.ModelDeploymentForgerLiveTarget{
+					Manufacturer: "nvidia",
+					GPUArch:      "sm_80",
+				},
+			},
+			wantEngine: "vllm",
+			wantArch:   "unknown",
+		},
+		{
+			name: "idle role without bottlenecks or artifacts does not pick arbitrary cluster node",
+			md: &workercore.ModelDeployment{
+				Spec: workercore.ModelDeploymentSpec{
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineSGLang},
+				},
+			},
+			rs: &workercore.ModelDeploymentForgerRoleStatus{
+				Name:  "Server",
+				Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
+			},
+			wantEngine: "sglang",
+			wantArch:   "unknown",
+		},
+		{
+			name: "resolves arch deterministically from active ModelKernelArtifact",
+			md: &workercore.ModelDeployment{
+				Spec: workercore.ModelDeploymentSpec{
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+				},
+			},
+			rs: &workercore.ModelDeploymentForgerRoleStatus{
+				Name:                 "Decode",
+				Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+				ActiveKernelArtifact: "art-gen-1",
+			},
+			wantEngine: "vllm",
+			wantArch:   "sm_90a",
+		},
+		{
+			name: "accepts live gpuArch only when corroborated by cluster node labels",
+			md: &workercore.ModelDeployment{
+				Spec: workercore.ModelDeploymentSpec{
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+				},
+			},
+			live: &worker.ModelDeploymentForgerLiveSandboxMetrics{
+				Target: &worker.ModelDeploymentForgerLiveTarget{
+					Manufacturer: "amd",
+					GPUArch:      "gfx942",
+				},
+			},
+			wantEngine: "vllm",
+			wantArch:   "gfx942",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ResolveForgerRoleTargetMetaWithArtifacts(tc.md, tc.rs, tc.live, loadNodes, loadMKA)
+			assert.Equal(t, tc.wantEngine, got.Engine)
+			assert.Equal(t, tc.wantArch, got.Arch)
+		})
+	}
+}
+
+func TestModelDeploymentForgerPoller_CumulativeTokensMonotonicAcrossPostForgingPhases(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"schemaVersion": 1,
+			"active": true,
+			"phase": "implementer",
+			"generation": 2,
+			"maxGenerations": 5,
+			"usage": {"inputTokens": 300, "outputTokens": 100, "cachedTokens": 50, "totalTokens": 400}
+		}`))
+	}))
+	defer srv.Close()
+
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "mono-forger", Namespace: "team-a", UID: "uid-mono"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "mono-md"},
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Decode"}},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Usage: &workercore.ModelDeploymentForgerUsageSummary{
+				InputTokens:  1000,
+				OutputTokens: 200,
+				CachedTokens: ptr.To(int64(100)),
+				TotalTokens:  1200,
+			},
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{
+					Name:             "Decode",
+					Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+					ActiveGeneration: 2,
+					ActiveSandbox: &workercore.ModelDeploymentForgerSandboxStatus{
+						PodName: "sb-mono-2",
+						PodUID:  "pod-uid-mono-2",
+					},
+					Generations: []workercore.ModelDeploymentForgerGenerationStatus{
+						{Generation: 1, Usage: &workercore.ModelDeploymentForgerGenerationUsage{TotalTokens: 1200}},
+					},
+				},
+			},
+		},
+	}
+	pod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "sb-mono-2",
+			Namespace: "team-a",
+			UID:       "pod-uid-mono-2",
+			Labels: map[string]string{
+				modelforger.SandboxLabelName:      forgerSandboxLabelValueName,
+				modelforger.SandboxLabelComponent: forgerSandboxLabelValueComponent,
+			},
+		},
+		Status: core.PodStatus{Phase: core.PodPending, PodIP: host},
+	}
+
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf, pod).Build()
+	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	poller := NewModelDeploymentForgerPoller(
+		cli,
+		WithForgerPollerHTTPClient(srv.Client()),
+		WithForgerPollerMetricsPort(port),
+		WithForgerPollerClock(func() time.Time { return now }),
+	)
+	key := ForgerHistoryKey{Namespace: "team-a", Forger: "mono-forger", Role: "Decode"}
+
+	// Step 1: Forging adds live sandbox delta (1200 + 400 = 1600).
+	poller.PollOnce(context.Background())
+	round1 := poller.Snapshot()
+	require.NotNil(t, round1)
+	require.Len(t, round1.Histories[key], 1)
+	assert.Equal(t, int64(1600), round1.Histories[key][0].CumulativeTokens)
+
+	// Step 2: Transition to Verifying (sandbox cleared, artifact not yet written) must retain 1600 via lastLiveUsage.
+	var cur workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "mono-forger"}, &cur))
+	cur.Status.Roles[0].Phase = workercore.ModelDeploymentForgerRolePhaseVerifying
+	cur.Status.Roles[0].ActiveSandbox = nil
+	require.NoError(t, cli.Update(context.Background(), &cur))
+
+	now = now.Add(15 * time.Second)
+	poller.PollOnce(context.Background())
+	round2 := poller.Snapshot()
+	require.Len(t, round2.Histories[key], 2)
+	assert.Equal(t, int64(1600), round2.Histories[key][1].CumulativeTokens)
+	gotVerifying := ComputeDeploymentCumulativeTokensForRound(&cur, round2.Sandboxes, round2.UnbilledUsage)
+	assert.Equal(t, int64(1600), gotVerifying.Total)
+	require.NotNil(t, gotVerifying.Cached)
+	assert.Equal(t, int64(150), *gotVerifying.Cached)
+
+	// Step 3: Transition to Promoting with persisted ModelKernelArtifact usage annotation (450 tokens).
+	art := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      forgerArtifactName("mono-forger", "Decode", 2),
+			Namespace: "team-a",
+			Annotations: map[string]string{
+				forgerGenerationUsageAnnotationKey: `{"inputTokens":340,"outputTokens":110,"cachedTokens":60,"totalTokens":450}`,
+			},
+		},
+	}
+	require.NoError(t, cli.Create(context.Background(), art))
+	cur.Status.Roles[0].Phase = workercore.ModelDeploymentForgerRolePhasePromoting
+	require.NoError(t, cli.Update(context.Background(), &cur))
+
+	now = now.Add(15 * time.Second)
+	poller.PollOnce(context.Background())
+	round3 := poller.Snapshot()
+	require.Len(t, round3.Histories[key], 3)
+	assert.Equal(t, int64(1650), round3.Histories[key][2].CumulativeTokens)
+
+	// Step 4: Generation 2 billed into mdf.Status.Usage and role returns to Idle; no double count.
+	cur.Status.Usage.InputTokens = 1340
+	cur.Status.Usage.OutputTokens = 310
+	cur.Status.Usage.CachedTokens = ptr.To(int64(160))
+	cur.Status.Usage.TotalTokens = 1650
+	cur.Status.Roles[0].Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	cur.Status.Roles[0].Generations = append(cur.Status.Roles[0].Generations, workercore.ModelDeploymentForgerGenerationStatus{
+		Generation: 2,
+		Usage:      &workercore.ModelDeploymentForgerGenerationUsage{TotalTokens: 450},
+	})
+	require.NoError(t, cli.Update(context.Background(), &cur))
+
+	now = now.Add(15 * time.Second)
+	poller.PollOnce(context.Background())
+	round4 := poller.Snapshot()
+	require.Len(t, round4.Histories[key], 4)
+	assert.Equal(t, int64(1650), round4.Histories[key][3].CumulativeTokens)
+	assert.Empty(t, poller.lastLiveUsage, "billed generation cache must be pruned")
+}
+
+func TestModelDeploymentForgerPoller_ScrapeSkipsUnreadySandboxWithoutError(t *testing.T) {
+	t.Parallel()
+
+	sb := &workercore.ModelDeploymentForgerSandboxStatus{PodName: "sb-pending", PodUID: "uid-pending"}
+	cases := []struct {
+		name string
+		pod  *core.Pod
+	}{
+		{
+			name: "empty PodIP while awaiting scheduling or Kueue admission",
+			pod: &core.Pod{
+				ObjectMeta: meta.ObjectMeta{Name: "sb-pending", Namespace: "team-a", UID: "uid-pending"},
+				Status:     core.PodStatus{Phase: core.PodPending, PodIP: ""},
+			},
+		},
+		{
+			name: "forge-runner initContainer waiting for image pull",
+			pod: &core.Pod{
+				ObjectMeta: meta.ObjectMeta{Name: "sb-pending", Namespace: "team-a", UID: "uid-pending"},
+				Status: core.PodStatus{
+					Phase: core.PodPending,
+					PodIP: "10.0.0.5",
+					InitContainerStatuses: []core.ContainerStatus{
+						{
+							Name:  modelforger.RunnerContainerName,
+							State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "PodInitializing"}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "forge-runner initContainer already terminated",
+			pod: &core.Pod{
+				ObjectMeta: meta.ObjectMeta{Name: "sb-pending", Namespace: "team-a", UID: "uid-pending"},
+				Status: core.PodStatus{
+					Phase: core.PodPending,
+					PodIP: "10.0.0.5",
+					InitContainerStatuses: []core.ContainerStatus{
+						{
+							Name:  modelforger.RunnerContainerName,
+							State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 0}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ScrapeSandboxPodMetrics(context.Background(), nil, sb, tc.pod, 9095)
+			require.NotNil(t, got)
+			assert.False(t, got.Active)
+			assert.Empty(t, got.ScrapeError)
+		})
+	}
+}
+
+func TestModelDeploymentForgerPoller_AttentionScopingMultiRole(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "pd-forger", Namespace: "team-a"},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Conditions: []gpustack.Condition{
+				{
+					Type:    workercore.ModelDeploymentForgerConditionTypeReady,
+					Status:  meta.ConditionFalse,
+					Reason:  workercore.ModelDeploymentForgerReasonDegraded,
+					Message: "decode gen 2 failed",
+				},
+				{
+					Type:    workercore.ModelDeploymentForgerConditionTypeBlocked,
+					Status:  meta.ConditionTrue,
+					Reason:  workercore.ModelDeploymentForgerReasonSandboxQuotaPending,
+					Message: "waiting for Kueue quota",
+				},
+			},
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{
+					Name:  "Prefill",
+					Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
+					Generations: []workercore.ModelDeploymentForgerGenerationStatus{
+						{Generation: 1, Outcome: workercore.ModelDeploymentForgerGenerationOutcomePromoted},
+					},
+				},
+				{
+					Name:          "Decode",
+					Phase:         workercore.ModelDeploymentForgerRolePhaseForging,
+					ActiveSandbox: &workercore.ModelDeploymentForgerSandboxStatus{PodName: "sb-d2", PodUID: "uid-d2"},
+					Generations: []workercore.ModelDeploymentForgerGenerationStatus{
+						{Generation: 2, Outcome: workercore.ModelDeploymentForgerGenerationOutcomeFailed},
+					},
+				},
+			},
+		},
+	}
+
+	prefillAlerts := EvaluateForgerRoleAttention(mdf, nil, &mdf.Status.Roles[0], nil, now)
+	assert.Empty(t, prefillAlerts, "healthy Idle sibling role must not inherit Degraded or SandboxQuotaPending")
+
+	decodeAlerts := EvaluateForgerRoleAttention(mdf, nil, &mdf.Status.Roles[1], nil, now)
+	codes := make([]string, 0, len(decodeAlerts))
+	for _, a := range decodeAlerts {
+		codes = append(codes, a.Code)
+	}
+	assert.ElementsMatch(t, []string{"Degraded", "SandboxQuotaPending"}, codes)
 }

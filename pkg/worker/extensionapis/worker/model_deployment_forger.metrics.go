@@ -208,7 +208,8 @@ func (h *ModelDeploymentForgerMetricsHandler) OnGet(
 		}
 		roleMetrics[i] = rm
 
-		if rs.ActiveSandbox != nil && strings.TrimSpace(rs.ActiveSandbox.PodName) != "" {
+		if rs.Phase == workercore.ModelDeploymentForgerRolePhaseForging &&
+			rs.ActiveSandbox != nil && strings.TrimSpace(rs.ActiveSandbox.PodName) != "" {
 			if cached := reusablePollerLiveSandbox(round, histKey, rs.ActiveSandbox, now, maxSnapshotAge); cached != nil {
 				roleMetrics[i].LiveSandbox = cached.DeepCopy()
 			} else {

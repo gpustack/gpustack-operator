@@ -124,7 +124,7 @@ func NewModelDeploymentForgerCollector(
 		),
 		sandboxRunnerPhase: prometheus.NewDesc(
 			forgerMetricPrefix+"sandbox_runner_phase",
-			"One-hot indicator for the active ForgeSandbox runner execution phase.",
+			"Active ForgeSandbox runner execution phase indicator (1 for the active phase while running).",
 			append(append([]string{}, roleLabels...), "runner_phase"), nil,
 		),
 		activeGeneration: prometheus.NewDesc(
@@ -286,9 +286,11 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	var sandboxes map[ForgerHistoryKey]*ForgerLiveSandboxEntry
+	var unbilled map[ForgerHistoryKey]ForgerUnbilledGenUsage
 	var roleMetaMap map[ForgerHistoryKey]ForgerRoleTargetMeta
 	if round != nil {
 		sandboxes = round.Sandboxes
+		unbilled = round.UnbilledUsage
 		roleMetaMap = round.RoleMeta
 	}
 
@@ -328,7 +330,7 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 		mode := EffectiveForgerModeName(mdf)
 
 		// Deployment-wide cumulative tokens (NO role label, deduped across roles and PodUID/generation boundary).
-		cum := ComputeDeploymentCumulativeTokens(mdf, sandboxes)
+		cum := ComputeDeploymentCumulativeTokensForRound(mdf, sandboxes, unbilled)
 		ch <- forgerGauge(c.cumulativeTokens, float64(cum.Input), ns, forgerName, target, "input")
 		ch <- forgerGauge(c.cumulativeTokens, float64(cum.Output), ns, forgerName, target, "output")
 		ch <- forgerGauge(c.cumulativeTokens, float64(cum.Reasoning), ns, forgerName, target, "reasoning")

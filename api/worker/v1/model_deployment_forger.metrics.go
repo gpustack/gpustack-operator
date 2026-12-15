@@ -49,6 +49,9 @@ type ModelDeploymentForgerMetrics struct {
 
 	// Conditions carries the forger's current status conditions (Bound, Active, Blocked, Ready,
 	// and RunnerMisconfigured).
+	//
+	// +listType=map
+	// +listMapKey=type
 	Conditions []gpustack.Condition `json:"conditions,omitempty" protobuf:"bytes,9,rep,name=conditions"`
 }
 
@@ -81,6 +84,8 @@ type ModelDeploymentForgerRoleMetrics struct {
 
 	// ObservedBottlenecks lists the hottest eligible single-GPU operator bottlenecks from the latest
 	// probe pass.
+	//
+	// +listType=atomic
 	ObservedBottlenecks []workercore.ModelDeploymentForgerBottleneck `json:"observedBottlenecks,omitempty" protobuf:"bytes,8,rep,name=observedBottlenecks"` // nolint: lll
 
 	// ActiveKernelArtifact names the ModelKernelArtifact currently promoted or staged for this role.
@@ -91,35 +96,42 @@ type ModelDeploymentForgerRoleMetrics struct {
 
 	// KernelDispatchByFormat summarizes observed serving kernel dispatch hits and fallbacks by
 	// artifact format.
+	//
+	// +listType=map
+	// +listMapKey=artifactFormat
 	KernelDispatchByFormat []workercore.ModelDeploymentForgerArtifactFormatDispatch `json:"kernelDispatchByFormat,omitempty" protobuf:"bytes,11,rep,name=kernelDispatchByFormat"` // nolint: lll
 
 	// CanaryProgress summarizes the active or recently evaluated replacement-slot canary SLO window.
 	CanaryProgress *ModelDeploymentForgerCanaryProgress `json:"canaryProgress,omitempty" protobuf:"bytes,12,opt,name=canaryProgress"`
 
 	// Attention lists up to 16 active actionable warnings and critical alerts for this role.
+	//
+	// +listType=atomic
 	Attention []ModelDeploymentForgerAttentionItem `json:"attention,omitempty" protobuf:"bytes,13,rep,name=attention"`
 
 	// HistorySource identifies where History samples came from ("ring_buffer" or empty when absent).
 	HistorySource string `json:"historySource,omitempty" protobuf:"bytes,14,opt,name=historySource"`
 
 	// History holds up to 256 chronological short-window samples retained by the operator poller.
+	//
+	// +listType=atomic
 	History []ModelDeploymentForgerHistorySample `json:"history,omitempty" protobuf:"bytes,15,rep,name=history"`
 }
 
 // ModelDeploymentForgerCanaryProgress reports replacement-slot canary observation window progress.
 type ModelDeploymentForgerCanaryProgress struct {
 	// Active reports whether a canary promotion observation window is currently in progress.
-	Active bool `json:"active,omitempty" protobuf:"varint,1,opt,name=active"`
+	Active bool `json:"active" protobuf:"varint,1,opt,name=active"`
 
 	// WindowSeconds is the configured canary observation window duration in seconds.
-	WindowSeconds int32 `json:"windowSeconds,omitempty" protobuf:"varint,2,opt,name=windowSeconds"`
+	WindowSeconds int32 `json:"windowSeconds" protobuf:"varint,2,opt,name=windowSeconds"`
 
 	// ElapsedSeconds is the elapsed duration in seconds since the canary window started.
-	ElapsedSeconds int64 `json:"elapsedSeconds,omitempty" protobuf:"varint,3,opt,name=elapsedSeconds"`
+	ElapsedSeconds int64 `json:"elapsedSeconds" protobuf:"varint,3,opt,name=elapsedSeconds"`
 
 	// SampleCount is the number of completed requests observed in the latest baseline or canary
 	// window.
-	SampleCount int64 `json:"sampleCount,omitempty" protobuf:"varint,4,opt,name=sampleCount"`
+	SampleCount int64 `json:"sampleCount" protobuf:"varint,4,opt,name=sampleCount"`
 
 	// Verdict is the current canary verdict (pass, fail, inconclusive, observing, or empty).
 	Verdict string `json:"verdict,omitempty" protobuf:"bytes,5,opt,name=verdict"`
@@ -156,27 +168,27 @@ type ModelDeploymentForgerHistorySample struct {
 	RunnerPhase string `json:"runnerPhase,omitempty" protobuf:"bytes,3,opt,name=runnerPhase"`
 
 	// OuterGeneration is the role's activeGeneration counter at capture time.
-	OuterGeneration int64 `json:"outerGeneration,omitempty" protobuf:"varint,4,opt,name=outerGeneration"`
+	OuterGeneration int64 `json:"outerGeneration" protobuf:"varint,4,opt,name=outerGeneration"`
 
 	// InnerGeneration is the active sandbox runner's internal generation counter at capture time.
-	InnerGeneration int64 `json:"innerGeneration,omitempty" protobuf:"varint,5,opt,name=innerGeneration"`
+	InnerGeneration int64 `json:"innerGeneration" protobuf:"varint,5,opt,name=innerGeneration"`
 
 	// TotalTokens is the active sandbox's live total token count at capture time (0 when idle).
-	TotalTokens int64 `json:"totalTokens,omitempty" protobuf:"varint,6,opt,name=totalTokens"`
+	TotalTokens int64 `json:"totalTokens" protobuf:"varint,6,opt,name=totalTokens"`
 
 	// CumulativeTokens is the deployment-wide restart-safe cumulative total token count at capture
 	// time.
-	CumulativeTokens int64 `json:"cumulativeTokens,omitempty" protobuf:"varint,7,opt,name=cumulativeTokens"`
+	CumulativeTokens int64 `json:"cumulativeTokens" protobuf:"varint,7,opt,name=cumulativeTokens"`
 
 	// BestSpeedup is the maximum best speedup observed across targeted kernels at capture time.
-	BestSpeedup float64 `json:"bestSpeedup,omitempty" protobuf:"fixed64,8,opt,name=bestSpeedup"`
+	BestSpeedup float64 `json:"bestSpeedup" protobuf:"fixed64,8,opt,name=bestSpeedup"`
 
 	// SLOMet reports whether the role's serving SLO baseline is satisfied, or omitted when no
 	// baseline exists.
 	SLOMet *bool `json:"sloMet,omitempty" protobuf:"varint,9,opt,name=sloMet"`
 
 	// AttentionCount is the number of active attention items for this role at capture time.
-	AttentionCount int32 `json:"attentionCount,omitempty" protobuf:"varint,10,opt,name=attentionCount"`
+	AttentionCount int32 `json:"attentionCount" protobuf:"varint,10,opt,name=attentionCount"`
 }
 
 // ModelDeploymentForgerLiveTarget describes the engine, hardware, and role target reported by a
@@ -408,6 +420,8 @@ type ModelDeploymentForgerLiveSandboxMetrics struct {
 	ColdStart *bool `json:"coldStart,omitempty" protobuf:"varint,20,opt,name=coldStart"`
 
 	// KBPacks lists up to 16 knowledge packs loaded by the active runner.
+	//
+	// +listType=atomic
 	KBPacks []ModelDeploymentForgerLiveKBPack `json:"kbPacks,omitempty" protobuf:"bytes,21,rep,name=kbPacks"`
 
 	// KBPacksTruncated reports whether the runner loaded more than 16 knowledge packs.
@@ -420,8 +434,12 @@ type ModelDeploymentForgerLiveSandboxMetrics struct {
 	SLO *ModelDeploymentForgerLiveSLO `json:"slo,omitempty" protobuf:"bytes,24,opt,name=slo"`
 
 	// TargetKernels lists up to 32 targeted kernels and their live synthesis progress.
+	//
+	// +listType=atomic
 	TargetKernels []ModelDeploymentForgerLiveTargetKernel `json:"targetKernels,omitempty" protobuf:"bytes,25,rep,name=targetKernels"` // nolint: lll
 
 	// RecentEvents lists up to 20 chronological, sanitized recent runner events.
+	//
+	// +listType=atomic
 	RecentEvents []ModelDeploymentForgerLiveEvent `json:"recentEvents,omitempty" protobuf:"bytes,26,rep,name=recentEvents"`
 }
