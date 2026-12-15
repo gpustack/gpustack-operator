@@ -180,11 +180,12 @@ type ForgerLiveRound struct {
 // DeploymentCumulativeTokens holds deployment-wide restart-safe cumulative token totals across
 // persisted status.usage and unbilled active sandbox live deltas.
 type DeploymentCumulativeTokens struct {
-	Input     int64
-	Output    int64
-	Reasoning int64
-	Cached    *int64
-	Total     int64
+	Input        int64
+	Output       int64
+	Reasoning    int64
+	Cached       *int64
+	Total        int64
+	CostMicrousd int64
 }
 
 // ModelDeploymentForgerPoller runs on every worker replica (NeedLeaderElection == false), scraping
@@ -809,6 +810,7 @@ func ComputeDeploymentCumulativeTokensForRound(
 		totals.Reasoning = mdf.Status.Usage.ReasoningTokens
 		totals.Cached = modelstore.CloneOptionalNonNegativeInt64(mdf.Status.Usage.CachedTokens)
 		totals.Total = mdf.Status.Usage.TotalTokens
+		totals.CostMicrousd = mdf.Status.Usage.CostMicrousd
 	}
 	if len(sandboxes) == 0 && len(unbilled) == 0 {
 		return totals
@@ -823,6 +825,7 @@ func ComputeDeploymentCumulativeTokensForRound(
 		totals.Reasoning = modelstore.SaturatingAddInt64(totals.Reasoning, u.ReasoningTokens)
 		totals.Cached = modelstore.SaturatingAddOptionalInt64(totals.Cached, u.CachedTokens)
 		totals.Total = modelstore.SaturatingAddInt64(totals.Total, u.TotalTokens)
+		totals.CostMicrousd = modelstore.SaturatingAddInt64(totals.CostMicrousd, u.CostMicrousd)
 	}
 
 	seenPodUIDs := make(map[string]struct{}, len(mdf.Status.Roles))

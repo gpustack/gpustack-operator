@@ -49,7 +49,7 @@ func TestModelDeploymentForgerCRDSchemaBoundsAndDefaults(t *testing.T) {
 	assert.Equal(t, `{}`, string(sandbox.Default.Raw))
 	assert.ElementsMatch(t, []string{`"External"`, `"Mock"`}, enumValues(t, sandbox, "runnerMode"))
 	assert.Equal(t, `"External"`, string(sandbox.Properties["runnerMode"].Default.Raw))
-	assert.Equal(t, `1800`, string(sandbox.Properties["activeDeadlineSeconds"].Default.Raw))
+	assert.Equal(t, `3600`, string(sandbox.Properties["activeDeadlineSeconds"].Default.Raw))
 	assert.InDelta(t, 60, *sandbox.Properties["activeDeadlineSeconds"].Minimum, 0)
 	assert.InDelta(t, 14400, *sandbox.Properties["activeDeadlineSeconds"].Maximum, 0)
 	assert.Equal(t, `"2Gi"`, string(sandbox.Properties["outputSizeLimit"].Default.Raw))

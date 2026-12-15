@@ -48,7 +48,7 @@ const (
 	forgerMinCooldownSeconds                  = 60
 	forgerDefaultMinActiveRequests      int32 = 1
 	forgerDefaultMaxKernels                   = 4
-	forgerDefaultSandboxTimeoutSeconds        = 1800
+	forgerDefaultSandboxTimeoutSeconds        = 3600
 	forgerDefaultMaxRetainedGenerations       = 3
 	forgerDefaultFailureTimeoutSeconds        = 600
 )

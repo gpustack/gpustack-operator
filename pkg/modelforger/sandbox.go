@@ -124,7 +124,7 @@ const (
 	// MaxInputConfigMapBytes bounds the serialized forge-input ConfigMap size.
 	MaxInputConfigMapBytes = 512 << 10
 	// DefaultSandboxTimeoutSeconds is the default ActiveDeadlineSeconds for ForgeSandbox Pods.
-	DefaultSandboxTimeoutSeconds int64 = 1800
+	DefaultSandboxTimeoutSeconds int64 = 3600
 	// DefaultHoldMaxDuration is the default maximum hold window for gpustack-operator model-forger hold.
 	DefaultHoldMaxDuration = 10 * time.Minute
 

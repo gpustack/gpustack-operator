@@ -73,6 +73,7 @@ func TestModelDeploymentForgerCollector_PedanticRegistryAndLabelHygiene(t *testi
 				ReasoningTokens: 5000,
 				CachedTokens:    ptr.To(int64(10000)),
 				TotalTokens:     120000,
+				CostMicrousd:    150000,
 			},
 			Roles: []workercore.ModelDeploymentForgerRoleStatus{
 				{
@@ -238,6 +239,16 @@ func TestModelDeploymentForgerCollector_PedanticRegistryAndLabelHygiene(t *testi
 	}
 	assertMetricValue(t, byName, "gpustack_forger_cumulative_tokens", map[string]string{"type": "total"}, 165000)
 	assertMetricValue(t, byName, "gpustack_forger_cumulative_tokens", map[string]string{"type": "cached"}, 14000)
+
+	// Verify deployment-wide cumulative cost has NO role label and equals persisted + unbilled live delta.
+	cumCostMF := byName["gpustack_forger_cumulative_cost_microusd"]
+	require.NotNil(t, cumCostMF)
+	for _, m := range cumCostMF.GetMetric() {
+		for _, lp := range m.GetLabel() {
+			assert.NotEqual(t, "role", lp.GetName(), "gpustack_forger_cumulative_cost_microusd must not carry role label")
+		}
+	}
+	assertMetricValue(t, byName, "gpustack_forger_cumulative_cost_microusd", map[string]string{"forger": "qwen-forger"}, 169000)
 
 	// Verify attention alerts triggered for Prefill.
 	assertMetricValue(t, byName, "gpustack_forger_attention", map[string]string{"role": "Prefill", "severity": "warning", "code": "BudgetNearLimit"}, 1)
