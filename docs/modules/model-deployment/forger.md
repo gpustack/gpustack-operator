@@ -411,11 +411,10 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
   retains up to `256` per-role samples (`historySource: "ring_buffer"`) so `/metrics` returns
   recent trends even without Prometheus.
 - **Prometheus and Grafana**: The elected worker leader exports low-cardinality
-  `gpustack_forger_*` gauges on `/metrics` using `forger_namespace` (safe under default
-  `honor_labels: false`). Import or provision
-  `deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json` into Grafana
-  (`uid: prometheus`, `/etc/dashboards/forger/`), or enable the dev-only standalone stack
-  (`--set observability.standaloneMonitoring.enabled=true`, disabled by default).
+  `gpustack_forger_*` gauges on `/metrics` using `forger_namespace` (`honor_labels: false` safe).
+  Provision `deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json`
+  (datasource `uid: prometheus`, dashboard `uid: gpustack-forger-live-observability`,
+  `/etc/dashboards/forger/`), or enable `--set observability.standaloneMonitoring.enabled=true`.
 - **Lifecycle Events**: `kubectl describe mdf <name>` records `ProbeCompleted`, `SandboxCreated`,
   `ForgeStatePublished`, `KernelArtifactCreated`, `PromotionStarted`, and `GenerationPromoted` or
   `GenerationRolledBack`.
