@@ -69,6 +69,7 @@ type ModelDeploymentForgerCollector struct {
 	sandboxGeneration        *prometheus.Desc
 	sandboxMaxGenerations    *prometheus.Desc
 	cumulativeTokens         *prometheus.Desc
+	cumulativeCostMicrousd   *prometheus.Desc
 	liveTokens               *prometheus.Desc
 	tokenBudget              *prometheus.Desc
 	liveCostMicrousd         *prometheus.Desc
@@ -100,6 +101,7 @@ func NewModelDeploymentForgerCollector(
 	roleLabels := []string{"forger_namespace", "forger", "target", "role"}
 	infoLabels := []string{"forger_namespace", "forger", "target", "role", "mode", "engine", "arch"}
 	cumTokenLabels := []string{"forger_namespace", "forger", "target", "type"}
+	cumCostLabels := []string{"forger_namespace", "forger", "target"}
 
 	return &ModelDeploymentForgerCollector{
 		client:   client,
@@ -146,6 +148,11 @@ func NewModelDeploymentForgerCollector(
 			forgerMetricPrefix+"cumulative_tokens",
 			"Deployment-wide restart-safe cumulative LLM tokens across persisted status.usage and unbilled active sandboxes.",
 			cumTokenLabels, nil,
+		),
+		cumulativeCostMicrousd: prometheus.NewDesc(
+			forgerMetricPrefix+"cumulative_cost_microusd",
+			"Deployment-wide restart-safe cumulative estimated LLM spend in micro-USD across persisted status.usage and unbilled active sandboxes.",
+			cumCostLabels, nil,
 		),
 		liveTokens: prometheus.NewDesc(
 			forgerMetricPrefix+"live_tokens",
@@ -245,6 +252,7 @@ func (c *ModelDeploymentForgerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.sandboxGeneration
 	ch <- c.sandboxMaxGenerations
 	ch <- c.cumulativeTokens
+	ch <- c.cumulativeCostMicrousd
 	ch <- c.liveTokens
 	ch <- c.tokenBudget
 	ch <- c.liveCostMicrousd
@@ -338,6 +346,7 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- forgerGauge(c.cumulativeTokens, float64(*cum.Cached), ns, forgerName, target, "cached")
 		}
 		ch <- forgerGauge(c.cumulativeTokens, float64(cum.Total), ns, forgerName, target, "total")
+		ch <- forgerGauge(c.cumulativeCostMicrousd, float64(cum.CostMicrousd), ns, forgerName, target)
 
 		roles := EffectiveForgerRoleStatuses(mdf)
 		seenRoles := make(map[string]struct{}, len(roles))
