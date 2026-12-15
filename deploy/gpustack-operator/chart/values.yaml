@@ -584,9 +584,9 @@ modelTransfer:
     name: ""
   # -- Manufacturer-to-image map for the remote delivery source DaemonSets (`amd`,
   # `ascend`, `nvidia`). Values are full image references, for example
-  # {nvidia: "gpustack/model-transfer:v0.1.1-cuda12.9",
-  # amd: "gpustack/model-transfer:v0.1.1-rocm7.2",
-  # ascend: "gpustack/model-transfer:v0.1.1-cann9.3-a5"}; `global.imageRegistry` (or
+  # {nvidia: "gpustack/model-transfer:v0.1.2-cuda12.9",
+  # amd: "gpustack/model-transfer:v0.1.2-rocm7.2",
+  # ascend: "gpustack/model-transfer:v0.1.2-cann9.3-a5"}; `global.imageRegistry` (or
   # `global.hub`) and `global.imageNamespace` rewrite the registry and namespace
   # segments when set while preserving the image's own tag, and a missing manufacturer
   # ships no source runtime for itself. Each supported key maps to its
@@ -601,9 +601,9 @@ modelTransfer:
   #   minLength: 1
   # @schema
   images:
-    nvidia: gpustack/model-transfer:v0.1.1-cuda12.9
-    amd: gpustack/model-transfer:v0.1.1-rocm7.2
-    ascend: gpustack/model-transfer:v0.1.1-cann9.3-a5
+    nvidia: gpustack/model-transfer:v0.1.2-cuda12.9
+    amd: gpustack/model-transfer:v0.1.2-rocm7.2
+    ascend: gpustack/model-transfer:v0.1.2-cann9.3-a5
   # -- The source broker's node memory window and session policy. `maxMemoryBytes`
   # is the transfer buffer ceiling: `0` derives one sixteenth of the node's total
   # RAM at node start, floored at `minMemoryBytes`, and a positive value below
