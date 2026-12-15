@@ -235,7 +235,7 @@ Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation 
       Acceptance: `ModelDeploymentForgerPoller` implements `NeedLeaderElection() == false`, lists `ModelDeploymentForger` and label-filtered sandbox Pods from informer caches, scrapes only `Phase == Forging` active sandboxes with concurrency cap `8`, `1.5s` timeout, `1 MiB` body cap, and no redirects; single poller goroutine owns per-`(namespace, forger, role)` `datax.RingBuffer` (`cap = 256`), prunes deleted entries, publishes immutable `ForgerLiveRound` snapshots via `datax.Snapshot`; Contract A decoder re-sanitizes reasons (`<= 160` chars, control chars stripped), clamps `dslTier`, and caps slices (`16` packs, `32` kernels, `20` events).
       Verify: `go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForgerPoller`
 
-- [ ] **T3 · Leader-gated low-cardinality `gpustack_forger_*` Prometheus collector**
+- [x] **T3 · Leader-gated low-cardinality `gpustack_forger_*` Prometheus collector**
       Blocked by: T2
       Owns: `pkg/worker/controllers/worker/model_deployment_forger_collector.go`, `pkg/worker/controllers/worker/model_deployment_forger_collector_test.go`, `pkg/worker/controllers/worker/model_deployment_forger.go`, `pkg/worker/controllers/worker/model_deployment_forger_metrics.go`
       Gate: review

@@ -28,7 +28,8 @@ const (
 )
 
 var (
-	forgerMetricsOnce sync.Once
+	forgerMetricsOnce       sync.Once
+	forgerLiveCollectorOnce sync.Once
 
 	// ForgerProbesTotal counts short-window sentinel probes initiated by ModelDeploymentForger.
 	ForgerProbesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -134,6 +135,23 @@ func ensureForgerMetricsRegistered() {
 				if !errors.As(err, &are) {
 					ctrl.Log.Error(err, "register forger metric collector")
 				}
+			}
+		}
+	})
+}
+
+func ensureForgerLiveCollectorRegistered(collector prometheus.Collector) {
+	if collector == nil {
+		return
+	}
+	forgerLiveCollectorOnce.Do(func() {
+		if ctrlmetrics.Registry == nil {
+			return
+		}
+		if err := ctrlmetrics.Registry.Register(collector); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if !errors.As(err, &are) {
+				ctrl.Log.Error(err, "register forger live metric collector")
 			}
 		}
 	})
