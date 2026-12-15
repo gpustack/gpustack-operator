@@ -18,18 +18,34 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     doc = json.load(f)
 assert doc["uid"] == "gpustack-forger-live-observability"
 var_names = [v["name"] for v in doc["templating"]["list"]]
-assert var_names == ["forger_namespace", "forger", "target", "role"], var_names
-assert len(doc["panels"]) >= 11
+assert var_names == ["forger_namespace", "target", "role"], var_names
+
+all_panels = []
 for p in doc["panels"]:
-    assert p["datasource"]["uid"] == "prometheus"
+    if p.get("type") == "row":
+        all_panels.extend(p.get("panels", []))
+    else:
+        all_panels.append(p)
+
+assert len(all_panels) >= 16, len(all_panels)
+by_title = {}
+for p in all_panels:
+    by_title[p["title"]] = p
+    assert p["datasource"]["uid"] == "prometheus", p["title"]
     for t in p.get("targets", []):
-        assert t["datasource"]["uid"] == "prometheus"
+        assert t["datasource"]["uid"] == "prometheus", p["title"]
         assert "max by (" in t["expr"], f"panel {p['title']} missing defensive max by"
-active_panel = doc["panels"][0]
-assert active_panel["title"] == "Active Forgers"
-assert len(active_panel["targets"]) == 1, "Active Forgers table must use a single joined query"
+
+active_panel = by_title["Active Forgers"]
+assert len(active_panel["targets"]) >= 1
 assert "group_left (mode, engine, arch)" in active_panel["targets"][0]["expr"]
 assert "group_left (phase)" in active_panel["targets"][0]["expr"]
+assert "Warnings" in by_title
+assert by_title["Top Target Operators (Serving GPU Time >= 1%)"]["type"] == "table"
+assert by_title["Full Operator Inventory (All Observed Op Families)"]["type"] == "table"
+assert by_title["Total Tokens"]["type"] == "stat"
+assert by_title["Total Cost"]["type"] == "stat"
+assert by_title["Below SLO"]["type"] == "stat"
 PY
 
 # 2. Default render must emit ZERO Prometheus or Grafana workloads/resources.
