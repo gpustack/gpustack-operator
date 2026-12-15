@@ -218,10 +218,66 @@ type ForgerLiveRound struct {
 ```
 
 ### Implementation Plan
-> TODO — completed by `my-plan`.
+
+Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation uses the `$HOME/.gpustack-gen/gpustack.ai/gpustack` worktree recipe when running from a git worktree).
+
+- [ ] **T1 · Additive `cachedTokens` and Contract B API types + code generation**
+      Blocked by: None
+      Owns: `api/worker/v1alpha1/model_deployment_forger.go`, `api/worker/v1/model_deployment_forger.metrics.go`, `api/**/zz_generated.*`, `api/**/generated.*`, `pkg/modelstore/usage.go`, `pkg/modelstore/usage_test.go`, `pkg/worker/controllers/worker/model_deployment_forger_status.go`, `pkg/worker/controllers/worker/model_deployment_forger_metrics.go`, `pkg/worker/controllers/worker/model_deployment_forger_usage_netpol_test.go`
+      Gate: review
+      Acceptance: `cachedTokens *int64` (`omitempty`) is wired across `v1alpha1` usage types, `pkg/modelstore` ingest/normalization, controller accumulation, and `gpustack_forger_llm_tokens_total`; all Contract B additive types and fields exist on `v1.ModelDeploymentForgerMetrics` with protobuf tags and clean API descriptions; `make generate` produces clean deepcopy/proto/OpenAPI/CRD artifacts.
+      Verify: `go test -race ./pkg/modelstore -run TestParseIngestUsageSummary && go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency`
+
+- [ ] **T2 · All-replica bounded poller, Contract A decoder, and poller-owned `datax.RingBuffer`**
+      Blocked by: T1
+      Owns: `pkg/worker/controllers/worker/model_deployment_forger_poller.go`, `pkg/worker/controllers/worker/model_deployment_forger_poller_test.go`
+      Gate: review
+      Acceptance: `ModelDeploymentForgerPoller` implements `NeedLeaderElection() == false`, lists `ModelDeploymentForger` and label-filtered sandbox Pods from informer caches, scrapes only `Phase == Forging` active sandboxes with concurrency cap `8`, `1.5s` timeout, `1 MiB` body cap, and no redirects; single poller goroutine owns per-`(namespace, forger, role)` `datax.RingBuffer` (`cap = 256`), prunes deleted entries, publishes immutable `ForgerLiveRound` snapshots via `datax.Snapshot`; Contract A decoder re-sanitizes reasons (`<= 160` chars, control chars stripped), clamps `dslTier`, and caps slices (`16` packs, `32` kernels, `20` events).
+      Verify: `go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForgerPoller`
+
+- [ ] **T3 · Leader-gated low-cardinality `gpustack_forger_*` Prometheus collector**
+      Blocked by: T2
+      Owns: `pkg/worker/controllers/worker/model_deployment_forger_collector.go`, `pkg/worker/controllers/worker/model_deployment_forger_collector_test.go`, `pkg/worker/controllers/worker/model_deployment_forger.go`, `pkg/worker/controllers/worker/model_deployment_forger_metrics.go`
+      Gate: review
+      Acceptance: `ModelDeploymentForgerCollector` reads solely from informer caches and `poller.Snapshot()` (zero HTTP I/O in `Collect()`), gates live emission on leader election, exports all Contract C gauge families using `forger_namespace` with closed-enum `op_family`/`artifact_format`/`code` allowlists, emits deployment-wide `gpustack_forger_cumulative_tokens` without `role` deduped by `PodUID` and unbilled `activeGeneration`, passes `prometheus.NewPedanticRegistry()`, and completes `< 5 ms` p99 for 100 roles.
+      Verify: `go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForgerCollector`
+
+- [ ] **T4 · Enriched `v1.ModelDeploymentForgerMetrics` subresource and golden wire-contract fixtures**
+      Blocked by: T2
+      Owns: `pkg/worker/extensionapis/worker/model_deployment_forger.metrics.go`, `pkg/worker/extensionapis/worker/model_deployment_forger_metrics_test.go`, `pkg/worker/extensionapis/worker/testdata/**`
+      Acceptance: `ModelDeploymentForgerMetricsHandler` serves all Contract B fields (`modelName`, `mode`, `suspend`, `conditions`, `sloSpec`, `sloState`, `observedBottlenecks`, `activeKernelArtifact`, `previousKernelArtifact`, `kernelDispatchByFormat`, `canaryProgress`, `attention`, enriched `liveSandbox`, `historySource`, `history[]`), reuses `poller.Snapshot()` with bounded fallback scrape when missing/stale, and golden JSON fixture tests verify Contract A decoding and Contract B serialization (including `cachedTokens` explicit `0` vs omitted and tri-state `sloMet`).
+      Verify: `go test -race ./pkg/worker/extensionapis/worker -run TestModelDeploymentForgerMetrics`
+
+- [ ] **T5 · Shared Grafana 12.2.4 dashboard and opt-in standalone monitoring Helm chart**
+      Blocked by: T3
+      Owns: `deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json`, `deploy/gpustack-operator/chart/templates/monitoring/**`, `deploy/gpustack-operator/chart/templates/_helpers.tpl`, `deploy/gpustack-operator/chart/values.yaml`, `deploy/gpustack-operator/chart/values.schema.json`, `deploy/gpustack-operator/chart/README.md`, `deploy/gpustack-operator/chart/ci/test-standalone-monitoring.sh`, `hack/lint.sh`
+      Acceptance: Grafana 12.2.4 dashboard JSON (`uid: prometheus`, `/etc/dashboards`) covers all Contract C panels with `$forger_namespace`/`$forger`/`$target`/`$role` variables and defensive `max by (...)` queries; `observability.standaloneMonitoring.enabled` defaults to `false` rendering zero Prometheus/Grafana objects; enabling it renders `prom/prometheus:v3.5.1` (HTTPS `:443` scrape of worker with bearer auth, `honor_labels: false`) and `grafana/grafana:12.2.4` under `global.imageRegistry` auto-loading the Forger dashboard; `make generate chart` and `make lint chart` pass.
+      Verify: `make lint chart`
+
+- [ ] **T6 · Observability documentation, spec closure, and full local readiness gate**
+      Blocked by: T4, T5
+      Owns: `docs/modules/model-deployment/forger.md`, `docs/reference/model-deployment-forger-internals.md`, `specs/2026-12-15-forger-live-observability-and-metrics.md`
+      Acceptance: `docs/modules/model-deployment/forger.md` and `docs/reference/model-deployment-forger-internals.md` document live observability metrics, Prometheus gauge families, Grafana dashboard provisioning, opt-in standalone monitoring, and enriched `/metrics` wire contracts; `docs/README.md` stays synchronized; spec `Status:` advances to `Shipped` with all tasks checked; `make generate`, `make build`, `go test -race`, `make lint`, `make lint chart`, and `make lint docs` all pass.
+      Verify: `make lint docs`
 
 ### Test Plan
-> TODO — completed by `my-plan`.
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this
+code solid enough prior to committing the changes necessary to implement this enhancement.
+
+#### Prerequisite testing updates
+- Extend `pkg/modelstore/usage_test.go` and `pkg/worker/controllers/worker/model_deployment_forger_usage_netpol_test.go` to cover optional `cachedTokens` (explicit `0`, positive accumulation, and omitted `nil` preservation) while keeping all existing billing tests green.
+
+#### Unit tests
+- `pkg/modelstore`: `2026-12-15` - `>= 85%` (`TestParseIngestUsageSummary` covering `cachedTokens` nil vs `0` vs positive, per-model merge, overflow folding)
+- `pkg/worker/controllers/worker`: `2026-12-15` - `>= 80%` on new poller/collector files (`TestModelDeploymentForgerPoller` covering active-only scraping across 50 Idle + 4 Forging roles, bounded concurrency, 1 MiB cap, `RingBuffer` capacity 256, deletion pruning, `-race` concurrent reads, Contract A sanitization/clamping; `TestModelDeploymentForgerCollector` covering `prometheus.NewPedanticRegistry()`, leader vs standby gating, `forger_namespace` label hygiene, multi-role `gpustack_forger_cumulative_tokens` PodUID/generation billing-boundary dedupe, per-`op_family` aggregation, `artifact_format` clamping, SLO target/observed/met, all attention rules, and `< 5 ms` p99 latency across 100 roles)
+- `pkg/worker/extensionapis/worker`: `2026-12-15` - `>= 85%` (`TestModelDeploymentForgerMetrics` covering existing live/idle/error behavior, poller snapshot reuse + stale fallback, `canaryProgress` from `forger-window`, `attention[]`, `history[]` + `historySource`, and Contract A / Contract B golden JSON fixture round-trips)
+- `deploy/gpustack-operator/chart`: `2026-12-15` - chart render tests (`deploy/gpustack-operator/chart/ci/test-standalone-monitoring.sh` asserting zero Prometheus/Grafana manifests by default and pinned `v3.5.1`/`12.2.4` under `global.imageRegistry` when enabled)
+
+#### Integration tests
+- Cross-repo integration verification between `gpustack-operator` (`feat-forger-live-observability`) and `forgevo` (`feat-live-forging-observability`) validating Contract A (`:9095`), Contract B (`/metrics` subresource), and Contract C (Prometheus series) using pinned golden wire fixtures and live scrape tests; coordinated externally after local readiness gates pass.
+
+#### e2e tests
+- Not required for this local readiness gate; standalone Helm chart rendering (`test-standalone-monitoring.sh`, `make lint chart`), `prometheus.NewPedanticRegistry()` collector verification, and `httptest`-backed poller/subresource tests cover all operator contracts deterministically without a live cluster. Full in-cluster chart/e2e verification remains available via `gpustack-operator-chart-e2e` and `gpustack-operator-e2e`.
 
 ## Alternatives
 1. **Query Prometheus from inside `gpustack-operator` (`--prometheus-url` on the operator)**: Rejected. Adding an outbound Prometheus HTTP client introduces SSRF and credential-management complexity inside the cluster control plane and departs from the passive Kubernetes Prometheus scrape model. Clients (`forgevo status`/`watch`) query Prometheus directly instead.
