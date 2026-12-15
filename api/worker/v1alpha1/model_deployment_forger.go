@@ -1416,6 +1416,12 @@ type ModelDeploymentForgerModelUsage struct {
 	//
 	// +optional
 	DurationMs int64 `json:"durationMs,omitempty" protobuf:"varint,8,opt,name=durationMs"`
+
+	// CachedTokens is the number of cached prompt tokens reported for Model, when available.
+	// Omitted when unknown; explicit 0 indicates zero cache hits.
+	//
+	// +optional
+	CachedTokens *int64 `json:"cachedTokens,omitempty" protobuf:"varint,9,opt,name=cachedTokens"`
 }
 
 // ModelDeploymentForgerUsageSummary records deployment-wide cumulative token, cost, and time
@@ -1485,6 +1491,12 @@ type ModelDeploymentForgerUsageSummary struct {
 	// +listMapKey=model
 	// +k8s:validation:maxItems=16
 	ByModel []ModelDeploymentForgerModelUsage `json:"byModel,omitempty" protobuf:"bytes,12,rep,name=byModel"`
+
+	// CachedTokens is the cumulative cached prompt token count across generations, when reported.
+	// Omitted when unknown; explicit 0 indicates zero cache hits.
+	//
+	// +optional
+	CachedTokens *int64 `json:"cachedTokens,omitempty" protobuf:"varint,13,opt,name=cachedTokens"`
 }
 
 // ModelDeploymentForgerGenerationUsage records per-generation budgets, token usage, cost, and
@@ -1563,6 +1575,12 @@ type ModelDeploymentForgerGenerationUsage struct {
 	// +listMapKey=model
 	// +k8s:validation:maxItems=16
 	ByModel []ModelDeploymentForgerModelUsage `json:"byModel,omitempty" protobuf:"bytes,14,rep,name=byModel"`
+
+	// CachedTokens is the cached prompt token count consumed during this generation, when reported.
+	// Omitted when unknown; explicit 0 indicates zero cache hits.
+	//
+	// +optional
+	CachedTokens *int64 `json:"cachedTokens,omitempty" protobuf:"varint,15,opt,name=cachedTokens"`
 }
 
 // ModelDeploymentForgerGenerationOutcome classifies the terminal result of one forge generation.

@@ -1,0 +1,22 @@
+{{- if .Values.observability.standaloneMonitoring.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gpustack-operator.grafana.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.observability.standaloneMonitoring.grafana.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

@@ -10,6 +10,7 @@ syntax = "proto2";
 
 package gpustack.ai.gpustack.api.worker.v1;
 
+import "gpustack.ai/gpustack/api/v1/generated.proto";
 import "gpustack.ai/gpustack/api/worker/v1alpha1/generated.proto";
 import "k8s.io/api/core/v1/generated.proto";
 import "k8s.io/apimachinery/pkg/api/resource/generated.proto";
@@ -873,6 +874,79 @@ message ModelDeploymentForger {
   optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerStatus status = 3;
 }
 
+// ModelDeploymentForgerAttentionItem represents one active warning or critical alert for a role.
+message ModelDeploymentForgerAttentionItem {
+  // Severity classifies alert urgency ("warning" or "critical").
+  optional string severity = 1;
+
+  // Code is a closed machine-readable alert code matching gpustack_forger_attention.
+  optional string code = 2;
+
+  // Message provides a short human-readable summary of the alert.
+  optional string message = 3;
+
+  // ObservedAt records when this alert condition was last observed or transitioned.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time observedAt = 4;
+}
+
+// ModelDeploymentForgerCanaryProgress reports replacement-slot canary observation window progress.
+message ModelDeploymentForgerCanaryProgress {
+  // Active reports whether a canary promotion observation window is currently in progress.
+  optional bool active = 1;
+
+  // WindowSeconds is the configured canary observation window duration in seconds.
+  optional int32 windowSeconds = 2;
+
+  // ElapsedSeconds is the elapsed duration in seconds since the canary window started.
+  optional int64 elapsedSeconds = 3;
+
+  // SampleCount is the number of completed requests observed in the latest baseline or canary
+  // window.
+  optional int64 sampleCount = 4;
+
+  // Verdict is the current canary verdict (pass, fail, inconclusive, observing, or empty).
+  optional string verdict = 5;
+
+  // ArtifactName names the ModelKernelArtifact being evaluated or most recently promoted.
+  optional string artifactName = 6;
+}
+
+// ModelDeploymentForgerHistorySample captures one polling-round snapshot in the operator's
+// bounded per-role rolling history.
+message ModelDeploymentForgerHistorySample {
+  // Timestamp is when the poller captured this sample.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time timestamp = 1;
+
+  // Phase is the role's lifecycle phase at capture time.
+  optional string phase = 2;
+
+  // RunnerPhase is the active sandbox runner's phase at capture time, when forging.
+  optional string runnerPhase = 3;
+
+  // OuterGeneration is the role's activeGeneration counter at capture time.
+  optional int64 outerGeneration = 4;
+
+  // InnerGeneration is the active sandbox runner's internal generation counter at capture time.
+  optional int64 innerGeneration = 5;
+
+  // TotalTokens is the active sandbox's live total token count at capture time (0 when idle).
+  optional int64 totalTokens = 6;
+
+  // CumulativeTokens is the deployment-wide restart-safe cumulative total token count at capture
+  // time.
+  optional int64 cumulativeTokens = 7;
+
+  // BestSpeedup is the maximum best speedup observed across targeted kernels at capture time.
+  optional double bestSpeedup = 8;
+
+  // SLOMet reports whether the role's serving SLO baseline is satisfied, or omitted when no
+  // baseline exists.
+  optional bool sloMet = 9;
+
+  // AttentionCount is the number of active attention items for this role at capture time.
+  optional int32 attentionCount = 10;
+}
+
 // ModelDeploymentForgerList holds the list of ModelDeploymentForgers.
 //
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -880,6 +954,116 @@ message ModelDeploymentForgerList {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta metadata = 1;
 
   repeated ModelDeploymentForger items = 2;
+}
+
+// ModelDeploymentForgerLiveBudget reports lifetime token budget context from the active runner.
+message ModelDeploymentForgerLiveBudget {
+  // MaxTotalTokens is the configured lifetime total token cap, when set.
+  optional int64 maxTotalTokens = 1;
+
+  // PriorTotalTokens is the cumulative token spend from prior completed generations.
+  optional int64 priorTotalTokens = 2;
+
+  // RemainingTotalTokens is the remaining lifetime token allowance, when MaxTotalTokens is set.
+  optional int64 remainingTotalTokens = 3;
+}
+
+// ModelDeploymentForgerLiveEvent records one bounded, sanitized recent event from an active
+// ForgeSandbox runner.
+message ModelDeploymentForgerLiveEvent {
+  // TS is the event timestamp formatted as RFC3339.
+  optional string ts = 1;
+
+  // Gen is the runner's internal generation number when the event occurred, if applicable.
+  optional int64 gen = 2;
+
+  // Key is the targeted localKernelKey associated with the event, if any.
+  optional string key = 3;
+
+  // Event classifies the event type (start, eval, decision, dsl_escalation, saturated, warning,
+  // done, or error).
+  optional string event = 4;
+
+  // Status reports the short outcome status associated with the event, if any.
+  optional string status = 5;
+
+  // Speedup reports the measured speedup ratio associated with the event, if any.
+  optional double speedup = 6;
+
+  // Reason is a sanitized single-line diagnostic summary (at most 160 chars).
+  optional string reason = 7;
+}
+
+// ModelDeploymentForgerLiveKBPack describes one knowledge pack loaded by the active sandbox runner.
+message ModelDeploymentForgerLiveKBPack {
+  // Name is the manifest identifier of the loaded knowledge pack.
+  optional string name = 1;
+
+  // Version is the manifest version string of the loaded knowledge pack.
+  optional string version = 2;
+
+  // Origin classifies where the pack came from ("builtin", "external", or "overlay").
+  optional string origin = 3;
+}
+
+// ModelDeploymentForgerLiveSLO reports SLO targets, observed baselines, and Amdahl feasibility
+// context from the active sandbox runner.
+message ModelDeploymentForgerLiveSLO {
+  // Metric names the primary SLO objective metric.
+  optional string metric = 1;
+
+  // Scope selects whether throughput targets apply per role or per deployment.
+  optional string scope = 2;
+
+  // SLOFingerprint is the canonical digest identifying the active SLO target configuration.
+  optional string sloFingerprint = 3;
+
+  // TargetRequestsPerSecond is the configured request Goodput target in requests per second.
+  optional double targetRequestsPerSecond = 4;
+
+  // TargetGenerationTokensPerSecond is the configured generation token throughput target.
+  optional double targetGenerationTokensPerSecond = 5;
+
+  // TargetPromptTokensPerSecond is the configured prompt token throughput target.
+  optional double targetPromptTokensPerSecond = 6;
+
+  // TTFTTargetMilliseconds is the configured time-to-first-token ceiling in milliseconds.
+  optional double ttftTargetMilliseconds = 7;
+
+  // ITLTargetMilliseconds is the configured inter-token latency ceiling in milliseconds.
+  optional double itlTargetMilliseconds = 8;
+
+  // LatencyQuantile is the tail quantile in (0, 1] at which latency targets are evaluated.
+  optional double latencyQuantile = 9;
+
+  // MaxErrorRate is the maximum allowed server error or timeout fraction in [0, 1].
+  optional double maxErrorRate = 10;
+
+  // ObservedRequestsPerSecond is the observed baseline request Goodput rate.
+  optional double observedRequestsPerSecond = 11;
+
+  // ObservedGenerationTokensPerSecond is the observed baseline generation token throughput.
+  optional double observedGenerationTokensPerSecond = 12;
+
+  // ObservedPromptTokensPerSecond is the observed baseline prompt token throughput.
+  optional double observedPromptTokensPerSecond = 13;
+
+  // ObservedTTFTMilliseconds is the observed baseline time to first token in milliseconds.
+  optional double observedTtftMilliseconds = 14;
+
+  // ObservedITLMilliseconds is the observed baseline inter-token latency in milliseconds.
+  optional double observedItlMilliseconds = 15;
+
+  // ObservedErrorRate is the observed baseline error rate fraction in [0, 1].
+  optional double observedErrorRate = 16;
+
+  // AmdahlFeasible reports whether single-GPU kernel specialization can feasibly close the SLO
+  // gap under Amdahl bounds.
+  optional bool amdahlFeasible = 17;
+
+  // OptimizableShareRatio is the fraction in [0, 1] of single-GPU self-time covered by targeted
+  // kernels.
+  optional double optimizableShareRatio = 18;
 }
 
 // ModelDeploymentForgerLiveSandboxMetrics reports live progress, decision activity, and
@@ -939,12 +1123,96 @@ message ModelDeploymentForgerLiveSandboxMetrics {
 
   // ScrapeError records a best-effort diagnostic when the live metrics endpoint could not be read.
   optional string scrapeError = 18;
+
+  // Target carries the engine, hardware, and role target metadata reported by the runner.
+  optional ModelDeploymentForgerLiveTarget target = 19;
+
+  // ColdStart reports whether the runner started in cold-start mode for an unlisted architecture.
+  optional bool coldStart = 20;
+
+  // KBPacks lists up to 16 knowledge packs loaded by the active runner.
+  //
+  // +listType=atomic
+  repeated ModelDeploymentForgerLiveKBPack kbPacks = 21;
+
+  // KBPacksTruncated reports whether the runner loaded more than 16 knowledge packs.
+  optional bool kbPacksTruncated = 22;
+
+  // Budget carries lifetime token budget context reported by the runner.
+  optional ModelDeploymentForgerLiveBudget budget = 23;
+
+  // SLO carries SLO target, observed baseline, and Amdahl feasibility context from the runner.
+  optional ModelDeploymentForgerLiveSLO slo = 24;
+
+  // TargetKernels lists up to 32 targeted kernels and their live synthesis progress.
+  //
+  // +listType=atomic
+  repeated ModelDeploymentForgerLiveTargetKernel targetKernels = 25;
+
+  // RecentEvents lists up to 20 chronological, sanitized recent runner events.
+  //
+  // +listType=atomic
+  repeated ModelDeploymentForgerLiveEvent recentEvents = 26;
+}
+
+// ModelDeploymentForgerLiveTarget describes the engine, hardware, and role target reported by a
+// running ForgeSandbox runner.
+message ModelDeploymentForgerLiveTarget {
+  // Engine is the serving engine name (for example "vLLM" or "SGLang").
+  optional string engine = 1;
+
+  // EngineVersion is the normalized serving engine version.
+  optional string engineVersion = 2;
+
+  // Manufacturer is the accelerator vendor identifier (for example "nvidia" or "amd").
+  optional string manufacturer = 3;
+
+  // GPUArch is the normalized accelerator architecture identifier (for example "sm_90a").
+  optional string gpuArch = 4;
+
+  // ModelClass is the optional model architecture class reported by the runner.
+  optional string modelClass = 5;
+
+  // Role is the optional target deployment role name reported by the runner.
+  optional string role = 6;
+}
+
+// ModelDeploymentForgerLiveTargetKernel reports per-kernel progress inside an active ForgeSandbox.
+message ModelDeploymentForgerLiveTargetKernel {
+  // LocalKernelKey is the canonical single-GPU kernel identifier.
+  optional string localKernelKey = 1;
+
+  // OpFamily is the operator family name of this kernel.
+  optional string opFamily = 2;
+
+  // GPUTimeSharePercent is the profiled single-GPU self-time share in [0, 100].
+  optional double gpuTimeSharePercent = 3;
+
+  // DSLTier is the active DSL tier (triton_aot, tilelang, cuda_cpp_ptx, hip_cpp, tvm_aot, or
+  // cute_dsl; empty when unset or unknown).
+  optional string dslTier = 4;
+
+  // Status is the kernel's synthesis status (queued, forging, passed, saturated, or failed).
+  optional string status = 5;
+
+  // CandidatesEvaluated is the number of candidate implementations evaluated for this kernel.
+  optional int64 candidatesEvaluated = 6;
+
+  // CandidatesPassed is the number of candidate implementations that passed verification.
+  optional int64 candidatesPassed = 7;
+
+  // BestSpeedup is the best verified speedup ratio achieved for this kernel so far.
+  optional double bestSpeedup = 8;
+
+  // LastFailureReason is a sanitized single-line summary (at most 160 chars) of the most recent
+  // evaluation failure for this kernel, if any.
+  optional string lastFailureReason = 9;
 }
 
 // ModelDeploymentForgerMetrics is the real-time metrics subresource of ModelDeploymentForger.
-// It combines persisted deployment-wide cumulative usage and each role's latest completed
-// generation with live progress and token/time billing scraped directly from any active
-// ForgeSandbox Pod on port 9095.
+// It combines persisted deployment-wide cumulative usage, SLO and rollout status, and each role's
+// latest completed generation with live progress, token/time billing, and rolling history samples
+// collected from active ForgeSandbox Pods on port 9095.
 //
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 message ModelDeploymentForgerMetrics {
@@ -957,8 +1225,8 @@ message ModelDeploymentForgerMetrics {
   // on the forger's status.
   optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerUsageSummary usage = 3;
 
-  // Roles reports per-role lifecycle state, latest completed generation, and optional live
-  // sandbox scrape results.
+  // Roles reports per-role lifecycle state, latest completed generation, SLO and canary progress,
+  // optional live sandbox scrape results, attention alerts, and rolling history.
   //
   // +listType=map
   // +listMapKey=name
@@ -966,9 +1234,26 @@ message ModelDeploymentForgerMetrics {
 
   // Timestamp records when this metrics snapshot was assembled.
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time timestamp = 5;
+
+  // ModelName is the served model name declared on the bound target ModelDeployment.
+  optional string modelName = 6;
+
+  // Mode is the effective forging mode (ObserveOnly, Shadow, or Active).
+  optional string mode = 7;
+
+  // Suspend reports whether the forger is currently suspended.
+  optional bool suspend = 8;
+
+  // Conditions carries the forger's current status conditions (Bound, Active, Blocked, Ready,
+  // and RunnerMisconfigured).
+  //
+  // +listType=map
+  // +listMapKey=type
+  repeated .gpustack.ai.gpustack.api.v1.Condition conditions = 9;
 }
 
-// ModelDeploymentForgerRoleMetrics reports persisted and live metrics for one targeted role.
+// ModelDeploymentForgerRoleMetrics reports persisted, live, and rolling-history metrics for one
+// targeted role.
 message ModelDeploymentForgerRoleMetrics {
   // Name is the targeted role name in ModelDeployment.spec.roles.
   optional string name = 1;
@@ -985,6 +1270,47 @@ message ModelDeploymentForgerRoleMetrics {
   // LiveSandbox carries live progress and usage scraped from the role's active ForgeSandbox Pod
   // when one is currently running.
   optional ModelDeploymentForgerLiveSandboxMetrics liveSandbox = 5;
+
+  // SLOSpec carries the explicit service-level objective targets configured for this role, if any.
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerRoleSLOSpec sloSpec = 6;
+
+  // SLOState carries the persisted SLO fingerprint, promoted Goodput baseline, and reopen counts.
+  optional .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerRoleSLOStatus sloState = 7;
+
+  // ObservedBottlenecks lists the hottest eligible single-GPU operator bottlenecks from the latest
+  // probe pass.
+  //
+  // +listType=atomic
+  repeated .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerBottleneck observedBottlenecks = 8;
+
+  // ActiveKernelArtifact names the ModelKernelArtifact currently promoted or staged for this role.
+  optional string activeKernelArtifact = 9;
+
+  // PreviousKernelArtifact names the prior ModelKernelArtifact retained for rollback.
+  optional string previousKernelArtifact = 10;
+
+  // KernelDispatchByFormat summarizes observed serving kernel dispatch hits and fallbacks by
+  // artifact format.
+  //
+  // +listType=map
+  // +listMapKey=artifactFormat
+  repeated .gpustack.ai.gpustack.api.worker.v1alpha1.ModelDeploymentForgerArtifactFormatDispatch kernelDispatchByFormat = 11;
+
+  // CanaryProgress summarizes the active or recently evaluated replacement-slot canary SLO window.
+  optional ModelDeploymentForgerCanaryProgress canaryProgress = 12;
+
+  // Attention lists up to 16 active actionable warnings and critical alerts for this role.
+  //
+  // +listType=atomic
+  repeated ModelDeploymentForgerAttentionItem attention = 13;
+
+  // HistorySource identifies where History samples came from ("ring_buffer" or empty when absent).
+  optional string historySource = 14;
+
+  // History holds up to 256 chronological short-window samples retained by the operator poller.
+  //
+  // +listType=atomic
+  repeated ModelDeploymentForgerHistorySample history = 15;
 }
 
 // ModelDeploymentForgerStateArtifact is the v1 view of a campaign state bundle published by one

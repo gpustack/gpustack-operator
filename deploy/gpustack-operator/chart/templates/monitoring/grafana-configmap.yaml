@@ -1,0 +1,50 @@
+{{- if .Values.observability.standaloneMonitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-provisioning
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  datasource-prometheus.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://{{ include "gpustack-operator.prometheus.fullname" . }}.{{ include "gpustack-operator.namespace" . }}.svc:{{ .Values.observability.standaloneMonitoring.prometheus.port }}
+        isDefault: true
+        editable: false
+  dashboards-provider.yaml: |
+    apiVersion: 1
+    providers:
+      - name: gpustack-dashboards
+        orgId: 1
+        type: file
+        disableDeletion: false
+        allowUiUpdates: true
+        options:
+          path: /etc/dashboards
+          foldersFromFilesStructure: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  forger-live-observability.json: |-
+{{ .Files.Get "files/dashboards/forger-live-observability.json" | indent 4 }}
+{{- end }}

@@ -32,6 +32,10 @@ type ModelDeploymentForgerModelUsageApplyConfiguration struct {
 	// DurationMs is the cumulative latency in milliseconds spent waiting on Model.
 	//
 	DurationMs *int64 `json:"durationMs,omitempty"`
+	// CachedTokens is the number of cached prompt tokens reported for Model, when available.
+	// Omitted when unknown; explicit 0 indicates zero cache hits.
+	//
+	CachedTokens *int64 `json:"cachedTokens,omitempty"`
 }
 
 // ModelDeploymentForgerModelUsageApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerModelUsage type for use with
@@ -101,5 +105,13 @@ func (b *ModelDeploymentForgerModelUsageApplyConfiguration) WithCostMicrousd(val
 // If called multiple times, the DurationMs field is set to the value of the last call.
 func (b *ModelDeploymentForgerModelUsageApplyConfiguration) WithDurationMs(value int64) *ModelDeploymentForgerModelUsageApplyConfiguration {
 	b.DurationMs = &value
+	return b
+}
+
+// WithCachedTokens sets the CachedTokens field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the CachedTokens field is set to the value of the last call.
+func (b *ModelDeploymentForgerModelUsageApplyConfiguration) WithCachedTokens(value int64) *ModelDeploymentForgerModelUsageApplyConfiguration {
+	b.CachedTokens = &value
 	return b
 }

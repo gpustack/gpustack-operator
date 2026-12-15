@@ -1,0 +1,339 @@
+{
+  "apiVersion": "worker.gpustack.ai/v1",
+  "kind": "ModelDeploymentForgerMetrics",
+  "metadata": {
+    "name": "qwen3-32b-forger",
+    "namespace": "ml-prod"
+  },
+  "targetName": "qwen3-32b-deploy",
+  "modelName": "Qwen/Qwen3-32B",
+  "mode": "Active",
+  "suspend": false,
+  "conditions": [
+    {
+      "type": "Bound",
+      "status": "True",
+      "reason": "Bound",
+      "message": "Bound to ModelDeployment qwen3-32b-deploy",
+      "lastTransitionTime": "2026-12-15T05:00:00Z"
+    },
+    {
+      "type": "Active",
+      "status": "True",
+      "reason": "InProgress",
+      "message": "Forging role Decode generation 3",
+      "lastTransitionTime": "2026-12-15T06:00:00Z"
+    }
+  ],
+  "usage": {
+    "inputTokens": 10200000,
+    "outputTokens": 2300000,
+    "reasoningTokens": 310000,
+    "cachedTokens": 920000,
+    "totalTokens": 12500000,
+    "modelCalls": 240,
+    "costMicrousd": 580000,
+    "wallTimeMs": 3600000,
+    "llmDurationMs": 2100000,
+    "evalDurationMs": 1200000,
+    "decisionDurationMs": 45000,
+    "completeness": "complete",
+    "byModel": [
+      {
+        "model": "glm-5.3",
+        "inputTokens": 9200000,
+        "outputTokens": 2100000,
+        "reasoningTokens": 310000,
+        "cachedTokens": 920000,
+        "totalTokens": 11300000,
+        "modelCalls": 210,
+        "costMicrousd": 550000,
+        "durationMs": 2055000
+      }
+    ]
+  },
+  "timestamp": "2026-12-15T06:04:10Z",
+  "roles": [
+    {
+      "name": "Decode",
+      "phase": "Forging",
+      "activeGeneration": 3,
+      "sloSpec": {
+        "scope": "Role",
+        "windowSeconds": 60,
+        "metric": "Goodput",
+        "targetRequestsPerSecond": "15",
+        "targetGenerationTokensPerSecond": "1200",
+        "ttftTargetMilliseconds": "250",
+        "itlTargetMilliseconds": "30",
+        "latencyQuantile": "950m",
+        "maxErrorRate": "10m"
+      },
+      "sloState": {
+        "sloFingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "reopenAttempts": 1,
+        "promotedGoodputBaseline": {
+          "goodputRequestsPerSecond": "11400m",
+          "goodputGenerationTokensPerSecond": "940",
+          "ttftMilliseconds": "265",
+          "itlMilliseconds": "34500m",
+          "errorRate": "2m",
+          "sampleCount": 128,
+          "servingSLOMet": false,
+          "deficitWindows": 2,
+          "latencyQuantile": "0.95",
+          "observedAt": "2026-12-15T05:55:00Z"
+        }
+      },
+      "observedBottlenecks": [
+        {
+          "localKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+          "opFamily": "rmsnorm",
+          "gpuTimeSharePercent": "24.5",
+          "observedAt": "2026-12-15T05:58:00Z"
+        },
+        {
+          "localKernelKey": "vllm/0.19/nvidia/sm_90a/layernorm/1bb6df2c18da0e7a",
+          "opFamily": "layernorm",
+          "gpuTimeSharePercent": "12.0",
+          "observedAt": "2026-12-15T05:58:00Z"
+        }
+      ],
+      "activeKernelArtifact": "qwen3-32b-decode-gen2",
+      "previousKernelArtifact": "qwen3-32b-decode-gen1",
+      "kernelDispatchByFormat": [
+        {
+          "artifactFormat": "device_aot",
+          "applicableInvocations": 50000,
+          "forgedExecutions": 49980,
+          "shapeMismatches": 15,
+          "runtimeFallbacks": 5
+        }
+      ],
+      "canaryProgress": {
+        "active": true,
+        "windowSeconds": 60,
+        "elapsedSeconds": 42,
+        "sampleCount": 88,
+        "verdict": "observing",
+        "artifactName": "qwen3-32b-decode-gen2"
+      },
+      "attention": [
+        {
+          "severity": "warning",
+          "code": "BudgetNearLimit",
+          "message": "Pod token usage reached 82% of budget",
+          "observedAt": "2026-12-15T06:04:00Z"
+        }
+      ],
+      "historySource": "ring_buffer",
+      "history": [
+        {
+          "timestamp": "2026-12-15T06:01:00Z",
+          "phase": "Forging",
+          "runnerPhase": "architect",
+          "outerGeneration": 3,
+          "innerGeneration": 0,
+          "totalTokens": 120000,
+          "cumulativeTokens": 12620000,
+          "bestSpeedup": 1.0,
+          "sloMet": false,
+          "attentionCount": 0
+        },
+        {
+          "timestamp": "2026-12-15T06:02:30Z",
+          "phase": "Forging",
+          "runnerPhase": "eval",
+          "outerGeneration": 3,
+          "innerGeneration": 1,
+          "totalTokens": 310000,
+          "cumulativeTokens": 12810000,
+          "bestSpeedup": 1.52,
+          "sloMet": null,
+          "attentionCount": 0
+        },
+        {
+          "timestamp": "2026-12-15T06:04:05Z",
+          "phase": "Forging",
+          "runnerPhase": "implementer",
+          "outerGeneration": 3,
+          "innerGeneration": 2,
+          "totalTokens": 505000,
+          "cumulativeTokens": 13005000,
+          "bestSpeedup": 1.84,
+          "sloMet": true,
+          "attentionCount": 1
+        }
+      ],
+      "lastGeneration": {
+        "generation": 2,
+        "artifactName": "qwen3-32b-decode-gen2",
+        "outcome": "Promoted",
+        "reason": "Promoted",
+        "startedAt": "2026-12-15T05:10:00Z",
+        "finishedAt": "2026-12-15T05:45:00Z",
+        "usage": {
+          "tokenBudget": 30000000,
+          "wallTimeBudgetMs": 1800000,
+          "inputTokens": 5000000,
+          "outputTokens": 1000000,
+          "totalTokens": 6000000,
+          "cachedTokens": 0,
+          "modelCalls": 110,
+          "costMicrousd": 290000,
+          "wallTimeMs": 1500000,
+          "completeness": "complete"
+        }
+      },
+      "liveSandbox": {
+        "podName": "forge-qwen3-32b-decode-g3",
+        "podIP": "10.244.1.42",
+        "active": true,
+        "runnerPhase": "implementer",
+        "generation": 2,
+        "maxGenerations": 16,
+        "activeKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+        "candidatesEvaluated": 5,
+        "candidatesPassed": 3,
+        "bestSpeedupByKey": {
+          "vllm/0.19/nvidia/sm_90a/layernorm/1bb6df2c18da0e7a": "1.32",
+          "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f": "1.84"
+        },
+        "decisionMode": "openai-compatible-fast",
+        "decisionCalls": 2,
+        "decisionFallbacks": 0,
+        "decisionLastAction": "continue_refining",
+        "usage": {
+          "tokenBudget": 30000000,
+          "wallTimeBudgetMs": 1800000,
+          "inputTokens": 420000,
+          "outputTokens": 85000,
+          "reasoningTokens": 12000,
+          "cachedTokens": 45000,
+          "totalTokens": 505000,
+          "modelCalls": 11,
+          "costMicrousd": 24500,
+          "wallTimeMs": 245000,
+          "llmDurationMs": 140000,
+          "evalDurationMs": 82000,
+          "decisionDurationMs": 3200,
+          "completeness": "complete",
+          "byModel": [
+            {
+              "model": "glm-5.3",
+              "inputTokens": 380000,
+              "outputTokens": 78000,
+              "reasoningTokens": 12000,
+              "totalTokens": 458000,
+              "modelCalls": 9,
+              "costMicrousd": 23000,
+              "durationMs": 136800
+            }
+          ]
+        },
+        "startedAt": "2026-12-15T06:00:00Z",
+        "updatedAt": "2026-12-15T06:04:05Z",
+        "target": {
+          "engine": "vllm",
+          "engineVersion": "0.19.0",
+          "manufacturer": "nvidia",
+          "gpuArch": "sm_90a",
+          "modelClass": "Qwen3-32B",
+          "role": "Decode"
+        },
+        "coldStart": false,
+        "kbPacks": [
+          {
+            "name": "core-shared",
+            "version": "0.1.0",
+            "origin": "builtin"
+          },
+          {
+            "name": "platform-cuda-core",
+            "version": "0.1.0",
+            "origin": "builtin"
+          }
+        ],
+        "kbPacksTruncated": false,
+        "budget": {
+          "maxTotalTokens": 100000000,
+          "priorTotalTokens": 12500000,
+          "remainingTotalTokens": 86995000
+        },
+        "slo": {
+          "metric": "Goodput",
+          "scope": "Role",
+          "sloFingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "targetRequestsPerSecond": 15,
+          "targetGenerationTokensPerSecond": 1200,
+          "ttftTargetMilliseconds": 250,
+          "itlTargetMilliseconds": 30,
+          "latencyQuantile": 0.95,
+          "maxErrorRate": 0.01,
+          "observedRequestsPerSecond": 11.4,
+          "observedGenerationTokensPerSecond": 940,
+          "observedTtftMilliseconds": 265,
+          "observedItlMilliseconds": 34.5,
+          "observedErrorRate": 0.002,
+          "amdahlFeasible": true,
+          "optimizableShareRatio": 0.365
+        },
+        "targetKernels": [
+          {
+            "localKernelKey": "vllm/0.19/nvidia/sm_90a/layernorm/1bb6df2c18da0e7a",
+            "opFamily": "layernorm",
+            "gpuTimeSharePercent": 12.0,
+            "dslTier": "triton_aot",
+            "status": "passed",
+            "candidatesEvaluated": 2,
+            "candidatesPassed": 1,
+            "bestSpeedup": 1.32,
+            "lastFailureReason": ""
+          },
+          {
+            "localKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+            "opFamily": "rmsnorm",
+            "gpuTimeSharePercent": 24.5,
+            "dslTier": "cuda_cpp_ptx",
+            "status": "forging",
+            "candidatesEvaluated": 3,
+            "candidatesPassed": 2,
+            "bestSpeedup": 1.84,
+            "lastFailureReason": "EVAL_PARITY_FAILED: max_abs_diff=0.025 > atol=0.01"
+          }
+        ],
+        "recentEvents": [
+          {
+            "ts": "2026-12-15T06:00:01Z",
+            "event": "start",
+            "status": "ok"
+          },
+          {
+            "ts": "2026-12-15T06:02:45Z",
+            "gen": 1,
+            "key": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+            "event": "eval",
+            "status": "passed",
+            "speedup": 1.84
+          }
+        ]
+      }
+    },
+    {
+      "name": "Prefill",
+      "phase": "Idle",
+      "activeGeneration": 1,
+      "historySource": "",
+      "lastGeneration": {
+        "generation": 1,
+        "outcome": "Skipped",
+        "reason": "NoEligibleBottlenecks",
+        "usage": {
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "totalTokens": 0
+        }
+      }
+    }
+  ]
+}

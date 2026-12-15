@@ -22,6 +22,7 @@ type IngestModelUsage struct {
 	InputTokens     int64  `json:"inputTokens,omitempty"`
 	OutputTokens    int64  `json:"outputTokens,omitempty"`
 	ReasoningTokens int64  `json:"reasoningTokens,omitempty"`
+	CachedTokens    *int64 `json:"cachedTokens,omitempty"`
 	TotalTokens     int64  `json:"totalTokens,omitempty"`
 	ModelCalls      int64  `json:"modelCalls,omitempty"`
 	CostMicrousd    int64  `json:"costMicrousd,omitempty"`
@@ -36,6 +37,7 @@ type IngestUsageSummary struct {
 	InputTokens        int64              `json:"inputTokens,omitempty"`
 	OutputTokens       int64              `json:"outputTokens,omitempty"`
 	ReasoningTokens    int64              `json:"reasoningTokens,omitempty"`
+	CachedTokens       *int64             `json:"cachedTokens,omitempty"`
 	TotalTokens        int64              `json:"totalTokens,omitempty"`
 	ModelCalls         int64              `json:"modelCalls,omitempty"`
 	CostMicrousd       int64              `json:"costMicrousd,omitempty"`
@@ -54,6 +56,7 @@ type rawIngestUsageSummary struct {
 	InputTokens        int64              `json:"inputTokens,omitempty"`
 	OutputTokens       int64              `json:"outputTokens,omitempty"`
 	ReasoningTokens    int64              `json:"reasoningTokens,omitempty"`
+	CachedTokens       *int64             `json:"cachedTokens,omitempty"`
 	TotalTokens        int64              `json:"totalTokens,omitempty"`
 	ModelCalls         int64              `json:"modelCalls,omitempty"`
 	CostMicrousd       int64              `json:"costMicrousd,omitempty"`
@@ -95,6 +98,7 @@ func normalizeRawIngestUsage(raw rawIngestUsageSummary) (*IngestUsageSummary, bo
 		InputTokens:        clampNonNegativeInt64(raw.InputTokens),
 		OutputTokens:       clampNonNegativeInt64(raw.OutputTokens),
 		ReasoningTokens:    clampNonNegativeInt64(raw.ReasoningTokens),
+		CachedTokens:       CloneOptionalNonNegativeInt64(raw.CachedTokens),
 		TotalTokens:        clampNonNegativeInt64(raw.TotalTokens),
 		ModelCalls:         clampNonNegativeInt64(raw.ModelCalls),
 		CostMicrousd:       clampNonNegativeInt64(raw.CostMicrousd),
@@ -125,6 +129,7 @@ func (u *IngestUsageSummary) HasData() bool {
 		u.InputTokens > 0 ||
 		u.OutputTokens > 0 ||
 		u.ReasoningTokens > 0 ||
+		u.CachedTokens != nil ||
 		u.TotalTokens > 0 ||
 		u.ModelCalls > 0 ||
 		u.CostMicrousd > 0 ||
@@ -188,6 +193,7 @@ func NormalizeIngestModelUsageList(entries []IngestModelUsage) []IngestModelUsag
 		cur.InputTokens = SaturatingAddInt64(cur.InputTokens, inTok)
 		cur.OutputTokens = SaturatingAddInt64(cur.OutputTokens, outTok)
 		cur.ReasoningTokens = SaturatingAddInt64(cur.ReasoningTokens, reasonTok)
+		cur.CachedTokens = SaturatingAddOptionalInt64(cur.CachedTokens, e.CachedTokens)
 		cur.TotalTokens = SaturatingAddInt64(cur.TotalTokens, totalTok)
 		cur.ModelCalls = SaturatingAddInt64(cur.ModelCalls, clampNonNegativeInt64(e.ModelCalls))
 		cur.CostMicrousd = SaturatingAddInt64(cur.CostMicrousd, clampNonNegativeInt64(e.CostMicrousd))
@@ -224,6 +230,7 @@ func NormalizeIngestModelUsageList(entries []IngestModelUsage) []IngestModelUsag
 			overflow.InputTokens = SaturatingAddInt64(overflow.InputTokens, extra.InputTokens)
 			overflow.OutputTokens = SaturatingAddInt64(overflow.OutputTokens, extra.OutputTokens)
 			overflow.ReasoningTokens = SaturatingAddInt64(overflow.ReasoningTokens, extra.ReasoningTokens)
+			overflow.CachedTokens = SaturatingAddOptionalInt64(overflow.CachedTokens, extra.CachedTokens)
 			overflow.TotalTokens = SaturatingAddInt64(overflow.TotalTokens, extra.TotalTokens)
 			overflow.ModelCalls = SaturatingAddInt64(overflow.ModelCalls, extra.ModelCalls)
 			overflow.CostMicrousd = SaturatingAddInt64(overflow.CostMicrousd, extra.CostMicrousd)
@@ -236,6 +243,7 @@ func NormalizeIngestModelUsageList(entries []IngestModelUsage) []IngestModelUsag
 				kept[i].InputTokens = SaturatingAddInt64(kept[i].InputTokens, overflow.InputTokens)
 				kept[i].OutputTokens = SaturatingAddInt64(kept[i].OutputTokens, overflow.OutputTokens)
 				kept[i].ReasoningTokens = SaturatingAddInt64(kept[i].ReasoningTokens, overflow.ReasoningTokens)
+				kept[i].CachedTokens = SaturatingAddOptionalInt64(kept[i].CachedTokens, overflow.CachedTokens)
 				kept[i].TotalTokens = SaturatingAddInt64(kept[i].TotalTokens, overflow.TotalTokens)
 				kept[i].ModelCalls = SaturatingAddInt64(kept[i].ModelCalls, overflow.ModelCalls)
 				kept[i].CostMicrousd = SaturatingAddInt64(kept[i].CostMicrousd, overflow.CostMicrousd)
@@ -271,6 +279,34 @@ func SaturatingAddInt64(a, b int64) int64 {
 		return math.MaxInt64
 	}
 	return a + b
+}
+
+// CloneOptionalNonNegativeInt64 copies an optional non-negative int64 value, preserving nil
+// while clamping negative values to 0.
+func CloneOptionalNonNegativeInt64(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	clamped := clampNonNegativeInt64(*v)
+	return &clamped
+}
+
+// SaturatingAddOptionalInt64 adds two optional non-negative int64 values. Nil means unknown:
+// adding nil to nil yields nil, while adding a known value (including explicit 0) produces a
+// non-nil saturated sum.
+func SaturatingAddOptionalInt64(a, b *int64) *int64 {
+	if a == nil && b == nil {
+		return nil
+	}
+	var av, bv int64
+	if a != nil {
+		av = clampNonNegativeInt64(*a)
+	}
+	if b != nil {
+		bv = clampNonNegativeInt64(*b)
+	}
+	sum := SaturatingAddInt64(av, bv)
+	return &sum
 }
 
 // truncateValidUTF8 sanitizes s to valid UTF-8 and truncates at a rune boundary so the result

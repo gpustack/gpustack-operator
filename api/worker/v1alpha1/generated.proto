@@ -3862,6 +3862,12 @@ message ModelDeploymentForgerGenerationUsage {
   // +listMapKey=model
   // +k8s:validation:maxItems=16
   repeated ModelDeploymentForgerModelUsage byModel = 14;
+
+  // CachedTokens is the cached prompt token count consumed during this generation, when reported.
+  // Omitted when unknown; explicit 0 indicates zero cache hits.
+  //
+  // +optional
+  optional int64 cachedTokens = 15;
 }
 
 // ModelDeploymentForgerGoodputBaseline summarizes the sanitized Goodput and latency baseline
@@ -4034,6 +4040,12 @@ message ModelDeploymentForgerModelUsage {
   //
   // +optional
   optional int64 durationMs = 8;
+
+  // CachedTokens is the number of cached prompt tokens reported for Model, when available.
+  // Omitted when unknown; explicit 0 indicates zero cache hits.
+  //
+  // +optional
+  optional int64 cachedTokens = 9;
 }
 
 // ModelDeploymentForgerProbeSpec configures bounded short-window sentinel profiling.
@@ -5028,6 +5040,12 @@ message ModelDeploymentForgerUsageSummary {
   // +listMapKey=model
   // +k8s:validation:maxItems=16
   repeated ModelDeploymentForgerModelUsage byModel = 12;
+
+  // CachedTokens is the cumulative cached prompt token count across generations, when reported.
+  // Omitted when unknown; explicit 0 indicates zero cache hits.
+  //
+  // +optional
+  optional int64 cachedTokens = 13;
 }
 
 // ModelDeploymentForgerWindow is the JSON payload stored in the forger-window annotation on a

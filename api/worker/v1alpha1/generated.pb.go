@@ -7059,6 +7059,11 @@ func (m *ModelDeploymentForgerGenerationUsage) MarshalToSizedBuffer(dAtA []byte)
 	_ = i
 	var l int
 	_ = l
+	if m.CachedTokens != nil {
+		i = encodeVarintGenerated(dAtA, i, uint64(*m.CachedTokens))
+		i--
+		dAtA[i] = 0x78
+	}
 	if len(m.ByModel) > 0 {
 		for iNdEx := len(m.ByModel) - 1; iNdEx >= 0; iNdEx-- {
 			{
@@ -7421,6 +7426,11 @@ func (m *ModelDeploymentForgerModelUsage) MarshalToSizedBuffer(dAtA []byte) (int
 	_ = i
 	var l int
 	_ = l
+	if m.CachedTokens != nil {
+		i = encodeVarintGenerated(dAtA, i, uint64(*m.CachedTokens))
+		i--
+		dAtA[i] = 0x48
+	}
 	i = encodeVarintGenerated(dAtA, i, uint64(m.DurationMs))
 	i--
 	dAtA[i] = 0x40
@@ -9043,6 +9053,11 @@ func (m *ModelDeploymentForgerUsageSummary) MarshalToSizedBuffer(dAtA []byte) (i
 	_ = i
 	var l int
 	_ = l
+	if m.CachedTokens != nil {
+		i = encodeVarintGenerated(dAtA, i, uint64(*m.CachedTokens))
+		i--
+		dAtA[i] = 0x68
+	}
 	if len(m.ByModel) > 0 {
 		for iNdEx := len(m.ByModel) - 1; iNdEx >= 0; iNdEx-- {
 			{
@@ -18960,6 +18975,9 @@ func (m *ModelDeploymentForgerGenerationUsage) Size() (n int) {
 			n += 1 + l + sovGenerated(uint64(l))
 		}
 	}
+	if m.CachedTokens != nil {
+		n += 1 + sovGenerated(uint64(*m.CachedTokens))
+	}
 	return n
 }
 
@@ -19078,6 +19096,9 @@ func (m *ModelDeploymentForgerModelUsage) Size() (n int) {
 	n += 1 + sovGenerated(uint64(m.ModelCalls))
 	n += 1 + sovGenerated(uint64(m.CostMicrousd))
 	n += 1 + sovGenerated(uint64(m.DurationMs))
+	if m.CachedTokens != nil {
+		n += 1 + sovGenerated(uint64(*m.CachedTokens))
+	}
 	return n
 }
 
@@ -19679,6 +19700,9 @@ func (m *ModelDeploymentForgerUsageSummary) Size() (n int) {
 			l = e.Size()
 			n += 1 + l + sovGenerated(uint64(l))
 		}
+	}
+	if m.CachedTokens != nil {
+		n += 1 + sovGenerated(uint64(*m.CachedTokens))
 	}
 	return n
 }
@@ -24232,6 +24256,7 @@ func (this *ModelDeploymentForgerGenerationUsage) String() string {
 		`DecisionDurationMs:` + fmt.Sprintf("%v", this.DecisionDurationMs) + `,`,
 		`Completeness:` + fmt.Sprintf("%v", this.Completeness) + `,`,
 		`ByModel:` + repeatedStringForByModel + `,`,
+		`CachedTokens:` + valueToStringGenerated(this.CachedTokens) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -24318,6 +24343,7 @@ func (this *ModelDeploymentForgerModelUsage) String() string {
 		`ModelCalls:` + fmt.Sprintf("%v", this.ModelCalls) + `,`,
 		`CostMicrousd:` + fmt.Sprintf("%v", this.CostMicrousd) + `,`,
 		`DurationMs:` + fmt.Sprintf("%v", this.DurationMs) + `,`,
+		`CachedTokens:` + valueToStringGenerated(this.CachedTokens) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -24756,6 +24782,7 @@ func (this *ModelDeploymentForgerUsageSummary) String() string {
 		`DecisionDurationMs:` + fmt.Sprintf("%v", this.DecisionDurationMs) + `,`,
 		`Completeness:` + fmt.Sprintf("%v", this.Completeness) + `,`,
 		`ByModel:` + repeatedStringForByModel + `,`,
+		`CachedTokens:` + valueToStringGenerated(this.CachedTokens) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -47774,6 +47801,26 @@ func (m *ModelDeploymentForgerGenerationUsage) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 15:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CachedTokens", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.CachedTokens = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
@@ -48845,6 +48892,26 @@ func (m *ModelDeploymentForgerModelUsage) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CachedTokens", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.CachedTokens = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
@@ -54080,6 +54147,26 @@ func (m *ModelDeploymentForgerUsageSummary) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 13:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CachedTokens", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.CachedTokens = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])

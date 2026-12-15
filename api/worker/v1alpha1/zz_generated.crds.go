@@ -8561,6 +8561,12 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																								"model",
 																							},
 																							Properties: map[string]v1.JSONSchemaProps{
+																								"cachedTokens": {
+																									Description: "CachedTokens is the number of cached prompt tokens reported for Model, when available.\nOmitted when unknown; explicit 0 indicates zero cache hits.",
+																									Type:        "integer",
+																									Format:      "int64",
+																									Nullable:    true,
+																								},
 																								"costMicrousd": {
 																									Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.",
 																									Type:        "integer",
@@ -8610,6 +8616,12 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																						"model",
 																					},
 																					XListType: ptr.To[string]("map"),
+																				},
+																				"cachedTokens": {
+																					Description: "CachedTokens is the cached prompt token count consumed during this generation, when reported.\nOmitted when unknown; explicit 0 indicates zero cache hits.",
+																					Type:        "integer",
+																					Format:      "int64",
+																					Nullable:    true,
 																				},
 																				"completeness": {
 																					Description: "Completeness reports whether this generation's accounting is \"complete\" or \"partial\".",
@@ -8969,6 +8981,12 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																"model",
 															},
 															Properties: map[string]v1.JSONSchemaProps{
+																"cachedTokens": {
+																	Description: "CachedTokens is the number of cached prompt tokens reported for Model, when available.\nOmitted when unknown; explicit 0 indicates zero cache hits.",
+																	Type:        "integer",
+																	Format:      "int64",
+																	Nullable:    true,
+																},
 																"costMicrousd": {
 																	Description: "CostMicrousd is the estimated spend in micro-USD (1e-6 USD) attributed to Model.",
 																	Type:        "integer",
@@ -9018,6 +9036,12 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 														"model",
 													},
 													XListType: ptr.To[string]("map"),
+												},
+												"cachedTokens": {
+													Description: "CachedTokens is the cumulative cached prompt token count across generations, when reported.\nOmitted when unknown; explicit 0 indicates zero cache hits.",
+													Type:        "integer",
+													Format:      "int64",
+													Nullable:    true,
 												},
 												"completeness": {
 													Description: "Completeness reports whether all contributing generations provided complete accounting\n(\"complete\") or whether one or more generations reported partial figures (\"partial\").",

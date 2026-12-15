@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -146,6 +147,22 @@ func (r *ModelDeploymentForgerReconciler) SetupController(_ context.Context, opt
 	if r.Now == nil {
 		r.Now = time.Now
 	}
+
+	// Start the all-replica bounded poller (NeedLeaderElection == false) and a leader-gated
+	// Prometheus collector so every worker replica serves warm /metrics subresource snapshots
+	// while only the elected leader exports live gpustack_forger_* Prometheus gauges.
+	poller := NewModelDeploymentForgerPoller(r.Client)
+	setDefaultModelDeploymentForgerPoller(poller)
+	if err := opts.Manager.Add(poller); err != nil {
+		return fmt.Errorf("register modeldeploymentforger live poller: %w", err)
+	}
+	leaderFlag := new(atomic.Bool)
+	if err := opts.Manager.Add(&forgerLeaderTracker{isLeader: leaderFlag}); err != nil {
+		return fmt.Errorf("register modeldeploymentforger leader tracker: %w", err)
+	}
+	ensureForgerLiveCollectorRegistered(
+		NewModelDeploymentForgerCollector(r.Client, poller, leaderFlag.Load),
+	)
 
 	return ctrl.NewControllerManagedBy(opts.Manager).
 		Named("modeldeploymentforger").

@@ -241,13 +241,58 @@ func (in ModelDeploymentForger) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerAttentionItem) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerAttentionItem"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerCanaryProgress) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerCanaryProgress"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerHistorySample) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerHistorySample"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerList) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.ModelDeploymentForgerList"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveBudget) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveBudget"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveEvent) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveEvent"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveKBPack) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveKBPack"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveSLO) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveSLO"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerLiveSandboxMetrics) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveSandboxMetrics"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveTarget) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveTarget"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerLiveTargetKernel) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelDeploymentForgerLiveTargetKernel"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

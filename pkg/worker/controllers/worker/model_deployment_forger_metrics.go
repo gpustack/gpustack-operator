@@ -28,7 +28,11 @@ const (
 )
 
 var (
-	forgerMetricsOnce sync.Once
+	forgerMetricsOnce   sync.Once
+	forgerLiveCollector struct {
+		mu         sync.Mutex
+		registered prometheus.Collector
+	}
 
 	// ForgerProbesTotal counts short-window sentinel probes initiated by ModelDeploymentForger.
 	ForgerProbesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -139,6 +143,33 @@ func ensureForgerMetricsRegistered() {
 	})
 }
 
+func ensureForgerLiveCollectorRegistered(collector prometheus.Collector) {
+	registerForgerLiveCollector(ctrlmetrics.Registry, collector)
+}
+
+func registerForgerLiveCollector(reg prometheus.Registerer, collector prometheus.Collector) {
+	if collector == nil || reg == nil {
+		return
+	}
+	forgerLiveCollector.mu.Lock()
+	defer forgerLiveCollector.mu.Unlock()
+
+	if forgerLiveCollector.registered != nil {
+		reg.Unregister(forgerLiveCollector.registered)
+		forgerLiveCollector.registered = nil
+	}
+	if err := reg.Register(collector); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			forgerLiveCollector.registered = are.ExistingCollector
+			return
+		}
+		ctrl.Log.Error(err, "register forger live metric collector")
+		return
+	}
+	forgerLiveCollector.registered = collector
+}
+
 func recordForgerProbeMetric(engine, result string, durationSeconds float64) {
 	ensureForgerMetricsRegistered()
 	if engine == "" {
@@ -230,6 +261,9 @@ func recordForgerUsageMetrics(u *workercore.ModelDeploymentForgerGenerationUsage
 			if m.ReasoningTokens > 0 {
 				ForgerLLMTokensTotal.WithLabelValues(model, "reasoning").Add(float64(m.ReasoningTokens))
 			}
+			if m.CachedTokens != nil && *m.CachedTokens > 0 {
+				ForgerLLMTokensTotal.WithLabelValues(model, "cached").Add(float64(*m.CachedTokens))
+			}
 			if m.CostMicrousd > 0 {
 				ForgerLLMCostMicrousdTotal.WithLabelValues(model).Add(float64(m.CostMicrousd))
 			}
@@ -243,6 +277,9 @@ func recordForgerUsageMetrics(u *workercore.ModelDeploymentForgerGenerationUsage
 		}
 		if u.ReasoningTokens > 0 {
 			ForgerLLMTokensTotal.WithLabelValues("unknown", "reasoning").Add(float64(u.ReasoningTokens))
+		}
+		if u.CachedTokens != nil && *u.CachedTokens > 0 {
+			ForgerLLMTokensTotal.WithLabelValues("unknown", "cached").Add(float64(*u.CachedTokens))
 		}
 		if u.InputTokens == 0 && u.OutputTokens == 0 && u.ReasoningTokens == 0 && u.TotalTokens > 0 {
 			ForgerLLMTokensTotal.WithLabelValues("unknown", "total").Add(float64(u.TotalTokens))

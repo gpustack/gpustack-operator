@@ -25,6 +25,8 @@ function chart_lint() {
     bash "${ROOT_DIR}/deploy/gpustack-operator/chart/ci/test-topograph.sh"
   HELM_BIN="$(gpustack::helm::helm::bin)" \
     bash "${ROOT_DIR}/deploy/gpustack-operator/chart/ci/test-model-transfer.sh"
+  HELM_BIN="$(gpustack::helm::helm::bin)" \
+    bash "${ROOT_DIR}/deploy/gpustack-operator/chart/ci/test-standalone-monitoring.sh"
   bash "${ROOT_DIR}/deploy/gpustack-operator/chart/ci/test-kueue-releases.sh"
   gpustack::helm::lint "${ROOT_DIR}/deploy/gpustack-operator/chart"
 }

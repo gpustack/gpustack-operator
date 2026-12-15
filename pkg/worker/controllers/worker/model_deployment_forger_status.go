@@ -147,6 +147,7 @@ func generationUsageFromIngest(u *modelstore.IngestUsageSummary) *workercore.Mod
 		InputTokens:        u.InputTokens,
 		OutputTokens:       u.OutputTokens,
 		ReasoningTokens:    u.ReasoningTokens,
+		CachedTokens:       modelstore.CloneOptionalNonNegativeInt64(u.CachedTokens),
 		TotalTokens:        u.TotalTokens,
 		ModelCalls:         u.ModelCalls,
 		CostMicrousd:       u.CostMicrousd,
@@ -166,6 +167,7 @@ func generationUsageFromIngest(u *modelstore.IngestUsageSummary) *workercore.Mod
 					InputTokens:     norm[i].InputTokens,
 					OutputTokens:    norm[i].OutputTokens,
 					ReasoningTokens: norm[i].ReasoningTokens,
+					CachedTokens:    modelstore.CloneOptionalNonNegativeInt64(norm[i].CachedTokens),
 					TotalTokens:     norm[i].TotalTokens,
 					ModelCalls:      norm[i].ModelCalls,
 					CostMicrousd:    norm[i].CostMicrousd,
@@ -191,6 +193,7 @@ func accumulateForgerUsage(
 	sum.InputTokens = modelstore.SaturatingAddInt64(sum.InputTokens, gen.InputTokens)
 	sum.OutputTokens = modelstore.SaturatingAddInt64(sum.OutputTokens, gen.OutputTokens)
 	sum.ReasoningTokens = modelstore.SaturatingAddInt64(sum.ReasoningTokens, gen.ReasoningTokens)
+	sum.CachedTokens = modelstore.SaturatingAddOptionalInt64(sum.CachedTokens, gen.CachedTokens)
 	sum.TotalTokens = modelstore.SaturatingAddInt64(sum.TotalTokens, gen.TotalTokens)
 	sum.ModelCalls = modelstore.SaturatingAddInt64(sum.ModelCalls, gen.ModelCalls)
 	sum.CostMicrousd = modelstore.SaturatingAddInt64(sum.CostMicrousd, gen.CostMicrousd)
@@ -215,6 +218,7 @@ func accumulateForgerUsage(
 				InputTokens:     m.InputTokens,
 				OutputTokens:    m.OutputTokens,
 				ReasoningTokens: m.ReasoningTokens,
+				CachedTokens:    modelstore.CloneOptionalNonNegativeInt64(m.CachedTokens),
 				TotalTokens:     m.TotalTokens,
 				ModelCalls:      m.ModelCalls,
 				CostMicrousd:    m.CostMicrousd,
@@ -228,6 +232,7 @@ func accumulateForgerUsage(
 				InputTokens:     m.InputTokens,
 				OutputTokens:    m.OutputTokens,
 				ReasoningTokens: m.ReasoningTokens,
+				CachedTokens:    modelstore.CloneOptionalNonNegativeInt64(m.CachedTokens),
 				TotalTokens:     m.TotalTokens,
 				ModelCalls:      m.ModelCalls,
 				CostMicrousd:    m.CostMicrousd,
@@ -242,6 +247,7 @@ func accumulateForgerUsage(
 				InputTokens:     norm[i].InputTokens,
 				OutputTokens:    norm[i].OutputTokens,
 				ReasoningTokens: norm[i].ReasoningTokens,
+				CachedTokens:    modelstore.CloneOptionalNonNegativeInt64(norm[i].CachedTokens),
 				TotalTokens:     norm[i].TotalTokens,
 				ModelCalls:      norm[i].ModelCalls,
 				CostMicrousd:    norm[i].CostMicrousd,
