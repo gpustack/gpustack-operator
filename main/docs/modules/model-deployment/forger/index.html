@@ -1656,8 +1656,9 @@ watermark eviction does not remove them mid-rollout.</li>
 </span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; describe mdf &lt;forger-name&gt;
 </span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get md &lt;deployment&gt; -o <span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{&#34;\n&#34;}{end}&#39;</span></span></span></code></pre></div>
 </div>
-<p>Query persisted token/cost totals and live sandbox progress (when the runner serves <code>:9095</code>) via
-the read-only <code>metrics</code> subresource:</p>
+<p>Query persisted token/cost totals, SLO and canary progress, active attention alerts, rolling
+ring-buffer history, and live sandbox progress (when the runner serves <code>:9095</code>) via the read-only
+<code>metrics</code> subresource:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl get --raw <span class="s2">&#34;/apis/worker.gpustack.ai/v1/namespaces/&lt;ns&gt;/modeldeploymentforgers/&lt;name&gt;/metrics&#34;</span> <span class="p">|</span> jq .</span></span></code></pre></div>
@@ -1666,6 +1667,17 @@ the read-only <code>metrics</code> subresource:</p>
 <li><strong>Role progress</strong>: <code>status.roles[].phase</code> steps through <code>Idle</code>, <code>Probing</code>, <code>Forging</code>,
 <code>Verifying</code>, <code>Publishing</code>, and <code>Promoting</code>, while <code>generations[0]</code> holds the latest outcome and
 usage summary.</li>
+<li><strong>Short-window history</strong>: Every <code>gpustack-operator-worker</code> replica runs a bounded poller that
+retains up to <code>256</code> per-role samples (<code>historySource: &quot;ring_buffer&quot;</code>) so <code>/metrics</code> returns
+recent trends even without Prometheus.</li>
+<li><strong>Prometheus and Grafana</strong>: The elected worker leader exports low-cardinality
+<code>gpustack_forger_*</code> gauges on <code>/metrics</code> using <code>forger_namespace</code> (<code>honor_labels: false</code> safe).
+Provision <code>deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json</code>
+(datasource <code>uid: prometheus</code>, dashboard <code>uid: gpustack-forger-live-observability</code>,
+<code>/etc/dashboards/forger/</code>).</li>
+<li><strong>Standalone monitoring (dev/test only)</strong>: Disabled by default so production clusters keep
+their own monitoring stack; enable with <code>--set observability.standaloneMonitoring.enabled=true</code>
+to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.</li>
 <li><strong>Lifecycle Events</strong>: <code>kubectl describe mdf &lt;name&gt;</code> records <code>ProbeCompleted</code>, <code>SandboxCreated</code>,
 <code>ForgeStatePublished</code>, <code>KernelArtifactCreated</code>, <code>PromotionStarted</code>, and <code>GenerationPromoted</code> or
 <code>GenerationRolledBack</code>.</li>
