@@ -414,7 +414,10 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
   `gpustack_forger_*` gauges on `/metrics` using `forger_namespace` (`honor_labels: false` safe).
   Provision `deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json`
   (datasource `uid: prometheus`, dashboard `uid: gpustack-forger-live-observability`,
-  `/etc/dashboards/forger/`), or enable `--set observability.standaloneMonitoring.enabled=true`.
+  `/etc/dashboards/forger/`).
+- **Standalone monitoring (dev/test only)**: Disabled by default so production clusters keep
+  their own monitoring stack; enable with `--set observability.standaloneMonitoring.enabled=true`
+  to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.
 - **Lifecycle Events**: `kubectl describe mdf <name>` records `ProbeCompleted`, `SandboxCreated`,
   `ForgeStatePublished`, `KernelArtifactCreated`, `PromotionStarted`, and `GenerationPromoted` or
   `GenerationRolledBack`.
