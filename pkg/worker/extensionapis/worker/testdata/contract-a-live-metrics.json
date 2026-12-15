@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "active": true,
+  "phase": "implementer",
+  "generation": 2,
+  "maxGenerations": 16,
+  "activeKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+  "candidatesEvaluated": 5,
+  "candidatesPassed": 3,
+  "bestSpeedupByKey": {
+    "vllm/0.19/nvidia/sm_90a/layernorm/1bb6df2c18da0e7a": 1.32,
+    "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f": 1.84
+  },
+  "decision": {
+    "mode": "openai-compatible-fast",
+    "calls": 2,
+    "fallbacks": 0,
+    "lastAction": "continue_refining"
+  },
+  "usage": {
+    "tokenBudget": 30000000,
+    "wallTimeBudgetMs": 1800000,
+    "inputTokens": 420000,
+    "outputTokens": 85000,
+    "reasoningTokens": 12000,
+    "cachedTokens": 45000,
+    "totalTokens": 505000,
+    "modelCalls": 11,
+    "costMicrousd": 24500,
+    "wallTimeMs": 245000,
+    "llmDurationMs": 140000,
+    "evalDurationMs": 82000,
+    "decisionDurationMs": 3200,
+    "completeness": "complete",
+    "byModel": [
+      {
+        "model": "glm-5.3",
+        "inputTokens": 380000,
+        "outputTokens": 78000,
+        "reasoningTokens": 12000,
+        "totalTokens": 458000,
+        "modelCalls": 9,
+        "costMicrousd": 23000,
+        "durationMs": 136800
+      },
+      {
+        "model": "glm-5.3-flash",
+        "inputTokens": 40000,
+        "outputTokens": 7000,
+        "reasoningTokens": 0,
+        "totalTokens": 47000,
+        "modelCalls": 2,
+        "costMicrousd": 1500,
+        "durationMs": 3200
+      }
+    ]
+  },
+  "startedAt": "2026-12-15T06:00:00.000Z",
+  "updatedAt": "2026-12-15T06:04:05.000Z",
+  "target": {
+    "engine": "vllm",
+    "engineVersion": "0.19.0",
+    "manufacturer": "nvidia",
+    "gpuArch": "sm_90a",
+    "modelClass": "Qwen3-32B",
+    "role": "Decode"
+  },
+  "coldStart": false,
+  "kbPacks": [
+    {
+      "name": "core-shared",
+      "version": "0.1.0",
+      "origin": "builtin"
+    },
+    {
+      "name": "platform-cuda-core",
+      "version": "0.1.0",
+      "origin": "builtin"
+    }
+  ],
+  "kbPacksTruncated": false,
+  "budget": {
+    "maxTotalTokens": 100000000,
+    "priorTotalTokens": 12500000,
+    "remainingTotalTokens": 86995000
+  },
+  "slo": {
+    "metric": "Goodput",
+    "scope": "Role",
+    "sloFingerprint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "targetRequestsPerSecond": 15,
+    "targetGenerationTokensPerSecond": 1200,
+    "ttftTargetMilliseconds": 250,
+    "itlTargetMilliseconds": 30,
+    "latencyQuantile": 0.95,
+    "maxErrorRate": 0.01,
+    "observedRequestsPerSecond": 11.4,
+    "observedGenerationTokensPerSecond": 940,
+    "observedTtftMilliseconds": 265,
+    "observedItlMilliseconds": 34.5,
+    "observedErrorRate": 0.002,
+    "amdahlFeasible": true,
+    "optimizableShareRatio": 0.365
+  },
+  "targetKernels": [
+    {
+      "localKernelKey": "vllm/0.19/nvidia/sm_90a/layernorm/1bb6df2c18da0e7a",
+      "opFamily": "layernorm",
+      "gpuTimeSharePercent": 12.0,
+      "dslTier": "triton_aot",
+      "status": "passed",
+      "candidatesEvaluated": 2,
+      "candidatesPassed": 1,
+      "bestSpeedup": 1.32,
+      "lastFailureReason": null
+    },
+    {
+      "localKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "opFamily": "rmsnorm",
+      "gpuTimeSharePercent": 24.5,
+      "dslTier": "cuda_cpp_ptx",
+      "status": "forging",
+      "candidatesEvaluated": 3,
+      "candidatesPassed": 2,
+      "bestSpeedup": 1.84,
+      "lastFailureReason": "EVAL_PARITY_FAILED: max_abs_diff=0.025 > atol=0.01"
+    }
+  ],
+  "recentEvents": [
+    {
+      "ts": "2026-12-15T06:00:01.000Z",
+      "gen": null,
+      "key": null,
+      "event": "start",
+      "status": "ok",
+      "speedup": null,
+      "reason": null
+    },
+    {
+      "ts": "2026-12-15T06:01:20.000Z",
+      "gen": 0,
+      "key": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "event": "dsl_escalation",
+      "status": "triton_aot->cuda_cpp_ptx",
+      "speedup": null,
+      "reason": "DSL_ESCALATION: microsecond_engine_baseline"
+    },
+    {
+      "ts": "2026-12-15T06:02:45.000Z",
+      "gen": 1,
+      "key": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "event": "eval",
+      "status": "passed",
+      "speedup": 1.84,
+      "reason": null
+    },
+    {
+      "ts": "2026-12-15T06:03:00.000Z",
+      "gen": 1,
+      "key": "vllm/0.19/nvidia/sm_90a/rmsnorm/0aa5cf1b07cf9d6f",
+      "event": "decision",
+      "status": "continue_refining",
+      "speedup": null,
+      "reason": null
+    }
+  ]
+}

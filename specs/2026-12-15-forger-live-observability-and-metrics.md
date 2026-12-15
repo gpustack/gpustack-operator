@@ -242,7 +242,7 @@ Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation 
       Acceptance: `ModelDeploymentForgerCollector` reads solely from informer caches and `poller.Snapshot()` (zero HTTP I/O in `Collect()`), gates live emission on leader election, exports all Contract C gauge families using `forger_namespace` with closed-enum `op_family`/`artifact_format`/`code` allowlists, emits deployment-wide `gpustack_forger_cumulative_tokens` without `role` deduped by `PodUID` and unbilled `activeGeneration`, passes `prometheus.NewPedanticRegistry()`, and completes `< 5 ms` p99 for 100 roles.
       Verify: `go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForgerCollector`
 
-- [ ] **T4 · Enriched `v1.ModelDeploymentForgerMetrics` subresource and golden wire-contract fixtures**
+- [x] **T4 · Enriched `v1.ModelDeploymentForgerMetrics` subresource and golden wire-contract fixtures**
       Blocked by: T2
       Owns: `pkg/worker/extensionapis/worker/model_deployment_forger.metrics.go`, `pkg/worker/extensionapis/worker/model_deployment_forger_metrics_test.go`, `pkg/worker/extensionapis/worker/testdata/**`
       Acceptance: `ModelDeploymentForgerMetricsHandler` serves all Contract B fields (`modelName`, `mode`, `suspend`, `conditions`, `sloSpec`, `sloState`, `observedBottlenecks`, `activeKernelArtifact`, `previousKernelArtifact`, `kernelDispatchByFormat`, `canaryProgress`, `attention`, enriched `liveSandbox`, `historySource`, `history[]`), reuses `poller.Snapshot()` with bounded fallback scrape when missing/stale, and golden JSON fixture tests verify Contract A decoding and Contract B serialization (including `cachedTokens` explicit `0` vs omitted and tri-state `sloMet`).

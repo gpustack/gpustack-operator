@@ -2,12 +2,8 @@ package worker
 
 import (
 	"context"
-	stdjson "encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,30 +16,38 @@ import (
 	"k8s.io/apiserver/pkg/registry/rest"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 
+	gpustack "gpustack.ai/gpustack/api/v1"
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/extensionapi"
-	"gpustack.ai/gpustack/pkg/modelforger"
-	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/httpx"
-	"gpustack.ai/gpustack/pkg/utils/json"
+	workerctrl "gpustack.ai/gpustack/pkg/worker/controllers/worker"
 )
 
 const (
-	modelDeploymentForgerMetricsTimeout  = 8 * time.Second
-	modelDeploymentForgerScrapeTimeout   = 2 * time.Second
-	modelDeploymentForgerMetricsMaxBytes = 1 << 20
-	modelDeploymentForgerMetricsPath     = "/metrics?format=json"
+	modelDeploymentForgerMetricsTimeout     = 8 * time.Second
+	modelDeploymentForgerScrapeTimeout      = 2 * time.Second
+	modelDeploymentForgerMetricsPath        = workerctrl.ForgerLiveMetricsPath
+	modelDeploymentForgerMinSnapshotMaxAge  = 45 * time.Second
+	modelDeploymentForgerHistorySourceRing  = "ring_buffer"
 )
 
 // ModelDeploymentForgerMetricsHandler handles the read-only "metrics" subresource of
-// v1.ModelDeploymentForger, combining persisted cumulative usage and latest generation status
-// with live progress scraped from any active ForgeSandbox Pod on port 9095.
+// v1.ModelDeploymentForger, combining persisted cumulative usage, SLO/canary status, and latest
+// generation status with live progress and rolling ring-buffer history from the background poller
+// (falling back to a bounded direct Pod scrape only when the snapshot is missing or stale).
 type ModelDeploymentForgerMetricsHandler struct {
 	extensionapi.GetOperation
 
 	APIReader  ctrlcli.Reader
 	HTTPClient *http.Client
+
+	// Poller supplies warm immutable live snapshots and rolling history. When nil, the handler
+	// falls back to workerctrl.DefaultModelDeploymentForgerPoller().
+	Poller *workerctrl.ModelDeploymentForgerPoller
+
+	// Now overrides time.Now for deterministic tests.
+	Now func() time.Time
 
 	// MetricsPort overrides ForgeSandboxMetricsPort (9095) when positive (used in unit tests).
 	MetricsPort int
@@ -78,6 +82,20 @@ func (h *ModelDeploymentForgerMetricsHandler) New() runtime.Object {
 
 func (h *ModelDeploymentForgerMetricsHandler) Destroy() {}
 
+func (h *ModelDeploymentForgerMetricsHandler) now() time.Time {
+	if h.Now != nil {
+		return h.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (h *ModelDeploymentForgerMetricsHandler) pollerOrDefault() *workerctrl.ModelDeploymentForgerPoller {
+	if h.Poller != nil {
+		return h.Poller
+	}
+	return workerctrl.DefaultModelDeploymentForgerPoller()
+}
+
 func (h *ModelDeploymentForgerMetricsHandler) OnGet(
 	ctx context.Context, key types.NamespacedName, _ ctrlcli.GetOptions,
 ) (runtime.Object, error) {
@@ -89,54 +107,156 @@ func (h *ModelDeploymentForgerMetricsHandler) OnGet(
 		return nil, err
 	}
 
+	now := h.now()
+
+	// Best-effort read of target ModelDeployment for modelName and forger-window canary progress.
+	var md *workercore.ModelDeployment
+	if targetName := strings.TrimSpace(mdf.Spec.TargetRef.Name); targetName != "" {
+		candidate := &workercore.ModelDeployment{}
+		if err := h.APIReader.Get(ctx, types.NamespacedName{Namespace: mdf.Namespace, Name: targetName}, candidate); err == nil {
+			md = candidate
+		}
+	}
+
+	poller := h.pollerOrDefault()
+	var round *workerctrl.ForgerLiveRound
+	maxSnapshotAge := modelDeploymentForgerMinSnapshotMaxAge
+	if poller != nil {
+		round = poller.Snapshot()
+		if doubled := 2 * poller.Period(); doubled > maxSnapshotAge {
+			maxSnapshotAge = doubled
+		}
+	}
+
+	modelName := ""
+	if md != nil {
+		modelName = strings.TrimSpace(md.Spec.Model.Name)
+	}
+
+	var conditions []gpustack.Condition
+	if len(mdf.Status.Conditions) > 0 {
+		conditions = make([]gpustack.Condition, len(mdf.Status.Conditions))
+		for i := range mdf.Status.Conditions {
+			mdf.Status.Conditions[i].DeepCopyInto(&conditions[i])
+		}
+	}
+
 	result := &worker.ModelDeploymentForgerMetrics{
 		ObjectMeta: meta.ObjectMeta{
 			Name:      mdf.Name,
 			Namespace: mdf.Namespace,
 		},
 		TargetName: mdf.Spec.TargetRef.Name,
+		ModelName:  modelName,
+		Mode:       workerctrl.EffectiveForgerModeName(mdf),
+		Suspend:    mdf.Spec.Suspend,
+		Conditions: conditions,
 		Usage:      mdf.Status.Usage.DeepCopy(),
-		Timestamp:  meta.NewTime(time.Now()),
+		Timestamp:  meta.NewTime(now),
 	}
 
-	roles := mdf.Status.Roles
-	if len(roles) == 0 && len(mdf.Spec.Roles) > 0 {
-		roles = make([]workercore.ModelDeploymentForgerRoleStatus, len(mdf.Spec.Roles))
-		for i := range mdf.Spec.Roles {
-			roles[i] = workercore.ModelDeploymentForgerRoleStatus{
-				Name:  mdf.Spec.Roles[i].Name,
-				Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
-			}
-		}
-	}
-
+	roles := workerctrl.EffectiveForgerRoleStatuses(mdf)
 	roleMetrics := make([]worker.ModelDeploymentForgerRoleMetrics, len(roles))
 	var wg sync.WaitGroup
 	for i := range roles {
 		rs := roles[i]
+		roleSpec := workerctrl.FindForgerRoleSpec(mdf, rs.Name)
+		histKey := workerctrl.ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
+
+		if result.ModelName == "" && round != nil {
+			if rmMeta, ok := round.RoleMeta[histKey]; ok && rmMeta.ModelName != "" {
+				result.ModelName = rmMeta.ModelName
+			}
+		}
+
 		rm := worker.ModelDeploymentForgerRoleMetrics{
-			Name:             rs.Name,
-			Phase:            string(rs.Phase),
-			ActiveGeneration: rs.ActiveGeneration,
+			Name:                   rs.Name,
+			Phase:                  string(rs.Phase),
+			ActiveGeneration:       rs.ActiveGeneration,
+			ActiveKernelArtifact:   rs.ActiveKernelArtifact,
+			PreviousKernelArtifact: rs.PreviousKernelArtifact,
+			SLOState:               rs.SLOState.DeepCopy(),
+			CanaryProgress:         workerctrl.ComputeForgerCanaryProgress(mdf, md, &rs, now),
+		}
+		if roleSpec != nil && roleSpec.SLO != nil {
+			rm.SLOSpec = roleSpec.SLO.DeepCopy()
+		}
+		if len(rs.ObservedBottlenecks) > 0 {
+			rm.ObservedBottlenecks = make([]workercore.ModelDeploymentForgerBottleneck, len(rs.ObservedBottlenecks))
+			for k := range rs.ObservedBottlenecks {
+				rs.ObservedBottlenecks[k].DeepCopyInto(&rm.ObservedBottlenecks[k])
+			}
+		}
+		if len(rs.KernelDispatchByFormat) > 0 {
+			rm.KernelDispatchByFormat = make([]workercore.ModelDeploymentForgerArtifactFormatDispatch, len(rs.KernelDispatchByFormat))
+			for k := range rs.KernelDispatchByFormat {
+				rs.KernelDispatchByFormat[k].DeepCopyInto(&rm.KernelDispatchByFormat[k])
+			}
 		}
 		if len(rs.Generations) > 0 {
 			rm.LastGeneration = rs.Generations[len(rs.Generations)-1].DeepCopy()
 		}
+		if round != nil {
+			if hist := round.Histories[histKey]; len(hist) > 0 {
+				copied := make([]worker.ModelDeploymentForgerHistorySample, len(hist))
+				for k := range hist {
+					hist[k].DeepCopyInto(&copied[k])
+				}
+				rm.HistorySource = modelDeploymentForgerHistorySourceRing
+				rm.History = copied
+			}
+		}
 		roleMetrics[i] = rm
 
 		if rs.ActiveSandbox != nil && strings.TrimSpace(rs.ActiveSandbox.PodName) != "" {
-			sb := rs.ActiveSandbox.DeepCopy()
-			wg.Add(1)
-			go func(idx int, activeSB *workercore.ModelDeploymentForgerSandboxStatus) {
-				defer wg.Done()
-				roleMetrics[idx].LiveSandbox = h.scrapeSandboxMetrics(ctx, mdf, activeSB)
-			}(i, sb)
+			if cached := reusablePollerLiveSandbox(round, histKey, rs.ActiveSandbox, now, maxSnapshotAge); cached != nil {
+				roleMetrics[i].LiveSandbox = cached.DeepCopy()
+			} else {
+				sb := rs.ActiveSandbox.DeepCopy()
+				wg.Add(1)
+				go func(idx int, activeSB *workercore.ModelDeploymentForgerSandboxStatus) {
+					defer wg.Done()
+					roleMetrics[idx].LiveSandbox = h.scrapeSandboxMetrics(ctx, mdf, activeSB)
+				}(i, sb)
+			}
 		}
 	}
 	wg.Wait()
 
+	for i := range roles {
+		rs := roles[i]
+		roleSpec := workerctrl.FindForgerRoleSpec(mdf, rs.Name)
+		roleMetrics[i].Attention = workerctrl.EvaluateForgerRoleAttention(mdf, roleSpec, &rs, roleMetrics[i].LiveSandbox, now)
+	}
+
 	result.Roles = roleMetrics
 	return result, nil
+}
+
+func reusablePollerLiveSandbox(
+	round *workerctrl.ForgerLiveRound,
+	key workerctrl.ForgerHistoryKey,
+	sb *workercore.ModelDeploymentForgerSandboxStatus,
+	now time.Time,
+	maxAge time.Duration,
+) *worker.ModelDeploymentForgerLiveSandboxMetrics {
+	if round == nil || sb == nil {
+		return nil
+	}
+	if now.Sub(round.CollectedAt) > maxAge {
+		return nil
+	}
+	entry := round.Sandboxes[key]
+	if entry == nil || entry.Metrics == nil {
+		return nil
+	}
+	if sb.PodUID != "" && entry.PodUID != sb.PodUID {
+		return nil
+	}
+	if entry.Metrics.PodName != "" && entry.Metrics.PodName != sb.PodName {
+		return nil
+	}
+	return entry.Metrics
 }
 
 func (h *ModelDeploymentForgerMetricsHandler) scrapeSandboxMetrics(
@@ -159,272 +279,5 @@ func (h *ModelDeploymentForgerMetricsHandler) scrapeSandboxMetrics(
 		return out
 	}
 
-	if sb.PodUID != "" && string(pod.UID) != sb.PodUID {
-		out.ScrapeError = "sandbox Pod UID mismatch"
-		return out
-	}
-
-	podIP := strings.TrimSpace(pod.Status.PodIP)
-	out.PodIP = podIP
-	if podIP == "" {
-		out.ScrapeError = "sandbox Pod has no PodIP assigned yet"
-		return out
-	}
-	if pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed {
-		out.ScrapeError = fmt.Sprintf("sandbox Pod is %s", pod.Status.Phase)
-		return out
-	}
-
-	port := h.sandboxMetricsPortOf(pod)
-	endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(port)) + modelDeploymentForgerMetricsPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		out.ScrapeError = fmt.Sprintf("build scrape request: %v", err)
-		return out
-	}
-	req.Header.Set("Accept", "application/json")
-
-	client := h.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: modelDeploymentForgerScrapeTimeout}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		out.ScrapeError = fmt.Sprintf("scrape sandbox metrics: %v", err)
-		return out
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		out.ScrapeError = fmt.Sprintf("sandbox metrics endpoint returned HTTP %d", resp.StatusCode)
-		return out
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, modelDeploymentForgerMetricsMaxBytes+1))
-	if err != nil {
-		out.ScrapeError = fmt.Sprintf("read sandbox metrics response: %v", err)
-		return out
-	}
-	if len(body) > modelDeploymentForgerMetricsMaxBytes {
-		out.ScrapeError = "sandbox metrics payload exceeds size limit"
-		return out
-	}
-
-	if err := decodeLiveSandboxMetricsPayload(body, out); err != nil {
-		out.ScrapeError = fmt.Sprintf("decode sandbox metrics: %v", err)
-		return out
-	}
-	return out
-}
-
-func (h *ModelDeploymentForgerMetricsHandler) sandboxMetricsPortOf(pod *core.Pod) int {
-	if h.MetricsPort > 0 {
-		return h.MetricsPort
-	}
-	for i := range pod.Spec.InitContainers {
-		c := &pod.Spec.InitContainers[i]
-		if c.Name != modelforger.RunnerContainerName {
-			continue
-		}
-		for j := range c.Ports {
-			if c.Ports[j].Name == modelforger.ForgeSandboxMetricsPortName && c.Ports[j].ContainerPort > 0 {
-				return int(c.Ports[j].ContainerPort)
-			}
-		}
-	}
-	for i := range pod.Spec.Containers {
-		for j := range pod.Spec.Containers[i].Ports {
-			if pod.Spec.Containers[i].Ports[j].Name == modelforger.ForgeSandboxMetricsPortName &&
-				pod.Spec.Containers[i].Ports[j].ContainerPort > 0 {
-				return int(pod.Spec.Containers[i].Ports[j].ContainerPort)
-			}
-		}
-	}
-	return int(modelforger.ForgeSandboxMetricsPort)
-}
-
-type rawLiveSandboxDecision struct {
-	Mode       string `json:"mode,omitempty"`
-	Calls      int64  `json:"calls,omitempty"`
-	Fallbacks  int64  `json:"fallbacks,omitempty"`
-	LastAction string `json:"lastAction,omitempty"`
-}
-
-type rawLiveSandboxMetrics struct {
-	Active              *bool                   `json:"active,omitempty"`
-	RunnerPhase         string                  `json:"runnerPhase,omitempty"`
-	Phase               string                  `json:"phase,omitempty"`
-	Generation          int64                   `json:"generation,omitempty"`
-	MaxGenerations      int64                   `json:"maxGenerations,omitempty"`
-	ActiveKernelKey     string                  `json:"activeKernelKey,omitempty"`
-	CandidatesEvaluated int64                   `json:"candidatesEvaluated,omitempty"`
-	CandidatesPassed    int64                   `json:"candidatesPassed,omitempty"`
-	BestSpeedupByKey    map[string]any          `json:"bestSpeedupByKey,omitempty"`
-	DecisionMode        string                  `json:"decisionMode,omitempty"`
-	DecisionCalls       int64                   `json:"decisionCalls,omitempty"`
-	DecisionFallbacks   int64                   `json:"decisionFallbacks,omitempty"`
-	DecisionLastAction  string                  `json:"decisionLastAction,omitempty"`
-	Decision            *rawLiveSandboxDecision `json:"decision,omitempty"`
-	Usage               stdjson.RawMessage      `json:"usage,omitempty"`
-	StartedAt           any                     `json:"startedAt,omitempty"`
-	UpdatedAt           any                     `json:"updatedAt,omitempty"`
-}
-
-func decodeLiveSandboxMetricsPayload(
-	body []byte,
-	out *worker.ModelDeploymentForgerLiveSandboxMetrics,
-) error {
-	var raw rawLiveSandboxMetrics
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return err
-	}
-
-	if raw.Active != nil {
-		out.Active = *raw.Active
-	} else {
-		out.Active = true
-	}
-
-	out.RunnerPhase = strings.TrimSpace(raw.RunnerPhase)
-	if out.RunnerPhase == "" {
-		out.RunnerPhase = strings.TrimSpace(raw.Phase)
-	}
-	out.Generation = max(raw.Generation, 0)
-	out.MaxGenerations = max(raw.MaxGenerations, 0)
-	out.ActiveKernelKey = strings.TrimSpace(raw.ActiveKernelKey)
-	out.CandidatesEvaluated = max(raw.CandidatesEvaluated, 0)
-	out.CandidatesPassed = max(raw.CandidatesPassed, 0)
-
-	if len(raw.BestSpeedupByKey) > 0 {
-		best := make(map[string]string, len(raw.BestSpeedupByKey))
-		for k, v := range raw.BestSpeedupByKey {
-			key := strings.TrimSpace(k)
-			if key == "" || v == nil {
-				continue
-			}
-			switch tv := v.(type) {
-			case string:
-				if trimmed := strings.TrimSpace(tv); trimmed != "" {
-					best[key] = trimmed
-				}
-			case float64:
-				best[key] = strconv.FormatFloat(tv, 'f', -1, 64)
-			case int64:
-				best[key] = strconv.FormatInt(tv, 10)
-			default:
-				if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
-					best[key] = s
-				}
-			}
-		}
-		if len(best) > 0 {
-			out.BestSpeedupByKey = best
-		}
-	}
-
-	out.DecisionMode = strings.TrimSpace(raw.DecisionMode)
-	out.DecisionCalls = max(raw.DecisionCalls, 0)
-	out.DecisionFallbacks = max(raw.DecisionFallbacks, 0)
-	out.DecisionLastAction = strings.TrimSpace(raw.DecisionLastAction)
-	if raw.Decision != nil {
-		if out.DecisionMode == "" {
-			out.DecisionMode = strings.TrimSpace(raw.Decision.Mode)
-		}
-		if out.DecisionCalls == 0 && raw.Decision.Calls > 0 {
-			out.DecisionCalls = raw.Decision.Calls
-		}
-		if out.DecisionFallbacks == 0 && raw.Decision.Fallbacks > 0 {
-			out.DecisionFallbacks = raw.Decision.Fallbacks
-		}
-		if out.DecisionLastAction == "" {
-			out.DecisionLastAction = strings.TrimSpace(raw.Decision.LastAction)
-		}
-	}
-
-	if len(raw.Usage) > 0 {
-		if parsed, ok := modelstore.ParseIngestUsageSummary(raw.Usage); ok {
-			out.Usage = liveGenerationUsageFromIngest(parsed)
-		}
-	}
-	if ts := parseFlexibleMetaTime(raw.StartedAt); ts != nil {
-		out.StartedAt = ts
-	}
-	if ts := parseFlexibleMetaTime(raw.UpdatedAt); ts != nil {
-		out.UpdatedAt = ts
-	}
-	return nil
-}
-
-func liveGenerationUsageFromIngest(
-	u *modelstore.IngestUsageSummary,
-) *workercore.ModelDeploymentForgerGenerationUsage {
-	if u == nil || !u.HasData() {
-		return nil
-	}
-	out := &workercore.ModelDeploymentForgerGenerationUsage{
-		TokenBudget:        u.TokenBudget,
-		WallTimeBudgetMs:   u.WallTimeBudgetMs,
-		InputTokens:        u.InputTokens,
-		OutputTokens:       u.OutputTokens,
-		ReasoningTokens:    u.ReasoningTokens,
-		CachedTokens:       modelstore.CloneOptionalNonNegativeInt64(u.CachedTokens),
-		TotalTokens:        u.TotalTokens,
-		ModelCalls:         u.ModelCalls,
-		CostMicrousd:       u.CostMicrousd,
-		WallTimeMs:         u.WallTimeMs,
-		LLMDurationMs:      u.LLMDurationMs,
-		EvalDurationMs:     u.EvalDurationMs,
-		DecisionDurationMs: u.DecisionDurationMs,
-		Completeness:       u.Completeness,
-	}
-	if len(u.ByModel) > 0 {
-		norm := modelstore.NormalizeIngestModelUsageList(u.ByModel)
-		if len(norm) > 0 {
-			out.ByModel = make([]workercore.ModelDeploymentForgerModelUsage, len(norm))
-			for i := range norm {
-				out.ByModel[i] = workercore.ModelDeploymentForgerModelUsage{
-					Model:           norm[i].Model,
-					InputTokens:     norm[i].InputTokens,
-					OutputTokens:    norm[i].OutputTokens,
-					ReasoningTokens: norm[i].ReasoningTokens,
-					CachedTokens:    modelstore.CloneOptionalNonNegativeInt64(norm[i].CachedTokens),
-					TotalTokens:     norm[i].TotalTokens,
-					ModelCalls:      norm[i].ModelCalls,
-					CostMicrousd:    norm[i].CostMicrousd,
-					DurationMs:      norm[i].DurationMs,
-				}
-			}
-		}
-	}
-	return out
-}
-
-func parseFlexibleMetaTime(v any) *meta.Time {
-	switch tv := v.(type) {
-	case string:
-		s := strings.TrimSpace(tv)
-		if s == "" {
-			return nil
-		}
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			mt := meta.NewTime(t.UTC())
-			return &mt
-		}
-		if t, err := time.Parse(time.RFC3339, s); err == nil {
-			mt := meta.NewTime(t.UTC())
-			return &mt
-		}
-	case float64:
-		if tv <= 0 {
-			return nil
-		}
-		// Treat values >= 1e11 as Unix milliseconds; smaller positive values as Unix seconds.
-		if tv >= 1e11 {
-			mt := meta.NewTime(time.UnixMilli(int64(tv)).UTC())
-			return &mt
-		}
-		mt := meta.NewTime(time.Unix(int64(tv), 0).UTC())
-		return &mt
-	}
-	return nil
+	return workerctrl.ScrapeSandboxPodMetrics(ctx, h.HTTPClient, sb, pod, h.MetricsPort)
 }
