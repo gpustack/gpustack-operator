@@ -878,7 +878,7 @@ def replace_arg(df_txt: str, name: str, value: str) -> str:
 mt_df_orig = read_text(os.path.join(root, "pack/model-transfer/Dockerfile"))
 values_orig = read_text(os.path.join(root, "deploy/gpustack-operator/chart/values.yaml"))
 values_92, n_sub = re.subn(
-    r"(ascend:\s*gpustack/model-transfer:)v0\.1\.1-cann\S+",
+    r"(ascend:\s*gpustack/model-transfer:)v\d+\.\d+\.\d+-cann\S+",
     r"\g<1>v0.1.1-cann9.2-a5",
     values_orig,
     count=1,
