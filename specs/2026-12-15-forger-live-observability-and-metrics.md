@@ -228,7 +228,7 @@ Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation 
       Acceptance: `cachedTokens *int64` (`omitempty`) is wired across `v1alpha1` usage types, `pkg/modelstore` ingest/normalization, controller accumulation, and `gpustack_forger_llm_tokens_total`; all Contract B additive types and fields exist on `v1.ModelDeploymentForgerMetrics` with protobuf tags and clean API descriptions; `make generate` produces clean deepcopy/proto/OpenAPI/CRD artifacts.
       Verify: `go test -race ./pkg/modelstore -run TestParseIngestUsageSummary && go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency`
 
-- [ ] **T2 · All-replica bounded poller, Contract A decoder, and poller-owned `datax.RingBuffer`**
+- [x] **T2 · All-replica bounded poller, Contract A decoder, and poller-owned `datax.RingBuffer`**
       Blocked by: T1
       Owns: `pkg/worker/controllers/worker/model_deployment_forger_poller.go`, `pkg/worker/controllers/worker/model_deployment_forger_poller_test.go`
       Gate: review

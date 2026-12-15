@@ -1,0 +1,1575 @@
+package worker
+
+import (
+	"context"
+	stdjson "encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	core "k8s.io/api/core/v1"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlmanager "sigs.k8s.io/controller-runtime/pkg/manager"
+
+	worker "gpustack.ai/gpustack/api/worker/v1"
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelforger"
+	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/modelstore"
+	"gpustack.ai/gpustack/pkg/utils/datax"
+	"gpustack.ai/gpustack/pkg/utils/httpx"
+	"gpustack.ai/gpustack/pkg/utils/json"
+	"gpustack.ai/gpustack/pkg/utils/waitx"
+)
+
+const (
+	// ForgerLiveMetricsPath is the read-only JSON endpoint served by forge-runner on port 9095.
+	ForgerLiveMetricsPath = "/metrics?format=json"
+
+	forgerPollerDefaultPeriod   = 15 * time.Second
+	forgerPollerMinPeriod       = 5 * time.Second
+	forgerPollerScrapeTimeout   = 1500 * time.Millisecond
+	forgerPollerMaxConcurrency  = 8
+	forgerPollerMaxBodyBytes    = 1 << 20
+	forgerHistoryRingCapacity   = 256
+	forgerMaxLiveKBPacks        = 16
+	forgerMaxLiveTargetKernels  = 32
+	forgerMaxLiveRecentEvents   = 20
+	forgerMaxAttentionItems     = 16
+	forgerMaxSanitizedReasonLen = 160
+	forgerMaxShortFieldLen      = 128
+
+	forgerSandboxLabelValueName      = "model-deployment-forger"
+	forgerSandboxLabelValueComponent = "forge-sandbox"
+)
+
+var (
+	defaultForgerPoller atomic.Pointer[ModelDeploymentForgerPoller]
+	ansiEscapePattern   = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+	canonicalOpFamilySet = map[string]struct{}{
+		modelkernelkey.OpFamilyRMSNorm:                  {},
+		modelkernelkey.OpFamilyFusedAddRMSNorm:          {},
+		modelkernelkey.OpFamilyLayerNorm:                {},
+		modelkernelkey.OpFamilyRopeKVAppend:             {},
+		modelkernelkey.OpFamilyActivationQuant:          {},
+		modelkernelkey.OpFamilyMoERouterTopK:            {},
+		modelkernelkey.OpFamilyMoEPermuteUnpermute:      {},
+		modelkernelkey.OpFamilyPagedAttention:           {},
+		modelkernelkey.OpFamilyRaggedPrefillAttention:   {},
+		modelkernelkey.OpFamilyMLALocal:                 {},
+		modelkernelkey.OpFamilyLinearAttentionRecurrent: {},
+		modelkernelkey.OpFamilySpeculativeVerify:        {},
+		modelkernelkey.OpFamilySamplingLogits:           {},
+		modelkernelkey.OpFamilyCustomElementwiseFusion:  {},
+		modelkernelkey.OpFamilyMoEGroupedGEMM:           {},
+		modelkernelkey.OpFamilyFP8BlockScaledGEMM:       {},
+		modelkernelkey.OpFamilyCustomOp:                 {},
+		modelkernelkey.OpFamilyFXSubgraph:               {},
+	}
+
+	canonicalDSLTierSet = map[string]struct{}{
+		"triton_aot":   {},
+		"tilelang":     {},
+		"cuda_cpp_ptx": {},
+		"hip_cpp":      {},
+		"tvm_aot":      {},
+		"cute_dsl":     {},
+	}
+
+	canonicalKernelStatusSet = map[string]struct{}{
+		"queued":    {},
+		"forging":   {},
+		"passed":    {},
+		"saturated": {},
+		"failed":    {},
+	}
+
+	canonicalLiveEventSet = map[string]struct{}{
+		"start":          {},
+		"eval":           {},
+		"decision":       {},
+		"dsl_escalation": {},
+		"saturated":      {},
+		"warning":        {},
+		"done":           {},
+		"error":          {},
+	}
+
+	canonicalKBOriginSet = map[string]struct{}{
+		"builtin":  {},
+		"external": {},
+		"overlay":  {},
+	}
+
+	canonicalRunnerPhaseSet = map[string]struct{}{
+		"startup":       {},
+		"architect":     {},
+		"diagnostician": {},
+		"implementer":   {},
+		"eval":          {},
+		"decision":      {},
+		"publish":       {},
+		"completed":     {},
+		"synthesizing":  {},
+		"verifying":     {},
+		"probing":       {},
+	}
+)
+
+// ForgerHistoryKey identifies one ModelDeploymentForger role inside the poller snapshot.
+type ForgerHistoryKey struct {
+	Namespace string
+	Forger    string
+	Role      string
+}
+
+// ForgerRoleTargetMeta carries stable engine and architecture metadata resolved for a role.
+type ForgerRoleTargetMeta struct {
+	ModelName string
+	Engine    string
+	Arch      string
+}
+
+// ForgerLiveSandboxEntry pairs one scraped live sandbox payload with the exact PodUID scraped.
+type ForgerLiveSandboxEntry struct {
+	PodUID      string
+	CollectedAt time.Time
+	Metrics     *worker.ModelDeploymentForgerLiveSandboxMetrics
+}
+
+// ForgerLiveRound is an immutable polling round published atomically through datax.Snapshot.
+// Callers reading from Snapshot.Load() must treat every map and slice in this struct as read-only.
+type ForgerLiveRound struct {
+	CollectedAt time.Time
+	Sandboxes   map[ForgerHistoryKey]*ForgerLiveSandboxEntry
+	Histories   map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample
+	RoleMeta    map[ForgerHistoryKey]ForgerRoleTargetMeta
+}
+
+// DeploymentCumulativeTokens holds deployment-wide restart-safe cumulative token totals across
+// persisted status.usage and unbilled active sandbox live deltas.
+type DeploymentCumulativeTokens struct {
+	Input     int64
+	Output    int64
+	Reasoning int64
+	Cached    *int64
+	Total     int64
+}
+
+// ModelDeploymentForgerPoller runs on every worker replica (NeedLeaderElection == false), scraping
+// active Phase == Forging ForgeSandbox Pods from informer caches with bounded concurrency and
+// publishing immutable live snapshots and per-role rolling history via datax.Snapshot.
+type ModelDeploymentForgerPoller struct {
+	client      ctrlcli.Reader
+	httpClient  *http.Client
+	period      time.Duration
+	now         func() time.Time
+	metricsPort int
+
+	round datax.Snapshot[ForgerLiveRound]
+
+	// rings is owned exclusively by the single poller loop goroutine (zero concurrent readers).
+	rings map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]
+}
+
+var (
+	_ ctrlmanager.Runnable               = (*ModelDeploymentForgerPoller)(nil)
+	_ ctrlmanager.LeaderElectionRunnable = (*ModelDeploymentForgerPoller)(nil)
+)
+
+// DefaultModelDeploymentForgerPoller returns the process-wide poller registered during worker
+// controller setup, or nil before setup has run.
+func DefaultModelDeploymentForgerPoller() *ModelDeploymentForgerPoller {
+	return defaultForgerPoller.Load()
+}
+
+func setDefaultModelDeploymentForgerPoller(p *ModelDeploymentForgerPoller) {
+	defaultForgerPoller.Store(p)
+}
+
+// ForgerPollerOption configures a ModelDeploymentForgerPoller.
+type ForgerPollerOption func(*ModelDeploymentForgerPoller)
+
+// WithForgerPollerPeriod sets the polling interval, clamped to at least 5 seconds.
+func WithForgerPollerPeriod(d time.Duration) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if d > 0 {
+			p.period = max(d, forgerPollerMinPeriod)
+		}
+	}
+}
+
+// WithForgerPollerHTTPClient overrides the HTTP client used to scrape sandbox Pods.
+func WithForgerPollerHTTPClient(c *http.Client) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if c != nil {
+			p.httpClient = c
+		}
+	}
+}
+
+// WithForgerPollerClock overrides the wall clock used to stamp rounds and history samples.
+func WithForgerPollerClock(now func() time.Time) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if now != nil {
+			p.now = now
+		}
+	}
+}
+
+// WithForgerPollerMetricsPort overrides the sandbox metrics port (used in tests).
+func WithForgerPollerMetricsPort(port int) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if port > 0 {
+			p.metricsPort = port
+		}
+	}
+}
+
+// NewModelDeploymentForgerPoller creates an all-replica bounded poller backed by informer caches.
+func NewModelDeploymentForgerPoller(
+	client ctrlcli.Reader,
+	opts ...ForgerPollerOption,
+) *ModelDeploymentForgerPoller {
+	p := &ModelDeploymentForgerPoller{
+		client: client,
+		httpClient: &http.Client{
+			Transport: httpx.Transport(httpx.TransportOptions().WithoutProxy()),
+			Timeout:   forgerPollerScrapeTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		period: forgerPollerDefaultPeriod,
+		now:    time.Now,
+		rings:  make(map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	return p
+}
+
+// NeedLeaderElection returns false so every worker replica maintains warm live snapshots and
+// rolling ring-buffer history for aggregated /metrics subresource requests.
+func (p *ModelDeploymentForgerPoller) NeedLeaderElection() bool {
+	return false
+}
+
+// Period returns the configured polling period.
+func (p *ModelDeploymentForgerPoller) Period() time.Duration {
+	if p == nil || p.period <= 0 {
+		return forgerPollerDefaultPeriod
+	}
+	return p.period
+}
+
+// Snapshot returns the latest atomically published immutable polling round, or nil before the
+// first round completes.
+func (p *ModelDeploymentForgerPoller) Snapshot() *ForgerLiveRound {
+	if p == nil {
+		return nil
+	}
+	return p.round.Load()
+}
+
+// Start runs the bounded polling loop until ctx is canceled.
+func (p *ModelDeploymentForgerPoller) Start(ctx context.Context) error {
+	return waitx.RepeatUntilContextCancel(ctx, p.period, true, func(ctx context.Context) error {
+		p.PollOnce(ctx)
+		return nil
+	})
+}
+
+type forgerScrapeTarget struct {
+	key  ForgerHistoryKey
+	mdf  *workercore.ModelDeploymentForger
+	sb   *workercore.ModelDeploymentForgerSandboxStatus
+	pod  *core.Pod
+	role string
+}
+
+// PollOnce executes one bounded polling round, updating poller-owned RingBuffer queues and
+// atomically publishing an immutable ForgerLiveRound via datax.Snapshot.
+func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
+	if p == nil || p.client == nil {
+		return
+	}
+	now := p.now().UTC()
+
+	forgerList := &workercore.ModelDeploymentForgerList{}
+	if err := p.client.List(ctx, forgerList); err != nil {
+		ctrl.Log.WithName("forger-poller").V(2).Error(err, "list ModelDeploymentForgers")
+		return
+	}
+
+	mdList := &workercore.ModelDeploymentList{}
+	mdByKey := make(map[types.NamespacedName]*workercore.ModelDeployment)
+	if err := p.client.List(ctx, mdList); err == nil {
+		for i := range mdList.Items {
+			md := &mdList.Items[i]
+			mdByKey[types.NamespacedName{Namespace: md.Namespace, Name: md.Name}] = md
+		}
+	}
+
+	// List only ForgeSandbox Pods from the informer cache using component labels.
+	podList := &core.PodList{}
+	podByKey := make(map[types.NamespacedName]*core.Pod)
+	if err := p.client.List(ctx, podList, ctrlcli.MatchingLabels{
+		modelforger.SandboxLabelName:      forgerSandboxLabelValueName,
+		modelforger.SandboxLabelComponent: forgerSandboxLabelValueComponent,
+	}); err == nil {
+		for i := range podList.Items {
+			pod := &podList.Items[i]
+			podByKey[types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}] = pod
+		}
+	}
+
+	var scrapeTargets []forgerScrapeTarget
+	for i := range forgerList.Items {
+		mdf := &forgerList.Items[i]
+		for j := range mdf.Status.Roles {
+			rs := &mdf.Status.Roles[j]
+			if rs.Phase != workercore.ModelDeploymentForgerRolePhaseForging {
+				continue
+			}
+			if rs.ActiveSandbox == nil || strings.TrimSpace(rs.ActiveSandbox.PodName) == "" {
+				continue
+			}
+			pod := podByKey[types.NamespacedName{Namespace: mdf.Namespace, Name: rs.ActiveSandbox.PodName}]
+			scrapeTargets = append(scrapeTargets, forgerScrapeTarget{
+				key:  ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name},
+				mdf:  mdf,
+				sb:   rs.ActiveSandbox,
+				pod:  pod,
+				role: rs.Name,
+			})
+		}
+	}
+
+	// Scrape active sandboxes concurrently with a strict concurrency cap of 8.
+	scraped := make([]*ForgerLiveSandboxEntry, len(scrapeTargets))
+	if len(scrapeTargets) > 0 {
+		sem := make(chan struct{}, forgerPollerMaxConcurrency)
+		var wg sync.WaitGroup
+		for idx := range scrapeTargets {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				target := scrapeTargets[i]
+				metrics := ScrapeSandboxPodMetrics(
+					ctx,
+					p.httpClient,
+					target.sb,
+					target.pod,
+					p.metricsPort,
+				)
+				scraped[i] = &ForgerLiveSandboxEntry{
+					PodUID:      target.sb.PodUID,
+					CollectedAt: now,
+					Metrics:     metrics,
+				}
+			}(idx)
+		}
+		wg.Wait()
+	}
+
+	sandboxes := make(map[ForgerHistoryKey]*ForgerLiveSandboxEntry, len(scrapeTargets))
+	for i, target := range scrapeTargets {
+		if scraped[i] != nil {
+			sandboxes[target.key] = scraped[i]
+		}
+	}
+
+	// Lazily load Node list only if at least one role needs hardware arch fallback.
+	var cachedNodes []core.Node
+	nodesLoaded := false
+	loadNodes := func() []core.Node {
+		if !nodesLoaded {
+			nodesLoaded = true
+			nl := &core.NodeList{}
+			if err := p.client.List(ctx, nl); err == nil {
+				cachedNodes = nl.Items
+			}
+		}
+		return cachedNodes
+	}
+
+	activeKeys := make(map[ForgerHistoryKey]struct{})
+	roleMeta := make(map[ForgerHistoryKey]ForgerRoleTargetMeta)
+	histories := make(map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample)
+
+	for i := range forgerList.Items {
+		mdf := &forgerList.Items[i]
+		md := mdByKey[types.NamespacedName{Namespace: mdf.Namespace, Name: mdf.Spec.TargetRef.Name}]
+		cumTokens := ComputeDeploymentCumulativeTokens(mdf, sandboxes)
+
+		roles := EffectiveForgerRoleStatuses(mdf)
+		for j := range roles {
+			rs := &roles[j]
+			key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
+			activeKeys[key] = struct{}{}
+
+			var live *worker.ModelDeploymentForgerLiveSandboxMetrics
+			if entry := sandboxes[key]; entry != nil {
+				live = entry.Metrics
+			}
+
+			metaInfo := ResolveForgerRoleTargetMeta(md, rs, live, loadNodes)
+			roleMeta[key] = metaInfo
+
+			roleSpec := FindForgerRoleSpec(mdf, rs.Name)
+			attention := EvaluateForgerRoleAttention(mdf, roleSpec, rs, live, now)
+
+			sample := worker.ModelDeploymentForgerHistorySample{
+				Timestamp:        meta.NewTime(now),
+				Phase:            string(rs.Phase),
+				OuterGeneration:  rs.ActiveGeneration,
+				CumulativeTokens: cumTokens.Total,
+				AttentionCount:   int32(len(attention)),
+			}
+			if live != nil {
+				sample.RunnerPhase = live.RunnerPhase
+				sample.InnerGeneration = live.Generation
+				if live.Usage != nil {
+					sample.TotalTokens = live.Usage.TotalTokens
+				}
+				sample.BestSpeedup = maxLiveBestSpeedup(live)
+			}
+			if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil {
+				sample.SLOMet = ptr.To(rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
+			}
+
+			ring, ok := p.rings[key]
+			if !ok {
+				ring = datax.NewRingBuffer[worker.ModelDeploymentForgerHistorySample](forgerHistoryRingCapacity)
+				p.rings[key] = ring
+			}
+			ring.Push(sample)
+			histories[key] = cloneHistorySamples(ring.Data())
+		}
+	}
+
+	// Prune deleted forgers/roles from the poller-owned ring map.
+	for key := range p.rings {
+		if _, alive := activeKeys[key]; !alive {
+			delete(p.rings, key)
+		}
+	}
+
+	p.round.Store(&ForgerLiveRound{
+		CollectedAt: now,
+		Sandboxes:   sandboxes,
+		Histories:   histories,
+		RoleMeta:    roleMeta,
+	})
+}
+
+func cloneHistorySamples(src []worker.ModelDeploymentForgerHistorySample) []worker.ModelDeploymentForgerHistorySample {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]worker.ModelDeploymentForgerHistorySample, len(src))
+	for i := range src {
+		src[i].DeepCopyInto(&out[i])
+	}
+	return out
+}
+
+func maxLiveBestSpeedup(live *worker.ModelDeploymentForgerLiveSandboxMetrics) float64 {
+	if live == nil {
+		return 0
+	}
+	best := 0.0
+	for i := range live.TargetKernels {
+		if live.TargetKernels[i].BestSpeedup > best {
+			best = live.TargetKernels[i].BestSpeedup
+		}
+	}
+	for _, raw := range live.BestSpeedupByKey {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > best {
+			best = v
+		}
+	}
+	return best
+}
+
+// EffectiveForgerRoleStatuses returns mdf.Status.Roles or synthesizes Idle role entries from
+// mdf.Spec.Roles when status has not been populated yet.
+func EffectiveForgerRoleStatuses(mdf *workercore.ModelDeploymentForger) []workercore.ModelDeploymentForgerRoleStatus {
+	if mdf == nil {
+		return nil
+	}
+	if len(mdf.Status.Roles) > 0 {
+		return mdf.Status.Roles
+	}
+	if len(mdf.Spec.Roles) == 0 {
+		return nil
+	}
+	roles := make([]workercore.ModelDeploymentForgerRoleStatus, len(mdf.Spec.Roles))
+	for i := range mdf.Spec.Roles {
+		roles[i] = workercore.ModelDeploymentForgerRoleStatus{
+			Name:  mdf.Spec.Roles[i].Name,
+			Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
+		}
+	}
+	return roles
+}
+
+// FindForgerRoleSpec returns the matching ModelDeploymentForgerRoleSpec for roleName, or nil.
+func FindForgerRoleSpec(
+	mdf *workercore.ModelDeploymentForger,
+	roleName string,
+) *workercore.ModelDeploymentForgerRoleSpec {
+	if mdf == nil {
+		return nil
+	}
+	for i := range mdf.Spec.Roles {
+		if mdf.Spec.Roles[i].Name == roleName {
+			return &mdf.Spec.Roles[i]
+		}
+	}
+	return nil
+}
+
+// EffectiveForgerModeName returns the effective mode string (defaulting to Shadow).
+func EffectiveForgerModeName(mdf *workercore.ModelDeploymentForger) string {
+	if mdf == nil {
+		return string(workercore.ModelDeploymentForgerModeShadow)
+	}
+	return string(effectiveForgerMode(mdf))
+}
+
+// ResolveForgerRoleTargetMeta derives stable modelName, engine, and arch labels for a role so
+// Prometheus identity labels never churn when a role transitions between Idle and Forging.
+func ResolveForgerRoleTargetMeta(
+	md *workercore.ModelDeployment,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
+	loadNodes func() []core.Node,
+) ForgerRoleTargetMeta {
+	metaInfo := ForgerRoleTargetMeta{
+		Engine: "unknown",
+		Arch:   "unknown",
+	}
+	if md != nil {
+		metaInfo.ModelName = strings.TrimSpace(md.Spec.Model.Name)
+		if eng := strings.ToLower(strings.TrimSpace(md.Spec.Engine.Name)); eng != "" {
+			metaInfo.Engine = eng
+		}
+	} else if live != nil && live.Target != nil {
+		if eng := strings.ToLower(strings.TrimSpace(live.Target.Engine)); eng != "" {
+			metaInfo.Engine = eng
+		}
+	}
+
+	// Prefer observed bottlenecks (canonical LocalKernelKey carries stable hardware arch).
+	if rs != nil {
+		caps := modelkernelkey.OpCapabilities{AllowCaptureUnits: true, FP8BlockScaledGEMM: true}
+		for i := range rs.ObservedBottlenecks {
+			if parsed, err := modelkernelkey.ParseWithCapabilities(rs.ObservedBottlenecks[i].LocalKernelKey, caps); err == nil && parsed.Arch != "" {
+				metaInfo.Arch = parsed.Arch
+				return metaInfo
+			}
+		}
+	}
+
+	// Fall back to Node metadata matching the sandbox NodeName or cluster accelerator Nodes.
+	if loadNodes != nil {
+		nodes := loadNodes()
+		if rs != nil && rs.ActiveSandbox != nil && rs.ActiveSandbox.NodeName != "" {
+			for i := range nodes {
+				if nodes[i].Name == rs.ActiveSandbox.NodeName {
+					if hw := modelkernelkey.ExtractNodeHardwareFromNode(&nodes[i]); len(hw) > 0 && hw[0].Arch != "" {
+						metaInfo.Arch = hw[0].Arch
+						return metaInfo
+					}
+				}
+			}
+		}
+		if md != nil {
+			for i := range nodes {
+				if hw := modelkernelkey.ExtractNodeHardwareFromNode(&nodes[i]); len(hw) > 0 && hw[0].Arch != "" {
+					metaInfo.Arch = hw[0].Arch
+					return metaInfo
+				}
+			}
+		}
+	}
+
+	if live != nil && live.Target != nil {
+		if arch := strings.ToLower(strings.TrimSpace(live.Target.GPUArch)); arch != "" {
+			metaInfo.Arch = arch
+		}
+	}
+	return metaInfo
+}
+
+// ComputeDeploymentCumulativeTokens computes restart-safe deployment-wide cumulative tokens as
+// persisted status.usage plus unbilled active sandbox live deltas, deduplicated by PodUID and
+// guarded against double-counting at the generation billing boundary.
+func ComputeDeploymentCumulativeTokens(
+	mdf *workercore.ModelDeploymentForger,
+	sandboxes map[ForgerHistoryKey]*ForgerLiveSandboxEntry,
+) DeploymentCumulativeTokens {
+	var totals DeploymentCumulativeTokens
+	if mdf == nil {
+		return totals
+	}
+	if mdf.Status.Usage != nil {
+		totals.Input = mdf.Status.Usage.InputTokens
+		totals.Output = mdf.Status.Usage.OutputTokens
+		totals.Reasoning = mdf.Status.Usage.ReasoningTokens
+		totals.Cached = modelstore.CloneOptionalNonNegativeInt64(mdf.Status.Usage.CachedTokens)
+		totals.Total = mdf.Status.Usage.TotalTokens
+	}
+	if len(sandboxes) == 0 {
+		return totals
+	}
+
+	seenPodUIDs := make(map[string]struct{}, len(mdf.Status.Roles))
+	for i := range mdf.Status.Roles {
+		rs := &mdf.Status.Roles[i]
+		if rs.ActiveSandbox == nil || strings.TrimSpace(rs.ActiveSandbox.PodUID) == "" {
+			continue
+		}
+		podUID := strings.TrimSpace(rs.ActiveSandbox.PodUID)
+		if _, dup := seenPodUIDs[podUID]; dup {
+			continue
+		}
+		if isForgerGenerationAlreadyBilled(rs) {
+			continue
+		}
+		key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
+		entry := sandboxes[key]
+		if entry == nil || entry.PodUID != podUID || entry.Metrics == nil || entry.Metrics.Usage == nil {
+			continue
+		}
+		seenPodUIDs[podUID] = struct{}{}
+		u := entry.Metrics.Usage
+		totals.Input = modelstore.SaturatingAddInt64(totals.Input, u.InputTokens)
+		totals.Output = modelstore.SaturatingAddInt64(totals.Output, u.OutputTokens)
+		totals.Reasoning = modelstore.SaturatingAddInt64(totals.Reasoning, u.ReasoningTokens)
+		totals.Cached = modelstore.SaturatingAddOptionalInt64(totals.Cached, u.CachedTokens)
+		totals.Total = modelstore.SaturatingAddInt64(totals.Total, u.TotalTokens)
+	}
+	return totals
+}
+
+func isForgerGenerationAlreadyBilled(rs *workercore.ModelDeploymentForgerRoleStatus) bool {
+	if rs == nil || len(rs.Generations) == 0 {
+		return false
+	}
+	last := &rs.Generations[len(rs.Generations)-1]
+	return last.Generation >= rs.ActiveGeneration && last.Usage != nil
+}
+
+// CanonicalOpFamily clamps raw to the closed set of 18 canonical single-GPU op families or "other".
+func CanonicalOpFamily(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if _, ok := canonicalOpFamilySet[norm]; ok {
+		return norm
+	}
+	return "other"
+}
+
+// CanonicalDSLTier clamps raw to DSL_TIER_IDS or returns empty string when unset or unrecognized.
+func CanonicalDSLTier(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if _, ok := canonicalDSLTierSet[norm]; ok {
+		return norm
+	}
+	return ""
+}
+
+// CanonicalRunnerPhase clamps raw to the closed set of known runner phases or "other" (empty stays empty).
+func CanonicalRunnerPhase(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return ""
+	}
+	if _, ok := canonicalRunnerPhaseSet[norm]; ok {
+		return norm
+	}
+	return "other"
+}
+
+// CanonicalArtifactFormatLabel clamps raw to "python_source", "device_aot", or "other".
+func CanonicalArtifactFormatLabel(raw string) string {
+	norm := canonicalArtifactFormat(raw)
+	if norm == "" {
+		return "other"
+	}
+	return norm
+}
+
+// SandboxMetricsPortOf resolves the ForgeSandbox metrics TCP port on pod, defaulting to 9095.
+func SandboxMetricsPortOf(pod *core.Pod, overridePort int) int {
+	if overridePort > 0 {
+		return overridePort
+	}
+	if pod == nil {
+		return int(modelforger.ForgeSandboxMetricsPort)
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if c.Name != modelforger.RunnerContainerName {
+			continue
+		}
+		for j := range c.Ports {
+			if c.Ports[j].Name == modelforger.ForgeSandboxMetricsPortName && c.Ports[j].ContainerPort > 0 {
+				return int(c.Ports[j].ContainerPort)
+			}
+		}
+	}
+	for i := range pod.Spec.Containers {
+		for j := range pod.Spec.Containers[i].Ports {
+			if pod.Spec.Containers[i].Ports[j].Name == modelforger.ForgeSandboxMetricsPortName &&
+				pod.Spec.Containers[i].Ports[j].ContainerPort > 0 {
+				return int(pod.Spec.Containers[i].Ports[j].ContainerPort)
+			}
+		}
+	}
+	return int(modelforger.ForgeSandboxMetricsPort)
+}
+
+// ScrapeSandboxPodMetrics performs one bounded HTTP scrape against a resolved ForgeSandbox Pod.
+func ScrapeSandboxPodMetrics(
+	ctx context.Context,
+	httpClient *http.Client,
+	sb *workercore.ModelDeploymentForgerSandboxStatus,
+	pod *core.Pod,
+	overridePort int,
+) *worker.ModelDeploymentForgerLiveSandboxMetrics {
+	out := &worker.ModelDeploymentForgerLiveSandboxMetrics{
+		PodName:   sb.PodName,
+		StartedAt: sb.StartedAt.DeepCopy(),
+	}
+
+	if pod == nil {
+		out.ScrapeError = "active sandbox Pod not found"
+		return out
+	}
+	if sb.PodUID != "" && string(pod.UID) != sb.PodUID {
+		out.ScrapeError = "sandbox Pod UID mismatch"
+		return out
+	}
+
+	podIP := strings.TrimSpace(pod.Status.PodIP)
+	out.PodIP = podIP
+	if podIP == "" {
+		out.ScrapeError = "sandbox Pod has no PodIP assigned yet"
+		return out
+	}
+	if pod.Status.Phase == core.PodSucceeded || pod.Status.Phase == core.PodFailed {
+		out.ScrapeError = fmt.Sprintf("sandbox Pod is %s", pod.Status.Phase)
+		return out
+	}
+
+	scrapeCtx, cancel := context.WithTimeout(ctx, forgerPollerScrapeTimeout)
+	defer cancel()
+
+	port := SandboxMetricsPortOf(pod, overridePort)
+	endpoint := "http://" + net.JoinHostPort(podIP, strconv.Itoa(port)) + ForgerLiveMetricsPath
+	req, err := http.NewRequestWithContext(scrapeCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		out.ScrapeError = fmt.Sprintf("build scrape request: %v", err)
+		return out
+	}
+	req.Header.Set("Accept", "application/json")
+
+	client := httpClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: forgerPollerScrapeTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		out.ScrapeError = fmt.Sprintf("scrape sandbox metrics: %v", err)
+		return out
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		out.ScrapeError = fmt.Sprintf("sandbox metrics endpoint returned HTTP %d", resp.StatusCode)
+		return out
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, forgerPollerMaxBodyBytes+1))
+	if err != nil {
+		out.ScrapeError = fmt.Sprintf("read sandbox metrics response: %v", err)
+		return out
+	}
+	if len(body) > forgerPollerMaxBodyBytes {
+		out.ScrapeError = "sandbox metrics payload exceeds size limit"
+		return out
+	}
+
+	if err := DecodeLiveSandboxMetricsPayload(body, out); err != nil {
+		out.ScrapeError = fmt.Sprintf("decode sandbox metrics: %v", err)
+		return out
+	}
+	return out
+}
+
+type rawLiveSandboxDecision struct {
+	Mode       string `json:"mode,omitempty"`
+	Calls      int64  `json:"calls,omitempty"`
+	Fallbacks  int64  `json:"fallbacks,omitempty"`
+	LastAction string `json:"lastAction,omitempty"`
+}
+
+type rawLiveSandboxTarget struct {
+	Engine        string `json:"engine,omitempty"`
+	EngineVersion string `json:"engineVersion,omitempty"`
+	Manufacturer  string `json:"manufacturer,omitempty"`
+	GPUArch       string `json:"gpuArch,omitempty"`
+	ModelClass    string `json:"modelClass,omitempty"`
+	Role          string `json:"role,omitempty"`
+}
+
+type rawLiveSandboxKBPack struct {
+	Name    string `json:"name,omitempty"`
+	Version string `json:"version,omitempty"`
+	Origin  string `json:"origin,omitempty"`
+}
+
+type rawLiveSandboxBudget struct {
+	MaxTotalTokens       *int64 `json:"maxTotalTokens,omitempty"`
+	PriorTotalTokens     int64  `json:"priorTotalTokens,omitempty"`
+	RemainingTotalTokens *int64 `json:"remainingTotalTokens,omitempty"`
+}
+
+type rawLiveSandboxSLO struct {
+	Metric                            string   `json:"metric,omitempty"`
+	Scope                             string   `json:"scope,omitempty"`
+	SLOFingerprint                    string   `json:"sloFingerprint,omitempty"`
+	TargetRequestsPerSecond           *float64 `json:"targetRequestsPerSecond,omitempty"`
+	TargetGenerationTokensPerSecond   *float64 `json:"targetGenerationTokensPerSecond,omitempty"`
+	TargetPromptTokensPerSecond       *float64 `json:"targetPromptTokensPerSecond,omitempty"`
+	TTFTTargetMilliseconds            *float64 `json:"ttftTargetMilliseconds,omitempty"`
+	ITLTargetMilliseconds             *float64 `json:"itlTargetMilliseconds,omitempty"`
+	LatencyQuantile                   *float64 `json:"latencyQuantile,omitempty"`
+	MaxErrorRate                      *float64 `json:"maxErrorRate,omitempty"`
+	ObservedRequestsPerSecond         *float64 `json:"observedRequestsPerSecond,omitempty"`
+	ObservedGenerationTokensPerSecond *float64 `json:"observedGenerationTokensPerSecond,omitempty"`
+	ObservedPromptTokensPerSecond     *float64 `json:"observedPromptTokensPerSecond,omitempty"`
+	ObservedTTFTMilliseconds          *float64 `json:"observedTtftMilliseconds,omitempty"`
+	ObservedITLMilliseconds           *float64 `json:"observedItlMilliseconds,omitempty"`
+	ObservedErrorRate                 *float64 `json:"observedErrorRate,omitempty"`
+	AmdahlFeasible                    *bool    `json:"amdahlFeasible,omitempty"`
+	OptimizableShareRatio             *float64 `json:"optimizableShareRatio,omitempty"`
+}
+
+type rawLiveSandboxTargetKernel struct {
+	LocalKernelKey      string  `json:"localKernelKey,omitempty"`
+	OpFamily            string  `json:"opFamily,omitempty"`
+	GPUTimeSharePercent float64 `json:"gpuTimeSharePercent,omitempty"`
+	DSLTier             string  `json:"dslTier,omitempty"`
+	Status              string  `json:"status,omitempty"`
+	CandidatesEvaluated int64   `json:"candidatesEvaluated,omitempty"`
+	CandidatesPassed    int64   `json:"candidatesPassed,omitempty"`
+	BestSpeedup         float64 `json:"bestSpeedup,omitempty"`
+	LastFailureReason   string  `json:"lastFailureReason,omitempty"`
+}
+
+type rawLiveSandboxEvent struct {
+	TS      any      `json:"ts,omitempty"`
+	Gen     *int64   `json:"gen,omitempty"`
+	Key     string   `json:"key,omitempty"`
+	Event   string   `json:"event,omitempty"`
+	Status  string   `json:"status,omitempty"`
+	Speedup *float64 `json:"speedup,omitempty"`
+	Reason  string   `json:"reason,omitempty"`
+}
+
+type rawLiveSandboxMetrics struct {
+	Active              *bool                        `json:"active,omitempty"`
+	RunnerPhase         string                       `json:"runnerPhase,omitempty"`
+	Phase               string                       `json:"phase,omitempty"`
+	Generation          int64                        `json:"generation,omitempty"`
+	MaxGenerations      int64                        `json:"maxGenerations,omitempty"`
+	ActiveKernelKey     string                       `json:"activeKernelKey,omitempty"`
+	CandidatesEvaluated int64                        `json:"candidatesEvaluated,omitempty"`
+	CandidatesPassed    int64                        `json:"candidatesPassed,omitempty"`
+	BestSpeedupByKey    map[string]any               `json:"bestSpeedupByKey,omitempty"`
+	DecisionMode        string                       `json:"decisionMode,omitempty"`
+	DecisionCalls       int64                        `json:"decisionCalls,omitempty"`
+	DecisionFallbacks   int64                        `json:"decisionFallbacks,omitempty"`
+	DecisionLastAction  string                       `json:"decisionLastAction,omitempty"`
+	Decision            *rawLiveSandboxDecision      `json:"decision,omitempty"`
+	Usage               stdjson.RawMessage           `json:"usage,omitempty"`
+	StartedAt           any                          `json:"startedAt,omitempty"`
+	UpdatedAt           any                          `json:"updatedAt,omitempty"`
+	Target              *rawLiveSandboxTarget        `json:"target,omitempty"`
+	ColdStart           *bool                        `json:"coldStart,omitempty"`
+	KBPacks             []rawLiveSandboxKBPack       `json:"kbPacks,omitempty"`
+	KBPacksTruncated    bool                         `json:"kbPacksTruncated,omitempty"`
+	Budget              *rawLiveSandboxBudget        `json:"budget,omitempty"`
+	SLO                 *rawLiveSandboxSLO           `json:"slo,omitempty"`
+	TargetKernels       []rawLiveSandboxTargetKernel `json:"targetKernels,omitempty"`
+	RecentEvents        []rawLiveSandboxEvent        `json:"recentEvents,omitempty"`
+}
+
+// DecodeLiveSandboxMetricsPayload decodes Contract A JSON from a ForgeSandbox :9095 endpoint
+// into out, re-sanitizing untrusted strings and enforcing slice bounds and closed enums.
+func DecodeLiveSandboxMetricsPayload(
+	body []byte,
+	out *worker.ModelDeploymentForgerLiveSandboxMetrics,
+) error {
+	var raw rawLiveSandboxMetrics
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return err
+	}
+
+	if raw.Active != nil {
+		out.Active = *raw.Active
+	} else {
+		out.Active = true
+	}
+
+	out.RunnerPhase = sanitizeShortString(raw.RunnerPhase, forgerMaxShortFieldLen)
+	if out.RunnerPhase == "" {
+		out.RunnerPhase = sanitizeShortString(raw.Phase, forgerMaxShortFieldLen)
+	}
+	out.Generation = max(raw.Generation, 0)
+	out.MaxGenerations = max(raw.MaxGenerations, 0)
+	out.ActiveKernelKey = sanitizeShortString(raw.ActiveKernelKey, 256)
+	out.CandidatesEvaluated = max(raw.CandidatesEvaluated, 0)
+	out.CandidatesPassed = max(raw.CandidatesPassed, 0)
+
+	if len(raw.BestSpeedupByKey) > 0 {
+		best := make(map[string]string, min(len(raw.BestSpeedupByKey), forgerMaxLiveTargetKernels))
+		keys := make([]string, 0, len(raw.BestSpeedupByKey))
+		for k := range raw.BestSpeedupByKey {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if len(best) >= forgerMaxLiveTargetKernels {
+				break
+			}
+			v := raw.BestSpeedupByKey[k]
+			key := sanitizeShortString(k, 256)
+			if key == "" || v == nil {
+				continue
+			}
+			switch tv := v.(type) {
+			case string:
+				if trimmed := sanitizeShortString(tv, 32); trimmed != "" {
+					best[key] = trimmed
+				}
+			case float64:
+				if !math.IsNaN(tv) && !math.IsInf(tv, 0) {
+					best[key] = strconv.FormatFloat(tv, 'f', -1, 64)
+				}
+			case int64:
+				best[key] = strconv.FormatInt(tv, 10)
+			default:
+				if s := sanitizeShortString(fmt.Sprint(v), 32); s != "" {
+					best[key] = s
+				}
+			}
+		}
+		if len(best) > 0 {
+			out.BestSpeedupByKey = best
+		}
+	}
+
+	out.DecisionMode = sanitizeShortString(raw.DecisionMode, forgerMaxShortFieldLen)
+	out.DecisionCalls = max(raw.DecisionCalls, 0)
+	out.DecisionFallbacks = max(raw.DecisionFallbacks, 0)
+	out.DecisionLastAction = sanitizeShortString(raw.DecisionLastAction, forgerMaxShortFieldLen)
+	if raw.Decision != nil {
+		if out.DecisionMode == "" {
+			out.DecisionMode = sanitizeShortString(raw.Decision.Mode, forgerMaxShortFieldLen)
+		}
+		if out.DecisionCalls == 0 && raw.Decision.Calls > 0 {
+			out.DecisionCalls = raw.Decision.Calls
+		}
+		if out.DecisionFallbacks == 0 && raw.Decision.Fallbacks > 0 {
+			out.DecisionFallbacks = raw.Decision.Fallbacks
+		}
+		if out.DecisionLastAction == "" {
+			out.DecisionLastAction = sanitizeShortString(raw.Decision.LastAction, forgerMaxShortFieldLen)
+		}
+	}
+
+	if len(raw.Usage) > 0 {
+		if parsed, ok := modelstore.ParseIngestUsageSummary(raw.Usage); ok {
+			out.Usage = generationUsageFromIngest(parsed)
+		}
+	}
+	if ts := ParseFlexibleMetaTime(raw.StartedAt); ts != nil {
+		out.StartedAt = ts
+	}
+	if ts := ParseFlexibleMetaTime(raw.UpdatedAt); ts != nil {
+		out.UpdatedAt = ts
+	}
+
+	if raw.Target != nil {
+		t := &worker.ModelDeploymentForgerLiveTarget{
+			Engine:        sanitizeShortString(raw.Target.Engine, forgerMaxShortFieldLen),
+			EngineVersion: sanitizeShortString(raw.Target.EngineVersion, forgerMaxShortFieldLen),
+			Manufacturer:  sanitizeShortString(raw.Target.Manufacturer, forgerMaxShortFieldLen),
+			GPUArch:       sanitizeShortString(raw.Target.GPUArch, forgerMaxShortFieldLen),
+			ModelClass:    sanitizeShortString(raw.Target.ModelClass, forgerMaxShortFieldLen),
+			Role:          sanitizeShortString(raw.Target.Role, forgerMaxShortFieldLen),
+		}
+		if t.Engine != "" || t.EngineVersion != "" || t.Manufacturer != "" ||
+			t.GPUArch != "" || t.ModelClass != "" || t.Role != "" {
+			out.Target = t
+		}
+	}
+
+	if raw.ColdStart != nil {
+		out.ColdStart = ptr.To(*raw.ColdStart)
+	}
+
+	out.KBPacksTruncated = raw.KBPacksTruncated
+	if len(raw.KBPacks) > 0 {
+		limit := len(raw.KBPacks)
+		if limit > forgerMaxLiveKBPacks {
+			limit = forgerMaxLiveKBPacks
+			out.KBPacksTruncated = true
+		}
+		packs := make([]worker.ModelDeploymentForgerLiveKBPack, 0, limit)
+		for i := range limit {
+			p := raw.KBPacks[i]
+			name := sanitizeShortString(p.Name, forgerMaxShortFieldLen)
+			if name == "" {
+				continue
+			}
+			origin := strings.ToLower(strings.TrimSpace(p.Origin))
+			if _, ok := canonicalKBOriginSet[origin]; !ok {
+				origin = ""
+			}
+			packs = append(packs, worker.ModelDeploymentForgerLiveKBPack{
+				Name:    name,
+				Version: sanitizeShortString(p.Version, forgerMaxShortFieldLen),
+				Origin:  origin,
+			})
+		}
+		if len(packs) > 0 {
+			out.KBPacks = packs
+		}
+	}
+
+	if raw.Budget != nil {
+		out.Budget = &worker.ModelDeploymentForgerLiveBudget{
+			MaxTotalTokens:       modelstore.CloneOptionalNonNegativeInt64(raw.Budget.MaxTotalTokens),
+			PriorTotalTokens:     max(raw.Budget.PriorTotalTokens, 0),
+			RemainingTotalTokens: modelstore.CloneOptionalNonNegativeInt64(raw.Budget.RemainingTotalTokens),
+		}
+	}
+
+	if raw.SLO != nil {
+		slo := &worker.ModelDeploymentForgerLiveSLO{
+			Metric:                            sanitizeShortString(raw.SLO.Metric, forgerMaxShortFieldLen),
+			Scope:                             sanitizeShortString(raw.SLO.Scope, forgerMaxShortFieldLen),
+			SLOFingerprint:                    sanitizeShortString(raw.SLO.SLOFingerprint, forgerMaxShortFieldLen),
+			TargetRequestsPerSecond:           sanitizeOptionalNonNegFloat64(raw.SLO.TargetRequestsPerSecond),
+			TargetGenerationTokensPerSecond:   sanitizeOptionalNonNegFloat64(raw.SLO.TargetGenerationTokensPerSecond),
+			TargetPromptTokensPerSecond:       sanitizeOptionalNonNegFloat64(raw.SLO.TargetPromptTokensPerSecond),
+			TTFTTargetMilliseconds:            sanitizeOptionalNonNegFloat64(raw.SLO.TTFTTargetMilliseconds),
+			ITLTargetMilliseconds:             sanitizeOptionalNonNegFloat64(raw.SLO.ITLTargetMilliseconds),
+			LatencyQuantile:                   sanitizeOptionalUnitFloat64(raw.SLO.LatencyQuantile),
+			MaxErrorRate:                      sanitizeOptionalUnitFloat64(raw.SLO.MaxErrorRate),
+			ObservedRequestsPerSecond:         sanitizeOptionalNonNegFloat64(raw.SLO.ObservedRequestsPerSecond),
+			ObservedGenerationTokensPerSecond: sanitizeOptionalNonNegFloat64(raw.SLO.ObservedGenerationTokensPerSecond),
+			ObservedPromptTokensPerSecond:     sanitizeOptionalNonNegFloat64(raw.SLO.ObservedPromptTokensPerSecond),
+			ObservedTTFTMilliseconds:          sanitizeOptionalNonNegFloat64(raw.SLO.ObservedTTFTMilliseconds),
+			ObservedITLMilliseconds:           sanitizeOptionalNonNegFloat64(raw.SLO.ObservedITLMilliseconds),
+			ObservedErrorRate:                 sanitizeOptionalUnitFloat64(raw.SLO.ObservedErrorRate),
+			OptimizableShareRatio:             sanitizeOptionalUnitFloat64(raw.SLO.OptimizableShareRatio),
+		}
+		if raw.SLO.AmdahlFeasible != nil {
+			slo.AmdahlFeasible = ptr.To(*raw.SLO.AmdahlFeasible)
+		}
+		out.SLO = slo
+	}
+
+	if len(raw.TargetKernels) > 0 {
+		limit := min(len(raw.TargetKernels), forgerMaxLiveTargetKernels)
+		kernels := make([]worker.ModelDeploymentForgerLiveTargetKernel, 0, limit)
+		for i := range limit {
+			tk := raw.TargetKernels[i]
+			lkk := sanitizeShortString(tk.LocalKernelKey, 256)
+			if lkk == "" {
+				continue
+			}
+			status := strings.ToLower(strings.TrimSpace(tk.Status))
+			if _, ok := canonicalKernelStatusSet[status]; !ok {
+				status = ""
+			}
+			kernels = append(kernels, worker.ModelDeploymentForgerLiveTargetKernel{
+				LocalKernelKey:      lkk,
+				OpFamily:            sanitizeShortString(tk.OpFamily, forgerMaxShortFieldLen),
+				GPUTimeSharePercent: clampFloat64(tk.GPUTimeSharePercent, 0, 100),
+				DSLTier:             CanonicalDSLTier(tk.DSLTier),
+				Status:              status,
+				CandidatesEvaluated: max(tk.CandidatesEvaluated, 0),
+				CandidatesPassed:    max(tk.CandidatesPassed, 0),
+				BestSpeedup:         sanitizeNonNegFloat64(tk.BestSpeedup),
+				LastFailureReason:   SanitizeLiveSandboxReason(tk.LastFailureReason),
+			})
+		}
+		if len(kernels) > 0 {
+			out.TargetKernels = kernels
+		}
+	}
+
+	if len(raw.RecentEvents) > 0 {
+		start := 0
+		if len(raw.RecentEvents) > forgerMaxLiveRecentEvents {
+			start = len(raw.RecentEvents) - forgerMaxLiveRecentEvents
+		}
+		events := make([]worker.ModelDeploymentForgerLiveEvent, 0, len(raw.RecentEvents)-start)
+		for i := start; i < len(raw.RecentEvents); i++ {
+			ev := raw.RecentEvents[i]
+			evType := strings.ToLower(strings.TrimSpace(ev.Event))
+			if _, ok := canonicalLiveEventSet[evType]; !ok {
+				evType = ""
+			}
+			var tsStr string
+			if mt := ParseFlexibleMetaTime(ev.TS); mt != nil {
+				tsStr = mt.UTC().Format(time.RFC3339)
+			}
+			var genPtr *int64
+			if ev.Gen != nil {
+				g := max(*ev.Gen, 0)
+				genPtr = &g
+			}
+			events = append(events, worker.ModelDeploymentForgerLiveEvent{
+				TS:      tsStr,
+				Gen:     genPtr,
+				Key:     sanitizeShortString(ev.Key, 256),
+				Event:   evType,
+				Status:  sanitizeShortString(ev.Status, 64),
+				Speedup: sanitizeOptionalNonNegFloat64(ev.Speedup),
+				Reason:  SanitizeLiveSandboxReason(ev.Reason),
+			})
+		}
+		if len(events) > 0 {
+			out.RecentEvents = events
+		}
+	}
+
+	return nil
+}
+
+// SanitizeLiveSandboxReason extracts the first non-empty line, strips ANSI escape sequences and
+// control characters, collapses whitespace, and caps output at 160 runes of valid UTF-8.
+func SanitizeLiveSandboxReason(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(raw, "")
+	cleaned = ansiEscapePattern.ReplaceAllString(cleaned, "")
+	// Take first non-empty line so multi-line compiler traces or source snippets never pass through.
+	firstLine := ""
+	for _, line := range strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			firstLine = line
+			break
+		}
+	}
+	if firstLine == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(firstLine), forgerMaxSanitizedReasonLen))
+	lastSpace := false
+	runeCount := 0
+	for _, r := range firstLine {
+		if r == '\r' || r == '\n' || r == '\t' {
+			r = ' '
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if lastSpace || b.Len() == 0 {
+				continue
+			}
+			lastSpace = true
+			r = ' '
+		} else {
+			lastSpace = false
+		}
+		if runeCount >= forgerMaxSanitizedReasonLen {
+			break
+		}
+		b.WriteRune(r)
+		runeCount++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeShortString(raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(raw, "")
+	cleaned = ansiEscapePattern.ReplaceAllString(cleaned, "")
+	var b strings.Builder
+	runeCount := 0
+	for _, r := range cleaned {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if runeCount >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		runeCount++
+	}
+	res := strings.TrimSpace(b.String())
+	if !utf8.ValidString(res) {
+		return strings.ToValidUTF8(res, "")
+	}
+	return res
+}
+
+func sanitizeNonNegFloat64(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func sanitizeOptionalNonNegFloat64(v *float64) *float64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
+		return nil
+	}
+	val := *v
+	return &val
+}
+
+func sanitizeOptionalUnitFloat64(v *float64) *float64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return nil
+	}
+	val := clampFloat64(*v, 0, 1)
+	return &val
+}
+
+func clampFloat64(v, low, high float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return low
+	}
+	if v < low {
+		return low
+	}
+	if v > high {
+		return high
+	}
+	return v
+}
+
+// ParseFlexibleMetaTime parses an RFC3339/RFC3339Nano string or Unix seconds/milliseconds number.
+func ParseFlexibleMetaTime(v any) *meta.Time {
+	switch tv := v.(type) {
+	case string:
+		s := strings.TrimSpace(tv)
+		if s == "" {
+			return nil
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			mt := meta.NewTime(t.UTC())
+			return &mt
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			mt := meta.NewTime(t.UTC())
+			return &mt
+		}
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) || tv <= 0 {
+			return nil
+		}
+		if tv >= 1e11 {
+			mt := meta.NewTime(time.UnixMilli(int64(tv)).UTC())
+			return &mt
+		}
+		mt := meta.NewTime(time.Unix(int64(tv), 0).UTC())
+		return &mt
+	}
+	return nil
+}
+
+// EvaluateForgerRoleAttention derives the closed-enum list of active warning and critical
+// attention items for a role (capped at 16, deduplicated by code).
+func EvaluateForgerRoleAttention(
+	mdf *workercore.ModelDeploymentForger,
+	_ *workercore.ModelDeploymentForgerRoleSpec,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
+	now time.Time,
+) []worker.ModelDeploymentForgerAttentionItem {
+	if mdf == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 8)
+	var items []worker.ModelDeploymentForgerAttentionItem
+	add := func(severity, code, message string, observedAt *meta.Time) {
+		if len(items) >= forgerMaxAttentionItems {
+			return
+		}
+		if _, dup := seen[code]; dup {
+			return
+		}
+		seen[code] = struct{}{}
+		ts := observedAt.DeepCopy()
+		if ts == nil && !now.IsZero() {
+			t := meta.NewTime(now.UTC())
+			ts = &t
+		}
+		items = append(items, worker.ModelDeploymentForgerAttentionItem{
+			Severity:   severity,
+			Code:       code,
+			Message:    SanitizeLiveSandboxReason(message),
+			ObservedAt: ts,
+		})
+	}
+
+	condByType := make(map[string]struct {
+		status  meta.ConditionStatus
+		reason  string
+		message string
+		at      *meta.Time
+	}, len(mdf.Status.Conditions))
+	for i := range mdf.Status.Conditions {
+		c := &mdf.Status.Conditions[i]
+		var at *meta.Time
+		if !c.LastTransitionTime.IsZero() {
+			t := c.LastTransitionTime
+			at = &t
+		}
+		condByType[c.Type] = struct {
+			status  meta.ConditionStatus
+			reason  string
+			message string
+			at      *meta.Time
+		}{status: c.Status, reason: c.Reason, message: c.Message, at: at}
+	}
+
+	var lastGen *workercore.ModelDeploymentForgerGenerationStatus
+	if rs != nil && len(rs.Generations) > 0 {
+		lastGen = &rs.Generations[len(rs.Generations)-1]
+	}
+
+	// Critical alerts.
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBlocked]; ok &&
+		c.status == meta.ConditionTrue && c.reason == workercore.ModelDeploymentForgerReasonBudgetExhausted {
+		add("critical", "BudgetExhausted", c.message, c.at)
+	}
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeRunnerMisconfigured]; ok &&
+		c.status == meta.ConditionTrue {
+		add("critical", "RunnerMisconfigured", c.message, c.at)
+	}
+	if lastGen != nil && lastGen.Reason == workercore.ModelDeploymentForgerReasonCanarySLORegression {
+		add("critical", "CanarySLORegression", lastGen.Message, lastGen.FinishedAt)
+	}
+	if lastGen != nil && lastGen.Reason == workercore.ModelDeploymentForgerReasonKernelNotDispatched {
+		add("critical", "KernelNotDispatched", lastGen.Message, lastGen.FinishedAt)
+	}
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBound]; ok &&
+		c.status == meta.ConditionFalse && c.reason == workercore.ModelDeploymentForgerReasonTargetNotFound {
+		add("critical", "TargetNotFound", c.message, c.at)
+	}
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBound]; ok &&
+		c.status == meta.ConditionFalse && c.reason == workercore.ModelDeploymentForgerReasonAlreadyBound {
+		add("critical", "AlreadyBound", c.message, c.at)
+	}
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeReady]; ok &&
+		c.status == meta.ConditionFalse && c.reason == workercore.ModelDeploymentForgerReasonDegraded {
+		add("critical", "Degraded", c.message, c.at)
+	}
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBlocked]; ok &&
+		c.status == meta.ConditionTrue && c.reason == workercore.ModelDeploymentForgerReasonPinnedCapacityExceeded {
+		add("critical", "PinnedCapacityExceeded", c.message, c.at)
+	}
+
+	// Warning alerts.
+	if live != nil && live.Usage != nil && live.Usage.TokenBudget > 0 {
+		ratio := float64(live.Usage.TotalTokens) / float64(live.Usage.TokenBudget)
+		if ratio >= 0.80 {
+			add("warning", "BudgetNearLimit",
+				fmt.Sprintf("live token usage %d/%d (%.0f%%)", live.Usage.TotalTokens, live.Usage.TokenBudget, ratio*100),
+				live.UpdatedAt)
+		}
+	}
+	if (lastGen != nil && lastGen.Reason == workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel) ||
+		(live != nil && live.SLO != nil && live.SLO.AmdahlFeasible != nil && !*live.SLO.AmdahlFeasible) {
+		msg := "single-GPU kernel specialization cannot close the remaining SLO gap"
+		var at *meta.Time
+		if lastGen != nil && lastGen.Reason == workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel {
+			if lastGen.Message != "" {
+				msg = lastGen.Message
+			}
+			at = lastGen.FinishedAt
+		} else if live != nil {
+			at = live.UpdatedAt
+		}
+		add("warning", "SLOGapUnreachableByKernel", msg, at)
+	}
+	if lastGen != nil && lastGen.Reason == workercore.ModelDeploymentForgerReasonReopenBudgetExhausted {
+		add("warning", "ReopenBudgetExhausted", lastGen.Message, lastGen.FinishedAt)
+	}
+	if c, ok := condByType[workercore.ModelDeploymentForgerConditionTypeBlocked]; ok && c.status == meta.ConditionTrue {
+		switch c.reason {
+		case workercore.ModelDeploymentForgerReasonSandboxQuotaPending:
+			add("warning", "SandboxQuotaPending", c.message, c.at)
+		case workercore.ModelDeploymentForgerReasonKnowledgePackNotReady:
+			add("warning", "KnowledgePackNotReady", c.message, c.at)
+		case workercore.ModelDeploymentForgerReasonRolePaused:
+			add("warning", "RolePaused", c.message, c.at)
+		}
+	}
+	if live != nil && live.DecisionCalls >= 3 &&
+		float64(live.DecisionFallbacks)/float64(live.DecisionCalls) >= 0.50 {
+		add("warning", "HighDecisionFallbackRate",
+			fmt.Sprintf("decision router fell back %d/%d calls", live.DecisionFallbacks, live.DecisionCalls),
+			live.UpdatedAt)
+	}
+	if live != nil && live.CandidatesEvaluated >= 4 && live.CandidatesPassed == 0 {
+		add("warning", "RepeatedEvalFailure",
+			fmt.Sprintf("%d candidates evaluated with 0 passing", live.CandidatesEvaluated),
+			live.UpdatedAt)
+	}
+	if live != nil && strings.TrimSpace(live.ScrapeError) != "" {
+		add("warning", "ScrapeError", live.ScrapeError, live.UpdatedAt)
+	}
+
+	return items
+}
+
+// ComputeForgerCanaryProgress derives replacement-slot canary progress for a role from the target
+// ModelDeployment's forger-window annotation, spec.rollout.sloGate, and sloState baseline.
+func ComputeForgerCanaryProgress(
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	now time.Time,
+) *worker.ModelDeploymentForgerCanaryProgress {
+	if mdf == nil || rs == nil {
+		return nil
+	}
+
+	var windowSeconds int32
+	if mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.ObservationWindowSeconds > 0 {
+		windowSeconds = mdf.Spec.Rollout.SLOGate.ObservationWindowSeconds
+	} else if mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.Enabled {
+		windowSeconds = 60
+	}
+
+	var sampleCount int64
+	var baseline *workercore.ModelDeploymentForgerGoodputBaseline
+	if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil {
+		baseline = rs.SLOState.PromotedGoodputBaseline
+		sampleCount = baseline.SampleCount
+	}
+
+	// Check active forger-window annotation on the target ModelDeployment.
+	if md != nil && md.Annotations != nil {
+		if rawWin := strings.TrimSpace(md.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey]); rawWin != "" {
+			var win workercore.ModelDeploymentForgerWindow
+			if err := json.Unmarshal([]byte(rawWin), &win); err == nil {
+				ownerMatches := win.OwnerUID == "" || win.OwnerUID == string(mdf.UID)
+				if ownerMatches && win.Role == rs.Name && win.Phase == string(workercore.ModelDeploymentForgerRolePhasePromoting) {
+					ws := windowSeconds
+					if ws <= 0 && !win.StartedAt.IsZero() && !win.ExpiresAt.IsZero() && win.ExpiresAt.After(win.StartedAt.Time) {
+						ws = int32(win.ExpiresAt.Sub(win.StartedAt.Time).Seconds())
+					}
+					var elapsed int64
+					if !win.StartedAt.IsZero() && now.After(win.StartedAt.Time) {
+						elapsed = int64(now.Sub(win.StartedAt.Time).Seconds())
+					}
+					return &worker.ModelDeploymentForgerCanaryProgress{
+						Active:         true,
+						WindowSeconds:  ws,
+						ElapsedSeconds: elapsed,
+						SampleCount:    sampleCount,
+						Verdict:        "observing",
+						ArtifactName:   rs.ActiveKernelArtifact,
+					}
+				}
+			}
+		}
+	}
+
+	if rs.Phase == workercore.ModelDeploymentForgerRolePhasePromoting {
+		return &worker.ModelDeploymentForgerCanaryProgress{
+			Active:        true,
+			WindowSeconds: windowSeconds,
+			SampleCount:   sampleCount,
+			Verdict:       "observing",
+			ArtifactName:  rs.ActiveKernelArtifact,
+		}
+	}
+
+	var lastGen *workercore.ModelDeploymentForgerGenerationStatus
+	if len(rs.Generations) > 0 {
+		lastGen = &rs.Generations[len(rs.Generations)-1]
+	}
+
+	verdict := ""
+	artifactName := rs.ActiveKernelArtifact
+	if lastGen != nil {
+		if artifactName == "" {
+			artifactName = lastGen.ArtifactName
+		}
+		switch {
+		case lastGen.Reason == workercore.ModelDeploymentForgerReasonCanarySLORegression ||
+			lastGen.Reason == workercore.ModelDeploymentForgerReasonKernelNotDispatched:
+			verdict = "fail"
+		case strings.Contains(strings.ToLower(lastGen.Reason), "inconclusive"):
+			verdict = "inconclusive"
+		case lastGen.Outcome == workercore.ModelDeploymentForgerGenerationOutcomePromoted && baseline != nil:
+			if baseline.ServingSLOMet {
+				verdict = "pass"
+			}
+		}
+	}
+
+	if baseline == nil && verdict == "" && (mdf.Spec.Rollout.SLOGate == nil || !mdf.Spec.Rollout.SLOGate.Enabled) {
+		return nil
+	}
+
+	return &worker.ModelDeploymentForgerCanaryProgress{
+		Active:        false,
+		WindowSeconds: windowSeconds,
+		SampleCount:   sampleCount,
+		Verdict:       verdict,
+		ArtifactName:  artifactName,
+	}
+}
