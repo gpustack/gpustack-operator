@@ -46,6 +46,7 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 
 	inBefore := testutil.ToFloat64(ForgerLLMTokensTotal.WithLabelValues("billing-model-a", "input"))
 	outBefore := testutil.ToFloat64(ForgerLLMTokensTotal.WithLabelValues("billing-model-a", "output"))
+	cachedBefore := testutil.ToFloat64(ForgerLLMTokensTotal.WithLabelValues("billing-model-a", "cached"))
 	costBefore := testutil.ToFloat64(ForgerLLMCostMicrousdTotal.WithLabelValues("billing-model-a"))
 	wallBefore := testutil.ToFloat64(ForgerWallTimeSecondsTotal.WithLabelValues("total"))
 
@@ -57,6 +58,7 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 		InputTokens:        10000,
 		OutputTokens:       2500,
 		ReasoningTokens:    500,
+		CachedTokens:       ptr.To(int64(2000)),
 		TotalTokens:        12500,
 		ModelCalls:         4,
 		CostMicrousd:       18000,
@@ -71,6 +73,7 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 				InputTokens:     10000,
 				OutputTokens:    2500,
 				ReasoningTokens: 500,
+				CachedTokens:    ptr.To(int64(2000)),
 				TotalTokens:     12500,
 				ModelCalls:      4,
 				CostMicrousd:    18000,
@@ -115,6 +118,7 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 		WallTimeBudgetMs:   300000,
 		InputTokens:        6000,
 		OutputTokens:       1500,
+		CachedTokens:       ptr.To(int64(1500)),
 		TotalTokens:        7500,
 		ModelCalls:         3,
 		CostMicrousd:       9000,
@@ -128,6 +132,7 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 				Model:        "billing-model-a",
 				InputTokens:  4000,
 				OutputTokens: 1000,
+				CachedTokens: ptr.To(int64(1500)),
 				TotalTokens:  5000,
 				ModelCalls:   2,
 				CostMicrousd: 7000,
@@ -163,6 +168,8 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 	assert.Equal(t, int64(16000), mdf.Status.Usage.InputTokens)
 	assert.Equal(t, int64(4000), mdf.Status.Usage.OutputTokens)
 	assert.Equal(t, int64(500), mdf.Status.Usage.ReasoningTokens)
+	require.NotNil(t, mdf.Status.Usage.CachedTokens)
+	assert.Equal(t, int64(3500), *mdf.Status.Usage.CachedTokens)
 	assert.Equal(t, int64(20000), mdf.Status.Usage.TotalTokens)
 	assert.Equal(t, int64(7), mdf.Status.Usage.ModelCalls)
 	assert.Equal(t, int64(27000), mdf.Status.Usage.CostMicrousd)
@@ -173,11 +180,15 @@ func TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency(t *testing.T) 
 	assert.Equal(t, "partial", mdf.Status.Usage.Completeness)
 	require.Len(t, mdf.Status.Usage.ByModel, 2)
 	assert.Equal(t, "billing-model-a", mdf.Status.Usage.ByModel[0].Model)
+	require.NotNil(t, mdf.Status.Usage.ByModel[0].CachedTokens)
+	assert.Equal(t, int64(3500), *mdf.Status.Usage.ByModel[0].CachedTokens)
 	assert.Equal(t, int64(17500), mdf.Status.Usage.ByModel[0].TotalTokens)
 	assert.Equal(t, "billing-model-b", mdf.Status.Usage.ByModel[1].Model)
+	assert.Nil(t, mdf.Status.Usage.ByModel[1].CachedTokens)
 	assert.Equal(t, int64(2500), mdf.Status.Usage.ByModel[1].TotalTokens)
 
 	// Prometheus counters incremented exactly once per generation.
+	assert.InDelta(t, 3500, testutil.ToFloat64(ForgerLLMTokensTotal.WithLabelValues("billing-model-a", "cached"))-cachedBefore, 0.001)
 	assert.Equal(t, inBefore+14000, testutil.ToFloat64(ForgerLLMTokensTotal.WithLabelValues("billing-model-a", "input")))
 	assert.Equal(t, outBefore+3500, testutil.ToFloat64(ForgerLLMTokensTotal.WithLabelValues("billing-model-a", "output")))
 	assert.Equal(t, costBefore+25000, testutil.ToFloat64(ForgerLLMCostMicrousdTotal.WithLabelValues("billing-model-a")))

@@ -1,6 +1,6 @@
 # Spec: ModelDeploymentForger Live Observability, Prometheus Collector, and Grafana Dashboard
 
-Status: Planned
+Status: Building
 Blocked on: /my-plan -> /my-build implementation
 Type: Feature
 
@@ -221,7 +221,7 @@ type ForgerLiveRound struct {
 
 Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation uses the `$HOME/.gpustack-gen/gpustack.ai/gpustack` worktree recipe when running from a git worktree).
 
-- [ ] **T1 · Additive `cachedTokens` and Contract B API types + code generation**
+- [x] **T1 · Additive `cachedTokens` and Contract B API types + code generation**
       Blocked by: None
       Owns: `api/worker/v1alpha1/model_deployment_forger.go`, `api/worker/v1/model_deployment_forger.metrics.go`, `api/**/zz_generated.*`, `api/**/generated.*`, `pkg/modelstore/usage.go`, `pkg/modelstore/usage_test.go`, `pkg/worker/controllers/worker/model_deployment_forger_status.go`, `pkg/worker/controllers/worker/model_deployment_forger_metrics.go`, `pkg/worker/controllers/worker/model_deployment_forger_usage_netpol_test.go`
       Gate: review

@@ -230,6 +230,9 @@ func recordForgerUsageMetrics(u *workercore.ModelDeploymentForgerGenerationUsage
 			if m.ReasoningTokens > 0 {
 				ForgerLLMTokensTotal.WithLabelValues(model, "reasoning").Add(float64(m.ReasoningTokens))
 			}
+			if m.CachedTokens != nil && *m.CachedTokens > 0 {
+				ForgerLLMTokensTotal.WithLabelValues(model, "cached").Add(float64(*m.CachedTokens))
+			}
 			if m.CostMicrousd > 0 {
 				ForgerLLMCostMicrousdTotal.WithLabelValues(model).Add(float64(m.CostMicrousd))
 			}
@@ -243,6 +246,9 @@ func recordForgerUsageMetrics(u *workercore.ModelDeploymentForgerGenerationUsage
 		}
 		if u.ReasoningTokens > 0 {
 			ForgerLLMTokensTotal.WithLabelValues("unknown", "reasoning").Add(float64(u.ReasoningTokens))
+		}
+		if u.CachedTokens != nil && *u.CachedTokens > 0 {
+			ForgerLLMTokensTotal.WithLabelValues("unknown", "cached").Add(float64(*u.CachedTokens))
 		}
 		if u.InputTokens == 0 && u.OutputTokens == 0 && u.ReasoningTokens == 0 && u.TotalTokens > 0 {
 			ForgerLLMTokensTotal.WithLabelValues("unknown", "total").Add(float64(u.TotalTokens))

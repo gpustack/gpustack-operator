@@ -126,4 +126,28 @@ func TestParseIngestUsageSummary(t *testing.T) {
 	assert.Equal(t, int64(math.MaxInt64), overflowed[0].TotalTokens)
 	assert.Equal(t, int64(math.MaxInt64), overflowed[0].CostMicrousd)
 	assert.Equal(t, int64(math.MaxInt64), overflowed[0].ModelCalls)
+
+	// 7. Optional cachedTokens preserves nil (unknown), explicit 0, and positive accumulation.
+	zeroCached := []byte(`{"inputTokens": 100, "outputTokens": 20, "cachedTokens": 0, "byModel": [{"model": "m1", "inputTokens": 100, "cachedTokens": 0}]}`)
+	parsedZero, ok := ParseIngestUsageSummary(zeroCached)
+	require.True(t, ok)
+	require.NotNil(t, parsedZero.CachedTokens)
+	assert.Equal(t, int64(0), *parsedZero.CachedTokens)
+	require.Len(t, parsedZero.ByModel, 1)
+	require.NotNil(t, parsedZero.ByModel[0].CachedTokens)
+	assert.Equal(t, int64(0), *parsedZero.ByModel[0].CachedTokens)
+
+	// Absent cachedTokens remains nil.
+	assert.Nil(t, parsed.CachedTokens)
+	assert.Nil(t, parsed.ByModel[0].CachedTokens)
+
+	posA := int64(300)
+	posB := int64(450)
+	mergedCached := NormalizeIngestModelUsageList([]IngestModelUsage{
+		{Model: "m1", InputTokens: 500, CachedTokens: &posA},
+		{Model: "m1", InputTokens: 600, CachedTokens: &posB},
+	})
+	require.Len(t, mergedCached, 1)
+	require.NotNil(t, mergedCached[0].CachedTokens)
+	assert.Equal(t, int64(750), *mergedCached[0].CachedTokens)
 }

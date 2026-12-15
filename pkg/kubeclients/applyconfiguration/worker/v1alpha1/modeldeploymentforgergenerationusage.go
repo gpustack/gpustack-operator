@@ -50,6 +50,10 @@ type ModelDeploymentForgerGenerationUsageApplyConfiguration struct {
 	// ByModel breaks down this generation's token, call, cost, and duration totals by model name.
 	//
 	ByModel []ModelDeploymentForgerModelUsageApplyConfiguration `json:"byModel,omitempty"`
+	// CachedTokens is the cached prompt token count consumed during this generation, when reported.
+	// Omitted when unknown; explicit 0 indicates zero cache hits.
+	//
+	CachedTokens *int64 `json:"cachedTokens,omitempty"`
 }
 
 // ModelDeploymentForgerGenerationUsageApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerGenerationUsage type for use with
@@ -172,5 +176,13 @@ func (b *ModelDeploymentForgerGenerationUsageApplyConfiguration) WithByModel(val
 		}
 		b.ByModel = append(b.ByModel, *values[i])
 	}
+	return b
+}
+
+// WithCachedTokens sets the CachedTokens field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the CachedTokens field is set to the value of the last call.
+func (b *ModelDeploymentForgerGenerationUsageApplyConfiguration) WithCachedTokens(value int64) *ModelDeploymentForgerGenerationUsageApplyConfiguration {
+	b.CachedTokens = &value
 	return b
 }
