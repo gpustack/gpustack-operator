@@ -1133,7 +1133,7 @@ func DecodeLiveSandboxMetricsPayload(
 			kernels = append(kernels, worker.ModelDeploymentForgerLiveTargetKernel{
 				LocalKernelKey:      lkk,
 				OpFamily:            sanitizeShortString(tk.OpFamily, forgerMaxShortFieldLen),
-				GPUTimeSharePercent: clampFloat64(tk.GPUTimeSharePercent, 0, 100),
+				GPUTimeSharePercent: clampNonNegFloat64(tk.GPUTimeSharePercent, 100),
 				DSLTier:             CanonicalDSLTier(tk.DSLTier),
 				Status:              status,
 				CandidatesEvaluated: max(tk.CandidatesEvaluated, 0),
@@ -1279,16 +1279,13 @@ func sanitizeOptionalUnitFloat64(v *float64) *float64 {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return nil
 	}
-	val := clampFloat64(*v, 0, 1)
+	val := clampNonNegFloat64(*v, 1)
 	return &val
 }
 
-func clampFloat64(v, low, high float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return low
-	}
-	if v < low {
-		return low
+func clampNonNegFloat64(v, high float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
 	}
 	if v > high {
 		return high

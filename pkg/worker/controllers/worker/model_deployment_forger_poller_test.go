@@ -234,11 +234,11 @@ func TestModelDeploymentForgerPoller_DecodeContractASanitizationAndBounds(t *tes
 	t.Parallel()
 
 	// Build oversized slices (>16 kbPacks, >32 targetKernels, >20 recentEvents) + malicious reasons.
-	var packsJSON []string
+	packsJSON := make([]string, 0, 20)
 	for i := range 20 {
 		packsJSON = append(packsJSON, fmt.Sprintf(`{"name":"pack-%02d","version":"1.0","origin":"builtin"}`, i))
 	}
-	var kernelsJSON []string
+	kernelsJSON := make([]string, 0, 36)
 	for i := range 36 {
 		tier := "triton_aot"
 		if i == 0 {
@@ -249,7 +249,7 @@ func TestModelDeploymentForgerPoller_DecodeContractASanitizationAndBounds(t *tes
 			i, tier,
 		))
 	}
-	var eventsJSON []string
+	eventsJSON := make([]string, 0, 25)
 	longReason := strings.Repeat("x", 220)
 	for i := range 25 {
 		eventsJSON = append(eventsJSON, fmt.Sprintf(

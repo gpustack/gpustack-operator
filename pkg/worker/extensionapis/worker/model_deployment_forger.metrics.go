@@ -25,11 +25,11 @@ import (
 )
 
 const (
-	modelDeploymentForgerMetricsTimeout     = 8 * time.Second
-	modelDeploymentForgerScrapeTimeout      = 2 * time.Second
-	modelDeploymentForgerMetricsPath        = workerctrl.ForgerLiveMetricsPath
-	modelDeploymentForgerMinSnapshotMaxAge  = 45 * time.Second
-	modelDeploymentForgerHistorySourceRing  = "ring_buffer"
+	modelDeploymentForgerMetricsTimeout    = 8 * time.Second
+	modelDeploymentForgerScrapeTimeout     = 2 * time.Second
+	modelDeploymentForgerMetricsPath       = workerctrl.ForgerLiveMetricsPath
+	modelDeploymentForgerMinSnapshotMaxAge = 45 * time.Second
+	modelDeploymentForgerHistorySourceRing = "ring_buffer"
 )
 
 // ModelDeploymentForgerMetricsHandler handles the read-only "metrics" subresource of

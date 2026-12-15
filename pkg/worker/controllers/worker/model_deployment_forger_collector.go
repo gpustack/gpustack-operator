@@ -61,31 +61,31 @@ type ModelDeploymentForgerCollector struct {
 	isLeader func() bool
 	now      func() time.Time
 
-	roleInfo                   *prometheus.Desc
-	coldStart                  *prometheus.Desc
-	rolePhase                  *prometheus.Desc
-	sandboxRunnerPhase         *prometheus.Desc
-	activeGeneration           *prometheus.Desc
-	sandboxGeneration          *prometheus.Desc
-	sandboxMaxGenerations      *prometheus.Desc
-	cumulativeTokens           *prometheus.Desc
-	liveTokens                 *prometheus.Desc
-	tokenBudget                *prometheus.Desc
-	liveCostMicrousd           *prometheus.Desc
-	phaseDurationSeconds       *prometheus.Desc
-	wallTimeBudgetSeconds      *prometheus.Desc
-	kernelShareRatio           *prometheus.Desc
-	kernelBestSpeedup          *prometheus.Desc
-	candidatesEvaluated        *prometheus.Desc
-	candidatesPassed           *prometheus.Desc
-	servingDispatchHits        *prometheus.Desc
-	servingDispatchFallbacks   *prometheus.Desc
-	sloTarget                  *prometheus.Desc
-	sloObserved                *prometheus.Desc
-	sloMet                     *prometheus.Desc
-	sloDeficitWindows          *prometheus.Desc
-	amdahlOptimizableShare     *prometheus.Desc
-	attention                  *prometheus.Desc
+	roleInfo                 *prometheus.Desc
+	coldStart                *prometheus.Desc
+	rolePhase                *prometheus.Desc
+	sandboxRunnerPhase       *prometheus.Desc
+	activeGeneration         *prometheus.Desc
+	sandboxGeneration        *prometheus.Desc
+	sandboxMaxGenerations    *prometheus.Desc
+	cumulativeTokens         *prometheus.Desc
+	liveTokens               *prometheus.Desc
+	tokenBudget              *prometheus.Desc
+	liveCostMicrousd         *prometheus.Desc
+	phaseDurationSeconds     *prometheus.Desc
+	wallTimeBudgetSeconds    *prometheus.Desc
+	kernelShareRatio         *prometheus.Desc
+	kernelBestSpeedup        *prometheus.Desc
+	candidatesEvaluated      *prometheus.Desc
+	candidatesPassed         *prometheus.Desc
+	servingDispatchHits      *prometheus.Desc
+	servingDispatchFallbacks *prometheus.Desc
+	sloTarget                *prometheus.Desc
+	sloObserved              *prometheus.Desc
+	sloMet                   *prometheus.Desc
+	sloDeficitWindows        *prometheus.Desc
+	amdahlOptimizableShare   *prometheus.Desc
+	attention                *prometheus.Desc
 }
 
 var _ prometheus.Collector = (*ModelDeploymentForgerCollector)(nil)
@@ -465,7 +465,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 				agg = &opFamilyAggregate{}
 				byFamily[fam] = agg
 			}
-			agg.sharePercentSum += clampFloat64(tk.GPUTimeSharePercent, 0, 100)
+			agg.sharePercentSum += clampNonNegFloat64(tk.GPUTimeSharePercent, 100)
 			if tk.BestSpeedup >= agg.bestSpeedup {
 				agg.bestSpeedup = tk.BestSpeedup
 			}
@@ -481,7 +481,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 				byFamily[fam] = agg
 			}
 			if pct, err := strconv.ParseFloat(strings.TrimSpace(b.GPUTimeSharePercent), 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
-				agg.sharePercentSum += clampFloat64(pct, 0, 100)
+				agg.sharePercentSum += clampNonNegFloat64(pct, 100)
 			}
 		}
 	}
@@ -494,7 +494,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 		slices.Sort(fams)
 		for _, fam := range fams {
 			agg := byFamily[fam]
-			ratio := clampFloat64(agg.sharePercentSum/100.0, 0, 1)
+			ratio := clampNonNegFloat64(agg.sharePercentSum/100.0, 1)
 			ch <- forgerGauge(c.kernelShareRatio, ratio, ns, forgerName, target, rs.Name, fam)
 			if agg.hasSpeedup {
 				ch <- forgerGauge(c.kernelBestSpeedup, agg.bestSpeedup, ns, forgerName, target, rs.Name, fam)
@@ -636,15 +636,20 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 
 	// Amdahl optimizable share ratio (0..1).
 	if liveSLO != nil && liveSLO.OptimizableShareRatio != nil {
-		ch <- forgerGauge(c.amdahlOptimizableShare, clampFloat64(*liveSLO.OptimizableShareRatio, 0, 1), ns, forgerName, target, rs.Name)
+		ch <- forgerGauge(
+			c.amdahlOptimizableShare,
+			clampNonNegFloat64(*liveSLO.OptimizableShareRatio, 1),
+			ns, forgerName, target, rs.Name,
+		)
 	} else if len(rs.ObservedBottlenecks) > 0 {
 		sumPct := 0.0
 		for i := range rs.ObservedBottlenecks {
-			if pct, err := strconv.ParseFloat(strings.TrimSpace(rs.ObservedBottlenecks[i].GPUTimeSharePercent), 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
-				sumPct += clampFloat64(pct, 0, 100)
+			rawShare := strings.TrimSpace(rs.ObservedBottlenecks[i].GPUTimeSharePercent)
+			if pct, err := strconv.ParseFloat(rawShare, 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
+				sumPct += clampNonNegFloat64(pct, 100)
 			}
 		}
-		ch <- forgerGauge(c.amdahlOptimizableShare, clampFloat64(sumPct/100.0, 0, 1), ns, forgerName, target, rs.Name)
+		ch <- forgerGauge(c.amdahlOptimizableShare, clampNonNegFloat64(sumPct/100.0, 1), ns, forgerName, target, rs.Name)
 	}
 }
 
