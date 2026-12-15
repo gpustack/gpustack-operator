@@ -7817,11 +7817,11 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 											},
 											Properties: map[string]v1.JSONSchemaProps{
 												"activeDeadlineSeconds": {
-													Description: "ActiveDeadlineSeconds bounds total wall-clock execution of one ForgeSandbox Pod (60 to 14400,\ndefault 1800), matching PodSpec.activeDeadlineSeconds.",
+													Description: "ActiveDeadlineSeconds bounds total wall-clock execution of one ForgeSandbox Pod (60 to 14400,\ndefault 3600), matching PodSpec.activeDeadlineSeconds.",
 													Type:        "integer",
 													Format:      "int64",
 													Default: &v1.JSON{
-														Raw: []byte(`1800`),
+														Raw: []byte(`3600`),
 													},
 													Maximum: ptr.To[float64](14400),
 													Minimum: ptr.To[float64](60),

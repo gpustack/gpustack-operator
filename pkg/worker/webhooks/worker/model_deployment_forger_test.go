@@ -1083,13 +1083,13 @@ func TestModelDeploymentForgerWebhookValidateCreate(t *testing.T) {
 			m.Spec.Sandbox.ActiveDeadlineSeconds = 0
 		})
 		require.NoError(t, wh.Default(context.Background(), mdfZero))
-		assert.Equal(t, int64(1800), mdfZero.Spec.Sandbox.ActiveDeadlineSeconds)
+		assert.Equal(t, int64(3600), mdfZero.Spec.Sandbox.ActiveDeadlineSeconds)
 
 		mdfNeg := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
 			m.Spec.Sandbox.ActiveDeadlineSeconds = -5
 		})
 		require.NoError(t, wh.Default(context.Background(), mdfNeg))
-		assert.Equal(t, int64(1800), mdfNeg.Spec.Sandbox.ActiveDeadlineSeconds)
+		assert.Equal(t, int64(3600), mdfNeg.Spec.Sandbox.ActiveDeadlineSeconds)
 	})
 }
 

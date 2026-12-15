@@ -44,7 +44,7 @@ const (
 	modelDeploymentForgerMinCooldownSeconds             = 60
 	modelDeploymentForgerDefaultMinActiveRequests int32 = 1
 
-	modelDeploymentForgerDefaultActiveDeadlineSeconds int64 = 1800
+	modelDeploymentForgerDefaultActiveDeadlineSeconds int64 = 3600
 	modelDeploymentForgerMinActiveDeadlineSeconds     int64 = 60
 	modelDeploymentForgerMaxActiveDeadlineSeconds     int64 = 14400
 	modelDeploymentForgerMaxRunnerImageLen                  = 512
