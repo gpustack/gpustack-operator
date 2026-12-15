@@ -389,6 +389,83 @@ func TestModelDeploymentForgerCollector_LatencyUnder5msFor100Roles(t *testing.T)
 	assert.False(t, tracker.isLeader.Load())
 }
 
+func TestModelDeploymentForgerCollector_ReregisterReplacesPreviousCollector(t *testing.T) {
+	// Not parallel: touches package-level forgerLiveCollector registration state.
+	forgerLiveCollector.mu.Lock()
+	prev := forgerLiveCollector.registered
+	forgerLiveCollector.registered = nil
+	forgerLiveCollector.mu.Unlock()
+	t.Cleanup(func() {
+		forgerLiveCollector.mu.Lock()
+		forgerLiveCollector.registered = prev
+		forgerLiveCollector.mu.Unlock()
+	})
+
+	mdf1 := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "forger-one", Namespace: "team-a", UID: "uid-1"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "md-one"},
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{Name: "Server", Phase: workercore.ModelDeploymentForgerRolePhaseIdle, ActiveGeneration: 1},
+			},
+		},
+	}
+	mdf2 := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "forger-two", Namespace: "team-b", UID: "uid-2"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "md-two"},
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Decode"}},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{Name: "Decode", Phase: workercore.ModelDeploymentForgerRolePhaseIdle, ActiveGeneration: 4},
+			},
+		},
+	}
+
+	cli1 := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf1).Build()
+	cli2 := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf2).Build()
+	c1 := NewModelDeploymentForgerCollector(cli1, NewModelDeploymentForgerPoller(cli1), func() bool { return true })
+	c2 := NewModelDeploymentForgerCollector(cli2, NewModelDeploymentForgerPoller(cli2), func() bool { return true })
+
+	// Nil registry must be a no-op and must not block subsequent registration.
+	registerForgerLiveCollector(nil, c1)
+
+	reg := prometheus.NewPedanticRegistry()
+	registerForgerLiveCollector(reg, c1)
+	mfs1, err := reg.Gather()
+	require.NoError(t, err)
+	byName1 := make(map[string]*dto.MetricFamily, len(mfs1))
+	for _, mf := range mfs1 {
+		byName1[mf.GetName()] = mf
+	}
+	assertMetricValue(t, byName1, "gpustack_forger_active_generation", map[string]string{
+		"forger_namespace": "team-a",
+		"forger":           "forger-one",
+		"target":           "md-one",
+		"role":             "Server",
+	}, 1)
+
+	// Second registration replaces c1 with c2 cleanly without leaving stale series behind.
+	registerForgerLiveCollector(reg, c2)
+	mfs2, err := reg.Gather()
+	require.NoError(t, err)
+	byName2 := make(map[string]*dto.MetricFamily, len(mfs2))
+	for _, mf := range mfs2 {
+		byName2[mf.GetName()] = mf
+	}
+	assertMetricValue(t, byName2, "gpustack_forger_active_generation", map[string]string{
+		"forger_namespace": "team-b",
+		"forger":           "forger-two",
+		"target":           "md-two",
+		"role":             "Decode",
+	}, 4)
+	require.Len(t, byName2["gpustack_forger_active_generation"].GetMetric(), 1, "stale collector must be unregistered")
+}
+
 func assertMetricValue(
 	t *testing.T,
 	byName map[string]*dto.MetricFamily,

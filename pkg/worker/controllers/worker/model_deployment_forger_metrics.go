@@ -28,8 +28,11 @@ const (
 )
 
 var (
-	forgerMetricsOnce       sync.Once
-	forgerLiveCollectorOnce sync.Once
+	forgerMetricsOnce   sync.Once
+	forgerLiveCollector struct {
+		mu         sync.Mutex
+		registered prometheus.Collector
+	}
 
 	// ForgerProbesTotal counts short-window sentinel probes initiated by ModelDeploymentForger.
 	ForgerProbesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -141,20 +144,30 @@ func ensureForgerMetricsRegistered() {
 }
 
 func ensureForgerLiveCollectorRegistered(collector prometheus.Collector) {
-	if collector == nil {
+	registerForgerLiveCollector(ctrlmetrics.Registry, collector)
+}
+
+func registerForgerLiveCollector(reg prometheus.Registerer, collector prometheus.Collector) {
+	if collector == nil || reg == nil {
 		return
 	}
-	forgerLiveCollectorOnce.Do(func() {
-		if ctrlmetrics.Registry == nil {
+	forgerLiveCollector.mu.Lock()
+	defer forgerLiveCollector.mu.Unlock()
+
+	if forgerLiveCollector.registered != nil {
+		reg.Unregister(forgerLiveCollector.registered)
+		forgerLiveCollector.registered = nil
+	}
+	if err := reg.Register(collector); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			forgerLiveCollector.registered = are.ExistingCollector
 			return
 		}
-		if err := ctrlmetrics.Registry.Register(collector); err != nil {
-			var are prometheus.AlreadyRegisteredError
-			if !errors.As(err, &are) {
-				ctrl.Log.Error(err, "register forger live metric collector")
-			}
-		}
-	})
+		ctrl.Log.Error(err, "register forger live metric collector")
+		return
+	}
+	forgerLiveCollector.registered = collector
 }
 
 func recordForgerProbeMetric(engine, result string, durationSeconds float64) {
