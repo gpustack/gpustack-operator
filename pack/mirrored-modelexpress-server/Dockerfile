@@ -20,7 +20,7 @@ SHELL ["/bin/bash", "-c"]
 
 # Pinned to an official upstream GitHub release tag (refs/tags/vX.Y.Z) rather than tracking
 # main HEAD, matching mirrored-mooncake (MOONCAKE_VERSION) and llm-router (*_VERSION).
-ARG MODELEXPRESS_VERSION=v0.8.0
+ARG MODELEXPRESS_VERSION=v0.9.0
 
 RUN <<EOF
     set -exo pipefail
