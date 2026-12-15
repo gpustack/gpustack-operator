@@ -418,3 +418,41 @@ true
 true
 {{- end -}}
 {{- end -}}
+
+{{/*
+Standalone Prometheus resource name and labels (rendered only when observability.standaloneMonitoring.enabled is true).
+*/}}
+{{- define "gpustack-operator.prometheus.fullname" -}}
+{{- printf "%s-prometheus" (include "gpustack-operator.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "gpustack-operator.prometheus.labels" -}}
+{{ include "gpustack-operator.commonLabels" . }}
+app.kubernetes.io/component: prometheus
+app.kubernetes.io/name: {{ include "gpustack-operator.prometheus.fullname" . }}
+{{- end -}}
+
+{{- define "gpustack-operator.prometheus.selectorLabels" -}}
+app.kubernetes.io/part-of: gpustack-operator
+app.kubernetes.io/component: prometheus
+app.kubernetes.io/name: {{ include "gpustack-operator.prometheus.fullname" . }}
+{{- end -}}
+
+{{/*
+Standalone Grafana resource name and labels (rendered only when observability.standaloneMonitoring.enabled is true).
+*/}}
+{{- define "gpustack-operator.grafana.fullname" -}}
+{{- printf "%s-grafana" (include "gpustack-operator.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "gpustack-operator.grafana.labels" -}}
+{{ include "gpustack-operator.commonLabels" . }}
+app.kubernetes.io/component: grafana
+app.kubernetes.io/name: {{ include "gpustack-operator.grafana.fullname" . }}
+{{- end -}}
+
+{{- define "gpustack-operator.grafana.selectorLabels" -}}
+app.kubernetes.io/part-of: gpustack-operator
+app.kubernetes.io/component: grafana
+app.kubernetes.io/name: {{ include "gpustack-operator.grafana.fullname" . }}
+{{- end -}}

@@ -2140,6 +2140,215 @@
       "title": "node-feature-discovery",
       "type": "object"
     },
+    "observability": {
+      "description": "Optional standalone observability stack for development and testing without an external\nPrometheus or Grafana deployment. Disabled by default so production GPUStack clusters keep\nusing their own monitoring stack without port or lifecycle conflicts.",
+      "properties": {
+        "standaloneMonitoring": {
+          "properties": {
+            "enabled": {
+              "default": false,
+              "description": "Deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger live observability\ndashboard preloaded. Keep false in production clusters that already provide monitoring.",
+              "title": "enabled",
+              "type": "boolean"
+            },
+            "grafana": {
+              "properties": {
+                "image": {
+                  "properties": {
+                    "pullPolicy": {
+                      "default": "IfNotPresent",
+                      "description": "Image pull policy for standalone Grafana.",
+                      "enum": [
+                        "Always",
+                        "IfNotPresent",
+                        "Never"
+                      ],
+                      "required": [],
+                      "title": "pullPolicy"
+                    },
+                    "repository": {
+                      "default": "grafana/grafana",
+                      "description": "Grafana container image repository.",
+                      "title": "repository",
+                      "type": "string"
+                    },
+                    "tag": {
+                      "default": "12.2.4",
+                      "description": "Grafana container image tag aligned with GPUStack (12.2.4).",
+                      "title": "tag",
+                      "type": "string"
+                    }
+                  },
+                  "required": [],
+                  "title": "image",
+                  "type": "object"
+                },
+                "port": {
+                  "default": 3000,
+                  "description": "Service port exposed by standalone Grafana.",
+                  "title": "port",
+                  "type": "integer"
+                },
+                "resources": {
+                  "description": "Resource requests and limits for standalone Grafana.",
+                  "properties": {
+                    "limits": {
+                      "properties": {
+                        "cpu": {
+                          "default": "500m",
+                          "title": "cpu",
+                          "type": "string"
+                        },
+                        "memory": {
+                          "default": "512Mi",
+                          "title": "memory",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "title": "limits",
+                      "type": "object"
+                    },
+                    "requests": {
+                      "properties": {
+                        "cpu": {
+                          "default": "100m",
+                          "title": "cpu",
+                          "type": "string"
+                        },
+                        "memory": {
+                          "default": "256Mi",
+                          "title": "memory",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "title": "requests",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "resources",
+                  "type": "object"
+                }
+              },
+              "required": [],
+              "title": "grafana",
+              "type": "object"
+            },
+            "prometheus": {
+              "properties": {
+                "caConfigMapName": {
+                  "default": "",
+                  "description": "Optional ConfigMap name containing a worker CA bundle at key ca.crt when\ninsecureSkipVerify is false.",
+                  "title": "caConfigMapName",
+                  "type": "string"
+                },
+                "image": {
+                  "properties": {
+                    "pullPolicy": {
+                      "default": "IfNotPresent",
+                      "description": "Image pull policy for standalone Prometheus.",
+                      "enum": [
+                        "Always",
+                        "IfNotPresent",
+                        "Never"
+                      ],
+                      "required": [],
+                      "title": "pullPolicy"
+                    },
+                    "repository": {
+                      "default": "prom/prometheus",
+                      "description": "Prometheus container image repository.",
+                      "title": "repository",
+                      "type": "string"
+                    },
+                    "tag": {
+                      "default": "v3.5.1",
+                      "description": "Prometheus container image tag aligned with GPUStack (3.5.1).",
+                      "title": "tag",
+                      "type": "string"
+                    }
+                  },
+                  "required": [],
+                  "title": "image",
+                  "type": "object"
+                },
+                "insecureSkipVerify": {
+                  "default": true,
+                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates.",
+                  "title": "insecureSkipVerify",
+                  "type": "boolean"
+                },
+                "port": {
+                  "default": 9090,
+                  "description": "Service port exposed by standalone Prometheus.",
+                  "title": "port",
+                  "type": "integer"
+                },
+                "resources": {
+                  "description": "Resource requests and limits for standalone Prometheus.",
+                  "properties": {
+                    "limits": {
+                      "properties": {
+                        "cpu": {
+                          "default": "500m",
+                          "title": "cpu",
+                          "type": "string"
+                        },
+                        "memory": {
+                          "default": "1Gi",
+                          "title": "memory",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "title": "limits",
+                      "type": "object"
+                    },
+                    "requests": {
+                      "properties": {
+                        "cpu": {
+                          "default": "100m",
+                          "title": "cpu",
+                          "type": "string"
+                        },
+                        "memory": {
+                          "default": "256Mi",
+                          "title": "memory",
+                          "type": "string"
+                        }
+                      },
+                      "required": [],
+                      "title": "requests",
+                      "type": "object"
+                    }
+                  },
+                  "required": [],
+                  "title": "resources",
+                  "type": "object"
+                },
+                "scrapeInterval": {
+                  "default": "15s",
+                  "description": "Scrape interval for the worker HTTPS /metrics endpoint.",
+                  "title": "scrapeInterval",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "prometheus",
+              "type": "object"
+            }
+          },
+          "required": [],
+          "title": "standaloneMonitoring",
+          "type": "object"
+        }
+      },
+      "required": [],
+      "title": "observability",
+      "type": "object"
+    },
     "topograph": {
       "description": "[Topograph](https://github.com/NVIDIA/topograph) discovers physical topology and writes its\nown Kubernetes Node labels. It is disabled until an administrator selects a production provider.",
       "properties": {

@@ -1,0 +1,94 @@
+{{- if .Values.observability.standaloneMonitoring.enabled }}
+{{- $prom := .Values.observability.standaloneMonitoring.prometheus }}
+{{- $promRef := printf "%s:%s" $prom.image.repository $prom.image.tag }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gpustack-operator.prometheus.fullname" . }}
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.prometheus.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "gpustack-operator.prometheus.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpustack-operator.prometheus.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "gpustack-operator.prometheus.fullname" . }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: {{ include "gpustack-operator.imageRef" (dict "root" $ "ref" $promRef) }}
+          imagePullPolicy: {{ default $prom.image.pullPolicy .Values.global.imagePullPolicy }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=24h
+          ports:
+            - name: http
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          {{- with $prom.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+            {{- if $prom.caConfigMapName }}
+            - name: worker-ca
+              mountPath: /etc/prometheus/ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "gpustack-operator.prometheus.fullname" . }}-config
+        - name: data
+          emptyDir: {}
+        {{- if $prom.caConfigMapName }}
+        - name: worker-ca
+          configMap:
+            name: {{ $prom.caConfigMapName }}
+        {{- end }}
+{{- end }}

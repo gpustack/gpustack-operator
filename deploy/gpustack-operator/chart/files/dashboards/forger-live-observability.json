@@ -1,0 +1,775 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Real-time ModelDeploymentForger observability: active forging status, attention alerts, generations, deployment-wide and per-role tokens, cost, phase durations, per-op-family speedup and GPU share, SLO targets vs observed, and serving dispatch hits/fallbacks.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "All targeted ModelDeploymentForger roles with mode, engine, architecture, active phase, and outer/inner generations.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 14,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, target, role, mode, engine, arch) (gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "info",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, target, role, phase) (gpustack_forger_role_phase{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"} == 1)",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "phase",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, target, role) (gpustack_forger_active_generation{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "outer_gen",
+          "refId": "C"
+        }
+      ],
+      "title": "Active Forgers",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Active warning and critical attention alerts emitted by gpustack_forger_attention.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 10,
+        "x": 14,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, target, role, severity, code) (gpustack_forger_attention{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"} == 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Needs-Attention Alerts",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Outer role generation and active sandbox inner generation against maxGenerations.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "id": 3,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role) (gpustack_forger_active_generation{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} outer gen",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role) (gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} inner gen",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role) (gpustack_forger_sandbox_max_generations{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} max inner gen",
+          "refId": "C"
+        }
+      ],
+      "title": "Outer & Inner Generation Progress",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Restart-safe deployment-wide cumulative tokens (no role label; avoids multi-role double-counting).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "id": 4,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, target, type) (gpustack_forger_cumulative_tokens{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\"})",
+          "legendFormat": "{{forger}} ({{type}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Deployment-Wide Cumulative Token Spend",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Live per-role token spend for currently running ForgeSandbox Pods by token type.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 15
+      },
+      "id": 5,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, type) (gpustack_forger_live_tokens{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} ({{type}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Per-Role Live Token Spend",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Active sandbox token budget utilization percent and live token burn rate (tokens/sec).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 15
+      },
+      "id": 6,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "100 * max by (forger_namespace, forger, role) (gpustack_forger_live_tokens{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\",type=\"total\"}) / clamp_min(max by (forger_namespace, forger, role) (gpustack_forger_token_budget{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"}), 1)",
+          "legendFormat": "{{forger}}/{{role}} budget %",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "clamp_min(deriv(max by (forger_namespace, forger, role) (gpustack_forger_live_tokens{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\",type=\"total\"})[5m:]), 0)",
+          "legendFormat": "{{forger}}/{{role}} burn tok/s",
+          "refId": "B"
+        }
+      ],
+      "title": "Token Budget % & Burn Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Live estimated LLM spend per active sandbox in USD.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 15
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role) (gpustack_forger_live_cost_microusd{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"}) / 1e6",
+          "legendFormat": "{{forger}}/{{role}} live USD",
+          "refId": "A"
+        }
+      ],
+      "title": "Live Cost (USD)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Active sandbox phase duration split across wall, llm, eval, and decision stages alongside wall-time budget.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, stage) (gpustack_forger_phase_duration_seconds{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} {{stage}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role) (gpustack_forger_wall_time_budget_seconds{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} wall budget",
+          "refId": "B"
+        }
+      ],
+      "title": "Phase Duration Breakdown",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Per-op-family maximum verified speedup ratio and aggregated GPU self-time share.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "id": 9,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, op_family) (gpustack_forger_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} {{op_family}} speedup",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, op_family) (gpustack_forger_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} {{op_family}} share",
+          "refId": "B"
+        }
+      ],
+      "title": "Per-Op-Family Best Speedup & GPU Share",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Configured SLO targets vs observed promoted baselines across goodput_rps, gen_tps, ttft_ms, itl_ms, and error_rate.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 29
+      },
+      "id": 10,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, metric) (gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} target {{metric}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, metric) (gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} observed {{metric}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role) (gpustack_forger_slo_met{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} slo_met",
+          "refId": "C"
+        }
+      ],
+      "title": "SLO Target vs Observed",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "description": "Serving replica forged kernel dispatch hits and fallbacks grouped by artifact_format and fallback kind.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 29
+      },
+      "id": 11,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, artifact_format) (gpustack_forger_serving_dispatch_hits{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} {{artifact_format}} hits",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (forger_namespace, forger, role, artifact_format, kind) (gpustack_forger_serving_dispatch_fallbacks{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\",role=~\"$role\"})",
+          "legendFormat": "{{forger}}/{{role}} {{artifact_format}} {{kind}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Serving Dispatch Format Hits & Fallbacks",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 40,
+  "tags": [
+    "gpustack",
+    "forger",
+    "observability"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_forger_role_info, forger_namespace)",
+        "includeAll": true,
+        "label": "Namespace",
+        "multi": true,
+        "name": "forger_namespace",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_forger_role_info, forger_namespace)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\"}, forger)",
+        "includeAll": true,
+        "label": "Forger",
+        "multi": true,
+        "name": "forger",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\"}, forger)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\"}, target)",
+        "includeAll": true,
+        "label": "Target",
+        "multi": true,
+        "name": "target",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\"}, target)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\"}, role)",
+        "includeAll": true,
+        "label": "Role",
+        "multi": true,
+        "name": "role",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",forger=~\"$forger\",target=~\"$target\"}, role)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GPUStack ModelDeploymentForger Live Observability",
+  "uid": "gpustack-forger-live-observability",
+  "version": 1
+}

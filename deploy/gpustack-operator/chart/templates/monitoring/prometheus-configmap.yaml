@@ -1,0 +1,34 @@
+{{- if .Values.observability.standaloneMonitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.prometheus.fullname" . }}-config
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.prometheus.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: {{ .Values.observability.standaloneMonitoring.prometheus.scrapeInterval }}
+      evaluation_interval: {{ .Values.observability.standaloneMonitoring.prometheus.scrapeInterval }}
+    scrape_configs:
+      - job_name: gpustack-operator-worker
+        scheme: https
+        metrics_path: /metrics
+        honor_labels: false
+        authorization:
+          type: Bearer
+          credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        tls_config:
+          {{- if .Values.observability.standaloneMonitoring.prometheus.caConfigMapName }}
+          ca_file: /etc/prometheus/ca/ca.crt
+          {{- end }}
+          insecure_skip_verify: {{ .Values.observability.standaloneMonitoring.prometheus.insecureSkipVerify }}
+        static_configs:
+          - targets:
+              - {{ include "gpustack-operator.worker.fullname" . }}.{{ include "gpustack-operator.namespace" . }}.svc:443
+{{- end }}
