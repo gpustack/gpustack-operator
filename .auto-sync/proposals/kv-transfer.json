@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
-  "stage": "tag_promotion",
-  "summary": "Stage B tag promotion: promoted kv-cache-backend-image to the published gpustack/mirrored-mooncake:0.3.14-cpu (lifting the mooncake hold in .auto-sync/setting-image-holds.json and aligning engine-versions.md, kv-cache/backend.md, settings.md, and API docs) and promoted modelTransfer.images.ascend to the published multi-arch gpustack/model-transfer:v0.1.1-cann9.3-a5 across deploy/gpustack-operator/chart/{values.yaml,values.schema.json,README.md.gotmpl,README.md} and docs. Stage A recipes remain aligned (Mooncake 0.3.14, NIXL 1.5.2, NIXL_ROCM_UCX_REF v1.23.2, HIXL cf8617188bbcc48e5eeca27572ea27bb80622da4 on CANN 9.3, ModelExpress v0.8.0).",
+  "stage": "recipe_sync",
+  "summary": "Stage A recipe sync: bump NIXL_VERSION/NIXL_ROCM_VERSION to 1.6.0 with NIXL_ROCM_REF=v1.6.0 and realign NIXL_ROCM_UCX_REF to the verified openucx/ucx stable release tag v1.23.0 in pack/model-transfer/Dockerfile (PyPI wheel parity verified for nixl 1.6.0; staged nixl-rocm pyproject.toml [project].version is 1.6.0), keep HIXL_COMMIT at gpustack/runner VLLM_HIXL_COMMIT cf8617188bbcc48e5eeca27572ea27bb80622da4 with the byte-identical 001_channel_generation.patch on CANN 9.3, and bump MODELEXPRESS_VERSION to v0.9.0 in pack/mirrored-modelexpress-server/Dockerfile (staged Cargo.toml [workspace.package].version is 0.9.0). Mooncake stays at 0.3.14 (up to date). Stage B promotion files (pkg/worker/settings/value.go, docs/reference/settings.md, docs/modules/model-delivery/remote.md, deploy/gpustack-operator/chart/**) stay untouched until the new images are published. Dispatch after merge: gh workflow run \"Base Image\" -f repository=mirrored-modelexpress-server -f tag=v0.9.0; gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-cuda12.9 -f target=cuda; gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-rocm7.2 -f target=rocm.",
   "versions": {
-    "mooncake": "0.3.14+stage-b",
-    "nixl-pypi": "1.5.2",
-    "nixl-rocm": "v1.5.2",
-    "ucx-rocm": "v1.23.2",
+    "mooncake": "0.3.14",
+    "nixl-pypi": "1.6.0",
+    "nixl-rocm": "v1.6.0",
+    "ucx-rocm": "v1.23.0",
     "hixl": "cf8617188bbcc48e5eeca27572ea27bb80622da4",
-    "modelexpress": "v0.8.0",
-    "gpustack-runner": "aligned+stage-b"
+    "modelexpress": "v0.9.0",
+    "gpustack-runner": "aligned"
   },
   "subscriptions": [
     "mooncake",
@@ -20,5 +20,27 @@
     "modelexpress",
     "gpustack-runner"
   ],
-  "base_image_builds": []
+  "base_image_builds": [
+    {
+      "repository": "gpustack/mirrored-modelexpress-server",
+      "target": "",
+      "recommended_tag": "v0.9.0",
+      "reason": "Stage A recipe sync for pack/mirrored-modelexpress-server/Dockerfile (MODELEXPRESS_VERSION=v0.9.0)",
+      "command": "gh workflow run \"Base Image\" -f repository=mirrored-modelexpress-server -f tag=v0.9.0"
+    },
+    {
+      "repository": "gpustack/model-transfer",
+      "target": "cuda",
+      "recommended_tag": "v0.1.2-cuda12.9",
+      "reason": "Stage A recipe sync for pack/model-transfer/Dockerfile target cuda (NIXL_VERSION=1.6.0)",
+      "command": "gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-cuda12.9 -f target=cuda"
+    },
+    {
+      "repository": "gpustack/model-transfer",
+      "target": "rocm",
+      "recommended_tag": "v0.1.2-rocm7.2",
+      "reason": "Stage A recipe sync for pack/model-transfer/Dockerfile target rocm (NIXL_ROCM_REF=v1.6.0, NIXL_ROCM_UCX_REF=v1.23.0)",
+      "command": "gh workflow run \"Base Image\" -f repository=model-transfer -f tag=v0.1.2-rocm7.2 -f target=rocm"
+    }
+  ]
 }
