@@ -40,7 +40,9 @@ active_panel = by_title["Active Forgers"]
 assert len(active_panel["targets"]) >= 1
 assert "group_left (mode, engine, arch)" in active_panel["targets"][0]["expr"]
 assert "group_left (phase)" in active_panel["targets"][0]["expr"]
-assert "Warnings" in by_title
+assert len(all_panels) == len(by_title), "duplicate panel titles detected in dashboard"
+assert by_title["Active Warnings"]["type"] == "stat"
+assert by_title["Warnings"]["type"] == "table"
 assert by_title["Top Target Operators (Serving GPU Time >= 1%)"]["type"] == "table"
 assert by_title["Full Operator Inventory (All Observed Op Families)"]["type"] == "table"
 assert by_title["Total Tokens"]["type"] == "stat"

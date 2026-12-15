@@ -104,7 +104,7 @@
         "defaults": {
           "unit": "short",
           "decimals": 1,
-          "noValue": "0",
+          "noValue": "—",
           "color": {
             "mode": "fixed",
             "fixedColor": "orange"
@@ -141,7 +141,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(max by (forger_namespace, forger, target) (max_over_time(gpustack_forger_cumulative_tokens{forger_namespace=~\"$forger_namespace\",target=~\"$target\",type=\"total\"}[$__range]))) or vector(0)",
+          "expr": "sum(max by (forger_namespace, forger, target) (max_over_time(gpustack_forger_cumulative_tokens{forger_namespace=~\"$forger_namespace\",target=~\"$target\",type=\"total\"}[$__range])))",
           "legendFormat": "Total Tokens",
           "refId": "A"
         }
@@ -166,7 +166,7 @@
         "defaults": {
           "unit": "currencyUSD",
           "decimals": 2,
-          "noValue": "$0.00",
+          "noValue": "—",
           "color": {
             "mode": "fixed",
             "fixedColor": "orange"
@@ -203,7 +203,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum(max by (forger_namespace, forger, target) (max_over_time(gpustack_forger_cumulative_cost_microusd{forger_namespace=~\"$forger_namespace\",target=~\"$target\"}[$__range]))) / 1e6) or vector(0)",
+          "expr": "sum(max by (forger_namespace, forger, target) (max_over_time(gpustack_forger_cumulative_cost_microusd{forger_namespace=~\"$forger_namespace\",target=~\"$target\"}[$__range]))) / 1e6",
           "legendFormat": "Total Cost",
           "refId": "A"
         }
@@ -354,7 +354,7 @@
     {
       "id": 106,
       "type": "stat",
-      "title": "Warnings",
+      "title": "Active Warnings",
       "description": "Total active warning and critical conditions across all selected targets.",
       "datasource": {
         "type": "prometheus",
