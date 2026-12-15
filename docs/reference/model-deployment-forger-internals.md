@@ -592,14 +592,36 @@ Lifecycle Events emitted on `ModelDeploymentForger`: `ProbeCompleted`, `NoEligib
 
 ### Worker Prometheus metrics
 
-- **Lifecycle series**: `gpustack_forger_probes_total{engine,result}`,
+- **Lifecycle counters and histograms**: `gpustack_forger_probes_total{engine,result}`,
   `gpustack_forger_probe_duration_seconds{engine}`, `gpustack_forger_sandbox_runs_total{mode,result}`,
   `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`, and
   `gpustack_forger_canary_slo_verdicts_total{verdict}`.
-- **Dispatch and usage series**: `gpustack_forger_kernel_dispatch_hits_total{mode}`,
-  `gpustack_forger_kernel_compile_bypasses_total`, `gpustack_forger_llm_tokens_total{model,type}`,
-  `gpustack_forger_llm_cost_microusd_total{model}`, and
-  `gpustack_forger_wall_time_seconds_total{phase}`.
+- **Dispatch and usage counters**: `gpustack_forger_kernel_dispatch_hits_total{mode}`,
+  `gpustack_forger_kernel_artifact_format_dispatch_hits_total{artifact_format}`,
+  `gpustack_forger_kernel_compile_bypasses_total`, `gpustack_forger_llm_tokens_total{model,type}`
+  (`input`, `output`, `reasoning`, `cached`, `total`), `gpustack_forger_llm_cost_microusd_total{model}`,
+  and `gpustack_forger_wall_time_seconds_total{phase}`.
+- **Live leader-gated gauges**: Registered by `ModelDeploymentForgerCollector` and emitted only on
+  the elected worker leader (`isLeader == true`, zero HTTP I/O in `Collect()`). All live series use
+  `forger_namespace` (leaving `honor_labels: false` safe) and closed label allowlists (`op_family`
+  clamped to the 18 canonical families else `other`; `artifact_format` clamped to `python_source`,
+  `device_aot`, or `other`):
+  - Identity and phase: `gpustack_forger_role_info`, `gpustack_forger_cold_start`,
+    `gpustack_forger_role_phase`, `gpustack_forger_sandbox_runner_phase`,
+    `gpustack_forger_active_generation`, `gpustack_forger_sandbox_generation`,
+    `gpustack_forger_sandbox_max_generations`.
+  - Tokens, budgets, and timing: deployment-wide `gpustack_forger_cumulative_tokens{forger_namespace,forger,target,type}`
+    (no `role` label; etcd `status.usage` plus unbilled active sandbox deltas deduped by `PodUID`
+    and `activeGeneration`), `gpustack_forger_live_tokens`, `gpustack_forger_token_budget`,
+    `gpustack_forger_live_cost_microusd`, `gpustack_forger_phase_duration_seconds`,
+    `gpustack_forger_wall_time_budget_seconds`.
+  - Kernels, dispatch, SLO, and alerts: `gpustack_forger_kernel_share_ratio`,
+    `gpustack_forger_kernel_best_speedup`, `gpustack_forger_candidates_evaluated`,
+    `gpustack_forger_candidates_passed`, `gpustack_forger_serving_dispatch_hits`,
+    `gpustack_forger_serving_dispatch_fallbacks`, `gpustack_forger_slo_target`,
+    `gpustack_forger_slo_observed`, `gpustack_forger_slo_met`,
+    `gpustack_forger_slo_deficit_windows`, `gpustack_forger_amdahl_optimizable_share_ratio`, and
+    `gpustack_forger_attention{...,severity,code}`.
 
 ### Usage billing wire contract
 
@@ -615,18 +637,29 @@ precedence during state ingest). Absent or malformed usage files fail open:
 |---|---|---|
 | `tokenBudget`, `wallTimeBudgetMs` | Non-negative `int64` | Per-generation budgets enforced by the runner |
 | `inputTokens`, `outputTokens`, `reasoningTokens`, `totalTokens` | Non-negative `int64` | If `totalTokens` is `0`, `inputTokens + outputTokens` is computed with int64 saturation |
+| `cachedTokens` | Optional non-negative `int64` | Omitted when unknown; explicit `0` serializes as `0` |
 | `modelCalls`, `costMicrousd` | Non-negative `int64` | Total LLM invocations and estimated cost in micro-USD (`1e-6` USD) |
 | `wallTimeMs`, `llmDurationMs`, `evalDurationMs`, `decisionDurationMs` | Non-negative `int64` | End-to-end and phase durations in milliseconds |
 | `completeness` | `"complete"` or `"partial"` | Case-insensitive; `"partial"` propagates into cumulative `status.usage` |
-| `byModel` | Array or map by model name | Holds `model`, token counts, `modelCalls`, `costMicrousd`, `durationMs`; names truncate on UTF-8 rune boundaries to `<= 256` bytes and `> 16` models fold into `"other"` |
+| `byModel` | Array or map by model name | Holds `model`, token counts (including optional `cachedTokens`), `modelCalls`, `costMicrousd`, `durationMs`; names truncate on UTF-8 rune boundaries to `<= 256` bytes and `> 16` models fold into `"other"` |
 
 ### Live sandbox metrics contract
 
+Every worker replica runs `ModelDeploymentForgerPoller` (`NeedLeaderElection() == false`) to scrape
+active `Phase == Forging` `ForgeSandbox` `Pod`s from informer caches (`concurrency <= 8`, `1.5 s`
+per-Pod timeout, `1 MiB` body cap, redirects disabled, `15 s` default period), own per-role
+`datax.RingBuffer` queues (`cap = 256`), and publish immutable `ForgerLiveRound` snapshots through
+`datax.Snapshot`.
+
 `GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics` combines
-persisted `status.usage` and `lastGeneration` with live scrapes of each active `ForgeSandbox` `Pod`
-at `GET http://<podIP>:9095/metrics?format=json` (`Accept: application/json`, `2 s` timeout,
-`1 MiB` response cap, redirects disabled). Serving `:9095` is optional; unreachable endpoints
-record `liveSandbox.scrapeError` while still returning persisted status totals.
+persisted `status.usage`, `modelName`, `mode`, `suspend`, `conditions`, `sloSpec`, `sloState`,
+`observedBottlenecks`, `activeKernelArtifact`, `previousKernelArtifact`, `kernelDispatchByFormat`,
+`canaryProgress`, `attention`, and `history[]` (`historySource: "ring_buffer"`) with the poller's
+warm `liveSandbox` snapshot.
+
+When the snapshot is missing or stale, the handler falls back to a bounded direct scrape. Untrusted
+`:9095` strings are re-sanitized to single-line `<= 160` characters with control characters and ANSI
+escapes removed, and slices are capped (`16` packs, `32` kernels, `20` events):
 
 | JSON field | Type | Mapped field |
 |---|---|---|
@@ -637,8 +670,15 @@ record `liveSandbox.scrapeError` while still returning persisted status totals.
 | `candidatesEvaluated`, `candidatesPassed` | `int64` | `liveSandbox.candidatesEvaluated`, `liveSandbox.candidatesPassed` |
 | `bestSpeedupByKey` | `map<string, number\|string>` | `liveSandbox.bestSpeedupByKey` |
 | `decision` (`{mode,calls,fallbacks,lastAction}`) or flat `decision*` | object or scalars | `liveSandbox.decision*` |
-| `usage` | Usage object (same schema) | `liveSandbox.usage` |
+| `usage` | Usage object (with optional `cachedTokens`) | `liveSandbox.usage` |
 | `startedAt`, `updatedAt` | RFC3339 string or Unix ms/s | `liveSandbox.startedAt`, `liveSandbox.updatedAt` |
+| `target` | `{engine,engineVersion,manufacturer,gpuArch,modelClass,role}` | `liveSandbox.target` |
+| `coldStart` | Optional `bool` | `liveSandbox.coldStart` |
+| `kbPacks`, `kbPacksTruncated` | `<= 16` `{name,version,origin}`, `bool` | `liveSandbox.kbPacks`, `liveSandbox.kbPacksTruncated` |
+| `budget` | `{maxTotalTokens?,priorTotalTokens,remainingTotalTokens?}` | `liveSandbox.budget` |
+| `slo` | Targets, observed metrics, `amdahlFeasible`, `optimizableShareRatio` | `liveSandbox.slo` |
+| `targetKernels` | `<= 32` entries (`dslTier` clamped to `DSL_TIER_IDS` else `""`) | `liveSandbox.targetKernels` |
+| `recentEvents` | `<= 20` chronological entries (sanitized `reason <= 160` chars) | `liveSandbox.recentEvents` |
 
 ---
 

@@ -396,8 +396,9 @@ kubectl -n <ns> describe mdf <forger-name>
 kubectl -n <ns> get md <deployment> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
 ```
 
-Query persisted token/cost totals and live sandbox progress (when the runner serves `:9095`) via
-the read-only `metrics` subresource:
+Query persisted token/cost totals, SLO and canary progress, active attention alerts, rolling
+ring-buffer history, and live sandbox progress (when the runner serves `:9095`) via the read-only
+`metrics` subresource:
 
 ```bash
 kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentforgers/<name>/metrics" | jq .
@@ -406,6 +407,15 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
 - **Role progress**: `status.roles[].phase` steps through `Idle`, `Probing`, `Forging`,
   `Verifying`, `Publishing`, and `Promoting`, while `generations[0]` holds the latest outcome and
   usage summary.
+- **Short-window history**: Every `gpustack-operator-worker` replica runs a bounded poller that
+  retains up to `256` per-role samples (`historySource: "ring_buffer"`) so `/metrics` returns
+  recent trends even without Prometheus.
+- **Prometheus and Grafana**: The elected worker leader exports low-cardinality
+  `gpustack_forger_*` gauges on `/metrics` using `forger_namespace` (safe under default
+  `honor_labels: false`). Import or provision
+  `deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json` into Grafana
+  (`uid: prometheus`, `/etc/dashboards/forger/`), or enable the dev-only standalone stack
+  (`--set observability.standaloneMonitoring.enabled=true`, disabled by default).
 - **Lifecycle Events**: `kubectl describe mdf <name>` records `ProbeCompleted`, `SandboxCreated`,
   `ForgeStatePublished`, `KernelArtifactCreated`, `PromotionStarted`, and `GenerationPromoted` or
   `GenerationRolledBack`.

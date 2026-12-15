@@ -1,7 +1,6 @@
 # Spec: ModelDeploymentForger Live Observability, Prometheus Collector, and Grafana Dashboard
 
-Status: Building
-Blocked on: /my-plan -> /my-build implementation
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -226,7 +225,7 @@ Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation 
       Owns: `api/worker/v1alpha1/model_deployment_forger.go`, `api/worker/v1/model_deployment_forger.metrics.go`, `api/**/zz_generated.*`, `api/**/generated.*`, `pkg/modelstore/usage.go`, `pkg/modelstore/usage_test.go`, `pkg/worker/controllers/worker/model_deployment_forger_status.go`, `pkg/worker/controllers/worker/model_deployment_forger_metrics.go`, `pkg/worker/controllers/worker/model_deployment_forger_usage_netpol_test.go`
       Gate: review
       Acceptance: `cachedTokens *int64` (`omitempty`) is wired across `v1alpha1` usage types, `pkg/modelstore` ingest/normalization, controller accumulation, and `gpustack_forger_llm_tokens_total`; all Contract B additive types and fields exist on `v1.ModelDeploymentForgerMetrics` with protobuf tags and clean API descriptions; `make generate` produces clean deepcopy/proto/OpenAPI/CRD artifacts.
-      Verify: `go test -race ./pkg/modelstore -run TestParseIngestUsageSummary && go test -race ./pkg/worker/controllers/worker -run TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency`
+      Verify: `go test -race ./pkg/modelstore ./pkg/worker/controllers/worker -run 'TestParseIngestUsageSummary|TestModelDeploymentForger_TwoLayerUsageBillingAndIdempotency'`
 
 - [x] **T2 · All-replica bounded poller, Contract A decoder, and poller-owned `datax.RingBuffer`**
       Blocked by: T1
@@ -254,7 +253,7 @@ Environment: local Go/Helm/Hugo toolchain in this checkout (API code generation 
       Acceptance: Grafana 12.2.4 dashboard JSON (`uid: prometheus`, `/etc/dashboards`) covers all Contract C panels with `$forger_namespace`/`$forger`/`$target`/`$role` variables and defensive `max by (...)` queries; `observability.standaloneMonitoring.enabled` defaults to `false` rendering zero Prometheus/Grafana objects; enabling it renders `prom/prometheus:v3.5.1` (HTTPS `:443` scrape of worker with bearer auth, `honor_labels: false`) and `grafana/grafana:12.2.4` under `global.imageRegistry` auto-loading the Forger dashboard; `make generate chart` and `make lint chart` pass.
       Verify: `make lint chart`
 
-- [ ] **T6 · Observability documentation, spec closure, and full local readiness gate**
+- [x] **T6 · Observability documentation, spec closure, and full local readiness gate**
       Blocked by: T4, T5
       Owns: `docs/modules/model-deployment/forger.md`, `docs/reference/model-deployment-forger-internals.md`, `specs/2026-12-15-forger-live-observability-and-metrics.md`
       Acceptance: `docs/modules/model-deployment/forger.md` and `docs/reference/model-deployment-forger-internals.md` document live observability metrics, Prometheus gauge families, Grafana dashboard provisioning, opt-in standalone monitoring, and enriched `/metrics` wire contracts; `docs/README.md` stays synchronized; spec `Status:` advances to `Shipped` with all tasks checked; `make generate`, `make build`, `go test -race`, `make lint`, `make lint chart`, and `make lint docs` all pass.
