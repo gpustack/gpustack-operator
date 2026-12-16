@@ -5,6 +5,59 @@ entries:
       artifacthub.io/license: Apache-2.0
       artifacthub.io/operator: "true"
     apiVersion: v2
+    appVersion: 0.13.0
+    created: "2026-12-16T00:31:45.747959907Z"
+    dependencies:
+    - condition: kueue.enabled
+      name: kueue
+      repository: ""
+      version: 0.18.11
+    - condition: node-feature-discovery.enabled
+      name: node-feature-discovery
+      repository: ""
+      version: 0.19.0
+    - condition: csi-driver-nfs.enabled
+      name: csi-driver-nfs
+      repository: ""
+      version: 4.13.4
+    - condition: csi-driver-s3.enabled
+      name: csi-driver-s3
+      repository: ""
+      version: 0.43.7
+    - condition: topograph.enabled
+      name: topograph
+      repository: ""
+      version: 1.0.0
+    description: A Kubernetes operator that turns raw node hardware into a Kueue-based
+      scheduling chain for accelerators (GPU/NPU/TPU), built on Node Feature Discovery
+      (NFD) and Kueue.
+    digest: a323ae7be1cd19a048b27bf2d83bc0b111cc4429937b0d3f85c1d8765a0526af
+    home: https://github.com/gpustack/gpustack-operator
+    icon: https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/logo.png
+    keywords:
+    - gpustack-operator
+    - operator
+    - kueue
+    - node-feature-discovery
+    - gpu
+    - npu
+    - accelerator
+    kubeVersion: '>=1.23.0-0'
+    maintainers:
+    - name: GPUStack Authors
+      url: https://github.com/gpustack
+    name: gpustack-operator
+    sources:
+    - https://github.com/gpustack/gpustack
+    - https://github.com/gpustack/gpustack-operator
+    type: application
+    urls:
+    - https://docs.gpustack.ai/gpustack-operator/charts/gpustack-operator-0.13.0.tgz
+    version: 0.13.0
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+      artifacthub.io/operator: "true"
+    apiVersion: v2
     appVersion: 0.13.0-rc1
     created: "2026-12-14T13:19:24.973638726Z"
     dependencies:
@@ -1614,4 +1667,4 @@ entries:
     urls:
     - https://gpustack.github.io/gpustack-operator/charts/gpustack-operator-0.5.1.tgz
     version: 0.5.1
-generated: "2026-12-14T13:19:24.95808265Z"
+generated: "2026-12-16T00:31:45.732957108Z"

@@ -216,9 +216,10 @@ against a device sample in this repository.
 | `intel-gaudi3` | `medium` | `8` | `64Gi` | IBM Cloud gx3d 20c/224g; Dell XE9680 15c/128g; Dell recommended 8c/256g |
 | `intel-max-1550` | `large` | `12` | `128Gi` | Argonne Aurora blade 17c/171g; Dell XE9640 24c/128g |
 | `intel-max-1100` | `medium` | `8` | `64Gi` | Dell R760xa 28c/256g; Kelvin2 16c/125g |
+| `intel-arc-pro-b60` | `medium` | `8` | `64Gi` | Battlemage 24 GiB VRAM band |
 
-Not reachable yet: the operator has no manufacturer key for Intel, so a node carrying one is not
-summarized into an accelerated `InstanceType`.
+Single-tile discrete Level Zero GPUs (such as `intel-arc-pro-b60`) are reachable in Phase 1. Gaudi
+and multi-tile Max rows stay presets only until their detectors land.
 
 ## Kunlun
 
@@ -255,4 +256,4 @@ at the top of that file; when either changes, compare the rows here with the pre
 
 **See also** — [Scheduling Chain](devices-scheduling.md#unit-spec-defaults)
 (where the unit spec is stamped) · [Admission](devices-admission.md#type-and-instance-webhooks)
-(what the webhooks enforce on it) · [Walkthrough](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/walkthroughs/devices/scheduling/index.md#step-4-manage-a-custom-instancetype)
+(what the webhooks enforce on it) · [Walkthrough](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/walkthroughs/devices/scheduling/index.md#step-4-manage-a-custom-instancetype)

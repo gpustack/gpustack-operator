@@ -20,7 +20,7 @@ in `Devices`. These are stages 1 and 2 of the operator's discovery and schedulin
 
 The Device Manager manages `Devices`; Kubernetes consumes them as resources.
 
-![Devices and Kubernetes resources](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/assets/diagrams/device-resource.svg)
+![Devices and Kubernetes resources](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/assets/diagrams/device-resource.svg)
 
 <!--
 flowchart LR
@@ -37,12 +37,12 @@ flowchart LR
 - **card** — a manufacturer-hardware term, used only where a manufacturer's SDK models a card as
   something other than exactly one Accelerator: the Ascend DCMI card holding several devices — a level
   the [V2 DCMI API](#ascend-dcmi-generations) drops entirely — and the T-Head device-node
-  ordinal (see [T-Head MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/thead-mig/index.md)).
+  ordinal (see [T-Head MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/thead-mig/index.md)).
 - **manufacturer** — the company. Its native code is *the manufacturer's library, SDK or binding*.
 
 ## Stage 1: Node Feature Discovery (NFD)
 
-NFD comes from the `node-feature-discovery` subchart, or from the cluster itself (see [Installation Modes](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/operate/installation-modes/index.md)). It performs the following jobs.
+NFD comes from the `node-feature-discovery` subchart, or from the cluster itself (see [Installation Modes](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/operate/installation-modes/index.md)). It performs the following jobs.
 
 ### PCI vendor labels
 
@@ -123,23 +123,29 @@ corrects false negatives.
 
 The worker applies the `gpustack-cpu-info` `NodeFeatureRule` at startup in every installation mode.
 It publishes [CPU identity](#cpu-identity) and the [non-accelerated marker](#non-accelerated-marker);
-see [Installation Modes](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/operate/installation-modes/index.md#worker-managed-resources).
+see [Installation Modes](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/operate/installation-modes/index.md#worker-managed-resources).
 
 The rule marks PCI vendors managed by the worker as acceleratable. The chart's
 `global.manufacturers` map registers each manufacturer for labeling, detection and its Device
 Manager deployment.
+
+Intel (`8086`) is scoped to display-class PCI devices (`class` matching `^03`) in
+`gpustack-cpu-info` and emits `feature.gpustack.ai/pci-intel.present: "true"` alongside
+`has-acceleratable-devices: "true"`. Intel NICs (`02xx`) and NPUs (`12xx`) do not match that rule
+and keep `feature.gpustack.ai/acceleratable: "false"` on CPU-only `Node`s.
 
 ## Stage 2: Device Manager (DM)
 
 For each known manufacturer a `DaemonSet` `gpustack-operator-device-manager-${manufacturer}` is created
 with a node selector on the NFD PCI label: a node labeled
 `feature.node.kubernetes.io/pci-10de.present: "true"` gets a `Pod` from
-`gpustack-operator-device-manager-nvidia`.
+`gpustack-operator-device-manager-nvidia`. Intel is the class-scoped exception:
+`gpustack-operator-device-manager-intel` selects `feature.gpustack.ai/pci-intel.present: "true"`.
 
 The Helm chart normally renders them (`deviceManager.enabled=true`, the default). With
 `deviceManager.enabled=false` it renders none and does not hand the install back to the worker: a
 worker deployed by this chart never installs applications at runtime. The worker installs them only
-where no chart deploys it, see [Installation Modes](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/operate/installation-modes/index.md).
+where no chart deploys it, see [Installation Modes](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/operate/installation-modes/index.md).
 
 ### Detection and accelerator labels
 
@@ -164,7 +170,7 @@ label naming rules:
 
 `prefix` is `feature.gpustack.ai/`, so device labels live under the dedicated
 `acceleratable.feature.gpustack.ai/` key namespace. `manufacturer` is one of the supported names:
-NVIDIA, AMD, Ascend, Cambricon, Hygon, Iluvatar, MetaX, MThreads, T-Head — their PCI vendor IDs,
+NVIDIA, AMD, Ascend, Cambricon, Hygon, Iluvatar, Intel, MetaX, MThreads, T-Head — their PCI vendor IDs,
 resource names and runtime class names all overridable (see
 [Settings](settings.md#per-manufacturer-overrides)).
 
@@ -254,6 +260,34 @@ When a UnifiedBus-attached part such as `Ascend950DT` reports no PCIe address (`
 detector keeps the accelerator with empty PCI topology fields and reads CPU and NUMA affinity from
 DCMI when available.
 
+### Intel Level Zero Sysman
+
+Intel discovery runs through Level Zero Sysman (`binding/zes`), dynamically loading bundled `amd64`
+runtime libraries (`libze_loader.so.1`, `libze_intel_gpu.so.1`, `libigdgmm.so.12`) with
+`RTLD_NODELETE` so hosts need only the Linux `xe` or `i915` kernel driver. Unless `noPciCheck` is
+set, the detector pre-checks PCI devices with vendor `8086` and class prefix `03`.
+
+The detector enumerates root Intel GPUs (`vendorId == 0x8086`, `ZE_DEVICE_TYPE_GPU`, excluding
+subdevices) and sorts them by PCI BDF. Integrated GPUs (`ZE_DEVICE_FLAG_INTEGRATED`) are excluded
+from reported accelerators while each discrete card keeps its Level Zero PCI-order ordinal in
+`Accelerator.Index`.
+
+Each discrete card receives a CDI `machine` UUID (`<domain>-<bus>-<device>-<func>-0x<deviceId>`),
+product name with `(R)` and `(TM)` stripped before group normalization, DRM minors
+`[card, renderD]` read from `/sys/bus/pci/devices/<bdf>/drm`, and sysfs PCI/NUMA topology. Worst
+Sysman memory health of `CRITICAL` or `REPLACE` sets `status.unhealthy: true`; unreadable, unknown,
+OK, or degraded states read healthy.
+
+When Sysman initializes cleanly on a node with at least one integrated GPU and zero discrete GPUs,
+`ConfirmedEmpty()` returns `true` so `holdUntilFirstDetected` clears on pass 1 and publishes
+`feature.gpustack.ai/acceleratable: "false"`. If initialization fails or returns zero devices while
+`03xx:8086` PCI devices exist, the detector keeps retrying.
+
+A monotonic guard in `nodeFeatureLabels` and `nodeFeatureAlignment` prevents
+`feature.gpustack.ai/acceleratable: "false"` from overwriting `"true"` and withholds `"false"` when
+other manufacturers' groups or `acceleratable.feature.gpustack.ai/*` labels exist on a mixed-vendor
+node.
+
 ## Device-plugin allocator
 
 Alongside detection the Device Manager runs the **device-plugin allocator**: it registers per-mode
@@ -269,9 +303,9 @@ the kubelet cannot hand a partition request an accelerator that cannot host it.
 
 For most manufacturers the injection is the device-visibility env (`NVIDIA_VISIBLE_DEVICES` /
 `ASCEND_VISIBLE_DEVICES` / …), which their container runtime turns into device nodes. AMD, Cambricon,
-MetaX and Hygon inject the nodes themselves, so a node of theirs needs the vendor driver alone.
+Hygon, Intel and MetaX inject the nodes themselves, so a node of theirs needs the vendor driver alone.
 
-A shared grant of N is N [distinct accelerators on one node](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/requests/index.md#resource-keys):
+A shared grant of N is N [distinct accelerators on one node](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md#resource-keys):
 the allocation hint offers one token per accelerator, and the ledger charges one share per accelerator.
 `Allocate` refuses a grant the kubelet put two tokens of on one accelerator (`FailedPrecondition`), rather
 than hand the container fewer accelerators than it asked for. The response is the same visibility
@@ -286,6 +320,14 @@ per-card nodes the host exposes, and the node-level control nodes once per respo
 own node is required — a card the host exposes none for fails the allocation rather than starting a
 container with no accelerator. `CAMBRICON_VISIBLE_DEVICES` is still set, for a deployment that does
 run the vendor runtime.
+
+Intel registers `Exclusive`, `Shared` (when enabled), and `Visibility` device-plugin servers only
+(no `.sliced` or `.partitioned` in Phase 1). On `Allocate`, it injects each granted card's
+`/dev/dri/card<N>` and `/dev/dri/renderD<M>` nodes directly, failing closed on missing card IDs,
+missing or invalid DRM minors, missing host nodes, or cross-card DRM path collisions.
+
+Intel also injects `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` unless the container already declares
+`ZE_ENABLE_PCI_ID_DEVICE_ORDER`. It never emits host-ordinal `ZE_AFFINITY_MASK` or CDI annotations.
 
 A manufacturer that publishes CDI specifications can carry the grant through CDI. The allocation
 response carries the values below; the injection channel determines which component applies them:
@@ -328,9 +370,9 @@ differs by vendor: device nodes for T-Head, which has no container-runtime hook,
 own registry file bind-mounted at its host path for Hygon, whose runtime scans that directory by
 absolute path.
 
-See [Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/requests/index.md), [NVIDIA MIG](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/nvidia-mig/index.md),
-[T-Head MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/thead-mig/index.md) and [Hygon MIG
-Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/hygon-mig/index.md).
+See [Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md), [NVIDIA MIG](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/nvidia-mig/index.md),
+[T-Head MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/thead-mig/index.md) and [Hygon MIG
+Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/hygon-mig/index.md).
 
 ### Sliced (logical slicing)
 
@@ -413,7 +455,7 @@ than only a correctness one, because the files predate the allocation being retr
 `device-manager preflight` reads, on a bare host, the allocation-time preconditions the allocator
 reads when a workload lands. It drives each manufacturer's own responder with a synthetic
 allocation request rather than a copy of it, so a preflight answer and the allocation it predicts
-cannot disagree. The runbook is [Preflight Checks](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/preflight/index.md).
+cannot disagree. The runbook is [Preflight Checks](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/preflight/index.md).
 
 It asks the following questions per manufacturer, in order, and each is answerable on its own:
 
@@ -650,14 +692,14 @@ in its environment: the SSH session `nsenter`s into `main` and inherits that env
 injection.
 
 Wherever the grant travels as device nodes it is carried here too, because the same non-sliced
-responder serves this mode — AMD, Cambricon, Hygon and MetaX inject their control and DRM nodes for
+responder serves this mode — AMD, Cambricon, Hygon, Intel and MetaX inject their device nodes for
 the sidecar as they do for the owner. NVIDIA follows whichever channel its resolver settled on, so a
 CDI request appears here as well.
 
 For a partition-backed owner, the allocator reads the owner's `.partitioned.<kind>-<profile>`
 request and verifies that its durable node-local ownership record still names a live partition.
-See [NVIDIA MIG](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/nvidia-mig/index.md#partition-requests), [T-Head
-MIG](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/thead-mig/index.md#partition-requests) and [Hygon MIG](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/hygon-mig/index.md#partition-requests).
+See [NVIDIA MIG](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/nvidia-mig/index.md#partition-requests), [T-Head
+MIG](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/thead-mig/index.md#partition-requests) and [Hygon MIG](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/hygon-mig/index.md#partition-requests).
 
 A responder lacking that capability, or unable to substantiate the identity, fails the admission
 closed rather than widening the grant back to the accelerator.
@@ -773,7 +815,7 @@ hint when total available cards are insufficient.
 On `Sliced` requests, cards lacking the requested per-accelerator units also enter the unselected
 fallback list, so `GetPreferredAllocation` may still hint one when no card fits and `Allocate`
 enforces the final room check. See
-[Preferred accelerator placement](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/requests/index.md#preferred-accelerator-placement) for
+[Preferred accelerator placement](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md#preferred-accelerator-placement) for
 the operator example.
 
 ### Fungible partition tokens
@@ -793,7 +835,7 @@ CPU and memory to an accelerator the plugin may not use.
 
 One residual remains: a partition an administrator carves out of band is invisible to every
 annotation-derived key, so hand-carving on a managed node is unsupported (see
-[Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/requests/index.md#limitations)).
+[Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md#limitations)).
 
 ## Driver stack per node
 
@@ -814,7 +856,7 @@ allocation loudly instead of silently mounting an incompatible library.
 
 ---
 
-**See also** — [Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/requests/index.md) (the resource keys these families
-serve) · [NVIDIA MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/nvidia-mig/index.md) · [T-Head MIG
-Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/thead-mig/index.md) · [Hygon MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/devices/hygon-mig/index.md) ·
+**See also** — [Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md) (the resource keys these families
+serve) · [NVIDIA MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/nvidia-mig/index.md) · [T-Head MIG
+Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/thead-mig/index.md) · [Hygon MIG Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/hygon-mig/index.md) ·
 [Settings](settings.md)

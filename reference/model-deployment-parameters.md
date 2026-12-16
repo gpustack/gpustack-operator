@@ -58,7 +58,7 @@ Managed roles (`roles[].command` empty) resolve an effective engine version from
 | Defaulted | Managed role and absent user value | User *`roles[].env`* or *`roles[].extraArgs`* take precedence without admission error. |
 | Take-over | Non-empty *`roles[].command`* | User owns the command line; engine CLI, KV/transfer/EC synthesis, and default cache mounts are skipped. *`status.roles[].unmanaged`* is `true`. |
 
-See [Operator-owned keys](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-deployment/configuration/index.md#operator-owned-keys) for
+See [Operator-owned keys](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/configuration/index.md#operator-owned-keys) for
 conditions and existing workloads. Ownership is scoped per `(engine, key)` and active feature context.
 
 ## Serving and parallelism
@@ -80,15 +80,20 @@ conditions and existing workloads. Ownership is scoped per `(engine, key)` and a
   (or `--attention-data-parallel-size`) over legacy `--enable-dp-attention`; both are parsed.
 - **Compile-cache hash keys**: Tracked environment keys are `VLLM_USE_STANDALONE_COMPILE`,
   `VLLM_USE_MEGA_AOT_ARTIFACT`, `SGLANG_ENABLE_TORCH_COMPILE`, `TRITON_ATTN_NUM_STAGES`, and
-  `TORCH_CUDA_ARCH_LIST`. Retired vLLM `< 0.30` variables (`VLLM_USE_V1`, `VLLM_ATTENTION_BACKEND`,
-  `VLLM_FLASH_ATTN_VERSION`) are no longer hashed.
+  `TORCH_CUDA_ARCH_LIST`, plus resolved `KernelManifestDigest` when
+  *`spec.roles[*].kernelArtifactRef`* is set. Retired vLLM `< 0.30` variables (`VLLM_USE_V1`,
+  `VLLM_ATTENTION_BACKEND`, `VLLM_FLASH_ATTN_VERSION`) are no longer hashed.
 
 ## Shared cache parameters
 
-`KVCache` (*`spec.kvCache`*) attaches a deployment to a shared `KVCachePoolBinding`. It is orthogonal
-to `KVTransfer`: when both are active on `vLLM`, *Prefill* composes both inside `MultiConnector`
-(direct leg first, store connector second with `kv_role: "kv_both"`), while *Decode* renders only the
-direct `KVTransfer` connector while keeping pool dtype and TCP block-size alignment.
+`KVCache` (*`spec.kvCache`*) attaches KV-bearing managed roles to a shared `KVCachePoolBinding`.
+*Encode* carries no KV cache and is skipped; the pool stores language-model KV blocks only, not
+multimodal encoder embeddings.
+
+It is orthogonal to `KVTransfer`: when both are active on `vLLM`, *Prefill* composes both inside
+`MultiConnector` (direct leg first, store connector second with `kv_role: "kv_both"`), while
+*Decode* renders only the direct `KVTransfer` connector while keeping pool dtype and TCP block-size
+alignment.
 
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|
@@ -96,7 +101,7 @@ direct `KVTransfer` connector while keeping pool dtype and TCP block-size alignm
 | Engine | Defaulted | All | Cache injection | `MC_TE_METRIC=1` | User environment wins. |
 | `vLLM` | Owned | All | Bound pool (non-`Encode`; omitted on `KVTransfer` *Decode*) | `--kv-transfer-config` with `MooncakeStoreConnector` (or `AscendStoreConnector` on Ascend), `MOONCAKE_CONFIG_PATH=/etc/gpustack/kvcache/mooncake.json`, projected `kvcache.gpustack.ai/client-config` volume | `cache_prefix` rendered on native `vLLM` only. |
 | `vLLM` | Defaulted | All | Bound pool, Ascend A5 (`Family == "950"`), `interface: 0` | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` | Non-`Encode` roles only; user *`roles[].env`* wins; capacity-neutral. |
-| `vLLM` | Owned | All | Bound pool, Ascend A5 (`Family == "950"`), `interface > 0` | Outer `kv_connector_extra_config.ascend_local_comm_res_path: "/etc/hixlep"` and read-only `/etc/hixlep` (`gpustack-ascend-hixlep`, `HostPathDirectory`) | Non-`Encode` roles only; user *`additionalVolumes`* at `/etc/hixlep` replaces the mount while keeping the JSON key. |
+| `vLLM` | Defaulted | All | Bound pool, Ascend A5 (`Family == "950"`), `interface > 0` | `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'` and startup wrapper injecting outer `kv_connector_extra_config.ascend_local_comm_res_path: "/etc/hixlep"` when `/etc/hixlep` is mounted | Non-`Encode` roles only; `device-manager` or *`additionalVolumes`* supplies `/etc/hixlep` (never `/host`); skips injection when absent or user env overrides. |
 | `vLLM` | Defaulted | All | Bound TCP pool | `--block-size 128`, `MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER=65535`, `MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER=65535`, `MC_TCP_LANES_PER_PEER=16`, `MC_TCP_ADMISSION_TIMEOUT_MS=60000` | User `--block-size` or *`roles[].env`* wins. |
 | `SGLang` | Owned | All | Bound pool (non-`Encode`) | `--hicache-storage-backend mooncake`, `--hicache-storage-backend-extra-config=<json>` (when cache prefix set), `MOONCAKE_MASTER`, `MOONCAKE_TE_META_DATA_SERVER`, `MOONCAKE_PROTOCOL`, `MOONCAKE_DEVICE`, `MOONCAKE_GLOBAL_SEGMENT_SIZE=0`, `MOONCAKE_LOCAL_HOSTNAME` (`status.podIP`), `MOONCAKE_TENANT_ID` | `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` is owned and left unset to force environment loading. |
 | `SGLang` | Defaulted | All | Bound pool | `--enable-hierarchical-cache` (*Server* and *Prefill* roles) | Omitted on disaggregated *Decode*; user *`extraArgs`* wins. |
@@ -110,7 +115,7 @@ See [KV Cache Injection Reference](kv-cache-injection.md) for tenant and transpo
 managed router. It is orthogonal to `KVCache` and composes with a bound pool according to the
 `MultiConnector` rule in [Shared cache parameters](#shared-cache-parameters).
 
-![KV transfer parameter decision flow](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/assets/diagrams/model-deployment-transfer-decision.svg)
+![KV transfer parameter decision flow](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/assets/diagrams/model-deployment-transfer-decision.svg)
 
 <!--
 flowchart TD
@@ -127,7 +132,7 @@ flowchart TD
     NIXL ->|"No"| NIXL_UCX["Plugin UCX: vLLM NixlConnector or SGLang nixl, port 8998"]
     HIXL ->|"vLLM"| HIXL_VLLM["vLLM: MooncakeConnectorV1 (<0.30) or V2 (>=0.30) + ASCEND_AUTO_CONNECT=1"]
     HIXL_VLLM ->|"A5 UB (interface: 0)"| HIXL_VLLM_UB["Default ASCEND_LOCAL_COMM_RES='{&quot;version&quot;:&quot;1.3&quot;}', no /etc/hixlep"]
-    HIXL_VLLM ->|"A5 Host RoCE (interface > 0)"| HIXL_VLLM_ROCE["Outer ascend_local_comm_res_path: /etc/hixlep + /etc/hixlep RO mount"]
+    HIXL_VLLM ->|"A5 Host RoCE (interface > 0)"| HIXL_VLLM_ROCE["Default roce:host + runtime outer ascend_local_comm_res_path when /etc/hixlep present"]
     HIXL ->|"SGLang"| HIXL_SGL["SGLang: ascend + ASCEND_MF_TRANSFER_PROTOCOL=sdma (A2/A3) or device_urma (A5), no /etc/hixlep"]
 -->
 
@@ -147,7 +152,7 @@ flowchart TD
 | `vLLM` | Owned | `< 0.30.0` or legacy | `Mooncake` or `HIXL`, Ascend | `MooncakeConnectorV1` (`kv_port: 8998`, `prefill`/`decode` `tp_size` & `dp_size`), *Prefill* port `8998`, read-only `/usr/local/Ascend/driver` | Requires `prefill tp_size >= decode tp_size`. |
 | `vLLM` | Owned | `>= 0.30.0` | `Mooncake` or `HIXL`, Ascend | `MooncakeConnectorV2` Pull mode (`kv_port: 8998`, `prefill`/`decode` `tp_size` & `dp_size`), *Prefill* port `8998`, read-only `/usr/local/Ascend/driver` | Requires `max(tp_p, tp_d) % min(tp_p, tp_d) == 0`; mixed V1/V2 pairs refused. |
 | `vLLM` | Defaulted | All | `HIXL`, Ascend | `ASCEND_AUTO_CONNECT=1` | User environment wins. |
-| `vLLM` | Owned | All | Ascend A5 (`Family == "950"`), *PD*, `interface > 0` | Outer `kv_connector_extra_config.ascend_local_comm_res_path: "/etc/hixlep"` (including outer `MultiConnector`), read-only `/etc/hixlep` (`gpustack-ascend-hixlep`, `HostPathDirectory`) | Never set on inner `MultiConnector` children; omits `ASCEND_LOCAL_COMM_RES`. |
+| `vLLM` | Defaulted | All | Ascend A5 (`Family == "950"`), *PD*, `interface > 0` | `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'` and startup wrapper injecting outer `kv_connector_extra_config.ascend_local_comm_res_path: "/etc/hixlep"` (including outer `MultiConnector`) when `/etc/hixlep` is mounted | Never set on inner `MultiConnector` children; omits `ASCEND_LOCAL_COMM_RES`; skips injection when absent or user env overrides (`ASCEND_LOCAL_COMM_RES`, `local_comm_res_path`, or `nic_topo_path`). |
 | `vLLM` | Defaulted | All | Ascend A5 (`Family == "950"`), *PD*, `interface: 0` | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` | In-memory HIXL auto-generation; user *`roles[].env`* wins; capacity-neutral. |
 | `vLLM` | Defaulted | All | `Mooncake` TCP | `MC_FORCE_TCP=1`, `--block-size 128`, `MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER=65535`, `MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER=65535`, `MC_TCP_LANES_PER_PEER=16`, `MC_TCP_ADMISSION_TIMEOUT_MS=60000` | `MC_FORCE_TCP` skipped when a non-TCP store shares the process; user values win. |
 | `SGLang` | Owned | All | `Mooncake`, NVIDIA/AMD/Ascend | `--disaggregation-mode=prefill|decode`, `--disaggregation-transfer-backend=mooncake|mooncake_tcp`, *Prefill* `--disaggregation-bootstrap-port 8998`, port `8998` (`bootstrap`), annotation `sglang.ai/bootstrap-port: "8998"`; read-only `/usr/local/Ascend/driver` on Ascend | Operator owns disaggregation flags. |
@@ -173,7 +178,7 @@ except under `sgl-router`, its per-role `Service`.
 | Router | Engine | Engine Version | Publishing roles | Injected config | Condition (`KVEventsPublishing`) |
 |---|---|---|---|---|---|
 | `llm-d-router` | `vLLM`, `vLLM-Ascend` | All | *Server*, *Prefill* (non-EPD, single-`Pod` DP only) | `--kv-events-config` (`enable_kv_cache_events: true`, `publisher: "zmq"`, `tcp://*:5557`, `tcp://*:<replayPort>`, `buffer_steps: 10000`, `hwm: 100000`, `max_queue_size: 100000`, `topic: "kv@pod@<spec.model.name>"`), ports `5557`/`<replayPort>`; router subscribes with `topicFilter: "kv@"` (*`spec.model.name`* must not contain `@`; EPD and multi-`Pod` DP fall back to `approx-prefix-cache-producer`) | `True/Publishing` (`True/NotApplicable` on EPD or multi-`Pod` DP) |
-| `llm-d-router` | `SGLang` | All | None | Router uses `approx-prefix-cache-producer` (`llm-d-router@v1.0.0` `token-producer` requires vLLM `/v1/chat/completions/render`, which SGLang does not implement) | `True/NotApplicable` |
+| `llm-d-router` | `SGLang` | All | None | Router uses `approx-prefix-cache-producer` (cache events are wired only for vLLM behind `llm-d-router`) | `True/NotApplicable` |
 | `sgl-router` | `SGLang` | All | *Server*, *Prefill* (including store-less *Server*) | `--kv-events-config` (`publisher: "zmq"`, `tcp://*:5557`, `tcp://*:<replayPort>`, `topic: "kv-events"`), emitted before `--encoder-urls`, `Pod` ports `5557`/`<replayPort>` (per-role `Service` exposes only the HTTP serving port) | `True/Publishing` |
 | `vllm-router` (default `cache_aware`) | `vLLM`, `vLLM-Ascend` | All | None | No KV events flags or ports | `True/NotApplicable` |
 | `vllm-router` (`kv_aware` active) | `vLLM`, `vLLM-Ascend` | `>= 0.31.0` (`< 0.31.0` refused) | *Server* (`--policy`) or *Prefill* (`--policy` / `--prefill-policy`; never *Decode*) | `--kv-events-config` (`topic: "kv@pod@<spec.model.name>"`, `tcp://*:5557`, `tcp://*:<replayPort>`), `--prefix-caching-hash-algo sha256_cbor` (conditionally Owned), `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` (conditionally Owned, capacity-neutral), ports `5557`/`<replayPort>` | `True/Publishing` |
@@ -222,7 +227,7 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
 | Component | Tier | Trigger | Injected | Note |
 |---|---|---|---|---|
 | `llm-d-router` | Owned | Managed router (`gpustack/llm-router >= v0.6.1`) | `--endpoint-selector`, `--endpoint-target-ports`, `--config-file`, `--secure-serving=false`, `--grpc-health-port`, `--metrics-endpoint-auth=false`, `--allow-experimental-plugins=true` | `--allow-experimental-plugins=true` enables alpha `endpoint-health-filter`. Mounted `epp.yaml` sets `precise-prefix-cache-producer` (`topicFilter: "kv@"`) for `vLLM`/`vLLM-Ascend` and `approx-prefix-cache-producer` for `SGLang`. |
-| `routing-proxy` | Owned | *Decode* sidecar under `llm-d-router` (`gpustack/mirrored-llm-d-router-disagg-sidecar:v1.0.0`) | `--kv-connector=mooncake` + `--mooncake-bootstrap-port=8998` (vLLM Mooncake), `--kv-connector=nixlv2` (vLLM NIXL or Ascend), `--kv-connector=sglang` (SGLang), plus `--ec-connector=ec-nixl` or `ec-example` on vLLM *EPD* | Intercepts *Decode* service port and forwards to engine loopback `:8200`. Standing `v0.11.0` *Decode* `Pod`s stay compatible on basic *PD* and *EPD* and adopt `v1.0.0` (concurrent *PD* failure cancellation, per-rank EC binding, `/metrics`, `/v1/responses`) on next trigger. |
+| `routing-proxy` | Owned | *Decode* sidecar under `llm-d-router` (`gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0`) | `--kv-connector=mooncake` + `--mooncake-bootstrap-port=8998` (vLLM Mooncake), `--kv-connector=nixlv2` (vLLM NIXL or Ascend), `--kv-connector=sglang` (SGLang), plus `--ec-connector=ec-nixl` or `ec-example` on vLLM *EPD* | Intercepts *Decode* service port and forwards to engine loopback `:8200`. Standing `v0.11.0` *Decode* `Pod`s stay compatible on basic *PD* and *EPD* and adopt `v1.1.0` (concurrent *PD* failure cancellation, per-rank EC binding, `/metrics`, `/v1/responses`, `SIGTERM` drain, streaming hold until the prefill outcome) on next trigger. |
 | `vllm-router` | Owned | Managed router | `--host`, `--port`, `--prometheus-host=0.0.0.0`, `--prometheus-port=9090`, `--kv-connector=mooncake|nixl`, `--service-discovery`, `--service-discovery-namespace`, `--service-discovery-port`, `--selector` (or `--vllm-pd-disaggregation`, `--epd-config`, `--prefill-selector`, `--decode-selector`), optional `--request-timeout-secs` | Runs behind Envoy allowlist sidecar (`:8000` API, `:9091` `/observer/endpoints`). Supports hybrid `kv_aware` prefix reuse, post-prefill *Decode* selection, cancellation-safe load accounting, and *EPD* consumer `DP > 1`. |
 | `sgl-router` | Owned | Managed router (`SGLang`) | `--host`, `--port`, `--model-id=<spec.model.name>`, `--chat-routing=reorg`, `--no-tokenizer` (conditional), `--service-discovery`, `--service-discovery-namespace`, `--selector` (or `--prefill-selector` + `--decode-selector`; no `--pd-disaggregation`, `--service-discovery-port`, or `--prometheus-port`), `--dp-aware` (External DP and multi-DP *PD*), optional `--request-timeout-secs` | Uses Kubernetes `EndpointSlice` discovery (`discovery.k8s.io/endpointslices` `get, list, watch` RBAC; per-role `Service` carries `modeldeployment.gpustack.ai/role-kind` and exposes only the HTTP serving port, while publishing `Pod`s expose `5557`/`<replayPort>`). Runs behind Envoy (`:8000` API, `:9090` `/metrics` proxy, `:9091` `/observer/endpoints` via observer patch). Supports `--dp-rank-policy least_tokens`, `--decode-dp-rank-policy`, `--cache-media-affinity-ttl-ms`, stateless `/v1/responses`, and rejects legacy `sgl-model-gateway` flags. |
 | `sglang-gateway` | Owned | Managed router (`SGLang`, deprecated, frozen at `gateway-v0.3.1`) | `--host`, `--port`, `--prometheus-host=0.0.0.0`, `--prometheus-port=9090`, `--service-discovery`, `--service-discovery-namespace`, `--service-discovery-port`, `--selector` (or `--pd-disaggregation`, `--prefill-selector`, `--decode-selector`), `--dp-aware` (undivided External DP only), optional `--request-timeout-secs` | Frozen; prefer `sgl-router` for new SGLang deployments. |
@@ -243,13 +248,14 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|
 | Engine | Owned | All | Remote `ModelArtifact` delivery | `GPUSTACK_MODEL_TRANSFER_BACKEND=nixl|hixl`, `GPUSTACK_MODEL_TRANSFER_ARTIFACT`, `GPUSTACK_MODEL_TRANSFER_ARTIFACT_UID`, `GPUSTACK_MODEL_TRANSFER_MANIFEST_DIGEST`, `GPUSTACK_MODEL_TRANSFER_MODEL_PATH`, `GPUSTACK_MODEL_TRANSFER_TOKEN`, `GPUSTACK_MODEL_TRANSFER_WHEEL_DIR`, `GPUSTACK_MODEL_TRANSFER_LOAD_FORMAT`, `GPUSTACK_MODEL_TRANSFER_CONFIG` | Supplies delivery identity, staged wheel path, and session credentials. |
-| Engine | Owned | All | ModelExpress peer delivery | `MX_SERVER_ADDRESS`, `MX_WORKER_HOST` (`status.podIP`), `MX_ARTIFACT_TRANSFER=1`, `MX_LOAD_PLUGIN=gpustack`, `MX_LOAD_PLUGIN_BEFORE`, `MX_ARTIFACT_COMPILE_CONFIG_DIGEST`, `MX_ARTIFACT_READY_URL`, `GPUSTACK_MODEL_TRANSFER_DELIVERY_POLICY=Prefer|Require` | See [Remote Weight Delivery](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/remote/index.md) for eligibility and fallback. |
+| Engine | Owned | All | ModelExpress peer delivery | `MX_SERVER_ADDRESS`, `MX_WORKER_HOST` (`status.podIP`), `MX_ARTIFACT_TRANSFER=1`, `MX_LOAD_PLUGIN=gpustack`, `MX_LOAD_PLUGIN_BEFORE`, `MX_ARTIFACT_COMPILE_CONFIG_DIGEST`, `MX_ARTIFACT_READY_URL`, `GPUSTACK_MODEL_TRANSFER_DELIVERY_POLICY=Prefer|Require` | See [Remote Weight Delivery](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/remote/index.md) for eligibility and fallback. |
 | Engine | Defaulted | All | Remote `ModelArtifact` delivery | `--load-format=model-transfer` | Preserves an existing supported load format; conflicting formats are refused. |
 | Engine | Defaulted | All | NIXL remote delivery | `GPUSTACK_MODEL_TRANSFER_NIXL_BACKEND=UCX` or `LIBFABRIC` (EFA) | User environment wins. |
 | Engine | Defaulted | All | Ascend A5 (`Family == "950"`), HIXL remote delivery, `interface: 0` | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` | Deduplicated with KV connector defaults; user *`roles[].env`* wins. |
-| Engine | Defaulted | All | Ascend A5 (`Family == "950"`), HIXL remote delivery, `interface > 0` | `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"],"local_comm_res_path":"/etc/hixlep"}'` and read-only `/etc/hixlep` (`gpustack-ascend-hixlep`, `HostPathDirectory`) | *Server* and symmetric *PD* roles on `vLLM` or `SGLang`; user *`roles[].env`* and *`additionalVolumes`* win. |
+| Engine | Defaulted | All | Ascend A5 (`Family == "950"`), HIXL remote delivery, `interface > 0` | `ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["roce:host"]}'` | *Server* and symmetric *PD* roles on `vLLM` or `SGLang`; SDK resolves `/etc/hixlep` (mounted conditionally by `device-manager` or *`additionalVolumes`*) with CANN 9.3 auto-gen fallback; user *`roles[].env`* wins. |
 | Engine | Defaulted | All | Remote delivery | `GPUSTACK_MODEL_TRANSFER_TIMEOUT=1800` | User environment wins. |
+| Engine | Owned | All | Sentinel-supported or *`runtimeControl`* role (reserved); rendered when *`spec.roles[*].kernelArtifactRef`* is set | `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels`, read-only CSI or OCI image volume at `/var/lib/gpustack/kernels` | User `GPUSTACK_KERNEL_ARTIFACT_DIR` is refused on all sentinel-supported and *`runtimeControl`* roles; `ConfigMap` mounts overlapping `/var/lib/gpustack/kernels` are refused (`ConfigMapKernelMountForbidden`). |
 
 ---
 
-**See also** — [Model Deployment Configuration](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-deployment/configuration/index.md) (role ownership and overrides) · [Prefill and Decode](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-deployment/prefill-decode/index.md) (pairing and direct transports) · [Model Deployment Routing](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-deployment/routing/index.md) (router policies and discovery) · [Model Deployment Internals](model-deployment-internals.md) (render versions, RBAC, and refusal catalog)
+**See also** — [Model Deployment Configuration](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/configuration/index.md) (role ownership and overrides) · [Prefill and Decode](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/prefill-decode/index.md) (pairing and direct transports) · [Model Deployment Routing](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/routing/index.md) (router policies and discovery) · [Model Deployment Internals](model-deployment-internals.md) (render versions, RBAC, and refusal catalog)

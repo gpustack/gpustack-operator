@@ -42,7 +42,7 @@ server's `CRDValidationRatcheting` feature gate:
 ## Member rendering
 
 Each `members[]` entry renders one `OnDelete` `DaemonSet` with no `ConfigMap`, no volume (beyond
-configured `hostPaths` / `localDisks` / conditional `/etc/hixlep`), and no init container.
+configured `hostPaths` / `localDisks` / conditional read-only `/host/etc`), and no init container.
 
 ### Environment and argv mapping
 
@@ -82,9 +82,9 @@ default `Auto` → `TCP`) selects network privileges, device resources and ports
 | Effective protocol | Network & capabilities | Device request | Notes |
 |---|---|---|---|
 | `TCP`, `Auto` | Pod network; no extra caps | None | `Auto` always resolves to `TCP`; `fabricInterfaceCount` warns and requests nothing |
-| `RDMA` | `hostNetwork: true`, `IPC_LOCK`, `SYS_RESOURCE` | `device.gpustack.ai/rdma.shared` (`1`) or `device.gpustack.ai/rdma` (`> 1`) | Default count `1`; never mounts `/dev/infiniband` |
+| `RDMA` | `hostNetwork: true`, `IPC_LOCK`, `SYS_RESOURCE` | `device.gpustack.ai/rdma.shared` (with `feature.gpustack.ai/rdma.count > N-1` affinity at `>= 2`) | Default count `1`; never mounts `/dev/infiniband` |
 | `EFA` | `hostNetwork: true`, `IPC_LOCK`, `SYS_RESOURCE` | `vpc.amazonaws.com/efa` (count default `1`) | Requires EFA-capable libfabric in image and single AWS cluster placement group; `/dev/infiniband` breaks partial grants with `EPERM` |
-| `CANN` | Pod network unless `fabricInterfaceCount >= 1` | None unless `fabricInterfaceCount >= 1` (`rdma.shared` / `rdma`) | Requires `-cann` image (`USE_ASCEND_DIRECT`); see [Ascend A5 Matrix](ascend-a5-matrix.md#kvcachebackend-matrix) for Host RoCE |
+| `CANN` | Pod network unless `fabricInterfaceCount >= 1` | None unless `fabricInterfaceCount >= 1` (`device.gpustack.ai/rdma.shared`, plus `rdma.count > N-1` at `>= 2`) | Requires `-cann` image (`USE_ASCEND_DIRECT`); see [Ascend A5 Matrix](ascend-a5-matrix.md#kvcachebackend-matrix) for Host RoCE |
 | `ROCM`, `MUSA`, `MACA` | Pod network; no extra caps | None | `MUSA`/`MACA` are intra-node IPC; `fabricInterfaceCount` warns |
 
 - **Management port**: Each group serves HTTP on `8080 + <group index>` (`8080` for index 0, `8081`
@@ -168,4 +168,4 @@ management port (`8080 + index`).
 
 ---
 
-**See also** — [KV Cache Backend](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/kv-cache/backend/index.md) (operator configuration and troubleshooting) · [KV Cache Election and Failover](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/kv-cache/leader/index.md) (leader probes and Lease election) · [KV Cache Local Disk Tier](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/kv-cache/local-disk-tier/index.md) (disk buckets and eviction) · [Ascend A5 Matrix](ascend-a5-matrix.md#kvcachebackend-matrix) (Ascend A5 CANN scenarios)
+**See also** — [KV Cache Backend](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/kv-cache/backend/index.md) (operator configuration and troubleshooting) · [KV Cache Election and Failover](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/kv-cache/leader/index.md) (leader probes and Lease election) · [KV Cache Local Disk Tier](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/kv-cache/local-disk-tier/index.md) (disk buckets and eviction) · [Ascend A5 Matrix](ascend-a5-matrix.md#kvcachebackend-matrix) (Ascend A5 CANN scenarios)

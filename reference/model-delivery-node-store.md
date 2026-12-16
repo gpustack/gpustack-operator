@@ -7,7 +7,7 @@ same node. The `model-manager` CSI plugin downloads missing content, verifies it
 read-only through the `model.csi.gpustack.ai` driver. `Pod`s using the same digest share the cached
 files while those files remain on the node.
 
-[Model Store Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/operations/index.md) covers enabling and managing the cache.
+[Model Store Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/operations/index.md) covers enabling and managing the cache.
 
 ## Contents
 
@@ -26,7 +26,7 @@ files while those files remain on the node.
 The following shows a worker-managed object returned by `kubectl get nodemodelstore -o yaml`.
 Do not apply it as a manifest: the public API supports reads and deletion, and the worker and
 node plugin maintain its configuration and status. Configure the cache through
-[Model Store Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/operations/index.md).
+[Model Store Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/operations/index.md).
 
 ```yaml
 apiVersion: worker.gpustack.ai/v1
@@ -68,7 +68,7 @@ status:  # observed state, maintained by the node plugin
       reason: ""  # Failed: see Failure reasons
       message: ""
       retryTime: null  # Failed: the earliest next attempt
-      source: Hub      # content source; absent on older cache trees
+      source: Hub      # content source (Hub, Peer, or Forge); absent on older cache trees
     - digest: sha256:7a1e...
       state: Downloading
       sizeBytes: 145424101604       # set once the manifest is listed
@@ -178,9 +178,14 @@ spec:
           name: hf-token
 ```
 
-A hand-written `Pod` may mount the same volume; it is held to the same rules. The `CSIDriver` has
-`attachRequired: false`, `podInfoOnMount: true`, an `Ephemeral` entry in *`volumeLifecycleModes`*, and
-`fsGroupPolicy: None`, so the tree keeps the plugin's ownership and is readable by any user.
+A hand-written `Pod` may mount the same volume; it is held to the same rules. `ModelKernelArtifact`
+mounts pass `artifactKind: ModelKernelArtifact` and enforce `Kind: Kernel` marker isolation in
+`authorizeKernelMount` and `authorizeMarkerKind` (refusing cross-class mounts with
+`PermissionDenied`; see [Model Deployment Forger Internals](model-deployment-forger-internals.md#content-class-csi-isolation)).
+
+The `CSIDriver` has `attachRequired: false`, `podInfoOnMount: true`, an `Ephemeral` entry in
+*`volumeLifecycleModes`*, and `fsGroupPolicy: None`, so the tree keeps the plugin's ownership and is
+readable by any user.
 
 ## Mount authorization
 
@@ -278,12 +283,14 @@ five minutes. It removes, oldest *`lastUsedTime`* first and down to the low wate
 It never removes a referenced tree or a partial being written, and it reads references from the
 node's own mounts, never from the API.
 
-A digest listed in *`spec.pinned`* is never a candidate at all; the pins arrive from
-[`ModelPrefetch`](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/prefetch/index.md) retention and survive collection until the pin is withdrawn,
-though it still counts toward the usage the watermarks read.
+A digest listed in *`spec.pinned`* is never a candidate at all; `ModelPrefetchReconciler` writes
+*`spec.pinned`* as the single-writer union of `ModelTransfer` source digests, active/rollback
+`ModelKernelArtifact` digests, and [`ModelPrefetch`](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/prefetch/index.md)
+retention pins (capped at `256` entries per `Node`), and entries survive collection until the pin
+is withdrawn, though they still count toward the usage the watermarks read.
 
 How the watermarks are capped when the cache shares kubelet's filesystem is under [the capacity
-rule](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/operations/index.md#cache-capacity-accounting).
+rule](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/operations/index.md#cache-capacity-accounting).
 
 When the references cannot be read, no configuration has been applied yet, or the node's *`spec`*
 fails its check, a collection removes nothing, a stale partial included, and the `Ready` message
@@ -323,13 +330,13 @@ downloads from this port for live bytes between the status thresholds.
   [a node-delivered model prefers the nodes holding
   it](topology-scheduling.md#node-delivered-model-placement).
 - **A download comes from the Hub**, directly or through the proxy, or, when
-  [node-to-node sync](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/prefetch/index.md#node-to-node-sync) is on, from a peer node that already holds
+  [node-to-node sync](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/prefetch/index.md#node-to-node-sync) is on, from a peer node that already holds
   the tree.
 
 ---
 
-**See also** — [Model Artifact](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/artifact/index.md) for the artifact and its other
+**See also** — [Model Artifact](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/artifact/index.md) for the artifact and its other
 deliveries · [Model Artifact API](model-delivery-artifact-api.md) for resource status and
-`progress` · [Node-to-Node Sync](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/prefetch/index.md#node-to-node-sync) for where a node's bytes come from ·
-[Model Store Operations](https://docs.gpustack.ai/gpustack-operator/v0.12.2/docs/modules/model-delivery/operations/index.md) for enabling, configuring and upgrading ·
+`progress` · [Node-to-Node Sync](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/prefetch/index.md#node-to-node-sync) for where a node's bytes come from ·
+[Model Store Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/operations/index.md) for enabling, configuring and upgrading ·
 [Settings](settings.md#settings) for the `Setting`s *`spec`* is built from.

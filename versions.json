@@ -1,6 +1,12 @@
 {
-  "latest": "v0.12.2",
+  "latest": "v0.13.0",
   "versions": [
+    {
+      "name": "v0.13.0",
+      "path": "v0.13.0/",
+      "commit": "1205b5e65697a883e86e36cc70197f73ac63c182",
+      "kind": "stable"
+    },
     {
       "name": "v0.12.2",
       "path": "v0.12.2/",
@@ -66,12 +72,6 @@
       "path": "main/",
       "commit": "1205b5e65697a883e86e36cc70197f73ac63c182",
       "kind": "development"
-    },
-    {
-      "name": "v0.13.0-rc1",
-      "path": "v0.13.0-rc1/",
-      "commit": "d7fa329627c83e7a23d3f5e9bc7506b97a17881d",
-      "kind": "prerelease"
     }
   ],
   "published": [
@@ -121,6 +121,12 @@
       "name": "v0.12.2",
       "path": "v0.12.2/",
       "commit": "74aa9d360844952d0a6d400303a5e871bdc9e05a",
+      "kind": "stable"
+    },
+    {
+      "name": "v0.13.0",
+      "path": "v0.13.0/",
+      "commit": "1205b5e65697a883e86e36cc70197f73ac63c182",
       "kind": "stable"
     },
     {
