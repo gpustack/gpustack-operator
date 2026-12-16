@@ -268,6 +268,34 @@ flowchart LR
     MDFSA ..>|warm start| NEXT["Next ForgeSandbox (Gen N+1): RO CSI previous-state"]
 -->
 
+### Artifact storage and reuse
+
+Forged kernels and campaign snapshots are never stored in `ConfigMap`s or `Secret`s. By default,
+`model-manager` ingests them into the seed `Node`'s local `NodeModelStore` cache
+(`/var/lib/gpustack/models/published/<digest>` under the configured `--cache-root`):
+
+| Artifact | Storage location | Reuse path | Retention and durability |
+|---|---|---|---|
+| `ModelKernelArtifact` (`mkart`, `nodeStore`) | Node-local `NodeModelStore` (`Kind: Kernel`), pinned on seed and serving `Node`s | Replicated across matching GPU `Node`s by Peer Sync and mounted read-only at `/var/lib/gpustack/kernels` via `model.csi.gpustack.ai` whenever *`spec.roles[*].kernelArtifactRef`* points to it | Survives serving `Pod` restarts, scale-outs, and `forger` *`suspend: true`*; retains up to *`rollout.maxRetainedGenerations`* (default `3`). Lost if the node cache or cluster is wiped unless exported. |
+| `ModelDeploymentForgerStateArtifact` (`mdfsa`, `nodeStore`) | Node-local `NodeModelStore` (`Kind: ForgeState`), pinned on `seedNode` while referenced by `status.roles[].forgeStateRef` | Mounted read-only at `/var/run/gpustack/forge/previous-state` (`GPUSTACK_FORGE_PREVIOUS_STATE_DIR`) on the next `ForgeSandbox` for warm-start resume; never bindable as *`kernelArtifactRef`* | Pruned with its generation's `mkart` once no longer referenced by `forgeStateRef`. Lost if the node cache or cluster is wiped unless exported. |
+| External export / import (`registryExport`, `spec.source.image`, `spec.source.huggingFace`) | External OCI 1.1 container registry or commit-pinned Hugging Face repository | Import into any cluster as a `ModelKernelArtifact` (*`spec.source.image`* or *`spec.source.huggingFace`*) and reference it in *`spec.roles[*].kernelArtifactRef`* | Survives node replacement and cluster teardown independently of `NodeModelStore`. |
+
+- **Automatic reuse across restarts and scale-outs**: While *`spec.roles[*].kernelArtifactRef`*
+  binds a `ModelKernelArtifact`, new or restarted serving replicas mount the same bundle via CSI
+  and Peer Sync without re-running `ForgeSandbox`. Suspending the forger (*`spec.suspend: true`*)
+  preserves published artifacts and keeps active serving mounts intact.
+- **Compatibility boundary (`LocalKernelKey`)**: Kernels match on
+  `<engine>/<engineVersion(major.minor)>/<manufacturer>/<arch>/<opFamily>/<signatureHash16>`,
+  hashing only static per-rank dimensions (after TP/EP sharding) and excluding dynamic axes such as
+  `batch` or `seq_len`. Engine patch upgrades (`0.8.5` → `0.8.6`) reuse existing bundles; minor
+  upgrades, GPU architecture changes, or TP/EP edits trigger re-forging.
+- **Pin protection and quarantine**: Active, rollback, and latest `forgeStateRef` digests stay
+  pinned in `NodeModelStore.spec.pinned` so watermark GC does not evict them. Quarantined artifacts
+  (`status.quarantined: true`) release their pin and are never promoted or newly mounted.
+- **Cross-cluster durability**: Because `nodeStore` lives on node disk, enable
+  [Registry export](#registry-export) whenever forged kernels must outlive node wipes or be shared
+  across clusters.
+
 ### Campaign state
 
 Enable *`spec.sandbox.stateOutput`* so a runner can save campaign state across generations:
