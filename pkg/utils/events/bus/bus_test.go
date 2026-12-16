@@ -2,9 +2,11 @@ package bus
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testMessage struct {
@@ -16,72 +18,59 @@ func (in testMessage) String() string {
 	return in.namespace + "/" + in.name
 }
 
-func TestBus_PublishStruct(t *testing.T) {
-	var actual testMessage
-	err := Subscribe("struct", func(ctx context.Context, m testMessage) error {
-		actual = m
+// A publish reaches the handlers subscribed to the message's own type and no other, so a handler
+// for a pointer to the message hears nothing a value publish says: the bus keys by reflect type,
+// and the two are different keys. The names on the subscriptions ride in failure messages only,
+// never in routing.
+func TestBus_PublishReachesOnlyTheSubscribedType(t *testing.T) {
+	var value testMessage
+	var pointerSeen bool
+	require.NoError(t, Subscribe("value", func(_ context.Context, m testMessage) error {
+		value = m
 		return nil
-	})
-	assert.Nil(t, err, "error subscribing")
+	}))
+	require.NoError(t, Subscribe("pointer", func(_ context.Context, _ *testMessage) error {
+		pointerSeen = true
+		return nil
+	}))
 
-	err = Publish(context.Background(), testMessage{namespace: "ns-abc", name: "n-efg"})
-	assert.Nil(t, err, "error publishing")
+	require.NoError(t, Publish(context.Background(), testMessage{namespace: "ns-abc", name: "n-efg"}))
 
-	assert.Equal(t, actual, testMessage{namespace: "ns-abc", name: "n-efg"}, "unexpected")
+	assert.Equal(t, testMessage{namespace: "ns-abc", name: "n-efg"}, value)
+	assert.False(t, pointerSeen, "a pointer handler is not a handler for the value")
 }
 
-func TestBus_PublishPointer(t *testing.T) {
-	var actual *testMessage
-	err := Subscribe("pointer", func(ctx context.Context, m *testMessage) error {
-		actual = m
-		return nil
+type refusalMessage struct{}
+
+// The three ways a subscription or a publish refuses, each on its own type so the handlers one
+// case subscribes never answer another case's publish: a nil handler never subscribes, a publish
+// nobody subscribed to is silent rather than an error, and a failing handler is reported by its
+// own name with its error while the handlers behind it are not called.
+func TestBus_SubscribeAndPublishRefusals(t *testing.T) {
+	t.Run("a nil handler is refused", func(t *testing.T) {
+		var nilHandler Handler[refusalMessage]
+		require.Error(t, Subscribe("nil", nilHandler))
 	})
-	assert.Nil(t, err, "error subscribing")
 
-	err = Publish(context.Background(), &testMessage{namespace: "ns-abc", name: "n-efg"})
-	assert.Nil(t, err, "error publishing")
-
-	assert.Equal(t, actual, &testMessage{namespace: "ns-abc", name: "n-efg"}, "unexpected")
-}
-
-func TestBus_PublishMap(t *testing.T) {
-	var actual map[string]int
-	err := Subscribe("map", func(ctx context.Context, m map[string]int) error {
-		actual = m
-		return nil
+	t.Run("a publish nobody subscribed to is silent", func(t *testing.T) {
+		require.NoError(t, Publish(context.Background(), refusalMessage{}))
 	})
-	assert.Nil(t, err, "error subscribing")
 
-	err = Publish(context.Background(), map[string]int{"a": 0, "b": 1})
-	assert.Nil(t, err, "error publishing")
+	t.Run("a failing handler names itself and stops the call order", func(t *testing.T) {
+		refused := errors.New("refused")
+		var laterCalled bool
 
-	assert.Equal(t, actual, map[string]int{"a": 0, "b": 1}, "unexpected")
-}
+		require.NoError(t, Subscribe("first", func(_ context.Context, _ refusalMessage) error {
+			return refused
+		}))
+		require.NoError(t, Subscribe("later", func(_ context.Context, _ refusalMessage) error {
+			laterCalled = true
+			return nil
+		}))
 
-func TestBus_PublishSlice(t *testing.T) {
-	var actual []string
-	err := Subscribe("slice", func(ctx context.Context, m []string) error {
-		actual = m
-		return nil
+		err := Publish(context.Background(), refusalMessage{})
+		require.ErrorIs(t, err, refused)
+		assert.ErrorContains(t, err, "first", "the wrapped error names the handler that failed")
+		assert.False(t, laterCalled, "a failing handler stops the handlers behind it")
 	})
-	assert.Nil(t, err, "error subscribing")
-
-	err = Publish(context.Background(), []string{"a", "b"})
-	assert.Nil(t, err, "error publishing")
-
-	assert.Equal(t, actual, []string{"a", "b"}, "unexpected")
-}
-
-func TestBus_PublishArray(t *testing.T) {
-	var actual [2]int
-	err := Subscribe("array", func(ctx context.Context, m [2]int) error {
-		actual = m
-		return nil
-	})
-	assert.Nil(t, err, "error subscribing")
-
-	err = Publish(context.Background(), [2]int{0, 1})
-	assert.Nil(t, err, "error publishing")
-
-	assert.Equal(t, actual, [2]int{0, 1}, "unexpected")
 }

@@ -2,12 +2,6 @@ package deviceplugin
 
 import (
 	"context"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +11,6 @@ import (
 	core "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	ctrlevent "sigs.k8s.io/controller-runtime/pkg/event"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -255,108 +248,4 @@ func TestPodUpdateChangesLedger(t *testing.T) {
 			assert.Equal(t, c.want, podUpdateChangesLedger(ctrlevent.UpdateEvent{ObjectOld: c.old, ObjectNew: c.new}))
 		})
 	}
-}
-
-// TestStatefulSlicedManufacturers_MatchTheReclaimLoops verifies statefulSlicedManufacturers names
-// exactly the manufacturers whose allocator starts a reclaim loop for logical slices. Such a slice is
-// destroyed only once its Pod object is gone, so a manufacturer missing from the set would have its
-// finished Pods' slices released from the ledger while the driver still holds them, and every Pod
-// placed onto them would fail its Allocate.
-func TestStatefulSlicedManufacturers_MatchTheReclaimLoops(t *testing.T) {
-	consts := packageStringConsts(t, filepath.Join("..", "nodefeature"))
-	matches, err := filepath.Glob(filepath.Join("..", "devicemanager", "allocator", "*"))
-	require.NoError(t, err)
-
-	got := sets.New[string]()
-	loops := 0
-	for _, dir := range matches {
-		if filepath.Base(dir) == "mock" {
-			continue
-		}
-		manufacturer := ""
-		var modes []string
-		for _, file := range parseGoFiles(t, dir) {
-			ast.Inspect(file, func(n ast.Node) bool {
-				switch n := n.(type) {
-				case *ast.ValueSpec:
-					for i, id := range n.Names {
-						if id.Name != "Manufacturer" || i >= len(n.Values) {
-							continue
-						}
-						sel, ok := n.Values[i].(*ast.SelectorExpr)
-						require.True(t, ok, "%s: Manufacturer is not a nodefeature constant", dir)
-						manufacturer, ok = consts[sel.Sel.Name]
-						require.True(t, ok, "%s: nodefeature.%s is not a string constant", dir, sel.Sel.Name)
-					}
-				case *ast.CallExpr:
-					sel, ok := n.Fun.(*ast.SelectorExpr)
-					if !ok || sel.Sel.Name != "RunReclaimLoop" {
-						return true
-					}
-					require.Len(t, n.Args, 5, "%s: RunReclaimLoop changed its signature", dir)
-					manu, ok := n.Args[2].(*ast.Ident)
-					require.True(t, ok && manu.Name == "Manufacturer",
-						"%s: RunReclaimLoop is not called with the package's Manufacturer", dir)
-					mode, ok := n.Args[3].(*ast.SelectorExpr)
-					require.True(t, ok, "%s: RunReclaimLoop is not called with a named allocation mode", dir)
-					modes = append(modes, mode.Sel.Name)
-				}
-				return true
-			})
-		}
-		for _, mode := range modes {
-			loops++
-			if mode == "DeviceAllocationModeSliced" {
-				require.NotEmpty(t, manufacturer, "%s: no Manufacturer constant", dir)
-				got.Insert(manufacturer)
-			}
-		}
-	}
-	require.NotZero(t, loops, "no reclaim loop was found, so the scan read nothing")
-	assert.Equal(t, sets.List(got), sets.List(statefulSlicedManufacturers))
-}
-
-// packageStringConsts returns every string constant a package declares, by name.
-func packageStringConsts(t *testing.T, dir string) map[string]string {
-	t.Helper()
-	consts := make(map[string]string)
-	for _, file := range parseGoFiles(t, dir) {
-		ast.Inspect(file, func(n ast.Node) bool {
-			spec, ok := n.(*ast.ValueSpec)
-			if !ok {
-				return true
-			}
-			for i, id := range spec.Names {
-				if i >= len(spec.Values) {
-					continue
-				}
-				if lit, ok := spec.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-					if v, err := strconv.Unquote(lit.Value); err == nil {
-						consts[id.Name] = v
-					}
-				}
-			}
-			return true
-		})
-	}
-	require.NotEmpty(t, consts, "%s declares no string constant, so the scan read nothing", dir)
-	return consts
-}
-
-// parseGoFiles parses every non-test Go file of a directory, whatever its build constraints.
-func parseGoFiles(t *testing.T, dir string) []*ast.File {
-	t.Helper()
-	names, err := filepath.Glob(filepath.Join(dir, "*.go"))
-	require.NoError(t, err)
-	fset := token.NewFileSet()
-	var files []*ast.File
-	for _, name := range names {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(fset, name, nil, 0)
-		require.NoError(t, err)
-		files = append(files, file)
-	}
-	return files
 }

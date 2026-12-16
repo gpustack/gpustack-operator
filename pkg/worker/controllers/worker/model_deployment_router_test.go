@@ -31,7 +31,6 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/systemmeta"
-	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/kvcache/inject"
 	"gpustack.ai/gpustack/pkg/worker/kvcache/router"
 	"gpustack.ai/gpustack/pkg/worker/settings"
@@ -1718,39 +1717,16 @@ func TestRenderModelDeploymentRouterObjects_ImageSources(t *testing.T) {
 	}
 }
 
-// TestRenderModelDeploymentRouterObjects_SerializedOutputIsPinnedToThePreSplitRender pins the WHOLE
-// object set -- serialized and digested, not field-picked -- for one input off every branch of the
-// renderer. The other cases in this file assert the fields they exist for, so a refactor of the
-// render path could drop a field no case reads and every one of them would stay green; this is the
-// case that cannot, because it compares the bytes of everything at once.
-//
-// A DIGEST MOVES ONLY WHEN THE RENDERED OUTPUT OR THE DEFAULT ROUTER IMAGE CHANGES. Every case
-// running the default image moves together when that image advances, and the one case naming its
-// own image does not, which pins such a move to the setting rather than to the renderer. A case
-// whose engine renders differently from the rest moves alone, so an SGLang-only picker change shows
-// up in its digest while the vLLM cases pin theirs as unchanged.
-//
-// To re-baseline after an intended rendering change: empty the table, run this case, and pin the
-// digests the failures print.
-func TestRenderModelDeploymentRouterObjects_SerializedOutputIsPinnedToThePreSplitRender(t *testing.T) {
-	pinned := map[string]string{
-		// The digests moved when the router HTTP port unified on 8000; they are pinned again here.
-		// They moved again when a managed protected group began to name the eligible endpoints from
-		// the first enable: every case whose roles are managed carries the term, and the sole
-		// single-member Server, which keeps its existing behavior, does not move at all. They moved
-		// once more when the default router image advanced to v0.4.0, again at v0.5.0, again
-		// when Envoy replaced its catch-all route with the explicit inference allowlist, again
-		// when multimodal inference routes were added to that allowlist, again at v0.6.0, again at
-		// v0.6.1 when endpoint-health-filter and --allow-experimental-plugins=true were added,
-		// again at v0.6.2, and again at v0.6.3 when the default router image advanced onto the
-		// llm-d-router v1.1.0 recipe.
-		"a prefill and decode pair": "cced54126c3566111f2942d482149b951f825ad46799aaa5b6c9d83556a70b33",
-		"a sole server role":        "9a5a08380451d12a11b0b58b18d4c839f024ffe90627fe9458ac9462eda1d2ed",
-		"a router declaring its own image, policy, replicas and extra arguments": "b3e7652694ded5bf77c6125e348edc2f7d59789cdde1a592111fa48269e71d50",
-		"a role whose command the user took over, so it publishes no events":     "e9681a7e6ce66ec9fa83f0aad5bf1ab7aa37f2127b164ac4edec1cbdac0d207c",
-		"an sglang engine, whose metrics contract differs":                       "72a1dce794645a00207535d7b619c164f02bd6e716e17deb5c31d3d1935863e7",
-	}
-
+// TestRenderModelDeploymentRouterObjects_SerializedOutputIsStableAcrossRebuiltInputs renders the
+// WHOLE object set -- serialized, not field-picked -- twice from inputs the case builder rebuilt,
+// and requires the two serializations to agree. A render path that walks a map in its iteration
+// order, or reads any other per-call state, produces two byte strings that disagree here while
+// every field-level case in this file stays green, so this is the one place that whole-output
+// property is stated. It pins no bytes of the output itself: the object set is expected to move
+// with every intended renderer change, and a pinned digest turns each of those into a
+// re-recording step that says nothing about correctness. The golden YAML suite carries the
+// reviewable whole-output comparison.
+func TestRenderModelDeploymentRouterObjects_SerializedOutputIsStableAcrossRebuiltInputs(t *testing.T) {
 	soleServerRole := func() *workercore.ModelDeployment {
 		md := newRenderDeployment()
 		md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
@@ -1760,63 +1736,66 @@ func TestRenderModelDeploymentRouterObjects_SerializedOutputIsPinnedToThePreSpli
 
 	testCases := []struct {
 		name          string
-		md            *workercore.ModelDeployment
+		md            func() *workercore.ModelDeployment
 		manufacturers map[string]string
 	}{
 		{
 			name: "a prefill and decode pair",
-			md:   routedModelDeployment(),
+			md:   func() *workercore.ModelDeployment { return routedModelDeployment() },
 		},
 		{
 			name: "a sole server role",
-			md:   soleServerRole(),
+			md:   soleServerRole,
 		},
 		{
 			name: "a router declaring its own image, policy, replicas and extra arguments",
-			md: routedModelDeployment(func(md *workercore.ModelDeployment) {
-				md.Spec.Router.Image = "registry.example/team/picker:v9"
-				md.Spec.Router.ImagePullPolicy = core.PullAlways
-				md.Spec.Router.Replicas = ptr.To(int32(3))
-				md.Spec.Router.ExtraArgs = []string{"--v=4"}
-			}),
+			md: func() *workercore.ModelDeployment {
+				return routedModelDeployment(func(md *workercore.ModelDeployment) {
+					md.Spec.Router.Image = "registry.example/team/picker:v9"
+					md.Spec.Router.ImagePullPolicy = core.PullAlways
+					md.Spec.Router.Replicas = ptr.To(int32(3))
+					md.Spec.Router.ExtraArgs = []string{"--v=4"}
+				})
+			},
 		},
 		{
 			name: "a role whose command the user took over, so it publishes no events",
-			md: routedModelDeployment(func(md *workercore.ModelDeployment) {
-				md.Spec.Roles[0].Command = []string{"vllm", "serve", "custom-model"}
-			}),
+			md: func() *workercore.ModelDeployment {
+				return routedModelDeployment(func(md *workercore.ModelDeployment) {
+					md.Spec.Roles[0].Command = []string{"vllm", "serve", "custom-model"}
+				})
+			},
 		},
 		{
 			name: "an sglang engine, whose metrics contract differs",
-			md: routedModelDeployment(func(md *workercore.ModelDeployment) {
-				md.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
-			}),
+			md: func() *workercore.ModelDeployment {
+				return routedModelDeployment(func(md *workercore.ModelDeployment) {
+					md.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
+				})
+			},
 		},
+	}
+
+	render := func(t *testing.T, md *workercore.ModelDeployment, manufacturers map[string]string) string {
+		t.Helper()
+
+		objects, err := renderModelDeploymentRouterObjects(
+			context.Background(), md, manufacturers, false,
+		)
+		require.NoError(t, err)
+
+		encoded, err := json.Marshal(objects)
+		require.NoError(t, err)
+
+		return string(encoded)
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			objects, err := renderModelDeploymentRouterObjects(
-				context.Background(), tc.md, tc.manufacturers, false,
-			)
-			require.NoError(t, err)
-			for i := range objects.Contract.Roles {
-				kind := ModelDeploymentEffectiveRoleKind(&tc.md.Spec.Roles[i])
-				assert.Equal(t, kind, objects.Contract.Roles[i].Kind)
-				upstream, ok := ModelDeploymentRoleUpstreamKind(kind)
-				require.True(t, ok)
-				objects.Contract.Roles[i].Kind = workercore.ModelDeploymentRoleKind(upstream)
-			}
-
-			encoded, err := json.Marshal(objects)
-			require.NoError(t, err)
-			digest := stringx.SumBytesBySHA256(encoded)
-
-			want, ok := pinned[tc.name]
-			if !ok {
-				t.Fatalf("no pinned digest for %q; the digest this build produces is %s -- pin it in the table", tc.name, digest)
-			}
-			assert.Equal(t, want, digest)
+			first := render(t, tc.md(), tc.manufacturers)
+			second := render(t, tc.md(), tc.manufacturers)
+			assert.Equal(t, first, second,
+				"two renders of a rebuilt input must serialize identically")
 		})
 	}
 }

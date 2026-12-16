@@ -28,7 +28,6 @@ import (
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/setting/settingtest"
 	"gpustack.ai/gpustack/pkg/systemmeta"
-	"gpustack.ai/gpustack/pkg/utils/stringx"
 	"gpustack.ai/gpustack/pkg/worker/kvcache/inject"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/settings"
@@ -3300,68 +3299,19 @@ func TestRenderModelDeploymentPod_Probes(t *testing.T) {
 	}
 }
 
-// TestRenderModelDeploymentPod_SerializedOutputIsPinnedToThePreSplitRender pins the WHOLE rendered
-// Pod -- serialized and digested, not field-picked -- for one input off every branch of the
-// renderer. The other cases in this file assert the fields they exist for, so a refactor of the
-// render path could drop a field no case reads and every one of them would stay green; this is the
-// case that cannot, because it compares the bytes of everything at once.
-//
-// THE ORIGINAL DIGESTS WERE CAPTURED FROM THE RENDERER AS IT STOOD BEFORE IT WAS SPLIT into a
-// template half and a stamp half, and that split had to reproduce every one of them exactly. The
-// table has been RE-BASELINED nine times since, each time for a rendering change that was
-// intended: once for the per-replica groups, where the stamp began naming a (role, ordinal) group,
-// declaring a total of one and writing the ordinal label; once when the ordinal label's key took the
-// modeldeployment prefix the role-kind label and the spec-hash annotation already carry, so that one
-// reader looking for this deployment's own keys finds all of them under one prefix; once when
-// the member index became unconditional on every member, so that one equality term in a discovery
-// selector names the Pods that answer the API at every role size; once when each managed Pod
-// began declaring its metrics listener scheme; and once when every Pod whose command line the
-// operator builds began carrying the drain hook and the termination grace it is budgeted against,
-// which left the take-over case's digest where it was. The shared-memory volume then changed
-// every role's Pod, including take-over roles. Every digest here moved by intent
-// rather than by drift. The two direct-decoder cases then moved when the default routing sidecar
-// image advanced from v0.10.0 to v0.11.0, which is the only thing in those two Pods that carries
-// the setting; the seven cases rendering no sidecar stayed where they were, naming the move to
-// the setting's value the same way the router table does. The sixth re-baselining is the
-// compilation-cache and startup-probe update: every managed Pod gained the compilation cache
-// volume, mount and cache-root entry alongside a wider probe timeout, leaving the take-over case's
-// digest unchanged. The seventh is the runtime-cache update: every managed Pod gained the four
-// cache-root entries that keep an engine's startup caches on the mounted cache instead of on the
-// container's writable layer, and the take-over case's digest stayed where it was for the same
-// reason the sixth left it: a role that brings its own command line is told nothing about a cache
-// it does not have. The eighth re-baselining moves every digest, the take-over case's included: the
-// runtime-cache update was narrowed from one XDG root to the scoped cache names huggingface_hub,
-// hf_xet, pip and torch read, so the Hub token and the datasets cache stay on the container's own
-// filesystem instead of a host-backed mount, and the render-version annotation every Pod carries
-// advanced to 4 with that change. The ninth re-baselining advances render-version to 6 and injects
-// the read-only gpustack-engine-sentinel package, unified sentinel probes and sentinel PreStop drain
-// module across managed accelerated roles. The tenth re-baselining moves the two direct-decoder
-// cases and nothing else: the default routing sidecar image advanced onto the llm-d v1.1.0 recipe,
-// which is the only thing in those two Pods that carries the setting. The eleventh re-baselining
-// moves every digest because modelDeploymentRenderVersion advanced from 7 to 8 when tri-state
-// role hostPID rendering was added (defaulting true on Ascend 950 vLLM roles while keeping
-// non-A5 pod-spec-hash values unchanged). Each case renders ORDINAL
-// ZERO -- the composite's zero value -- which is the one ordinal a digest can name without the
-// table growing a dimension. To re-baseline after an
-// intended rendering change: empty the table, run this case, and pin the digests the failures
-// print.
-func TestRenderModelDeploymentPod_SerializedOutputIsPinnedToThePreSplitRender(t *testing.T) {
-	pinned := map[string]string{
-		"a sole server role": "c81bf2bc387047283a0f330367cb30338e283f82a99b1f03d2b2fd02803e6de3",
-		"a sole server role with a synthesized cache connector":                              "42bcc269f0a9043bb26db7a55849329f0295b1e4eaabd1b4b618b1fb696d063a",
-		"a take-over role carrying a connector it must be given no part of":                  "984deba42c435522fb68cb00acc0b24551454f0c87fb15c1c52dcc9c81f2724c",
-		"a direct decoder with a native routing sidecar":                                     "17c5b1e20f3c07390b4687d3a2b63f98ca5f3d939f81c5c6f6e3b2f503144bc5",
-		"a direct decoder with a classic routing sidecar":                                    "c6cc04ac8570041aec713ab1368e6f4b226a309cb0a715561324186a946a3619",
-		"a role naming no image, which runs the engine's image":                              "c81bf2bc387047283a0f330367cb30338e283f82a99b1f03d2b2fd02803e6de3",
-		"a TLS-listening role with declared ports, privileges, a runtime class and a volume": "e1dbf044441c2bda446b82500473df608cfd32be2ce317b06ff61fe375f8bdc9",
-		"the prefill role of a two-role deployment":                                          "8dd060f248cd1e2d9ce13ad056345e28bca6c26f30645d970782a3285ce04e05",
-		"the decode role of a two-role deployment":                                           "9b4298857606216ed4f71a326d9b51fba0c4d6d2577269f34519fb68d2f2d98b",
-	}
-
+// TestRenderModelDeploymentPod_SerializedOutputIsStableAcrossRebuiltInputs renders the WHOLE Pod
+// -- serialized, not field-picked -- twice from inputs the case builder rebuilt, and requires the
+// two serializations to agree. A render path that walks a map in its iteration order, or reads any
+// other per-call state, produces two byte strings that disagree here while every field-level case
+// in this file stays green, so this is the one place that whole-output property is stated. It pins
+// no bytes of the output itself: the rendered Pod is expected to move with every intended renderer
+// change, and a pinned digest turns each of those into a re-recording step that says nothing about
+// correctness. The golden YAML suite carries the reviewable whole-output comparison.
+func TestRenderModelDeploymentPod_SerializedOutputIsStableAcrossRebuiltInputs(t *testing.T) {
 	// newPinnedInput builds the render input the way the reconciler does: the deployment and its
 	// role as one object, the InstanceType resolved beside it. Every case calls its builder again
-	// for a second render rather than reusing one Pod, so a digest also states that two renders of
-	// one input agree -- reusing an object would state nothing a copy had not already said.
+	// for the second render rather than reusing one Pod, so the comparison also states that two
+	// renders of one input agree -- reusing an object would state nothing a copy had not already said.
 	newPinnedInput := func(
 		t *testing.T, roleIndex int, mutate ...func(*workercore.ModelDeployment),
 	) ModelDeploymentRenderInput {
@@ -3494,18 +3444,20 @@ func TestRenderModelDeploymentPod_SerializedOutputIsPinnedToThePreSplitRender(t 
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pod, err := renderModelDeploymentPod(context.Background(), tc.input(t))
-			require.NoError(t, err)
+			render := func(t *testing.T) string {
+				t.Helper()
 
-			encoded, err := json.Marshal(pod)
-			require.NoError(t, err)
-			digest := stringx.SumBytesBySHA256(encoded)
+				pod, err := renderModelDeploymentPod(context.Background(), tc.input(t))
+				require.NoError(t, err)
 
-			want, ok := pinned[tc.name]
-			if !ok {
-				t.Fatalf("no pinned digest for %q; the digest this build produces is %s -- pin it in the table", tc.name, digest)
+				encoded, err := json.Marshal(pod)
+				require.NoError(t, err)
+
+				return string(encoded)
 			}
-			assert.Equal(t, want, digest)
+
+			assert.Equal(t, render(t), render(t),
+				"two renders of a rebuilt input must serialize identically")
 		})
 	}
 }

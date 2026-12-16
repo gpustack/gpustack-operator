@@ -111,3 +111,6 @@ returning 0 says nothing about a `.sh` in the same commit.
 - Keep tests lean, neutral, and focused on real contracts and critical boundaries; avoid complex,
   bloated, or change-coupled tests (such as mock-heavy scaffolding, hardcoded current version literals,
   or ad-hoc counterexample tests added merely to mirror a config change).
+- Fixtures stay at the logic level: never scan repository files to assert that a segment of text
+  is present, never pin the bytes of rendered output, and never match a refusal by its full
+  wording; assert the stable rule, and leave byte comparison to the golden YAML suite.

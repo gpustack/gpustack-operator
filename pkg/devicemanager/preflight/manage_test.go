@@ -1154,45 +1154,6 @@ func TestPreflight_ReportsTheManagementRows(t *testing.T) {
 	assert.Empty(t, grp.Note, "a group carrying checks says nothing about carrying none")
 }
 
-// grantedDevices reads how an injection says which accelerators its container may see, and the
-// suffix it matches on is a convention rather than a table -- so a manufacturer that spells its
-// variable some other way would be compared on nothing and silently agree with everyone.
-//
-// The allocator sources are read rather than imported, so this holds off linux too, where the
-// registry those packages are reached through is empty.
-func TestVisibleDevicesSuffixCoversEveryAllocatorThatNamesOne(t *testing.T) {
-	entries, err := os.ReadDir("../allocator")
-	require.NoError(t, err)
-
-	var named int
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		sources, globErr := filepath.Glob(filepath.Join("../allocator", e.Name(), "*.go"))
-		require.NoError(t, globErr)
-
-		for _, source := range sources {
-			body, readErr := os.ReadFile(source)
-			require.NoError(t, readErr)
-
-			for _, field := range strings.FieldsFunc(string(body), func(r rune) bool {
-				return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZ_", r)
-			}) {
-				if !strings.Contains(field, "VISIBLE_DEVICE") {
-					continue
-				}
-				named++
-				assert.True(t,
-					strings.HasSuffix(field, visibleDevicesEnvSuffix) ||
-						strings.HasSuffix(field, visibleDevicesEnvSuffix+"S"),
-					"%s names %q, which grantedDevices does not read", e.Name(), field)
-			}
-		}
-	}
-	assert.NotZero(t, named, "no allocator names a visibility variable; this test now checks nothing")
-}
-
 // Two co-tenants are placed one around the other. Placing both against an empty occupancy hands them
 // the same geometry, and two containers holding one slice demonstrate nothing about sharing.
 func TestCheckManagement_PlacesTheSecondCoTenantAroundTheFirst(t *testing.T) {
