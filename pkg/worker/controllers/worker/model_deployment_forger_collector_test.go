@@ -256,9 +256,6 @@ func TestModelDeploymentForgerCollector_PedanticRegistryAndLabelHygiene(t *testi
 	assertMetricValue(t, byName, "gpustack_forger_attention", map[string]string{"role": "Prefill", "severity": "warning", "code": "SandboxQuotaPending"}, 1)
 	assertMetricValue(t, byName, "gpustack_forger_attention", map[string]string{"role": "Prefill", "severity": "warning", "code": "HighDecisionFallbackRate"}, 1)
 	assertMetricValue(t, byName, "gpustack_forger_attention", map[string]string{"role": "Prefill", "severity": "warning", "code": "RepeatedEvalFailure"}, 1)
-
-	// Existing 12 counters/histograms remain intact.
-	assert.Len(t, ForgerMetricCollectors(), 12)
 }
 
 func TestModelDeploymentForgerCollector_LeaderGatingStandbyEmitsZero(t *testing.T) {

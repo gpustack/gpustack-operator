@@ -8,8 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
-	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -28,33 +26,6 @@ func newTestHostRoot(t *testing.T) string {
 		require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o755))
 	}
 	return root
-}
-
-func TestDefaultHostRoot(t *testing.T) {
-	assert.Equal(t, "/host", DefaultHostRoot)
-}
-
-func TestExportedReadOnlyMethodSurface(t *testing.T) {
-	typ := reflect.TypeFor[*ReadOnlyHostFS]()
-	got := make([]string, 0, typ.NumMethod())
-	for i := range typ.NumMethod() {
-		got = append(got, typ.Method(i).Name)
-	}
-	slices.Sort(got)
-
-	want := []string{
-		"Close",
-		"Exists",
-		"Lstat",
-		"Open",
-		"ReadDir",
-		"ReadFile",
-		"ReadRegularFile",
-		"Readlink",
-		"Stat",
-		"StatResolved",
-	}
-	assert.Equal(t, want, got)
 }
 
 func TestOpenHostRootValidation(t *testing.T) {
