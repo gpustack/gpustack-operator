@@ -47,6 +47,7 @@ from gpustack_engine_sentinel.device_launcher import (
 )
 from gpustack_engine_sentinel.kernel_loader import (
     DeviceAotKernelOverride,
+    _extract_aligned_output_shape_specs,
     arch_compatible,
     is_device_aot_enabled,
     is_ep_masked_moe_grouped_gemm,
@@ -3849,6 +3850,8 @@ def verify_multi_buffer_cuda_graph_parity(
 
 def _extract_output_shape_specs_and_const_axes(
     definition: Mapping[str, Any] | None,
+    *,
+    abi_outputs: Sequence[Any] | None = None,
 ) -> tuple[tuple[tuple[int | str, ...], ...], dict[str, int]]:
     """Extract declarative output shape specs and const axes from a definition/capture_unit."""
     if not isinstance(definition, Mapping):
@@ -3869,21 +3872,10 @@ def _extract_output_shape_specs_and_const_axes(
                 val = spec.get("value")
                 if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
                     const_axes.setdefault(str(k), val)
-    out_specs: list[tuple[int | str, ...]] = []
-    raw_outputs = definition.get("outputs")
-    if isinstance(raw_outputs, list):
-        for entry in raw_outputs:
-            if isinstance(entry, Mapping) and isinstance(
-                entry.get("shape"), (list, tuple)
-            ):
-                out_specs.append(tuple(entry["shape"]))
-    elif isinstance(raw_outputs, Mapping):
-        for entry in raw_outputs.values():
-            if isinstance(entry, Mapping) and isinstance(
-                entry.get("shape"), (list, tuple)
-            ):
-                out_specs.append(tuple(entry["shape"]))
-    return tuple(out_specs), const_axes
+    out_specs = _extract_aligned_output_shape_specs(
+        definition.get("outputs"), abi_outputs=abi_outputs
+    )
+    return out_specs, const_axes
 
 
 def _load_device_aot_callable(
@@ -3911,10 +3903,12 @@ def _load_device_aot_callable(
         if launch_contract is not None
         else None
     )
-    out_shape_specs, const_axes = _extract_output_shape_specs_and_const_axes(definition)
+    out_shape_specs, const_axes = _extract_output_shape_specs_and_const_axes(
+        definition, abi_outputs=lt.abi_binding.outputs
+    )
     if capture_unit is not None:
         cu_specs, cu_const_axes = _extract_output_shape_specs_and_const_axes(
-            capture_unit
+            capture_unit, abi_outputs=lt.abi_binding.outputs
         )
         if cu_specs:
             n_specs = max(len(cu_specs), len(out_shape_specs))

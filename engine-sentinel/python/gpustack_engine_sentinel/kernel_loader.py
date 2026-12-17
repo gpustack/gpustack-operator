@@ -1768,11 +1768,89 @@ def _build_manifest_entry_capture_context(
     return base
 
 
+def _extract_aligned_output_shape_specs(
+    raw_outputs: Any,
+    abi_outputs: Sequence[Any] | None = None,
+) -> tuple[tuple[int | str, ...], ...]:
+    """Extract output shape specs aligned to ``abi_outputs`` order without shifting sparse entries."""
+    if not isinstance(raw_outputs, (list, Mapping)):
+        return ()
+
+    if abi_outputs is not None:
+        if not abi_outputs:
+            return ()
+        aligned: list[tuple[int | str, ...]] = [() for _ in abi_outputs]
+        exact_idx: dict[str, int] = {}
+        lower_idx: dict[str, int] = {}
+        for idx, ob in enumerate(abi_outputs):
+            name = (
+                str(ob.get("name") or "")
+                if isinstance(ob, Mapping)
+                else str(getattr(ob, "name", "") or "")
+            ).strip()
+            if name:
+                exact_idx.setdefault(name, idx)
+                lower_idx.setdefault(name.lower(), idx)
+
+        if isinstance(raw_outputs, Mapping):
+            for out_name, item in raw_outputs.items():
+                if not isinstance(out_name, str) or not isinstance(item, Mapping):
+                    continue
+                shape = item.get("shape")
+                if not isinstance(shape, (list, tuple)) or not shape:
+                    continue
+                key = out_name.strip()
+                target_idx = exact_idx.get(key)
+                if target_idx is None:
+                    target_idx = lower_idx.get(key.lower())
+                if target_idx is not None:
+                    aligned[target_idx] = tuple(shape)
+        else:
+            for pos, item in enumerate(raw_outputs):
+                if not isinstance(item, Mapping):
+                    continue
+                shape = item.get("shape")
+                if not isinstance(shape, (list, tuple)) or not shape:
+                    continue
+                raw_name = item.get("name")
+                target_idx: int | None = None
+                if isinstance(raw_name, str) and raw_name.strip():
+                    key = raw_name.strip()
+                    target_idx = exact_idx.get(key)
+                    if target_idx is None:
+                        target_idx = lower_idx.get(key.lower())
+                elif pos < len(aligned):
+                    target_idx = pos
+                if target_idx is not None:
+                    aligned[target_idx] = tuple(shape)
+        return tuple(aligned) if any(aligned) else ()
+
+    out_specs: list[tuple[int | str, ...]] = []
+    if isinstance(raw_outputs, list):
+        for item in raw_outputs:
+            if isinstance(item, Mapping) and isinstance(
+                item.get("shape"), (list, tuple)
+            ):
+                out_specs.append(tuple(item["shape"]))
+            else:
+                out_specs.append(())
+    else:
+        for item in raw_outputs.values():
+            if isinstance(item, Mapping) and isinstance(
+                item.get("shape"), (list, tuple)
+            ):
+                out_specs.append(tuple(item["shape"]))
+            else:
+                out_specs.append(())
+    return tuple(out_specs) if any(out_specs) else ()
+
+
 def _extract_manifest_output_shape_specs(
     entry: Mapping[str, Any],
     sol_obj: Mapping[str, Any] | None,
+    abi_outputs: Sequence[Any] | None = None,
 ) -> tuple[tuple[int | str, ...], ...]:
-    """Extract declarative output shape specs from manifest entry, nested captureUnit, or solution."""
+    """Extract declarative output shape specs aligned to ABI output order."""
     candidates: list[Mapping[str, Any]] = [entry]
     for key in ("captureUnit", "capture_unit"):
         nested = entry.get(key)
@@ -1784,22 +1862,11 @@ def _extract_manifest_output_shape_specs(
         if isinstance(spec_obj, Mapping):
             candidates.append(spec_obj)
     for src in candidates:
-        raw_outputs = src.get("outputs")
-        out_specs: list[tuple[int | str, ...]] = []
-        if isinstance(raw_outputs, list):
-            for item in raw_outputs:
-                if isinstance(item, Mapping) and isinstance(
-                    item.get("shape"), (list, tuple)
-                ):
-                    out_specs.append(tuple(item["shape"]))
-        elif isinstance(raw_outputs, Mapping):
-            for item in raw_outputs.values():
-                if isinstance(item, Mapping) and isinstance(
-                    item.get("shape"), (list, tuple)
-                ):
-                    out_specs.append(tuple(item["shape"]))
-        if out_specs:
-            return tuple(out_specs)
+        specs = _extract_aligned_output_shape_specs(
+            src.get("outputs"), abi_outputs=abi_outputs
+        )
+        if specs:
+            return specs
     return ()
 
 
@@ -1907,22 +1974,34 @@ def load_kernel_dispatch_manifest(
         in CAPTURE_UNIT_OP_FAMILIES
         for e in entries
     )
-    has_device_aot_entry = any(
+    has_unpinned_device_aot_entry = any(
         isinstance(e, dict)
         and str(e.get("artifactFormat") or "").strip() == ARTIFACT_FORMAT_DEVICE_AOT
+        and not (
+            isinstance(e.get("deviceArtifact"), dict)
+            and e["deviceArtifact"].get("launchContract") is not None
+        )
         for e in entries
     )
 
     active_plugin: LoadedEnginePlugin | None = engine_plugin
     should_probe_plugin = allow_capture_units is not False and (
-        (allow_capture_units is None and has_capture_entry) or has_device_aot_entry
+        (allow_capture_units is None and has_capture_entry)
+        or has_unpinned_device_aot_entry
     )
     if active_plugin is None and should_probe_plugin:
         try:
             active_plugin = load_engine_plugin()
-        except EnginePluginLoadError:
-            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
-            return status
+        except EnginePluginLoadError as exc:
+            if has_capture_entry:
+                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                return status
+            LOGGER.warning(
+                "Optional engine plugin load failed for non-capture device_aot manifest; "
+                "falling back to built-in launch heuristics: %s",
+                exc,
+            )
+            active_plugin = None
 
     if allow_capture_units is None:
         capture_units_allowed = has_capture_entry and active_plugin is not None
@@ -2227,7 +2306,9 @@ def load_kernel_dispatch_manifest(
                     const_axes=const_axes,
                 )
             base_output_shape_specs = _extract_manifest_output_shape_specs(
-                entry, sol_obj
+                entry,
+                sol_obj,
+                abi_outputs=launch_table.abi_binding.outputs,
             )
             override = DeviceAotKernelOverride(
                 local_kernel_key=raw_key.strip(),

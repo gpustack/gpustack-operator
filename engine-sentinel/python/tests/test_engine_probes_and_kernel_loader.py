@@ -2981,3 +2981,64 @@ def test_device_aot_launch_contract_execution_and_manifest_loading(
     with pytest.raises(_DeviceAotShapeMismatch, match="bucket mismatch"):
         fn(_StubTensor((500, 4)), _StubTensor((500, 4)), c0=caller_out)
     assert caller_out.zero_calls == 0
+
+    # 6. T4: Sparse outputs lists and reordered name-keyed mappings preserve ABI output alignment.
+    from gpustack_engine_sentinel.kernel_loader import (
+        _extract_aligned_output_shape_specs,
+    )
+
+    abi_outs = (
+        TensorBinding(name="c0", role="tensor", dtype="fp32", min_align_bytes=4),
+        TensorBinding(name="c1", role="tensor", dtype="fp32", min_align_bytes=4),
+    )
+    assert _extract_aligned_output_shape_specs(
+        [{}, {"shape": ["num_tokens", "out_features"]}],
+        abi_outputs=abi_outs,
+    ) == ((), ("num_tokens", "out_features"))
+    assert _extract_aligned_output_shape_specs(
+        [{}, {"shape": ["num_tokens", "out_features"]}],
+    ) == ((), ("num_tokens", "out_features"))
+    assert _extract_aligned_output_shape_specs(
+        {
+            "c1": {"shape": ["num_tokens", 8]},
+            "c0": {"shape": ["num_tokens", 4]},
+        },
+        abi_outputs=abi_outs,
+    ) == (("num_tokens", 4), ("num_tokens", 8))
+    assert _extract_aligned_output_shape_specs(
+        [
+            {"name": "c1", "shape": ["num_tokens", 8]},
+            {"name": "c0"},
+        ],
+        abi_outputs=abi_outs,
+    ) == ((), ("num_tokens", 8))
+
+    # 7. T5: Corrupt plugin dir does not abort non-capture device_aot manifests (pinned or unpinned).
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(pinned_manifest), encoding="utf-8"
+    )
+    st_pinned_broken_plugin = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_pinned_broken_plugin.kernel_load_error is None
+    assert key_moe in st_pinned_broken_plugin.overrides
+
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    st_unpinned_broken_plugin = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_unpinned_broken_plugin.kernel_load_error is None
+    ov_fallback = st_unpinned_broken_plugin.overrides[key_moe]
+    assert isinstance(ov_fallback, DeviceAotKernelOverride)
+    assert ov_fallback.launch_contract is None
+    assert ov_fallback.ep_masked_zero_output is True
