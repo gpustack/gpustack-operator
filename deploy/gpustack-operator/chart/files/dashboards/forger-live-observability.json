@@ -1333,7 +1333,7 @@
       "id": 4,
       "type": "timeseries",
       "title": "SLO TTFT (ms)",
-      "description": "Time-To-First-Token (Prefill) observed vs red dashed SLO ceiling.",
+      "description": "Time-To-First-Token (Prefill) observed vs red dashed SLO ceiling (3m moving average to smooth mixed-workload jitter).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1459,7 +1459,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) ((label_join(avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"}[3m]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
           "legendFormat": "Observed ({{role}})",
           "refId": "Observed"
         },
@@ -1478,7 +1478,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "SLO ITL (ms)",
-      "description": "Inter-Token Latency (Decode) observed vs red dashed SLO ceiling.",
+      "description": "Inter-Token Latency (Decode) observed vs red dashed SLO ceiling (3m moving average to smooth mixed-workload jitter).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1604,7 +1604,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) ((label_join(avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"}[3m]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
           "legendFormat": "Observed ({{role}})",
           "refId": "Observed"
         },
@@ -1623,7 +1623,7 @@
       "id": 302,
       "type": "timeseries",
       "title": "Serving Goodput",
-      "description": "Target ModelDeployment serving throughput: Generation tok/s (left) & SLO-compliant Goodput req/s (right).",
+      "description": "Smoothed 3m moving-average token generation throughput (tok/s) for the selected serving target. Single-axis view avoids dual-axis overlap and split legends.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1674,28 +1674,7 @@
           "unit": "suffix: tok/s",
           "min": 0
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": ".*req/s.*"
-            },
-            "properties": [
-              {
-                "id": "unit",
-                "value": "reqps"
-              },
-              {
-                "id": "custom.axisPlacement",
-                "value": "right"
-              },
-              {
-                "id": "decimals",
-                "value": 3
-              }
-            ]
-          }
-        ]
+        "overrides": []
       },
       "options": {
         "legend": {
@@ -1717,18 +1696,9 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) ((label_join(avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}[3m]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
           "legendFormat": "Gen (tok/s)",
           "refId": "GenTPS"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "prometheus"
-          },
-          "expr": "max by (role) ((label_join(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"goodput_rps\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
-          "legendFormat": "Goodput (req/s)",
-          "refId": "GoodputRPS"
         }
       ]
     },
@@ -2174,7 +2144,7 @@
       ]
     }
   ],
-  "refresh": "10s",
+  "refresh": "15s",
   "schemaVersion": 39,
   "tags": [
     "gpustack",
@@ -2277,5 +2247,5 @@
   "timezone": "browser",
   "title": "GPUStack ModelDeploymentForger Live Observability",
   "uid": "gpustack-forger-live-observability",
-  "version": 1
+  "version": 2
 }
