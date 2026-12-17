@@ -63,6 +63,9 @@ fleet_overrides = {
 }
 target_links = [prop["value"] for prop in fleet_overrides["Target"] if prop["id"] == "links"]
 assert target_links and "var-target_id=${__value.raw}" in target_links[0][0]["url"]
+slo_mappings = [prop["value"] for prop in fleet_overrides["SLO"] if prop["id"] == "mappings"][0][0]["options"]
+assert slo_mappings["0"]["text"] == "BELOW", slo_mappings
+assert slo_mappings["1"]["text"] == "MET", slo_mappings
 
 for title in ("Forging", "Promoting", "Below SLO", "Best Speedup", "Total Tokens", "Total Cost", "Evolution"):
     assert by_title[title]["type"] == "stat", title
