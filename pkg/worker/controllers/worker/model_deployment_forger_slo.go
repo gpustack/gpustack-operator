@@ -1216,25 +1216,6 @@ func buildStateAttestationAnnotation(
 	return encoded
 }
 
-func (r *ModelDeploymentForgerReconciler) readPreviousStateAttestationForLaunch(
-	ctx context.Context,
-	mdf *workercore.ModelDeploymentForger,
-	md *workercore.ModelDeployment,
-	rs *workercore.ModelDeploymentForgerRoleStatus,
-	hw modelkernelkey.NodeHardware,
-	normEngineVersion string,
-) *modelforger.PreviousStateAttestation {
-	if mdf == nil || rs == nil {
-		return nil
-	}
-	var mdRole *workercore.ModelDeploymentRole
-	if md != nil {
-		mdRole = findModelDeploymentSpecRole(md, rs.Name)
-	}
-	stateRes := r.resolveForgeStateForLaunch(ctx, mdf, md, mdRole, rs, hw, normEngineVersion)
-	return extractPreviousStateAttestation(stateRes.artifact)
-}
-
 func extractPreviousStateAttestation(
 	artifact *workercore.ModelDeploymentForgerStateArtifact,
 ) *modelforger.PreviousStateAttestation {

@@ -615,7 +615,8 @@ func TestReadPreviousStateAttestationForLaunch_SnapshotVsTreeDigest(t *testing.T
 
 			cli := newForgerTestFakeClient(sa)
 			r := &ModelDeploymentForgerReconciler{Client: cli, APIReader: cli}
-			got := r.readPreviousStateAttestationForLaunch(context.Background(), mdf, md, rs, hw, "0.29")
+			stateRes := r.resolveForgeStateForLaunch(context.Background(), mdf, md, findModelDeploymentSpecRole(md, rs.Name), rs, hw, "0.29")
+			got := extractPreviousStateAttestation(stateRes.artifact)
 			if tc.wantManifest == "" {
 				assert.Nil(t, got)
 				return
@@ -747,14 +748,19 @@ func TestForgerStateAttestationRoundTrip_SnapshotManifestDigest(t *testing.T) {
 	require.NoError(t, cli.Status().Update(ctx, &sa))
 
 	hw := modelkernelkey.NodeHardware{Manufacturer: sa.Spec.Compatibility.Manufacturer, Arch: sa.Spec.Compatibility.Architecture}
-	readAtt := r.readPreviousStateAttestationForLaunch(ctx, &liveMDF, md, rs, hw, sa.Spec.Compatibility.EngineVersion)
+	mdRole := findModelDeploymentSpecRole(md, rs.Name)
+	readAtt := extractPreviousStateAttestation(
+		r.resolveForgeStateForLaunch(ctx, &liveMDF, md, mdRole, rs, hw, sa.Spec.Compatibility.EngineVersion).artifact,
+	)
 	require.NotNil(t, readAtt)
 	assert.Equal(t, snapshotDigest, readAtt.ManifestDigest)
 
 	// If Status.Resolved.ManifestDigest diverges from the companion tree-digest annotation, reject.
 	sa.Status.Resolved.ManifestDigest = tamperedDigest
 	require.NoError(t, cli.Status().Update(ctx, &sa))
-	assert.Nil(t, r.readPreviousStateAttestationForLaunch(ctx, &liveMDF, md, rs, hw, sa.Spec.Compatibility.EngineVersion))
+	assert.Nil(t, extractPreviousStateAttestation(
+		r.resolveForgeStateForLaunch(ctx, &liveMDF, md, mdRole, rs, hw, sa.Spec.Compatibility.EngineVersion).artifact,
+	))
 }
 
 func TestModelDeploymentForger_PreviousStateFallbackResolution(t *testing.T) {
@@ -942,6 +948,18 @@ func TestModelDeploymentForger_PreviousStateFallbackResolution(t *testing.T) {
 			wantWarnEvent: true,
 		},
 		{
+			name: "mismatched referenced artifact role or owner without eligible fallback reports ArtifactNameConflict",
+			ref: &workercore.ModelDeploymentForgerStateRef{
+				Name:       otherForgerSA.Name,
+				Digest:     otherTree,
+				Generation: 20,
+			},
+			artifacts:     []*workercore.ModelDeploymentForgerStateArtifact{otherRoleSA, otherForgerSA},
+			readyDigests:  []string{otherTree},
+			wantClause:    "[previousState=Unavailable reason=ArtifactNameConflict]",
+			wantWarnEvent: true,
+		},
+		{
 			name:          "no surviving eligible artifact without reference cold-starts cleanly",
 			ref:           nil,
 			artifacts:     []*workercore.ModelDeploymentForgerStateArtifact{otherRoleSA, otherForgerSA},
@@ -966,9 +984,10 @@ func TestModelDeploymentForger_PreviousStateFallbackResolution(t *testing.T) {
 				ForgeStateRef:    tc.ref,
 			}
 
-			att := r.readPreviousStateAttestationForLaunch(context.Background(), mdf, md, rs, hw, "0.19")
+			stateRes := r.resolveForgeStateForLaunch(context.Background(), mdf, md, &md.Spec.Roles[0], rs, hw, "0.19")
+			att := extractPreviousStateAttestation(stateRes.artifact)
 			pod := newRunnerPod()
-			clause := r.applyForgeStateMount(context.Background(), mdf, md, &md.Spec.Roles[0], rs, pod, hw, "0.19")
+			clause := r.commitForgeStateMount(mdf, rs, pod, stateRes)
 			assert.Equal(t, tc.wantClause, clause)
 
 			events := strings.Join(drainFakeEvents(r.Recorder), "\n")

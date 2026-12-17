@@ -1878,9 +1878,13 @@ func stateArtifactMatchesForgerRole(
 }
 
 // resolveForgeStateForLaunch selects the highest-generation surviving, resolved, compatible, and
-// pool-ready campaign-state artifact for (mdf, rs.Name). When the newest or status-referenced
+// pool-ready campaign-state artifact for (mdf, rs.Name). If the newest or status-referenced state
 // artifact was deleted or is not ready, it falls back to the newest surviving eligible prior
-// generation before proceeding without previous-state.
+// generation before proceeding without previous-state. Candidate nodes are scoped to the role's
+// Kueue Flavor pool (excluding deleting or unregistered nodes), and incompatible engine/hardware
+// transitions cleanly cold-start without raising a warning. When eligible pool nodes disable Peer
+// Sync while seedNode holds Ready, pinSeed is set so commitForgeStateMount pins the Pod's
+// nodeSelector to seedNode to prevent autoscale TOCTOU ContainerCreating deadlocks.
 func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
@@ -1920,7 +1924,16 @@ func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 	}
 
 	stateList := new(workercore.ModelDeploymentForgerStateArtifactList)
-	if err := r.apiReaderOrClient().List(ctx, stateList, ctrlcli.InNamespace(mdf.Namespace)); err != nil {
+	if err := r.apiReaderOrClient().List(
+		ctx,
+		stateList,
+		ctrlcli.InNamespace(mdf.Namespace),
+		ctrlcli.MatchingLabels{
+			modelforger.SandboxLabelName:     "model-deployment-forger",
+			modelforger.SandboxLabelInstance: modelforger.SafeLabelValue(mdf.Name),
+			modelforger.SandboxLabelRole:     modelforger.SafeLabelValue(rs.Name),
+		},
+	); err != nil {
 		if hasRef {
 			return unavailable(refName, "reason="+forgerReasonArtifactReadError)
 		}
@@ -1932,15 +1945,23 @@ func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 		isReferenced bool
 		sa           *workercore.ModelDeploymentForgerStateArtifact
 	}
-	candidates := make([]stateCandidate, 0, len(stateList.Items))
+	candidates := make([]stateCandidate, 0, len(stateList.Items)+1)
+	refSeenInList := false
 	refPresent := false
+	refMismatched := false
 	for i := range stateList.Items {
 		sa := &stateList.Items[i]
+		isRef := hasRef && sa.Name == refName
+		if isRef {
+			refSeenInList = true
+		}
 		gen, ok := stateArtifactMatchesForgerRole(sa, mdf, rs.Name)
 		if !ok {
+			if isRef && sa.DeletionTimestamp.IsZero() {
+				refMismatched = true
+			}
 			continue
 		}
-		isRef := hasRef && sa.Name == refName
 		if isRef {
 			refPresent = true
 		}
@@ -1950,8 +1971,30 @@ func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 			sa:           sa,
 		})
 	}
+	if hasRef && !refSeenInList {
+		refObj := new(workercore.ModelDeploymentForgerStateArtifact)
+		if err := r.apiReaderOrClient().Get(
+			ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName}, refObj,
+		); err == nil {
+			if gen, ok := stateArtifactMatchesForgerRole(refObj, mdf, rs.Name); ok {
+				refPresent = true
+				candidates = append(candidates, stateCandidate{
+					gen:          gen,
+					isReferenced: true,
+					sa:           refObj,
+				})
+			} else if refObj.DeletionTimestamp.IsZero() {
+				refMismatched = true
+			}
+		} else if !kerrors.IsNotFound(err) {
+			return unavailable(refName, "reason="+forgerReasonArtifactReadError)
+		}
+	}
 	if len(candidates) == 0 {
 		if hasRef {
+			if refMismatched {
+				return unavailable(refName, "reason="+forgerReasonArtifactNameConflict)
+			}
 			return unavailable(refName, "reason="+forgerReasonArtifactNotFound)
 		}
 		return coldStart()
@@ -2112,6 +2155,9 @@ func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 	if !hasRef {
 		return coldStart()
 	}
+	if refMismatched {
+		return unavailable(refName, "reason="+forgerReasonArtifactNameConflict)
+	}
 	if !refPresent {
 		return unavailable(refName, "reason="+forgerReasonArtifactNotFound)
 	}
@@ -2124,6 +2170,9 @@ func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 	return coldStart()
 }
 
+// commitForgeStateMount applies a resolved previous campaign-state decision to a sandbox Pod,
+// mounting the read-only CSI volume onto the runner container (and pinning kubernetes.io/hostname
+// to seedNode when required) or emitting the unavailable warning Event and status clause.
 func (r *ModelDeploymentForgerReconciler) commitForgeStateMount(
 	mdf *workercore.ModelDeploymentForger,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
@@ -2155,27 +2204,6 @@ func (r *ModelDeploymentForgerReconciler) commitForgeStateMount(
 		pod.Spec.NodeSelector[core.LabelHostname] = res.seedNode
 	}
 	return ""
-}
-
-// applyForgeStateMount decides whether a sandbox may read the previous campaign state and, when
-// it may, mounts it read-only into the runner. If the newest or status-referenced state artifact
-// is missing or not ready, it falls back to the highest-generation surviving eligible state
-// artifact for the role. Candidate nodes are scoped to the role's Kueue Flavor pool (excluding
-// deleting or unregistered nodes), and incompatible engine/hardware transitions cleanly cold-start
-// without raising a warning. When eligible pool nodes disable Peer Sync while seedNode holds Ready,
-// the Pod's nodeSelector is pinned to seedNode to prevent autoscale TOCTOU ContainerCreating deadlocks.
-func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
-	ctx context.Context,
-	mdf *workercore.ModelDeploymentForger,
-	md *workercore.ModelDeployment,
-	mdRole *workercore.ModelDeploymentRole,
-	rs *workercore.ModelDeploymentForgerRoleStatus,
-	pod *core.Pod,
-	hw modelkernelkey.NodeHardware,
-	normEngineVersion string,
-) string {
-	res := r.resolveForgeStateForLaunch(ctx, mdf, md, mdRole, rs, hw, normEngineVersion)
-	return r.commitForgeStateMount(mdf, rs, pod, res)
 }
 
 // forgeRunnerBudget halves the Pod deadline; the other half covers the verifier, hold, ingest, and queueing.

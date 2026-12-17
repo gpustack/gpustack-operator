@@ -8007,7 +8007,8 @@ func TestModelDeploymentForger_ForgeStateMountDecision(t *testing.T) {
 				normVer = "0.19"
 			}
 
-			clause := r.applyForgeStateMount(context.Background(), f, md, &md.Spec.Roles[0], rs, pod, hw, normVer)
+			stateRes := r.resolveForgeStateForLaunch(context.Background(), f, md, &md.Spec.Roles[0], rs, hw, normVer)
+			clause := r.commitForgeStateMount(f, rs, pod, stateRes)
 			assert.Equal(t, tc.wantClause, clause)
 			if tc.wantClause == "[previousState=ColdStart]" {
 				assert.Empty(t, drainFakeEvents(r.Recorder), "a ColdStart never emits a warning Event")
@@ -8111,7 +8112,8 @@ func TestModelDeploymentForger_ForgeStateMountScopesNodeListToPool(t *testing.T)
 		InitContainers: []core.Container{{Name: modelforger.RunnerContainerName}},
 	}}
 
-	clause := r.applyForgeStateMount(context.Background(), mdf, md, &md.Spec.Roles[0], rs, pod, hw, "0.19")
+	stateRes := r.resolveForgeStateForLaunch(context.Background(), mdf, md, &md.Spec.Roles[0], rs, hw, "0.19")
+	clause := r.commitForgeStateMount(mdf, rs, pod, stateRes)
 	assert.Equal(t, "", clause, "a node outside the pool never withholds the mount")
 
 	sel, ok := nodeSelector.Load().(labels.Selector)
@@ -9709,7 +9711,8 @@ func TestModelDeploymentForger_ForgeStateMountFlavorPoolScoping(t *testing.T) {
 		}},
 	}}
 
-	clause := r.applyForgeStateMount(context.Background(), mdf, md, &md.Spec.Roles[0], rs, pod, hw, "0.19")
+	stateRes := r.resolveForgeStateForLaunch(context.Background(), mdf, md, &md.Spec.Roles[0], rs, hw, "0.19")
+	clause := r.commitForgeStateMount(mdf, rs, pod, stateRes)
 	assert.Empty(t, clause, "unrelated pool node without NodeModelStore/PeerSync must not block role pool mount")
 	require.Len(t, pod.Spec.Volumes, 1)
 	assert.Equal(t, forgerPreviousStateVolumeName, pod.Spec.Volumes[0].Name)
