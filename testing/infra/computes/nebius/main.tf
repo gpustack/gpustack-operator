@@ -95,7 +95,7 @@ data "external" "image" {
     done
     eval "$(jq -r '@sh "PROJECT=\(.project_id) PLAT=\(.platform) PRESET=\(.preset) WANTS=\(.wants_cluster)"')"
 
-    region="$(nebius iam project get --id "$PROJECT" --format json | jq -er '.spec.region')"
+    region="$(nebius iam v2 project get --id "$PROJECT" --format json | jq -er '.spec.region')"
 
     # The region's platforms, and this platform's presets. Checked in the same call that resolves the
     # family, so a typo in either fails at PLAN with the valid values listed, rather than at apply with

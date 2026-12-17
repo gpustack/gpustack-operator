@@ -35,24 +35,27 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/httpx"
 	"gpustack.ai/gpustack/pkg/utils/json"
 	"gpustack.ai/gpustack/pkg/utils/waitx"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 )
 
 const (
 	// ForgerLiveMetricsPath is the read-only JSON endpoint served by forge-runner on port 9095.
 	ForgerLiveMetricsPath = "/metrics?format=json"
 
-	forgerPollerDefaultPeriod   = 15 * time.Second
-	forgerPollerMinPeriod       = 5 * time.Second
-	forgerPollerScrapeTimeout   = 1500 * time.Millisecond
-	forgerPollerMaxConcurrency  = 8
-	forgerPollerMaxBodyBytes    = 1 << 20
-	forgerHistoryRingCapacity   = 256
-	forgerMaxLiveKBPacks        = 16
-	forgerMaxLiveTargetKernels  = 32
-	forgerMaxLiveRecentEvents   = 20
-	forgerMaxAttentionItems     = 16
-	forgerMaxSanitizedReasonLen = 160
-	forgerMaxShortFieldLen      = 128
+	forgerPollerDefaultPeriod      = 15 * time.Second
+	forgerPollerMinPeriod          = 5 * time.Second
+	forgerPollerDefaultSLOInterval = 30 * time.Second
+	forgerPollerLiveSLOMaxAge      = 3 * time.Minute
+	forgerPollerScrapeTimeout      = 1500 * time.Millisecond
+	forgerPollerMaxConcurrency     = 8
+	forgerPollerMaxBodyBytes       = 1 << 20
+	forgerHistoryRingCapacity      = 256
+	forgerMaxLiveKBPacks           = 16
+	forgerMaxLiveTargetKernels     = 32
+	forgerMaxLiveRecentEvents      = 20
+	forgerMaxAttentionItems        = 16
+	forgerMaxSanitizedReasonLen    = 160
+	forgerMaxShortFieldLen         = 128
 
 	forgerSandboxLabelValueName      = "model-deployment-forger"
 	forgerSandboxLabelValueComponent = "forge-sandbox"
@@ -149,8 +152,23 @@ type ForgerRoleTargetMeta struct {
 // ForgerLiveSandboxEntry pairs one scraped live sandbox payload with the exact PodUID scraped.
 type ForgerLiveSandboxEntry struct {
 	PodUID      string
+	Generation  int64
 	CollectedAt time.Time
 	Metrics     *worker.ModelDeploymentForgerLiveSandboxMetrics
+}
+
+// ForgerLiveSLOObservation caches a recent live serving Goodput observation read from
+// the target role's sentinel /gpustack/v1/goodput_window endpoint while forging is active.
+type ForgerLiveSLOObservation struct {
+	ObservedAt                       time.Time
+	GoodputRequestsPerSecond         float64
+	GoodputGenerationTokensPerSecond float64
+	TTFTMilliseconds                 float64
+	ITLMilliseconds                  float64
+	ErrorRate                        float64
+	SampleCount                      int64
+	HasTarget                        bool
+	ServingSLOMet                    bool
 }
 
 // ForgerUnbilledGenUsage carries unbilled usage for an active generation that has exited Forging
@@ -173,6 +191,7 @@ type ForgerLiveRound struct {
 	CollectedAt   time.Time
 	Sandboxes     map[ForgerHistoryKey]*ForgerLiveSandboxEntry
 	UnbilledUsage map[ForgerHistoryKey]ForgerUnbilledGenUsage
+	LiveSLO       map[ForgerHistoryKey]*ForgerLiveSLOObservation
 	Histories     map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample
 	RoleMeta      map[ForgerHistoryKey]ForgerRoleTargetMeta
 }
@@ -192,16 +211,28 @@ type DeploymentCumulativeTokens struct {
 // active Phase == Forging ForgeSandbox Pods from informer caches with bounded concurrency and
 // publishing immutable live snapshots and per-role rolling history via datax.Snapshot.
 type ModelDeploymentForgerPoller struct {
-	client      ctrlcli.Reader
-	httpClient  *http.Client
-	period      time.Duration
-	now         func() time.Time
-	metricsPort int
+	client                ctrlcli.Reader
+	httpClient            *http.Client
+	goodputClient         ModelDeploymentForgerGoodputClient
+	resolveSentinelTarget func(
+		ctx context.Context,
+		md *workercore.ModelDeployment,
+		role *workercore.ModelDeploymentRole,
+		pod *core.Pod,
+	) (runtimecontrol.Target, error)
+	period          time.Duration
+	sloPollInterval time.Duration
+	now             func() time.Time
+	metricsPort     int
 
 	round datax.Snapshot[ForgerLiveRound]
 
-	// rings and lastLiveUsage are owned exclusively by the single poller loop goroutine.
+	// rings, lastLiveSLO, and lastSLOPolledAt are owned exclusively by the single poller loop goroutine.
 	rings         map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]
+	lastLiveSLO   map[ForgerHistoryKey]*ForgerLiveSLOObservation
+	lastSLOPolled map[ForgerHistoryKey]time.Time
+
+	liveUsageMu   sync.RWMutex
 	lastLiveUsage map[forgerGenKey]*workercore.ModelDeploymentForgerGenerationUsage
 }
 
@@ -259,6 +290,40 @@ func WithForgerPollerMetricsPort(port int) ForgerPollerOption {
 	}
 }
 
+// WithForgerPollerGoodputClient overrides the sentinel client used to poll /gpustack/v1/goodput_window.
+func WithForgerPollerGoodputClient(c ModelDeploymentForgerGoodputClient) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if c != nil {
+			p.goodputClient = c
+		}
+	}
+}
+
+// WithForgerPollerSentinelTargetResolver overrides sentinel target resolution for live SLO polling.
+func WithForgerPollerSentinelTargetResolver(
+	fn func(
+		ctx context.Context,
+		md *workercore.ModelDeployment,
+		role *workercore.ModelDeploymentRole,
+		pod *core.Pod,
+	) (runtimecontrol.Target, error),
+) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if fn != nil {
+			p.resolveSentinelTarget = fn
+		}
+	}
+}
+
+// WithForgerPollerSLOInterval sets the minimum interval between live /gpustack/v1/goodput_window polls per role.
+func WithForgerPollerSLOInterval(d time.Duration) ForgerPollerOption {
+	return func(p *ModelDeploymentForgerPoller) {
+		if d > 0 {
+			p.sloPollInterval = d
+		}
+	}
+}
+
 // NewModelDeploymentForgerPoller creates an all-replica bounded poller backed by informer caches.
 func NewModelDeploymentForgerPoller(
 	client ctrlcli.Reader,
@@ -273,10 +338,14 @@ func NewModelDeploymentForgerPoller(
 				return http.ErrUseLastResponse
 			},
 		},
-		period:        forgerPollerDefaultPeriod,
-		now:           time.Now,
-		rings:         make(map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]),
-		lastLiveUsage: make(map[forgerGenKey]*workercore.ModelDeploymentForgerGenerationUsage),
+		goodputClient:   defaultForgerProbeClient,
+		period:          forgerPollerDefaultPeriod,
+		sloPollInterval: forgerPollerDefaultSLOInterval,
+		now:             time.Now,
+		rings:           make(map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]),
+		lastLiveSLO:     make(map[ForgerHistoryKey]*ForgerLiveSLOObservation),
+		lastSLOPolled:   make(map[ForgerHistoryKey]time.Time),
+		lastLiveUsage:   make(map[forgerGenKey]*workercore.ModelDeploymentForgerGenerationUsage),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -309,6 +378,46 @@ func (p *ModelDeploymentForgerPoller) Snapshot() *ForgerLiveRound {
 	return p.round.Load()
 }
 
+// LastLiveUsage returns a deep copy of the latest scraped live usage for (namespace, forger,
+// role, generation), or nil when none is cached.
+func (p *ModelDeploymentForgerPoller) LastLiveUsage(
+	namespace, forger, role string,
+	generation int64,
+) *workercore.ModelDeploymentForgerGenerationUsage {
+	if p == nil || generation <= 0 {
+		return nil
+	}
+	genKey := forgerGenKey{
+		Namespace:  namespace,
+		Forger:     forger,
+		Role:       role,
+		Generation: generation,
+	}
+	p.liveUsageMu.RLock()
+	cached := p.lastLiveUsage[genKey]
+	var out *workercore.ModelDeploymentForgerGenerationUsage
+	if cached != nil {
+		out = cached.DeepCopy()
+	}
+	p.liveUsageMu.RUnlock()
+	if out != nil {
+		return out
+	}
+	round := p.Snapshot()
+	if round == nil {
+		return nil
+	}
+	histKey := ForgerHistoryKey{Namespace: namespace, Forger: forger, Role: role}
+	if ub, ok := round.UnbilledUsage[histKey]; ok && ub.Generation == generation && ub.Usage != nil {
+		return ub.Usage.DeepCopy()
+	}
+	if entry := round.Sandboxes[histKey]; entry != nil && entry.Generation == generation &&
+		entry.Metrics != nil && entry.Metrics.Usage != nil {
+		return entry.Metrics.Usage.DeepCopy()
+	}
+	return nil
+}
+
 // Start runs the bounded polling loop until ctx is canceled.
 func (p *ModelDeploymentForgerPoller) Start(ctx context.Context) error {
 	return waitx.RepeatUntilContextCancel(ctx, p.period, true, func(ctx context.Context) error {
@@ -318,11 +427,34 @@ func (p *ModelDeploymentForgerPoller) Start(ctx context.Context) error {
 }
 
 type forgerScrapeTarget struct {
-	key  ForgerHistoryKey
-	mdf  *workercore.ModelDeploymentForger
-	sb   *workercore.ModelDeploymentForgerSandboxStatus
-	pod  *core.Pod
-	role string
+	key        ForgerHistoryKey
+	mdf        *workercore.ModelDeploymentForger
+	sb         *workercore.ModelDeploymentForgerSandboxStatus
+	pod        *core.Pod
+	role       string
+	generation int64
+}
+
+type forgerSLOPollTarget struct {
+	key    ForgerHistoryKey
+	mdf    *workercore.ModelDeploymentForger
+	md     *workercore.ModelDeployment
+	mdRole *workercore.ModelDeploymentRole
+	pod    *core.Pod
+	role   string
+}
+
+func isForgerRoleActiveForLiveSLO(phase workercore.ModelDeploymentForgerRolePhase) bool {
+	switch phase {
+	case workercore.ModelDeploymentForgerRolePhaseProbing,
+		workercore.ModelDeploymentForgerRolePhaseForging,
+		workercore.ModelDeploymentForgerRolePhaseVerifying,
+		workercore.ModelDeploymentForgerRolePhasePublishing,
+		workercore.ModelDeploymentForgerRolePhasePromoting:
+		return true
+	default:
+		return false
+	}
 }
 
 // PollOnce executes one bounded polling round, updating poller-owned RingBuffer queues and
@@ -374,11 +506,12 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 			}
 			pod := podByKey[types.NamespacedName{Namespace: mdf.Namespace, Name: rs.ActiveSandbox.PodName}]
 			scrapeTargets = append(scrapeTargets, forgerScrapeTarget{
-				key:  ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name},
-				mdf:  mdf,
-				sb:   rs.ActiveSandbox,
-				pod:  pod,
-				role: rs.Name,
+				key:        ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name},
+				mdf:        mdf,
+				sb:         rs.ActiveSandbox,
+				pod:        pod,
+				role:       rs.Name,
+				generation: rs.ActiveGeneration,
 			})
 		}
 	}
@@ -408,6 +541,7 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 				)
 				scraped[i] = &ForgerLiveSandboxEntry{
 					PodUID:      target.sb.PodUID,
+					Generation:  target.generation,
 					CollectedAt: now,
 					Metrics:     metrics,
 				}
@@ -483,8 +617,14 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 	roleMeta := make(map[ForgerHistoryKey]ForgerRoleTargetMeta)
 	histories := make(map[ForgerHistoryKey][]worker.ModelDeploymentForgerHistorySample)
 
+	// Poll live /gpustack/v1/goodput_window on a bounded cadence for active roles so
+	// gpustack_forger_slo_observed tracks live serving throughput and latency during Forging
+	// without mutating sloState.promotedGoodputBaseline.
+	liveSLO := p.pollLiveSLOs(ctx, forgerList.Items, mdByKey, now)
+
 	// First pass: capture latest live usage for Forging roles and resolve unbilled usage across
 	// Verifying, Publishing, and Promoting so deployment-wide cumulative tokens never drop backwards.
+	p.liveUsageMu.Lock()
 	for i := range forgerList.Items {
 		mdf := &forgerList.Items[i]
 		roles := EffectiveForgerRoleStatuses(mdf)
@@ -541,6 +681,7 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 			delete(p.lastLiveUsage, gk)
 		}
 	}
+	p.liveUsageMu.Unlock()
 
 	for i := range forgerList.Items {
 		mdf := &forgerList.Items[i]
@@ -606,9 +747,167 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 		CollectedAt:   now,
 		Sandboxes:     sandboxes,
 		UnbilledUsage: unbilledUsage,
+		LiveSLO:       liveSLO,
 		Histories:     histories,
 		RoleMeta:      roleMeta,
 	})
+}
+
+func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
+	ctx context.Context,
+	forgers []workercore.ModelDeploymentForger,
+	mdByKey map[types.NamespacedName]*workercore.ModelDeployment,
+	now time.Time,
+) map[ForgerHistoryKey]*ForgerLiveSLOObservation {
+	sloInterval := p.sloPollInterval
+	if sloInterval <= 0 {
+		sloInterval = forgerPollerDefaultSLOInterval
+	}
+
+	activeSLOKeys := make(map[ForgerHistoryKey]struct{})
+	mdPodsCache := make(map[types.NamespacedName][]core.Pod)
+	loadMDPods := func(md *workercore.ModelDeployment) []core.Pod {
+		mdKey := types.NamespacedName{Namespace: md.Namespace, Name: md.Name}
+		if pods, ok := mdPodsCache[mdKey]; ok {
+			return pods
+		}
+		list := &core.PodList{}
+		if err := p.client.List(
+			ctx,
+			list,
+			ctrlcli.InNamespace(md.Namespace),
+			ctrlcli.MatchingLabels{
+				modelDeploymentLabelKeyName:     modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance: md.Name,
+			},
+		); err == nil {
+			mdPodsCache[mdKey] = list.Items
+			return list.Items
+		}
+		mdPodsCache[mdKey] = nil
+		return nil
+	}
+
+	var pollTargets []forgerSLOPollTarget
+	if p.goodputClient != nil {
+		for i := range forgers {
+			mdf := &forgers[i]
+			md := mdByKey[types.NamespacedName{Namespace: mdf.Namespace, Name: mdf.Spec.TargetRef.Name}]
+			for j := range mdf.Status.Roles {
+				rs := &mdf.Status.Roles[j]
+				if !isForgerRoleActiveForLiveSLO(rs.Phase) {
+					continue
+				}
+				key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
+				activeSLOKeys[key] = struct{}{}
+				if md == nil {
+					continue
+				}
+				if lastAt, polled := p.lastSLOPolled[key]; polled && now.Sub(lastAt) < sloInterval {
+					continue
+				}
+				mdRole := findModelDeploymentSpecRole(md, rs.Name)
+				if mdRole == nil {
+					continue
+				}
+				leaderPod := selectHealthyLeaderPodFromList(loadMDPods(md), rs.Name)
+				if leaderPod == nil {
+					continue
+				}
+				pollTargets = append(pollTargets, forgerSLOPollTarget{
+					key:    key,
+					mdf:    mdf,
+					md:     md,
+					mdRole: mdRole,
+					pod:    leaderPod,
+					role:   rs.Name,
+				})
+			}
+		}
+	}
+
+	polledObs := make([]*ForgerLiveSLOObservation, len(pollTargets))
+	if len(pollTargets) > 0 {
+		sem := make(chan struct{}, forgerPollerMaxConcurrency)
+		var wg sync.WaitGroup
+		for idx := range pollTargets {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				t := pollTargets[i]
+				var target runtimecontrol.Target
+				if p.resolveSentinelTarget != nil {
+					resolved, err := p.resolveSentinelTarget(ctx, t.md, t.mdRole, t.pod)
+					if err != nil {
+						return
+					}
+					target = resolved
+				} else {
+					target = defaultResolveSentinelTarget(t.md, t.mdRole, t.pod)
+					if strings.TrimSpace(target.Host) == "" {
+						return
+					}
+				}
+				sloCtx := resolveForgeSLOContext(
+					ctx, p.client, t.md, findForgerSpecRole(t.mdf, t.role), t.mdRole, nil, nil,
+				)
+				q := goodputWindowQueryFromSLO(sloCtx, 0, nil, nil)
+				scrapeCtx, cancel := context.WithTimeout(ctx, forgerPollerScrapeTimeout)
+				defer cancel()
+				gw, err := p.goodputClient.GetGoodputWindow(scrapeCtx, target, q)
+				if err != nil || gw == nil || gw.TotalCompleted <= 0 {
+					return
+				}
+				hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloCtx, gw)
+				polledObs[i] = &ForgerLiveSLOObservation{
+					ObservedAt:                       now,
+					GoodputRequestsPerSecond:         sanitizeNonNegFloat64(gw.GoodputRequestsPerSecond),
+					GoodputGenerationTokensPerSecond: sanitizeNonNegFloat64(gw.GoodputGenerationTokensPerSecond),
+					TTFTMilliseconds:                 sanitizeNonNegFloat64(gw.TTFTMilliseconds),
+					ITLMilliseconds:                  sanitizeNonNegFloat64(gw.ITLMilliseconds),
+					ErrorRate:                        clampNonNegFloat64(gw.ErrorRate, 1),
+					SampleCount:                      gw.TotalCompleted,
+					HasTarget:                        hasTarget,
+					ServingSLOMet:                    met,
+				}
+			}(idx)
+		}
+		wg.Wait()
+	}
+
+	for i, t := range pollTargets {
+		p.lastSLOPolled[t.key] = now
+		if polledObs[i] != nil {
+			p.lastLiveSLO[t.key] = polledObs[i]
+		}
+	}
+
+	for key := range p.lastSLOPolled {
+		if _, alive := activeSLOKeys[key]; !alive {
+			delete(p.lastSLOPolled, key)
+		}
+	}
+	for key, obs := range p.lastLiveSLO {
+		if _, alive := activeSLOKeys[key]; !alive || obs == nil || now.Sub(obs.ObservedAt) > forgerPollerLiveSLOMaxAge {
+			delete(p.lastLiveSLO, key)
+		}
+	}
+
+	if len(p.lastLiveSLO) == 0 {
+		return nil
+	}
+	snapshot := make(map[ForgerHistoryKey]*ForgerLiveSLOObservation, len(p.lastLiveSLO))
+	for key, obs := range p.lastLiveSLO {
+		cp := *obs
+		snapshot[key] = &cp
+	}
+	return snapshot
 }
 
 func cloneHistorySamples(src []worker.ModelDeploymentForgerHistorySample) []worker.ModelDeploymentForgerHistorySample {

@@ -1,6 +1,7 @@
 package modelforger
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1340,26 +1342,27 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 	t.Run("POSIX /bin/sh awk -W interactive capability probe", func(t *testing.T) {
 		t.Parallel()
 
-		require.Contains(t, externalRunnerStepScript, "LC_ALL=C awk -W interactive 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1")
-		require.Contains(t, externalRunnerStepScript, "awk_stream_flags='-W interactive'")
-		require.Contains(t, externalRunnerStepScript, `LC_ALL=C awk $awk_stream_flags -v last_file="$last_file"`)
-
 		realAwk, err := exec.LookPath("awk")
 		require.NoError(t, err)
 
 		cases := []struct {
 			name                string
-			supportsInteractive bool
+			interactiveMode     string
 			wantInteractiveFlag bool
 		}{
 			{
 				name:                "mawk-compatible awk receives -W interactive for FIFO stream",
-				supportsInteractive: true,
+				interactiveMode:     "accept",
 				wantInteractiveFlag: true,
 			},
 			{
-				name:                "awk without -W interactive falls back cleanly",
-				supportsInteractive: false,
+				name:                "awk rejecting -W interactive with non-zero exit falls back cleanly",
+				interactiveMode:     "reject",
+				wantInteractiveFlag: false,
+			},
+			{
+				name:                "gawk-like awk printing ignored warning on stderr with exit 0 falls back cleanly",
+				interactiveMode:     "warn",
 				wantInteractiveFlag: false,
 			},
 		}
@@ -1376,17 +1379,14 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 				require.NoError(t, os.MkdirAll(binDir, 0o750))
 				require.NoError(t, os.MkdirAll(stepDir, 0o750))
 
-				supportVal := "0"
-				if tc.supportsInteractive {
-					supportVal = "1"
-				}
-				// Fake awk shim simulating mawk (-W interactive supported) vs non-mawk awk.
+				// Fake awk shim simulating mawk (silent exit 0), BSD/nawk (exit 2), and gawk (stderr warning + exit 0).
 				shimScript := "#!/bin/sh\n" +
 					"has_interactive=0\n" +
 					"if [ \"$1\" = \"-W\" ] && [ \"$2\" = \"interactive\" ]; then\n" +
-					"  if [ \"" + supportVal + "\" != \"1\" ]; then\n" +
-					"    exit 2\n" +
-					"  fi\n" +
+					"  case \"" + tc.interactiveMode + "\" in\n" +
+					"    reject) exit 2 ;;\n" +
+					"    warn) printf \"awk: option '-W interactive' unrecognized, ignored\\n\" >&2 ;;\n" +
+					"  esac\n" +
 					"  has_interactive=1\n" +
 					"  shift 2\n" +
 					"fi\n" +
@@ -1407,6 +1407,7 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 				out, err := cmd.CombinedOutput()
 				require.NoError(t, err, "wrapped POSIX runner must exit 0; output=%s", string(out))
 				require.Contains(t, string(out), "line 1\nfinal error line\n")
+				require.NotContains(t, string(out), "unrecognized, ignored")
 
 				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
 				require.NoError(t, err)
@@ -1428,6 +1429,144 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 					require.Equal(t, "1\n", string(streamLog))
 				} else {
 					require.Equal(t, "0\n", string(streamLog))
+				}
+			})
+		}
+	})
+
+	t.Run("POSIX /bin/sh forwards SIGTERM cleanly to child", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name            string
+			disableAwk      bool
+			childTrapsTerm  bool
+			childExitCode   string
+			wantExitCode    string
+			wantFlushedFile bool
+			wantOutputSub   string
+		}{
+			{
+				name:            "FIFO stream forwards SIGTERM and waits for graceful flush",
+				disableAwk:      false,
+				childTrapsTerm:  true,
+				childExitCode:   "0",
+				wantExitCode:    "0\n",
+				wantFlushedFile: true,
+				wantOutputSub:   "graceful-flush-complete",
+			},
+			{
+				name:            "FIFO stream preserves non-zero child exit code after SIGTERM trap",
+				disableAwk:      false,
+				childTrapsTerm:  true,
+				childExitCode:   "42",
+				wantExitCode:    "42\n",
+				wantFlushedFile: true,
+				wantOutputSub:   "graceful-flush-complete",
+			},
+			{
+				name:            "FIFO stream forwards SIGTERM when child terminates on signal",
+				disableAwk:      false,
+				childTrapsTerm:  false,
+				wantExitCode:    "143\n",
+				wantFlushedFile: false,
+			},
+			{
+				name:            "direct fallback without awk forwards SIGTERM and waits for graceful flush",
+				disableAwk:      true,
+				childTrapsTerm:  true,
+				childExitCode:   "0",
+				wantExitCode:    "0\n",
+				wantFlushedFile: true,
+				wantOutputSub:   "graceful-flush-complete",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				tmpDir := t.TempDir()
+				stepDir := filepath.Join(tmpDir, "step")
+				termLogPath := filepath.Join(tmpDir, "termination-log")
+				readyFile := filepath.Join(tmpDir, "child.ready")
+				flushedFile := filepath.Join(tmpDir, "child.flushed")
+				require.NoError(t, os.MkdirAll(stepDir, 0o750))
+
+				var childScript string
+				if tc.childTrapsTerm {
+					childScript = "sleep_pid=''; " +
+						"on_term() { " +
+						"if [ -n \"$sleep_pid\" ]; then kill \"$sleep_pid\" 2>/dev/null || true; fi; " +
+						"printf 'ok' > " + shellSingleQuote(flushedFile) + "; " +
+						"printf 'graceful-flush-complete\\n'; " +
+						"exit " + tc.childExitCode + "; " +
+						"}; " +
+						"trap on_term TERM; " +
+						"sleep 30 & sleep_pid=$!; " +
+						"printf 'ready' > " + shellSingleQuote(readyFile) + "; " +
+						"wait \"$sleep_pid\""
+				} else {
+					childScript = "printf 'ready' > " + shellSingleQuote(readyFile) + "; exec sleep 30"
+				}
+
+				script := buildExternalRunnerStepScript(stepDir, termLogPath)
+				shArgs := []string{
+					"-c", script, "--",
+					"/bin/sh", "-c", childScript,
+				}
+				cmd := exec.Command("/bin/sh", shArgs...)
+				if tc.disableAwk {
+					binDir := filepath.Join(tmpDir, "no-awk-bin")
+					require.NoError(t, os.MkdirAll(binDir, 0o750))
+					fakeAwk := filepath.Join(binDir, "awk")
+					require.NoError(t, os.WriteFile(fakeAwk, []byte("#!/bin/sh\nexit 127\n"), 0o755))
+					cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+				}
+				var outBuf bytes.Buffer
+				cmd.Stdout = &outBuf
+				cmd.Stderr = &outBuf
+
+				require.NoError(t, cmd.Start())
+
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					if _, err := os.Stat(readyFile); err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						_ = cmd.Process.Kill()
+						t.Fatalf("child did not become ready before deadline; output=%s", outBuf.String())
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+
+				require.NoError(t, cmd.Process.Signal(unix.SIGTERM))
+
+				done := make(chan error, 1)
+				go func() {
+					done <- cmd.Wait()
+				}()
+
+				select {
+				case err := <-done:
+					require.NoError(t, err, "wrapped POSIX runner must exit 0 after child handles SIGTERM; output=%s", outBuf.String())
+				case <-time.After(5 * time.Second):
+					_ = cmd.Process.Kill()
+					t.Fatalf("wrapper did not forward SIGTERM and exit within 5s; output=%s", outBuf.String())
+				}
+
+				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
+				require.NoError(t, err)
+				require.Equal(t, tc.wantExitCode, string(gotCode))
+
+				if tc.wantFlushedFile {
+					flushed, err := os.ReadFile(flushedFile)
+					require.NoError(t, err)
+					require.Equal(t, "ok", string(flushed))
+				}
+				if tc.wantOutputSub != "" {
+					require.Contains(t, outBuf.String(), tc.wantOutputSub)
 				}
 			})
 		}

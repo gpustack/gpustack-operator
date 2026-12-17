@@ -181,7 +181,7 @@ func NewModelDeploymentForgerCollector(
 		),
 		kernelShareRatio: prometheus.NewDesc(
 			forgerMetricPrefix+"kernel_share_ratio",
-			"Aggregated fraction of single-GPU self-time covered by targeted kernels in an op family (0 to 1).",
+			"Aggregated fraction of single-GPU self-time covered by observed or targeted kernels in an op family (0 to 1).",
 			append(append([]string{}, roleLabels...), "op_family"), nil,
 		),
 		kernelBestSpeedup: prometheus.NewDesc(
@@ -216,7 +216,7 @@ func NewModelDeploymentForgerCollector(
 		),
 		sloObserved: prometheus.NewDesc(
 			forgerMetricPrefix+"slo_observed",
-			"Observed promoted baseline metric for a ModelDeploymentForger role by metric.",
+			"Observed serving Goodput metric for a ModelDeploymentForger role by metric.",
 			append(append([]string{}, roleLabels...), "metric"), nil,
 		),
 		sloMet: prometheus.NewDesc(
@@ -295,10 +295,12 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 
 	var sandboxes map[ForgerHistoryKey]*ForgerLiveSandboxEntry
 	var unbilled map[ForgerHistoryKey]ForgerUnbilledGenUsage
+	var liveSLOMap map[ForgerHistoryKey]*ForgerLiveSLOObservation
 	var roleMetaMap map[ForgerHistoryKey]ForgerRoleTargetMeta
 	if round != nil {
 		sandboxes = round.Sandboxes
 		unbilled = round.UnbilledUsage
+		liveSLOMap = round.LiveSLO
 		roleMetaMap = round.RoleMeta
 	}
 
@@ -441,7 +443,11 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 
 			// SLO Target vs Observed & Amdahl optimizable share.
 			roleSpec := FindForgerRoleSpec(mdf, rs.Name)
-			c.collectSLO(ch, ns, forgerName, target, roleSpec, rs, live)
+			var liveObs *ForgerLiveSLOObservation
+			if liveSLOMap != nil {
+				liveObs = liveSLOMap[histKey]
+			}
+			c.collectSLO(ch, ns, forgerName, target, roleSpec, rs, live, liveObs)
 
 			// Attention alerts (emitted only when active).
 			attention := EvaluateForgerRoleAttention(mdf, roleSpec, rs, live, now)
@@ -467,33 +473,46 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 	sandboxActive bool,
 ) {
 	byFamily := make(map[string]*opFamilyAggregate)
+	for i := range rs.ObservedBottlenecks {
+		b := &rs.ObservedBottlenecks[i]
+		fam := CanonicalOpFamily(b.OpFamily)
+		agg, ok := byFamily[fam]
+		if !ok {
+			agg = &opFamilyAggregate{}
+			byFamily[fam] = agg
+		}
+		if pct, err := strconv.ParseFloat(strings.TrimSpace(b.GPUTimeSharePercent), 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
+			agg.sharePercentSum += clampNonNegFloat64(pct, 100)
+		}
+	}
 	if sandboxActive && len(live.TargetKernels) > 0 {
+		liveByFamily := make(map[string]*opFamilyAggregate, len(live.TargetKernels))
 		for i := range live.TargetKernels {
 			tk := &live.TargetKernels[i]
 			fam := CanonicalOpFamily(tk.OpFamily)
-			agg, ok := byFamily[fam]
+			liveAgg, ok := liveByFamily[fam]
 			if !ok {
-				agg = &opFamilyAggregate{}
-				byFamily[fam] = agg
+				liveAgg = &opFamilyAggregate{}
+				liveByFamily[fam] = liveAgg
 			}
-			agg.sharePercentSum += clampNonNegFloat64(tk.GPUTimeSharePercent, 100)
-			if tk.BestSpeedup >= agg.bestSpeedup {
-				agg.bestSpeedup = tk.BestSpeedup
+			liveAgg.sharePercentSum += clampNonNegFloat64(tk.GPUTimeSharePercent, 100)
+			speedup := sanitizeNonNegFloat64(tk.BestSpeedup)
+			if !liveAgg.hasSpeedup || speedup >= liveAgg.bestSpeedup {
+				liveAgg.bestSpeedup = speedup
 			}
-			agg.hasSpeedup = true
+			liveAgg.hasSpeedup = true
 		}
-	} else if len(rs.ObservedBottlenecks) > 0 {
-		for i := range rs.ObservedBottlenecks {
-			b := &rs.ObservedBottlenecks[i]
-			fam := CanonicalOpFamily(b.OpFamily)
+		for fam, liveAgg := range liveByFamily {
 			agg, ok := byFamily[fam]
 			if !ok {
 				agg = &opFamilyAggregate{}
 				byFamily[fam] = agg
 			}
-			if pct, err := strconv.ParseFloat(strings.TrimSpace(b.GPUTimeSharePercent), 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
-				agg.sharePercentSum += clampNonNegFloat64(pct, 100)
+			if liveAgg.sharePercentSum > 0 {
+				agg.sharePercentSum = liveAgg.sharePercentSum
 			}
+			agg.bestSpeedup = liveAgg.bestSpeedup
+			agg.hasSpeedup = true
 		}
 	}
 
@@ -571,6 +590,7 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
+	liveObs *ForgerLiveSLOObservation,
 ) {
 	// SLO Targets: configured on spec.roles[].slo (or live.slo fallback).
 	emitQuantityTarget := func(metric string, q *resource.Quantity, liveFallback *float64) {
@@ -621,28 +641,61 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		emitQuantityTarget("error_rate", tErr, lErr)
 	}
 
-	// SLO Observed + Met + DeficitWindows (sourced from sloState.promotedGoodputBaseline).
-	if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil {
-		b := rs.SLOState.PromotedGoodputBaseline
-		emitObserved := func(metric string, q *resource.Quantity) {
-			if q == nil {
-				return
-			}
-			v := q.AsApproximateFloat64()
-			if !math.IsNaN(v) && !math.IsInf(v, 0) {
-				ch <- forgerGauge(c.sloObserved, v, ns, forgerName, target, rs.Name, metric)
-			}
+	// SLO Observed + Met + DeficitWindows. Prefer the poller's fresh live Goodput observation
+	// during active phases so observed metrics do not freeze at the pre-forging trigger window,
+	// while keeping sloState.promotedGoodputBaseline authoritative for Canary baseline and fallback.
+	var base *workercore.ModelDeploymentForgerGoodputBaseline
+	if rs.SLOState != nil {
+		base = rs.SLOState.PromotedGoodputBaseline
+	}
+	emitObservedQuantity := func(metric string, q *resource.Quantity) {
+		if q == nil {
+			return
 		}
-		emitObserved("goodput_rps", b.GoodputRequestsPerSecond)
-		emitObserved("gen_tps", b.GoodputGenerationTokensPerSecond)
-		emitObserved("ttft_ms", b.TTFTMilliseconds)
-		emitObserved("itl_ms", b.ITLMilliseconds)
-		emitObserved("error_rate", b.ErrorRate)
+		v := q.AsApproximateFloat64()
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			ch <- forgerGauge(c.sloObserved, v, ns, forgerName, target, rs.Name, metric)
+		}
+	}
+	emitObservedFloat := func(metric string, v float64) {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+			ch <- forgerGauge(c.sloObserved, v, ns, forgerName, target, rs.Name, metric)
+		}
+	}
+	if liveObs != nil && liveObs.SampleCount > 0 {
+		emitObservedFloat("goodput_rps", liveObs.GoodputRequestsPerSecond)
+		emitObservedFloat("gen_tps", liveObs.GoodputGenerationTokensPerSecond)
+		if liveObs.TTFTMilliseconds > 0 {
+			emitObservedFloat("ttft_ms", liveObs.TTFTMilliseconds)
+		} else if base != nil {
+			emitObservedQuantity("ttft_ms", base.TTFTMilliseconds)
+		}
+		if liveObs.ITLMilliseconds > 0 {
+			emitObservedFloat("itl_ms", liveObs.ITLMilliseconds)
+		} else if base != nil {
+			emitObservedQuantity("itl_ms", base.ITLMilliseconds)
+		}
+		emitObservedFloat("error_rate", liveObs.ErrorRate)
 		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
 			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
 		}
-		ch <- forgerGauge(c.sloMet, forgerBoolFloat(b.ServingSLOMet), ns, forgerName, target, rs.Name)
-		ch <- forgerGauge(c.sloDeficitWindows, float64(b.DeficitWindows), ns, forgerName, target, rs.Name)
+		if base != nil {
+			ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
+			ch <- forgerGauge(c.sloDeficitWindows, float64(base.DeficitWindows), ns, forgerName, target, rs.Name)
+		} else if liveObs.HasTarget {
+			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveObs.ServingSLOMet), ns, forgerName, target, rs.Name)
+		}
+	} else if base != nil {
+		emitObservedQuantity("goodput_rps", base.GoodputRequestsPerSecond)
+		emitObservedQuantity("gen_tps", base.GoodputGenerationTokensPerSecond)
+		emitObservedQuantity("ttft_ms", base.TTFTMilliseconds)
+		emitObservedQuantity("itl_ms", base.ITLMilliseconds)
+		emitObservedQuantity("error_rate", base.ErrorRate)
+		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
+			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
+		}
+		ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
+		ch <- forgerGauge(c.sloDeficitWindows, float64(base.DeficitWindows), ns, forgerName, target, rs.Name)
 	}
 
 	// Amdahl optimizable share ratio (0..1).

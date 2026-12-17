@@ -28,6 +28,7 @@ import (
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/nodefeature"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 )
 
 func TestModelDeploymentForgerPoller_ActiveOnlyScrapingAndPruning(t *testing.T) {
@@ -812,4 +813,196 @@ func TestModelDeploymentForgerPoller_AttentionScopingMultiRole(t *testing.T) {
 		codes = append(codes, a.Code)
 	}
 	assert.ElementsMatch(t, []string{"Degraded", "SandboxQuotaPending"}, codes)
+}
+
+type fakePollerGoodputClient struct {
+	mu    sync.Mutex
+	calls int
+	resp  *runtimecontrol.GoodputWindowResponse
+	err   error
+}
+
+func (f *fakePollerGoodputClient) GetGoodputWindow(
+	_ context.Context, _ runtimecontrol.Target, _ runtimecontrol.GoodputWindowQuery,
+) (*runtimecontrol.GoodputWindowResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.resp == nil {
+		return nil, nil
+	}
+	cp := *f.resp
+	return &cp, nil
+}
+
+func (f *fakePollerGoodputClient) setResponse(resp *runtimecontrol.GoodputWindowResponse, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resp = resp
+	f.err = err
+}
+
+func (f *fakePollerGoodputClient) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestModelDeploymentForgerPoller_LiveSLOPollingCadenceAndPruning(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		phase          workercore.ModelDeploymentForgerRolePhase
+		wantPolled     bool
+		wantLiveGenTPS float64
+	}{
+		{
+			name:       "idle role is not polled",
+			phase:      workercore.ModelDeploymentForgerRolePhaseIdle,
+			wantPolled: false,
+		},
+		{
+			name:           "probing role polls live goodput window",
+			phase:          workercore.ModelDeploymentForgerRolePhaseProbing,
+			wantPolled:     true,
+			wantLiveGenTPS: 182.5,
+		},
+		{
+			name:           "forging role polls live goodput window",
+			phase:          workercore.ModelDeploymentForgerRolePhaseForging,
+			wantPolled:     true,
+			wantLiveGenTPS: 182.5,
+		},
+		{
+			name:           "verifying role polls live goodput window",
+			phase:          workercore.ModelDeploymentForgerRolePhaseVerifying,
+			wantPolled:     true,
+			wantLiveGenTPS: 182.5,
+		},
+		{
+			name:           "promoting role polls live goodput window",
+			phase:          workercore.ModelDeploymentForgerRolePhasePromoting,
+			wantPolled:     true,
+			wantLiveGenTPS: 182.5,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			md := &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen-md", Namespace: "team-a"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-35B"},
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+					Roles:  []workercore.ModelDeploymentRole{{Name: "Server", Replicas: 1}},
+				},
+			}
+			servingPod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{
+					Name:      "qwen-md-server-0",
+					Namespace: "team-a",
+					Labels: map[string]string{
+						modelDeploymentLabelKeyName:             modelDeploymentLabelValueName,
+						modelDeploymentLabelKeyInstance:         md.Name,
+						modelDeploymentLabelKeyComponent:        "Server",
+						modelDeploymentLabelKeyEndpointEligible: modelDeploymentEndpointEligibleValue,
+						modelDeploymentReplicaOrdinalLabel:      "0",
+					},
+				},
+				Spec: core.PodSpec{NodeName: "node-0"},
+				Status: core.PodStatus{
+					Phase: core.PodRunning,
+					PodIP: "10.0.0.10",
+					Conditions: []core.PodCondition{
+						{Type: core.PodReady, Status: core.ConditionTrue},
+					},
+				},
+			}
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "team-a", UID: "uid-live-slo"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: md.Name},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{Name: "Server", Phase: tc.phase, ActiveGeneration: 1},
+					},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, servingPod, mdf).Build()
+			gc := &fakePollerGoodputClient{
+				resp: &runtimecontrol.GoodputWindowResponse{
+					TotalCompleted:                   42,
+					GoodputRequestsPerSecond:         3.5,
+					GoodputGenerationTokensPerSecond: 182.5,
+					TTFTMilliseconds:                 215.0,
+					ITLMilliseconds:                  22.5,
+					ErrorRate:                        0.001,
+				},
+			}
+
+			now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+			poller := NewModelDeploymentForgerPoller(
+				cli,
+				WithForgerPollerGoodputClient(gc),
+				WithForgerPollerSLOInterval(30*time.Second),
+				WithForgerPollerClock(func() time.Time { return now }),
+			)
+			key := ForgerHistoryKey{Namespace: "team-a", Forger: "qwen-forger", Role: "Server"}
+
+			poller.PollOnce(context.Background())
+			round := poller.Snapshot()
+			require.NotNil(t, round)
+
+			if !tc.wantPolled {
+				assert.Equal(t, 0, gc.callCount())
+				assert.Nil(t, round.LiveSLO[key])
+				return
+			}
+
+			assert.Equal(t, 1, gc.callCount())
+			obs := round.LiveSLO[key]
+			require.NotNil(t, obs)
+			assert.InDelta(t, tc.wantLiveGenTPS, obs.GoodputGenerationTokensPerSecond, 0.001)
+			assert.InDelta(t, 215.0, obs.TTFTMilliseconds, 0.001)
+			assert.InDelta(t, 22.5, obs.ITLMilliseconds, 0.001)
+
+			// Before 30s cadence elapses, cached observation is reused without issuing another HTTP call.
+			now = now.Add(15 * time.Second)
+			poller.PollOnce(context.Background())
+			assert.Equal(t, 1, gc.callCount())
+			require.NotNil(t, poller.Snapshot().LiveSLO[key])
+
+			// After 30s cadence elapses, poller refreshes from live goodput window.
+			gc.setResponse(&runtimecontrol.GoodputWindowResponse{
+				TotalCompleted:                   80,
+				GoodputRequestsPerSecond:         4.2,
+				GoodputGenerationTokensPerSecond: 210.0,
+				TTFTMilliseconds:                 190.0,
+				ITLMilliseconds:                  19.0,
+				ErrorRate:                        0.0,
+			}, nil)
+			now = now.Add(20 * time.Second)
+			poller.PollOnce(context.Background())
+			assert.Equal(t, 2, gc.callCount())
+			obs2 := poller.Snapshot().LiveSLO[key]
+			require.NotNil(t, obs2)
+			assert.InDelta(t, 210.0, obs2.GoodputGenerationTokensPerSecond, 0.001)
+
+			// Stale cached observation is dropped once max age passes with failed refreshes.
+			gc.setResponse(nil, fmt.Errorf("sentinel unreachable"))
+			now = now.Add(forgerPollerLiveSLOMaxAge + time.Second)
+			poller.PollOnce(context.Background())
+			assert.Equal(t, 3, gc.callCount())
+			assert.Nil(t, poller.Snapshot().LiveSLO[key])
+		})
+	}
 }

@@ -474,6 +474,402 @@ func TestModelDeploymentForgerCollector_ReregisterReplacesPreviousCollector(t *t
 	require.Len(t, byName2["gpustack_forger_active_generation"].GetMetric(), 1, "stale collector must be unregistered")
 }
 
+func TestModelDeploymentForgerCollector_LiveSLOObservedPrecedenceAndFallback(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	baseline := &workercore.ModelDeploymentForgerGoodputBaseline{
+		GoodputRequestsPerSecond:         ptr.To(resource.MustParse("0.4")),
+		GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("9.07")),
+		TTFTMilliseconds:                 ptr.To(resource.MustParse("850")),
+		ITLMilliseconds:                  ptr.To(resource.MustParse("65")),
+		ErrorRate:                        ptr.To(resource.MustParse("0.02")),
+		ServingSLOMet:                    false,
+		DeficitWindows:                   2,
+		SampleCount:                      5,
+	}
+
+	cases := []struct {
+		name        string
+		phase       workercore.ModelDeploymentForgerRolePhase
+		baseline    *workercore.ModelDeploymentForgerGoodputBaseline
+		liveObs     *ForgerLiveSLOObservation
+		wantGenTPS  float64
+		wantRPS     float64
+		wantTTFT    float64
+		wantITL     float64
+		wantErrRate float64
+		wantSLOMet  *float64
+		wantDeficit *float64
+	}{
+		{
+			name:     "forging prefers fresh live observation over frozen cold-start baseline",
+			phase:    workercore.ModelDeploymentForgerRolePhaseForging,
+			baseline: baseline.DeepCopy(),
+			liveObs: &ForgerLiveSLOObservation{
+				ObservedAt:                       now,
+				GoodputRequestsPerSecond:         4.5,
+				GoodputGenerationTokensPerSecond: 182.0,
+				TTFTMilliseconds:                 210.0,
+				ITLMilliseconds:                  21.5,
+				ErrorRate:                        0.001,
+				SampleCount:                      64,
+				HasTarget:                        true,
+				ServingSLOMet:                    true,
+			},
+			wantGenTPS:  182.0,
+			wantRPS:     4.5,
+			wantTTFT:    210.0,
+			wantITL:     21.5,
+			wantErrRate: 0.001,
+			wantSLOMet:  ptr.To(0.0), // authoritative baseline preserved for Canary gating
+			wantDeficit: ptr.To(2.0),
+		},
+		{
+			name:        "idle falls back to promoted baseline when no live observation exists",
+			phase:       workercore.ModelDeploymentForgerRolePhaseIdle,
+			baseline:    baseline.DeepCopy(),
+			liveObs:     nil,
+			wantGenTPS:  9.07,
+			wantRPS:     0.4,
+			wantTTFT:    850.0,
+			wantITL:     65.0,
+			wantErrRate: 0.02,
+			wantSLOMet:  ptr.To(0.0),
+			wantDeficit: ptr.To(2.0),
+		},
+		{
+			name:     "live observation with zero latency falls back per-metric to baseline",
+			phase:    workercore.ModelDeploymentForgerRolePhaseForging,
+			baseline: baseline.DeepCopy(),
+			liveObs: &ForgerLiveSLOObservation{
+				ObservedAt:                       now,
+				GoodputRequestsPerSecond:         3.0,
+				GoodputGenerationTokensPerSecond: 140.0,
+				TTFTMilliseconds:                 0,
+				ITLMilliseconds:                  0,
+				ErrorRate:                        0.0,
+				SampleCount:                      20,
+			},
+			wantGenTPS:  140.0,
+			wantRPS:     3.0,
+			wantTTFT:    850.0,
+			wantITL:     65.0,
+			wantErrRate: 0.0,
+			wantSLOMet:  ptr.To(0.0),
+			wantDeficit: ptr.To(2.0),
+		},
+		{
+			name:     "live observation works before baseline is seeded",
+			phase:    workercore.ModelDeploymentForgerRolePhaseProbing,
+			baseline: nil,
+			liveObs: &ForgerLiveSLOObservation{
+				ObservedAt:                       now,
+				GoodputRequestsPerSecond:         5.0,
+				GoodputGenerationTokensPerSecond: 195.0,
+				TTFTMilliseconds:                 180.0,
+				ITLMilliseconds:                  18.0,
+				ErrorRate:                        0.0,
+				SampleCount:                      30,
+				HasTarget:                        true,
+				ServingSLOMet:                    true,
+			},
+			wantGenTPS:  195.0,
+			wantRPS:     5.0,
+			wantTTFT:    180.0,
+			wantITL:     18.0,
+			wantErrRate: 0.0,
+			wantSLOMet:  ptr.To(1.0),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			roleStatus := workercore.ModelDeploymentForgerRoleStatus{
+				Name:             "Server",
+				Phase:            tc.phase,
+				ActiveGeneration: 1,
+			}
+			if tc.baseline != nil {
+				roleStatus.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
+					PromotedGoodputBaseline: tc.baseline,
+				}
+			}
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "slo-forger", Namespace: "team-a", UID: "uid-slo"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "slo-md"},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{roleStatus},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			key := ForgerHistoryKey{Namespace: "team-a", Forger: "slo-forger", Role: "Server"}
+			round := &ForgerLiveRound{CollectedAt: now}
+			if tc.liveObs != nil {
+				round.LiveSLO = map[ForgerHistoryKey]*ForgerLiveSLOObservation{key: tc.liveObs}
+			}
+			poller.round.Store(round)
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+
+			assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "gen_tps"}, tc.wantGenTPS)
+			assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "goodput_rps"}, tc.wantRPS)
+			assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "ttft_ms"}, tc.wantTTFT)
+			assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "itl_ms"}, tc.wantITL)
+			assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "error_rate"}, tc.wantErrRate)
+			if tc.wantSLOMet != nil {
+				assertMetricValue(t, byName, "gpustack_forger_slo_met", map[string]string{"role": "Server"}, *tc.wantSLOMet)
+			}
+			if tc.wantDeficit != nil {
+				assertMetricValue(t, byName, "gpustack_forger_slo_deficit_windows", map[string]string{"role": "Server"}, *tc.wantDeficit)
+			}
+		})
+	}
+}
+
+func TestModelDeploymentForgerCollector_KernelProgressObservedAndActiveOverlay(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+	baseObserved := []workercore.ModelDeploymentForgerBottleneck{
+		{LocalKernelKey: "vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/0001", OpFamily: "moe_grouped_gemm", GPUTimeSharePercent: "42.0"},
+		{LocalKernelKey: "vllm/0.19/nvidia/sm_90a/moe_permute_unpermute/0002", OpFamily: "moe_permute_unpermute", GPUTimeSharePercent: "18.5"},
+		{LocalKernelKey: "vllm/0.19/nvidia/sm_90a/linear_attention_recurrent/0003", OpFamily: "linear_attention_recurrent", GPUTimeSharePercent: "9.5"},
+	}
+
+	cases := []struct {
+		name               string
+		phase              workercore.ModelDeploymentForgerRolePhase
+		observed           []workercore.ModelDeploymentForgerBottleneck
+		liveTargetKernels  []worker.ModelDeploymentForgerLiveTargetKernel
+		wantShares         map[string]float64
+		wantBestSpeedups   map[string]float64
+		wantNoBestSpeedups []string
+	}{
+		{
+			name:     "active sandbox emits share for all observed families and speedup only for targeted family",
+			phase:    workercore.ModelDeploymentForgerRolePhaseForging,
+			observed: baseObserved,
+			liveTargetKernels: []worker.ModelDeploymentForgerLiveTargetKernel{
+				{
+					LocalKernelKey:      "vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/0001",
+					OpFamily:            "moe_grouped_gemm",
+					GPUTimeSharePercent: 44.0,
+					BestSpeedup:         1.28,
+				},
+			},
+			wantShares: map[string]float64{
+				"moe_grouped_gemm":           0.44,
+				"moe_permute_unpermute":      0.185,
+				"linear_attention_recurrent": 0.095,
+			},
+			wantBestSpeedups: map[string]float64{
+				"moe_grouped_gemm": 1.28,
+			},
+			wantNoBestSpeedups: []string{
+				"moe_permute_unpermute",
+				"linear_attention_recurrent",
+			},
+		},
+		{
+			name:     "active sandbox with zero live share preserves observed share and still marks family active",
+			phase:    workercore.ModelDeploymentForgerRolePhaseForging,
+			observed: baseObserved,
+			liveTargetKernels: []worker.ModelDeploymentForgerLiveTargetKernel{
+				{
+					LocalKernelKey:      "vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/0001",
+					OpFamily:            "moe_grouped_gemm",
+					GPUTimeSharePercent: 0,
+					BestSpeedup:         0,
+				},
+			},
+			wantShares: map[string]float64{
+				"moe_grouped_gemm":           0.42,
+				"moe_permute_unpermute":      0.185,
+				"linear_attention_recurrent": 0.095,
+			},
+			wantBestSpeedups: map[string]float64{
+				"moe_grouped_gemm": 0,
+			},
+			wantNoBestSpeedups: []string{
+				"moe_permute_unpermute",
+				"linear_attention_recurrent",
+			},
+		},
+		{
+			name:     "active sandbox with multiple live kernels in same family replaces observed share without double counting",
+			phase:    workercore.ModelDeploymentForgerRolePhaseForging,
+			observed: baseObserved,
+			liveTargetKernels: []worker.ModelDeploymentForgerLiveTargetKernel{
+				{
+					LocalKernelKey:      "vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/0001",
+					OpFamily:            "moe_grouped_gemm",
+					GPUTimeSharePercent: 25.0,
+					BestSpeedup:         1.02,
+				},
+				{
+					LocalKernelKey:      "vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/0004",
+					OpFamily:            "moe_grouped_gemm",
+					GPUTimeSharePercent: 20.0,
+					BestSpeedup:         1.35,
+				},
+			},
+			wantShares: map[string]float64{
+				"moe_grouped_gemm":           0.45,
+				"moe_permute_unpermute":      0.185,
+				"linear_attention_recurrent": 0.095,
+			},
+			wantBestSpeedups: map[string]float64{
+				"moe_grouped_gemm": 1.35,
+			},
+			wantNoBestSpeedups: []string{
+				"moe_permute_unpermute",
+				"linear_attention_recurrent",
+			},
+		},
+		{
+			name:     "inactive role emits only observed shares and zero best speedup series",
+			phase:    workercore.ModelDeploymentForgerRolePhaseProbing,
+			observed: baseObserved,
+			wantShares: map[string]float64{
+				"moe_grouped_gemm":           0.42,
+				"moe_permute_unpermute":      0.185,
+				"linear_attention_recurrent": 0.095,
+			},
+			wantNoBestSpeedups: []string{
+				"moe_grouped_gemm",
+				"moe_permute_unpermute",
+				"linear_attention_recurrent",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			roleStatus := workercore.ModelDeploymentForgerRoleStatus{
+				Name:                "Server",
+				Phase:               tc.phase,
+				ActiveGeneration:    1,
+				ObservedBottlenecks: tc.observed,
+			}
+			round := &ForgerLiveRound{CollectedAt: now}
+			key := ForgerHistoryKey{Namespace: "team-a", Forger: "qwen-forger", Role: "Server"}
+			if len(tc.liveTargetKernels) > 0 {
+				roleStatus.ActiveSandbox = &workercore.ModelDeploymentForgerSandboxStatus{
+					PodName: "qwen-sb-1",
+					PodUID:  "pod-sb-1",
+				}
+				round.Sandboxes = map[ForgerHistoryKey]*ForgerLiveSandboxEntry{
+					key: {
+						PodUID:      "pod-sb-1",
+						CollectedAt: now,
+						Metrics: &worker.ModelDeploymentForgerLiveSandboxMetrics{
+							PodName:       "qwen-sb-1",
+							Active:        true,
+							RunnerPhase:   "implementer",
+							TargetKernels: tc.liveTargetKernels,
+						},
+					},
+				}
+			}
+
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "team-a", UID: "uid-kernels"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "qwen-md"},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{roleStatus},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			poller.round.Store(round)
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+
+			for fam, wantShare := range tc.wantShares {
+				assertMetricValue(t, byName, "gpustack_forger_kernel_share_ratio", map[string]string{
+					"role":      "Server",
+					"op_family": fam,
+				}, wantShare)
+			}
+			for fam, wantSpeedup := range tc.wantBestSpeedups {
+				assertMetricValue(t, byName, "gpustack_forger_kernel_best_speedup", map[string]string{
+					"role":      "Server",
+					"op_family": fam,
+				}, wantSpeedup)
+			}
+			for _, fam := range tc.wantNoBestSpeedups {
+				assertMetricAbsent(t, byName, "gpustack_forger_kernel_best_speedup", map[string]string{
+					"role":      "Server",
+					"op_family": fam,
+				})
+			}
+		})
+	}
+}
+
+func assertMetricAbsent(
+	t *testing.T,
+	byName map[string]*dto.MetricFamily,
+	name string,
+	matchLabels map[string]string,
+) {
+	t.Helper()
+	mf, ok := byName[name]
+	if !ok {
+		return
+	}
+	for _, m := range mf.GetMetric() {
+		matched := true
+		for k, v := range matchLabels {
+			found := false
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == k && lp.GetValue() == v {
+					found = true
+					break
+				}
+			}
+			if !found {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			t.Fatalf("unexpected metric %s with labels %v (value=%v)", name, matchLabels, m.GetGauge().GetValue())
+		}
+	}
+}
+
 func assertMetricValue(
 	t *testing.T,
 	byName map[string]*dto.MetricFamily,

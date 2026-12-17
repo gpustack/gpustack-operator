@@ -95,7 +95,7 @@ To see what the API currently offers:
 
 ```bash
 project=project-...
-region=$(nebius iam project get --id "$project" --format json | jq -r .spec.region)
+region=$(nebius iam v2 project get --id "$project" --format json | jq -r .spec.region)
 
 nebius compute platform list --parent-id "$project" --format json \
   | jq -r '.items[] | "\(.metadata.name): \([.spec.presets[].name] | join(", "))"'

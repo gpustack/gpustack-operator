@@ -714,18 +714,11 @@ func buildForgeTopologyContext(
 	return topo, digest
 }
 
-func resolveRoleGoodputWindowQuery(
-	ctx context.Context,
-	reader ctrlcli.Reader,
-	mdf *workercore.ModelDeploymentForger,
-	md *workercore.ModelDeployment,
-	roleName string,
+func goodputWindowQueryFromSLO(
+	sloCtx *modelforger.ForgeSLOContext,
 	windowSeconds float64,
 	startTS, endTS *float64,
 ) runtimecontrol.GoodputWindowQuery {
-	sloCtx := resolveForgeSLOContext(
-		ctx, reader, md, findForgerSpecRole(mdf, roleName), findModelDeploymentSpecRole(md, roleName), nil, nil,
-	)
 	q := runtimecontrol.GoodputWindowQuery{
 		WindowSeconds: windowSeconds,
 		StartTS:       startTS,
@@ -741,6 +734,21 @@ func resolveRoleGoodputWindowQuery(
 		q.MaxErrorRate = sloCtx.MaxErrorRate
 	}
 	return q
+}
+
+func resolveRoleGoodputWindowQuery(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleName string,
+	windowSeconds float64,
+	startTS, endTS *float64,
+) runtimecontrol.GoodputWindowQuery {
+	sloCtx := resolveForgeSLOContext(
+		ctx, reader, md, findForgerSpecRole(mdf, roleName), findModelDeploymentSpecRole(md, roleName), nil, nil,
+	)
+	return goodputWindowQueryFromSLO(sloCtx, windowSeconds, startTS, endTS)
 }
 
 func findForgerSpecRole(
