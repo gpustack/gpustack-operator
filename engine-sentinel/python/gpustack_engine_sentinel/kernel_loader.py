@@ -9,6 +9,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -677,6 +678,126 @@ class LoadedKernelOverride:
         return fn
 
 
+def _read_positive_int(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer():
+            return max(0, int(val))
+        return 0
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return 0
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _zero_tensor_inplace(tensor: Any) -> None:
+    """Zero a tensor in place using a pure device op (CUDA/HIP Graph capture safe)."""
+    zero_fn = getattr(tensor, "zero_", None)
+    if callable(zero_fn):
+        zero_fn()
+        return
+    fill_fn = getattr(tensor, "fill_", None)
+    if callable(fill_fn):
+        fill_fn(0.0)
+        return
+    raise RuntimeError(
+        f"ep_masked pre-zero failed: object of type {type(tensor).__name__} "
+        "exposes neither zero_ nor fill_"
+    )
+
+
+def is_ep_masked_moe_grouped_gemm(
+    op_family: str,
+    *sources: Mapping[str, Any] | None,
+    const_axes: Mapping[str, int] | None = None,
+) -> bool:
+    """Return True when ``moe_grouped_gemm`` uses EP masked routing (EP >= 2).
+
+    Mirrors ``forgevo_eval.eval_worker._resolve_ep_routing_mode`` and live serving
+    ``runtime_hooks`` so dropped remote EP slots absent from
+    ``sorted_token_ids[:num_tokens_post_padded]`` are pre-zeroed before kernel launch.
+    """
+    if op_family.strip().lower() != "moe_grouped_gemm":
+        return False
+
+    experts_global = 0
+    experts_local = 0
+
+    def _inspect_kv(key: str, val: Any) -> bool:
+        nonlocal experts_global, experts_local
+        k = key.strip().lower()
+        if k in ("ep_routing", "eprouting"):
+            return isinstance(val, str) and val.strip().lower() == "masked"
+        if k == "ep_masked_routing":
+            return val is True
+        if k in ("moe_ep_size", "ep_size", "moeepsize", "epsize"):
+            return _read_positive_int(val) > 1
+        if k == "num_experts_global":
+            g = _read_positive_int(val)
+            if g > 0:
+                experts_global = max(experts_global, g)
+        elif k == "num_experts_local":
+            loc = _read_positive_int(val)
+            if loc > 0:
+                experts_local = max(experts_local, loc)
+        return False
+
+    def _inspect_mapping(mapping: Mapping[str, Any]) -> bool:
+        return any(isinstance(k, str) and _inspect_kv(k, v) for k, v in mapping.items())
+
+    def _inspect_source(src: Mapping[str, Any], depth: int = 0) -> bool:
+        if depth > 2:
+            return False
+        if _inspect_mapping(src):
+            return True
+        for sub_key in ("constants", "constAxes", "const_axes", "attrs"):
+            sub = src.get(sub_key)
+            if isinstance(sub, Mapping) and _inspect_mapping(sub):
+                return True
+        raw_axes = src.get("axes")
+        if isinstance(raw_axes, Mapping):
+            for k, spec in raw_axes.items():
+                if not isinstance(k, str):
+                    continue
+                if isinstance(spec, Mapping):
+                    if str(
+                        spec.get("type") or ""
+                    ).strip().lower() == "const" and _inspect_kv(k, spec.get("value")):
+                        return True
+                elif _inspect_kv(k, spec):
+                    return True
+        raw_scalars = src.get("scalars")
+        if isinstance(raw_scalars, Mapping):
+            if _inspect_mapping(raw_scalars):
+                return True
+        elif isinstance(raw_scalars, (list, tuple)):
+            for sc in raw_scalars:
+                if isinstance(sc, Mapping):
+                    nm = sc.get("name")
+                    if isinstance(nm, str) and _inspect_kv(nm, sc.get("value")):
+                        return True
+        for nested_key in ("spec", "captureUnit", "capture_unit"):
+            nested = src.get(nested_key)
+            if isinstance(nested, Mapping) and _inspect_source(nested, depth + 1):
+                return True
+        return False
+
+    if isinstance(const_axes, Mapping) and _inspect_mapping(const_axes):
+        return True
+    for src in sources:
+        if isinstance(src, Mapping) and _inspect_source(src):
+            return True
+    return experts_global > experts_local > 0
+
+
 @dataclass(frozen=True)
 class DeviceAotKernelOverride(LoadedKernelOverride):
     """Verified pure-device AOT kernel override backed by ``DeviceLauncher``."""
@@ -691,6 +812,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
     toolkit_version: str = ""
     max_workspace_cap: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES
     output_shape_specs: tuple[tuple[int | str, ...], ...] = ()
+    ep_masked_zero_output: bool = False
 
     def create_launcher(
         self,
@@ -788,6 +910,18 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         bucket_axis_name = launch_table.buckets[0].axis
         out_shape_specs = self.output_shape_specs
         const_axes_map = self.const_axes
+        in_name_set = {name.strip().lower() for name in in_names}
+        has_padded_block_routing = {
+            "sorted_token_ids",
+            "num_tokens_post_padded",
+        }.issubset(in_name_set)
+        should_ep_prezero_out0 = (
+            bool(self.ep_masked_zero_output)
+            and op_family == "moe_grouped_gemm"
+            and has_padded_block_routing
+            and bool(abi.outputs)
+            and abi.outputs[0].alias_of is None
+        )
 
         def _resolve_alias_bucket_index(
             in_tensors: list[Any],
@@ -1007,6 +1141,9 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                                 const_axes=const_axes_map,
                             )
                         )
+
+            if should_ep_prezero_out0 and out_tensors and out_tensors[0] is not None:
+                _zero_tensor_inplace(out_tensors[0])
 
             res = launcher.launch_tensors(
                 in_tensors,
@@ -1812,6 +1949,12 @@ def load_kernel_dispatch_manifest(
                 status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
                 status.skipped_kernel_keys.append(raw_key)
                 continue
+            ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
+                parsed["op_family"],
+                entry,
+                sol_obj,
+                const_axes=const_axes,
+            )
             override = DeviceAotKernelOverride(
                 local_kernel_key=raw_key.strip(),
                 op_family=parsed["op_family"],
@@ -1833,6 +1976,7 @@ def load_kernel_dispatch_manifest(
                 min_driver_version=str(dev_art.get("minDriverVersion") or "").strip(),
                 toolkit_version=str(dev_art.get("toolkitVersion") or "").strip(),
                 max_workspace_cap=workspace_cap,
+                ep_masked_zero_output=ep_masked_zero_output,
             )
             status.max_workspace_bytes = max(status.max_workspace_bytes, raw_ws)
 
@@ -2719,6 +2863,7 @@ __all__ = [
     "get_process_kernel_report",
     "install_plugin_dispatch",
     "is_device_aot_enabled",
+    "is_ep_masked_moe_grouped_gemm",
     "load_kernel_dispatch_manifest",
     "normalize_arch",
     "patch_sglang_model_runner_module",

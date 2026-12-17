@@ -49,6 +49,7 @@ from gpustack_engine_sentinel.kernel_loader import (
     DeviceAotKernelOverride,
     arch_compatible,
     is_device_aot_enabled,
+    is_ep_masked_moe_grouped_gemm,
 )
 from gpustack_engine_sentinel.plugin_host import (
     LoadedEnginePlugin,
@@ -3888,6 +3889,7 @@ def _load_device_aot_callable(
     torch_mod: Any,
     backend: DriverBackend | None = None,
     definition: Mapping[str, Any] | None = None,
+    capture_unit: Mapping[str, Any] | None = None,
 ) -> Callable[..., Any]:
     """Load a verified pure-device AOT kernel through the trusted ``DeviceLauncher``."""
     lt = LaunchTable.from_json(
@@ -3895,6 +3897,30 @@ def _load_device_aot_callable(
         max_workspace_cap=max_workspace_bytes,
     )
     out_shape_specs, const_axes = _extract_output_shape_specs_and_const_axes(definition)
+    if capture_unit is not None:
+        cu_specs, cu_const_axes = _extract_output_shape_specs_and_const_axes(
+            capture_unit
+        )
+        if not out_shape_specs and cu_specs:
+            out_shape_specs = cu_specs
+        for k, v in cu_const_axes.items():
+            if k in const_axes and const_axes[k] != v:
+                raise ValueError(
+                    f"conflicting const axis {k!r}: definition={const_axes[k]!r} "
+                    f"capture_unit={v!r}"
+                )
+            const_axes.setdefault(k, v)
+        ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
+            op_family,
+            capture_unit,
+            const_axes=cu_const_axes,
+        )
+    else:
+        ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
+            op_family,
+            definition,
+            const_axes=const_axes,
+        )
     override = DeviceAotKernelOverride(
         local_kernel_key=f"verify:{op_family}",
         op_family=op_family,
@@ -3911,6 +3937,7 @@ def _load_device_aot_callable(
         toolkit_version=lt.toolkit_version,
         max_workspace_cap=max_workspace_bytes,
         output_shape_specs=out_shape_specs,
+        ep_masked_zero_output=ep_masked_zero_output,
     )
     return override.load_callable(backend=backend, torch_module=torch_mod)
 
@@ -4026,6 +4053,7 @@ def _run_isolated_candidate_subprocess(
     op_family: str = "",
     out_dtype: str = "bfloat16",
     definition: dict[str, Any] | None = None,
+    capture_unit: dict[str, Any] | None = None,
     ordered_input_names: list[str] | None = None,
     artifact_format: str = ARTIFACT_FORMAT_PYTHON_SOURCE,
     device_binary_path: Path | None = None,
@@ -4125,6 +4153,8 @@ def _run_isolated_candidate_subprocess(
             init_payload["device_binary_path"] = str(device_binary_path)
         if launch_table_path is not None:
             init_payload["launch_table_path"] = str(launch_table_path)
+        if capture_unit is not None:
+            init_payload["capture_unit"] = capture_unit
 
         init_resp = _rpc(init_payload)
         if init_resp.get("event") != "loaded":
@@ -5146,6 +5176,7 @@ def _evaluate_entry_with_isolated_candidate(
                 op_family=op_family,
                 out_dtype=out_dtype,
                 definition=definition,
+                capture_unit=capture_unit,
                 artifact_format=artifact_format,
                 device_binary_path=device_binary_path,
                 launch_table_path=launch_table_path,
@@ -7005,6 +7036,11 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
                 definition=(
                     init_spec.get("definition")
                     if isinstance(init_spec.get("definition"), Mapping)
+                    else None
+                ),
+                capture_unit=(
+                    init_spec.get("capture_unit")
+                    if isinstance(init_spec.get("capture_unit"), Mapping)
                     else None
                 ),
             )
