@@ -20,6 +20,7 @@ from typing import Any
 from .protocol import (
     ENV_FORGE_ENGINE_PLUGIN_DIR,
     FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+    OPTIONAL_ENGINE_PLUGIN_METHODS,
     REQUIRED_ENGINE_PLUGIN_METHODS,
     EnginePluginLoadError,
 )
@@ -70,6 +71,7 @@ class LoadedEnginePlugin:
     build_stock_callable: Callable[..., Callable[..., Any]]
     generate_inputs: Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
     install_dispatch: Callable[[Any, dict[str, Any], Any], dict[str, Any]]
+    resolve_launch_contract: Callable[..., Mapping[str, Any]] | None = None
 
 
 def _fail(code: str, message: str, plugin_dir: Path | str | None = None) -> None:
@@ -683,7 +685,7 @@ def _parse_checksums_file(checksums_path: Path, *, plugin_dir: Path) -> dict[str
 
 def _validate_manifest_schema(
     manifest: dict[str, Any], *, plugin_dir: Path
-) -> tuple[str, dict[str, str]]:
+) -> tuple[str, dict[str, str], set[str]]:
     api_version = manifest.get("apiVersion")
     if not isinstance(api_version, str) or _API_VERSION_RE.match(api_version) is None:
         _fail(
@@ -739,6 +741,20 @@ def _validate_manifest_schema(
             plugin_dir,
         )
 
+    raw_optional_methods = spec.get("optionalMethods")
+    optional_method_set: set[str] = set()
+    if raw_optional_methods is not None:
+        if not isinstance(raw_optional_methods, list) or not all(
+            isinstance(m, str) and m.strip() for m in raw_optional_methods
+        ):
+            _fail(
+                "manifest_invalid",
+                "spec.optionalMethods must be a list of non-empty method names when provided",
+                plugin_dir,
+            )
+        optional_method_set = set(raw_optional_methods)
+    declared_methods = method_set | optional_method_set
+
     spec_checksums: dict[str, str] = {}
     raw_checksums = spec.get("checksums")
     if raw_checksums is not None:
@@ -760,7 +776,7 @@ def _validate_manifest_schema(
                 label=f"spec.checksums[{rel!r}]",
             )
 
-    return entrypoint, spec_checksums
+    return entrypoint, spec_checksums, declared_methods
 
 
 def _merge_expected_checksums(
@@ -1148,7 +1164,9 @@ def load_engine_plugin(
         )
 
     manifest = _parse_manifest_text(manifest_text, plugin_dir=root)
-    entrypoint, spec_checksums = _validate_manifest_schema(manifest, plugin_dir=root)
+    entrypoint, spec_checksums, declared_methods = _validate_manifest_schema(
+        manifest, plugin_dir=root
+    )
 
     file_checksums: dict[str, str] = {}
     checksums_path = root / PLUGIN_CHECKSUMS_FILENAME
@@ -1181,6 +1199,26 @@ def load_engine_plugin(
             root,
         )
 
+    optional_callables: dict[str, Callable[..., Any] | None] = {}
+    for method_name in OPTIONAL_ENGINE_PLUGIN_METHODS:
+        fn = getattr(module, method_name, None)
+        if fn is None:
+            if method_name in declared_methods:
+                _fail(
+                    "missing_methods",
+                    f"entrypoint {entrypoint!r} declared optional method {method_name!r} but it is missing or None",
+                    root,
+                )
+            optional_callables[method_name] = None
+        elif callable(fn):
+            optional_callables[method_name] = fn
+        else:
+            _fail(
+                "missing_methods",
+                f"entrypoint {entrypoint!r} defines non-callable optional method {method_name!r}",
+                root,
+            )
+
     return LoadedEnginePlugin(
         plugin_dir=root.resolve(),
         protocol_version=FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
@@ -1190,4 +1228,5 @@ def load_engine_plugin(
         build_stock_callable=callables["build_stock_callable"],
         generate_inputs=callables["generate_inputs"],
         install_dispatch=callables["install_dispatch"],
+        resolve_launch_contract=optional_callables["resolve_launch_contract"],
     )

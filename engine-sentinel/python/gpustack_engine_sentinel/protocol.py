@@ -54,6 +54,7 @@ DISPATCH_MANIFEST_V2_SCHEMA_VERSION = "gpustack-forge-dispatch/v2"
 ARTIFACT_FORMAT_PYTHON_SOURCE = "python_source"
 ARTIFACT_FORMAT_DEVICE_AOT = "device_aot"
 FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION = "gpustack-forge-engine-plugin/v1"
+DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION = "gpustack-launch-contract/v1"
 CAPTURE_UNIT_SCHEMA_VERSION = "gpustack-forge-capture/v1"
 FORGE_BASELINE_SCHEMA_VERSION = "gpustack-forge-baseline/v1"
 BASELINE_SOURCE_ENGINE_NATIVE = "engine_native"
@@ -72,6 +73,7 @@ REQUIRED_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
     "generate_inputs",
     "install_dispatch",
 )
+OPTIONAL_ENGINE_PLUGIN_METHODS: tuple[str, ...] = ("resolve_launch_contract",)
 
 ENGINE_VLLM = "vllm"
 ENGINE_SGLANG = "sglang"

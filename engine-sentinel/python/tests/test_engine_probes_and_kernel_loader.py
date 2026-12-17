@@ -2398,14 +2398,18 @@ def test_ep_masked_prezero_review_invariants(tmp_path: Path) -> None:
 
     # ABI-semantic gating: 5-input padded-block ABI pre-zeros; 6-input group_offsets ABI does not.
     class _StubTensor:
+        _NEXT_PTR = 0x10000000
+
         def __init__(self, shape: tuple[int, ...], dtype: str = "float32") -> None:
             self.shape = shape
             self.dtype = dtype
             self.device = "cpu"
             self.zero_calls = 0
+            self._ptr = _StubTensor._NEXT_PTR
+            _StubTensor._NEXT_PTR += 0x100000
 
         def data_ptr(self) -> int:
-            return id(self)
+            return self._ptr
 
         def is_contiguous(self) -> bool:
             return True
@@ -2517,3 +2521,463 @@ def test_ep_masked_prezero_review_invariants(tmp_path: Path) -> None:
         ("a", "b", "a_scale", "b_scale", "group_offsets", "expert_ids")
     )
     assert grouped6_out.zero_calls == 0
+
+
+def test_device_aot_launch_contract_execution_and_manifest_loading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DeviceAotKernelOverride and load_kernel_dispatch_manifest honor validated launch contracts."""
+    import hashlib
+    import types
+
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        TensorBinding,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        ENV_KERNEL_ENABLE_DEVICE_AOT,
+        UNSUPPORTED_KERNEL_ARTIFACT_ERROR,
+        DeviceAotKernelOverride,
+        DeviceAotLaunchContract,
+        LaunchContractError,
+        load_kernel_dispatch_manifest,
+    )
+    from gpustack_engine_sentinel.plugin_host import (
+        PLUGIN_CHECKSUMS_FILENAME,
+        PLUGIN_MANIFEST_FILENAME,
+    )
+    from gpustack_engine_sentinel.probe import format_local_kernel_key
+    from gpustack_engine_sentinel.protocol import (
+        DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        ENV_FORGE_ENGINE_PLUGIN_DIR,
+        FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+    )
+
+    class _StubTensor:
+        _NEXT_PTR = 0x10000000
+
+        def __init__(self, shape: tuple[int, ...], dtype: str = "float32") -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = "cpu"
+            self.zero_calls = 0
+            self._ptr = _StubTensor._NEXT_PTR
+            _StubTensor._NEXT_PTR += 0x100000
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def element_size(self) -> int:
+            return 4
+
+        def zero_(self) -> _StubTensor:
+            self.zero_calls += 1
+            return self
+
+    class _StubTorch:
+        float32 = "float32"
+        bfloat16 = "bfloat16"
+        int32 = "int32"
+
+        @staticmethod
+        def empty(
+            shape: tuple[int, ...], device: Any = None, dtype: Any = None
+        ) -> _StubTensor:
+            del device
+            return _StubTensor(tuple(shape), str(dtype or "float32"))
+
+    class _NoopBackend:
+        platform = "cuda"
+
+        def module_load_data(self, _binary_bytes: bytes) -> tuple[int, int]:
+            return 0, 101
+
+        def module_get_function(self, _mod: int, _sym: str) -> tuple[int, int]:
+            return 0, 202
+
+        def materialize_function(self, _fn: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _fn: int, _smem: int) -> int:
+            return 0
+
+        def launch_prepacked(self, *_args: Any, **_kwargs: Any) -> int:
+            return 0
+
+        def module_unload(self, _mod: int) -> int:
+            return 0
+
+    multi_lt = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.54",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="a", role="tensor", dtype="fp32", min_align_bytes=4),
+                TensorBinding(name="b", role="tensor", dtype="fp32", min_align_bytes=4),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="c0", role="tensor", dtype="fp32", min_align_bytes=4
+                ),
+                TensorBinding(
+                    name="c1", role="tensor", dtype="fp32", min_align_bytes=4
+                ),
+                TensorBinding(
+                    name="c2", role="tensor", dtype="fp32", min_align_bytes=4
+                ),
+            ),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=128,
+                kernel_symbol="k_multi",
+                grid_expr=("1", "1", "1"),
+                block_dims=(32, 1, 1),
+                dynamic_smem_bytes=0,
+                workspace_bytes_expr="0",
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                ),
+            ),
+        ),
+    )
+
+    cubin = tmp_path / "multi.cubin"
+    cubin.write_bytes(b"\x7fELF-multi")
+
+    # 1. Multi-output pre-zeroing + contract output_shape_specs precedence & sparse merge.
+    contract = DeviceAotLaunchContract(
+        prezero_output_indices=(0, 2),
+        output_shape_specs=(("num_tokens", "out_features"), (), ("num_tokens", 7)),
+        reason="sparse_multi_output",
+    )
+    ov = DeviceAotKernelOverride(
+        local_kernel_key="test:multi",
+        op_family="fp8_block_scaled_gemm",
+        definition="fp8_block_scaled_gemm",
+        library_path=cubin,
+        entrypoint="run",
+        const_axes={"out_features": 5},
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=multi_lt,
+        output_shape_specs=(
+            ("num_tokens", 99),
+            ("num_tokens", 6),
+            ("num_tokens", 88),
+        ),
+        ep_masked_zero_output=False,
+        launch_contract=contract,
+    )
+    fn = ov.load_callable(backend=_NoopBackend(), torch_module=_StubTorch())
+    o0, o1, o2 = fn(_StubTensor((3, 4)), _StubTensor((3, 4)))
+    assert (o0.zero_calls, o1.zero_calls, o2.zero_calls) == (1, 0, 1)
+    assert (o0.shape, o1.shape, o2.shape) == ((3, 5), (3, 6), (3, 7))
+
+    # 2. Explicit empty contract suppresses legacy ep_masked_zero_output fallback.
+    empty_ov = DeviceAotKernelOverride(
+        local_kernel_key="test:empty_contract",
+        op_family="moe_grouped_gemm",
+        definition="moe_grouped_gemm",
+        library_path=cubin,
+        entrypoint="run",
+        const_axes={"out_features": 5},
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=LaunchTable(
+            schema_version="gpustack-kernel-launch/v1",
+            source_dsl="triton",
+            architecture="sm_90a",
+            min_driver_version="550.54",
+            toolkit_version="12.6",
+            max_workspace_bytes=0,
+            abi_binding=AbiBinding(
+                inputs=(
+                    TensorBinding(
+                        name="a", role="tensor", dtype="fp32", min_align_bytes=4
+                    ),
+                    TensorBinding(
+                        name="sorted_token_ids",
+                        role="tensor",
+                        dtype="int32",
+                        min_align_bytes=4,
+                    ),
+                    TensorBinding(
+                        name="num_tokens_post_padded",
+                        role="tensor",
+                        dtype="int32",
+                        min_align_bytes=4,
+                    ),
+                ),
+                outputs=(
+                    TensorBinding(
+                        name="c", role="tensor", dtype="fp32", min_align_bytes=4
+                    ),
+                ),
+            ),
+            buckets=multi_lt.buckets,
+        ),
+        ep_masked_zero_output=True,
+        launch_contract=DeviceAotLaunchContract(prezero_output_indices=()),
+    )
+    empty_fn = empty_ov.load_callable(backend=_NoopBackend(), torch_module=_StubTorch())
+    empty_out = empty_fn(
+        _StubTensor((2, 4)),
+        _StubTensor((2,), dtype="int32"),
+        _StubTensor((1,), dtype="int32"),
+    )
+    assert empty_out.zero_calls == 0
+
+    # 3. Invalid launch_contract fails closed at load_callable().
+    bad_ov = DeviceAotKernelOverride(
+        local_kernel_key="test:bad_contract",
+        op_family="moe_grouped_gemm",
+        definition="moe_grouped_gemm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=multi_lt,
+        launch_contract=DeviceAotLaunchContract(prezero_output_indices=(9,)),
+    )
+    with pytest.raises(LaunchContractError):
+        bad_ov.load_callable(backend=_NoopBackend(), torch_module=_StubTorch())
+
+    # 4. load_kernel_dispatch_manifest delegates to staged plugin.resolve_launch_contract.
+    monkeypatch.setenv(ENV_KERNEL_ENABLE_DEVICE_AOT, "true")
+    art_dir = tmp_path / "manifest_art"
+    bin_rel = "kernels/k/kernel.cubin"
+    lt_rel = "kernels/k/launch-table.json"
+    bin_path = art_dir / bin_rel
+    lt_path = art_dir / lt_rel
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    bin_bytes = b"\x7fELF-manifest-cubin"
+    lt_text = multi_lt.to_json()
+    bin_path.write_bytes(bin_bytes)
+    lt_path.write_text(lt_text, encoding="utf-8")
+    bin_sha = f"sha256:{hashlib.sha256(bin_bytes).hexdigest()}"
+    lt_sha = f"sha256:{hashlib.sha256(lt_text.encode('utf-8')).hexdigest()}"
+
+    key_moe = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="moe_grouped_gemm",
+        const_axes={"out_features": 5, "moe_ep_size": 2},
+        input_dtypes=["float32", "float32"],
+        output_dtypes=["float32"],
+    )
+    manifest = {
+        "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        "compatibility": {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": "nvidia",
+            "architecture": "sm_90a",
+        },
+        "checksums": {bin_rel: bin_sha, lt_rel: lt_sha},
+        "entries": [
+            {
+                "localKernelKey": key_moe,
+                "definition": "moe_grouped_gemm_ep",
+                "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                "epRouting": "masked",
+                "constAxes": {"out_features": 5, "moe_ep_size": 2},
+                "deviceArtifact": {
+                    "sourceDsl": "triton",
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": bin_sha,
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": lt_sha,
+                    "maxWorkspaceBytes": 0,
+                },
+            }
+        ],
+    }
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+
+    # 4a. Auto-discovered staged plugin from GPUSTACK_FORGE_ENGINE_PLUGIN_DIR.
+    plugin_root = tmp_path / "staged_lc_plugin"
+    pkg_dir = plugin_root / "python" / "lc_manifest_plugin"
+    pkg_dir.mkdir(parents=True)
+    init_bytes = b'"""Plugin."""\n'
+    entry_code = (
+        "def discover_and_probe(ctx, budget): return {'capture_units': []}\n"
+        "def build_stock_callable(cu): return lambda *a, **kw: a[0]\n"
+        "def generate_inputs(cu, axes, **kw): return ((), {})\n"
+        "def install_dispatch(ctx, manifest, adapter): return None\n"
+        "def resolve_launch_contract(cu, *, op_family, abi_inputs, abi_outputs, const_axes=None):\n"
+        "    return {\n"
+        f"        'schemaVersion': {DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION!r},\n"
+        "        'prezeroOutputIndices': [0, 2],\n"
+        "        'outputShapeSpecs': [['num_tokens', 'out_features']],\n"
+        "        'reason': f'{op_family}:ep={const_axes.get(\"moe_ep_size\")}',\n"
+        "    }\n"
+    ).encode()
+    (pkg_dir / "__init__.py").write_bytes(init_bytes)
+    (pkg_dir / "entry.py").write_bytes(entry_code)
+    init_hex = hashlib.sha256(init_bytes).hexdigest()
+    entry_hex = hashlib.sha256(entry_code).hexdigest()
+    plugin_manifest = {
+        "apiVersion": "forger.example.io/v1alpha1",
+        "kind": "ForgeEnginePlugin",
+        "spec": {
+            "protocolVersion": FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+            "entrypoint": "lc_manifest_plugin.entry",
+            "methods": [
+                "discover_and_probe",
+                "build_stock_callable",
+                "generate_inputs",
+                "install_dispatch",
+            ],
+            "optionalMethods": ["resolve_launch_contract"],
+            "checksums": {
+                "python/lc_manifest_plugin/__init__.py": f"sha256:{init_hex}",
+                "python/lc_manifest_plugin/entry.py": f"sha256:{entry_hex}",
+            },
+        },
+    }
+    pm_path = plugin_root / PLUGIN_MANIFEST_FILENAME
+    pm_path.write_text(json.dumps(plugin_manifest), encoding="utf-8")
+    (plugin_root / PLUGIN_CHECKSUMS_FILENAME).write_text(
+        f"{init_hex}  python/lc_manifest_plugin/__init__.py\n"
+        f"{entry_hex}  python/lc_manifest_plugin/entry.py\n"
+        f"{hashlib.sha256(pm_path.read_bytes()).hexdigest()}  {PLUGIN_MANIFEST_FILENAME}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(plugin_root))
+
+    st_plugin = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st_plugin.kernel_load_error is None
+    ov_loaded = st_plugin.overrides[key_moe]
+    assert isinstance(ov_loaded, DeviceAotKernelOverride)
+    assert ov_loaded.launch_contract == DeviceAotLaunchContract(
+        schema_version=DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        prezero_output_indices=(0, 2),
+        output_shape_specs=(("num_tokens", "out_features"),),
+        reason="moe_grouped_gemm:ep=2",
+    )
+    assert ov_loaded.ep_masked_zero_output is False
+
+    # 4b. Invalid contract returned by plugin fails closed on manifest entry.
+    bad_plugin = types.SimpleNamespace(
+        resolve_launch_contract=lambda *_a, **_kw: {"prezeroOutputIndices": [99]}
+    )
+    st_bad = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        engine_plugin=bad_plugin,  # type: ignore[arg-type]
+    )
+    assert st_bad.kernel_load_error == UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+    assert key_moe in st_bad.skipped_kernel_keys
+    assert key_moe not in st_bad.overrides
+
+    # 4c. Legacy plugin without resolve_launch_contract falls back to built-in EP detection.
+    legacy_plugin = types.SimpleNamespace(resolve_launch_contract=None)
+    st_legacy = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        engine_plugin=legacy_plugin,  # type: ignore[arg-type]
+    )
+    assert st_legacy.kernel_load_error is None
+    ov_legacy = st_legacy.overrides[key_moe]
+    assert isinstance(ov_legacy, DeviceAotKernelOverride)
+    assert ov_legacy.launch_contract is None
+    assert ov_legacy.ep_masked_zero_output is True
+
+    # 4d. Manifest-pinned deviceArtifact.launchContract is honored and validated fail-closed.
+    pinned_manifest = json.loads(json.dumps(manifest))
+    pinned_manifest["entries"][0]["deviceArtifact"]["launchContract"] = {
+        "schemaVersion": DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        "prezeroOutputIndices": [0],
+        "outputShapeSpecs": [["num_tokens", "out_features"]],
+        "reason": "pinned_in_manifest",
+    }
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(pinned_manifest), encoding="utf-8"
+    )
+    st_pinned = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        engine_plugin=legacy_plugin,  # type: ignore[arg-type]
+    )
+    assert st_pinned.kernel_load_error is None
+    ov_pinned = st_pinned.overrides[key_moe]
+    assert isinstance(ov_pinned, DeviceAotKernelOverride)
+    assert ov_pinned.launch_contract == DeviceAotLaunchContract(
+        schema_version=DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        prezero_output_indices=(0,),
+        output_shape_specs=(("num_tokens", "out_features"),),
+        reason="pinned_in_manifest",
+    )
+
+    # 4e. Explicit allow_capture_units=False does not probe a broken plugin directory.
+    broken_plugin_dir = tmp_path / "broken_plugin_dir"
+    broken_plugin_dir.mkdir()
+    (broken_plugin_dir / PLUGIN_MANIFEST_FILENAME).write_text(
+        "not: [valid", encoding="utf-8"
+    )
+    monkeypatch.setenv(ENV_FORGE_ENGINE_PLUGIN_DIR, str(broken_plugin_dir))
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    st_isolated = load_kernel_dispatch_manifest(
+        art_dir,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        allow_capture_units=False,
+    )
+    assert st_isolated.kernel_load_error is None
+    assert key_moe in st_isolated.overrides
+
+    # 5. Pre-zero refuses to clobber caller-supplied output overlapping an input or on bucket mismatch.
+    from gpustack_engine_sentinel.kernel_loader import (
+        _DeviceAotRuntimeFallback,
+        _DeviceAotShapeMismatch,
+    )
+
+    a_in = _StubTensor((3, 4))
+    b_in = _StubTensor((3, 4))
+    with pytest.raises(_DeviceAotRuntimeFallback, match="overlapping an input"):
+        fn(a_in, b_in, c0=a_in)
+    assert a_in.zero_calls == 0
+
+    caller_out = _StubTensor((500, 5))
+    with pytest.raises(_DeviceAotShapeMismatch, match="bucket mismatch"):
+        fn(_StubTensor((500, 4)), _StubTensor((500, 4)), c0=caller_out)
+    assert caller_out.zero_calls == 0

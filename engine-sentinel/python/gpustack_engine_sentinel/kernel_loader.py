@@ -32,6 +32,13 @@ from gpustack_engine_sentinel.device_launcher import (
     is_strictly_contiguous,
     preallocate_device_workspace,
 )
+from gpustack_engine_sentinel.launch_contract import (
+    DeviceAotLaunchContract,
+    LaunchContractError,
+    parse_device_aot_launch_contract,
+    resolve_plugin_launch_contract,
+    validate_device_aot_launch_contract,
+)
 from gpustack_engine_sentinel.plugin_host import (
     LoadedEnginePlugin,
     load_engine_plugin,
@@ -698,6 +705,66 @@ def _read_positive_int(val: Any) -> int:
     return 0
 
 
+def _tensor_byte_span(tensor: Any) -> tuple[int, int] | None:
+    """Return ``(start_ptr, end_ptr_exclusive)`` for a tensor when inspectable, else None."""
+    ptr_fn = getattr(tensor, "data_ptr", None)
+    if not callable(ptr_fn):
+        return None
+    try:
+        ptr = int(ptr_fn())
+    except Exception:
+        return None
+    shape = _tensor_shape_tuple(tensor)
+    if not shape:
+        return (ptr, ptr + 1)
+    if any(d <= 0 for d in shape):
+        return (ptr, ptr)
+    es_fn = getattr(tensor, "element_size", None)
+    es = 1
+    if callable(es_fn):
+        with contextlib.suppress(Exception):
+            es = max(1, int(es_fn()))
+    stride_fn = getattr(tensor, "stride", None)
+    if callable(stride_fn):
+        try:
+            strides = tuple(int(s) for s in stride_fn())
+            if len(strides) == len(shape):
+                span = (
+                    sum(
+                        (d - 1) * max(s, 0) for d, s in zip(shape, strides, strict=True)
+                    )
+                    + 1
+                ) * es
+                return (ptr, ptr + max(1, span))
+        except Exception:
+            pass
+    numel = math.prod(shape)
+    return (ptr, ptr + max(1, numel * es))
+
+
+def _tensor_overlaps_any_input(out_tensor: Any, in_tensors: Sequence[Any]) -> bool:
+    """Return True if ``out_tensor`` is identical to or shares memory with any input tensor."""
+    out_span = _tensor_byte_span(out_tensor)
+    for inp in in_tensors:
+        if inp is None:
+            continue
+        if out_tensor is inp:
+            return True
+        if out_span is None:
+            continue
+        in_span = _tensor_byte_span(inp)
+        if in_span is None:
+            continue
+        if out_span[0] == in_span[0] or (
+            out_span[1] > out_span[0]
+            and in_span[1] > in_span[0]
+            and out_span[0] < in_span[1]
+            and in_span[0] < out_span[1]
+        ):
+            return True
+    return False
+
+
 def _zero_tensor_inplace(tensor: Any) -> None:
     """Zero a tensor in place using a pure device op (CUDA/HIP Graph capture safe)."""
     zero_fn = getattr(tensor, "zero_", None)
@@ -709,7 +776,7 @@ def _zero_tensor_inplace(tensor: Any) -> None:
         fill_fn(0.0)
         return
     raise RuntimeError(
-        f"ep_masked pre-zero failed: object of type {type(tensor).__name__} "
+        f"device_aot pre-zero failed: object of type {type(tensor).__name__} "
         "exposes neither zero_ nor fill_"
     )
 
@@ -813,6 +880,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
     max_workspace_cap: int = DEFAULT_MAX_KERNEL_WORKSPACE_BYTES
     output_shape_specs: tuple[tuple[int | str, ...], ...] = ()
     ep_masked_zero_output: bool = False
+    launch_contract: DeviceAotLaunchContract | None = None
 
     def create_launcher(
         self,
@@ -897,13 +965,6 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         has_simple_outputs = all(
             ob.alias_of is None and ob.role != "optional_tensor" for ob in abi.outputs
         )
-        can_alias_fused_residual = (
-            op_family == "fused_add_rmsnorm"
-            and len(abi.outputs) == 2
-            and abi.outputs[1].alias_of is None
-            and abi.outputs[1].role != "optional_tensor"
-            and n_inputs >= 2
-        )
         # Per-(bucket_idx, dev_id) bitwise-verified alias cache: absent=unchecked, True=safe, False=unsafe.
         alias_residual_state: dict[tuple[int, int], bool] = {}
         launch_table = self.launch_table
@@ -915,12 +976,49 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             "sorted_token_ids",
             "num_tokens_post_padded",
         }.issubset(in_name_set)
-        should_ep_prezero_out0 = (
-            bool(self.ep_masked_zero_output)
-            and op_family == "moe_grouped_gemm"
-            and has_padded_block_routing
-            and bool(abi.outputs)
-            and abi.outputs[0].alias_of is None
+        if self.launch_contract is not None:
+            validated_contract = validate_device_aot_launch_contract(
+                self.launch_contract,
+                abi_outputs=abi.outputs,
+            )
+            prezero_output_indices = validated_contract.prezero_output_indices
+            if validated_contract.output_shape_specs:
+                merged_specs: list[tuple[int | str, ...]] = []
+                n_specs = max(
+                    len(validated_contract.output_shape_specs), len(out_shape_specs)
+                )
+                for spec_idx in range(n_specs):
+                    c_spec = (
+                        validated_contract.output_shape_specs[spec_idx]
+                        if spec_idx < len(validated_contract.output_shape_specs)
+                        else ()
+                    )
+                    b_spec = (
+                        out_shape_specs[spec_idx]
+                        if spec_idx < len(out_shape_specs)
+                        else ()
+                    )
+                    merged_specs.append(c_spec or b_spec)
+                out_shape_specs = tuple(merged_specs)
+        else:
+            prezero_output_indices = (
+                (0,)
+                if (
+                    bool(self.ep_masked_zero_output)
+                    and op_family == "moe_grouped_gemm"
+                    and has_padded_block_routing
+                    and bool(abi.outputs)
+                    and abi.outputs[0].alias_of is None
+                )
+                else ()
+            )
+        can_alias_fused_residual = (
+            op_family == "fused_add_rmsnorm"
+            and len(abi.outputs) == 2
+            and abi.outputs[1].alias_of is None
+            and abi.outputs[1].role != "optional_tensor"
+            and n_inputs >= 2
+            and 1 not in prezero_output_indices
         )
 
         def _resolve_alias_bucket_index(
@@ -960,6 +1058,10 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     torch_mod=torch_module,
                     output_name=abi.outputs[0].name,
                     in_tensors=in_tensors,
+                    output_shape_spec=(
+                        out_shape_specs[0] if len(out_shape_specs) > 0 else None
+                    ),
+                    const_axes=const_axes_map,
                 )
                 sep_out1 = _allocate_device_aot_output(
                     op_family,
@@ -969,6 +1071,10 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     torch_mod=torch_module,
                     output_name=abi.outputs[1].name,
                     in_tensors=in_tensors,
+                    output_shape_spec=(
+                        out_shape_specs[1] if len(out_shape_specs) > 1 else None
+                    ),
+                    const_axes=const_axes_map,
                 )
                 alias_out0 = _allocate_device_aot_output(
                     op_family,
@@ -978,7 +1084,14 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     torch_mod=torch_module,
                     output_name=abi.outputs[0].name,
                     in_tensors=in_tensors,
+                    output_shape_spec=(
+                        out_shape_specs[0] if len(out_shape_specs) > 0 else None
+                    ),
+                    const_axes=const_axes_map,
                 )
+                if 0 in prezero_output_indices:
+                    _zero_tensor_inplace(sep_out0)
+                    _zero_tensor_inplace(alias_out0)
                 rest = in_tensors[2:]
                 r_sep = launcher.launch_tensors(
                     [probe_x, probe_res_sep, *rest],
@@ -1013,6 +1126,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
 
         def _device_aot_dispatch(*args: Any, **kwargs: Any) -> Any:
             fresh_outs = False
+            caller_supplied_out_indices: set[int] = set()
             verified_aliases: dict[int, int] | None = None
             capturing, _ = _is_stream_capturing(torch_module)
             if (
@@ -1072,6 +1186,10 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                         torch_mod=torch_module,
                         output_name=abi.outputs[0].name,
                         in_tensors=in_tensors,
+                        output_shape_spec=(
+                            out_shape_specs[0] if out_shape_specs else None
+                        ),
+                        const_axes=const_axes_map,
                     )
                     out_tensors = [out0, in_tensors[1]]
                     verified_aliases = {1: 1}
@@ -1120,6 +1238,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                         ob.name in bound.arguments
                         and bound.arguments[ob.name] is not None
                     ):
+                        caller_supplied_out_indices.add(out_idx)
                         out_tensors.append(bound.arguments[ob.name])
                     elif ob.role == "optional_tensor":
                         out_tensors.append(None)
@@ -1142,8 +1261,36 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                             )
                         )
 
-            if should_ep_prezero_out0 and out_tensors and out_tensors[0] is not None:
-                _zero_tensor_inplace(out_tensors[0])
+            if prezero_output_indices:
+                if caller_supplied_out_indices:
+                    for prezero_idx in prezero_output_indices:
+                        if (
+                            prezero_idx in caller_supplied_out_indices
+                            and prezero_idx < len(out_tensors)
+                            and out_tensors[prezero_idx] is not None
+                            and _tensor_overlaps_any_input(
+                                out_tensors[prezero_idx], in_tensors
+                            )
+                        ):
+                            raise _DeviceAotRuntimeFallback(
+                                f"Refusing to pre-zero output {prezero_idx} overlapping an input tensor"
+                            )
+                    if (
+                        any(
+                            idx in caller_supplied_out_indices
+                            for idx in prezero_output_indices
+                        )
+                        and _resolve_alias_bucket_index(in_tensors, scalar_vals) is None
+                    ):
+                        raise _DeviceAotShapeMismatch(
+                            "device_aot bucket mismatch before pre-zeroing caller-supplied output"
+                        )
+                for prezero_idx in prezero_output_indices:
+                    if (
+                        prezero_idx < len(out_tensors)
+                        and out_tensors[prezero_idx] is not None
+                    ):
+                        _zero_tensor_inplace(out_tensors[prezero_idx])
 
             res = launcher.launch_tensors(
                 in_tensors,
@@ -1587,6 +1734,75 @@ def _verify_manifest_checksum(
     return actual is not None and actual == expected
 
 
+def _build_manifest_entry_capture_context(
+    entry: Mapping[str, Any],
+    sol_obj: Mapping[str, Any] | None,
+    op_family: str,
+    const_axes: Mapping[str, int],
+) -> dict[str, Any]:
+    """Build a capture-unit-compatible context mapping for plugin launch contract resolution."""
+    nested_cu = entry.get("captureUnit") or entry.get("capture_unit")
+    base = dict(nested_cu) if isinstance(nested_cu, Mapping) else dict(entry)
+    # Preserve manifest entry markers covered by dispatch_manifest_digest without overwriting nested captureUnit fields.
+    for entry_key in (
+        "localKernelKey",
+        "definition",
+        "epRouting",
+        "ep_routing",
+        "ep_masked_routing",
+        "constants",
+        "scalars",
+        "axes",
+        "outputs",
+        "attrs",
+    ):
+        if entry_key not in base and entry_key in entry:
+            base[entry_key] = entry[entry_key]
+    base.setdefault("opFamily", op_family)
+    if const_axes and "constAxes" not in base and "const_axes" not in base:
+        base["constAxes"] = dict(const_axes)
+    if isinstance(sol_obj, Mapping):
+        for meta_key in ("constants", "scalars", "axes", "outputs", "attrs", "spec"):
+            if meta_key not in base and meta_key in sol_obj:
+                base[meta_key] = sol_obj[meta_key]
+    return base
+
+
+def _extract_manifest_output_shape_specs(
+    entry: Mapping[str, Any],
+    sol_obj: Mapping[str, Any] | None,
+) -> tuple[tuple[int | str, ...], ...]:
+    """Extract declarative output shape specs from manifest entry, nested captureUnit, or solution."""
+    candidates: list[Mapping[str, Any]] = [entry]
+    for key in ("captureUnit", "capture_unit"):
+        nested = entry.get(key)
+        if isinstance(nested, Mapping):
+            candidates.insert(0, nested)
+    if isinstance(sol_obj, Mapping):
+        candidates.append(sol_obj)
+        spec_obj = sol_obj.get("spec")
+        if isinstance(spec_obj, Mapping):
+            candidates.append(spec_obj)
+    for src in candidates:
+        raw_outputs = src.get("outputs")
+        out_specs: list[tuple[int | str, ...]] = []
+        if isinstance(raw_outputs, list):
+            for item in raw_outputs:
+                if isinstance(item, Mapping) and isinstance(
+                    item.get("shape"), (list, tuple)
+                ):
+                    out_specs.append(tuple(item["shape"]))
+        elif isinstance(raw_outputs, Mapping):
+            for item in raw_outputs.values():
+                if isinstance(item, Mapping) and isinstance(
+                    item.get("shape"), (list, tuple)
+                ):
+                    out_specs.append(tuple(item["shape"]))
+        if out_specs:
+            return tuple(out_specs)
+    return ()
+
+
 def load_kernel_dispatch_manifest(
     artifact_dir: Path | str | None,
     *,
@@ -1597,6 +1813,7 @@ def load_kernel_dispatch_manifest(
     enable_device_aot: bool | None = None,
     max_workspace_bytes: int | None = None,
     allow_capture_units: bool | None = None,
+    engine_plugin: LoadedEnginePlugin | None = None,
 ) -> KernelLoadStatus:
     """Validate and lazily index dispatch-manifest.json without importing torch/triton/flashinfer."""
     if artifact_dir is None or not str(artifact_dir).strip():
@@ -1682,23 +1899,33 @@ def load_kernel_dispatch_manifest(
         return status
     status.dispatch_manifest = manifest
 
+    has_capture_entry = any(
+        isinstance(e, dict)
+        and isinstance(e.get("localKernelKey"), str)
+        and len(e["localKernelKey"].strip().split("/")) == 6
+        and e["localKernelKey"].strip().split("/")[4].strip().lower()
+        in CAPTURE_UNIT_OP_FAMILIES
+        for e in entries
+    )
+    has_device_aot_entry = any(
+        isinstance(e, dict)
+        and str(e.get("artifactFormat") or "").strip() == ARTIFACT_FORMAT_DEVICE_AOT
+        for e in entries
+    )
+
+    active_plugin: LoadedEnginePlugin | None = engine_plugin
+    should_probe_plugin = allow_capture_units is not False and (
+        (allow_capture_units is None and has_capture_entry) or has_device_aot_entry
+    )
+    if active_plugin is None and should_probe_plugin:
+        try:
+            active_plugin = load_engine_plugin()
+        except EnginePluginLoadError:
+            status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+            return status
+
     if allow_capture_units is None:
-        has_capture_entry = any(
-            isinstance(e, dict)
-            and isinstance(e.get("localKernelKey"), str)
-            and len(e["localKernelKey"].strip().split("/")) == 6
-            and e["localKernelKey"].strip().split("/")[4].strip().lower()
-            in CAPTURE_UNIT_OP_FAMILIES
-            for e in entries
-        )
-        if has_capture_entry:
-            try:
-                capture_units_allowed = load_engine_plugin() is not None
-            except EnginePluginLoadError:
-                status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
-                return status
-        else:
-            capture_units_allowed = False
+        capture_units_allowed = has_capture_entry and active_plugin is not None
     else:
         capture_units_allowed = bool(allow_capture_units)
 
@@ -1949,11 +2176,58 @@ def load_kernel_dispatch_manifest(
                 status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
                 status.skipped_kernel_keys.append(raw_key)
                 continue
-            ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
-                parsed["op_family"],
-                entry,
-                sol_obj,
-                const_axes=const_axes,
+            launch_contract: DeviceAotLaunchContract | None = None
+            raw_pinned_contract = dev_art.get("launchContract")
+            if raw_pinned_contract is not None:
+                try:
+                    launch_contract = parse_device_aot_launch_contract(
+                        raw_pinned_contract,
+                        abi_outputs=launch_table.abi_binding.outputs,
+                    )
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Skipping device_aot kernel %s: invalid manifest launchContract: %s",
+                        raw_key,
+                        exc,
+                    )
+                    status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                    status.skipped_kernel_keys.append(raw_key)
+                    continue
+                ep_masked_zero_output = False
+            elif (
+                active_plugin is not None
+                and getattr(active_plugin, "resolve_launch_contract", None) is not None
+            ):
+                capture_ctx = _build_manifest_entry_capture_context(
+                    entry, sol_obj, parsed["op_family"], const_axes
+                )
+                try:
+                    launch_contract = resolve_plugin_launch_contract(
+                        active_plugin,
+                        capture_ctx,
+                        op_family=parsed["op_family"],
+                        abi_binding=launch_table.abi_binding,
+                        const_axes=const_axes,
+                    )
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Skipping device_aot kernel %s: invalid plugin launch contract: %s",
+                        raw_key,
+                        exc,
+                    )
+                    status.kernel_load_error = UNSUPPORTED_KERNEL_ARTIFACT_ERROR
+                    status.skipped_kernel_keys.append(raw_key)
+                    continue
+                ep_masked_zero_output = False
+            else:
+                ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
+                    parsed["op_family"],
+                    entry,
+                    sol_obj,
+                    const_axes=const_axes,
+                )
+            base_output_shape_specs = _extract_manifest_output_shape_specs(
+                entry, sol_obj
             )
             override = DeviceAotKernelOverride(
                 local_kernel_key=raw_key.strip(),
@@ -1976,7 +2250,9 @@ def load_kernel_dispatch_manifest(
                 min_driver_version=str(dev_art.get("minDriverVersion") or "").strip(),
                 toolkit_version=str(dev_art.get("toolkitVersion") or "").strip(),
                 max_workspace_cap=workspace_cap,
+                output_shape_specs=base_output_shape_specs,
                 ep_masked_zero_output=ep_masked_zero_output,
+                launch_contract=launch_contract,
             )
             status.max_workspace_bytes = max(status.max_workspace_bytes, raw_ws)
 
@@ -2850,9 +3126,11 @@ __all__ = [
     "ENV_KERNEL_MAX_WORKSPACE_BYTES",
     "UNSUPPORTED_KERNEL_ARTIFACT_ERROR",
     "DeviceAotKernelOverride",
+    "DeviceAotLaunchContract",
     "KernelDispatchRegistry",
     "KernelKeyDispatchStats",
     "KernelLoadStatus",
+    "LaunchContractError",
     "LoadedKernelOverride",
     "PluginDeviceLauncherAdapter",
     "aggregate_kernel_reports",

@@ -51,6 +51,12 @@ from gpustack_engine_sentinel.kernel_loader import (
     is_device_aot_enabled,
     is_ep_masked_moe_grouped_gemm,
 )
+from gpustack_engine_sentinel.launch_contract import (
+    DeviceAotLaunchContract,
+    LaunchContractError,
+    resolve_plugin_launch_contract,
+    validate_device_aot_launch_contract,
+)
 from gpustack_engine_sentinel.plugin_host import (
     LoadedEnginePlugin,
     load_engine_plugin,
@@ -3890,19 +3896,33 @@ def _load_device_aot_callable(
     backend: DriverBackend | None = None,
     definition: Mapping[str, Any] | None = None,
     capture_unit: Mapping[str, Any] | None = None,
+    launch_contract: DeviceAotLaunchContract | Mapping[str, Any] | None = None,
 ) -> Callable[..., Any]:
     """Load a verified pure-device AOT kernel through the trusted ``DeviceLauncher``."""
     lt = LaunchTable.from_json(
         launch_table_path.read_text(encoding="utf-8"),
         max_workspace_cap=max_workspace_bytes,
     )
+    validated_contract: DeviceAotLaunchContract | None = (
+        validate_device_aot_launch_contract(
+            launch_contract,
+            abi_outputs=lt.abi_binding.outputs,
+        )
+        if launch_contract is not None
+        else None
+    )
     out_shape_specs, const_axes = _extract_output_shape_specs_and_const_axes(definition)
     if capture_unit is not None:
         cu_specs, cu_const_axes = _extract_output_shape_specs_and_const_axes(
             capture_unit
         )
-        if not out_shape_specs and cu_specs:
-            out_shape_specs = cu_specs
+        if cu_specs:
+            n_specs = max(len(cu_specs), len(out_shape_specs))
+            out_shape_specs = tuple(
+                (cu_specs[i] if i < len(cu_specs) else ())
+                or (out_shape_specs[i] if i < len(out_shape_specs) else ())
+                for i in range(n_specs)
+            )
         for k, v in cu_const_axes.items():
             if k in const_axes and const_axes[k] != v:
                 raise ValueError(
@@ -3910,16 +3930,24 @@ def _load_device_aot_callable(
                     f"capture_unit={v!r}"
                 )
             const_axes.setdefault(k, v)
-        ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
-            op_family,
-            capture_unit,
-            const_axes=cu_const_axes,
+        ep_masked_zero_output = (
+            False
+            if validated_contract is not None
+            else is_ep_masked_moe_grouped_gemm(
+                op_family,
+                capture_unit,
+                const_axes=cu_const_axes,
+            )
         )
     else:
-        ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
-            op_family,
-            definition,
-            const_axes=const_axes,
+        ep_masked_zero_output = (
+            False
+            if validated_contract is not None
+            else is_ep_masked_moe_grouped_gemm(
+                op_family,
+                definition,
+                const_axes=const_axes,
+            )
         )
     override = DeviceAotKernelOverride(
         local_kernel_key=f"verify:{op_family}",
@@ -3938,6 +3966,7 @@ def _load_device_aot_callable(
         max_workspace_cap=max_workspace_bytes,
         output_shape_specs=out_shape_specs,
         ep_masked_zero_output=ep_masked_zero_output,
+        launch_contract=validated_contract,
     )
     return override.load_callable(backend=backend, torch_module=torch_mod)
 
@@ -4054,6 +4083,7 @@ def _run_isolated_candidate_subprocess(
     out_dtype: str = "bfloat16",
     definition: dict[str, Any] | None = None,
     capture_unit: dict[str, Any] | None = None,
+    launch_contract: Mapping[str, Any] | None = None,
     ordered_input_names: list[str] | None = None,
     artifact_format: str = ARTIFACT_FORMAT_PYTHON_SOURCE,
     device_binary_path: Path | None = None,
@@ -4155,6 +4185,8 @@ def _run_isolated_candidate_subprocess(
             init_payload["launch_table_path"] = str(launch_table_path)
         if capture_unit is not None:
             init_payload["capture_unit"] = capture_unit
+        if launch_contract is not None:
+            init_payload["launch_contract"] = dict(launch_contract)
 
         init_resp = _rpc(init_payload)
         if init_resp.get("event") != "loaded":
@@ -4690,6 +4722,39 @@ def _validate_entry_op_and_capture_unit(
     return is_capture_op, entry_capture_unit
 
 
+def _resolve_parent_device_aot_launch_contract(
+    *,
+    artifact_format: str,
+    engine_plugin: LoadedEnginePlugin | None,
+    capture_unit: Mapping[str, Any] | None,
+    op_family: str,
+    launch_table_path: Path | None,
+    max_workspace_bytes: int,
+) -> dict[str, Any] | None:
+    """Resolve and validate the plain-JSON device_aot launch contract in the trusted parent."""
+    if (
+        artifact_format != ARTIFACT_FORMAT_DEVICE_AOT
+        or engine_plugin is None
+        or getattr(engine_plugin, "resolve_launch_contract", None) is None
+        or capture_unit is None
+        or launch_table_path is None
+    ):
+        return None
+    lt = LaunchTable.from_json(
+        launch_table_path.read_text(encoding="utf-8"),
+        max_workspace_cap=max_workspace_bytes,
+    )
+    _, cu_const_axes = _extract_output_shape_specs_and_const_axes(capture_unit)
+    contract = resolve_plugin_launch_contract(
+        engine_plugin,
+        capture_unit,
+        op_family=op_family,
+        abi_binding=lt.abi_binding,
+        const_axes=cu_const_axes,
+    )
+    return contract.to_dict() if contract is not None else None
+
+
 def _evaluate_entry_with_isolated_candidate(
     *,
     lib_path: Path,
@@ -5153,6 +5218,15 @@ def _evaluate_entry_with_isolated_candidate(
                         "non_contiguous_out_path": str(nc_out_path),
                     }
 
+            launch_contract_payload = _resolve_parent_device_aot_launch_contract(
+                artifact_format=artifact_format,
+                engine_plugin=engine_plugin,
+                capture_unit=capture_unit,
+                op_family=op_family,
+                launch_table_path=launch_table_path,
+                max_workspace_bytes=max_workspace_bytes,
+            )
+
             ref_samples_by_wl, cand_samples_by_wl = _run_isolated_candidate_subprocess(
                 lib_path=lib_path,
                 entrypoint=entrypoint,
@@ -5177,6 +5251,7 @@ def _evaluate_entry_with_isolated_candidate(
                 out_dtype=out_dtype,
                 definition=definition,
                 capture_unit=capture_unit,
+                launch_contract=launch_contract_payload,
                 artifact_format=artifact_format,
                 device_binary_path=device_binary_path,
                 launch_table_path=launch_table_path,
@@ -5249,6 +5324,8 @@ def _evaluate_entry_with_isolated_candidate(
         },
         "performance": perf_payload,
     }
+    if launch_contract_payload is not None:
+        result_payload["launch_contract"] = launch_contract_payload
     if graph_gate_report is not None:
         result_payload["graph_gate"] = graph_gate_report
     return result_payload
@@ -7023,6 +7100,13 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
         if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT:
             # Confine device_aot child with full seccomp-BPF strictly BEFORE loading candidate.
             install_seccomp(include_exec_fork=True)
+            raw_launch_contract = init_spec.get("launch_contract")
+            if raw_launch_contract is not None and not isinstance(
+                raw_launch_contract, Mapping
+            ):
+                raise LaunchContractError(
+                    "init_spec launch_contract must be a mapping when provided"
+                )
             cand_fn = _load_device_aot_callable(
                 device_binary_path=Path(str(init_spec["device_binary_path"])),
                 launch_table_path=Path(str(init_spec["launch_table_path"])),
@@ -7043,6 +7127,7 @@ def _run_candidate_child_fd(cmd_fd: int, ack_fd: int) -> int:
                     if isinstance(init_spec.get("capture_unit"), Mapping)
                     else None
                 ),
+                launch_contract=raw_launch_contract,
             )
             seccomp_tightened = True
         else:

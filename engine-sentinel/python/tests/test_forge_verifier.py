@@ -3609,3 +3609,296 @@ def test_device_aot_moe_grouped_gemm_ep_masked_prezero_and_non_ep_poison_check(
             if fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
+
+
+def test_device_aot_plugin_launch_contract_verifier_trust_boundary_and_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parent resolves plugin launch contract once and forwards via RPC; child enforces trust boundary."""
+    import contextlib
+    import math
+    import os
+    import types
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+    from gpustack_engine_sentinel.launch_contract import (
+        DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        LaunchContractError,
+    )
+
+    h = _make_sim_moe_ep_harness(tmp_path)
+    fake_torch = h["torch"]
+    make_inputs = h["make_inputs"]
+    ref_moe = h["ref_moe"]
+    cubin_p = h["cubin_p"]
+    lt6_p = h["lt6_p"]
+    partial_in = make_inputs(num_inputs=6, sorted_ids=[0, 2, 99, 99], n_post=2)
+
+    # 1. Explicit launch_contract enables pre-zeroing even for a non-MoE op_family and
+    #    passes eager + CUDA Graph NaN-poisoned replay checks.
+    contract_dict = {
+        "schemaVersion": DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        "prezeroOutputIndices": [0],
+        "outputShapeSpecs": [["num_tokens", "out_features"]],
+        "reason": "plugin_declared_prezero",
+    }
+    non_moe_fn = fv._load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt6_p,
+        op_family="fp8_block_scaled_gemm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=fake_torch,
+        backend=h["backend_cls"](),
+        definition={"constAxes": {"out_features": 3}},
+        launch_contract=contract_dict,
+    )
+    out = non_moe_fn(*partial_in)
+    assert out.shape == (4, 3)
+    assert out.zero_calls == 1
+    assert all(math.isfinite(v) for v in out._vals)
+    ok, abs_err, rel_err = fv._compare_outputs(
+        out,
+        ref_moe(partial_in),
+        op_family="fp8_block_scaled_gemm",
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    assert ok is True and abs_err == 0.0 and rel_err == 0.0
+
+    # 2. Untrusted definition CANNOT enable pre-zeroing or override shape specs when
+    #    launch_contract explicitly specifies empty prezeroOutputIndices.
+    strict_contract = {
+        "schemaVersion": DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        "prezeroOutputIndices": [],
+        "outputShapeSpecs": [["num_tokens", "out_features"]],
+    }
+    strict_fn = fv._load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt6_p,
+        op_family="moe_grouped_gemm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=fake_torch,
+        backend=h["backend_cls"](),
+        definition={
+            "constants": {"ep_routing": "masked"},
+            "outputs": [{"name": "c", "shape": [1, 1], "dtype": "float32"}],
+        },
+        capture_unit={
+            "constAxes": {"out_features": 3},
+            "scalars": [{"name": "ep_routing", "value": "masked"}],
+        },
+        launch_contract=strict_contract,
+    )
+    strict_out = strict_fn(*partial_in)
+    assert strict_out.shape == (4, 3)
+    assert strict_out.zero_calls == 0
+    assert any(math.isnan(v) for v in strict_out._vals)
+
+    # 3. Malformed launch_contract fails closed in _load_device_aot_callable.
+    with pytest.raises(LaunchContractError):
+        fv._load_device_aot_callable(
+            device_binary_path=cubin_p,
+            launch_table_path=lt6_p,
+            op_family="moe_grouped_gemm",
+            max_workspace_bytes=64 * 1024 * 1024,
+            torch_mod=fake_torch,
+            backend=h["backend_cls"](),
+            launch_contract={"prezeroOutputIndices": [9]},
+        )
+
+    # 4. Parent _evaluate_entry_with_isolated_candidate resolves plugin contract and forwards
+    #    plain-JSON launch_contract to _run_isolated_candidate_subprocess.
+    resolved_calls: list[dict[str, Any]] = []
+    forwarded_subproc_kwargs: dict[str, Any] = {}
+
+    def _plugin_resolve(
+        cu: dict[str, Any],
+        *,
+        op_family: str,
+        abi_inputs: list[dict[str, Any]],
+        abi_outputs: list[dict[str, Any]],
+        const_axes: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        resolved_calls.append(
+            {
+                "cu": cu,
+                "op_family": op_family,
+                "abi_inputs": abi_inputs,
+                "abi_outputs": abi_outputs,
+                "const_axes": const_axes,
+            }
+        )
+        return {
+            "schemaVersion": DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+            "prezeroOutputIndices": [0],
+            "outputShapeSpecs": [["num_tokens", "out_features"]],
+            "reason": "ep_masked_from_plugin",
+        }
+
+    def _stock_ref(*args: Any) -> Any:
+        return ref_moe(list(args))
+
+    _stock_ref.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+
+    parent_plugin = types.SimpleNamespace(
+        build_stock_callable=lambda _cu: _stock_ref,
+        generate_inputs=lambda _cu, _axes, **_kw: (
+            tuple(make_inputs(num_inputs=6, sorted_ids=[0, 2, 99, 99], n_post=2)),
+            {},
+        ),
+        resolve_launch_contract=_plugin_resolve,
+    )
+
+    def _spy_run_subproc(**kwargs: Any) -> tuple[list[list[float]], list[list[float]]]:
+        forwarded_subproc_kwargs.update(kwargs)
+        # Produce deterministic verified outputs for the fallback verify loop.
+        in_path, out_path = kwargs["prepare_post_bench_verify"](0)
+        del in_path
+        fv._save_tensor_payload(
+            fake_torch,
+            ref_moe(make_inputs(num_inputs=6, sorted_ids=[0, 2, 99, 99], n_post=2)),
+            out_path,
+        )
+        return [[1.0]], [[0.5]]
+
+    # Add minimal torch helpers needed by _evaluate_entry_with_isolated_candidate.
+    fake_torch.cuda.is_available = lambda: False
+    fake_torch.save = lambda obj, path: Path(path).write_bytes(b"stub")
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cpu")
+    monkeypatch.setattr(
+        fv, "_save_tensor_payload", lambda _t, obj, p: Path(p).write_text("ok")
+    )
+    monkeypatch.setattr(
+        fv,
+        "_load_tensor_payload",
+        lambda _t, _p, **_kw: ref_moe(
+            make_inputs(num_inputs=6, sorted_ids=[0, 2, 99, 99], n_post=2)
+        ),
+    )
+    monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _spy_run_subproc)
+
+    ep_cu = {
+        "localKernelKey": "vllm/0.8.5/nvidia/sm_90a/moe_grouped_gemm/abc",
+        "outputs": [
+            {"name": "c", "shape": ["num_tokens", "out_features"], "dtype": "float32"}
+        ],
+        "constAxes": {"out_features": 3},
+        "scalars": [{"name": "ep_routing", "kind": "enum", "value": "masked"}],
+    }
+    eval_res = fv._evaluate_entry_with_isolated_candidate(
+        lib_path=cubin_p,
+        entrypoint="run",
+        op_family="moe_grouped_gemm",
+        definition={},
+        workloads=[{"axes": {"num_tokens": 4}}],
+        thresholds=fv.VerificationThresholds(
+            min_speedup_ratio=1.0, atol=1e-4, rtol=1e-4
+        ),
+        warmup_iters=1,
+        bench_iters=1,
+        artifact_format=fv.ARTIFACT_FORMAT_DEVICE_AOT,
+        device_binary_path=cubin_p,
+        launch_table_path=lt6_p,
+        capture_unit=ep_cu,
+        engine_plugin=parent_plugin,  # type: ignore[arg-type]
+    )
+    assert eval_res["status"] == "PASSED"
+    assert eval_res["launch_contract"] == {
+        "schemaVersion": DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        "prezeroOutputIndices": [0],
+        "outputShapeSpecs": [["num_tokens", "out_features"]],
+        "reason": "ep_masked_from_plugin",
+    }
+    assert len(resolved_calls) == 1
+    assert resolved_calls[0]["op_family"] == "moe_grouped_gemm"
+    assert len(resolved_calls[0]["abi_inputs"]) == 6
+    assert resolved_calls[0]["abi_outputs"] == [
+        {"name": "c", "role": "tensor", "dtype": "fp32", "alias_of": None}
+    ]
+    assert resolved_calls[0]["const_axes"] == {"out_features": 3}
+    assert forwarded_subproc_kwargs["launch_contract"] == {
+        "schemaVersion": DEVICE_AOT_LAUNCH_CONTRACT_SCHEMA_VERSION,
+        "prezeroOutputIndices": [0],
+        "outputShapeSpecs": [["num_tokens", "out_features"]],
+        "reason": "ep_masked_from_plugin",
+    }
+
+    # 4b. Parent fails closed BEFORE spawning child if plugin returns an invalid contract.
+    spawned_on_bad = False
+
+    def _fail_if_spawned(**_kwargs: Any) -> Any:
+        nonlocal spawned_on_bad
+        spawned_on_bad = True
+        raise AssertionError("subprocess must not spawn on invalid launch contract")
+
+    monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fail_if_spawned)
+    bad_parent_plugin = types.SimpleNamespace(
+        build_stock_callable=lambda _cu: _stock_ref,
+        generate_inputs=parent_plugin.generate_inputs,
+        resolve_launch_contract=lambda *_a, **_kw: {"unknownField": 1},
+    )
+    with pytest.raises(LaunchContractError):
+        fv._evaluate_entry_with_isolated_candidate(
+            lib_path=cubin_p,
+            entrypoint="run",
+            op_family="moe_grouped_gemm",
+            definition={},
+            workloads=[{"axes": {"num_tokens": 4}}],
+            thresholds=fv.VerificationThresholds(),
+            warmup_iters=1,
+            bench_iters=1,
+            artifact_format=fv.ARTIFACT_FORMAT_DEVICE_AOT,
+            device_binary_path=cubin_p,
+            launch_table_path=lt6_p,
+            capture_unit=ep_cu,
+            engine_plugin=bad_parent_plugin,  # type: ignore[arg-type]
+        )
+    assert spawned_on_bad is False
+
+    # 5. Child _run_candidate_child_fd forwards init_spec["launch_contract"] to _load_device_aot_callable
+    #    and fails closed on non-mapping launch_contract.
+    captured_child_kwargs: dict[str, Any] = {}
+
+    def _spy_child_load(**kwargs: Any) -> Any:
+        captured_child_kwargs.update(kwargs)
+        return lambda *_args: None
+
+    monkeypatch.setattr(fv, "install_child_seccomp_filter", lambda **_kw: True)
+    monkeypatch.setattr(fv, "_load_device_aot_callable", _spy_child_load)
+
+    for raw_lc, expect_rc in (
+        (forwarded_subproc_kwargs["launch_contract"], 0),
+        ("not-a-mapping", 1),
+    ):
+        captured_child_kwargs.clear()
+        cmd_r, cmd_w = os.pipe()
+        ack_r, ack_w = os.pipe()
+        try:
+            for msg in (
+                {
+                    "req_id": "init",
+                    "artifact_format": fv.ARTIFACT_FORMAT_DEVICE_AOT,
+                    "library_path": str(cubin_p),
+                    "entrypoint": "run",
+                    "device_binary_path": str(cubin_p),
+                    "launch_table_path": str(lt6_p),
+                    "op_family": "moe_grouped_gemm",
+                    "definition": {},
+                    "capture_unit": ep_cu,
+                    "launch_contract": raw_lc,
+                },
+                {"op": "quit", "req_id": "q"},
+            ):
+                os.write(cmd_w, (json.dumps(msg) + "\n").encode("utf-8"))
+            os.close(cmd_w)
+            cmd_w = -1
+            rc = fv._run_candidate_child_fd(cmd_r, ack_w)
+            assert rc == expect_rc
+            if expect_rc == 0:
+                assert captured_child_kwargs.get("launch_contract") == raw_lc
+        finally:
+            for fd in (cmd_w, ack_r):
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
