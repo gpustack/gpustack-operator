@@ -2138,3 +2138,220 @@ def test_verify_manifest_checksum_accepts_bare_hex_and_rejects_bad_or_mismatched
         explicit_sha256=bare_hex,
         require_digest=True,
     )
+
+
+def test_ep_masked_moe_grouped_gemm_detection_and_manifest_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EP >= 2 masked moe_grouped_gemm detection sets ep_masked_zero_output; non-EP leaves it False."""
+    import hashlib
+
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        TensorBinding,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        ENV_KERNEL_ENABLE_DEVICE_AOT,
+        DeviceAotKernelOverride,
+        is_ep_masked_moe_grouped_gemm,
+        load_kernel_dispatch_manifest,
+    )
+    from gpustack_engine_sentinel.protocol import DISPATCH_MANIFEST_V2_SCHEMA_VERSION
+
+    # Positive EP masked signals across definition, capture_unit, const_axes, and entry metadata.
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constants": {"ep_routing": "masked"}}
+    )
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm",
+        {"scalars": [{"name": "ep_routing", "kind": "enum", "value": "masked"}]},
+    )
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm",
+        {"scalars": [{"name": "moe_ep_size", "kind": "i32", "value": 2}]},
+    )
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm",
+        {"axes": {"ep_size": {"type": "const", "value": 4}}},
+    )
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm",
+        const_axes={"num_experts_global": 128, "num_experts_local": 64},
+    )
+    assert is_ep_masked_moe_grouped_gemm("moe_grouped_gemm", {"epRouting": "masked"})
+
+    # Negative non-EP and non-MoE signals must stay False.
+    assert not is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm",
+        {
+            "constants": {"ep_routing": "unmasked"},
+            "scalars": [{"name": "moe_ep_size", "kind": "i32", "value": 1}],
+        },
+        const_axes={"ep_size": 1, "num_experts_global": 64, "num_experts_local": 64},
+    )
+    assert not is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm",
+        {"scalars": [{"name": "moe_ep_size", "value": True}]},
+    )
+    assert not is_ep_masked_moe_grouped_gemm(
+        "rmsnorm",
+        {"constants": {"ep_routing": "masked"}, "constAxes": {"ep_size": 4}},
+    )
+
+    # Manifest loading propagates ep_masked_zero_output onto DeviceAotKernelOverride.
+    monkeypatch.setenv(ENV_KERNEL_ENABLE_DEVICE_AOT, "true")
+    lt = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.54",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(
+                    name="a", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+                TensorBinding(
+                    name="b", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+                TensorBinding(
+                    name="topk_weights", role="tensor", dtype="fp32", min_align_bytes=16
+                ),
+                TensorBinding(
+                    name="sorted_token_ids",
+                    role="tensor",
+                    dtype="int32",
+                    min_align_bytes=16,
+                ),
+                TensorBinding(
+                    name="expert_ids", role="tensor", dtype="int32", min_align_bytes=16
+                ),
+                TensorBinding(
+                    name="num_tokens_post_padded",
+                    role="tensor",
+                    dtype="int32",
+                    min_align_bytes=4,
+                ),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="c", role="tensor", dtype="bf16", min_align_bytes=16
+                ),
+            ),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=4096,
+                kernel_symbol="moe_ep_kernel",
+                grid_expr=("1", "1", "1"),
+                block_dims=(32, 1, 1),
+                dynamic_smem_bytes=0,
+                workspace_bytes_expr="0",
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                ),
+            ),
+        ),
+    )
+    bin_bytes = b"\x7fELF-fake-moe-cubin"
+    lt_text = lt.to_json()
+    bin_rel = "kernels/moe/kernel.cubin"
+    lt_rel = "kernels/moe/launch-table.json"
+    bin_path = tmp_path / bin_rel
+    lt_path = tmp_path / lt_rel
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    bin_path.write_bytes(bin_bytes)
+    lt_path.write_text(lt_text, encoding="utf-8")
+    bin_sha = f"sha256:{hashlib.sha256(bin_bytes).hexdigest()}"
+    lt_sha = f"sha256:{hashlib.sha256(lt_text.encode('utf-8')).hexdigest()}"
+
+    from gpustack_engine_sentinel.probe import format_local_kernel_key
+
+    key_ep = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="moe_grouped_gemm",
+        const_axes={"moe_ep_size": 2, "out_features": 4},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    key_nonep = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="moe_grouped_gemm",
+        const_axes={"moe_ep_size": 1, "out_features": 4},
+        input_dtypes=["bfloat16", "bfloat16"],
+        output_dtypes=["bfloat16"],
+    )
+    manifest = {
+        "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        "compatibility": {
+            "engine": "vLLM",
+            "engineVersion": "0.8.5",
+            "manufacturer": "nvidia",
+            "architecture": "sm_90a",
+        },
+        "checksums": {bin_rel: bin_sha, lt_rel: lt_sha},
+        "entries": [
+            {
+                "localKernelKey": key_ep,
+                "definition": "moe_grouped_gemm_ep",
+                "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                "epRouting": "masked",
+                "constAxes": {"moe_ep_size": 2, "out_features": 4},
+                "deviceArtifact": {
+                    "sourceDsl": "triton",
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": bin_sha,
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": lt_sha,
+                    "maxWorkspaceBytes": 0,
+                },
+            },
+            {
+                "localKernelKey": key_nonep,
+                "definition": "moe_grouped_gemm_nonep",
+                "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                "epRouting": "unmasked",
+                "constAxes": {"moe_ep_size": 1, "out_features": 4},
+                "deviceArtifact": {
+                    "sourceDsl": "triton",
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": bin_sha,
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": lt_sha,
+                    "maxWorkspaceBytes": 0,
+                },
+            },
+        ],
+    }
+    (tmp_path / "dispatch-manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+
+    st = load_kernel_dispatch_manifest(
+        tmp_path,
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+    )
+    assert st.kernel_load_error is None
+    ov_ep = st.overrides[key_ep]
+    ov_nonep = st.overrides[key_nonep]
+    assert isinstance(ov_ep, DeviceAotKernelOverride)
+    assert isinstance(ov_nonep, DeviceAotKernelOverride)
+    assert ov_ep.ep_masked_zero_output is True
+    assert ov_nonep.ep_masked_zero_output is False

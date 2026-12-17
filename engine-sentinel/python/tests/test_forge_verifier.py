@@ -2996,3 +2996,588 @@ def test_baseline_source_honesty_gate_enforces_engine_native_and_rejects_fallbac
         )[0]
         is True
     )
+
+
+def _make_sim_moe_launch_table(num_inputs: int) -> Any:
+    """Construct a LaunchTable for 6-tensor (BF16) or 8-tensor (FP8) padded-block MoE."""
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        TensorBinding,
+    )
+
+    base_head = (
+        TensorBinding(name="a", role="tensor", dtype="fp32", min_align_bytes=16),
+        TensorBinding(name="b", role="tensor", dtype="fp32", min_align_bytes=16),
+    )
+    fp8_scales = (
+        (
+            TensorBinding(
+                name="a_scale", role="tensor", dtype="fp32", min_align_bytes=16
+            ),
+            TensorBinding(
+                name="b_scale", role="tensor", dtype="fp32", min_align_bytes=16
+            ),
+        )
+        if num_inputs == 8
+        else ()
+    )
+    tail = (
+        TensorBinding(
+            name="topk_weights", role="tensor", dtype="fp32", min_align_bytes=16
+        ),
+        TensorBinding(
+            name="sorted_token_ids",
+            role="tensor",
+            dtype="int32",
+            min_align_bytes=16,
+        ),
+        TensorBinding(
+            name="expert_ids", role="tensor", dtype="int32", min_align_bytes=16
+        ),
+        TensorBinding(
+            name="num_tokens_post_padded",
+            role="tensor",
+            dtype="int32",
+            min_align_bytes=4,
+        ),
+    )
+    sids_idx, npost_idx = (5, 7) if num_inputs == 8 else (3, 5)
+    return LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.54",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=base_head + fp8_scales + tail,
+            outputs=(
+                TensorBinding(
+                    name="c", role="tensor", dtype="fp32", min_align_bytes=16
+                ),
+            ),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=4096,
+                kernel_symbol="moe_padded_ep",
+                grid_expr=("1", "1", "1"),
+                block_dims=(32, 1, 1),
+                dynamic_smem_bytes=0,
+                workspace_bytes_expr="0",
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source=f"input_ptr:{sids_idx}"),
+                    KernelParamSpec(offset=16, size=8, source=f"input_ptr:{npost_idx}"),
+                    KernelParamSpec(offset=24, size=8, source="output_ptr:0"),
+                ),
+            ),
+        ),
+    )
+
+
+def _sim_moe_ref_vals(inputs: list[Any], n_cols: int = 3) -> list[float]:
+    """Reference padded-block MoE output values with zeroed unrouted EP slots."""
+    a_t, sids_t, npost_t = inputs[0], inputs[-3], inputs[-1]
+    n_post = max(0, min(len(sids_t._vals), int(npost_t._vals[0])))
+    m_rows, k_cols = a_t.shape
+    vals = [0.0] * (m_rows * n_cols)
+    for idx in range(n_post):
+        slot = int(sids_t._vals[idx])
+        if 0 <= slot < m_rows:
+            row_sum = sum(a_t._vals[slot * k_cols : (slot + 1) * k_cols])
+            for col in range(n_cols):
+                vals[slot * n_cols + col] = row_sum + float(col + 1)
+    return vals
+
+
+def _make_sim_moe_ep_harness(tmp_path: Path) -> dict[str, Any]:
+    """Build an in-memory CUDA Graph + simulated vLLM padded-block MoE kernel harness."""
+    import contextlib
+    import ctypes
+    import math
+    import struct
+    import types
+
+    class _FakeStorage:
+        def __init__(self, ptr: int) -> None:
+            self._ptr = ptr
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    active_graph_tape: list[Any] | None = None
+    registry: dict[int, Any] = {}
+
+    class _EpFakeTensor:
+        _NEXT_PTR = 0x5000000
+
+        def __init__(
+            self,
+            vals: list[float],
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "float32",
+        ) -> None:
+            self.shape = tuple(int(d) for d in shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = "cuda"
+            st = [1] * len(self.shape)
+            acc = 1
+            for i in range(len(self.shape) - 1, -1, -1):
+                st[i] = acc
+                acc *= max(1, self.shape[i])
+            self._strides = tuple(st)
+            self._vals = [float(v) for v in vals]
+            self._ptr = _EpFakeTensor._NEXT_PTR
+            _EpFakeTensor._NEXT_PTR += 0x10000
+            self._storage = _FakeStorage(self._ptr)
+            self.zero_calls = 0
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self) -> tuple[int, ...]:
+            return self._strides
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def element_size(self) -> int:
+            return 2 if self.dtype in ("bfloat16", "float16") else 4
+
+        def untyped_storage(self) -> _FakeStorage:
+            return self._storage
+
+        def numel(self) -> int:
+            return math.prod(self.shape)
+
+        def clone(self) -> _EpFakeTensor:
+            t = _EpFakeTensor(list(self._vals), self.shape, dtype=self.dtype)
+            registry[t.data_ptr()] = t
+            return t
+
+        def copy_(self, src: _EpFakeTensor) -> _EpFakeTensor:
+            assert len(src._vals) == len(self._vals)
+            self._vals[:] = list(src._vals)
+            return self
+
+        def fill_(self, val: float) -> _EpFakeTensor:
+            self._vals[:] = [float(val)] * len(self._vals)
+            return self
+
+        def zero_(self) -> _EpFakeTensor:
+            def _do_zero() -> None:
+                self.zero_calls += 1
+                self._vals[:] = [0.0] * len(self._vals)
+
+            _do_zero()
+            if active_graph_tape is not None:
+                active_graph_tape.append(_do_zero)
+            return self
+
+        def detach(self) -> _EpFakeTensor:
+            return self
+
+        def cpu(self) -> _EpFakeTensor:
+            return self
+
+        def float(self) -> _EpFakeTensor:
+            return _EpFakeTensor(list(self._vals), self.shape, dtype="float32")
+
+        def tolist(self) -> list[Any]:
+            if len(self.shape) == 2:
+                rows, cols = self.shape
+                return [self._vals[r * cols : (r + 1) * cols] for r in range(rows)]
+            return list(self._vals)
+
+    class _FakeBoolMask:
+        def __init__(self, flags: list[bool]) -> None:
+            self._flags = flags
+
+        def all(self) -> Any:
+            return types.SimpleNamespace(item=lambda: all(self._flags))
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = True) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.05
+
+    class _FakeCUDAGraph:
+        def __init__(self) -> None:
+            self.ops: list[Any] = []
+
+        def replay(self) -> None:
+            for op in self.ops:
+                op()
+
+    @contextlib.contextmanager
+    def _fake_graph_ctx(g: _FakeCUDAGraph) -> Any:
+        nonlocal active_graph_tape
+        prev = active_graph_tape
+        active_graph_tape = g.ops
+        try:
+            yield
+        finally:
+            active_graph_tape = prev
+
+    def _nan_empty(
+        shape: tuple[int, ...], device: Any = None, dtype: Any = None
+    ) -> _EpFakeTensor:
+        del device
+        numel = math.prod(int(d) for d in shape)
+        t = _EpFakeTensor(
+            [float("nan")] * numel, tuple(shape), dtype=str(dtype or "float32")
+        )
+        registry[t.data_ptr()] = t
+        return t
+
+    fake_torch = types.SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        int32="int32",
+        int64="int64",
+        uint8="uint8",
+        float8_e4m3fn="float8_e4m3fn",
+        empty=_nan_empty,
+        isnan=lambda t: _FakeBoolMask([math.isnan(v) for v in t._vals]),
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            is_current_stream_capturing=lambda: active_graph_tape is not None,
+            Event=_FakeEvent,
+            CUDAGraph=_FakeCUDAGraph,
+            graph=_fake_graph_ctx,
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: types.SimpleNamespace(
+                L2_cache_size=32 * 1024 * 1024
+            ),
+        ),
+    )
+
+    class _SimMoeEpBackend:
+        """Simulates a vLLM padded-block MoE kernel that writes only local routed slots."""
+
+        def __init__(self) -> None:
+            self.platform = "cuda"
+            self.launches = 0
+
+        def module_load_data(self, _binary_bytes: bytes) -> tuple[int, int]:
+            return 0, 101
+
+        def module_get_function(self, _mod: int, _sym: str) -> tuple[int, int]:
+            return 0, 202
+
+        def materialize_function(self, _fn: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _fn: int, _smem: int) -> int:
+            return 0
+
+        def launch_prepacked(
+            self,
+            _func: int,
+            _gx: int,
+            _gy: int,
+            _gz: int,
+            _bx: int,
+            _by: int,
+            _bz: int,
+            _smem: int,
+            _stream: int,
+            extra: Any,
+            _cuda_cfg: Any = None,
+            **_kw: Any,
+        ) -> int:
+            buf_ptr = int(extra[1])
+            size_ptr = int(extra[3])
+            buf_size = ctypes.c_size_t.from_address(size_ptr).value
+            raw = ctypes.string_at(buf_ptr, buf_size)
+            a_ptr, sids_ptr, npost_ptr, out_ptr = struct.unpack_from("<QQQQ", raw, 0)
+
+            def _execute() -> None:
+                self.launches += 1
+                a_t = registry[a_ptr]
+                sids_t = registry[sids_ptr]
+                npost_t = registry[npost_ptr]
+                out_t = registry[out_ptr]
+                n_post = max(0, min(len(sids_t._vals), int(npost_t._vals[0])))
+                m_rows, k_cols = a_t.shape
+                _, n_cols = out_t.shape
+                for idx in range(n_post):
+                    slot = int(sids_t._vals[idx])
+                    if 0 <= slot < m_rows:
+                        row_sum = sum(a_t._vals[slot * k_cols : (slot + 1) * k_cols])
+                        for col in range(n_cols):
+                            out_t._vals[slot * n_cols + col] = row_sum + float(col + 1)
+
+            _execute()
+            if active_graph_tape is not None:
+                active_graph_tape.append(_execute)
+            return 0
+
+    def _make_inputs(
+        *,
+        num_inputs: int,
+        sorted_ids: list[int],
+        n_post: int,
+        a_scale_val: float = 1.0,
+    ) -> list[_EpFakeTensor]:
+        m_rows, k_cols, n_cols, num_e = 4, 2, 3, 2
+        a_vals = [
+            float(r + 1) * a_scale_val for r in range(m_rows) for _ in range(k_cols)
+        ]
+        a_t = _EpFakeTensor(a_vals, (m_rows, k_cols), dtype="float32")
+        b_t = _EpFakeTensor([1.0] * (num_e * n_cols * k_cols), (num_e, n_cols, k_cols))
+        tw_t = _EpFakeTensor([1.0] * m_rows, (m_rows, 1))
+        sids_t = _EpFakeTensor(
+            [float(s) for s in sorted_ids], (len(sorted_ids),), dtype="int32"
+        )
+        eids_t = _EpFakeTensor([0.0], (1,), dtype="int32")
+        npost_t = _EpFakeTensor([float(n_post)], (1,), dtype="int32")
+        if num_inputs == 6:
+            tensors = [a_t, b_t, tw_t, sids_t, eids_t, npost_t]
+        else:
+            as_t = _EpFakeTensor([1.0] * m_rows, (m_rows, 1))
+            bs_t = _EpFakeTensor([1.0] * (num_e * n_cols), (num_e, n_cols, 1))
+            tensors = [a_t, b_t, as_t, bs_t, tw_t, sids_t, eids_t, npost_t]
+        for t in tensors:
+            registry[t.data_ptr()] = t
+        return tensors
+
+    def _ref_moe(inputs: list[_EpFakeTensor]) -> _EpFakeTensor:
+        return _EpFakeTensor(
+            _sim_moe_ref_vals(inputs, 3), (inputs[0].shape[0], 3), dtype="float32"
+        )
+
+    cubin_p = tmp_path / "moe.cubin"
+    cubin_p.write_bytes(b"\x7fELF-moe")
+    lt6_p = tmp_path / "lt6.json"
+    lt6_p.write_text(_make_sim_moe_launch_table(6).to_json(), encoding="utf-8")
+    lt8_p = tmp_path / "lt8.json"
+    lt8_p.write_text(_make_sim_moe_launch_table(8).to_json(), encoding="utf-8")
+    return {
+        "torch": fake_torch,
+        "backend_cls": _SimMoeEpBackend,
+        "make_inputs": _make_inputs,
+        "ref_moe": _ref_moe,
+        "cubin_p": cubin_p,
+        "lt6_p": lt6_p,
+        "lt8_p": lt8_p,
+    }
+
+
+def test_device_aot_moe_grouped_gemm_ep_masked_prezero_and_non_ep_poison_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EP masked moe_grouped_gemm pre-zeros remote slots in eager & CUDAGraph replay; non-EP rejects NaN."""
+    import contextlib
+    import math
+    import os
+    import types
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+
+    h = _make_sim_moe_ep_harness(tmp_path)
+    fake_torch = h["torch"]
+    make_inputs = h["make_inputs"]
+    ref_moe = h["ref_moe"]
+    cubin_p = h["cubin_p"]
+    lt6_p = h["lt6_p"]
+    lt8_p = h["lt8_p"]
+
+    # 1. EP masked 6-tensor BF16 (via capture_unit scalars, with empty definition).
+    ep_cu = {
+        "outputs": [
+            {"name": "c", "shape": ["num_tokens", "out_features"], "dtype": "float32"}
+        ],
+        "constAxes": {"out_features": 3},
+        "scalars": [
+            {"name": "ep_routing", "kind": "enum", "value": "masked"},
+            {"name": "moe_ep_size", "kind": "i32", "value": 2},
+        ],
+    }
+    ep_fn = fv._load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt6_p,
+        op_family="moe_grouped_gemm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=fake_torch,
+        backend=h["backend_cls"](),
+        definition={},
+        capture_unit=ep_cu,
+    )
+
+    partial_in = make_inputs(num_inputs=6, sorted_ids=[0, 2, 99, 99], n_post=2)
+    ep_out = ep_fn(*partial_in)
+    assert ep_out.shape == (4, 3)
+    assert ep_out.zero_calls == 1
+    assert all(math.isfinite(v) for v in ep_out._vals)
+    ok_ep, abs_ep, rel_ep = fv._compare_outputs(
+        ep_out, ref_moe(partial_in), op_family="moe_grouped_gemm", atol=1e-5, rtol=1e-5
+    )
+    assert ok_ep is True and abs_ep == 0.0 and rel_ep == 0.0
+
+    # zero_block (all remote EP slots: num_tokens_post_padded == 0).
+    zero_blk_in = make_inputs(num_inputs=6, sorted_ids=[99, 99, 99, 99], n_post=0)
+    zb_out = ep_fn(*zero_blk_in)
+    assert all(v == 0.0 for v in zb_out._vals)
+    ok_zb, abs_zb, rel_zb = fv._compare_outputs(
+        zb_out, ref_moe(zero_blk_in), op_family="moe_grouped_gemm", atol=1e-5, rtol=1e-5
+    )
+    assert ok_zb is True and abs_zb == 0.0 and rel_zb == 0.0
+
+    # CUDA Graph cold_l2_graph capture + full-buffer NaN poison + replay across routing changes.
+    timer = fv._make_call_timer(
+        fake_torch,
+        "cuda",
+        mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        mutable=False,
+        fail_closed_graph=True,
+        check_empty_graph=True,
+    )
+    swapped_in = make_inputs(
+        num_inputs=6, sorted_ids=[1, 3, 99, 99], n_post=2, a_scale_val=2.0
+    )
+    for replay_in in (partial_in, swapped_in, zero_blk_in):
+        _ms, g_out = timer(ep_fn, replay_in)
+        assert all(math.isfinite(v) for v in g_out._vals)
+        ok_g, _, _ = fv._compare_outputs(
+            g_out,
+            ref_moe(replay_in),
+            op_family="moe_grouped_gemm",
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        assert ok_g is True
+
+    # 2. EP masked 8-tensor FP8 (via definition constants) also pre-zeros remote slots cleanly.
+    ep8_fn = fv._load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt8_p,
+        op_family="moe_grouped_gemm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=fake_torch,
+        backend=h["backend_cls"](),
+        definition={
+            "constants": {"ep_routing": "masked"},
+            "constAxes": {"out_features": 3},
+            "outputs": {
+                "c": {"shape": ["num_tokens", "out_features"], "dtype": "float32"}
+            },
+        },
+    )
+    fp8_in = make_inputs(num_inputs=8, sorted_ids=[0, 99, 99, 99], n_post=1)
+    fp8_out = ep8_fn(*fp8_in)
+    assert fp8_out.zero_calls == 1
+    assert all(math.isfinite(v) for v in fp8_out._vals)
+    ok_fp8, _, _ = fv._compare_outputs(
+        fp8_out, ref_moe(fp8_in), op_family="moe_grouped_gemm", atol=1e-5, rtol=1e-5
+    )
+    assert ok_fp8 is True
+
+    # 3. Non-EP moe_grouped_gemm MUST NOT pre-zero, preserving strict NaN poison rejection.
+    nonep_cu = {
+        "outputs": [
+            {"name": "c", "shape": ["num_tokens", "out_features"], "dtype": "float32"}
+        ],
+        "constAxes": {"out_features": 3, "ep_size": 1},
+        "scalars": [
+            {"name": "ep_routing", "kind": "enum", "value": "unmasked"},
+            {"name": "moe_ep_size", "kind": "i32", "value": 1},
+        ],
+    }
+    nonep_fn = fv._load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt6_p,
+        op_family="moe_grouped_gemm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=fake_torch,
+        backend=h["backend_cls"](),
+        definition={"constants": {"ep_routing": "unmasked"}},
+        capture_unit=nonep_cu,
+    )
+    nonep_out = nonep_fn(*partial_in)
+    assert nonep_out.zero_calls == 0
+    assert any(math.isnan(v) for v in nonep_out._vals)
+    ok_nonep, abs_nonep, rel_nonep = fv._compare_outputs(
+        nonep_out,
+        ref_moe(partial_in),
+        op_family="moe_grouped_gemm",
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    assert ok_nonep is False
+    assert not (math.isfinite(abs_nonep) and math.isfinite(rel_nonep))
+
+    nonep_timer = fv._make_call_timer(
+        fake_torch,
+        "cuda",
+        mode=fv.TIMING_MODE_COLD_L2_GRAPH,
+        graph_reps=1,
+        mutable=False,
+        fail_closed_graph=True,
+        check_empty_graph=True,
+    )
+    with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
+        nonep_timer(nonep_fn, zero_blk_in)
+
+    # 4. Child RPC loader forwards capture_unit from init_spec into _load_device_aot_callable.
+    captured_loader_kwargs: dict[str, Any] = {}
+
+    def _spy_load_aot(**kwargs: Any) -> Any:
+        captured_loader_kwargs.update(kwargs)
+        return lambda *_args: None
+
+    monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cpu")
+    monkeypatch.setattr(fv, "install_child_seccomp_filter", lambda **_kw: True)
+    monkeypatch.setattr(fv, "_load_device_aot_callable", _spy_load_aot)
+
+    cmd_r, cmd_w = os.pipe()
+    ack_r, ack_w = os.pipe()
+    try:
+        for msg in (
+            {
+                "req_id": "init",
+                "artifact_format": fv.ARTIFACT_FORMAT_DEVICE_AOT,
+                "library_path": str(tmp_path / "cand.py"),
+                "entrypoint": "run",
+                "device_binary_path": str(cubin_p),
+                "launch_table_path": str(lt6_p),
+                "op_family": "moe_grouped_gemm",
+                "definition": {},
+                "capture_unit": ep_cu,
+            },
+            {"op": "quit", "req_id": "q"},
+        ):
+            os.write(cmd_w, (json.dumps(msg) + "\n").encode("utf-8"))
+        os.close(cmd_w)
+        cmd_w = -1
+
+        fake_mod = types.ModuleType("torch")
+        fake_mod.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "torch", fake_mod)
+        rc = fv._run_candidate_child_fd(cmd_r, ack_w)
+        assert rc == 0
+        assert captured_loader_kwargs.get("capture_unit") == ep_cu
+    finally:
+        for fd in (cmd_w, ack_r):
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
