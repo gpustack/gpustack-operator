@@ -3369,7 +3369,7 @@ func schema_gpustack_api_worker_v1_ModelDeploymentForgerLiveEvent(ref common.Ref
 					},
 					"event": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Event classifies the event type (start, eval, decision, dsl_escalation, saturated, warning, done, or error).",
+							Description: "Event classifies the event type (start, role, eval, decision, dsl_escalation, saturated, warning, done, or error).",
 							Type:        []string{"string"},
 							Format:      "",
 						},

@@ -341,8 +341,8 @@ type ModelDeploymentForgerLiveEvent struct {
 	// Key is the targeted localKernelKey associated with the event, if any.
 	Key string `json:"key,omitempty" protobuf:"bytes,3,opt,name=key"`
 
-	// Event classifies the event type (start, eval, decision, dsl_escalation, saturated, warning,
-	// done, or error).
+	// Event classifies the event type (start, role, eval, decision, dsl_escalation, saturated,
+	// warning, done, or error).
 	Event string `json:"event,omitempty" protobuf:"bytes,4,opt,name=event"`
 
 	// Status reports the short outcome status associated with the event, if any.

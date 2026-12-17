@@ -316,6 +316,31 @@ func TestModelDeploymentForgerPoller_DecodeContractASanitizationAndBounds(t *tes
 	assert.Equal(t, int64(0), *out.Usage.CachedTokens)
 }
 
+func TestModelDeploymentForgerPoller_DecodeRecentEventsPreservesRoleAndBlanksUnknown(t *testing.T) {
+	t.Parallel()
+
+	payload := `{
+		"schemaVersion": 1,
+		"active": true,
+		"phase": "architect",
+		"generation": 1,
+		"recentEvents": [
+			{"ts": "2026-12-17T10:00:01Z", "gen": 1, "event": "role", "status": "ok", "reason": "architect completed"},
+			{"ts": "2026-12-17T10:00:02Z", "gen": 1, "event": " ROLE ", "status": "ok", "reason": "implementer completed"},
+			{"ts": "2026-12-17T10:00:03Z", "gen": 1, "event": "unlisted_event", "status": "ok", "reason": "should blank event"}
+		]
+	}`
+
+	out := &worker.ModelDeploymentForgerLiveSandboxMetrics{}
+	require.NoError(t, DecodeLiveSandboxMetricsPayload([]byte(payload), out))
+
+	require.Len(t, out.RecentEvents, 3)
+	assert.Equal(t, "role", out.RecentEvents[0].Event)
+	assert.Equal(t, "architect completed", out.RecentEvents[0].Reason)
+	assert.Equal(t, "role", out.RecentEvents[1].Event)
+	assert.Equal(t, "", out.RecentEvents[2].Event)
+}
+
 func TestModelDeploymentForgerPoller_BodyCapAndNoRedirect(t *testing.T) {
 	t.Parallel()
 
