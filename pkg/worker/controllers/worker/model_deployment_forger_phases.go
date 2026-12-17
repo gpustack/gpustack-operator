@@ -4626,14 +4626,24 @@ func forgeRequestCumulativeUsageFromStatus(
 	}
 }
 
+func hasRunnerBudgetExhaustedPrefix(msg string) bool {
+	trimmed := strings.TrimSpace(msg)
+	if !strings.HasPrefix(trimmed, modelforger.RunnerBudgetExhaustedPrefix) {
+		return false
+	}
+	rest := trimmed[len(modelforger.RunnerBudgetExhaustedPrefix):]
+	if rest == "" {
+		return true
+	}
+	return rest[0] == ':' || rest[0] == ' ' || rest[0] == '\t'
+}
+
 func isRunnerBudgetExhausted(term modelforger.StepTermination) bool {
 	if term.ExitCode == 0 {
 		return false
 	}
-	if strings.HasPrefix(strings.TrimSpace(term.Message), modelforger.RunnerBudgetExhaustedPrefix) {
-		return true
-	}
-	return strings.HasPrefix(forgerTrimTerminationMessage(term.Message), modelforger.RunnerBudgetExhaustedPrefix)
+	return hasRunnerBudgetExhaustedPrefix(term.Message) ||
+		hasRunnerBudgetExhaustedPrefix(forgerTrimTerminationMessage(term.Message))
 }
 
 func (r *ModelDeploymentForgerReconciler) tryForgerSandboxFingerprint(
