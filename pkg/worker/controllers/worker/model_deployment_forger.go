@@ -108,6 +108,7 @@ type ModelDeploymentForgerReconciler struct {
 	Recorder  ctrlrecord.EventRecorder
 
 	Now            func() time.Time
+	Poller         *ModelDeploymentForgerPoller
 	ProbeClient    ModelDeploymentForgerProbeClient
 	GoodputClient  ModelDeploymentForgerGoodputClient
 	DrainReader    *runtimecontrol.DrainReader
@@ -152,6 +153,7 @@ func (r *ModelDeploymentForgerReconciler) SetupController(_ context.Context, opt
 	// Prometheus collector so every worker replica serves warm /metrics subresource snapshots
 	// while only the elected leader exports live gpustack_forger_* Prometheus gauges.
 	poller := NewModelDeploymentForgerPoller(r.Client)
+	r.Poller = poller
 	setDefaultModelDeploymentForgerPoller(poller)
 	if err := opts.Manager.Add(poller); err != nil {
 		return fmt.Errorf("register modeldeploymentforger live poller: %w", err)
@@ -644,15 +646,18 @@ func (r *ModelDeploymentForgerReconciler) ingestClient() (ModelDeploymentForgerI
 	return ic, nil
 }
 
-func (r *ModelDeploymentForgerReconciler) resolveSentinelTarget(
-	ctx context.Context,
+func (r *ModelDeploymentForgerReconciler) poller() *ModelDeploymentForgerPoller {
+	if r != nil && r.Poller != nil {
+		return r.Poller
+	}
+	return DefaultModelDeploymentForgerPoller()
+}
+
+func defaultResolveSentinelTarget(
 	md *workercore.ModelDeployment,
 	role *workercore.ModelDeploymentRole,
 	pod *core.Pod,
-) (runtimecontrol.Target, error) {
-	if r.ResolveSentinelTarget != nil {
-		return r.ResolveSentinelTarget(ctx, md, role, pod)
-	}
+) runtimecontrol.Target {
 	port := ModelDeploymentRoleServingPort(md, role)
 	if rawPort := strings.TrimSpace(pod.Annotations["prometheus.io/port"]); rawPort != "" {
 		if parsed, err := strconv.ParseInt(rawPort, 10, 32); err == nil && parsed > 0 {
@@ -671,7 +676,19 @@ func (r *ModelDeploymentForgerReconciler) resolveSentinelTarget(
 		Host:               pod.Status.PodIP,
 		Port:               int(port),
 		InsecureSkipVerify: scheme == "https",
-	}, nil
+	}
+}
+
+func (r *ModelDeploymentForgerReconciler) resolveSentinelTarget(
+	ctx context.Context,
+	md *workercore.ModelDeployment,
+	role *workercore.ModelDeploymentRole,
+	pod *core.Pod,
+) (runtimecontrol.Target, error) {
+	if r.ResolveSentinelTarget != nil {
+		return r.ResolveSentinelTarget(ctx, md, role, pod)
+	}
+	return defaultResolveSentinelTarget(md, role, pod), nil
 }
 
 func (r *ModelDeploymentForgerReconciler) resolveSeedEndpoint(

@@ -3037,7 +3037,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 			Message:        r.generationMessage(mdf, rs.Name, gen, "verified kernel artifact published in Shadow mode without mutating target deployment"),
 			StartedAt:      &startMeta,
 			FinishedAt:     &finMeta,
-			Usage:          r.resolveGenerationUsage(mdf.UID, rs.Name, gen, mka),
+			Usage:          r.resolveGenerationUsage(mdf, rs.Name, gen, mka),
 		})
 		recordForgerPromotionMetric(forgerPromotionOutcomePromoted)
 		if r.Recorder != nil {
@@ -3359,7 +3359,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 			Message:        r.generationMessage(mdf, rs.Name, gen, "kernel artifact converged across all live role replicas"),
 			StartedAt:      &startMeta,
 			FinishedAt:     &finMeta,
-			Usage:          r.resolveGenerationUsage(mdf.UID, rs.Name, gen, mka),
+			Usage:          r.resolveGenerationUsage(mdf, rs.Name, gen, mka),
 		})
 		r.forgetPromotion(mdf.UID, roleSpec.Name)
 		recordForgerPromotionMetric(forgerPromotionOutcomePromoted)
@@ -4109,7 +4109,7 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		Message:        r.generationMessage(mdf, roleName, gen, message),
 		StartedAt:      &startMeta,
 		FinishedAt:     &finMeta,
-		Usage:          r.resolveGenerationUsage(mdf.UID, roleName, gen, failedMKA),
+		Usage:          r.resolveGenerationUsage(mdf, roleName, gen, failedMKA),
 	})
 
 	rs.ActiveKernelArtifact = revertTarget
@@ -4502,7 +4502,7 @@ func (r *ModelDeploymentForgerReconciler) recordFailedGenerationWithArtifact(
 		Message:        r.generationMessage(mdf, rs.Name, gen, message),
 		StartedAt:      &startMeta,
 		FinishedAt:     &finMeta,
-		Usage:          r.resolveGenerationUsage(mdf.UID, rs.Name, gen, nil),
+		Usage:          r.resolveGenerationUsage(mdf, rs.Name, gen, nil),
 	})
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 	recordForgerPromotionMetric(forgerPromotionOutcomeFailed)
@@ -4536,7 +4536,7 @@ func (r *ModelDeploymentForgerReconciler) recordSkippedGeneration(
 		Message:    r.generationMessage(mdf, rs.Name, gen, message),
 		StartedAt:  &startMeta,
 		FinishedAt: &finMeta,
-		Usage:      r.resolveGenerationUsage(mdf.UID, rs.Name, gen, nil),
+		Usage:      r.resolveGenerationUsage(mdf, rs.Name, gen, nil),
 	})
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 	recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
@@ -4738,13 +4738,7 @@ func (r *ModelDeploymentForgerReconciler) forgerBudgetExhaustedHold(
 	return held
 }
 
-func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
-	ctx context.Context, md *workercore.ModelDeployment, roleName string,
-) (*core.Pod, error) {
-	pods, err := r.listDeploymentPods(ctx, md)
-	if err != nil {
-		return nil, err
-	}
+func selectHealthyLeaderPodFromList(pods []core.Pod, roleName string) *core.Pod {
 	var candidates []*core.Pod
 	for i := range pods {
 		p := &pods[i]
@@ -4764,7 +4758,7 @@ func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
 		candidates = append(candidates, p)
 	}
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil
 	}
 	slices.SortFunc(candidates, func(a, b *core.Pod) int {
 		ordA, okA := modelDeploymentPodOrdinal(a)
@@ -4774,7 +4768,17 @@ func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	return candidates[0], nil
+	return candidates[0]
+}
+
+func (r *ModelDeploymentForgerReconciler) selectHealthyLeaderPod(
+	ctx context.Context, md *workercore.ModelDeployment, roleName string,
+) (*core.Pod, error) {
+	pods, err := r.listDeploymentPods(ctx, md)
+	if err != nil {
+		return nil, err
+	}
+	return selectHealthyLeaderPodFromList(pods, roleName), nil
 }
 
 func (r *ModelDeploymentForgerReconciler) commitGenerationOutcome(
@@ -4789,17 +4793,36 @@ func (r *ModelDeploymentForgerReconciler) commitGenerationOutcome(
 	}
 }
 
+func forgerGenerationUsageHasData(u *workercore.ModelDeploymentForgerGenerationUsage) bool {
+	if u == nil {
+		return false
+	}
+	return u.TotalTokens > 0 || u.WallTimeMs > 0 || u.ModelCalls > 0
+}
+
 func (r *ModelDeploymentForgerReconciler) resolveGenerationUsage(
-	forgerUID types.UID,
+	mdf *workercore.ModelDeploymentForger,
 	roleName string,
 	generation int64,
 	mka *workercore.ModelKernelArtifact,
 ) *workercore.ModelDeploymentForgerGenerationUsage {
-	if u := r.loadGenerationUsage(forgerUID, roleName, generation); u != nil {
+	if mdf == nil {
+		return nil
+	}
+	if u := r.loadGenerationUsage(mdf.UID, roleName, generation); u != nil {
 		return u
 	}
 	if mka != nil {
-		return decodeGenerationUsageAnnotation(mka.Annotations)
+		if u := decodeGenerationUsageAnnotation(mka.Annotations); u != nil {
+			return u
+		}
+	}
+	if p := r.poller(); p != nil {
+		if live := p.LastLiveUsage(mdf.Namespace, mdf.Name, roleName, generation); forgerGenerationUsageHasData(live) {
+			out := live.DeepCopy()
+			out.Completeness = "partial"
+			return out
+		}
 	}
 	return nil
 }

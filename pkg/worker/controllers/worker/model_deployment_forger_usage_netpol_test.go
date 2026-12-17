@@ -441,3 +441,181 @@ func TestForgerSLOMet_ZeroErrorSmallSampleMatchesCanaryGate(t *testing.T) {
 	assert.False(t, metAll)
 	assert.True(t, goodputErrorRateExceeds(gwWithErr, maxErr))
 }
+
+func TestModelDeploymentForger_PartialLiveUsagePersistedOnFailedGeneration(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 17, 10, 30, 0, 0, time.UTC)
+
+	cases := []struct {
+		name             string
+		inMemoryUsage    *workercore.ModelDeploymentForgerGenerationUsage
+		pollerGen        int64
+		pollerUsage      *workercore.ModelDeploymentForgerGenerationUsage
+		skipped          bool
+		wantUsage        bool
+		wantCompleteness string
+		wantTotalTokens  int64
+		wantCostMicrousd int64
+		wantWallTimeMs   int64
+		wantLLMDuration  int64
+	}{
+		{
+			name:      "failed sandbox without usage-summary persists poller live usage as partial",
+			pollerGen: 1,
+			pollerUsage: &workercore.ModelDeploymentForgerGenerationUsage{
+				InputTokens:        240000,
+				OutputTokens:       50000,
+				ReasoningTokens:    12000,
+				CachedTokens:       ptr.To(int64(80000)),
+				TotalTokens:        290000,
+				ModelCalls:         18,
+				CostMicrousd:       425000,
+				WallTimeMs:         1800000,
+				LLMDurationMs:      950000,
+				EvalDurationMs:     720000,
+				DecisionDurationMs: 15000,
+				Completeness:       "complete",
+			},
+			wantUsage:        true,
+			wantCompleteness: "partial",
+			wantTotalTokens:  290000,
+			wantCostMicrousd: 425000,
+			wantWallTimeMs:   1800000,
+			wantLLMDuration:  950000,
+		},
+		{
+			name:      "skipped sandbox without usage-summary persists poller live usage as partial",
+			pollerGen: 1,
+			pollerUsage: &workercore.ModelDeploymentForgerGenerationUsage{
+				InputTokens:  100000,
+				OutputTokens: 20000,
+				TotalTokens:  120000,
+				ModelCalls:   6,
+				CostMicrousd: 90000,
+				WallTimeMs:   300000,
+			},
+			skipped:          true,
+			wantUsage:        true,
+			wantCompleteness: "partial",
+			wantTotalTokens:  120000,
+			wantCostMicrousd: 90000,
+			wantWallTimeMs:   300000,
+		},
+		{
+			name: "ingested complete usage takes precedence over poller live cache",
+			inMemoryUsage: &workercore.ModelDeploymentForgerGenerationUsage{
+				TotalTokens:  310000,
+				CostMicrousd: 500000,
+				WallTimeMs:   1900000,
+				Completeness: "complete",
+			},
+			pollerGen: 1,
+			pollerUsage: &workercore.ModelDeploymentForgerGenerationUsage{
+				TotalTokens:  290000,
+				CostMicrousd: 425000,
+				WallTimeMs:   1800000,
+			},
+			wantUsage:        true,
+			wantCompleteness: "complete",
+			wantTotalTokens:  310000,
+			wantCostMicrousd: 500000,
+			wantWallTimeMs:   1900000,
+		},
+		{
+			name:      "zero-data poller live usage is not persisted",
+			pollerGen: 1,
+			pollerUsage: &workercore.ModelDeploymentForgerGenerationUsage{
+				TokenBudget: 500000,
+			},
+			wantUsage: false,
+		},
+		{
+			name:      "different generation in poller cache is not attributed to current generation",
+			pollerGen: 2,
+			pollerUsage: &workercore.ModelDeploymentForgerGenerationUsage{
+				TotalTokens: 290000,
+				WallTimeMs:  60000,
+			},
+			wantUsage: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{
+					Name:      "qwen-partial-forger",
+					Namespace: "team-a",
+					UID:       types.UID("uid-partial-" + tc.name),
+				},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "qwen-md"},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{
+							Name:             "Server",
+							Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+							ActiveGeneration: 1,
+						},
+					},
+				},
+			}
+
+			poller := NewModelDeploymentForgerPoller(nil)
+			if tc.pollerUsage != nil {
+				poller.liveUsageMu.Lock()
+				poller.lastLiveUsage[forgerGenKey{
+					Namespace:  mdf.Namespace,
+					Forger:     mdf.Name,
+					Role:       "Server",
+					Generation: tc.pollerGen,
+				}] = tc.pollerUsage.DeepCopy()
+				poller.liveUsageMu.Unlock()
+			}
+
+			r := &ModelDeploymentForgerReconciler{Poller: poller}
+			if tc.inMemoryUsage != nil {
+				r.rememberGenerationUsage(mdf.UID, "Server", 1, tc.inMemoryUsage)
+			}
+
+			rs := &mdf.Status.Roles[0]
+			if tc.skipped {
+				r.recordSkippedGeneration(mdf, rs, forgerReasonRunnerNoKernel, "runner exited 1", now.Add(-5*time.Minute), now)
+			} else {
+				r.recordFailedGeneration(mdf, rs, "RunnerFailed", "forge-runner exited with code 137", now.Add(-5*time.Minute), now)
+			}
+
+			require.Len(t, rs.Generations, 1)
+			if !tc.wantUsage {
+				assert.Nil(t, rs.Generations[0].Usage)
+				assert.Nil(t, mdf.Status.Usage)
+				return
+			}
+
+			gotGenUsage := rs.Generations[0].Usage
+			require.NotNil(t, gotGenUsage)
+			assert.Equal(t, tc.wantCompleteness, gotGenUsage.Completeness)
+			assert.Equal(t, tc.wantTotalTokens, gotGenUsage.TotalTokens)
+			assert.Equal(t, tc.wantCostMicrousd, gotGenUsage.CostMicrousd)
+			assert.Equal(t, tc.wantWallTimeMs, gotGenUsage.WallTimeMs)
+			assert.Equal(t, tc.wantLLMDuration, gotGenUsage.LLMDurationMs)
+
+			require.NotNil(t, mdf.Status.Usage)
+			assert.Equal(t, tc.wantTotalTokens, mdf.Status.Usage.TotalTokens)
+			assert.Equal(t, tc.wantCostMicrousd, mdf.Status.Usage.CostMicrousd)
+			assert.Equal(t, tc.wantCompleteness, mdf.Status.Usage.Completeness)
+
+			// Advancing to generation 2 without an active sandbox must preserve cumulative totals.
+			rs.ActiveGeneration = 2
+			rs.Phase = workercore.ModelDeploymentForgerRolePhaseProbing
+			cum := ComputeDeploymentCumulativeTokensForRound(mdf, nil, nil)
+			assert.Equal(t, tc.wantTotalTokens, cum.Total)
+			assert.Equal(t, tc.wantCostMicrousd, cum.CostMicrousd)
+		})
+	}
+}

@@ -1444,6 +1444,27 @@ last_file="$step_dir/.last-line"
 rm -f "$fifo" "$last_file" 2>/dev/null || true
 : > "$term_log" 2>/dev/null || true
 last_line=''
+child_pid=''
+sig_fired=0
+forward_sig() {
+  sig_fired=1
+  if [ -n "$child_pid" ]; then
+    kill -s "$1" "$child_pid" 2>/dev/null || true
+  fi
+}
+wait_child() {
+  while :; do
+    sig_fired=0
+    wait "$child_pid"
+    rc=$?
+    if [ "$sig_fired" -eq 0 ]; then
+      break
+    fi
+  done
+  child_pid=''
+}
+trap 'forward_sig TERM' TERM
+trap 'forward_sig INT' INT
 have_awk=0
 if command -v awk >/dev/null 2>&1 && LC_ALL=C awk 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1; then
   have_awk=1
@@ -1454,7 +1475,8 @@ if [ "$#" -eq 0 ]; then
   printf '%%s\n' "$last_line" >&2
 elif [ "$have_awk" -eq 1 ] && command -v mkfifo >/dev/null 2>&1 && mkfifo "$fifo" 2>/dev/null; then
   awk_stream_flags=''
-  if LC_ALL=C awk -W interactive 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1; then
+  awk_probe_out=$(LC_ALL=C awk -W interactive 'BEGIN{exit 0}' </dev/null 2>&1)
+  if [ "$?" -eq 0 ] && [ -z "$awk_probe_out" ]; then
     awk_stream_flags='-W interactive'
   fi
   LC_ALL=C awk $awk_stream_flags -v last_file="$last_file" '
@@ -1480,8 +1502,9 @@ elif [ "$have_awk" -eq 1 ] && command -v mkfifo >/dev/null 2>&1 && mkfifo "$fifo
     }
   ' < "$fifo" &
   awk_pid=$!
-  "$@" > "$fifo" 2>&1
-  rc=$?
+  "$@" > "$fifo" 2>&1 &
+  child_pid=$!
+  wait_child
   wait "$awk_pid" 2>/dev/null || true
   if [ -f "$last_file" ]; then
     last_line=$(cat "$last_file" 2>/dev/null || true)
@@ -1489,8 +1512,9 @@ elif [ "$have_awk" -eq 1 ] && command -v mkfifo >/dev/null 2>&1 && mkfifo "$fifo
   rm -f "$fifo" "$last_file" 2>/dev/null || true
 else
   rm -f "$fifo" "$last_file" 2>/dev/null || true
-  "$@"
-  rc=$?
+  "$@" &
+  child_pid=$!
+  wait_child
 fi
 printf '%%s\n' "$rc" > "$step_dir/%s"
 msg=''
