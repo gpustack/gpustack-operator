@@ -43,7 +43,13 @@ for p in all_panels:
     for t in p.get("targets", []):
         assert t["datasource"]["uid"] == "prometheus", p["title"]
         expr = t["expr"]
-        assert ("max by (" in expr) or ("max(" in expr), f"panel {p['title']} missing defensive max aggregation"
+        if "increase(" in expr:
+            assert "sum by (" in expr, f"panel {p['title']} increase() query must aggregate with sum by (...) across worker pod restarts"
+            assert "max by (" not in expr.replace("max by (target_id, stage)", ""), (
+                f"panel {p['title']} must not wrap increase() in max by (...), which drops increments across leader restarts"
+            )
+        else:
+            assert ("max by (" in expr) or ("max(" in expr), f"panel {p['title']} missing defensive max aggregation"
     if p["type"] == "timeseries":
         custom = p.get("fieldConfig", {}).get("defaults", {}).get("custom", {})
         assert custom.get("spanNulls") is True, f"timeseries {p['title']} missing spanNulls"
