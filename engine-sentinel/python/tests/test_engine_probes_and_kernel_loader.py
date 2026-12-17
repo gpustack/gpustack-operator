@@ -2355,3 +2355,165 @@ def test_ep_masked_moe_grouped_gemm_detection_and_manifest_flag(
     assert isinstance(ov_nonep, DeviceAotKernelOverride)
     assert ov_ep.ep_masked_zero_output is True
     assert ov_nonep.ep_masked_zero_output is False
+
+
+def test_ep_masked_prezero_review_invariants(tmp_path: Path) -> None:
+    """Lock in exact-int parsing, fail-loud zeroing, and ABI-semantic padded-block gating."""
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        TensorBinding,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        DeviceAotKernelOverride,
+        _zero_tensor_inplace,
+        is_ep_masked_moe_grouped_gemm,
+    )
+
+    # Exact-integer string/float encodings are recognized; bool/fractional/non-finite are rejected.
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constAxes": {"ep_size": "4"}}
+    )
+    assert is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constAxes": {"ep_size": 4.0}}
+    )
+    assert not is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constAxes": {"ep_size": 2.5}}
+    )
+    assert not is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constAxes": {"ep_size": float("inf")}}
+    )
+    assert not is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constAxes": {"ep_size": float("nan")}}
+    )
+    assert not is_ep_masked_moe_grouped_gemm(
+        "moe_grouped_gemm", {"constAxes": {"ep_size": "abc"}}
+    )
+
+    # _zero_tensor_inplace fails loudly if neither zero_ nor fill_ is callable.
+    with pytest.raises(RuntimeError, match="exposes neither zero_ nor fill_"):
+        _zero_tensor_inplace(object())
+
+    # ABI-semantic gating: 5-input padded-block ABI pre-zeros; 6-input group_offsets ABI does not.
+    class _StubTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: str = "float32") -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = "cpu"
+            self.zero_calls = 0
+
+        def data_ptr(self) -> int:
+            return id(self)
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def element_size(self) -> int:
+            return 4
+
+        def zero_(self) -> _StubTensor:
+            self.zero_calls += 1
+            return self
+
+    class _StubTorch:
+        float32 = "float32"
+        bfloat16 = "bfloat16"
+        int32 = "int32"
+
+        @staticmethod
+        def empty(
+            shape: tuple[int, ...], device: Any = None, dtype: Any = None
+        ) -> _StubTensor:
+            del device
+            return _StubTensor(tuple(shape), str(dtype or "float32"))
+
+    class _NoopBackend:
+        platform = "cuda"
+
+        def module_load_data(self, _binary_bytes: bytes) -> tuple[int, int]:
+            return 0, 101
+
+        def module_get_function(self, _mod: int, _sym: str) -> tuple[int, int]:
+            return 0, 202
+
+        def materialize_function(self, _fn: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _fn: int, _smem: int) -> int:
+            return 0
+
+        def launch_prepacked(self, *_args: Any, **_kwargs: Any) -> int:
+            return 0
+
+        def module_unload(self, _mod: int) -> int:
+            return 0
+
+    cubin = tmp_path / "k.cubin"
+    cubin.write_bytes(b"\x7fELF")
+
+    def _run_abi(input_names: tuple[str, ...]) -> _StubTensor:
+        lt = LaunchTable(
+            schema_version="gpustack-kernel-launch/v1",
+            source_dsl="triton",
+            architecture="sm_80",
+            min_driver_version="550.54",
+            toolkit_version="12.6",
+            max_workspace_bytes=0,
+            abi_binding=AbiBinding(
+                inputs=tuple(
+                    TensorBinding(
+                        name=n, role="tensor", dtype="fp32", min_align_bytes=4
+                    )
+                    for n in input_names
+                ),
+                outputs=(
+                    TensorBinding(
+                        name="c", role="tensor", dtype="fp32", min_align_bytes=4
+                    ),
+                ),
+            ),
+            buckets=(
+                LaunchBucket(
+                    axis="num_tokens",
+                    min_inclusive=1,
+                    max_inclusive=128,
+                    kernel_symbol="k",
+                    grid_expr=("1", "1", "1"),
+                    block_dims=(32, 1, 1),
+                    dynamic_smem_bytes=0,
+                    workspace_bytes_expr="0",
+                    kernel_params=(
+                        KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                        KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                    ),
+                ),
+            ),
+        )
+        ov = DeviceAotKernelOverride(
+            local_kernel_key="test:moe",
+            op_family="moe_grouped_gemm",
+            definition="moe_grouped_gemm",
+            library_path=cubin,
+            entrypoint="run",
+            const_axes={"out_features": 4},
+            device_binary_path=cubin,
+            launch_table_path=tmp_path / "lt.json",
+            launch_table=lt,
+            output_shape_specs=(("num_tokens", "out_features"),),
+            ep_masked_zero_output=True,
+        )
+        fn = ov.load_callable(backend=_NoopBackend(), torch_module=_StubTorch())
+        args = [_StubTensor((2, 4)) for _ in input_names]
+        return fn(*args)
+
+    padded5_out = _run_abi(
+        ("a", "b", "sorted_token_ids", "expert_ids", "num_tokens_post_padded")
+    )
+    assert padded5_out.zero_calls == 1
+
+    grouped6_out = _run_abi(
+        ("a", "b", "a_scale", "b_scale", "group_offsets", "expert_ids")
+    )
+    assert grouped6_out.zero_calls == 0

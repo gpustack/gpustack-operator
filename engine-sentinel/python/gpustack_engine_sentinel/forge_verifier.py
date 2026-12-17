@@ -3904,13 +3904,23 @@ def _load_device_aot_callable(
         if not out_shape_specs and cu_specs:
             out_shape_specs = cu_specs
         for k, v in cu_const_axes.items():
+            if k in const_axes and const_axes[k] != v:
+                raise ValueError(
+                    f"conflicting const axis {k!r}: definition={const_axes[k]!r} "
+                    f"capture_unit={v!r}"
+                )
             const_axes.setdefault(k, v)
-    ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
-        op_family,
-        definition,
-        capture_unit,
-        const_axes=const_axes,
-    )
+        ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
+            op_family,
+            capture_unit,
+            const_axes=cu_const_axes,
+        )
+    else:
+        ep_masked_zero_output = is_ep_masked_moe_grouped_gemm(
+            op_family,
+            definition,
+            const_axes=const_axes,
+        )
     override = DeviceAotKernelOverride(
         local_kernel_key=f"verify:{op_family}",
         op_family=op_family,

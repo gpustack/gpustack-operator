@@ -3538,6 +3538,34 @@ def test_device_aot_moe_grouped_gemm_ep_masked_prezero_and_non_ep_poison_check(
     with pytest.raises(RuntimeError, match="EMPTY_OR_DEGENERATE_GRAPH"):
         nonep_timer(nonep_fn, zero_blk_in)
 
+    # 3b. Conflicting constAxes between definition and capture_unit fails loudly, and an
+    # untrusted definition cannot flip EP pre-zero on a trusted non-EP capture_unit.
+    with pytest.raises(ValueError, match="conflicting const axis 'out_features'"):
+        fv._load_device_aot_callable(
+            device_binary_path=cubin_p,
+            launch_table_path=lt6_p,
+            op_family="moe_grouped_gemm",
+            max_workspace_bytes=64 * 1024 * 1024,
+            torch_mod=fake_torch,
+            backend=h["backend_cls"](),
+            definition={"constAxes": {"out_features": 99}},
+            capture_unit=nonep_cu,
+        )
+
+    forged_def_fn = fv._load_device_aot_callable(
+        device_binary_path=cubin_p,
+        launch_table_path=lt6_p,
+        op_family="moe_grouped_gemm",
+        max_workspace_bytes=64 * 1024 * 1024,
+        torch_mod=fake_torch,
+        backend=h["backend_cls"](),
+        definition={"constants": {"ep_routing": "masked"}},
+        capture_unit=nonep_cu,
+    )
+    forged_def_out = forged_def_fn(*partial_in)
+    assert forged_def_out.zero_calls == 0
+    assert any(math.isnan(v) for v in forged_def_out._vals)
+
     # 4. Child RPC loader forwards capture_unit from init_spec into _load_device_aot_callable.
     captured_loader_kwargs: dict[str, Any] = {}
 

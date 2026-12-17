@@ -9,6 +9,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -678,8 +679,22 @@ class LoadedKernelOverride:
 
 
 def _read_positive_int(val: Any) -> int:
-    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-        return val
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer():
+            return max(0, int(val))
+        return 0
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return 0
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
     return 0
 
 
@@ -692,6 +707,11 @@ def _zero_tensor_inplace(tensor: Any) -> None:
     fill_fn = getattr(tensor, "fill_", None)
     if callable(fill_fn):
         fill_fn(0.0)
+        return
+    raise RuntimeError(
+        f"ep_masked pre-zero failed: object of type {type(tensor).__name__} "
+        "exposes neither zero_ nor fill_"
+    )
 
 
 def is_ep_masked_moe_grouped_gemm(
@@ -890,9 +910,15 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         bucket_axis_name = launch_table.buckets[0].axis
         out_shape_specs = self.output_shape_specs
         const_axes_map = self.const_axes
+        in_name_set = {name.strip().lower() for name in in_names}
+        has_padded_block_routing = {
+            "sorted_token_ids",
+            "num_tokens_post_padded",
+        }.issubset(in_name_set)
         should_ep_prezero_out0 = (
             bool(self.ep_masked_zero_output)
             and op_family == "moe_grouped_gemm"
+            and has_padded_block_routing
             and bool(abi.outputs)
             and abi.outputs[0].alias_of is None
         )
@@ -1116,12 +1142,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                             )
                         )
 
-            if (
-                should_ep_prezero_out0
-                and len(in_tensors) in (6, 8)
-                and out_tensors
-                and out_tensors[0] is not None
-            ):
+            if should_ep_prezero_out0 and out_tensors and out_tensors[0] is not None:
                 _zero_tensor_inplace(out_tensors[0])
 
             res = launcher.launch_tensors(
