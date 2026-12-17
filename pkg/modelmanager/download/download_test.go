@@ -355,18 +355,20 @@ func TestFetchResumes(t *testing.T) {
 	cases := []struct {
 		name       string
 		checkpoint int
-		wantStart  string
+		wantResume bool
 	}{
-		{name: "from the checkpoint's hash state", checkpoint: intact, wantStart: "bytes=4096-"},
-		{name: "from the checkpoint by re-hashing when its state cannot be restored", checkpoint: corruptState, wantStart: "bytes=4096-"},
-		{name: "from the start without a checkpoint", checkpoint: removed, wantStart: "bytes=0-"},
+		{name: "from the checkpoint's hash state", checkpoint: intact, wantResume: true},
+		{name: "from the checkpoint by re-hashing when its state cannot be restored", checkpoint: corruptState, wantResume: true},
+		{name: "from the start without a checkpoint", checkpoint: removed, wantResume: false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			hub := newTestHub(t, map[string][]byte{"f": body})
 			f := testFile(t, hub, "f", body, sha256Digest(body))
 
-			// A first run canceled once 4 KiB is hashed, the checkpoint interval.
+			// A first run canceled as the 5th 1 KiB segment finishes writing; fetchParallel may
+			// stop at 4 KiB or finish hashing that already-written 5th segment before observing
+			// ctx.Done(), so the checkpoint lands at 4 KiB or 5 KiB.
 			d := testDownloader(hub)
 			d.Window = 1
 			ctx, cancel := context.WithCancel(context.Background())
@@ -380,6 +382,9 @@ func TestFetchResumes(t *testing.T) {
 			require.Error(t, err)
 			assert.Equal(t, ReasonCanceled, ReasonOf(err))
 			require.FileExists(t, f.Checkpoint)
+			checkpointed := ResumableOffset(f.Dest, f.Checkpoint, f.Size)
+			require.GreaterOrEqual(t, checkpointed, int64(4<<10))
+			require.LessOrEqual(t, checkpointed, int64(5<<10))
 			switch c.checkpoint {
 			case corruptState:
 				b, err := os.ReadFile(f.Checkpoint)
@@ -393,6 +398,13 @@ func TestFetchResumes(t *testing.T) {
 			before := len(hub.recorded())
 			// The caller seeds what the resume carries over; the file reports only what arrives.
 			carried := ResumableOffset(f.Dest, f.Checkpoint, f.Size)
+			wantStart := "bytes=0-"
+			if c.wantResume {
+				assert.Equal(t, checkpointed, carried)
+				wantStart = fmt.Sprintf("bytes=%d-", carried)
+			} else {
+				assert.Zero(t, carried)
+			}
 			var held atomic.Int64
 			f.Received = func(n int64) { held.Add(n) }
 			require.NoError(t, testDownloader(hub).Fetch(context.Background(), f))
@@ -402,7 +414,7 @@ func TestFetchResumes(t *testing.T) {
 			assert.Equal(t, int64(len(body)), carried+held.Load(),
 				"the seed plus what the file reports is the whole content, so progress never goes back")
 			resumed := hub.recorded()[before]
-			assert.True(t, strings.HasPrefix(resumed.Range, c.wantStart), "resumed with %q", resumed.Range)
+			assert.True(t, strings.HasPrefix(resumed.Range, wantStart), "resumed with %q (want prefix %q)", resumed.Range, wantStart)
 		})
 	}
 }
@@ -412,7 +424,7 @@ func TestFetchStartsOverWhenTheHubStopsRanging(t *testing.T) {
 	hub := newTestHub(t, map[string][]byte{"f": body})
 	f := testFile(t, hub, "f", body, sha256Digest(body))
 
-	// A first run canceled once 4 KiB is hashed, as in TestFetchResumes.
+	// A first run canceled as the 5th 1 KiB segment finishes writing, as in TestFetchResumes.
 	d := testDownloader(hub)
 	d.Window = 1
 	ctx, cancel := context.WithCancel(context.Background())
@@ -434,14 +446,16 @@ func TestFetchStartsOverWhenTheHubStopsRanging(t *testing.T) {
 	hub.stallOnce["/f"] = true
 	hub.ignoreRangeFrom = before + 2
 	carried := ResumableOffset(f.Dest, f.Checkpoint, f.Size)
-	assert.Equal(t, int64(4<<10), carried)
+	require.GreaterOrEqual(t, carried, int64(4<<10))
+	require.LessOrEqual(t, carried, int64(5<<10))
 	var held atomic.Int64
 	f.Received = func(n int64) { held.Add(n) }
 	require.NoError(t, testDownloader(hub).Fetch(context.Background(), f))
 	got, err := os.ReadFile(f.Dest)
 	require.NoError(t, err)
 	assert.Equal(t, body, got)
-	assert.Equal(t, "bytes=4096-5119", hub.recorded()[before].Range, "the resumed range is stalled")
+	wantStalledRange := fmt.Sprintf("bytes=%d-%d", carried, carried+d.SegmentBytes-1)
+	assert.Equal(t, wantStalledRange, hub.recorded()[before].Range, "the resumed range is stalled")
 	assert.Equal(t, int64(len(body)), carried+held.Load(),
 		"the seed plus what the file reports is the whole content after the start-over")
 }
