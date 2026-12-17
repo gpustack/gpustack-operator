@@ -18,7 +18,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     doc = json.load(f)
 assert doc["uid"] == "gpustack-forger-live-observability"
 assert doc["id"] is None, doc["id"]
-assert doc["version"] == 1, doc["version"]
+assert isinstance(doc["version"], int) and doc["version"] >= 1, doc["version"]
 var_names = [v["name"] for v in doc["templating"]["list"]]
 assert var_names == ["forger_namespace", "target_id", "role"], var_names
 

@@ -289,7 +289,7 @@
       "id": 102,
       "type": "stat",
       "title": "Total Tokens",
-      "description": "Monotonic cumulative LLM tokens spent (preserves spend across interrupted/restarted generations).",
+      "description": "Monotonic cumulative LLM tokens spent over a rolling 24h window (preserves spend across interrupted/restarted generations).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -347,7 +347,7 @@
       "id": 103,
       "type": "stat",
       "title": "Total Cost",
-      "description": "Monotonic cumulative LLM USD spend (preserves spend across interrupted/restarted generations; N/A for $0 plan/local models).",
+      "description": "Monotonic cumulative LLM USD spend over a rolling 24h window (preserves spend across interrupted/restarted generations; N/A for $0 plan/local models).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1111,7 +1111,7 @@
       "id": 201,
       "type": "timeseries",
       "title": "Forging Spend",
-      "description": "Monotonic non-overlapping cumulative token spend (Uncached Input, Cached Input, Content Output, Reasoning Output) aligned with right-axis USD Cost.",
+      "description": "Monotonic non-overlapping cumulative token spend over a rolling 24h window (Uncached Input, Cached Input, Content Output, Reasoning Output) aligned with right-axis USD Cost.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1968,7 +1968,7 @@
           "id": 204,
           "type": "timeseries",
           "title": "Cumulative Phase Time",
-          "description": "Monotonic cumulative wall time spent across LLM synthesis, GPU compile/eval, and decision routing (never resets to 0 across generations).",
+          "description": "Monotonic cumulative wall time spent over a rolling 24h window across LLM synthesis, GPU compile/eval, and decision routing (never resets to 0 across generations).",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

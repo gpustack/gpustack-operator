@@ -1457,7 +1457,7 @@ wait_child() {
     sig_fired=0
     wait "$child_pid"
     rc=$?
-    if [ "$sig_fired" -eq 0 ]; then
+    if [ "$sig_fired" -eq 0 ] || ! kill -0 "$child_pid" 2>/dev/null; then
       break
     fi
   done

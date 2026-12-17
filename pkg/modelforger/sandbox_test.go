@@ -1441,6 +1441,7 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 			name            string
 			disableAwk      bool
 			childTrapsTerm  bool
+			childExitCode   string
 			wantExitCode    string
 			wantFlushedFile bool
 			wantOutputSub   string
@@ -1449,7 +1450,17 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 				name:            "FIFO stream forwards SIGTERM and waits for graceful flush",
 				disableAwk:      false,
 				childTrapsTerm:  true,
+				childExitCode:   "0",
 				wantExitCode:    "0\n",
+				wantFlushedFile: true,
+				wantOutputSub:   "graceful-flush-complete",
+			},
+			{
+				name:            "FIFO stream preserves non-zero child exit code after SIGTERM trap",
+				disableAwk:      false,
+				childTrapsTerm:  true,
+				childExitCode:   "42",
+				wantExitCode:    "42\n",
 				wantFlushedFile: true,
 				wantOutputSub:   "graceful-flush-complete",
 			},
@@ -1464,6 +1475,7 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 				name:            "direct fallback without awk forwards SIGTERM and waits for graceful flush",
 				disableAwk:      true,
 				childTrapsTerm:  true,
+				childExitCode:   "0",
 				wantExitCode:    "0\n",
 				wantFlushedFile: true,
 				wantOutputSub:   "graceful-flush-complete",
@@ -1488,7 +1500,7 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 						"if [ -n \"$sleep_pid\" ]; then kill \"$sleep_pid\" 2>/dev/null || true; fi; " +
 						"printf 'ok' > " + shellSingleQuote(flushedFile) + "; " +
 						"printf 'graceful-flush-complete\\n'; " +
-						"exit 0; " +
+						"exit " + tc.childExitCode + "; " +
 						"}; " +
 						"trap on_term TERM; " +
 						"sleep 30 & sleep_pid=$!; " +
