@@ -29,7 +29,7 @@ views (`EX`, `SH`, `SL`, and `PT`).
 ### Resource keys
 
 `<base>` is the vendor extended resource (`nvidia.com/gpu`, `huawei.com/npu`, `amd.com/gpu`,
-`intel.com/gpu`, and others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/blob/bb7c578f3aea48929e2ce0ddd72e9805c18abfe4/README.md#accelerator-support)):
+`intel.com/gpu`, and others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/blob/bd7feb08e3c9af623e10540250b13d2b9e204744/README.md#accelerator-support)):
 
 | Key | Provider | Eligible cards | Request value | `Node` capacity |
 |---|---|---|---|---|
