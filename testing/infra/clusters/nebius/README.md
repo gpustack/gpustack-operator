@@ -264,7 +264,7 @@ Read the allowance before an apply that asks for addresses:
 
 ```bash
 # .metadata.parent_id is the tenant the quota lives on
-nebius iam project get --id "$NEBIUS_PROJECT_ID" --format json
+nebius iam v2 project get --id "$NEBIUS_PROJECT_ID" --format json
 nebius quotas quota-allowance list --parent-id <tenant-id> --format json \
   | jq -r '.items[]
            | select(.metadata.name == "vpc.ipv4-address.public.count")

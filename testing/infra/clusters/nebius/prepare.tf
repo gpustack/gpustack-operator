@@ -74,7 +74,7 @@ resource "null_resource" "prepare" {
           return result
 
       try:
-          project = cli('iam', 'project', 'get', '--id', config['project_id'])
+          project = cli('iam', 'v2', 'project', 'get', '--id', config['project_id'])
           region = project['spec']['region']
           old = {}
           if os.path.exists(path):

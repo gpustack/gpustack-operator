@@ -1,6 +1,6 @@
 # The platform/preset/image_family truth is the API's, not this file's. These two commands print it:
 #
-#   region=$(nebius iam project get --id <project_id> --format json | jq -r .spec.region)
+#   region=$(nebius iam v2 project get --id <project_id> --format json | jq -r .spec.region)
 #   nebius compute platform list --parent-id <project_id> --format json \
 #     | jq -r '.items[] | "\(.metadata.name): \([.spec.presets[].name] | join(", "))"'
 #   nebius compute image list-public --region "$region" --format json \

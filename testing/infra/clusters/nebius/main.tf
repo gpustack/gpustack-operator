@@ -216,7 +216,7 @@ data "external" "gpu_compat" {
     capacity_ok="true"
     capacity_msg=""
     if nebius capacity resource-advice list --help 2>/dev/null | grep -q -- '--parent-id'; then
-      proj_json="$(nebius iam project get --id "$PROJECT" --format json 2>/dev/null || true)"
+      proj_json="$(nebius iam v2 project get --id "$PROJECT" --format json 2>/dev/null || true)"
       tenant="$(printf '%s' "$proj_json" | jq -r '.metadata.parent_id // .metadata.parentId // empty' 2>/dev/null || true)"
       region="$(printf '%s' "$proj_json" | jq -r '.spec.region // empty' 2>/dev/null || true)"
       eff_fabric="$FABRIC"
