@@ -54,6 +54,7 @@ def _stage_plugin_bundle(
     kind: str = "ForgeEnginePlugin",
     protocol_version: str = FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
     methods: list[str] | None = None,
+    optional_methods: list[str] | object | None = None,
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     pkg_dir = root / "python" / pkg_name
@@ -91,6 +92,8 @@ def _stage_plugin_bundle(
                 "methods": method_list,
             },
         }
+        if optional_methods is not None:
+            doc["spec"]["optionalMethods"] = optional_methods  # type: ignore[index]
         if include_spec_checksums:
             doc["spec"]["checksums"] = {  # type: ignore[index]
                 rel_init: f"sha256:{init_hex}",
@@ -112,6 +115,13 @@ def _stage_plugin_bundle(
         ]
         for m in method_list:
             lines.append(f"    - {m}")
+        if optional_methods is not None:
+            if isinstance(optional_methods, list):
+                lines.append("  optionalMethods:")
+                for om in optional_methods:
+                    lines.append(f"    - {om}")
+            else:
+                lines.append(f"  optionalMethods: {optional_methods}")
         if include_spec_checksums:
             lines.append("  checksums:")
             lines.append(f"    {rel_init}: sha256:{init_hex}")
@@ -393,3 +403,133 @@ def test_load_evicts_stale_sys_modules_on_same_path_bundle_replacement(
     p2 = load_engine_plugin(bundle_dir)
     assert p2 is not None
     assert p2.discover_and_probe({}, {}) == {"version": 2}
+
+
+_SAMPLE_PLUGIN_WITH_LAUNCH_CONTRACT = (
+    _SAMPLE_PLUGIN_CODE
+    + """
+def resolve_launch_contract(
+    capture_unit,
+    *,
+    op_family,
+    abi_inputs,
+    abi_outputs,
+    const_axes=None,
+):
+    return {
+        "schemaVersion": "gpustack-launch-contract/v1",
+        "prezeroOutputIndices": [0] if op_family == "moe_grouped_gemm" else [],
+    }
+"""
+)
+
+
+@pytest.mark.parametrize("manifest_format", ["yaml", "json"])
+def test_load_optional_resolve_launch_contract_variants(
+    tmp_path: Path, manifest_format: str
+) -> None:
+    # 1. Legacy bundle without resolve_launch_contract loads cleanly with None.
+    legacy_root = _stage_plugin_bundle(
+        tmp_path / f"legacy_{manifest_format}",
+        pkg_name=f"legacy_opt_{manifest_format}",
+        manifest_format=manifest_format,
+    )
+    legacy = load_engine_plugin(legacy_root)
+    assert legacy is not None
+    assert legacy.resolve_launch_contract is None
+
+    # 2. Bundle defining callable resolve_launch_contract without declaring it in manifest binds it.
+    implicit_root = _stage_plugin_bundle(
+        tmp_path / f"implicit_{manifest_format}",
+        pkg_name=f"implicit_opt_{manifest_format}",
+        module_code=_SAMPLE_PLUGIN_WITH_LAUNCH_CONTRACT,
+        manifest_format=manifest_format,
+    )
+    implicit = load_engine_plugin(implicit_root)
+    assert implicit is not None
+    assert callable(implicit.resolve_launch_contract)
+    assert implicit.resolve_launch_contract(
+        {}, op_family="moe_grouped_gemm", abi_inputs=[], abi_outputs=[]
+    ) == {
+        "schemaVersion": "gpustack-launch-contract/v1",
+        "prezeroOutputIndices": [0],
+    }
+
+    # 3. Declared in spec.methods and present -> binds callable.
+    in_methods_root = _stage_plugin_bundle(
+        tmp_path / f"in_methods_{manifest_format}",
+        pkg_name=f"in_methods_opt_{manifest_format}",
+        module_code=_SAMPLE_PLUGIN_WITH_LAUNCH_CONTRACT,
+        manifest_format=manifest_format,
+        methods=[
+            "discover_and_probe",
+            "build_stock_callable",
+            "generate_inputs",
+            "install_dispatch",
+            "resolve_launch_contract",
+        ],
+    )
+    in_methods = load_engine_plugin(in_methods_root)
+    assert in_methods is not None
+    assert callable(in_methods.resolve_launch_contract)
+
+    # 4. Declared in spec.optionalMethods and present -> binds callable.
+    in_opt_root = _stage_plugin_bundle(
+        tmp_path / f"in_opt_{manifest_format}",
+        pkg_name=f"in_opt_{manifest_format}",
+        module_code=_SAMPLE_PLUGIN_WITH_LAUNCH_CONTRACT,
+        manifest_format=manifest_format,
+        optional_methods=["resolve_launch_contract"],
+    )
+    in_opt = load_engine_plugin(in_opt_root)
+    assert in_opt is not None
+    assert callable(in_opt.resolve_launch_contract)
+
+
+def test_load_optional_resolve_launch_contract_fails_closed(tmp_path: Path) -> None:
+    # Declared in spec.methods but missing in module -> EnginePluginLoadError.
+    missing_declared = _stage_plugin_bundle(
+        tmp_path / "missing_declared_methods",
+        pkg_name="missing_declared_methods_plugin",
+        methods=[
+            "discover_and_probe",
+            "build_stock_callable",
+            "generate_inputs",
+            "install_dispatch",
+            "resolve_launch_contract",
+        ],
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_decl:
+        load_engine_plugin(missing_declared)
+    assert exc_decl.value.code == "missing_methods"
+
+    # Declared in spec.optionalMethods but missing in module -> EnginePluginLoadError.
+    missing_opt = _stage_plugin_bundle(
+        tmp_path / "missing_declared_opt",
+        pkg_name="missing_declared_opt_plugin",
+        optional_methods=["resolve_launch_contract"],
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_opt:
+        load_engine_plugin(missing_opt)
+    assert exc_opt.value.code == "missing_methods"
+
+    # Defined on module as non-callable (even when undeclared) -> EnginePluginLoadError.
+    non_callable = _stage_plugin_bundle(
+        tmp_path / "non_callable_opt",
+        pkg_name="non_callable_opt_plugin",
+        module_code=_SAMPLE_PLUGIN_CODE + "\nresolve_launch_contract = 'not_a_fn'\n",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_nc:
+        load_engine_plugin(non_callable)
+    assert exc_nc.value.code == "missing_methods"
+
+    # Malformed spec.optionalMethods (non-list) -> EnginePluginLoadError.
+    bad_opt_schema = _stage_plugin_bundle(
+        tmp_path / "bad_opt_schema",
+        pkg_name="bad_opt_schema_plugin",
+        manifest_format="json",
+        optional_methods="resolve_launch_contract",
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_schema:
+        load_engine_plugin(bad_opt_schema)
+    assert exc_schema.value.code == "manifest_invalid"
