@@ -619,3 +619,157 @@ func TestModelDeploymentForger_PartialLiveUsagePersistedOnFailedGeneration(t *te
 		})
 	}
 }
+
+func TestIsRunnerBudgetExhausted(t *testing.T) {
+	tests := []struct {
+		name string
+		term modelforger.StepTermination
+		want bool
+	}{
+		{
+			name: "zero exit code is never budget exhausted",
+			term: modelforger.StepTermination{ExitCode: 0, Message: "BUDGET_EXHAUSTED: cap reached"},
+			want: false,
+		},
+		{
+			name: "bare BUDGET_EXHAUSTED",
+			term: modelforger.StepTermination{ExitCode: 1, Message: "BUDGET_EXHAUSTED"},
+			want: true,
+		},
+		{
+			name: "lifetime cumulative cap with colon",
+			term: modelforger.StepTermination{ExitCode: 1, Message: "BUDGET_EXHAUSTED: cumulative totalTokens=50500 reached"},
+			want: true,
+		},
+		{
+			name: "lifetime cumulative cap with space after multiline log",
+			term: modelforger.StepTermination{ExitCode: 1, Message: "some line\nBUDGET_EXHAUSTED cumulative wallTimeMs reached"},
+			want: true,
+		},
+		{
+			name: "single-pod BUDGET_EXHAUSTED_NO_WINNER must not latch lifetime pause",
+			term: modelforger.StepTermination{ExitCode: 1, Message: "BUDGET_EXHAUSTED_NO_WINNER: evaluations=2 minSpeedupRatio=1.05"},
+			want: false,
+		},
+		{
+			name: "eval budget error is not lifetime budget exhausted",
+			term: modelforger.StepTermination{ExitCode: 1, Message: "EVAL_BUDGET_EXHAUSTED: step timeout"},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isRunnerBudgetExhausted(tc.term))
+		})
+	}
+}
+
+func TestModelDeploymentForger_SinglePodNoWinnerAutoContinuesNextOuterGen(t *testing.T) {
+	now := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	ms := newMockSentinelServer(t, key1)
+	payload := ms.ProbePayload
+
+	node0 := newForgerTestNode("node-0")
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Mode = workercore.ModelDeploymentForgerModeShadow
+		f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+		f.Spec.Probe.CooldownSeconds = 90
+		f.Spec.Sandbox.RunnerMode = workercore.ModelDeploymentForgerRunnerModeExternal
+		f.Spec.Sandbox.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+			Image: "registry.local/forge-runner:v1",
+		}
+	})
+
+	leaderPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: md.Namespace,
+			Name:      "qwen-pd-decode-0",
+			UID:       "leader-continue-uid",
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:        modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:    md.Name,
+				modelDeploymentLabelKeyComponent:   "decode",
+				modelDeploymentReplicaOrdinalLabel: "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0", Containers: []core.Container{{Name: modelDeploymentMainContainerName}}},
+	}
+
+	cli := newForgerTestFakeClient(node0, md, mdf, leaderPod)
+	markServingPodReadyEligible(t, cli, leaderPod, "node-0", "10.0.0.10", 8000)
+
+	r := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      ctrlrecord.NewFakeRecorder(32),
+		Now:           func() time.Time { return now },
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ProbeClient: &stubProbeClient{
+			readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "b1"},
+			startResp: &runtimecontrol.ProbeResponse{State: runtimecontrol.ProbeStateCompleted, BootID: "b1", Payload: payload},
+		},
+	}
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// Outer Gen 1 starts.
+	_, err := r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	var live workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &live))
+	rs := findForgerRoleStatus(&live, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.ActiveSandbox)
+	assert.Equal(t, int64(1), rs.ActiveGeneration)
+
+	// Single-Pod wall budget ends with no winner (BUDGET_EXHAUSTED_NO_WINNER), NOT lifetime cap.
+	sbKey := types.NamespacedName{Namespace: md.Namespace, Name: rs.ActiveSandbox.PodName}
+	var sbPod core.Pod
+	require.NoError(t, cli.Get(context.Background(), sbKey, &sbPod))
+	sbPod.Spec.NodeName = "node-0"
+	require.NoError(t, cli.Update(context.Background(), &sbPod))
+	require.NoError(t, cli.Get(context.Background(), sbKey, &sbPod))
+	sbPod.Status.Phase = core.PodFailed
+	sbPod.Status.InitContainerStatuses = []core.ContainerStatus{{
+		Name: modelforger.RunnerContainerName,
+		State: core.ContainerState{Terminated: &core.ContainerStateTerminated{
+			ExitCode: 1,
+			Message:  "BUDGET_EXHAUSTED_NO_WINNER: evaluations=3 minSpeedupRatio=1.05",
+		}},
+	}}
+	require.NoError(t, cli.Status().Update(context.Background(), &sbPod))
+
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &live))
+	rs = findForgerRoleStatus(&live, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+	assert.Nil(t, rs.ActiveSandbox)
+	require.Len(t, rs.Generations, 1)
+	assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+	assert.Equal(t, forgerReasonRunnerNoKernel, rs.Generations[0].Reason)
+
+	blocked := findForgerCondition(&live, workercore.ModelDeploymentForgerConditionTypeBlocked)
+	require.NotNil(t, blocked)
+	assert.Equal(t, meta.ConditionFalse, blocked.Status)
+
+	// After cooldown elapses, Outer Gen 2 must launch automatically with zero spec mutations.
+	now = now.Add(120 * time.Second)
+	_, err = r.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &live))
+	rs = findForgerRoleStatus(&live, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.ActiveSandbox, "Outer Gen 2 must auto-launch after cooldown without spec changes")
+	assert.Equal(t, int64(2), rs.ActiveGeneration)
+}
