@@ -980,8 +980,8 @@ message ModelDeploymentForgerLiveEvent {
   // Key is the targeted localKernelKey associated with the event, if any.
   optional string key = 3;
 
-  // Event classifies the event type (start, eval, decision, dsl_escalation, saturated, warning,
-  // done, or error).
+  // Event classifies the event type (start, role, eval, decision, dsl_escalation, saturated,
+  // warning, done, or error).
   optional string event = 4;
 
   // Status reports the short outcome status associated with the event, if any.

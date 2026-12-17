@@ -18,6 +18,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     doc = json.load(f)
 assert doc["uid"] == "gpustack-forger-live-observability"
 assert doc["id"] is None, doc["id"]
+assert doc["refresh"] == "15s", doc["refresh"]
 assert isinstance(doc["version"], int) and doc["version"] >= 1, doc["version"]
 var_names = [v["name"] for v in doc["templating"]["list"]]
 assert var_names == ["forger_namespace", "target_id", "role"], var_names
@@ -62,6 +63,9 @@ fleet_overrides = {
 }
 target_links = [prop["value"] for prop in fleet_overrides["Target"] if prop["id"] == "links"]
 assert target_links and "var-target_id=${__value.raw}" in target_links[0][0]["url"]
+slo_mappings = [prop["value"] for prop in fleet_overrides["SLO"] if prop["id"] == "mappings"][0][0]["options"]
+assert slo_mappings["0"]["text"] == "BELOW", slo_mappings
+assert slo_mappings["1"]["text"] == "MET", slo_mappings
 
 for title in ("Forging", "Promoting", "Below SLO", "Best Speedup", "Total Tokens", "Total Cost", "Evolution"):
     assert by_title[title]["type"] == "stat", title
@@ -99,6 +103,18 @@ for title in (
     "Cumulative Phase Time",
 ):
     assert by_title[title]["type"] == "timeseries", title
+for title in ("SLO TTFT (ms)", "SLO ITL (ms)"):
+    obs = [t for t in by_title[title]["targets"] if t["refId"] == "Observed"][0]
+    assert "avg_over_time(" in obs["expr"], (title, obs["expr"])
+goodput_panel = by_title["Serving Goodput"]
+assert len(goodput_panel["targets"]) == 1, goodput_panel["targets"]
+assert goodput_panel["targets"][0]["refId"] == "GenTPS"
+assert "avg_over_time(" in goodput_panel["targets"][0]["expr"]
+assert not any(
+    prop.get("id") == "custom.axisPlacement" and prop.get("value") == "right"
+    for ov in goodput_panel.get("fieldConfig", {}).get("overrides", [])
+    for prop in ov.get("properties", [])
+), goodput_panel["fieldConfig"]["overrides"]
 PY
 
 # 2. Default render must emit ZERO Prometheus or Grafana workloads/resources.

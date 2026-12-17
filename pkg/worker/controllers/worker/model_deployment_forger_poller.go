@@ -105,6 +105,7 @@ var (
 
 	canonicalLiveEventSet = map[string]struct{}{
 		"start":          {},
+		"role":           {},
 		"eval":           {},
 		"decision":       {},
 		"dsl_escalation": {},
