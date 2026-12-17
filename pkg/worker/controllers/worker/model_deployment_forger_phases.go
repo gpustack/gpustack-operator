@@ -1294,7 +1294,8 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			engineImgDigest = extractImageDigest(engineImg)
 		}
 	}
-	prevStateAtt := r.readPreviousStateAttestationForLaunch(ctx, mdf, md, rs, hw, normEngineVersion)
+	stateRes := r.resolveForgeStateForLaunch(ctx, mdf, md, mdRole, rs, hw, normEngineVersion)
+	prevStateAtt := extractPreviousStateAttestation(stateRes.artifact)
 	runtimeEnv := r.readRoleRuntimeEnvironmentForLaunch(ctx, md, mdRole, roleSpec.Name)
 
 	cm, items, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
@@ -1374,7 +1375,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 		r.recordFailedGeneration(mdf, rs, "InvalidSandboxSpec", err.Error(), now, now)
 		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
 	}
-	if clause := r.applyForgeStateMount(ctx, mdf, md, mdRole, rs, pod, hw, normEngineVersion); clause != "" {
+	if clause := r.commitForgeStateMount(mdf, rs, pod, stateRes); clause != "" {
 		r.rememberGenerationClause(mdf.UID, roleSpec.Name, rs.ActiveGeneration, clause)
 	}
 
@@ -1822,144 +1823,385 @@ func (r *ModelDeploymentForgerReconciler) poolNodesForRole(
 	return out, nil
 }
 
-// applyForgeStateMount decides whether a sandbox may read the previous campaign state and, when
-// it may, mounts it read-only into the runner. The decision follows the reference alone: a forger
-// may stop writing state and still mount what an earlier generation published, and may write
-// state without ever having any to mount. Candidate nodes are scoped to the role's Kueue Flavor
-// pool (excluding deleting or unregistered nodes), and incompatible engine/hardware transitions
-// cleanly cold-start without raising a warning. When eligible pool nodes disable Peer Sync while
-// seedNode holds Ready, the Pod's nodeSelector is pinned to seedNode to prevent autoscale TOCTOU
-// ContainerCreating deadlocks.
-func (r *ModelDeploymentForgerReconciler) applyForgeStateMount(
+// forgeStateLaunchResolution captures the previous campaign-state decision for one sandbox launch
+// so the input ConfigMap attestation and the Pod CSI volume mount always resolve against the same
+// surviving state artifact.
+type forgeStateLaunchResolution struct {
+	artifact          *workercore.ModelDeploymentForgerStateArtifact
+	pinSeed           bool
+	seedNode          string
+	clause            string
+	unavailableRef    string
+	unavailableDetail string
+}
+
+func stateArtifactMatchesForgerRole(
+	sa *workercore.ModelDeploymentForgerStateArtifact,
+	mdf *workercore.ModelDeploymentForger,
+	roleName string,
+) (int64, bool) {
+	if sa == nil || mdf == nil || !sa.DeletionTimestamp.IsZero() || sa.Spec.Source.NodeStore == nil {
+		return 0, false
+	}
+	if sa.Spec.ForgerRef.Name != mdf.Name {
+		return 0, false
+	}
+	if mdf.UID != "" && sa.Spec.ForgerRef.UID != string(mdf.UID) {
+		return 0, false
+	}
+	if sa.Spec.Role != "" {
+		if sa.Spec.Role != roleName {
+			return 0, false
+		}
+	} else if roleLbl := sa.Labels[modelforger.SandboxLabelRole]; roleLbl != "" {
+		if roleLbl != modelforger.SafeLabelValue(roleName) && roleLbl != roleName {
+			return 0, false
+		}
+	} else if _, ok := parseForgerStateArtifactGeneration(mdf.Name, roleName, sa.Name); !ok {
+		return 0, false
+	}
+
+	gen := sa.Spec.Generation
+	if gen < 1 {
+		if parsed, ok := parseForgerStateArtifactGeneration(mdf.Name, roleName, sa.Name); ok {
+			gen = parsed
+		} else if genStr := sa.Labels[modelforger.SandboxLabelGeneration]; genStr != "" {
+			if parsed, err := strconv.ParseInt(genStr, 10, 64); err == nil && parsed >= 1 {
+				gen = parsed
+			}
+		}
+	}
+	if gen < 1 {
+		return 0, false
+	}
+	return gen, true
+}
+
+// resolveForgeStateForLaunch selects the highest-generation surviving, resolved, compatible, and
+// pool-ready campaign-state artifact for (mdf, rs.Name). If the newest or status-referenced state
+// artifact was deleted or is not ready, it falls back to the newest surviving eligible prior
+// generation before proceeding without previous-state. Candidate nodes are scoped to the role's
+// Kueue Flavor pool (excluding deleting or unregistered nodes), and incompatible engine/hardware
+// transitions cleanly cold-start without raising a warning. When eligible pool nodes disable Peer
+// Sync while seedNode holds Ready, pinSeed is set so commitForgeStateMount pins the Pod's
+// nodeSelector to seedNode to prevent autoscale TOCTOU ContainerCreating deadlocks.
+func (r *ModelDeploymentForgerReconciler) resolveForgeStateForLaunch(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
 	md *workercore.ModelDeployment,
 	mdRole *workercore.ModelDeploymentRole,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
-	pod *core.Pod,
 	hw modelkernelkey.NodeHardware,
 	normEngineVersion string,
-) string {
-	coldStart := func() string {
+) forgeStateLaunchResolution {
+	if mdf == nil || rs == nil {
+		return forgeStateLaunchResolution{}
+	}
+	coldStart := func() forgeStateLaunchResolution {
 		if !forgerStateOutputEnabled(mdf) {
-			return ""
+			return forgeStateLaunchResolution{}
 		}
 		// A cold start is a valid state: it is recorded on the generation and raises no Event.
-		return forgerPreviousStateClause(forgerTokenColdStart, "")
-	}
-	ref := rs.ForgeStateRef
-	if ref == nil || strings.TrimSpace(ref.Name) == "" {
-		return coldStart()
-	}
-	unavailable := func(detail string) string {
-		if r.Recorder != nil {
-			r.Recorder.Eventf(mdf, core.EventTypeWarning, forgerTokenForgeStateUnavailable,
-				"role %s generation %d: previous campaign state %s is not mounted: %s",
-				rs.Name, rs.ActiveGeneration, ref.Name, detail)
+		return forgeStateLaunchResolution{
+			clause: forgerPreviousStateClause(forgerTokenColdStart, ""),
 		}
-		return forgerPreviousStateClause(forgerTokenPreviousStateUnavailable, detail)
+	}
+	unavailable := func(refName, detail string) forgeStateLaunchResolution {
+		return forgeStateLaunchResolution{
+			clause:            forgerPreviousStateClause(forgerTokenPreviousStateUnavailable, detail),
+			unavailableRef:    refName,
+			unavailableDetail: detail,
+		}
 	}
 
-	artifact := new(workercore.ModelDeploymentForgerStateArtifact)
-	if err := r.apiReaderOrClient().Get(
-		ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: ref.Name}, artifact,
+	refName := ""
+	if rs.ForgeStateRef != nil {
+		refName = strings.TrimSpace(rs.ForgeStateRef.Name)
+	}
+	hasRef := refName != ""
+	if !hasRef && !forgerStateOutputEnabled(mdf) {
+		return forgeStateLaunchResolution{}
+	}
+
+	stateList := new(workercore.ModelDeploymentForgerStateArtifactList)
+	if err := r.apiReaderOrClient().List(
+		ctx,
+		stateList,
+		ctrlcli.InNamespace(mdf.Namespace),
+		ctrlcli.MatchingLabels{
+			modelforger.SandboxLabelName:     "model-deployment-forger",
+			modelforger.SandboxLabelInstance: modelforger.SafeLabelValue(mdf.Name),
+			modelforger.SandboxLabelRole:     modelforger.SafeLabelValue(rs.Name),
+		},
 	); err != nil {
-		if kerrors.IsNotFound(err) {
-			return unavailable("reason=" + forgerReasonArtifactNotFound)
+		if hasRef {
+			return unavailable(refName, "reason="+forgerReasonArtifactReadError)
 		}
-		return unavailable("reason=" + forgerReasonArtifactReadError)
-	}
-	if !ModelDeploymentForgerStateArtifactConditionResolved.IsTrue(artifact) ||
-		artifact.Status.Resolved == nil || artifact.Status.Resolved.ManifestDigest == "" {
-		return unavailable("reason=" + forgerReasonArtifactNotResolved)
-	}
-	if !forgeStateArtifactCompatible(artifact, md, normEngineVersion, hw) {
 		return coldStart()
 	}
 
-	stores := new(workercore.NodeModelStoreList)
-	if err := r.apiReaderOrClient().List(ctx, stores); err != nil {
-		return unavailable("reason=" + forgerReasonArtifactReadError)
+	type stateCandidate struct {
+		gen          int64
+		isReferenced bool
+		sa           *workercore.ModelDeploymentForgerStateArtifact
 	}
-	var nodeListOpts []ctrlcli.ListOption
-	if len(hw.SelectorLabels) > 0 {
-		nodeListOpts = append(nodeListOpts, ctrlcli.MatchingLabels(hw.SelectorLabels))
-	}
-	nodes := new(core.NodeList)
-	if err := r.apiReaderOrClient().List(ctx, nodes, nodeListOpts...); err != nil {
-		return unavailable("reason=" + forgerReasonArtifactReadError)
-	}
-
-	eligibleNodes := make([]core.Node, 0, len(nodes.Items))
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		if node.Name == "" || node.DeletionTimestamp != nil || node.Labels[ModelManagerRegisteredLabel] != "true" {
-			continue
+	candidates := make([]stateCandidate, 0, len(stateList.Items)+1)
+	refSeenInList := false
+	refPresent := false
+	refMismatched := false
+	for i := range stateList.Items {
+		sa := &stateList.Items[i]
+		isRef := hasRef && sa.Name == refName
+		if isRef {
+			refSeenInList = true
 		}
-		eligibleNodes = append(eligibleNodes, *node)
-	}
-	eligibleNodes, err := r.poolNodesForRole(ctx, mdRole, eligibleNodes)
-	if err != nil {
-		return unavailable("reason=" + forgerReasonArtifactReadError)
-	}
-	slices.SortFunc(eligibleNodes, func(a, b core.Node) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-
-	storeByName := make(map[string]*workercore.NodeModelStore, len(stores.Items))
-	for i := range stores.Items {
-		storeByName[stores.Items[i].Name] = &stores.Items[i]
-	}
-	entries := modelstore.NodeEntries(stores.Items, artifact.Status.Resolved.ManifestDigest)
-
-	seedNode := ""
-	if artifact.Spec.Source.NodeStore != nil {
-		seedNode = strings.TrimSpace(artifact.Spec.Source.NodeStore.SeedNode)
-	}
-	seedReady := false
-	allLackPeerSync := len(eligibleNodes) > 0
-	var firstMissingStoreNode string
-	var firstPeerSyncDisabledUnreadyNode string
-
-	for i := range eligibleNodes {
-		node := &eligibleNodes[i]
-		entry, hasEntry := entries[node.Name]
-		ready := hasEntry && entry.State == workercore.NodeModelStoreModelStateReady
-		if node.Name == seedNode && ready {
-			seedReady = true
-		}
-		store := storeByName[node.Name]
-		if store == nil {
-			allLackPeerSync = false
-			if !ready && firstMissingStoreNode == "" {
-				firstMissingStoreNode = node.Name
+		gen, ok := stateArtifactMatchesForgerRole(sa, mdf, rs.Name)
+		if !ok {
+			if isRef && sa.DeletionTimestamp.IsZero() {
+				refMismatched = true
 			}
 			continue
 		}
-		if nodeModelStorePeerSyncEnabled(ctx, store) {
-			allLackPeerSync = false
-		} else if !ready && firstPeerSyncDisabledUnreadyNode == "" {
-			firstPeerSyncDisabledUnreadyNode = node.Name
+		if isRef {
+			refPresent = true
+		}
+		candidates = append(candidates, stateCandidate{
+			gen:          gen,
+			isReferenced: isRef,
+			sa:           sa,
+		})
+	}
+	if hasRef && !refSeenInList {
+		refObj := new(workercore.ModelDeploymentForgerStateArtifact)
+		if err := r.apiReaderOrClient().Get(
+			ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: refName}, refObj,
+		); err == nil {
+			if gen, ok := stateArtifactMatchesForgerRole(refObj, mdf, rs.Name); ok {
+				refPresent = true
+				candidates = append(candidates, stateCandidate{
+					gen:          gen,
+					isReferenced: true,
+					sa:           refObj,
+				})
+			} else if refObj.DeletionTimestamp.IsZero() {
+				refMismatched = true
+			}
+		} else if !kerrors.IsNotFound(err) {
+			return unavailable(refName, "reason="+forgerReasonArtifactReadError)
+		}
+	}
+	if len(candidates) == 0 {
+		if hasRef {
+			if refMismatched {
+				return unavailable(refName, "reason="+forgerReasonArtifactNameConflict)
+			}
+			return unavailable(refName, "reason="+forgerReasonArtifactNotFound)
+		}
+		return coldStart()
+	}
+
+	slices.SortFunc(candidates, func(a, b stateCandidate) int {
+		if c := cmp.Compare(b.gen, a.gen); c != 0 {
+			return c
+		}
+		if a.isReferenced != b.isReferenced {
+			if a.isReferenced {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(b.sa.Name, a.sa.Name)
+	})
+
+	var (
+		poolLoaded    bool
+		stores        []workercore.NodeModelStore
+		eligibleNodes []core.Node
+		storeByName   map[string]*workercore.NodeModelStore
+	)
+	loadPool := func() error {
+		if poolLoaded {
+			return nil
+		}
+		storeList := new(workercore.NodeModelStoreList)
+		if err := r.apiReaderOrClient().List(ctx, storeList); err != nil {
+			return err
+		}
+		var nodeListOpts []ctrlcli.ListOption
+		if len(hw.SelectorLabels) > 0 {
+			nodeListOpts = append(nodeListOpts, ctrlcli.MatchingLabels(hw.SelectorLabels))
+		}
+		nodeList := new(core.NodeList)
+		if err := r.apiReaderOrClient().List(ctx, nodeList, nodeListOpts...); err != nil {
+			return err
+		}
+		filtered := make([]core.Node, 0, len(nodeList.Items))
+		for i := range nodeList.Items {
+			node := &nodeList.Items[i]
+			if node.Name == "" || node.DeletionTimestamp != nil || node.Labels[ModelManagerRegisteredLabel] != "true" {
+				continue
+			}
+			filtered = append(filtered, *node)
+		}
+		scoped, err := r.poolNodesForRole(ctx, mdRole, filtered)
+		if err != nil {
+			return err
+		}
+		slices.SortFunc(scoped, func(a, b core.Node) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		byName := make(map[string]*workercore.NodeModelStore, len(storeList.Items))
+		for i := range storeList.Items {
+			byName[storeList.Items[i].Name] = &storeList.Items[i]
+		}
+		stores = storeList.Items
+		eligibleNodes = scoped
+		storeByName = byName
+		poolLoaded = true
+		return nil
+	}
+
+	var (
+		refIncompatible bool
+		refFailDetail   string
+	)
+	recordCandidateFailure := func(cand stateCandidate, incompatible bool, detail string) {
+		if !cand.isReferenced {
+			return
+		}
+		if incompatible {
+			refIncompatible = true
+			return
+		}
+		refFailDetail = detail
+	}
+
+	for _, cand := range candidates {
+		sa := cand.sa
+		if !ModelDeploymentForgerStateArtifactConditionResolved.IsTrue(sa) ||
+			sa.Status.Resolved == nil ||
+			!kernelManifestDigestPattern.MatchString(sa.Status.Resolved.ManifestDigest) ||
+			(sa.Status.Nodes != nil && sa.Status.Nodes.Ready < 1) {
+			recordCandidateFailure(cand, false, "reason="+forgerReasonArtifactNotResolved)
+			continue
+		}
+		if !forgeStateArtifactCompatible(sa, md, normEngineVersion, hw) {
+			recordCandidateFailure(cand, true, "")
+			continue
+		}
+
+		if err := loadPool(); err != nil {
+			target := sa.Name
+			if hasRef {
+				target = refName
+			}
+			return unavailable(target, "reason="+forgerReasonArtifactReadError)
+		}
+
+		entries := modelstore.NodeEntries(stores, sa.Status.Resolved.ManifestDigest)
+		if len(eligibleNodes) > 0 && modelstore.AggregateEntries(entries).Ready < 1 {
+			recordCandidateFailure(cand, false, "reason="+forgerReasonArtifactNotResolved)
+			continue
+		}
+
+		seedNode := ""
+		if sa.Spec.Source.NodeStore != nil {
+			seedNode = strings.TrimSpace(sa.Spec.Source.NodeStore.SeedNode)
+		}
+		seedReady := false
+		allLackPeerSync := len(eligibleNodes) > 0
+		var firstMissingStoreNode string
+		var firstPeerSyncDisabledUnreadyNode string
+
+		for i := range eligibleNodes {
+			node := &eligibleNodes[i]
+			entry, hasEntry := entries[node.Name]
+			ready := hasEntry && entry.State == workercore.NodeModelStoreModelStateReady
+			if node.Name == seedNode && ready {
+				seedReady = true
+			}
+			store := storeByName[node.Name]
+			if store == nil {
+				allLackPeerSync = false
+				if !ready && firstMissingStoreNode == "" {
+					firstMissingStoreNode = node.Name
+				}
+				continue
+			}
+			if nodeModelStorePeerSyncEnabled(ctx, store) {
+				allLackPeerSync = false
+			} else if !ready && firstPeerSyncDisabledUnreadyNode == "" {
+				firstPeerSyncDisabledUnreadyNode = node.Name
+			}
+		}
+
+		if firstMissingStoreNode != "" {
+			recordCandidateFailure(cand, false, "reason="+forgerReasonNoNodeModelStore+" node="+firstMissingStoreNode)
+			continue
+		}
+		pinSeed := (allLackPeerSync || firstPeerSyncDisabledUnreadyNode != "") && seedReady
+		if !pinSeed && firstPeerSyncDisabledUnreadyNode != "" {
+			recordCandidateFailure(cand, false, "reason="+forgerReasonPeerSyncDisabled+" node="+firstPeerSyncDisabledUnreadyNode)
+			continue
+		}
+
+		return forgeStateLaunchResolution{
+			artifact: sa,
+			pinSeed:  pinSeed,
+			seedNode: seedNode,
 		}
 	}
 
-	if firstMissingStoreNode != "" {
-		return unavailable("reason=" + forgerReasonNoNodeModelStore + " node=" + firstMissingStoreNode)
+	if !hasRef {
+		return coldStart()
 	}
-	pinSeed := (allLackPeerSync || firstPeerSyncDisabledUnreadyNode != "") && seedReady
-	if !pinSeed && firstPeerSyncDisabledUnreadyNode != "" {
-		return unavailable("reason=" + forgerReasonPeerSyncDisabled + " node=" + firstPeerSyncDisabledUnreadyNode)
+	if refMismatched {
+		return unavailable(refName, "reason="+forgerReasonArtifactNameConflict)
 	}
+	if !refPresent {
+		return unavailable(refName, "reason="+forgerReasonArtifactNotFound)
+	}
+	if refIncompatible {
+		return coldStart()
+	}
+	if refFailDetail != "" {
+		return unavailable(refName, refFailDetail)
+	}
+	return coldStart()
+}
 
-	// sandbox.go always emits the runner, so this is a guard against a hand-built or drifted Pod.
-	if !mountForgerPreviousState(pod, artifact) {
-		return unavailable("reason=" + forgerReasonRunnerMissing)
+// commitForgeStateMount applies a resolved previous campaign-state decision to a sandbox Pod,
+// mounting the read-only CSI volume onto the runner container (and pinning kubernetes.io/hostname
+// to seedNode when required) or emitting the unavailable warning Event and status clause.
+func (r *ModelDeploymentForgerReconciler) commitForgeStateMount(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	pod *core.Pod,
+	res forgeStateLaunchResolution,
+) string {
+	emitUnavailable := func(refName, detail string) string {
+		if r.Recorder != nil && mdf != nil && rs != nil {
+			r.Recorder.Eventf(mdf, core.EventTypeWarning, forgerTokenForgeStateUnavailable,
+				"role %s generation %d: previous campaign state %s is not mounted: %s",
+				rs.Name, rs.ActiveGeneration, refName, detail)
+		}
+		return forgerPreviousStateClause(forgerTokenPreviousStateUnavailable, detail)
 	}
-	if pinSeed {
+	if res.artifact == nil {
+		if res.unavailableDetail != "" {
+			return emitUnavailable(res.unavailableRef, res.unavailableDetail)
+		}
+		return res.clause
+	}
+	// sandbox.go always emits the runner, so this is a guard against a hand-built or drifted Pod.
+	if !mountForgerPreviousState(pod, res.artifact) {
+		return emitUnavailable(res.artifact.Name, "reason="+forgerReasonRunnerMissing)
+	}
+	if res.pinSeed {
 		if pod.Spec.NodeSelector == nil {
 			pod.Spec.NodeSelector = make(map[string]string, 1)
 		}
-		pod.Spec.NodeSelector[core.LabelHostname] = seedNode
+		pod.Spec.NodeSelector[core.LabelHostname] = res.seedNode
 	}
 	return ""
 }
