@@ -1224,20 +1224,24 @@ func (r *ModelDeploymentForgerReconciler) readPreviousStateAttestationForLaunch(
 	hw modelkernelkey.NodeHardware,
 	normEngineVersion string,
 ) *modelforger.PreviousStateAttestation {
-	if mdf == nil || rs == nil || rs.ForgeStateRef == nil || strings.TrimSpace(rs.ForgeStateRef.Name) == "" {
+	if mdf == nil || rs == nil {
 		return nil
 	}
-	artifact := new(workercore.ModelDeploymentForgerStateArtifact)
-	if err := r.apiReaderOrClient().Get(
-		ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: rs.ForgeStateRef.Name}, artifact,
-	); err != nil {
-		return nil
+	var mdRole *workercore.ModelDeploymentRole
+	if md != nil {
+		mdRole = findModelDeploymentSpecRole(md, rs.Name)
 	}
-	if !ModelDeploymentForgerStateArtifactConditionResolved.IsTrue(artifact) ||
-		artifact.Status.Resolved == nil || artifact.Status.Resolved.ManifestDigest == "" {
-		return nil
-	}
-	if !forgeStateArtifactCompatible(artifact, md, normEngineVersion, hw) {
+	stateRes := r.resolveForgeStateForLaunch(ctx, mdf, md, mdRole, rs, hw, normEngineVersion)
+	return extractPreviousStateAttestation(stateRes.artifact)
+}
+
+func extractPreviousStateAttestation(
+	artifact *workercore.ModelDeploymentForgerStateArtifact,
+) *modelforger.PreviousStateAttestation {
+	if artifact == nil ||
+		!ModelDeploymentForgerStateArtifactConditionResolved.IsTrue(artifact) ||
+		artifact.Status.Resolved == nil ||
+		!kernelManifestDigestPattern.MatchString(artifact.Status.Resolved.ManifestDigest) {
 		return nil
 	}
 	rawAtt := strings.TrimSpace(artifact.Annotations[workercore.ModelDeploymentForgerStateAttestationAnnotationKey])

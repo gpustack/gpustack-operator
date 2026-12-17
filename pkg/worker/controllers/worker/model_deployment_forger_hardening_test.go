@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	node "k8s.io/api/node/v1"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -753,4 +755,510 @@ func TestForgerStateAttestationRoundTrip_SnapshotManifestDigest(t *testing.T) {
 	sa.Status.Resolved.ManifestDigest = tamperedDigest
 	require.NoError(t, cli.Status().Update(ctx, &sa))
 	assert.Nil(t, r.readPreviousStateAttestationForLaunch(ctx, &liveMDF, md, rs, hw, sa.Spec.Compatibility.EngineVersion))
+}
+
+func TestModelDeploymentForger_PreviousStateFallbackResolution(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+	})
+	md := newForgerTestDeployment()
+	hw := modelkernelkey.ExtractNodeHardwareFromNode(newForgerTestNode("node-0"))[0]
+	engineDigest := "sha256:" + strings.Repeat("9", 64)
+
+	digestFor := func(ch string) string {
+		return "sha256:" + strings.Repeat(ch, 64)
+	}
+	buildState := func(gen int64, treeDigest, snapDigest string, resolved bool, mutate ...func(*workercore.ModelDeploymentForgerStateArtifact)) *workercore.ModelDeploymentForgerStateArtifact {
+		name := forgerStateArtifactName(mdf.Name, "decode", gen)
+		sa := newNodeStoreStateArtifact(name, mdf, gen)
+		sa.UID = types.UID(fmt.Sprintf("sa-uid-%d", gen))
+		sa.Spec.Source.NodeStore.ManifestDigest = treeDigest
+		att := modelforger.PreviousStateAttestation{
+			ManifestDigest:        snapDigest,
+			ProducerPodUID:        fmt.Sprintf("pod-uid-%d", gen),
+			VerifiedExecutionMode: modelforger.VerifiedExecutionModeBrokeredIsolatedWorker,
+			ActivePackSetDigests:  map[string]string{},
+			EngineImageDigest:     engineDigest,
+		}
+		rawAtt, err := json.Marshal(att)
+		require.NoError(t, err)
+		sa.Annotations = map[string]string{
+			workercore.ModelDeploymentForgerStateAttestationAnnotationKey: string(rawAtt),
+			forgerStateTreeManifestDigestAnnotationKey:                    treeDigest,
+		}
+		if resolved {
+			ModelDeploymentForgerStateArtifactConditionResolved.True(
+				sa, workercore.ModelDeploymentForgerStateArtifactReasonResolved, "ready",
+			)
+			sa.Status.Resolved = &workercore.ModelArtifactResolved{
+				ManifestDigest: treeDigest,
+				ResolvedTime:   meta.NewTime(now),
+			}
+			sa.Status.Nodes = &workercore.ModelArtifactNodes{Ready: 1}
+		}
+		for _, fn := range mutate {
+			fn(sa)
+		}
+		return sa
+	}
+	storeWith := func(digests ...string) *workercore.NodeModelStore {
+		nms := &workercore.NodeModelStore{
+			ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+			Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+		}
+		for _, d := range digests {
+			nms.Status.Models = append(nms.Status.Models, workercore.NodeModelStoreModel{
+				Digest: d,
+				State:  workercore.NodeModelStoreModelStateReady,
+				Source: workercore.NodeModelStoreModelSourceForge,
+			})
+		}
+		return nms
+	}
+	newRunnerPod := func() *core.Pod {
+		return &core.Pod{Spec: core.PodSpec{
+			InitContainers: []core.Container{{
+				Name: modelforger.RunnerContainerName,
+				Env:  []core.EnvVar{{Name: modelforger.EnvForgePreviousStateDir, Value: ""}},
+			}},
+		}}
+	}
+
+	tree2, snap2 := digestFor("2"), digestFor("b")
+	tree3, snap3 := digestFor("3"), digestFor("c")
+	tree4, snap4 := digestFor("4"), digestFor("d")
+	otherTree := digestFor("8")
+
+	otherRoleSA := buildState(10, otherTree, digestFor("e"), true, func(sa *workercore.ModelDeploymentForgerStateArtifact) {
+		sa.Name = forgerStateArtifactName(mdf.Name, "prefill", 10)
+		sa.Spec.Role = "prefill"
+		sa.Labels = forgerArtifactLabels(mdf.Name, "prefill", 10)
+	})
+	otherForgerSA := buildState(20, otherTree, digestFor("f"), true, func(sa *workercore.ModelDeploymentForgerStateArtifact) {
+		sa.Name = forgerStateArtifactName(mdf.Name, "decode", 20)
+		sa.Spec.ForgerRef.UID = "different-forger-uid"
+	})
+
+	ref4 := &workercore.ModelDeploymentForgerStateRef{
+		Name:       forgerStateArtifactName(mdf.Name, "decode", 4),
+		Digest:     tree4,
+		Generation: 4,
+	}
+
+	cases := []struct {
+		name             string
+		ref              *workercore.ModelDeploymentForgerStateRef
+		artifacts        []*workercore.ModelDeploymentForgerStateArtifact
+		readyDigests     []string
+		wantArtifactName string
+		wantTreeDigest   string
+		wantSnapDigest   string
+		wantProducerUID  string
+		wantClause       string
+		wantWarnEvent    bool
+	}{
+		{
+			name:             "latest state-gen-4 deleted falls back to highest ready surviving state-gen-3",
+			ref:              ref4,
+			artifacts:        []*workercore.ModelDeploymentForgerStateArtifact{buildState(2, tree2, snap2, true), buildState(3, tree3, snap3, true), otherRoleSA, otherForgerSA},
+			readyDigests:     []string{tree2, tree3, otherTree},
+			wantArtifactName: forgerStateArtifactName(mdf.Name, "decode", 3),
+			wantTreeDigest:   tree3,
+			wantSnapDigest:   snap3,
+			wantProducerUID:  "pod-uid-3",
+		},
+		{
+			name: "latest state-gen-4 deleting falls back to ready state-gen-3",
+			ref:  ref4,
+			artifacts: []*workercore.ModelDeploymentForgerStateArtifact{
+				buildState(3, tree3, snap3, true),
+				buildState(4, tree4, snap4, true, func(sa *workercore.ModelDeploymentForgerStateArtifact) {
+					delTS := meta.NewTime(now)
+					sa.DeletionTimestamp = &delTS
+					sa.Finalizers = []string{"test/hold"}
+				}),
+			},
+			readyDigests:     []string{tree3, tree4},
+			wantArtifactName: forgerStateArtifactName(mdf.Name, "decode", 3),
+			wantTreeDigest:   tree3,
+			wantSnapDigest:   snap3,
+			wantProducerUID:  "pod-uid-3",
+		},
+		{
+			name: "latest state-gen-4 unresolved falls back to ready state-gen-3",
+			ref:  ref4,
+			artifacts: []*workercore.ModelDeploymentForgerStateArtifact{
+				buildState(2, tree2, snap2, true),
+				buildState(3, tree3, snap3, true),
+				buildState(4, tree4, snap4, false),
+			},
+			readyDigests:     []string{tree2, tree3, tree4},
+			wantArtifactName: forgerStateArtifactName(mdf.Name, "decode", 3),
+			wantTreeDigest:   tree3,
+			wantSnapDigest:   snap3,
+			wantProducerUID:  "pod-uid-3",
+		},
+		{
+			name: "latest state-gen-4 with invalid manifestDigest falls back to ready state-gen-3",
+			ref:  ref4,
+			artifacts: []*workercore.ModelDeploymentForgerStateArtifact{
+				buildState(3, tree3, snap3, true),
+				buildState(4, tree4, snap4, true, func(sa *workercore.ModelDeploymentForgerStateArtifact) {
+					sa.Status.Resolved.ManifestDigest = "invalid-digest"
+				}),
+			},
+			readyDigests:     []string{tree3, tree4},
+			wantArtifactName: forgerStateArtifactName(mdf.Name, "decode", 3),
+			wantTreeDigest:   tree3,
+			wantSnapDigest:   snap3,
+			wantProducerUID:  "pod-uid-3",
+		},
+		{
+			name: "latest state-gen-4 evicted from NodeModelStore falls back to ready state-gen-3",
+			ref:  ref4,
+			artifacts: []*workercore.ModelDeploymentForgerStateArtifact{
+				buildState(3, tree3, snap3, true),
+				buildState(4, tree4, snap4, true),
+			},
+			readyDigests:     []string{tree3},
+			wantArtifactName: forgerStateArtifactName(mdf.Name, "decode", 3),
+			wantTreeDigest:   tree3,
+			wantSnapDigest:   snap3,
+			wantProducerUID:  "pod-uid-3",
+		},
+		{
+			name: "no surviving eligible artifact with reference withholds mount and attestation",
+			ref:  ref4,
+			artifacts: []*workercore.ModelDeploymentForgerStateArtifact{
+				buildState(3, tree3, snap3, false),
+				otherRoleSA,
+				otherForgerSA,
+			},
+			readyDigests:  []string{otherTree},
+			wantClause:    "[previousState=Unavailable reason=ArtifactNotFound]",
+			wantWarnEvent: true,
+		},
+		{
+			name:          "no surviving eligible artifact without reference cold-starts cleanly",
+			ref:           nil,
+			artifacts:     []*workercore.ModelDeploymentForgerStateArtifact{otherRoleSA, otherForgerSA},
+			readyDigests:  []string{otherTree},
+			wantClause:    "[previousState=ColdStart]",
+			wantWarnEvent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			objs := []ctrlcli.Object{mdf.DeepCopy(), md.DeepCopy(), newForgerTestNode("node-0"), storeWith(tc.readyDigests...)}
+			for _, a := range tc.artifacts {
+				objs = append(objs, a.DeepCopy())
+			}
+			cli := newForgerTestFakeClient(objs...)
+			r := newForgeStateReconciler(cli, &recordingIngestClient{}, now)
+			rs := &workercore.ModelDeploymentForgerRoleStatus{
+				Name:             "decode",
+				ActiveGeneration: 5,
+				ForgeStateRef:    tc.ref,
+			}
+
+			att := r.readPreviousStateAttestationForLaunch(context.Background(), mdf, md, rs, hw, "0.19")
+			pod := newRunnerPod()
+			clause := r.applyForgeStateMount(context.Background(), mdf, md, &md.Spec.Roles[0], rs, pod, hw, "0.19")
+			assert.Equal(t, tc.wantClause, clause)
+
+			events := strings.Join(drainFakeEvents(r.Recorder), "\n")
+			if tc.wantWarnEvent {
+				assert.Contains(t, events, forgerTokenForgeStateUnavailable)
+			} else {
+				assert.Empty(t, events)
+			}
+
+			if tc.wantArtifactName == "" {
+				assert.Nil(t, att)
+				assert.Empty(t, pod.Spec.Volumes)
+				assert.Equal(t, "", pod.Spec.InitContainers[0].Env[0].Value)
+				return
+			}
+
+			require.NotNil(t, att)
+			assert.Equal(t, tc.wantSnapDigest, att.ManifestDigest)
+			assert.Equal(t, tc.wantProducerUID, att.ProducerPodUID)
+
+			require.Len(t, pod.Spec.Volumes, 1)
+			require.NotNil(t, pod.Spec.Volumes[0].CSI)
+			assert.Equal(t, tc.wantArtifactName, pod.Spec.Volumes[0].CSI.VolumeAttributes[modelstore.VolumeAttrArtifact])
+			assert.Equal(t, tc.wantTreeDigest, pod.Spec.Volumes[0].CSI.VolumeAttributes[modelstore.VolumeAttrManifestDigest])
+			assert.Equal(t, forgerPreviousStateMountPath, pod.Spec.InitContainers[0].Env[0].Value)
+		})
+	}
+}
+
+func TestModelDeploymentForger_PreviousStateFallbackReconcile(t *testing.T) {
+	t.Parallel()
+
+	treeDigest1 := "sha256:" + strings.Repeat("1", 64)
+	snapDigest1 := "sha256:" + strings.Repeat("a", 64)
+	treeDigest2 := "sha256:" + strings.Repeat("2", 64)
+	snapDigest2 := "sha256:" + strings.Repeat("b", 64)
+
+	cases := []struct {
+		name              string
+		mutateBeforeGen3  func(ctx context.Context, t *testing.T, cli ctrlcli.Client, sa1Name, sa2Name string)
+		wantMountedState  string
+		wantMountedDigest string
+		wantAttestedSnap  string
+		wantWarnEvent     bool
+	}{
+		{
+			name: "latest state-gen-2 deleted mounts and attests surviving state-gen-1 on Outer Gen 3",
+			mutateBeforeGen3: func(ctx context.Context, t *testing.T, cli ctrlcli.Client, _, sa2Name string) {
+				sa2 := &workercore.ModelDeploymentForgerStateArtifact{
+					ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: sa2Name},
+				}
+				require.NoError(t, cli.Delete(ctx, sa2))
+			},
+			wantMountedState:  "qwen-decode-forger-decode-state-gen-1",
+			wantMountedDigest: treeDigest1,
+			wantAttestedSnap:  snapDigest1,
+		},
+		{
+			name: "latest state-gen-2 unresolved falls back to ready state-gen-1 on Outer Gen 3",
+			mutateBeforeGen3: func(ctx context.Context, t *testing.T, cli ctrlcli.Client, _, sa2Name string) {
+				var sa2 workercore.ModelDeploymentForgerStateArtifact
+				require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: "team-a", Name: sa2Name}, &sa2))
+				ModelDeploymentForgerStateArtifactConditionResolved.False(
+					&sa2, workercore.ModelDeploymentForgerStateArtifactReasonSourceLost, "lost ready copy",
+				)
+				sa2.Status.Nodes = &workercore.ModelArtifactNodes{Ready: 0}
+				require.NoError(t, cli.Status().Update(ctx, &sa2))
+
+				var nms workercore.NodeModelStore
+				require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Name: "node-0"}, &nms))
+				nms.Status.Models = []workercore.NodeModelStoreModel{{
+					Digest: treeDigest1,
+					State:  workercore.NodeModelStoreModelStateReady,
+					Source: workercore.NodeModelStoreModelSourceForge,
+				}}
+				require.NoError(t, cli.Status().Update(ctx, &nms))
+			},
+			wantMountedState:  "qwen-decode-forger-decode-state-gen-1",
+			wantMountedDigest: treeDigest1,
+			wantAttestedSnap:  snapDigest1,
+		},
+		{
+			name: "no surviving eligible state artifact proceeds cleanly without previous-state on Outer Gen 3",
+			mutateBeforeGen3: func(ctx context.Context, t *testing.T, cli ctrlcli.Client, sa1Name, sa2Name string) {
+				for _, name := range []string{sa1Name, sa2Name} {
+					require.NoError(t, cli.Delete(ctx, &workercore.ModelDeploymentForgerStateArtifact{
+						ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: name},
+					}))
+				}
+			},
+			wantMountedState: "",
+			wantWarnEvent:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			curNow := time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
+			key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+			key2 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 8192)
+			key3 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 2048)
+
+			sentinel := newMockSentinelServer(t, key1)
+			node0 := newForgerTestNode("node-0")
+			nms0 := &workercore.NodeModelStore{
+				ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+				Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+				Status: workercore.NodeModelStoreStatus{
+					Models: []workercore.NodeModelStoreModel{
+						{Digest: treeDigest1, State: workercore.NodeModelStoreModelStateReady, Source: workercore.NodeModelStoreModelSourceForge},
+						{Digest: treeDigest2, State: workercore.NodeModelStoreModelStateReady, Source: workercore.NodeModelStoreModelSourceForge},
+					},
+				},
+			}
+			md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+				d.Spec.Roles[0].Replicas = 1
+			})
+			mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+				f.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+				f.Spec.Rollout.MaxRetainedGenerations = forgerDefaultMaxRetainedGenerations
+				f.Spec.Sandbox.StateOutput = &workercore.ModelDeploymentForgerSandboxStateOutput{Enabled: true}
+			})
+
+			cli := newForgerTestFakeClient(node0, nms0, md, mdf)
+			mdRec := &ModelDeploymentReconciler{Client: cli, APIReader: cli}
+			_, err := mdRec.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(md)})
+			require.NoError(t, err)
+
+			var podList core.PodList
+			require.NoError(t, cli.List(ctx, &podList,
+				ctrlcli.InNamespace(md.Namespace),
+				ctrlcli.MatchingLabels{modelDeploymentLabelKeyName: modelDeploymentLabelValueName},
+			))
+			require.Len(t, podList.Items, 1)
+			servingPod := podList.Items[0].DeepCopy()
+			markServingPodReadyEligible(t, cli, servingPod, "node-0", sentinel.Host, sentinel.Port)
+			var curMD workercore.ModelDeployment
+			require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(md), &curMD))
+			ord, ok := modelDeploymentPodOrdinal(servingPod)
+			require.True(t, ok)
+			wl := admit(composeReplicaGroup(&curMD, "decode", ord, []*core.Pod{servingPod}))
+			require.NoError(t, cli.Create(ctx, wl))
+			_, err = mdRec.Reconcile(ctx, ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(md)})
+			require.NoError(t, err)
+
+			ing := &recordingIngestClient{}
+			r := newForgeStateReconciler(cli, ing, curNow)
+			r.Now = func() time.Time { return curNow }
+			req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+			runOuterGen := func(treeDigest, snapDigest string) (saName, podUID string) {
+				ing.answer(modelstore.IngestKindForgeState, &modelstore.IngestTreeResponse{
+					ManifestDigest:         treeDigest,
+					SnapshotManifestDigest: snapDigest,
+					SizeBytes:              2048,
+					FileCount:              2,
+					SeedNode:               "node-0",
+				}, nil)
+				for range 3 {
+					_, recErr := r.Reconcile(ctx, req)
+					require.NoError(t, recErr)
+				}
+				var live workercore.ModelDeploymentForger
+				require.NoError(t, cli.Get(ctx, req.NamespacedName, &live))
+				rs := findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ActiveSandbox)
+				podUID = rs.ActiveSandbox.PodUID
+
+				var sbPod core.Pod
+				require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.PodName}, &sbPod))
+				sbPod.Spec.NodeName = "node-0"
+				require.NoError(t, cli.Update(ctx, &sbPod))
+				require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(&sbPod), &sbPod))
+				sbPod.Status.Phase = core.PodRunning
+				sbPod.Status.InitContainerStatuses = []core.ContainerStatus{{
+					Name:  modelforger.RunnerContainerName,
+					State: core.ContainerState{Terminated: &core.ContainerStateTerminated{ExitCode: 1, Message: "no faster candidate"}},
+				}}
+				require.NoError(t, cli.Status().Update(ctx, &sbPod))
+
+				_, recErr := r.Reconcile(ctx, req)
+				require.NoError(t, recErr)
+
+				require.NoError(t, cli.Get(ctx, req.NamespacedName, &live))
+				rs = findForgerRoleStatus(&live, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.ForgeStateRef)
+
+				var sa workercore.ModelDeploymentForgerStateArtifact
+				require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ForgeStateRef.Name}, &sa))
+				sa.Status.Resolved = &workercore.ModelArtifactResolved{
+					ManifestDigest: treeDigest,
+					ResolvedTime:   meta.NewTime(curNow),
+				}
+				sa.Status.Nodes = &workercore.ModelArtifactNodes{Ready: 1}
+				ModelDeploymentForgerStateArtifactConditionResolved.True(
+					&sa, workercore.ModelDeploymentForgerStateArtifactReasonResolved, "ready",
+				)
+				require.NoError(t, cli.Status().Update(ctx, &sa))
+				return sa.Name, podUID
+			}
+
+			// Outer Gen 1 publishes state-gen-1.
+			sa1Name, gen1PodUID := runOuterGen(treeDigest1, snapDigest1)
+			assert.Equal(t, "qwen-decode-forger-decode-state-gen-1", sa1Name)
+
+			// Outer Gen 2 advances past cooldown, probes key2, and publishes state-gen-2.
+			curNow = curNow.Add(700 * time.Second)
+			sentinel.SetProbeSingleKey(key2, modelkernelkey.OpFamilyRMSNorm, "rmsnorm_h8192")
+			sa2Name, _ := runOuterGen(treeDigest2, snapDigest2)
+			assert.Equal(t, "qwen-decode-forger-decode-state-gen-2", sa2Name)
+
+			// Apply scenario mutation before Outer Gen 3 launches.
+			_ = drainFakeEvents(r.Recorder)
+			tc.mutateBeforeGen3(ctx, t, cli, sa1Name, sa2Name)
+
+			// Advance past cooldown and launch Outer Gen 3 on key3.
+			curNow = curNow.Add(700 * time.Second)
+			sentinel.SetProbeSingleKey(key3, modelkernelkey.OpFamilyRMSNorm, "rmsnorm_h2048")
+			for range 3 {
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+
+			var live workercore.ModelDeploymentForger
+			require.NoError(t, cli.Get(ctx, req.NamespacedName, &live))
+			rs := findForgerRoleStatus(&live, "decode")
+			require.NotNil(t, rs)
+			assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+			assert.Equal(t, int64(3), rs.ActiveGeneration)
+			require.NotNil(t, rs.ActiveSandbox)
+
+			var gen3Pod core.Pod
+			require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.PodName}, &gen3Pod))
+			var gen3CM core.ConfigMap
+			require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.ConfigMapName}, &gen3CM))
+			var freq modelforger.ForgeRequest
+			require.NoError(t, json.Unmarshal([]byte(gen3CM.Data[modelforger.ForgeRequestFileName]), &freq))
+
+			var prevVol *core.Volume
+			for i := range gen3Pod.Spec.Volumes {
+				if gen3Pod.Spec.Volumes[i].Name == forgerPreviousStateVolumeName {
+					prevVol = &gen3Pod.Spec.Volumes[i]
+				}
+			}
+			var runner core.Container
+			for _, c := range gen3Pod.Spec.InitContainers {
+				if c.Name == modelforger.RunnerContainerName {
+					runner = c
+				}
+			}
+			var prevDirEnv string
+			for _, ev := range runner.Env {
+				if ev.Name == modelforger.EnvForgePreviousStateDir {
+					prevDirEnv = ev.Value
+				}
+			}
+
+			events := strings.Join(drainFakeEvents(r.Recorder), "\n")
+			if tc.wantWarnEvent {
+				assert.Contains(t, events, forgerTokenForgeStateUnavailable)
+			} else {
+				assert.NotContains(t, events, forgerTokenForgeStateUnavailable)
+			}
+
+			if tc.wantMountedState == "" {
+				assert.Nil(t, prevVol)
+				assert.Empty(t, prevDirEnv)
+				assert.Nil(t, freq.PreviousStateAttestation)
+				return
+			}
+
+			require.NotNil(t, prevVol)
+			require.NotNil(t, prevVol.CSI)
+			assert.Equal(t, tc.wantMountedState, prevVol.CSI.VolumeAttributes[modelstore.VolumeAttrArtifact])
+			assert.Equal(t, tc.wantMountedDigest, prevVol.CSI.VolumeAttributes[modelstore.VolumeAttrManifestDigest])
+			assert.Equal(t, forgerPreviousStateMountPath, prevDirEnv)
+			assert.Contains(t, runner.VolumeMounts, core.VolumeMount{
+				Name:      forgerPreviousStateVolumeName,
+				MountPath: forgerPreviousStateMountPath,
+				ReadOnly:  true,
+			})
+
+			require.NotNil(t, freq.PreviousStateAttestation)
+			assert.Equal(t, tc.wantAttestedSnap, freq.PreviousStateAttestation.ManifestDigest)
+			assert.Equal(t, gen1PodUID, freq.PreviousStateAttestation.ProducerPodUID)
+		})
+	}
 }
