@@ -634,6 +634,7 @@ type VerificationEntryReport struct {
 	LocalKernelKey string           `json:"localKernelKey"`
 	Definition     string           `json:"definition,omitempty"`
 	Passed         bool             `json:"passed"`
+	Dropped        bool             `json:"dropped,omitempty"`
 	Reason         string           `json:"reason"`
 	Evaluation     *TraceEvaluation `json:"evaluation,omitempty"`
 }
@@ -641,14 +642,17 @@ type VerificationEntryReport struct {
 // VerificationReport matches verification-report.json emitted by forge-verifier and consumed by
 // model-manager ingestion.
 type VerificationReport struct {
-	SchemaVersion          string                    `json:"schemaVersion"`
-	OverallStatus          string                    `json:"overallStatus"`
-	DispatchManifestDigest string                    `json:"dispatchManifestDigest"`
-	PassedCount            int                       `json:"passedCount"`
-	FailedCount            int                       `json:"failedCount"`
-	Thresholds             VerificationThresholds    `json:"thresholds"`
-	Entries                []VerificationEntryReport `json:"entries"`
-	Error                  string                    `json:"error,omitempty"`
+	SchemaVersion                string                    `json:"schemaVersion"`
+	OverallStatus                string                    `json:"overallStatus"`
+	PartialPass                  bool                      `json:"partialPass,omitempty"`
+	DispatchManifestDigest       string                    `json:"dispatchManifestDigest"`
+	SourceDispatchManifestDigest string                    `json:"sourceDispatchManifestDigest,omitempty"`
+	PassedCount                  int                       `json:"passedCount"`
+	FailedCount                  int                       `json:"failedCount"`
+	DroppedCount                 int                       `json:"droppedCount,omitempty"`
+	Thresholds                   VerificationThresholds    `json:"thresholds"`
+	Entries                      []VerificationEntryReport `json:"entries"`
+	Error                        string                    `json:"error,omitempty"`
 }
 
 // ValidateSHA256Digest checks that digest has the canonical "sha256:<64 lowercase hex>" format.
@@ -2597,35 +2601,106 @@ func ValidateVerificationReport(report *VerificationReport, wantDispatchDigest s
 	if report.PassedCount < 1 {
 		return fmt.Errorf("verification report passedCount %d must be >= 1", report.PassedCount)
 	}
-	if report.FailedCount != 0 {
-		return fmt.Errorf("verification report failedCount %d must be 0 when overallStatus is %q",
-			report.FailedCount, StatusPassed)
-	}
 	if err := ValidateThresholds(report.Thresholds); err != nil {
 		return fmt.Errorf("verification report thresholds: %w", err)
 	}
 	if len(report.Entries) == 0 {
 		return errors.New("verification report entries must not be empty")
 	}
-	passedEntries := 0
-	for i, entry := range report.Entries {
-		if !entry.Passed {
-			return fmt.Errorf("verification report entries[%d] did not pass", i)
+
+	if !report.PartialPass {
+		if report.FailedCount != 0 {
+			return fmt.Errorf("verification report failedCount %d must be 0 when overallStatus is %q",
+				report.FailedCount, StatusPassed)
 		}
-		entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(entry.LocalKernelKey)
-		if err := modelkernelkey.ValidateKeyWithCapabilities(entry.LocalKernelKey, entryCaps); err != nil {
+		if report.DroppedCount != 0 {
+			return fmt.Errorf("verification report droppedCount %d must be 0 when partialPass is false",
+				report.DroppedCount)
+		}
+		if strings.TrimSpace(report.SourceDispatchManifestDigest) != "" {
+			return errors.New("verification report sourceDispatchManifestDigest must be empty when partialPass is false")
+		}
+		passedEntries := 0
+		for i, entry := range report.Entries {
+			if !entry.Passed {
+				return fmt.Errorf("verification report entries[%d] did not pass", i)
+			}
+			if entry.Dropped {
+				return fmt.Errorf("verification report entries[%d] must not be marked dropped when partialPass is false", i)
+			}
+			entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(entry.LocalKernelKey)
+			if err := modelkernelkey.ValidateKeyWithCapabilities(entry.LocalKernelKey, entryCaps); err != nil {
+				return fmt.Errorf("verification report entries[%d].localKernelKey: %w", i, err)
+			}
+			if entry.Evaluation != nil {
+				if err := ValidateEvaluation(entry.Evaluation, report.Thresholds); err != nil {
+					return fmt.Errorf("verification report entries[%d].evaluation: %w", i, err)
+				}
+			}
+			passedEntries++
+		}
+		if passedEntries != report.PassedCount {
+			return fmt.Errorf("verification report passedCount %d does not match %d passed entries",
+				report.PassedCount, passedEntries)
+		}
+		return nil
+	}
+
+	if err := ValidateSHA256Digest(report.SourceDispatchManifestDigest); err != nil {
+		return fmt.Errorf("verification report sourceDispatchManifestDigest: %w", err)
+	}
+	if report.DroppedCount < 1 {
+		return fmt.Errorf("verification report droppedCount %d must be >= 1 when partialPass is true", report.DroppedCount)
+	}
+	if report.FailedCount != report.DroppedCount {
+		return fmt.Errorf("verification report failedCount %d must equal droppedCount %d when partialPass is true",
+			report.FailedCount, report.DroppedCount)
+	}
+	if len(report.Entries) != report.PassedCount+report.DroppedCount {
+		return fmt.Errorf("verification report entries length %d must equal passedCount (%d) + droppedCount (%d)",
+			len(report.Entries), report.PassedCount, report.DroppedCount)
+	}
+
+	seenKeys := make(map[string]struct{}, len(report.Entries))
+	passedEntries := 0
+	droppedEntries := 0
+	for i, entry := range report.Entries {
+		trimmedKey := strings.TrimSpace(entry.LocalKernelKey)
+		entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(trimmedKey)
+		if err := modelkernelkey.ValidateKeyWithCapabilities(trimmedKey, entryCaps); err != nil {
 			return fmt.Errorf("verification report entries[%d].localKernelKey: %w", i, err)
 		}
-		if entry.Evaluation != nil {
-			if err := ValidateEvaluation(entry.Evaluation, report.Thresholds); err != nil {
-				return fmt.Errorf("verification report entries[%d].evaluation: %w", i, err)
-			}
+		if _, dup := seenKeys[trimmedKey]; dup {
+			return fmt.Errorf("verification report entries[%d].localKernelKey %q is duplicated", i, trimmedKey)
 		}
-		passedEntries++
+		seenKeys[trimmedKey] = struct{}{}
+		if entry.Passed {
+			if entry.Dropped {
+				return fmt.Errorf("verification report entries[%d] cannot be both passed and dropped", i)
+			}
+			if entry.Evaluation != nil {
+				if err := ValidateEvaluation(entry.Evaluation, report.Thresholds); err != nil {
+					return fmt.Errorf("verification report entries[%d].evaluation: %w", i, err)
+				}
+			}
+			passedEntries++
+		} else {
+			if !entry.Dropped {
+				return fmt.Errorf("verification report entries[%d] did not pass and is not marked dropped", i)
+			}
+			if strings.TrimSpace(entry.Reason) == "" {
+				return fmt.Errorf("verification report entries[%d] is dropped without a reason", i)
+			}
+			droppedEntries++
+		}
 	}
 	if passedEntries != report.PassedCount {
 		return fmt.Errorf("verification report passedCount %d does not match %d passed entries",
 			report.PassedCount, passedEntries)
+	}
+	if droppedEntries != report.DroppedCount {
+		return fmt.Errorf("verification report droppedCount %d does not match %d dropped entries",
+			report.DroppedCount, droppedEntries)
 	}
 	return nil
 }

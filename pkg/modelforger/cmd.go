@@ -682,8 +682,25 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		return nil, err
 	}
 
-	finalizeWithErr := func(report *VerificationReport, retErr error) (*VerificationReport, error) {
+	verifiedManifestPath := resolveVerifiedManifestPath(opts.ReportPath, opts.OutputDir)
+	if verifiedManifestPath != "" {
+		_ = os.Remove(verifiedManifestPath)
+	}
+
+	finalizeWithManifest := func(
+		report *VerificationReport, filteredManifestBytes []byte, retErr error,
+	) (*VerificationReport, error) {
 		if strings.TrimSpace(opts.ReportPath) != "" {
+			if len(filteredManifestBytes) > 0 {
+				if verifiedManifestPath == "" {
+					return report, errors.New("partial-pass admission requires report-path directory distinct from output-dir")
+				}
+				if writeErr := writeFileAtomic(verifiedManifestPath, filteredManifestBytes, 0o600); writeErr != nil {
+					return report, fmt.Errorf("write filtered dispatch manifest: %w", writeErr)
+				}
+			} else if verifiedManifestPath != "" {
+				_ = os.Remove(verifiedManifestPath)
+			}
 			if writeErr := writeJSONAtomic(opts.ReportPath, report); writeErr != nil {
 				return report, fmt.Errorf("write verification report: %w", writeErr)
 			}
@@ -699,8 +716,11 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		}
 		return report, nil
 	}
+	finalizeWithErr := func(report *VerificationReport, retErr error) (*VerificationReport, error) {
+		return finalizeWithManifest(report, nil, retErr)
+	}
 	finalize := func(report *VerificationReport) (*VerificationReport, error) {
-		return finalizeWithErr(report, nil)
+		return finalizeWithManifest(report, nil, nil)
 	}
 
 	manifestBytes, manifestDigest, err := readRegularSingleLinkFile(opts.OutputDir, DispatchManifestFileName)
@@ -846,12 +866,14 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 	}
 
 	entryReports := make([]VerificationEntryReport, 0, len(manifest.Entries))
+	passedIndices := make(map[int]struct{}, len(manifest.Entries))
 	passedCount := 0
 	failedCount := 0
+	hasSecurityFailure := false
 	var firstDisabledErr *DeviceAOTDisabledError
 	seenKeys := make(map[string]struct{}, len(manifest.Entries))
 	for i, entry := range manifest.Entries {
-		rep, disabledErr := verifyManifestEntry(verifyEntryContext{
+		rep, disabledErr, secFail := verifyManifestEntry(verifyEntryContext{
 			index:             i,
 			outputDir:         opts.OutputDir,
 			isV2:              isV2,
@@ -871,8 +893,12 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		if disabledErr != nil && firstDisabledErr == nil {
 			firstDisabledErr = disabledErr
 		}
+		if secFail {
+			hasSecurityFailure = true
+		}
 		if rep.Passed {
 			passedCount++
+			passedIndices[i] = struct{}{}
 		} else {
 			failedCount++
 		}
@@ -888,6 +914,19 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		Thresholds:             thresholds,
 		Entries:                entryReports,
 	}
+
+	if passedCount > 0 && !hasSecurityFailure && (isV2 || len(manifest.Checksums) > 0) {
+		if _, treeErr := ValidateDispatchOutputTree(opts.OutputDir, &manifest, DispatchOutputTreeValidationOptions{
+			MaxFileBytes:            maxFileBytes,
+			OutputSizeLimitBytes:    outputSizeLimitBytes,
+			MaxKernelWorkspaceBytes: maxWorkspaceBytes,
+		}); treeErr != nil {
+			report.OverallStatus = StatusFailed
+			report.Error = fmt.Sprintf("output tree verification failed: %v", treeErr)
+			return finalize(report)
+		}
+	}
+
 	switch {
 	case passedCount == 0:
 		report.OverallStatus = StatusFailed
@@ -896,25 +935,129 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		} else {
 			report.Error = "zero candidate kernels passed verification"
 		}
+	case failedCount > 0 && !hasSecurityFailure:
+		if strings.TrimSpace(opts.ReportPath) != "" && verifiedManifestPath == "" {
+			report.OverallStatus = StatusFailed
+			report.Error = "partial-pass admission requires report-path directory distinct from output-dir"
+			return finalize(report)
+		}
+		filteredBytes, filteredDigest, filterErr := buildFilteredDispatchManifest(manifest, passedIndices)
+		if filterErr != nil {
+			report.OverallStatus = StatusFailed
+			report.Error = fmt.Sprintf("build filtered dispatch manifest: %v", filterErr)
+			return finalize(report)
+		}
+		for i := range report.Entries {
+			if !report.Entries[i].Passed {
+				report.Entries[i].Dropped = true
+			}
+		}
+		report.OverallStatus = StatusPassed
+		report.PartialPass = true
+		report.DroppedCount = failedCount
+		report.DispatchManifestDigest = filteredDigest
+		report.SourceDispatchManifestDigest = manifestDigest
+		return finalizeWithManifest(report, filteredBytes, nil)
 	case failedCount > 0:
 		report.OverallStatus = StatusFailed
 		report.Error = fmt.Sprintf("%d of %d candidate kernels failed verification", failedCount, len(manifest.Entries))
 	}
 
-	if report.OverallStatus == StatusPassed && (isV2 || len(manifest.Checksums) > 0) {
-		if _, treeErr := ValidateDispatchOutputTree(opts.OutputDir, &manifest, DispatchOutputTreeValidationOptions{
-			MaxFileBytes:            maxFileBytes,
-			OutputSizeLimitBytes:    outputSizeLimitBytes,
-			MaxKernelWorkspaceBytes: maxWorkspaceBytes,
-		}); treeErr != nil {
-			report.OverallStatus = StatusFailed
-			report.Error = fmt.Sprintf("output tree verification failed: %v", treeErr)
-		}
-	}
 	if firstDisabledErr != nil && report.OverallStatus != StatusPassed {
 		return finalizeWithErr(report, firstDisabledErr)
 	}
 	return finalize(report)
+}
+
+func resolveVerifiedManifestPath(reportPath, outputDir string) string {
+	rp := strings.TrimSpace(reportPath)
+	if rp == "" {
+		return ""
+	}
+	reportDir := filepath.Clean(filepath.Dir(rp))
+	outDir := filepath.Clean(outputDir)
+	if absReport, err1 := filepath.Abs(reportDir); err1 == nil {
+		if absOut, err2 := filepath.Abs(outDir); err2 == nil {
+			if evalReport, e1 := filepath.EvalSymlinks(absReport); e1 == nil {
+				absReport = evalReport
+			}
+			if evalOut, e2 := filepath.EvalSymlinks(absOut); e2 == nil {
+				absOut = evalOut
+			}
+			if absReport == absOut {
+				return ""
+			}
+		}
+	} else if reportDir == outDir {
+		return ""
+	}
+	return filepath.Join(reportDir, DispatchManifestFileName)
+}
+
+func collectEntryArtifactPaths(entry DispatchManifestEntry) []string {
+	var paths []string
+	for _, raw := range []string{entry.LibraryPath, entry.SolutionPath, entry.TracePath} {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	if entry.DeviceArtifact != nil {
+		for _, raw := range []string{
+			entry.DeviceArtifact.DeviceBinaryPath,
+			entry.DeviceArtifact.LaunchTablePath,
+		} {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				paths = append(paths, trimmed)
+			}
+		}
+	}
+	return paths
+}
+
+func buildFilteredDispatchManifest(
+	source DispatchManifest, passedIndices map[int]struct{},
+) ([]byte, string, error) {
+	keptFiles := make(map[string]struct{})
+	droppedFiles := make(map[string]struct{})
+	passedEntries := make([]DispatchManifestEntry, 0, len(passedIndices))
+	for i, entry := range source.Entries {
+		if _, ok := passedIndices[i]; ok {
+			passedEntries = append(passedEntries, entry)
+			for _, p := range collectEntryArtifactPaths(entry) {
+				keptFiles[p] = struct{}{}
+			}
+		} else {
+			for _, p := range collectEntryArtifactPaths(entry) {
+				droppedFiles[p] = struct{}{}
+			}
+		}
+	}
+	droppedOnly := make(map[string]struct{}, len(droppedFiles))
+	for p := range droppedFiles {
+		if _, kept := keptFiles[p]; !kept {
+			droppedOnly[p] = struct{}{}
+		}
+	}
+
+	filtered := DispatchManifest{
+		SchemaVersion: source.SchemaVersion,
+		Compatibility: source.Compatibility,
+		Entries:       passedEntries,
+	}
+	if len(source.Checksums) > 0 {
+		filtered.Checksums = make(map[string]string, len(source.Checksums))
+		for k, v := range source.Checksums {
+			trimmed := strings.TrimSpace(k)
+			if _, drop := droppedOnly[trimmed]; !drop {
+				filtered.Checksums[trimmed] = v
+			}
+		}
+	}
+	raw, err := marshalPrettyJSON(filtered)
+	if err != nil {
+		return nil, "", err
+	}
+	return raw, sha256DigestBytes(raw), nil
 }
 
 type verifyDefinitionIndex struct {
@@ -1004,9 +1147,9 @@ func matchCompatibilityTargets(have, want modelkernelkey.CompatibilityTarget) er
 	return nil
 }
 
-func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *DeviceAOTDisabledError) {
+func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *DeviceAOTDisabledError, bool) {
 	entry := vctx.entry
-	fail := func(reason string, eval *TraceEvaluation) (VerificationEntryReport, *DeviceAOTDisabledError) {
+	fail := func(reason string, eval *TraceEvaluation) (VerificationEntryReport, *DeviceAOTDisabledError, bool) {
 		return VerificationEntryReport{
 			Index:          vctx.index,
 			LocalKernelKey: entry.LocalKernelKey,
@@ -1014,7 +1157,17 @@ func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *Dev
 			Passed:         false,
 			Reason:         reason,
 			Evaluation:     eval,
-		}, nil
+		}, nil, true
+	}
+	failEval := func(reason string, eval *TraceEvaluation) (VerificationEntryReport, *DeviceAOTDisabledError, bool) {
+		return VerificationEntryReport{
+			Index:          vctx.index,
+			LocalKernelKey: entry.LocalKernelKey,
+			Definition:     entry.Definition,
+			Passed:         false,
+			Reason:         reason,
+			Evaluation:     eval,
+		}, nil, false
 	}
 
 	trimmedKey := strings.TrimSpace(entry.LocalKernelKey)
@@ -1064,7 +1217,7 @@ func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *Dev
 			Definition:     entry.Definition,
 			Passed:         false,
 			Reason:         disabledErr.Error(),
-		}, disabledErr
+		}, disabledErr, true
 	}
 
 	entryDefName := strings.TrimSpace(entry.Definition)
@@ -1182,9 +1335,13 @@ func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *Dev
 	if err := json.Unmarshal(traceBytes, &trace); err != nil {
 		return fail(fmt.Sprintf("parse trace %q: %v", entry.TracePath, err), nil)
 	}
-	if err := ValidateTrace(&trace, vctx.thresholds); err != nil {
+	if strings.TrimSpace(trace.Definition) == "" {
 		evalCopy := trace.Evaluation
-		return fail(err.Error(), &evalCopy)
+		return fail("trace definition must not be empty", &evalCopy)
+	}
+	if err := ValidateWorkload(&trace.Workload); err != nil {
+		evalCopy := trace.Evaluation
+		return fail(fmt.Sprintf("trace workload: %v", err), &evalCopy)
 	}
 	if entryDefName != "" && strings.TrimSpace(trace.Definition) != entryDefName {
 		evalCopy := trace.Evaluation
@@ -1193,6 +1350,10 @@ func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *Dev
 	if wlKey := strings.TrimSpace(trace.Workload.LocalKernelKey); wlKey != "" && wlKey != trimmedKey {
 		evalCopy := trace.Evaluation
 		return fail(fmt.Sprintf("trace workload local_kernel_key %q does not match entry localKernelKey %q", wlKey, trimmedKey), &evalCopy)
+	}
+	if err := ValidateEvaluation(&trace.Evaluation, vctx.thresholds); err != nil {
+		evalCopy := trace.Evaluation
+		return failEval(err.Error(), &evalCopy)
 	}
 
 	evalCopy := trace.Evaluation
@@ -1207,7 +1368,7 @@ func verifyManifestEntry(vctx verifyEntryContext) (VerificationEntryReport, *Dev
 		Passed:         true,
 		Reason:         "ok",
 		Evaluation:     &evalCopy,
-	}, nil
+	}, nil, false
 }
 
 func matchLaunchTableToDeviceArtifact(

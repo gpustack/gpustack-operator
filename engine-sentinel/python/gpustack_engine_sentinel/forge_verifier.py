@@ -390,6 +390,9 @@ class VerificationResult:
     thresholds: VerificationThresholds
     entries: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    partial_pass: bool = False
+    dropped_count: int = 0
+    source_dispatch_manifest_digest: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -405,6 +408,13 @@ class VerificationResult:
             },
             "entries": self.entries,
         }
+        if self.partial_pass:
+            out["partialPass"] = True
+            out["droppedCount"] = self.dropped_count
+            if self.source_dispatch_manifest_digest:
+                out["sourceDispatchManifestDigest"] = (
+                    self.source_dispatch_manifest_digest
+                )
         if self.error:
             out["error"] = self.error
         return out
@@ -5887,15 +5897,210 @@ def _unlink_report_if_exists(report_path: Path | str | None) -> None:
             target.unlink()
 
 
+def _write_bytes_atomic(dest_path: Path, data: bytes) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    _unlink_report_if_exists(dest_path)
+    tmp_path = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}"
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, dest_path)
+
+
 def _write_report_atomic(report_path: Path, report: dict[str, Any]) -> None:
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    _unlink_report_if_exists(report_path)
-    tmp_path = report_path.parent / f".{report_path.name}.tmp.{os.getpid()}"
-    tmp_path.write_text(
-        json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
+    encoded = (
+        json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    _write_bytes_atomic(report_path, encoded)
+
+
+def _resolve_verified_manifest_path(
+    report_path: Path | str | None, out_root: Path
+) -> Path | None:
+    """Return ``<verified_dir>/dispatch-manifest.json`` when distinct from ``out_root``."""
+    if report_path is None:
+        return None
+    verified_dir = Path(report_path).parent
+    try:
+        if verified_dir.resolve() == out_root.resolve():
+            return None
+    except OSError:
+        if os.path.abspath(verified_dir) == os.path.abspath(out_root):
+            return None
+    return verified_dir / "dispatch-manifest.json"
+
+
+def _collect_entry_artifact_paths(entry: Mapping[str, Any]) -> set[str]:
+    paths: set[str] = set()
+    for field_name in ("libraryPath", "solutionPath", "tracePath"):
+        raw = entry.get(field_name)
+        if isinstance(raw, str) and raw.strip():
+            paths.add(raw.strip())
+    dev_art = entry.get("deviceArtifact")
+    if isinstance(dev_art, Mapping):
+        for field_name in ("deviceBinaryPath", "launchTablePath"):
+            raw = dev_art.get(field_name)
+            if isinstance(raw, str) and raw.strip():
+                paths.add(raw.strip())
+    return paths
+
+
+def _build_filtered_dispatch_manifest(
+    manifest: Mapping[str, Any],
+    passed_entries: Sequence[dict[str, Any]],
+    dropped_entries: Sequence[dict[str, Any]],
+) -> tuple[bytes, str]:
+    """Build a filtered dispatch-manifest.json containing only passed entries and their checksums."""
+    kept_files: set[str] = set()
+    for entry in passed_entries:
+        kept_files.update(_collect_entry_artifact_paths(entry))
+    dropped_files: set[str] = set()
+    for entry in dropped_entries:
+        dropped_files.update(_collect_entry_artifact_paths(entry))
+    dropped_only_files = dropped_files - kept_files
+
+    filtered: dict[str, Any] = dict(manifest)
+    filtered["entries"] = list(passed_entries)
+    raw_checksums = manifest.get("checksums")
+    if isinstance(raw_checksums, Mapping):
+        filtered["checksums"] = {
+            str(k).strip(): v
+            for k, v in raw_checksums.items()
+            if str(k).strip() not in dropped_only_files
+        }
+    encoded = (
+        json.dumps(filtered, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    digest = f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+    return encoded, digest
+
+
+_PHASE_C_SECURITY_FAILURE_MARKERS: tuple[str, ...] = (
+    "seccomp",
+    "pr_set_no_new_privs",
+    "pr_set_seccomp",
+    "refusing to import non-python or elf",
+    "elf binary magic",
+    "host shared librar",
+    "dlopen",
+    "hidden_hostcall_buffer",
+    "cudadevrt",
+    "cudalaunchdevice",
+    "cudagetparameterbuffer",
+    "verifier_cuda_rdc_forbidden",
+    "verifier_cuda_cdp_forbidden",
+    "verifier_rocm_hostcall_forbidden",
+    "checksum mismatch",
+    "escapes output root",
+    "symlinks are forbidden",
+    "hard-linked files are forbidden",
+    "device_aot artifacts are disabled",
+)
+
+
+def _is_security_or_confinement_failure(
+    reason: str, evaluation: Mapping[str, Any] | None = None
+) -> bool:
+    """Return True if a Phase C failure indicates a security, integrity, or confinement breach."""
+    candidates: list[str] = [reason]
+    if isinstance(evaluation, Mapping):
+        for key in ("error", "reason"):
+            val = evaluation.get(key)
+            if isinstance(val, str) and val:
+                candidates.append(val)
+    combined = "\n".join(candidates).lower()
+    return any(marker in combined for marker in _PHASE_C_SECURITY_FAILURE_MARKERS)
+
+
+def _build_verification_verdict(
+    *,
+    manifest: Mapping[str, Any],
+    manifest_digest: str,
+    raw_entries: Sequence[Any],
+    ordered_reports: list[dict[str, Any]],
+    passed_indices: set[int],
+    passed_count: int,
+    failed_count: int,
+    batch_security_failure: bool,
+    thresholds: VerificationThresholds,
+    report_path: Path | str | None,
+    verified_manifest_path: Path | None,
+) -> tuple[VerificationResult, bytes | None]:
+    """Assemble final VerificationResult and optional filtered dispatch-manifest bytes."""
+    if passed_count > 0 and failed_count == 0:
+        return (
+            VerificationResult(
+                overall_status="PASSED",
+                dispatch_manifest_digest=manifest_digest,
+                passed_count=passed_count,
+                failed_count=0,
+                thresholds=thresholds,
+                entries=ordered_reports,
+                error=None,
+            ),
+            None,
+        )
+
+    if (
+        passed_count > 0
+        and failed_count > 0
+        and not batch_security_failure
+        and (report_path is None or verified_manifest_path is not None)
+    ):
+        passed_raw_entries = [
+            raw_entries[i] for i in range(len(raw_entries)) if i in passed_indices
+        ]
+        dropped_raw_entries = [
+            raw_entries[i] for i in range(len(raw_entries)) if i not in passed_indices
+        ]
+        filtered_bytes, filtered_digest = _build_filtered_dispatch_manifest(
+            manifest, passed_raw_entries, dropped_raw_entries
+        )
+        for rep in ordered_reports:
+            if not rep.get("passed"):
+                rep["dropped"] = True
+        return (
+            VerificationResult(
+                overall_status="PASSED",
+                dispatch_manifest_digest=filtered_digest,
+                passed_count=passed_count,
+                failed_count=failed_count,
+                thresholds=thresholds,
+                entries=ordered_reports,
+                error=None,
+                partial_pass=True,
+                dropped_count=failed_count,
+                source_dispatch_manifest_digest=manifest_digest,
+            ),
+            filtered_bytes,
+        )
+
+    if passed_count == 0:
+        error_msg = "Zero candidate kernels passed verification"
+    elif (
+        not batch_security_failure
+        and report_path is not None
+        and verified_manifest_path is None
+    ):
+        error_msg = (
+            "Partial-pass admission requires report_path parent directory to be "
+            "distinct from output_dir"
+        )
+    else:
+        error_msg = (
+            f"{failed_count} of {passed_count + failed_count} "
+            "candidate kernel(s) failed verification"
+        )
+    return (
+        VerificationResult(
+            overall_status="FAILED",
+            dispatch_manifest_digest=manifest_digest,
+            passed_count=passed_count,
+            failed_count=failed_count,
+            thresholds=thresholds,
+            entries=ordered_reports,
+            error=error_msg,
+        ),
+        None,
     )
-    os.replace(tmp_path, report_path)
 
 
 def _validate_compatibility_match(
@@ -6141,12 +6346,26 @@ def verify_forge_output(
     require_engine_native_baseline: bool | None = None,
 ) -> VerificationResult:
     """Validate dispatch-manifest.json (v1/v2), audit device ELFs & tree, execute candidates, and write report."""
-    _unlink_report_if_exists(report_path)
     in_root = Path(input_dir)
     out_root = Path(output_dir)
+    verified_manifest_path = _resolve_verified_manifest_path(report_path, out_root)
+    _unlink_report_if_exists(report_path)
+    _unlink_report_if_exists(verified_manifest_path)
 
-    def _finalize(result: VerificationResult) -> VerificationResult:
+    def _finalize(
+        result: VerificationResult,
+        *,
+        filtered_manifest_bytes: bytes | None = None,
+    ) -> VerificationResult:
         if report_path is not None:
+            if filtered_manifest_bytes is not None:
+                if verified_manifest_path is None:
+                    raise RuntimeError(
+                        "Cannot write filtered dispatch-manifest.json when report_path shares output_dir"
+                    )
+                _write_bytes_atomic(verified_manifest_path, filtered_manifest_bytes)
+            else:
+                _unlink_report_if_exists(verified_manifest_path)
             _write_report_atomic(Path(report_path), result.to_dict())
         return result
 
@@ -6354,10 +6573,13 @@ def verify_forge_output(
         ] = []
         passed_count = 0
         failed_count = 0
+        batch_security_failure = False
+        seen_keys: set[str] = set()
 
         for idx, entry in enumerate(raw_entries):
             if not isinstance(entry, dict):
                 failed_count += 1
+                batch_security_failure = True
                 entry_reports[idx] = {
                     "index": idx,
                     "localKernelKey": "",
@@ -6373,6 +6595,11 @@ def verify_forge_output(
                     raw_key,
                     allow_capture_units=True,
                 )
+                if raw_key in seen_keys:
+                    raise ValueError(
+                        f"Duplicate localKernelKey in dispatch-manifest.json: {raw_key!r}"
+                    )
+                seen_keys.add(raw_key)
                 is_capture_op, entry_capture_unit = _validate_entry_op_and_capture_unit(
                     raw_key=raw_key,
                     parsed_key=parsed_key,
@@ -6519,6 +6746,7 @@ def verify_forge_output(
                 )
             except Exception as exc:
                 failed_count += 1
+                batch_security_failure = True
                 entry_reports[idx] = {
                     "index": idx,
                     "localKernelKey": raw_key,
@@ -6605,38 +6833,40 @@ def verify_forge_output(
                 }
 
         # Phase C: Execute statically audited candidates.
+        passed_indices: set[int] = set()
         for item in validated_entries:
             ok, rep = _run_one_validated_entry(*item)
             if ok:
                 passed_count += 1
+                passed_indices.add(item[0])
             else:
                 failed_count += 1
+                eval_obj = rep.get("evaluation")
+                if _is_security_or_confinement_failure(
+                    str(rep.get("reason") or ""),
+                    eval_obj if isinstance(eval_obj, Mapping) else None,
+                ):
+                    batch_security_failure = True
             entry_reports[item[0]] = rep
 
         ordered_reports = [r for r in entry_reports if r is not None]
-        overall = "PASSED" if passed_count > 0 and failed_count == 0 else "FAILED"
-        if overall == "PASSED":
-            error_msg = None
-        elif passed_count == 0:
-            error_msg = "Zero candidate kernels passed verification"
-        else:
-            error_msg = (
-                f"{failed_count} of {passed_count + failed_count} "
-                "candidate kernel(s) failed verification"
-            )
-        return _finalize(
-            VerificationResult(
-                overall_status=overall,
-                dispatch_manifest_digest=manifest_digest,
-                passed_count=passed_count,
-                failed_count=failed_count,
-                thresholds=thresholds,
-                entries=ordered_reports,
-                error=error_msg,
-            )
+        verdict, filtered_bytes = _build_verification_verdict(
+            manifest=manifest,
+            manifest_digest=manifest_digest,
+            raw_entries=raw_entries,
+            ordered_reports=ordered_reports,
+            passed_indices=passed_indices,
+            passed_count=passed_count,
+            failed_count=failed_count,
+            batch_security_failure=batch_security_failure,
+            thresholds=thresholds,
+            report_path=report_path,
+            verified_manifest_path=verified_manifest_path,
         )
+        return _finalize(verdict, filtered_manifest_bytes=filtered_bytes)
     except BaseException:
         _unlink_report_if_exists(report_path)
+        _unlink_report_if_exists(verified_manifest_path)
         raise
 
 
@@ -7519,17 +7749,30 @@ def main(argv: list[str] | None = None) -> int:
         failed_entries = [
             {
                 "key": e.get("localKernelKey"),
-                "status": e.get("status"),
+                "passed": e.get("passed"),
                 "reason": e.get("reason") or e.get("error"),
-                "speedup": e.get("speedupRatio"),
-                "maxAbs": e.get("maxAbsError"),
-                "maxRel": e.get("maxRelError"),
             }
             for e in result.entries
-            if e.get("status") != "PASSED"
+            if not e.get("passed")
         ]
         summary = {"error": result.error, "failed": failed_entries}
         sys.stderr.write(f"forge-verifier FAILED: {json.dumps(summary)}\n")
+        sys.stderr.flush()
+    elif result.partial_pass:
+        dropped_entries = [
+            {
+                "key": e.get("localKernelKey"),
+                "reason": e.get("reason"),
+            }
+            for e in result.entries
+            if not e.get("passed")
+        ]
+        summary = {
+            "passedCount": result.passed_count,
+            "droppedCount": result.dropped_count,
+            "dropped": dropped_entries,
+        }
+        sys.stderr.write(f"forge-verifier PARTIAL_PASS: {json.dumps(summary)}\n")
         sys.stderr.flush()
     return 0 if result.overall_status == "PASSED" else 1
 
