@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -24,6 +23,7 @@ import (
 	kueuectrlconst "sigs.k8s.io/kueue/pkg/controller/constants"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	forgerstep "gpustack.ai/gpustack/pkg/modelforger/step"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/nodefeature"
@@ -49,6 +49,9 @@ const (
 	// StepMountPath is where the forge-step emptyDir is mounted when state-preserving step wrapping
 	// is active.
 	StepMountPath = "/var/run/gpustack/forge/step"
+	// ToolsMountPath is where the read-only forge-tools emptyDir carrying gpustack-forge-step is
+	// mounted on external forge-runner and forge-verifier containers when stateOutput is enabled.
+	ToolsMountPath = "/var/run/gpustack/forge/tools"
 	// SentinelMountPath is where the staged engine-sentinel Python package is mounted in External mode.
 	SentinelMountPath = "/var/run/gpustack/forge/sentinel"
 	// EnginePluginMountPath is where the staged ForgeEnginePlugin/v1 bundle is mounted read-only.
@@ -65,6 +68,10 @@ const (
 	TmpMountPath = "/tmp"
 	// OperatorSentinelSourceDir is where the unpacked engine-sentinel package lives in the operator image.
 	OperatorSentinelSourceDir = "/etc/gpustack/lib/engine-sentinel"
+	// ForgeStepBinaryName names the static step-wrapper binary staged into ToolsMountPath.
+	ForgeStepBinaryName = "gpustack-forge-step"
+	// OperatorForgeStepSourcePath is where the static gpustack-forge-step binary lives in the operator image.
+	OperatorForgeStepSourcePath = "/usr/bin/gpustack-forge-step"
 
 	// InputVolumeName names the read-only input ConfigMap volume on ForgeSandbox.
 	InputVolumeName = "forge-input"
@@ -81,6 +88,8 @@ const (
 	KBVolumeNamePrefix = "forge-kb-"
 	// StepVolumeName names the emptyDir volume sharing step exit metadata between wrapped initContainers.
 	StepVolumeName = "forge-step"
+	// ToolsVolumeName names the read-only emptyDir volume staging gpustack-forge-step in External mode.
+	ToolsVolumeName = "forge-tools"
 	// SentinelVolumeName names the emptyDir volume staging gpustack-engine-sentinel in External mode.
 	SentinelVolumeName = "forge-sentinel"
 	// EnginePluginVolumeName names the emptyDir volume staging an optional ForgeEnginePlugin/v1 bundle.
@@ -96,17 +105,17 @@ const (
 	ForgeSandboxMetricsPortName = "metrics"
 
 	// StepRunnerExitCodeFile names the file inside StepMountPath recording forge-runner's exit code.
-	StepRunnerExitCodeFile = "runner-exit-code"
+	StepRunnerExitCodeFile = forgerstep.RunnerExitCodeFile
 	// StepTerminationPrefix prefixes wrapped initContainer termination messages in /dev/termination-log.
-	StepTerminationPrefix = "gpustack-step-v1:"
+	StepTerminationPrefix = forgerstep.TerminationPrefix
 	// StepTerminationSkipped marks a wrapped step skipped because an upstream step failed.
-	StepTerminationSkipped = "skipped"
+	StepTerminationSkipped = forgerstep.TerminationSkipped
 	// StepRoleRunner identifies the forge-runner role in step-wrapper invocations.
-	StepRoleRunner = "runner"
+	StepRoleRunner = forgerstep.RoleRunner
 	// StepRoleVerifier identifies the forge-verifier role in step-wrapper invocations.
-	StepRoleVerifier = "verifier"
+	StepRoleVerifier = forgerstep.RoleVerifier
 	// MaxStepTerminationBytes is Kubelet's 4096-byte cap on /dev/termination-log payloads.
-	MaxStepTerminationBytes = 4096
+	MaxStepTerminationBytes = forgerstep.MaxTerminationBytes
 
 	// RunnerContainerName names the synthesis initContainer inside ForgeSandbox.
 	RunnerContainerName = "forge-runner"
@@ -216,8 +225,8 @@ var (
 	enginePluginSizeLimitQty       = resource.MustParse("32Mi")
 	baselineSizeLimitQty           = resource.MustParse("16Mi")
 	stepSizeLimitQty               = resource.MustParse("1Mi")
+	toolsSizeLimitQty              = resource.MustParse("16Mi")
 	safeConfigMapKeyCharRe         = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
-	externalRunnerStepScript       = buildExternalRunnerStepScript(StepMountPath, defaultTerminationLogPath)
 )
 
 // InputConfigMapSpec holds the inputs used to render a ForgeSandbox input ConfigMap.
@@ -888,7 +897,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Env:             mockRunnerEnvVars(stateOutput, runnerEngineImageValue, kbDirValue),
 			Resources:       *gpuResources.DeepCopy(),
 			SecurityContext: sandboxContainerSecurityContext(),
-			VolumeMounts:    runnerVolumeMounts(stateEnabled, kbMounts),
+			VolumeMounts:    runnerVolumeMounts(stateEnabled, false, kbMounts),
 		}
 		initContainers = []core.Container{
 			mockRunner,
@@ -902,7 +911,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				SecurityContext:          sandboxContainerSecurityContext(),
 				// Mock mode runs the built-in Go verifier and intentionally omits
 				// forge-stage-sentinel and stage-engine-plugin regardless of EnableEnginePlugin.
-				VolumeMounts: verifierVolumeMounts(stateEnabled, false, false),
+				VolumeMounts: verifierVolumeMounts(stateEnabled, false, false, false),
 			},
 		}
 	} else {
@@ -914,6 +923,16 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 			},
 		})
+		if stateEnabled {
+			volumes = append(volumes, core.Volume{
+				Name: ToolsVolumeName,
+				VolumeSource: core.VolumeSource{
+					EmptyDir: &core.EmptyDirVolumeSource{
+						SizeLimit: ptr.To(toolsSizeLimitQty.DeepCopy()),
+					},
+				},
+			})
+		}
 		if enableEnginePlugin {
 			volumes = append(volumes,
 				EnginePluginVolume(),
@@ -928,6 +947,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			)
 		}
 		baselineFilePath := path.Join(BaselineMountPath, BaselineFileName)
+		forgeStepPath := path.Join(ToolsMountPath, ForgeStepBinaryName)
 		runner := spec.SandboxSpec.Runner
 		runnerEnv := buildSandboxRunnerEnv(runner.Env, stateOutput, runnerEngineImageValue, kbDirValue)
 		if enableEnginePlugin {
@@ -936,7 +956,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Value: baselineFilePath,
 			})
 		}
-		runnerMounts := runnerVolumeMounts(stateEnabled, kbMounts)
+		runnerMounts := runnerVolumeMounts(stateEnabled, stateEnabled, kbMounts)
 		if enableEnginePlugin {
 			runnerMounts = append(runnerMounts, core.VolumeMount{
 				Name:      BaselineVolumeName,
@@ -964,7 +984,12 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			VolumeMounts:    runnerMounts,
 		}
 		if stateEnabled {
-			runnerContainer.Command = []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}
+			runnerContainer.Command = []string{
+				forgeStepPath,
+				"--role", StepRoleRunner,
+				"--step-dir", StepMountPath,
+				"--",
+			}
 			if n := len(runner.Command) + len(runner.Args); n > 0 {
 				mergedArgs := make([]string, 0, n)
 				mergedArgs = append(mergedArgs, runner.Command...)
@@ -989,12 +1014,14 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 		extVerifierCommand := []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}
 		extVerifierArgs := verifierArgs(reportPath, spec.Thresholds)
 		if stateEnabled {
-			extVerifierCommand = []string{"python3", "-m", "gpustack_engine_sentinel.forge_step"}
-			extVerifierArgs = append([]string{
+			extVerifierCommand = []string{
+				forgeStepPath,
 				"--role", StepRoleVerifier,
 				"--step-dir", StepMountPath,
 				"--skip-if-runner-failed",
 				"--",
+			}
+			extVerifierArgs = append([]string{
 				"python3", "-m", "gpustack_engine_sentinel.forge_verifier",
 			}, extVerifierArgs...)
 		}
@@ -1027,14 +1054,32 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				},
 			)
 		}
+		stageSentinelCommand := []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"}
+		stageSentinelMounts := []core.VolumeMount{
+			{Name: SentinelVolumeName, MountPath: SentinelMountPath},
+		}
+		if stateEnabled {
+			stageSentinelCommand = []string{
+				"/bin/sh", "-c",
+				fmt.Sprintf(
+					"set -e; cp -R %s/. %s/ && install -m 0755 %s %s",
+					OperatorSentinelSourceDir,
+					SentinelMountPath,
+					OperatorForgeStepSourcePath,
+					forgeStepPath,
+				),
+			}
+			stageSentinelMounts = append(stageSentinelMounts, core.VolumeMount{
+				Name:      ToolsVolumeName,
+				MountPath: ToolsMountPath,
+			})
+		}
 		stageSentinelContainer := core.Container{
 			Name:            StageSentinelContainerName,
 			Image:           operatorImage,
-			Command:         []string{"cp", "-R", OperatorSentinelSourceDir + "/.", SentinelMountPath + "/"},
+			Command:         stageSentinelCommand,
 			SecurityContext: sandboxContainerSecurityContext(),
-			VolumeMounts: []core.VolumeMount{
-				{Name: SentinelVolumeName, MountPath: SentinelMountPath},
-			},
+			VolumeMounts:    stageSentinelMounts,
 		}
 		verifierContainer := core.Container{
 			Name:                     VerifierContainerName,
@@ -1046,9 +1091,10 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			Resources:                *gpuResources.DeepCopy(),
 			SecurityContext:          sandboxContainerSecurityContext(),
 			// forge-verifier intentionally NEVER mounts forge-baseline; it always re-measures stock latency independently.
-			VolumeMounts: verifierVolumeMounts(stateEnabled, true, enableEnginePlugin),
+			VolumeMounts: verifierVolumeMounts(stateEnabled, true, enableEnginePlugin, stateEnabled),
 		}
-		if enableEnginePlugin {
+		switch {
+		case enableEnginePlugin:
 			baselineTimeoutSec := min(int64(60), max(int64(15), deadlineSeconds/20))
 			baselineContainer := core.Container{
 				Name:                     BaselineContainerName,
@@ -1091,7 +1137,13 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				runnerContainer,
 				verifierContainer,
 			}
-		} else {
+		case stateEnabled:
+			initContainers = []core.Container{
+				stageSentinelContainer,
+				runnerContainer,
+				verifierContainer,
+			}
+		default:
 			initContainers = []core.Container{
 				runnerContainer,
 				stageSentinelContainer,
@@ -1303,9 +1355,10 @@ func buildSandboxRunnerEnv(
 // runnerVolumeMounts mounts the input ConfigMap read-only, the output and /tmp emptyDirs writable,
 // and any resolved knowledgePacks read-only under /var/run/gpustack/forge/kb/<name> on
 // forge-runner only. When stateOutput is enabled, both the campaign-state emptyDir and the
-// step-coordination emptyDir are mounted writable on forge-runner.
-func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount) []core.VolumeMount {
-	mounts := make([]core.VolumeMount, 0, 5+len(kbMounts))
+// step-coordination emptyDir are mounted writable on forge-runner, and in External mode the
+// forge-tools emptyDir carrying gpustack-forge-step is mounted read-only.
+func runnerVolumeMounts(stateEnabled, mountTools bool, kbMounts []SandboxKnowledgePackMount) []core.VolumeMount {
+	mounts := make([]core.VolumeMount, 0, 6+len(kbMounts))
 	mounts = append(mounts,
 		core.VolumeMount{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		core.VolumeMount{Name: OutputVolumeName, MountPath: OutputMountPath},
@@ -1316,6 +1369,9 @@ func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount)
 			core.VolumeMount{Name: StateVolumeName, MountPath: StateMountPath},
 			core.VolumeMount{Name: StepVolumeName, MountPath: StepMountPath},
 		)
+	}
+	if mountTools {
+		mounts = append(mounts, core.VolumeMount{Name: ToolsVolumeName, MountPath: ToolsMountPath, ReadOnly: true})
 	}
 	for _, kb := range kbMounts {
 		mounts = append(mounts, core.VolumeMount{
@@ -1328,9 +1384,9 @@ func runnerVolumeMounts(stateEnabled bool, kbMounts []SandboxKnowledgePackMount)
 }
 
 // verifierVolumeMounts mounts input and output read-only, verified and /tmp writable, sentinel
-// and optional engine plugin read-only in External mode, and forge-step read-only when
-// state-preserving step wrapping is enabled.
-func verifierVolumeMounts(stateEnabled, mountSentinel, mountPlugin bool) []core.VolumeMount {
+// and optional engine plugin read-only in External mode, and forge-step plus forge-tools read-only
+// when state-preserving step wrapping is enabled.
+func verifierVolumeMounts(stateEnabled, mountSentinel, mountPlugin, mountTools bool) []core.VolumeMount {
 	mounts := []core.VolumeMount{
 		{Name: InputVolumeName, MountPath: InputMountPath, ReadOnly: true},
 		{Name: OutputVolumeName, MountPath: OutputMountPath, ReadOnly: true},
@@ -1345,6 +1401,9 @@ func verifierVolumeMounts(stateEnabled, mountSentinel, mountPlugin bool) []core.
 	}
 	if stateEnabled {
 		mounts = append(mounts, core.VolumeMount{Name: StepVolumeName, MountPath: StepMountPath, ReadOnly: true})
+	}
+	if mountTools {
+		mounts = append(mounts, core.VolumeMount{Name: ToolsVolumeName, MountPath: ToolsMountPath, ReadOnly: true})
 	}
 	return mounts
 }
@@ -1381,209 +1440,13 @@ func LastNonEmptyLine(message string) string {
 
 // FormatStepSkipped formats the termination-log payload written when a wrapped step is skipped.
 func FormatStepSkipped() string {
-	return StepTerminationPrefix + StepTerminationSkipped + "\n"
+	return forgerstep.FormatSkipped()
 }
 
 // FormatStepTermination formats the gpustack-step-v1 termination-log payload capped at
 // MaxStepTerminationBytes (4096 bytes).
 func FormatStepTermination(exitCode int32, message string) string {
-	header := StepTerminationPrefix + strconv.FormatInt(int64(exitCode), 10) + "\n"
-	trimmed := strings.TrimRight(message, "\r\n")
-	if strings.TrimSpace(trimmed) == "" {
-		return header
-	}
-	budget := MaxStepTerminationBytes - len(header)
-	if budget <= 0 {
-		return header[:MaxStepTerminationBytes]
-	}
-	if len(trimmed) <= budget {
-		if len(trimmed)+1 <= budget {
-			return header + trimmed + "\n"
-		}
-		return header + trimmed
-	}
-	lastLine := LastNonEmptyLine(trimmed)
-	if len(lastLine) > budget {
-		return header + truncateUTF8Prefix(lastLine, budget)
-	}
-	return header + truncateUTF8Suffix(trimmed, budget)
-}
-
-func truncateUTF8Prefix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for back := 0; back < 3 && cut > 0 && !utf8.ValidString(s[:cut]); back++ {
-		cut--
-	}
-	return s[:cut]
-}
-
-func truncateUTF8Suffix(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	start := len(s) - maxBytes
-	for fwd := 0; fwd < 3 && start < len(s) && !utf8.RuneStart(s[start]); fwd++ {
-		start++
-	}
-	return s[start:]
-}
-
-func shellSingleQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func buildExternalRunnerStepScript(stepDir, termLogPath string) string {
-	return fmt.Sprintf(`set +e
-step_dir=%s
-term_log=%s
-fifo="$step_dir/.out.fifo"
-last_file="$step_dir/.last-line"
-rm -f "$fifo" "$last_file" 2>/dev/null || true
-: > "$term_log" 2>/dev/null || true
-last_line=''
-child_pid=''
-sig_fired=0
-forward_sig() {
-  sig_fired=1
-  if [ -n "$child_pid" ]; then
-    kill -s "$1" "$child_pid" 2>/dev/null || true
-  fi
-}
-wait_child() {
-  while :; do
-    sig_fired=0
-    wait "$child_pid"
-    rc=$?
-    if [ "$sig_fired" -eq 0 ] || ! kill -0 "$child_pid" 2>/dev/null; then
-      break
-    fi
-  done
-  child_pid=''
-}
-trap 'forward_sig TERM' TERM
-trap 'forward_sig INT' INT
-have_awk=0
-if command -v awk >/dev/null 2>&1 && LC_ALL=C awk 'BEGIN{exit 0}' </dev/null >/dev/null 2>&1; then
-  have_awk=1
-fi
-if [ "$#" -eq 0 ]; then
-  rc=2
-  last_line='sandbox.runner.command is required when stateOutput is enabled'
-  printf '%%s\n' "$last_line" >&2
-elif [ "$have_awk" -eq 1 ] && command -v mkfifo >/dev/null 2>&1 && mkfifo "$fifo" 2>/dev/null; then
-  awk_stream_flags=''
-  awk_probe_out=$(LC_ALL=C awk -W interactive 'BEGIN{exit 0}' </dev/null 2>&1)
-  if [ "$?" -eq 0 ] && [ -z "$awk_probe_out" ]; then
-    awk_stream_flags='-W interactive'
-  fi
-  LC_ALL=C awk $awk_stream_flags -v last_file="$last_file" '
-    {
-      print $0
-      fflush()
-      line = $0
-      gsub(/\r/, "\n", line)
-      n = split(line, parts, "\n")
-      for (i = 1; i <= n; i++) {
-        s = parts[i]
-        sub(/^[ \t]+/, "", s)
-        sub(/[ \t]+$/, "", s)
-        if (s != "") {
-          last = substr(s, 1, 4000)
-        }
-      }
-    }
-    END {
-      if (last != "") {
-        printf "%%s", last > last_file
-      }
-    }
-  ' < "$fifo" &
-  awk_pid=$!
-  "$@" > "$fifo" 2>&1 &
-  child_pid=$!
-  wait_child
-  wait "$awk_pid" 2>/dev/null || true
-  if [ -f "$last_file" ]; then
-    last_line=$(cat "$last_file" 2>/dev/null || true)
-  fi
-  rm -f "$fifo" "$last_file" 2>/dev/null || true
-else
-  rm -f "$fifo" "$last_file" 2>/dev/null || true
-  "$@" &
-  child_pid=$!
-  wait_child
-fi
-printf '%%s\n' "$rc" > "$step_dir/%s"
-msg=''
-if [ -s "$term_log" ]; then
-  if [ "$have_awk" -eq 1 ]; then
-    msg=$(LC_ALL=C awk '
-      {
-        lines[NR] = $0
-        s = $0
-        gsub(/\r/, "", s)
-        sub(/^[ \t]+/, "", s)
-        sub(/[ \t]+$/, "", s)
-        if (s != "") {
-          nonempty = NR
-        }
-      }
-      END {
-        if (nonempty > 0) {
-          for (i = 1; i <= nonempty; i++) {
-            if (i > 1) printf "\n"
-            printf "%%s", lines[i]
-          }
-        }
-      }
-    ' "$term_log" 2>/dev/null || true)
-  else
-    msg=$(cat "$term_log" 2>/dev/null || true)
-  fi
-fi
-if [ -z "$msg" ] && [ "$rc" -ne 0 ]; then
-  msg="$last_line"
-fi
-hdr="%s$rc"
-if [ -n "$msg" ]; then
-  if [ "$have_awk" -eq 1 ]; then
-    budget=$((%d - ${#hdr} - 1))
-    msg=$(printf '%%s' "$msg" | LC_ALL=C awk -v budget="$budget" '
-      {
-        if (NR > 1) buf = buf "\n" $0
-        else buf = $0
-        line = $0
-        gsub(/\r/, "\n", line)
-        n = split(line, parts, "\n")
-        for (i = 1; i <= n; i++) {
-          s = parts[i]
-          sub(/^[ \t]+/, "", s)
-          sub(/[ \t]+$/, "", s)
-          if (s != "") last = s
-        }
-      }
-      END {
-        if (length(buf) <= budget) {
-          printf "%%s", buf
-        } else if (length(last) > budget) {
-          printf "%%s", substr(last, 1, budget)
-        } else {
-          printf "%%s", substr(buf, length(buf) - budget + 1)
-        }
-      }
-    ' 2>/dev/null || printf '%%.4000s' "$msg")
-    printf '%%s\n%%s' "$hdr" "$msg" > "$term_log"
-  else
-    printf '%%s\n%%.4000s' "$hdr" "$msg" > "$term_log"
-  fi
-else
-  printf '%%s\n' "$hdr" > "$term_log"
-fi
-exit 0
-`, shellSingleQuote(stepDir), shellSingleQuote(termLogPath), StepRunnerExitCodeFile, StepTerminationPrefix, MaxStepTerminationBytes)
+	return forgerstep.FormatTermination(exitCode, message)
 }
 
 func mergeImagePullSecrets(

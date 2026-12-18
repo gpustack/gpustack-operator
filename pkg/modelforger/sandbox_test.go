@@ -1,18 +1,13 @@
 package modelforger
 
 import (
-	"bytes"
-	"os"
-	"os/exec"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -892,10 +887,25 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		require.NotNil(t, stepVol.EmptyDir)
 		require.True(t, stepSizeLimitQty.Equal(*stepVol.EmptyDir.SizeLimit))
 
+		toolsVol, ok := vols[ToolsVolumeName]
+		require.True(t, ok, "enabled stateOutput in External mode must add the %s volume", ToolsVolumeName)
+		require.NotNil(t, toolsVol.EmptyDir)
+		require.True(t, toolsSizeLimitQty.Equal(*toolsVol.EmptyDir.SizeLimit))
+
+		require.Equal(t, StageSentinelContainerName, pod.Spec.InitContainers[0].Name)
 		stageCtr := initContainerByName(t, pod, StageSentinelContainerName)
 		runnerCtr := initContainerByName(t, pod, RunnerContainerName)
 		verifierCtr := initContainerByName(t, pod, VerifierContainerName)
 		require.Equal(t, RunnerContainerName, runnerCtr.Name)
+		require.Empty(t, stageCtr.Args)
+		require.Empty(t, stageCtr.TerminationMessagePolicy)
+		stageToolsMount, ok := mountByName(stageCtr)[ToolsVolumeName]
+		require.True(t, ok, "stage-sentinel must mount %s writable", ToolsVolumeName)
+		require.Equal(t, ToolsMountPath, stageToolsMount.MountPath)
+		require.False(t, stageToolsMount.ReadOnly)
+		require.Len(t, stageCtr.Command, 3)
+		require.Contains(t, stageCtr.Command[2], "install -m 0755 "+OperatorForgeStepSourcePath+" "+path.Join(ToolsMountPath, ForgeStepBinaryName))
+
 		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
 		require.True(t, ok, "runner must mount the state volume")
 		require.Equal(t, StateMountPath, stateMount.MountPath)
@@ -906,36 +916,57 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		require.Equal(t, StepMountPath, runnerStepMount.MountPath)
 		require.False(t, runnerStepMount.ReadOnly)
 
-		// External runner is wrapped by /bin/sh -c externalRunnerStepScript -- <command> <args...>.
-		require.Equal(t, []string{"/bin/sh", "-c", externalRunnerStepScript, "--"}, runnerCtr.Command)
+		runnerToolsMount, ok := mountByName(runnerCtr)[ToolsVolumeName]
+		require.True(t, ok, "runner must mount %s read-only", ToolsVolumeName)
+		require.Equal(t, ToolsMountPath, runnerToolsMount.MountPath)
+		require.True(t, runnerToolsMount.ReadOnly)
+		require.NotContains(t, mountByName(runnerCtr), SentinelVolumeName)
+
+		forgeStepPath := path.Join(ToolsMountPath, ForgeStepBinaryName)
+		require.Equal(t, []string{
+			forgeStepPath,
+			"--role", StepRoleRunner,
+			"--step-dir", StepMountPath,
+			"--",
+		}, runnerCtr.Command)
 		require.Equal(t, []string{"forge-runner", "forge", "--budget", "4"}, runnerCtr.Args)
 
-		// External verifier mounts forge-step read-only and runs via gpustack_engine_sentinel.forge_step.
 		verifierStepMount, ok := mountByName(verifierCtr)[StepVolumeName]
 		require.True(t, ok, "verifier must mount the step volume")
 		require.Equal(t, StepMountPath, verifierStepMount.MountPath)
 		require.True(t, verifierStepMount.ReadOnly)
-		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_step"}, verifierCtr.Command)
+
+		verifierToolsMount, ok := mountByName(verifierCtr)[ToolsVolumeName]
+		require.True(t, ok, "verifier must mount %s read-only", ToolsVolumeName)
+		require.Equal(t, ToolsMountPath, verifierToolsMount.MountPath)
+		require.True(t, verifierToolsMount.ReadOnly)
+
 		require.Equal(t, []string{
+			forgeStepPath,
 			"--role", StepRoleVerifier,
 			"--step-dir", StepMountPath,
 			"--skip-if-runner-failed",
 			"--",
+		}, verifierCtr.Command)
+		require.Equal(t, []string{
 			"python3", "-m", "gpustack_engine_sentinel.forge_verifier",
-		}, verifierCtr.Args[:9])
+		}, verifierCtr.Args[:3])
 		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, verifierCtr.TerminationMessagePolicy)
 
-		// Verifier, stage-sentinel, baseline, and hold containers never mount the state volume; stage and hold never mount step.
+		// Verifier, stage-sentinel, baseline, and hold never mount state; baseline, stage-engine-plugin, and hold never mount tools; stage and hold never mount step.
 		for _, ctr := range pod.Spec.InitContainers {
-			if ctr.Name == RunnerContainerName {
-				continue
+			if ctr.Name != RunnerContainerName {
+				require.NotContains(t, mountByName(ctr), StateVolumeName)
 			}
-			require.NotContains(t, mountByName(ctr), StateVolumeName)
+			if ctr.Name != StageSentinelContainerName && ctr.Name != RunnerContainerName && ctr.Name != VerifierContainerName {
+				require.NotContains(t, mountByName(ctr), ToolsVolumeName)
+			}
 		}
 		require.NotContains(t, mountByName(stageCtr), StepVolumeName)
 		for _, ctr := range pod.Spec.Containers {
 			require.NotContains(t, mountByName(ctr), StateVolumeName)
 			require.NotContains(t, mountByName(ctr), StepVolumeName)
+			require.NotContains(t, mountByName(ctr), ToolsVolumeName)
 		}
 
 		// The operator-injected variables stay ahead of the user env and include GPUSTACK_FORGE_PREVIOUS_STATE_DIR="".
@@ -954,6 +985,34 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 			{Name: "LOOPWRIGHT_MODEL", Value: "gpt-5"},
 			{Name: EnvForgeBaselineFile, Value: path.Join(BaselineMountPath, BaselineFileName)},
 		}, runnerCtr.Env)
+	})
+
+	t.Run("enabled state output with EnableEnginePlugin=false orders forge-stage-sentinel first and isolates forge-tools", func(t *testing.T) {
+		t.Parallel()
+
+		spec := externalSpec(&workercore.ModelDeploymentForgerSandboxStateOutput{
+			Enabled:   true,
+			SizeLimit: &stateLimit,
+		})
+		spec.EnableEnginePlugin = ptr.To(false)
+		pod, err := BuildSandboxPod(spec)
+		require.NoError(t, err)
+		assertRestrictedPSACompliant(t, pod)
+
+		require.Len(t, pod.Spec.InitContainers, 3)
+		require.Equal(t, StageSentinelContainerName, pod.Spec.InitContainers[0].Name)
+		require.Equal(t, RunnerContainerName, pod.Spec.InitContainers[1].Name)
+		require.Equal(t, VerifierContainerName, pod.Spec.InitContainers[2].Name)
+		stageTools, ok := mountByName(pod.Spec.InitContainers[0])[ToolsVolumeName]
+		require.True(t, ok, "stage-sentinel must mount %s", ToolsVolumeName)
+		require.False(t, stageTools.ReadOnly)
+		runnerTools, ok := mountByName(pod.Spec.InitContainers[1])[ToolsVolumeName]
+		require.True(t, ok, "runner must mount %s", ToolsVolumeName)
+		require.True(t, runnerTools.ReadOnly)
+		require.NotContains(t, mountByName(pod.Spec.InitContainers[1]), SentinelVolumeName)
+		verifierTools, ok := mountByName(pod.Spec.InitContainers[2])[ToolsVolumeName]
+		require.True(t, ok, "verifier must mount %s", ToolsVolumeName)
+		require.True(t, verifierTools.ReadOnly)
 	})
 
 	t.Run("enabled state output wraps Mock mode runner and verifier with model-forger run-step", func(t *testing.T) {
@@ -978,6 +1037,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 
 		require.Contains(t, volumeByName(pod), StateVolumeName)
 		require.Contains(t, volumeByName(pod), StepVolumeName)
+		require.NotContains(t, volumeByName(pod), ToolsVolumeName)
 		runnerCtr := pod.Spec.InitContainers[0]
 		verifierCtr := pod.Spec.InitContainers[1]
 		stateMount, ok := mountByName(runnerCtr)[StateVolumeName]
@@ -1049,11 +1109,14 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 
 		require.NotContains(t, volumeByName(pod), StateVolumeName)
 		require.NotContains(t, volumeByName(pod), StepVolumeName)
+		require.NotContains(t, volumeByName(pod), ToolsVolumeName)
 		runnerCtr := initContainerByName(t, pod, RunnerContainerName)
 		verifierCtr := initContainerByName(t, pod, VerifierContainerName)
 		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
 		require.NotContains(t, mountByName(runnerCtr), StepVolumeName)
+		require.NotContains(t, mountByName(runnerCtr), ToolsVolumeName)
 		require.NotContains(t, mountByName(verifierCtr), StepVolumeName)
+		require.NotContains(t, mountByName(verifierCtr), ToolsVolumeName)
 		require.Equal(t, []string{"forge-runner"}, runnerCtr.Command)
 		require.Equal(t, []string{"forge", "--budget", "4"}, runnerCtr.Args)
 		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}, verifierCtr.Command)
@@ -1079,10 +1142,12 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 
 		require.NotContains(t, volumeByName(pod), StateVolumeName)
 		require.NotContains(t, volumeByName(pod), StepVolumeName)
+		require.NotContains(t, volumeByName(pod), ToolsVolumeName)
 		runnerCtr := initContainerByName(t, pod, RunnerContainerName)
 		verifierCtr := initContainerByName(t, pod, VerifierContainerName)
 		require.NotContains(t, mountByName(runnerCtr), StateVolumeName)
 		require.NotContains(t, mountByName(runnerCtr), StepVolumeName)
+		require.NotContains(t, mountByName(runnerCtr), ToolsVolumeName)
 		require.Equal(t, []string{"forge-runner"}, runnerCtr.Command)
 		require.Equal(t, []string{"python3", "-m", "gpustack_engine_sentinel.forge_verifier"}, verifierCtr.Command)
 		vals := envValues(runnerCtr)
@@ -1117,7 +1182,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 	})
 }
 
-func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
+func TestParseStepTermination(t *testing.T) {
 	t.Parallel()
 
 	t.Run("ParseStepTermination and LastNonEmptyLine table cases", func(t *testing.T) {
@@ -1237,339 +1302,6 @@ func TestParseStepTermination_AndExternalRunnerStepScript(t *testing.T) {
 		parsedSingle := ParseStepTermination(&core.ContainerStateTerminated{ExitCode: 0, Message: formattedSingle})
 		require.Equal(t, int32(2), parsedSingle.ExitCode)
 		require.True(t, strings.HasPrefix(parsedSingle.Message, "RuntimeError: é"))
-	})
-
-	t.Run("POSIX /bin/sh externalRunnerStepScript live execution cases", func(t *testing.T) {
-		t.Parallel()
-
-		cases := []struct {
-			name         string
-			args         func(termLogPath string) []string
-			wantCodeFile string
-			wantParsed   StepTermination
-			wantOutSub   string
-		}{
-			{
-				name: "exit 0 writes 0 and clean header",
-				args: func(string) []string {
-					return []string{"/bin/sh", "-c", "printf 'step 1\\nstep 2\\n'"}
-				},
-				wantCodeFile: "0\n",
-				wantParsed:   StepTermination{ExitCode: 0},
-				wantOutSub:   "step 2",
-			},
-			{
-				name: "exit 1 with explicit termination-log prefers termination-log",
-				args: func(termLogPath string) []string {
-					return []string{
-						"/bin/sh", "-c",
-						`printf 'no candidate kernel improved latency\n' > "$1"; printf 'stderr noise\n' >&2; exit 1`,
-						"--", termLogPath,
-					}
-				},
-				wantCodeFile: "1\n",
-				wantParsed: StepTermination{
-					ExitCode: 1,
-					Message:  "no candidate kernel improved latency",
-				},
-				wantOutSub: "stderr noise",
-			},
-			{
-				name: "exit 2 with multi-line traceback captures last non-empty line and caps <= 4096 bytes",
-				args: func(string) []string {
-					return []string{
-						"/bin/sh", "-c",
-						"i=0; while [ $i -lt 80 ]; do printf 'frame %d %s\\n' \"$i\" 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; i=$((i+1)); done; printf 'ConfigError: missing FORGE_MODEL\\n\\n' >&2; exit 2",
-					}
-				},
-				wantCodeFile: "2\n",
-				wantParsed: StepTermination{
-					ExitCode: 2,
-					Message:  "ConfigError: missing FORGE_MODEL",
-				},
-				wantOutSub: "ConfigError: missing FORGE_MODEL",
-			},
-			{
-				name:         "empty command args records exit 2 misconfiguration",
-				args:         func(string) []string { return nil },
-				wantCodeFile: "2\n",
-				wantParsed: StepTermination{
-					ExitCode: 2,
-					Message:  "sandbox.runner.command is required when stateOutput is enabled",
-				},
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-
-				stepDir := filepath.Join(t.TempDir(), "step")
-				require.NoError(t, os.MkdirAll(stepDir, 0o750))
-				termLogPath := filepath.Join(t.TempDir(), "termination-log")
-				script := buildExternalRunnerStepScript(stepDir, termLogPath)
-
-				shArgs := append([]string{"-c", script, "--"}, tc.args(termLogPath)...)
-				out, err := exec.Command("/bin/sh", shArgs...).CombinedOutput()
-				require.NoError(t, err, "wrapped POSIX runner must exit 0; output=%s", string(out))
-				if tc.wantOutSub != "" {
-					require.Contains(t, string(out), tc.wantOutSub)
-				}
-
-				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
-				require.NoError(t, err)
-				require.Equal(t, tc.wantCodeFile, string(gotCode))
-
-				// Confirm temporary FIFO / last-line files do not linger in stepDir.
-				entries, err := os.ReadDir(stepDir)
-				require.NoError(t, err)
-				require.Len(t, entries, 1)
-				require.Equal(t, StepRunnerExitCodeFile, entries[0].Name())
-
-				rawTerm, err := os.ReadFile(termLogPath)
-				require.NoError(t, err)
-				require.LessOrEqual(t, len(rawTerm), MaxStepTerminationBytes)
-
-				parsed := ParseStepTermination(&core.ContainerStateTerminated{
-					ExitCode: 0,
-					Message:  string(rawTerm),
-				})
-				require.Equal(t, tc.wantParsed, parsed)
-			})
-		}
-	})
-
-	t.Run("POSIX /bin/sh awk -W interactive capability probe", func(t *testing.T) {
-		t.Parallel()
-
-		realAwk, err := exec.LookPath("awk")
-		require.NoError(t, err)
-
-		cases := []struct {
-			name                string
-			interactiveMode     string
-			wantInteractiveFlag bool
-		}{
-			{
-				name:                "mawk-compatible awk receives -W interactive for FIFO stream",
-				interactiveMode:     "accept",
-				wantInteractiveFlag: true,
-			},
-			{
-				name:                "awk rejecting -W interactive with non-zero exit falls back cleanly",
-				interactiveMode:     "reject",
-				wantInteractiveFlag: false,
-			},
-			{
-				name:                "gawk-like awk printing ignored warning on stderr with exit 0 falls back cleanly",
-				interactiveMode:     "warn",
-				wantInteractiveFlag: false,
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-
-				tmpDir := t.TempDir()
-				binDir := filepath.Join(tmpDir, "bin")
-				stepDir := filepath.Join(tmpDir, "step")
-				termLogPath := filepath.Join(tmpDir, "termination-log")
-				streamArgsLog := filepath.Join(tmpDir, "awk-stream-args.log")
-				require.NoError(t, os.MkdirAll(binDir, 0o750))
-				require.NoError(t, os.MkdirAll(stepDir, 0o750))
-
-				// Fake awk shim simulating mawk (silent exit 0), BSD/nawk (exit 2), and gawk (stderr warning + exit 0).
-				shimScript := "#!/bin/sh\n" +
-					"has_interactive=0\n" +
-					"if [ \"$1\" = \"-W\" ] && [ \"$2\" = \"interactive\" ]; then\n" +
-					"  case \"" + tc.interactiveMode + "\" in\n" +
-					"    reject) exit 2 ;;\n" +
-					"    warn) printf \"awk: option '-W interactive' unrecognized, ignored\\n\" >&2 ;;\n" +
-					"  esac\n" +
-					"  has_interactive=1\n" +
-					"  shift 2\n" +
-					"fi\n" +
-					"if [ \"$1\" = \"-v\" ] && [ \"${2#last_file=}\" != \"$2\" ]; then\n" +
-					"  printf '%s\\n' \"$has_interactive\" >> " + shellSingleQuote(streamArgsLog) + "\n" +
-					"fi\n" +
-					"exec " + shellSingleQuote(realAwk) + " \"$@\"\n"
-				shimPath := filepath.Join(binDir, "awk")
-				require.NoError(t, os.WriteFile(shimPath, []byte(shimScript), 0o755))
-
-				script := buildExternalRunnerStepScript(stepDir, termLogPath)
-				shArgs := []string{
-					"-c", script, "--",
-					"/bin/sh", "-c", "printf 'line 1\\nfinal error line\\n'; exit 1",
-				}
-				cmd := exec.Command("/bin/sh", shArgs...)
-				cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-				out, err := cmd.CombinedOutput()
-				require.NoError(t, err, "wrapped POSIX runner must exit 0; output=%s", string(out))
-				require.Contains(t, string(out), "line 1\nfinal error line\n")
-				require.NotContains(t, string(out), "unrecognized, ignored")
-
-				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
-				require.NoError(t, err)
-				require.Equal(t, "1\n", string(gotCode))
-
-				rawTerm, err := os.ReadFile(termLogPath)
-				require.NoError(t, err)
-				require.Equal(t, StepTermination{
-					ExitCode: 1,
-					Message:  "final error line",
-				}, ParseStepTermination(&core.ContainerStateTerminated{
-					ExitCode: 0,
-					Message:  string(rawTerm),
-				}))
-
-				streamLog, err := os.ReadFile(streamArgsLog)
-				require.NoError(t, err)
-				if tc.wantInteractiveFlag {
-					require.Equal(t, "1\n", string(streamLog))
-				} else {
-					require.Equal(t, "0\n", string(streamLog))
-				}
-			})
-		}
-	})
-
-	t.Run("POSIX /bin/sh forwards SIGTERM cleanly to child", func(t *testing.T) {
-		t.Parallel()
-
-		cases := []struct {
-			name            string
-			disableAwk      bool
-			childTrapsTerm  bool
-			childExitCode   string
-			wantExitCode    string
-			wantFlushedFile bool
-			wantOutputSub   string
-		}{
-			{
-				name:            "FIFO stream forwards SIGTERM and waits for graceful flush",
-				disableAwk:      false,
-				childTrapsTerm:  true,
-				childExitCode:   "0",
-				wantExitCode:    "0\n",
-				wantFlushedFile: true,
-				wantOutputSub:   "graceful-flush-complete",
-			},
-			{
-				name:            "FIFO stream preserves non-zero child exit code after SIGTERM trap",
-				disableAwk:      false,
-				childTrapsTerm:  true,
-				childExitCode:   "42",
-				wantExitCode:    "42\n",
-				wantFlushedFile: true,
-				wantOutputSub:   "graceful-flush-complete",
-			},
-			{
-				name:            "FIFO stream forwards SIGTERM when child terminates on signal",
-				disableAwk:      false,
-				childTrapsTerm:  false,
-				wantExitCode:    "143\n",
-				wantFlushedFile: false,
-			},
-			{
-				name:            "direct fallback without awk forwards SIGTERM and waits for graceful flush",
-				disableAwk:      true,
-				childTrapsTerm:  true,
-				childExitCode:   "0",
-				wantExitCode:    "0\n",
-				wantFlushedFile: true,
-				wantOutputSub:   "graceful-flush-complete",
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-
-				tmpDir := t.TempDir()
-				stepDir := filepath.Join(tmpDir, "step")
-				termLogPath := filepath.Join(tmpDir, "termination-log")
-				readyFile := filepath.Join(tmpDir, "child.ready")
-				flushedFile := filepath.Join(tmpDir, "child.flushed")
-				require.NoError(t, os.MkdirAll(stepDir, 0o750))
-
-				var childScript string
-				if tc.childTrapsTerm {
-					childScript = "sleep_pid=''; " +
-						"on_term() { " +
-						"if [ -n \"$sleep_pid\" ]; then kill \"$sleep_pid\" 2>/dev/null || true; fi; " +
-						"printf 'ok' > " + shellSingleQuote(flushedFile) + "; " +
-						"printf 'graceful-flush-complete\\n'; " +
-						"exit " + tc.childExitCode + "; " +
-						"}; " +
-						"trap on_term TERM; " +
-						"sleep 30 & sleep_pid=$!; " +
-						"printf 'ready' > " + shellSingleQuote(readyFile) + "; " +
-						"wait \"$sleep_pid\""
-				} else {
-					childScript = "printf 'ready' > " + shellSingleQuote(readyFile) + "; exec sleep 30"
-				}
-
-				script := buildExternalRunnerStepScript(stepDir, termLogPath)
-				shArgs := []string{
-					"-c", script, "--",
-					"/bin/sh", "-c", childScript,
-				}
-				cmd := exec.Command("/bin/sh", shArgs...)
-				if tc.disableAwk {
-					binDir := filepath.Join(tmpDir, "no-awk-bin")
-					require.NoError(t, os.MkdirAll(binDir, 0o750))
-					fakeAwk := filepath.Join(binDir, "awk")
-					require.NoError(t, os.WriteFile(fakeAwk, []byte("#!/bin/sh\nexit 127\n"), 0o755))
-					cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-				}
-				var outBuf bytes.Buffer
-				cmd.Stdout = &outBuf
-				cmd.Stderr = &outBuf
-
-				require.NoError(t, cmd.Start())
-
-				deadline := time.Now().Add(5 * time.Second)
-				for {
-					if _, err := os.Stat(readyFile); err == nil {
-						break
-					}
-					if time.Now().After(deadline) {
-						_ = cmd.Process.Kill()
-						t.Fatalf("child did not become ready before deadline; output=%s", outBuf.String())
-					}
-					time.Sleep(20 * time.Millisecond)
-				}
-
-				require.NoError(t, cmd.Process.Signal(unix.SIGTERM))
-
-				done := make(chan error, 1)
-				go func() {
-					done <- cmd.Wait()
-				}()
-
-				select {
-				case err := <-done:
-					require.NoError(t, err, "wrapped POSIX runner must exit 0 after child handles SIGTERM; output=%s", outBuf.String())
-				case <-time.After(5 * time.Second):
-					_ = cmd.Process.Kill()
-					t.Fatalf("wrapper did not forward SIGTERM and exit within 5s; output=%s", outBuf.String())
-				}
-
-				gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
-				require.NoError(t, err)
-				require.Equal(t, tc.wantExitCode, string(gotCode))
-
-				if tc.wantFlushedFile {
-					flushed, err := os.ReadFile(flushedFile)
-					require.NoError(t, err)
-					require.Equal(t, "ok", string(flushed))
-				}
-				if tc.wantOutputSub != "" {
-					require.Contains(t, outBuf.String(), tc.wantOutputSub)
-				}
-			})
-		}
 	})
 }
 

@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 	core "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
@@ -1129,6 +1132,96 @@ func TestForgeRunStep_TableDrivenOutcomes(t *testing.T) {
 	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: StepRoleRunner, StepDir: "", TerminationLogPath: "t", Command: []string{"true"}}))
 	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: StepRoleRunner, StepDir: t.TempDir(), TerminationLogPath: "", Command: []string{"true"}}))
 	require.Error(t, RunForgeStep(context.Background(), ForgeRunStepOptions{Role: StepRoleRunner, StepDir: t.TempDir(), TerminationLogPath: "t"}))
+}
+
+func TestOperatorRunStep_BypassesSignalxAndHandlesRepeatedSIGTERM(t *testing.T) {
+	t.Parallel()
+
+	bin := filepath.Join(t.TempDir(), "gpustack-operator")
+	buildArgs := []string{"build", "-buildvcs=false"}
+	if runtime.GOOS == "linux" {
+		buildArgs = append(buildArgs, "-ldflags=-extldflags=-Wl,-z,lazy")
+	}
+	buildArgs = append(buildArgs, "-o", bin, "../../cmd/gpustack-operator")
+	buildCmd := exec.Command("go", buildArgs...)
+	if runtime.GOOS == "linux" && os.Getenv("CGO_CFLAGS") == "" {
+		buildCmd.Env = append(os.Environ(), "CGO_CFLAGS=-O2 -g -std=gnu17")
+	}
+	buildOut, err := buildCmd.CombinedOutput()
+	require.NoError(t, err, "build gpustack-operator: %s", string(buildOut))
+
+	root := t.TempDir()
+	stepDir := filepath.Join(root, "step")
+	termLog := filepath.Join(root, "termination-log")
+	readyFile := filepath.Join(root, "child.ready")
+	flushedFile := filepath.Join(root, "child.flushed")
+
+	childScript := "sp=''; " +
+		"on_term() { " +
+		"sleep 0.08; " +
+		"if [ -n \"$sp\" ]; then kill \"$sp\" 2>/dev/null || true; fi; " +
+		"printf 'ok' > '" + flushedFile + "'; " +
+		"exit 42; " +
+		"}; " +
+		"trap on_term TERM; " +
+		"sleep 30 & sp=$!; " +
+		"printf ready > '" + readyFile + "'; " +
+		"wait \"$sp\""
+
+	cmd := exec.Command(
+		bin,
+		"model-forger", "run-step",
+		"--role", StepRoleRunner,
+		"--step-dir", stepDir,
+		"--termination-log", termLog,
+		"--",
+		"/bin/sh", "-c", childScript,
+	)
+	var outBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
+	require.NoError(t, cmd.Start())
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(readyFile); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("child never became ready; output=%s", outBuf.String())
+	}
+
+	// Send two SIGTERMs: signalx.Handler() would call os.Exit(1) on the second signal if not bypassed.
+	require.NoError(t, cmd.Process.Signal(unix.SIGTERM))
+	time.Sleep(20 * time.Millisecond)
+	_ = cmd.Process.Signal(unix.SIGTERM)
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err, "model-forger run-step must exit 0 after repeated SIGTERM; output=%s", outBuf.String())
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatalf("model-forger run-step timed out; output=%s", outBuf.String())
+	}
+
+	gotCode, err := os.ReadFile(filepath.Join(stepDir, StepRunnerExitCodeFile))
+	require.NoError(t, err)
+	require.Equal(t, "42\n", string(gotCode))
+	gotFlushed, err := os.ReadFile(flushedFile)
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(gotFlushed))
+	rawTerm, err := os.ReadFile(termLog)
+	require.NoError(t, err)
+	parsed := ParseStepTermination(&core.ContainerStateTerminated{ExitCode: 0, Message: string(rawTerm)})
+	require.Equal(t, int32(42), parsed.ExitCode)
+	require.False(t, parsed.Skipped)
 }
 
 func strPtr(s string) *string {

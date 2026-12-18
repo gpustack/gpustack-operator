@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -29,7 +30,20 @@ func main() {
 	c.AddCommand(modeltransfer.NewCommand())
 	c = cmd.Harness(c)
 
-	if err := c.ExecuteContext(signalx.Handler()); err != nil {
+	// model-forger run-step owns PID 1 signal forwarding and child reaping via pkg/modelforger/step;
+	// bypass signalx.Handler() so its background reaper and double-signal os.Exit(1) do not interfere.
+	ctx := context.Background()
+	if !isForgeRunStepCommand(c, os.Args[1:]) {
+		ctx = signalx.Handler()
+	}
+
+	if err := c.ExecuteContext(ctx); err != nil {
 		os.Exit(1)
 	}
+}
+
+func isForgeRunStepCommand(root *cobra.Command, args []string) bool {
+	target, _, err := root.Find(args)
+	return err == nil && target != nil && target.Name() == "run-step" &&
+		target.Parent() != nil && target.Parent().Name() == "model-forger"
 }
