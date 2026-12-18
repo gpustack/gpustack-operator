@@ -293,6 +293,7 @@ func (t *sharedLastLineTracker) LastLine() string {
 }
 
 type streamLineWriter struct {
+	mu      sync.Mutex
 	dst     io.Writer
 	tracker *sharedLastLineTracker
 	buf     []byte
@@ -306,12 +307,10 @@ func newStreamLineWriter(dst io.Writer, tracker *sharedLastLineTracker) *streamL
 	}
 }
 
-// Write forwards p to dst (tolerating downstream write errors so child pipes keep draining)
-// and updates the O(1)-memory last non-empty line tracker.
+// Write records complete lines into the O(1)-memory tracker before forwarding p to dst so
+// a stalled or failing downstream writer cannot lose the last diagnostic line or race Flush.
 func (w *streamLineWriter) Write(p []byte) (int, error) {
-	if w.dst != nil {
-		_, _ = w.dst.Write(p)
-	}
+	w.mu.Lock()
 	for _, b := range p {
 		if b == '\n' || b == '\r' {
 			if len(w.buf) > 0 {
@@ -324,10 +323,16 @@ func (w *streamLineWriter) Write(p []byte) (int, error) {
 			w.buf = append(w.buf, b)
 		}
 	}
+	w.mu.Unlock()
+	if w.dst != nil {
+		_, _ = w.dst.Write(p)
+	}
 	return len(p), nil
 }
 
 func (w *streamLineWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if len(w.buf) > 0 {
 		w.tracker.Record(trimIncompleteUTF8Suffix(w.buf))
 		w.buf = w.buf[:0]

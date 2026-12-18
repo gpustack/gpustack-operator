@@ -657,6 +657,69 @@ func TestRun_LiveStreamingUTF8AndClosedDownstreamWriter(t *testing.T) {
 			t.Fatalf("unexpected termination log: %q", got)
 		}
 	})
+
+	t.Run("stalled downstream writer does not block outcome persistence", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name     string
+			script   string
+			wantTerm string
+		}{
+			{
+				name:     "complete line with newline",
+				script:   "printf 'stalled-stderr\\n' >&2; exit 7",
+				wantTerm: "gpustack-step-v1:7\nstalled-stderr\n",
+			},
+			{
+				name:     "partial line without newline",
+				script:   "printf 'stalled-partial' >&2; exit 7",
+				wantTerm: "gpustack-step-v1:7\nstalled-partial\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				root := t.TempDir()
+				stepDir := filepath.Join(root, "step")
+				termLog := filepath.Join(root, "termination-log")
+
+				unblock := make(chan struct{})
+				defer close(unblock)
+				started := make(chan struct{})
+				stalled := &blockingWriter{started: started, unblock: unblock}
+
+				start := time.Now()
+				err := Run(context.Background(), Options{
+					Role:               RoleRunner,
+					StepDir:            stepDir,
+					TerminationLogPath: termLog,
+					PipeDrainGrace:     100 * time.Millisecond,
+					Command:            []string{"/bin/sh", "-c", tc.script},
+					Stdout:             io.Discard,
+					Stderr:             stalled,
+				})
+				elapsed := time.Since(start)
+				if err != nil {
+					t.Fatalf("Run failed: %v", err)
+				}
+				select {
+				case <-started:
+				default:
+					t.Fatalf("expected stalled downstream writer to be entered")
+				}
+				if elapsed > 2*time.Second {
+					t.Fatalf("Run blocked for %v despite stalled downstream writer", elapsed)
+				}
+				assertFileModeAndContent(t, filepath.Join(stepDir, RunnerExitCodeFile), 0o644, "7\n")
+				if got := mustReadString(t, termLog); got != tc.wantTerm {
+					t.Fatalf("unexpected termination log: %q, want %q", got, tc.wantTerm)
+				}
+			})
+		}
+	})
 }
 
 func TestRun_ParallelNonPID1Isolation(t *testing.T) {
@@ -966,6 +1029,22 @@ type errWriter struct {
 
 func (w errWriter) Write(_ []byte) (int, error) {
 	return 0, w.err
+}
+
+type blockingWriter struct {
+	once    sync.Once
+	started chan struct{}
+	unblock <-chan struct{}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		if w.started != nil {
+			close(w.started)
+		}
+	})
+	<-w.unblock
+	return len(p), nil
 }
 
 func mustReadString(t *testing.T, p string) string {

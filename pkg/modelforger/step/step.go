@@ -43,6 +43,8 @@ const (
 	phaseExited
 )
 
+const pipeCloseWaitGrace = 50 * time.Millisecond
+
 // forwardedSignals is the set of POSIX signals forwarded transparently to the child process
 // group (modeled after tini/dumb-init). Runtime-internal signals (SIGURG, SIGPIPE, SIGCHLD)
 // and synchronous faults (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTRAP) are never intercepted.
@@ -274,7 +276,14 @@ func Run(ctx context.Context, opts Options) error {
 		_ = errR.SetReadDeadline(now)
 		_ = outR.Close()
 		_ = errR.Close()
-		<-pipesDone
+		closeTimer := time.NewTimer(pipeCloseWaitGrace)
+		select {
+		case <-pipesDone:
+			closeTimer.Stop()
+		case <-closeTimer.C:
+			// A drain goroutine is blocked in downstream Stdout/Stderr Write; stop waiting
+			// so runner-exit-code and termination-log are still persisted before exit.
+		}
 	}
 	_ = outR.Close()
 	_ = errR.Close()
