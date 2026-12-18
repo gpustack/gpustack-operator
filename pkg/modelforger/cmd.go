@@ -693,7 +693,7 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 		if strings.TrimSpace(opts.ReportPath) != "" {
 			if len(filteredManifestBytes) > 0 {
 				if verifiedManifestPath == "" {
-					return report, errors.New("partial-pass admission requires report-path directory distinct from output-dir")
+					return report, errors.New("partial-pass admission requires report-path in a directory distinct from and outside output-dir")
 				}
 				if writeErr := writeFileAtomic(verifiedManifestPath, filteredManifestBytes, 0o600); writeErr != nil {
 					return report, fmt.Errorf("write filtered dispatch manifest: %w", writeErr)

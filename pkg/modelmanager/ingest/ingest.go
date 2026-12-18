@@ -1101,6 +1101,9 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 		default:
 			return out, fmt.Errorf("entry %d unsupported artifactFormat %q", i, format)
 		}
+		if _, err := collectManifestEntryFiles(e); err != nil {
+			return out, fmt.Errorf("entry %d: %w", i, err)
+		}
 
 		if _, dup := seen[rawKey]; !dup {
 			seen[rawKey] = struct{}{}

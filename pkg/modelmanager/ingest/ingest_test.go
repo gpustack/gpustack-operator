@@ -2904,6 +2904,9 @@ func TestCanonicalizeRawJSON_PreservesNumberPrecisionAndFormat(t *testing.T) {
 	c, err := canonicalizeRawJSON([]byte(`{"id":9007199254740993,"n":2.0}`))
 	require.NoError(t, err)
 	require.NotEqual(t, string(a), string(c))
+
+	_, err = canonicalizeRawJSON([]byte(`{"id":1}{"extra":2}`))
+	require.ErrorContains(t, err, "trailing JSON token")
 }
 
 func TestCollectManifestEntryFiles_RejectsInvalidAndReservedPaths(t *testing.T) {
@@ -2923,5 +2926,14 @@ func TestCollectManifestEntryFiles_RejectsInvalidAndReservedPaths(t *testing.T) 
 		LocalKernelKey: "k1",
 		SolutionPath:   dispatchManifestFileName,
 	})
+	require.ErrorContains(t, err, "reserved control file")
+
+	// Regular v1 dispatch-manifest validation enforces identical path confinement.
+	rawV1BadTrace := []byte(fmt.Sprintf(`{
+		"schemaVersion": "gpustack-forge-dispatch/v1",
+		"compatibility": {"engine": "vLLM", "engineVersion": "0.8.5", "manufacturer": "nvidia", "architecture": "sm_90a"},
+		"entries": [{"localKernelKey": %q, "libraryPath": "kernels/a.py", "tracePath": "dispatch-manifest.json"}]
+	}`, testKernelKey))
+	_, err = validateDispatchManifest(rawV1BadTrace, 1)
 	require.ErrorContains(t, err, "reserved control file")
 }
