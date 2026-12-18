@@ -3058,3 +3058,365 @@ def test_allocate_device_aot_output_declarative_and_grouped_gemm_shapes() -> Non
             f.severity == "info" and f.code == "VERIFIER_UNMAPPED_ROCM_ARCH"
             for f in findings_info
         )
+
+
+def _make_bounded_launch_table(
+    buckets_spec: list[tuple[str, int, int | None]],
+) -> LaunchTable:
+    params = (
+        KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+        KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+    )
+    buckets = tuple(
+        LaunchBucket(
+            axis=axis,
+            min_inclusive=lo,
+            max_inclusive=hi,
+            kernel_symbol="rmsnorm_kernel",
+            grid_expr=(axis, "1", "1"),
+            block_dims=(128, 1, 1),
+            dynamic_smem_bytes=0,
+            workspace_bytes_expr="0",
+            kernel_params=params,
+        )
+        for axis, lo, hi in buckets_spec
+    )
+    return LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.54",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(
+                    name="x", role="tensor", dtype="fp32", min_align_bytes=16
+                ),
+            ),
+            outputs=(
+                TensorBinding(
+                    name="y", role="tensor", dtype="fp32", min_align_bytes=16
+                ),
+            ),
+            scalars=(),
+        ),
+        buckets=buckets,
+    )
+
+
+def test_device_aot_bucket_scoping_filters_uncovered_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bounded device_aot launch tables scope workloads to covered buckets and fail closed on 0 coverage."""
+    import sys
+
+    import gpustack_engine_sentinel.forge_verifier as fv
+    from gpustack_engine_sentinel.forge_verifier import (
+        VerificationThresholds,
+        _evaluate_entry_with_isolated_candidate,
+        _filter_device_aot_workloads_for_launch_table,
+        _load_tensor_payload,
+        _save_tensor_payload,
+        _select_graph_gate_workloads,
+    )
+
+    torch_mod = _make_fake_cuda_graph_torch()
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cuda")
+
+    stub_cu = {
+        "schemaVersion": "gpustack-forge-capture-unit/v1",
+        "captureId": "cap_bucket_scope",
+        "kind": "custom_op",
+        "engine": "sglang",
+        "engineVersion": "0.5.0",
+        "localKernelKey": "nvidia/sm_90a/sglang/0.5.0/fp32/rmsnorm/abcdef0123456789",
+        "irHash16": "abcdef0123456789",
+        "graphIr": "def forward(x): return x",
+        "inputs": [{"name": "x", "shape": ["num_tokens", 4], "dtype": "float32"}],
+        "outputs": [{"name": "y", "shape": ["num_tokens", 4], "dtype": "float32"}],
+        "axes": {"num_tokens": {"type": "var"}},
+    }
+
+    workloads = [
+        {"axes": {"num_tokens": 1}},
+        {"axes": {"num_tokens": 16}},
+        {"axes": {"num_tokens": 64}},
+    ]
+
+    def _run_case(
+        lt: LaunchTable,
+        *,
+        wl_list: list[dict[str, Any]],
+        ref_ms_by_tokens: dict[int, float],
+        cand_ms_by_tokens: dict[int, float],
+    ) -> tuple[dict[str, Any], list[int], list[int], list[int]]:
+        lt_path = tmp_path / f"lt_{abs(hash(lt.to_json()))}.json"
+        lt_path.write_text(lt.to_json(), encoding="utf-8")
+        generated_tokens: list[int] = []
+        benched_tokens: list[int] = []
+        graph_bucket_tokens: list[int] = []
+
+        class _BucketPlugin:
+            def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+                def _stock_ref(x: Any) -> Any:
+                    return x
+
+                _stock_ref.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+                return _stock_ref
+
+            def generate_inputs(
+                self,
+                _cu: dict[str, Any],
+                bucket_axes: dict[str, Any],
+                *,
+                stress_profile: str | None = None,
+                device: str = "cpu",
+                seed: int = 0,
+            ) -> list[Any]:
+                del stress_profile, device, seed
+                nt = int(bucket_axes.get("num_tokens", 2))
+                generated_tokens.append(nt)
+                if nt == 0:
+                    return [_GraphFakeTensor([], (0, 4))]
+                return [_GraphFakeTensor([1.0] * (nt * 4), (nt, 4))]
+
+        def _fake_subprocess(
+            *,
+            num_workloads: int,
+            prepare_bench_attempt: Any,
+            prepare_post_bench_verify: Any,
+            graph_gate_spec: dict[str, Any] | None = None,
+            **_kw: Any,
+        ) -> tuple[list[list[float]], list[list[float]]]:
+            ref_samples: list[list[float]] = []
+            cand_samples: list[list[float]] = []
+            for wl_idx in range(num_workloads):
+                b_paths, b_out, _ = prepare_bench_attempt(wl_idx, 0, 0)
+                b_in = _load_tensor_payload(torch_mod, b_paths[0], device="cpu")
+                nt = int(b_in[0].shape[0])
+                assert lt.select_bucket_index(nt) is not None, (
+                    f"LAUNCH_NO_BUCKET: uncovered num_tokens={nt} reached child"
+                )
+                benched_tokens.append(nt)
+                _save_tensor_payload(torch_mod, b_in[0], b_out)
+                u_in_p, u_out_p = prepare_post_bench_verify(wl_idx)
+                u_in = _load_tensor_payload(torch_mod, u_in_p, device="cpu")
+                _save_tensor_payload(torch_mod, u_in[0], u_out_p)
+                ref_samples.append([ref_ms_by_tokens[nt]])
+                cand_samples.append([cand_ms_by_tokens[nt]])
+
+            if graph_gate_spec is not None:
+                for bk_inits in graph_gate_spec["bucket_init_paths"]:
+                    init_in = _load_tensor_payload(
+                        torch_mod, Path(bk_inits[0]), device="cpu"
+                    )
+                    g_nt = int(init_in[0].shape[0])
+                    assert lt.select_bucket_index(g_nt) is not None, (
+                        f"LAUNCH_NO_BUCKET: uncovered graph gate num_tokens={g_nt}"
+                    )
+                    graph_bucket_tokens.append(g_nt)
+                nc_in = _load_tensor_payload(
+                    torch_mod,
+                    Path(graph_gate_spec["non_contiguous_in_path"]),
+                    device="cpu",
+                )
+                _save_tensor_payload(
+                    torch_mod,
+                    nc_in[0],
+                    Path(graph_gate_spec["non_contiguous_out_path"]),
+                )
+                for bk_rounds, bk_outs in zip(
+                    graph_gate_spec["bucket_round_paths"],
+                    graph_gate_spec["output_paths"],
+                    strict=True,
+                ):
+                    for buf_rounds, buf_outs in zip(bk_rounds, bk_outs, strict=True):
+                        for rp, op in zip(buf_rounds, buf_outs, strict=True):
+                            r_in = _load_tensor_payload(
+                                torch_mod, Path(rp), device="cpu"
+                            )
+                            _save_tensor_payload(torch_mod, r_in[0], Path(op))
+                if graph_gate_spec.get("zero_token_out_path"):
+                    _save_tensor_payload(
+                        torch_mod,
+                        _GraphFakeTensor([], (0, 4)),
+                        Path(graph_gate_spec["zero_token_out_path"]),
+                    )
+            return ref_samples, cand_samples
+
+        monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fake_subprocess)
+        res = _evaluate_entry_with_isolated_candidate(
+            lib_path=tmp_path / "kernel.cubin",
+            entrypoint="run",
+            op_family="rmsnorm",
+            definition={
+                "axes": {"num_tokens": {"type": "var"}},
+                "outputs": {"y": {"dtype": "float32"}},
+            },
+            workloads=wl_list,
+            thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+            warmup_iters=1,
+            bench_iters=1,
+            artifact_format=ARTIFACT_FORMAT_DEVICE_AOT,
+            device_binary_path=tmp_path / "kernel.cubin",
+            launch_table_path=lt_path,
+            capture_unit=stub_cu,
+            engine_plugin=_BucketPlugin(),  # type: ignore[arg-type]
+        )
+        return res, generated_tokens, benched_tokens, graph_bucket_tokens
+
+    # 1. Decode-only LaunchTable (maxInclusive=32) filters out num_tokens=64 and aligns speedup to [1, 16].
+    decode_lt = _make_bounded_launch_table([("num_tokens", 1, 32)])
+    res_decode, gen_decode, bench_decode, gg_decode = _run_case(
+        decode_lt,
+        wl_list=workloads,
+        ref_ms_by_tokens={1: 1.0, 16: 3.0, 64: 100.0},
+        cand_ms_by_tokens={1: 0.5, 16: 1.5, 64: 100.0},
+    )
+    assert res_decode["status"] == "PASSED"
+    assert res_decode["correctness"]["allclose_passed"] is True
+    assert bench_decode == [1, 16]
+    assert gg_decode == [1, 16]
+    assert 64 not in gen_decode
+    # Mean ref over [1, 16] = (1.0 + 3.0) / 2 = 2.0; mean cand = (0.5 + 1.5) / 2 = 1.0 -> 2.0x.
+    assert res_decode["performance"]["reference_latency_ms"] == pytest.approx(2.0)
+    assert res_decode["performance"]["latency_ms"] == pytest.approx(1.0)
+    assert res_decode["performance"]["speedup_factor"] == pytest.approx(2.0)
+
+    # 2. Unbounded LaunchTable (maxInclusive=None) retains all workloads [1, 16, 64].
+    unbounded_lt = _make_bounded_launch_table([("num_tokens", 1, None)])
+    res_unbounded, _, bench_unbounded, _ = _run_case(
+        unbounded_lt,
+        wl_list=workloads,
+        ref_ms_by_tokens={1: 1.0, 16: 2.0, 64: 6.0},
+        cand_ms_by_tokens={1: 0.5, 16: 1.0, 64: 4.5},
+    )
+    assert res_unbounded["status"] == "PASSED"
+    assert bench_unbounded == [1, 16, 64]
+    assert res_unbounded["performance"]["reference_latency_ms"] == pytest.approx(3.0)
+    assert res_unbounded["performance"]["latency_ms"] == pytest.approx(2.0)
+    assert res_unbounded["performance"]["speedup_factor"] == pytest.approx(1.5)
+
+    # 3. Disjoint / zero-coverage LaunchTable ([1, 8] vs workloads [32, 64]) fails closed BEFORE subprocess.
+    disjoint_lt = _make_bounded_launch_table([("num_tokens", 1, 8)])
+    disjoint_lt_path = tmp_path / "disjoint_lt.json"
+    disjoint_lt_path.write_text(disjoint_lt.to_json(), encoding="utf-8")
+    spawned = False
+
+    def _fail_if_spawned(**_kw: Any) -> Any:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess must not spawn when 0 workloads are covered")
+
+    monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fail_if_spawned)
+
+    class _NoCallPlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            def _stock_ref(x: Any) -> Any:
+                return x
+
+            _stock_ref.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+            return _stock_ref
+
+        def generate_inputs(self, *_args: Any, **_kw: Any) -> list[Any]:
+            raise AssertionError("generate_inputs must not run when 0 workloads match")
+
+    with pytest.raises(
+        RuntimeError, match=r"LAUNCH_NO_BUCKET: launch table covers 0 of 2"
+    ):
+        _evaluate_entry_with_isolated_candidate(
+            lib_path=tmp_path / "kernel.cubin",
+            entrypoint="run",
+            op_family="rmsnorm",
+            definition={
+                "axes": {"num_tokens": {"type": "var"}},
+                "outputs": {"y": {"dtype": "float32"}},
+            },
+            workloads=[{"axes": {"num_tokens": 32}}, {"axes": {"num_tokens": 64}}],
+            thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+            warmup_iters=1,
+            bench_iters=1,
+            artifact_format=ARTIFACT_FORMAT_DEVICE_AOT,
+            device_binary_path=tmp_path / "kernel.cubin",
+            launch_table_path=disjoint_lt_path,
+            capture_unit=stub_cu,
+            engine_plugin=_NoCallPlugin(),  # type: ignore[arg-type]
+        )
+    assert spawned is False
+
+    # 4. Token-axis aliases, case-insensitive keys, integral float/str coercion, and non-axis retention.
+    alias_lt = _make_bounded_launch_table([("M", 1, 8), ("M", 9, 32)])
+    assert _filter_device_aot_workloads_for_launch_table(
+        [
+            {"axes": {"num_tokens": 4}},
+            {"axes": {"NUM_TOKENS": 16}},
+            {"axes": {"batch_size": 64}},
+            {"axes": {"num_tokens": 64.0}},
+            {"axes": {"num_tokens": "64"}},
+            {"axes": {"num_tokens": "8"}},
+        ],
+        alias_lt,
+    ) == [
+        {"axes": {"num_tokens": 4}},
+        {"axes": {"NUM_TOKENS": 16}},
+        {"axes": {"num_tokens": "8"}},
+    ]
+    assert _filter_device_aot_workloads_for_launch_table(
+        [
+            {"axes": {"num_tokens": 16.0}},
+            {"axes": {"num_tokens": 64.0}},
+            {"axes": {"num_tokens": "64"}},
+        ],
+        decode_lt,
+    ) == [{"axes": {"num_tokens": 16.0}}]
+
+    # Non-axis workloads are kept when no axis-bearing workload exists, but mixed [empty, uncovered] fails closed.
+    assert _filter_device_aot_workloads_for_launch_table([{"axes": {}}], decode_lt) == [
+        {"axes": {}}
+    ]
+    with pytest.raises(RuntimeError, match="LAUNCH_NO_BUCKET"):
+        _filter_device_aot_workloads_for_launch_table(
+            [{"axes": {}}, {"axes": {"num_tokens": 64}}], decode_lt
+        )
+
+    # Custom non-token axis does NOT alias to num_tokens.
+    custom_axis_lt = _make_bounded_launch_table([("kv_seq_len", 1, 128)])
+    assert _filter_device_aot_workloads_for_launch_table(
+        [{"axes": {"num_tokens": 256}}], custom_axis_lt
+    ) == [{"axes": {"num_tokens": 256}}]
+
+    # Graph-gate selection picks distinct covered buckets and canonicalizes synthetic alt-bucket axes.
+    two_bucket_lt = _make_bounded_launch_table(
+        [("num_tokens", 1, 8), ("num_tokens", 9, 32)]
+    )
+    assert _select_graph_gate_workloads(
+        [
+            {"axes": {"num_tokens": 1}},
+            {"axes": {"num_tokens": 4}},
+            {"axes": {"num_tokens": 16}},
+        ],
+        two_bucket_lt,
+    ) == [{"axes": {"num_tokens": 1}}, {"axes": {"num_tokens": 16}}]
+    assert _select_graph_gate_workloads(
+        [{"axes": {"num_tokens": 16, "hidden_size": 2048}}],
+        two_bucket_lt,
+    ) == [
+        {"axes": {"num_tokens": 16, "hidden_size": 2048}},
+        {"axes": {"num_tokens": 1, "hidden_size": 2048}},
+    ]
+    assert _select_graph_gate_workloads(
+        [{"axes": {"NUM_TOKENS": 16, "hidden_size": 2048}}],
+        two_bucket_lt,
+    ) == [
+        {"axes": {"NUM_TOKENS": 16, "hidden_size": 2048}},
+        {"axes": {"num_tokens": 1, "hidden_size": 2048}},
+    ]
+    assert _select_graph_gate_workloads(
+        [{"axes": {"num_tokens": None, "batch_size": 16}}],
+        two_bucket_lt,
+    ) == [
+        {"axes": {"num_tokens": None, "batch_size": 16}},
+        {"axes": {"num_tokens": 1, "batch_size": 1}},
+    ]
