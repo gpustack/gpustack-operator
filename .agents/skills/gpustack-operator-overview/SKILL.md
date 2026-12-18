@@ -15,7 +15,11 @@ The `gpustack-operator` binary has these subcommands: `worker` (control plane, [
 `model-manager` (per-node CSI plugin for model weights and kernels, [pkg/modelmanager](../../../pkg/modelmanager/)),
 `model-transfer` (remote weight source broker, [pkg/modeltransfer](../../../pkg/modeltransfer/)),
 `model-forger` (hidden `ForgeSandbox` helper subcommands, [pkg/modelforger](../../../pkg/modelforger/)) and
-`worker-gateway` (fleet view across clusters, [pkg/workergateway](../../../pkg/workergateway/)).
+`worker-gateway` (fleet view across clusters, [pkg/workergateway](../../../pkg/workergateway/)). A separate static `CGO_ENABLED=0` binary, `gpustack-forge-step`
+([cmd/gpustack-forge-step](../../../cmd/gpustack-forge-step/), backed by
+[pkg/modelforger/step](../../../pkg/modelforger/step/)), wraps `forge-runner` and
+`forge-verifier` with PID 1 signal forwarding (staged read-only in `External` mode and invoked
+directly from `/usr/bin/gpustack-forge-step` in `Mock` mode).
 
 **Device chain.** NFD labels nodes. The Device Manager records accelerators and NICs in a per-node
 `Devices` ledger. The worker derives per-card capacity labels from it

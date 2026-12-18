@@ -12,17 +12,11 @@ BUILD_DIR="${ROOT_DIR}/.dist/build"
 mkdir -p "${BUILD_DIR}"
 
 function build() {
-  local ldflags=(
-    "-X gpustack.ai/gpustack/pkg/utils/version.Version=${GIT_VERSION}"  # Inject the git version.
-    "-X gpustack.ai/gpustack/pkg/utils/version.GitCommit=${GIT_COMMIT}" # Inject the git commit.
-    "-w -s"
-  )
-
   local tasks
   if [[ "$#" -gt 0 ]]; then
     IFS=" " read -r -a tasks <<<"$*"
   else
-    tasks=("gpustack-operator")
+    tasks=("gpustack-operator" "gpustack-forge-step")
   fi
 
   for task in "${tasks[@]}"; do
@@ -41,9 +35,25 @@ function build() {
         output="${output}.exe"
       fi
 
+      local is_static="false"
+      local ldflags=()
       local extldflags=""
-      if [[ "${target_os}" == "linux" ]]; then
-        extldflags=" -extldflags=-Wl,-z,lazy"
+      if [[ "${task}" == "gpustack-forge-step" ]]; then
+        is_static="true"
+        ldflags=(
+          "-X main.version=${GIT_VERSION}"
+          "-X main.gitCommit=${GIT_COMMIT}"
+          "-w -s"
+        )
+      else
+        ldflags=(
+          "-X gpustack.ai/gpustack/pkg/utils/version.Version=${GIT_VERSION}"  # Inject the git version.
+          "-X gpustack.ai/gpustack/pkg/utils/version.GitCommit=${GIT_COMMIT}" # Inject the git commit.
+          "-w -s"
+        )
+        if [[ "${target_os}" == "linux" ]]; then
+          extldflags=" -extldflags=-Wl,-z,lazy"
+        fi
       fi
 
       local opts=(
@@ -52,15 +62,23 @@ function build() {
         "-ldflags=${ldflags[*]}${extldflags}"
         "-o=${output}"
       )
-      if [[ ${#BUILD_TAGS[@]} -gt 0 ]]; then
+      if [[ "${is_static}" == "false" && ${#BUILD_TAGS[@]} -gt 0 ]]; then
         opts+=("-tags=${BUILD_TAGS[*]}")
       fi
       (
-        gpustack::build::setup_env "${target_os}" "${target_arch}"
+        if [[ "${is_static}" == "true" ]]; then
+          gpustack::build::setup_static_env
+        else
+          gpustack::build::setup_env "${target_os}" "${target_arch}"
+        fi
         set -x
         GOOS=${target_os} GOARCH=${target_arch} go build "${opts[@]}" "${ROOT_DIR}/cmd/${task}"
         set +x
-        gpustack::build::verify_binary "${output}" "${target_os}" "${target_arch}"
+        if [[ "${is_static}" == "true" ]]; then
+          gpustack::build::verify_static_binary "${output}" "${target_os}" "${target_arch}"
+        else
+          gpustack::build::verify_binary "${output}" "${target_os}" "${target_arch}"
+        fi
       )
     done
   done
