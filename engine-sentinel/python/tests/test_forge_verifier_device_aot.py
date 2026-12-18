@@ -3346,16 +3346,31 @@ def test_device_aot_bucket_scoping_filters_uncovered_and_fails_closed(
         )
     assert spawned is False
 
-    # 4. Token-axis aliases, case-insensitive keys, non-axis retention, and multi-bucket graph selection.
+    # 4. Token-axis aliases, case-insensitive keys, integral float/str coercion, and non-axis retention.
     alias_lt = _make_bounded_launch_table([("M", 1, 8), ("M", 9, 32)])
     assert _filter_device_aot_workloads_for_launch_table(
         [
             {"axes": {"num_tokens": 4}},
             {"axes": {"NUM_TOKENS": 16}},
             {"axes": {"batch_size": 64}},
+            {"axes": {"num_tokens": 64.0}},
+            {"axes": {"num_tokens": "64"}},
+            {"axes": {"num_tokens": "8"}},
         ],
         alias_lt,
-    ) == [{"axes": {"num_tokens": 4}}, {"axes": {"NUM_TOKENS": 16}}]
+    ) == [
+        {"axes": {"num_tokens": 4}},
+        {"axes": {"NUM_TOKENS": 16}},
+        {"axes": {"num_tokens": "8"}},
+    ]
+    assert _filter_device_aot_workloads_for_launch_table(
+        [
+            {"axes": {"num_tokens": 16.0}},
+            {"axes": {"num_tokens": 64.0}},
+            {"axes": {"num_tokens": "64"}},
+        ],
+        decode_lt,
+    ) == [{"axes": {"num_tokens": 16.0}}]
 
     # Non-axis workloads are kept when no axis-bearing workload exists, but mixed [empty, uncovered] fails closed.
     assert _filter_device_aot_workloads_for_launch_table([{"axes": {}}], decode_lt) == [
@@ -3372,7 +3387,7 @@ def test_device_aot_bucket_scoping_filters_uncovered_and_fails_closed(
         [{"axes": {"num_tokens": 256}}], custom_axis_lt
     ) == [{"axes": {"num_tokens": 256}}]
 
-    # Graph-gate selection picks distinct covered buckets and synthesizes an uncovered-bucket counterpart cleanly.
+    # Graph-gate selection picks distinct covered buckets and canonicalizes synthetic alt-bucket axes.
     two_bucket_lt = _make_bounded_launch_table(
         [("num_tokens", 1, 8), ("num_tokens", 9, 32)]
     )
@@ -3390,4 +3405,18 @@ def test_device_aot_bucket_scoping_filters_uncovered_and_fails_closed(
     ) == [
         {"axes": {"num_tokens": 16, "hidden_size": 2048}},
         {"axes": {"num_tokens": 1, "hidden_size": 2048}},
+    ]
+    assert _select_graph_gate_workloads(
+        [{"axes": {"NUM_TOKENS": 16, "hidden_size": 2048}}],
+        two_bucket_lt,
+    ) == [
+        {"axes": {"NUM_TOKENS": 16, "hidden_size": 2048}},
+        {"axes": {"num_tokens": 1, "hidden_size": 2048}},
+    ]
+    assert _select_graph_gate_workloads(
+        [{"axes": {"num_tokens": None, "batch_size": 16}}],
+        two_bucket_lt,
+    ) == [
+        {"axes": {"num_tokens": None, "batch_size": 16}},
+        {"axes": {"num_tokens": 1, "batch_size": 1}},
     ]

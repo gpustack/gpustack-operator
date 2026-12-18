@@ -4755,6 +4755,27 @@ _DEVICE_AOT_TOKEN_AXIS_ALIAS_SET: frozenset[str] = frozenset(
 )
 
 
+def _coerce_workload_axis_int(raw: Any) -> int | None:
+    """Coerce an integer-valued workload axis (int, integral float, or int string) to int."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return int(raw)
+    if isinstance(raw, float):
+        if math.isfinite(raw) and raw.is_integer():
+            return int(raw)
+        return None
+    if isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed:
+            return None
+        try:
+            return int(trimmed)
+        except ValueError:
+            return None
+    return None
+
+
 def _resolve_workload_axis_entry(
     axes: Mapping[str, Any] | None,
     primary_axis: str,
@@ -4768,8 +4789,9 @@ def _resolve_workload_axis_entry(
         return None, None
     if primary_axis in axes:
         raw = axes[primary_axis]
-        if isinstance(raw, int) and not isinstance(raw, bool):
-            return primary_axis, int(raw)
+        coerced = _coerce_workload_axis_int(raw)
+        if coerced is not None:
+            return primary_axis, coerced
         if raw is not None:
             return None, None
 
@@ -4779,8 +4801,9 @@ def _resolve_workload_axis_entry(
         if not isinstance(k, str):
             continue
         k_lower = k.strip().lower()
-        if isinstance(v, int) and not isinstance(v, bool):
-            lower_entries.setdefault(k_lower, (k, int(v)))
+        coerced = _coerce_workload_axis_int(v)
+        if coerced is not None:
+            lower_entries.setdefault(k_lower, (k, coerced))
         elif k_lower == primary_lower and v is not None:
             return None, None
 
@@ -4882,8 +4905,14 @@ def _select_graph_gate_workloads(
                 launch_table.buckets[1],
             )
         )
+        alt_val = int(alt_bucket.min_inclusive)
         synth_axes = dict(first_axes)
-        synth_axes[first_key or alt_bucket.axis] = int(alt_bucket.min_inclusive)
+        if first_key is not None and first_key != alt_bucket.axis:
+            if first_key.strip().lower() == alt_bucket.axis.strip().lower():
+                synth_axes.pop(first_key, None)
+            else:
+                synth_axes[first_key] = alt_val
+        synth_axes[alt_bucket.axis] = alt_val
         bucket_wls.append({"axes": synth_axes})
     return bucket_wls
 
