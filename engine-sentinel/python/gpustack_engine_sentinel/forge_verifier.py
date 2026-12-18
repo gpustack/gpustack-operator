@@ -4738,6 +4738,156 @@ def _validate_entry_op_and_capture_unit(
     return is_capture_op, entry_capture_unit
 
 
+_DEVICE_AOT_TOKEN_AXIS_ALIASES: tuple[str, ...] = (
+    "num_tokens",
+    "tokens",
+    "batch_size",
+    "batch",
+    "bs",
+    "num_decode_tokens",
+    "token_count",
+    "total_tokens",
+    "m",
+    "t",
+)
+_DEVICE_AOT_TOKEN_AXIS_ALIAS_SET: frozenset[str] = frozenset(
+    _DEVICE_AOT_TOKEN_AXIS_ALIASES
+)
+
+
+def _resolve_workload_axis_entry(
+    axes: Mapping[str, Any] | None,
+    primary_axis: str,
+) -> tuple[str | None, int | None]:
+    """Resolve ``(key, int_value)`` for ``primary_axis`` in a workload axes mapping.
+
+    Matches exact ``primary_axis`` first, then case-insensitive key match, and
+    finally standard token-axis aliases when ``primary_axis`` is a token axis.
+    """
+    if not isinstance(axes, Mapping):
+        return None, None
+    if primary_axis in axes:
+        raw = axes[primary_axis]
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return primary_axis, int(raw)
+        if raw is not None:
+            return None, None
+
+    primary_lower = primary_axis.strip().lower()
+    lower_entries: dict[str, tuple[str, int]] = {}
+    for k, v in axes.items():
+        if not isinstance(k, str):
+            continue
+        k_lower = k.strip().lower()
+        if isinstance(v, int) and not isinstance(v, bool):
+            lower_entries.setdefault(k_lower, (k, int(v)))
+        elif k_lower == primary_lower and v is not None:
+            return None, None
+
+    if primary_lower in lower_entries:
+        return lower_entries[primary_lower]
+
+    if primary_lower in _DEVICE_AOT_TOKEN_AXIS_ALIAS_SET:
+        for alias in _DEVICE_AOT_TOKEN_AXIS_ALIASES:
+            if alias in lower_entries:
+                return lower_entries[alias]
+    return None, None
+
+
+def _filter_device_aot_workloads_for_launch_table(
+    workloads: Sequence[dict[str, Any]],
+    launch_table: LaunchTable,
+) -> list[dict[str, Any]]:
+    """Scope verification workloads to buckets covered by a ``device_aot`` LaunchTable.
+
+    Bounded decode-only launch tables intentionally omit larger prefill/batch
+    buckets so serving runtime falls back cleanly to the stock engine outside
+    the covered range. Uncovered workloads on the table's primary axis are
+    skipped, while zero coverage across axis-bearing workloads fails closed.
+    """
+    if not launch_table.buckets:
+        return list(workloads)
+    primary_axis = launch_table.buckets[0].axis
+    filtered: list[dict[str, Any]] = []
+    saw_numeric_axis = False
+    matched_numeric_count = 0
+    for wl in workloads:
+        raw_axes = wl.get("axes") if isinstance(wl, Mapping) else None
+        _key, axis_val = _resolve_workload_axis_entry(raw_axes, primary_axis)
+        if axis_val is None:
+            filtered.append(wl)
+            continue
+        saw_numeric_axis = True
+        if launch_table.select_bucket_index(axis_val) is not None:
+            matched_numeric_count += 1
+            filtered.append(wl)
+    if saw_numeric_axis and matched_numeric_count == 0:
+        raise RuntimeError(
+            f"LAUNCH_NO_BUCKET: launch table covers 0 of {len(workloads)} "
+            f"workload bucket(s) on axis {primary_axis!r}"
+        )
+    return filtered
+
+
+def _select_graph_gate_workloads(
+    effective_workloads: Sequence[dict[str, Any]],
+    launch_table: LaunchTable | None,
+) -> list[dict[str, Any]]:
+    """Select up to two covered workloads (preferring distinct buckets) for the CUDA Graph gate."""
+    if not effective_workloads:
+        return []
+    if launch_table is None or not launch_table.buckets:
+        return list(effective_workloads[:2])
+
+    primary_axis = launch_table.buckets[0].axis
+    first_wl = effective_workloads[0]
+    first_axes = (
+        dict(first_wl["axes"]) if isinstance(first_wl.get("axes"), dict) else {}
+    )
+    first_key, first_val = _resolve_workload_axis_entry(first_axes, primary_axis)
+    first_bucket_idx = (
+        launch_table.select_bucket_index(first_val) if first_val is not None else None
+    )
+
+    bucket_wls: list[dict[str, Any]] = [first_wl]
+    if len(effective_workloads) >= 2:
+        second_wl = effective_workloads[1]
+        if first_bucket_idx is not None:
+            for candidate_wl in effective_workloads[1:]:
+                cand_axes = (
+                    candidate_wl.get("axes")
+                    if isinstance(candidate_wl, Mapping)
+                    else None
+                )
+                _, cand_val = _resolve_workload_axis_entry(cand_axes, primary_axis)
+                cand_bucket_idx = (
+                    launch_table.select_bucket_index(cand_val)
+                    if cand_val is not None
+                    else None
+                )
+                if cand_bucket_idx is not None and cand_bucket_idx != first_bucket_idx:
+                    second_wl = candidate_wl
+                    break
+        bucket_wls.append(second_wl)
+    elif len(launch_table.buckets) >= 2:
+        alt_bucket = (
+            launch_table.buckets[1]
+            if first_bucket_idx is None
+            else next(
+                (
+                    b
+                    for idx, b in enumerate(launch_table.buckets)
+                    if idx != first_bucket_idx
+                ),
+                launch_table.buckets[1],
+            )
+        )
+        synth_axes = dict(first_axes)
+        synth_axes[first_key or alt_bucket.axis] = int(alt_bucket.min_inclusive)
+        bucket_wls.append({"axes": synth_axes})
+    return bucket_wls
+
+
 def _resolve_parent_device_aot_launch_contract(
     *,
     artifact_format: str,
@@ -4746,6 +4896,7 @@ def _resolve_parent_device_aot_launch_contract(
     op_family: str,
     launch_table_path: Path | None,
     max_workspace_bytes: int,
+    launch_table: LaunchTable | None = None,
 ) -> dict[str, Any] | None:
     """Resolve and validate the plain-JSON device_aot launch contract in the trusted parent."""
     if (
@@ -4753,13 +4904,17 @@ def _resolve_parent_device_aot_launch_contract(
         or engine_plugin is None
         or getattr(engine_plugin, "resolve_launch_contract", None) is None
         or capture_unit is None
-        or launch_table_path is None
+        or (launch_table is None and launch_table_path is None)
     ):
         return None
-    lt = LaunchTable.from_json(
-        launch_table_path.read_text(encoding="utf-8"),
-        max_workspace_cap=max_workspace_bytes,
-    )
+    if launch_table is not None:
+        lt = launch_table
+    else:
+        assert launch_table_path is not None
+        lt = LaunchTable.from_json(
+            launch_table_path.read_text(encoding="utf-8"),
+            max_workspace_cap=max_workspace_bytes,
+        )
     _, cu_const_axes = _extract_output_shape_specs_and_const_axes(capture_unit)
     contract = resolve_plugin_launch_contract(
         engine_plugin,
@@ -4837,7 +4992,18 @@ def _evaluate_entry_with_isolated_candidate(
     is_mutable = is_mutable or cu_mutable
     if is_mutable:
         parent_graph_reps = 1
+    launch_table_obj: LaunchTable | None = None
+    if artifact_format == ARTIFACT_FORMAT_DEVICE_AOT and launch_table_path is not None:
+        launch_table_obj = LaunchTable.from_json(
+            launch_table_path.read_text(encoding="utf-8"),
+            max_workspace_cap=max_workspace_bytes,
+        )
     effective_workloads = list(workloads) if workloads else [{"axes": {}}]
+    if launch_table_obj is not None:
+        effective_workloads = _filter_device_aot_workloads_for_launch_table(
+            effective_workloads,
+            launch_table_obj,
+        )
     recipe_threshold = _resolve_seeded_recipe_threshold_bytes()
 
     def _bucket_axes(wl_spec: dict[str, Any]) -> dict[str, Any]:
@@ -5153,18 +5319,10 @@ def _evaluate_entry_with_isolated_candidate(
                         "Mandatory multi-buffer CUDA Graph gate requires torch.cuda.CUDAGraph on GPU"
                     )
                 if has_cuda_graph:
-                    bucket_wls = list(effective_workloads[:2])
-                    if len(bucket_wls) < 2 and launch_table_path is not None:
-                        with contextlib.suppress(Exception):
-                            lt_obj = LaunchTable.from_json(
-                                launch_table_path.read_text(encoding="utf-8"),
-                                max_workspace_cap=max_workspace_bytes,
-                            )
-                            if len(lt_obj.buckets) >= 2:
-                                b1 = lt_obj.buckets[1]
-                                bucket_wls.append(
-                                    {"axes": {b1.axis: int(b1.min_inclusive)}}
-                                )
+                    bucket_wls = _select_graph_gate_workloads(
+                        effective_workloads,
+                        launch_table_obj,
+                    )
                     bucket_init_paths: list[list[str]] = []
                     bucket_round_paths: list[list[list[str]]] = []
                     bucket_out_paths: list[list[list[str]]] = []
@@ -5241,6 +5399,7 @@ def _evaluate_entry_with_isolated_candidate(
                 op_family=op_family,
                 launch_table_path=launch_table_path,
                 max_workspace_bytes=max_workspace_bytes,
+                launch_table=launch_table_obj,
             )
 
             ref_samples_by_wl, cand_samples_by_wl = _run_isolated_candidate_subprocess(
