@@ -4010,3 +4010,94 @@ def test_partial_pass_preserves_shared_files_and_guards_shared_report_dir(
     )
     assert res_same.overall_status == "FAILED"
     assert (out_dir / "dispatch-manifest.json").read_bytes() == src_before
+
+    # Nested report_path under output_dir must also fail closed without writing inside output_dir.
+    nested_report = out_dir / "reports" / "verification-report.json"
+    res_nested = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=nested_report,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_nested.overall_status == "FAILED"
+    assert res_nested.partial_pass is False
+    assert not (out_dir / "reports" / "dispatch-manifest.json").exists()
+
+    # report_path=None must fail closed on mixed batches so unpersisted digests are never admitted.
+    res_no_report = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=None,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_no_report.overall_status == "FAILED"
+    assert res_no_report.partial_pass is False
+
+
+@pytest.mark.parametrize(
+    "unknown_error",
+    [
+        "executor process terminated by signal 31",
+        "child process exited unexpectedly",
+        "PYTORCH_FALLBACK_BASELINE_REJECTED: fallback used",
+    ],
+)
+def test_partial_pass_fails_closed_on_unknown_or_signal_phase_c_errors(
+    tmp_path: Path, unknown_error: str
+) -> None:
+    """Unknown Phase C exceptions and signal kills fail closed whole-batch."""
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "unknown_phase_c",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "crash_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+
+    def _exec(entry: dict[str, Any], *_args: Any) -> dict[str, Any]:
+        if entry["localKernelKey"] == keys[1]:
+            raise RuntimeError(unknown_error)
+        return _pass_executor()
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "FAILED"
+    assert res.partial_pass is False
+    assert not (rep_path.parent / "dispatch-manifest.json").exists()
+
+
+def test_duplicate_local_kernel_key_records_structured_failed_report(
+    tmp_path: Path,
+) -> None:
+    """Duplicate localKernelKey is caught in Phase A and writes a structured FAILED report."""
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "dup_key",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "dup_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+    manifest_path = out_dir / "dispatch-manifest.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    manifest["entries"][1]["localKernelKey"] = keys[0]
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "FAILED"
+    assert res.partial_pass is False
+    assert rep_path.is_file()
+    assert any("Duplicate localKernelKey" in e.get("reason", "") for e in res.entries)
+    assert not (rep_path.parent / "dispatch-manifest.json").exists()

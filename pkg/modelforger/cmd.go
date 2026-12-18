@@ -936,9 +936,9 @@ func RunForgeVerify(opts ForgeVerifyOptions) (*VerificationReport, error) {
 			report.Error = "zero candidate kernels passed verification"
 		}
 	case failedCount > 0 && !hasSecurityFailure:
-		if strings.TrimSpace(opts.ReportPath) != "" && verifiedManifestPath == "" {
+		if verifiedManifestPath == "" {
 			report.OverallStatus = StatusFailed
-			report.Error = "partial-pass admission requires report-path directory distinct from output-dir"
+			report.Error = "partial-pass admission requires report-path in a directory distinct from and outside output-dir"
 			return finalize(report)
 		}
 		filteredBytes, filteredDigest, filterErr := buildFilteredDispatchManifest(manifest, passedIndices)
@@ -976,22 +976,24 @@ func resolveVerifiedManifestPath(reportPath, outputDir string) string {
 	}
 	reportDir := filepath.Clean(filepath.Dir(rp))
 	outDir := filepath.Clean(outputDir)
-	if absReport, err1 := filepath.Abs(reportDir); err1 == nil {
-		if absOut, err2 := filepath.Abs(outDir); err2 == nil {
-			if evalReport, e1 := filepath.EvalSymlinks(absReport); e1 == nil {
-				absReport = evalReport
-			}
-			if evalOut, e2 := filepath.EvalSymlinks(absOut); e2 == nil {
-				absOut = evalOut
-			}
-			if absReport == absOut {
-				return ""
-			}
-		}
-	} else if reportDir == outDir {
+	absReport, err1 := filepath.Abs(reportDir)
+	absOut, err2 := filepath.Abs(outDir)
+	if err1 != nil || err2 != nil {
 		return ""
 	}
-	return filepath.Join(reportDir, DispatchManifestFileName)
+	evalReport, e1 := filepath.EvalSymlinks(absReport)
+	evalOut, e2 := filepath.EvalSymlinks(absOut)
+	if e1 != nil || e2 != nil {
+		return ""
+	}
+	if evalReport == evalOut {
+		return ""
+	}
+	rel, relErr := filepath.Rel(evalOut, evalReport)
+	if relErr != nil || rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return ""
+	}
+	return filepath.Join(evalReport, DispatchManifestFileName)
 }
 
 func collectEntryArtifactPaths(entry DispatchManifestEntry) []string {

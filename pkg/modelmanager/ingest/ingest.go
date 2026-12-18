@@ -227,6 +227,16 @@ type dispatchDeviceArtifact struct {
 	MaxWorkspaceBytes  int64  `json:"maxWorkspaceBytes,omitempty"`
 }
 
+type dispatchManifestEntry struct {
+	LocalKernelKey string                  `json:"localKernelKey"`
+	ArtifactFormat string                  `json:"artifactFormat,omitempty"`
+	LibraryPath    string                  `json:"libraryPath,omitempty"`
+	SolutionPath   string                  `json:"solutionPath,omitempty"`
+	TracePath      string                  `json:"tracePath,omitempty"`
+	DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
+	IRHash16       string                  `json:"irHash16,omitempty"`
+}
+
 type dispatchManifest struct {
 	SchemaVersion string `json:"schemaVersion"`
 	Compatibility struct {
@@ -235,16 +245,8 @@ type dispatchManifest struct {
 		Manufacturer  string `json:"manufacturer"`
 		Architecture  string `json:"architecture"`
 	} `json:"compatibility"`
-	Checksums map[string]string `json:"checksums,omitempty"`
-	Entries   []struct {
-		LocalKernelKey string                  `json:"localKernelKey"`
-		ArtifactFormat string                  `json:"artifactFormat,omitempty"`
-		LibraryPath    string                  `json:"libraryPath,omitempty"`
-		SolutionPath   string                  `json:"solutionPath,omitempty"`
-		TracePath      string                  `json:"tracePath,omitempty"`
-		DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
-		IRHash16       string                  `json:"irHash16,omitempty"`
-	} `json:"entries"`
+	Checksums map[string]string       `json:"checksums,omitempty"`
+	Entries   []dispatchManifestEntry `json:"entries"`
 }
 
 type partialPassContext struct {
@@ -1520,36 +1522,53 @@ type rawProjectionManifest struct {
 }
 
 func canonicalizeRawJSON(raw stdjson.RawMessage) ([]byte, error) {
+	dec := stdjson.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var v any
-	if err := stdjson.Unmarshal(raw, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
 		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON token")
 	}
 	return stdjson.Marshal(v)
 }
 
-func collectManifestEntryFiles(e struct {
-	LocalKernelKey string                  `json:"localKernelKey"`
-	ArtifactFormat string                  `json:"artifactFormat,omitempty"`
-	LibraryPath    string                  `json:"libraryPath,omitempty"`
-	SolutionPath   string                  `json:"solutionPath,omitempty"`
-	TracePath      string                  `json:"tracePath,omitempty"`
-	DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
-	IRHash16       string                  `json:"irHash16,omitempty"`
-}) []string {
+func collectManifestEntryFiles(e dispatchManifestEntry) ([]string, error) {
 	var paths []string
-	for _, raw := range []string{e.LibraryPath, e.SolutionPath, e.TracePath} {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			paths = append(paths, trimmed)
+	appendValidated := func(field, raw string) error {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
 		}
+		if err := validateRelativePath(trimmed, strings.Count(trimmed, "/")+1); err != nil {
+			return fmt.Errorf("entry %q %s: %w", e.LocalKernelKey, field, err)
+		}
+		if trimmed == dispatchManifestFileName || trimmed == modelstore.UsageSummaryFileName {
+			return fmt.Errorf("entry %q %s must not reference reserved control file %q", e.LocalKernelKey, field, trimmed)
+		}
+		paths = append(paths, trimmed)
+		return nil
+	}
+	if err := appendValidated("libraryPath", e.LibraryPath); err != nil {
+		return nil, err
+	}
+	if err := appendValidated("solutionPath", e.SolutionPath); err != nil {
+		return nil, err
+	}
+	if err := appendValidated("tracePath", e.TracePath); err != nil {
+		return nil, err
 	}
 	if e.DeviceArtifact != nil {
-		for _, raw := range []string{e.DeviceArtifact.DeviceBinaryPath, e.DeviceArtifact.LaunchTablePath} {
-			if trimmed := strings.TrimSpace(raw); trimmed != "" {
-				paths = append(paths, trimmed)
-			}
+		if err := appendValidated("deviceArtifact.deviceBinaryPath", e.DeviceArtifact.DeviceBinaryPath); err != nil {
+			return nil, err
+		}
+		if err := appendValidated("deviceArtifact.launchTablePath", e.DeviceArtifact.LaunchTablePath); err != nil {
+			return nil, err
 		}
 	}
-	return paths
+	return paths, nil
 }
 
 // validatePartialPassProjection verifies that filteredRaw in forge-verified is the exact subset
@@ -1604,12 +1623,16 @@ func validatePartialPassProjection(
 			return nil, fmt.Errorf("canonicalize source entry %d: %w", i, cerr)
 		}
 		srcByKey[key] = canon
+		entryFiles, ferr := collectManifestEntryFiles(srcDM.Entries[i])
+		if ferr != nil {
+			return nil, ferr
+		}
 		if _, passed := passedKeys[key]; passed {
-			for _, p := range collectManifestEntryFiles(srcDM.Entries[i]) {
+			for _, p := range entryFiles {
 				keptFiles[p] = struct{}{}
 			}
 		} else {
-			for _, p := range collectManifestEntryFiles(srcDM.Entries[i]) {
+			for _, p := range entryFiles {
 				droppedFiles[p] = struct{}{}
 			}
 		}

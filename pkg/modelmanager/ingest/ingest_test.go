@@ -2893,3 +2893,35 @@ func TestIngestPartialPassAdmissionFailsClosedOnTamperOrMismatch(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalizeRawJSON_PreservesNumberPrecisionAndFormat(t *testing.T) {
+	a, err := canonicalizeRawJSON([]byte(`{"id":9007199254740993,"n":2}`))
+	require.NoError(t, err)
+	b, err := canonicalizeRawJSON([]byte(`{"id":9007199254740992,"n":2}`))
+	require.NoError(t, err)
+	require.NotEqual(t, string(a), string(b))
+
+	c, err := canonicalizeRawJSON([]byte(`{"id":9007199254740993,"n":2.0}`))
+	require.NoError(t, err)
+	require.NotEqual(t, string(a), string(c))
+}
+
+func TestCollectManifestEntryFiles_RejectsInvalidAndReservedPaths(t *testing.T) {
+	_, err := collectManifestEntryFiles(dispatchManifestEntry{
+		LocalKernelKey: "k1",
+		SolutionPath:   "../escape.json",
+	})
+	require.Error(t, err)
+
+	_, err = collectManifestEntryFiles(dispatchManifestEntry{
+		LocalKernelKey: "k1",
+		TracePath:      modelstore.UsageSummaryFileName,
+	})
+	require.ErrorContains(t, err, "reserved control file")
+
+	_, err = collectManifestEntryFiles(dispatchManifestEntry{
+		LocalKernelKey: "k1",
+		SolutionPath:   dispatchManifestFileName,
+	})
+	require.ErrorContains(t, err, "reserved control file")
+}

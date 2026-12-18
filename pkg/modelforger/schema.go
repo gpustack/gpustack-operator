@@ -2620,6 +2620,7 @@ func ValidateVerificationReport(report *VerificationReport, wantDispatchDigest s
 		if strings.TrimSpace(report.SourceDispatchManifestDigest) != "" {
 			return errors.New("verification report sourceDispatchManifestDigest must be empty when partialPass is false")
 		}
+		seenKeys := make(map[string]struct{}, len(report.Entries))
 		passedEntries := 0
 		for i, entry := range report.Entries {
 			if !entry.Passed {
@@ -2628,10 +2629,15 @@ func ValidateVerificationReport(report *VerificationReport, wantDispatchDigest s
 			if entry.Dropped {
 				return fmt.Errorf("verification report entries[%d] must not be marked dropped when partialPass is false", i)
 			}
-			entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(entry.LocalKernelKey)
-			if err := modelkernelkey.ValidateKeyWithCapabilities(entry.LocalKernelKey, entryCaps); err != nil {
+			trimmedKey := strings.TrimSpace(entry.LocalKernelKey)
+			entryCaps := modelkernelkey.CapabilitiesFromRawKeyArch(trimmedKey)
+			if err := modelkernelkey.ValidateKeyWithCapabilities(trimmedKey, entryCaps); err != nil {
 				return fmt.Errorf("verification report entries[%d].localKernelKey: %w", i, err)
 			}
+			if _, dup := seenKeys[trimmedKey]; dup {
+				return fmt.Errorf("verification report entries[%d].localKernelKey %q is duplicated", i, trimmedKey)
+			}
+			seenKeys[trimmedKey] = struct{}{}
 			if entry.Evaluation != nil {
 				if err := ValidateEvaluation(entry.Evaluation, report.Thresholds); err != nil {
 					return fmt.Errorf("verification report entries[%d].evaluation: %w", i, err)

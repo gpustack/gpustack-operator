@@ -1770,4 +1770,18 @@ func TestValidateVerificationReport_PartialPassRules(t *testing.T) {
 	badNonPartialWithDropped.PartialPass = false
 	badNonPartialWithDropped.FailedCount = 0
 	require.ErrorContains(t, ValidateVerificationReport(&badNonPartialWithDropped, filteredDigest), "droppedCount")
+
+	badNonPartialDupKey := VerificationReport{
+		SchemaVersion:          VerificationReportSchemaVersion,
+		OverallStatus:          StatusPassed,
+		DispatchManifestDigest: sourceDigest,
+		PassedCount:            2,
+		FailedCount:            0,
+		Thresholds:             DefaultVerificationThresholds(),
+		Entries: []VerificationEntryReport{
+			{Index: 0, LocalKernelKey: keyA, Definition: "moe", Passed: true, Reason: "ok"},
+			{Index: 1, LocalKernelKey: keyA, Definition: "moe", Passed: true, Reason: "ok"},
+		},
+	}
+	require.ErrorContains(t, ValidateVerificationReport(&badNonPartialDupKey, sourceDigest), "duplicated")
 }

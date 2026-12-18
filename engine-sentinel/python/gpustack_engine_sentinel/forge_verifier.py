@@ -5915,16 +5915,19 @@ def _write_report_atomic(report_path: Path, report: dict[str, Any]) -> None:
 def _resolve_verified_manifest_path(
     report_path: Path | str | None, out_root: Path
 ) -> Path | None:
-    """Return ``<verified_dir>/dispatch-manifest.json`` when distinct from ``out_root``."""
+    """Return ``<verified_dir>/dispatch-manifest.json`` when outside ``out_root``."""
     if report_path is None:
         return None
     verified_dir = Path(report_path).parent
     try:
-        if verified_dir.resolve() == out_root.resolve():
+        resolved_out = out_root.resolve(strict=True)
+        resolved_verified = verified_dir.resolve()
+        if resolved_verified == resolved_out or resolved_verified.is_relative_to(
+            resolved_out
+        ):
             return None
     except OSError:
-        if os.path.abspath(verified_dir) == os.path.abspath(out_root):
-            return None
+        return None
     return verified_dir / "dispatch-manifest.json"
 
 
@@ -5993,13 +5996,39 @@ _PHASE_C_SECURITY_FAILURE_MARKERS: tuple[str, ...] = (
     "symlinks are forbidden",
     "hard-linked files are forbidden",
     "device_aot artifacts are disabled",
+    "pytorch_fallback_baseline_rejected",
+    "sigsys",
+    "sigsegv",
+    "sigkill",
+    "sigabrt",
+    "sigbus",
+    "terminated by signal",
+)
+
+# Fail-closed allowlist of strictly per-entry non-security Phase C failures
+# eligible to be dropped under partial-pass admission. Any unrecognized error,
+# confinement kill, signal termination, or integrity violation fails closed.
+_PHASE_C_MARGINAL_FAILURE_MARKERS: tuple[str, ...] = (
+    "below minspeedupratio",
+    "allclose check failed",
+    "exceeds atol",
+    "exceeds rtol",
+    "cuda graph",
+    "graph replay",
+    "non-contiguous",
+    "zero-token",
+    "zero token",
+    "launch_no_bucket",
+    "parity failed",
+    "evaluation status is 'failed'",
+    "evaluation status is 'incorrect'",
 )
 
 
 def _is_security_or_confinement_failure(
     reason: str, evaluation: Mapping[str, Any] | None = None
 ) -> bool:
-    """Return True if a Phase C failure indicates a security, integrity, or confinement breach."""
+    """Return True unless a Phase C failure matches a known non-security marginal failure."""
     candidates: list[str] = [reason]
     if isinstance(evaluation, Mapping):
         for key in ("error", "reason"):
@@ -6007,7 +6036,9 @@ def _is_security_or_confinement_failure(
             if isinstance(val, str) and val:
                 candidates.append(val)
     combined = "\n".join(candidates).lower()
-    return any(marker in combined for marker in _PHASE_C_SECURITY_FAILURE_MARKERS)
+    if any(marker in combined for marker in _PHASE_C_SECURITY_FAILURE_MARKERS):
+        return True
+    return not any(marker in combined for marker in _PHASE_C_MARGINAL_FAILURE_MARKERS)
 
 
 def _build_verification_verdict(
@@ -6043,7 +6074,8 @@ def _build_verification_verdict(
         passed_count > 0
         and failed_count > 0
         and not batch_security_failure
-        and (report_path is None or verified_manifest_path is not None)
+        and report_path is not None
+        and verified_manifest_path is not None
     ):
         passed_raw_entries = [
             raw_entries[i] for i in range(len(raw_entries)) if i in passed_indices
@@ -6075,14 +6107,12 @@ def _build_verification_verdict(
 
     if passed_count == 0:
         error_msg = "Zero candidate kernels passed verification"
-    elif (
-        not batch_security_failure
-        and report_path is not None
-        and verified_manifest_path is None
+    elif not batch_security_failure and (
+        report_path is None or verified_manifest_path is None
     ):
         error_msg = (
-            "Partial-pass admission requires report_path parent directory to be "
-            "distinct from output_dir"
+            "Partial-pass admission requires report_path in a directory distinct "
+            "from and outside output_dir"
         )
     else:
         error_msg = (

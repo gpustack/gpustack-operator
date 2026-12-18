@@ -668,6 +668,43 @@ func TestForgeVerify_MultiEntryManifestPartialPassAndFailClosed(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("partial pass fails closed when report path is empty, nested under output-dir, or nonexistent", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		e1 := writeCandidateEntryFiles(t, dir, "rmsnorm_v1", "rmsnorm_hidden4096", rmsKey, 1.25)
+		e2 := writeCandidateEntryFiles(t, dir, "rope_v1", "rope_hidden4096", ropeKey, 1.01)
+		dm := DispatchManifest{
+			SchemaVersion: DispatchManifestSchemaVersion,
+			Compatibility: DispatchCompatibility{
+				Engine: "vLLM", EngineVersion: "0.8.5", Manufacturer: "nvidia", Architecture: "sm_90a",
+			},
+			Checksums: map[string]string{
+				e1.LibraryPath: e1.LibrarySHA256, e1.SolutionPath: e1.SolutionSHA256, e1.TracePath: e1.TraceSHA256,
+				e2.LibraryPath: e2.LibrarySHA256, e2.SolutionPath: e2.SolutionSHA256, e2.TracePath: e2.TraceSHA256,
+			},
+			Entries: []DispatchManifestEntry{e1, e2},
+		}
+		dmBytes, err := marshalPrettyJSON(dm)
+		require.NoError(t, err)
+		require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, dmBytes))
+
+		// Empty ReportPath must fail closed.
+		repEmpty, err := RunForgeVerify(ForgeVerifyOptions{OutputDir: dir})
+		require.Error(t, err)
+		require.Equal(t, StatusFailed, repEmpty.OverallStatus)
+		require.False(t, repEmpty.PartialPass)
+
+		// Nested directory inside OutputDir must fail closed.
+		nestedDir := filepath.Join(dir, "reports")
+		require.NoError(t, os.MkdirAll(nestedDir, 0o750))
+		require.Empty(t, resolveVerifiedManifestPath(filepath.Join(nestedDir, VerificationReportFileName), dir))
+
+		// Non-existent report directory must fail closed (EvalSymlinks fails).
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		require.Empty(t, resolveVerifiedManifestPath(filepath.Join(missingDir, VerificationReportFileName), dir))
+	})
 }
 
 func TestForgeVerify_BindsTargetKernelKeysDefinitionsAndCompatibility(t *testing.T) {
