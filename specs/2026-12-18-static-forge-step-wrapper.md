@@ -5,7 +5,7 @@ Type: Feature
 
 ## Summary
 
-Replace the three divergent `ForgeSandbox` step wrappers (POSIX `/bin/sh` + `awk` for external `forge-runner`, Python `gpustack_engine_sentinel.forge_step` for external `forge-verifier`, and built-in `model-forger run-step` for Mock mode) with a single pure-Go implementation in `pkg/modelforger/step` and a small `CGO_ENABLED=0` static binary `cmd/gpustack-forge-step`. In `External` mode with `stateOutput.enabled=true`, `forge-stage-sentinel` stages `gpustack-forge-step` into a dedicated read-only `forge-tools` `emptyDir` volume mounted on `forge-runner` and `forge-verifier`, giving user runner images reliable PID 1 signal forwarding, orphan reaping, live log streaming, and exact exit-code capture without depending on image shells, `awk`, `python3`, or glibc for step wrapping.
+Replace the three divergent `ForgeSandbox` step wrappers (POSIX `/bin/sh` + `awk` for external `forge-runner`, Python `gpustack_engine_sentinel.forge_step` for external `forge-verifier`, and `gpustack-operator model-forger run-step` for Mock mode) with a single pure-Go implementation in `pkg/modelforger/step` and a small `CGO_ENABLED=0` static binary `cmd/gpustack-forge-step`. In `External` mode with `stateOutput.enabled=true`, `forge-stage-sentinel` stages `gpustack-forge-step` into a dedicated read-only `forge-tools` `emptyDir` volume mounted on `forge-runner` and `forge-verifier`; in `Mock` mode, containers invoke `/usr/bin/gpustack-forge-step` directly from the operator image without touching `gpustack-operator` or its subcommands. This gives user runner images reliable PID 1 signal forwarding, orphan reaping, live log streaming, and exact exit-code capture without depending on image shells, `awk`, `python3`, or glibc for step wrapping.
 
 ## Motivation
 
@@ -28,11 +28,11 @@ Furthermore, `/bin/sh` cannot run at all in distroless or scratch images, behave
 
 - Eliminate all runtime dependence on user-image `/bin/sh`, `awk`, `mkfifo`, `python3`, and glibc for `ForgeSandbox` step wrapping.
 - Provide `tini`-grade PID 1 supervision inside `pkg/modelforger/step`: isolated child process group (`Setpgid: true`), `SIGTERM`/`SIGINT` forwarding to the child process group (`-pgid`), unified `wait4(-1)` orphan-reaping when running as PID 1 (and targeted `wait4(pid)` otherwise), bounded post-exit pipe drain, live stdout/stderr passthrough, and O(1)-memory UTF-8-safe last-line capture.
-- Unify all three step wrappers onto one package (`pkg/modelforger/step`):
+- Unify all three step wrappers onto one static binary (`cmd/gpustack-forge-step` + `pkg/modelforger/step`):
   - External `forge-runner` and external `forge-verifier` execute the staged static `gpustack-forge-step` binary from a read-only `forge-tools` volume.
-  - Built-in Mock `gpustack-operator model-forger run-step` delegates directly to `pkg/modelforger/step` with `signalx.Handler()` bypassed.
+  - Mock `forge-runner` and `forge-verifier` execute `/usr/bin/gpustack-forge-step` directly from `operatorImage`, keeping `cmd/gpustack-operator/main.go` untouched and removing the hidden `model-forger run-step` subcommand.
   - `pkg/modelstore/step_termination.go` delegates `StepTerminationPrefix`, `StepTerminationSkipped`, and `LastNonEmptyLine` to `pkg/modelforger/step`.
-  - Remove `buildExternalRunnerStepScript` and `engine-sentinel/python/gpustack_engine_sentinel/forge_step.py`.
+  - Remove `buildExternalRunnerStepScript`, `model-forger run-step`, and `engine-sentinel/python/gpustack_engine_sentinel/forge_step.py`.
 - Keep the existing `gpustack-step-v1:` wire format, `runner-exit-code` file contract (with cross-UID-readable `0o644` permissions), `forge-stage-sentinel` container name, and `forge-runner` isolation boundary (never expose `forge-sentinel` to `forge-runner`).
 
 ### Non-Goals
@@ -54,7 +54,7 @@ In `External` mode when `stateOutput.enabled=true`:
 3. Have `forge-stage-sentinel` copy both `engine-sentinel` into `/var/run/gpustack/forge/sentinel` and `install -m 0755 /usr/bin/gpustack-forge-step /var/run/gpustack/forge/tools/gpustack-forge-step`.
 4. Wrap `forge-runner` and `forge-verifier` with `/var/run/gpustack/forge/tools/gpustack-forge-step` directly as `container.Command`.
 
-In `Mock` mode, keep `gpustack-operator model-forger run-step`, bypass `signalx.Handler()` in [main.go](../cmd/gpustack-operator/main.go) for that subcommand, and delegate `RunForgeStep` to `pkg/modelforger/step` so Mock and External modes execute identical supervision logic.
+In `Mock` mode when `stateOutput.enabled=true`, wrap `forge-runner` and `forge-verifier` directly with `/usr/bin/gpustack-forge-step` (already packaged inside `operatorImage`, requiring no `forge-tools` volume), remove the hidden `model-forger run-step` subcommand from [cmd.go](../pkg/modelforger/cmd.go), and leave [main.go](../cmd/gpustack-operator/main.go) untouched.
 
 ### User Stories
 
@@ -99,9 +99,9 @@ As an operator maintainer, I want a single `pkg/modelforger/step` implementation
    - Built with `CGO_ENABLED=0` via [hack/build.sh](../hack/build.sh) and verified on Linux via `readelf -h` + `readelf -lW` to be a valid ELF binary with neither `INTERP` nor `DYNAMIC` segments.
    - Packaged into the `gpustack-operator` container image at `/usr/bin/gpustack-forge-step` (`0755`) for both `linux/amd64` and `linux/arm64`.
 
-4. **Sandbox Pod staging, Mock `signalx` bypass, and cleanup**
-   - [cmd/gpustack-operator/main.go](../cmd/gpustack-operator/main.go) bypasses `signalx.Handler()` (using `context.Background()`) when executing `model-forger run-step` so Mock mode's PID 1 reaper and double-signal handling do not collide with `pkg/modelforger/step`.
-   - [pkg/modelforger/cmd.go](../pkg/modelforger/cmd.go) delegates `RunForgeStep` directly to `pkg/modelforger/step.Run` and removes duplicate stream/termination helpers.
+4. **Sandbox Pod staging, Mock decoupling, and cleanup**
+   - Leaves [cmd/gpustack-operator/main.go](../cmd/gpustack-operator/main.go) untouched and removes the hidden `model-forger run-step` subcommand (`NewForgeRunStepCommand`, `ForgeRunStepOptions`, `RunForgeStep`) and duplicate stream/termination helpers from [pkg/modelforger/cmd.go](../pkg/modelforger/cmd.go).
+   - In `Mock` mode when `stateOutput.enabled=true`, wraps `forge-runner` and `forge-verifier` directly with `/usr/bin/gpustack-forge-step` (`OperatorForgeStepSourcePath`) without adding a `forge-tools` volume.
    - [pkg/modelforger/sandbox.go](../pkg/modelforger/sandbox.go) adds `ToolsVolumeName = "forge-tools"`, `ToolsMountPath = "/var/run/gpustack/forge/tools"`, `ForgeStepBinaryName = "gpustack-forge-step"`, and `OperatorForgeStepSourcePath = "/usr/bin/gpustack-forge-step"`.
    - In `External` mode when `stateOutput.enabled=true`:
      - Adds `forge-tools` `emptyDir` (`SizeLimit: 16Mi`).
@@ -146,8 +146,8 @@ As an operator maintainer, I want a single `pkg/modelforger/step` implementation
 
 ### Risks and Mitigations
 
-- **Risk**: `cmd/gpustack-operator/main.go` invokes `signalx.Handler()`, whose PID 1 reaper immediately calls `syscall.Wait4` on signaled children and calls `os.Exit(1)` on a second `SIGTERM`/`SIGINT`, breaking Mock-mode `model-forger run-step`.
-  **Mitigation**: Bypass `signalx.Handler()` in `cmd/gpustack-operator/main.go` when invoking `model-forger run-step` (pass `context.Background()`), and cover single + double `SIGTERM` in a subprocess test.
+- **Risk**: `cmd/gpustack-operator/main.go` invokes `signalx.Handler()`, whose PID 1 reaper immediately calls `syscall.Wait4` on signaled children and calls `os.Exit(1)` on a second `SIGTERM`/`SIGINT`, colliding with step supervision if Mock mode ran through `gpustack-operator`.
+  **Mitigation**: Invoke `/usr/bin/gpustack-forge-step` directly in Mock mode and remove `model-forger run-step` from `gpustack-operator`, keeping `cmd/gpustack-operator/main.go` completely untouched and decoupled.
 - **Risk**: `runner-exit-code` written with `0o600` causes `EACCES` when a UID 0 or different-UID `forge-verifier` (with `Capabilities.Drop: ["ALL"]`) reads it after a non-root `forge-runner`, silently skipping verification (`gpustack-step-v1:skipped`).
   **Mitigation**: Create `stepDir` with `0o755` and write `runner-exit-code` atomically with `0o644`, and assert exact file permissions in unit tests.
 - **Risk**: A child process spawns a background grandchild that inherits stdout/stderr pipe descriptors and does not exit on `-pgid` `SIGTERM` (for example after `setsid`), hanging pipe reads forever or causing a data race if reader goroutines outlive `Run()`.
@@ -282,12 +282,12 @@ func RecordOutcome(role, stepDir, termLogPath string, exitCode int32, message st
       Acceptance: Default `make build` builds both `gpustack-operator` (`CGO_ENABLED=1`, `-Wl,-z,lazy`, unchanged `readelf -d` lazy-binding check) and `gpustack-forge-step` (`CGO_ENABLED=0`, `-X main.version`/`-X main.gitCommit`, no cross-gcc required, no `-extldflags=-Wl,-z,lazy`); Linux verification for `gpustack-forge-step` asserts via `readelf -h` + `readelf -lW` that neither `INTERP` nor `DYNAMIC` segment exists; `pack/gpustack-operator/Dockerfile` copies `.dist/build/gpustack-forge-step` -> `/out/bin/gpustack-forge-step`, checks `--version`, and installs `/usr/bin/gpustack-forge-step` (`0755`).
       Verify: `make build gpustack-forge-step && BUILD_OS=linux BUILD_ARCH=amd64 make build gpustack-forge-step && BUILD_OS=linux BUILD_ARCH=arm64 make build gpustack-forge-step && make lint`
 
-- [x] **T4 · Wire `pkg/modelforger` sandbox and Mock `run-step` to `pkg/modelforger/step` and bypass `signalx`**
+- [x] **T4 · Wire `pkg/modelforger` External and Mock sandboxes to `gpustack-forge-step` and remove `model-forger run-step`**
       Blocked by: T1
-      Owns: `pkg/modelforger/sandbox.go`, `pkg/modelforger/sandbox_test.go`, `pkg/modelforger/cmd.go`, `pkg/modelforger/cmd_test.go`, `cmd/gpustack-operator/main.go`
+      Owns: `pkg/modelforger/sandbox.go`, `pkg/modelforger/sandbox_test.go`, `pkg/modelforger/cmd.go`, `pkg/modelforger/cmd_test.go`
       Gate: review
-      Acceptance: `cmd/gpustack-operator/main.go` bypasses `signalx.Handler()` for `model-forger run-step`; `RunForgeStep` and `FormatStep*` delegate to `pkg/modelforger/step`; `buildExternalRunnerStepScript`, `externalRunnerStepScript`, and duplicate stream/termination helpers are removed; in `External` + `stateOutput.enabled=true`, `forge-stage-sentinel` runs first (`InitContainers[0]`), mounts `forge-tools` (`16Mi`) writable, runs `cp -R` for `engine-sentinel` plus `install -m 0755 /usr/bin/gpustack-forge-step /var/run/gpustack/forge/tools/gpustack-forge-step` (keeping `Args` empty and `TerminationMessagePolicy` unset), mounts `forge-tools` read-only on `forge-runner` and `forge-verifier` (never `forge-sentinel` on `forge-runner`; never `forge-tools` on `stage-engine-plugin`, `forge-baseline`, or `forge-hold`), and wraps both with `/var/run/gpustack/forge/tools/gpustack-forge-step`. Subprocess test verifies `gpustack-operator model-forger run-step` handles single and double `SIGTERM`.
-      Verify: `go test -race -shuffle=on -count=1 ./pkg/modelforger/... ./cmd/gpustack-operator/...`
+      Acceptance: `cmd/gpustack-operator/main.go` remains untouched; `NewForgeRunStepCommand`, `ForgeRunStepOptions`, `RunForgeStep`, `buildExternalRunnerStepScript`, `externalRunnerStepScript`, and duplicate stream/termination helpers are removed; `FormatStep*` delegates to `pkg/modelforger/step`; in `Mock` + `stateOutput.enabled=true`, `forge-runner` and `forge-verifier` execute `/usr/bin/gpustack-forge-step` directly from `operatorImage` (no `forge-tools` volume); in `External` + `stateOutput.enabled=true`, `forge-stage-sentinel` runs first (`InitContainers[0]`), mounts `forge-tools` (`16Mi`) writable, runs `cp -R` for `engine-sentinel` plus `install -m 0755 /usr/bin/gpustack-forge-step /var/run/gpustack/forge/tools/gpustack-forge-step` (keeping `Args` empty and `TerminationMessagePolicy` unset), mounts `forge-tools` read-only on `forge-runner` and `forge-verifier` (never `forge-sentinel` on `forge-runner`; never `forge-tools` on `stage-engine-plugin`, `forge-baseline`, or `forge-hold`), and wraps both with `/var/run/gpustack/forge/tools/gpustack-forge-step`.
+      Verify: `go test -race -shuffle=on -count=1 ./pkg/modelforger/...`
 
 - [x] **T5 · Remove Python `forge_step.py` and `test_forge_step.py`**
       Blocked by: T4

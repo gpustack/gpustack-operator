@@ -1015,7 +1015,7 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		require.True(t, verifierTools.ReadOnly)
 	})
 
-	t.Run("enabled state output wraps Mock mode runner and verifier with model-forger run-step", func(t *testing.T) {
+	t.Run("enabled state output wraps Mock mode runner and verifier with built-in gpustack-forge-step", func(t *testing.T) {
 		t.Parallel()
 
 		pod, err := BuildSandboxPod(SandboxPodSpec{
@@ -1051,26 +1051,28 @@ func TestBuildSandboxPod_StateOutput(t *testing.T) {
 		require.Contains(t, envValues(runnerCtr), EnvForgePreviousStateDir)
 		require.NotContains(t, mountByName(verifierCtr), StateVolumeName)
 
-		require.Equal(t, []string{"gpustack-operator"}, runnerCtr.Command)
 		require.Equal(t, []string{
-			"model-forger", "run-step",
+			OperatorForgeStepSourcePath,
 			"--role", StepRoleRunner,
 			"--step-dir", StepMountPath,
 			"--",
+		}, runnerCtr.Command)
+		require.Equal(t, []string{
 			"gpustack-operator", "model-forger", "mock",
 			"--input-dir", InputMountPath,
 			"--output-dir", OutputMountPath,
 		}, runnerCtr.Args)
 
-		require.Equal(t, []string{"gpustack-operator"}, verifierCtr.Command)
 		require.Equal(t, []string{
-			"model-forger", "run-step",
+			OperatorForgeStepSourcePath,
 			"--role", StepRoleVerifier,
 			"--step-dir", StepMountPath,
 			"--skip-if-runner-failed",
 			"--",
+		}, verifierCtr.Command)
+		require.Equal(t, []string{
 			"gpustack-operator", "model-forger", "verify",
-		}, verifierCtr.Args[:11])
+		}, verifierCtr.Args[:3])
 		require.Equal(t, core.TerminationMessageFallbackToLogsOnError, verifierCtr.TerminationMessagePolicy)
 	})
 

@@ -19,7 +19,6 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 
-	forgerstep "gpustack.ai/gpustack/pkg/modelforger/step"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelstore"
 	"gpustack.ai/gpustack/pkg/utils/json"
@@ -43,7 +42,6 @@ func NewCommand() *cobra.Command {
 		NewForgeMockCommand(),
 		NewForgeVerifyCommand(),
 		NewForgeHoldCommand(),
-		NewForgeRunStepCommand(),
 	)
 	return c
 }
@@ -1579,62 +1577,6 @@ func RunForgeHold(ctx context.Context, maxDuration time.Duration) error {
 	case <-timer.C:
 		return nil
 	}
-}
-
-// ForgeRunStepOptions configures gpustack-operator model-forger run-step execution.
-type ForgeRunStepOptions struct {
-	Role               string
-	StepDir            string
-	TerminationLogPath string
-	SkipIfRunnerFailed bool
-	Command            []string
-	Stdout             io.Writer
-	Stderr             io.Writer
-}
-
-// NewForgeRunStepCommand returns the cobra command that wraps a ForgeSandbox init container step,
-// recording its logical exit code and diagnostic message in /dev/termination-log while exiting 0
-// so Kubelet preserves emptyDir volumes until forge-hold terminates.
-func NewForgeRunStepCommand() *cobra.Command {
-	opts := ForgeRunStepOptions{
-		StepDir:            StepMountPath,
-		TerminationLogPath: defaultTerminationLogPath,
-	}
-	cmd := &cobra.Command{
-		Use:   "run-step [flags] -- <command> [args...]",
-		Short: "executes a ForgeSandbox step and records its gpustack-step-v1 outcome while exiting 0.",
-		RunE: func(c *cobra.Command, args []string) error {
-			runOpts := opts
-			runOpts.Command = args
-			runOpts.Stdout = c.OutOrStdout()
-			runOpts.Stderr = c.ErrOrStderr()
-			return RunForgeStep(c.Context(), runOpts)
-		},
-	}
-	cmd.Flags().StringVar(&opts.Role, "role", opts.Role,
-		"Step role inside ForgeSandbox (runner or verifier).")
-	cmd.Flags().StringVar(&opts.StepDir, "step-dir", opts.StepDir,
-		"Directory holding shared step exit metadata.")
-	cmd.Flags().StringVar(&opts.TerminationLogPath, "termination-log", opts.TerminationLogPath,
-		"Path to the container termination log file.")
-	cmd.Flags().BoolVar(&opts.SkipIfRunnerFailed, "skip-if-runner-failed", opts.SkipIfRunnerFailed,
-		"Skip execution and record gpustack-step-v1:skipped when runner-exit-code is non-zero or missing.")
-	return cmd
-}
-
-// RunForgeStep executes opts.Command, streaming stdout and stderr live while capturing the last
-// non-empty line, writes runner-exit-code when Role is runner, encodes gpustack-step-v1:<exitCode>
-// into TerminationLogPath, and returns nil so Kubelet starts subsequent containers.
-func RunForgeStep(ctx context.Context, opts ForgeRunStepOptions) error {
-	return forgerstep.Run(ctx, forgerstep.Options{
-		Role:               opts.Role,
-		StepDir:            opts.StepDir,
-		TerminationLogPath: opts.TerminationLogPath,
-		SkipIfRunnerFailed: opts.SkipIfRunnerFailed,
-		Command:            opts.Command,
-		Stdout:             opts.Stdout,
-		Stderr:             opts.Stderr,
-	})
 }
 
 func loadDefinitionIndexFromDir(inputDir string) (verifyDefinitionIndex, error) {

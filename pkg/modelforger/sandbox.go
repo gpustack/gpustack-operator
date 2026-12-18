@@ -207,7 +207,6 @@ const (
 	envForgePreviousStateDir   = EnvForgePreviousStateDir
 	envForgeEngineImage        = EnvForgeEngineImage
 	envForgeKBDir              = EnvForgeKBDir
-	defaultTerminationLogPath  = "/dev/termination-log"
 	reservedForgeEnvPrefix     = "GPUSTACK_FORGE_"
 	envEngineSentinelEnable    = "GPUSTACK_ENGINE_SENTINEL_ENABLE"
 	envPythonPath              = "PYTHONPATH"
@@ -855,7 +854,9 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 
 	var initContainers []core.Container
 	if runnerMode == workercore.ModelDeploymentForgerRunnerModeMock {
+		mockRunnerCommand := []string{"gpustack-operator"}
 		mockRunnerArgs := []string{"model-forger", "mock", "--input-dir", InputMountPath, "--output-dir", OutputMountPath}
+		mockVerifierCommand := []string{"gpustack-operator"}
 		mockVerifierArgs := append([]string{"model-forger", "verify"}, verifierArgs(reportPath, spec.Thresholds)...)
 		mockVerifierArgs = append(mockVerifierArgs,
 			"--output-size-limit-bytes", strconv.FormatInt(outputLimit.Value(), 10),
@@ -863,21 +864,21 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			"--enable-device-aot-artifacts="+strconv.FormatBool(enableDeviceAot),
 		)
 		if stateEnabled {
-			mockRunnerArgs = append([]string{
-				"model-forger", "run-step",
+			mockRunnerCommand = []string{
+				OperatorForgeStepSourcePath,
 				"--role", StepRoleRunner,
 				"--step-dir", StepMountPath,
 				"--",
-				"gpustack-operator",
-			}, mockRunnerArgs...)
-			mockVerifierArgs = append([]string{
-				"model-forger", "run-step",
+			}
+			mockRunnerArgs = append([]string{"gpustack-operator"}, mockRunnerArgs...)
+			mockVerifierCommand = []string{
+				OperatorForgeStepSourcePath,
 				"--role", StepRoleVerifier,
 				"--step-dir", StepMountPath,
 				"--skip-if-runner-failed",
 				"--",
-				"gpustack-operator",
-			}, mockVerifierArgs...)
+			}
+			mockVerifierArgs = append([]string{"gpustack-operator"}, mockVerifierArgs...)
 		}
 		mockRunner := core.Container{
 			Name: RunnerContainerName,
@@ -885,7 +886,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 			// runner never wrote the termination log.
 			TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 			Image:                    operatorImage,
-			Command:                  []string{"gpustack-operator"},
+			Command:                  mockRunnerCommand,
 			Args:                     mockRunnerArgs,
 			Ports: []core.ContainerPort{
 				{
@@ -905,7 +906,7 @@ func BuildSandboxPod(spec SandboxPodSpec) (*core.Pod, error) {
 				Name:                     VerifierContainerName,
 				TerminationMessagePolicy: core.TerminationMessageFallbackToLogsOnError,
 				Image:                    operatorImage,
-				Command:                  []string{"gpustack-operator"},
+				Command:                  mockVerifierCommand,
 				Args:                     mockVerifierArgs,
 				Resources:                *gpuResources.DeepCopy(),
 				SecurityContext:          sandboxContainerSecurityContext(),

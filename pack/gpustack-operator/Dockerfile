@@ -228,7 +228,6 @@ RUN --mount=type=cache,target=/root/.cache/go-build,sharing=locked \
     fi
     cp ${GPUSTACK_WORKSPACE}/.dist/build/gpustack-operator /out/bin/gpustack-operator
     cp ${GPUSTACK_WORKSPACE}/.dist/build/gpustack-forge-step /out/bin/gpustack-forge-step
-    chmod 0755 /out/bin/gpustack-forge-step
     popd
 
     # Review
@@ -619,7 +618,7 @@ COPY --from=tools     /out/bin/ytt         /usr/bin/ytt
 COPY --from=tools     /out/bin/kubectl     /usr/bin/kubectl
 COPY --from=builder   /out/bin/skopeo      /usr/bin/skopeo
 COPY --from=builder   /out/bin/gpustack-operator /usr/bin/gpustack-operator
-COPY --from=builder   --chmod=0755 /out/bin/gpustack-forge-step /usr/bin/gpustack-forge-step
+COPY --from=builder   /out/bin/gpustack-forge-step /usr/bin/gpustack-forge-step
 
 ## Skopeo policy and sanity checks
 
