@@ -211,8 +211,8 @@
     {
       "id": 104,
       "type": "stat",
-      "title": "Best Speedup",
-      "description": "Highest verified kernel speedup across selected targets.",
+      "title": "Sandbox Best Speedup",
+      "description": "Highest sandbox-evaluated kernel speedup vs engine baseline across selected targets (applied to serving SLO only after verification and canary rollout).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1706,7 +1706,7 @@
       "id": 301,
       "type": "timeseries",
       "title": "Speedup & Hits",
-      "description": "Left: Best verified speedup vs stock (>=1.05x green line). Right: Live production forged kernel hits & fallbacks.",
+      "description": "Left: Sandbox best speedup vs engine baseline (>=1.05x green line). Right: Live production serving forged kernel hits & fallbacks.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

@@ -1031,3 +1031,106 @@ func TestModelDeploymentForgerPoller_LiveSLOPollingCadenceAndPruning(t *testing.
 		})
 	}
 }
+
+func TestModelDeploymentForgerPoller_ResetsRingOnForgerUIDChange(t *testing.T) {
+	t.Parallel()
+
+	var speedup atomic.Value
+	speedup.Store("1.42")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			"schemaVersion": 1,
+			"active": true,
+			"phase": "implementer",
+			"generation": 1,
+			"maxGenerations": 10,
+			"targetKernels": [
+				{"localKernelKey": "vllm/0.35/nvidia/sm_90/rmsnorm/0123456789abcdef", "opFamily": "rmsnorm", "gpuTimeSharePercent": 10.0, "status": "passed", "bestSpeedup": %s}
+			]
+		}`, speedup.Load().(string))
+	}))
+	defer srv.Close()
+
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	makeForger := func(uid types.UID, podName string) (*workercore.ModelDeploymentForger, *core.Pod) {
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Name:      "glm-forger",
+				Namespace: "team-a",
+				UID:       uid,
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "glm-md"},
+				Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "server"}},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				Roles: []workercore.ModelDeploymentForgerRoleStatus{
+					{
+						Name:             "server",
+						Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+						ActiveGeneration: 1,
+						ActiveSandbox: &workercore.ModelDeploymentForgerSandboxStatus{
+							PodName: podName,
+							PodUID:  podName + "-uid",
+						},
+					},
+				},
+			},
+		}
+		pod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Name:      podName,
+				Namespace: "team-a",
+				UID:       types.UID(podName + "-uid"),
+				Labels: map[string]string{
+					modelforger.SandboxLabelName:      forgerSandboxLabelValueName,
+					modelforger.SandboxLabelComponent: forgerSandboxLabelValueComponent,
+				},
+			},
+			Status: core.PodStatus{
+				Phase: core.PodRunning,
+				PodIP: host,
+			},
+		}
+		return mdf, pod
+	}
+
+	mdf1, pod1 := makeForger("uid-old", "sb-old")
+	cli := ctrlfake.NewClientBuilder().
+		WithScheme(scheme.Scheme).
+		WithObjects(mdf1, pod1).
+		Build()
+
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	poller := NewModelDeploymentForgerPoller(
+		cli,
+		WithForgerPollerHTTPClient(srv.Client()),
+		WithForgerPollerMetricsPort(port),
+		WithForgerPollerClock(func() time.Time { return now }),
+	)
+	key := ForgerHistoryKey{Namespace: "team-a", Forger: "glm-forger", Role: "server"}
+
+	poller.PollOnce(context.Background())
+	round1 := poller.Snapshot()
+	require.Len(t, round1.Histories[key], 1)
+	assert.InDelta(t, 1.42, round1.Histories[key][0].BestSpeedup, 0.001)
+
+	// Recreate Forger with same name/namespace but new UID and 0 speedup.
+	require.NoError(t, cli.Delete(context.Background(), mdf1))
+	require.NoError(t, cli.Delete(context.Background(), pod1))
+	mdf2, pod2 := makeForger("uid-new", "sb-new")
+	require.NoError(t, cli.Create(context.Background(), mdf2))
+	require.NoError(t, cli.Create(context.Background(), pod2))
+	speedup.Store("0")
+	now = now.Add(15 * time.Second)
+
+	poller.PollOnce(context.Background())
+	round2 := poller.Snapshot()
+	require.Len(t, round2.Histories[key], 1, "history ring must reset when Forger UID changes")
+	assert.Equal(t, 0.0, round2.Histories[key][0].BestSpeedup)
+}

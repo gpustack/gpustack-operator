@@ -228,8 +228,9 @@ type ModelDeploymentForgerPoller struct {
 
 	round datax.Snapshot[ForgerLiveRound]
 
-	// rings, lastLiveSLO, and lastSLOPolledAt are owned exclusively by the single poller loop goroutine.
+	// rings, ringUIDs, lastLiveSLO, and lastSLOPolledAt are owned exclusively by the single poller loop goroutine.
 	rings         map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]
+	ringUIDs      map[ForgerHistoryKey]types.UID
 	lastLiveSLO   map[ForgerHistoryKey]*ForgerLiveSLOObservation
 	lastSLOPolled map[ForgerHistoryKey]time.Time
 
@@ -344,6 +345,7 @@ func NewModelDeploymentForgerPoller(
 		sloPollInterval: forgerPollerDefaultSLOInterval,
 		now:             time.Now,
 		rings:           make(map[ForgerHistoryKey]*datax.RingBuffer[worker.ModelDeploymentForgerHistorySample]),
+		ringUIDs:        make(map[ForgerHistoryKey]types.UID),
 		lastLiveSLO:     make(map[ForgerHistoryKey]*ForgerLiveSLOObservation),
 		lastSLOPolled:   make(map[ForgerHistoryKey]time.Time),
 		lastLiveUsage:   make(map[forgerGenKey]*workercore.ModelDeploymentForgerGenerationUsage),
@@ -728,9 +730,12 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 			}
 
 			ring, ok := p.rings[key]
-			if !ok {
+			if !ok || (mdf.UID != "" && p.ringUIDs[key] != "" && p.ringUIDs[key] != mdf.UID) {
 				ring = datax.NewRingBuffer[worker.ModelDeploymentForgerHistorySample](forgerHistoryRingCapacity)
 				p.rings[key] = ring
+			}
+			if mdf.UID != "" {
+				p.ringUIDs[key] = mdf.UID
 			}
 			ring.Push(sample)
 			histories[key] = cloneHistorySamples(ring.Data())
@@ -741,6 +746,7 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 	for key := range p.rings {
 		if _, alive := activeKeys[key]; !alive {
 			delete(p.rings, key)
+			delete(p.ringUIDs, key)
 		}
 	}
 
