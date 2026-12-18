@@ -36,28 +36,58 @@ function gpustack::build::setup_env() {
   fi
 }
 
+function gpustack::build::setup_static_env() {
+  export CGO_ENABLED=0
+}
+
+function gpustack::build::find_readelf() {
+  local reader candidate
+  reader="${READELF:-}"
+  if [[ -z "${reader}" ]]; then
+    for candidate in readelf llvm-readelf greadelf; do
+      if command -v "${candidate}" >/dev/null 2>&1; then
+        reader="${candidate}"
+        break
+      fi
+    done
+  fi
+  if [[ -z "${reader}" ]]; then
+    gpustack::log::fatal "Install readelf or set READELF to verify ELF binaries"
+  fi
+  printf '%s\n' "${reader}"
+}
+
 function gpustack::build::verify_binary() {
   local output="$1" target_os="$2" target_arch="$3"
   if [[ "${target_os}" == "linux" ]]; then
-    local reader dynamic candidate
-    reader="${READELF:-}"
-    if [[ -z "${reader}" ]]; then
-      for candidate in readelf llvm-readelf greadelf; do
-        if command -v "${candidate}" >/dev/null 2>&1; then
-          reader="${candidate}"
-          break
-        fi
-      done
-    fi
-    if [[ -z "${reader}" ]]; then
-      gpustack::log::fatal "Install readelf or set READELF to verify ${output}"
-    fi
+    local reader dynamic
+    reader="$(gpustack::build::find_readelf)" || exit 1
     if ! dynamic="$("${reader}" -d "${output}")"; then
       gpustack::log::fatal "Cannot inspect the ELF dynamic section of ${output}"
     fi
     # Consume the full output before matching, so pipefail cannot mask a match via SIGPIPE.
     if [[ -z "${dynamic}" ]] || grep -Eq 'BIND_NOW|\(FLAGS_1\).*NOW' <<<"${dynamic}"; then
       gpustack::log::fatal "${output} lacks verified lazy symbol binding; vendor CGO bindings require -Wl,-z,lazy"
+    fi
+  fi
+  if [[ "${target_os}/${target_arch}" == "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" ]]; then
+    "${output}" --version >/dev/null
+  fi
+}
+
+function gpustack::build::verify_static_binary() {
+  local output="$1" target_os="$2" target_arch="$3"
+  if [[ "${target_os}" == "linux" ]]; then
+    local reader header phdrs
+    reader="$(gpustack::build::find_readelf)" || exit 1
+    if ! header="$("${reader}" -h "${output}" 2>/dev/null)" || ! grep -q '^ELF Header:' <<<"${header}"; then
+      gpustack::log::fatal "${output} is not a valid ELF binary"
+    fi
+    if ! phdrs="$("${reader}" -lW "${output}")"; then
+      gpustack::log::fatal "Cannot inspect the ELF program headers of ${output}"
+    fi
+    if ! grep -Eq '^[[:space:]]*LOAD[[:space:]]' <<<"${phdrs}" || grep -Eq '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]' <<<"${phdrs}"; then
+      gpustack::log::fatal "${output} must be a statically linked ELF executable (LOAD present, no INTERP or DYNAMIC)"
     fi
   fi
   if [[ "${target_os}/${target_arch}" == "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" ]]; then
