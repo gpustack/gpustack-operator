@@ -1322,6 +1322,99 @@ def test_seccomp_two_stage_order_python_source_vs_one_stage_device_aot(
     ]
 
 
+def test_seccomp_python_source_defers_tighten_across_multi_bucket_warmup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify multi-bucket python_source warmup defers execve lock until final warmup bucket."""
+    import sys
+
+    import gpustack_engine_sentinel.forge_verifier as fv
+
+    events: list[tuple[Any, ...]] = []
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        load=lambda _p, **_kw: [1],
+        save=lambda _obj, p: Path(p).write_text("ok", encoding="utf-8"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cpu")
+    monkeypatch.setattr(
+        fv,
+        "install_child_seccomp_filter",
+        lambda *, include_exec_fork=True, **_kw: (
+            events.append(("seccomp", include_exec_fork)) or True
+        ),
+    )
+    monkeypatch.setattr(
+        fv,
+        "_load_candidate_entrypoint",
+        lambda _p, _ep: (
+            events.append(("load_python",))
+            or (lambda *_a: events.append(("cand_call",)) or 42)
+        ),
+    )
+
+    in_file = tmp_path / "in_multi.pt"
+    fv._save_tensor_payload(fake_torch, [1], in_file)
+
+    cmd_r, cmd_w = os.pipe()
+    ack_r, ack_w = os.pipe()
+    commands = [
+        {
+            "req_id": "init",
+            "artifact_format": ARTIFACT_FORMAT_PYTHON_SOURCE,
+            "library_path": str(tmp_path / "cand.py"),
+            "entrypoint": "run",
+            "op_family": "activation_quant",
+        },
+        {
+            "op": "warmup",
+            "req_id": "w_b0",
+            "workload": 0,
+            "input_path": str(in_file),
+            "defer_seccomp_tighten": True,
+        },
+        {
+            "op": "warmup",
+            "req_id": "w_b1",
+            "workload": 1,
+            "input_path": str(in_file),
+            "defer_seccomp_tighten": False,
+        },
+        {
+            "op": "prepare_bench",
+            "req_id": "pb",
+            "workload": 0,
+            "input_paths": [str(in_file)],
+        },
+        {"op": "quit", "req_id": "q"},
+    ]
+    try:
+        os.write(cmd_w, "".join(json.dumps(c) + "\n" for c in commands).encode("utf-8"))
+        os.close(cmd_w)
+        cmd_w = -1
+        assert _run_candidate_child_fd(cmd_r, ack_w) == 0
+        cmd_r = -1
+        ack_w = -1
+        with os.fdopen(ack_r, "r", encoding="utf-8") as ack_f:
+            ack_r = -1
+            acks = [json.loads(line) for line in ack_f if line.strip()]
+        assert [a["req_id"] for a in acks] == ["init", "w_b0", "w_b1", "pb"]
+        assert all(a["ok"] is True for a in acks)
+    finally:
+        for fd in (cmd_r, cmd_w, ack_r, ack_w):
+            if fd >= 0:
+                os.close(fd)
+
+    assert events == [
+        ("seccomp", False),
+        ("load_python",),
+        ("cand_call",),  # bucket 0 warmup (JIT allowed)
+        ("cand_call",),  # bucket 1 warmup (JIT still allowed)
+        ("seccomp", True),  # monotonic tighten right after final bucket warmup
+    ]
+
+
 def test_install_child_seccomp_filter_invokes_no_new_privs_and_seccomp_and_handles_macos() -> (
     None
 ):

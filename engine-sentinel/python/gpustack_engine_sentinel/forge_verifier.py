@@ -4192,8 +4192,30 @@ def _run_isolated_candidate_subprocess(
         cand_samples_by_wl: list[list[float]] = []
         host_samples_all: list[float] = []
 
+        prewarmed_python_workloads = (
+            artifact_format == ARTIFACT_FORMAT_PYTHON_SOURCE
+            and num_workloads > 1
+            and warmup_iters > 0
+        )
+        if prewarmed_python_workloads:
+            # Warm every workload bucket once before tightening python_source seccomp so
+            # shape/stride-specialized Triton JIT kernels compile ptxas across all buckets
+            # before execve is monotonically denied prior to timing and unseen verification.
+            for pre_wl_idx in range(num_workloads):
+                warm_in_path, run_ref_warm = prepare_warmup_step(pre_wl_idx, 0)
+                run_ref_warm()
+                _rpc(
+                    {
+                        "op": "warmup",
+                        "workload": pre_wl_idx,
+                        "input_path": str(warm_in_path),
+                        "defer_seccomp_tighten": pre_wl_idx < num_workloads - 1,
+                    }
+                )
+
         for wl_idx in range(num_workloads):
-            for w_iter in range(warmup_iters):
+            start_w_iter = 1 if prewarmed_python_workloads else 0
+            for w_iter in range(start_w_iter, warmup_iters):
                 warm_in_path, run_ref_warm = prepare_warmup_step(wl_idx, w_iter)
                 if w_iter % 2 == 0:
                     run_ref_warm()
@@ -6901,7 +6923,9 @@ def _prepare_child_rpc_session(
                     del cand_args
                     if callable(cuda_sync):
                         cuda_sync()
-                    if on_post_warmup is not None:
+                    if on_post_warmup is not None and not bool(
+                        cmd.get("defer_seccomp_tighten", False)
+                    ):
                         on_post_warmup()
                     _write_json_line(
                         out_fd, {"ok": True, "req_id": req_id}, write_fn=os_write
