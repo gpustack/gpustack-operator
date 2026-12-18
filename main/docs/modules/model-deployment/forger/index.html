@@ -2021,6 +2021,11 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
 					<td>Generation <code>Skipped</code> (<code>SLOGapUnreachableByKernel</code>, <code>ReopenBudgetExhausted</code>)</td>
 					<td>Scale replicas or parallelism when kernel share cannot close the gap, or wait for <em><code>reopenWindowSeconds</code></em>.</td>
 			</tr>
+			<tr>
+					<td>SLO still below after promotion</td>
+					<td><code>activeKernelArtifact</code> bound with positive <code>device_aot</code> dispatch hits, <code>gpustack_forger_slo_met</code> at <code>0</code> with sustained <code>gpustack_forger_slo_deficit_windows</code></td>
+					<td>Kernel share hit its Amdahl ceiling or prefill bursts inflate <em>ITL</em> <code>p95</code>; keep the active bundle and scale replicas (<code>ModelDeploymentScaler</code>), disaggregate Prefill/Decode, or recalibrate <em><code>spec.roles[].slo</code></em>.</td>
+			</tr>
 	</tbody>
 </table>
 <nav class="reading-footer" aria-label="Further reading">
