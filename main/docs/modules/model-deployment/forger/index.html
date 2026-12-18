@@ -1354,6 +1354,26 @@ release target binding while keeping published artifacts.</li>
 <li><strong>Image allowlist</strong>: Administrators can restrict <em><code>sandbox.runner.image</code></em> prefixes with the
 <code>forger-allowed-runner-image-prefixes</code> <code>Setting</code>.</li>
 </ul>
+<h3 id="calibrating-slo-targets">Calibrating SLO targets</h3>
+<p>Local SLO checks read <code>/gpustack/v1/goodput_window</code> over the rolling <em><code>windowSeconds</code></em> (default
+<code>60</code> s), not offline benchmark averages. Calibrate <em><code>spec.roles[].slo</code></em> against that statistic so
+forging triggers on real latency gaps without collapsing Goodput:</p>
+<ul>
+<li><strong>Tail quantile with upper confidence bound (<code>p95</code>)</strong>: <em><code>ttftTargetMilliseconds</code></em> and
+<em><code>itlTargetMilliseconds</code></em> evaluate the empirical <em><code>latencyQuantile</code></em> (default <code>0.95</code>, using
+per-request P95 SSE inter-token latency for <em>ITL</em> when <code>generation_tokens &gt;= 2</code>) and require the
+order-statistic 95% upper bound (<code>ci_high &lt;= target</code>) plus per-request joint compliance.</li>
+<li><strong>Avoid pasting benchmark TPOT <code>p50</code></strong>: Offline benchmarks often report mean or median (<code>p50</code>)
+TPOT. Under mixed-length traffic and concurrent prefill bursts, rolling <code>p95</code> ITL and its
+<code>ci_high</code> bound sit noticeably higher than median TPOT.</li>
+<li><strong>Inherit from <code>ModelDeploymentScaler</code> or observe first</strong>: Omit <em><code>spec.roles[].slo</code></em> to inherit
+targets from a bound <code>ModelDeploymentScaler</code>. Otherwise start in <code>mode: ObserveOnly</code> under
+representative traffic for <strong>5–10 minutes</strong> until caches warm and rolling windows stabilize.</li>
+<li><strong>Tighten from the steady-state <code>p95</code> plateau</strong>: Read the steady-state observed <em>TTFT</em> and <em>ITL</em>
+plateau from the Forger Grafana dashboard (ignoring cold-start or single-window spikes), then set
+<em><code>ttftTargetMilliseconds</code></em> and <em><code>itlTargetMilliseconds</code></em> to your business SLA — or tighten the
+steady-state <code>p95</code> plateau by <strong>15%–30%</strong> before switching to <code>Shadow</code> or <code>Active</code>.</li>
+</ul>
 <h3 id="sandbox-runner">Sandbox runner</h3>
 <p>In <code>Shadow</code> or <code>Active</code> mode, the operator launches one Kueue-admitted <code>ForgeSandbox</code> <code>Pod</code> on the
 target role&rsquo;s GPU architecture. <code>forge-runner</code> generates candidate kernels, and an independent
@@ -2027,6 +2047,7 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
     <li><a href="#contents">Contents</a></li>
     <li><a href="#configuration">Configuration</a>
       <ul>
+        <li><a href="#calibrating-slo-targets">Calibrating SLO targets</a></li>
         <li><a href="#sandbox-runner">Sandbox runner</a></li>
         <li><a href="#knowledge-pack-mounts">Knowledge pack mounts</a></li>
         <li><a href="#sandbox-network-egress">Sandbox network egress</a></li>
