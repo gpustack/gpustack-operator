@@ -118,6 +118,29 @@ spec:
 - **Image allowlist**: Administrators can restrict *`sandbox.runner.image`* prefixes with the
   `forger-allowed-runner-image-prefixes` `Setting`.
 
+### Calibrating SLO targets
+
+Local SLO checks read `/gpustack/v1/goodput_window` over the rolling *`windowSeconds`* (default
+`60` s), not offline benchmark averages. Calibrate *`spec.roles[].slo`* against that statistic so
+forging triggers on real latency gaps without collapsing Goodput:
+
+- **Tail quantile with upper confidence bound (`p95`, not TPOT `p50`)**: *`ttftTargetMilliseconds`*
+  and *`itlTargetMilliseconds`* evaluate the empirical *`latencyQuantile`* (default `0.95`) — using
+  per-request P95 SSE inter-token latency for *ITL* (`generation_tokens >= 2`) — and require the
+  order-statistic 95% upper bound (`ci_high <= target`) alongside per-request joint compliance.
+  Do not paste an offline benchmark's mean or median (`p50`) TPOT directly into
+  *`itlTargetMilliseconds`*; under mixed-length traffic and concurrent prefill bursts, rolling `p95`
+  ITL and its `ci_high` bound sit noticeably higher than median TPOT.
+- **Inherit from `ModelDeploymentScaler` or observe first**: Omit *`spec.roles[].slo`* to inherit
+  targets from a bound `ModelDeploymentScaler`. Otherwise start in `mode: ObserveOnly` under
+  representative traffic for **5–10 minutes** until caches warm and rolling windows stabilize.
+- **Tighten from the steady-state `p95` plateau**: Read the steady-state observed *TTFT* and *ITL*
+  plateau from the Forger Grafana dashboard (ignoring cold-start or single-window spikes), then set
+  *`ttftTargetMilliseconds`* and *`itlTargetMilliseconds`* to your business SLA — or tighten the
+  steady-state `p95` plateau by **15%–30%** before switching to `Shadow` or `Active`. See
+  [Model Deployment Forger internals](../../reference/model-deployment-forger-internals.md#goodput-window-and-metrics)
+  for the exact window formulas.
+
 ### Sandbox runner
 
 In `Shadow` or `Active` mode, the operator launches one Kueue-admitted `ForgeSandbox` `Pod` on the
