@@ -5,14 +5,16 @@ import (
 	"strings"
 
 	core "k8s.io/api/core/v1"
+
+	forgerstep "gpustack.ai/gpustack/pkg/modelforger/step"
 )
 
 const (
 	// StepTerminationPrefix starts the termination-log header written by wrapped ForgeSandbox
 	// init containers so logical exit codes survive while forge-hold keeps emptyDir volumes alive.
-	StepTerminationPrefix = "gpustack-step-v1:"
+	StepTerminationPrefix = forgerstep.TerminationPrefix
 	// StepTerminationSkipped marks a wrapped verifier step skipped after a non-zero runner exit.
-	StepTerminationSkipped = "skipped"
+	StepTerminationSkipped = forgerstep.TerminationSkipped
 )
 
 // StepTermination is the logical outcome of a ForgeSandbox init container, whether wrapped by
@@ -86,21 +88,5 @@ func ParseStepTermination(state *core.ContainerStateTerminated) StepTermination 
 // LastNonEmptyLine returns the trimmed last non-empty line of message, normalizing CRLF and CR
 // line breaks so single-line messages and multi-line tracebacks both yield a concise diagnostic.
 func LastNonEmptyLine(message string) string {
-	if message == "" {
-		return ""
-	}
-	normalized := strings.ReplaceAll(message, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	for len(normalized) > 0 {
-		idx := strings.LastIndexByte(normalized, '\n')
-		line := strings.TrimSpace(normalized[idx+1:])
-		if line != "" {
-			return line
-		}
-		if idx < 0 {
-			break
-		}
-		normalized = normalized[:idx]
-	}
-	return ""
+	return forgerstep.LastNonEmptyLine(message)
 }
