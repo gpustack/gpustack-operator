@@ -571,6 +571,7 @@ Separate transient holds (self-healing) from persistent holds (require a spec ed
 | Promotion refused | `Blocked=True` (`UnverifiedRunnerPromotionBlocked`) | Set *`sandbox.runner.executionMode`* to `BrokeredIsolatedWorker` or `BrokeredTemplateParameterized`. |
 | Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` | Check canary Goodput, worker kernel dispatch hits, and verifier traces before re-forging. |
 | Reopen skipped | Generation `Skipped` (`SLOGapUnreachableByKernel`, `ReopenBudgetExhausted`) | Scale replicas or parallelism when kernel share cannot close the gap, or wait for *`reopenWindowSeconds`*. |
+| SLO still below after promotion | `activeKernelArtifact` bound with positive `device_aot` hits, yet SLO stays `BELOW` | Kernel share hit its Amdahl ceiling or prefill bursts inflate *ITL* `p95`; keep the active bundle and scale replicas (`ModelDeploymentScaler`), disaggregate Prefill/Decode, or recalibrate *`spec.roles[].slo`*. |
 
 ---
 
