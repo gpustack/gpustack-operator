@@ -19,23 +19,27 @@ before changing the operator's behavior.
 For cluster-backed tests, provide a kind cluster and its kubeconfig/context. Follow
 [Local Cluster Setup](local-cluster-setup.md) for manual installation and connection checks.
 
-`make <target> [args]` runs `hack/<target>.sh` and forwards `args` to it. All builds use `CGO_ENABLED=1`,
-`GODEBUG=gotypesalias=0` and the build tags `goccy netgo`.
+`make <target> [args]` runs `hack/<target>.sh` and forwards `args` to it. `gpustack-operator` builds use
+`CGO_ENABLED=1`, `GODEBUG=gotypesalias=0` and the build tags `goccy netgo`; `gpustack-forge-step` builds
+statically with `CGO_ENABLED=0` and no CGO tags.
 
 - `make deps` — vendor patched k8s staging modules into `staging/` **and** upstream Helm charts into `deploy/gpustack-operator/chart/charts/`, then `go mod tidy && go mod download`; `make deps update` adds `go get -u ./...`.
 - `make generate` — the `gen/api` generators: deepcopy, register, apiservice, CRDs, conversion, protobuf, webhooks. `make generate binding` regenerates the CGO bindings in `binding/` via c-for-go.
 - `make lint` — golangci-lint (`.golangci.yaml`); `make lint dirty` also fails on a dirty tree. `make lint docs` checks documentation and spec structure, shared routing and the generated Hugo site, with no cluster; see [the docs skill](../../.claude/skills/gpustack-operator-docs/SKILL.md).
-- `make build` — cross-build `cmd/gpustack-operator` into `.dist/build/`, version ldflag-injected into `pkg/utils/version`; `VERSION=vX.y.z+l.m make build` sets it, `BUILD_PLATFORMS="linux/amd64 linux/arm64"` cross-compiles.
+- `make build` — cross-build `cmd/gpustack-operator` (CGO, lazy-bound, version injected into `pkg/utils/version`) and `cmd/gpustack-forge-step` (static `CGO_ENABLED=0`, version injected into `main`) into `.dist/build/`; `VERSION=vX.y.z+l.m make build` sets it, `BUILD_PLATFORMS="linux/amd64 linux/arm64"` cross-compiles, and `make build gpustack-forge-step` builds only the static step wrapper.
 - `make test` — `go test -v -failfast -race -cover -shuffle=on -timeout=30m ./...`, coverage to `.dist/test/coverage.out`. The order is shuffled on every run so an order-dependent test cannot hide behind the fixed one; a failure banner prints the seed, and `go test -shuffle=<seed>` reproduces that exact order. Trailing args are regexes of packages to **exclude**. `RACE=false make test` drops `-race` and changes nothing else.
 - `make package` — images via `docker buildx` from `pack/*/Dockerfile` (Linux only).
 
 CI (`hack/ci.sh`) runs `make generate && make deps && make lint && make build` inside the image build. The unit tests run
 separately, in `test.yml`, as `RACE=false make test` on linux/amd64 and linux/arm64.
 
-Linux builds and tests use GNU C17 and lazy symbol binding for the vendor CGO bindings.
-Cross-compilation needs a target C compiler: set `CC` or install `aarch64-linux-gnu-gcc` or
-`x86_64-linux-gnu-gcc`. Linux builds require `readelf`, `llvm-readelf`, `greadelf` or an explicit
-`READELF`; failed inspection and eager binding fail the build. Native builds also execute `--version`.
+Linux builds and tests of `gpustack-operator` use GNU C17 and lazy symbol binding for the vendor CGO bindings.
+Cross-compilation of `gpustack-operator` needs a target C compiler: set `CC` or install `aarch64-linux-gnu-gcc` or
+`x86_64-linux-gnu-gcc`.
+
+`gpustack-forge-step` compiles with `CGO_ENABLED=0` and needs no C cross-compiler. Linux builds require `readelf`,
+`llvm-readelf`, `greadelf` or an explicit `READELF`; failed inspection, eager binding on `gpustack-operator`, or
+dynamic segments (`INTERP`/`DYNAMIC`) on `gpustack-forge-step` fail the build. Native builds also execute `--version`.
 Non-login shells discover `/usr/local/go/bin` and `$HOME/go/bin` without replacing a selected toolchain.
 
 Keep `-Wl,-z,lazy` in the build environment and final linker flags. Go rejects it inside
