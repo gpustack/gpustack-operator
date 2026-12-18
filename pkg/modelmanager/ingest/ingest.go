@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -174,16 +176,22 @@ type ingestScope struct {
 }
 
 type verificationReport struct {
-	SchemaVersion          string `json:"schemaVersion"`
-	OverallStatus          string `json:"overallStatus"`
-	Status                 string `json:"status"`
-	DispatchManifestDigest string `json:"dispatchManifestDigest"`
-	PassedCount            int    `json:"passedCount"`
-	VerifiedCount          int    `json:"verifiedCount"`
-	FailedCount            int    `json:"failedCount"`
-	Entries                []struct {
-		Passed     bool `json:"passed"`
-		Evaluation *struct {
+	SchemaVersion                string `json:"schemaVersion"`
+	OverallStatus                string `json:"overallStatus"`
+	Status                       string `json:"status"`
+	PartialPass                  bool   `json:"partialPass"`
+	DispatchManifestDigest       string `json:"dispatchManifestDigest"`
+	SourceDispatchManifestDigest string `json:"sourceDispatchManifestDigest"`
+	PassedCount                  int    `json:"passedCount"`
+	VerifiedCount                int    `json:"verifiedCount"`
+	FailedCount                  int    `json:"failedCount"`
+	DroppedCount                 int    `json:"droppedCount"`
+	Entries                      []struct {
+		LocalKernelKey string `json:"localKernelKey"`
+		Passed         bool   `json:"passed"`
+		Dropped        bool   `json:"dropped"`
+		Reason         string `json:"reason"`
+		Evaluation     *struct {
 			Status      string `json:"status"`
 			Performance *struct {
 				EngineBaselineSource string `json:"engine_baseline_source,omitempty"`
@@ -194,6 +202,18 @@ type verificationReport struct {
 
 func (r verificationReport) verifiedEntryCount() int {
 	return max(r.PassedCount, r.VerifiedCount)
+}
+
+func (r verificationReport) passedKernelKeys() map[string]struct{} {
+	keys := make(map[string]struct{}, r.verifiedEntryCount())
+	for _, e := range r.Entries {
+		if e.Passed {
+			if k := strings.TrimSpace(e.LocalKernelKey); k != "" {
+				keys[k] = struct{}{}
+			}
+		}
+	}
+	return keys
 }
 
 type dispatchDeviceArtifact struct {
@@ -207,6 +227,16 @@ type dispatchDeviceArtifact struct {
 	MaxWorkspaceBytes  int64  `json:"maxWorkspaceBytes,omitempty"`
 }
 
+type dispatchManifestEntry struct {
+	LocalKernelKey string                  `json:"localKernelKey"`
+	ArtifactFormat string                  `json:"artifactFormat,omitempty"`
+	LibraryPath    string                  `json:"libraryPath,omitempty"`
+	SolutionPath   string                  `json:"solutionPath,omitempty"`
+	TracePath      string                  `json:"tracePath,omitempty"`
+	DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
+	IRHash16       string                  `json:"irHash16,omitempty"`
+}
+
 type dispatchManifest struct {
 	SchemaVersion string `json:"schemaVersion"`
 	Compatibility struct {
@@ -215,14 +245,16 @@ type dispatchManifest struct {
 		Manufacturer  string `json:"manufacturer"`
 		Architecture  string `json:"architecture"`
 	} `json:"compatibility"`
-	Checksums map[string]string `json:"checksums,omitempty"`
-	Entries   []struct {
-		LocalKernelKey string                  `json:"localKernelKey"`
-		ArtifactFormat string                  `json:"artifactFormat,omitempty"`
-		LibraryPath    string                  `json:"libraryPath,omitempty"`
-		DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
-		IRHash16       string                  `json:"irHash16,omitempty"`
-	} `json:"entries"`
+	Checksums map[string]string       `json:"checksums,omitempty"`
+	Entries   []dispatchManifestEntry `json:"entries"`
+}
+
+type partialPassContext struct {
+	sourceDispatchDigest string
+	sourceEntryCount     int
+	verifiedDispatchRaw  []byte
+	verifiedManifest     validatedDispatchManifest
+	passedKeys           map[string]struct{}
 }
 
 type validatedDispatchManifest struct {
@@ -609,7 +641,27 @@ func (s *Server) ingestKernel(
 	dispatchHex := store.HexOf(vReport.DispatchManifestDigest)
 	wantVerifiedEntries := vReport.verifiedEntryCount()
 
-	totalBytes, fileCount, err := preScanForgeOutput(ctx, outputDir, vReport.DispatchManifestDigest, wantVerifiedEntries, scope.maxBytes)
+	var partialCtx *partialPassContext
+	if vReport.PartialPass {
+		filteredRaw, filteredManifest, ferr := readVerifiedDispatchManifest(verifiedDir, vReport)
+		if ferr != nil {
+			klog.V(1).InfoS("sandbox filtered dispatch manifest rejected", "node", s.NodeID, "error", ferr.Error())
+			return modelstore.IngestTreeResponse{}, &httpError{
+				code: http.StatusUnprocessableEntity, reason: "VerificationFailed", msg: "sandbox verified dispatch-manifest.json failed validation",
+			}
+		}
+		partialCtx = &partialPassContext{
+			sourceDispatchDigest: vReport.SourceDispatchManifestDigest,
+			sourceEntryCount:     wantVerifiedEntries + vReport.DroppedCount,
+			verifiedDispatchRaw:  filteredRaw,
+			verifiedManifest:     filteredManifest,
+			passedKeys:           vReport.passedKernelKeys(),
+		}
+	}
+
+	totalBytes, fileCount, excludedFiles, err := preScanForgeOutputWithPartial(
+		ctx, outputDir, vReport.DispatchManifestDigest, wantVerifiedEntries, scope.maxBytes, partialCtx,
+	)
 	if err != nil {
 		klog.V(1).InfoS("sandbox output pre-scan rejected", "node", s.NodeID, "error", err.Error())
 		return modelstore.IngestTreeResponse{}, invalidOutput("sandbox output failed integrity or size checks")
@@ -619,6 +671,11 @@ func (s *Server) ingestKernel(
 		kind: store.MarkerKindKernel, maxTotalBytes: scope.maxBytes,
 		dispatchDigest: vReport.DispatchManifestDigest, verifiedEntries: wantVerifiedEntries,
 		baseArtifactDigest: baseArtifactDigest,
+	}
+	if partialCtx != nil {
+		plan.sourceDispatchDigest = partialCtx.sourceDispatchDigest
+		plan.verifiedDispatchRaw = partialCtx.verifiedDispatchRaw
+		plan.excludedFiles = excludedFiles
 	}
 	if baseArtifactDigest == "" {
 		if resp, reused, rerr := s.tryReusePublished(ctx, outputDir, plan, totalBytes, fileCount); rerr != nil {
@@ -783,11 +840,8 @@ func readAndValidateVerificationReport(verifiedDir string) (verificationReport, 
 		return out, fmt.Errorf("verification status is %q, want PASSED", status)
 	}
 
-	if out.PassedCount < 0 || out.VerifiedCount < 0 || out.FailedCount < 0 {
+	if out.PassedCount < 0 || out.VerifiedCount < 0 || out.FailedCount < 0 || out.DroppedCount < 0 {
 		return out, errors.New("negative verification counts")
-	}
-	if out.FailedCount > 0 {
-		return out, fmt.Errorf("verification report failedCount is %d, want 0", out.FailedCount)
 	}
 	if out.PassedCount > 0 && out.VerifiedCount > 0 && out.PassedCount != out.VerifiedCount {
 		return out, errors.New("conflicting passedCount and verifiedCount")
@@ -796,34 +850,122 @@ func readAndValidateVerificationReport(verifiedDir string) (verificationReport, 
 	if verifiedCount < 1 {
 		return out, errors.New("verified count must be at least 1")
 	}
-	if len(out.Entries) > 0 {
-		if len(out.Entries) != verifiedCount {
-			return out, fmt.Errorf("verification report entries length %d does not match verified count %d",
-				len(out.Entries), verifiedCount)
+	if store.HexOf(out.DispatchManifestDigest) == "" {
+		return out, fmt.Errorf("invalid dispatchManifestDigest %q", out.DispatchManifestDigest)
+	}
+
+	validatePassedEntryEval := func(i int, evalStatus string, hasEval bool, baselineSource string) error {
+		if hasEval && strings.TrimSpace(evalStatus) != "PASSED" {
+			return fmt.Errorf("verification report entry %d evaluation status is %q, want PASSED",
+				i, evalStatus)
 		}
-		for i, e := range out.Entries {
-			if !e.Passed {
-				return out, fmt.Errorf("verification report entry %d did not pass", i)
+		if src := strings.TrimSpace(baselineSource); src != "" {
+			switch src {
+			case "engine_native", "plugin_stock_replay":
+			case "pytorch_fallback":
+				return fmt.Errorf("verification report entry %d rejected: PYTORCH_FALLBACK_BASELINE_REJECTED", i)
+			default:
+				return fmt.Errorf("verification report entry %d has invalid engine_baseline_source %q", i, src)
 			}
-			if e.Evaluation != nil && strings.TrimSpace(e.Evaluation.Status) != "PASSED" {
-				return out, fmt.Errorf("verification report entry %d evaluation status is %q, want PASSED",
-					i, e.Evaluation.Status)
+		}
+		return nil
+	}
+
+	if !out.PartialPass {
+		if out.FailedCount > 0 {
+			return out, fmt.Errorf("verification report failedCount is %d, want 0", out.FailedCount)
+		}
+		if out.DroppedCount > 0 {
+			return out, fmt.Errorf("verification report droppedCount is %d, want 0 when partialPass is false", out.DroppedCount)
+		}
+		if strings.TrimSpace(out.SourceDispatchManifestDigest) != "" {
+			return out, errors.New("verification report sourceDispatchManifestDigest must be empty when partialPass is false")
+		}
+		if len(out.Entries) > 0 {
+			if len(out.Entries) != verifiedCount {
+				return out, fmt.Errorf("verification report entries length %d does not match verified count %d",
+					len(out.Entries), verifiedCount)
 			}
-			if e.Evaluation != nil && e.Evaluation.Performance != nil {
-				if src := strings.TrimSpace(e.Evaluation.Performance.EngineBaselineSource); src != "" {
-					switch src {
-					case "engine_native", "plugin_stock_replay":
-					case "pytorch_fallback":
-						return out, fmt.Errorf("verification report entry %d rejected: PYTORCH_FALLBACK_BASELINE_REJECTED", i)
-					default:
-						return out, fmt.Errorf("verification report entry %d has invalid engine_baseline_source %q", i, src)
+			for i, e := range out.Entries {
+				if !e.Passed {
+					return out, fmt.Errorf("verification report entry %d did not pass", i)
+				}
+				if e.Dropped {
+					return out, fmt.Errorf("verification report entry %d must not be dropped when partialPass is false", i)
+				}
+				var evalStatus, baselineSource string
+				hasEval := e.Evaluation != nil
+				if hasEval {
+					evalStatus = e.Evaluation.Status
+					if e.Evaluation.Performance != nil {
+						baselineSource = e.Evaluation.Performance.EngineBaselineSource
 					}
+				}
+				if err := validatePassedEntryEval(i, evalStatus, hasEval, baselineSource); err != nil {
+					return out, err
 				}
 			}
 		}
+		return out, nil
 	}
-	if store.HexOf(out.DispatchManifestDigest) == "" {
-		return out, fmt.Errorf("invalid dispatchManifestDigest %q", out.DispatchManifestDigest)
+
+	if !isCanonicalSHA256Digest(out.DispatchManifestDigest) {
+		return out, fmt.Errorf("partial-pass dispatchManifestDigest %q must be a canonical sha256 digest", out.DispatchManifestDigest)
+	}
+	if !isCanonicalSHA256Digest(out.SourceDispatchManifestDigest) {
+		return out, fmt.Errorf("partial-pass sourceDispatchManifestDigest %q must be a canonical sha256 digest", out.SourceDispatchManifestDigest)
+	}
+	if out.DroppedCount < 1 {
+		return out, fmt.Errorf("partial-pass droppedCount %d must be >= 1", out.DroppedCount)
+	}
+	if out.FailedCount != out.DroppedCount {
+		return out, fmt.Errorf("partial-pass failedCount %d must equal droppedCount %d", out.FailedCount, out.DroppedCount)
+	}
+	if len(out.Entries) != verifiedCount+out.DroppedCount {
+		return out, fmt.Errorf("partial-pass entries length %d must equal verified count (%d) + dropped count (%d)",
+			len(out.Entries), verifiedCount, out.DroppedCount)
+	}
+	seenKeys := make(map[string]struct{}, len(out.Entries))
+	passedEntries := 0
+	droppedEntries := 0
+	for i, e := range out.Entries {
+		key := strings.TrimSpace(e.LocalKernelKey)
+		if key == "" {
+			return out, fmt.Errorf("partial-pass entry %d missing localKernelKey", i)
+		}
+		if _, dup := seenKeys[key]; dup {
+			return out, fmt.Errorf("partial-pass entry %d has duplicate localKernelKey %q", i, key)
+		}
+		seenKeys[key] = struct{}{}
+		if e.Passed {
+			if e.Dropped {
+				return out, fmt.Errorf("partial-pass entry %d cannot be both passed and dropped", i)
+			}
+			var evalStatus, baselineSource string
+			hasEval := e.Evaluation != nil
+			if hasEval {
+				evalStatus = e.Evaluation.Status
+				if e.Evaluation.Performance != nil {
+					baselineSource = e.Evaluation.Performance.EngineBaselineSource
+				}
+			}
+			if err := validatePassedEntryEval(i, evalStatus, hasEval, baselineSource); err != nil {
+				return out, err
+			}
+			passedEntries++
+		} else {
+			if !e.Dropped {
+				return out, fmt.Errorf("partial-pass entry %d did not pass and is not marked dropped", i)
+			}
+			if strings.TrimSpace(e.Reason) == "" {
+				return out, fmt.Errorf("partial-pass entry %d is dropped without a reason", i)
+			}
+			droppedEntries++
+		}
+	}
+	if passedEntries != verifiedCount || droppedEntries != out.DroppedCount {
+		return out, fmt.Errorf("partial-pass entry counts (passed=%d, dropped=%d) disagree with report totals (passed=%d, dropped=%d)",
+			passedEntries, droppedEntries, verifiedCount, out.DroppedCount)
 	}
 
 	return out, nil
@@ -958,6 +1100,9 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 			}
 		default:
 			return out, fmt.Errorf("entry %d unsupported artifactFormat %q", i, format)
+		}
+		if _, err := collectManifestEntryFiles(e); err != nil {
+			return out, fmt.Errorf("entry %d: %w", i, err)
 		}
 
 		if _, dup := seen[rawKey]; !dup {
@@ -1297,75 +1442,325 @@ func walkForgeOutput(
 
 func readAndValidateDispatchManifest(
 	outputDir, wantDispatchDigest string, wantVerifiedEntries int,
-) (validatedDispatchManifest, error) {
+) ([]byte, validatedDispatchManifest, error) {
 	var zero validatedDispatchManifest
 	root, err := os.OpenRoot(outputDir)
 	if err != nil {
-		return zero, err
+		return nil, zero, err
 	}
 	defer func() { _ = root.Close() }()
 
 	info, err := root.Lstat(dispatchManifestFileName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return zero, errors.New("dispatch-manifest.json is missing from forge-output")
+			return nil, zero, errors.New("dispatch-manifest.json is missing from forge-output")
 		}
-		return zero, err
+		return nil, zero, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return zero, errors.New("dispatch-manifest.json is not a regular file")
+		return nil, zero, errors.New("dispatch-manifest.json is not a regular file")
 	}
 
 	dirFile, err := openDirNoFollow(outputDir)
 	if err != nil {
-		return zero, err
+		return nil, zero, err
 	}
 	defer func() { _ = dirFile.Close() }()
 
 	f, size, err := openRegularSingleLinkAt(dirFile, dispatchManifestFileName)
 	if err != nil {
-		return zero, err
+		return nil, zero, err
 	}
 	defer func() { _ = f.Close() }()
 	if size <= 0 || size > maxJSONMetadataBytes {
-		return zero, errors.New("dispatch-manifest.json size is out of bounds")
+		return nil, zero, errors.New("dispatch-manifest.json size is out of bounds")
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxJSONMetadataBytes+1))
 	if err != nil || int64(len(raw)) != size {
-		return zero, errors.New("read dispatch-manifest.json failed")
+		return nil, zero, errors.New("read dispatch-manifest.json failed")
 	}
 	sum := sha256.Sum256(raw)
 	gotDigest := "sha256:" + hex.EncodeToString(sum[:])
 	if gotDigest != wantDispatchDigest {
-		return zero, fmt.Errorf("dispatch-manifest.json digest %s does not match verification report %s",
+		return nil, zero, fmt.Errorf("dispatch-manifest.json digest %s does not match verification report %s",
 			gotDigest, wantDispatchDigest)
 	}
-	return validateDispatchManifest(raw, wantVerifiedEntries)
+	validated, err := validateDispatchManifest(raw, wantVerifiedEntries)
+	if err != nil {
+		return nil, zero, err
+	}
+	return raw, validated, nil
+}
+
+func readVerifiedDispatchManifest(
+	verifiedDir string, vReport verificationReport,
+) ([]byte, validatedDispatchManifest, error) {
+	raw, validated, err := readAndValidateDispatchManifest(
+		verifiedDir, vReport.DispatchManifestDigest, vReport.verifiedEntryCount(),
+	)
+	if err != nil {
+		return nil, validatedDispatchManifest{}, fmt.Errorf("verified %s: %w", dispatchManifestFileName, err)
+	}
+	passedKeys := vReport.passedKernelKeys()
+	wantSorted := make([]string, 0, len(passedKeys))
+	for k := range passedKeys {
+		wantSorted = append(wantSorted, k)
+	}
+	slices.Sort(wantSorted)
+	if !slices.Equal(validated.keys, wantSorted) {
+		return nil, validatedDispatchManifest{}, fmt.Errorf(
+			"verified dispatch-manifest.json keys %v do not match passing keys %v",
+			validated.keys, wantSorted,
+		)
+	}
+	return raw, validated, nil
+}
+
+type rawProjectionManifest struct {
+	SchemaVersion string               `json:"schemaVersion"`
+	Compatibility stdjson.RawMessage   `json:"compatibility"`
+	Checksums     map[string]string    `json:"checksums,omitempty"`
+	Entries       []stdjson.RawMessage `json:"entries"`
+}
+
+func canonicalizeRawJSON(raw stdjson.RawMessage) ([]byte, error) {
+	dec := stdjson.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON token")
+	}
+	return stdjson.Marshal(v)
+}
+
+func collectManifestEntryFiles(e dispatchManifestEntry) ([]string, error) {
+	var paths []string
+	appendValidated := func(field, raw string) error {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
+		}
+		if err := validateRelativePath(trimmed, strings.Count(trimmed, "/")+1); err != nil {
+			return fmt.Errorf("entry %q %s: %w", e.LocalKernelKey, field, err)
+		}
+		if trimmed == dispatchManifestFileName || trimmed == modelstore.UsageSummaryFileName {
+			return fmt.Errorf("entry %q %s must not reference reserved control file %q", e.LocalKernelKey, field, trimmed)
+		}
+		paths = append(paths, trimmed)
+		return nil
+	}
+	if err := appendValidated("libraryPath", e.LibraryPath); err != nil {
+		return nil, err
+	}
+	if err := appendValidated("solutionPath", e.SolutionPath); err != nil {
+		return nil, err
+	}
+	if err := appendValidated("tracePath", e.TracePath); err != nil {
+		return nil, err
+	}
+	if e.DeviceArtifact != nil {
+		if err := appendValidated("deviceArtifact.deviceBinaryPath", e.DeviceArtifact.DeviceBinaryPath); err != nil {
+			return nil, err
+		}
+		if err := appendValidated("deviceArtifact.launchTablePath", e.DeviceArtifact.LaunchTablePath); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+// validatePartialPassProjection verifies that filteredRaw in forge-verified is the exact subset
+// projection of sourceRaw in forge-output for passedKeys, and returns the set of artifact paths
+// referenced exclusively by dropped entries.
+func validatePartialPassProjection(
+	sourceRaw, filteredRaw []byte, passedKeys map[string]struct{},
+) (map[string]struct{}, error) {
+	var srcProj, fltProj rawProjectionManifest
+	if err := stdjson.Unmarshal(sourceRaw, &srcProj); err != nil {
+		return nil, fmt.Errorf("parse source dispatch-manifest.json: %w", err)
+	}
+	if err := stdjson.Unmarshal(filteredRaw, &fltProj); err != nil {
+		return nil, fmt.Errorf("parse filtered dispatch-manifest.json: %w", err)
+	}
+	if srcProj.SchemaVersion != fltProj.SchemaVersion {
+		return nil, fmt.Errorf("filtered schemaVersion %q does not match source %q", fltProj.SchemaVersion, srcProj.SchemaVersion)
+	}
+	srcCompat, err := canonicalizeRawJSON(srcProj.Compatibility)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize source compatibility: %w", err)
+	}
+	fltCompat, err := canonicalizeRawJSON(fltProj.Compatibility)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize filtered compatibility: %w", err)
+	}
+	if !bytes.Equal(srcCompat, fltCompat) {
+		return nil, errors.New("filtered dispatch-manifest compatibility does not match source")
+	}
+
+	var srcDM dispatchManifest
+	if err := json.Unmarshal(sourceRaw, &srcDM); err != nil {
+		return nil, fmt.Errorf("parse source dispatch-manifest entries: %w", err)
+	}
+	if len(srcDM.Entries) != len(srcProj.Entries) {
+		return nil, errors.New("source dispatch-manifest entry count mismatch")
+	}
+
+	srcByKey := make(map[string][]byte, len(srcProj.Entries))
+	keptFiles := make(map[string]struct{})
+	droppedFiles := make(map[string]struct{})
+	for i, rawEntry := range srcProj.Entries {
+		key := strings.TrimSpace(srcDM.Entries[i].LocalKernelKey)
+		if key == "" {
+			return nil, fmt.Errorf("source entry %d missing localKernelKey", i)
+		}
+		if _, dup := srcByKey[key]; dup {
+			return nil, fmt.Errorf("source dispatch-manifest has duplicate localKernelKey %q", key)
+		}
+		canon, cerr := canonicalizeRawJSON(rawEntry)
+		if cerr != nil {
+			return nil, fmt.Errorf("canonicalize source entry %d: %w", i, cerr)
+		}
+		srcByKey[key] = canon
+		entryFiles, ferr := collectManifestEntryFiles(srcDM.Entries[i])
+		if ferr != nil {
+			return nil, ferr
+		}
+		if _, passed := passedKeys[key]; passed {
+			for _, p := range entryFiles {
+				keptFiles[p] = struct{}{}
+			}
+		} else {
+			for _, p := range entryFiles {
+				droppedFiles[p] = struct{}{}
+			}
+		}
+	}
+
+	var fltDM dispatchManifest
+	if err := json.Unmarshal(filteredRaw, &fltDM); err != nil {
+		return nil, fmt.Errorf("parse filtered dispatch-manifest entries: %w", err)
+	}
+	if len(fltDM.Entries) != len(fltProj.Entries) || len(fltDM.Entries) != len(passedKeys) {
+		return nil, fmt.Errorf("filtered entry count %d does not match passed key count %d", len(fltDM.Entries), len(passedKeys))
+	}
+	seenFiltered := make(map[string]struct{}, len(fltProj.Entries))
+	for i, rawEntry := range fltProj.Entries {
+		key := strings.TrimSpace(fltDM.Entries[i].LocalKernelKey)
+		if _, ok := passedKeys[key]; !ok {
+			return nil, fmt.Errorf("filtered entry %d key %q was not admitted by verification report", i, key)
+		}
+		if _, dup := seenFiltered[key]; dup {
+			return nil, fmt.Errorf("filtered entry %d has duplicate localKernelKey %q", i, key)
+		}
+		seenFiltered[key] = struct{}{}
+		srcCanon, ok := srcByKey[key]
+		if !ok {
+			return nil, fmt.Errorf("filtered entry %d key %q is absent from source dispatch-manifest", i, key)
+		}
+		fltCanon, cerr := canonicalizeRawJSON(rawEntry)
+		if cerr != nil {
+			return nil, fmt.Errorf("canonicalize filtered entry %d: %w", i, cerr)
+		}
+		if !bytes.Equal(srcCanon, fltCanon) {
+			return nil, fmt.Errorf("filtered entry %d (%q) differs from source dispatch-manifest entry", i, key)
+		}
+	}
+
+	excludedFiles := make(map[string]struct{}, len(droppedFiles))
+	for p := range droppedFiles {
+		if _, kept := keptFiles[p]; !kept {
+			excludedFiles[p] = struct{}{}
+		}
+	}
+
+	if len(srcProj.Checksums) == 0 {
+		if len(fltProj.Checksums) != 0 {
+			return nil, errors.New("filtered dispatch-manifest added checksums absent from source")
+		}
+	} else {
+		wantChecksums := make(map[string]string, len(srcProj.Checksums))
+		for k, v := range srcProj.Checksums {
+			trimmed := strings.TrimSpace(k)
+			if _, drop := excludedFiles[trimmed]; !drop {
+				wantChecksums[trimmed] = v
+			}
+		}
+		if !maps.Equal(fltProj.Checksums, wantChecksums) {
+			return nil, errors.New("filtered dispatch-manifest checksums do not match expected source projection")
+		}
+	}
+
+	return excludedFiles, nil
 }
 
 // preScanForgeOutput validates caps, file types, and verification-report digest agreement before
 // gc.Collector.Reserve is called.
 func preScanForgeOutput(
-	ctx context.Context, outputDir, wantDispatchDigest string, wantVerifiedEntries int, maxTotalBytes int64,
+	ctx context.Context,
+	outputDir, wantDispatchDigest string,
+	wantVerifiedEntries int,
+	maxTotalBytes int64,
 ) (int64, int, error) {
+	totalBytes, fileCount, _, err := preScanForgeOutputWithPartial(
+		ctx, outputDir, wantDispatchDigest, wantVerifiedEntries, maxTotalBytes, nil,
+	)
+	return totalBytes, fileCount, err
+}
+
+func preScanForgeOutputWithPartial(
+	ctx context.Context,
+	outputDir, wantDispatchDigest string,
+	wantVerifiedEntries int,
+	maxTotalBytes int64,
+	partial *partialPassContext,
+) (int64, int, map[string]struct{}, error) {
 	effectiveMaxTotal := maxTotalBytes
 	if effectiveMaxTotal <= 0 {
 		effectiveMaxTotal = MaxTotalBytes
 	}
-	verified, err := readAndValidateDispatchManifest(outputDir, wantDispatchDigest, wantVerifiedEntries)
-	if err != nil {
-		return 0, 0, err
-	}
-	needChecksums := verified.isV2 || len(verified.checksums) > 0
 
 	var (
-		seenDispatch bool
-		fileDigests  map[string]string
-		buf          []byte
+		sourceVerified validatedDispatchManifest
+		excludedFiles  map[string]struct{}
+	)
+	if partial != nil {
+		sourceRaw, srcVal, err := readAndValidateDispatchManifest(outputDir, partial.sourceDispatchDigest, partial.sourceEntryCount)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		excl, err := validatePartialPassProjection(sourceRaw, partial.verifiedDispatchRaw, partial.passedKeys)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		sourceVerified = srcVal
+		excludedFiles = excl
+	} else {
+		_, verified, err := readAndValidateDispatchManifest(outputDir, wantDispatchDigest, wantVerifiedEntries)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		sourceVerified = verified
+	}
+	needChecksums := sourceVerified.isV2 || len(sourceVerified.checksums) > 0
+
+	var (
+		seenDispatch  bool
+		fileDigests   map[string]string
+		keptDigests   map[string]string
+		keptBytes     int64
+		keptFileCount int
+		buf           []byte
 	)
 	if needChecksums {
 		fileDigests = make(map[string]string)
+		if partial != nil {
+			keptDigests = make(map[string]string)
+		}
 		buf = make([]byte, copyChunkBytes)
 	}
 	totalBytes, fileCount, err := walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, f *os.File, size int64) error {
@@ -1375,6 +1770,11 @@ func preScanForgeOutput(
 		if relPath == dispatchManifestFileName {
 			seenDispatch = true
 			return nil
+		}
+		_, isExcluded := excludedFiles[relPath]
+		if partial != nil && !isExcluded {
+			keptBytes += size
+			keptFileCount++
 		}
 		if !needChecksums {
 			return nil
@@ -1403,21 +1803,74 @@ func preScanForgeOutput(
 		if readFile != size {
 			return errors.New("file size changed during pre-scan")
 		}
-		fileDigests[relPath] = "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+		digest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+		fileDigests[relPath] = digest
+		if partial != nil && !isExcluded {
+			keptDigests[relPath] = digest
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	if !seenDispatch {
-		return 0, 0, errors.New("dispatch-manifest.json is missing from forge-output")
+		return 0, 0, nil, errors.New("dispatch-manifest.json is missing from forge-output")
 	}
 	if needChecksums {
-		if err := verifyKernelTreeChecksums(verified.checksums, fileDigests); err != nil {
-			return 0, 0, err
+		if err := verifyKernelTreeChecksums(sourceVerified.checksums, fileDigests); err != nil {
+			return 0, 0, nil, err
 		}
 	}
-	return totalBytes, fileCount, nil
+	if partial != nil {
+		if partial.verifiedManifest.isV2 || len(partial.verifiedManifest.checksums) > 0 {
+			if err := verifyKernelTreeChecksums(partial.verifiedManifest.checksums, keptDigests); err != nil {
+				return 0, 0, nil, err
+			}
+		}
+		keptBytes += int64(len(partial.verifiedDispatchRaw))
+		keptFileCount++
+		if keptBytes > effectiveMaxTotal {
+			return 0, 0, nil, errors.New("filtered total size exceeds cap")
+		}
+		if keptFileCount > MaxFiles {
+			return 0, 0, nil, errors.New("filtered file count exceeds cap")
+		}
+		return keptBytes, keptFileCount, excludedFiles, nil
+	}
+	return totalBytes, fileCount, nil, nil
+}
+
+func verifySourceDispatchDigest(srcFile *os.File, expectedSize int64, wantDigest string, buf []byte) error {
+	hasher := sha256.New()
+	var readFile int64
+	for {
+		n, rerr := srcFile.Read(buf)
+		if n > 0 {
+			readFile += int64(n)
+			if readFile > expectedSize || readFile > maxJSONMetadataBytes {
+				return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: dispatchManifestFileName + " exceeds size cap"}
+			}
+			_, _ = hasher.Write(buf[:n])
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return rerr
+		}
+	}
+	if readFile != expectedSize {
+		return &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "file size changed during copy"}
+	}
+	srcDigest := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+	if srcDigest != wantDigest {
+		return &httpError{
+			code:   http.StatusUnprocessableEntity,
+			reason: "VerificationMismatch",
+			msg:    "source dispatch-manifest.json digest does not match verification report",
+		}
+	}
+	return nil
 }
 
 // tryReusePublished checks whether a scanned tree is already published in the store with the
@@ -1461,14 +1914,28 @@ func (s *Server) tryReusePublished(
 		hashedSnapshotDigest string
 		hashedKernelKeys     []string
 		verifiedManifest     validatedDispatchManifest
+		seenSourceDispatch   bool
 		recordBuf            bytes.Buffer
 		usageBuf             bytes.Buffer
 		usageOversized       bool
 		buf                  = make([]byte, copyChunkBytes)
 	)
+	isPartialKernel := plan.kind == store.MarkerKindKernel && len(plan.verifiedDispatchRaw) > 0
 	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes, nil, func(relPath string, srcFile *os.File, expectedSize int64) error {
 		if plan.kind == store.MarkerKindKernel && isForbiddenHostLibraryPath(relPath) {
 			return invalidOutput("host shared libraries are forbidden in forge-output")
+		}
+		if isPartialKernel {
+			if _, skip := plan.excludedFiles[relPath]; skip {
+				return nil
+			}
+			if relPath == dispatchManifestFileName {
+				if err := verifySourceDispatchDigest(srcFile, expectedSize, plan.sourceDispatchDigest, buf); err != nil {
+					return err
+				}
+				seenSourceDispatch = true
+				return nil
+			}
 		}
 		hasher := sha256.New()
 		var w io.Writer = hasher
@@ -1545,6 +2012,44 @@ func (s *Server) tryReusePublished(
 	})
 	if err != nil {
 		return zero, false, err
+	}
+	if isPartialKernel {
+		if !seenSourceDispatch {
+			return zero, false, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    "dispatch-manifest.json is missing from forge-output",
+			}
+		}
+		if int64(len(plan.verifiedDispatchRaw)) > maxTotalBytes-totalHashed {
+			return zero, false, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "total size exceeds cap"}
+		}
+		sum := sha256.Sum256(plan.verifiedDispatchRaw)
+		fileDigest := "sha256:" + hex.EncodeToString(sum[:])
+		if fileDigest != plan.dispatchDigest {
+			return zero, false, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "VerificationMismatch",
+				msg:    "verified dispatch-manifest.json digest does not match verification report",
+			}
+		}
+		verified, verr := validateDispatchManifest(plan.verifiedDispatchRaw, plan.verifiedEntries)
+		if verr != nil {
+			return zero, false, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidDispatchManifest",
+				msg:    "verified dispatch-manifest.json failed schema validation",
+			}
+		}
+		_, _ = recordBuf.Write(plan.verifiedDispatchRaw)
+		hashedDispatchDigest = fileDigest
+		hashedKernelKeys = verified.keys
+		verifiedManifest = verified
+		entries = append(entries, modelartifact.ManifestEntry{
+			Path:   dispatchManifestFileName,
+			Size:   int64(len(plan.verifiedDispatchRaw)),
+			Digest: fileDigest,
+		})
 	}
 
 	switch plan.kind {
@@ -1636,9 +2141,12 @@ type publishPlan struct {
 	kind          string
 	maxTotalBytes int64
 	// dispatchDigest and verifiedEntries are the kernel tree's, from its verification report.
-	dispatchDigest     string
-	verifiedEntries    int
-	baseArtifactDigest string
+	dispatchDigest       string
+	sourceDispatchDigest string
+	verifiedEntries      int
+	verifiedDispatchRaw  []byte
+	excludedFiles        map[string]struct{}
+	baseArtifactDigest   string
 }
 
 // copyAndPublish copies the tree into a staging directory under <cacheRoot>/partial/ while
@@ -1683,18 +2191,36 @@ func (s *Server) copyAndPublish(
 		copiedSnapshotDigest string
 		copiedKernelKeys     []string
 		verifiedManifest     validatedDispatchManifest
+		seenSourceDispatch   bool
 		recordBuf            bytes.Buffer
 		usageBuf             bytes.Buffer
 		usageOversized       bool
 		buf                  = make([]byte, copyChunkBytes)
 	)
-	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes,
-		func(relPath string) error {
+	isPartialKernel := plan.kind == store.MarkerKindKernel && len(plan.verifiedDispatchRaw) > 0
+	var onDir func(relPath string) error
+	if !isPartialKernel {
+		onDir = func(relPath string) error {
 			return os.MkdirAll(filepath.Join(stagedTreeDir, filepath.FromSlash(relPath)), 0o755)
-		},
+		}
+	}
+	_, _, err = walkForgeOutput(ctx, outputDir, maxTotalBytes,
+		onDir,
 		func(relPath string, srcFile *os.File, expectedSize int64) error {
 			if plan.kind == store.MarkerKindKernel && isForbiddenHostLibraryPath(relPath) {
 				return invalidOutput("host shared libraries are forbidden in forge-output")
+			}
+			if isPartialKernel {
+				if _, skip := plan.excludedFiles[relPath]; skip {
+					return nil
+				}
+				if relPath == dispatchManifestFileName {
+					if err := verifySourceDispatchDigest(srcFile, expectedSize, plan.sourceDispatchDigest, buf); err != nil {
+						return err
+					}
+					seenSourceDispatch = true
+					return nil
+				}
 			}
 			destPath := filepath.Join(stagedTreeDir, filepath.FromSlash(relPath))
 			if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
@@ -1798,6 +2324,63 @@ func (s *Server) copyAndPublish(
 	)
 	if err != nil {
 		return zero, err
+	}
+	if isPartialKernel {
+		if !seenSourceDispatch {
+			return zero, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidSandboxOutput",
+				msg:    "dispatch-manifest.json is missing from forge-output",
+			}
+		}
+		rawLen := int64(len(plan.verifiedDispatchRaw))
+		if rawLen > maxTotalBytes-totalCopied {
+			return zero, &httpError{code: http.StatusUnprocessableEntity, reason: "InvalidSandboxOutput", msg: "total size exceeds cap"}
+		}
+		sum := sha256.Sum256(plan.verifiedDispatchRaw)
+		fileDigest := "sha256:" + hex.EncodeToString(sum[:])
+		if fileDigest != plan.dispatchDigest {
+			return zero, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "VerificationMismatch",
+				msg:    "verified dispatch-manifest.json digest does not match verification report",
+			}
+		}
+		verified, verr := validateDispatchManifest(plan.verifiedDispatchRaw, plan.verifiedEntries)
+		if verr != nil {
+			return zero, &httpError{
+				code:   http.StatusUnprocessableEntity,
+				reason: "InvalidDispatchManifest",
+				msg:    "verified dispatch-manifest.json failed schema validation",
+			}
+		}
+		destPath := filepath.Join(stagedTreeDir, dispatchManifestFileName)
+		dstFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return zero, err
+		}
+		if _, err := dstFile.Write(plan.verifiedDispatchRaw); err != nil {
+			_ = dstFile.Close()
+			return zero, err
+		}
+		if err := dstFile.Sync(); err != nil {
+			_ = dstFile.Close()
+			return zero, err
+		}
+		if err := dstFile.Close(); err != nil {
+			return zero, err
+		}
+		totalCopied += rawLen
+		copiedBytes.Add(rawLen)
+		_, _ = recordBuf.Write(plan.verifiedDispatchRaw)
+		copiedDispatchDigest = fileDigest
+		copiedKernelKeys = verified.keys
+		verifiedManifest = verified
+		entries = append(entries, modelartifact.ManifestEntry{
+			Path:   dispatchManifestFileName,
+			Size:   rawLen,
+			Digest: fileDigest,
+		})
 	}
 	switch plan.kind {
 	case store.MarkerKindKernel:

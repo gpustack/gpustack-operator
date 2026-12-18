@@ -1696,3 +1696,92 @@ func TestModelProfileAndBucketBaselinesValidation(t *testing.T) {
 	}
 	require.ErrorContains(t, ValidateForgeRequest(&badBlock), "weightBlockSize")
 }
+
+func TestValidateVerificationReport_PartialPassRules(t *testing.T) {
+	t.Parallel()
+
+	keyA := sampleValidKernelKey(t, modelkernelkey.OpFamilyRMSNorm)
+	keyB := sampleValidKernelKey(t, modelkernelkey.OpFamilyRopeKVAppend)
+	filteredDigest := "sha256:" + strings.Repeat("a", 64)
+	sourceDigest := "sha256:" + strings.Repeat("b", 64)
+
+	validPartial := func() VerificationReport {
+		return VerificationReport{
+			SchemaVersion:                VerificationReportSchemaVersion,
+			OverallStatus:                StatusPassed,
+			PartialPass:                  true,
+			DispatchManifestDigest:       filteredDigest,
+			SourceDispatchManifestDigest: sourceDigest,
+			PassedCount:                  1,
+			FailedCount:                  1,
+			DroppedCount:                 1,
+			Thresholds:                   VerificationThresholds{MinSpeedupRatio: 1.05, Atol: 1e-2, Rtol: 1e-2},
+			Entries: []VerificationEntryReport{
+				{
+					Index:          0,
+					LocalKernelKey: keyA,
+					Passed:         true,
+					Reason:         "ok",
+					Evaluation: &TraceEvaluation{
+						Status:      StatusPassed,
+						Correctness: &TraceCorrectness{MaxAbsError: 1e-4, MaxRelativeError: 1e-4},
+						Performance: &TracePerformance{SpeedupFactor: 1.30},
+					},
+				},
+				{
+					Index:          1,
+					LocalKernelKey: keyB,
+					Passed:         false,
+					Dropped:        true,
+					Reason:         "speedup_factor 1.044 below minSpeedupRatio 1.05",
+				},
+			},
+		}
+	}
+
+	ok := validPartial()
+	require.NoError(t, ValidateVerificationReport(&ok, filteredDigest))
+
+	badMissingSource := validPartial()
+	badMissingSource.SourceDispatchManifestDigest = ""
+	require.ErrorContains(t, ValidateVerificationReport(&badMissingSource, filteredDigest), "sourceDispatchManifestDigest")
+
+	badFailedMismatch := validPartial()
+	badFailedMismatch.FailedCount = 2
+	require.ErrorContains(t, ValidateVerificationReport(&badFailedMismatch, filteredDigest), "failedCount")
+
+	badNotDropped := validPartial()
+	badNotDropped.Entries[1].Dropped = false
+	require.ErrorContains(t, ValidateVerificationReport(&badNotDropped, filteredDigest), "not marked dropped")
+
+	badNoReason := validPartial()
+	badNoReason.Entries[1].Reason = "  "
+	require.ErrorContains(t, ValidateVerificationReport(&badNoReason, filteredDigest), "without a reason")
+
+	badBothPassedAndDropped := validPartial()
+	badBothPassedAndDropped.Entries[0].Dropped = true
+	require.ErrorContains(t, ValidateVerificationReport(&badBothPassedAndDropped, filteredDigest), "both passed and dropped")
+
+	badDupKey := validPartial()
+	badDupKey.Entries[1].LocalKernelKey = keyA
+	require.ErrorContains(t, ValidateVerificationReport(&badDupKey, filteredDigest), "duplicated")
+
+	badNonPartialWithDropped := validPartial()
+	badNonPartialWithDropped.PartialPass = false
+	badNonPartialWithDropped.FailedCount = 0
+	require.ErrorContains(t, ValidateVerificationReport(&badNonPartialWithDropped, filteredDigest), "droppedCount")
+
+	badNonPartialDupKey := VerificationReport{
+		SchemaVersion:          VerificationReportSchemaVersion,
+		OverallStatus:          StatusPassed,
+		DispatchManifestDigest: sourceDigest,
+		PassedCount:            2,
+		FailedCount:            0,
+		Thresholds:             DefaultVerificationThresholds(),
+		Entries: []VerificationEntryReport{
+			{Index: 0, LocalKernelKey: keyA, Definition: "moe", Passed: true, Reason: "ok"},
+			{Index: 1, LocalKernelKey: keyA, Definition: "moe", Passed: true, Reason: "ok"},
+		},
+	}
+	require.ErrorContains(t, ValidateVerificationReport(&badNonPartialDupKey, sourceDigest), "duplicated")
+}

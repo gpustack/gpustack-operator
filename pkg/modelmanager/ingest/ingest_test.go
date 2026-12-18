@@ -2638,3 +2638,302 @@ func TestReadAndValidateVerificationReport_BaselineHonestyGate(t *testing.T) {
 		})
 	}
 }
+
+func writePartialPassV2SandboxFiles(
+	t *testing.T, kubeletDir, podUID string,
+) (outputDir, verifiedDir, filteredDigest, sourceDigest string, passingKeys []string, droppedKey string) {
+	t.Helper()
+	base := filepath.Join(kubeletDir, "pods", podUID, "volumes", "kubernetes.io~empty-dir")
+	outputDir = filepath.Join(base, "forge-output")
+	verifiedDir = filepath.Join(base, "forge-verified")
+	require.NoError(t, os.MkdirAll(verifiedDir, 0o755))
+
+	keyMoeA := "sglang/0.5/nvidia/sm_90/moe_grouped_gemm/6c7fcc35e1312729"
+	keyMoeB := "sglang/0.5/nvidia/sm_90/moe_grouped_gemm/ff846be71479a427"
+	keyRmsC := "sglang/0.5/nvidia/sm_90/rmsnorm/6efd8cbfd7f286d2"
+	passingKeys = []string{keyMoeA, keyMoeB}
+	droppedKey = keyRmsC
+
+	type kspec struct {
+		slug, key, def string
+	}
+	specs := []kspec{
+		{slug: "moe_a", key: keyMoeA, def: "moe_grouped_gemm_a"},
+		{slug: "moe_b", key: keyMoeB, def: "moe_grouped_gemm_b"},
+		{slug: "rms_c", key: keyRmsC, def: "rmsnorm_c"},
+	}
+
+	fullChecksums := map[string]string{}
+	filteredChecksums := map[string]string{}
+	allEntries := make([]map[string]any, 0, len(specs))
+	passedEntries := make([]map[string]any, 0, 2)
+
+	for i, sp := range specs {
+		kdir := filepath.Join(outputDir, "kernels", sp.slug)
+		require.NoError(t, os.MkdirAll(kdir, 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(outputDir, "solutions"), 0o755))
+
+		binRel := fmt.Sprintf("kernels/%s/kernel.cubin", sp.slug)
+		ltRel := fmt.Sprintf("kernels/%s/launch-table.json", sp.slug)
+		solRel := fmt.Sprintf("solutions/%s.json", sp.slug)
+
+		binData := []byte(fmt.Sprintf("cubin-bytes-%s", sp.slug))
+		ltData := []byte(fmt.Sprintf(`{"schemaVersion":"gpustack-kernel-launch/v1","slug":%q}`, sp.slug))
+		solData := []byte(fmt.Sprintf(`{"name":%q,"definition":%q}`, sp.slug, sp.def))
+
+		require.NoError(t, os.WriteFile(filepath.Join(outputDir, filepath.FromSlash(binRel)), binData, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(outputDir, filepath.FromSlash(ltRel)), ltData, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(outputDir, filepath.FromSlash(solRel)), solData, 0o644))
+
+		binSha := "sha256:" + stringx.SumBySHA256(string(binData))
+		ltSha := "sha256:" + stringx.SumBySHA256(string(ltData))
+		solSha := "sha256:" + stringx.SumBySHA256(string(solData))
+
+		fullChecksums[binRel] = binSha
+		fullChecksums[ltRel] = ltSha
+		fullChecksums[solRel] = solSha
+
+		entry := map[string]any{
+			"localKernelKey": sp.key,
+			"definition":     sp.def,
+			"artifactFormat": artifactFormatDeviceAOT,
+			"solutionPath":   solRel,
+			"solutionSha256": solSha,
+			"entrypoint":     "kernel_fn",
+			"deviceArtifact": map[string]any{
+				"sourceDsl":          "triton",
+				"deviceBinaryPath":   binRel,
+				"deviceBinarySha256": binSha,
+				"launchTablePath":    ltRel,
+				"launchTableSha256":  ltSha,
+				"minDriverVersion":   "550.54",
+				"toolkitVersion":     "12.6",
+				"maxWorkspaceBytes":  0,
+			},
+		}
+		allEntries = append(allEntries, entry)
+		if i < 2 {
+			passedEntries = append(passedEntries, entry)
+			filteredChecksums[binRel] = binSha
+			filteredChecksums[ltRel] = ltSha
+			filteredChecksums[solRel] = solSha
+		}
+	}
+
+	compat := map[string]any{
+		"engine":        "sglang",
+		"engineVersion": "0.5.0",
+		"manufacturer":  "nvidia",
+		"architecture":  "sm_90",
+	}
+	sourceManifestBytes, err := json.Marshal(map[string]any{
+		"schemaVersion": DispatchManifestV2SchemaVersion,
+		"compatibility": compat,
+		"checksums":     fullChecksums,
+		"entries":       allEntries,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(outputDir, dispatchManifestFileName), sourceManifestBytes, 0o644))
+	sourceDigest = "sha256:" + stringx.SumBySHA256(string(sourceManifestBytes))
+
+	filteredManifestBytes, err := json.Marshal(map[string]any{
+		"schemaVersion": DispatchManifestV2SchemaVersion,
+		"compatibility": compat,
+		"checksums":     filteredChecksums,
+		"entries":       passedEntries,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(verifiedDir, dispatchManifestFileName), filteredManifestBytes, 0o644))
+	filteredDigest = "sha256:" + stringx.SumBySHA256(string(filteredManifestBytes))
+
+	reportBytes, err := json.Marshal(map[string]any{
+		"schemaVersion":                VerificationReportSchemaVersion,
+		"overallStatus":                "PASSED",
+		"partialPass":                  true,
+		"dispatchManifestDigest":       filteredDigest,
+		"sourceDispatchManifestDigest": sourceDigest,
+		"passedCount":                  2,
+		"failedCount":                  1,
+		"droppedCount":                 1,
+		"entries": []map[string]any{
+			{
+				"index":          0,
+				"localKernelKey": keyMoeA,
+				"passed":         true,
+				"reason":         "ok",
+				"evaluation": map[string]any{
+					"status":      "PASSED",
+					"performance": map[string]any{"engine_baseline_source": "engine_native"},
+				},
+			},
+			{
+				"index":          1,
+				"localKernelKey": keyMoeB,
+				"passed":         true,
+				"reason":         "ok",
+				"evaluation": map[string]any{
+					"status":      "PASSED",
+					"performance": map[string]any{"engine_baseline_source": "engine_native"},
+				},
+			},
+			{
+				"index":          2,
+				"localKernelKey": keyRmsC,
+				"passed":         false,
+				"dropped":        true,
+				"reason":         "speedup_factor 1.0440 below minSpeedupRatio 1.05",
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(verifiedDir, verificationReportFileName), reportBytes, 0o644))
+	return outputDir, verifiedDir, filteredDigest, sourceDigest, passingKeys, droppedKey
+}
+
+func TestIngestPartialPassAdmissionPublishesFilteredKernelTreeAndReusesIdempotently(t *testing.T) {
+	forger, pod := validForgerAndSandboxPod()
+	env := newIngestTestEnv(t, forger, pod)
+	_, _, wantFilteredDigest, _, passingKeys, _ := writePartialPassV2SandboxFiles(t, env.kubeletDir, testPodUID)
+
+	rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var resp modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, wantFilteredDigest, resp.DispatchManifestDigest)
+	require.Equal(t, passingKeys, resp.KernelKeys)
+
+	// Verify published tree contains ONLY the 2 passing kernels and excludes all dropped rms_c files.
+	treeDir := env.store.PublishedTree(store.HexOf(resp.ManifestDigest))
+	require.FileExists(t, filepath.Join(treeDir, dispatchManifestFileName))
+	require.FileExists(t, filepath.Join(treeDir, "kernels", "moe_a", "kernel.cubin"))
+	require.FileExists(t, filepath.Join(treeDir, "kernels", "moe_b", "kernel.cubin"))
+	require.FileExists(t, filepath.Join(treeDir, "solutions", "moe_a.json"))
+	require.FileExists(t, filepath.Join(treeDir, "solutions", "moe_b.json"))
+	require.NoFileExists(t, filepath.Join(treeDir, "kernels", "rms_c", "kernel.cubin"))
+	require.NoFileExists(t, filepath.Join(treeDir, "kernels", "rms_c", "launch-table.json"))
+	require.NoFileExists(t, filepath.Join(treeDir, "solutions", "rms_c.json"))
+
+	// Idempotent re-ingest hits tryReusePublished without re-reserving cache space.
+	rec2 := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+	var resp2 modelstore.IngestTreeResponse
+	require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
+	require.Equal(t, resp.ManifestDigest, resp2.ManifestDigest)
+	require.Equal(t, resp.DispatchManifestDigest, resp2.DispatchManifestDigest)
+	require.Equal(t, resp.KernelKeys, resp2.KernelKeys)
+	assert.Equal(t, int32(1), env.reserveCalls.Load())
+}
+
+func TestIngestPartialPassAdmissionFailsClosedOnTamperOrMismatch(t *testing.T) {
+	cases := []struct {
+		name   string
+		tamper func(t *testing.T, outputDir, verifiedDir string)
+	}{
+		{
+			name: "missing filtered dispatch-manifest.json in forge-verified",
+			tamper: func(t *testing.T, _, verifiedDir string) {
+				require.NoError(t, os.Remove(filepath.Join(verifiedDir, dispatchManifestFileName)))
+			},
+		},
+		{
+			name: "tampered dropped cubin in forge-output fails closed",
+			tamper: func(t *testing.T, outputDir, _ string) {
+				require.NoError(t, os.WriteFile(
+					filepath.Join(outputDir, "kernels", "rms_c", "kernel.cubin"),
+					[]byte("tampered-dropped-binary"),
+					0o644,
+				))
+			},
+		},
+		{
+			name: "filtered dispatch-manifest.json mutates passing entry",
+			tamper: func(t *testing.T, _, verifiedDir string) {
+				raw, err := os.ReadFile(filepath.Join(verifiedDir, dispatchManifestFileName))
+				require.NoError(t, err)
+				var doc map[string]any
+				require.NoError(t, json.Unmarshal(raw, &doc))
+				entries := doc["entries"].([]any)
+				entries[0].(map[string]any)["entrypoint"] = "evil_fn"
+				mutated, err := json.Marshal(doc)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(verifiedDir, dispatchManifestFileName), mutated, 0o644))
+				// Even if verification-report digest is updated to match mutated filtered manifest,
+				// projection against forge-output source manifest rejects it!
+				repRaw, err := os.ReadFile(filepath.Join(verifiedDir, verificationReportFileName))
+				require.NoError(t, err)
+				var rep map[string]any
+				require.NoError(t, json.Unmarshal(repRaw, &rep))
+				rep["dispatchManifestDigest"] = "sha256:" + stringx.SumBySHA256(string(mutated))
+				repUpdated, err := json.Marshal(rep)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(verifiedDir, verificationReportFileName), repUpdated, 0o644))
+			},
+		},
+		{
+			name: "passing entry using pytorch_fallback rejected in partial-pass",
+			tamper: func(t *testing.T, _, verifiedDir string) {
+				repRaw, err := os.ReadFile(filepath.Join(verifiedDir, verificationReportFileName))
+				require.NoError(t, err)
+				updated := strings.Replace(string(repRaw), `"engine_native"`, `"pytorch_fallback"`, 1)
+				require.NoError(t, os.WriteFile(filepath.Join(verifiedDir, verificationReportFileName), []byte(updated), 0o644))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forger, pod := validForgerAndSandboxPod()
+			env := newIngestTestEnv(t, forger, pod)
+			outputDir, verifiedDir, _, _, _, _ := writePartialPassV2SandboxFiles(t, env.kubeletDir, testPodUID)
+			tc.tamper(t, outputDir, verifiedDir)
+
+			rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+			require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestCanonicalizeRawJSON_PreservesNumberPrecisionAndFormat(t *testing.T) {
+	a, err := canonicalizeRawJSON([]byte(`{"id":9007199254740993,"n":2}`))
+	require.NoError(t, err)
+	b, err := canonicalizeRawJSON([]byte(`{"id":9007199254740992,"n":2}`))
+	require.NoError(t, err)
+	require.NotEqual(t, string(a), string(b))
+
+	c, err := canonicalizeRawJSON([]byte(`{"id":9007199254740993,"n":2.0}`))
+	require.NoError(t, err)
+	require.NotEqual(t, string(a), string(c))
+
+	_, err = canonicalizeRawJSON([]byte(`{"id":1}{"extra":2}`))
+	require.ErrorContains(t, err, "trailing JSON token")
+}
+
+func TestCollectManifestEntryFiles_RejectsInvalidAndReservedPaths(t *testing.T) {
+	_, err := collectManifestEntryFiles(dispatchManifestEntry{
+		LocalKernelKey: "k1",
+		SolutionPath:   "../escape.json",
+	})
+	require.Error(t, err)
+
+	_, err = collectManifestEntryFiles(dispatchManifestEntry{
+		LocalKernelKey: "k1",
+		TracePath:      modelstore.UsageSummaryFileName,
+	})
+	require.ErrorContains(t, err, "reserved control file")
+
+	_, err = collectManifestEntryFiles(dispatchManifestEntry{
+		LocalKernelKey: "k1",
+		SolutionPath:   dispatchManifestFileName,
+	})
+	require.ErrorContains(t, err, "reserved control file")
+
+	// Regular v1 dispatch-manifest validation enforces identical path confinement.
+	rawV1BadTrace := []byte(fmt.Sprintf(`{
+		"schemaVersion": "gpustack-forge-dispatch/v1",
+		"compatibility": {"engine": "vLLM", "engineVersion": "0.8.5", "manufacturer": "nvidia", "architecture": "sm_90a"},
+		"entries": [{"localKernelKey": %q, "libraryPath": "kernels/a.py", "tracePath": "dispatch-manifest.json"}]
+	}`, testKernelKey))
+	_, err = validateDispatchManifest(rawV1BadTrace, 1)
+	require.ErrorContains(t, err, "reserved control file")
+}

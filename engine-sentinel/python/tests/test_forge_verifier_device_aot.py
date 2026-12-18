@@ -3420,3 +3420,684 @@ def test_device_aot_bucket_scoping_filters_uncovered_and_fails_closed(
         {"axes": {"num_tokens": None, "batch_size": 16}},
         {"axes": {"num_tokens": 1, "batch_size": 1}},
     ]
+
+
+def _build_multi_entry_v2_device_aot_dirs(
+    base: Path,
+    *,
+    entry_specs: list[dict[str, Any]],
+    shared_solution_rel: str | None = None,
+) -> tuple[Path, Path, Path, list[str]]:
+    """Build a multi-entry v2 device_aot forge input/output/verified test fixture."""
+    in_dir = base / "input"
+    out_dir = base / "output"
+    report_path = base / "verified" / "verification-report.json"
+
+    (in_dir / "definitions").mkdir(parents=True, exist_ok=True)
+    (in_dir / "workloads").mkdir(parents=True, exist_ok=True)
+    (out_dir / "solutions").mkdir(parents=True, exist_ok=True)
+    (out_dir / "traces").mkdir(parents=True, exist_ok=True)
+
+    keys: list[str] = []
+    manifest_entries: list[dict[str, Any]] = []
+    checksums: dict[str, str] = {}
+
+    if shared_solution_rel is not None:
+        shared_sol = out_dir / shared_solution_rel
+        shared_sol.parent.mkdir(parents=True, exist_ok=True)
+        shared_sol.write_text(
+            json.dumps(
+                {
+                    "name": "shared_aot_sol",
+                    "definition": "shared",
+                    "spec": {"destination_passing_style": False},
+                }
+            ),
+            encoding="utf-8",
+        )
+        checksums[shared_solution_rel] = _sha256_bytes(shared_sol.read_bytes())
+
+    for idx, spec in enumerate(entry_specs):
+        slug = str(spec["slug"])
+        op_family = str(spec.get("op_family") or "rmsnorm")
+        hidden_size = int(spec.get("hidden_size") or (16 * (idx + 1)))
+        key = format_local_kernel_key(
+            engine="sglang",
+            engine_version="0.5.0",
+            manufacturer="nvidia",
+            arch="sm_90",
+            op_family=op_family,
+            const_axes={"hidden_size": hidden_size},
+            input_dtypes=["bfloat16", "bfloat16"],
+            output_dtypes=["bfloat16"],
+        )
+        keys.append(key)
+        def_name = f"{op_family}_{hidden_size}"
+        (in_dir / "definitions" / f"{def_name}.json").write_text(
+            json.dumps(
+                {
+                    "name": def_name,
+                    "op_type": op_family,
+                    "local_kernel_key": key,
+                    "axes": {
+                        "hidden_size": {"type": "const", "value": hidden_size},
+                        "num_tokens": {"type": "var"},
+                    },
+                    "inputs": {
+                        "x": {
+                            "shape": ["num_tokens", "hidden_size"],
+                            "dtype": "bfloat16",
+                        },
+                        "weight": {"shape": ["hidden_size"], "dtype": "bfloat16"},
+                    },
+                    "outputs": {
+                        "out": {
+                            "shape": ["num_tokens", "hidden_size"],
+                            "dtype": "bfloat16",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (in_dir / "workloads" / f"{def_name}.jsonl").write_text(
+            json.dumps(
+                {"uuid": f"wl-{idx}", "definition": def_name, "axes": {"num_tokens": 2}}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        kdir = out_dir / "kernels" / slug
+        kdir.mkdir(parents=True, exist_ok=True)
+        bin_rel = f"kernels/{slug}/kernel.cubin"
+        lt_rel = f"kernels/{slug}/launch-table.json"
+        trace_rel = f"traces/{slug}.json"
+        sol_rel = shared_solution_rel or f"solutions/{slug}.json"
+
+        bin_bytes = spec.get("binary_bytes") or _make_elf64(
+            e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=90
+        )
+        (out_dir / bin_rel).write_bytes(bin_bytes)
+        lt = _make_rmsnorm_launch_table(
+            architecture="sm_90", source_dsl="triton", dtype="bf16"
+        )
+        (out_dir / lt_rel).write_text(lt.to_json(), encoding="utf-8")
+        if shared_solution_rel is None:
+            (out_dir / sol_rel).write_text(
+                json.dumps(
+                    {
+                        "name": f"{slug}_sol",
+                        "definition": def_name,
+                        "local_kernel_key": key,
+                        "spec": {"destination_passing_style": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+        (out_dir / trace_rel).write_text(
+            json.dumps({"definition": def_name, "solution": f"{slug}_sol"}),
+            encoding="utf-8",
+        )
+
+        bin_sha = _sha256_bytes((out_dir / bin_rel).read_bytes())
+        if spec.get("tamper_binary_sha"):
+            bin_sha = "sha256:" + ("0" * 64)
+        lt_sha = _sha256_bytes((out_dir / lt_rel).read_bytes())
+        sol_sha = _sha256_bytes((out_dir / sol_rel).read_bytes())
+        trace_sha = _sha256_bytes((out_dir / trace_rel).read_bytes())
+
+        checksums[bin_rel] = bin_sha
+        checksums[lt_rel] = lt_sha
+        checksums[sol_rel] = sol_sha
+        checksums[trace_rel] = trace_sha
+
+        manifest_entries.append(
+            {
+                "localKernelKey": key,
+                "definition": def_name,
+                "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                "solutionPath": sol_rel,
+                "solutionSha256": sol_sha,
+                "tracePath": trace_rel,
+                "traceSha256": trace_sha,
+                "entrypoint": "rmsnorm_kernel",
+                "deviceArtifact": {
+                    "sourceDsl": "triton",
+                    "deviceBinaryPath": bin_rel,
+                    "deviceBinarySha256": bin_sha,
+                    "launchTablePath": lt_rel,
+                    "launchTableSha256": lt_sha,
+                    "minDriverVersion": "550.54",
+                    "toolkitVersion": "12.6",
+                    "maxWorkspaceBytes": 0,
+                },
+            }
+        )
+
+    (in_dir / "forge-request.json").write_text(
+        json.dumps(
+            {
+                "engine": "sglang",
+                "engineVersion": "0.5.0",
+                "manufacturer": "nvidia",
+                "architecture": "sm_90",
+                "minSpeedupRatio": 1.05,
+                "atol": 1e-2,
+                "rtol": 1e-2,
+                "targetKernelKeys": keys,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (out_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+                "compatibility": {
+                    "engine": "sglang",
+                    "engineVersion": "0.5.0",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90",
+                },
+                "checksums": checksums,
+                "entries": manifest_entries,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return in_dir, out_dir, report_path, keys
+
+
+def test_partial_pass_admits_passing_device_aot_entries_and_filters_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2 passing MoE .cubin winners + 1 rmsnorm failing speedup -> exit 0, filtered manifest."""
+    from gpustack_engine_sentinel.forge_verifier import main as verifier_main
+
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "qwen4_gen11",
+        entry_specs=[
+            {"slug": "moe_a", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "moe_b", "op_family": "moe_grouped_gemm", "hidden_size": 4096},
+            {"slug": "rms_c", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+    key_moe_a, key_moe_b, key_rms_c = keys
+    source_manifest_sha = _sha256_bytes(
+        (out_dir / "dispatch-manifest.json").read_bytes()
+    )
+
+    def _exec(
+        entry: dict[str, Any],
+        _defn: dict[str, Any],
+        _wls: list[dict[str, Any]],
+        _sol: dict[str, Any],
+        _out: Path,
+    ) -> dict[str, Any]:
+        k = entry["localKernelKey"]
+        if k == key_moe_a:
+            return {
+                "status": "PASSED",
+                "correctness": {"max_abs_error": 1e-4, "max_relative_error": 1e-4},
+                "performance": {
+                    "speedup_factor": 1.316,
+                    "engine_baseline_speedup_factor": 1.316,
+                    "engine_baseline_source": "engine_native",
+                },
+            }
+        if k == key_moe_b:
+            return {
+                "status": "PASSED",
+                "correctness": {"max_abs_error": 1e-4, "max_relative_error": 1e-4},
+                "performance": {
+                    "speedup_factor": 1.229,
+                    "engine_baseline_speedup_factor": 1.229,
+                    "engine_baseline_source": "engine_native",
+                },
+            }
+        return {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 1e-4, "max_relative_error": 1e-4},
+            "performance": {
+                "speedup_factor": 1.044,
+                "engine_baseline_speedup_factor": 1.044,
+                "engine_baseline_source": "engine_native",
+            },
+        }
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "PASSED"
+    assert res.partial_pass is True
+    assert res.passed_count == 2
+    assert res.failed_count == 1
+    assert res.dropped_count == 1
+    assert res.source_dispatch_manifest_digest == source_manifest_sha
+    assert res.error is None
+
+    # Filtered dispatch-manifest.json is emitted in verified dir with ONLY the 2 passing entries.
+    verified_manifest_path = rep_path.parent / "dispatch-manifest.json"
+    assert verified_manifest_path.is_file()
+    filtered_bytes = verified_manifest_path.read_bytes()
+    assert res.dispatch_manifest_digest == _sha256_bytes(filtered_bytes)
+
+    filtered_manifest = json.loads(filtered_bytes.decode("utf-8"))
+    assert [e["localKernelKey"] for e in filtered_manifest["entries"]] == [
+        key_moe_a,
+        key_moe_b,
+    ]
+    assert "kernels/moe_a/kernel.cubin" in filtered_manifest["checksums"]
+    assert "kernels/moe_b/kernel.cubin" in filtered_manifest["checksums"]
+    assert "kernels/rms_c/kernel.cubin" not in filtered_manifest["checksums"]
+    assert "kernels/rms_c/launch-table.json" not in filtered_manifest["checksums"]
+    assert "solutions/rms_c.json" not in filtered_manifest["checksums"]
+    assert "traces/rms_c.json" not in filtered_manifest["checksums"]
+
+    # verification-report.json transparently records ALL 3 entries.
+    report = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert report["overallStatus"] == "PASSED"
+    assert report["partialPass"] is True
+    assert report["passedCount"] == 2
+    assert report["failedCount"] == 1
+    assert report["droppedCount"] == 1
+    assert report["dispatchManifestDigest"] == _sha256_bytes(filtered_bytes)
+    assert report["sourceDispatchManifestDigest"] == source_manifest_sha
+    assert len(report["entries"]) == 3
+    assert report["entries"][0]["passed"] is True
+    assert "dropped" not in report["entries"][0]
+    assert report["entries"][1]["passed"] is True
+    assert report["entries"][2]["localKernelKey"] == key_rms_c
+    assert report["entries"][2]["passed"] is False
+    assert report["entries"][2]["dropped"] is True
+    assert (
+        "speedup_factor 1.044 below minSpeedupRatio 1.05"
+        in report["entries"][2]["reason"]
+    )
+
+    # CLI main() exits 0 on partial-pass and logs a PARTIAL_PASS summary.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "gpustack_engine_sentinel.forge_verifier.verify_forge_output",
+            lambda **_kw: res,
+        )
+        rc = verifier_main(
+            [
+                "--input-dir",
+                str(in_dir),
+                "--output-dir",
+                str(out_dir),
+                "--report-path",
+                str(rep_path),
+            ]
+        )
+    assert rc == 0
+    assert "forge-verifier PARTIAL_PASS:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "fail_mode",
+    [
+        "engine_baseline_speedup",
+        "numerical_parity",
+        "graph_gate",
+        "launch_no_bucket_exception",
+    ],
+)
+def test_partial_pass_admits_when_one_entry_has_non_security_phase_c_failure(
+    tmp_path: Path, fail_mode: str
+) -> None:
+    """Per-entry parity, graph replay, baseline speedup, or runtime errors drop only that entry."""
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / f"partial_{fail_mode}",
+        entry_specs=[
+            {"slug": "good_a", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "bad_b", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+    good_key, bad_key = keys
+
+    def _exec(
+        entry: dict[str, Any],
+        _defn: dict[str, Any],
+        _wls: list[dict[str, Any]],
+        _sol: dict[str, Any],
+        _out: Path,
+    ) -> dict[str, Any]:
+        if entry["localKernelKey"] == good_key:
+            return {
+                "status": "PASSED",
+                "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+                "performance": {"speedup_factor": 1.30},
+            }
+        if fail_mode == "engine_baseline_speedup":
+            return {
+                "status": "PASSED",
+                "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+                "performance": {
+                    "speedup_factor": 1.40,
+                    "engine_baseline_speedup_factor": 1.02,
+                    "engine_baseline_source": "engine_native",
+                },
+            }
+        if fail_mode == "numerical_parity":
+            return {
+                "status": "PASSED",
+                "correctness": {
+                    "max_abs_error": 0.5,
+                    "max_relative_error": 0.5,
+                    "allclose_passed": False,
+                },
+                "performance": {"speedup_factor": 1.50},
+            }
+        if fail_mode == "graph_gate":
+            return {
+                "status": "PASSED",
+                "graph_gate": {"passed": False, "reason": "CUDA Graph replay mismatch"},
+                "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+                "performance": {"speedup_factor": 1.50},
+            }
+        raise RuntimeError("LAUNCH_NO_BUCKET: no launch bucket covers num_tokens=512")
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "PASSED"
+    assert res.partial_pass is True
+    assert res.passed_count == 1
+    assert res.dropped_count == 1
+    assert res.entries[1]["localKernelKey"] == bad_key
+    assert res.entries[1]["dropped"] is True
+    filtered = json.loads(
+        (rep_path.parent / "dispatch-manifest.json").read_text("utf-8")
+    )
+    assert [e["localKernelKey"] for e in filtered["entries"]] == [good_key]
+
+
+def test_partial_pass_fails_closed_whole_batch_on_security_integrity_or_zero_pass(
+    tmp_path: Path,
+) -> None:
+    """Security/integrity/confinement failures and 0-passing batches ALWAYS fail closed."""
+
+    # 1. 2 passing entries + 1 SHA-256 tampered binary -> whole-batch FAILED, no filtered manifest.
+    in_tamper, out_tamper, rep_tamper, _ = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "sec_tamper",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "good_2", "op_family": "moe_grouped_gemm", "hidden_size": 4096},
+            {
+                "slug": "tampered",
+                "op_family": "rmsnorm",
+                "hidden_size": 2048,
+                "tamper_binary_sha": True,
+            },
+        ],
+    )
+    # Pre-seed a stale filtered manifest to verify fail-closed cleanup removes it.
+    stale_verified = rep_tamper.parent / "dispatch-manifest.json"
+    stale_verified.parent.mkdir(parents=True, exist_ok=True)
+    stale_verified.write_text("{}", encoding="utf-8")
+
+    res_tamper = verify_forge_output(
+        input_dir=in_tamper,
+        output_dir=out_tamper,
+        report_path=rep_tamper,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_tamper.overall_status == "FAILED"
+    assert res_tamper.partial_pass is False
+    assert not stale_verified.exists()
+
+    # 2. 2 passing entries + 1 device_aot disabled policy violation -> whole-batch FAILED.
+    in_pol, out_pol, rep_pol, _ = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "sec_policy",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "good_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+    res_pol = verify_forge_output(
+        input_dir=in_pol,
+        output_dir=out_pol,
+        report_path=rep_pol,
+        enable_device_aot=False,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_pol.overall_status == "FAILED"
+    assert not (rep_pol.parent / "dispatch-manifest.json").exists()
+
+    # 3. 2 passing entries + 1 forbidden CUDA -rdc relocatable device ELF -> whole-batch FAILED.
+    in_rdc, out_rdc, rep_rdc, _ = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "sec_rdc",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "good_2", "op_family": "moe_grouped_gemm", "hidden_size": 4096},
+            {
+                "slug": "bad_rdc",
+                "op_family": "rmsnorm",
+                "hidden_size": 2048,
+                "binary_bytes": _make_elf64(
+                    e_type=ET_REL, e_machine=EM_CUDA, e_flags=90
+                ),
+            },
+        ],
+    )
+    res_rdc = verify_forge_output(
+        input_dir=in_rdc,
+        output_dir=out_rdc,
+        report_path=rep_rdc,
+        executor=_pass_executor,
+        tool_output_provider=lambda p, _b: _sample_cuobjdump_output(
+            sm="90", elf_type="ET_REL" if "bad_rdc" in str(p) else "ET_EXEC"
+        ),
+    )
+    assert res_rdc.overall_status == "FAILED"
+    assert res_rdc.partial_pass is False
+    assert not (rep_rdc.parent / "dispatch-manifest.json").exists()
+
+    # 4. 2 passing entries + 1 Phase C seccomp confinement failure -> whole-batch FAILED.
+    in_sec, out_sec, rep_sec, keys_sec = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "sec_seccomp",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "good_2", "op_family": "moe_grouped_gemm", "hidden_size": 4096},
+            {"slug": "seccomp_fail", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+
+    def _seccomp_exec(entry: dict[str, Any], *_args: Any) -> dict[str, Any]:
+        if entry["localKernelKey"] == keys_sec[2]:
+            raise RuntimeError(
+                "prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) failed (errno=1)"
+            )
+        return _pass_executor()
+
+    res_sec = verify_forge_output(
+        input_dir=in_sec,
+        output_dir=out_sec,
+        report_path=rep_sec,
+        executor=_seccomp_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_sec.overall_status == "FAILED"
+    assert res_sec.partial_pass is False
+    assert not (rep_sec.parent / "dispatch-manifest.json").exists()
+
+    # 5. Zero passing entries (all fail speedup) -> whole-batch FAILED.
+    in_zero, out_zero, rep_zero, _ = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "zero_pass",
+        entry_specs=[
+            {"slug": "slow_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "slow_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+    res_zero = verify_forge_output(
+        input_dir=in_zero,
+        output_dir=out_zero,
+        report_path=rep_zero,
+        executor=lambda *_a: {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": {"speedup_factor": 1.02},
+        },
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_zero.overall_status == "FAILED"
+    assert res_zero.passed_count == 0
+    assert res_zero.failed_count == 2
+    assert res_zero.error == "Zero candidate kernels passed verification"
+    assert not (rep_zero.parent / "dispatch-manifest.json").exists()
+
+
+def test_partial_pass_preserves_shared_files_and_guards_shared_report_dir(
+    tmp_path: Path,
+) -> None:
+    """Shared artifact files stay in filtered checksums; shared report_path/output_dir fails closed."""
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "shared_solution",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "slow_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+        shared_solution_rel="solutions/shared.json",
+    )
+
+    def _exec(entry: dict[str, Any], *_args: Any) -> dict[str, Any]:
+        speedup = 1.25 if entry["localKernelKey"] == keys[0] else 1.01
+        return {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": {"speedup_factor": speedup},
+        }
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "PASSED"
+    assert res.partial_pass is True
+    filtered = json.loads(
+        (rep_path.parent / "dispatch-manifest.json").read_text("utf-8")
+    )
+    assert "solutions/shared.json" in filtered["checksums"]
+    assert "kernels/good_1/kernel.cubin" in filtered["checksums"]
+    assert "kernels/slow_2/kernel.cubin" not in filtered["checksums"]
+
+    # If report_path is placed inside output_dir, source dispatch-manifest.json is never clobbered
+    # and partial-pass fails closed.
+    src_before = (out_dir / "dispatch-manifest.json").read_bytes()
+    res_same = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=out_dir / "verification-report.json",
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_same.overall_status == "FAILED"
+    assert (out_dir / "dispatch-manifest.json").read_bytes() == src_before
+
+    # Nested report_path under output_dir must also fail closed without writing inside output_dir.
+    nested_report = out_dir / "reports" / "verification-report.json"
+    res_nested = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=nested_report,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_nested.overall_status == "FAILED"
+    assert res_nested.partial_pass is False
+    assert not (out_dir / "reports" / "dispatch-manifest.json").exists()
+
+    # report_path=None must fail closed on mixed batches so unpersisted digests are never admitted.
+    res_no_report = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=None,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res_no_report.overall_status == "FAILED"
+    assert res_no_report.partial_pass is False
+
+
+@pytest.mark.parametrize(
+    "unknown_error",
+    [
+        "executor process terminated by signal 31",
+        "child process exited unexpectedly",
+        "PYTORCH_FALLBACK_BASELINE_REJECTED: fallback used",
+    ],
+)
+def test_partial_pass_fails_closed_on_unknown_or_signal_phase_c_errors(
+    tmp_path: Path, unknown_error: str
+) -> None:
+    """Unknown Phase C exceptions and signal kills fail closed whole-batch."""
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "unknown_phase_c",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "crash_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+
+    def _exec(entry: dict[str, Any], *_args: Any) -> dict[str, Any]:
+        if entry["localKernelKey"] == keys[1]:
+            raise RuntimeError(unknown_error)
+        return _pass_executor()
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_exec,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "FAILED"
+    assert res.partial_pass is False
+    assert not (rep_path.parent / "dispatch-manifest.json").exists()
+
+
+def test_duplicate_local_kernel_key_records_structured_failed_report(
+    tmp_path: Path,
+) -> None:
+    """Duplicate localKernelKey is caught in Phase A and writes a structured FAILED report."""
+    in_dir, out_dir, rep_path, keys = _build_multi_entry_v2_device_aot_dirs(
+        tmp_path / "dup_key",
+        entry_specs=[
+            {"slug": "good_1", "op_family": "moe_grouped_gemm", "hidden_size": 2048},
+            {"slug": "dup_2", "op_family": "rmsnorm", "hidden_size": 2048},
+        ],
+    )
+    manifest_path = out_dir / "dispatch-manifest.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    manifest["entries"][1]["localKernelKey"] = keys[0]
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    res = verify_forge_output(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        report_path=rep_path,
+        executor=_pass_executor,
+        tool_output_provider=lambda _p, _b: _sample_cuobjdump_output(sm="90"),
+    )
+    assert res.overall_status == "FAILED"
+    assert res.partial_pass is False
+    assert rep_path.is_file()
+    assert any("Duplicate localKernelKey" in e.get("reason", "") for e in res.entries)
+    assert not (rep_path.parent / "dispatch-manifest.json").exists()

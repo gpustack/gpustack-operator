@@ -518,39 +518,60 @@ func writeCandidateEntryFiles(
 	}
 }
 
-func TestForgeVerify_MultiEntryManifestRequiresAllPass(t *testing.T) {
+func TestForgeVerify_MultiEntryManifestPartialPassAndFailClosed(t *testing.T) {
 	t.Parallel()
 
 	rmsKey := sampleValidKernelKey(t, modelkernelkey.OpFamilyRMSNorm)
 	ropeKey := sampleValidKernelKey(t, modelkernelkey.OpFamilyRopeKVAppend)
 
 	cases := []struct {
-		name        string
-		secondSpeed float64
-		tamper      func(t *testing.T, dir string)
-		wantPassed  int
-		wantFailed  int
-		wantStatus  string
-		wantErr     bool
+		name            string
+		firstSpeed      float64
+		secondSpeed     float64
+		tamper          func(t *testing.T, dir string)
+		wantPassed      int
+		wantFailed      int
+		wantDropped     int
+		wantPartialPass bool
+		wantStatus      string
+		wantErr         bool
 	}{
 		{
-			name:        "all entries pass",
-			secondSpeed: 1.20,
-			wantPassed:  2,
-			wantFailed:  0,
-			wantStatus:  StatusPassed,
-			wantErr:     false,
+			name:            "all entries pass",
+			firstSpeed:      1.25,
+			secondSpeed:     1.20,
+			wantPassed:      2,
+			wantFailed:      0,
+			wantDropped:     0,
+			wantPartialPass: false,
+			wantStatus:      StatusPassed,
+			wantErr:         false,
 		},
 		{
-			name:        "mixed pass and speedup failure is rejected",
-			secondSpeed: 1.01,
-			wantPassed:  1,
-			wantFailed:  1,
-			wantStatus:  StatusFailed,
-			wantErr:     true,
+			name:            "mixed pass and speedup failure admits passing subset via partial pass",
+			firstSpeed:      1.25,
+			secondSpeed:     1.01,
+			wantPassed:      1,
+			wantFailed:      1,
+			wantDropped:     1,
+			wantPartialPass: true,
+			wantStatus:      StatusPassed,
+			wantErr:         false,
 		},
 		{
-			name:        "mixed pass and checksum failure is rejected",
+			name:            "all entries fail speedup is rejected",
+			firstSpeed:      1.01,
+			secondSpeed:     1.02,
+			wantPassed:      0,
+			wantFailed:      2,
+			wantDropped:     0,
+			wantPartialPass: false,
+			wantStatus:      StatusFailed,
+			wantErr:         true,
+		},
+		{
+			name:        "mixed pass and checksum failure fails closed whole batch",
+			firstSpeed:  1.25,
 			secondSpeed: 1.20,
 			tamper: func(t *testing.T, dir string) {
 				require.NoError(t, os.WriteFile(
@@ -559,10 +580,12 @@ func TestForgeVerify_MultiEntryManifestRequiresAllPass(t *testing.T) {
 					0o600,
 				))
 			},
-			wantPassed: 1,
-			wantFailed: 1,
-			wantStatus: StatusFailed,
-			wantErr:    true,
+			wantPassed:      1,
+			wantFailed:      1,
+			wantDropped:     0,
+			wantPartialPass: false,
+			wantStatus:      StatusFailed,
+			wantErr:         true,
 		},
 	}
 
@@ -571,8 +594,10 @@ func TestForgeVerify_MultiEntryManifestRequiresAllPass(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
-			reportPath := filepath.Join(t.TempDir(), VerificationReportFileName)
-			e1 := writeCandidateEntryFiles(t, dir, "rmsnorm_v1", "rmsnorm_hidden4096", rmsKey, 1.25)
+			verifiedDir := t.TempDir()
+			reportPath := filepath.Join(verifiedDir, VerificationReportFileName)
+			filteredManifestPath := filepath.Join(verifiedDir, DispatchManifestFileName)
+			e1 := writeCandidateEntryFiles(t, dir, "rmsnorm_v1", "rmsnorm_hidden4096", rmsKey, tc.firstSpeed)
 			e2 := writeCandidateEntryFiles(t, dir, "rope_v1", "rope_hidden4096", ropeKey, tc.secondSpeed)
 
 			dm := DispatchManifest{
@@ -592,6 +617,7 @@ func TestForgeVerify_MultiEntryManifestRequiresAllPass(t *testing.T) {
 			}
 			dmBytes, err := marshalPrettyJSON(dm)
 			require.NoError(t, err)
+			sourceDigest := sha256DigestBytes(dmBytes)
 			require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, dmBytes))
 			if tc.tamper != nil {
 				tc.tamper(t, dir)
@@ -603,22 +629,82 @@ func TestForgeVerify_MultiEntryManifestRequiresAllPass(t *testing.T) {
 			})
 			require.NotNil(t, report)
 			require.Equal(t, tc.wantStatus, report.OverallStatus)
+			require.Equal(t, tc.wantPartialPass, report.PartialPass)
 			require.Equal(t, tc.wantPassed, report.PassedCount)
 			require.Equal(t, tc.wantFailed, report.FailedCount)
+			require.Equal(t, tc.wantDropped, report.DroppedCount)
 			require.Len(t, report.Entries, 2)
 			require.FileExists(t, reportPath)
 			if tc.wantErr {
 				require.Error(t, err)
+				require.NoFileExists(t, filteredManifestPath)
 				require.Error(t, ValidateVerificationReport(report, ""))
 				forgedPassed := *report
 				forgedPassed.OverallStatus = StatusPassed
 				require.Error(t, ValidateVerificationReport(&forgedPassed, ""))
 			} else {
 				require.NoError(t, err)
-				require.NoError(t, ValidateVerificationReport(report, ""))
+				if tc.wantPartialPass {
+					require.Equal(t, sourceDigest, report.SourceDispatchManifestDigest)
+					require.FileExists(t, filteredManifestPath)
+					filteredBytes, readErr := os.ReadFile(filteredManifestPath)
+					require.NoError(t, readErr)
+					require.Equal(t, sha256DigestBytes(filteredBytes), report.DispatchManifestDigest)
+					var filteredDM DispatchManifest
+					require.NoError(t, json.Unmarshal(filteredBytes, &filteredDM))
+					require.Len(t, filteredDM.Entries, 1)
+					require.Equal(t, rmsKey, filteredDM.Entries[0].LocalKernelKey)
+					require.Contains(t, filteredDM.Checksums, e1.LibraryPath)
+					require.NotContains(t, filteredDM.Checksums, e2.LibraryPath)
+					require.True(t, report.Entries[0].Passed)
+					require.False(t, report.Entries[0].Dropped)
+					require.False(t, report.Entries[1].Passed)
+					require.True(t, report.Entries[1].Dropped)
+					require.NoError(t, ValidateVerificationReport(report, sha256DigestBytes(filteredBytes)))
+				} else {
+					require.NoFileExists(t, filteredManifestPath)
+					require.NoError(t, ValidateVerificationReport(report, sourceDigest))
+				}
 			}
 		})
 	}
+
+	t.Run("partial pass fails closed when report path is empty, nested under output-dir, or nonexistent", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		e1 := writeCandidateEntryFiles(t, dir, "rmsnorm_v1", "rmsnorm_hidden4096", rmsKey, 1.25)
+		e2 := writeCandidateEntryFiles(t, dir, "rope_v1", "rope_hidden4096", ropeKey, 1.01)
+		dm := DispatchManifest{
+			SchemaVersion: DispatchManifestSchemaVersion,
+			Compatibility: DispatchCompatibility{
+				Engine: "vLLM", EngineVersion: "0.8.5", Manufacturer: "nvidia", Architecture: "sm_90a",
+			},
+			Checksums: map[string]string{
+				e1.LibraryPath: e1.LibrarySHA256, e1.SolutionPath: e1.SolutionSHA256, e1.TracePath: e1.TraceSHA256,
+				e2.LibraryPath: e2.LibrarySHA256, e2.SolutionPath: e2.SolutionSHA256, e2.TracePath: e2.TraceSHA256,
+			},
+			Entries: []DispatchManifestEntry{e1, e2},
+		}
+		dmBytes, err := marshalPrettyJSON(dm)
+		require.NoError(t, err)
+		require.NoError(t, writeOutputRegularFile(dir, DispatchManifestFileName, dmBytes))
+
+		// Empty ReportPath must fail closed.
+		repEmpty, err := RunForgeVerify(ForgeVerifyOptions{OutputDir: dir})
+		require.Error(t, err)
+		require.Equal(t, StatusFailed, repEmpty.OverallStatus)
+		require.False(t, repEmpty.PartialPass)
+
+		// Nested directory inside OutputDir must fail closed.
+		nestedDir := filepath.Join(dir, "reports")
+		require.NoError(t, os.MkdirAll(nestedDir, 0o750))
+		require.Empty(t, resolveVerifiedManifestPath(filepath.Join(nestedDir, VerificationReportFileName), dir))
+
+		// Non-existent report directory must fail closed (EvalSymlinks fails).
+		missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+		require.Empty(t, resolveVerifiedManifestPath(filepath.Join(missingDir, VerificationReportFileName), dir))
+	})
 }
 
 func TestForgeVerify_BindsTargetKernelKeysDefinitionsAndCompatibility(t *testing.T) {
