@@ -474,6 +474,10 @@
                 "value": {
                   "type": "color-text"
                 }
+              },
+              {
+                "id": "custom.width",
+                "value": 105
               }
             ]
           },
@@ -513,6 +517,10 @@
                   "mode": "basic",
                   "type": "color-background"
                 }
+              },
+              {
+                "id": "custom.width",
+                "value": 105
               }
             ]
           },
@@ -574,6 +582,10 @@
                 "value": {
                   "type": "color-text"
                 }
+              },
+              {
+                "id": "custom.width",
+                "value": 95
               }
             ]
           },
@@ -586,6 +598,10 @@
               {
                 "id": "decimals",
                 "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 95
               }
             ]
           },
@@ -597,7 +613,7 @@
             "properties": [
               {
                 "id": "custom.minWidth",
-                "value": 240
+                "value": 280
               },
               {
                 "id": "links",
@@ -609,11 +625,47 @@
                 ]
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Role"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Engine"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU Arch"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
           }
         ]
       },
       "gridPos": {
-        "h": 5,
+        "h": 7,
         "w": 24,
         "x": 0,
         "y": 4
@@ -621,7 +673,7 @@
       "id": 1,
       "options": {
         "cellHeight": "sm",
-        "enablePagination": true,
+        "enablePagination": false,
         "footer": {
           "countRows": false,
           "fields": "",
@@ -715,7 +767,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 9
+        "y": 11
       },
       "panels": []
     },
@@ -723,7 +775,7 @@
       "id": 304,
       "type": "stat",
       "title": "Evolution",
-      "description": "Outer Gen, Sandbox Inner Gen, GPU Candidates Evaluated, and Verified Winners (>1.05x).",
+      "description": "Outer Gen (cumulative generation count) and within-range totals of Inner Gens, GPU Candidates Evaluated, and Sandbox Winners (>1.05x) computed via PromQL increase().",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -732,7 +784,7 @@
         "h": 7,
         "w": 4,
         "x": 0,
-        "y": 10
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -825,7 +877,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max((label_join(gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
+          "expr": "round(sum((label_join(increase(gpustack_forger_sandbox_generation{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}[$__range]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))) or vector(0)",
           "legendFormat": "Inner Gen",
           "refId": "Inner"
         },
@@ -834,7 +886,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max((label_join(gpustack_forger_candidates_evaluated{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
+          "expr": "round(sum((label_join(increase(gpustack_forger_candidates_evaluated{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}[$__range]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))) or vector(0)",
           "legendFormat": "Evaluated",
           "refId": "Eval"
         },
@@ -843,7 +895,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max((label_join(gpustack_forger_candidates_passed{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or vector(0)",
+          "expr": "round(sum((label_join(increase(gpustack_forger_candidates_passed{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}[$__range]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))) or vector(0)",
           "legendFormat": "Winners",
           "refId": "Passed"
         }
@@ -862,7 +914,7 @@
         "h": 7,
         "w": 10,
         "x": 4,
-        "y": 10
+        "y": 12
       },
       "options": {
         "cellHeight": "sm",
@@ -1120,7 +1172,7 @@
         "h": 7,
         "w": 10,
         "x": 14,
-        "y": 10
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -1342,7 +1394,7 @@
         "h": 7,
         "w": 6,
         "x": 0,
-        "y": 17
+        "y": 19
       },
       "fieldConfig": {
         "defaults": {
@@ -1487,7 +1539,7 @@
         "h": 7,
         "w": 6,
         "x": 6,
-        "y": 17
+        "y": 19
       },
       "fieldConfig": {
         "defaults": {
@@ -1632,7 +1684,7 @@
         "h": 7,
         "w": 6,
         "x": 12,
-        "y": 17
+        "y": 19
       },
       "fieldConfig": {
         "defaults": {
@@ -1715,7 +1767,7 @@
         "h": 7,
         "w": 6,
         "x": 18,
-        "y": 17
+        "y": 19
       },
       "fieldConfig": {
         "defaults": {
@@ -1848,7 +1900,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 24
+        "y": 26
       },
       "panels": [
         {
@@ -1864,7 +1916,7 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 25
+            "y": 27
           },
           "fieldConfig": {
             "defaults": {
@@ -1947,7 +1999,7 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 25
+            "y": 27
           },
           "fieldConfig": {
             "defaults": {
@@ -2092,7 +2144,7 @@
             "h": 6,
             "w": 24,
             "x": 0,
-            "y": 32
+            "y": 34
           },
           "id": 2,
           "options": {
