@@ -1313,6 +1313,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			BaselineLatenciesUs:       baselineLatencies,
 			BucketBaselineLatenciesUs: bucketBaselines,
 			PerKernelTimeoutSeconds:   perKernelTimeoutSeconds,
+			WallTimeBudgetSeconds:     modelforger.DeriveRunnerWallTimeBudgetSeconds(effectiveSandboxTimeoutSeconds(mdf)),
 			MinSpeedupRatio:           thresholds.MinSpeedupRatio,
 			Atol:                      thresholds.Atol,
 			Rtol:                      thresholds.Rtol,

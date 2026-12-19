@@ -13239,7 +13239,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSandboxSpec(ref co
 					},
 					"activeDeadlineSeconds": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ActiveDeadlineSeconds bounds total wall-clock execution of one ForgeSandbox Pod (60 to 14400, default 3600), matching PodSpec.activeDeadlineSeconds.",
+							Description: "ActiveDeadlineSeconds bounds total wall-clock execution of one ForgeSandbox Pod (60 to 14400, default 4500), matching PodSpec.activeDeadlineSeconds.",
 							Minimum:     ptr.To[float64](60),
 							Maximum:     ptr.To[float64](14400),
 							Type:        []string{"integer"},

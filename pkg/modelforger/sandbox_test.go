@@ -2153,3 +2153,36 @@ func TestBuildInputConfigMap_SecondaryEvictionRetainsModelProfileAndCaptureUnits
 	require.Empty(t, req.TrafficSnapshot.StageBucketRows)
 	require.Equal(t, map[string]float64{"num_tokens=1": 2.1}, req.BucketBaselineLatenciesUs[key])
 }
+
+
+func TestDeriveRunnerWallTimeBudgetSeconds(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		deadline int64
+		want     int64
+	}{
+		{name: "zero uses default 75m -> 45m", deadline: 0, want: 2700},
+		{name: "negative uses default 75m -> 45m", deadline: -10, want: 2700},
+		{name: "min valid 60s reserves 40pct", deadline: 60, want: 36},
+		{name: "15m reserves 6m", deadline: 900, want: 540},
+		{name: "30m reserves 12m", deadline: 1800, want: 1080},
+		{name: "60m reserves 24m", deadline: 3600, want: 2160},
+		{name: "default 75m reserves 30m -> 45m", deadline: 4500, want: 2700},
+		{name: "90m caps headroom at 30m -> 60m", deadline: 5400, want: 3600},
+		{name: "120m caps headroom at 30m -> 90m", deadline: 7200, want: 5400},
+		{name: "max 4h caps headroom at 30m -> 3.5h", deadline: 14400, want: 12600},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DeriveRunnerWallTimeBudgetSeconds(tc.deadline)
+			require.Equal(t, tc.want, got)
+			effectiveDeadline := tc.deadline
+			if effectiveDeadline <= 0 {
+				effectiveDeadline = DefaultSandboxTimeoutSeconds
+			}
+			require.Greater(t, got, int64(0))
+			require.Less(t, got, effectiveDeadline)
+		})
+	}
+}

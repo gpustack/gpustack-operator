@@ -438,6 +438,7 @@ type ForgeRequest struct {
 	BaselineLatenciesUs       map[string]float64            `json:"baselineLatenciesUs,omitempty"`
 	BucketBaselineLatenciesUs map[string]map[string]float64 `json:"bucketBaselineLatenciesUs,omitempty"`
 	PerKernelTimeoutSeconds   int32                         `json:"perKernelTimeoutSeconds,omitempty"`
+	WallTimeBudgetSeconds     int64                         `json:"wallTimeBudgetSeconds,omitempty"`
 	MinSpeedupRatio           float64                       `json:"minSpeedupRatio"`
 	Atol                      float64                       `json:"atol"`
 	Rtol                      float64                       `json:"rtol"`
@@ -991,6 +992,9 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	}
 	if req.PerKernelTimeoutSeconds < 0 {
 		return fmt.Errorf("perKernelTimeoutSeconds %d must not be negative", req.PerKernelTimeoutSeconds)
+	}
+	if req.WallTimeBudgetSeconds < 0 {
+		return fmt.Errorf("wallTimeBudgetSeconds %d must not be negative", req.WallTimeBudgetSeconds)
 	}
 	if err := ValidateThresholds(VerificationThresholds{
 		MinSpeedupRatio: req.MinSpeedupRatio,

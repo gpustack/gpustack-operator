@@ -24,7 +24,7 @@ type ModelDeploymentForgerSandboxSpecApplyConfiguration struct {
 	//
 	PriorityClassName *string `json:"priorityClassName,omitempty"`
 	// ActiveDeadlineSeconds bounds total wall-clock execution of one ForgeSandbox Pod (60 to 14400,
-	// default 3600), matching PodSpec.activeDeadlineSeconds.
+	// default 4500), matching PodSpec.activeDeadlineSeconds.
 	//
 	ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 	// OutputSizeLimit bounds the forge-output emptyDir staging volume (64Mi to 16Gi, default 2Gi).

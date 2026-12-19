@@ -11365,6 +11365,8 @@ func TestModelDeploymentForger_EnginePluginBindingAndCaptureUnitsPassthrough(t *
 	var forgeReq modelforger.ForgeRequest
 	require.NoError(t, json.Unmarshal([]byte(inputCM.Data[modelforger.ForgeRequestFileName]), &forgeReq))
 	require.Equal(t, []string{fxKey}, forgeReq.TargetKernelKeys)
+	require.NotNil(t, sbPod.Spec.ActiveDeadlineSeconds)
+	require.Equal(t, modelforger.DeriveRunnerWallTimeBudgetSeconds(*sbPod.Spec.ActiveDeadlineSeconds), forgeReq.WallTimeBudgetSeconds)
 	require.Len(t, forgeReq.CaptureUnits, 1)
 	require.JSONEq(t, string(captureUnit), string(forgeReq.CaptureUnits[0]))
 
