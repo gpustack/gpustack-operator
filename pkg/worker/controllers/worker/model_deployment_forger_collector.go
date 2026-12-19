@@ -17,6 +17,7 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/utils/stringx"
 )
 
 const forgerMetricPrefix = "gpustack_forger_"
@@ -77,6 +78,8 @@ type ModelDeploymentForgerCollector struct {
 	wallTimeBudgetSeconds    *prometheus.Desc
 	kernelShareRatio         *prometheus.Desc
 	kernelBestSpeedup        *prometheus.Desc
+	targetKernelShareRatio   *prometheus.Desc
+	targetKernelBestSpeedup  *prometheus.Desc
 	candidatesEvaluated      *prometheus.Desc
 	candidatesPassed         *prometheus.Desc
 	servingDispatchHits      *prometheus.Desc
@@ -189,6 +192,16 @@ func NewModelDeploymentForgerCollector(
 			"Maximum verified speedup ratio achieved across targeted kernels in an op family.",
 			append(append([]string{}, roleLabels...), "op_family"), nil,
 		),
+		targetKernelShareRatio: prometheus.NewDesc(
+			forgerMetricPrefix+"target_kernel_share_ratio",
+			"Fraction of single-GPU self-time covered by a specific probed or targeted kernel instance (0 to 1).",
+			append(append([]string{}, roleLabels...), "op_family", "kernel"), nil,
+		),
+		targetKernelBestSpeedup: prometheus.NewDesc(
+			forgerMetricPrefix+"target_kernel_best_speedup",
+			"Maximum verified speedup ratio achieved for a specific targeted kernel instance.",
+			append(append([]string{}, roleLabels...), "op_family", "kernel"), nil,
+		),
 		candidatesEvaluated: prometheus.NewDesc(
 			forgerMetricPrefix+"candidates_evaluated",
 			"Number of candidate kernels evaluated so far in an active ForgeSandbox.",
@@ -260,6 +273,8 @@ func (c *ModelDeploymentForgerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.wallTimeBudgetSeconds
 	ch <- c.kernelShareRatio
 	ch <- c.kernelBestSpeedup
+	ch <- c.targetKernelShareRatio
+	ch <- c.targetKernelBestSpeedup
 	ch <- c.candidatesEvaluated
 	ch <- c.candidatesPassed
 	ch <- c.servingDispatchHits
@@ -465,6 +480,56 @@ type opFamilyAggregate struct {
 	hasSpeedup      bool
 }
 
+type targetKernelAggregate struct {
+	opFamily        string
+	kernelLabel     string
+	sharePercentSum float64
+	bestSpeedup     float64
+	hasSpeedup      bool
+}
+
+// formatTargetKernelLabel returns a bounded, deterministic, human-readable per-kernel label such as
+// "moe_grouped_gemm · a458d8b4efc6bfce" so multiple distinct kernel instances within the same
+// op_family stay distinguishable in Prometheus and Grafana without exposing raw full keys or
+// changing series identity across scrapes. Clean canonical suffixes (<= 16 alphanumeric characters,
+// matching the 16-hex LocalKernelKey signature hash) are emitted directly; truncated, sanitized, or
+// punctuation-only suffixes always carry a deterministic 6-hex SHA-256 digest of the full key.
+func formatTargetKernelLabel(opFamily, localKernelKey string) string {
+	fam := CanonicalOpFamily(opFamily)
+	trimmed := strings.TrimSpace(localKernelKey)
+	if trimmed == "" {
+		return fam
+	}
+	suffix := trimmed
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 {
+		suffix = trimmed[idx+1:]
+	}
+	var b strings.Builder
+	lossy := len(suffix) > 16
+	for i := 0; i < len(suffix); i++ {
+		ch := suffix[i]
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9':
+			if b.Len() < 16 {
+				b.WriteByte(ch)
+			}
+		case ch >= 'A' && ch <= 'Z':
+			if b.Len() < 16 {
+				b.WriteByte(ch + ('a' - 'A'))
+			}
+		default:
+			lossy = true
+		}
+	}
+	if b.Len() == 0 {
+		return fam + " · " + stringx.SumBySHA256(fam, "\x00", trimmed)[:6]
+	}
+	if lossy {
+		return fam + " · " + b.String() + " · " + stringx.SumBySHA256(fam, "\x00", trimmed)[:6]
+	}
+	return fam + " · " + b.String()
+}
+
 func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 	ch chan<- prometheus.Metric,
 	ns, forgerName, target string,
@@ -473,6 +538,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 	sandboxActive bool,
 ) {
 	byFamily := make(map[string]*opFamilyAggregate)
+	byKernel := make(map[string]*targetKernelAggregate)
 	for i := range rs.ObservedBottlenecks {
 		b := &rs.ObservedBottlenecks[i]
 		fam := CanonicalOpFamily(b.OpFamily)
@@ -481,12 +547,21 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 			agg = &opFamilyAggregate{}
 			byFamily[fam] = agg
 		}
+		kLabel := formatTargetKernelLabel(fam, b.LocalKernelKey)
+		kAgg, ok := byKernel[kLabel]
+		if !ok {
+			kAgg = &targetKernelAggregate{opFamily: fam, kernelLabel: kLabel}
+			byKernel[kLabel] = kAgg
+		}
 		if pct, err := strconv.ParseFloat(strings.TrimSpace(b.GPUTimeSharePercent), 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
-			agg.sharePercentSum += clampNonNegFloat64(pct, 100)
+			clamped := clampNonNegFloat64(pct, 100)
+			agg.sharePercentSum += clamped
+			kAgg.sharePercentSum += clamped
 		}
 	}
 	if sandboxActive && len(live.TargetKernels) > 0 {
 		liveByFamily := make(map[string]*opFamilyAggregate, len(live.TargetKernels))
+		liveByKernel := make(map[string]*targetKernelAggregate, len(live.TargetKernels))
 		for i := range live.TargetKernels {
 			tk := &live.TargetKernels[i]
 			fam := CanonicalOpFamily(tk.OpFamily)
@@ -495,12 +570,32 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 				liveAgg = &opFamilyAggregate{}
 				liveByFamily[fam] = liveAgg
 			}
-			liveAgg.sharePercentSum += clampNonNegFloat64(tk.GPUTimeSharePercent, 100)
+			clampedShare := clampNonNegFloat64(tk.GPUTimeSharePercent, 100)
+			liveAgg.sharePercentSum += clampedShare
 			speedup := sanitizeNonNegFloat64(tk.BestSpeedup)
+			if rawSp, ok := live.BestSpeedupByKey[tk.LocalKernelKey]; ok {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(rawSp), 64); err == nil {
+					if s := sanitizeNonNegFloat64(parsed); s > speedup {
+						speedup = s
+					}
+				}
+			}
 			if !liveAgg.hasSpeedup || speedup >= liveAgg.bestSpeedup {
 				liveAgg.bestSpeedup = speedup
 			}
 			liveAgg.hasSpeedup = true
+
+			kLabel := formatTargetKernelLabel(fam, tk.LocalKernelKey)
+			kLive, ok := liveByKernel[kLabel]
+			if !ok {
+				kLive = &targetKernelAggregate{opFamily: fam, kernelLabel: kLabel}
+				liveByKernel[kLabel] = kLive
+			}
+			kLive.sharePercentSum += clampedShare
+			if !kLive.hasSpeedup || speedup >= kLive.bestSpeedup {
+				kLive.bestSpeedup = speedup
+			}
+			kLive.hasSpeedup = true
 		}
 		for fam, liveAgg := range liveByFamily {
 			agg, ok := byFamily[fam]
@@ -513,6 +608,18 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 			}
 			agg.bestSpeedup = liveAgg.bestSpeedup
 			agg.hasSpeedup = true
+		}
+		for kLabel, kLive := range liveByKernel {
+			kAgg, ok := byKernel[kLabel]
+			if !ok {
+				kAgg = &targetKernelAggregate{opFamily: kLive.opFamily, kernelLabel: kLabel}
+				byKernel[kLabel] = kAgg
+			}
+			if kLive.sharePercentSum > 0 {
+				kAgg.sharePercentSum = kLive.sharePercentSum
+			}
+			kAgg.bestSpeedup = kLive.bestSpeedup
+			kAgg.hasSpeedup = true
 		}
 	}
 
@@ -528,6 +635,32 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 			ch <- forgerGauge(c.kernelShareRatio, ratio, ns, forgerName, target, rs.Name, fam)
 			if agg.hasSpeedup {
 				ch <- forgerGauge(c.kernelBestSpeedup, agg.bestSpeedup, ns, forgerName, target, rs.Name, fam)
+			}
+		}
+	}
+
+	if len(byKernel) > 0 {
+		kernels := make([]*targetKernelAggregate, 0, len(byKernel))
+		for _, kAgg := range byKernel {
+			kernels = append(kernels, kAgg)
+		}
+		slices.SortFunc(kernels, func(a, b *targetKernelAggregate) int {
+			if a.sharePercentSum != b.sharePercentSum {
+				if a.sharePercentSum > b.sharePercentSum {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.kernelLabel, b.kernelLabel)
+		})
+		if len(kernels) > forgerMaxLiveTargetKernels {
+			kernels = kernels[:forgerMaxLiveTargetKernels]
+		}
+		for _, kAgg := range kernels {
+			ratio := clampNonNegFloat64(kAgg.sharePercentSum/100.0, 1)
+			ch <- forgerGauge(c.targetKernelShareRatio, ratio, ns, forgerName, target, rs.Name, kAgg.opFamily, kAgg.kernelLabel)
+			if kAgg.hasSpeedup {
+				ch <- forgerGauge(c.targetKernelBestSpeedup, kAgg.bestSpeedup, ns, forgerName, target, rs.Name, kAgg.opFamily, kAgg.kernelLabel)
 			}
 		}
 	}

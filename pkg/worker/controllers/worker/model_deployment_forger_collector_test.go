@@ -934,3 +934,125 @@ func assertMetricValue(
 	}
 	t.Fatalf("metric %s with labels %v not found", name, matchLabels)
 }
+
+func TestModelDeploymentForgerCollector_PerKernelTargetSeries(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "moe_grouped_gemm · a458d8b4efc6bfce", formatTargetKernelLabel("moe_grouped_gemm", "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/a458d8b4efc6bfce"))
+	assert.Equal(t, "moe_grouped_gemm · 15069ddac3e05f69", formatTargetKernelLabel("moe_grouped_gemm", "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/15069DDAC3E05F69"))
+	assert.Equal(t, "rmsnorm", formatTargetKernelLabel("rmsnorm", ""))
+
+	// Non-canonical / truncated / punctuation-only suffixes carry a stable per-key digest even
+	// when observed alone, preventing both collisions and cross-scrape series-identity churn.
+	punctA := formatTargetKernelLabel("rmsnorm", "///---")
+	punctB := formatTargetKernelLabel("rmsnorm", "***")
+	assert.Contains(t, punctA, "rmsnorm · ")
+	assert.NotEqual(t, punctA, punctB)
+
+	longA := formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_1")
+	longB := formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_2")
+	assert.Contains(t, longA, "rmsnorm · verylongnamepref · ")
+	assert.NotEqual(t, longA, longB)
+	assert.Equal(t, longA, formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_1"))
+
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	started := meta.NewTime(now.Add(-5 * time.Minute))
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "moe-forger", Namespace: "forgevo-e2e", UID: "uid-moe"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "qwen4"},
+			Mode:      workercore.ModelDeploymentForgerModeActive,
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "server"}},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{
+					Name:             "server",
+					Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+					ActiveGeneration: 30,
+					ActiveSandbox: &workercore.ModelDeploymentForgerSandboxStatus{
+						PodName:   "moe-sb-server-30",
+						PodUID:    "pod-server-30",
+						StartedAt: &started,
+					},
+					ObservedBottlenecks: []workercore.ModelDeploymentForgerBottleneck{
+						{
+							LocalKernelKey:      "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/a458d8b4efc6bfce",
+							OpFamily:            "moe_grouped_gemm",
+							GPUTimeSharePercent: "16.6",
+						},
+						{
+							LocalKernelKey:      "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/15069ddac3e05f69",
+							OpFamily:            "moe_grouped_gemm",
+							GPUTimeSharePercent: "16.6",
+						},
+						{
+							LocalKernelKey:      "vllm/0.36/nvidia/sm_80/moe_permute_unpermute/af801e04ed82df4a",
+							OpFamily:            "moe_permute_unpermute",
+							GPUTimeSharePercent: "2.1",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
+	poller := NewModelDeploymentForgerPoller(cli)
+	serverKey := ForgerHistoryKey{Namespace: "forgevo-e2e", Forger: "moe-forger", Role: "server"}
+	poller.round.Store(&ForgerLiveRound{
+		CollectedAt: now,
+		Sandboxes: map[ForgerHistoryKey]*ForgerLiveSandboxEntry{
+			serverKey: {
+				PodUID:      "pod-server-30",
+				CollectedAt: now,
+				Metrics: &worker.ModelDeploymentForgerLiveSandboxMetrics{
+					PodName: "moe-sb-server-30",
+					Active:  true,
+					TargetKernels: []worker.ModelDeploymentForgerLiveTargetKernel{
+						{
+							LocalKernelKey:      "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/a458d8b4efc6bfce",
+							OpFamily:            "moe_grouped_gemm",
+							GPUTimeSharePercent: 16.6,
+							BestSpeedup:         1.20,
+						},
+						{
+							LocalKernelKey:      "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/15069ddac3e05f69",
+							OpFamily:            "moe_grouped_gemm",
+							GPUTimeSharePercent: 16.6,
+							BestSpeedup:         0.65,
+						},
+					},
+				},
+			},
+		},
+	})
+
+	collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+	collector.now = func() time.Time { return now }
+
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(collector))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	problems, err := testutil.CollectAndLint(collector)
+	require.NoError(t, err)
+	assert.Empty(t, problems)
+
+	byName := make(map[string]*dto.MetricFamily, len(families))
+	for _, mf := range families {
+		byName[mf.GetName()] = mf
+	}
+
+	// Legacy op_family aggregation remains intact.
+	assertMetricValue(t, byName, "gpustack_forger_kernel_share_ratio", map[string]string{"role": "server", "op_family": "moe_grouped_gemm"}, 0.332)
+	assertMetricValue(t, byName, "gpustack_forger_kernel_best_speedup", map[string]string{"role": "server", "op_family": "moe_grouped_gemm"}, 1.20)
+
+	// Per-kernel series distinguish the winning instance from the still-forging sibling and observed-only op.
+	assertMetricValue(t, byName, "gpustack_forger_target_kernel_share_ratio", map[string]string{"role": "server", "op_family": "moe_grouped_gemm", "kernel": "moe_grouped_gemm · a458d8b4efc6bfce"}, 0.166)
+	assertMetricValue(t, byName, "gpustack_forger_target_kernel_best_speedup", map[string]string{"role": "server", "op_family": "moe_grouped_gemm", "kernel": "moe_grouped_gemm · a458d8b4efc6bfce"}, 1.20)
+	assertMetricValue(t, byName, "gpustack_forger_target_kernel_share_ratio", map[string]string{"role": "server", "op_family": "moe_grouped_gemm", "kernel": "moe_grouped_gemm · 15069ddac3e05f69"}, 0.166)
+	assertMetricValue(t, byName, "gpustack_forger_target_kernel_best_speedup", map[string]string{"role": "server", "op_family": "moe_grouped_gemm", "kernel": "moe_grouped_gemm · 15069ddac3e05f69"}, 0.65)
+	assertMetricValue(t, byName, "gpustack_forger_target_kernel_share_ratio", map[string]string{"role": "server", "op_family": "moe_permute_unpermute", "kernel": "moe_permute_unpermute · af801e04ed82df4a"}, 0.021)
+	assertMetricAbsent(t, byName, "gpustack_forger_target_kernel_best_speedup", map[string]string{"role": "server", "kernel": "moe_permute_unpermute · af801e04ed82df4a"})
+}
