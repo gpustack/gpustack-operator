@@ -1421,6 +1421,15 @@ func baselineSnapshotFromGoodputWindow(gw *runtimecontrol.GoodputWindowResponse)
 	return snap
 }
 
+func canaryGoodputRegressionAxes(sloCtx *modelforger.ForgeSLOContext) (gateRPS, gateGenTPS bool) {
+	if !hasExplicitThroughputTarget(sloCtx) {
+		return true, true
+	}
+	gateRPS = sloCtx.TargetRequestsPerSecond != nil && *sloCtx.TargetRequestsPerSecond > 0
+	gateGenTPS = sloCtx.TargetGenerationTokensPerSecond != nil && *sloCtx.TargetGenerationTokensPerSecond > 0
+	return gateRPS, gateGenTPS
+}
+
 func baselineSnapshotFromPromotedStatus(
 	base *workercore.ModelDeploymentForgerGoodputBaseline,
 ) *modelDeploymentCanaryBaselineSnapshot {
@@ -1776,7 +1785,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 
 	startEpoch := float64(startedAt.UnixNano()) / 1e9
 	endEpoch := float64(now.UnixNano()) / 1e9
-	query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, &startEpoch, &endEpoch)
+	sloCtx := resolveForgeSLOContext(
+		ctx, r.deploymentReader(), md, findForgerSpecRole(mdf, role.Name), findModelDeploymentSpecRole(md, role.Name), nil, nil,
+	)
+	query := goodputWindowQueryFromSLO(sloCtx, windowSeconds, &startEpoch, &endEpoch)
 
 	var gw *runtimecontrol.GoodputWindowResponse
 	if len(answering) > 0 {
@@ -1853,15 +1865,16 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	}
 
 	regFrac := effectiveSLOGateMaxRegressionFraction(gate)
+	gateRPS, gateGenTPS := canaryGoodputRegressionAxes(sloCtx)
 	if baseSnap != nil {
-		if baseSnap.GoodputRequestsPerSecond > 0 {
+		if gateRPS && baseSnap.GoodputRequestsPerSecond > 0 {
 			minRps := baseSnap.GoodputRequestsPerSecond * (1.0 - regFrac)
-			if gw.GoodputRequestsPerSecondCILow < minRps {
+			if gw.GoodputRequestsPerSecond < minRps {
 				hold.Verdict = modelDeploymentCanaryVerdictFail
 				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
 				hold.Message = fmt.Sprintf(
-					"canary goodput_requests_per_second_ci_low %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
-					gw.GoodputRequestsPerSecondCILow, minRps, baseSnap.GoodputRequestsPerSecond, regFrac*100.0,
+					"canary goodput_requests_per_second %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
+					gw.GoodputRequestsPerSecond, minRps, baseSnap.GoodputRequestsPerSecond, regFrac*100.0,
 				)
 				slot.CanaryHold = hold
 				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
@@ -1871,14 +1884,14 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 				return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 			}
 		}
-		if baseSnap.GoodputGenerationTokensPerSecond > 0 {
+		if gateGenTPS && baseSnap.GoodputGenerationTokensPerSecond > 0 {
 			minTps := baseSnap.GoodputGenerationTokensPerSecond * (1.0 - regFrac)
-			if gw.GoodputGenerationTokensPerSecondCILow < minTps {
+			if gw.GoodputGenerationTokensPerSecond < minTps {
 				hold.Verdict = modelDeploymentCanaryVerdictFail
 				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
 				hold.Message = fmt.Sprintf(
-					"canary goodput_generation_tokens_per_second_ci_low %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
-					gw.GoodputGenerationTokensPerSecondCILow, minTps, baseSnap.GoodputGenerationTokensPerSecond, regFrac*100.0,
+					"canary goodput_generation_tokens_per_second %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
+					gw.GoodputGenerationTokensPerSecond, minTps, baseSnap.GoodputGenerationTokensPerSecond, regFrac*100.0,
 				)
 				slot.CanaryHold = hold
 				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {

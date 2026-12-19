@@ -1426,9 +1426,12 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 						NGood:                                 51,
 						ArrivalRequestsPerSecond:              1.02,
 						GoodputRequestsPerSecond:              0.86,
-						GoodputRequestsPerSecondCILow:         0.82,
+						// Realistic small-sample 95% Poisson/log-normal lower bounds sit well below
+						// baseline * (1 - 0.02) even when point Goodput beats baseline; canary regression
+						// must compare point estimates apples-to-apples against the baseline point estimate.
+						GoodputRequestsPerSecondCILow:         0.58,
 						GoodputGenerationTokensPerSecond:      88.0,
-						GoodputGenerationTokensPerSecondCILow: 83.0,
+						GoodputGenerationTokensPerSecondCILow: 60.0,
 						ErrorOrTimeoutCount:                   0,
 						ErrorRate:                             0.0,
 						// Realistic 95% Wilson upper bound for 0/52 errors (~0.0688 > default 0.01):
@@ -1596,6 +1599,183 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 			},
 		)
 		dispatchDigest = wantDigest
+
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		canaryPhase.Store(1)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		_, err = forgerRec.Reconcile(context.Background(), mdfReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		assert.Nil(t, liveMD.Spec.Roles[0].KernelArtifactRef)
+
+		var mka workercore.ModelKernelArtifact
+		require.NoError(t, cli.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "qwen-decode-forger-decode-gen-1"}, &mka))
+		assert.True(t, mka.Status.Quarantined)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonCanarySLORegression, mka.Status.QuarantineReason)
+	})
+
+	t.Run("GenTPS-only SLO ignores untargeted RPS drift", func(t *testing.T) {
+		gateRPS, gateGenTPS := canaryGoodputRegressionAxes(nil)
+		assert.True(t, gateRPS)
+		assert.True(t, gateGenTPS)
+		gateRPS, gateGenTPS = canaryGoodputRegressionAxes(&modelforger.ForgeSLOContext{
+			TTFTTargetMilliseconds: ptr.To(1000.0),
+		})
+		assert.True(t, gateRPS)
+		assert.True(t, gateGenTPS)
+		gateRPS, gateGenTPS = canaryGoodputRegressionAxes(&modelforger.ForgeSLOContext{
+			TargetGenerationTokensPerSecond: ptr.To(296.0),
+		})
+		assert.False(t, gateRPS)
+		assert.True(t, gateGenTPS)
+		gateRPS, gateGenTPS = canaryGoodputRegressionAxes(&modelforger.ForgeSLOContext{
+			TargetRequestsPerSecond: ptr.To(10.0),
+		})
+		assert.True(t, gateRPS)
+		assert.False(t, gateGenTPS)
+		gateRPS, gateGenTPS = canaryGoodputRegressionAxes(&modelforger.ForgeSLOContext{
+			TargetRequestsPerSecond:         ptr.To(10.0),
+			TargetGenerationTokensPerSecond: ptr.To(296.0),
+		})
+		assert.True(t, gateRPS)
+		assert.True(t, gateGenTPS)
+
+		var canaryPhase atomic.Int32
+		var dispatchDigest string
+		cli, mdRec, _, clockNow, mdReq, mdfReq, _, wantDigest := setupTwoSlotRollout(
+			t, 3,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				stats := runtimecontrol.KernelDispatchStats{}
+				if canaryPhase.Load() >= 1 {
+					stats.ApplicableInvocations = 50
+					stats.EagerHits = 50
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-1",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "worker-boot-1",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:                                "boot-canary-1",
+						WindowSeconds:                         60,
+						TotalCompleted:                        34,
+						NGood:                                 34,
+						ArrivalRequestsPerSecond:              0.90,
+						GoodputRequestsPerSecond:              0.56, // lower RPS than 0.80 baseline, but untargeted
+						GoodputRequestsPerSecondCILow:         0.39,
+						GoodputGenerationTokensPerSecond:      92.0, // > 80.0 * 0.98 = 78.4 -> pass!
+						GoodputGenerationTokensPerSecondCILow: 64.0,
+						ErrorRate:                             0.0,
+						ErrorCIHigh:                           0.10,
+						ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+						OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 100, P95: 150},
+					},
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		// Configure GenTPS-only explicit SLO target on the forger role.
+		var mdf workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &mdf))
+		mdf.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+		}
+		require.NoError(t, cli.Update(context.Background(), &mdf))
+
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		canaryPhase.Store(1)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		if held && slot.CanaryHold != nil {
+			assert.Equal(t, modelDeploymentCanaryVerdictPass, slot.CanaryHold.Verdict)
+		}
+	})
+
+	t.Run("GenTPS-only SLO fails with CanarySLORegression when GenTPS regresses", func(t *testing.T) {
+		var canaryPhase atomic.Int32
+		var dispatchDigest string
+		cli, mdRec, forgerRec, clockNow, mdReq, mdfReq, _, wantDigest := setupTwoSlotRollout(
+			t, 3,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				stats := runtimecontrol.KernelDispatchStats{}
+				if canaryPhase.Load() >= 1 {
+					stats.ApplicableInvocations = 50
+					stats.EagerHits = 50
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-1",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "worker-boot-1",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:                                "boot-canary-1",
+						WindowSeconds:                         60,
+						TotalCompleted:                        50,
+						NGood:                                 49,
+						ArrivalRequestsPerSecond:              1.0,
+						GoodputRequestsPerSecond:              0.85, // RPS fine, but GenTPS regressed
+						GoodputRequestsPerSecondCILow:         0.62,
+						GoodputGenerationTokensPerSecond:      60.0, // < 80.0 * 0.98 = 78.4 -> regression!
+						GoodputGenerationTokensPerSecondCILow: 44.0,
+						ErrorRate:                             0.0,
+						ErrorCIHigh:                           0.01,
+						ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+						OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 100, P95: 150},
+					},
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		var mdf workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &mdf))
+		mdf.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+		}
+		require.NoError(t, cli.Update(context.Background(), &mdf))
 
 		_, err := mdRec.Reconcile(context.Background(), mdReq)
 		require.NoError(t, err)
