@@ -2207,9 +2207,10 @@ func (r *ModelDeploymentForgerReconciler) commitForgeStateMount(
 	return ""
 }
 
-// forgeRunnerBudget halves the Pod deadline; the other half covers the verifier, hold, ingest, and queueing.
+// forgeRunnerBudget delegates to modelforger.DeriveRunnerWallTimeBudgetSeconds so key trimming,
+// perKernelTimeoutSeconds, and ForgeRequest.wallTimeBudgetSeconds share one source of truth.
 func forgeRunnerBudget(deadlineSeconds int32) int32 {
-	return deadlineSeconds / 2
+	return int32(modelforger.DeriveRunnerWallTimeBudgetSeconds(int64(deadlineSeconds)))
 }
 
 // effectiveForgeKeys returns the keys the runner may forge and the per-key timeout, so that n*perKey never exceeds the budget.

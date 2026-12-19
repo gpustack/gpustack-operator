@@ -44,7 +44,7 @@ const (
 	modelDeploymentForgerMinCooldownSeconds             = 60
 	modelDeploymentForgerDefaultMinActiveRequests int32 = 1
 
-	modelDeploymentForgerDefaultActiveDeadlineSeconds int64 = 4500
+	modelDeploymentForgerDefaultActiveDeadlineSeconds int64 = modelforger.DefaultSandboxTimeoutSeconds
 	modelDeploymentForgerMinActiveDeadlineSeconds     int64 = 60
 	modelDeploymentForgerMaxActiveDeadlineSeconds     int64 = 14400
 	modelDeploymentForgerMaxRunnerImageLen                  = 512

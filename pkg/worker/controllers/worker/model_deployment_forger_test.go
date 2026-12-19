@@ -6619,20 +6619,21 @@ func TestModelDeploymentForger_RunnerBudgetKeyTrimming(t *testing.T) {
 		wantPerKeySeconds int32
 	}{
 		{"deadline 60 keys 0 keeps none", 60, 0, 0, 0},
-		{"deadline 60 keys 1 floor holds one key", 60, 1, 1, 30},
-		{"deadline 60 keys 16 trims to the floor", 60, 16, 1, 30},
-		{"deadline 359 keys 0 keeps none", 359, 0, 0, 0},
-		{"deadline 359 keys 1 keeps one key", 359, 1, 1, 179},
-		{"deadline 359 keys 16 trims to 2", 359, 16, 2, 89},
-		{"deadline 360 keys 0 keeps none", 360, 0, 0, 0},
-		{"deadline 360 keys 1 keeps one key", 360, 1, 1, 180},
-		{"deadline 360 keys 16 trims to 3", 360, 16, 3, 60},
+		{"deadline 60 keys 1 floor holds one key", 60, 1, 1, 36},
+		{"deadline 60 keys 16 trims to the floor", 60, 16, 1, 36},
+		{"deadline 299 keys 0 keeps none", 299, 0, 0, 0},
+		{"deadline 299 keys 1 keeps one key", 299, 1, 1, 180},
+		{"deadline 299 keys 16 trims to 3", 299, 16, 3, 60},
+		{"deadline 300 keys 0 keeps none", 300, 0, 0, 0},
+		{"deadline 300 keys 1 keeps one key", 300, 1, 1, 180},
+		{"deadline 300 keys 16 trims to 3", 300, 16, 3, 60},
 		{"deadline 1800 keys 0 keeps none", 1800, 0, 0, 0},
-		{"deadline 1800 keys 1 keeps one key", 1800, 1, 1, 900},
-		{"deadline 1800 keys 16 caps at maxKernelsPerGeneration", 1800, 16, 4, 225},
+		{"deadline 1800 keys 1 keeps one key", 1800, 1, 1, 1080},
+		{"deadline 1800 keys 16 caps at maxKernelsPerGeneration", 1800, 16, 4, 270},
+		{"deadline 4500 keys 16 caps at maxKernelsPerGeneration", 4500, 16, 4, 675},
 		{"deadline 14400 keys 0 keeps none", 14400, 0, 0, 0},
-		{"deadline 14400 keys 1 keeps one key", 14400, 1, 1, 7200},
-		{"deadline 14400 keys 16 caps at maxKernelsPerGeneration", 14400, 16, 4, 1800},
+		{"deadline 14400 keys 1 keeps one key", 14400, 1, 1, 12600},
+		{"deadline 14400 keys 16 caps at maxKernelsPerGeneration", 14400, 16, 4, 3150},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -6644,7 +6645,7 @@ func TestModelDeploymentForger_RunnerBudgetKeyTrimming(t *testing.T) {
 			maxKeys := max(int32(1), budget/60)
 			kept, perKeySeconds := effectiveForgeKeys(keys, maxPerGeneration, tc.deadlineSeconds)
 
-			assert.Equal(t, tc.deadlineSeconds/2, budget)
+			assert.Equal(t, int32(modelforger.DeriveRunnerWallTimeBudgetSeconds(int64(tc.deadlineSeconds))), budget)
 			assert.Len(t, kept, tc.wantKeptCount)
 			assert.Equal(t, tc.wantPerKeySeconds, perKeySeconds)
 			if tc.wantKeptCount == 0 {
@@ -6780,7 +6781,8 @@ func TestModelDeploymentForger_ForgingPhaseTrimsKeysToRunnerBudget(t *testing.T)
 	var freq modelforger.ForgeRequest
 	require.NoError(t, json.Unmarshal([]byte(cm.Data[modelforger.ForgeRequestFileName]), &freq))
 	assert.Equal(t, keys[:3], freq.TargetKernelKeys, "the request must carry only the keys the runner budget holds")
-	assert.Equal(t, int32(60), freq.PerKernelTimeoutSeconds)
+	assert.Equal(t, int32(72), freq.PerKernelTimeoutSeconds)
+	assert.Equal(t, int64(216), freq.WallTimeBudgetSeconds)
 	assert.Len(t, freq.BaselineLatenciesUs, 3, "baseline latencies must follow the trimmed keys")
 	for _, key := range freq.TargetKernelKeys {
 		assert.Contains(t, freq.BaselineLatenciesUs, key)
@@ -6816,7 +6818,7 @@ func TestModelDeploymentForger_ForgingPhaseTrimsKeysToRunnerBudget(t *testing.T)
 	require.NotEmpty(t, trimEvent, "expected a ForgeKeysTrimmed event on the generation")
 	assert.Contains(t, trimEvent, "trimmed 13 forge keys")
 	assert.Contains(t, trimEvent, "role decode generation 1")
-	assert.Contains(t, trimEvent, "60 seconds each")
+	assert.Contains(t, trimEvent, "72 seconds each")
 }
 
 func TestModelDeploymentForger_RunnerFingerprintQuarantineReforge(t *testing.T) {
