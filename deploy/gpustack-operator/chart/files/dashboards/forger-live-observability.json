@@ -1675,7 +1675,7 @@
       "id": 302,
       "type": "timeseries",
       "title": "Serving Goodput",
-      "description": "Smoothed 3m moving-average token generation throughput (tok/s) for the selected serving target. Single-axis view avoids dual-axis overlap and split legends.",
+      "description": "Smoothed 3m moving-average token generation throughput (tok/s) vs declared GenTPS SLO target for the selected serving target. Single-axis view avoids dual-axis overlap and split legends.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1726,7 +1726,60 @@
           "unit": "suffix: tok/s",
           "min": 0
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*Target.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    6,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Gen .*"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "green",
+                  "mode": "fixed"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 3
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -1749,8 +1802,17 @@
             "uid": "prometheus"
           },
           "expr": "max by (role) ((label_join(avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}[3m]), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
-          "legendFormat": "Gen (tok/s)",
+          "legendFormat": "Gen ({{role}})",
           "refId": "GenTPS"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (role) ((label_join(gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "legendFormat": "Target ({{role}})",
+          "refId": "Target"
         }
       ]
     },
