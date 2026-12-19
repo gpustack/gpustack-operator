@@ -25,7 +25,7 @@ component's *`tolerations`*.
 If you are upgrading from an older release where Kueue controller manager, NFD master, and NFD GC
 tolerated all taints, add explicit *`tolerations`* first and run `helm upgrade` with
 `--reset-then-reuse-values` rather than `--reuse-values`; see
-[Upgrading the Chart](https://github.com/gpustack/gpustack-operator/blob/9481e19038df3dbbcfaa15fa9e13b517321f786c/deploy/gpustack-operator/chart/README.md#upgrading-the-chart).
+[Upgrading the Chart](https://github.com/gpustack/gpustack-operator/blob/a4f4397c32e2776f129d6cb5dab67f0d1fba7afd/deploy/gpustack-operator/chart/README.md#upgrading-the-chart).
 
 ## Configuration
 
