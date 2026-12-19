@@ -132,8 +132,13 @@ const (
 
 	// MaxInputConfigMapBytes bounds the serialized forge-input ConfigMap size.
 	MaxInputConfigMapBytes = 512 << 10
-	// DefaultSandboxTimeoutSeconds is the default ActiveDeadlineSeconds for ForgeSandbox Pods.
-	DefaultSandboxTimeoutSeconds int64 = 3600
+	// DefaultSandboxTimeoutSeconds is the default ActiveDeadlineSeconds for ForgeSandbox Pods (75m).
+	DefaultSandboxTimeoutSeconds int64 = 4500
+	// DefaultSandboxRunnerHeadroomSeconds is the maximum headroom reserved below
+	// ActiveDeadlineSeconds when deriving forge-runner's soft wallTimeBudgetSeconds (30m), so
+	// default 4500s (75m) yields a 2700s (45m) soft runner budget with 30m left for baseline,
+	// graceful manifest flush, and forge-verifier.
+	DefaultSandboxRunnerHeadroomSeconds int64 = 1800
 	// DefaultHoldMaxDuration is the default maximum hold window for gpustack-operator model-forger hold.
 	DefaultHoldMaxDuration = 10 * time.Minute
 
@@ -1724,4 +1729,17 @@ func sanitizeConfigMapSegment(raw string) string {
 
 func marshalCompactJSON(v any) ([]byte, error) {
 	return json.Marshal(v)
+}
+
+// DeriveRunnerWallTimeBudgetSeconds derives the soft wall-clock budget (in seconds) written to
+// forge-request.json for forge-runner from the Pod's ActiveDeadlineSeconds. Reserving headroom up
+// to DefaultSandboxRunnerHeadroomSeconds (30m, capped at 40% of shorter deadlines) ensures
+// forge-runner always stops gracefully and flushes dispatch-manifest.json before Kubelet sends
+// DeadlineExceeded (e.g. default 4500s / 75m -> 2700s / 45m).
+func DeriveRunnerWallTimeBudgetSeconds(activeDeadlineSeconds int64) int64 {
+	if activeDeadlineSeconds <= 0 {
+		activeDeadlineSeconds = DefaultSandboxTimeoutSeconds
+	}
+	headroom := min(DefaultSandboxRunnerHeadroomSeconds, activeDeadlineSeconds*2/5)
+	return max(1, activeDeadlineSeconds-headroom)
 }

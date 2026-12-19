@@ -1785,3 +1785,31 @@ func TestValidateVerificationReport_PartialPassRules(t *testing.T) {
 	}
 	require.ErrorContains(t, ValidateVerificationReport(&badNonPartialDupKey, sourceDigest), "duplicated")
 }
+
+
+func TestValidateForgeRequestWallTimeBudgetSeconds(t *testing.T) {
+	t.Parallel()
+	validKey := "vllm/0.8/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	req := &ForgeRequest{
+		SchemaVersion:         ForgeRequestSchemaVersion,
+		Engine:                "vLLM",
+		EngineVersion:         "0.8",
+		Manufacturer:          "nvidia",
+		Architecture:          "sm_90a",
+		TargetKernelKeys:      []string{validKey},
+		WallTimeBudgetSeconds: 2700,
+		MinSpeedupRatio:       1.05,
+		Atol:                  1e-2,
+		Rtol:                  1e-2,
+	}
+	require.NoError(t, ValidateForgeRequest(req))
+
+	raw, err := json.Marshal(req)
+	require.NoError(t, err)
+	var decoded ForgeRequest
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, int64(2700), decoded.WallTimeBudgetSeconds)
+
+	req.WallTimeBudgetSeconds = -1
+	require.ErrorContains(t, ValidateForgeRequest(req), "wallTimeBudgetSeconds")
+}

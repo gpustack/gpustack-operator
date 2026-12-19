@@ -537,10 +537,10 @@ type ModelDeploymentForgerSandboxSpec struct {
 	PriorityClassName string `json:"priorityClassName,omitempty" protobuf:"bytes,3,opt,name=priorityClassName"`
 
 	// ActiveDeadlineSeconds bounds total wall-clock execution of one ForgeSandbox Pod (60 to 14400,
-	// default 3600), matching PodSpec.activeDeadlineSeconds.
+	// default 4500), matching PodSpec.activeDeadlineSeconds.
 	//
 	// +optional
-	// +k8s:validation:default=3600
+	// +k8s:validation:default=4500
 	// +k8s:validation:minimum=60
 	// +k8s:validation:maximum=14400
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty" protobuf:"varint,4,opt,name=activeDeadlineSeconds"` // nolint: lll
