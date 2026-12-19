@@ -507,7 +507,7 @@ Configure per-role targets under `spec.roles[].slo` (`scope` default `Role`, `me
 | `enabled` | `bool` | Holds replacement slot 1 for Goodput and dispatch verification before advancing slot 2. |
 | `observationWindowSeconds` | `10..3600` (default `60`) | Window duration sampled from `/gpustack/v1/goodput_window`. |
 | `minSamples` | `1..1000000` (default `30`) | Minimum completed requests required in one comparable window. |
-| `maxGoodputRegressionPercent` | Decimal `0..100` (default `2`) | Maximum tolerated relative Goodput lower-bound drop against baseline cohort. |
+| `maxGoodputRegressionPercent` | Decimal `0..100` (default `2`) | Maximum tolerated relative Goodput point-estimate drop against baseline cohort on targeted throughput axes (both RPS and GenTPS when neither throughput target is explicitly set). |
 | `requireKernelDispatchHits` | `bool` (default `true`) | Requires positive worker-rank forged kernel dispatch hits (including `CUDAGraph` replay hits). |
 | `maxInconclusiveWindows` | `1..32` (default `3`) | Caps non-comparable or low-sample windows before reverting slot 1 without quarantine. |
 | `maxReopenAttempts` | `0..32` (default `3`) | Caps covered-key reopen passes within `reopenWindowSeconds`. |
