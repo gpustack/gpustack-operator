@@ -2,6 +2,8 @@ package worker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"slices"
 	"strconv"
@@ -479,8 +481,14 @@ type opFamilyAggregate struct {
 	hasSpeedup      bool
 }
 
+type targetKernelMapKey struct {
+	opFamily       string
+	localKernelKey string
+}
+
 type targetKernelAggregate struct {
 	opFamily        string
+	localKernelKey  string
 	kernelLabel     string
 	sharePercentSum float64
 	bestSpeedup     float64
@@ -488,7 +496,7 @@ type targetKernelAggregate struct {
 }
 
 // formatTargetKernelLabel returns a bounded, human-readable per-kernel label such as
-// "moe_grouped_gemm · a458d8b4" so multiple distinct kernel instances within the same
+// "moe_grouped_gemm · a458d8b4efc6bfce" so multiple distinct kernel instances within the same
 // op_family stay distinguishable in Prometheus and Grafana without exposing raw full keys.
 func formatTargetKernelLabel(opFamily, localKernelKey string) string {
 	fam := CanonicalOpFamily(opFamily)
@@ -501,7 +509,7 @@ func formatTargetKernelLabel(opFamily, localKernelKey string) string {
 		suffix = trimmed[idx+1:]
 	}
 	var b strings.Builder
-	for i := 0; i < len(suffix) && b.Len() < 8; i++ {
+	for i := 0; i < len(suffix) && b.Len() < 16; i++ {
 		ch := suffix[i]
 		switch {
 		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9':
@@ -516,6 +524,20 @@ func formatTargetKernelLabel(opFamily, localKernelKey string) string {
 	return fam + " · " + b.String()
 }
 
+func disambiguateTargetKernelLabels(kernels []*targetKernelAggregate) {
+	counts := make(map[string]int, len(kernels))
+	for _, k := range kernels {
+		counts[k.kernelLabel]++
+	}
+	for _, k := range kernels {
+		if counts[k.kernelLabel] <= 1 {
+			continue
+		}
+		sum := sha256.Sum256([]byte(k.opFamily + "\x00" + k.localKernelKey))
+		k.kernelLabel = k.kernelLabel + " · " + hex.EncodeToString(sum[:3])
+	}
+}
+
 func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 	ch chan<- prometheus.Metric,
 	ns, forgerName, target string,
@@ -524,7 +546,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 	sandboxActive bool,
 ) {
 	byFamily := make(map[string]*opFamilyAggregate)
-	byKernel := make(map[string]*targetKernelAggregate)
+	byKernel := make(map[targetKernelMapKey]*targetKernelAggregate)
 	for i := range rs.ObservedBottlenecks {
 		b := &rs.ObservedBottlenecks[i]
 		fam := CanonicalOpFamily(b.OpFamily)
@@ -533,11 +555,16 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 			agg = &opFamilyAggregate{}
 			byFamily[fam] = agg
 		}
-		kLabel := formatTargetKernelLabel(fam, b.LocalKernelKey)
-		kAgg, ok := byKernel[kLabel]
+		trimmedKey := strings.TrimSpace(b.LocalKernelKey)
+		mk := targetKernelMapKey{opFamily: fam, localKernelKey: trimmedKey}
+		kAgg, ok := byKernel[mk]
 		if !ok {
-			kAgg = &targetKernelAggregate{opFamily: fam, kernelLabel: kLabel}
-			byKernel[kLabel] = kAgg
+			kAgg = &targetKernelAggregate{
+				opFamily:       fam,
+				localKernelKey: trimmedKey,
+				kernelLabel:    formatTargetKernelLabel(fam, trimmedKey),
+			}
+			byKernel[mk] = kAgg
 		}
 		if pct, err := strconv.ParseFloat(strings.TrimSpace(b.GPUTimeSharePercent), 64); err == nil && !math.IsNaN(pct) && !math.IsInf(pct, 0) {
 			clamped := clampNonNegFloat64(pct, 100)
@@ -547,7 +574,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 	}
 	if sandboxActive && len(live.TargetKernels) > 0 {
 		liveByFamily := make(map[string]*opFamilyAggregate, len(live.TargetKernels))
-		liveByKernel := make(map[string]*targetKernelAggregate, len(live.TargetKernels))
+		liveByKernel := make(map[targetKernelMapKey]*targetKernelAggregate, len(live.TargetKernels))
 		for i := range live.TargetKernels {
 			tk := &live.TargetKernels[i]
 			fam := CanonicalOpFamily(tk.OpFamily)
@@ -571,11 +598,16 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 			}
 			liveAgg.hasSpeedup = true
 
-			kLabel := formatTargetKernelLabel(fam, tk.LocalKernelKey)
-			kLive, ok := liveByKernel[kLabel]
+			trimmedKey := strings.TrimSpace(tk.LocalKernelKey)
+			mk := targetKernelMapKey{opFamily: fam, localKernelKey: trimmedKey}
+			kLive, ok := liveByKernel[mk]
 			if !ok {
-				kLive = &targetKernelAggregate{opFamily: fam, kernelLabel: kLabel}
-				liveByKernel[kLabel] = kLive
+				kLive = &targetKernelAggregate{
+					opFamily:       fam,
+					localKernelKey: trimmedKey,
+					kernelLabel:    formatTargetKernelLabel(fam, trimmedKey),
+				}
+				liveByKernel[mk] = kLive
 			}
 			kLive.sharePercentSum += clampedShare
 			if !kLive.hasSpeedup || speedup >= kLive.bestSpeedup {
@@ -595,11 +627,15 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 			agg.bestSpeedup = liveAgg.bestSpeedup
 			agg.hasSpeedup = true
 		}
-		for kLabel, kLive := range liveByKernel {
-			kAgg, ok := byKernel[kLabel]
+		for mk, kLive := range liveByKernel {
+			kAgg, ok := byKernel[mk]
 			if !ok {
-				kAgg = &targetKernelAggregate{opFamily: kLive.opFamily, kernelLabel: kLabel}
-				byKernel[kLabel] = kAgg
+				kAgg = &targetKernelAggregate{
+					opFamily:       kLive.opFamily,
+					localKernelKey: kLive.localKernelKey,
+					kernelLabel:    kLive.kernelLabel,
+				}
+				byKernel[mk] = kAgg
 			}
 			if kLive.sharePercentSum > 0 {
 				kAgg.sharePercentSum = kLive.sharePercentSum
@@ -630,6 +666,7 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 		for _, kAgg := range byKernel {
 			kernels = append(kernels, kAgg)
 		}
+		disambiguateTargetKernelLabels(kernels)
 		slices.SortFunc(kernels, func(a, b *targetKernelAggregate) int {
 			if a.sharePercentSum != b.sharePercentSum {
 				if a.sharePercentSum > b.sharePercentSum {
@@ -637,7 +674,10 @@ func (c *ModelDeploymentForgerCollector) collectKernelProgress(
 				}
 				return 1
 			}
-			return strings.Compare(a.kernelLabel, b.kernelLabel)
+			if c := strings.Compare(a.kernelLabel, b.kernelLabel); c != 0 {
+				return c
+			}
+			return strings.Compare(a.localKernelKey, b.localKernelKey)
 		})
 		if len(kernels) > forgerMaxLiveTargetKernels {
 			kernels = kernels[:forgerMaxLiveTargetKernels]

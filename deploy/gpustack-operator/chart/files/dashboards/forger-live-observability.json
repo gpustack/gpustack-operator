@@ -905,7 +905,7 @@
       "id": 3,
       "type": "table",
       "title": "Forging Kernels",
-      "description": "All probed and targeted kernel instances ranked by GPU time share (split by local kernel key). Priority: WIN (>=1.05x speedup), HOT (actively forging), OBS (observed only).",
+      "description": "Top probed and targeted kernel instances (up to 32 per role) ranked by GPU time share (split by local kernel key). Priority: WIN (>=1.05x speedup), HOT (actively forging), OBS (observed only).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
