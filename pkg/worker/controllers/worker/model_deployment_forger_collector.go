@@ -2,8 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"math"
 	"slices"
 	"strconv"
@@ -19,6 +17,7 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/utils/stringx"
 )
 
 const forgerMetricPrefix = "gpustack_forger_"
@@ -533,8 +532,7 @@ func disambiguateTargetKernelLabels(kernels []*targetKernelAggregate) {
 		if counts[k.kernelLabel] <= 1 {
 			continue
 		}
-		sum := sha256.Sum256([]byte(k.opFamily + "\x00" + k.localKernelKey))
-		k.kernelLabel = k.kernelLabel + " · " + hex.EncodeToString(sum[:3])
+		k.kernelLabel = k.kernelLabel + " · " + stringx.SumBySHA256(k.opFamily, "\x00", k.localKernelKey)[:6]
 	}
 }
 
