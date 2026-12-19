@@ -941,16 +941,19 @@ func TestModelDeploymentForgerCollector_PerKernelTargetSeries(t *testing.T) {
 	assert.Equal(t, "moe_grouped_gemm · a458d8b4efc6bfce", formatTargetKernelLabel("moe_grouped_gemm", "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/a458d8b4efc6bfce"))
 	assert.Equal(t, "moe_grouped_gemm · 15069ddac3e05f69", formatTargetKernelLabel("moe_grouped_gemm", "vllm/0.36/nvidia/sm_80/moe_grouped_gemm/15069DDAC3E05F69"))
 	assert.Equal(t, "rmsnorm", formatTargetKernelLabel("rmsnorm", ""))
-	assert.Equal(t, "rmsnorm", formatTargetKernelLabel("rmsnorm", "///---"))
 
-	// Distinct keys sharing a truncated sanitized prefix or empty suffix must disambiguate cleanly.
-	colliding := []*targetKernelAggregate{
-		{opFamily: "rmsnorm", localKernelKey: "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_1", kernelLabel: formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_1")},
-		{opFamily: "rmsnorm", localKernelKey: "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_2", kernelLabel: formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_2")},
-	}
-	assert.Equal(t, colliding[0].kernelLabel, colliding[1].kernelLabel)
-	disambiguateTargetKernelLabels(colliding)
-	assert.NotEqual(t, colliding[0].kernelLabel, colliding[1].kernelLabel)
+	// Non-canonical / truncated / punctuation-only suffixes carry a stable per-key digest even
+	// when observed alone, preventing both collisions and cross-scrape series-identity churn.
+	punctA := formatTargetKernelLabel("rmsnorm", "///---")
+	punctB := formatTargetKernelLabel("rmsnorm", "***")
+	assert.Contains(t, punctA, "rmsnorm · ")
+	assert.NotEqual(t, punctA, punctB)
+
+	longA := formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_1")
+	longB := formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_2")
+	assert.Contains(t, longA, "rmsnorm · verylongnamepref · ")
+	assert.NotEqual(t, longA, longB)
+	assert.Equal(t, longA, formatTargetKernelLabel("rmsnorm", "vllm/0.36/nvidia/sm_80/rmsnorm/very_long_name_prefix_1"))
 
 	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
 	started := meta.NewTime(now.Add(-5 * time.Minute))
