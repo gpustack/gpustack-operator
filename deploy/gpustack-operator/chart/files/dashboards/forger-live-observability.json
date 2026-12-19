@@ -905,7 +905,7 @@
       "id": 3,
       "type": "table",
       "title": "Forging Kernels",
-      "description": "All probed kernel op families ranked by GPU time share. Priority: WIN (>=1.05x speedup), HOT (actively forging), OBS (observed only).",
+      "description": "All probed and targeted kernel instances ranked by GPU time share (split by local kernel key). Priority: WIN (>=1.05x speedup), HOT (actively forging), OBS (observed only).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -933,7 +933,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (op_family) ((label_join(gpustack_forger_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (kernel) ((label_join(gpustack_forger_target_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
           "format": "table",
           "instant": true,
           "refId": "Share"
@@ -943,7 +943,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "((max by (op_family) ((label_join(gpustack_forger_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) >= bool 0) + (max by (op_family) ((label_join(gpustack_forger_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) >= bool 1.05)) or (0 * max by (op_family) ((label_join(gpustack_forger_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")))",
+          "expr": "((max by (kernel) ((label_join(gpustack_forger_target_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) >= bool 0) + (max by (kernel) ((label_join(gpustack_forger_target_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) >= bool 1.05)) or (0 * max by (kernel) ((label_join(gpustack_forger_target_kernel_share_ratio{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")))",
           "format": "table",
           "instant": true,
           "refId": "Priority"
@@ -953,7 +953,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (op_family) ((label_join(gpustack_forger_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (kernel) ((label_join(gpustack_forger_target_kernel_best_speedup{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}, \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
           "format": "table",
           "instant": true,
           "refId": "Speedup"
@@ -971,13 +971,13 @@
               "Time": true
             },
             "indexByName": {
-              "op_family": 0,
+              "kernel": 0,
               "Value #Priority": 1,
               "Value #Share": 2,
               "Value #Speedup": 3
             },
             "renameByName": {
-              "op_family": "Kernel",
+              "kernel": "Kernel",
               "Value #Priority": "Priority",
               "Value #Share": "GPU %",
               "Value #Speedup": "Speedup"
