@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -1030,6 +1031,129 @@ func TestModelDeploymentForgerPoller_LiveSLOPollingCadenceAndPruning(t *testing.
 			assert.Nil(t, poller.Snapshot().LiveSLO[key])
 		})
 	}
+}
+
+func TestModelDeploymentForgerPoller_HistorySLOMetPrefersLiveObservation(t *testing.T) {
+	t.Parallel()
+
+	md := &workercore.ModelDeployment{
+		ObjectMeta: meta.ObjectMeta{Name: "qwen-md", Namespace: "team-a"},
+		Spec: workercore.ModelDeploymentSpec{
+			Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen4-35B-A3B"},
+			Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+			Roles:  []workercore.ModelDeploymentRole{{Name: "Server", Replicas: 1}},
+		},
+	}
+	servingPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-md-server-0",
+			Namespace: "team-a",
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:             modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:         md.Name,
+				modelDeploymentLabelKeyComponent:        "Server",
+				modelDeploymentLabelKeyEndpointEligible: modelDeploymentEndpointEligibleValue,
+				modelDeploymentReplicaOrdinalLabel:      "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0"},
+		Status: core.PodStatus{
+			Phase: core.PodRunning,
+			PodIP: "10.0.0.10",
+			Conditions: []core.PodCondition{
+				{Type: core.PodReady, Status: core.ConditionTrue},
+			},
+		},
+	}
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "team-a", UID: "uid-live-slo-hist"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: md.Name},
+			Roles: []workercore.ModelDeploymentForgerRoleSpec{
+				{
+					Name: "Server",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+						Metric:                 workercore.ModelDeploymentForgerSLOMetricGoodput,
+						ITLTargetMilliseconds:  ptr.To(resource.MustParse("142")),
+						TTFTTargetMilliseconds: ptr.To(resource.MustParse("1500")),
+					},
+				},
+			},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{
+					Name:             "Server",
+					Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+					ActiveGeneration: 4,
+					SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+						PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+							ITLMilliseconds: ptr.To(resource.MustParse("130.891")),
+							ServingSLOMet:   true,
+							SampleCount:     8,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, servingPod, mdf).Build()
+	gc := &fakePollerGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                   120,
+			GoodputRequestsPerSecond:         1.05,
+			GoodputGenerationTokensPerSecond: 263.0,
+			TTFTMilliseconds:                 284.0,
+			TTFTMillisecondsCIHigh:           310.0,
+			ITLMilliseconds:                  151.0,
+			ITLMillisecondsCIHigh:            158.0,
+			ErrorRate:                        0.0,
+		},
+	}
+
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	poller := NewModelDeploymentForgerPoller(
+		cli,
+		WithForgerPollerGoodputClient(gc),
+		WithForgerPollerSLOInterval(30*time.Second),
+		WithForgerPollerClock(func() time.Time { return now }),
+	)
+	key := ForgerHistoryKey{Namespace: "team-a", Forger: "qwen-forger", Role: "Server"}
+
+	// Live observation breaches 142ms ITL target -> history sample reports SLOMet=false despite stale warm-up baseline.
+	poller.PollOnce(context.Background())
+	hist1 := poller.Snapshot().Histories[key]
+	require.Len(t, hist1, 1)
+	require.NotNil(t, hist1[0].SLOMet)
+	assert.False(t, *hist1[0].SLOMet)
+
+	// Live observation recovers below 142ms ITL target -> history sample flips to SLOMet=true.
+	gc.setResponse(&runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                   150,
+		GoodputRequestsPerSecond:         1.2,
+		GoodputGenerationTokensPerSecond: 295.0,
+		TTFTMilliseconds:                 250.0,
+		TTFTMillisecondsCIHigh:           275.0,
+		ITLMilliseconds:                  128.0,
+		ITLMillisecondsCIHigh:            136.0,
+		ErrorRate:                        0.0,
+	}, nil)
+	now = now.Add(35 * time.Second)
+	poller.PollOnce(context.Background())
+	hist2 := poller.Snapshot().Histories[key]
+	require.Len(t, hist2, 2)
+	require.NotNil(t, hist2[1].SLOMet)
+	assert.True(t, *hist2[1].SLOMet)
+
+	// Once live observation expires, history falls back to the CR's PromotedGoodputBaseline.ServingSLOMet.
+	gc.setResponse(nil, fmt.Errorf("sentinel unreachable"))
+	now = now.Add(forgerPollerLiveSLOMaxAge + time.Second)
+	poller.PollOnce(context.Background())
+	hist3 := poller.Snapshot().Histories[key]
+	require.Len(t, hist3, 3)
+	require.NotNil(t, hist3[2].SLOMet)
+	assert.True(t, *hist3[2].SLOMet)
 }
 
 func TestModelDeploymentForgerPoller_ResetsRingOnForgerUIDChange(t *testing.T) {

@@ -642,8 +642,10 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 	}
 
 	// SLO Observed + Met + DeficitWindows. Prefer the poller's fresh live Goodput observation
-	// during active phases so observed metrics do not freeze at the pre-forging trigger window,
-	// while keeping sloState.promotedGoodputBaseline authoritative for Canary baseline and fallback.
+	// (including ServingSLOMet when explicit targets exist) during active phases so observed curves
+	// and the slo_met badge never contradict each other by freezing at the pre-forging trigger window,
+	// while keeping sloState.promotedGoodputBaseline authoritative on the CR for Canary gating,
+	// deficit-window accounting, and fallback.
 	var base *workercore.ModelDeploymentForgerGoodputBaseline
 	if rs.SLOState != nil {
 		base = rs.SLOState.PromotedGoodputBaseline
@@ -679,11 +681,13 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
 			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
 		}
-		if base != nil {
-			ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
-			ch <- forgerGauge(c.sloDeficitWindows, float64(base.DeficitWindows), ns, forgerName, target, rs.Name)
-		} else if liveObs.HasTarget {
+		if liveObs.HasTarget {
 			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveObs.ServingSLOMet), ns, forgerName, target, rs.Name)
+		} else if base != nil {
+			ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
+		}
+		if base != nil {
+			ch <- forgerGauge(c.sloDeficitWindows, float64(base.DeficitWindows), ns, forgerName, target, rs.Name)
 		}
 	} else if base != nil {
 		emitObservedQuantity("goodput_rps", base.GoodputRequestsPerSecond)

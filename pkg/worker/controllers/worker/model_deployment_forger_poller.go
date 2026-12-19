@@ -725,7 +725,9 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 				}
 				sample.BestSpeedup = maxLiveBestSpeedup(live)
 			}
-			if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil {
+			if obs := liveSLO[key]; obs != nil && obs.SampleCount > 0 && obs.HasTarget {
+				sample.SLOMet = ptr.To(obs.ServingSLOMet)
+			} else if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil {
 				sample.SLOMet = ptr.To(rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
 			}
 
