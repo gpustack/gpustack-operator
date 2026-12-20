@@ -1056,3 +1056,115 @@ func TestModelDeploymentForgerCollector_PerKernelTargetSeries(t *testing.T) {
 	assertMetricValue(t, byName, "gpustack_forger_target_kernel_share_ratio", map[string]string{"role": "server", "op_family": "moe_permute_unpermute", "kernel": "moe_permute_unpermute · af801e04ed82df4a"}, 0.021)
 	assertMetricAbsent(t, byName, "gpustack_forger_target_kernel_best_speedup", map[string]string{"role": "server", "kernel": "moe_permute_unpermute · af801e04ed82df4a"})
 }
+
+func TestModelDeploymentForgerCollector_CalibratedSLOTargetPrecedenceAndTermPinning(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name          string
+		bindingTerm   int64
+		sloSpec       *workercore.ModelDeploymentForgerRoleSLOSpec
+		calibrated    *workercore.ModelDeploymentForgerCalibratedSLOTarget
+		wantGenTPSTgt *float64
+		wantAbsentTgt bool
+	}{
+		{
+			name:        "emits pinned calibrated gen_tps target for matching binding term",
+			bindingTerm: 2,
+			sloSpec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+			},
+			calibrated: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+				BindingTerm:                     2,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("368.35")),
+			},
+			wantGenTPSTgt: ptr.To(368.35),
+		},
+		{
+			name:        "explicit absolute spec target always overrides calibratedTarget",
+			bindingTerm: 2,
+			sloSpec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:                   300,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("420")),
+				TargetImprovementPercent:        ptr.To(resource.MustParse("6")),
+			},
+			calibrated: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+				BindingTerm:                     2,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("368.35")),
+			},
+			wantGenTPSTgt: ptr.To(420.0),
+		},
+		{
+			name:        "ignores stale calibratedTarget from a previous binding term",
+			bindingTerm: 3,
+			sloSpec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+			},
+			calibrated: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+				BindingTerm:                     2,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("368.35")),
+			},
+			wantAbsentTgt: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "auto-slo-forger", Namespace: "team-a", UID: "uid-auto-slo"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "auto-slo-md"},
+					Mode:      workercore.ModelDeploymentForgerModeActive,
+					Roles: []workercore.ModelDeploymentForgerRoleSpec{
+						{Name: "Server", SLO: tc.sloSpec},
+					},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Binding: &workercore.ModelDeploymentForgerBindingStatus{
+						TargetUID:  "md-uid",
+						TargetName: "auto-slo-md",
+						Term:       tc.bindingTerm,
+					},
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{
+							Name:             "Server",
+							Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+							ActiveGeneration: 1,
+							SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+								CalibratedTarget: tc.calibrated,
+							},
+						},
+					},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			poller.round.Store(&ForgerLiveRound{CollectedAt: now})
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			collector.now = func() time.Time { return now }
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+
+			if tc.wantAbsentTgt {
+				assertMetricAbsent(t, byName, "gpustack_forger_slo_target", map[string]string{"role": "Server", "metric": "gen_tps"})
+				return
+			}
+			require.NotNil(t, tc.wantGenTPSTgt)
+			assertMetricValue(t, byName, "gpustack_forger_slo_target", map[string]string{"role": "Server", "metric": "gen_tps"}, *tc.wantGenTPSTgt)
+		})
+	}
+}

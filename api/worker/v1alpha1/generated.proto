@@ -3722,6 +3722,55 @@ message ModelDeploymentForgerBottleneck {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time observedAt = 4;
 }
 
+// ModelDeploymentForgerCalibratedSLOTarget records a baseline-anchored, Amdahl-feasible throughput
+// target derived once per binding term from a full post-ready observation window and initial probe.
+message ModelDeploymentForgerCalibratedSLOTarget {
+  // BindingTerm is the forger-binding term under which this derived target is pinned.
+  //
+  // +optional
+  optional int64 bindingTerm = 1;
+
+  // TargetGenerationTokensPerSecond is the pinned derived generation token Goodput target in
+  // generation tokens per second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity targetGenerationTokensPerSecond = 2;
+
+  // TargetRequestsPerSecond is the pinned derived request Goodput target in requests per second.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity targetRequestsPerSecond = 3;
+
+  // BaselineGenerationTokensPerSecond is the steady-state post-ready baseline generation token
+  // Goodput rate observed when this target was calibrated.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity baselineGenerationTokensPerSecond = 4;
+
+  // BaselineRequestsPerSecond is the steady-state post-ready baseline request Goodput rate
+  // observed when this target was calibrated.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity baselineRequestsPerSecond = 5;
+
+  // AppliedImprovementPercent is the effective relative improvement percentage applied after
+  // clamping targetImprovementPercent to the noise floor and probed Amdahl-feasible gain.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity appliedImprovementPercent = 6;
+
+  // OptimizableShareRatio is the probed non-overlapped kernel share fraction in [0, 1] used to
+  // bound the Amdahl-feasible gain during calibration.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity optimizableShareRatio = 7;
+
+  // CalibratedAt records when this derived target was computed and pinned.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time calibratedAt = 8;
+}
+
 // ModelDeploymentForgerDecision is the JSON payload stored in the forger-decision annotation on a
 // target ModelDeployment to allow controller restart recovery without duplicate promotions.
 message ModelDeploymentForgerDecision {
@@ -4143,6 +4192,14 @@ message ModelDeploymentForgerRoleSLOSpec {
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.api.resource.Quantity maxErrorRate = 10;
+
+  // TargetImprovementPercent optionally declares a relative throughput improvement goal in
+  // (0, 100] percent over the steady-state post-ready baseline (for example "6" for +6%),
+  // clamped to the probed Amdahl-feasible single-GPU kernel gain and pinned in status per
+  // binding term. Ignored whenever an explicit absolute throughput target is configured.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity targetImprovementPercent = 11;
 }
 
 // ModelDeploymentForgerRoleSLOStatus records the active service-level objective fingerprint,
@@ -4170,6 +4227,13 @@ message ModelDeploymentForgerRoleSLOStatus {
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time lastReopenTime = 4;
+
+  // CalibratedTarget records the auto-calibrated, Amdahl-clamped serving throughput target pinned
+  // for the current binding term when spec.roles[].slo.targetImprovementPercent is configured
+  // without an explicit absolute throughput target.
+  //
+  // +optional
+  optional ModelDeploymentForgerCalibratedSLOTarget calibratedTarget = 5;
 }
 
 // ModelDeploymentForgerRoleSpec configures kernel forging thresholds for one target role.

@@ -219,6 +219,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerBinding{}.OpenAPIModelName():                      schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBinding(ref),
 		v1alpha1.ModelDeploymentForgerBindingStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBindingStatus(ref),
 		v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref),
+		v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerCalibratedSLOTarget(ref),
 		v1alpha1.ModelDeploymentForgerDecision{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref),
 		v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName():             schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(ref),
 		v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationUsage(ref),
@@ -11905,6 +11906,70 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref com
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerCalibratedSLOTarget(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerCalibratedSLOTarget records a baseline-anchored, Amdahl-feasible throughput target derived once per binding term from a full post-ready observation window and initial probe.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"bindingTerm": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BindingTerm is the forger-binding term under which this derived target is pinned.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"targetGenerationTokensPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetGenerationTokensPerSecond is the pinned derived generation token Goodput target in generation tokens per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"targetRequestsPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetRequestsPerSecond is the pinned derived request Goodput target in requests per second.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"baselineGenerationTokensPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BaselineGenerationTokensPerSecond is the steady-state post-ready baseline generation token Goodput rate observed when this target was calibrated.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"baselineRequestsPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BaselineRequestsPerSecond is the steady-state post-ready baseline request Goodput rate observed when this target was calibrated.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"appliedImprovementPercent": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AppliedImprovementPercent is the effective relative improvement percentage applied after clamping targetImprovementPercent to the noise floor and probed Amdahl-feasible gain.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"optimizableShareRatio": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OptimizableShareRatio is the probed non-overlapped kernel share fraction in [0, 1] used to bound the Amdahl-feasible gain during calibration.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"calibratedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CalibratedAt records when this derived target was computed and pinned.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -12583,6 +12648,12 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOSpec(ref co
 							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},
+					"targetImprovementPercent": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TargetImprovementPercent optionally declares a relative throughput improvement goal in (0, 100] percent over the steady-state post-ready baseline (for example \"6\" for +6%), clamped to the probed Amdahl-feasible single-GPU kernel gain and pinned in status per binding term. Ignored whenever an explicit absolute throughput target is configured.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},
@@ -12624,11 +12695,17 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref 
 							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
 						},
 					},
+					"calibratedTarget": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CalibratedTarget records the auto-calibrated, Amdahl-clamped serving throughput target pinned for the current binding term when spec.roles[].slo.targetImprovementPercent is configured without an explicit absolute throughput target.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
 	}
 }
 

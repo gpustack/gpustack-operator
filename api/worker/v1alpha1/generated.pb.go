@@ -265,6 +265,10 @@ func (m *ModelDeploymentForgerBindingStatus) Reset() { *m = ModelDeploymentForge
 
 func (m *ModelDeploymentForgerBottleneck) Reset() { *m = ModelDeploymentForgerBottleneck{} }
 
+func (m *ModelDeploymentForgerCalibratedSLOTarget) Reset() {
+	*m = ModelDeploymentForgerCalibratedSLOTarget{}
+}
+
 func (m *ModelDeploymentForgerDecision) Reset() { *m = ModelDeploymentForgerDecision{} }
 
 func (m *ModelDeploymentForgerGenerationStatus) Reset() { *m = ModelDeploymentForgerGenerationStatus{} }
@@ -6897,6 +6901,116 @@ func (m *ModelDeploymentForgerBottleneck) MarshalToSizedBuffer(dAtA []byte) (int
 	return len(dAtA) - i, nil
 }
 
+func (m *ModelDeploymentForgerCalibratedSLOTarget) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *ModelDeploymentForgerCalibratedSLOTarget) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *ModelDeploymentForgerCalibratedSLOTarget) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.CalibratedAt != nil {
+		{
+			size, err := m.CalibratedAt.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x42
+	}
+	if m.OptimizableShareRatio != nil {
+		{
+			size, err := m.OptimizableShareRatio.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x3a
+	}
+	if m.AppliedImprovementPercent != nil {
+		{
+			size, err := m.AppliedImprovementPercent.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x32
+	}
+	if m.BaselineRequestsPerSecond != nil {
+		{
+			size, err := m.BaselineRequestsPerSecond.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x2a
+	}
+	if m.BaselineGenerationTokensPerSecond != nil {
+		{
+			size, err := m.BaselineGenerationTokensPerSecond.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x22
+	}
+	if m.TargetRequestsPerSecond != nil {
+		{
+			size, err := m.TargetRequestsPerSecond.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x1a
+	}
+	if m.TargetGenerationTokensPerSecond != nil {
+		{
+			size, err := m.TargetGenerationTokensPerSecond.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x12
+	}
+	i = encodeVarintGenerated(dAtA, i, uint64(m.BindingTerm))
+	i--
+	dAtA[i] = 0x8
+	return len(dAtA) - i, nil
+}
+
 func (m *ModelDeploymentForgerDecision) Marshal() (dAtA []byte, err error) {
 	size := m.Size()
 	dAtA = make([]byte, size)
@@ -7514,6 +7628,18 @@ func (m *ModelDeploymentForgerRoleSLOSpec) MarshalToSizedBuffer(dAtA []byte) (in
 	_ = i
 	var l int
 	_ = l
+	if m.TargetImprovementPercent != nil {
+		{
+			size, err := m.TargetImprovementPercent.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x5a
+	}
 	if m.MaxErrorRate != nil {
 		{
 			size, err := m.MaxErrorRate.MarshalToSizedBuffer(dAtA[:i])
@@ -7634,6 +7760,18 @@ func (m *ModelDeploymentForgerRoleSLOStatus) MarshalToSizedBuffer(dAtA []byte) (
 	_ = i
 	var l int
 	_ = l
+	if m.CalibratedTarget != nil {
+		{
+			size, err := m.CalibratedTarget.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x2a
+	}
 	if m.LastReopenTime != nil {
 		{
 			size, err := m.LastReopenTime.MarshalToSizedBuffer(dAtA[:i])
@@ -18897,6 +19035,44 @@ func (m *ModelDeploymentForgerBottleneck) Size() (n int) {
 	return n
 }
 
+func (m *ModelDeploymentForgerCalibratedSLOTarget) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	n += 1 + sovGenerated(uint64(m.BindingTerm))
+	if m.TargetGenerationTokensPerSecond != nil {
+		l = m.TargetGenerationTokensPerSecond.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.TargetRequestsPerSecond != nil {
+		l = m.TargetRequestsPerSecond.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.BaselineGenerationTokensPerSecond != nil {
+		l = m.BaselineGenerationTokensPerSecond.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.BaselineRequestsPerSecond != nil {
+		l = m.BaselineRequestsPerSecond.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.AppliedImprovementPercent != nil {
+		l = m.AppliedImprovementPercent.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.OptimizableShareRatio != nil {
+		l = m.OptimizableShareRatio.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.CalibratedAt != nil {
+		l = m.CalibratedAt.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	return n
+}
+
 func (m *ModelDeploymentForgerDecision) Size() (n int) {
 	if m == nil {
 		return 0
@@ -19155,6 +19331,10 @@ func (m *ModelDeploymentForgerRoleSLOSpec) Size() (n int) {
 		l = m.MaxErrorRate.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	if m.TargetImprovementPercent != nil {
+		l = m.TargetImprovementPercent.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -19173,6 +19353,10 @@ func (m *ModelDeploymentForgerRoleSLOStatus) Size() (n int) {
 	n += 1 + sovGenerated(uint64(m.ReopenAttempts))
 	if m.LastReopenTime != nil {
 		l = m.LastReopenTime.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
+	if m.CalibratedTarget != nil {
+		l = m.CalibratedTarget.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
 	return n
@@ -24192,6 +24376,23 @@ func (this *ModelDeploymentForgerBottleneck) String() string {
 	}, "")
 	return s
 }
+func (this *ModelDeploymentForgerCalibratedSLOTarget) String() string {
+	if this == nil {
+		return "nil"
+	}
+	s := strings.Join([]string{`&ModelDeploymentForgerCalibratedSLOTarget{`,
+		`BindingTerm:` + fmt.Sprintf("%v", this.BindingTerm) + `,`,
+		`TargetGenerationTokensPerSecond:` + strings.Replace(fmt.Sprintf("%v", this.TargetGenerationTokensPerSecond), "Quantity", "resource.Quantity", 1) + `,`,
+		`TargetRequestsPerSecond:` + strings.Replace(fmt.Sprintf("%v", this.TargetRequestsPerSecond), "Quantity", "resource.Quantity", 1) + `,`,
+		`BaselineGenerationTokensPerSecond:` + strings.Replace(fmt.Sprintf("%v", this.BaselineGenerationTokensPerSecond), "Quantity", "resource.Quantity", 1) + `,`,
+		`BaselineRequestsPerSecond:` + strings.Replace(fmt.Sprintf("%v", this.BaselineRequestsPerSecond), "Quantity", "resource.Quantity", 1) + `,`,
+		`AppliedImprovementPercent:` + strings.Replace(fmt.Sprintf("%v", this.AppliedImprovementPercent), "Quantity", "resource.Quantity", 1) + `,`,
+		`OptimizableShareRatio:` + strings.Replace(fmt.Sprintf("%v", this.OptimizableShareRatio), "Quantity", "resource.Quantity", 1) + `,`,
+		`CalibratedAt:` + strings.Replace(fmt.Sprintf("%v", this.CalibratedAt), "Time", "v1.Time", 1) + `,`,
+		`}`,
+	}, "")
+	return s
+}
 func (this *ModelDeploymentForgerDecision) String() string {
 	if this == nil {
 		return "nil"
@@ -24375,6 +24576,7 @@ func (this *ModelDeploymentForgerRoleSLOSpec) String() string {
 		`ITLTargetMilliseconds:` + strings.Replace(fmt.Sprintf("%v", this.ITLTargetMilliseconds), "Quantity", "resource.Quantity", 1) + `,`,
 		`LatencyQuantile:` + strings.Replace(fmt.Sprintf("%v", this.LatencyQuantile), "Quantity", "resource.Quantity", 1) + `,`,
 		`MaxErrorRate:` + strings.Replace(fmt.Sprintf("%v", this.MaxErrorRate), "Quantity", "resource.Quantity", 1) + `,`,
+		`TargetImprovementPercent:` + strings.Replace(fmt.Sprintf("%v", this.TargetImprovementPercent), "Quantity", "resource.Quantity", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -24388,6 +24590,7 @@ func (this *ModelDeploymentForgerRoleSLOStatus) String() string {
 		`PromotedGoodputBaseline:` + strings.Replace(this.PromotedGoodputBaseline.String(), "ModelDeploymentForgerGoodputBaseline", "ModelDeploymentForgerGoodputBaseline", 1) + `,`,
 		`ReopenAttempts:` + fmt.Sprintf("%v", this.ReopenAttempts) + `,`,
 		`LastReopenTime:` + strings.Replace(fmt.Sprintf("%v", this.LastReopenTime), "Time", "v1.Time", 1) + `,`,
+		`CalibratedTarget:` + strings.Replace(this.CalibratedTarget.String(), "ModelDeploymentForgerCalibratedSLOTarget", "ModelDeploymentForgerCalibratedSLOTarget", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -46913,6 +47116,327 @@ func (m *ModelDeploymentForgerBottleneck) Unmarshal(dAtA []byte) error {
 	}
 	return nil
 }
+func (m *ModelDeploymentForgerCalibratedSLOTarget) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowGenerated
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: ModelDeploymentForgerCalibratedSLOTarget: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: ModelDeploymentForgerCalibratedSLOTarget: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BindingTerm", wireType)
+			}
+			m.BindingTerm = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.BindingTerm |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TargetGenerationTokensPerSecond", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.TargetGenerationTokensPerSecond == nil {
+				m.TargetGenerationTokensPerSecond = &resource.Quantity{}
+			}
+			if err := m.TargetGenerationTokensPerSecond.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TargetRequestsPerSecond", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.TargetRequestsPerSecond == nil {
+				m.TargetRequestsPerSecond = &resource.Quantity{}
+			}
+			if err := m.TargetRequestsPerSecond.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BaselineGenerationTokensPerSecond", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.BaselineGenerationTokensPerSecond == nil {
+				m.BaselineGenerationTokensPerSecond = &resource.Quantity{}
+			}
+			if err := m.BaselineGenerationTokensPerSecond.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BaselineRequestsPerSecond", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.BaselineRequestsPerSecond == nil {
+				m.BaselineRequestsPerSecond = &resource.Quantity{}
+			}
+			if err := m.BaselineRequestsPerSecond.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AppliedImprovementPercent", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.AppliedImprovementPercent == nil {
+				m.AppliedImprovementPercent = &resource.Quantity{}
+			}
+			if err := m.AppliedImprovementPercent.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 7:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field OptimizableShareRatio", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.OptimizableShareRatio == nil {
+				m.OptimizableShareRatio = &resource.Quantity{}
+			}
+			if err := m.OptimizableShareRatio.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 8:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CalibratedAt", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.CalibratedAt == nil {
+				m.CalibratedAt = &v1.Time{}
+			}
+			if err := m.CalibratedAt.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		default:
+			iNdEx = preIndex
+			skippy, err := skipGenerated(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
 func (m *ModelDeploymentForgerDecision) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)
 	iNdEx := 0
@@ -49405,6 +49929,42 @@ func (m *ModelDeploymentForgerRoleSLOSpec) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 11:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field TargetImprovementPercent", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.TargetImprovementPercent == nil {
+				m.TargetImprovementPercent = &resource.Quantity{}
+			}
+			if err := m.TargetImprovementPercent.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
@@ -49575,6 +50135,42 @@ func (m *ModelDeploymentForgerRoleSLOStatus) Unmarshal(dAtA []byte) error {
 				m.LastReopenTime = &v1.Time{}
 			}
 			if err := m.LastReopenTime.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 5:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CalibratedTarget", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.CalibratedTarget == nil {
+				m.CalibratedTarget = &ModelDeploymentForgerCalibratedSLOTarget{}
+			}
+			if err := m.CalibratedTarget.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
 			iNdEx = postIndex

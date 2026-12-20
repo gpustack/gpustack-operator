@@ -562,6 +562,25 @@ func validateModelDeploymentForgerRoleSLO(
 		))
 	}
 
+	if slo.TargetImprovementPercent != nil {
+		if slo.TargetImprovementPercent.Cmp(modelDeploymentForgerZeroQty) <= 0 ||
+			slo.TargetImprovementPercent.Cmp(modelDeploymentForgerOneHundredQty) > 0 {
+			errs = append(errs, field.Invalid(
+				sloPath.Child("targetImprovementPercent"), slo.TargetImprovementPercent.String(),
+				"must be greater than 0 and at most 100",
+			))
+		}
+		if slo.Metric != "" &&
+			slo.Metric != workercore.ModelDeploymentForgerSLOMetricGoodput &&
+			slo.Metric != workercore.ModelDeploymentForgerSLOMetricGenerationTokensPerSecond &&
+			slo.Metric != workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond {
+			errs = append(errs, field.Invalid(
+				sloPath.Child("targetImprovementPercent"), slo.TargetImprovementPercent.String(),
+				"is only supported with Goodput, GenerationTokensPerSecond, or RequestsPerSecond metrics",
+			))
+		}
+	}
+
 	return errs
 }
 

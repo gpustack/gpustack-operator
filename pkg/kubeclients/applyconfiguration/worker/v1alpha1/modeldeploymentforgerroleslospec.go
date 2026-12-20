@@ -52,6 +52,12 @@ type ModelDeploymentForgerRoleSLOSpecApplyConfiguration struct {
 	// (default "0.01" when omitted).
 	//
 	MaxErrorRate *resource.Quantity `json:"maxErrorRate,omitempty"`
+	// TargetImprovementPercent optionally declares a relative throughput improvement goal in
+	// (0, 100] percent over the steady-state post-ready baseline (for example "6" for +6%),
+	// clamped to the probed Amdahl-feasible single-GPU kernel gain and pinned in status per
+	// binding term. Ignored whenever an explicit absolute throughput target is configured.
+	//
+	TargetImprovementPercent *resource.Quantity `json:"targetImprovementPercent,omitempty"`
 }
 
 // ModelDeploymentForgerRoleSLOSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleSLOSpec type for use with
@@ -137,5 +143,13 @@ func (b *ModelDeploymentForgerRoleSLOSpecApplyConfiguration) WithLatencyQuantile
 // If called multiple times, the MaxErrorRate field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleSLOSpecApplyConfiguration) WithMaxErrorRate(value resource.Quantity) *ModelDeploymentForgerRoleSLOSpecApplyConfiguration {
 	b.MaxErrorRate = &value
+	return b
+}
+
+// WithTargetImprovementPercent sets the TargetImprovementPercent field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the TargetImprovementPercent field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleSLOSpecApplyConfiguration) WithTargetImprovementPercent(value resource.Quantity) *ModelDeploymentForgerRoleSLOSpecApplyConfiguration {
+	b.TargetImprovementPercent = &value
 	return b
 }

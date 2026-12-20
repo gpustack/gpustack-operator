@@ -443,6 +443,7 @@ type forgerSLOPollTarget struct {
 	mdf    *workercore.ModelDeploymentForger
 	md     *workercore.ModelDeployment
 	mdRole *workercore.ModelDeploymentRole
+	rs     *workercore.ModelDeploymentForgerRoleStatus
 	pod    *core.Pod
 	role   string
 }
@@ -828,6 +829,7 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 					mdf:    mdf,
 					md:     md,
 					mdRole: mdRole,
+					rs:     rs,
 					pod:    leaderPod,
 					role:   rs.Name,
 				})
@@ -863,10 +865,18 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 						return
 					}
 				}
-				sloCtx := resolveForgeSLOContext(
-					ctx, p.client, t.md, findForgerSpecRole(t.mdf, t.role), t.mdRole, nil, nil,
+				roleSpec := findForgerSpecRole(t.mdf, t.role)
+				sloCtx := resolveForgeSLOContextForRole(
+					ctx, p.client, t.mdf, t.md, roleSpec, t.mdRole, t.rs, nil, nil,
 				)
 				q := goodputWindowQueryFromSLO(sloCtx, 0, nil, nil)
+				winSec := q.WindowSeconds
+				if winSec <= 0 {
+					winSec = effectiveRoleSLOWindowSeconds(ctx, p.client, t.mdf, t.md, roleSpec, t.mdRole)
+				}
+				if podGoodputWindowWarmupRemaining(t.pod, winSec, now) > 0 {
+					return
+				}
 				scrapeCtx, cancel := context.WithTimeout(ctx, forgerPollerScrapeTimeout)
 				defer cancel()
 				gw, err := p.goodputClient.GetGoodputWindow(scrapeCtx, target, q)

@@ -1258,3 +1258,123 @@ func TestModelDeploymentForgerPoller_ResetsRingOnForgerUIDChange(t *testing.T) {
 	require.Len(t, round2.Histories[key], 1, "history ring must reset when Forger UID changes")
 	assert.Equal(t, 0.0, round2.Histories[key][0].BestSpeedup)
 }
+
+func TestModelDeploymentForgerPoller_LiveSLOWarmupGuardAndCalibratedTarget(t *testing.T) {
+	t.Parallel()
+
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	md := &workercore.ModelDeployment{
+		ObjectMeta: meta.ObjectMeta{Name: "qwen-md", Namespace: "team-a"},
+		Spec: workercore.ModelDeploymentSpec{
+			Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+			Roles:  []workercore.ModelDeploymentRole{{Name: "Server", Replicas: 1}},
+		},
+	}
+	servingPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-md-server-0",
+			Namespace: "team-a",
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:             modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:         md.Name,
+				modelDeploymentLabelKeyComponent:        "Server",
+				modelDeploymentLabelKeyEndpointEligible: modelDeploymentEndpointEligibleValue,
+			},
+			Annotations: map[string]string{"prometheus.io/port": "8000"},
+		},
+		Spec: core.PodSpec{NodeName: "node-a"},
+		Status: core.PodStatus{
+			Phase: core.PodRunning,
+			PodIP: "10.0.0.10",
+			Conditions: []core.PodCondition{
+				{
+					Type:               core.PodReady,
+					Status:             core.ConditionTrue,
+					LastTransitionTime: meta.NewTime(readyAt),
+				},
+			},
+		},
+	}
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "team-a", UID: "uid-live-slo-warmup"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: md.Name},
+			Mode:      workercore.ModelDeploymentForgerModeActive,
+			Roles: []workercore.ModelDeploymentForgerRoleSpec{
+				{
+					Name: "Server",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+						WindowSeconds:            300,
+						TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+					},
+				},
+			},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Binding: &workercore.ModelDeploymentForgerBindingStatus{
+				TargetUID:  "md-uid",
+				TargetName: md.Name,
+				Term:       1,
+			},
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{
+					Name:             "Server",
+					Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+					ActiveGeneration: 1,
+					SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+						CalibratedTarget: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+							BindingTerm:                     1,
+							TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("368.35")),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, servingPod, mdf).Build()
+	gc := &fakePollerGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                        6,
+			GoodputRequestsPerSecond:              0.02,
+			GoodputGenerationTokensPerSecond:      4.68,
+			GoodputGenerationTokensPerSecondCILow: 2.10,
+			TTFTMilliseconds:                      120.0,
+			ITLMilliseconds:                       25.0,
+			ErrorRate:                             0.0,
+		},
+	}
+
+	now := readyAt.Add(30 * time.Second)
+	poller := NewModelDeploymentForgerPoller(
+		cli,
+		WithForgerPollerGoodputClient(gc),
+		WithForgerPollerSLOInterval(30*time.Second),
+		WithForgerPollerClock(func() time.Time { return now }),
+	)
+	key := ForgerHistoryKey{Namespace: "team-a", Forger: "qwen-forger", Role: "Server"}
+
+	// During post-ready warmup (30s < 300s), poller must not publish polluted cold-start Goodput.
+	poller.PollOnce(context.Background())
+	require.Nil(t, poller.Snapshot().LiveSLO[key])
+	assert.Equal(t, 0, gc.callCount())
+
+	// After full 300s post-ready window, poller reads Goodput and evaluates SLOMet against calibratedTarget (368.35).
+	gc.setResponse(&runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        180,
+		GoodputRequestsPerSecond:              1.2,
+		GoodputGenerationTokensPerSecond:      385.0,
+		GoodputGenerationTokensPerSecondCILow: 374.0,
+		TTFTMilliseconds:                      180.0,
+		ITLMilliseconds:                       22.0,
+		ErrorRate:                             0.0,
+	}, nil)
+	now = readyAt.Add(305 * time.Second)
+	poller.PollOnce(context.Background())
+	obs := poller.Snapshot().LiveSLO[key]
+	require.NotNil(t, obs)
+	assert.Equal(t, 1, gc.callCount())
+	assert.InDelta(t, 385.0, obs.GoodputGenerationTokensPerSecond, 0.001)
+	assert.True(t, obs.HasTarget)
+	assert.True(t, obs.ServingSLOMet)
+}
