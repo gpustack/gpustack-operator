@@ -23,6 +23,7 @@ const (
 	OpFamilySamplingLogits           = "sampling_logits"
 	OpFamilyCustomElementwiseFusion  = "custom_elementwise_fusion"
 	OpFamilyMoEGroupedGEMM           = "moe_grouped_gemm"
+	OpFamilyMoEFusedBlock            = "moe_fused_block"
 	OpFamilyFP8BlockScaledGEMM       = "fp8_block_scaled_gemm"
 	OpFamilyCustomOp                 = "custom_op"
 	OpFamilyFXSubgraph               = "fx_subgraph"
@@ -112,6 +113,7 @@ type OpCapabilities struct {
 	Manufacturer       string
 	Arch               string
 	FP8BlockScaledGEMM bool
+	MoEFusedBlock      bool
 	AllowCaptureUnits  bool
 	OpHooks            map[string]string
 }
@@ -168,6 +170,24 @@ func (c OpCapabilities) AllowsFP8BlockScaledGEMM() bool {
 	return SupportsFP8BlockScaledGEMMArch(c.Manufacturer, c.Arch)
 }
 
+// HasMoEFusedBlockCapability reports whether c explicitly advertises
+// moe_fused_block support via MoEFusedBlock or an enabled OpHooks entry.
+func (c OpCapabilities) HasMoEFusedBlockCapability() bool {
+	if c.MoEFusedBlock {
+		return true
+	}
+	if len(c.OpHooks) == 0 {
+		return false
+	}
+	return isHookCapabilityEnabled(c.OpHooks[OpFamilyMoEFusedBlock])
+}
+
+// AllowsMoEFusedBlock reports whether c permits moe_fused_block via explicit
+// capability, an enabled OpHooks entry, or AllowCaptureUnits.
+func (c OpCapabilities) AllowsMoEFusedBlock() bool {
+	return c.HasMoEFusedBlockCapability() || c.AllowCaptureUnits
+}
+
 // IsCaptureUnitOpFamily reports whether opFamily is a capture-backed operator family
 // (custom_op or fx_subgraph).
 func IsCaptureUnitOpFamily(opFamily string) bool {
@@ -211,7 +231,9 @@ func (c OpCapabilities) AllowsCaptureUnits() bool {
 // and probe capability gating.
 func IsCapabilityGatedOpFamily(opFamily string) bool {
 	norm := strings.ToLower(strings.TrimSpace(opFamily))
-	return norm == OpFamilyFP8BlockScaledGEMM || IsCaptureUnitOpFamily(norm)
+	return norm == OpFamilyFP8BlockScaledGEMM ||
+		norm == OpFamilyMoEFusedBlock ||
+		IsCaptureUnitOpFamily(norm)
 }
 
 // AllowedOpFamilies returns a copy of all unconditionally supported single-GPU OpFamily names.
@@ -233,6 +255,9 @@ func AllowedOpFamiliesWithCapabilities(caps OpCapabilities) []string {
 	out := slices.Clone(allowedOpFamilies)
 	if caps.allowsFP8BlockScaledGEMMInAnyMode() {
 		out = append(out, OpFamilyFP8BlockScaledGEMM)
+	}
+	if caps.AllowsMoEFusedBlock() {
+		out = append(out, OpFamilyMoEFusedBlock)
 	}
 	if caps.AllowsCaptureUnitOpFamily(OpFamilyCustomOp) {
 		out = append(out, OpFamilyCustomOp)
@@ -256,6 +281,9 @@ func IsAllowedOpFamilyWithCapabilities(opFamily string, caps OpCapabilities) boo
 	}
 	if opFamily == OpFamilyFP8BlockScaledGEMM {
 		return caps.allowsFP8BlockScaledGEMMInAnyMode()
+	}
+	if opFamily == OpFamilyMoEFusedBlock {
+		return caps.AllowsMoEFusedBlock()
 	}
 	return caps.AllowsCaptureUnitOpFamily(opFamily)
 }
@@ -318,6 +346,28 @@ func ClassifyOpWithCapabilities(name string, caps OpCapabilities) OpClassificati
 			Name:     name,
 			Category: OpCategoryUnknown,
 			Reason:   fmt.Sprintf("operator %q is a derived moe_grouped_gemm identifier, not a canonical opFamily", name),
+		}
+	}
+
+	if lower == OpFamilyMoEFusedBlock {
+		if caps.AllowsMoEFusedBlock() || caps.AllowsCaptureUnits() {
+			return OpClassification{
+				Name:     name,
+				Category: OpCategoryAllowed,
+				OpFamily: OpFamilyMoEFusedBlock,
+			}
+		}
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryUnknown,
+			Reason:   fmt.Sprintf("operator %q requires MoEFusedBlock or AllowCaptureUnits capability", name),
+		}
+	}
+	if strings.HasPrefix(lower, OpFamilyMoEFusedBlock+"_") && !caps.AllowsCaptureUnits() {
+		return OpClassification{
+			Name:     name,
+			Category: OpCategoryUnknown,
+			Reason:   fmt.Sprintf("operator %q is a derived moe_fused_block identifier, not a canonical opFamily", name),
 		}
 	}
 

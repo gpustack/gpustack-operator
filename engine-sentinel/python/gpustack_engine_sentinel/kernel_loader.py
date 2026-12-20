@@ -392,6 +392,9 @@ def _allocate_device_aot_output(
     ):
         # Fallback 2D scaled GEMM [M, K] x [N, K] with scale tensors -> [M, N] when spec absent.
         out_shape = (shape[0], w_shape[0])
+    elif op_family.lower() == "moe_fused_block" and len(shape) == 2:
+        # Fallback full-block MoE fusion [M, H] -> [M, H] when outputShapeSpecs is absent.
+        out_shape = (shape[0], shape[1])
     elif op_family == "activation_quant" and shape:
         half = shape[-1] // 2
         out_shape = (*shape[:-1], half if half > 0 else shape[-1])

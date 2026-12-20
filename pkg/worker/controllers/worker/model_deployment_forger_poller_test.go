@@ -28,6 +28,7 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelforger"
+	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 )
@@ -1377,4 +1378,25 @@ func TestModelDeploymentForgerPoller_LiveSLOWarmupGuardAndCalibratedTarget(t *te
 	assert.InDelta(t, 385.0, obs.GoodputGenerationTokensPerSecond, 0.001)
 	assert.True(t, obs.HasTarget)
 	assert.True(t, obs.ServingSLOMet)
+}
+
+func TestCanonicalOpFamily(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "moe_fused_block canonical", raw: modelkernelkey.OpFamilyMoEFusedBlock, want: "moe_fused_block"},
+		{name: "moe_fused_block normalized", raw: " MOE_FUSED_BLOCK ", want: "moe_fused_block"},
+		{name: "moe_grouped_gemm canonical", raw: modelkernelkey.OpFamilyMoEGroupedGEMM, want: "moe_grouped_gemm"},
+		{name: "unknown clamps to other", raw: "unregistered_custom_op", want: "other"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, CanonicalOpFamily(tc.raw))
+		})
+	}
 }

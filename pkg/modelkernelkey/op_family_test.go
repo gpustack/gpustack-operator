@@ -361,14 +361,14 @@ func TestCaptureUnitOpFamiliesAndHostSyncExclusions(t *testing.T) {
 			op:           OpFamilyCustomOp,
 			caps:         OpCapabilities{AllowCaptureUnits: true},
 			wantAllowed:  true,
-			wantFamilyCt: 17,
+			wantFamilyCt: 18,
 		},
 		{
 			name:         "fx_subgraph admitted when AllowCaptureUnits is true",
 			op:           OpFamilyFXSubgraph,
 			caps:         OpCapabilities{AllowCaptureUnits: true},
 			wantAllowed:  true,
-			wantFamilyCt: 17,
+			wantFamilyCt: 18,
 		},
 		{
 			name:         "custom_op admitted via OpHooks",
@@ -538,5 +538,93 @@ func TestPrecisionAgnosticGroupedAndBlockScaledGEMMAdmission(t *testing.T) {
 	badArchCaps := OpCapabilities{Manufacturer: "amd", Arch: "sm_90a", AllowCaptureUnits: true}
 	if cls := ClassifyOpWithCapabilities(OpFamilyFP8BlockScaledGEMM, badArchCaps); cls.Allowed() {
 		t.Fatalf("ClassifyOpWithCapabilities(%q, badArchCaps) unexpectedly allowed: %+v", OpFamilyFP8BlockScaledGEMM, cls)
+	}
+}
+
+func TestMoEFusedBlockCapabilityGating(t *testing.T) {
+	if IsAllowedOpFamily(OpFamilyMoEFusedBlock) {
+		t.Fatalf("IsAllowedOpFamily(%q) = true without capabilities, want false", OpFamilyMoEFusedBlock)
+	}
+	if !IsCapabilityGatedOpFamily(OpFamilyMoEFusedBlock) {
+		t.Fatalf("IsCapabilityGatedOpFamily(%q) = false, want true", OpFamilyMoEFusedBlock)
+	}
+	if err := ValidateOpFamily(OpFamilyMoEFusedBlock); err == nil {
+		t.Fatalf("ValidateOpFamily(%q) expected fail-closed error, got nil", OpFamilyMoEFusedBlock)
+	}
+
+	cases := []struct {
+		name         string
+		caps         OpCapabilities
+		wantAllowed  bool
+		wantFamilyCt int
+	}{
+		{
+			name:         "admitted when MoEFusedBlock is true",
+			caps:         OpCapabilities{MoEFusedBlock: true},
+			wantAllowed:  true,
+			wantFamilyCt: 16,
+		},
+		{
+			name:         "admitted via OpHooks serving_hooked",
+			caps:         OpCapabilities{OpHooks: map[string]string{OpFamilyMoEFusedBlock: "serving_hooked"}},
+			wantAllowed:  true,
+			wantFamilyCt: 16,
+		},
+		{
+			name:         "admitted when AllowCaptureUnits is true",
+			caps:         OpCapabilities{AllowCaptureUnits: true},
+			wantAllowed:  true,
+			wantFamilyCt: 18,
+		},
+		{
+			name:         "admitted alongside FP8BlockScaledGEMM",
+			caps:         OpCapabilities{Manufacturer: "nvidia", Arch: "sm_90a", FP8BlockScaledGEMM: true, MoEFusedBlock: true},
+			wantAllowed:  true,
+			wantFamilyCt: 17,
+		},
+		{
+			name:         "denied when OpHooks disabled",
+			caps:         OpCapabilities{OpHooks: map[string]string{OpFamilyMoEFusedBlock: "no-production-hook"}},
+			wantAllowed:  false,
+			wantFamilyCt: 15,
+		},
+		{
+			name:         "denied with empty capabilities",
+			caps:         OpCapabilities{},
+			wantAllowed:  false,
+			wantFamilyCt: 15,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.caps.AllowsMoEFusedBlock(); got != tc.wantAllowed {
+				t.Fatalf("caps.AllowsMoEFusedBlock() = %v, want %v", got, tc.wantAllowed)
+			}
+			if got := IsAllowedOpFamilyWithCapabilities(OpFamilyMoEFusedBlock, tc.caps); got != tc.wantAllowed {
+				t.Fatalf("IsAllowedOpFamilyWithCapabilities(%q) = %v, want %v", OpFamilyMoEFusedBlock, got, tc.wantAllowed)
+			}
+			if got := len(AllowedOpFamiliesWithCapabilities(tc.caps)); got != tc.wantFamilyCt {
+				t.Fatalf("AllowedOpFamiliesWithCapabilities len = %d, want %d", got, tc.wantFamilyCt)
+			}
+			cls := ClassifyOpWithCapabilities(OpFamilyMoEFusedBlock, tc.caps)
+			if cls.Allowed() != tc.wantAllowed {
+				t.Fatalf("ClassifyOpWithCapabilities(%q).Allowed() = %v, want %v (cls=%+v)", OpFamilyMoEFusedBlock, cls.Allowed(), tc.wantAllowed, cls)
+			}
+			err := ValidateOpFamilyWithCapabilities(OpFamilyMoEFusedBlock, tc.caps)
+			if tc.wantAllowed && err != nil {
+				t.Fatalf("ValidateOpFamilyWithCapabilities(%q) unexpected error: %v", OpFamilyMoEFusedBlock, err)
+			}
+			if !tc.wantAllowed && err == nil {
+				t.Fatalf("ValidateOpFamilyWithCapabilities(%q) expected error, got nil", OpFamilyMoEFusedBlock)
+			}
+		})
+	}
+
+	if cls := ClassifyOpWithCapabilities("moe_fused_block_0123456789abcdef", OpCapabilities{MoEFusedBlock: true}); cls.Category != OpCategoryUnknown {
+		t.Fatalf("derived moe_fused_block identifier = %+v, want unknown", cls)
+	}
+	if cls := ClassifyOpWithCapabilities("alltoall_moe_fused_block", OpCapabilities{MoEFusedBlock: true, AllowCaptureUnits: true}); cls.Category != OpCategoryExcludedCollective {
+		t.Fatalf("collective hybrid moe_fused_block = %+v, want excluded_collective", cls)
 	}
 }
