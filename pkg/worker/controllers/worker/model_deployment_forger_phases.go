@@ -672,7 +672,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 			}
 		}
 	}
-	if refreshWait > 0 {
+	if !sourceLost && !sloChanged && refreshWait > 0 {
 		return ctrl.Result{RequeueAfter: refreshWait}, nil
 	}
 
