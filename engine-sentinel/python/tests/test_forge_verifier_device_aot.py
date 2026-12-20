@@ -4101,3 +4101,58 @@ def test_duplicate_local_kernel_key_records_structured_failed_report(
     assert rep_path.is_file()
     assert any("Duplicate localKernelKey" in e.get("reason", "") for e in res.entries)
     assert not (rep_path.parent / "dispatch-manifest.json").exists()
+
+
+def test_allocate_device_aot_output_moe_fused_block_fallback_shape() -> None:
+    """moe_fused_block falls back to [M, H] output shape when outputShapeSpecs is absent."""
+    from gpustack_engine_sentinel.kernel_loader import _allocate_device_aot_output
+
+    class _FakeAllocTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: str = "bfloat16") -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = "cpu"
+
+        def new_empty(
+            self, shape: tuple[int, ...], dtype: Any = None
+        ) -> _FakeAllocTensor:
+            return _FakeAllocTensor(tuple(shape), str(dtype or self.dtype))
+
+    x = _FakeAllocTensor((16, 4096))
+    w_router = _FakeAllocTensor((64, 4096))
+    w_gate_up = _FakeAllocTensor((64, 2816, 4096))
+
+    # 1. Fallback infers [M, H] from primary hidden_states even with 3D expert weights present.
+    out_fallback = _allocate_device_aot_output(
+        "moe_fused_block",
+        x,
+        "bf16",
+        scalars={},
+        torch_mod=None,
+        in_tensors=[x, w_router, w_gate_up],
+    )
+    assert out_fallback.shape == (16, 4096)
+
+    # 2. Case-insensitive op_family matches the fallback branch.
+    out_upper = _allocate_device_aot_output(
+        "MOE_FUSED_BLOCK",
+        x,
+        "bf16",
+        scalars={},
+        torch_mod=None,
+        in_tensors=[x, w_gate_up],
+    )
+    assert out_upper.shape == (16, 4096)
+
+    # 3. Explicit declarative output_shape_spec takes precedence over fallback.
+    out_decl = _allocate_device_aot_output(
+        "moe_fused_block",
+        x,
+        "bf16",
+        scalars={},
+        torch_mod=None,
+        in_tensors=[x, w_gate_up],
+        output_shape_spec=["num_tokens", "out_dim"],
+        const_axes={"out_dim": 2048},
+    )
+    assert out_decl.shape == (16, 2048)
