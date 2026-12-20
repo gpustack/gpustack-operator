@@ -938,20 +938,17 @@ func calibrateRoleSLOTarget(
 	}
 
 	share, certifiedZero := extractOptimizableKernelShare(snap, payload)
-	if certifiedZero {
+	if certifiedZero || share <= 0 {
 		return nil, false
 	}
 
-	appliedGain := max(forgerAutoCalibrationNoiseFloor, desiredGain)
-	if share > 0 {
-		feasibleSpeedup := 1.0 / (1.0 - share + share/forgerAutoCalibrationKernelSpeedupCap)
-		feasibleGain := max(0.0, feasibleSpeedup-1.0)
-		if feasibleGain <= 0 {
-			return nil, false
-		}
-		floor := min(forgerAutoCalibrationNoiseFloor, feasibleGain)
-		appliedGain = min(feasibleGain, max(floor, desiredGain))
+	feasibleSpeedup := 1.0 / (1.0 - share + share/forgerAutoCalibrationKernelSpeedupCap)
+	feasibleGain := max(0.0, feasibleSpeedup-1.0)
+	if feasibleGain <= 0 {
+		return nil, false
 	}
+	floor := min(forgerAutoCalibrationNoiseFloor, feasibleGain)
+	appliedGain := min(feasibleGain, max(floor, desiredGain))
 
 	metric := spec.Metric
 	if metric == "" {
@@ -980,7 +977,8 @@ func calibrateRoleSLOTarget(
 			return nil, false
 		}
 		ct.TargetRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond * (1.0 + appliedGain))
-	default:
+	case workercore.ModelDeploymentForgerSLOMetricGoodput,
+		workercore.ModelDeploymentForgerSLOMetricGenerationTokensPerSecond:
 		switch {
 		case gw.GoodputGenerationTokensPerSecond > 0:
 			ct.TargetGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond * (1.0 + appliedGain))
@@ -989,6 +987,8 @@ func calibrateRoleSLOTarget(
 		default:
 			return nil, false
 		}
+	default:
+		return nil, false
 	}
 
 	if ct.TargetGenerationTokensPerSecond == nil && ct.TargetRequestsPerSecond == nil {
@@ -1033,11 +1033,14 @@ func resolveForgeSLOContextForRole(
 		}
 	}
 	if changed {
-		fp, err := modelforger.ComputeStableSLOFingerprint(out, topology)
-		if err != nil {
-			return nil
+		if fp, err := modelforger.ComputeStableSLOFingerprint(out, topology); err == nil {
+			out.SLOFingerprint = fp
+		} else {
+			ctrl.LoggerFrom(ctx).V(1).Info(
+				"failed recomputing SLO fingerprint after calibrated target overlay; retaining resolved SLO context",
+				"err", err,
+			)
 		}
-		out.SLOFingerprint = fp
 	}
 	return out
 }

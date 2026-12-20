@@ -2176,6 +2176,30 @@ func TestModelDeploymentForgerWebhookKnowledgePacksAndSLO(t *testing.T) {
 			wantMsg:   "greater than 0 and at most 100",
 		},
 		{
+			name:    "rejects role.slo targetImprovementPercent with PromptTokensPerSecond metric",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					Metric:                   workercore.ModelDeploymentForgerSLOMetricPromptTokensPerSecond,
+					TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+				}
+			},
+			wantField: "spec.roles[0].slo.targetImprovementPercent",
+			wantMsg:   "only supported with Goodput, GenerationTokensPerSecond, or RequestsPerSecond",
+		},
+		{
+			name:    "rejects role.slo targetImprovementPercent with TotalTokensPerSecond metric",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					Metric:                   workercore.ModelDeploymentForgerSLOMetricTotalTokensPerSecond,
+					TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+				}
+			},
+			wantField: "spec.roles[0].slo.targetImprovementPercent",
+			wantMsg:   "only supported with Goodput, GenerationTokensPerSecond, or RequestsPerSecond",
+		},
+		{
 			name:    "rejects rollout.sloGate maxGoodputRegressionPercent > 100",
 			version: supported,
 			mutate: func(m *workercore.ModelDeploymentForger) {

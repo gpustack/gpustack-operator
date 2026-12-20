@@ -297,6 +297,36 @@ func TestCalibrateRoleSLOTarget(t *testing.T) {
 			},
 			wantOK: false,
 		},
+		{
+			name: "missing probe share data defers calibration instead of pinning unclamped target",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+				TargetImprovementPercent: ptr.To(resource.MustParse("25")),
+			},
+			snap:   nil,
+			wantOK: false,
+		},
+		{
+			name: "PromptTokensPerSecond metric refuses gen-token auto-calibration",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricPromptTokensPerSecond,
+				TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+			},
+			snap:   shareSnap(0.12, 0.171, true),
+			wantOK: false,
+		},
+		{
+			name: "TotalTokensPerSecond metric refuses gen-token auto-calibration",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricTotalTokensPerSecond,
+				TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+			},
+			snap:   shareSnap(0.12, 0.171, true),
+			wantOK: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -842,4 +872,86 @@ func TestModelDeploymentForger_ObserveOnlyEnginePluginRequiredBackoff(t *testing
 		events = append(events, <-recorder.Events)
 	}
 	assert.Len(t, events, 1, "expected a single transition warning event without spam on subsequent reconciles")
+}
+
+func TestModelDeploymentForger_PostPromotionBaselineRefreshRetriesOutsideCooldown(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	// Past both the 300s warmup AND the 60s probe cooldown.
+	curNow := readyAt.Add(400 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+		m.Spec.Probe.CooldownSeconds = 60
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:                   300,
+			Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("360")),
+		}
+	})
+
+	// Start with an empty goodput window (quiet traffic period).
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted: 0,
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(16),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	lastPass := meta.NewTime(readyAt.Add(10 * time.Second))
+	rs := &workercore.ModelDeploymentForgerRoleStatus{
+		Name:  "decode",
+		Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
+		Generations: []workercore.ModelDeploymentForgerGenerationStatus{
+			{Generation: 1, FinishedAt: &lastPass, Outcome: workercore.ModelDeploymentForgerGenerationOutcomePromoted},
+		},
+		SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+			PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+				PromotedManifestDigest: "sha256:abc123",
+				SampleCount:            0,
+			},
+		},
+	}
+	block := &forgerBlockState{}
+
+	// Cooldown already expired, and quiet traffic returns TotalCompleted == 0:
+	// must requeue on forgerIdleRetryInterval instead of losing the refresh opportunity.
+	res1, err := rec.reconcileIdleRole(ctx, mdf, mdf, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], rs, block, curNow)
+	require.NoError(t, err)
+	assert.Equal(t, forgerIdleRetryInterval, res1.RequeueAfter)
+	assert.Equal(t, int64(0), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+
+	// Once traffic resumes, the subsequent reconcile populates the baseline even outside cooldown.
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        42,
+		GoodputGenerationTokensPerSecond:      375.0,
+		GoodputGenerationTokensPerSecondCILow: 368.0,
+		GoodputRequestsPerSecond:              1.4,
+		GoodputRequestsPerSecondCILow:         1.3,
+		ITLMilliseconds:                       12.0,
+		TTFTMilliseconds:                      180.0,
+	}
+	_, err = rec.reconcileIdleRole(ctx, mdf, mdf, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], rs, block, curNow.Add(forgerIdleRetryInterval))
+	require.NoError(t, err)
+	assert.Equal(t, int64(42), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+	assert.True(t, rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
 }

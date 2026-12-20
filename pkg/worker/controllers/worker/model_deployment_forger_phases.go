@@ -659,17 +659,21 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 			sloChanged = true
 		}
 	}
+	refreshWait := r.tryRefreshPostPromotionBaseline(ctx, mdf, md, roleSpec, mdRole, rs, now)
 	cooldown := effectiveProbeCooldown(mdf)
 	if !sourceLost && !sloChanged {
 		if last := lastPassTimestamp(rs); !last.IsZero() {
 			if elapsed := now.Sub(last); elapsed < cooldown {
 				wait := cooldown - elapsed
-				if rem := r.tryRefreshPostPromotionBaseline(ctx, mdf, md, roleSpec, mdRole, rs, now); rem > 0 && rem < wait {
-					wait = rem
+				if refreshWait > 0 && refreshWait < wait {
+					wait = refreshWait
 				}
 				return ctrl.Result{RequeueAfter: wait}, nil
 			}
 		}
+	}
+	if refreshWait > 0 {
+		return ctrl.Result{RequeueAfter: refreshWait}, nil
 	}
 
 	if reason, msg, held := evaluateRoleRuntimeHold(md, roleSpec.Name); held {
@@ -1577,8 +1581,16 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, nil)
 	q := goodputWindowQueryFromSLO(sloCtx, 0, nil, nil)
 	gw, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
-	if gwErr != nil || gw == nil || gw.TotalCompleted <= 0 {
-		return 0
+	if gwErr != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info(
+			"goodput window unavailable during post-promotion baseline refresh",
+			"pod", leaderPod.Name,
+			"err", gwErr,
+		)
+		return forgerIdleRetryInterval
+	}
+	if gw == nil || gw.TotalCompleted <= 0 {
+		return forgerIdleRetryInterval
 	}
 	populatePromotedGoodputBaselineFromWindow(base, sloCtx, gw, now)
 	return 0
