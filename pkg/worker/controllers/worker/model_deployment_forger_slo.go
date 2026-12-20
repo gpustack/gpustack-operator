@@ -37,13 +37,15 @@ const (
 	forgerSLOFingerprintAnnotationKey          = "forger.gpustack.ai/slo-fingerprint"
 	forgerStateTreeManifestDigestAnnotationKey = "worker.gpustack.ai/forger-state-tree-manifest-digest"
 
-	defaultForgerSLOWindowSeconds       = 60.0
-	defaultForgerSLOLatencyQuantile     = 0.95
-	defaultForgerSLOMaxErrorRate        = 0.01
-	defaultForgerMaxReopenAttempts      = int32(3)
-	defaultForgerReopenWindowSeconds    = int32(86400)
-	defaultForgerProbingWindowTTL       = 60 * time.Second
-	forgerSustainedDeficitWindowsNeeded = int32(2)
+	defaultForgerSLOWindowSeconds         = 60.0
+	defaultForgerSLOLatencyQuantile       = 0.95
+	defaultForgerSLOMaxErrorRate          = 0.01
+	defaultForgerMaxReopenAttempts        = int32(3)
+	defaultForgerReopenWindowSeconds      = int32(86400)
+	defaultForgerProbingWindowTTL         = 60 * time.Second
+	forgerSustainedDeficitWindowsNeeded   = int32(2)
+	forgerAutoCalibrationNoiseFloor       = 0.01
+	forgerAutoCalibrationKernelSpeedupCap = 2.0
 )
 
 var forgerPinnedImageDigestRe = regexp.MustCompile(`^([^\s@]+)@(sha256:[a-f0-9]{64})$`)
@@ -765,6 +767,281 @@ func findForgerSpecRole(
 	return nil
 }
 
+// podReadySince returns the LastTransitionTime of the Pod's Ready=True condition when present.
+func podReadySince(pod *core.Pod) (time.Time, bool) {
+	if pod == nil {
+		return time.Time{}, false
+	}
+	for i := range pod.Status.Conditions {
+		c := &pod.Status.Conditions[i]
+		if c.Type == core.PodReady && c.Status == core.ConditionTrue {
+			if !c.LastTransitionTime.IsZero() {
+				return c.LastTransitionTime.Time, true
+			}
+			return time.Time{}, false
+		}
+	}
+	return time.Time{}, false
+}
+
+// podGoodputWindowWarmupRemaining returns how much longer pod must remain Ready before a
+// sliding Goodput observation window of windowSeconds covers a full post-ready interval.
+// Pods without a PodReady LastTransitionTime (for example synthetic unit-test fixtures) are
+// treated as already warmed up.
+func podGoodputWindowWarmupRemaining(pod *core.Pod, windowSeconds float64, now time.Time) time.Duration {
+	if pod == nil || windowSeconds <= 0 {
+		return 0
+	}
+	readySince, ok := podReadySince(pod)
+	if !ok {
+		return 0
+	}
+	windowDur := time.Duration(windowSeconds * float64(time.Second))
+	elapsed := now.Sub(readySince)
+	if elapsed >= windowDur {
+		return 0
+	}
+	if elapsed < 0 {
+		return windowDur
+	}
+	return windowDur - elapsed
+}
+
+func effectiveRoleSLOWindowSeconds(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+) float64 {
+	if roleSpec != nil && roleSpec.SLO != nil {
+		if roleSpec.SLO.WindowSeconds > 0 {
+			return float64(roleSpec.SLO.WindowSeconds)
+		}
+		return defaultForgerSLOWindowSeconds
+	}
+	if sloCtx := resolveForgeSLOContext(ctx, reader, md, roleSpec, mdRole, nil, nil); sloCtx != nil && sloCtx.WindowSeconds > 0 {
+		return sloCtx.WindowSeconds
+	}
+	if mdf != nil && mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.Enabled {
+		if mdf.Spec.Rollout.SLOGate.ObservationWindowSeconds > 0 {
+			return float64(mdf.Spec.Rollout.SLOGate.ObservationWindowSeconds)
+		}
+		return defaultForgerSLOWindowSeconds
+	}
+	return 0
+}
+
+func roleSpecHasExplicitThroughputTarget(slo *workercore.ModelDeploymentForgerRoleSLOSpec) bool {
+	if slo == nil {
+		return false
+	}
+	return (slo.TargetRequestsPerSecond != nil && slo.TargetRequestsPerSecond.Sign() > 0) ||
+		(slo.TargetGenerationTokensPerSecond != nil && slo.TargetGenerationTokensPerSecond.Sign() > 0) ||
+		(slo.TargetPromptTokensPerSecond != nil && slo.TargetPromptTokensPerSecond.Sign() > 0)
+}
+
+func roleSpecWantsAutoCalibration(roleSpec *workercore.ModelDeploymentForgerRoleSpec) bool {
+	if roleSpec == nil || roleSpec.SLO == nil {
+		return false
+	}
+	if roleSpecHasExplicitThroughputTarget(roleSpec.SLO) {
+		return false
+	}
+	return roleSpec.SLO.TargetImprovementPercent != nil && roleSpec.SLO.TargetImprovementPercent.Sign() > 0
+}
+
+// activeCalibratedTarget returns the pinned derived SLO target when auto-calibration is enabled
+// for roleSpec and the recorded target matches the current binding term.
+func activeCalibratedTarget(
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	curTerm int64,
+) *workercore.ModelDeploymentForgerCalibratedSLOTarget {
+	if !roleSpecWantsAutoCalibration(roleSpec) || rs == nil || rs.SLOState == nil || rs.SLOState.CalibratedTarget == nil {
+		return nil
+	}
+	ct := rs.SLOState.CalibratedTarget
+	if ct.BindingTerm != curTerm {
+		return nil
+	}
+	hasGen := ct.TargetGenerationTokensPerSecond != nil && ct.TargetGenerationTokensPerSecond.Sign() > 0
+	hasReq := ct.TargetRequestsPerSecond != nil && ct.TargetRequestsPerSecond.Sign() > 0
+	if !hasGen && !hasReq {
+		return nil
+	}
+	return ct
+}
+
+func extractOptimizableKernelShare(
+	snap *modelforger.ForgeTrafficSnapshot,
+	payload *runtimecontrol.ProbePayload,
+) (share float64, certifiedZero bool) {
+	if snap != nil {
+		var sHigh float64
+		hasBound := false
+		if snap.NonOverlappedShareInterval.Tuple != nil {
+			sHigh = snap.NonOverlappedShareInterval.Tuple[1]
+			hasBound = true
+		} else if len(snap.NonOverlappedShareInterval.ByKey) > 0 {
+			for _, iv := range snap.NonOverlappedShareInterval.ByKey {
+				sHigh += max(0.0, iv[1])
+			}
+			sHigh = min(1.0, sHigh)
+			hasBound = true
+		}
+		if hasBound {
+			if sHigh > 0 {
+				return min(0.95, sHigh), false
+			}
+			if snap.IsSaturated && payload != nil && payload.WindowMetrics != nil &&
+				len(payload.WindowMetrics.NonOverlappedShareInterval) == 2 {
+				return 0, true
+			}
+		}
+	}
+	if payload != nil && len(payload.Bottlenecks) > 0 {
+		sumPct := 0.0
+		for i := range payload.Bottlenecks {
+			pct := payload.Bottlenecks[i].GPUTimeSharePercent
+			if !math.IsNaN(pct) && !math.IsInf(pct, 0) && pct > 0 {
+				sumPct += min(100.0, pct)
+			}
+		}
+		if sumPct > 0 {
+			return min(0.95, sumPct/100.0), false
+		}
+	}
+	return 0, false
+}
+
+// calibrateRoleSLOTarget derives an Amdahl-feasible throughput target anchored to a clean
+// post-ready baseline window and probed non-overlapped kernel share, pinned for bindingTerm.
+func calibrateRoleSLOTarget(
+	spec *workercore.ModelDeploymentForgerRoleSLOSpec,
+	bindingTerm int64,
+	gw *runtimecontrol.GoodputWindowResponse,
+	snap *modelforger.ForgeTrafficSnapshot,
+	payload *runtimecontrol.ProbePayload,
+	now time.Time,
+) (*workercore.ModelDeploymentForgerCalibratedSLOTarget, bool) {
+	if spec == nil || roleSpecHasExplicitThroughputTarget(spec) ||
+		spec.TargetImprovementPercent == nil || spec.TargetImprovementPercent.Sign() <= 0 ||
+		gw == nil || gw.TotalCompleted <= 0 {
+		return nil, false
+	}
+
+	desiredGain := spec.TargetImprovementPercent.AsApproximateFloat64() / 100.0
+	if math.IsNaN(desiredGain) || math.IsInf(desiredGain, 0) || desiredGain <= 0 {
+		return nil, false
+	}
+
+	share, certifiedZero := extractOptimizableKernelShare(snap, payload)
+	if certifiedZero {
+		return nil, false
+	}
+
+	appliedGain := max(forgerAutoCalibrationNoiseFloor, desiredGain)
+	if share > 0 {
+		feasibleSpeedup := 1.0 / (1.0 - share + share/forgerAutoCalibrationKernelSpeedupCap)
+		feasibleGain := max(0.0, feasibleSpeedup-1.0)
+		if feasibleGain <= 0 {
+			return nil, false
+		}
+		floor := min(forgerAutoCalibrationNoiseFloor, feasibleGain)
+		appliedGain = min(feasibleGain, max(floor, desiredGain))
+	}
+
+	metric := spec.Metric
+	if metric == "" {
+		metric = workercore.ModelDeploymentForgerSLOMetricGoodput
+	}
+
+	nowMeta := meta.NewTime(now)
+	ct := &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+		BindingTerm:               bindingTerm,
+		AppliedImprovementPercent: forgerDecimalQuantity(appliedGain * 100.0),
+		CalibratedAt:              &nowMeta,
+	}
+	if share > 0 {
+		ct.OptimizableShareRatio = forgerDecimalQuantity(share)
+	}
+	if gw.GoodputGenerationTokensPerSecond > 0 {
+		ct.BaselineGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
+	}
+	if gw.GoodputRequestsPerSecond > 0 {
+		ct.BaselineRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond)
+	}
+
+	switch metric {
+	case workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond:
+		if gw.GoodputRequestsPerSecond <= 0 {
+			return nil, false
+		}
+		ct.TargetRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond * (1.0 + appliedGain))
+	default:
+		switch {
+		case gw.GoodputGenerationTokensPerSecond > 0:
+			ct.TargetGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond * (1.0 + appliedGain))
+		case gw.GoodputRequestsPerSecond > 0:
+			ct.TargetRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond * (1.0 + appliedGain))
+		default:
+			return nil, false
+		}
+	}
+
+	if ct.TargetGenerationTokensPerSecond == nil && ct.TargetRequestsPerSecond == nil {
+		return nil, false
+	}
+	return ct, true
+}
+
+// resolveForgeSLOContextForRole resolves the effective ForgeSLOContext for a role, overlaying a
+// pinned status.roles[].sloState.calibratedTarget for the current binding term whenever no
+// explicit absolute throughput target is configured.
+func resolveForgeSLOContextForRole(
+	ctx context.Context,
+	reader ctrlcli.Reader,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	topology *modelforger.ForgeTopologyContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+) *modelforger.ForgeSLOContext {
+	out := resolveForgeSLOContext(ctx, reader, md, roleSpec, mdRole, topology, gw)
+	if out == nil || hasExplicitThroughputTarget(out) {
+		return out
+	}
+	ct := activeCalibratedTarget(roleSpec, rs, forgerTerm(mdf))
+	if ct == nil {
+		return out
+	}
+	changed := false
+	if ct.TargetGenerationTokensPerSecond != nil {
+		if v := ct.TargetGenerationTokensPerSecond.AsApproximateFloat64(); v > 0 {
+			out.TargetGenerationTokensPerSecond = &v
+			changed = true
+		}
+	}
+	if ct.TargetRequestsPerSecond != nil {
+		if v := ct.TargetRequestsPerSecond.AsApproximateFloat64(); v > 0 {
+			out.TargetRequestsPerSecond = &v
+			changed = true
+		}
+	}
+	if changed {
+		fp, err := modelforger.ComputeStableSLOFingerprint(out, topology)
+		if err != nil {
+			return nil
+		}
+		out.SLOFingerprint = fp
+	}
+	return out
+}
+
 func resolveForgeSLOContext(
 	ctx context.Context,
 	reader ctrlcli.Reader,
@@ -1444,6 +1721,41 @@ func forgerDecimalQuantity(value float64) *resource.Quantity {
 	return quantityPointerFloat(value)
 }
 
+func populatePromotedGoodputBaselineFromWindow(
+	base *workercore.ModelDeploymentForgerGoodputBaseline,
+	sloCtx *modelforger.ForgeSLOContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+	now time.Time,
+) {
+	if base == nil || gw == nil {
+		return
+	}
+	obsQuantile := defaultForgerSLOLatencyQuantile
+	if gw.LatencyQuantile > 0 && gw.LatencyQuantile <= 1 {
+		obsQuantile = gw.LatencyQuantile
+	} else if sloCtx != nil && sloCtx.LatencyQuantile != nil && *sloCtx.LatencyQuantile > 0 && *sloCtx.LatencyQuantile <= 1 {
+		obsQuantile = *sloCtx.LatencyQuantile
+	}
+	nowMeta := meta.NewTime(now)
+	base.ObservedAt = &nowMeta
+	base.LatencyQuantile = priors.FormatLatencyQuantile(obsQuantile)
+	base.GoodputRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond)
+	base.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
+	if gw.TTFTMilliseconds > 0 {
+		base.TTFTMilliseconds = forgerDecimalQuantity(gw.TTFTMilliseconds)
+	}
+	if gw.ITLMilliseconds > 0 {
+		base.ITLMilliseconds = forgerDecimalQuantity(gw.ITLMilliseconds)
+	}
+	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
+	base.SampleCount = gw.TotalCompleted
+	if hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloCtx, gw); hasTarget && met {
+		base.ServingSLOMet = true
+	} else if hasTarget {
+		base.ServingSLOMet = false
+	}
+}
+
 func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 	ctx context.Context,
 	mdf *workercore.ModelDeploymentForger,
@@ -1459,16 +1771,19 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 	}
 	topo, topoDigest := buildForgeTopologyContext(md, mdRole)
 	var gw *runtimecontrol.GoodputWindowResponse
+	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
 	if leader, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); err == nil && leader != nil {
-		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
-		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
-		if gwErr != nil {
-			ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
-		} else {
-			gw = readGW
+		if podGoodputWindowWarmupRemaining(leader, winSec, now) == 0 {
+			q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
+			readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
+			if gwErr != nil {
+				ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
+			} else {
+				gw = readGW
+			}
 		}
 	}
-	sloCtx := resolveForgeSLOContext(ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, gw)
+	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, gw)
 
 	if rs.SLOState == nil && sloCtx == nil && gw == nil && mdf.Spec.Rollout.SLOGate == nil {
 		return
@@ -1478,9 +1793,13 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 	prevTopo := ""
 	reopenAttempts := int32(0)
 	var lastReopen *meta.Time
+	var preservedCalibrated *workercore.ModelDeploymentForgerCalibratedSLOTarget
 	if rs.SLOState != nil {
 		reopenAttempts = rs.SLOState.ReopenAttempts
 		lastReopen = rs.SLOState.LastReopenTime
+		if ct := activeCalibratedTarget(roleSpec, rs, forgerTerm(mdf)); ct != nil {
+			preservedCalibrated = ct.DeepCopy()
+		}
 		if rs.SLOState.PromotedGoodputBaseline != nil {
 			prevDigest = rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest
 			prevTopo = rs.SLOState.PromotedGoodputBaseline.PromotedTopologyDigest
@@ -1514,19 +1833,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		LatencyQuantile:        priors.FormatLatencyQuantile(obsQuantile),
 	}
 	if gw != nil {
-		baseline.GoodputRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond)
-		baseline.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
-		if gw.TTFTMilliseconds > 0 {
-			baseline.TTFTMilliseconds = forgerDecimalQuantity(gw.TTFTMilliseconds)
-		}
-		if gw.ITLMilliseconds > 0 {
-			baseline.ITLMilliseconds = forgerDecimalQuantity(gw.ITLMilliseconds)
-		}
-		baseline.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
-		baseline.SampleCount = gw.TotalCompleted
-		if hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloCtx, gw); hasTarget && met {
-			baseline.ServingSLOMet = true
-		}
+		populatePromotedGoodputBaselineFromWindow(baseline, sloCtx, gw, now)
 	}
 
 	rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{
@@ -1534,6 +1841,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		PromotedGoodputBaseline: baseline,
 		ReopenAttempts:          reopenAttempts,
 		LastReopenTime:          lastReopen,
+		CalibratedTarget:        preservedCalibrated,
 	}
 }
 

@@ -114,6 +114,7 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 						ITLTargetMilliseconds:           ptr.To(resource.MustParse("25")),
 						LatencyQuantile:                 ptr.To(resource.MustParse("0.95")),
 						MaxErrorRate:                    ptr.To(resource.MustParse("0.01")),
+						TargetImprovementPercent:        ptr.To(resource.MustParse("6")),
 					},
 				},
 			},
@@ -257,6 +258,14 @@ func fullDeploymentForgerFixture() *ModelDeploymentForger {
 						},
 						ReopenAttempts: 1,
 						LastReopenTime: &now,
+						CalibratedTarget: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+							BindingTerm:                       1,
+							TargetGenerationTokensPerSecond:   ptr.To(resource.MustParse("2100")),
+							BaselineGenerationTokensPerSecond: ptr.To(resource.MustParse("1980.5")),
+							AppliedImprovementPercent:         ptr.To(resource.MustParse("6.03383")),
+							OptimizableShareRatio:             ptr.To(resource.MustParse("0.171")),
+							CalibratedAt:                      &now,
+						},
 					},
 					KernelDispatchByFormat: []workercore.ModelDeploymentForgerArtifactFormatDispatch{
 						{

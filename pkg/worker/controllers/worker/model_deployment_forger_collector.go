@@ -462,7 +462,7 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 			if liveSLOMap != nil {
 				liveObs = liveSLOMap[histKey]
 			}
-			c.collectSLO(ch, ns, forgerName, target, roleSpec, rs, live, liveObs)
+			c.collectSLO(ch, ns, forgerName, target, forgerTerm(mdf), roleSpec, rs, live, liveObs)
 
 			// Attention alerts (emitted only when active).
 			attention := EvaluateForgerRoleAttention(mdf, roleSpec, rs, live, now)
@@ -720,12 +720,14 @@ func (c *ModelDeploymentForgerCollector) collectServingDispatch(
 func (c *ModelDeploymentForgerCollector) collectSLO(
 	ch chan<- prometheus.Metric,
 	ns, forgerName, target string,
+	bindingTerm int64,
 	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	live *worker.ModelDeploymentForgerLiveSandboxMetrics,
 	liveObs *ForgerLiveSLOObservation,
 ) {
-	// SLO Targets: configured on spec.roles[].slo (or live.slo fallback).
+	// SLO Targets: explicit spec.roles[].slo targets always take precedence, followed by a pinned
+	// auto-calibrated target for the current binding term, then live.slo fallback.
 	emitQuantityTarget := func(metric string, q *resource.Quantity, liveFallback *float64) {
 		if q != nil {
 			v := q.AsApproximateFloat64()
@@ -743,11 +745,12 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 	if roleSpec != nil {
 		specSLO = roleSpec.SLO
 	}
+	calibrated := activeCalibratedTarget(roleSpec, rs, bindingTerm)
 	var liveSLO *worker.ModelDeploymentForgerLiveSLO
 	if live != nil {
 		liveSLO = live.SLO
 	}
-	if specSLO != nil || liveSLO != nil {
+	if specSLO != nil || calibrated != nil || liveSLO != nil {
 		var tRPS, tGen, tPrompt, tTTFT, tITL, tErr *resource.Quantity
 		if specSLO != nil {
 			tRPS = specSLO.TargetRequestsPerSecond
@@ -756,6 +759,14 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 			tTTFT = specSLO.TTFTTargetMilliseconds
 			tITL = specSLO.ITLTargetMilliseconds
 			tErr = specSLO.MaxErrorRate
+		}
+		if calibrated != nil {
+			if tGen == nil {
+				tGen = calibrated.TargetGenerationTokensPerSecond
+			}
+			if tRPS == nil {
+				tRPS = calibrated.TargetRequestsPerSecond
+			}
 		}
 		var lRPS, lGen, lPrompt, lTTFT, lITL, lErr *float64
 		if liveSLO != nil {

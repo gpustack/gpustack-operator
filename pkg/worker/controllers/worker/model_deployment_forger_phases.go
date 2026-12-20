@@ -647,11 +647,14 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil && !roleSpecWantsAutoCalibration(roleSpec) {
+		rs.SLOState.CalibratedTarget = nil
+	}
 	sloChanged := false
 	if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
 		topo, _ := buildForgeTopologyContext(md, mdRole)
-		if curSLO := resolveForgeSLOContext(
-			ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, nil,
+		if curSLO := resolveForgeSLOContextForRole(
+			ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, nil,
 		); sloContractChangedIgnoringRoleReplicas(curSLO, topo, rs.SLOState.SLOFingerprint) {
 			sloChanged = true
 		}
@@ -660,7 +663,11 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	if !sourceLost && !sloChanged {
 		if last := lastPassTimestamp(rs); !last.IsZero() {
 			if elapsed := now.Sub(last); elapsed < cooldown {
-				return ctrl.Result{RequeueAfter: cooldown - elapsed}, nil
+				wait := cooldown - elapsed
+				if rem := r.tryRefreshPostPromotionBaseline(ctx, mdf, md, roleSpec, mdRole, rs, now); rem > 0 && rem < wait {
+					wait = rem
+				}
+				return ctrl.Result{RequeueAfter: wait}, nil
 			}
 		}
 	}
@@ -676,6 +683,12 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	}
 	if leaderPod == nil {
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+	}
+
+	if winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole); winSec > 0 {
+		if rem := podGoodputWindowWarmupRemaining(leaderPod, winSec, now); rem > 0 {
+			return ctrl.Result{RequeueAfter: rem}, nil
+		}
 	}
 
 	target, err := r.resolveSentinelTarget(ctx, md, mdRole, leaderPod)
@@ -731,6 +744,33 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 		if errors.Is(err, runtimecontrol.ErrRolePaused) {
 			block.record(workercore.ModelDeploymentForgerReasonRolePaused, err.Error())
 			return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+		}
+		if isEnginePluginRequiredError(err) {
+			mode := effectiveForgerMode(mdf)
+			var msg string
+			requeue := forgerIdleRetryInterval
+			if mode != workercore.ModelDeploymentForgerModeActive {
+				msg = fmt.Sprintf(
+					"target role %q serving Pod %s has no staged ForgeEnginePlugin/v1 bundle "+
+						"(mode %s does not mutate the target ModelDeployment to inject stage-engine-plugin)",
+					roleSpec.Name, leaderPod.Name, mode,
+				)
+				requeue = effectiveProbeCooldown(mdf)
+			} else {
+				msg = fmt.Sprintf(
+					"target role %q serving Pod %s has not staged ForgeEnginePlugin/v1 yet; waiting for serving rollout",
+					roleSpec.Name, leaderPod.Name,
+				)
+			}
+			block.record(workercore.ModelDeploymentForgerReasonEnginePluginRequired, msg)
+			if modelDeploymentForgerConditionReason(before, workercore.ModelDeploymentForgerConditionTypeBlocked) !=
+				workercore.ModelDeploymentForgerReasonEnginePluginRequired {
+				recordForgerProbeMetric(engineLabel, forgerProbeResultError, 0)
+				if r.Recorder != nil {
+					r.Recorder.Event(mdf, core.EventTypeWarning, workercore.ModelDeploymentForgerReasonEnginePluginRequired, msg)
+				}
+			}
+			return ctrl.Result{RequeueAfter: requeue}, nil
 		}
 		if !errors.Is(err, runtimecontrol.ErrProbeInProgress) {
 			recordForgerProbeMetric(engineLabel, forgerProbeResultError, 0)
@@ -908,9 +948,19 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	}
 
 	topo, _ := buildForgeTopologyContext(md, mdRole)
+	mode := effectiveForgerMode(mdf)
+	cooldown := effectiveProbeCooldown(mdf)
+	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+
 	var gw *runtimecontrol.GoodputWindowResponse
 	gwReadFailed := false
 	if leaderPod, lErr := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); lErr == nil && leaderPod != nil {
+		if winSec > 0 {
+			if rem := podGoodputWindowWarmupRemaining(leaderPod, winSec, now); rem > 0 {
+				rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+				return ctrl.Result{RequeueAfter: rem}, nil
+			}
+		}
 		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
 		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
 		if gwErr != nil {
@@ -922,8 +972,55 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	} else if lErr != nil {
 		gwReadFailed = true
 	}
-	sloCtx := resolveForgeSLOContext(ctx, r.apiReaderOrClient(), md, roleSpec, mdRole, topo, gw)
 	trafficSnap := buildForgeTrafficSnapshot(mdRole, probeResp.Payload, gw)
+
+	curTerm := forgerTerm(mdf)
+	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil &&
+		(!roleSpecWantsAutoCalibration(roleSpec) || rs.SLOState.CalibratedTarget.BindingTerm != curTerm) {
+		rs.SLOState.CalibratedTarget = nil
+	}
+
+	justCalibrated := false
+	if roleSpecWantsAutoCalibration(roleSpec) && activeCalibratedTarget(roleSpec, rs, curTerm) == nil {
+		if gw == nil || gw.TotalCompleted <= 0 {
+			if mode != workercore.ModelDeploymentForgerModeObserveOnly {
+				rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+				return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
+			}
+		} else if ct, ok := calibrateRoleSLOTarget(roleSpec.SLO, curTerm, gw, trafficSnap, probeResp.Payload, now); ok {
+			if rs.SLOState == nil {
+				rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+			}
+			rs.SLOState.CalibratedTarget = ct
+			justCalibrated = true
+			if r.Recorder != nil {
+				targetDesc := ""
+				if ct.TargetGenerationTokensPerSecond != nil {
+					targetDesc = fmt.Sprintf("genTPS=%s", ct.TargetGenerationTokensPerSecond.String())
+				} else if ct.TargetRequestsPerSecond != nil {
+					targetDesc = fmt.Sprintf("rps=%s", ct.TargetRequestsPerSecond.String())
+				}
+				r.Recorder.Eventf(mdf, core.EventTypeNormal, "SLOTargetCalibrated",
+					"pinned auto-calibrated SLO target (%s, appliedImprovement=%s%%) for role %s term %d",
+					targetDesc, ct.AppliedImprovementPercent.String(), roleSpec.Name, curTerm)
+			}
+		} else if _, certifiedZero := extractOptimizableKernelShare(trafficSnap, probeResp.Payload); certifiedZero &&
+			mode != workercore.ModelDeploymentForgerModeObserveOnly {
+			if rs.ActiveGeneration < 1 {
+				if nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs); genErr == nil {
+					rs.ActiveGeneration = nextGen
+				}
+			}
+			r.recordSkippedGeneration(
+				mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel,
+				"certified non-overlapped kernel share upper bound 0.000 leaves zero Amdahl-feasible speedup for auto-calibrated SLO target",
+				startedAt, now,
+			)
+			return ctrl.Result{RequeueAfter: cooldown}, nil
+		}
+	}
+
+	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, gw)
 
 	hasTarget, sloMet, deficitRatio := goodputWindowMeetsExplicitSLO(sloCtx, gw)
 	seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
@@ -943,8 +1040,6 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		}
 	}
 
-	mode := effectiveForgerMode(mdf)
-	cooldown := effectiveProbeCooldown(mdf)
 	sloChanged := false
 
 	if mode != workercore.ModelDeploymentForgerModeObserveOnly {
@@ -955,6 +1050,10 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			} else if !gwReadFailed {
 				rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
 			}
+		}
+		if justCalibrated && sloCtx != nil && len(coveredKeys) == 0 && rs.SLOState != nil {
+			rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
+			sloChanged = false
 		}
 		sustainedDeficit := rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
 			rs.SLOState.PromotedGoodputBaseline.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
@@ -1431,6 +1530,58 @@ func (r *ModelDeploymentForgerReconciler) skipGenerationSLOMet(
 		now,
 	)
 	return ctrl.Result{RequeueAfter: cooldown}
+}
+
+func isEnginePluginRequiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr *runtimecontrol.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return strings.EqualFold(strings.TrimSpace(statusErr.ErrorCode), "engine_plugin_required")
+	}
+	return strings.Contains(err.Error(), "engine_plugin_required")
+}
+
+// tryRefreshPostPromotionBaseline captures the steady-state post-promotion Goodput baseline once
+// a newly promoted leader Pod finishes its post-ready windowSeconds warmup, without triggering a
+// premature probe during cooldown. It returns the remaining warmup duration when still warming up.
+func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	now time.Time,
+) time.Duration {
+	if rs == nil || rs.SLOState == nil || rs.SLOState.PromotedGoodputBaseline == nil {
+		return 0
+	}
+	base := rs.SLOState.PromotedGoodputBaseline
+	if base.PromotedManifestDigest == "" || base.SampleCount > 0 {
+		return 0
+	}
+	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if winSec <= 0 {
+		return 0
+	}
+	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name)
+	if err != nil || leaderPod == nil {
+		return 0
+	}
+	if rem := podGoodputWindowWarmupRemaining(leaderPod, winSec, now); rem > 0 {
+		return rem
+	}
+	topo, _ := buildForgeTopologyContext(md, mdRole)
+	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, nil)
+	q := goodputWindowQueryFromSLO(sloCtx, 0, nil, nil)
+	gw, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
+	if gwErr != nil || gw == nil || gw.TotalCompleted <= 0 {
+		return 0
+	}
+	populatePromotedGoodputBaselineFromWindow(base, sloCtx, gw, now)
+	return 0
 }
 
 // resolveSandboxRuntimeClassName returns the cluster RuntimeClass required for the sandbox
@@ -3622,7 +3773,19 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		}
 		*before = *mdf.DeepCopy()
 		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
-		return ctrl.Result{RequeueAfter: effectiveProbeCooldown(mdf)}, nil
+		requeueAfter := effectiveProbeCooldown(mdf)
+		if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
+			rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest != "" &&
+			rs.SLOState.PromotedGoodputBaseline.SampleCount == 0 {
+			if winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole); winSec > 0 {
+				if leader, lErr := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); lErr == nil && leader != nil {
+					if rem := podGoodputWindowWarmupRemaining(leader, winSec, now); rem > 0 && rem < requeueAfter {
+						requeueAfter = rem
+					}
+				}
+			}
+		}
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
 	failureTimeout := time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second

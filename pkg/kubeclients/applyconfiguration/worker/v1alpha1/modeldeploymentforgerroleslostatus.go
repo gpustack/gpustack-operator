@@ -27,6 +27,11 @@ type ModelDeploymentForgerRoleSLOStatusApplyConfiguration struct {
 	// LastReopenTime records when covered kernel keys were most recently reopened for this role.
 	//
 	LastReopenTime *v1.Time `json:"lastReopenTime,omitempty"`
+	// CalibratedTarget records the auto-calibrated, Amdahl-clamped serving throughput target pinned
+	// for the current binding term when spec.roles[].slo.targetImprovementPercent is configured
+	// without an explicit absolute throughput target.
+	//
+	CalibratedTarget *ModelDeploymentForgerCalibratedSLOTargetApplyConfiguration `json:"calibratedTarget,omitempty"`
 }
 
 // ModelDeploymentForgerRoleSLOStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleSLOStatus type for use with
@@ -64,5 +69,13 @@ func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithReopenAttempt
 // If called multiple times, the LastReopenTime field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithLastReopenTime(value v1.Time) *ModelDeploymentForgerRoleSLOStatusApplyConfiguration {
 	b.LastReopenTime = &value
+	return b
+}
+
+// WithCalibratedTarget sets the CalibratedTarget field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the CalibratedTarget field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithCalibratedTarget(value *ModelDeploymentForgerCalibratedSLOTargetApplyConfiguration) *ModelDeploymentForgerRoleSLOStatusApplyConfiguration {
+	b.CalibratedTarget = value
 	return b
 }

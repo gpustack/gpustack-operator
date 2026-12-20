@@ -15,6 +15,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -2123,6 +2124,58 @@ func TestModelDeploymentForgerWebhookKnowledgePacksAndSLO(t *testing.T) {
 			wantField: "spec.roles[0].slo.maxErrorRate",
 		},
 		{
+			name:    "accepts role.slo targetImprovementPercent within (0, 100]",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					WindowSeconds:            300,
+					TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+				}
+			},
+		},
+		{
+			name:    "accepts role.slo targetImprovementPercent at upper bound 100",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					TargetImprovementPercent: ptr.To(resource.MustParse("100")),
+				}
+			},
+		},
+		{
+			name:    "rejects role.slo targetImprovementPercent == 0",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					TargetImprovementPercent: ptr.To(resource.MustParse("0")),
+				}
+			},
+			wantField: "spec.roles[0].slo.targetImprovementPercent",
+			wantMsg:   "greater than 0 and at most 100",
+		},
+		{
+			name:    "rejects negative role.slo targetImprovementPercent",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					TargetImprovementPercent: ptr.To(resource.MustParse("-5")),
+				}
+			},
+			wantField: "spec.roles[0].slo.targetImprovementPercent",
+			wantMsg:   "greater than 0 and at most 100",
+		},
+		{
+			name:    "rejects role.slo targetImprovementPercent > 100",
+			version: supported,
+			mutate: func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					TargetImprovementPercent: ptr.To(resource.MustParse("100.1")),
+				}
+			},
+			wantField: "spec.roles[0].slo.targetImprovementPercent",
+			wantMsg:   "greater than 0 and at most 100",
+		},
+		{
 			name:    "rejects rollout.sloGate maxGoodputRegressionPercent > 100",
 			version: supported,
 			mutate: func(m *workercore.ModelDeploymentForger) {
@@ -2194,4 +2247,27 @@ func TestModelDeploymentForgerWebhookDefaultTmpSizeLimit(t *testing.T) {
 	require.NoError(t, wh.Default(context.Background(), custom))
 	require.NotNil(t, custom.Spec.Sandbox.TmpSizeLimit)
 	assert.True(t, resource.MustParse("8Gi").Equal(*custom.Spec.Sandbox.TmpSizeLimit))
+}
+
+func TestModelDeploymentForgerTargetImprovementPercentRejectsNonNumeric(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "alphabetic", raw: "fast"},
+		{name: "percent suffix", raw: "6%"},
+		{name: "NaN", raw: "NaN"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc := "spec:\n  roles:\n    - name: decode\n      slo:\n        targetImprovementPercent: " + tc.raw + "\n"
+			var mdf workercore.ModelDeploymentForger
+			err := yaml.UnmarshalStrict([]byte(doc), &mdf)
+			require.Error(t, err)
+		})
+	}
 }

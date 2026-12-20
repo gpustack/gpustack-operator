@@ -7630,6 +7630,20 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	Nullable:     true,
 																	XIntOrString: true,
 																},
+																"targetImprovementPercent": {
+																	Description: "TargetImprovementPercent optionally declares a relative throughput improvement goal in\n(0, 100] percent over the steady-state post-ready baseline (for example \"6\" for +6%),\nclamped to the probed Amdahl-feasible single-GPU kernel gain and pinned in status per\nbinding term. Ignored whenever an explicit absolute throughput target is configured.",
+																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																	AnyOf: []v1.JSONSchemaProps{
+																		{
+																			Type: "integer",
+																		},
+																		{
+																			Type: "string",
+																		},
+																	},
+																	Nullable:     true,
+																	XIntOrString: true,
+																},
 																"targetPromptTokensPerSecond": {
 																	Description: "TargetPromptTokensPerSecond optionally sets the target prompt token processing rate in prompt\ntokens per second.",
 																	Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
@@ -8829,6 +8843,108 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															Description: "SLOState records the stable SLO fingerprint, promoted Goodput baseline, and covered-key\nreopen state for this role.",
 															Type:        "object",
 															Properties: map[string]v1.JSONSchemaProps{
+																"calibratedTarget": {
+																	Description: "CalibratedTarget records the auto-calibrated, Amdahl-clamped serving throughput target pinned\nfor the current binding term when spec.roles[].slo.targetImprovementPercent is configured\nwithout an explicit absolute throughput target.",
+																	Type:        "object",
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"appliedImprovementPercent": {
+																			Description: "AppliedImprovementPercent is the effective relative improvement percentage applied after\nclamping targetImprovementPercent to the noise floor and probed Amdahl-feasible gain.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"baselineGenerationTokensPerSecond": {
+																			Description: "BaselineGenerationTokensPerSecond is the steady-state post-ready baseline generation token\nGoodput rate observed when this target was calibrated.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"baselineRequestsPerSecond": {
+																			Description: "BaselineRequestsPerSecond is the steady-state post-ready baseline request Goodput rate\nobserved when this target was calibrated.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"bindingTerm": {
+																			Description: "BindingTerm is the forger-binding term under which this derived target is pinned.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"calibratedAt": {
+																			Description: "CalibratedAt records when this derived target was computed and pinned.",
+																			Type:        "string",
+																			Format:      "date-time",
+																			Nullable:    true,
+																		},
+																		"optimizableShareRatio": {
+																			Description: "OptimizableShareRatio is the probed non-overlapped kernel share fraction in [0, 1] used to\nbound the Amdahl-feasible gain during calibration.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"targetGenerationTokensPerSecond": {
+																			Description: "TargetGenerationTokensPerSecond is the pinned derived generation token Goodput target in\ngeneration tokens per second.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"targetRequestsPerSecond": {
+																			Description: "TargetRequestsPerSecond is the pinned derived request Goodput target in requests per second.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																	},
+																	Nullable: true,
+																},
 																"lastReopenTime": {
 																	Description: "LastReopenTime records when covered kernel keys were most recently reopened for this role.",
 																	Type:        "string",

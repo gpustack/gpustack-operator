@@ -1,0 +1,845 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelforger"
+	"gpustack.ai/gpustack/pkg/modelkernelkey"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+)
+
+type enginePluginMissingProbeClient struct {
+	readyResp  *runtimecontrol.ReadyResponse
+	startCalls int
+}
+
+func (c *enginePluginMissingProbeClient) GetReady(
+	_ context.Context, _ runtimecontrol.Target,
+) (*runtimecontrol.ReadyResponse, error) {
+	return c.readyResp, nil
+}
+
+func (c *enginePluginMissingProbeClient) GetRuntimeConfig(
+	_ context.Context, _ runtimecontrol.Target,
+) (*runtimecontrol.RuntimeConfigState, error) {
+	return &runtimecontrol.RuntimeConfigState{Ready: true, BootID: c.readyResp.BootID}, nil
+}
+
+func (c *enginePluginMissingProbeClient) StartProbe(
+	_ context.Context, _ runtimecontrol.Target, _ runtimecontrol.ProbeRequest,
+) (*runtimecontrol.ProbeResponse, error) {
+	c.startCalls++
+	return nil, &runtimecontrol.HTTPStatusError{
+		Method:     http.MethodPost,
+		Path:       runtimecontrol.PathProbe,
+		StatusCode: http.StatusServiceUnavailable,
+		ErrorCode:  "engine_plugin_required",
+		Message:    "ForgeEnginePlugin/v1 bundle is not staged",
+	}
+}
+
+func (c *enginePluginMissingProbeClient) GetProbe(
+	_ context.Context, _ runtimecontrol.Target,
+) (*runtimecontrol.ProbeResponse, error) {
+	return nil, nil
+}
+
+func (c *enginePluginMissingProbeClient) DeleteProbe(
+	_ context.Context, _ runtimecontrol.Target,
+) (*runtimecontrol.ProbeResponse, error) {
+	return nil, nil
+}
+
+func newAutoSLOTestServingPod(
+	md *workercore.ModelDeployment,
+	roleName, nodeName, podIP string,
+	port int,
+	readyAt time.Time,
+) *core.Pod {
+	cond := core.PodCondition{
+		Type:   core.PodReady,
+		Status: core.ConditionTrue,
+	}
+	if !readyAt.IsZero() {
+		cond.LastTransitionTime = meta.NewTime(readyAt)
+	}
+	return &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: md.Namespace,
+			Name:      md.Name + "-" + roleName + "-0",
+			UID:       types.UID("pod-" + roleName + "-0"),
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:             modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:         md.Name,
+				modelDeploymentLabelKeyComponent:        roleName,
+				modelDeploymentLabelKeyEndpointEligible: modelDeploymentEndpointEligibleValue,
+			},
+			Annotations: map[string]string{
+				"prometheus.io/scrape": "true",
+				"prometheus.io/port":   "8000",
+				"prometheus.io/path":   "/metrics",
+				"prometheus.io/scheme": "http",
+			},
+		},
+		Spec: core.PodSpec{
+			NodeName: nodeName,
+			Containers: []core.Container{
+				{
+					Name:  modelDeploymentMainContainerName,
+					Image: md.Spec.Engine.Image,
+					Ports: []core.ContainerPort{{Name: "http", ContainerPort: int32(port)}},
+				},
+			},
+		},
+		Status: core.PodStatus{
+			Phase:             core.PodRunning,
+			PodIP:             podIP,
+			Conditions:        []core.PodCondition{cond},
+			ContainerStatuses: []core.ContainerStatus{{Name: modelDeploymentMainContainerName, Ready: true}},
+		},
+	}
+}
+
+func TestPodGoodputWindowWarmupRemaining(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 20, 12, 5, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		pod       *core.Pod
+		windowSec float64
+		want      time.Duration
+	}{
+		{
+			name:      "synthetic pod without LastTransitionTime is treated as warmed up",
+			pod:       &core.Pod{Status: core.PodStatus{Conditions: []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}}},
+			windowSec: 300,
+			want:      0,
+		},
+		{
+			name: "pod Ready for 25s of 300s window waits 275s",
+			pod: &core.Pod{Status: core.PodStatus{Conditions: []core.PodCondition{{
+				Type:               core.PodReady,
+				Status:             core.ConditionTrue,
+				LastTransitionTime: meta.NewTime(now.Add(-25 * time.Second)),
+			}}}},
+			windowSec: 300,
+			want:      275 * time.Second,
+		},
+		{
+			name: "pod Ready for exactly 300s of 300s window is warmed up",
+			pod: &core.Pod{Status: core.PodStatus{Conditions: []core.PodCondition{{
+				Type:               core.PodReady,
+				Status:             core.ConditionTrue,
+				LastTransitionTime: meta.NewTime(now.Add(-300 * time.Second)),
+			}}}},
+			windowSec: 300,
+			want:      0,
+		},
+		{
+			name: "pod Ready for 360s of 300s window is warmed up",
+			pod: &core.Pod{Status: core.PodStatus{Conditions: []core.PodCondition{{
+				Type:               core.PodReady,
+				Status:             core.ConditionTrue,
+				LastTransitionTime: meta.NewTime(now.Add(-360 * time.Second)),
+			}}}},
+			windowSec: 300,
+			want:      0,
+		},
+		{
+			name: "windowSeconds <= 0 skips warmup guard",
+			pod: &core.Pod{Status: core.PodStatus{Conditions: []core.PodCondition{{
+				Type:               core.PodReady,
+				Status:             core.ConditionTrue,
+				LastTransitionTime: meta.NewTime(now.Add(-5 * time.Second)),
+			}}}},
+			windowSec: 0,
+			want:      0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, podGoodputWindowWarmupRemaining(tc.pod, tc.windowSec, now))
+		})
+	}
+}
+
+func TestCalibrateRoleSLOTarget(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 20, 12, 10, 0, 0, time.UTC)
+	steadyGW := &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        120,
+		GoodputRequestsPerSecond:              1.5,
+		GoodputRequestsPerSecondCILow:         1.35,
+		GoodputGenerationTokensPerSecond:      347.5,
+		GoodputGenerationTokensPerSecondCILow: 332.0,
+	}
+	shareSnap := func(low, high float64, saturated bool) *modelforger.ForgeTrafficSnapshot {
+		pair := [2]float64{low, high}
+		return &modelforger.ForgeTrafficSnapshot{
+			IsSaturated:                saturated,
+			NonOverlappedShareInterval: modelforger.ForgeShareInterval{Tuple: &pair},
+		}
+	}
+
+	cases := []struct {
+		name           string
+		spec           *workercore.ModelDeploymentForgerRoleSLOSpec
+		snap           *modelforger.ForgeTrafficSnapshot
+		payload        *runtimecontrol.ProbePayload
+		wantOK         bool
+		wantGenTPS     float64
+		wantRPS        float64
+		wantAppliedPct float64
+	}{
+		{
+			name: "within Amdahl feasible range applies requested 6% gain over 347.5 baseline",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+				TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+			},
+			snap:           shareSnap(0.12, 0.171, true),
+			wantOK:         true,
+			wantGenTPS:     347.5 * 1.06,
+			wantAppliedPct: 6.0,
+		},
+		{
+			name: "ambitious 25% request clamps to Amdahl-feasible gain S/(2-S) for S=0.171",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+				TargetImprovementPercent: ptr.To(resource.MustParse("25")),
+			},
+			snap:           shareSnap(0.12, 0.171, true),
+			wantOK:         true,
+			wantGenTPS:     347.5 * (1.0 + 0.171/(2.0-0.171)),
+			wantAppliedPct: (0.171 / (2.0 - 0.171)) * 100.0,
+		},
+		{
+			name: "sub-floor 0.2% request clamps up to 1% noise floor when feasible",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				TargetImprovementPercent: ptr.To(resource.MustParse("0.2")),
+			},
+			snap:           shareSnap(0.12, 0.171, true),
+			wantOK:         true,
+			wantGenTPS:     347.5 * 1.01,
+			wantAppliedPct: 1.0,
+		},
+		{
+			name: "tiny share S=0.01 caps below noise floor so target stays strictly Amdahl-feasible",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+			},
+			snap:           shareSnap(0.005, 0.01, true),
+			wantOK:         true,
+			wantGenTPS:     347.5 * (1.0 + 0.01/1.99),
+			wantAppliedPct: (0.01 / 1.99) * 100.0,
+		},
+		{
+			name: "RequestsPerSecond metric calibrates targetRequestsPerSecond",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				Metric:                   workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond,
+				TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+			},
+			snap:           shareSnap(0.12, 0.171, true),
+			wantOK:         true,
+			wantRPS:        1.5 * 1.05,
+			wantAppliedPct: 5.0,
+		},
+		{
+			name: "explicit absolute target always takes precedence and skips calibration",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:                   300,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("400")),
+				TargetImprovementPercent:        ptr.To(resource.MustParse("6")),
+			},
+			snap:   shareSnap(0.12, 0.171, true),
+			wantOK: false,
+		},
+		{
+			name: "certified zero non-overlapped share refuses calibration",
+			spec: &workercore.ModelDeploymentForgerRoleSLOSpec{
+				WindowSeconds:            300,
+				TargetImprovementPercent: ptr.To(resource.MustParse("6")),
+			},
+			snap: shareSnap(0, 0, true),
+			payload: &runtimecontrol.ProbePayload{
+				WindowMetrics: &runtimecontrol.ProbeWindowMetrics{
+					IsSaturated:                true,
+					NonOverlappedShareInterval: []float64{0, 0},
+				},
+			},
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ct, ok := calibrateRoleSLOTarget(tc.spec, 1, steadyGW, tc.snap, tc.payload, now)
+			require.Equal(t, tc.wantOK, ok)
+			if !tc.wantOK {
+				assert.Nil(t, ct)
+				return
+			}
+			require.NotNil(t, ct)
+			assert.Equal(t, int64(1), ct.BindingTerm)
+			require.NotNil(t, ct.AppliedImprovementPercent)
+			assert.InDelta(t, tc.wantAppliedPct, ct.AppliedImprovementPercent.AsApproximateFloat64(), 1e-3)
+			if tc.wantGenTPS > 0 {
+				require.NotNil(t, ct.TargetGenerationTokensPerSecond)
+				assert.InDelta(t, tc.wantGenTPS, ct.TargetGenerationTokensPerSecond.AsApproximateFloat64(), 1e-2)
+				// Ensure calibrated target never exceeds hard Amdahl ceiling checked by kernelAmdahlGapUnreachable.
+				unreachable, _ := kernelAmdahlGapUnreachable(tc.snap, ct.TargetGenerationTokensPerSecond.AsApproximateFloat64()/steadyGW.GoodputGenerationTokensPerSecond)
+				assert.False(t, unreachable)
+			}
+			if tc.wantRPS > 0 {
+				require.NotNil(t, ct.TargetRequestsPerSecond)
+				assert.InDelta(t, tc.wantRPS, ct.TargetRequestsPerSecond.AsApproximateFloat64(), 1e-3)
+			}
+		})
+	}
+}
+
+func TestModelDeploymentForger_PostReadyWarmupGuardPreventsColdStartPollution(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.11, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(25 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:                   300,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("370")),
+		}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                        6,
+			GoodputRequestsPerSecond:              0.02,
+			GoodputRequestsPerSecondCILow:         0.01,
+			GoodputGenerationTokensPerSecond:      4.686667,
+			GoodputGenerationTokensPerSecondCILow: 2.1,
+			TTFTMilliseconds:                      120,
+			ITLMilliseconds:                       25,
+			ErrorRate:                             0,
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(32),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// First reconcile adds finalizer; second runs idle role under cold-start window (25s < 300s).
+	_, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	res, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 275*time.Second, res.RequeueAfter)
+	assert.Equal(t, 0, sentinel.ProbeStartCalls, "must not start probe during post-ready warmup window")
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+	assert.Nil(t, rs.SLOState, "cold-start partial window must not pollute promotedGoodputBaseline")
+	assert.Empty(t, rs.Generations, "cold-start partial window must not trigger spurious SLOGapUnreachableByKernel skip")
+
+	// Defense-in-depth: even if finishCompletedProbe runs when a pod rolled mid-probe (25s Ready),
+	// it must not pollute baseline or emit SLOGapUnreachableByKernel.
+	before := liveMDF.DeepCopy()
+	probeResp := &runtimecontrol.ProbeResponse{
+		BootID:  sentinel.BootID,
+		State:   runtimecontrol.ProbeStateCompleted,
+		Payload: sentinel.ProbePayload,
+	}
+	resFinish, err := rec.finishCompletedProbe(
+		ctx, before, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0],
+		findForgerRoleStatus(&liveMDF, "decode"), &forgerBlockState{}, "node-0", probeResp, curNow, curNow,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 275*time.Second, resFinish.RequeueAfter)
+	rsAfterFinish := findForgerRoleStatus(&liveMDF, "decode")
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rsAfterFinish.Phase)
+	assert.Nil(t, rsAfterFinish.SLOState)
+	assert.Empty(t, rsAfterFinish.Generations)
+	assert.Empty(t, rsAfterFinish.ObservedBottlenecks)
+
+	// Once full 300s post-ready window elapses with steady-state GenTPS=347.5 (required 370/347.5=1.065x < 1.206x),
+	// probing and forging proceed cleanly without spurious SLOGapUnreachableByKernel.
+	curNow = readyAt.Add(305 * time.Second)
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        180,
+		GoodputRequestsPerSecond:              1.2,
+		GoodputRequestsPerSecondCILow:         1.1,
+		GoodputGenerationTokensPerSecond:      347.5,
+		GoodputGenerationTokensPerSecondCILow: 336.0,
+		TTFTMilliseconds:                      180,
+		ITLMilliseconds:                       22,
+		ErrorRate:                             0,
+	}
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.SLOState)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.InDelta(t, 347.5, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	assert.Equal(t, int64(180), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+}
+
+func TestModelDeploymentForger_AutoCalibrationLifecyclePinningAndSLOMet(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(20 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            300,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("25")),
+			TTFTTargetMilliseconds:   ptr.To(resource.MustParse("500")),
+			ITLTargetMilliseconds:    ptr.To(resource.MustParse("40")),
+		}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                        180,
+			GoodputRequestsPerSecond:              1.2,
+			GoodputRequestsPerSecondCILow:         1.1,
+			GoodputGenerationTokensPerSecond:      347.5,
+			GoodputGenerationTokensPerSecondCILow: 335.0,
+			TTFTMilliseconds:                      180,
+			TTFTMillisecondsCIHigh:                220,
+			ITLMilliseconds:                       22,
+			ITLMillisecondsCIHigh:                 26,
+			ErrorRate:                             0,
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(32),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// 1. Warmup hold before 300s post-ready window completes.
+	_, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	res, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 280*time.Second, res.RequeueAfter)
+	assert.Equal(t, 0, sentinel.ProbeStartCalls)
+
+	// 2. Post-ready steady-state probe calibrates, clamps 25% -> S/(2-S) (~9.35%) for S=0.171,
+	// pins target in status for term 1, never mutates spec, and transitions to Forging.
+	curNow = readyAt.Add(305 * time.Second)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	assert.Nil(t, liveMDF.Spec.Roles[0].SLO.TargetGenerationTokensPerSecond, "auto-calibration must never mutate spec")
+	require.NotNil(t, liveMDF.Status.Binding)
+	assert.Equal(t, int64(1), liveMDF.Status.Binding.Term)
+
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.ActiveSandbox)
+	require.NotNil(t, rs.SLOState)
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+
+	wantTarget := 347.5 * (1.0 + 0.171/(2.0-0.171))
+	assert.Equal(t, int64(1), rs.SLOState.CalibratedTarget.BindingTerm)
+	assert.InDelta(t, wantTarget, rs.SLOState.CalibratedTarget.TargetGenerationTokensPerSecond.AsApproximateFloat64(), 0.02)
+	assert.InDelta(t, 347.5, rs.SLOState.CalibratedTarget.BaselineGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+
+	// Verify ForgeRequest.SLO inside input ConfigMap carries the calibrated target.
+	var inputCM core.ConfigMap
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: rs.ActiveSandbox.ConfigMapName}, &inputCM))
+	var freq modelforger.ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(inputCM.Data[modelforger.ForgeRequestFileName]), &freq))
+	require.NotNil(t, freq.SLO)
+	require.NotNil(t, freq.SLO.TargetGenerationTokensPerSecond)
+	assert.InDelta(t, wantTarget, *freq.SLO.TargetGenerationTokensPerSecond, 0.02)
+	assert.Equal(t, rs.SLOState.SLOFingerprint, freq.SLO.SLOFingerprint)
+
+	// Verify Prometheus collector exports gpustack_forger_slo_target for Grafana dashed line.
+	collector := NewModelDeploymentForgerCollector(cli, nil, func() bool { return true })
+	collector.now = func() time.Time { return curNow }
+	reg := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg.Register(collector))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	byName := make(map[string]*dto.MetricFamily, len(families))
+	for _, mf := range families {
+		byName[mf.GetName()] = mf
+	}
+	assertMetricValue(t, byName, "gpustack_forger_slo_target", map[string]string{"role": "decode", "metric": "gen_tps"}, wantTarget)
+
+	// 3. Same-term traffic drift does not move the pinned target.
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        140,
+		GoodputRequestsPerSecond:              1.0,
+		GoodputRequestsPerSecondCILow:         0.9,
+		GoodputGenerationTokensPerSecond:      310.0,
+		GoodputGenerationTokensPerSecondCILow: 295.0,
+		TTFTMilliseconds:                      190,
+		TTFTMillisecondsCIHigh:                230,
+		ITLMilliseconds:                       24,
+		ITLMillisecondsCIHigh:                 29,
+		ErrorRate:                             0,
+	}
+	beforeDrift := liveMDF.DeepCopy()
+	probeResp := &runtimecontrol.ProbeResponse{
+		BootID:  sentinel.BootID,
+		State:   runtimecontrol.ProbeStateCompleted,
+		Payload: sentinel.ProbePayload,
+	}
+	_, err = rec.finishCompletedProbe(
+		ctx, beforeDrift, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0],
+		findForgerRoleStatus(&liveMDF, "decode"), &forgerBlockState{}, "node-0", probeResp, curNow, curNow,
+	)
+	require.NoError(t, err)
+	assert.InDelta(t, wantTarget, findForgerRoleStatus(&liveMDF, "decode").SLOState.CalibratedTarget.TargetGenerationTokensPerSecond.AsApproximateFloat64(), 0.02,
+		"traffic drift within the same binding term must not move pinned calibratedTarget")
+
+	// 4. Post-promotion warmup guard + SLO MET convergence:
+	// Simulate newly promoted pod Ready 15s ago -> updateRoleSLOStateOnPromotion must preserve
+	// calibratedTarget and skip partial cold-start baseline snapshot (SampleCount == 0).
+	promotedReadyAt := curNow.Add(10 * time.Minute)
+	curNow = promotedReadyAt.Add(15 * time.Second)
+	var livePod core.Pod
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), &livePod))
+	livePod.Status.Conditions[0].LastTransitionTime = meta.NewTime(promotedReadyAt)
+	require.NoError(t, cli.Status().Update(ctx, &livePod))
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	finNow := meta.NewTime(curNow)
+	rs.Generations = []workercore.ModelDeploymentForgerGenerationStatus{{
+		Generation: 1,
+		Outcome:    workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+		Reason:     "Promoted",
+		FinishedAt: &finNow,
+	}}
+	rec.updateRoleSLOStateOnPromotion(ctx, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, "sha256:promoted1", curNow)
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+	assert.InDelta(t, wantTarget, rs.SLOState.CalibratedTarget.TargetGenerationTokensPerSecond.AsApproximateFloat64(), 0.02)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.Equal(t, int64(0), rs.SLOState.PromotedGoodputBaseline.SampleCount, "newly promoted pod still warming up must not pollute baseline")
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+	// Once promoted pod completes full 300s steady-state window and sustains GenTPS >= derivedTarget,
+	// reconcileIdleRole refreshes PromotedGoodputBaseline -> ServingSLOMet flips to true and gpustack_forger_slo_met == 1.
+	curNow = promotedReadyAt.Add(305 * time.Second)
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        220,
+		GoodputRequestsPerSecond:              1.4,
+		GoodputRequestsPerSecondCILow:         1.3,
+		GoodputGenerationTokensPerSecond:      395.0,
+		GoodputGenerationTokensPerSecondCILow: 384.0,
+		TTFTMilliseconds:                      170,
+		TTFTMillisecondsCIHigh:                200,
+		ITLMilliseconds:                       20,
+		ITLMillisecondsCIHigh:                 24,
+		ErrorRate:                             0,
+	}
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.Equal(t, int64(220), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+	assert.True(t, rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
+
+	// Verify collector now reports gpustack_forger_slo_met == 1.
+	reg2 := prometheus.NewPedanticRegistry()
+	require.NoError(t, reg2.Register(collector))
+	families2, err := reg2.Gather()
+	require.NoError(t, err)
+	byName2 := make(map[string]*dto.MetricFamily, len(families2))
+	for _, mf := range families2 {
+		byName2[mf.GetName()] = mf
+	}
+	assertMetricValue(t, byName2, "gpustack_forger_slo_met", map[string]string{"role": "decode"}, 1.0)
+
+	// After cooldown elapses, probe confirms SLO MET and skips without launching a new sandbox.
+	curNow = curNow.Add(15 * time.Minute)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+	require.NotEmpty(t, rs.Generations)
+	assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, rs.Generations[0].Outcome)
+	assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOMet, rs.Generations[0].Reason)
+
+	// 5. Term change (Suspend -> Active bumps binding.term to 2) resets and recalibrates cleanly.
+	liveMDF.Spec.Suspend = true
+	require.NoError(t, cli.Update(ctx, &liveMDF))
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	liveMDF.Spec.Suspend = false
+	require.NoError(t, cli.Update(ctx, &liveMDF))
+
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        240,
+		GoodputRequestsPerSecond:              1.6,
+		GoodputRequestsPerSecondCILow:         1.5,
+		GoodputGenerationTokensPerSecond:      420.0,
+		GoodputGenerationTokensPerSecondCILow: 405.0,
+		TTFTMilliseconds:                      160,
+		TTFTMillisecondsCIHigh:                190,
+		ITLMilliseconds:                       19,
+		ITLMillisecondsCIHigh:                 23,
+		ErrorRate:                             0,
+	}
+	curNow = curNow.Add(15 * time.Minute)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	require.NotNil(t, liveMDF.Status.Binding)
+	assert.Equal(t, int64(2), liveMDF.Status.Binding.Term)
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+	assert.Equal(t, int64(2), rs.SLOState.CalibratedTarget.BindingTerm)
+	wantTerm2Target := 420.0 * (1.0 + 0.171/(2.0-0.171))
+	assert.InDelta(t, wantTerm2Target, rs.SLOState.CalibratedTarget.TargetGenerationTokensPerSecond.AsApproximateFloat64(), 0.02)
+}
+
+func TestModelDeploymentForger_ExplicitTargetTakesPrecedenceOverAutoCalibration(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(305 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:                   300,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("365")),
+			TargetImprovementPercent:        ptr.To(resource.MustParse("20")),
+		}
+	})
+
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                        180,
+			GoodputRequestsPerSecond:              1.2,
+			GoodputRequestsPerSecondCILow:         1.1,
+			GoodputGenerationTokensPerSecond:      347.5,
+			GoodputGenerationTokensPerSecondCILow: 335.0,
+			TTFTMilliseconds:                      180,
+			ITLMilliseconds:                       22,
+			ErrorRate:                             0,
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(32),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	_, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.SLOState)
+	assert.Nil(t, rs.SLOState.CalibratedTarget, "explicit absolute target must bypass auto-calibration")
+
+	var inputCM core.ConfigMap
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: rs.ActiveSandbox.ConfigMapName}, &inputCM))
+	var freq modelforger.ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(inputCM.Data[modelforger.ForgeRequestFileName]), &freq))
+	require.NotNil(t, freq.SLO)
+	require.NotNil(t, freq.SLO.TargetGenerationTokensPerSecond)
+	assert.InDelta(t, 365.0, *freq.SLO.TargetGenerationTokensPerSecond, 1e-6)
+}
+
+func TestModelDeploymentForger_ObserveOnlyEnginePluginRequiredBackoff(t *testing.T) {
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(10 * time.Minute)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", "10.0.0.10", 8000, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Mode = workercore.ModelDeploymentForgerModeObserveOnly
+		m.Spec.Probe.CooldownSeconds = 600
+		m.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+	})
+
+	probeCli := &enginePluginMissingProbeClient{
+		readyResp: &runtimecontrol.ReadyResponse{Ready: true, BootID: "boot-1"},
+	}
+	recorder := record.NewFakeRecorder(16)
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      recorder,
+		Now:           func() time.Time { return curNow },
+		ProbeClient:   probeCli,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: "10.0.0.10", Port: 8000}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// Reconcile 1 adds finalizer; reconcile 2 hits 503 engine_plugin_required.
+	_, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	res1, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 600*time.Second, res1.RequeueAfter, "ObserveOnly must back off to cooldownSeconds instead of tight-loop 503 spam")
+
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey],
+		"ObserveOnly must not mutate target ModelDeployment")
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	blocked := findForgerCondition(&liveMDF, workercore.ModelDeploymentForgerConditionTypeBlocked)
+	require.NotNil(t, blocked)
+	assert.Equal(t, meta.ConditionTrue, blocked.Status)
+	assert.Equal(t, workercore.ModelDeploymentForgerReasonEnginePluginRequired, blocked.Reason)
+	assert.Contains(t, blocked.Message, "ObserveOnly")
+	assert.Contains(t, blocked.Message, "stage-engine-plugin")
+
+	// A second reconcile while already Blocked=EnginePluginRequired must not spam duplicate warning events.
+	res2, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, 600*time.Second, res2.RequeueAfter)
+
+	var events []string
+	for len(recorder.Events) > 0 {
+		events = append(events, <-recorder.Events)
+	}
+	assert.Len(t, events, 1, "expected a single transition warning event without spam on subsequent reconciles")
+}

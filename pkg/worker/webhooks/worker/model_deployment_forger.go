@@ -562,6 +562,15 @@ func validateModelDeploymentForgerRoleSLO(
 		))
 	}
 
+	if slo.TargetImprovementPercent != nil &&
+		(slo.TargetImprovementPercent.Cmp(modelDeploymentForgerZeroQty) <= 0 ||
+			slo.TargetImprovementPercent.Cmp(modelDeploymentForgerOneHundredQty) > 0) {
+		errs = append(errs, field.Invalid(
+			sloPath.Child("targetImprovementPercent"), slo.TargetImprovementPercent.String(),
+			"must be greater than 0 and at most 100",
+		))
+	}
+
 	return errs
 }
 

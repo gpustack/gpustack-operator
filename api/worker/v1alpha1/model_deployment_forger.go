@@ -179,6 +179,10 @@ const (
 	// ModelDeploymentForgerReasonBudgetExhausted says the sandbox runner exited after exhausting its
 	// configured budget, so forging pauses under Blocked=True until spec.sandbox changes.
 	ModelDeploymentForgerReasonBudgetExhausted = "BudgetExhausted"
+
+	// ModelDeploymentForgerReasonEnginePluginRequired says the target serving Pod does not have a
+	// ForgeEnginePlugin/v1 bundle staged for sentinel probing.
+	ModelDeploymentForgerReasonEnginePluginRequired = "EnginePluginRequired"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
@@ -486,6 +490,14 @@ type ModelDeploymentForgerRoleSLOSpec struct {
 	//
 	// +optional
 	MaxErrorRate *resource.Quantity `json:"maxErrorRate,omitempty" protobuf:"bytes,10,opt,name=maxErrorRate"`
+
+	// TargetImprovementPercent optionally declares a relative throughput improvement goal in
+	// (0, 100] percent over the steady-state post-ready baseline (for example "6" for +6%),
+	// clamped to the probed Amdahl-feasible single-GPU kernel gain and pinned in status per
+	// binding term. Ignored whenever an explicit absolute throughput target is configured.
+	//
+	// +optional
+	TargetImprovementPercent *resource.Quantity `json:"targetImprovementPercent,omitempty" protobuf:"bytes,11,opt,name=targetImprovementPercent"` // nolint: lll
 }
 
 // ModelDeploymentForgerProbeSpec configures bounded short-window sentinel profiling.
@@ -1135,6 +1147,62 @@ type ModelDeploymentForgerRoleSLOStatus struct {
 	//
 	// +optional
 	LastReopenTime *meta.Time `json:"lastReopenTime,omitempty" protobuf:"bytes,4,opt,name=lastReopenTime"`
+
+	// CalibratedTarget records the auto-calibrated, Amdahl-clamped serving throughput target pinned
+	// for the current binding term when spec.roles[].slo.targetImprovementPercent is configured
+	// without an explicit absolute throughput target.
+	//
+	// +optional
+	CalibratedTarget *ModelDeploymentForgerCalibratedSLOTarget `json:"calibratedTarget,omitempty" protobuf:"bytes,5,opt,name=calibratedTarget"` // nolint: lll
+}
+
+// ModelDeploymentForgerCalibratedSLOTarget records a baseline-anchored, Amdahl-feasible throughput
+// target derived once per binding term from a full post-ready observation window and initial probe.
+type ModelDeploymentForgerCalibratedSLOTarget struct {
+	// BindingTerm is the forger-binding term under which this derived target is pinned.
+	//
+	// +optional
+	BindingTerm int64 `json:"bindingTerm,omitempty" protobuf:"varint,1,opt,name=bindingTerm"`
+
+	// TargetGenerationTokensPerSecond is the pinned derived generation token Goodput target in
+	// generation tokens per second.
+	//
+	// +optional
+	TargetGenerationTokensPerSecond *resource.Quantity `json:"targetGenerationTokensPerSecond,omitempty" protobuf:"bytes,2,opt,name=targetGenerationTokensPerSecond"` // nolint: lll
+
+	// TargetRequestsPerSecond is the pinned derived request Goodput target in requests per second.
+	//
+	// +optional
+	TargetRequestsPerSecond *resource.Quantity `json:"targetRequestsPerSecond,omitempty" protobuf:"bytes,3,opt,name=targetRequestsPerSecond"` // nolint: lll
+
+	// BaselineGenerationTokensPerSecond is the steady-state post-ready baseline generation token
+	// Goodput rate observed when this target was calibrated.
+	//
+	// +optional
+	BaselineGenerationTokensPerSecond *resource.Quantity `json:"baselineGenerationTokensPerSecond,omitempty" protobuf:"bytes,4,opt,name=baselineGenerationTokensPerSecond"` // nolint: lll
+
+	// BaselineRequestsPerSecond is the steady-state post-ready baseline request Goodput rate
+	// observed when this target was calibrated.
+	//
+	// +optional
+	BaselineRequestsPerSecond *resource.Quantity `json:"baselineRequestsPerSecond,omitempty" protobuf:"bytes,5,opt,name=baselineRequestsPerSecond"` // nolint: lll
+
+	// AppliedImprovementPercent is the effective relative improvement percentage applied after
+	// clamping targetImprovementPercent to the noise floor and probed Amdahl-feasible gain.
+	//
+	// +optional
+	AppliedImprovementPercent *resource.Quantity `json:"appliedImprovementPercent,omitempty" protobuf:"bytes,6,opt,name=appliedImprovementPercent"` // nolint: lll
+
+	// OptimizableShareRatio is the probed non-overlapped kernel share fraction in [0, 1] used to
+	// bound the Amdahl-feasible gain during calibration.
+	//
+	// +optional
+	OptimizableShareRatio *resource.Quantity `json:"optimizableShareRatio,omitempty" protobuf:"bytes,7,opt,name=optimizableShareRatio"` // nolint: lll
+
+	// CalibratedAt records when this derived target was computed and pinned.
+	//
+	// +optional
+	CalibratedAt *meta.Time `json:"calibratedAt,omitempty" protobuf:"bytes,8,opt,name=calibratedAt"`
 }
 
 // ModelDeploymentForgerGoodputBaseline summarizes the sanitized Goodput and latency baseline
