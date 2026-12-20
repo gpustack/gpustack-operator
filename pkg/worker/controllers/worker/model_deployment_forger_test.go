@@ -3436,7 +3436,7 @@ func TestModelDeploymentForger_DefaultsResolversAndHistoryBounds(t *testing.T) {
 	assert.Equal(t, forgerDefaultMaxKernels, effectiveMaxKernelsPerGeneration(nil))
 	assert.Equal(t, modelforger.DefaultMinSpeedupRatio, effectiveMinSpeedupRatio(nil))
 	assert.Equal(t, modelforger.DefaultMinSpeedupRatio, effectiveMinSpeedupRatio(&workercore.ModelDeploymentForgerRoleSpec{MinSpeedupRatio: "bad"}))
-	assert.Equal(t, int64(forgerDefaultSandboxTimeoutSeconds), effectiveSandboxTimeoutSeconds(nil))
+	assert.Equal(t, forgerDefaultSandboxTimeoutSeconds, effectiveSandboxTimeoutSeconds(nil))
 	assert.Equal(t, int64(900), effectiveSandboxTimeoutSeconds(&workercore.ModelDeploymentForger{
 		Spec: workercore.ModelDeploymentForgerSpec{
 			Sandbox: workercore.ModelDeploymentForgerSandboxSpec{ActiveDeadlineSeconds: 900},
