@@ -1786,7 +1786,6 @@ func TestValidateVerificationReport_PartialPassRules(t *testing.T) {
 	require.ErrorContains(t, ValidateVerificationReport(&badNonPartialDupKey, sourceDigest), "duplicated")
 }
 
-
 func TestValidateForgeRequestWallTimeBudgetSeconds(t *testing.T) {
 	t.Parallel()
 	validKey := "vllm/0.8/nvidia/sm_90a/rmsnorm/0123456789abcdef"
