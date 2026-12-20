@@ -2154,7 +2154,6 @@ func TestBuildInputConfigMap_SecondaryEvictionRetainsModelProfileAndCaptureUnits
 	require.Equal(t, map[string]float64{"num_tokens=1": 2.1}, req.BucketBaselineLatenciesUs[key])
 }
 
-
 func TestDeriveRunnerWallTimeBudgetSeconds(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

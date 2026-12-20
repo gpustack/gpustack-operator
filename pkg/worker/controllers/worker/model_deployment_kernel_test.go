@@ -1420,12 +1420,12 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
 					}},
 					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
-						BootID:                                fmt.Sprintf("boot-canary-%d", ord),
-						WindowSeconds:                         60,
-						TotalCompleted:                        52,
-						NGood:                                 51,
-						ArrivalRequestsPerSecond:              1.02,
-						GoodputRequestsPerSecond:              0.86,
+						BootID:                   fmt.Sprintf("boot-canary-%d", ord),
+						WindowSeconds:            60,
+						TotalCompleted:           52,
+						NGood:                    51,
+						ArrivalRequestsPerSecond: 1.02,
+						GoodputRequestsPerSecond: 0.86,
 						// Realistic small-sample 95% Poisson/log-normal lower bounds sit well below
 						// baseline * (1 - 0.02) even when point Goodput beats baseline; canary regression
 						// must compare point estimates apples-to-apples against the baseline point estimate.
