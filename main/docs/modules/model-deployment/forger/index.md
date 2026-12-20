@@ -58,7 +58,7 @@ spec:
         scope: Role  # default: Role; enum: Role, Deployment
         windowSeconds: 60  # range 10..3600; default: 60
         metric: Goodput  # default: Goodput; also Generation/Prompt/TotalTokensPerSecond, RequestsPerSecond
-        targetGenerationTokensPerSecond: "120"  # optional; also targetRequestsPerSecond, targetPromptTokensPerSecond
+        targetGenerationTokensPerSecond: "120"  # optional; also targetRequestsPerSecond, targetPromptTokensPerSecond, or relative targetImprovementPercent
         ttftTargetMilliseconds: "500"  # optional; evaluated at latencyQuantile (default: 0.95)
         itlTargetMilliseconds: "40"  # optional; maxErrorRate defaults to 0.01
   probe:
@@ -124,6 +124,19 @@ Local SLO checks read `/gpustack/v1/goodput_window` over the rolling *`windowSec
 `60` s), not offline benchmark averages. Calibrate *`spec.roles[].slo`* against that statistic so
 forging triggers on real latency gaps without collapsing Goodput:
 
+- **Auto-calibrate relative targets (`targetImprovementPercent`)**: Set *`targetImprovementPercent`*
+  (`(0, 100]`, for example `"6"`) and omit explicit absolute throughput targets to avoid manual
+  `ObserveOnly` tuning. After a full post-ready *`windowSeconds`* window, the operator clamps the
+  gain to `S / (2 - S)`, pins it in `status.roles[].sloState.calibratedTarget` per `binding.term`
+  (never mutating `spec`), exports `gpustack_forger_slo_target`, and starts `Forging`.
+- **Post-ready warmup guard**: Whenever an SLO or `sloGate` is configured, the operator waits for
+  the leader `Pod`'s `Ready` age to reach *`windowSeconds`* before recording
+  `promotedGoodputBaseline`, evaluating deficits, calibrating targets, or skipping via
+  `SLOGapUnreachableByKernel`, avoiding cold-start partial-window pollution.
+- **Explicit absolute targets always win**: Setting *`targetGenerationTokensPerSecond`*,
+  *`targetRequestsPerSecond`*, or *`targetPromptTokensPerSecond`* (or inheriting targets from a
+  bound `ModelDeploymentScaler` when *`spec.roles[].slo`* is omitted) always takes precedence
+  over *`targetImprovementPercent`*.
 - **Tail quantile with upper confidence bound (`p95`)**: *`ttftTargetMilliseconds`* and
   *`itlTargetMilliseconds`* evaluate the empirical *`latencyQuantile`* (default `0.95`, using
   per-request P95 SSE inter-token latency for *ITL* when `generation_tokens >= 2`) and require the
@@ -131,13 +144,10 @@ forging triggers on real latency gaps without collapsing Goodput:
 - **Avoid pasting benchmark TPOT `p50`**: Offline benchmarks often report mean or median (`p50`)
   TPOT. Under mixed-length traffic and concurrent prefill bursts, rolling `p95` ITL and its
   `ci_high` bound sit noticeably higher than median TPOT.
-- **Inherit from `ModelDeploymentScaler` or observe first**: Omit *`spec.roles[].slo`* to inherit
-  targets from a bound `ModelDeploymentScaler`. Otherwise start in `mode: ObserveOnly` under
-  representative traffic for **5–10 minutes** until caches warm and rolling windows stabilize.
-- **Tighten from the steady-state `p95` plateau**: Read the steady-state observed *TTFT* and *ITL*
-  plateau from the Forger Grafana dashboard (ignoring cold-start or single-window spikes), then set
+- **Manual latency tightening**: If you prefer explicit latency ceilings, read the steady-state
+  observed *TTFT* and *ITL* plateau from the Forger Grafana dashboard and set
   *`ttftTargetMilliseconds`* and *`itlTargetMilliseconds`* to your business SLA — or tighten the
-  steady-state `p95` plateau by **15%–30%** before switching to `Shadow` or `Active`.
+  steady-state `p95` plateau by **15%–30%**.
 
 ### Sandbox runner
 
@@ -550,7 +560,7 @@ Separate transient holds (self-healing) from persistent holds (require a spec ed
 |---|---|---|---|
 | `mdf` `Bound` | `True` (`Bound`) | — | `False` (`TargetNotFound`, `AlreadyBound`, `TargetReplaced`, `InvalidBinding`) |
 | `mdf` `Active` | `True` (`Active`) | `False` (`ShadowMode`, `ObserveOnlyMode`) | `False` (`Suspended`) |
-| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
+| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`, `EnginePluginRequired`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
 | `mdf` `Ready` | `True` (`Idle`, `RollbackCompleted`) | `False` (`InProgress`) | `False` (`Degraded`) |
 | `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerMisconfigured` on runner exit `2`/`3`; edit `spec.sandbox.runner`) |
 | `mkart` / `mdfsa` | `Resolved=True`, `Degraded=False`, `Pinned=True` | `Resolved=False` (`Resolving`) | `Resolved=False` (`SourceLost`, `DigestMismatch`), `Pinned=False` (`PinnedCapacityExceeded`), `mkart` `status.quarantined: true` |
@@ -560,6 +570,7 @@ Separate transient holds (self-healing) from persistent holds (require a spec ed
 | Symptom | Signal | Resolution |
 |---|---|---|
 | Probing or promotion paused | `Blocked=True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`) | Unpause the role, wait for `runtimeControl` sync, or wait for retirement to finish. |
+| Probe blocked on missing plugin | `Blocked=True` (`EnginePluginRequired`) | In `ObserveOnly` or `Shadow`, switch to `Active` (or stage `ForgeEnginePlugin/v1`) because non-mutating modes do not inject `stage-engine-plugin`; in `Active`, wait for serving `Pod`s to roll out. |
 | `ForgeSandbox` stuck pending | `Blocked=True` (`SandboxQuotaPending`) | Free `1` accelerator unit in the target `ClusterQueue` or raise *`sandbox.priorityClassName`*. |
 | Multi-node rollout blocked | `KernelsReady=False` (`PeerSyncDisabled`) | Enable `model-store-peer-sync` and set `modelManager.port: 32445` on consumer `Node`s. |
 | Previous state not mounted | Generation message `[previousState=Unavailable ...]` | Check `mdfsa` node readiness across candidate `Node`s or enable `model-store-peer-sync`. |

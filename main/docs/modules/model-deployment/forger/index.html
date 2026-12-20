@@ -1294,7 +1294,7 @@ Replace them with your external runner image and provider settings:</p>
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">scope</span><span class="p">:</span><span class="w"> </span><span class="l">Role </span><span class="w"> </span><span class="c"># default: Role; enum: Role, Deployment</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">windowSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">60</span><span class="w">  </span><span class="c"># range 10..3600; default: 60</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">metric</span><span class="p">:</span><span class="w"> </span><span class="l">Goodput </span><span class="w"> </span><span class="c"># default: Goodput; also Generation/Prompt/TotalTokensPerSecond, RequestsPerSecond</span><span class="w">
-</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">targetGenerationTokensPerSecond</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;120&#34;</span><span class="w">  </span><span class="c"># optional; also targetRequestsPerSecond, targetPromptTokensPerSecond</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">targetGenerationTokensPerSecond</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;120&#34;</span><span class="w">  </span><span class="c"># optional; also targetRequestsPerSecond, targetPromptTokensPerSecond, or relative targetImprovementPercent</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">ttftTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;500&#34;</span><span class="w">  </span><span class="c"># optional; evaluated at latencyQuantile (default: 0.95)</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">itlTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;40&#34;</span><span class="w">  </span><span class="c"># optional; maxErrorRate defaults to 0.01</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">probe</span><span class="p">:</span><span class="w">
@@ -1359,6 +1359,19 @@ release target binding while keeping published artifacts.</li>
 <code>60</code> s), not offline benchmark averages. Calibrate <em><code>spec.roles[].slo</code></em> against that statistic so
 forging triggers on real latency gaps without collapsing Goodput:</p>
 <ul>
+<li><strong>Auto-calibrate relative targets (<code>targetImprovementPercent</code>)</strong>: Set <em><code>targetImprovementPercent</code></em>
+(<code>(0, 100]</code>, for example <code>&quot;6&quot;</code>) and omit explicit absolute throughput targets to avoid manual
+<code>ObserveOnly</code> tuning. After a full post-ready <em><code>windowSeconds</code></em> window, the operator clamps the
+gain to <code>S / (2 - S)</code>, pins it in <code>status.roles[].sloState.calibratedTarget</code> per <code>binding.term</code>
+(never mutating <code>spec</code>), exports <code>gpustack_forger_slo_target</code>, and starts <code>Forging</code>.</li>
+<li><strong>Post-ready warmup guard</strong>: Whenever an SLO or <code>sloGate</code> is configured, the operator waits for
+the leader <code>Pod</code>&rsquo;s <code>Ready</code> age to reach <em><code>windowSeconds</code></em> before recording
+<code>promotedGoodputBaseline</code>, evaluating deficits, calibrating targets, or skipping via
+<code>SLOGapUnreachableByKernel</code>, avoiding cold-start partial-window pollution.</li>
+<li><strong>Explicit absolute targets always win</strong>: Setting <em><code>targetGenerationTokensPerSecond</code></em>,
+<em><code>targetRequestsPerSecond</code></em>, or <em><code>targetPromptTokensPerSecond</code></em> (or inheriting targets from a
+bound <code>ModelDeploymentScaler</code> when <em><code>spec.roles[].slo</code></em> is omitted) always takes precedence
+over <em><code>targetImprovementPercent</code></em>.</li>
 <li><strong>Tail quantile with upper confidence bound (<code>p95</code>)</strong>: <em><code>ttftTargetMilliseconds</code></em> and
 <em><code>itlTargetMilliseconds</code></em> evaluate the empirical <em><code>latencyQuantile</code></em> (default <code>0.95</code>, using
 per-request P95 SSE inter-token latency for <em>ITL</em> when <code>generation_tokens &gt;= 2</code>) and require the
@@ -1366,13 +1379,10 @@ order-statistic 95% upper bound (<code>ci_high &lt;= target</code>) plus per-req
 <li><strong>Avoid pasting benchmark TPOT <code>p50</code></strong>: Offline benchmarks often report mean or median (<code>p50</code>)
 TPOT. Under mixed-length traffic and concurrent prefill bursts, rolling <code>p95</code> ITL and its
 <code>ci_high</code> bound sit noticeably higher than median TPOT.</li>
-<li><strong>Inherit from <code>ModelDeploymentScaler</code> or observe first</strong>: Omit <em><code>spec.roles[].slo</code></em> to inherit
-targets from a bound <code>ModelDeploymentScaler</code>. Otherwise start in <code>mode: ObserveOnly</code> under
-representative traffic for <strong>5–10 minutes</strong> until caches warm and rolling windows stabilize.</li>
-<li><strong>Tighten from the steady-state <code>p95</code> plateau</strong>: Read the steady-state observed <em>TTFT</em> and <em>ITL</em>
-plateau from the Forger Grafana dashboard (ignoring cold-start or single-window spikes), then set
+<li><strong>Manual latency tightening</strong>: If you prefer explicit latency ceilings, read the steady-state
+observed <em>TTFT</em> and <em>ITL</em> plateau from the Forger Grafana dashboard and set
 <em><code>ttftTargetMilliseconds</code></em> and <em><code>itlTargetMilliseconds</code></em> to your business SLA — or tighten the
-steady-state <code>p95</code> plateau by <strong>15%–30%</strong> before switching to <code>Shadow</code> or <code>Active</code>.</li>
+steady-state <code>p95</code> plateau by <strong>15%–30%</strong>.</li>
 </ul>
 <h3 id="sandbox-runner">Sandbox runner</h3>
 <p>In <code>Shadow</code> or <code>Active</code> mode, the operator launches one Kueue-admitted <code>ForgeSandbox</code> <code>Pod</code> on the
@@ -1928,7 +1938,7 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
 			<tr>
 					<td><code>mdf</code> <code>Blocked</code></td>
 					<td><code>False</code> (<code>NoBlock</code>)</td>
-					<td><code>True</code> (<code>RolePaused</code>, <code>RuntimeControlUnsynced</code>, <code>RetirementInProgress</code>, <code>SandboxQuotaPending</code>, <code>KnowledgePackNotReady</code>)</td>
+					<td><code>True</code> (<code>RolePaused</code>, <code>RuntimeControlUnsynced</code>, <code>RetirementInProgress</code>, <code>SandboxQuotaPending</code>, <code>KnowledgePackNotReady</code>, <code>EnginePluginRequired</code>)</td>
 					<td><code>True</code> (<code>BudgetExhausted</code>, <code>UnverifiedRunnerPromotionBlocked</code>, <code>PinnedCapacityExceeded</code>, <code>PeerSyncDisabled</code>, <code>UnsupportedKnowledgePackSource</code>)</td>
 			</tr>
 			<tr>
@@ -1965,6 +1975,11 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
 					<td>Probing or promotion paused</td>
 					<td><code>Blocked=True</code> (<code>RolePaused</code>, <code>RuntimeControlUnsynced</code>, <code>RetirementInProgress</code>)</td>
 					<td>Unpause the role, wait for <code>runtimeControl</code> sync, or wait for retirement to finish.</td>
+			</tr>
+			<tr>
+					<td>Probe blocked on missing plugin</td>
+					<td><code>Blocked=True</code> (<code>EnginePluginRequired</code>)</td>
+					<td>In <code>ObserveOnly</code> or <code>Shadow</code>, switch to <code>Active</code> (or stage <code>ForgeEnginePlugin/v1</code>) because non-mutating modes do not inject <code>stage-engine-plugin</code>; in <code>Active</code>, wait for serving <code>Pod</code>s to roll out.</td>
 			</tr>
 			<tr>
 					<td><code>ForgeSandbox</code> stuck pending</td>

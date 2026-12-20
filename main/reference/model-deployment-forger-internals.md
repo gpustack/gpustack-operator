@@ -494,6 +494,30 @@ admission, enter `sloFingerprint`, and pass to `forge-request.json`, while local
 | `ttftTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance and requires `ttft_milliseconds_ci_high <= target` |
 | `itlTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance (`g_i >= 2`) and requires `itl_milliseconds_ci_high <= target` |
 | `latencyQuantile`, `maxErrorRate` | `0.95` (`(0,1]`), `0.01` (`[0,1]`) | Sets latency quantile and requires `error_ci_high <= maxErrorRate` when errors occur |
+| `targetImprovementPercent` | Optional (`(0, 100]`) | Ignored when any explicit absolute throughput target is set; otherwise calibrates an Amdahl-clamped target (`baseline * (1 + clamp(desired, min(0.01, S/(2-S)), S/(2-S)))`) once per `binding.term` into `status.roles[].sloState.calibratedTarget` |
+
+### Warmup and auto SLO
+
+- **Post-ready warmup guard**: Whenever an effective observation window `W` is configured via
+  `spec.roles[].slo`, an inherited `ModelDeploymentScaler`, or `sloGate.enabled`, the controller
+  and `ModelDeploymentForgerPoller` require `now - PodReady.LastTransitionTime >= W` before
+  reading `/gpustack/v1/goodput_window` for baseline seeding, deficit checks, calibration, or
+  `SLOGapUnreachableByKernel`. Post-promotion baseline capture defers until the new `Pod` warms up.
+- **Single-pass pinned calibration**: When `targetImprovementPercent` is set without an explicit
+  absolute throughput target, the first post-warmup probe derives a target from the steady-state
+  baseline and probed non-overlapped share `S` (preferring `nonOverlappedShareInterval[1]`,
+  falling back to summed bottleneck shares), clamps gain to `S / (2 - S)` (strictly below the
+  `1 / (1 - S)` ceiling checked by `kernelAmdahlGapUnreachable`), and pins it in
+  `status.roles[].sloState.calibratedTarget` with `bindingTerm`.
+- **Stability and export**: Normal traffic drift within the same `binding.term` never moves the
+  pinned target; a `binding.term` change (for example suspend and resume) resets and recalibrates
+  cleanly. `resolveForgeSLOContextForRole` overlays the pinned target into `forge-request.json`
+  and `sloFingerprint`, and `ModelDeploymentForgerCollector` emits it on
+  `gpustack_forger_slo_target` while always letting explicit `spec.roles[].slo` targets win.
+- **Engine plugin backoff**: When `/gpustack/v1/probe` returns `503 engine_plugin_required`, the
+  controller sets `Blocked=True` (`EnginePluginRequired`), emits one transition warning Event, and
+  backs off to `probe.cooldownSeconds` in non-mutating modes (`ObserveOnly`, `Shadow`) without
+  mutating the target `ModelDeployment`.
 
 ### Canary SLO gate
 
@@ -521,7 +545,7 @@ reverts slot 1 without quarantining the artifact.
 ### Covered key reopen
 
 Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodputBaseline`,
-`reopenAttempts`, `lastReopenTime`):
+`reopenAttempts`, `lastReopenTime`, and optional `calibratedTarget`):
 
 - **`sloFingerprint`**: Hashes only normalized SLO targets and declared-topology fields
   (`roles[].parallelism.declared`, `modes`, `loadBalance`), preventing live throughput or latency
@@ -583,7 +607,7 @@ emits `PinnedCapacityExceeded` warning Events without blocking other `Node`s.
 |---|---|---|---|
 | `mdf` `Bound` | `True` (`Bound`) | — | `False` (`TargetNotFound`, `AlreadyBound`, `TargetReplaced`, `InvalidBinding`) |
 | `mdf` `Active` | `True` (`Active`) | `False` (`ShadowMode`, `ObserveOnlyMode`) | `False` (`Suspended`) |
-| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
+| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`, `EnginePluginRequired`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
 | `mdf` `Ready` | `True` (`Idle`, `RollbackCompleted`) | `False` (`InProgress`) | `False` (`Degraded`) |
 | `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerMisconfigured` after `RunnerFailed` on exit `2`/`3`; cleared as `RunnerReconfigured`) |
 | `mkart` / `mdfsa` | `Resolved=True`, `Degraded=False`, `Pinned=True` | `Resolved=False` (`Resolving`) | `Resolved=False` (`SourceLost`, `DigestMismatch`), `Pinned=False` (`PinnedCapacityExceeded`), `mkart` `status.quarantined: true` |
