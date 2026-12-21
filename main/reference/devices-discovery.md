@@ -289,6 +289,25 @@ A monotonic guard in `nodeFeatureLabels` and `nodeFeatureAlignment` prevents
 other manufacturers' groups or `acceleratable.feature.gpustack.ai/*` labels exist on a mixed-vendor
 node.
 
+### Denglin DLML
+
+Denglin discovery runs through DLML (`binding/dlml`), dynamically loading `libdlml.so` injected by
+the `dlrt` container runtime (`runtimeInjectsDriver: true`). Unless `noPciCheck` is set, the
+detector pre-checks sysfs PCI devices for vendor `1e27` across the default acceleratable classes
+and joins DLML entries with sysfs records by normalized BDF.
+
+Each detected card records its DLML UUID in `Accelerator.ID` (matching `gpustack/runtime`), a
+0-based BDF-sorted ordinal in `Accelerator.Index`, its DLML physical minor in
+`Accelerator.PhysicalIndexes[0]`, and sysfs PCI/NUMA topology through `device.ConstructTopology`.
+Device names strip trailing `-{digits}` chip suffixes and `DUAL`/`QUAD` board tokens when a prefix
+remains so quad-chip boards (`KS38 QUAD-0`..`KS38 QUAD-3`) group as `KS38`.
+
+Health stays fail-open (`status.unhealthy: false`) for queryable cards; previously cached cards
+hitting an unqueryable DLML fault stay retained as `unhealthy` instead of disappearing. Monitoring
+reads memory and utilization from DLML, logging optional temperature or power errors at `V(3)`.
+The Denglin allocator serves whole-card exclusive, shared, and visibility modes, emitting
+`PhysicalIndexes[0]` in `DENGLIN_DEVICES` for `dlrt`.
+
 ## Device-plugin allocator
 
 Alongside detection the Device Manager runs the **device-plugin allocator**: it registers per-mode

@@ -1430,6 +1430,27 @@ multi-card jobs with <code>Config_Error_Ranktable</code> (<code>EI0014</code>):<
 , GPUStack injects card and host control <code>/dev</code> nodes on
 both whole-card and sliced allocations and sets <code>CAMBRICON_VISIBLE_DEVICES</code> for compatibility with
 <code>cambricon-container-runtime</code>, so <code>cntoolkit</code> is not required.</p>
+<h3 id="denglin">Denglin</h3>
+<p><strong>Install before GPUStack</strong> — install the Denglin host driver suite and register the <code>dlrt</code> OCI
+runtime (<code>/usr/local/bin/dlgpu_runtime</code>) in containerd on every Denglin <code>Node</code> (and in Docker&rsquo;s
+<code>daemon.json</code> when running Docker self-checks or <code>preflight</code>). Per
+<a href="#container-toolkit-requirements">Container toolkit requirements</a>
+, GPUStack renders <code>RuntimeClass</code>
+<code>dlrt</code> and sets <code>DENGLIN_DEVICES</code> only; <code>dlrt</code> injects <code>libdlml.so</code> and the granted device nodes.</p>
+<p><strong>Self-check</strong> — confirm the host PCI count matches the installed cards:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">grep -l 0x1e27 /sys/bus/pci/devices/*/vendor <span class="p">|</span> wc -l</span></span></code></pre></div>
+</div>
+<p>With <code>dlrt</code> registered in Docker&rsquo;s <code>daemon.json</code>
+(<code>{&quot;runtimes&quot;: {&quot;dlrt&quot;: {&quot;path&quot;: &quot;/usr/local/bin/dlgpu_runtime&quot;}}}</code>), verify <code>libdlml.so</code> is
+reachable inside a <code>dlrt</code> container:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --runtime dlrt ubuntu:24.04 sh -c <span class="s1">&#39;ldconfig -p | grep libdlml.so&#39;</span></span></span></code></pre></div>
+</div>
+<p>Disable any competing Denglin Kubernetes device plugin advertising <code>denglinai.com/gpu</code> before
+deploying GPUStack.</p>
 <h3 id="hygon">Hygon</h3>
 <p>Checked against <strong>Hygon DCU Operator</strong> (<code>latest</code> unversioned vendor docs,
 <a href="https://developer.sourcefind.cn/document/7541efc4-54b1-11f1-8265-0242ac150003">Overview</a>
@@ -1823,6 +1844,11 @@ kubelet:</p>
 					<td>No</td>
 			</tr>
 			<tr>
+					<td>Denglin</td>
+					<td><code>DENGLIN_DEVICES</code></td>
+					<td>Yes</td>
+			</tr>
+			<tr>
 					<td>Hygon</td>
 					<td><code>/dev</code> nodes (<code>/dev/kfd</code>, <code>/dev/mkfd</code>, <code>/dev/dri/card*</code>, <code>/dev/dri/renderD*</code>)</td>
 					<td>No</td>
@@ -1952,6 +1978,7 @@ lifecycle)</li></ul>
         <li><a href="#amd">AMD</a></li>
         <li><a href="#ascend">Ascend</a></li>
         <li><a href="#cambricon">Cambricon</a></li>
+        <li><a href="#denglin">Denglin</a></li>
         <li><a href="#hygon">Hygon</a></li>
         <li><a href="#iluvatar">Iluvatar</a></li>
         <li><a href="#intel">Intel</a></li>

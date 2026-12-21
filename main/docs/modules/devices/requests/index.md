@@ -29,7 +29,7 @@ views (`EX`, `SH`, `SL`, and `PT`).
 ### Resource keys
 
 `<base>` is the vendor extended resource (`nvidia.com/gpu`, `huawei.com/npu`, `amd.com/gpu`,
-`intel.com/gpu`, and others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/blob/4f0ddc5cb23ecaba081a57fef85d2e5ce7eba931/README.md#accelerator-support)):
+`intel.com/gpu`, and others in [Accelerator Support](https://github.com/gpustack/gpustack-operator/blob/14e9b3ba32c6d6824e290acb913b125ef06c5195/README.md#accelerator-support)):
 
 | Key | Provider | Eligible cards | Request value | `Node` capacity |
 |---|---|---|---|---|
@@ -50,9 +50,9 @@ views (`EX`, `SH`, `SL`, and `PT`).
 - **Token binding**: `<base>`, `.shared`, and `.sliced` tokens bind specific cards in kubelet, while
   `.partitioned` and `.visibility` tokens are fungible counts resolved by Device Manager at
   `Allocate`.
-- **Whole-card-only vendors**: Intel (`intel.com/gpu`, `intel.com/gpu.shared`, and
-  `device.gpustack.ai/intel.visibility`) supports exclusive, shared, and visibility modes only;
-  `.sliced*` and `.partitioned*` keys are not advertised.
+- **Whole-card-only vendors**: Intel (`intel.com/gpu`) and Denglin (`denglinai.com/gpu`) do not
+  support logical slicing or hardware partitioning (`.sliced*` and `.partitioned*` keys are not
+  advertised).
 
 ### Pod request examples
 
