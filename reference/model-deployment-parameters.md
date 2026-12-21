@@ -58,7 +58,7 @@ Managed roles (`roles[].command` empty) resolve an effective engine version from
 | Defaulted | Managed role and absent user value | User *`roles[].env`* or *`roles[].extraArgs`* take precedence without admission error. |
 | Take-over | Non-empty *`roles[].command`* | User owns the command line; engine CLI, KV/transfer/EC synthesis, and default cache mounts are skipped. *`status.roles[].unmanaged`* is `true`. |
 
-See [Operator-owned keys](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/configuration/index.md#operator-owned-keys) for
+See [Operator-owned keys](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/configuration/index.md#operator-owned-keys) for
 conditions and existing workloads. Ownership is scoped per `(engine, key)` and active feature context.
 
 ## Serving and parallelism
@@ -115,7 +115,7 @@ See [KV Cache Injection Reference](kv-cache-injection.md) for tenant and transpo
 managed router. It is orthogonal to `KVCache` and composes with a bound pool according to the
 `MultiConnector` rule in [Shared cache parameters](#shared-cache-parameters).
 
-![KV transfer parameter decision flow](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/assets/diagrams/model-deployment-transfer-decision.svg)
+![KV transfer parameter decision flow](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/assets/diagrams/model-deployment-transfer-decision.svg)
 
 <!--
 flowchart TD
@@ -248,7 +248,7 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
 | Component | Tier | Engine Version | Trigger | Injected | Note |
 |---|---|---|---|---|---|
 | Engine | Owned | All | Remote `ModelArtifact` delivery | `GPUSTACK_MODEL_TRANSFER_BACKEND=nixl|hixl`, `GPUSTACK_MODEL_TRANSFER_ARTIFACT`, `GPUSTACK_MODEL_TRANSFER_ARTIFACT_UID`, `GPUSTACK_MODEL_TRANSFER_MANIFEST_DIGEST`, `GPUSTACK_MODEL_TRANSFER_MODEL_PATH`, `GPUSTACK_MODEL_TRANSFER_TOKEN`, `GPUSTACK_MODEL_TRANSFER_WHEEL_DIR`, `GPUSTACK_MODEL_TRANSFER_LOAD_FORMAT`, `GPUSTACK_MODEL_TRANSFER_CONFIG` | Supplies delivery identity, staged wheel path, and session credentials. |
-| Engine | Owned | All | ModelExpress peer delivery | `MX_SERVER_ADDRESS`, `MX_WORKER_HOST` (`status.podIP`), `MX_ARTIFACT_TRANSFER=1`, `MX_LOAD_PLUGIN=gpustack`, `MX_LOAD_PLUGIN_BEFORE`, `MX_ARTIFACT_COMPILE_CONFIG_DIGEST`, `MX_ARTIFACT_READY_URL`, `GPUSTACK_MODEL_TRANSFER_DELIVERY_POLICY=Prefer|Require` | See [Remote Weight Delivery](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-delivery/remote/index.md) for eligibility and fallback. |
+| Engine | Owned | All | ModelExpress peer delivery | `MX_SERVER_ADDRESS`, `MX_WORKER_HOST` (`status.podIP`), `MX_ARTIFACT_TRANSFER=1`, `MX_LOAD_PLUGIN=gpustack`, `MX_LOAD_PLUGIN_BEFORE`, `MX_ARTIFACT_COMPILE_CONFIG_DIGEST`, `MX_ARTIFACT_READY_URL`, `GPUSTACK_MODEL_TRANSFER_DELIVERY_POLICY=Prefer|Require` | See [Remote Weight Delivery](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-delivery/remote/index.md) for eligibility and fallback. |
 | Engine | Defaulted | All | Remote `ModelArtifact` delivery | `--load-format=model-transfer` | Preserves an existing supported load format; conflicting formats are refused. |
 | Engine | Defaulted | All | NIXL remote delivery | `GPUSTACK_MODEL_TRANSFER_NIXL_BACKEND=UCX` or `LIBFABRIC` (EFA) | User environment wins. |
 | Engine | Defaulted | All | Ascend A5 (`Family == "950"`), HIXL remote delivery, `interface: 0` | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` | Deduplicated with KV connector defaults; user *`roles[].env`* wins. |
@@ -258,4 +258,4 @@ Admission enforces a strict engine-router matrix: `sgl-router` and deprecated `s
 
 ---
 
-**See also** — [Model Deployment Configuration](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/configuration/index.md) (role ownership and overrides) · [Prefill and Decode](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/prefill-decode/index.md) (pairing and direct transports) · [Model Deployment Routing](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/routing/index.md) (router policies and discovery) · [Model Deployment Internals](model-deployment-internals.md) (render versions, RBAC, and refusal catalog)
+**See also** — [Model Deployment Configuration](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/configuration/index.md) (role ownership and overrides) · [Prefill and Decode](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/prefill-decode/index.md) (pairing and direct transports) · [Model Deployment Routing](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/routing/index.md) (router policies and discovery) · [Model Deployment Internals](model-deployment-internals.md) (render versions, RBAC, and refusal catalog)

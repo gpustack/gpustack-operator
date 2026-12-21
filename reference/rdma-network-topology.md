@@ -146,7 +146,7 @@ The check is not per-manufacturer: it reads the *RDMA* subsystem's own port attr
 to every *RDMA* device there is. `preflight` runs this same pass rather than reimplementing it, which
 makes the two readings interpret the host identically. The readings are not identical to each other,
 since `preflight` reads sysfs when it is invoked and the published record is as old as the last pass
-that had a reason to run. See [Preflight Checks](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/preflight/index.md).
+that had a reason to run. See [Preflight Checks](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/devices/preflight/index.md).
 
 ## RDMA node labels
 
@@ -163,7 +163,7 @@ No operator-generated `ResourceFlavor` pins any of these keys (Kueue caps
 `ResourceFlavor.spec.nodeLabels` at 8 keys): withholding `rdma.capable` removes a node only from
 workloads selecting it, and `rdma.count` is enforced by `kube-scheduler` (and DaemonSet scheduling)
 rather than Kueue flavor assignment. None of the keys verifies inter-node traffic; see
-[Fabric check between nodes](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/rdma/operations/index.md#fabric-check-between-nodes).
+[Fabric check between nodes](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/rdma/operations/index.md#fabric-check-between-nodes).
 
 `rdma.software` means software ONLY. A node with a usable hardware adapter beside a software device
 does not carry it, and a node with no usable endpoint carries neither key. A software-carried
@@ -261,7 +261,7 @@ endpoint reaches this gate only when it names an *RDMA* device.
 An invalid policy, conflicting policies or unknown resolution selects no HCAs. All *RDMA* tokens
 then report `Unhealthy`. Unselected endpoints retain their advertised IDs, just like failed endpoints.
 Policy updates change subsequent advertisements and allocation calls without draining the node or
-disrupting running containers. Read [Selection policy](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/rdma/operations/index.md#selection-policy) for status
+disrupting running containers. Read [Selection policy](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/rdma/operations/index.md#selection-policy) for status
 and failure behavior.
 
 **A `Failed` endpoint keeps its tokens rather than dropping them.** The kubelet checkpoints the
@@ -288,7 +288,7 @@ The `partitioned` family is the one place an *RDMA* token publishes a hint where
 counterpart publishes none: an *RDMA* partition token names exactly one virtual function, whose
 affinity a hint can honor, while an accelerator partition token names no accelerator at all. What
 that means for a request pairing the two is stated with the request rules
-([Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md#numa-alignment-conditions)).
+([Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/devices/requests/index.md#numa-alignment-conditions)).
 
 > **Why** one interface serves many shared holders — its multiple queue pairs are how the hardware
 > is meant to be used, with the isolation done by firmware and kernel, so several processes on one
@@ -325,7 +325,7 @@ local verbs observations and the active selection policy. The container receives
   were granted, and only where the host has one;
 - `GPUSTACK_RDMA_DEVICES`, the sorted, unique comma-joined HCA names without `=`, and an exact
   `NCCL_IB_HCA` filter with one leading `=`, in all modes
-  ([values and startup use](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/rdma/operations/index.md#injected-devices));
+  ([values and startup use](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/rdma/operations/index.md#injected-devices));
 - read-only host user-space verbs driver mounts for matched UB-bus *RDMA* DPUs (such as Huawei
   `0xcc08:0x8200` `hrn5` libraries), read via `/host` from `rdma_devices.conf` under
   `/usr/local/Ascend/Ascend-Docker-Runtime` or `/etc/ascend-docker-runtime.d` with per-device
@@ -507,7 +507,7 @@ to check when a selector on the gate stops picking a node that still has the har
 
 **See also** — [Device Discovery](devices-discovery.md) (the accelerator side of the same ledger) ·
 [Scheduling Chain](devices-scheduling.md) (how a node label reaches a flavor selector) ·
-[Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/requests/index.md) (the request rules the *RDMA* keys obey) ·
-[RDMA Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/rdma/operations/index.md) (how many endpoints a workload asks for, and the kubelet
+[Accelerator Requests](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/devices/requests/index.md) (the request rules the *RDMA* keys obey) ·
+[RDMA Operations](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/rdma/operations/index.md) (how many endpoints a workload asks for, and the kubelet
 policy that aligns them with its accelerators) ·
-[Preflight Checks](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/devices/preflight/index.md) (the same link check, before anything is installed)
+[Preflight Checks](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/devices/preflight/index.md) (the same link check, before anything is installed)

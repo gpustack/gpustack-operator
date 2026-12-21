@@ -148,7 +148,10 @@ mode when `forger-enable-engine-plugin` is `true`, four when disabled, and three
 
 1. **`initContainer: forge-stage-sentinel`** (`External` mode): Copies built-in
    `gpustack-engine-sentinel` into a read-only `forge-sentinel` `emptyDir` for `forge-baseline` and
-   `forge-verifier`.
+   `forge-verifier`. When `stateOutput.enabled=true`, it always runs first and also installs the
+   static `/usr/bin/gpustack-forge-step` binary (`0755`) into a separate `16 MiB` `forge-tools`
+   `emptyDir` mounted read-only on `forge-runner` and `forge-verifier` (`forge-runner` never mounts
+   `forge-sentinel`).
 2. **`initContainer: stage-engine-plugin`** (`External` mode when `forger-enable-engine-plugin` is
    `true`): Zero-GPU PSA-`baseline` container running `sandbox.runner.image` that copies
    `GPUSTACK_FORGE_ENGINE_PLUGIN_SOURCE` (default `/opt/gpustack/engine-plugin`) into a `32 MiB`
@@ -184,7 +187,7 @@ mode when `forger-enable-engine-plugin` is `true`, four when disabled, and three
 | `runnerMode` & `runner` | `External` (default; requires `runner != nil` in `Shadow`/`Active`, optional in `ObserveOnly`; `runner.image` `<= 512` chars matching `forger-allowed-runner-image-prefixes`) or `Mock` (rejects non-nil `runner`, running `model-forger mock` and `model-forger verify`); `imagePullPolicy`; `command` & `args` (`<= 64` entries, `<= 4096` bytes each, no NUL `\x00`) | `runner.{imagePullPolicy,command,args,env,envFrom}` applies strictly to `initContainer: forge-runner` and is never exposed to `forge-stage-sentinel`, `forge-verifier`, or `forge-hold`. `TerminationMessagePolicy: FallbackToLogsOnError` runs on `forge-runner` and `forge-verifier`, parsed via `LastNonEmptyLine`. |
 | `executionMode` | `BrokeredIsolatedWorker` (default), `BrokeredTemplateParameterized`, `DevOnly` | Operator derives promotion eligibility from admission policy and realized sandbox `Pod` spec, blocking `Active` promotion on `DevOnly` or `Unverified` sandboxes (`UnverifiedRunnerPromotionBlocked`) regardless of runner output claims. |
 | `runner.env` & `runner.envFrom` | `env` (`<= 64` unique valid names `<= 256` chars; mutually exclusive `value` vs `valueFrom.{configMapKeyRef,secretKeyRef}`, no downward API); `envFrom` (`<= 16` entries, one of `configMapRef`/`secretRef`, optional `prefix`) | Case-insensitive `GPUSTACK_FORGE_*` names and `envFrom[].prefix` values are rejected at admission and stripped defensively in `BuildSandboxPod`. Operator always sets `GPUSTACK_FORGE_INPUT_DIR`, `GPUSTACK_FORGE_OUTPUT_DIR`, `GPUSTACK_FORGE_STATE_DIR`, `GPUSTACK_FORGE_PREVIOUS_STATE_DIR`, `GPUSTACK_FORGE_ENGINE_IMAGE`, and `GPUSTACK_FORGE_KB_DIR` in `Env` (empty when unmounted/unset) so they override `EnvFrom`. |
-| `stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) and `gpustack-step-v1` wrappers (`model-forger run-step` in `Mock`, `/bin/sh` + `gpustack_engine_sentinel.forge_step` in `External`) that record the real exit code into `/dev/termination-log` and exit `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. |
+| `stateOutput` & step wrapper | `stateOutput.enabled` (default `false`), `stateOutput.sizeLimit` (`64Mi..1Gi`, default `256Mi`); requires non-empty `runner.command` when `enabled=true` in `External` mode | Mounts `forge-state` writable at `/var/run/gpustack/forge/state` on `forge-runner` only. Adds `forge-step` `emptyDir` (`1Mi`) plus (in `External` mode) a `16Mi` `forge-tools` `emptyDir` carrying the static `gpustack-forge-step` binary mounted read-only on `forge-runner` and `forge-verifier` (`Mock` mode invokes `/usr/bin/gpustack-forge-step` directly from the operator image). `gpustack-forge-step` (`pkg/modelforger/step`) forwards POSIX signals to the child process group (`-pgid`), reaps PID 1 orphans, bounds post-exit pipe draining, writes `0644` `runner-exit-code` and `gpustack-step-v1` `/dev/termination-log`, and exits `0` to kubelet so `forge-hold` stays alive across non-zero exits until state ingest finishes. Note: distroless runner images require `forger-enable-engine-plugin=false` because `stage-engine-plugin` still uses `/bin/sh`. |
 | `registryExport` | `registryExport.profile` (DNS-1123 label; optional, no default) | Admission validates syntax only; publishing passes the profile id to `/ingest/v1/trees` and resolves it from the seed node's `NodeModelStore.spec.registryExport`. |
 | Host & accelerator `resources` | Positive `cpu`, `ram`, `localStorage` (`ephemeral-storage`); `acceleratorSlicedMemoryPercentage` (`0..100`), `acceleratorSlicedCoresPercentage` (`0..100`, requires `memory > 0`), `acceleratorPartitionedProfile` (`<= 64` chars, mutually exclusive with slicing) | Applied to sequential `initContainer`s `forge-runner` and `forge-verifier` (effective `Pod` request of `1` unit): `Exclusive` whole-card default (`<vendor>/<dev>: 1`), `Partitioned` (`.partitioned: 1` + `.partitioned.<kind>-<profile>: 1`), or `Sliced` (`.sliced: 1` + `.sliced.memory-percentage` + `.sliced.cores-percentage`). |
 
@@ -205,7 +208,7 @@ pack digest change reopens previously covered `LocalKernelKey` entries.
 ## Runner exit codes
 
 `model_deployment_forger_phases.go` maps a terminated `forge-runner` to an outcome in
-`reconcileSandboxRole`. The guide's [Sandbox runner](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/forger/index.md#sandbox-runner)
+`reconcileSandboxRole`. The guide's [Sandbox runner](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md#sandbox-runner)
 summarizes operator handling; exact transitions:
 
 | Exit signal | Generation outcome | Condition and recovery |
@@ -328,7 +331,7 @@ cleanup branch in `reconcileSandboxRole`: a settled ingest precedes timeout, run
 verifier-failure, and `Pod`-failure cleanup, whatever the kernel verdict will be.
 
 An open ingest keeps the sandbox untouched and retries up to `10` minutes past the `Pod` deadline.
-The guide's [Campaign state](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/forger/index.md#campaign-state)
+The guide's [Campaign state](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md#campaign-state)
 summarizes operator behavior.
 
 `status.roles[].forgeStateRef` is the durable resume marker written before cleanup proceeds.
@@ -392,7 +395,7 @@ worker memory until the terminal record; `forgeStateRef` and Events survive work
 Administrators configure `ModelStore.spec.registryExport.profiles[]` (at most `8` profiles with
 unique IDs) on the public `worker.gpustack.ai/v1` API, and `NodeModelStoreReconciler` renders
 matching profiles onto each matched `Node`'s `NodeModelStore.spec.registryExport`. The guide's
-[Registry export](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/forger/index.md#registry-export) covers
+[Registry export](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md#registry-export) covers
 operator setup.
 
 The ingest queues the push after local publish and answers immediately so a slow registry never
@@ -491,6 +494,30 @@ admission, enter `sloFingerprint`, and pass to `forge-request.json`, while local
 | `ttftTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance and requires `ttft_milliseconds_ci_high <= target` |
 | `itlTargetMilliseconds` | Optional (`> 0`) | Defines per-request compliance (`g_i >= 2`) and requires `itl_milliseconds_ci_high <= target` |
 | `latencyQuantile`, `maxErrorRate` | `0.95` (`(0,1]`), `0.01` (`[0,1]`) | Sets latency quantile and requires `error_ci_high <= maxErrorRate` when errors occur |
+| `targetImprovementPercent` | Optional (`(0, 100]`) | Ignored when any explicit absolute throughput target is set; otherwise calibrates an Amdahl-clamped target (`baseline * (1 + clamp(desired, min(0.01, S/(2-S)), S/(2-S)))`) once per `binding.term` into `status.roles[].sloState.calibratedTarget` |
+
+### Warmup and auto SLO
+
+- **Post-ready warmup guard**: Whenever an effective observation window `W` is configured via
+  `spec.roles[].slo`, an inherited `ModelDeploymentScaler`, or `sloGate.enabled`, the controller
+  and `ModelDeploymentForgerPoller` require `now - PodReady.LastTransitionTime >= W` before
+  reading `/gpustack/v1/goodput_window` for baseline seeding, deficit checks, calibration, or
+  `SLOGapUnreachableByKernel`. Post-promotion baseline capture defers until the new `Pod` warms up.
+- **Single-pass pinned calibration**: When `targetImprovementPercent` is set without an explicit
+  absolute throughput target, the first post-warmup probe derives a target from the steady-state
+  baseline and probed non-overlapped share `S` (preferring `nonOverlappedShareInterval[1]`,
+  falling back to summed bottleneck shares), clamps gain to `S / (2 - S)` (strictly below the
+  `1 / (1 - S)` ceiling checked by `kernelAmdahlGapUnreachable`), and pins it in
+  `status.roles[].sloState.calibratedTarget` with `bindingTerm`.
+- **Stability and export**: Normal traffic drift within the same `binding.term` never moves the
+  pinned target; a `binding.term` change (for example suspend and resume) resets and recalibrates
+  cleanly. `resolveForgeSLOContextForRole` overlays the pinned target into `forge-request.json`
+  and `sloFingerprint`, and `ModelDeploymentForgerCollector` emits it on
+  `gpustack_forger_slo_target` while always letting explicit `spec.roles[].slo` targets win.
+- **Engine plugin backoff**: When `/gpustack/v1/probe` returns `503 engine_plugin_required`, the
+  controller sets `Blocked=True` (`EnginePluginRequired`), emits one transition warning Event, and
+  backs off to `probe.cooldownSeconds` in non-mutating modes (`ObserveOnly`, `Shadow`) without
+  mutating the target `ModelDeployment`.
 
 ### Canary SLO gate
 
@@ -504,7 +531,7 @@ Configure per-role targets under `spec.roles[].slo` (`scope` default `Role`, `me
 | `enabled` | `bool` | Holds replacement slot 1 for Goodput and dispatch verification before advancing slot 2. |
 | `observationWindowSeconds` | `10..3600` (default `60`) | Window duration sampled from `/gpustack/v1/goodput_window`. |
 | `minSamples` | `1..1000000` (default `30`) | Minimum completed requests required in one comparable window. |
-| `maxGoodputRegressionPercent` | Decimal `0..100` (default `2`) | Maximum tolerated relative Goodput lower-bound drop against baseline cohort. |
+| `maxGoodputRegressionPercent` | Decimal `0..100` (default `2`) | Maximum tolerated relative Goodput point-estimate drop against baseline cohort on targeted throughput axes (both RPS and GenTPS when neither throughput target is explicitly set). |
 | `requireKernelDispatchHits` | `bool` (default `true`) | Requires positive worker-rank forged kernel dispatch hits (including `CUDAGraph` replay hits). |
 | `maxInconclusiveWindows` | `1..32` (default `3`) | Caps non-comparable or low-sample windows before reverting slot 1 without quarantine. |
 | `maxReopenAttempts` | `0..32` (default `3`) | Caps covered-key reopen passes within `reopenWindowSeconds`. |
@@ -518,7 +545,7 @@ reverts slot 1 without quarantining the artifact.
 ### Covered key reopen
 
 Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodputBaseline`,
-`reopenAttempts`, `lastReopenTime`):
+`reopenAttempts`, `lastReopenTime`, and optional `calibratedTarget`):
 
 - **`sloFingerprint`**: Hashes only normalized SLO targets and declared-topology fields
   (`roles[].parallelism.declared`, `modes`, `loadBalance`), preventing live throughput or latency
@@ -580,7 +607,7 @@ emits `PinnedCapacityExceeded` warning Events without blocking other `Node`s.
 |---|---|---|---|
 | `mdf` `Bound` | `True` (`Bound`) | — | `False` (`TargetNotFound`, `AlreadyBound`, `TargetReplaced`, `InvalidBinding`) |
 | `mdf` `Active` | `True` (`Active`) | `False` (`ShadowMode`, `ObserveOnlyMode`) | `False` (`Suspended`) |
-| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
+| `mdf` `Blocked` | `False` (`NoBlock`) | `True` (`RolePaused`, `RuntimeControlUnsynced`, `RetirementInProgress`, `SandboxQuotaPending`, `KnowledgePackNotReady`, `EnginePluginRequired`) | `True` (`BudgetExhausted`, `UnverifiedRunnerPromotionBlocked`, `PinnedCapacityExceeded`, `PeerSyncDisabled`, `UnsupportedKnowledgePackSource`) |
 | `mdf` `Ready` | `True` (`Idle`, `RollbackCompleted`) | `False` (`InProgress`) | `False` (`Degraded`) |
 | `mdf` `RunnerMisconfigured` | `False` (or absent) | — | `True` (`RunnerMisconfigured` after `RunnerFailed` on exit `2`/`3`; cleared as `RunnerReconfigured`) |
 | `mkart` / `mdfsa` | `Resolved=True`, `Degraded=False`, `Pinned=True` | `Resolved=False` (`Resolving`) | `Resolved=False` (`SourceLost`, `DigestMismatch`), `Pinned=False` (`PinnedCapacityExceeded`), `mkart` `status.quarantined: true` |
@@ -683,4 +710,4 @@ escapes removed, and slices are capped (`16` packs, `32` kernels, `20` events):
 
 ---
 
-**See also** — [Model Deployment Forger](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/modules/model-deployment/forger/index.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)
+**See also** — [Model Deployment Forger](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)

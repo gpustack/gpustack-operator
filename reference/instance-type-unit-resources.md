@@ -22,6 +22,7 @@ is never touched.
 - [Iluvatar](#iluvatar)
 - [T-Head](#t-head)
 - [Intel](#intel)
+- [Denglin](#denglin)
 - [Kunlun](#kunlun)
 - [Biren](#biren)
 - [Hardware without a preset](#hardware-without-a-preset)
@@ -221,6 +222,14 @@ against a device sample in this repository.
 Single-tile discrete Level Zero GPUs (such as `intel-arc-pro-b60`) are reachable in Phase 1. Gaudi
 and multi-tile Max rows stay presets only until their detectors land.
 
+## Denglin
+
+| Family | Tier | Unit CPU | Unit RAM | Anchor |
+|---|---|---|---|---|
+| `denglin-ks38` | `medium` | `8` | `64Gi` | KS38 32 GiB VRAM band |
+
+Prefix `ks38` matches `KS38`, `Denglin KS38`, `KS38 QUAD`, and `KS38 QUAD-0`..`3`.
+
 ## Kunlun
 
 | Family | Tier | Unit CPU | Unit RAM | Anchor |
@@ -256,4 +265,4 @@ at the top of that file; when either changes, compare the rows here with the pre
 
 **See also** — [Scheduling Chain](devices-scheduling.md#unit-spec-defaults)
 (where the unit spec is stamped) · [Admission](devices-admission.md#type-and-instance-webhooks)
-(what the webhooks enforce on it) · [Walkthrough](https://docs.gpustack.ai/gpustack-operator/v0.13.0/docs/walkthroughs/devices/scheduling/index.md#step-4-manage-a-custom-instancetype)
+(what the webhooks enforce on it) · [Walkthrough](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/walkthroughs/devices/scheduling/index.md#step-4-manage-a-custom-instancetype)

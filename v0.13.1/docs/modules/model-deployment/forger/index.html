@@ -1,0 +1,2275 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <script>
+    (() => {
+      try {
+        const theme = localStorage.getItem("theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.themeChoice = theme === "light" || theme === "dark" ? theme : "system";
+        if (localStorage.getItem("sidebar-collapsed") === "true") {
+          document.documentElement.dataset.sidebarCollapsed = "true";
+        }
+      } catch {
+        document.documentElement.dataset.themeChoice = "system";
+      }
+    })();
+  </script>
+  
+  
+  <link rel="icon" type="image/png" sizes="32x32" href="/gpustack-operator/v0.13.1/images/logo_hu_c3a4ab394c37ecda.b5741ebf9b174108af7308b4c46a130da0d4880f26ef21ef1fb0d18784f543cb.png">
+  
+  <title>Model Deployment Forger · GPUStack Operator</title>
+  
+  <link rel="alternate" type="text/markdown" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md">
+  
+  <link rel="describedby" href="/gpustack-operator/v0.13.1/llms.txt">
+  <link rel="stylesheet" href="/gpustack-operator/v0.13.1/css/site.b1fdc6af165ce7fbb10ebc91a579913dc99eac181655e5aae84dbe714d354a09.css">
+  <link rel="stylesheet" href="/gpustack-operator/v0.13.1/css/code.d2570c1cc6480f9c62bc31ec538eef2578ce80980588c469638a5f95416bfc7b.css">
+</head>
+<body class="docs-page">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <header class="topbar">
+    
+    <a class="brand" href="/gpustack-operator/v0.13.1/" aria-label="GPUStack Operator home"><img src="/gpustack-operator/v0.13.1/images/logo_hu_a437ff499ee4e378.47210af4015bb5bd13742c222995900070c6649233431804f39bf2e001be3ddb.png" width="32" height="32" alt=""><span>GPUStack Operator</span></a>
+    <nav class="top-links" aria-label="Main navigation">
+      <a class="top-devin-link" href="https://deepwiki.com/gpustack/gpustack-operator" target="_blank" rel="noopener noreferrer" aria-label="Ask Devin on DeepWiki (opens in a new tab)">
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 1.5c.31 3.02 1.67 4.38 4.69 4.69-3.02.31-4.38 1.67-4.69 4.69-.31-3.02-1.67-4.38-4.69-4.69 3.02-.31 4.38-1.67 4.69-4.69Zm5.06 8.19c.16 1.51.84 2.19 2.34 2.34-1.51.16-2.19.84-2.34 2.34-.16-1.51-.84-2.19-2.34-2.34 1.51-.16 2.19-.84 2.34-2.34Z"/></svg>
+        <span>Ask Devin</span>
+      </a>
+      <a class="top-github-link" href="https://github.com/gpustack/gpustack-operator" aria-label="GitHub repository">
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>
+        <span>GitHub</span>
+      </a>
+      
+  <details class="picker version-picker" id="version-picker"
+    data-root="https://docs.gpustack.ai/gpustack-operator/" data-version="v0.13.1"
+    data-home="/gpustack-operator/v0.13.1/" data-page="/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/">
+    <summary>
+      <svg class="picker-icon" aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/></svg>
+      <span class="visually-hidden">Documentation version: </span><span class="picker-value">v0.13.1</span>
+      <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
+    </summary>
+    <div class="picker-panel">
+      <span class="picker-row is-current" aria-current="true">v0.13.1</span>
+      <p class="picker-note">Enable JavaScript to list other versions.</p>
+    </div>
+  </details>
+  <span id="version-status" class="visually-hidden" role="status"></span>
+
+
+<details class="picker theme-picker">
+  <summary>
+    <span class="theme-icons" aria-hidden="true">
+      <svg class="theme-icon theme-icon-light" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 12a4 4 0 1 1 0-8 4 4 0 0 1 0 8Zm0-1.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Zm5.657-8.157a.75.75 0 0 1 0 1.061l-1.061 1.06a.749.749 0 1 1-1.06-1.06l1.06-1.06a.75.75 0 0 1 1.06 0Zm-9.193 9.193a.75.75 0 0 1 0 1.06l-1.06 1.061a.75.75 0 1 1-1.061-1.06l1.06-1.061a.75.75 0 0 1 1.061 0ZM8 0a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0V.75A.75.75 0 0 1 8 0Zm0 13a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 13ZM2.343 2.343a.75.75 0 0 1 1.061 0l1.06 1.061a.749.749 0 1 1-1.06 1.06l-1.06-1.06a.75.75 0 0 1 0-1.061Zm9.193 9.193a.75.75 0 0 1 1.06 0l1.061 1.06a.75.75 0 1 1-1.06 1.061l-1.061-1.06a.75.75 0 0 1 0-1.061ZM16 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 16 8ZM3 8a.75.75 0 0 1-.75.75H.75a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 3 8Z"/></svg>
+      <svg class="theme-icon theme-icon-dark" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.598 1.591a.749.749 0 0 1 .785-.175 7.001 7.001 0 1 1-8.967 8.967.75.75 0 0 1 .961-.96 5.5 5.5 0 0 0 7.046-7.046.75.75 0 0 1 .175-.786Zm1.616 1.945a7 7 0 0 1-7.678 7.678 5.499 5.499 0 1 0 7.678-7.678Z"/></svg>
+      <svg class="theme-icon theme-icon-system" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 14.25 13H8.75v2h1.5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1 0-1.5h1.5v-2H1.75A1.75 1.75 0 0 1 0 11.25v-7.5C0 2.784.784 2 1.75 2Zm0 1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+    </span>
+    <span class="visually-hidden">Theme</span>
+    <svg class="picker-caret" aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg>
+  </summary>
+  <div class="picker-panel">
+    <button class="picker-row theme-row" type="button" data-theme-choice="light">
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 12a4 4 0 1 1 0-8 4 4 0 0 1 0 8Zm0-1.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Zm5.657-8.157a.75.75 0 0 1 0 1.061l-1.061 1.06a.749.749 0 1 1-1.06-1.06l1.06-1.06a.75.75 0 0 1 1.06 0Zm-9.193 9.193a.75.75 0 0 1 0 1.06l-1.06 1.061a.75.75 0 1 1-1.061-1.06l1.06-1.061a.75.75 0 0 1 1.061 0ZM8 0a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0V.75A.75.75 0 0 1 8 0Zm0 13a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 13ZM2.343 2.343a.75.75 0 0 1 1.061 0l1.06 1.061a.749.749 0 1 1-1.06 1.06l-1.06-1.06a.75.75 0 0 1 0-1.061Zm9.193 9.193a.75.75 0 0 1 1.06 0l1.061 1.06a.75.75 0 1 1-1.06 1.061l-1.061-1.06a.75.75 0 0 1 0-1.061ZM16 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 16 8ZM3 8a.75.75 0 0 1-.75.75H.75a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 3 8Z"/></svg>
+      <span>Light</span>
+    </button>
+    <button class="picker-row theme-row" type="button" data-theme-choice="dark">
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M9.598 1.591a.749.749 0 0 1 .785-.175 7.001 7.001 0 1 1-8.967 8.967.75.75 0 0 1 .961-.96 5.5 5.5 0 0 0 7.046-7.046.75.75 0 0 1 .175-.786Zm1.616 1.945a7 7 0 0 1-7.678 7.678 5.499 5.499 0 1 0 7.678-7.678Z"/></svg>
+      <span>Dark</span>
+    </button>
+    <button class="picker-row theme-row" type="button" data-theme-choice="system" aria-current="true">
+      <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1.75 2h12.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 14.25 13H8.75v2h1.5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1 0-1.5h1.5v-2H1.75A1.75 1.75 0 0 1 0 11.25v-7.5C0 2.784.784 2 1.75 2Zm0 1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>
+      <span>System</span>
+    </button>
+  </div>
+</details>
+
+      <form class="top-search" role="search" action="/gpustack-operator/v0.13.1/search/" method="get">
+        <label class="visually-hidden" for="top-query">Search documentation</label>
+        <input id="top-query" name="q" type="search" placeholder="Search docs" autocomplete="off" spellcheck="false">
+        <button type="submit" aria-label="Search"><svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg></button>
+      </form>
+    </nav>
+  </header>
+  <div class="layout">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <button class="nav-toggle" type="button" aria-controls="docs-navigation" aria-expanded="false">Browse documentation</button>
+      <button class="sidebar-toggle" type="button" aria-controls="docs-navigation" aria-expanded="true" aria-label="Collapse sidebar" title="Collapse sidebar">
+        <svg class="sidebar-toggle-icon" aria-hidden="true" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+          <line x1="6" y1="2.5" x2="6" y2="13.5"/>
+          <polyline class="sidebar-icon-arrow" points="10.5 6 8.5 8 10.5 10"/>
+        </svg>
+      </button>
+      <nav id="docs-navigation" class="sidebar-inner">
+        <a class="nav-home" href="/gpustack-operator/v0.13.1/" >Overview</a>
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Getting Started">Getting Started</summary>
+  <div class="nav-children">
+    
+    
+      
+      
+        
+        
+          <a title="Architecture" href="/gpustack-operator/v0.13.1/docs/getting-started/architecture/" >Architecture</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Vendor Prerequisites" href="/gpustack-operator/v0.13.1/docs/getting-started/vendor-prerequisites/" >Vendor Prerequisites</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Walkthroughs">Walkthroughs</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Walkthroughs" href="/gpustack-operator/v0.13.1/docs/walkthroughs/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Heterogeneous Devices Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/devices/scheduling/" >Heterogeneous Devices</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="RDMA Networking Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/rdma/network-endpoints/" >RDMA Networking</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Hierarchical Placement Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/topology/hierarchical-placement/" >Topology</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Shared Cache Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/kv-cache/shared-cache/" >KV Cache</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Prefetch Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-delivery/prefetch/" >Model Delivery</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Model Deployment Walkthroughs">Model Deployment</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Model Deployment Walkthroughs" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/" >Preparation and Choices</a>
+    
+    
+      
+      
+        
+        
+          <a title="Prefill and Decode Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/prefill-decode/" >Prefill and Decode</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Encode, Prefill and Decode Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/encode-prefill-decode/" >Encode, Prefill and Decode</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Elastic EP Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/elastic-ep/" >Elastic EP</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="External DP Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/external-dp/" >External DP</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Scaling Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/scaling/" >Scaling</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Online Runtime Control Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/runtime-control/" >Online Runtime Control</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Multi-Host Serving Walkthrough" href="/gpustack-operator/v0.13.1/docs/walkthroughs/model-deployment/multi-host/" >Multi-Host Serving</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Heterogeneous Devices">Heterogeneous Devices</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Heterogeneous Devices" href="/gpustack-operator/v0.13.1/docs/modules/devices/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Preflight Checks" href="/gpustack-operator/v0.13.1/docs/modules/devices/preflight/" >Preflight Checks</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Accelerator Requests" href="/gpustack-operator/v0.13.1/docs/modules/devices/requests/" >Requests</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="NVIDIA MIG Operations" href="/gpustack-operator/v0.13.1/docs/modules/devices/nvidia-mig/" >NVIDIA MIG</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Hygon MIG Operations" href="/gpustack-operator/v0.13.1/docs/modules/devices/hygon-mig/" >Hygon MIG</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="T-Head MIG Operations" href="/gpustack-operator/v0.13.1/docs/modules/devices/thead-mig/" >T-Head MIG</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+
+
+  
+
+<details class="nav-section" >
+  <summary title="RDMA Networking">RDMA Networking</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="RDMA Networking" href="/gpustack-operator/v0.13.1/docs/modules/rdma/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="RDMA Operations" href="/gpustack-operator/v0.13.1/docs/modules/rdma/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+
+
+  
+
+<details class="nav-section" >
+  <summary title="Topology">Topology</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Topology" href="/gpustack-operator/v0.13.1/docs/modules/topology/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Topology-Aware Scheduling Operations" href="/gpustack-operator/v0.13.1/docs/modules/topology/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="KV Cache">KV Cache</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="KV Cache" href="/gpustack-operator/v0.13.1/docs/modules/kv-cache/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="KV Cache Backend" href="/gpustack-operator/v0.13.1/docs/modules/kv-cache/backend/" >Backends</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="KV Cache Pools and Bindings" href="/gpustack-operator/v0.13.1/docs/modules/kv-cache/pool/" >Pools and Bindings</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="KV Cache Election and Failover" href="/gpustack-operator/v0.13.1/docs/modules/kv-cache/leader/" >Leader Election</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="KV Cache Local Disk Tier" href="/gpustack-operator/v0.13.1/docs/modules/kv-cache/local-disk-tier/" >Local Disk Tier</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Model Delivery">Model Delivery</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Model Delivery" href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Model Artifact" href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/artifact/" >Artifact</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Prefetch" href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/prefetch/" >Prefetch</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Remote Weight Delivery" href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/remote/" >Remote Delivery</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Store Operations" href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+  
+
+  
+
+  
+
+  
+    
+      
+      
+        
+        
+      
+    
+  
+
+<details class="nav-section" open>
+  <summary title="Model Deployment">Model Deployment</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="Model Deployment" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="Configuration" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/configuration/" >Configuration</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Engine Compatibility" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/engine-versions/" >Compatibility</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Prefill and Decode" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/prefill-decode/" >Prefill and Decode</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Prefill and Decode Benchmark" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Encode, Prefill and Decode" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/encode-prefill-decode/" >Encode, Prefill and Decode</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Encode, Prefill and Decode Benchmark" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/encode-prefill-decode-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Elastic EP" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/elastic-ep/" >Elastic EP</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Elastic EP Benchmark" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/elastic-ep-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="External DP" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/external-dp/" >External DP</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="External DP Benchmark" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/external-dp-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Scaling" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/scaling/" >Scaling</a>
+          
+          
+            <div class="nav-children">
+              
+                
+                  <a title="Model Deployment Scaling Benchmark" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/scaling-benchmark/" >Benchmark</a>
+                
+              
+            </div>
+          
+        
+      
+    
+      
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Forger" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/" aria-current="page">Forger</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Online Runtime Control" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/runtime-control/" >Online Runtime Control</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Model Deployment Routing" href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/routing/" >Routing</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="GPU Instances">GPU Instances</summary>
+  <div class="nav-children">
+    
+      
+      
+      <a title="GPU Instances" href="/gpustack-operator/v0.13.1/docs/modules/instances/" >Overview</a>
+    
+    
+      
+      
+        
+        
+          <a title="GPU Instance Configuration" href="/gpustack-operator/v0.13.1/docs/modules/instances/configuration/" >Configuration</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="GPU Instance Operations" href="/gpustack-operator/v0.13.1/docs/modules/instances/operations/" >Operations</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Operations">Operations</summary>
+  <div class="nav-children">
+    
+    
+      
+      
+        
+        
+          <a title="Installation Modes" href="/gpustack-operator/v0.13.1/docs/operate/installation-modes/" >Installation Modes</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="High Availability Operations" href="/gpustack-operator/v0.13.1/docs/operate/high-availability/" >High Availability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          
+
+
+
+
+
+  
+  
+
+  
+  
+
+  
+  
+
+  
+  
+
+
+
+  
+
+  
+
+  
+
+  
+
+<details class="nav-section" >
+  <summary title="Upgrades">Upgrades</summary>
+  <div class="nav-children">
+    
+    
+      
+      
+        
+        
+          <a title="Migrating from v0.5.x" href="/gpustack-operator/v0.13.1/docs/operate/migration/from-v0.5/" >From v0.5.x</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Migrating to Bundled Subcharts" href="/gpustack-operator/v0.13.1/docs/operate/migration/bundled-subcharts/" >Bundled Subcharts</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Upgrading to an Enforced Binding Dtype" href="/gpustack-operator/v0.13.1/docs/operate/migration/enforced-binding-dtype/" >Enforced Binding Dtype</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Migration Troubleshooting" href="/gpustack-operator/v0.13.1/docs/operate/migration/troubleshooting/" >Troubleshooting</a>
+          
+          
+        
+      
+    
+  </div>
+</details>
+
+        
+      
+    
+  </div>
+</details>
+
+        
+      </nav>
+    </aside>
+    <main id="main-content">
+      
+      <div class="breadcrumbs">
+        <a href="/gpustack-operator/v0.13.1/docs/">Docs</a><span aria-hidden="true">/</span>
+        
+          
+            <a href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/">Model Deployment</a><span aria-hidden="true">/</span>
+          
+        
+        <span aria-current="page">Model Deployment Forger</span>
+      </div>
+      
+      <article>
+        
+  <h1 id="model-deployment-forger">Model Deployment Forger</h1>
+<p>A <code>ModelDeploymentForger</code> (<code>mdf</code>) automates single-GPU kernel specialization for one
+<code>ModelDeployment</code>. It probes live bottlenecks, builds and verifies candidate kernels in a
+<code>ForgeSandbox</code> <code>Pod</code>, stores verified bundles in <code>NodeModelStore</code> as <code>ModelKernelArtifact</code>
+(<code>mkart</code>) objects, and promotes them with canary checks.</p>
+<p><span class="diagram-scroll"><img src="/gpustack-operator/v0.13.1/docs/assets/diagrams/model-deployment-forger.svg" alt="Model deployment forging workflow" decoding="async"></span></p>
+<!--
+flowchart LR
+    PROBE["1. Probe: 3-5 step sentinel trace, top single-GPU ops"] ->|distill| SANDBOX["2. Forge and Verify: ForgeSandbox Pod, forge-runner, forge-verifier"]
+    SANDBOX ->|ingest| PUBLISH["3. Publish: NodeModelStore, mkart and mdfsa, Pin and Peer Sync"]
+    PUBLISH ->|bind| PROMOTE["4. Promote: kernelArtifactRef, slot-1 canary SLO gate, rollback"]
+    PROMOTE ->|roll out via CSI| PROBE
+-->
+<h2 id="contents">Contents</h2>
+<ul>
+<li><a href="#configuration">Configuration</a>
+</li>
+<li><a href="#outputs-and-exports">Outputs and exports</a>
+</li>
+<li><a href="#rollout-and-coexistence">Rollout and coexistence</a>
+</li>
+<li><a href="#operations">Operations</a>
+</li>
+<li><a href="#limitations">Limitations</a>
+</li>
+<li><a href="#troubleshooting">Troubleshooting</a>
+</li>
+</ul>
+<h2 id="configuration">Configuration</h2>
+<p>Each <code>ModelDeploymentForger</code> targets one <code>ModelDeployment</code> in the same namespace. Start in
+<code>ObserveOnly</code> or <code>Shadow</code> to check bottleneck detection and sandbox verification before enabling
+<code>Active</code>.</p>
+<table>
+	<thead>
+			<tr>
+					<th>Mode</th>
+					<th>Probe</th>
+					<th><code>ForgeSandbox</code> and <code>mkart</code></th>
+					<th>Target <code>ModelDeployment</code></th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>ObserveOnly</code></td>
+					<td>Runs 3–5 step probe</td>
+					<td>Skipped</td>
+					<td>Unchanged</td>
+			</tr>
+			<tr>
+					<td><strong><code>Shadow</code></strong></td>
+					<td><strong>Default</strong>. Runs 3–5 step probe</td>
+					<td>Builds, verifies, and pins</td>
+					<td>Unchanged</td>
+			</tr>
+			<tr>
+					<td><code>Active</code></td>
+					<td>Runs 3–5 step probe</td>
+					<td>Builds, verifies, and pins</td>
+					<td>Promotes <em><code>kernelArtifactRef</code></em></td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="recommended-baseline">Recommended baseline</h3>
+<p>Most deployments start with auto-calibrated acceleration: set <code>mode: Active</code>, <em><code>targetRef</code></em>, a
+relative <em><code>targetImprovementPercent</code></em> with optional <em>time to first token (TTFT)</em> and <em>inter-token
+latency (ITL)</em> ceilings over <code>windowSeconds: 180</code>, <em><code>sandbox.runner</code></em>, and
+<code>rollout.sloGate.enabled: true</code>. The runner image and settings below are placeholders because no
+official runner release exists yet:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">worker.gpustack.ai/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">ModelDeploymentForger</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">qwen-decode-forger</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">team-a</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">targetRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">qwen-pd </span><span class="w"> </span><span class="c"># required, immutable; ModelDeployment in this namespace</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="l">Active</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">roles</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">decode </span><span class="w"> </span><span class="c"># target role: Server, Prefill, or Decode</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">slo</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">windowSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">180</span><span class="w">  </span><span class="c"># 3-minute rolling window; reduces warmup and burst noise</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">targetImprovementPercent</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;15&#34;</span><span class="w">  </span><span class="c"># relative gain in (0, 100]; auto-calibrated</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">ttftTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1000&#34;</span><span class="w">  </span><span class="c"># optional; omit for throughput-only workloads</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">itlTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;40&#34;</span><span class="w">  </span><span class="c"># optional; omit for throughput-only workloads</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">sandbox</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">runner</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">registry.example.com/forge-runner:v0 </span><span class="w"> </span><span class="c"># placeholder image</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">imagePullPolicy</span><span class="p">:</span><span class="w"> </span><span class="l">IfNotPresent</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">executionMode</span><span class="p">:</span><span class="w"> </span><span class="l">BrokeredIsolatedWorker </span><span class="w"> </span><span class="c"># default; Active blocks DevOnly</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">command</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">forge-runner</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">args</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">forge</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">env</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_MODEL</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l">gpt-5</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_PROVIDER_TOKEN</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">valueFrom</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">secretKeyRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">llm-creds</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">token</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_LLM_BASE_URL</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l">https://llm.example.com/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">envFrom</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">configMapRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">forger-config</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">rollout</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">sloGate</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">  </span><span class="c"># holds replacement slot 1 for canary Goodput and dispatch-hit checks</span></span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>Omit explicit absolute throughput targets</strong>: Do not set <em><code>targetGenerationTokensPerSecond</code></em>,
+<em><code>targetRequestsPerSecond</code></em>, or <em><code>targetPromptTokensPerSecond</code></em>. Explicit absolute targets
+override and disable <em><code>targetImprovementPercent</code></em> auto-calibration.</li>
+<li><strong>Keep tuning fields at defaults</strong>: Omit <em><code>metric</code></em> (<code>Goodput</code>), <em><code>scope</code></em> (<code>Role</code>),
+<em><code>latencyQuantile</code></em> (<code>0.95</code>), <em><code>maxErrorRate</code></em> (<code>0.01</code>), and <em><code>minSpeedupRatio</code></em> (<code>1.05</code>) unless
+your workload requires stricter gates.</li>
+<li><strong>Mode vs runner mode</strong>: <em><code>spec.mode</code></em> sets how far the loop runs; <em><code>spec.sandbox.runnerMode</code></em>
+selects <code>External</code> (default, your runner container) or <code>Mock</code> (built-in Go test helper).</li>
+<li><strong>Suspend and image allowlist</strong>: Set <em><code>spec.suspend</code></em> to <code>true</code> to pause probing and release
+binding while keeping published artifacts. Administrators can restrict <em><code>sandbox.runner.image</code></em>
+prefixes with the <code>forger-allowed-runner-image-prefixes</code> <code>Setting</code>.</li>
+</ul>
+<h3 id="configuration-scenarios">Configuration scenarios</h3>
+<p>Apply a minimal diff to the baseline above when your deployment needs explicit SLAs, scaler
+inheritance, or non-intrusive evaluation.</p>
+<p><strong>Strict production SLA (explicit absolute target)</strong> — Remove <em><code>targetImprovementPercent</code></em>, set
+<em><code>targetGenerationTokensPerSecond</code></em> (or switch <em><code>metric</code></em> to <code>RequestsPerSecond</code> and set
+<em><code>targetRequestsPerSecond</code></em>), and optionally tighten <em><code>latencyQuantile</code></em> or <em><code>maxErrorRate</code></em>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   roles:
+</span></span><span class="line"><span class="cl">     - name: decode
+</span></span><span class="line"><span class="cl">       slo:
+</span></span><span class="line"><span class="cl">         windowSeconds: 180
+</span></span><span class="line"><span class="cl"><span class="gd">-        targetImprovementPercent: &#34;15&#34;
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        # metric: RequestsPerSecond  # pair with targetRequestsPerSecond for RPS SLAs
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        targetGenerationTokensPerSecond: &#34;120&#34;
+</span></span></span><span class="line"><span class="cl">         ttftTargetMilliseconds: &#34;1000&#34;
+</span></span><span class="line"><span class="cl">         itlTargetMilliseconds: &#34;40&#34;
+</span></span><span class="line"><span class="cl"><span class="gi">+        latencyQuantile: &#34;0.99&#34;  # optional; default: 0.95
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        maxErrorRate: &#34;0.005&#34;  # optional; default: 0.01
+</span></span></span></code></pre></div>
+</div>
+<p><strong>Bound <code>ModelDeploymentScaler</code> inheritance</strong> — Remove the entire <em><code>roles[].slo</code></em> block so the
+forger inherits role throughput, <em>TTFT</em>/<em>ITL</em> ceilings, <em><code>latencyQuantile</code></em>, and the stable window
+from a bound <code>ModelDeploymentScaler</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   roles:
+</span></span><span class="line"><span class="cl">     - name: decode
+</span></span><span class="line"><span class="cl"><span class="gd">-      slo:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-        windowSeconds: 180
+</span></span></span><span class="line"><span class="cl"><span class="gd">-        targetImprovementPercent: &#34;15&#34;
+</span></span></span><span class="line"><span class="cl"><span class="gd">-        ttftTargetMilliseconds: &#34;1000&#34;
+</span></span></span><span class="line"><span class="cl"><span class="gd">-        itlTargetMilliseconds: &#34;40&#34;
+</span></span></span></code></pre></div>
+</div>
+<p><strong>Non-intrusive evaluation (<code>ObserveOnly</code> and <code>Shadow</code>)</strong> — Both modes leave the target
+<code>ModelDeployment</code> unchanged and omit <em><code>rollout.sloGate</code></em>.</p>
+<p>In <code>ObserveOnly</code>, the forger runs probes only and skips <code>ForgeSandbox</code> <code>Pod</code>s, so <em><code>sandbox.runner</code></em>
+is also optional. Because <code>ObserveOnly</code> does not mutate target <code>Pod</code>s or inject
+<code>stage-engine-plugin</code>, probing requires a pre-staged <code>ForgeEnginePlugin/v1</code> bundle when
+<code>forger-enable-engine-plugin</code> is <code>true</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   targetRef:
+</span></span><span class="line"><span class="cl">     name: qwen-pd
+</span></span><span class="line"><span class="cl"><span class="gd">-  mode: Active
+</span></span></span><span class="line"><span class="cl"><span class="gi">+  mode: ObserveOnly  # probes only; no target Pod mutation or stage-engine-plugin injection
+</span></span></span><span class="line"><span class="cl">   roles:
+</span></span><span class="line"><span class="cl">     - name: decode
+</span></span><span class="line"><span class="cl">       slo:
+</span></span><span class="line"><span class="cl">         windowSeconds: 180
+</span></span><span class="line"><span class="cl">         targetImprovementPercent: &#34;15&#34;
+</span></span><span class="line"><span class="cl"><span class="gd">-  sandbox:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-    runner:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-      image: registry.example.com/forge-runner:v0
+</span></span></span><span class="line"><span class="cl"><span class="gd">-  rollout:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-    sloGate:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-      enabled: true
+</span></span></span></code></pre></div>
+</div>
+<p>In <code>Shadow</code>, keep <em><code>sandbox.runner</code></em> and omit <em><code>rollout.sloGate</code></em>. The forger builds, verifies,
+and publishes <code>ModelKernelArtifact</code>s without rolling them out to production <code>Pod</code>s:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   targetRef:
+</span></span><span class="line"><span class="cl">     name: qwen-pd
+</span></span><span class="line"><span class="cl"><span class="gd">-  mode: Active
+</span></span></span><span class="line"><span class="cl"><span class="gi">+  mode: Shadow  # forges and verifies ModelKernelArtifacts without production rollout
+</span></span></span><span class="line"><span class="cl">   roles:
+</span></span><span class="line"><span class="cl">     - name: decode
+</span></span><span class="line"><span class="cl">       slo:
+</span></span><span class="line"><span class="cl">         windowSeconds: 180
+</span></span><span class="line"><span class="cl">         targetImprovementPercent: &#34;15&#34;
+</span></span><span class="line"><span class="cl"><span class="gd">-  rollout:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-    sloGate:
+</span></span></span><span class="line"><span class="cl"><span class="gd">-      enabled: true
+</span></span></span></code></pre></div>
+</div>
+<h3 id="calibrating-slo-targets">Calibrating SLO targets</h3>
+<p>Local SLO checks read <code>/gpustack/v1/goodput_window</code> over the rolling <em><code>windowSeconds</code></em> (default
+<code>60</code> s), not offline benchmark averages.</p>
+<ul>
+<li><strong>Auto-calibration</strong>: With <em><code>targetImprovementPercent</code></em> (<code>(0, 100]</code>) and no explicit absolute
+throughput target, the operator clamps the gain to <code>S / (2 - S)</code>, pins it in
+<code>status.roles[].sloState.calibratedTarget</code> per <code>binding.term</code> (never mutating <code>spec</code>), exports
+<code>gpustack_forger_slo_target</code>, and starts <code>Forging</code>.</li>
+<li><strong>Post-ready warmup guard</strong>: Whenever an SLO or <em><code>rollout.sloGate</code></em> is configured, the operator
+waits for the leader <code>Pod</code>&rsquo;s <code>Ready</code> age to reach <em><code>windowSeconds</code></em> before calibrating targets,
+recording <code>promotedGoodputBaseline</code>, evaluating deficits, or skipping via
+<code>SLOGapUnreachableByKernel</code>.</li>
+<li><strong>Target precedence</strong>: Explicit <em><code>targetGenerationTokensPerSecond</code></em>, <em><code>targetRequestsPerSecond</code></em>,
+or <em><code>targetPromptTokensPerSecond</code></em> — or targets inherited from a bound <code>ModelDeploymentScaler</code>
+when <em><code>roles[].slo</code></em> is omitted — always override <em><code>targetImprovementPercent</code></em>.</li>
+<li><strong>Optional latency ceilings (<em><code>ttftTargetMilliseconds</code></em> and <em><code>itlTargetMilliseconds</code></em>)</strong>: Both
+fields are optional. Omitting them disables latency ceiling checks while keeping throughput
+targets and <em><code>maxErrorRate</code></em> (default <code>&lt;= 0.01</code>) enforced. Omit both or use loose ceilings for
+offline batch and long-context throughput-only workloads.</li>
+<li><strong>Interactive serving ceilings</strong>: For interactive workloads, set business-SLA ceilings such as
+<em>TTFT</em> <code>500–1500 ms</code> and <em>ITL</em> <code>30–50 ms</code>, or tighten the steady-state <code>p95</code> plateau from the
+Forger Grafana dashboard by <code>15%–30%</code>. Checks evaluate <em><code>latencyQuantile</code></em> (default <code>0.95</code>,
+using per-request P95 SSE <em>ITL</em> when <code>generation_tokens &gt;= 2</code>) and require the 95% upper
+confidence bound (<code>ci_high &lt;= target</code>) plus per-request joint compliance.</li>
+<li><strong>Avoid offline <code>p50</code> <em>time per output token (TPOT)</em></strong>: Never paste offline mean or median
+(<code>p50</code>) <em>TPOT</em> into <em><code>itlTargetMilliseconds</code></em>. Under mixed-length traffic and concurrent prefill
+bursts, rolling <code>p95</code> <em>ITL</em> and its <code>ci_high</code> bound sit noticeably higher than median <em>TPOT</em>,
+which collapses Goodput.</li>
+</ul>
+<h3 id="full-field-reference">Full field reference</h3>
+<p>The manifest below shows all optional <code>ModelDeploymentForger</code> fields and their defaults:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">worker.gpustack.ai/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">ModelDeploymentForger</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">qwen-decode-forger</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">team-a</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">targetRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">qwen-pd </span><span class="w"> </span><span class="c"># required, immutable; ModelDeployment in this namespace</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="l">Active </span><span class="w"> </span><span class="c"># optional, default: Shadow; enum: ObserveOnly, Shadow, Active</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">suspend</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="w">  </span><span class="c"># optional, default: false; true pauses work and releases binding</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">roles</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">decode </span><span class="w"> </span><span class="c"># target role: Server, Prefill, or Decode</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">maxKernelsPerGeneration</span><span class="p">:</span><span class="w"> </span><span class="m">4</span><span class="w">  </span><span class="c"># optional, default: 4; range 1..16</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">minSpeedupRatio</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;1.05&#34;</span><span class="w">  </span><span class="c"># optional, default: 1.05; minimum 1.01</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">slo</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; overrides targets derived from a bound ModelDeploymentScaler</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">scope</span><span class="p">:</span><span class="w"> </span><span class="l">Role </span><span class="w"> </span><span class="c"># default: Role; enum: Role, Deployment</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">windowSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">60</span><span class="w">  </span><span class="c"># range 10..3600; default: 60</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">metric</span><span class="p">:</span><span class="w"> </span><span class="l">Goodput </span><span class="w"> </span><span class="c"># default: Goodput; also Generation/Prompt/TotalTokensPerSecond, RequestsPerSecond</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">targetGenerationTokensPerSecond</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;120&#34;</span><span class="w">  </span><span class="c"># optional; overrides targetImprovementPercent</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">ttftTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;500&#34;</span><span class="w">  </span><span class="c"># optional; evaluated at latencyQuantile (default: 0.95)</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">itlTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;40&#34;</span><span class="w">  </span><span class="c"># optional; maxErrorRate defaults to 0.01</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">latencyQuantile</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;0.95&#34;</span><span class="w">  </span><span class="c"># optional, default: 0.95; range (0, 1]</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">maxErrorRate</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;0.01&#34;</span><span class="w">  </span><span class="c"># optional, default: 0.01; range [0, 1]</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">probe</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">steps</span><span class="p">:</span><span class="w"> </span><span class="m">4</span><span class="w">  </span><span class="c"># optional, default: 4; range 3..5</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">cooldownSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">600</span><span class="w">  </span><span class="c"># optional, default: 600; minimum 60 s between passes</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">minActiveRequests</span><span class="p">:</span><span class="w"> </span><span class="m">1</span><span class="w">  </span><span class="c"># optional, default: 1; set 0 to probe idle replicas</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">sandbox</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">runnerMode</span><span class="p">:</span><span class="w"> </span><span class="l">External </span><span class="w"> </span><span class="c"># optional, default: External; enum: External, Mock</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">runner</span><span class="p">:</span><span class="w">  </span><span class="c"># required in Shadow/Active with External; omit in Mock</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">image</span><span class="p">:</span><span class="w"> </span><span class="l">registry.example.com/forge-runner:v0 </span><span class="w"> </span><span class="c"># placeholder image</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">imagePullPolicy</span><span class="p">:</span><span class="w"> </span><span class="l">IfNotPresent</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">executionMode</span><span class="p">:</span><span class="w"> </span><span class="l">BrokeredIsolatedWorker </span><span class="w"> </span><span class="c"># default; Active blocks DevOnly</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">command</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">forge-runner</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">args</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="l">forge</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">env</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_MODEL</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l">gpt-5</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_PROVIDER_TOKEN</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">valueFrom</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">secretKeyRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">llm-creds</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">token</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">FORGE_LLM_BASE_URL</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">value</span><span class="p">:</span><span class="w"> </span><span class="l">https://llm.example.com/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">envFrom</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">configMapRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">forger-config</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">priorityClassName</span><span class="p">:</span><span class="w"> </span><span class="l">forge-batch </span><span class="w"> </span><span class="c"># optional Kueue priority class</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">activeDeadlineSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">4500</span><span class="w">  </span><span class="c"># optional, default: 4500; range 60..14400</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">outputSizeLimit</span><span class="p">:</span><span class="w"> </span><span class="l">2Gi </span><span class="w"> </span><span class="c"># optional, default: 2Gi; range 64Mi..16Gi</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">tmpSizeLimit</span><span class="p">:</span><span class="w"> </span><span class="l">4Gi </span><span class="w"> </span><span class="c"># optional, default: 4Gi; range 2Gi..32Gi</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">imagePullSecrets</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; merged after target role imagePullSecrets</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">runner-regcred</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">resources</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">cpu</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;8&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">ram</span><span class="p">:</span><span class="w"> </span><span class="l">32Gi</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">localStorage</span><span class="p">:</span><span class="w"> </span><span class="l">20Gi</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">rollout</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">maxRetainedGenerations</span><span class="p">:</span><span class="w"> </span><span class="m">3</span><span class="w">  </span><span class="c"># optional, default: 3; range 1..16</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">failureTimeoutSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">600</span><span class="w">  </span><span class="c"># optional, default: 600; auto-rollback deadline</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">sloGate</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; holds replacement slot 1 for Goodput verification</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">observationWindowSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">120</span><span class="w">  </span><span class="c"># range 10..3600; default: 60</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">minSamples</span><span class="p">:</span><span class="w"> </span><span class="m">32</span><span class="w">  </span><span class="c"># range 1..1000000; default: 30</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">maxGoodputRegressionPercent</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;3&#34;</span><span class="w">  </span><span class="c"># range 0..100; default: 2</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">requireKernelDispatchHits</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w">  </span><span class="c"># default: true</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">maxInconclusiveWindows</span><span class="p">:</span><span class="w"> </span><span class="m">2</span><span class="w">  </span><span class="c"># range 1..32; default: 3</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">maxReopenAttempts</span><span class="p">:</span><span class="w"> </span><span class="m">3</span><span class="w">  </span><span class="c"># range 0..32; default: 3</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">reopenWindowSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">86400</span><span class="w">  </span><span class="c"># range 60..604800; default: 86400</span></span></span></code></pre></div>
+</div>
+<h3 id="sandbox-runner">Sandbox runner</h3>
+<p>In <code>Shadow</code> or <code>Active</code> mode, the operator launches one Kueue-admitted <code>ForgeSandbox</code> <code>Pod</code> on the
+target role&rsquo;s GPU architecture. <code>forge-runner</code> generates candidate kernels, and an independent
+<code>forge-verifier</code> container checks correctness and <em><code>minSpeedupRatio</code></em> on the sandbox GPU.</p>
+<ul>
+<li><strong>Runner-only overrides</strong>: <em><code>sandbox.runner</code></em> (<code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>) applies only
+to the runner container, never to the verifier.</li>
+<li><strong>Reserved variables</strong>: Do not declare <code>GPUSTACK_FORGE_*</code> names in <em><code>env</code></em> or <em><code>envFrom</code></em>
+prefixes; the operator injects input, output, state, engine image, and knowledge-pack paths.</li>
+<li><strong>Execution modes</strong>: Set <em><code>sandbox.runner.executionMode</code></em> to <code>BrokeredIsolatedWorker</code> (default)
+or <code>BrokeredTemplateParameterized</code> for <code>Active</code> promotion. <code>DevOnly</code> blocks <code>Active</code> promotion.</li>
+<li><strong>Hardened sandbox</strong>: Containers run non-privileged with a read-only root filesystem, a bounded
+<code>/tmp</code> volume, and no container runtime. Images keep their default <code>USER</code>.</li>
+<li><strong>Engine plugin slot (<code>ForgeEnginePlugin/v1</code>)</strong>: <code>gpustack-engine-sentinel</code> is an op-agnostic
+slot harness. With <code>forger-enable-engine-plugin: true</code> (default), <code>stage-engine-plugin</code> copies
+the runner&rsquo;s SHA-256-verified plugin from <code>/opt/gpustack/engine-plugin</code> to
+<code>/var/run/gpustack/forge/plugin</code>. Without a staged plugin, probing and verification fail closed
+(<code>ENGINE_PLUGIN_REQUIRED</code>), and serving dispatch skips forged kernels (using stock kernels).</li>
+<li><strong>True engine baselines and baseline honesty</strong>: In <code>External</code> mode with plugins enabled, a
+fail-open <code>forge-baseline</code> init container measures clean-engine per-bucket latencies into a
+read-only <code>GPUSTACK_FORGE_BASELINE_FILE</code> (<code>engine-baselines.json</code>) before <code>forge-runner</code> runs,
+complementing live Kineto <code>bucketBaselineLatenciesUs</code> and <code>modelProfile</code> in <code>forge-request.json</code>.
+<code>forge-verifier</code> never mounts <code>forge-baseline</code> and rejects any <code>pytorch_fallback</code> verification
+baseline (<code>PYTORCH_FALLBACK_BASELINE_REJECTED</code>).</li>
+<li><strong>Mock testing (test-only)</strong>: <code>External</code> is the default and production runner mode. Set
+<em><code>sandbox.runnerMode</code></em> to <code>Mock</code> and omit <em><code>sandbox.runner</code></em> strictly for Go/controller tests
+without an external runner image; <code>Mock</code> exercises Go <code>model-forger mock</code> / <code>model-forger verify</code>
+rather than the Python <code>ForgeEnginePlugin/v1</code> verifier.</li>
+</ul>
+<p>The runner reports results through its exit code and <code>/dev/termination-log</code>:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Exit code</th>
+					<th>Meaning</th>
+					<th>Operator action</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>0</code></td>
+					<td>Kernels emitted and runner-checked</td>
+					<td>Runs independent <code>forge-verifier</code> and publishes on pass.</td>
+			</tr>
+			<tr>
+					<td><code>1</code></td>
+					<td>No kernel passed</td>
+					<td>Marks generation <code>Skipped</code> (<code>RunnerNoKernel</code>) and waits for cooldown.</td>
+			</tr>
+			<tr>
+					<td><code>2</code> or <code>3</code></td>
+					<td>Invalid input or vendor mismatch</td>
+					<td>Sets <code>RunnerMisconfigured=True</code> and pauses until <em><code>spec.sandbox.runner</code></em> changes.</td>
+			</tr>
+			<tr>
+					<td>Non-zero with <code>BUDGET_EXHAUSTED</code></td>
+					<td>Runner budget exhausted</td>
+					<td>Sets <code>Blocked=True</code> (<code>BudgetExhausted</code>) and pauses until <em><code>spec.sandbox</code></em> changes.</td>
+			</tr>
+	</tbody>
+</table>
+<p>Editing a referenced <code>Secret</code> or <code>ConfigMap</code> does not change the runner fingerprint. To resume
+after <code>RunnerMisconfigured</code>, edit <em><code>spec.sandbox.runner</code></em>.</p>
+<p>Each <code>ForgeSandbox</code> <code>Pod</code> consumes one accelerator unit plus optional host <em><code>cpu</code></em>, <em><code>ram</code></em>, and
+<em><code>localStorage</code></em> under <em><code>sandbox.resources</code></em>:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Allocation mode</th>
+					<th>Resource fields</th>
+					<th>Guidance</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><strong><code>Exclusive</code></strong></td>
+					<td>Omit slicing and partitioning fields</td>
+					<td><strong>Default</strong>. Requests <code>1</code> whole card for deterministic verification timing.</td>
+			</tr>
+			<tr>
+					<td><code>Partitioned</code></td>
+					<td>Set <em><code>acceleratorPartitionedProfile</code></em> (for example, <code>&quot;3g.40gb&quot;</code>)</td>
+					<td>Requests <code>1</code> hardware partition; cannot combine with slicing.</td>
+			</tr>
+			<tr>
+					<td><code>Sliced</code></td>
+					<td>Set <em><code>acceleratorSlicedMemoryPercentage</code></em> (<code>1</code>–<code>100</code>) and optional <em><code>acceleratorSlicedCoresPercentage</code></em> (<code>0</code>–<code>100</code>)</td>
+					<td>Requests <code>1</code> software slice; neighbor load can affect timing.</td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="knowledge-pack-mounts">Knowledge pack mounts</h3>
+<p>Mount up to <code>16</code> read-only knowledge packs into the runner container at
+<code>/var/run/gpustack/forge/kb/&lt;name&gt;</code> under <em><code>spec.sandbox.knowledgePacks[]</code></em>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   sandbox:
+</span></span><span class="line"><span class="cl"><span class="gi">+    knowledgePacks:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      - name: cuda-reference
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        source:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+          artifactRef:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+            name: cuda-kb-artifact
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      - name: triton-patterns
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        source:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+          image:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+            reference: registry.example.com/kb/triton@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+</span></span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>Hub artifacts (<code>source.artifactRef</code>)</strong>: Reference a same-namespace <code>HuggingFace</code> or
+<code>ModelScope</code> <code>ModelArtifact</code>. Unready caches hold launches with <code>KnowledgePackNotReady</code>.</li>
+<li><strong>OCI images (<code>source.image</code>)</strong>: Pin a <code>@sha256:&lt;64hex&gt;</code> digest. Requires Kubernetes <code>1.35+</code> and
+containerd <code>2.1+</code> and obeys <code>forger-allowed-knowledge-pack-image-prefixes</code>.</li>
+<li><strong>Scope and re-forge</strong>: Packs mount only on the runner container. Changing a resolved pack digest
+reopens previously covered kernels.</li>
+</ul>
+<h3 id="sandbox-network-egress">Sandbox network egress</h3>
+<p><code>ForgeSandbox</code> network isolation is opt-in through the cluster-wide <code>network-isolation-pod-cidrs</code>
+<code>Setting</code> (<code>worker.networkIsolationPodCIDRs</code> in Helm values). When blank, the operator renders no
+<code>NetworkPolicy</code>.</p>
+<p>When set, the operator reconciles <code>gpustack-forger-sandbox-isolation</code> in every non-reserved
+namespace. It allows metrics ingress only from the operator namespace, DNS egress, operator broker
+egress, and external egress outside the configured pod CIDRs.</p>
+<p>Pod CIDRs alone do not block node IPs, Kubernetes service CIDRs, or cloud metadata
+(<code>169.254.169.254/32</code>). Include extra blocked CIDRs in <code>network-isolation-pod-cidrs</code> or add a
+companion egress <code>NetworkPolicy</code> targeting <code>app.kubernetes.io/component: forge-sandbox</code>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">networking.k8s.io/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">NetworkPolicy</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">forge-sandbox-egress</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">team-a</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">podSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">app.kubernetes.io/name</span><span class="p">:</span><span class="w"> </span><span class="l">model-deployment-forger</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">app.kubernetes.io/component</span><span class="p">:</span><span class="w"> </span><span class="l">forge-sandbox</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">policyTypes</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="l">Egress</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">egress</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">to</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">namespaceSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">kubernetes.io/metadata.name</span><span class="p">:</span><span class="w"> </span><span class="l">kube-system</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">podSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">k8s-app</span><span class="p">:</span><span class="w"> </span><span class="l">kube-dns</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">ports</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l">UDP</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="m">53</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l">TCP</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="m">53</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">to</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">namespaceSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">kubernetes.io/metadata.name</span><span class="p">:</span><span class="w"> </span><span class="l">egress-system</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">podSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">              </span><span class="nt">app.kubernetes.io/name</span><span class="p">:</span><span class="w"> </span><span class="l">https-proxy</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">ports</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">protocol</span><span class="p">:</span><span class="w"> </span><span class="l">TCP</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="m">3128</span></span></span></code></pre></div>
+</div>
+<h2 id="outputs-and-exports">Outputs and exports</h2>
+<p>A <code>ModelDeploymentForger</code> publishes immutable <code>ModelKernelArtifact</code> (<code>mkart</code>) bundles into
+<code>NodeModelStore</code>. Optional campaign state (<code>ModelDeploymentForgerStateArtifact</code>, <code>mdfsa</code>) and async
+OCI registry exports never alter the serving kernel delivery path.</p>
+<p><span class="diagram-scroll"><img src="/gpustack-operator/v0.13.1/docs/assets/diagrams/model-deployment-forger-resources.svg" alt="ModelDeploymentForger generated resources and consumption" decoding="async"></span></p>
+<!--
+flowchart LR
+    MDF["ModelDeploymentForger (mdf): input ConfigMap, ForgeSandbox Pod, usage"] ->|publish| MKART["ModelKernelArtifact (mkart): immutable kernel bundle, Peer Sync, OCI export"]
+    MDF ..>|snapshot| MDFSA["ModelDeploymentForgerStateArtifact (mdfsa): immutable campaign snapshot"]
+    MKART ->|CSI mount| SERVING["ModelDeployment Pods: RO CSI kernels"]
+    MDFSA ..>|warm start| NEXT["Next ForgeSandbox (Gen N+1): RO CSI previous-state"]
+-->
+<h3 id="artifact-storage-and-reuse">Artifact storage and reuse</h3>
+<p>Forged kernels and campaign snapshots are never stored in <code>ConfigMap</code>s or <code>Secret</code>s. By default,
+<code>model-manager</code> ingests them into the seed <code>Node</code>&rsquo;s local <code>NodeModelStore</code> cache
+(<code>/var/lib/gpustack/models/published/&lt;digest&gt;</code> under the configured <code>--cache-root</code>):</p>
+<table>
+	<thead>
+			<tr>
+					<th>Artifact</th>
+					<th>Storage location</th>
+					<th>Reuse path</th>
+					<th>Retention and durability</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>ModelKernelArtifact</code> (<code>mkart</code>, <code>nodeStore</code>)</td>
+					<td>Node-local <code>NodeModelStore</code> (<code>Kind: Kernel</code>), pinned on seed and serving <code>Node</code>s</td>
+					<td>Replicated across matching GPU <code>Node</code>s by Peer Sync and mounted read-only at <code>/var/lib/gpustack/kernels</code> via <code>model.csi.gpustack.ai</code> whenever <em><code>spec.roles[*].kernelArtifactRef</code></em> points to it</td>
+					<td>Survives serving <code>Pod</code> restarts, scale-outs, and <code>forger</code> <em><code>suspend: true</code></em>; retains up to <em><code>rollout.maxRetainedGenerations</code></em> (default <code>3</code>). Lost if the node cache or cluster is wiped unless exported.</td>
+			</tr>
+			<tr>
+					<td><code>ModelDeploymentForgerStateArtifact</code> (<code>mdfsa</code>, <code>nodeStore</code>)</td>
+					<td>Node-local <code>NodeModelStore</code> (<code>Kind: ForgeState</code>), pinned on <code>seedNode</code> while referenced by <code>status.roles[].forgeStateRef</code></td>
+					<td>Mounted read-only at <code>/var/run/gpustack/forge/previous-state</code> (<code>GPUSTACK_FORGE_PREVIOUS_STATE_DIR</code>) on the next <code>ForgeSandbox</code> for warm-start resume; never bindable as <em><code>kernelArtifactRef</code></em></td>
+					<td>Pruned with its generation&rsquo;s <code>mkart</code> once no longer referenced by <code>forgeStateRef</code>. Lost if the node cache or cluster is wiped unless exported.</td>
+			</tr>
+			<tr>
+					<td>External export / import (<code>registryExport</code>, <code>spec.source.image</code>, <code>spec.source.huggingFace</code>)</td>
+					<td>External OCI 1.1 container registry or commit-pinned Hugging Face repository</td>
+					<td>Import into any cluster as a <code>ModelKernelArtifact</code> (<em><code>spec.source.image</code></em> or <em><code>spec.source.huggingFace</code></em>) and reference it in <em><code>spec.roles[*].kernelArtifactRef</code></em></td>
+					<td>Survives node replacement and cluster teardown independently of <code>NodeModelStore</code>.</td>
+			</tr>
+	</tbody>
+</table>
+<ul>
+<li><strong>Automatic reuse across restarts and scale-outs</strong>: While <em><code>spec.roles[*].kernelArtifactRef</code></em>
+binds a <code>ModelKernelArtifact</code>, new or restarted serving replicas mount the same bundle via CSI
+and Peer Sync without re-running <code>ForgeSandbox</code>. Suspending the forger (<em><code>spec.suspend: true</code></em>)
+preserves published artifacts and keeps active serving mounts intact.</li>
+<li><strong>Compatibility boundary (<code>LocalKernelKey</code>)</strong>: Kernels match on
+<code>&lt;engine&gt;/&lt;engineVersion(major.minor)&gt;/&lt;manufacturer&gt;/&lt;arch&gt;/&lt;opFamily&gt;/&lt;signatureHash16&gt;</code>,
+hashing only static per-rank dimensions (after TP/EP sharding) and excluding dynamic axes such as
+<code>batch</code> or <code>seq_len</code>. Engine patch upgrades (<code>0.8.5</code> → <code>0.8.6</code>) reuse existing bundles; minor
+upgrades, GPU architecture changes, or TP/EP edits trigger re-forging.</li>
+<li><strong>Pin protection and quarantine</strong>: Active, rollback, and latest <code>forgeStateRef</code> digests stay
+pinned in <code>NodeModelStore.spec.pinned</code> so watermark GC does not evict them. Quarantined artifacts
+(<code>status.quarantined: true</code>) release their pin and are never promoted or newly mounted.</li>
+<li><strong>Cross-cluster durability</strong>: Because <code>nodeStore</code> lives on node disk, enable
+<a href="#registry-export">Registry export</a>
+ whenever forged kernels must outlive node wipes or be shared
+across clusters.</li>
+</ul>
+<h3 id="campaign-state">Campaign state</h3>
+<p>Enable <em><code>spec.sandbox.stateOutput</code></em> so a runner can save campaign state across generations:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   sandbox:
+</span></span><span class="line"><span class="cl"><span class="gi">+    stateOutput:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      enabled: true  # mounts writable state dir for forge-runner
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      sizeLimit: 256Mi  # optional, default: 256Mi; range 64Mi..1Gi
+</span></span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>Required command</strong>: In <code>External</code> mode, set <em><code>sandbox.runner.command</code></em> when <em><code>stateOutput.enabled</code></em>
+is <code>true</code> so state is captured even on non-zero exits.</li>
+<li><strong>Warm resume</strong>: The operator publishes the state as an <code>mdfsa</code>, records
+<code>status.roles[].forgeStateRef</code>, and mounts it read-only into the next sandbox when available on
+candidate <code>Node</code>s.</li>
+<li><strong>Strict separation</strong>: Serving <code>ModelDeployment</code>s cannot bind an <code>mdfsa</code> as
+<em><code>roles[].kernelArtifactRef</code></em>. A cold start with no prior state is valid.</li>
+</ul>
+<h3 id="registry-export">Registry export</h3>
+<p>Node cache Peer Sync already distributes forged kernels across <code>Node</code>s without a container
+registry. Add <em><code>spec.sandbox.registryExport</code></em> only when you also want async OCI 1.1 backup copies:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   sandbox:
+</span></span><span class="line"><span class="cl"><span class="gi">+    registryExport:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+      profile: vendor-registry  # id of a ModelStore registryExport profile
+</span></span></span></code></pre></div>
+</div>
+<p>Define the target registry profile on a cluster-scoped <code>ModelStore</code> (up to <code>8</code> profiles per store).
+See <a href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/operations/#modelstore-overrides">Model Store Operations</a>
+ for node
+selector ownership:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">worker.gpustack.ai/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">ModelStore</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">gpu-pool-store</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">nodeSelector</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">matchLabels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">accelerator</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;true&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">registryExport</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">profiles</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span>- <span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="l">vendor-registry</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">endpoint</span><span class="p">:</span><span class="w"> </span><span class="l">https://registry.example.com</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">repositoryPrefix</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack/{namespace}/{forger}/{role}/{generation}</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">credentialSecretRef</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">registry-push</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">auth</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">caBundleConfigMap</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; omit to trust only the system root CA pool</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">registry-ca</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">key</span><span class="p">:</span><span class="w"> </span><span class="l">ca.crt</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">allowedAuthHosts</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; extra HTTPS hosts for Bearer token realms</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span>- <span class="l">auth.example.com</span></span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>Credential RBAC</strong>: Store <code>username:password</code> in the operator-namespace <code>Secret</code> key and list
+the <code>Secret</code> name in Helm value <code>modelManager.registryExport.secretNames</code>.</li>
+<li><strong>Non-blocking pushes</strong>: Exports run asynchronously on the seed <code>Node</code> and report outcomes in
+<code>NodeModelStore.status.registryExports[]</code>. A failed push never fails a generation.</li>
+<li><strong>Consuming exported images</strong>: Create a new <code>ModelKernelArtifact</code> with a digest-pinned
+<em><code>spec.source.image</code></em> (<code>registry/repo@sha256:...</code>). Requires Kubernetes <code>1.35+</code> and containerd
+<code>2.1+</code>.</li>
+</ul>
+<h3 id="manual-kernel-artifacts">Manual kernel artifacts</h3>
+<p>When no <code>ModelDeploymentForger</code> owns a <code>ModelDeployment</code>, tenants can import pre-built kernel
+bundles into a <code>ModelKernelArtifact</code> using a 40-character commit SHA in <em><code>spec.source.huggingFace</code></em>
+or a digest-pinned <em><code>spec.source.image</code></em>, then reference it in <em><code>spec.roles[*].kernelArtifactRef</code></em>.</p>
+<h2 id="rollout-and-coexistence">Rollout and coexistence</h2>
+<h3 id="canary-rollout">Canary rollout</h3>
+<p>In <code>Active</code> mode, promoting a new <code>ModelKernelArtifact</code> replaces replicas one slot at a time with
+a readiness gate:</p>
+<ul>
+<li><strong>Slot-1 canary</strong>: The first replacement replica must pass readiness and report the target kernel
+digest before sibling replicas roll.</li>
+<li><strong>SLO canary gate</strong>: When <em><code>rollout.sloGate.enabled</code></em> is <code>true</code>, slot 1 holds for
+<em><code>observationWindowSeconds</code></em> until <em><code>minSamples</code></em> requests confirm Goodput and dispatch hits.</li>
+<li><strong>Goodput measurement</strong>: Goodput counts <code>2xx</code> completions meeting <em>TTFT</em> and <em>ITL</em> targets.
+Local checks enforce throughput, <em>TTFT</em>, <em>ITL</em>, and <em><code>maxErrorRate</code></em>.</li>
+<li><strong>Rollback and quarantine</strong>: Readiness timeouts or SLO failures revert <em><code>kernelArtifactRef</code></em> and
+quarantine the <code>ModelKernelArtifact</code>. Inconclusive windows revert without quarantining.</li>
+<li><strong>Bounded reopen</strong>: Changing <em><code>roles[].slo</code></em> or observing sustained Goodput deficit reopens
+covered kernels up to <em><code>maxReopenAttempts</code></em> times per <em><code>reopenWindowSeconds</code></em>.</li>
+</ul>
+<h3 id="slo-canary-gate">SLO canary gate</h3>
+<p>When <em><code>rollout.sloGate.enabled</code></em> is <code>true</code>, the operator does <strong>not</strong> inject synthetic requests.
+After <code>forge-verifier</code> clears a <code>ModelKernelArtifact</code>, the operator mounts it onto replacement
+slot 1, joins that replica to the serving Service, and lets <code>engine-sentinel</code> observe real
+incoming traffic (or your own benchmark driver) for <em><code>observationWindowSeconds</code></em>.</p>
+<table>
+	<thead>
+			<tr>
+					<th>Environment</th>
+					<th>Recommended setting</th>
+					<th>Low-traffic behavior</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><strong>Production with steady traffic</strong></td>
+					<td><code>rollout.sloGate.enabled: true</code></td>
+					<td>Protects live serving against regressions; genuine SLO failures roll back and quarantine the artifact.</td>
+			</tr>
+			<tr>
+					<td><strong>Low-traffic window</strong></td>
+					<td><code>enabled: true</code>, lower <em><code>minSamples</code></em> or longer <em><code>observationWindowSeconds</code></em></td>
+					<td>If samples stay below <em><code>minSamples</code></em>, the canary retries up to <em><code>maxInconclusiveWindows</code></em>, then reverts safely with <code>CanarySLOInconclusive</code> <strong>without quarantining</strong> the artifact.</td>
+			</tr>
+			<tr>
+					<td><strong>Offline or manual benchmark</strong></td>
+					<td><code>rollout.sloGate.enabled: false</code></td>
+					<td>Promotes immediately after <code>forge-verifier</code> passes and the replacement replica becomes <code>Ready</code>, without waiting for a traffic window.</td>
+			</tr>
+	</tbody>
+</table>
+<p>Because inconclusive traffic windows never quarantine the <code>ModelKernelArtifact</code>, a verified kernel
+is not discarded just because traffic paused during rollout; it remains available for promotion
+once traffic resumes or via explicit <em><code>roles[*].kernelArtifactRef</code></em>.</p>
+<h3 id="runtime-coexistence">Runtime coexistence</h3>
+<p><code>ModelDeploymentForger</code> and <code>ModelDeploymentScaler</code> can bind the same <code>ModelDeployment</code> together:</p>
+<ul>
+<li><strong>Orthogonal bindings</strong>: The forger fences <em><code>roles[*].kernelArtifactRef</code></em>, while the scaler
+fences <em><code>roles[*].replicas</code></em>.</li>
+<li><strong>Runtime holds</strong>: The forger pauses probing and promotion during <em><code>pause: true</code></em>, unsynced
+<em><code>runtimeControl</code></em>, or active replica retirement.</li>
+<li><strong>Scale-down hold window</strong>: During <code>Probing</code> and <code>Promoting</code>, <code>ModelDeploymentScaler</code> holds
+voluntary scale-downs while still allowing emergency scale-ups.</li>
+<li><strong>Pin protection</strong>: Active and rollback kernel digests stay pinned in <code>NodeModelStore</code> so
+watermark eviction does not remove them mid-rollout.</li>
+</ul>
+<h2 id="operations">Operations</h2>
+<h3 id="observing-progress">Observing progress</h3>
+<p>Inspect the forger, generated artifacts, and target deployment status:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get mdf,mkart,mdfsa
+</span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; describe mdf &lt;forger-name&gt;
+</span></span><span class="line"><span class="cl">kubectl -n &lt;ns&gt; get md &lt;deployment&gt; -o <span class="nv">jsonpath</span><span class="o">=</span><span class="s1">&#39;{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{&#34;\n&#34;}{end}&#39;</span></span></span></code></pre></div>
+</div>
+<p>Query persisted token/cost totals, SLO and canary progress, active attention alerts, rolling
+ring-buffer history, and live sandbox progress (when the runner serves <code>:9095</code>) via the read-only
+<code>metrics</code> subresource:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl get --raw <span class="s2">&#34;/apis/worker.gpustack.ai/v1/namespaces/&lt;ns&gt;/modeldeploymentforgers/&lt;name&gt;/metrics&#34;</span> <span class="p">|</span> jq .</span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>Role progress</strong>: <code>status.roles[].phase</code> steps through <code>Idle</code>, <code>Probing</code>, <code>Forging</code>,
+<code>Verifying</code>, <code>Publishing</code>, and <code>Promoting</code>, while <code>generations[0]</code> holds the latest outcome and
+usage summary.</li>
+<li><strong>Short-window history</strong>: Every <code>gpustack-operator-worker</code> replica runs a bounded poller that
+retains up to <code>256</code> per-role samples (<code>historySource: &quot;ring_buffer&quot;</code>) so <code>/metrics</code> returns
+recent trends even without Prometheus.</li>
+<li><strong>Prometheus and Grafana</strong>: The elected worker leader exports low-cardinality
+<code>gpustack_forger_*</code> gauges on <code>/metrics</code> using <code>forger_namespace</code> (<code>honor_labels: false</code> safe).
+Provision <code>deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json</code>
+(datasource <code>uid: prometheus</code>, dashboard <code>uid: gpustack-forger-live-observability</code>,
+<code>/etc/dashboards/forger/</code>).</li>
+<li><strong>Standalone monitoring (dev/test only)</strong>: Disabled by default so production clusters keep
+their own monitoring stack; enable with <code>--set observability.standaloneMonitoring.enabled=true</code>
+to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.</li>
+<li><strong>Lifecycle Events</strong>: <code>kubectl describe mdf &lt;name&gt;</code> records <code>ProbeCompleted</code>, <code>SandboxCreated</code>,
+<code>ForgeStatePublished</code>, <code>KernelArtifactCreated</code>, <code>PromotionStarted</code>, and <code>GenerationPromoted</code> or
+<code>GenerationRolledBack</code>.</li>
+</ul>
+<h3 id="day-2-actions">Day-2 actions</h3>
+<table>
+	<thead>
+			<tr>
+					<th>Goal</th>
+					<th>Action</th>
+					<th>Effect</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Stage rollout safety</td>
+					<td>Change <em><code>spec.mode</code></em> (<code>ObserveOnly</code>, <code>Shadow</code>, <code>Active</code>)</td>
+					<td>Switching to <code>ObserveOnly</code> aborts an active sandbox and skips state ingest.</td>
+			</tr>
+			<tr>
+					<td>Pause without deleting</td>
+					<td>Set <em><code>spec.suspend</code></em> to <code>true</code></td>
+					<td>Releases target binding while preserving published artifacts.</td>
+			</tr>
+			<tr>
+					<td>Clear <code>RunnerMisconfigured</code></td>
+					<td>Edit <em><code>spec.sandbox.runner</code></em> (<code>image</code>, <code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>)</td>
+					<td>Updates runner fingerprint and resumes launches.</td>
+			</tr>
+			<tr>
+					<td>Clear <code>BudgetExhausted</code></td>
+					<td>Edit <em><code>spec.sandbox</code></em> (for example, raise budget env vars)</td>
+					<td>Updates sandbox fingerprint and resumes with cumulative usage.</td>
+			</tr>
+			<tr>
+					<td>Force re-forge</td>
+					<td>Change runner spec, knowledge-pack digest, or <em><code>roles[].slo</code></em></td>
+					<td>Reopens previously covered kernel keys on the next pass.</td>
+			</tr>
+			<tr>
+					<td>Revert to stock kernels</td>
+					<td>Set <em><code>spec.suspend</code></em> to <code>true</code> (or delete <code>mdf</code>) and clear <em><code>roles[*].kernelArtifactRef</code></em></td>
+					<td>Recreates replicas slot by slot back to stock engine kernels.</td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="upgrade-and-downgrade">Upgrade and downgrade</h3>
+<p>Upgrading to an operator release with <code>ModelDeploymentForger</code> causes no rollout churn for existing
+<code>ModelDeployment</code>s that omit <em><code>spec.roles[*].kernelArtifactRef</code></em> and have no <code>forger-binding</code>
+annotation. To disable <code>stage-engine-plugin</code> staging cluster-wide without unbinding forgers, set
+the <code>forger-enable-engine-plugin</code> <code>Setting</code> (<code>GPUSTACK_FORGER_ENABLE_ENGINE_PLUGIN</code>) to <code>false</code>.</p>
+<p>Before downgrading to a release without <code>ModelDeploymentForger</code>, run these steps in order:</p>
+<ol>
+<li>Delete all <code>ModelDeploymentForger</code> resources in every namespace and verify all
+<code>ModelDeploymentForgerStateArtifact</code> objects are removed.</li>
+<li>Clear <em><code>spec.roles[*].kernelArtifactRef</code></em> on any <code>ModelDeployment</code> using forged kernels and wait
+for replicas to return to stock kernels.</li>
+<li>Delete all <code>ModelKernelArtifact</code> resources so <code>NodeModelStore</code> releases pinned kernel digests.</li>
+<li>Clear <em><code>spec.registryExport</code></em> on <code>ModelStore</code> objects and clear
+<code>modelManager.registryExport.secretNames</code> in Helm values if configured.</li>
+</ol>
+<h2 id="limitations">Limitations</h2>
+<p><code>ModelDeploymentForger</code> targets single-GPU operators on <code>vLLM</code> and <code>SGLang</code> roles of kind <code>Server</code>,
+<code>Prefill</code>, or <code>Decode</code>:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Category</th>
+					<th>Status</th>
+					<th>Scope</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Unconditional operators</td>
+					<td>Supported</td>
+					<td><code>rmsnorm</code>, <code>layernorm</code>, <code>rope_kv_append</code>, <code>activation_quant</code>, <code>moe_router_topk</code>, <code>moe_permute_unpermute</code>, <code>paged_attention</code>, <code>ragged_prefill_attention</code>, <code>mla_local</code>, <code>speculative_verify</code>, <code>sampling_logits</code>, <code>custom_elementwise_fusion</code>, <code>moe_grouped_gemm</code></td>
+			</tr>
+			<tr>
+					<td>Plugin capture units</td>
+					<td>Supported</td>
+					<td><code>custom_op</code> and <code>fx_subgraph</code> (<code>2</code>–<code>5</code> nodes) when a verified <code>ForgeEnginePlugin/v1</code> bundle is staged; host-sync calls remain excluded</td>
+			</tr>
+			<tr>
+					<td>Capability-gated GEMM</td>
+					<td>Supported</td>
+					<td><code>fp8_block_scaled_gemm</code> on <code>nvidia/sm_90a</code>, <code>nvidia/sm_100a</code>, <code>amd/gfx942</code>, and <code>amd/gfx950</code> only</td>
+			</tr>
+			<tr>
+					<td>Dense and ungated GEMM</td>
+					<td>Excluded</td>
+					<td><code>cublas*</code>, <code>hipblas*</code>, <code>rocblas*</code>, <code>aten::mm</code>, <code>deep_gemm*</code>, <code>mxfp8_gemm</code>, <code>nvfp4_gemm</code></td>
+			</tr>
+			<tr>
+					<td>Multi-GPU collectives</td>
+					<td>Excluded</td>
+					<td><code>nccl*</code>, <code>rccl*</code>, <code>hccl*</code>, <code>all_reduce</code>, <code>all_gather</code>, <code>reduce_scatter</code>, <code>all_to_all</code></td>
+			</tr>
+			<tr>
+					<td>Unsupported role shapes</td>
+					<td>Rejected</td>
+					<td><em>Encode</em>, CPU-only, unmanaged <em><code>roles[].command</code></em>, SGLang-Ray, and <em>Elastic EP</em> roles</td>
+			</tr>
+	</tbody>
+</table>
+<ul>
+<li><strong>Version and shard scope</strong>: Patch upgrades (<code>0.8.x</code>) reuse artifacts; minor upgrades
+(<code>0.8</code> → <code>0.9</code>) or <em>tensor parallelism (TP)</em> / <em>expert parallelism (EP)</em> edits re-forge.</li>
+<li><strong>Recreate capacity</strong>: Each swap deletes the old slot first to avoid double GPU quota. A
+1-replica role has brief downtime.</li>
+<li><strong>SLO metric enforcement</strong>: Local SLO checks enforce Goodput throughput, <em>TTFT</em>, <em>ITL</em>, and
+<em><code>maxErrorRate</code></em>. <code>PromptTokensPerSecond</code>, <code>TotalTokensPerSecond</code>, and
+<em><code>targetPromptTokensPerSecond</code></em> pass through to the runner only.</li>
+<li><strong>Image volume floor</strong>: OCI image knowledge packs and <em><code>spec.source.image</code></em> kernel artifacts
+require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
+</ul>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<h3 id="conditions">Conditions</h3>
+<p>Separate transient holds (self-healing) from persistent holds (require a spec edit):</p>
+<table>
+	<thead>
+			<tr>
+					<th>Resource and condition</th>
+					<th>Healthy</th>
+					<th>Transient hold</th>
+					<th>Persistent hold</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>mdf</code> <code>Bound</code></td>
+					<td><code>True</code> (<code>Bound</code>)</td>
+					<td>—</td>
+					<td><code>False</code> (<code>TargetNotFound</code>, <code>AlreadyBound</code>, <code>TargetReplaced</code>, <code>InvalidBinding</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>Active</code></td>
+					<td><code>True</code> (<code>Active</code>)</td>
+					<td><code>False</code> (<code>ShadowMode</code>, <code>ObserveOnlyMode</code>)</td>
+					<td><code>False</code> (<code>Suspended</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>Blocked</code></td>
+					<td><code>False</code> (<code>NoBlock</code>)</td>
+					<td><code>True</code> (<code>RolePaused</code>, <code>RuntimeControlUnsynced</code>, <code>RetirementInProgress</code>, <code>SandboxQuotaPending</code>, <code>KnowledgePackNotReady</code>, <code>EnginePluginRequired</code>)</td>
+					<td><code>True</code> (<code>BudgetExhausted</code>, <code>UnverifiedRunnerPromotionBlocked</code>, <code>PinnedCapacityExceeded</code>, <code>PeerSyncDisabled</code>, <code>UnsupportedKnowledgePackSource</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>Ready</code></td>
+					<td><code>True</code> (<code>Idle</code>, <code>RollbackCompleted</code>)</td>
+					<td><code>False</code> (<code>InProgress</code>)</td>
+					<td><code>False</code> (<code>Degraded</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mdf</code> <code>RunnerMisconfigured</code></td>
+					<td><code>False</code> (or absent)</td>
+					<td>—</td>
+					<td><code>True</code> (<code>RunnerMisconfigured</code> on runner exit <code>2</code>/<code>3</code>; edit <code>spec.sandbox.runner</code>)</td>
+			</tr>
+			<tr>
+					<td><code>mkart</code> / <code>mdfsa</code></td>
+					<td><code>Resolved=True</code>, <code>Degraded=False</code>, <code>Pinned=True</code></td>
+					<td><code>Resolved=False</code> (<code>Resolving</code>)</td>
+					<td><code>Resolved=False</code> (<code>SourceLost</code>, <code>DigestMismatch</code>), <code>Pinned=False</code> (<code>PinnedCapacityExceeded</code>), <code>mkart</code> <code>status.quarantined: true</code></td>
+			</tr>
+	</tbody>
+</table>
+<h3 id="common-issues">Common issues</h3>
+<table>
+	<thead>
+			<tr>
+					<th>Symptom</th>
+					<th>Signal</th>
+					<th>Resolution</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td>Probing or promotion paused</td>
+					<td><code>Blocked=True</code> (<code>RolePaused</code>, <code>RuntimeControlUnsynced</code>, <code>RetirementInProgress</code>)</td>
+					<td>Unpause the role, wait for <code>runtimeControl</code> sync, or wait for retirement to finish.</td>
+			</tr>
+			<tr>
+					<td>Probe blocked on missing plugin</td>
+					<td><code>Blocked=True</code> (<code>EnginePluginRequired</code>)</td>
+					<td>In <code>ObserveOnly</code> or <code>Shadow</code>, switch to <code>Active</code> (or stage <code>ForgeEnginePlugin/v1</code>) because non-mutating modes do not inject <code>stage-engine-plugin</code>; in <code>Active</code>, wait for serving <code>Pod</code>s to roll out.</td>
+			</tr>
+			<tr>
+					<td><code>ForgeSandbox</code> stuck pending</td>
+					<td><code>Blocked=True</code> (<code>SandboxQuotaPending</code>)</td>
+					<td>Free <code>1</code> accelerator unit in the target <code>ClusterQueue</code> or raise <em><code>sandbox.priorityClassName</code></em>.</td>
+			</tr>
+			<tr>
+					<td>Multi-node rollout blocked</td>
+					<td><code>KernelsReady=False</code> (<code>PeerSyncDisabled</code>)</td>
+					<td>Enable <code>model-store-peer-sync</code> and set <code>modelManager.port: 32445</code> on consumer <code>Node</code>s.</td>
+			</tr>
+			<tr>
+					<td>Previous state not mounted</td>
+					<td>Generation message <code>[previousState=Unavailable ...]</code></td>
+					<td>Check <code>mdfsa</code> node readiness across candidate <code>Node</code>s or enable <code>model-store-peer-sync</code>.</td>
+			</tr>
+			<tr>
+					<td>Registry push failing</td>
+					<td><code>NodeModelStore</code> <code>status.registryExports[]</code> <code>state: Failed</code></td>
+					<td>Check the entry <code>reason</code>; for <code>AccessDenied</code>, add the <code>Secret</code> to <code>modelManager.registryExport.secretNames</code>.</td>
+			</tr>
+			<tr>
+					<td>No new sandbox launches</td>
+					<td><code>RunnerMisconfigured=True</code></td>
+					<td>Edit <em><code>spec.sandbox.runner</code></em> (<code>image</code>, <code>command</code>, <code>args</code>, <code>env</code>, <code>envFrom</code>) to change the runner fingerprint.</td>
+			</tr>
+			<tr>
+					<td>Forging paused on budget</td>
+					<td><code>Blocked=True</code> (<code>BudgetExhausted</code>)</td>
+					<td>Update <em><code>spec.sandbox</code></em> (for example, raise budget env vars) to clear the hold.</td>
+			</tr>
+			<tr>
+					<td>Pin ceiling reached</td>
+					<td><code>Blocked=True</code> (<code>PinnedCapacityExceeded</code>)</td>
+					<td>Delete unused <code>ModelPrefetch</code> pins or lower <em><code>rollout.maxRetainedGenerations</code></em>.</td>
+			</tr>
+			<tr>
+					<td>Knowledge pack blocked</td>
+					<td><code>Blocked=True</code> (<code>KnowledgePackNotReady</code>, <code>UnsupportedKnowledgePackSource</code>)</td>
+					<td>Wait for the hub <code>ModelArtifact</code> cache or switch to <code>artifactRef</code> below Kubernetes <code>1.35</code> / containerd <code>2.1</code>.</td>
+			</tr>
+			<tr>
+					<td>Promotion refused</td>
+					<td><code>Blocked=True</code> (<code>UnverifiedRunnerPromotionBlocked</code>)</td>
+					<td>Set <em><code>sandbox.runner.executionMode</code></em> to <code>BrokeredIsolatedWorker</code> or <code>BrokeredTemplateParameterized</code>.</td>
+			</tr>
+			<tr>
+					<td>Canary rolled back</td>
+					<td><code>Ready=True</code> (<code>RollbackCompleted</code>), <code>mkart</code> <code>status.quarantined: true</code></td>
+					<td>Check canary Goodput, worker kernel dispatch hits, and verifier traces before re-forging.</td>
+			</tr>
+			<tr>
+					<td>Reopen skipped</td>
+					<td>Generation <code>Skipped</code> (<code>SLOGapUnreachableByKernel</code>, <code>ReopenBudgetExhausted</code>)</td>
+					<td>Scale replicas or parallelism when kernel share cannot close the gap, or wait for <em><code>reopenWindowSeconds</code></em>.</td>
+			</tr>
+			<tr>
+					<td>SLO still below after promotion</td>
+					<td><code>activeKernelArtifact</code> bound with positive <code>device_aot</code> dispatch hits, <code>gpustack_forger_slo_met</code> at <code>0</code> with sustained <code>gpustack_forger_slo_deficit_windows</code></td>
+					<td>Kernel share hit its Amdahl ceiling or prefill bursts inflate <em>ITL</em> <code>p95</code>; keep the active bundle and scale replicas (<code>ModelDeploymentScaler</code>), disaggregate Prefill/Decode, or recalibrate <em><code>spec.roles[].slo</code></em>.</td>
+			</tr>
+	</tbody>
+</table>
+<nav class="reading-footer" aria-label="Further reading">
+    <section>
+      <h2>See also</h2>
+      <ul class="related-pages"><li><a href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/configuration/">Model Deployment Configuration</a>
+ (role fields, rollout behavior, and admission rules)</li><li><a href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/scaling/">Model Deployment Scaling</a>
+ (<code>ModelDeploymentScaler</code> coexistence)</li><li><a href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/runtime-control/">Online Runtime Control</a>
+ (live parameter tuning and role pause)</li><li><a href="/gpustack-operator/v0.13.1/docs/modules/model-delivery/operations/">Model Store Operations</a>
+ (<code>NodeModelStore</code> cache and watermark collection)</li></ul>
+    </section><section class="next-page">
+        <h2>Next</h2>
+        <div><a href="/gpustack-operator/v0.13.1/docs/modules/model-deployment/runtime-control/">Online Runtime Control</a>
+ — tune serving parameters and pause roles live.</div>
+      </section></nav>
+
+      </article>
+    </main>
+    <aside class="toc-panel" aria-label="Page navigation">
+      <div class="toc-inner">
+        
+          <nav id="TableOfContents">
+  <ul>
+    <li><a href="#contents">Contents</a></li>
+    <li><a href="#configuration">Configuration</a>
+      <ul>
+        <li><a href="#recommended-baseline">Recommended baseline</a></li>
+        <li><a href="#configuration-scenarios">Configuration scenarios</a></li>
+        <li><a href="#calibrating-slo-targets">Calibrating SLO targets</a></li>
+        <li><a href="#full-field-reference">Full field reference</a></li>
+        <li><a href="#sandbox-runner">Sandbox runner</a></li>
+        <li><a href="#knowledge-pack-mounts">Knowledge pack mounts</a></li>
+        <li><a href="#sandbox-network-egress">Sandbox network egress</a></li>
+      </ul>
+    </li>
+    <li><a href="#outputs-and-exports">Outputs and exports</a>
+      <ul>
+        <li><a href="#artifact-storage-and-reuse">Artifact storage and reuse</a></li>
+        <li><a href="#campaign-state">Campaign state</a></li>
+        <li><a href="#registry-export">Registry export</a></li>
+        <li><a href="#manual-kernel-artifacts">Manual kernel artifacts</a></li>
+      </ul>
+    </li>
+    <li><a href="#rollout-and-coexistence">Rollout and coexistence</a>
+      <ul>
+        <li><a href="#canary-rollout">Canary rollout</a></li>
+        <li><a href="#slo-canary-gate">SLO canary gate</a></li>
+        <li><a href="#runtime-coexistence">Runtime coexistence</a></li>
+      </ul>
+    </li>
+    <li><a href="#operations">Operations</a>
+      <ul>
+        <li><a href="#observing-progress">Observing progress</a></li>
+        <li><a href="#day-2-actions">Day-2 actions</a></li>
+        <li><a href="#upgrade-and-downgrade">Upgrade and downgrade</a></li>
+      </ul>
+    </li>
+    <li><a href="#limitations">Limitations</a></li>
+    <li><a href="#troubleshooting">Troubleshooting</a>
+      <ul>
+        <li><a href="#conditions">Conditions</a></li>
+        <li><a href="#common-issues">Common issues</a></li>
+      </ul>
+    </li>
+  </ul>
+</nav>
+        
+      </div>
+    </aside>
+  </div>
+  
+  <script src="/gpustack-operator/v0.13.1/js/site.e362041170f1762d2935c1ef4d8ca5f494983b230101e1b6536544c195645f10.js" defer></script>
+</body>
+</html>
