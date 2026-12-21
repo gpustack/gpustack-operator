@@ -102,6 +102,20 @@ docker run --rm --privileged --network=host \
   gpustack-operator device-manager preflight --manufacturer=iluvatar
 ```
 
+### Intel
+
+```bash
+docker run --rm --privileged --network=host \
+  -v /:/host -v /dev:/dev -v /sys:/sys \
+  gpustack/gpustack-operator:<tag> \
+  gpustack-operator device-manager preflight --manufacturer=intel
+```
+
+No host library mount or `--runtime` is needed because the operator image bundles Level Zero
+runtime libraries. Intel does not support logical slicing or hardware partitioning; `preflight`
+validates discrete XPUs (`8086`, display class `03xx`) in `exclusive`, `shared`, and `visibility`
+modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.
+
 ### MetaX
 
 ```bash
@@ -226,7 +240,7 @@ partition checks and omits logical-slice rows).
 |---|---|---|---|---|
 | **Full** | NVIDIA, Ascend, AMD, T-Head | Yes | Real container (`sidecar-visibility` simulated) | `measured` |
 | **Container probe** | Hygon | No (`note` explains why) | Real container (`sidecar-visibility` simulated) | `measured` |
-| **Driver + injection** | Cambricon, MetaX | Yes | Allocator injection only | `simulated` |
+| **Driver + injection** | Cambricon, Intel, MetaX | Yes | Allocator injection only | `simulated` |
 | **Injection only** | Iluvatar, MThreads | No (`note` explains why) | Allocator injection only | `simulated` |
 
 ### Injection checks
@@ -234,6 +248,11 @@ partition checks and omits logical-slice rows).
 Iluvatar and Moore Threads enforce slicing in the kernel module and container runtime rather than a
 user-space flag. `preflight` verifies allocator injection (`simulated`) and records an explanatory
 `note`.
+
+Intel does not support logical slicing or hardware partitioning. `preflight` simulates
+`device-injection` (`exclusive` and `shared`) and `sidecar-visibility` (`visibility`), verifying
+that each injected `/dev/dri/card*` and `/dev/dri/renderD*` node is a character device and that the
+sidecar receives only its owner's grant.
 
 ### Container probes
 
@@ -250,6 +269,7 @@ reads `kfd` vgpu sysfs because `hy-smi` always prints full physical VRAM.
 | AMD | RSMI, AMDSMI, HSA | `rocm-smi --showuniqueid` | `cu-mask-topology` | `sliced` | Yes |
 | T-Head | HGML | — | `mig-partitioning` | `partitioned` | Yes |
 | Cambricon | CNDev | — | `smlu-mode` | `sliced` | — |
+| Intel | Level Zero Sysman | — | `drm-kernel-driver`, `sriov-vfs`, `memory-capacity` | `exclusive` / `shared` / `visibility` | — |
 | MetaX | MXSML, sGPU sysfs | — | `sgpu-mode` | `sliced` | — |
 | Hygon | RSMI, AMDGPU, HSA | — | — | `sliced` / `partitioned` | Yes |
 | Iluvatar | IXML | — | — | `sliced` | — |
@@ -266,6 +286,9 @@ Compare vendors by the report's `mode` field rather than vendor-specific capabil
 | `cu-mask-topology` | HSA topology and CU atom validated | — | HSA init failed or card missing |
 | `smlu-mode` | Mode on, or toggled on and restored | Card advertises no sMLU capacity | CNDev missing sMLU API or refused |
 | `sgpu-mode` | sGPU sysfs registry readable | — | Registry unreadable |
+| `drm-kernel-driver` | Bound to `xe` or `i915` | — | Missing PCI ID, unbound, or unsupported driver |
+| `sriov-vfs` | `sriov_numvfs` absent or `0` | — | Missing PCI ID, active VFs (`> 0`), or unreadable sysfs |
+| `memory-capacity` | Discrete VRAM `> 0 MiB` | — | Card reports `0 MiB` (Sysman memory unavailable) |
 
 ### Ascend A5 host checks
 
