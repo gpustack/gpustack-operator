@@ -303,12 +303,25 @@ func (in *intel) enumerateRoots(
 		}
 
 		bdf := pciProps.Address.String()
+		uid := formatAcceleratorID(pciProps.Address, props.Core.DeviceId)
 		sriovPF := false
 		if !integrated {
 			numVFs, vfErr := readSriovNumVFs(in.sysfsPCIDevicesPath, bdf)
 			if vfErr != nil {
-				logger.Error(vfErr, "failed to read intel sriov_numvfs, treating as 0", "bdf", bdf)
-			} else if numVFs > 0 {
+				readErr := fmt.Errorf("failed to read sriov_numvfs for %s at index %d: %w", bdf, i, vfErr)
+				logger.Error(vfErr, "skipping unqueryable device", "operation", "read sriov_numvfs", "bdf", bdf)
+				lastUnqueryableErr = readErr
+				roots = append(roots, rootCard{
+					rawSlot:        i,
+					addr:           pciProps.Address,
+					bdf:            bdf,
+					uid:            uid,
+					unqueryable:    true,
+					unqueryableErr: readErr,
+				})
+				continue
+			}
+			if numVFs > 0 {
 				sriovPF = true
 				logger.Info("skipping intel SR-IOV physical function with active virtual functions",
 					"bdf", bdf, "numVFs", numVFs)
@@ -324,7 +337,7 @@ func (in *intel) enumerateRoots(
 			pciProps:       pciProps,
 			addr:           pciProps.Address,
 			bdf:            bdf,
-			uid:            formatAcceleratorID(pciProps.Address, props.Core.DeviceId),
+			uid:            uid,
 			integrated:     integrated,
 			sriovPFWithVFs: sriovPF,
 		})
@@ -882,9 +895,13 @@ func readSriovNumVFs(sysfsPCIDevicesPath, bdf string) (int, error) {
 		}
 		return 0, err
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	text := strings.TrimSpace(string(raw))
+	n, err := strconv.Atoi(text)
 	if err != nil {
-		return 0, fmt.Errorf("parse sriov_numvfs %q: %w", strings.TrimSpace(string(raw)), err)
+		return 0, fmt.Errorf("parse sriov_numvfs %q: %w", text, err)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("unexpected negative sriov_numvfs %d", n)
 	}
 	return n, nil
 }

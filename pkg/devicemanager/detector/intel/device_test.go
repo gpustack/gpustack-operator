@@ -1444,7 +1444,9 @@ func TestDetectAndMonitor_ExcludesSriovPFWithActiveVFs(t *testing.T) {
 		name               string
 		pfNumVFs           string
 		writePFFile        bool
+		makePFDir          bool
 		includeSibling     bool
+		wantErr            bool
 		wantIDs            []string
 		wantOrdinals       []uint32
 		wantConfirmedEmpty bool
@@ -1476,12 +1478,34 @@ func TestDetectAndMonitor_ExcludesSriovPFWithActiveVFs(t *testing.T) {
 			wantConfirmedEmpty: false,
 		},
 		{
-			name:               "PF with unparseable sriov_numvfs stays detected as fallback",
+			name:               "sole card with unparseable sriov_numvfs fails closed without confirming empty",
 			pfNumVFs:           "not-a-number\n",
 			writePFFile:        true,
 			includeSibling:     false,
-			wantIDs:            []string{"0000-03-00-0-0xe211"},
-			wantOrdinals:       []uint32{0},
+			wantErr:            true,
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "sole card with negative sriov_numvfs fails closed without confirming empty",
+			pfNumVFs:           "-1\n",
+			writePFFile:        true,
+			includeSibling:     false,
+			wantErr:            true,
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "non-ENOENT sriov_numvfs read error skips card and preserves sibling ordinal",
+			makePFDir:          true,
+			includeSibling:     true,
+			wantIDs:            []string{"0000-06-00-0-0xe211"},
+			wantOrdinals:       []uint32{1},
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "sole card with non-ENOENT sriov_numvfs read error fails closed without confirming empty",
+			makePFDir:          true,
+			includeSibling:     false,
+			wantErr:            true,
 			wantConfirmedEmpty: false,
 		},
 		{
@@ -1499,11 +1523,11 @@ func TestDetectAndMonitor_ExcludesSriovPFWithActiveVFs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sysfsRoot := t.TempDir()
 			writeFakeDRMSysfs(t, sysfsRoot, "0000:03:00.0", "card1", "renderD128")
-			if tc.writePFFile {
-				require.NoError(t, os.WriteFile(
-					filepath.Join(sysfsRoot, "0000:03:00.0", "sriov_numvfs"),
-					[]byte(tc.pfNumVFs), 0o644,
-				))
+			sriovPath := filepath.Join(sysfsRoot, "0000:03:00.0", "sriov_numvfs")
+			if tc.makePFDir {
+				require.NoError(t, os.Mkdir(sriovPath, 0o755))
+			} else if tc.writePFFile {
+				require.NoError(t, os.WriteFile(sriovPath, []byte(tc.pfNumVFs), 0o644))
 			}
 
 			pf := newArcProB60Device(
@@ -1542,6 +1566,16 @@ func TestDetectAndMonitor_ExcludesSriovPFWithActiveVFs(t *testing.T) {
 			det.sleep = func(d time.Duration) { now = now.Add(d) }
 
 			groups, err := det.DetectAccelerator(false)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, groups)
+				assert.False(t, det.ConfirmedEmpty())
+
+				metrics, monErr := det.MonitorAccelerator(false)
+				require.Error(t, monErr)
+				assert.Nil(t, metrics)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantConfirmedEmpty, det.ConfirmedEmpty())
 
@@ -1567,4 +1601,70 @@ func TestDetectAndMonitor_ExcludesSriovPFWithActiveVFs(t *testing.T) {
 			assert.Equal(t, tc.wantIDs, monitoredIDs)
 		})
 	}
+}
+
+func TestDetectAndMonitor_SriovReadErrorRetainsCachedCardUnhealthy(t *testing.T) {
+	sysfsRoot := t.TempDir()
+	writeFakeDRMSysfs(t, sysfsRoot, "0000:03:00.0", "card1", "renderD128")
+	writeFakeDRMSysfs(t, sysfsRoot, "0000:06:00.0", "card2", "renderD129")
+	pfSriovPath := filepath.Join(sysfsRoot, "0000:03:00.0", "sriov_numvfs")
+	require.NoError(t, os.WriteFile(pfSriovPath, []byte("0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(sysfsRoot, "0000:06:00.0", "sriov_numvfs"), []byte("0\n"), 0o644))
+
+	pf := newArcProB60Device(
+		zes.PciAddress{Domain: 0, Bus: 0x03, Device: 0, Function: 0},
+		0xe211, 0, "Intel(R) Arc(TM) Pro B60 Graphics",
+		24<<30, 20<<30, zes.ZES_MEM_HEALTH_OK,
+	)
+	sibling := newArcProB60Device(
+		zes.PciAddress{Domain: 0, Bus: 0x06, Device: 0, Function: 0},
+		0xe211, 0, "Intel(R) Arc(TM) Pro B60 Graphics",
+		24<<30, 20<<30, zes.ZES_MEM_HEALTH_OK,
+	)
+	pciDevs := binding.PCIDevices{
+		"0000:03:00.0": {Address: "0000:03:00.0", Class: "030000", Vendor: "8086"},
+		"0000:06:00.0": {Address: "0000:06:00.0", Class: "030000", Vendor: "8086"},
+	}
+
+	det := newDetector(device.DetectorOptions{Logger: klog.Background()}, &fakeSysman{devices: []sysmanDevice{pf, sibling}})
+	det.sysfsPCIDevicesPath = sysfsRoot
+	det.getPCIDevices = func(_, _ []string) binding.PCIDevices { return pciDevs }
+	det.constructTopology = func(pciBusId, pciRootId, pciClass string, pciSwitches []string) device.Topology {
+		return device.Topology{PciBusID: pciBusId, PciRootID: pciRootId, PciClass: pciClass, PciSwitches: pciSwitches}
+	}
+	now := time.Unix(1000, 0)
+	det.now = func() time.Time { return now }
+	det.sleep = func(d time.Duration) { now = now.Add(d) }
+
+	// Seed the warm cache with both cards healthy.
+	groups, err := det.DetectAccelerator(false)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0].Accelerators, 2)
+
+	// Simulate a non-ENOENT read error on sriov_numvfs (EISDIR works identically under root).
+	require.NoError(t, os.Remove(pfSriovPath))
+	require.NoError(t, os.Mkdir(pfSriovPath, 0o755))
+
+	groups, err = det.DetectAccelerator(false)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0].Accelerators, 2)
+
+	byID := map[string]bool{}
+	for _, a := range groups[0].Accelerators {
+		byID[a.ID] = a.Status.Unhealthy
+	}
+	assert.True(t, byID["0000-03-00-0-0xe211"], "card with unreadable sriov_numvfs must be marked unhealthy")
+	assert.False(t, byID["0000-06-00-0-0xe211"], "healthy sibling card must stay healthy")
+
+	metrics, err := det.MonitorAccelerator(false)
+	require.NoError(t, err)
+	require.Len(t, metrics, 1)
+	monByID := map[string]bool{}
+	for _, a := range metrics[0].Accelerators {
+		monByID[a.ID] = a.Unhealthy
+	}
+	assert.True(t, monByID["0000-03-00-0-0xe211"])
+	assert.False(t, monByID["0000-06-00-0-0xe211"])
 }
