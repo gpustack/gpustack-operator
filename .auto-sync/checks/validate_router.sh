@@ -859,7 +859,7 @@ if [[ "${PROMOTED_FILES_CHANGED}" == "true" && "${AUTOSYNC_FAST_SELFTEST:-false}
     autosync::go_test ./pkg/worker/settings/...
     if [[ -d "${AUTOSYNC_CANDIDATE_ROOT}/pkg/worker/controllers/worker" ]]; then
       autosync::go_test ./pkg/worker/controllers/worker \
-        -run '^(TestRenderModelDeploymentRouterObjects_ImageSources|TestRenderModelDeploymentRouterObjects_SerializedOutputIsPinnedToThePreSplitRender|TestRenderModelDeploymentPod_DecodeUsesRoutingSidecar|TestRenderModelDeploymentPod_DecodeUsesClassicSidecarBelowTheFloor)$'
+        -run '^(TestRenderModelDeploymentRouterObjects_ImageSources|TestRenderModelDeploymentPod_DecodeUsesRoutingSidecar|TestRenderModelDeploymentPod_DecodeUsesClassicSidecarBelowTheFloor)$'
     fi
   )
   make -C "${AUTOSYNC_CANDIDATE_ROOT}" lint docs

@@ -49,6 +49,7 @@ FAILS=0
 PASSES=0
 TMP_PYCACHE=""
 TMP_SELFTEST_ROOT=""
+TMP_ROUTER_STAG=""
 
 cleanup_on_exit() {
   if [[ -n "${TMP_PYCACHE}" && -d "${TMP_PYCACHE}" ]]; then
@@ -56,6 +57,9 @@ cleanup_on_exit() {
   fi
   if [[ -n "${TMP_SELFTEST_ROOT}" && -d "${TMP_SELFTEST_ROOT}" ]]; then
     rm -rf "${TMP_SELFTEST_ROOT}"
+  fi
+  if [[ -n "${TMP_ROUTER_STAG}" && -d "${TMP_ROUTER_STAG}" ]]; then
+    rm -rf "${TMP_ROUTER_STAG}"
   fi
 }
 trap cleanup_on_exit EXIT
@@ -1270,6 +1274,176 @@ PY
     fail "vendor-libs verification gate behavioral self-test"
   fi
 fi
+
+echo
+
+
+echo "== router validator -run alternation names live tests =="
+if python3 -B - "${ROOT_DIR}" <<'PY'
+import os
+import re
+import sys
+
+root = sys.argv[1]
+references = []
+for script_dir in (".auto-sync/checks", ".auto-sync/scripts"):
+    abs_dir = os.path.join(root, script_dir)
+    for name in sorted(os.listdir(abs_dir)):
+        if not name.endswith(".sh"):
+            continue
+        with open(os.path.join(abs_dir, name), "r", encoding="utf-8") as f:
+            txt = f.read()
+        for m in re.finditer(r"-run '\^\(?([A-Za-z0-9_|]+)\)?\$'", txt):
+            for test_name in m.group(1).split("|"):
+                if test_name:
+                    references.append((name, test_name))
+if not references:
+    raise AssertionError("expected at least one go test -run reference under .auto-sync")
+
+go_tests = set()
+for cur_root, dirs, files in os.walk(os.path.join(root, "pkg")):
+    dirs.sort()
+    for fn in sorted(files):
+        if not fn.endswith("_test.go"):
+            continue
+        with open(os.path.join(cur_root, fn), "r", encoding="utf-8") as f:
+            for m in re.finditer(r"^func (Test\w+)\(", f.read(), re.MULTILINE):
+                go_tests.add(m.group(1))
+for script_name, test_name in references:
+    if test_name not in go_tests:
+        raise AssertionError(f"{script_name}: -run references missing Go test {test_name!r}")
+print(f"PASS  {len(references)} -run test names across .auto-sync scripts all exist")
+PY
+then
+  pass "router validator -run alternation names live tests"
+else
+  fail "router validator -run alternation names live tests"
+fi
+
+
+echo "== router Stage B staging module behavioral self-test =="
+TMP_ROUTER_STAG="$(mktemp -d "${TMPDIR:-/tmp}/autosync-router-stag-selftest.XXXXXXXX")"
+if python3 -B - "${ROOT_DIR}" "${TMP_ROUTER_STAG}" <<'PY'
+import contextlib
+import io
+import json
+import os
+import sys
+
+root, tmp = sys.argv[1:3]
+sys.path.insert(0, os.path.join(root, ".auto-sync", "checks"))
+import router_stage_b_staging as staging
+
+
+def write_text(rel: str, content: str) -> str:
+    path = os.path.join(tmp, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return path
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+value_go = write_text(
+    "staged/pkg/worker/settings/value.go",
+    'var ModelDeploymentRouterImage = settings.NewEditable(\n'
+    '\t"model-deployment-router-image",\n'
+    '\t"Indicates the image a managed router runs.",\n'
+    '\tsetting.InitializeFromEnv("gpustack/llm-router:v0.6.4"),\n'
+    '\tsetting.AllowContainerImageReference(),\n'
+    ')\n'
+    'var ModelDeploymentRoutingSidecarImage = settings.NewEditable(\n'
+    '\t"model-deployment-routing-sidecar-image",\n'
+    '\tsetting.InitializeFromEnv("gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0"),\n'
+    ')\n',
+)
+settings_md = write_text(
+    "staged/docs/reference/settings.md",
+    "| `model-deployment-router-image`<br/>(`GPUSTACK_MODEL_DEPLOYMENT_ROUTER_IMAGE`) | "
+    "Effect window: Next trigger<br/>Default: `gpustack/llm-router:v0.6.4`<br/>Usage: runs. |\n",
+)
+value_test = write_text(
+    "staged/pkg/worker/settings/value_test.go",
+    '\t\t{\n\t\t\tModelDeploymentRouterImage,\n\t\t\t"gpustack/llm-router:v0.6.4",\n\t\t}\n',
+)
+router_test = write_text(
+    "staged/pkg/worker/controllers/worker/model_deployment_router_test.go",
+    "want: testSettingImage(context.Background(), settings.ModelDeploymentRouterImage),\n",
+)
+render_test = write_text(
+    "staged/pkg/worker/controllers/worker/model_deployment_render_test.go",
+    'image := "gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0"\n',
+)
+golden_src = os.path.join(tmp, "golden-src")
+os.makedirs(golden_src)
+with open(os.path.join(golden_src, "runtime-control-a_dst.yaml"), "w", encoding="utf-8") as f:
+    f.write("spec:\n  containers:\n  - name: router\n    image: gpustack/llm-router:v0.6.4\n")
+with open(os.path.join(golden_src, "runtime-control-b_dst.yaml"), "w", encoding="utf-8") as f:
+    f.write("spec:\n  containers:\n  - name: engine\n    image: vllm/vllm-openai:v0.25.1\n")
+golden_dst = os.path.join(tmp, "staged/pkg/worker/controllers/worker/testdata/golden-render")
+
+report = write_text(
+    "report.json",
+    json.dumps({
+        "stage_b_flags": {"router": True, "proxy": False, "sidecar": False},
+        "defaults": {
+            "router_image": "gpustack/llm-router:v0.6.4",
+            "proxy_image": "gpustack/envoy:v1.0.0",
+            "sidecar_image": "gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0",
+        },
+        "targets": {
+            "router_image": "gpustack/llm-router:v0.6.5",
+            "proxy_image": "gpustack/envoy:v1.0.0",
+            "sidecar_image": "gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0",
+        },
+    }),
+)
+
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    staging.promote_stage_b_files([
+        report, value_go, settings_md, value_test, router_test, render_test, golden_src, golden_dst,
+    ])
+
+assert out.getvalue() == (
+    "pkg/worker/controllers/worker/testdata/golden-render/runtime-control-a_dst.yaml\n"
+), out.getvalue()
+assert "setting.InitializeFromEnv(\"gpustack/llm-router:v0.6.5\")" in read_text(value_go)
+assert "gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0" in read_text(value_go)
+assert "Default: `gpustack/llm-router:v0.6.5`" in read_text(settings_md)
+assert '"gpustack/llm-router:v0.6.5"' in read_text(value_test)
+assert sorted(os.listdir(golden_dst)) == ["runtime-control-a_dst.yaml"]
+assert read_text(os.path.join(golden_dst, "runtime-control-a_dst.yaml")).endswith(
+    "image: gpustack/llm-router:v0.6.5\n"
+)
+
+value_go_bad = write_text(
+    "bad/pkg/worker/settings/value.go",
+    'var Unrelated = settings.NewEditable(\n\t"unrelated",\n\tsetting.InitializeFromEnv("x:v1"),\n)\n',
+)
+golden_dst_bad = os.path.join(tmp, "bad/pkg/worker/controllers/worker/testdata/golden-render")
+try:
+    staging.promote_stage_b_files([
+        report, value_go_bad, settings_md, value_test, router_test, render_test, golden_src, golden_dst_bad,
+    ])
+except SystemExit as exc:
+    if "could not update ModelDeploymentRouterImage" not in str(exc):
+        raise AssertionError(f"unexpected fail-closed message: {exc}")
+else:
+    raise AssertionError("promote_stage_b_files silently succeeded without ModelDeploymentRouterImage")
+
+print("PASS  router Stage B staging: settings, docs, test literals, golden fixtures, fail-closed")
+PY
+then
+  pass "router Stage B staging module behavioral self-test"
+else
+  fail "router Stage B staging module behavioral self-test"
+fi
+
 
 echo
 echo "Summary: ${PASSES} passed, ${FAILS} failed"
