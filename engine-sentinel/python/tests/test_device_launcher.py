@@ -1856,9 +1856,9 @@ def test_cuda_driver_backend_concurrent_launch_prepacked_attr_isolation() -> Non
             barrier.wait(timeout=5.0)
             after = _snapshot_attrs(cfg)
             addr_after = int(cfg.attrs or 0)
-            assert before == after, (
-                f"attributes mutated mid-launch: {before} != {after}"
-            )
+            assert (
+                before == after
+            ), f"attributes mutated mid-launch: {before} != {after}"
             assert addr_before == addr_after and addr_before != 0
             dev_idx = int(fn_handle)
             with rec_lock:
@@ -2125,3 +2125,105 @@ def test_launch_tensors_dynamic_axis_resolution_and_fail_closed_when_unresolved(
     assert res_0d.reason == "shape_mismatches"
     assert "LAUNCH_AXIS_UNRESOLVED" in res_0d.detail
     assert len(backend.launches) == 1
+
+
+def test_cuda_cooperative_launch_attribute_enum_and_kernel_params() -> None:
+    """Verify CUDA 12.9+/13.0 CUlaunchAttributeID values and cooperative kernelParams path."""
+    assert CU_LAUNCH_ATTRIBUTE_COOPERATIVE == 2
+    assert CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION == 4
+    assert CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION == 6
+
+    calls: list[tuple[list[tuple[int, int]], Any, Any]] = []
+
+    class _FakeCudaLib:
+        def cuModuleLoadData(self, mod_ref: Any, _raw: Any) -> int:
+            mod_ref._obj.value = 0x1111
+            return 0
+
+        def cuModuleGetFunction(self, fn_ref: Any, _mod: Any, _sym: bytes) -> int:
+            fn_ref._obj.value = 0x2222
+            return 0
+
+        def cuFuncGetAttribute(self, out_ref: Any, _attr: int, _fn: Any) -> int:
+            out_ref._obj.value = 1024
+            return 0
+
+        def cuFuncSetAttribute(self, _fn: Any, _attr: int, _val: int) -> int:
+            return 0
+
+        def cuLaunchKernel(self, *_args: Any) -> int:
+            raise AssertionError("cuLaunchKernelEx should be used")
+
+        def cuLaunchKernelEx(
+            self, cfg_ref: Any, _fn: Any, kparams: Any, extra: Any
+        ) -> int:
+            cfg = cfg_ref._obj
+            attrs: list[tuple[int, int]] = []
+            if cfg.numAttrs and cfg.attrs:
+                arr = (CULaunchAttribute * cfg.numAttrs).from_address(cfg.attrs)
+                for idx in range(cfg.numAttrs):
+                    attrs.append((int(arr[idx].id), int(arr[idx].value.cooperative)))
+            calls.append((attrs, kparams, extra))
+            return 0
+
+    backend = CudaDriverBackend(use_launch_ex=True, lib=_FakeCudaLib())
+    table = LaunchTable(
+        schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
+        source_dsl="cuda_cpp_ptx",
+        architecture="sm_80",
+        min_driver_version="535.0",
+        toolkit_version="12.9",
+        max_workspace_bytes=4096,
+        abi_binding=AbiBinding(
+            inputs=(TensorBinding(name="x", dtype="bf16", min_align_bytes=16),),
+            outputs=(TensorBinding(name="out", dtype="bf16", min_align_bytes=16),),
+            scalars=(),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=16,
+                kernel_symbol="coop_kernel",
+                grid_expr=("108", "1", "1"),
+                block_dims=(256, 1, 1),
+                cluster_dims=(1, 1, 1),
+                dynamic_smem_bytes=0,
+                workspace_bytes_expr="num_tokens * 64",
+                cooperative_grid=True,
+                pdl_enabled=False,
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=16, size=8, source="workspace_ptr"),
+                    KernelParamSpec(offset=24, size=4, source="dim:input:0:0"),
+                ),
+            ),
+        ),
+    )
+
+    launcher = DeviceLauncher(
+        table,
+        binary_bytes=b"\x7fELF" + b"\x00" * 60,
+        backend=backend,
+        workspace_allocator=lambda nbytes, _dev: (bytearray(nbytes), 0x900000),
+    )
+    res = launcher.launch_tensors(
+        [_FakeTensor((4, 16), ptr=0x100000)],
+        [_FakeTensor((4, 16), ptr=0x200000)],
+        {},
+        device_id=0,
+        stream_ptr=0xABCD,
+        in_graph_capture=True,
+    )
+    assert res.ok is True
+    assert len(calls) == 1
+    attrs, kparams, extra = calls[0]
+    assert attrs == [(2, 1)]
+    assert kparams is not None
+    assert extra is None
+    assert len(kparams) == 4
+    assert ctypes.c_uint64.from_address(kparams[0]).value == 0x100000
+    assert ctypes.c_uint64.from_address(kparams[1]).value == 0x200000
+    assert ctypes.c_uint64.from_address(kparams[2]).value == 0x900000
+    assert ctypes.c_uint32.from_address(kparams[3]).value == 4

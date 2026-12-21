@@ -114,9 +114,12 @@ HIP_LAUNCH_PARAM_END = 0x03
 
 DYNAMIC_SMEM_ATTR_THRESHOLD = 48 * 1024
 
-CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 3
+# Verified against CUDA 12.9/13.0 /usr/local/cuda/include/cuda.h (CUlaunchAttributeID_enum):
+# COOPERATIVE=2 (3 is SYNCHRONIZATION_POLICY), CLUSTER_DIMENSION=4,
+# PROGRAMMATIC_STREAM_SERIALIZATION=6 (9 is MEM_SYNC_DOMAIN_MAP).
+CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 2
 CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION = 4
-CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 9
+CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6
 
 _CU_TENSOR_MAP_DATA_TYPE: dict[str, int] = {
     "uint8": 0,
@@ -1777,6 +1780,7 @@ class CudaDriverBackend:
     """Thin ctypes wrapper around ``libcuda.so.1`` without ``cudaGetLastError`` calls."""
 
     platform = "cuda"
+    _supports_kernel_params: bool = True
 
     def __init__(self, *, use_launch_ex: bool = True, lib: Any | None = None) -> None:
         self._lib = lib if lib is not None else ctypes.CDLL("libcuda.so.1")
@@ -1975,6 +1979,7 @@ class CudaDriverBackend:
         cluster_dims: tuple[int, int, int] = (1, 1, 1),
         cooperative_grid: bool = False,
         pdl_enabled: bool = False,
+        kernel_params: Any = None,
     ) -> int:
         if self._use_launch_ex and cuda_config is not None:
             cuda_config.gridDimX = gx
@@ -2012,6 +2017,16 @@ class CudaDriverBackend:
                 else None
             )
             cuda_config.numAttrs = n_attrs
+            # CUDA Driver rejects CU_LAUNCH_PARAM_BUFFER_POINTER (extra) with
+            # CU_LAUNCH_ATTRIBUTE_COOPERATIVE during CUDA Graph stream capture
+            # (CUDA_ERROR_INVALID_VALUE), whereas kernelParams succeeds in both
+            # eager execution and CUDA Graph capture/replay.
+            if cooperative_grid and kernel_params is not None:
+                return int(
+                    self._cuLaunchKernelEx(
+                        ctypes.byref(cuda_config), func_handle, kernel_params, None
+                    )
+                )
             return int(
                 self._cuLaunchKernelEx(
                     ctypes.byref(cuda_config), func_handle, None, extra
@@ -2187,6 +2202,7 @@ class _CachedKernargEntry:
     size_c: ctypes.c_size_t
     extra: Any
     cuda_config: CULaunchConfig | None
+    kernel_params: Any = None
 
 
 @dataclass
@@ -2659,20 +2675,29 @@ class DeviceLauncher:
         p_end = HIP_LAUNCH_PARAM_END if is_rocm else CU_LAUNCH_PARAM_END
 
         buf = (ctypes.c_uint8 * max(pack_plan.total_bytes, 1))()
+        buf_addr = ctypes.addressof(buf)
         size_c = ctypes.c_size_t(pack_plan.total_bytes)
         extra = (ctypes.c_void_p * 5)(
             ctypes.c_void_p(p_ptr),
-            ctypes.c_void_p(ctypes.addressof(buf)),
+            ctypes.c_void_p(buf_addr),
             ctypes.c_void_p(p_size),
             ctypes.c_void_p(ctypes.addressof(size_c)),
             ctypes.c_void_p(p_end),
         )
         cuda_cfg = None if is_rocm else CULaunchConfig(0, 0, 0, 0, 0, 0, 0, 0, None, 0)
+        kernel_params = (
+            None
+            if is_rocm or not pack_plan.slots
+            else (ctypes.c_void_p * len(pack_plan.slots))(
+                *(ctypes.c_void_p(buf_addr + slot.offset) for slot in pack_plan.slots)
+            )
+        )
         entry = _CachedKernargEntry(
             buffer=buf,
             size_c=size_c,
             extra=extra,
             cuda_config=cuda_cfg,
+            kernel_params=kernel_params,
         )
         state.kernarg_cache[cache_key] = entry
         return entry
@@ -3112,6 +3137,13 @@ class DeviceLauncher:
             ) as exc:
                 return self._fallback("shape_mismatches", f"LAUNCH_PACK_ERROR: {exc}")
 
+            launch_kwargs: dict[str, Any] = {
+                "cluster_dims": bucket.cluster_dims,
+                "cooperative_grid": bucket.cooperative_grid,
+                "pdl_enabled": bucket.pdl_enabled,
+            }
+            if getattr(backend, "_supports_kernel_params", False):
+                launch_kwargs["kernel_params"] = entry.kernel_params
             status = int(
                 backend.launch_prepacked(
                     slot.func_handle,
@@ -3125,9 +3157,7 @@ class DeviceLauncher:
                     eff_stream,
                     entry.extra,
                     entry.cuda_config,
-                    cluster_dims=bucket.cluster_dims,
-                    cooperative_grid=bucket.cooperative_grid,
-                    pdl_enabled=bucket.pdl_enabled,
+                    **launch_kwargs,
                 )
             )
             if status != 0:
