@@ -884,6 +884,38 @@
               "title": "cambricon",
               "type": "object"
             },
+            "denglin": {
+              "properties": {
+                "pciVendorID": {
+                  "default": "1e27",
+                  "title": "pciVendorID",
+                  "type": "string"
+                },
+                "resourceName": {
+                  "default": "denglinai.com/gpu",
+                  "title": "resourceName",
+                  "type": "string"
+                },
+                "runtimeInjectsDevices": {
+                  "default": true,
+                  "title": "runtimeInjectsDevices",
+                  "type": "boolean"
+                },
+                "runtimeInjectsDriver": {
+                  "default": true,
+                  "title": "runtimeInjectsDriver",
+                  "type": "boolean"
+                },
+                "runtimeName": {
+                  "default": "dlrt",
+                  "title": "runtimeName",
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "title": "denglin",
+              "type": "object"
+            },
             "hygon": {
               "properties": {
                 "partitionKind": {

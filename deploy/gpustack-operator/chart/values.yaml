@@ -183,6 +183,12 @@ global:
       pciVendorID: "cabc"
       resourceName: cambricon.com/mlu
       runtimeName: cambricon
+    denglin:
+      pciVendorID: "1e27"
+      resourceName: denglinai.com/gpu
+      runtimeName: dlrt
+      runtimeInjectsDriver: true
+      runtimeInjectsDevices: true
     hygon:
       pciVendorID: "1d94"
       resourceName: hygon.com/dcu

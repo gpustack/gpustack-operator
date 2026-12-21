@@ -189,3 +189,8 @@ families:
     - {prefix: max-1100, family: intel-max-1100, tier: medium}
     # Arc Pro workstation/inference GPUs (Battlemage, 24 GiB VRAM band).
     - {prefix: arc-pro-b60, family: intel-arc-pro-b60, tier: medium}
+
+  denglin:
+    # KS38 co-processors (32 GiB VRAM band). Prefix matches "KS38", "Denglin KS38",
+    # "KS38 QUAD", and "KS38 QUAD-0/1".
+    - {prefix: ks38, family: denglin-ks38, tier: medium}

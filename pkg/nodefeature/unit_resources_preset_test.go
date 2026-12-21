@@ -101,6 +101,11 @@ var presetLookupCases = []struct {
 	{"intel arc pro b60", "intel", "Intel Arc Pro B60 Graphics", "8", "64Gi"},
 	{"intel arc pro b60 label-sanitized twin", "intel", "Intel-Arc-Pro-B60-Graphics", "8", "64Gi"},
 	{"intel unlisted battlemage part falls back", "intel", "Intel Arc B580 Graphics", "4", "16Gi"},
+	{"denglin ks38", "denglin", "Denglin KS38", "8", "64Gi"},
+	{"denglin ks38 bare", "denglin", "KS38", "8", "64Gi"},
+	{"denglin ks38 quad normalized", "denglin", "KS38 QUAD", "8", "64Gi"},
+	{"denglin ks38 quad die 0", "denglin", "KS38 QUAD-0", "8", "64Gi"},
+	{"denglin ks38 quad die 1", "denglin", "KS38 QUAD-1", "8", "64Gi"},
 
 	// Everything the table does not positively recognize keeps today's value.
 	{"unknown product", "nvidia", "NVIDIA RTX 5070", "4", "16Gi"},

@@ -38,6 +38,7 @@ var _UnitResourcesPresetManufacturers = sets.New(
 	ManufacturerAMD,
 	ManufacturerAscend,
 	ManufacturerCambricon,
+	ManufacturerDenglin,
 	ManufacturerHygon,
 	ManufacturerIluvatar,
 	ManufacturerIntel,

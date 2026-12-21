@@ -38,7 +38,7 @@ and `/dev` discovery).
 ## Preflight commands
 
 Run the command for your hardware vendor. On `containerd`, replace `docker run` with `nerdctl run`
-(except on Moore Threads and NVIDIA, noted below). Verify each host driver path exists first, because
+(except on Denglin, Moore Threads, and NVIDIA, noted below). Verify each host driver path exists first, because
 `docker run -v` creates missing host directories empty and causes detection to report `0` cards.
 
 ### AMD
@@ -77,6 +77,19 @@ docker run --rm --privileged --network=host \
   gpustack/gpustack-operator:<tag> \
   gpustack-operator device-manager preflight --manufacturer=cambricon
 ```
+
+### Denglin
+
+```bash
+docker run --rm --privileged --network=host --runtime dlrt \
+  -v /:/host -v /dev:/dev -v /sys:/sys \
+  gpustack/gpustack-operator:<tag> \
+  gpustack-operator device-manager preflight --manufacturer=denglin
+```
+
+Pass `--runtime dlrt` so the Denglin container runtime injects `libdlml.so`. Denglin does not
+support logical slicing or hardware partitioning; `preflight` verifies DLML detection and records
+an explanatory `note` without per-card driver or slice probes.
 
 ### Hygon
 
@@ -242,6 +255,7 @@ partition checks and omits logical-slice rows).
 | **Container probe** | Hygon | No (`note` explains why) | Real container (`sidecar-visibility` simulated) | `measured` |
 | **Driver + injection** | Cambricon, Intel, MetaX | Yes | Allocator injection only | `simulated` |
 | **Injection only** | Iluvatar, MThreads | No (`note` explains why) | Allocator injection only | `simulated` |
+| **Detection only** | Denglin | No (`note` explains why) | Detection only (whole-card) | `declared` |
 
 ### Injection checks
 
@@ -253,6 +267,10 @@ Intel does not support logical slicing or hardware partitioning. `preflight` sim
 `device-injection` (`exclusive` and `shared`) and `sidecar-visibility` (`visibility`), verifying
 that each injected `/dev/dri/card*` and `/dev/dri/renderD*` node is a character device and that the
 sidecar receives only its owner's grant.
+
+Denglin does not support logical slicing or hardware partitioning, and its allocator emits
+`DENGLIN_DEVICES` for `dlrt` without calling a driver at allocation time. `preflight` verifies
+DLML detection (`declared`) and records an explanatory `note`.
 
 ### Container probes
 
@@ -269,6 +287,7 @@ reads `kfd` vgpu sysfs because `hy-smi` always prints full physical VRAM.
 | AMD | RSMI, AMDSMI, HSA | `rocm-smi --showuniqueid` | `cu-mask-topology` | `sliced` | Yes |
 | T-Head | HGML | — | `mig-partitioning` | `partitioned` | Yes |
 | Cambricon | CNDev | — | `smlu-mode` | `sliced` | — |
+| Denglin | DLML | — | — | `exclusive` / `shared` / `visibility` | — |
 | Intel | Level Zero Sysman | — | `drm-kernel-driver`, `sriov-vfs`, `memory-capacity` | `exclusive` / `shared` / `visibility` | — |
 | MetaX | MXSML, sGPU sysfs | — | `sgpu-mode` | `sliced` | — |
 | Hygon | RSMI, AMDGPU, HSA | — | — | `sliced` / `partitioned` | Yes |

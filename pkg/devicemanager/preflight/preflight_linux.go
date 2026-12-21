@@ -7,6 +7,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/amd"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/ascend"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/cambricon"
+	"gpustack.ai/gpustack/pkg/devicemanager/allocator/denglin"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/iluvatar"
 	"gpustack.ai/gpustack/pkg/devicemanager/allocator/intel"
@@ -33,6 +34,7 @@ var supportedPreflighterCreators = map[string]func(device.PreflighterOptions) de
 	amd.Manufacturer:       amd.NewPreflighter,
 	ascend.Manufacturer:    ascend.NewPreflighter,
 	cambricon.Manufacturer: cambricon.NewPreflighter,
+	denglin.Manufacturer:   denglin.NewPreflighter,
 	hygon.Manufacturer:     hygon.NewPreflighter,
 	iluvatar.Manufacturer:  iluvatar.NewPreflighter,
 	intel.Manufacturer:     intel.NewPreflighter,

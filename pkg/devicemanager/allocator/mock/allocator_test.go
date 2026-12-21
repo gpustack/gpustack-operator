@@ -118,6 +118,7 @@ func TestVisibleDevicesEnv(t *testing.T) {
 		{manufacturer: nodefeature.ManufacturerAMD, want: "ROCR_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerAscend, want: "ASCEND_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerCambricon, want: "CAMBRICON_VISIBLE_DEVICES"},
+		{manufacturer: nodefeature.ManufacturerDenglin, want: "DENGLIN_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerHygon, want: "HIP_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerIluvatar, want: "IX_VISIBLE_DEVICES"},
 		{manufacturer: nodefeature.ManufacturerIntel, want: "INTEL_VISIBLE_DEVICES"},

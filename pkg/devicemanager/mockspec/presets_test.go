@@ -166,6 +166,14 @@ func TestBuiltInPresets(t *testing.T) {
 			wantCount:     2,
 			wantWholeOnly: true,
 		},
+		{
+			name:          "denglin-ks38",
+			manufacturer:  nodefeature.ManufacturerDenglin,
+			wantProduct:   "KS38",
+			wantMemory:    32768,
+			wantCount:     2,
+			wantWholeOnly: true,
+		},
 	}
 
 	names := PresetNames()

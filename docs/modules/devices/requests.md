@@ -50,9 +50,9 @@ views (`EX`, `SH`, `SL`, and `PT`).
 - **Token binding**: `<base>`, `.shared`, and `.sliced` tokens bind specific cards in kubelet, while
   `.partitioned` and `.visibility` tokens are fungible counts resolved by Device Manager at
   `Allocate`.
-- **Whole-card-only vendors**: Intel (`intel.com/gpu`, `intel.com/gpu.shared`, and
-  `device.gpustack.ai/intel.visibility`) supports exclusive, shared, and visibility modes only;
-  `.sliced*` and `.partitioned*` keys are not advertised.
+- **Whole-card-only vendors**: Intel (`intel.com/gpu`) and Denglin (`denglinai.com/gpu`) do not
+  support logical slicing or hardware partitioning (`.sliced*` and `.partitioned*` keys are not
+  advertised).
 
 ### Pod request examples
 
