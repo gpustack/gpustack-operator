@@ -1381,7 +1381,14 @@ render_test = write_text(
 golden_src = os.path.join(tmp, "golden-src")
 os.makedirs(golden_src)
 with open(os.path.join(golden_src, "runtime-control-a_dst.yaml"), "w", encoding="utf-8") as f:
-    f.write("spec:\n  containers:\n  - name: router\n    image: gpustack/llm-router:v0.6.4\n")
+    f.write(
+        "spec:\n"
+        "  containers:\n"
+        "  - name: router\n"
+        "    image: gpustack/llm-router:v0.6.4\n"
+        "  - name: canary\n"
+        "    image: gpustack/llm-router:v0.6.4-rc1\n"
+    )
 with open(os.path.join(golden_src, "runtime-control-b_dst.yaml"), "w", encoding="utf-8") as f:
     f.write("spec:\n  containers:\n  - name: engine\n    image: vllm/vllm-openai:v0.25.1\n")
 golden_dst = os.path.join(tmp, "staged/pkg/worker/controllers/worker/testdata/golden-render")
@@ -1417,9 +1424,11 @@ assert "gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0" in read_text(value
 assert "Default: `gpustack/llm-router:v0.6.5`" in read_text(settings_md)
 assert '"gpustack/llm-router:v0.6.5"' in read_text(value_test)
 assert sorted(os.listdir(golden_dst)) == ["runtime-control-a_dst.yaml"]
-assert read_text(os.path.join(golden_dst, "runtime-control-a_dst.yaml")).endswith(
-    "image: gpustack/llm-router:v0.6.5\n"
-)
+staged_a = read_text(os.path.join(golden_dst, "runtime-control-a_dst.yaml"))
+assert "image: gpustack/llm-router:v0.6.5\n" in staged_a
+# A longer ref sharing the promoted ref as prefix must survive untouched.
+assert "image: gpustack/llm-router:v0.6.4-rc1\n" in staged_a
+assert "v0.6.5-rc1" not in staged_a
 
 value_go_bad = write_text(
     "bad/pkg/worker/settings/value.go",

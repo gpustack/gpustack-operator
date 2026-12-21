@@ -75,7 +75,14 @@ def stage_golden_fixtures(golden_src_dir: str, golden_dst_dir: str, pairs) -> li
         new_txt = txt
         for old_img, new_img in pairs:
             if old_img and new_img and old_img != new_img:
-                new_txt = new_txt.replace(f"image: {old_img}", f"image: {new_img}")
+                # Anchor to the end of the image line: a bare substring replace
+                # would also rewrite a longer ref sharing this prefix
+                # (foo:v1 -> foo:v2 corrupting foo:v1.0-rc1 into foo:v2.0-rc1).
+                new_txt = re.sub(
+                    rf"(image: {re.escape(old_img)})(?=\s|$)",
+                    rf"image: {new_img}",
+                    new_txt,
+                )
         if new_txt != txt:
             with open(os.path.join(golden_dst_dir, name), "w", encoding="utf-8") as f:
                 f.write(new_txt)
