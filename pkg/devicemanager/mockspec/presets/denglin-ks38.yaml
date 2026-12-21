@@ -1,0 +1,34 @@
+manufacturer: denglin
+groups:
+  - name: Denglin KS38
+    memory: 32768
+    driverVersion: "2.5.47"
+    accelerators:
+      - id: GPU-00000000-0000-0000-0000-000000000009
+        index: 0
+        physicalIndexes: [9]
+        topology:
+          pciBusId: "0000:25:00.0"
+          pciRootId: "0000:20:00.0"
+          pciClass: "0b40"
+          numaAffinity: "0"
+          cpuAffinity: "0-15"
+        metrics:
+          memoryUsage: 0
+          coresUtilization: 0
+          temperature: 0
+          powerUsage: 0
+      - id: GPU-00000000-0000-0000-0000-000000000011
+        index: 1
+        physicalIndexes: [11]
+        topology:
+          pciBusId: "0000:26:00.0"
+          pciRootId: "0000:20:00.0"
+          pciClass: "0b40"
+          numaAffinity: "0"
+          cpuAffinity: "0-15"
+        metrics:
+          memoryUsage: 0
+          coresUtilization: 0
+          temperature: 0
+          powerUsage: 0

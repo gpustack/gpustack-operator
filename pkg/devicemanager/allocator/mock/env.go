@@ -28,6 +28,7 @@ var manufacturerVisibleDevicesEnv = map[string]string{
 	nodefeature.ManufacturerAMD:       "ROCR_VISIBLE_DEVICES",
 	nodefeature.ManufacturerAscend:    "ASCEND_VISIBLE_DEVICES",
 	nodefeature.ManufacturerCambricon: "CAMBRICON_VISIBLE_DEVICES",
+	nodefeature.ManufacturerDenglin:   "DENGLIN_DEVICES",
 	nodefeature.ManufacturerHygon:     "HIP_VISIBLE_DEVICES",
 	nodefeature.ManufacturerIluvatar:  "IX_VISIBLE_DEVICES",
 	nodefeature.ManufacturerIntel:     "INTEL_VISIBLE_DEVICES",

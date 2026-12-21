@@ -7,6 +7,7 @@ import (
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/amd"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/ascend"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/cambricon"
+	"gpustack.ai/gpustack/pkg/devicemanager/detector/denglin"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/hygon"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/iluvatar"
 	"gpustack.ai/gpustack/pkg/devicemanager/detector/intel"
@@ -24,6 +25,7 @@ var supportedDetectorCreators = []struct {
 	{amd.Manufacturer, amd.New},
 	{ascend.Manufacturer, ascend.New},
 	{cambricon.Manufacturer, cambricon.New},
+	{denglin.Manufacturer, denglin.New},
 	{hygon.Manufacturer, hygon.New},
 	{iluvatar.Manufacturer, iluvatar.New},
 	{intel.Manufacturer, intel.New},

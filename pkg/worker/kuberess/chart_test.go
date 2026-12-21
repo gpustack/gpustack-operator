@@ -170,6 +170,47 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 		"a runtime this chart does not install is never conjured, only used where it exists")
 	assert.NotContains(t, got, nodefeature.ManufacturerIntel,
 		"intel needs no container runtime class and must not render one")
+	assert.Contains(t, got, nodefeature.GetAcceleratableRuntimeName(nodefeature.ManufacturerDenglin),
+		"denglin declares runtimeInjectsDriver and runtimeInjectsDevices, so RuntimeClass dlrt renders")
+}
+
+// TestChartDenglinDeviceManagerAndRuntimeClass pins Denglin's rendered chart contract: RuntimeClass
+// dlrt with handler dlrt, device-manager-denglin running under dlrt with the standard PCI vendor
+// NFD selector, and no Denglin hostPath driver volume.
+func TestChartDenglinDeviceManagerAndRuntimeClass(t *testing.T) {
+	rendered := renderChart(t, nil)
+
+	rcObj, ok := rendered["RuntimeClass//dlrt"]
+	require.True(t, ok, "the chart renders RuntimeClass dlrt")
+	var rc struct {
+		Handler string `yaml:"handler"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(rcObj.manifest), &rc))
+	assert.Equal(t, "dlrt", rc.Handler)
+
+	dsObj, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-denglin"]
+	require.True(t, ok, "the chart renders device-manager-denglin")
+	var ds struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					RuntimeClassName string            `yaml:"runtimeClassName"`
+					NodeSelector     map[string]string `yaml:"nodeSelector"`
+					Volumes          []struct {
+						Name string `yaml:"name"`
+					} `yaml:"volumes"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+	assert.Equal(t, "dlrt", ds.Spec.Template.Spec.RuntimeClassName)
+	assert.Equal(t, map[string]string{
+		"feature.node.kubernetes.io/pci-1e27.present": "true",
+	}, ds.Spec.Template.Spec.NodeSelector)
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		assert.NotContains(t, v.Name, "denglin", "denglin receives libdlml.so via dlrt, not a hostPath volume")
+	}
 }
 
 // TestChartPciClassWhitelistMatchesNodeFeature ties the PCI device classes the chart tells NFD

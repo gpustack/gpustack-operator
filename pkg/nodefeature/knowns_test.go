@@ -52,6 +52,18 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	assert.Empty(t, GetPartitionKind(ManufacturerIntel))
 	assert.Empty(t, GetAcceleratableResourceName(ManufacturerIntel, workercore.DeviceAllocationModePartitioned))
 	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerIntel))
+
+	// Denglin registers whole-card and shared resource keys under runtimeName dlrt with no partitionKind.
+	assert.Equal(t, core.ResourceName("denglinai.com/devices"),
+		GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModeExclusive))
+	assert.Equal(t, core.ResourceName("denglinai.com/devices.shared"),
+		GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModeShared))
+	assert.Equal(t, core.ResourceName("device.gpustack.ai/denglin.visibility"),
+		GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModeVisibility))
+	assert.Equal(t, "dlrt", GetAcceleratableRuntimeName(ManufacturerDenglin))
+	assert.Empty(t, GetPartitionKind(ManufacturerDenglin))
+	assert.Empty(t, GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModePartitioned))
+	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerDenglin))
 }
 
 func TestGetPciClassPrefixes(t *testing.T) {
@@ -60,6 +72,9 @@ func TestGetPciClassPrefixes(t *testing.T) {
 	assert.Equal(t, "8086", GetPciVendorID(ManufacturerIntel))
 	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerIntel))
 	assert.Contains(t, GetAcceleratablePciVendorIDs(), "8086")
+	assert.Equal(t, "1e27", GetPciVendorID(ManufacturerDenglin))
+	assert.True(t, IsKnownAcceleratableManufacturer(ManufacturerDenglin))
+	assert.Contains(t, GetAcceleratablePciVendorIDs(), "1e27")
 
 	cases := []struct {
 		name         string
@@ -379,6 +394,9 @@ func TestResourceFamilyOf(t *testing.T) {
 		{"exclusive intel", "intel.com/gpu", ResourceFamilyExclusive},
 		{"shared intel", "intel.com/gpu.shared", ResourceFamilyShared},
 		{"visibility intel", "device.gpustack.ai/intel.visibility", ResourceFamilyVisibility},
+		{"exclusive denglin", "denglinai.com/devices", ResourceFamilyExclusive},
+		{"shared denglin", "denglinai.com/devices.shared", ResourceFamilyShared},
+		{"visibility denglin", "device.gpustack.ai/denglin.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},
 		{"sliced units", "nvidia.com/gpu.sliced.units", ResourceFamilySliced},
