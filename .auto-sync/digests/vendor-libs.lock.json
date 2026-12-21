@@ -5,7 +5,7 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "94c08294942612f340195390f228373b93580727326752297a425430911d300a"
+      "sha256": "43ee99addbb2658b688f359fc8dbdc80e278ffa0bcdc44b478b258d8e29a56cb"
     },
     {
       "path": ".auto-sync/instructions/vendor-libs.md",
