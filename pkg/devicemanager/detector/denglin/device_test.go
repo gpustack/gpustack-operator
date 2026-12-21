@@ -338,6 +338,48 @@ func TestDenglinDetector_Subprocess(t *testing.T) {
 		assert.Equal(t, uint64(8192), metrics[0].Accelerators[0].MemoryUsage)
 		assert.False(t, metrics[0].Accelerators[0].Unhealthy)
 
+	case "unqueryable_retain_cached":
+		var reported []string
+		det := newTestDetector(soPath, defaultPCI)
+		det.reportCardFault = func(manufacturer, accelerator string, _ error) {
+			reported = append(reported, manufacturer+":"+accelerator)
+		}
+
+		// Pass 1: both cards healthy and cached.
+		groups, err := det.DetectAccelerator(false)
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].Accelerators, 2)
+
+		// Pass 2: slot 0 (UUID ...0011, minor 11) hits GPU_IS_LOST; it must stay retained as unhealthy.
+		t.Setenv("DLML_FAIL_STAGE", "memory")
+		t.Setenv("DLML_FAIL_IDX", "0")
+		t.Setenv("DLML_FAIL_ERR", "15")
+
+		groups, err = det.DetectAccelerator(false)
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].Accelerators, 2)
+		byID := map[string]device.Accelerator{}
+		for _, a := range groups[0].Accelerators {
+			byID[a.ID] = a
+		}
+		assert.False(t, byID["GPU-00000000-0000-0000-0000-000000000009"].Status.Unhealthy)
+		assert.True(t, byID["GPU-00000000-0000-0000-0000-000000000011"].Status.Unhealthy)
+		assert.Equal(t, []string{"denglin:GPU-00000000-0000-0000-0000-000000000011"}, reported)
+
+		// Monitor pass: slot 0 also retained with Unhealthy: true rather than dropped.
+		metrics, err := det.MonitorAccelerator(false)
+		require.NoError(t, err)
+		require.Len(t, metrics, 1)
+		require.Len(t, metrics[0].Accelerators, 2)
+		mByID := map[string]device.AcceleratorMetrics{}
+		for _, m := range metrics[0].Accelerators {
+			mByID[m.ID] = m
+		}
+		assert.False(t, mByID["GPU-00000000-0000-0000-0000-000000000009"].Unhealthy)
+		assert.True(t, mByID["GPU-00000000-0000-0000-0000-000000000011"].Unhealthy)
+
 	case "unqueryable_skip":
 		det := newTestDetector(soPath, defaultPCI)
 		groups, err := det.DetectAccelerator(false)
@@ -409,6 +451,10 @@ func TestDenglinDetector(t *testing.T) {
 			name:     "unqueryable GPU_IS_LOST skips only failing card",
 			scenario: "unqueryable_skip",
 			env:      []string{"DLML_FAIL_STAGE=memory", "DLML_FAIL_IDX=0", "DLML_FAIL_ERR=15"},
+		},
+		{
+			name:     "previously cached card becoming unqueryable is retained as unhealthy",
+			scenario: "unqueryable_retain_cached",
 		},
 		{
 			name:     "unqueryable RESET_REQUIRED skips only failing card",

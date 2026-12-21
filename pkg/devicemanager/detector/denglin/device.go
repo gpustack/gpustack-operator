@@ -37,23 +37,36 @@ func init() {
 	_PciVendor = p[len(p)-1]
 }
 
+type cachedAccelerator struct {
+	group device.DevicesGroup
+	accel device.Accelerator
+}
+
+type cachedMetrics struct {
+	id     string
+	memory uint64
+}
+
 type denglin struct {
-	initMu        sync.Mutex
-	initialized   bool
-	dlml          *dlml.DLML
-	logger        klog.Logger
-	getPCIDevices func(vendors, classPrefixes []string) binding.PCIDevices
-	tempErrOnce   sync.Once
-	powerErrOnce  sync.Once
+	reportCardFault device.CardFaultReporter
+	initMu          sync.Mutex
+	initialized     bool
+	cacheMu         sync.Mutex
+	cachedDetected  map[int]cachedAccelerator
+	cachedMonitored map[int]cachedMetrics
+	dlml            *dlml.DLML
+	logger          klog.Logger
+	getPCIDevices   func(vendors, classPrefixes []string) binding.PCIDevices
 }
 
 // New creates a new Denglin detector backed by libdlml.so.
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
 	return &denglin{
-		dlml:          dlml.New(binding.WithLogger(logger)),
-		logger:        logger,
-		getPCIDevices: binding.GetPCIDevices,
+		reportCardFault: opts.ReportCardFault,
+		dlml:            dlml.New(binding.WithLogger(logger)),
+		logger:          logger,
+		getPCIDevices:   binding.GetPCIDevices,
 	}
 }
 
@@ -63,12 +76,19 @@ func (in *denglin) Name() string {
 }
 
 type detectedCard struct {
+	slot   int
 	bdf    string
 	name   string
 	uuid   string
 	memory uint64
 	minor  uint32
 	pciDev binding.PCIDevice
+}
+
+type unqueryableFault struct {
+	slot int
+	id   string
+	err  error
 }
 
 func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, err error) {
@@ -82,6 +102,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 
 	pciDevs := in.listPCIDevices()
 	if !noPciCheck && len(pciDevs) == 0 {
+		in.clearCache()
 		in.logger.Info("no denglin pci devices found")
 		return nil, nil
 	}
@@ -104,6 +125,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 		return nil, fmt.Errorf("failed to get denglin device count: %w", ret)
 	}
 	if cnt == 0 {
+		in.clearCache()
 		in.logger.Info("no denglin devices found")
 		return nil, nil
 	}
@@ -113,6 +135,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 	cards := make([]detectedCard, 0, cnt)
 	seenUUIDs := make(map[string]struct{}, cnt)
 	seenMinors := make(map[uint32]struct{}, cnt)
+	unqueryableFaults := make([]unqueryableFault, 0)
 	var lastUnqueryableErr error
 
 	for i := 0; i < cnt; i++ {
@@ -123,6 +146,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			if err := handleCardQueryError(logger, i, "get device handle", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, err: lastUnqueryableErr})
 			continue
 		}
 
@@ -131,6 +155,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			if err := handleCardQueryError(logger, i, "get device UUID", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, err: lastUnqueryableErr})
 			continue
 		}
 		uuid = strings.TrimSpace(uuid)
@@ -140,6 +165,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			if err := handleCardQueryError(logger, i, "get device name", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, id: uuid, err: lastUnqueryableErr})
 			continue
 		}
 		name := normalizeDeviceName(rawName)
@@ -149,6 +175,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			if err := handleCardQueryError(logger, i, "get device PCI info", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, id: uuid, err: lastUnqueryableErr})
 			continue
 		}
 		pciBusID := pciInfo.GetBusId()
@@ -158,6 +185,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			if err := handleCardQueryError(logger, i, "get device memory info", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, id: uuid, err: lastUnqueryableErr})
 			continue
 		}
 		memory := device.ConvertBytesToMiB(memInfo.Total)
@@ -173,6 +201,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			if err := handleCardQueryError(logger, i, "get device minor number", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			unqueryableFaults = append(unqueryableFaults, unqueryableFault{slot: i, id: uuid, err: lastUnqueryableErr})
 			continue
 		}
 
@@ -193,6 +222,7 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 		seenMinors[minor] = struct{}{}
 
 		cards = append(cards, detectedCard{
+			slot:   i,
 			bdf:    pciBusID,
 			name:   name,
 			uuid:   uuid,
@@ -200,13 +230,6 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			minor:  minor,
 			pciDev: pciDev,
 		})
-	}
-
-	if len(cards) == 0 {
-		if lastUnqueryableErr != nil {
-			return nil, lastUnqueryableErr
-		}
-		return nil, nil
 	}
 
 	slices.SortFunc(cards, func(a, b detectedCard) int {
@@ -220,6 +243,10 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 	})
 
 	grpList := device.DevicesGroupList{}
+	nextDetected := make(map[int]cachedAccelerator, cnt)
+	nextMonitored := make(map[int]cachedMetrics, cnt)
+	unqueryableSlots := make(map[int]struct{}, len(unqueryableFaults))
+
 	for logicalIdx, card := range cards {
 		grpIndex := slices.IndexFunc(grpList, func(grp device.DevicesGroup) bool {
 			return grp.Name == card.name && grp.Memory == card.memory
@@ -246,8 +273,32 @@ func (in *denglin) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList
 			},
 		}
 		grpList[grpIndex].Accelerators = append(grpList[grpIndex].Accelerators, accel)
+
+		grpCopy := *grpList[grpIndex].DeepCopy()
+		grpCopy.Accelerators = nil
+		nextDetected[card.slot] = cachedAccelerator{
+			group: grpCopy,
+			accel: *accel.DeepCopy(),
+		}
+		nextMonitored[card.slot] = cachedMetrics{
+			id:     card.uuid,
+			memory: card.memory,
+		}
 	}
 
+	for _, fault := range unqueryableFaults {
+		in.retainCachedDetected(fault.slot, fault.id, fault.err, unqueryableSlots, seenUUIDs, &grpList)
+	}
+
+	if len(cards) == 0 {
+		if lastUnqueryableErr != nil {
+			return nil, lastUnqueryableErr
+		}
+		in.clearCache()
+		return nil, nil
+	}
+
+	in.updateDetectedCache(nextDetected, nextMonitored, unqueryableSlots)
 	device.SetGroupSlicedDetails(grpList)
 	return grpList, nil
 }
@@ -263,6 +314,7 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 
 	pciDevs := in.listPCIDevices()
 	if !noPciCheck && len(pciDevs) == 0 {
+		in.clearCache()
 		in.logger.Info("no denglin pci devices found")
 		return nil, nil
 	}
@@ -285,6 +337,7 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 		return nil, fmt.Errorf("failed to get denglin device count: %w", ret)
 	}
 	if cnt == 0 {
+		in.clearCache()
 		in.logger.Info("no denglin devices found")
 		return nil, nil
 	}
@@ -294,7 +347,10 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 		Timestamp:    time.Now(),
 		Accelerators: make([]device.AcceleratorMetrics, 0, cnt),
 	}
+	nextMonitored := make(map[int]cachedMetrics, cnt)
+	unqueryableSlots := make(map[int]struct{})
 	seenUUIDs := make(map[string]struct{}, cnt)
+	queriedCount := 0
 	var lastUnqueryableErr error
 
 	for i := 0; i < cnt; i++ {
@@ -305,6 +361,7 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 			if err := handleCardQueryError(logger, i, "get device handle", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			in.retainCachedMonitored(i, unqueryableSlots, seenUUIDs, &metricsGrp)
 			continue
 		}
 
@@ -313,6 +370,7 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 			if err := handleCardQueryError(logger, i, "get device UUID", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			in.retainCachedMonitored(i, unqueryableSlots, seenUUIDs, &metricsGrp)
 			continue
 		}
 		uuid = strings.TrimSpace(uuid)
@@ -322,6 +380,7 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 			if err := handleCardQueryError(logger, i, "get device memory info", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			in.retainCachedMonitored(i, unqueryableSlots, seenUUIDs, &metricsGrp)
 			continue
 		}
 
@@ -330,6 +389,7 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 			if err := handleCardQueryError(logger, i, "get device utilization rates", ret, &lastUnqueryableErr); err != nil {
 				return nil, err
 			}
+			in.retainCachedMonitored(i, unqueryableSlots, seenUUIDs, &metricsGrp)
 			continue
 		}
 
@@ -351,18 +411,14 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 		if temp, tRet := dev.GetTemperature(); tRet.IsSuccess() {
 			temperature = temp
 		} else {
-			in.tempErrOnce.Do(func() {
-				in.logger.Info("denglin temperature query unavailable, reporting zero", "reason", tRet)
-			})
+			logger.V(3).Error(tRet, "failed to get denglin device temperature")
 		}
 
 		var powerUsage uint32
 		if power, pRet := dev.GetPowerUsage(); pRet.IsSuccess() {
 			powerUsage = power / 1_000
 		} else {
-			in.powerErrOnce.Do(func() {
-				in.logger.Info("denglin power usage query unavailable, reporting zero", "reason", pRet)
-			})
+			logger.V(3).Error(pRet, "failed to get denglin device power usage")
 		}
 
 		metricsGrp.Accelerators = append(
@@ -378,16 +434,163 @@ func (in *denglin) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLis
 				Unhealthy:         false,
 			},
 		)
+		nextMonitored[i] = cachedMetrics{
+			id:     uuid,
+			memory: memory,
+		}
+		queriedCount++
 	}
 
-	if len(metricsGrp.Accelerators) == 0 {
+	if queriedCount == 0 {
 		if lastUnqueryableErr != nil {
 			return nil, lastUnqueryableErr
 		}
+		in.clearCache()
 		return nil, nil
 	}
 
+	in.updateMonitoredCache(nextMonitored, unqueryableSlots)
 	return device.MetricsGroupList{metricsGrp}, nil
+}
+
+func (in *denglin) getCachedDetected(slot int) (cachedAccelerator, bool) {
+	in.cacheMu.Lock()
+	defer in.cacheMu.Unlock()
+
+	cached, ok := in.cachedDetected[slot]
+	if !ok {
+		return cachedAccelerator{}, false
+	}
+	grpCopy := *cached.group.DeepCopy()
+	grpCopy.Accelerators = nil
+	return cachedAccelerator{
+		group: grpCopy,
+		accel: *cached.accel.DeepCopy(),
+	}, true
+}
+
+func (in *denglin) getCachedMonitored(slot int) (cachedMetrics, bool) {
+	in.cacheMu.Lock()
+	defer in.cacheMu.Unlock()
+
+	cached, ok := in.cachedMonitored[slot]
+	return cached, ok
+}
+
+func (in *denglin) retainCachedDetected(
+	slot int,
+	id string,
+	err error,
+	unqueryableSlots map[int]struct{},
+	seenUUIDs map[string]struct{},
+	grpList *device.DevicesGroupList,
+) {
+	unqueryableSlots[slot] = struct{}{}
+	cached, ok := in.getCachedDetected(slot)
+	if ok && cached.accel.ID != "" {
+		id = cached.accel.ID
+	}
+	in.reportCardFault.Report(Manufacturer, slot, id, err)
+	if !ok {
+		return
+	}
+	if _, alreadySeen := seenUUIDs[cached.accel.ID]; alreadySeen {
+		return
+	}
+	seenUUIDs[cached.accel.ID] = struct{}{}
+
+	cached.accel.Status.Unhealthy = true
+
+	grpIndex := slices.IndexFunc(*grpList, func(grp device.DevicesGroup) bool {
+		return grp.Name == cached.group.Name && grp.Memory == cached.group.Memory
+	})
+	if grpIndex == -1 {
+		*grpList = append(*grpList, cached.group)
+		grpIndex = len(*grpList) - 1
+	}
+	(*grpList)[grpIndex].Accelerators = append((*grpList)[grpIndex].Accelerators, cached.accel)
+}
+
+func (in *denglin) retainCachedMonitored(
+	slot int,
+	unqueryableSlots map[int]struct{},
+	seenUUIDs map[string]struct{},
+	metricsGrp *device.MetricsGroup,
+) {
+	unqueryableSlots[slot] = struct{}{}
+	cached, ok := in.getCachedMonitored(slot)
+	if !ok {
+		return
+	}
+	if _, alreadySeen := seenUUIDs[cached.id]; alreadySeen {
+		return
+	}
+	seenUUIDs[cached.id] = struct{}{}
+
+	metricsGrp.Accelerators = append(
+		metricsGrp.Accelerators,
+		device.AcceleratorMetrics{
+			ID:        cached.id,
+			Memory:    cached.memory,
+			Unhealthy: true,
+		},
+	)
+}
+
+func (in *denglin) clearCache() {
+	in.cacheMu.Lock()
+	defer in.cacheMu.Unlock()
+
+	in.cachedDetected = nil
+	in.cachedMonitored = nil
+}
+
+func (in *denglin) updateDetectedCache(
+	nextDetected map[int]cachedAccelerator,
+	nextMonitored map[int]cachedMetrics,
+	unqueryableSlots map[int]struct{},
+) {
+	in.cacheMu.Lock()
+	defer in.cacheMu.Unlock()
+
+	for slot := range unqueryableSlots {
+		if _, ok := nextDetected[slot]; !ok {
+			if prev, ok := in.cachedDetected[slot]; ok {
+				nextDetected[slot] = prev
+			}
+		}
+		if _, ok := nextMonitored[slot]; !ok {
+			if prev, ok := in.cachedMonitored[slot]; ok {
+				nextMonitored[slot] = prev
+			}
+		}
+	}
+	in.cachedDetected = nextDetected
+	in.cachedMonitored = nextMonitored
+}
+
+func (in *denglin) updateMonitoredCache(
+	nextMonitored map[int]cachedMetrics,
+	unqueryableSlots map[int]struct{},
+) {
+	in.cacheMu.Lock()
+	defer in.cacheMu.Unlock()
+
+	for slot := range unqueryableSlots {
+		if _, ok := nextMonitored[slot]; !ok {
+			if prev, ok := in.cachedMonitored[slot]; ok {
+				nextMonitored[slot] = prev
+			}
+		}
+	}
+	in.cachedMonitored = nextMonitored
+
+	for slot := range in.cachedDetected {
+		if _, ok := nextMonitored[slot]; ok {
+			continue
+		}
+		delete(in.cachedDetected, slot)
+	}
 }
 
 func (in *denglin) listPCIDevices() binding.PCIDevices {
