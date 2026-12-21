@@ -1438,3 +1438,133 @@ func TestSampleRates_PrunesDepartedBDFs(t *testing.T) {
 	assert.Empty(t, det.samples)
 	assert.Empty(t, det.rates)
 }
+
+func TestDetectAndMonitor_ExcludesSriovPFWithActiveVFs(t *testing.T) {
+	testCases := []struct {
+		name               string
+		pfNumVFs           string
+		writePFFile        bool
+		includeSibling     bool
+		wantIDs            []string
+		wantOrdinals       []uint32
+		wantConfirmedEmpty bool
+	}{
+		{
+			name:               "PF with active VFs is skipped while sibling card stays allocatable",
+			pfNumVFs:           "4\n",
+			writePFFile:        true,
+			includeSibling:     true,
+			wantIDs:            []string{"0000-06-00-0-0xe211"},
+			wantOrdinals:       []uint32{1},
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "PF with zero VFs stays detected alongside sibling",
+			pfNumVFs:           "0\n",
+			writePFFile:        true,
+			includeSibling:     true,
+			wantIDs:            []string{"0000-03-00-0-0xe211", "0000-06-00-0-0xe211"},
+			wantOrdinals:       []uint32{0, 1},
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "PF without sriov_numvfs file stays detected",
+			writePFFile:        false,
+			includeSibling:     false,
+			wantIDs:            []string{"0000-03-00-0-0xe211"},
+			wantOrdinals:       []uint32{0},
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "PF with unparseable sriov_numvfs stays detected as fallback",
+			pfNumVFs:           "not-a-number\n",
+			writePFFile:        true,
+			includeSibling:     false,
+			wantIDs:            []string{"0000-03-00-0-0xe211"},
+			wantOrdinals:       []uint32{0},
+			wantConfirmedEmpty: false,
+		},
+		{
+			name:               "PF with active VFs as sole PCI device confirms empty",
+			pfNumVFs:           "2\n",
+			writePFFile:        true,
+			includeSibling:     false,
+			wantIDs:            nil,
+			wantOrdinals:       nil,
+			wantConfirmedEmpty: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sysfsRoot := t.TempDir()
+			writeFakeDRMSysfs(t, sysfsRoot, "0000:03:00.0", "card1", "renderD128")
+			if tc.writePFFile {
+				require.NoError(t, os.WriteFile(
+					filepath.Join(sysfsRoot, "0000:03:00.0", "sriov_numvfs"),
+					[]byte(tc.pfNumVFs), 0o644,
+				))
+			}
+
+			pf := newArcProB60Device(
+				zes.PciAddress{Domain: 0, Bus: 0x03, Device: 0, Function: 0},
+				0xe211, 0, "Intel(R) Arc(TM) Pro B60 Graphics",
+				24<<30, 20<<30, zes.ZES_MEM_HEALTH_OK,
+			)
+			devices := []sysmanDevice{pf}
+			pciDevs := binding.PCIDevices{
+				"0000:03:00.0": {Address: "0000:03:00.0", Class: "030000", Vendor: "8086"},
+			}
+
+			if tc.includeSibling {
+				writeFakeDRMSysfs(t, sysfsRoot, "0000:06:00.0", "card2", "renderD129")
+				require.NoError(t, os.WriteFile(
+					filepath.Join(sysfsRoot, "0000:06:00.0", "sriov_numvfs"),
+					[]byte("0\n"), 0o644,
+				))
+				sibling := newArcProB60Device(
+					zes.PciAddress{Domain: 0, Bus: 0x06, Device: 0, Function: 0},
+					0xe211, 0, "Intel(R) Arc(TM) Pro B60 Graphics",
+					24<<30, 20<<30, zes.ZES_MEM_HEALTH_OK,
+				)
+				devices = append(devices, sibling)
+				pciDevs["0000:06:00.0"] = binding.PCIDevice{Address: "0000:06:00.0", Class: "030000", Vendor: "8086"}
+			}
+
+			det := newDetector(device.DetectorOptions{Logger: klog.Background()}, &fakeSysman{devices: devices})
+			det.sysfsPCIDevicesPath = sysfsRoot
+			det.getPCIDevices = func(_, _ []string) binding.PCIDevices { return pciDevs }
+			det.constructTopology = func(pciBusId, pciRootId, pciClass string, pciSwitches []string) device.Topology {
+				return device.Topology{PciBusID: pciBusId, PciRootID: pciRootId, PciClass: pciClass, PciSwitches: pciSwitches}
+			}
+			now := time.Unix(1000, 0)
+			det.now = func() time.Time { return now }
+			det.sleep = func(d time.Duration) { now = now.Add(d) }
+
+			groups, err := det.DetectAccelerator(false)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantConfirmedEmpty, det.ConfirmedEmpty())
+
+			var gotIDs []string
+			var gotOrdinals []uint32
+			for _, g := range groups {
+				for _, a := range g.Accelerators {
+					gotIDs = append(gotIDs, a.ID)
+					gotOrdinals = append(gotOrdinals, a.Index)
+				}
+			}
+			assert.Equal(t, tc.wantIDs, gotIDs)
+			assert.Equal(t, tc.wantOrdinals, gotOrdinals)
+
+			metrics, err := det.MonitorAccelerator(false)
+			require.NoError(t, err)
+			var monitoredIDs []string
+			for _, m := range metrics {
+				for _, a := range m.Accelerators {
+					monitoredIDs = append(monitoredIDs, a.ID)
+				}
+			}
+			assert.Equal(t, tc.wantIDs, monitoredIDs)
+		})
+	}
+}

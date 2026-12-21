@@ -223,7 +223,8 @@ func (in *intel) Name() string {
 }
 
 // ConfirmedEmpty reports whether the most recent DetectAccelerator pass cleanly initialized
-// Sysman and enumerated at least one integrated Intel GPU with zero discrete Intel GPUs.
+// Sysman and found only non-allocatable Intel devices (integrated GPUs or SR-IOV PFs with active
+// VFs) with zero allocatable discrete Intel GPUs.
 func (in *intel) ConfirmedEmpty() bool {
 	return in.confirmedEmpty.Load()
 }
@@ -237,8 +238,13 @@ type rootCard struct {
 	bdf            string
 	uid            string
 	integrated     bool
+	sriovPFWithVFs bool
 	unqueryable    bool
 	unqueryableErr error
+}
+
+func (c rootCard) excluded() bool {
+	return c.integrated || c.sriovPFWithVFs
 }
 
 type unqueryableSlot struct {
@@ -249,7 +255,7 @@ type unqueryableSlot struct {
 
 func (in *intel) enumerateRoots(
 	devs []sysmanDevice,
-) (roots []rootCard, unmapped []unqueryableSlot, integratedCount int, lastUnqueryableErr, err error) {
+) (roots []rootCard, unmapped []unqueryableSlot, excludedCount int, lastUnqueryableErr, err error) {
 	roots = make([]rootCard, 0, len(devs))
 	recordUnqueryable := func(slot int, queryErr error) {
 		if addr, ok := in.getCachedAddr(slot); ok {
@@ -286,7 +292,7 @@ func (in *intel) enumerateRoots(
 		pciProps, ret := dev.PciGetProperties()
 		if !ret.IsSuccess() {
 			if integrated {
-				integratedCount++
+				excludedCount++
 				continue
 			}
 			if fatalErr := handleCardQueryError(logger, i, "get device PCI properties", ret, &lastUnqueryableErr); fatalErr != nil {
@@ -296,25 +302,38 @@ func (in *intel) enumerateRoots(
 			continue
 		}
 
-		if integrated {
-			integratedCount++
+		bdf := pciProps.Address.String()
+		sriovPF := false
+		if !integrated {
+			numVFs, vfErr := readSriovNumVFs(in.sysfsPCIDevicesPath, bdf)
+			if vfErr != nil {
+				logger.Error(vfErr, "failed to read intel sriov_numvfs, treating as 0", "bdf", bdf)
+			} else if numVFs > 0 {
+				sriovPF = true
+				logger.Info("skipping intel SR-IOV physical function with active virtual functions",
+					"bdf", bdf, "numVFs", numVFs)
+			}
+		}
+		if integrated || sriovPF {
+			excludedCount++
 		}
 		roots = append(roots, rootCard{
-			rawSlot:    i,
-			dev:        dev,
-			props:      props,
-			pciProps:   pciProps,
-			addr:       pciProps.Address,
-			bdf:        pciProps.Address.String(),
-			uid:        formatAcceleratorID(pciProps.Address, props.Core.DeviceId),
-			integrated: integrated,
+			rawSlot:        i,
+			dev:            dev,
+			props:          props,
+			pciProps:       pciProps,
+			addr:           pciProps.Address,
+			bdf:            bdf,
+			uid:            formatAcceleratorID(pciProps.Address, props.Core.DeviceId),
+			integrated:     integrated,
+			sriovPFWithVFs: sriovPF,
 		})
 	}
 
 	slices.SortStableFunc(roots, func(a, b rootCard) int {
 		return comparePciAddress(a.addr, b.addr)
 	})
-	return roots, unmapped, integratedCount, lastUnqueryableErr, nil
+	return roots, unmapped, excludedCount, lastUnqueryableErr, nil
 }
 
 // DetectAccelerator discovers discrete Intel GPUs via Level Zero Sysman.
@@ -362,7 +381,7 @@ func (in *intel) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 		return nil, nil
 	}
 
-	roots, unmapped, integratedCount, lastUnqueryableErr, enumErr := in.enumerateRoots(devs)
+	roots, unmapped, excludedCount, lastUnqueryableErr, enumErr := in.enumerateRoots(devs)
 	if enumErr != nil {
 		in.confirmedEmpty.Store(false)
 		return nil, enumErr
@@ -379,7 +398,7 @@ func (in *intel) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 	}
 
 	for ordinal, card := range roots {
-		if card.integrated {
+		if card.excluded() {
 			continue
 		}
 		if card.unqueryable {
@@ -461,7 +480,7 @@ func (in *intel) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			return nil, lastUnqueryableErr
 		}
 		in.clearCache()
-		confirmed := integratedCount > 0 && (noPciCheck || allPCIDevicesIntegrated(pciDevs, roots))
+		confirmed := excludedCount > 0 && (noPciCheck || allPCIDevicesExcluded(pciDevs, roots))
 		in.confirmedEmpty.Store(confirmed)
 		return nil, nil
 	}
@@ -520,7 +539,7 @@ func (in *intel) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 
 	queryable := make([]monitoredCard, 0, len(roots))
 	for _, card := range roots {
-		if card.integrated || card.unqueryable {
+		if card.excluded() || card.unqueryable {
 			continue
 		}
 		queryable = append(queryable, monitoredCard{bdf: card.bdf, dev: card.dev})
@@ -541,7 +560,7 @@ func (in *intel) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 	}
 
 	for _, card := range roots {
-		if card.integrated {
+		if card.excluded() {
 			continue
 		}
 		if card.unqueryable {
@@ -832,22 +851,42 @@ func cleanProductName(modelName, coreName string) string {
 	return cleaned
 }
 
-func allPCIDevicesIntegrated(pciDevs binding.PCIDevices, roots []rootCard) bool {
+func allPCIDevicesExcluded(pciDevs binding.PCIDevices, roots []rootCard) bool {
 	if len(pciDevs) == 0 {
 		return false
 	}
-	integratedBDFs := make(map[string]struct{}, len(roots))
+	excludedBDFs := make(map[string]struct{}, len(roots))
 	for _, card := range roots {
-		if card.integrated && card.bdf != "" {
-			integratedBDFs[strings.ToLower(card.bdf)] = struct{}{}
+		if card.excluded() && card.bdf != "" {
+			excludedBDFs[strings.ToLower(card.bdf)] = struct{}{}
 		}
 	}
 	for bdf := range pciDevs {
-		if _, ok := integratedBDFs[strings.ToLower(bdf)]; !ok {
+		if _, ok := excludedBDFs[strings.ToLower(bdf)]; !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// readSriovNumVFs reads the active SR-IOV virtual function count for bdf from sysfs. A missing
+// sriov_numvfs file is normal on hardware without SR-IOV and returns (0, nil).
+func readSriovNumVFs(sysfsPCIDevicesPath, bdf string) (int, error) {
+	if sysfsPCIDevicesPath == "" || bdf == "" {
+		return 0, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(sysfsPCIDevicesPath, bdf, "sriov_numvfs"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return 0, fmt.Errorf("parse sriov_numvfs %q: %w", strings.TrimSpace(string(raw)), err)
+	}
+	return n, nil
 }
 
 func formatAcceleratorID(addr zes.PciAddress, deviceID uint32) string {
