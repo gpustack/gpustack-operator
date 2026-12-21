@@ -1592,8 +1592,49 @@ func seedPrePromotionGoodputBaseline(
 	base.SampleCount = gw.TotalCompleted
 }
 
+func sloContextUsesCalibratedThroughputTarget(
+	mdf *workercore.ModelDeploymentForger,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	sloCtx *modelforger.ForgeSLOContext,
+) bool {
+	if sloCtx == nil || roleSpec == nil || roleSpec.SLO == nil || roleSpecHasExplicitThroughputTarget(roleSpec.SLO) {
+		return false
+	}
+	ct := activeCalibratedTarget(roleSpec, rs, forgerTerm(mdf))
+	if ct == nil {
+		return false
+	}
+	if ct.TargetGenerationTokensPerSecond != nil && sloCtx.TargetGenerationTokensPerSecond != nil {
+		if math.Abs(ct.TargetGenerationTokensPerSecond.AsApproximateFloat64()-*sloCtx.TargetGenerationTokensPerSecond) <= 1e-6 {
+			return true
+		}
+	}
+	if ct.TargetRequestsPerSecond != nil && sloCtx.TargetRequestsPerSecond != nil {
+		if math.Abs(ct.TargetRequestsPerSecond.AsApproximateFloat64()-*sloCtx.TargetRequestsPerSecond) <= 1e-6 {
+			return true
+		}
+	}
+	return false
+}
+
 func goodputWindowMeetsExplicitSLO(
 	sloCtx *modelforger.ForgeSLOContext, gw *runtimecontrol.GoodputWindowResponse,
+) (hasTarget, met bool, deficitRatio float64) {
+	return goodputWindowMeetsRoleSLO(sloCtx, gw, false)
+}
+
+// goodputWindowMeetsRoleSLO evaluates whether a Goodput window satisfies the active SLO targets.
+// For explicit absolute SLA contracts (useCalibratedPointEstimate == false), throughput targets
+// enforce the lower 95% confidence bound (CILow >= Target). For auto-calibrated targets derived
+// from the baseline window point estimate (baseline * (1 + appliedGain)), throughput targets
+// compare like-with-like using the window point estimate so finite-sample compound-Poisson CI
+// width on low-RPS LLM servers does not make small Amdahl-feasible targets unreachable. Latency
+// (TTFT/ITL CIHigh) and error-rate bounds remain strictly CI-gated in both modes.
+func goodputWindowMeetsRoleSLO(
+	sloCtx *modelforger.ForgeSLOContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+	useCalibratedPointEstimate bool,
 ) (hasTarget, met bool, deficitRatio float64) {
 	if sloCtx == nil || gw == nil || gw.TotalCompleted <= 0 {
 		return false, false, 1.0
@@ -1603,7 +1644,11 @@ func goodputWindowMeetsExplicitSLO(
 
 	if sloCtx.TargetRequestsPerSecond != nil && *sloCtx.TargetRequestsPerSecond > 0 {
 		hasTarget = true
-		if gw.GoodputRequestsPerSecondCILow < *sloCtx.TargetRequestsPerSecond {
+		obsForGate := gw.GoodputRequestsPerSecondCILow
+		if useCalibratedPointEstimate {
+			obsForGate = gw.GoodputRequestsPerSecond
+		}
+		if obsForGate < *sloCtx.TargetRequestsPerSecond {
 			metAll = false
 		}
 		obs := max(1e-6, gw.GoodputRequestsPerSecond)
@@ -1613,7 +1658,11 @@ func goodputWindowMeetsExplicitSLO(
 	}
 	if sloCtx.TargetGenerationTokensPerSecond != nil && *sloCtx.TargetGenerationTokensPerSecond > 0 {
 		hasTarget = true
-		if gw.GoodputGenerationTokensPerSecondCILow < *sloCtx.TargetGenerationTokensPerSecond {
+		obsForGate := gw.GoodputGenerationTokensPerSecondCILow
+		if useCalibratedPointEstimate {
+			obsForGate = gw.GoodputGenerationTokensPerSecond
+		}
+		if obsForGate < *sloCtx.TargetGenerationTokensPerSecond {
 			metAll = false
 		}
 		obs := max(1e-6, gw.GoodputGenerationTokensPerSecond)
@@ -1728,6 +1777,7 @@ func populatePromotedGoodputBaselineFromWindow(
 	base *workercore.ModelDeploymentForgerGoodputBaseline,
 	sloCtx *modelforger.ForgeSLOContext,
 	gw *runtimecontrol.GoodputWindowResponse,
+	useCalibratedPointEstimate bool,
 	now time.Time,
 ) {
 	if base == nil || gw == nil {
@@ -1752,7 +1802,7 @@ func populatePromotedGoodputBaselineFromWindow(
 	}
 	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	base.SampleCount = gw.TotalCompleted
-	if hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloCtx, gw); hasTarget && met {
+	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget && met {
 		base.ServingSLOMet = true
 	} else if hasTarget {
 		base.ServingSLOMet = false
@@ -1836,7 +1886,8 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		LatencyQuantile:        priors.FormatLatencyQuantile(obsQuantile),
 	}
 	if gw != nil {
-		populatePromotedGoodputBaselineFromWindow(baseline, sloCtx, gw, now)
+		useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
+		populatePromotedGoodputBaselineFromWindow(baseline, sloCtx, gw, useCalibratedPoint, now)
 	}
 
 	rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{

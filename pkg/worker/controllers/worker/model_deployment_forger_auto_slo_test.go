@@ -955,3 +955,83 @@ func TestModelDeploymentForger_PostPromotionBaselineRefreshRetriesOutsideCooldow
 	assert.Equal(t, int64(42), rs.SLOState.PromotedGoodputBaseline.SampleCount)
 	assert.True(t, rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
 }
+
+func TestGoodputWindowMeetsRoleSLO_AutoCalibratedPointEstimateVsExplicitSLA(t *testing.T) {
+	t.Parallel()
+
+	// Real-world low-RPS compound-Poisson window (~200 completed requests in 180s):
+	// baseline = 227.21 tok/s, +5% auto-calibrated target = 238.57 tok/s.
+	// Promoted kernel delivers 245.5 tok/s (+8.0% real gain), whose 95% compound-Poisson
+	// lower bound is ~210.0 tok/s (0.855x). Auto-calibrated SLO compares like-with-like
+	// (point estimate >= calibrated target) while explicit SLA contracts keep strict CILow.
+	targetGenTPS := 238.57
+	ttftTarget := 1500.0
+	itlTarget := 50.0
+	maxErr := 0.01
+
+	gw := &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        200,
+		GoodputGenerationTokensPerSecond:      245.5,
+		GoodputGenerationTokensPerSecondCILow: 210.0,
+		GoodputRequestsPerSecond:              1.15,
+		GoodputRequestsPerSecondCILow:         0.99,
+		TTFTMilliseconds:                      442.0,
+		TTFTMillisecondsCIHigh:                580.0,
+		ITLMilliseconds:                       15.5,
+		ITLMillisecondsCIHigh:                 18.0,
+		ErrorRate:                             0,
+		ErrorCIHigh:                           0.018,
+	}
+
+	sloCtx := &modelforger.ForgeSLOContext{
+		TargetGenerationTokensPerSecond: &targetGenTPS,
+		TTFTTargetMilliseconds:          &ttftTarget,
+		ITLTargetMilliseconds:           &itlTarget,
+		MaxErrorRate:                    &maxErr,
+	}
+
+	autoMDF := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            180,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+			TTFTTargetMilliseconds:   ptr.To(resource.MustParse("1500")),
+			ITLTargetMilliseconds:    ptr.To(resource.MustParse("50")),
+		}
+		m.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{Term: 1}
+	})
+	autoRS := &workercore.ModelDeploymentForgerRoleStatus{
+		Name: "decode",
+		SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+			CalibratedTarget: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+				BindingTerm:                     1,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("238.57")),
+			},
+		},
+	}
+
+	assert.True(t, sloContextUsesCalibratedThroughputTarget(autoMDF, &autoMDF.Spec.Roles[0], autoRS, sloCtx))
+	hasTarget, metAuto, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, true)
+	assert.True(t, hasTarget)
+	assert.True(t, metAuto, "auto-calibrated target must compare point estimate >= calibrated target")
+
+	// Explicit SLA contract with identical window must still enforce strict CILow >= target.
+	explicitMDF := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:                   180,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("238.57")),
+			TTFTTargetMilliseconds:          ptr.To(resource.MustParse("1500")),
+			ITLTargetMilliseconds:           ptr.To(resource.MustParse("50")),
+		}
+	})
+	assert.False(t, sloContextUsesCalibratedThroughputTarget(explicitMDF, &explicitMDF.Spec.Roles[0], autoRS, sloCtx))
+	hasTarget, metExplicit, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, false)
+	assert.True(t, hasTarget)
+	assert.False(t, metExplicit, "explicit SLA contract must keep strict CILow >= target gate")
+
+	// Auto-calibrated mode still enforces strict latency CIHigh gates (ITL/TTFT regressions must fail).
+	gwSlowITL := *gw
+	gwSlowITL.ITLMillisecondsCIHigh = 55.0
+	_, metSlowITL, _ := goodputWindowMeetsRoleSLO(sloCtx, &gwSlowITL, true)
+	assert.False(t, metSlowITL, "auto-calibrated mode must still fail when ITL CIHigh breaches target")
+}
