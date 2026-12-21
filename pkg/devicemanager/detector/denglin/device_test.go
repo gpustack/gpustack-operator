@@ -25,13 +25,18 @@ func TestNormalizeDeviceName(t *testing.T) {
 		raw  string
 		want string
 	}{
-		{name: "quad die 0", raw: "KS38 QUAD-0", want: "KS38 QUAD"},
-		{name: "quad die 1", raw: "KS38 QUAD-1", want: "KS38 QUAD"},
-		{name: "multi-digit suffix", raw: "KS38 QUAD-12", want: "KS38 QUAD"},
+		{name: "quad chip 0", raw: "KS38 QUAD-0", want: "KS38"},
+		{name: "quad chip 1", raw: "KS38 QUAD-1", want: "KS38"},
+		{name: "quad chip 2", raw: "KS38 QUAD-2", want: "KS38"},
+		{name: "quad chip 3", raw: "KS38 QUAD-3", want: "KS38"},
+		{name: "quad multi-digit suffix", raw: "KS38 QUAD-12", want: "KS38"},
+		{name: "quad without chip index", raw: "KS38 QUAD", want: "KS38"},
+		{name: "dual chip 0", raw: "KS38 DUAL-0", want: "KS38"},
 		{name: "hyphenated model suffix", raw: "KS38-0", want: "KS38"},
-		{name: "surrounding whitespace", raw: "  KS38 QUAD-0 \t ", want: "KS38 QUAD"},
+		{name: "surrounding whitespace", raw: "  KS38 QUAD-0 \t ", want: "KS38"},
 		{name: "plain model name unchanged", raw: "KS38", want: "KS38"},
 		{name: "non-numeric suffix preserved", raw: "KS38-PRO", want: "KS38-PRO"},
+		{name: "bare board token never emptied", raw: "QUAD-0", want: "QUAD"},
 		{name: "bare numeric suffix never emptied", raw: "-0", want: "-0"},
 		{name: "empty input stays empty", raw: "", want: ""},
 		{name: "whitespace input stays empty", raw: "   ", want: ""},
@@ -303,14 +308,14 @@ func TestDenglinDetector_Subprocess(t *testing.T) {
 		det := newTestDetector(soPath, defaultPCI)
 		groups, err := det.DetectAccelerator(false)
 		require.NoError(t, err)
-		require.Len(t, groups, 1, "KS38 QUAD-0 and KS38 QUAD-1 normalize into one KS38 QUAD group")
+		require.Len(t, groups, 1, "KS38 QUAD-0 and KS38 QUAD-1 normalize into one KS38 group")
 
 		grp := groups[0]
 		assert.Equal(t, Manufacturer, grp.Manufacturer)
-		assert.Equal(t, "KS38 QUAD", grp.Name)
+		assert.Equal(t, "KS38", grp.Name)
 		assert.Equal(t, uint64(32768), grp.Memory)
 		assert.Equal(t, "2.5.47", grp.DriverVersion)
-		assert.Equal(t, device.ConstructGroupID(Manufacturer, "KS38 QUAD", 32768), grp.ID)
+		assert.Equal(t, device.ConstructGroupID(Manufacturer, "KS38", 32768), grp.ID)
 
 		require.Len(t, grp.Accelerators, 2)
 		// Sorted by BDF: 0000:25:00.0 (minor 9) before 0000:26:00.0 (minor 11).

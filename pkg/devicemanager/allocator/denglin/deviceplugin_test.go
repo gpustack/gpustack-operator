@@ -21,7 +21,7 @@ import (
 const (
 	testCardID0 = "GPU-00000000-0000-0000-0000-000000000009"
 	testCardID1 = "GPU-00000000-0000-0000-0000-000000000011"
-	testGroupID = "denglin-ks38-quad-32gi"
+	testGroupID = "denglin-ks38-32gi"
 )
 
 func testDevices(accels ...workercore.Accelerator) *workercore.Devices {
@@ -30,7 +30,7 @@ func testDevices(accels ...workercore.Accelerator) *workercore.Devices {
 			Groups: []workercore.DevicesGroup{{
 				ID:           testGroupID,
 				Manufacturer: Manufacturer,
-				Name:         "KS38 QUAD",
+				Name:         "KS38",
 				Memory:       32768,
 				Accelerators: accels,
 			}},

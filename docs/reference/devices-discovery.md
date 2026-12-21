@@ -299,8 +299,8 @@ and joins DLML entries with sysfs records by normalized BDF.
 Each detected card records its DLML UUID in `Accelerator.ID` (matching `gpustack/runtime`), a
 0-based BDF-sorted ordinal in `Accelerator.Index`, its DLML physical minor in
 `Accelerator.PhysicalIndexes[0]`, and sysfs PCI/NUMA topology through `device.ConstructTopology`.
-Device names strip a trailing `-{digits}` suffix when a non-empty prefix remains so multi-chip
-cards reporting `KS38 QUAD-0` and `KS38 QUAD-1` group together.
+Device names strip trailing `-{digits}` chip suffixes and `DUAL`/`QUAD` board tokens when a prefix
+remains so quad-chip boards (`KS38 QUAD-0`..`KS38 QUAD-3`) group as `KS38`.
 
 Health stays fail-open (`status.unhealthy: false`) for queryable cards; previously cached cards
 hitting an unqueryable DLML fault stay retained as `unhealthy` instead of disappearing. Monitoring

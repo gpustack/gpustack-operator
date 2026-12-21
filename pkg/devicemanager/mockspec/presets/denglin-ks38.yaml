@@ -1,6 +1,6 @@
 manufacturer: denglin
 groups:
-  - name: Denglin KS38
+  - name: KS38
     memory: 32768
     driverVersion: "2.5.47"
     accelerators:

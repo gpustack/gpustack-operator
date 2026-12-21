@@ -22,7 +22,7 @@ func TestPreflightAccelerator_NoteOnly(t *testing.T) {
 	grp := pf.PreflightAccelerator(device.DevicesGroupList{{
 		ID:           testGroupID,
 		Manufacturer: Manufacturer,
-		Name:         "KS38 QUAD",
+		Name:         "KS38",
 		Memory:       32768,
 		Accelerators: []workercore.Accelerator{
 			{ID: testCardID0, Index: 0, PhysicalIndexes: []uint32{9}},

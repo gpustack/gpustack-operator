@@ -228,7 +228,7 @@ and multi-tile Max rows stay presets only until their detectors land.
 |---|---|---|---|---|
 | `denglin-ks38` | `medium` | `8` | `64Gi` | KS38 32 GiB VRAM band |
 
-Prefix `ks38` matches `KS38`, `Denglin KS38`, `KS38 QUAD`, and `KS38 QUAD-0/1`.
+Prefix `ks38` matches `KS38`, `Denglin KS38`, `KS38 QUAD`, and `KS38 QUAD-0`..`3`.
 
 ## Kunlun
 

@@ -26,9 +26,13 @@ const Manufacturer = nodefeature.ManufacturerDenglin
 var (
 	_PciVendor string
 
-	// trailingNumericSuffix matches a trailing "-<digits>" die or chip index suffix such as
-	// "-0" or "-1" in "KS38 QUAD-0" / "KS38 QUAD-1".
+	// trailingNumericSuffix matches a trailing "-<digits>" chip index suffix such as
+	// "-0" through "-3" in "KS38 QUAD-0" .. "KS38 QUAD-3".
 	trailingNumericSuffix = regexp.MustCompile(`-[0-9]+$`)
+
+	// trailingMultiChipBoardSuffix matches a trailing multi-chip carrier board token such as
+	// " QUAD" or " DUAL" so all chips on a multi-chip board share the common model name.
+	trailingMultiChipBoardSuffix = regexp.MustCompile(`(?i)\s+(?:DUAL|QUAD)$`)
 )
 
 func init() {
@@ -618,19 +622,21 @@ func (in *denglin) ensureInit() dlml.Return {
 	return ret
 }
 
-// normalizeDeviceName trims whitespace and strips a trailing "-<digits>" suffix when a non-empty
-// model prefix remains, so multi-chip cards reporting "KS38 QUAD-0" and "KS38 QUAD-1" share one
-// group name.
+// normalizeDeviceName trims whitespace, strips a trailing "-<digits>" chip index suffix, and
+// strips a trailing multi-chip board token ("DUAL" or "QUAD") when a non-empty model prefix
+// remains, so chips on a quad-chip board ("KS38 QUAD-0".."KS38 QUAD-3") share one "KS38" group.
 func normalizeDeviceName(raw string) string {
 	name := strings.TrimSpace(raw)
 	if name == "" {
 		return ""
 	}
-	trimmed := strings.TrimSpace(trailingNumericSuffix.ReplaceAllString(name, ""))
-	if trimmed == "" {
-		return name
+	if trimmed := strings.TrimSpace(trailingNumericSuffix.ReplaceAllString(name, "")); trimmed != "" {
+		name = trimmed
 	}
-	return trimmed
+	if trimmed := strings.TrimSpace(trailingMultiChipBoardSuffix.ReplaceAllString(name, "")); trimmed != "" {
+		name = trimmed
+	}
+	return name
 }
 
 func isUnqueryableDeviceError(ret dlml.Return) bool {
