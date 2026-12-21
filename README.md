@@ -399,6 +399,7 @@ enabled by an administrator; its availability depends on the device and its curr
 |---|---|---|---|---|
 | AMD | GPU | `amd.com/gpu` | Yes | — |
 | Cambricon | MLU | `cambricon.com/mlu` | Yes | — |
+| Denglin | GPU | `denglinai.com/devices` | — | — |
 | Huawei Ascend | NPU | `huawei.com/npu` | Yes | — |
 | Hygon | DCU | `hygon.com/dcu` | Yes | Yes (MIG) |
 | Iluvatar | GPU | `iluvatar.com/gpu` | Yes | — |

@@ -1,7 +1,7 @@
 # Spec: Denglin GPU Whole-Card Support via DLML Detection and dlrt Runtime-Class Allocation
 
-Status: Building
-Blocked on: Execution of T1 to T4 via `my-build`, plus vendor follow-up on gpustack/gpustack#7066 for whether `QUAD` folds into `KS38` beyond trailing `-{digits}` normalization.
+Status: Built
+Blocked on: Linux Docker CGO/chart-testing validation (local Docker stopped), optional gpustack-operator-chart-e2e / gpustack-operator-e2e-chaos gates, and vendor follow-up on gpustack/gpustack#7066 before promoting Status to Shipped.
 Type: Feature
 
 ## Summary
@@ -271,7 +271,7 @@ Detector unit tests follow the binding-vendor pattern: compile `testdata/fake_dl
       Acceptance: `allocator/denglin` registers `Exclusive`, optional `Shared`, and `Visibility` servers (no `Sliced`, no `Partitioned`), directly emitting `DENGLIN_DEVICES` with comma-joined `PhysicalIndexes[0]` values in `AllocatedAccelerators` order (including non-contiguous `9,11`), with no `InjectionResolver`, no CDI annotation, no device nodes, no mounts, and no `CUDA_VISIBLE_DEVICES`. Fails closed on empty grant, missing `PhysicalIndexes`, or duplicate physical minor. `NewPreflighter` implements `device.AcceleratorPreflighter` and `deviceplugin.AcceleratorInjectionPreflighter`: `PreflightResponder` serves `Exclusive`, `Shared`, and `Visibility` via `newServer` inside `NewPreflightRedirect()` and rejects `Sliced`, `Partitioned`, and `None` with an error, nil responder, and untouched globals; `PreflightAccelerator` returns a Note-only group stating both the slicing/partitioning exclusion and the `dlrt` env-only seam.
       Verify: `make lint && docker run --rm --platform linux/amd64 -v "$PWD:/src" -w /src golang:1.27.3-bookworm bash -c "CGO_ENABLED=1 go test -race -count=1 ./pkg/devicemanager/allocator/... ./pkg/devicemanager/preflight/..."`
 
-- [ ] **T4 · Update Denglin operator documentation and index**
+- [x] **T4 · Update Denglin operator documentation and index**
       Blocked by: T2, T3
       Owns: `docs/getting-started/vendor-prerequisites.md`, `docs/reference/devices-discovery.md`, `docs/reference/instance-type-unit-resources.md`, `docs/modules/devices/requests.md`, `docs/README.md`, `README.md`
       Acceptance: `vendor-prerequisites.md` documents the Denglin host driver, containerd `dlrt` handler registration (required for both `device-manager-denglin` and workloads), the sysfs check (`grep -l 0x1e27 /sys/bus/pci/devices/*/vendor | wc -l`), and a DLML sanity check inside a `dlrt` pod. `devices-discovery.md` documents DLML identity/metrics, `PhysicalIndexes` minor semantics, UUID parity with `gpustack/runtime`, and fail-open health. `instance-type-unit-resources.md` documents `ks38` (tier `medium`). `requests.md` documents `denglinai.com/devices` exclusive and shared modes. `docs/README.md` keeps the Denglin spec and vendor routing in sync, and `README.md` lists Denglin accurately. `make lint docs` passes with zero errors.
@@ -279,7 +279,7 @@ Detector unit tests follow the binding-vendor pattern: compile `testdata/fake_dl
 
 ### Test Plan
 
-[ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+[x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 

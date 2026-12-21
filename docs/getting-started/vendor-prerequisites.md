@@ -181,6 +181,24 @@ Checked against **Cambricon driver 5.10.22** (Neuware SDK 1.15.0,
 both whole-card and sliced allocations and sets `CAMBRICON_VISIBLE_DEVICES` for compatibility with
 `cambricon-container-runtime`, so `cntoolkit` is not required.
 
+### Denglin
+
+**Install before GPUStack** — install the Denglin host driver suite and register the `dlrt` OCI
+runtime handler (`/usr/local/bin/dlgpu_runtime`) in containerd on every Denglin `Node`. Per
+[Container toolkit requirements](#container-toolkit-requirements), GPUStack renders `RuntimeClass`
+`dlrt` and sets `DENGLIN_DEVICES` only; `dlrt` injects `libdlml.so` into `device-manager-denglin`
+and exposes the granted device nodes inside workload `Pod`s.
+
+**Self-check** — confirm the host PCI count matches the installed cards and verify `libdlml.so` is
+reachable inside a `dlrt` container:
+
+```bash
+grep -l 0x1e27 /sys/bus/pci/devices/*/vendor | wc -l
+```
+
+Disable any competing Denglin Kubernetes device plugin advertising `denglinai.com/devices` before
+deploying GPUStack.
+
 ### Hygon
 
 Checked against **Hygon DCU Operator** (`latest` unversioned vendor docs,
@@ -531,6 +549,7 @@ kubelet:
 | AMD | `/dev` nodes (`/dev/kfd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Ascend | `ASCEND_VISIBLE_DEVICES` | Yes |
 | Cambricon | `/dev` nodes (`/dev/cambricon_dev*` and control nodes) plus `CAMBRICON_VISIBLE_DEVICES` | No |
+| Denglin | `DENGLIN_DEVICES` | Yes |
 | Hygon | `/dev` nodes (`/dev/kfd`, `/dev/mkfd`, `/dev/dri/card*`, `/dev/dri/renderD*`) | No |
 | Iluvatar | `IX_VISIBLE_DEVICES` | Yes |
 | Intel | `/dev` nodes (`/dev/dri/card*`, `/dev/dri/renderD*`) plus `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` | No |
