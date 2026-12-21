@@ -884,7 +884,8 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 				if err != nil || gw == nil || gw.TotalCompleted <= 0 {
 					return
 				}
-				hasTarget, met, _ := goodputWindowMeetsExplicitSLO(sloCtx, gw)
+				useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(t.mdf, roleSpec, t.rs, sloCtx)
+				hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint)
 				polledObs[i] = &ForgerLiveSLOObservation{
 					ObservedAt:                       now,
 					GoodputRequestsPerSecond:         sanitizeNonNegFloat64(gw.GoodputRequestsPerSecond),

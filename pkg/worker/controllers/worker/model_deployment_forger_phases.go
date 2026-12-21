@@ -1026,7 +1026,8 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, gw)
 
-	hasTarget, sloMet, deficitRatio := goodputWindowMeetsExplicitSLO(sloCtx, gw)
+	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
+	hasTarget, sloMet, deficitRatio := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint)
 	seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
 	if hasTarget {
 		if rs.SLOState == nil {
@@ -1592,7 +1593,8 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	if gw == nil || gw.TotalCompleted <= 0 {
 		return forgerIdleRetryInterval
 	}
-	populatePromotedGoodputBaselineFromWindow(base, sloCtx, gw, now)
+	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
+	populatePromotedGoodputBaselineFromWindow(base, sloCtx, gw, useCalibratedPoint, now)
 	return 0
 }
 
