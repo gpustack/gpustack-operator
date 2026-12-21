@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "stage": "recipe_sync",
-  "summary": "Stage A recipe sync: advanced vllm-router from v0.1.18 to v0.1.18.1 in pack/llm-router/Dockerfile and rebased 0002-mooncake-lazy-bootstrap-lookup.patch onto v0.1.18.1, resolving the cherry-pick conflict in src/routers/http/vllm_pd_router.rs by keeping upstream's four new usage-reconciliation tests and appending the patch's three lazy-lookup tests after them (0003-observer-read-only-endpoint-view.patch applies unchanged after the rebase); llm-d-router stays at v1.1.0, sglang-gateway stays frozen at gateway-v0.3.1, and sgl-router stays commit-pinned at router-v0.1.0+51c77c8 awaiting a stable tag containing 51c77c8. Rebuild and publish the router image with: gh workflow run \"Base Image\" -f repository=llm-router -f tag=v0.6.4",
+  "stage": "aligned",
+  "summary": "Promoted gpustack/llm-router:v0.6.4 as the default router image alongside llm-d-router v1.1.0, vllm-router v0.1.18.1, frozen sglang-gateway gateway-v0.3.1, sgl-router router-v0.1.0+51c77c8, and gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0 as the default routing sidecar image.",
   "versions": {
     "llm-d-router": "v1.1.0",
     "vllm-router": "v0.1.18.1",
@@ -14,14 +14,6 @@
     "sglang-gateway",
     "sgl-router"
   ],
-  "base_image_builds": [
-    {
-      "repository": "gpustack/llm-router",
-      "target": "",
-      "recommended_tag": "v0.6.4",
-      "reason": "Stage A recipe sync for pack/llm-router/Dockerfile (vllm-router=v0.1.18.1)",
-      "command": "gh workflow run \"Base Image\" -f repository=llm-router -f tag=v0.6.4"
-    }
-  ],
+  "base_image_builds": [],
   "sync_images": []
 }
