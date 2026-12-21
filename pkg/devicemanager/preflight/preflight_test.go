@@ -18,6 +18,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/device"
+	allocatorintel "gpustack.ai/gpustack/pkg/devicemanager/allocator/intel"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/nodefeature"
 )
@@ -1041,4 +1042,50 @@ func TestHostRootForManufacturers(t *testing.T) {
 	assert.Empty(t, hostRootForManufacturers(DefaultHostRoot, errors.New("carries no proc")),
 		"a root that did not validate is withheld, since a file missing under it was never looked for")
 	assert.Empty(t, hostRootForManufacturers("", errors.New("no host root configured")))
+}
+
+// With Intel's real preflighter registered, missing host DRM nodes must fail closed through
+// Preflighter.preflight and Failed() rather than exiting 0 with zero checks.
+func TestPreflight_IntelFailsClosedWhenDRMNodesAbsent(t *testing.T) {
+	withRegistry(t, map[string]func(device.PreflighterOptions) device.AcceleratorPreflighter{
+		nodefeature.ManufacturerIntel: allocatorintel.NewPreflighter,
+	})
+
+	p := &Preflighter{
+		host:          newHostExec(fakeHostRoot(t)),
+		dryRun:        true,
+		manufacturers: sets.New(nodefeature.ManufacturerIntel),
+	}
+
+	groups := device.DevicesGroupList{{
+		ID:           "arc-pro-b60-graphics",
+		Manufacturer: nodefeature.ManufacturerIntel,
+		Name:         "Intel Arc Pro B60 Graphics",
+		Memory:       24576,
+		Accelerators: []workercore.Accelerator{{
+			ID:              "0000-03-00-0-0xe211",
+			Index:           0,
+			PhysicalIndexes: []uint32{63, 191},
+			Topology:        workercore.DeviceTopology{PciBusID: "0000:ff:1f.7"},
+		}},
+	}}
+
+	grp := p.preflight(context.Background(), nodefeature.ManufacturerIntel,
+		detection(groups, false), groups, false)
+
+	assert.Equal(t, device.PreflightStateOK, grp.Detection.State)
+	require.Len(t, grp.Checks, 6)
+
+	byKey := make(map[string]device.PreflightCheck, len(grp.Checks))
+	for _, c := range grp.Checks {
+		byKey[c.Capability+":"+c.Mode] = c
+	}
+	assert.Equal(t, device.PreflightStateUnavailable, byKey["drm-kernel-driver:exclusive"].State)
+	assert.Equal(t, device.PreflightStateUnavailable, byKey["sriov-vfs:exclusive"].State)
+	assert.Equal(t, device.PreflightStateOK, byKey["memory-capacity:exclusive"].State)
+	assert.Equal(t, device.PreflightStateUnavailable, byKey["device-injection:exclusive"].State)
+	assert.Contains(t, byKey["device-injection:exclusive"].Reason, "/dev/dri/card63")
+	assert.Equal(t, device.PreflightStateUnavailable, byKey["device-injection:shared"].State)
+	assert.Equal(t, device.PreflightStateUnavailable, byKey["sidecar-visibility:visibility"].State)
+	assert.NotEmpty(t, Failed(device.PreflightGroupList{grp}))
 }
