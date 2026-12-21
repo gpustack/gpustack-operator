@@ -1856,9 +1856,9 @@ def test_cuda_driver_backend_concurrent_launch_prepacked_attr_isolation() -> Non
             barrier.wait(timeout=5.0)
             after = _snapshot_attrs(cfg)
             addr_after = int(cfg.attrs or 0)
-            assert (
-                before == after
-            ), f"attributes mutated mid-launch: {before} != {after}"
+            assert before == after, (
+                f"attributes mutated mid-launch: {before} != {after}"
+            )
             assert addr_before == addr_after and addr_before != 0
             dev_idx = int(fn_handle)
             with rec_lock:
