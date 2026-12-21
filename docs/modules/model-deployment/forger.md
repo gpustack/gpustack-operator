@@ -36,8 +36,208 @@ Each `ModelDeploymentForger` targets one `ModelDeployment` in the same namespace
 | **`Shadow`** | **Default**. Runs 3–5 step probe | Builds, verifies, and pins | Unchanged |
 | `Active` | Runs 3–5 step probe | Builds, verifies, and pins | Promotes *`kernelArtifactRef`* |
 
-The runner image and settings below are placeholders because no official runner release exists yet.
-Replace them with your external runner image and provider settings:
+### Recommended baseline
+
+Most deployments start with auto-calibrated acceleration: set `mode: Active`, *`targetRef`*, a
+relative *`targetImprovementPercent`* with optional *time to first token (TTFT)* and *inter-token
+latency (ITL)* ceilings over `windowSeconds: 180`, *`sandbox.runner`*, and
+`rollout.sloGate.enabled: true`. The runner image and settings below are placeholders because no
+official runner release exists yet:
+
+```yaml
+apiVersion: worker.gpustack.ai/v1
+kind: ModelDeploymentForger
+metadata:
+  name: qwen-decode-forger
+  namespace: team-a
+spec:
+  targetRef:
+    name: qwen-pd  # required, immutable; ModelDeployment in this namespace
+  mode: Active
+  roles:
+    - name: decode  # target role: Server, Prefill, or Decode
+      slo:
+        windowSeconds: 180  # 3-minute rolling window; reduces warmup and burst noise
+        targetImprovementPercent: "15"  # relative gain in (0, 100]; auto-calibrated
+        ttftTargetMilliseconds: "1000"  # optional; omit for throughput-only workloads
+        itlTargetMilliseconds: "40"  # optional; omit for throughput-only workloads
+  sandbox:
+    runner:
+      image: registry.example.com/forge-runner:v0  # placeholder image
+      imagePullPolicy: IfNotPresent
+      executionMode: BrokeredIsolatedWorker  # default; Active blocks DevOnly
+      command:
+        - forge-runner
+      args:
+        - forge
+      env:
+        - name: FORGE_MODEL
+          value: gpt-5
+        - name: FORGE_PROVIDER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: llm-creds
+              key: token
+        - name: FORGE_LLM_BASE_URL
+          value: https://llm.example.com/v1
+      envFrom:
+        - configMapRef:
+            name: forger-config
+  rollout:
+    sloGate:
+      enabled: true  # holds replacement slot 1 for canary Goodput and dispatch-hit checks
+```
+
+- **Omit explicit absolute throughput targets**: Do not set *`targetGenerationTokensPerSecond`*,
+  *`targetRequestsPerSecond`*, or *`targetPromptTokensPerSecond`*. Explicit absolute targets
+  override and disable *`targetImprovementPercent`* auto-calibration.
+- **Keep tuning fields at defaults**: Omit *`metric`* (`Goodput`), *`scope`* (`Role`),
+  *`latencyQuantile`* (`0.95`), *`maxErrorRate`* (`0.01`), and *`minSpeedupRatio`* (`1.05`) unless
+  your workload requires stricter gates.
+- **Mode vs runner mode**: *`spec.mode`* sets how far the loop runs; *`spec.sandbox.runnerMode`*
+  selects `External` (default, your runner container) or `Mock` (built-in Go test helper).
+- **Suspend and image allowlist**: Set *`spec.suspend`* to `true` to pause probing and release
+  binding while keeping published artifacts. Administrators can restrict *`sandbox.runner.image`*
+  prefixes with the `forger-allowed-runner-image-prefixes` `Setting`.
+
+### Configuration scenarios
+
+Apply a minimal diff to the baseline above when your deployment needs explicit SLAs, scaler
+inheritance, or non-intrusive evaluation.
+
+**Strict production SLA (explicit absolute target)** — Remove *`targetImprovementPercent`*, set
+*`targetGenerationTokensPerSecond`* (or switch *`metric`* to `RequestsPerSecond` and set
+*`targetRequestsPerSecond`*), and optionally tighten *`latencyQuantile`* or *`maxErrorRate`*:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   roles:
+     - name: decode
+       slo:
+         windowSeconds: 180
+-        targetImprovementPercent: "15"
++        # metric: RequestsPerSecond  # pair with targetRequestsPerSecond for RPS SLAs
++        targetGenerationTokensPerSecond: "120"
+         ttftTargetMilliseconds: "1000"
+         itlTargetMilliseconds: "40"
++        latencyQuantile: "0.99"  # optional; default: 0.95
++        maxErrorRate: "0.005"  # optional; default: 0.01
+```
+
+**Bound `ModelDeploymentScaler` inheritance** — Remove the entire *`roles[].slo`* block so the
+forger inherits role throughput, *TTFT*/*ITL* ceilings, *`latencyQuantile`*, and the stable window
+from a bound `ModelDeploymentScaler`:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   roles:
+     - name: decode
+-      slo:
+-        windowSeconds: 180
+-        targetImprovementPercent: "15"
+-        ttftTargetMilliseconds: "1000"
+-        itlTargetMilliseconds: "40"
+```
+
+**Non-intrusive evaluation (`ObserveOnly` and `Shadow`)** — Both modes leave the target
+`ModelDeployment` unchanged and omit *`rollout.sloGate`*.
+
+In `ObserveOnly`, the forger runs probes only and skips `ForgeSandbox` `Pod`s, so *`sandbox.runner`*
+is also optional. Because `ObserveOnly` does not mutate target `Pod`s or inject
+`stage-engine-plugin`, probing requires a pre-staged `ForgeEnginePlugin/v1` bundle when
+`forger-enable-engine-plugin` is `true`:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   targetRef:
+     name: qwen-pd
+-  mode: Active
++  mode: ObserveOnly  # probes only; no target Pod mutation or stage-engine-plugin injection
+   roles:
+     - name: decode
+       slo:
+         windowSeconds: 180
+         targetImprovementPercent: "15"
+-  sandbox:
+-    runner:
+-      image: registry.example.com/forge-runner:v0
+-  rollout:
+-    sloGate:
+-      enabled: true
+```
+
+In `Shadow`, keep *`sandbox.runner`* and omit *`rollout.sloGate`*. The forger builds, verifies,
+and publishes `ModelKernelArtifact`s without rolling them out to production `Pod`s:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   targetRef:
+     name: qwen-pd
+-  mode: Active
++  mode: Shadow  # forges and verifies ModelKernelArtifacts without production rollout
+   roles:
+     - name: decode
+       slo:
+         windowSeconds: 180
+         targetImprovementPercent: "15"
+-  rollout:
+-    sloGate:
+-      enabled: true
+```
+
+### Calibrating SLO targets
+
+Local SLO checks read `/gpustack/v1/goodput_window` over the rolling *`windowSeconds`* (default
+`60` s), not offline benchmark averages.
+
+- **Auto-calibration**: With *`targetImprovementPercent`* (`(0, 100]`) and no explicit absolute
+  throughput target, the operator clamps the gain to `S / (2 - S)`, pins it in
+  `status.roles[].sloState.calibratedTarget` per `binding.term` (never mutating `spec`), exports
+  `gpustack_forger_slo_target`, and starts `Forging`.
+- **Post-ready warmup guard**: Whenever an SLO or *`rollout.sloGate`* is configured, the operator
+  waits for the leader `Pod`'s `Ready` age to reach *`windowSeconds`* before calibrating targets,
+  recording `promotedGoodputBaseline`, evaluating deficits, or skipping via
+  `SLOGapUnreachableByKernel`.
+- **Target precedence**: Explicit *`targetGenerationTokensPerSecond`*, *`targetRequestsPerSecond`*,
+  or *`targetPromptTokensPerSecond`* — or targets inherited from a bound `ModelDeploymentScaler`
+  when *`roles[].slo`* is omitted — always override *`targetImprovementPercent`*.
+- **Optional latency ceilings (*`ttftTargetMilliseconds`* and *`itlTargetMilliseconds`*)**: Both
+  fields are optional. Omitting them disables latency ceiling checks while keeping throughput
+  targets and *`maxErrorRate`* (default `<= 0.01`) enforced. Omit both or use loose ceilings for
+  offline batch and long-context throughput-only workloads.
+- **Interactive serving ceilings**: For interactive workloads, set business-SLA ceilings such as
+  *TTFT* `500–1500 ms` and *ITL* `30–50 ms`, or tighten the steady-state `p95` plateau from the
+  Forger Grafana dashboard by `15%–30%`. Checks evaluate *`latencyQuantile`* (default `0.95`,
+  using per-request P95 SSE *ITL* when `generation_tokens >= 2`) and require the 95% upper
+  confidence bound (`ci_high <= target`) plus per-request joint compliance.
+- **Avoid offline `p50` *time per output token (TPOT)***: Never paste offline mean or median
+  (`p50`) *TPOT* into *`itlTargetMilliseconds`*. Under mixed-length traffic and concurrent prefill
+  bursts, rolling `p95` *ITL* and its `ci_high` bound sit noticeably higher than median *TPOT*,
+  which collapses Goodput.
+
+### Full field reference
+
+The manifest below shows all optional `ModelDeploymentForger` fields and their defaults:
 
 ```yaml
 apiVersion: worker.gpustack.ai/v1
@@ -52,18 +252,20 @@ spec:
   suspend: false  # optional, default: false; true pauses work and releases binding
   roles:
     - name: decode  # target role: Server, Prefill, or Decode
-      maxKernelsPerGeneration: 4  # optional; range 1..16
+      maxKernelsPerGeneration: 4  # optional, default: 4; range 1..16
       minSpeedupRatio: "1.05"  # optional, default: 1.05; minimum 1.01
       slo:  # optional; overrides targets derived from a bound ModelDeploymentScaler
         scope: Role  # default: Role; enum: Role, Deployment
         windowSeconds: 60  # range 10..3600; default: 60
         metric: Goodput  # default: Goodput; also Generation/Prompt/TotalTokensPerSecond, RequestsPerSecond
-        targetGenerationTokensPerSecond: "120"  # optional; also targetRequestsPerSecond, targetPromptTokensPerSecond, or relative targetImprovementPercent
+        targetGenerationTokensPerSecond: "120"  # optional; overrides targetImprovementPercent
         ttftTargetMilliseconds: "500"  # optional; evaluated at latencyQuantile (default: 0.95)
         itlTargetMilliseconds: "40"  # optional; maxErrorRate defaults to 0.01
+        latencyQuantile: "0.95"  # optional, default: 0.95; range (0, 1]
+        maxErrorRate: "0.01"  # optional, default: 0.01; range [0, 1]
   probe:
     steps: 4  # optional, default: 4; range 3..5
-    cooldownSeconds: 600  # optional; minimum 60 s between passes
+    cooldownSeconds: 600  # optional, default: 600; minimum 60 s between passes
     minActiveRequests: 1  # optional, default: 1; set 0 to probe idle replicas
   sandbox:
     runnerMode: External  # optional, default: External; enum: External, Mock
@@ -89,8 +291,9 @@ spec:
         - configMapRef:
             name: forger-config
     priorityClassName: forge-batch  # optional Kueue priority class
-    activeDeadlineSeconds: 3600  # optional, default: 3600; range 60..14400
+    activeDeadlineSeconds: 4500  # optional, default: 4500; range 60..14400
     outputSizeLimit: 2Gi  # optional, default: 2Gi; range 64Mi..16Gi
+    tmpSizeLimit: 4Gi  # optional, default: 4Gi; range 2Gi..32Gi
     imagePullSecrets:  # optional; merged after target role imagePullSecrets
       - name: runner-regcred
     resources:
@@ -105,49 +308,11 @@ spec:
       observationWindowSeconds: 120  # range 10..3600; default: 60
       minSamples: 32  # range 1..1000000; default: 30
       maxGoodputRegressionPercent: "3"  # range 0..100; default: 2
-      requireKernelDispatchHits: true
+      requireKernelDispatchHits: true  # default: true
       maxInconclusiveWindows: 2  # range 1..32; default: 3
       maxReopenAttempts: 3  # range 0..32; default: 3
       reopenWindowSeconds: 86400  # range 60..604800; default: 86400
 ```
-
-- **Mode vs runner mode**: *`spec.mode`* sets how far the loop runs; *`spec.sandbox.runnerMode`*
-  selects `External` (your runner container) or `Mock` (built-in Go test helper).
-- **Suspend without deleting**: Set *`spec.suspend`* to `true` to pause probing and promotion and
-  release target binding while keeping published artifacts.
-- **Image allowlist**: Administrators can restrict *`sandbox.runner.image`* prefixes with the
-  `forger-allowed-runner-image-prefixes` `Setting`.
-
-### Calibrating SLO targets
-
-Local SLO checks read `/gpustack/v1/goodput_window` over the rolling *`windowSeconds`* (default
-`60` s), not offline benchmark averages. Calibrate *`spec.roles[].slo`* against that statistic so
-forging triggers on real latency gaps without collapsing Goodput:
-
-- **Auto-calibrate relative targets (`targetImprovementPercent`)**: Set *`targetImprovementPercent`*
-  (`(0, 100]`, for example `"6"`) and omit explicit absolute throughput targets to avoid manual
-  `ObserveOnly` tuning. After a full post-ready *`windowSeconds`* window, the operator clamps the
-  gain to `S / (2 - S)`, pins it in `status.roles[].sloState.calibratedTarget` per `binding.term`
-  (never mutating `spec`), exports `gpustack_forger_slo_target`, and starts `Forging`.
-- **Post-ready warmup guard**: Whenever an SLO or `sloGate` is configured, the operator waits for
-  the leader `Pod`'s `Ready` age to reach *`windowSeconds`* before recording
-  `promotedGoodputBaseline`, evaluating deficits, calibrating targets, or skipping via
-  `SLOGapUnreachableByKernel`, avoiding cold-start partial-window pollution.
-- **Explicit absolute targets always win**: Setting *`targetGenerationTokensPerSecond`*,
-  *`targetRequestsPerSecond`*, or *`targetPromptTokensPerSecond`* (or inheriting targets from a
-  bound `ModelDeploymentScaler` when *`spec.roles[].slo`* is omitted) always takes precedence
-  over *`targetImprovementPercent`*.
-- **Tail quantile with upper confidence bound (`p95`)**: *`ttftTargetMilliseconds`* and
-  *`itlTargetMilliseconds`* evaluate the empirical *`latencyQuantile`* (default `0.95`, using
-  per-request P95 SSE inter-token latency for *ITL* when `generation_tokens >= 2`) and require the
-  order-statistic 95% upper bound (`ci_high <= target`) plus per-request joint compliance.
-- **Avoid pasting benchmark TPOT `p50`**: Offline benchmarks often report mean or median (`p50`)
-  TPOT. Under mixed-length traffic and concurrent prefill bursts, rolling `p95` ITL and its
-  `ci_high` bound sit noticeably higher than median TPOT.
-- **Manual latency tightening**: If you prefer explicit latency ceilings, read the steady-state
-  observed *TTFT* and *ITL* plateau from the Forger Grafana dashboard and set
-  *`ttftTargetMilliseconds`* and *`itlTargetMilliseconds`* to your business SLA — or tighten the
-  steady-state `p95` plateau by **15%–30%**.
 
 ### Sandbox runner
 
@@ -422,9 +587,8 @@ a readiness gate:
   digest before sibling replicas roll.
 - **SLO canary gate**: When *`rollout.sloGate.enabled`* is `true`, slot 1 holds for
   *`observationWindowSeconds`* until *`minSamples`* requests confirm Goodput and dispatch hits.
-- **Goodput measurement**: Goodput counts `2xx` completions meeting *time to first token (TTFT)*
-  and *inter-token latency (ITL)* targets. Local checks enforce throughput, *TTFT*, *ITL*, and
-  *`maxErrorRate`*.
+- **Goodput measurement**: Goodput counts `2xx` completions meeting *TTFT* and *ITL* targets.
+  Local checks enforce throughput, *TTFT*, *ITL*, and *`maxErrorRate`*.
 - **Rollback and quarantine**: Readiness timeouts or SLO failures revert *`kernelArtifactRef`* and
   quarantine the `ModelKernelArtifact`. Inconclusive windows revert without quarantining.
 - **Bounded reopen**: Changing *`roles[].slo`* or observing sustained Goodput deficit reopens
