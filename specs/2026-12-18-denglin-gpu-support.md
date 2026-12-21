@@ -1,7 +1,6 @@
 # Spec: Denglin GPU Whole-Card Support via DLML Detection and dlrt Runtime-Class Allocation
 
-Status: Built
-Blocked on: Linux Docker CGO/chart-testing validation (local Docker stopped), optional gpustack-operator-chart-e2e / gpustack-operator-e2e-chaos gates, and vendor follow-up on gpustack/gpustack#7066 before promoting Status to Shipped.
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -212,6 +211,7 @@ deploy/gpustack-operator/chart/values.yaml               # add global.manufactur
 docs/getting-started/vendor-prerequisites.md             # driver suite, dlrt handler registration, sysfs + DLML self-checks
 docs/reference/devices-discovery.md                      # DLML identity/metrics, PhysicalIndexes minor semantics, UUID parity, fail-open health
 docs/reference/instance-type-unit-resources.md           # ks38 entry and rationale
+docs/modules/devices/preflight.md                        # Denglin preflight command and check coverage
 docs/modules/devices/requests.md                         # denglinai.com/gpu exclusive/shared support
 docs/README.md                                           # vendor list routing
 README.md                                                # list Denglin support
@@ -273,8 +273,8 @@ Detector unit tests follow the binding-vendor pattern: compile `testdata/fake_dl
 
 - [x] **T4 · Update Denglin operator documentation and index**
       Blocked by: T2, T3
-      Owns: `docs/getting-started/vendor-prerequisites.md`, `docs/reference/devices-discovery.md`, `docs/reference/instance-type-unit-resources.md`, `docs/modules/devices/requests.md`, `docs/README.md`, `README.md`
-      Acceptance: `vendor-prerequisites.md` documents the Denglin host driver, containerd `dlrt` handler registration (required for both `device-manager-denglin` and workloads), the sysfs check (`grep -l 0x1e27 /sys/bus/pci/devices/*/vendor | wc -l`), and a DLML sanity check inside a `dlrt` pod. `devices-discovery.md` documents DLML identity/metrics, `PhysicalIndexes` minor semantics, UUID parity with `gpustack/runtime`, and fail-open health. `instance-type-unit-resources.md` documents `ks38` (tier `medium`). `requests.md` documents `denglinai.com/gpu` exclusive and shared modes. `docs/README.md` keeps the Denglin spec and vendor routing in sync, and `README.md` lists Denglin accurately. `make lint docs` passes with zero errors.
+      Owns: `docs/getting-started/vendor-prerequisites.md`, `docs/reference/devices-discovery.md`, `docs/reference/instance-type-unit-resources.md`, `docs/modules/devices/preflight.md`, `docs/modules/devices/requests.md`, `docs/README.md`, `README.md`
+      Acceptance: `vendor-prerequisites.md` documents the Denglin host driver, containerd `dlrt` handler registration (required for both `device-manager-denglin` and workloads), the sysfs check (`grep -l 0x1e27 /sys/bus/pci/devices/*/vendor | wc -l`), and a DLML sanity check inside a `dlrt` pod. `devices-discovery.md` documents DLML identity/metrics, `PhysicalIndexes` minor semantics, UUID parity with `gpustack/runtime`, and fail-open health. `instance-type-unit-resources.md` documents `ks38` (tier `medium`). `preflight.md` documents `device-manager preflight --manufacturer=denglin` under `--runtime dlrt` and its detection-only check tier. `requests.md` documents `denglinai.com/gpu` exclusive and shared modes. `docs/README.md` keeps the Denglin spec and vendor routing in sync, and `README.md` lists Denglin accurately. `make lint docs` passes with zero errors.
       Verify: `make lint docs`
 
 ### Test Plan
