@@ -1673,6 +1673,21 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	curDispatch, curBoots := collectAnsweringDispatchAndBoots(answering, answeringStates)
 
 	if hold == nil {
+		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, nil, nil)
+		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
+		// On single-replica rollouts (no co-running baseline peer), wait for a bounded post-ready
+		// warmup interval before starting the canary observation window so client reconnect backoff
+		// and cold KV prefix caches settle before comparing against the warmed historical baseline.
+		if baseSnap == nil && len(answering) > 0 {
+			warmupSec := min(windowSeconds, 60.0)
+			if podGoodputWindowWarmupRemaining(answering[0], warmupSec, now) > 0 {
+				return "canary replacement slot 1 is warming up before Goodput observation"
+			}
+		}
+		if baseSnap == nil && rs != nil && rs.SLOState != nil {
+			baseSnap = baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+		}
+
 		canaryUIDs := make([]types.UID, 0, len(standing))
 		for _, m := range standing {
 			canaryUIDs = append(canaryUIDs, m.UID)
@@ -1683,12 +1698,6 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			targetKeys = slices.Clone(answeringStates[0].LoadedKernelKeys)
 		}
 		sort.Strings(targetKeys)
-
-		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, nil, nil)
-		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
-		if baseSnap == nil && rs != nil && rs.SLOState != nil {
-			baseSnap = baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
-		}
 
 		nowMeta := meta.NewTime(now)
 		deadlineMeta := meta.NewTime(now.Add(time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second))
@@ -1785,8 +1794,8 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 
 	startEpoch := float64(startedAt.UnixNano()) / 1e9
 	endEpoch := float64(now.UnixNano()) / 1e9
-	sloCtx := resolveForgeSLOContext(
-		ctx, r.deploymentReader(), md, findForgerSpecRole(mdf, role.Name), findModelDeploymentSpecRole(md, role.Name), nil, nil,
+	sloCtx := resolveForgeSLOContextForRole(
+		ctx, r.deploymentReader(), mdf, md, findForgerSpecRole(mdf, role.Name), findModelDeploymentSpecRole(md, role.Name), rs, nil, nil,
 	)
 	query := goodputWindowQueryFromSLO(sloCtx, windowSeconds, &startEpoch, &endEpoch)
 

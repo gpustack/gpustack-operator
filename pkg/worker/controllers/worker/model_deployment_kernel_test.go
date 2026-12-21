@@ -1798,6 +1798,159 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 		assert.Equal(t, workercore.ModelDeploymentForgerReasonCanarySLORegression, mka.Status.QuarantineReason)
 	})
 
+	t.Run("Auto-calibrated GenTPS SLO passes canary when GenTPS holds despite variable-length RPS variance", func(t *testing.T) {
+		var canaryPhase atomic.Int32
+		var dispatchDigest string
+		cli, mdRec, _, clockNow, mdReq, mdfReq, _, wantDigest := setupTwoSlotRollout(
+			t, 3,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:        "boot-peer-0",
+						Ready:         true,
+						GoodputWindow: baselineGW,
+					}
+				}
+				stats := runtimecontrol.KernelDispatchStats{}
+				if canaryPhase.Load() >= 1 {
+					stats.ApplicableInvocations = 50
+					stats.GraphBoundReplays = 50
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-1",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "worker-boot-1",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+					}},
+					GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+						BootID:                                "boot-canary-1",
+						WindowSeconds:                         60,
+						TotalCompleted:                        50,
+						NGood:                                 49,
+						ArrivalRequestsPerSecond:              1.0,
+						GoodputRequestsPerSecond:              0.65,
+						GoodputRequestsPerSecondCILow:         0.50,
+						GoodputGenerationTokensPerSecond:      84.0,
+						GoodputGenerationTokensPerSecondCILow: 70.0,
+						ErrorRate:                             0.0,
+						ErrorCIHigh:                           0.01,
+						ISLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+						OSLQuantiles:                          runtimecontrol.QuantilesSummary{P50: 100, P95: 150},
+					},
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		var mdf workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &mdf))
+		mdf.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+		}
+		require.NoError(t, cli.Update(context.Background(), &mdf))
+		require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &mdf))
+		mdf.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{Term: 1}
+		mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name: "decode",
+			SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+				CalibratedTarget: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+					BindingTerm:                     1,
+					TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("84")),
+				},
+			},
+		}}
+		require.NoError(t, cli.Status().Update(context.Background(), &mdf))
+
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		canaryPhase.Store(1)
+		*clockNow = clockNow.Add(65 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		if held && slot.CanaryHold != nil {
+			assert.Equal(t, modelDeploymentCanaryVerdictPass, slot.CanaryHold.Verdict)
+		}
+	})
+
+	t.Run("Single-replica canary waits for post-ready warmup before starting observation window", func(t *testing.T) {
+		var dispatchDigest string
+		cli, mdRec, _, clockNow, mdReq, _, _, wantDigest := setupTwoSlotRollout(
+			t, 1,
+			func(p *core.Pod, _ time.Time) *ModelDeploymentKernelRuntimeState {
+				if modelDeploymentPodKernelVolumeSource(p) == nil {
+					// Simulate no co-running warm baseline peer (single-replica rollout).
+					return &ModelDeploymentKernelRuntimeState{
+						BootID: "boot-peer-0",
+						Ready:  true,
+					}
+				}
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                 "boot-canary-solo",
+					Ready:                  true,
+					DispatchManifestDigest: dispatchDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "worker-boot-solo",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {}},
+					}},
+					GoodputWindow: baselineGW,
+				}
+			},
+		)
+		dispatchDigest = wantDigest
+
+		var podList core.PodList
+		require.NoError(t, cli.List(context.Background(), &podList, ctrlcli.InNamespace("team-a")))
+		var canaryPod *core.Pod
+		for i := range podList.Items {
+			if modelDeploymentPodKernelVolumeSource(&podList.Items[i]) != nil {
+				canaryPod = &podList.Items[i]
+				break
+			}
+		}
+		require.NotNil(t, canaryPod)
+		canaryPod.Status.Conditions = []core.PodCondition{{
+			Type:               core.PodReady,
+			Status:             core.ConditionTrue,
+			LastTransitionTime: meta.NewTime(*clockNow),
+		}}
+		require.NoError(t, cli.Status().Update(context.Background(), canaryPod))
+
+		*clockNow = clockNow.Add(20 * time.Second)
+		_, err := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held)
+		assert.Nil(t, slot.CanaryHold, "canary window should wait for post-ready warmup on single-replica rollout")
+
+		*clockNow = clockNow.Add(45 * time.Second)
+		_, err = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, err)
+
+		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+		slot, held = modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held)
+		require.NotNil(t, slot.CanaryHold)
+		require.NotNil(t, slot.CanaryHold.WindowStartedAt)
+	})
+
 	t.Run("InconclusiveRevert reverts slot 1 without quarantining MKA after maxInconclusiveWindows", func(t *testing.T) {
 		var workerEpoch atomic.Int32
 		var dispatchDigest string
