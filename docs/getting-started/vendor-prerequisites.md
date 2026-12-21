@@ -189,11 +189,16 @@ runtime handler (`/usr/local/bin/dlgpu_runtime`) in containerd on every Denglin 
 `dlrt` and sets `DENGLIN_DEVICES` only; `dlrt` injects `libdlml.so` into `device-manager-denglin`
 and exposes the granted device nodes inside workload `Pod`s.
 
-**Self-check** — confirm the host PCI count matches the installed cards and verify `libdlml.so` is
-reachable inside a `dlrt` container:
+**Self-check** — confirm the host PCI count matches the installed cards:
 
 ```bash
 grep -l 0x1e27 /sys/bus/pci/devices/*/vendor | wc -l
+```
+
+Then verify `libdlml.so` is reachable inside a `dlrt` container:
+
+```bash
+docker run --rm --runtime dlrt ubuntu:24.04 sh -c 'ldconfig -p | grep libdlml.so'
 ```
 
 Disable any competing Denglin Kubernetes device plugin advertising `denglinai.com/gpu` before

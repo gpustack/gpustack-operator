@@ -302,10 +302,11 @@ Each detected card records its DLML UUID in `Accelerator.ID` (matching `gpustack
 Device names strip a trailing `-{digits}` suffix when a non-empty prefix remains so multi-chip
 cards reporting `KS38 QUAD-0` and `KS38 QUAD-1` group together.
 
-Health stays fail-open (`status.unhealthy: false`). Monitoring reads memory usage and core
-utilization from DLML and probe-guards temperature and power usage (reporting `0` and logging once
-when unavailable). The Denglin allocator serves whole-card exclusive, shared, and visibility modes
-only, emitting physical minors from `PhysicalIndexes[0]` in `DENGLIN_DEVICES` for `dlrt`.
+Health stays fail-open (`status.unhealthy: false`) for queryable cards; previously cached cards
+hitting an unqueryable DLML fault stay retained as `unhealthy` instead of disappearing. Monitoring
+reads memory and utilization from DLML, logging optional temperature or power errors at `V(3)`.
+The Denglin allocator serves whole-card exclusive, shared, and visibility modes, emitting
+`PhysicalIndexes[0]` in `DENGLIN_DEVICES` for `dlrt`.
 
 ## Device-plugin allocator
 
