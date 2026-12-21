@@ -1680,8 +1680,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		// and cold KV prefix caches settle before comparing against the warmed historical baseline.
 		if baseSnap == nil && len(answering) > 0 {
 			warmupSec := min(windowSeconds, 60.0)
-			if podGoodputWindowWarmupRemaining(answering[0], warmupSec, now) > 0 {
-				return "canary replacement slot 1 is warming up before Goodput observation"
+			for _, m := range answering {
+				if podGoodputWindowWarmupRemaining(m, warmupSec, now) > 0 {
+					return "canary replacement slot 1 is warming up before Goodput observation"
+				}
 			}
 		}
 		if baseSnap == nil && rs != nil && rs.SLOState != nil {
