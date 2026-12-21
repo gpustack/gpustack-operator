@@ -1306,6 +1306,18 @@ required to measure slice checks (<a href="#container-probes">Container probes</
 </span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
 </span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>iluvatar</span></span></code></pre></div>
 </div>
+<h3 id="intel">Intel</h3>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -v /:/host -v /dev:/dev -v /sys:/sys <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
+</span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>intel</span></span></code></pre></div>
+</div>
+<p>No host library mount or <code>--runtime</code> is needed because the operator image bundles Level Zero
+runtime libraries. Intel does not support logical slicing or hardware partitioning; <code>preflight</code>
+validates discrete XPUs (<code>8086</code>, display class <code>03xx</code>) in <code>exclusive</code>, <code>shared</code>, and <code>visibility</code>
+modes, skips SR-IOV PFs with active VFs, and runs without a host vendor CLI cross-check.</p>
 <h3 id="metax">MetaX</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1500,7 +1512,7 @@ partition checks and omits logical-slice rows).</p>
 			</tr>
 			<tr>
 					<td><strong>Driver + injection</strong></td>
-					<td>Cambricon, MetaX</td>
+					<td>Cambricon, Intel, MetaX</td>
 					<td>Yes</td>
 					<td>Allocator injection only</td>
 					<td><code>simulated</code></td>
@@ -1518,6 +1530,10 @@ partition checks and omits logical-slice rows).</p>
 <p>Iluvatar and Moore Threads enforce slicing in the kernel module and container runtime rather than a
 user-space flag. <code>preflight</code> verifies allocator injection (<code>simulated</code>) and records an explanatory
 <code>note</code>.</p>
+<p>Intel does not support logical slicing or hardware partitioning. <code>preflight</code> simulates
+<code>device-injection</code> (<code>exclusive</code> and <code>shared</code>) and <code>sidecar-visibility</code> (<code>visibility</code>), verifying
+that each injected <code>/dev/dri/card*</code> and <code>/dev/dri/renderD*</code> node is a character device and that the
+sidecar receives only its owner&rsquo;s grant.</p>
 <h3 id="container-probes">Container probes</h3>
 <p>Hygon runs real probe containers (<code>measured</code>) with <code>--probe-image</code> (any glibc image carrying <code>sh</code>,
 <code>cat</code>, <code>grep</code>, <code>awk</code>, <code>mkdir</code>, <code>sleep</code>, and <code>kill</code>). The probe runs <code>/opt/dtk</code> <code>BandwidthTest</code> and
@@ -1573,6 +1589,14 @@ reads <code>kfd</code> vgpu sysfs because <code>hy-smi</code> always prints full
 					<td>—</td>
 					<td><code>smlu-mode</code></td>
 					<td><code>sliced</code></td>
+					<td>—</td>
+			</tr>
+			<tr>
+					<td>Intel</td>
+					<td>Level Zero Sysman</td>
+					<td>—</td>
+					<td><code>drm-kernel-driver</code>, <code>sriov-vfs</code>, <code>memory-capacity</code></td>
+					<td><code>exclusive</code> / <code>shared</code> / <code>visibility</code></td>
 					<td>—</td>
 			</tr>
 			<tr>
@@ -1650,6 +1674,24 @@ reads <code>kfd</code> vgpu sysfs because <code>hy-smi</code> always prints full
 					<td>sGPU sysfs registry readable</td>
 					<td>—</td>
 					<td>Registry unreadable</td>
+			</tr>
+			<tr>
+					<td><code>drm-kernel-driver</code></td>
+					<td>Bound to <code>xe</code> or <code>i915</code></td>
+					<td>—</td>
+					<td>Missing PCI ID, unbound, or unsupported driver</td>
+			</tr>
+			<tr>
+					<td><code>sriov-vfs</code></td>
+					<td><code>sriov_numvfs</code> absent or <code>0</code></td>
+					<td>—</td>
+					<td>Missing PCI ID, active VFs (<code>&gt; 0</code>), or unreadable sysfs</td>
+			</tr>
+			<tr>
+					<td><code>memory-capacity</code></td>
+					<td>Discrete VRAM <code>&gt; 0 MiB</code></td>
+					<td>—</td>
+					<td>Card reports <code>0 MiB</code> (Sysman memory unavailable)</td>
 			</tr>
 	</tbody>
 </table>
@@ -1824,6 +1866,7 @@ If the container runtime fails before <code>preflight</code> starts, there is no
         <li><a href="#cambricon">Cambricon</a></li>
         <li><a href="#hygon">Hygon</a></li>
         <li><a href="#iluvatar">Iluvatar</a></li>
+        <li><a href="#intel">Intel</a></li>
         <li><a href="#metax">MetaX</a></li>
         <li><a href="#moore-threads">Moore Threads</a></li>
         <li><a href="#nvidia">NVIDIA</a></li>

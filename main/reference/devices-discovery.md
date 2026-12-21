@@ -268,8 +268,9 @@ runtime libraries (`libze_loader.so.1`, `libze_intel_gpu.so.1`, `libigdgmm.so.12
 set, the detector pre-checks PCI devices with vendor `8086` and class prefix `03`.
 
 The detector enumerates root Intel GPUs (`vendorId == 0x8086`, `ZE_DEVICE_TYPE_GPU`, excluding
-subdevices) and sorts them by PCI BDF. Integrated GPUs (`ZE_DEVICE_FLAG_INTEGRATED`) are excluded
-from reported accelerators while each discrete card keeps its Level Zero PCI-order ordinal in
+subdevices) and sorts them by PCI BDF. Integrated GPUs (`ZE_DEVICE_FLAG_INTEGRATED`) and SR-IOV
+physical functions with active virtual functions (`sriov_numvfs > 0`) are excluded from reported
+accelerators while each allocatable discrete card keeps its Level Zero PCI-order ordinal in
 `Accelerator.Index`.
 
 Each discrete card receives a CDI `machine` UUID (`<domain>-<bus>-<device>-<func>-0x<deviceId>`),
