@@ -25,17 +25,22 @@ table. Failures are not cached so subsequent requests retry, and
 add_prefill_server, remove_prefill_server, and WorkerManagement::remove_worker
 evict cached entries for that URL so restarted prefillers are re-queried.
 
-AGAINST: vllm-project/router v0.1.18, named by
-VLLM_ROUTER_COMMIT in pack/llm-router/Dockerfile.
+AGAINST: vllm-project/router v0.1.18.1, named by
+VLLM_ROUTER_VERSION in pack/llm-router/Dockerfile.
+
+REBASE: v0.1.18 -> v0.1.18.1. Every non-test hunk rebased without content
+changes; upstream inserted four usage-reconciliation tests directly before
+monitored_pd_routes_reject_full_before_scheduling, so the three lazy-lookup
+tests this patch adds now follow those instead of the bootstrap-address test.
 
 WHEN TO REMOVE: stays until upstream ships runtime Mooncake registration (#209)
 or lazy Mooncake bootstrap lookup on the Kubernetes discovery path.
 
 diff --git a/src/routers/http/vllm_pd_router.rs b/src/routers/http/vllm_pd_router.rs
-index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b1d688a22 100644
+index 2e841c0f61e11b6e7f79b148da748f2b285ea3ac..e7030d18966232b008a1c9d99908e1df22722e83 100644
 --- a/src/routers/http/vllm_pd_router.rs
 +++ b/src/routers/http/vllm_pd_router.rs
-@@ -116,10 +116,8 @@ pub struct VllmPDRouter {
+@@ -120,10 +120,8 @@ pub struct VllmPDRouter {
      intra_node_data_parallel_size: usize,
      /// KV connector type
      kv_connector: KvConnector,
@@ -48,7 +53,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
      /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
      nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
      /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
-@@ -501,13 +499,14 @@ impl VllmPDRouter {
+@@ -543,13 +541,14 @@ impl VllmPDRouter {
      }
  
      /// Query the Mooncake bootstrap server on a prefill node to get engine_id per dp_rank.
@@ -65,7 +70,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          let mut backoff_secs = 1u64;
  
          for attempt in 1..=max_retries {
-@@ -681,7 +680,7 @@ impl VllmPDRouter {
+@@ -729,7 +728,7 @@ impl VllmPDRouter {
  
      /// Build decode kv_transfer_params for all connectors. Returns `None` if params cannot be
      /// determined (e.g. Mooncake bootstrap info missing, or no kv_transfer_params in prefill response).
@@ -74,7 +79,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          &self,
          prefill_worker: &dyn Worker,
          prefill_response_json: Option<&Value>,
-@@ -695,8 +694,9 @@ impl VllmPDRouter {
+@@ -743,8 +742,9 @@ impl VllmPDRouter {
                  let WorkerType::Prefill { bootstrap_port } = prefill_worker.worker_type() else {
                      return None;
                  };
@@ -86,7 +91,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                  else {
                      warn!(
                          prefill_url = prefill_worker.url(),
-@@ -707,8 +707,8 @@ impl VllmPDRouter {
+@@ -755,8 +755,8 @@ impl VllmPDRouter {
                  };
                  Some(self.build_mooncake_decode_kv_transfer_params(
                      transfer_id.unwrap_or(""),
@@ -97,7 +102,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                  ))
              }
              KvConnector::MoriIO => {
-@@ -832,21 +832,19 @@ impl VllmPDRouter {
+@@ -884,21 +884,19 @@ impl VllmPDRouter {
          })
      }
  
@@ -124,7 +129,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          }
          // Legacy compatibility only: #209 replaces this with missing-rank rejection.
          let (&fallback_rank, engine_id) = prefill_info
-@@ -873,7 +871,111 @@ impl VllmPDRouter {
+@@ -925,7 +923,111 @@ impl VllmPDRouter {
                  "Mooncake DP rank missing; using the lowest available rank"
              );
          }
@@ -237,7 +242,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
      }
  
      fn is_nixl_push_mode(kvt: &Value) -> bool {
-@@ -2650,12 +2752,15 @@ impl VllmPDRouter {
+@@ -2797,12 +2899,15 @@ impl VllmPDRouter {
                  obj.remove("ec_transfer_params");
              }
          }
@@ -259,7 +264,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
              decode_request["kv_transfer_params"] = params;
          } else {
              warn!(
-@@ -2871,12 +2976,14 @@ impl VllmPDRouter {
+@@ -3022,12 +3127,14 @@ impl VllmPDRouter {
          };
          let decode_base_url = decode_worker.base_url().to_string();
  
@@ -280,7 +285,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          if decode_params.is_none() {
              warn!(
                  "No kv_transfer_params for prefill {}, decode will proceed without them",
-@@ -3059,12 +3166,14 @@ impl VllmPDRouter {
+@@ -3210,12 +3317,14 @@ impl VllmPDRouter {
                  obj.remove("ec_transfer_params");
              }
          }
@@ -301,7 +306,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
  
          Some((prefill_request, decode_request, request_id))
      }
-@@ -3304,9 +3413,7 @@ impl VllmPDRouter {
+@@ -3455,9 +3564,7 @@ impl VllmPDRouter {
                  profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                  intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                  kv_connector,
@@ -312,7 +317,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                  nixl_prefill_info: RwLock::new(HashMap::new()),
                  grpc_frontend: crate::backend::EngineFrontend::new(),
              })
-@@ -3374,7 +3481,7 @@ impl VllmPDRouter {
+@@ -3525,7 +3632,7 @@ impl VllmPDRouter {
                          "Querying Mooncake bootstrap at {} for prefill {}",
                          bootstrap_addr, base_url
                      );
@@ -321,7 +326,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                          Ok(dp_engine_ids) => {
                              info!(
                                  "Got Mooncake engine_ids for {}: {:?}",
-@@ -3423,7 +3530,7 @@ impl VllmPDRouter {
+@@ -3574,7 +3681,7 @@ impl VllmPDRouter {
                  profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                  intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                  kv_connector,
@@ -330,7 +335,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                  nixl_prefill_info: RwLock::new(HashMap::new()),
                  grpc_frontend,
              })
-@@ -3437,6 +3544,36 @@ impl VllmPDRouter {
+@@ -3588,6 +3695,36 @@ impl VllmPDRouter {
          url: String,
          bootstrap_port: Option<u16>,
      ) -> Result<String, PDRouterError> {
@@ -367,7 +372,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          self.evict_nixl_info(&url);
          self.pd_router.add_prefill_server(url, bootstrap_port).await
      }
-@@ -3450,6 +3587,7 @@ impl VllmPDRouter {
+@@ -3601,6 +3738,7 @@ impl VllmPDRouter {
      /// Remove a prefill server from the router
      /// Delegates to the underlying PdRouterBase
      pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
@@ -375,7 +380,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          self.evict_nixl_info(url);
          self.grpc_frontend.remove_worker(url);
          self.pd_router.remove_prefill_server(url).await
-@@ -3953,6 +4091,7 @@ impl WorkerManagement for VllmPDRouter {
+@@ -4104,6 +4242,7 @@ impl WorkerManagement for VllmPDRouter {
      }
  
      fn remove_worker(&self, worker_url: &str) {
@@ -383,7 +388,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          self.evict_nixl_info(worker_url);
          self.pd_router.remove_worker(worker_url);
      }
-@@ -4058,12 +4197,14 @@ mod tests {
+@@ -4245,12 +4384,14 @@ mod tests {
              ),
          ]);
          router.mooncake_prefill_info =
@@ -399,7 +404,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          let router = mooncake_test_router();
          assert!(tokio::runtime::Handle::try_current().is_err());
          for (prefill, rank, host, engine) in [
-@@ -4084,12 +4225,15 @@ mod tests {
+@@ -4271,12 +4412,15 @@ mod tests {
                  )),
                  None => Box::new(BasicWorker::new(prefill.to_string(), worker_type)),
              };
@@ -421,7 +426,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
              assert_eq!(
                  params,
                  Some(json!({
-@@ -4101,17 +4245,20 @@ mod tests {
+@@ -4288,17 +4432,20 @@ mod tests {
                  }))
              );
          }
@@ -453,7 +458,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
      }
  
      #[test]
-@@ -4129,6 +4276,8 @@ mod tests {
+@@ -4316,6 +4463,8 @@ mod tests {
  
      #[test]
      fn mooncake_metadata_keeps_configured_workers_distinct() {
@@ -462,7 +467,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
          let mut router = mooncake_test_router();
          for scheme in ["http", "https", "grpc"] {
              let workers = [
-@@ -4160,7 +4309,7 @@ mod tests {
+@@ -4347,7 +4496,7 @@ mod tests {
                          },
                      );
                  }
@@ -471,7 +476,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                  for (prefill, bootstrap_port, engine) in &workers {
                      let worker = BasicWorker::new(
                          prefill.clone(),
-@@ -4170,6 +4319,8 @@ mod tests {
+@@ -4357,6 +4506,8 @@ mod tests {
                      );
                      let params = router
                          .build_decode_kv_transfer_params(&worker, None, Some("xfer-test"), None)
@@ -480,7 +485,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                          .unwrap_or_else(|| panic!("missing metadata for {prefill}"));
                      assert_eq!(params["remote_engine_id"], *engine, "{prefill} {order:?}");
                      assert_eq!(
-@@ -4184,31 +4335,34 @@ mod tests {
+@@ -4371,31 +4522,34 @@ mod tests {
  
      #[test]
      fn mooncake_legacy_missing_rank_fallback_uses_lowest_rank() {
@@ -531,7 +536,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
              );
          }
      }
-@@ -4264,7 +4418,7 @@ mod tests {
+@@ -4451,7 +4605,7 @@ mod tests {
          tracing::dispatcher::with_default(&dispatch, || {
              assert_eq!(
                  router.get_mooncake_info("http://prefill:8000", None, Some(1)),
@@ -540,7 +545,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
              );
          });
          assert_eq!(counts.warnings.load(Ordering::Relaxed), 0);
-@@ -4286,7 +4440,7 @@ mod tests {
+@@ -4473,7 +4627,7 @@ mod tests {
                                      None,
                                      Some(99 + (i + j) % 2)
                                  ),
@@ -549,7 +554,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                              );
                          }
                      });
-@@ -4300,7 +4454,10 @@ mod tests {
+@@ -4487,7 +4641,10 @@ mod tests {
              for _ in 0..2 {
                  assert_eq!(
                      router.get_mooncake_info("grpc://prefill:8000", None, Some(99)),
@@ -561,7 +566,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                  );
              }
          });
-@@ -4426,6 +4583,7 @@ mod tests {
+@@ -4613,6 +4770,7 @@ mod tests {
                              Some("xfer-test"),
                              None,
                          )
@@ -569,7 +574,7 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                          .unwrap();
                      assert_eq!(
                          params["remote_engine_id"],
-@@ -4502,6 +4660,7 @@ mod tests {
+@@ -4689,6 +4847,7 @@ mod tests {
                  let rank = worker.dp_rank().unwrap();
                  let params = router
                      .build_decode_kv_transfer_params(worker.as_ref(), None, Some("xfer-test"), None)
@@ -577,8 +582,8 @@ index e116bbacefaac26d44f1ac9d60663e6ff2e3f153..19d1954a83c2e8b0e05efb7fae024a0b
                      .unwrap();
                  assert_eq!(
                      params["remote_bootstrap_addr"], bootstraps[rank],
-@@ -4515,6 +4674,270 @@ mod tests {
-         }
+@@ -4974,6 +5133,270 @@ mod tests {
+         assert!(!metrics.contains("vllm_router_kv_actual_cached_tokens_count"));
      }
  
 +    #[tokio::test]

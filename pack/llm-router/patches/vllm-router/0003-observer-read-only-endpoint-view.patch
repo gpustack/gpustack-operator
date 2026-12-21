@@ -4,7 +4,7 @@ address echoes; the operator binds them to Kubernetes identities. Boot
 generation is initialized once per process. The view revision changes when
 the serialized worker array differs from the preceding observer response.
 
-AGAINST: vllm-project/router v0.1.18, applied after 0002-mooncake-lazy-bootstrap-lookup.patch.
+AGAINST: vllm-project/router v0.1.18.1, applied after 0002-mooncake-lazy-bootstrap-lookup.patch.
 The image build applies this patch with git apply; a pin whose hunks no longer
 match fails loudly and surfaces at build time, not in a cluster.
 
