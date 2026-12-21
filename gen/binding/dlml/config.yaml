@@ -1,0 +1,43 @@
+---
+GENERATOR:
+  PackageName: dlml
+  PackageDescription: "Package DLML bindings"
+  PackageLicense: |-
+    SPDX-FileCopyrightText: 2026 GPUStack, Inc.
+    SPDX-License-Identifier: Apache-2.0
+  Includes:
+    - "dlml.h"
+  FlagGroups:
+    - { name: "LDFLAGS", traits: [ "linux" ], flags: [ "-Wl,--export-dynamic", "-Wl,--unresolved-symbols=ignore-in-object-files" ] }
+    - { name: "LDFLAGS", traits: [ "darwin" ], flags: [ "-Wl,-undefined,dynamic_lookup" ] }
+    - { name: "CFLAGS", flags: [ "-w" ] }
+PARSER:
+  SourcesPaths:
+    - "dlml.h"
+TRANSLATOR:
+  ConstRules:
+    defines: eval
+    enum: eval
+  PtrTips:
+    function:
+      - { target: "^nvml", default: "sref" }
+  MemTips:
+    - { target: "^nvml", default: "raw" }
+  Rules:
+    const:
+      - { action: ignore, from: "^__" }
+      - { action: accept, from: "^NVML_" }
+      - { action: accept, from: "^nvml" }
+      - { action: replace, from: "^NVML_" }
+      - { action: replace, from: "^nvml" }
+      - { action: replace, from: "_t$" }
+      - { transform: export }
+    type:
+      - { action: accept, from: "^nvml" }
+      - { action: replace, from: "^nvml" }
+      - { action: replace, from: "_t$" }
+      - { transform: export }
+      - { action: replace, from: "^Device$", to: "nvmlDevice" }
+    function:
+      - { action: accept, from: "^nvml" }
+      - { transform: unexport }
