@@ -187,7 +187,7 @@ func init() {
 		ManufacturerAMD:       "amd.com/gpu",
 		ManufacturerAscend:    "huawei.com/npu",
 		ManufacturerCambricon: "cambricon.com/mlu",
-		ManufacturerDenglin:   "denglinai.com/devices",
+		ManufacturerDenglin:   "denglinai.com/gpu",
 		ManufacturerHygon:     "hygon.com/dcu",
 		ManufacturerIluvatar:  "iluvatar.com/gpu",
 		ManufacturerIntel:     "intel.com/gpu",

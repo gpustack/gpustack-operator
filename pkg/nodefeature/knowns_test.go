@@ -54,9 +54,9 @@ func TestAcceleratableResourceNames(t *testing.T) {
 	assert.Empty(t, GetAcceleratablePartitionedUnitsResourceName(ManufacturerIntel))
 
 	// Denglin registers whole-card and shared resource keys under runtimeName dlrt with no partitionKind.
-	assert.Equal(t, core.ResourceName("denglinai.com/devices"),
+	assert.Equal(t, core.ResourceName("denglinai.com/gpu"),
 		GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModeExclusive))
-	assert.Equal(t, core.ResourceName("denglinai.com/devices.shared"),
+	assert.Equal(t, core.ResourceName("denglinai.com/gpu.shared"),
 		GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModeShared))
 	assert.Equal(t, core.ResourceName("device.gpustack.ai/denglin.visibility"),
 		GetAcceleratableResourceName(ManufacturerDenglin, workercore.DeviceAllocationModeVisibility))
@@ -394,8 +394,8 @@ func TestResourceFamilyOf(t *testing.T) {
 		{"exclusive intel", "intel.com/gpu", ResourceFamilyExclusive},
 		{"shared intel", "intel.com/gpu.shared", ResourceFamilyShared},
 		{"visibility intel", "device.gpustack.ai/intel.visibility", ResourceFamilyVisibility},
-		{"exclusive denglin", "denglinai.com/devices", ResourceFamilyExclusive},
-		{"shared denglin", "denglinai.com/devices.shared", ResourceFamilyShared},
+		{"exclusive denglin", "denglinai.com/gpu", ResourceFamilyExclusive},
+		{"shared denglin", "denglinai.com/gpu.shared", ResourceFamilyShared},
 		{"visibility denglin", "device.gpustack.ai/denglin.visibility", ResourceFamilyVisibility},
 		{"shared", "nvidia.com/gpu.shared", ResourceFamilyShared},
 		{"sliced token", "nvidia.com/gpu.sliced", ResourceFamilySliced},

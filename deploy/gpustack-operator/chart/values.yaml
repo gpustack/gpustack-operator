@@ -185,7 +185,7 @@ global:
       runtimeName: cambricon
     denglin:
       pciVendorID: "1e27"
-      resourceName: denglinai.com/devices
+      resourceName: denglinai.com/gpu
       runtimeName: dlrt
       runtimeInjectsDriver: true
       runtimeInjectsDevices: true

@@ -196,7 +196,7 @@ reachable inside a `dlrt` container:
 grep -l 0x1e27 /sys/bus/pci/devices/*/vendor | wc -l
 ```
 
-Disable any competing Denglin Kubernetes device plugin advertising `denglinai.com/devices` before
+Disable any competing Denglin Kubernetes device plugin advertising `denglinai.com/gpu` before
 deploying GPUStack.
 
 ### Hygon

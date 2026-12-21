@@ -51,8 +51,8 @@ views (`EX`, `SH`, `SL`, and `PT`).
   `.partitioned` and `.visibility` tokens are fungible counts resolved by Device Manager at
   `Allocate`.
 - **Whole-card-only vendors**: Intel (`intel.com/gpu`, `intel.com/gpu.shared`, and
-  `device.gpustack.ai/intel.visibility`) and Denglin (`denglinai.com/devices`,
-  `denglinai.com/devices.shared`, and `device.gpustack.ai/denglin.visibility`) support exclusive,
+  `device.gpustack.ai/intel.visibility`) and Denglin (`denglinai.com/gpu`,
+  `denglinai.com/gpu.shared`, and `device.gpustack.ai/denglin.visibility`) support exclusive,
   shared, and visibility modes only; `.sliced*` and `.partitioned*` keys are not advertised.
 
 ### Pod request examples

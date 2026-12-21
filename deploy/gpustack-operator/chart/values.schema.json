@@ -892,7 +892,7 @@
                   "type": "string"
                 },
                 "resourceName": {
-                  "default": "denglinai.com/devices",
+                  "default": "denglinai.com/gpu",
                   "title": "resourceName",
                   "type": "string"
                 },
