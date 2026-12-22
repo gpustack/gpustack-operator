@@ -647,8 +647,11 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil && !roleSpecWantsAutoCalibration(roleSpec) {
+	curTerm := forgerTerm(mdf)
+	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil &&
+		(!roleSpecWantsAutoCalibration(roleSpec) || rs.SLOState.CalibratedTarget.BindingTerm != curTerm) {
 		rs.SLOState.CalibratedTarget = nil
+		clearUnpromotedGoodputBaseline(rs, mdRole)
 	}
 	sloChanged := false
 	if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
@@ -982,6 +985,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 	if rs.SLOState != nil && rs.SLOState.CalibratedTarget != nil &&
 		(!roleSpecWantsAutoCalibration(roleSpec) || rs.SLOState.CalibratedTarget.BindingTerm != curTerm) {
 		rs.SLOState.CalibratedTarget = nil
+		clearUnpromotedGoodputBaseline(rs, mdRole)
 	}
 
 	justCalibrated := false
@@ -1028,6 +1032,12 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 
 	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
 	hasTarget, sloMet, deficitRatio := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint)
+	explicitSLOChanged := gw != nil && gw.TotalCompleted > 0 &&
+		sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
+		sloContractChangedIgnoringRoleReplicas(sloCtx, topo, rs.SLOState.SLOFingerprint)
+	if justCalibrated || explicitSLOChanged {
+		clearUnpromotedGoodputBaseline(rs, mdRole)
+	}
 	seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
 	if hasTarget {
 		if rs.SLOState == nil {

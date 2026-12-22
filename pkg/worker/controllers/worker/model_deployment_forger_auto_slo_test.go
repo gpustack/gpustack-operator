@@ -1035,3 +1035,301 @@ func TestGoodputWindowMeetsRoleSLO_AutoCalibratedPointEstimateVsExplicitSLA(t *t
 	_, metSlowITL, _ := goodputWindowMeetsRoleSLO(sloCtx, &gwSlowITL, true)
 	assert.False(t, metSlowITL, "auto-calibrated mode must still fail when ITL CIHigh breaches target")
 }
+
+func TestModelDeploymentForger_RecalibrationRefreshesUnpromotedGoodputBaseline(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	sentinel := newMockSentinelServer(t, key1)
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.12, 0.171},
+	}
+
+	readyAt := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	curNow := readyAt.Add(305 * time.Second)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+	})
+	pod := newAutoSLOTestServingPod(md, "decode", "node-0", sentinel.Host, sentinel.Port, readyAt)
+	mdf := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+		m.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			WindowSeconds:            300,
+			Metric:                   workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetImprovementPercent: ptr.To(resource.MustParse("5")),
+			TTFTTargetMilliseconds:   ptr.To(resource.MustParse("500")),
+			ITLTargetMilliseconds:    ptr.To(resource.MustParse("40")),
+		}
+	})
+
+	// 1. Initial auto-calibration under an old workload window (667.87 tok/s), before any kernel is promoted.
+	gc := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                        180,
+			GoodputRequestsPerSecond:              2.0,
+			GoodputRequestsPerSecondCILow:         1.85,
+			GoodputGenerationTokensPerSecond:      667.87,
+			GoodputGenerationTokensPerSecondCILow: 645.0,
+			TTFTMilliseconds:                      160,
+			TTFTMillisecondsCIHigh:                200,
+			ITLMilliseconds:                       18,
+			ITLMillisecondsCIHigh:                 22,
+			ErrorRate:                             0,
+		},
+	}
+
+	cli := newForgerTestFakeClient(newForgerTestNode("node-0"), md, pod, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      record.NewFakeRecorder(32),
+		Now:           func() time.Time { return curNow },
+		GoodputClient: gc,
+		OperatorImage: "gpustack/gpustack-operator:test",
+		ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+			return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+		},
+	}
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	for range 3 {
+		_, err := rec.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	assert.Empty(t, rs.ActiveKernelArtifact)
+	require.NotNil(t, rs.SLOState)
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+	assert.InDelta(t, 667.87, rs.SLOState.CalibratedTarget.BaselineGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.Empty(t, rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest)
+	assert.InDelta(t, 667.87, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+
+	// Return role to Idle without promoting any kernel (e.g., cancelled/failed sandbox).
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	finNow := meta.NewTime(curNow)
+	rs.Generations = []workercore.ModelDeploymentForgerGenerationStatus{{
+		Generation: 1,
+		Outcome:    workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+		Reason:     "NoImprovement",
+		FinishedAt: &finNow,
+	}}
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+	// 2. Toggle to an explicit throughput target: clears CalibratedTarget and unpromoted baseline,
+	// and even if a probe runs under the explicit target (seeding 667.87 again without promoting),
+	// recalibrating back to targetImprovementPercent: "5" must refresh PromotedGoodputBaseline.
+	liveMDF.Spec.Roles[0].SLO.TargetGenerationTokensPerSecond = ptr.To(resource.MustParse("500"))
+	require.NoError(t, cli.Update(ctx, &liveMDF))
+
+	curNow = curNow.Add(15 * time.Minute)
+	_, err := rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.SLOState)
+	assert.Nil(t, rs.SLOState.CalibratedTarget, "explicit target toggle must clear CalibratedTarget")
+	assert.Nil(t, rs.SLOState.PromotedGoodputBaseline, "explicit target toggle must clear unpromoted baseline")
+
+	// Also exercise the case where an unpromoted stale 667.87 baseline is already populated when
+	// recalibration occurs (e.g., seeded during an explicit-target probe before toggling back).
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{
+		GoodputRequestsPerSecond:         forgerDecimalQuantity(2.0),
+		GoodputGenerationTokensPerSecond: forgerDecimalQuantity(667.87),
+		SampleCount:                      180,
+		LatencyQuantile:                  "0.95",
+	}
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+	// 3. Switch back to targetImprovementPercent: "5" under the new clean 472.75 tok/s window.
+	liveMDF.Spec.Roles[0].SLO.TargetGenerationTokensPerSecond = nil
+	liveMDF.Spec.Roles[0].SLO.TargetImprovementPercent = ptr.To(resource.MustParse("5"))
+	require.NoError(t, cli.Update(ctx, &liveMDF))
+
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        200,
+		GoodputRequestsPerSecond:              1.5,
+		GoodputRequestsPerSecondCILow:         1.4,
+		GoodputGenerationTokensPerSecond:      472.75,
+		GoodputGenerationTokensPerSecondCILow: 455.0,
+		TTFTMilliseconds:                      175,
+		TTFTMillisecondsCIHigh:                210,
+		ITLMilliseconds:                       21,
+		ITLMillisecondsCIHigh:                 25,
+		ErrorRate:                             0,
+	}
+
+	curNow = curNow.Add(15 * time.Minute)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.SLOState)
+	require.NotNil(t, rs.SLOState.CalibratedTarget)
+	assert.InDelta(t, 472.75, rs.SLOState.CalibratedTarget.BaselineGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	assert.InDelta(t, 472.75*1.05, rs.SLOState.CalibratedTarget.TargetGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.InDelta(t, 472.75, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01,
+		"recalibration without a promoted kernel must refresh PromotedGoodputBaseline from the calibration window")
+	assert.Equal(t, int64(200), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+
+	// Verify the Canary SLO Gate baseline snapshot reflects 472.75 tok/s so a +4.4% candidate
+	// (493.61 tok/s) passes the default 5% regression tolerance instead of falsely rolling back
+	// against the stale 667.87 tok/s threshold (634.48 tok/s).
+	baseSnap := baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+	require.NotNil(t, baseSnap)
+	assert.InDelta(t, 472.75, baseSnap.GoodputGenerationTokensPerSecond, 0.01)
+	minAllowedGenTPS := baseSnap.GoodputGenerationTokensPerSecond * (1.0 - effectiveSLOGateMaxRegressionFraction(liveMDF.Spec.Rollout.SLOGate))
+	assert.GreaterOrEqual(t, 493.61, minAllowedGenTPS,
+		"winning +4.4%% candidate (493.61 tok/s) must clear Canary regression floor derived from recalibrated baseline")
+
+	// 4. Shadow -> Active + BindingTerm bump in reconcileIdleRole:
+	// Shadow mode sets rs.ActiveKernelArtifact without promoting mdRole.KernelArtifactRef or
+	// PromotedManifestDigest. When binding.term bumps (e.g. Suspend -> Active), reconcileIdleRole
+	// must immediately clear both CalibratedTarget and the unpromoted baseline, and the next
+	// calibration window must refresh PromotedGoodputBaseline cleanly.
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	rs.ActiveKernelArtifact = "qwen-decode-forger-decode-shadow-gen-2"
+	rs.SLOState.CalibratedTarget.BindingTerm = 1
+	rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{
+		GoodputRequestsPerSecond:         forgerDecimalQuantity(2.0),
+		GoodputGenerationTokensPerSecond: forgerDecimalQuantity(667.87),
+		SampleCount:                      180,
+		LatencyQuantile:                  "0.95",
+	}
+	liveMDF.Status.Binding.Term = 2
+	// Keep pod in cooldown so reconcileIdleRole returns early right after checking BindingTerm.
+	recentPass := meta.NewTime(curNow)
+	rs.Generations = []workercore.ModelDeploymentForgerGenerationStatus{{
+		Generation: 2,
+		Outcome:    workercore.ModelDeploymentForgerGenerationOutcomeFailed,
+		Reason:     "NoImprovement",
+		FinishedAt: &recentPass,
+	}}
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+
+	_, err = rec.reconcileIdleRole(
+		ctx, &liveMDF, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, &forgerBlockState{}, curNow.Add(5*time.Second),
+	)
+	require.NoError(t, err)
+	assert.Nil(t, rs.SLOState.CalibratedTarget, "BindingTerm mismatch in reconcileIdleRole must clear CalibratedTarget")
+	assert.Nil(t, rs.SLOState.PromotedGoodputBaseline, "Shadow-only ActiveKernelArtifact must not block clearing unpromoted baseline on BindingTerm bump")
+
+	// 5. Explicit SLO contract change (no promoted kernel) refreshes unpromoted baseline on completed probe.
+	rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{
+		GoodputRequestsPerSecond:         forgerDecimalQuantity(2.0),
+		GoodputGenerationTokensPerSecond: forgerDecimalQuantity(667.87),
+		SampleCount:                      180,
+		LatencyQuantile:                  "0.95",
+	}
+	liveMDF.Spec.Roles[0].SLO.TargetImprovementPercent = nil
+	liveMDF.Spec.Roles[0].SLO.TargetGenerationTokensPerSecond = ptr.To(resource.MustParse("520"))
+	gc.resp = &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        210,
+		GoodputRequestsPerSecond:              1.55,
+		GoodputRequestsPerSecondCILow:         1.45,
+		GoodputGenerationTokensPerSecond:      485.25,
+		GoodputGenerationTokensPerSecondCILow: 470.0,
+		TTFTMilliseconds:                      170,
+		TTFTMillisecondsCIHigh:                205,
+		ITLMilliseconds:                       20,
+		ITLMillisecondsCIHigh:                 24,
+		ErrorRate:                             0,
+	}
+	probeResp := &runtimecontrol.ProbeResponse{
+		BootID:  sentinel.BootID,
+		State:   runtimecontrol.ProbeStateCompleted,
+		Payload: sentinel.ProbePayload,
+	}
+	_, err = rec.finishCompletedProbe(
+		ctx, liveMDF.DeepCopy(), &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0],
+		rs, &forgerBlockState{}, "node-0", probeResp, curNow.Add(15*time.Minute), curNow.Add(15*time.Minute),
+	)
+	require.NoError(t, err)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline)
+	assert.InDelta(t, 485.25, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01,
+		"explicit SLO contract change without a promoted kernel must refresh unpromoted baseline")
+	assert.Equal(t, int64(210), rs.SLOState.PromotedGoodputBaseline.SampleCount)
+
+	// 6. Negative guard: once a kernel IS promoted (PromotedManifestDigest != "" or mdRole.KernelArtifactRef != nil),
+	// explicit target toggle or recalibration must NEVER clear or overwrite the promoted kernel's baseline.
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	rs.ActiveKernelArtifact = "qwen-decode-forger-decode-gen-2"
+	rs.SLOState.CalibratedTarget = &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+		BindingTerm:                     liveMDF.Status.Binding.Term,
+		TargetGenerationTokensPerSecond: forgerDecimalQuantity(518.29),
+	}
+	rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{
+		PromotedManifestDigest:           "sha256:promoted-kernel-digest",
+		GoodputRequestsPerSecond:         forgerDecimalQuantity(1.6),
+		GoodputGenerationTokensPerSecond: forgerDecimalQuantity(493.61),
+		SampleCount:                      220,
+		ServingSLOMet:                    true,
+		LatencyQuantile:                  "0.95",
+	}
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	liveMDF.Spec.Roles[0].SLO.TargetImprovementPercent = nil
+	liveMDF.Spec.Roles[0].SLO.TargetGenerationTokensPerSecond = ptr.To(resource.MustParse("540"))
+	require.NoError(t, cli.Update(ctx, &liveMDF))
+
+	curNow = curNow.Add(30 * time.Minute)
+	_, err = rec.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	require.NotNil(t, rs.SLOState)
+	assert.Nil(t, rs.SLOState.CalibratedTarget)
+	require.NotNil(t, rs.SLOState.PromotedGoodputBaseline, "promoted kernel baseline must never be cleared on target toggle")
+	assert.Equal(t, "sha256:promoted-kernel-digest", rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest)
+	assert.InDelta(t, 493.61, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+
+	// Guard against clearing during in-flight Promoting or when mdRole.KernelArtifactRef is bound (even before PromotedManifestDigest is written).
+	inFlightRS := &workercore.ModelDeploymentForgerRoleStatus{
+		Phase: workercore.ModelDeploymentForgerRolePhasePromoting,
+		SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+			PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{SampleCount: 200},
+		},
+	}
+	clearUnpromotedGoodputBaseline(inFlightRS, &workercore.ModelDeploymentRole{})
+	require.NotNil(t, inFlightRS.SLOState.PromotedGoodputBaseline, "Promoting phase must preserve pre-promotion baseline for Canary SLO gate")
+
+	boundRS := &workercore.ModelDeploymentForgerRoleStatus{
+		Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
+		SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+			PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{SampleCount: 200},
+		},
+	}
+	clearUnpromotedGoodputBaseline(boundRS, &workercore.ModelDeploymentRole{
+		KernelArtifactRef: &core.LocalObjectReference{Name: "qwen-decode-forger-decode-gen-2"},
+	})
+	require.NotNil(t, boundRS.SLOState.PromotedGoodputBaseline, "bound mdRole.KernelArtifactRef must preserve baseline")
+}
