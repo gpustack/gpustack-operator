@@ -937,6 +937,7 @@ func TestMigCardFaultIsolation(t *testing.T) {
 				"GPUSTACK_TEST_DMI_MIG_FAIL_ERR="+strconv.Itoa(int(tc.errCode)),
 				"GPUSTACK_TEST_DMI_MIG_MODE=enabled",
 				"GPUSTACK_TEST_RSMI_COUNT=2",
+				"ROCM_SMI_LIB_PATH="+dir,
 				"LD_LIBRARY_PATH="+dir,
 				"DYLD_LIBRARY_PATH="+dir,
 			)
