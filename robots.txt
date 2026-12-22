@@ -1,5 +1,6 @@
 User-agent: *
 Allow: /
+Sitemap: https://docs.gpustack.ai/gpustack-operator/v0.13.4/sitemap.xml
 Sitemap: https://docs.gpustack.ai/gpustack-operator/v0.13.3/sitemap.xml
 Sitemap: https://docs.gpustack.ai/gpustack-operator/v0.13.2/sitemap.xml
 Sitemap: https://docs.gpustack.ai/gpustack-operator/v0.13.1/sitemap.xml
