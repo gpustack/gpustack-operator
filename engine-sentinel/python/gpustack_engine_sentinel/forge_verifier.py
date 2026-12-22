@@ -66,6 +66,7 @@ from gpustack_engine_sentinel.probe import (
     CAPTURE_UNIT_OP_FAMILIES,
     canonical_engine_name,
     is_excluded_operator,
+    normalize_arch,
     normalize_engine_version,
     parse_local_kernel_key,
     validate_capture_unit,
@@ -167,11 +168,19 @@ EM_AMDGPU = 224
 EF_AMDGPU_MACH_MASK = 0xFF
 
 ROCM_EF_AMDGPU_MACH: dict[str, int] = {
+    "gfx1030": 0x36,
+    "gfx1031": 0x37,
+    "gfx1032": 0x38,
     "gfx90a": 0x3F,
+    "gfx940": 0x40,
     "gfx1100": 0x41,
+    "gfx1150": 0x43,
+    "gfx1103": 0x44,
     "gfx1101": 0x46,
     "gfx1102": 0x47,
     "gfx1200": 0x48,
+    "gfx1151": 0x4A,
+    "gfx941": 0x4B,
     "gfx942": 0x4C,
     "gfx1201": 0x4E,
     "gfx950": 0x4F,
@@ -186,56 +195,81 @@ CUDA_ARCH_LIMITS: dict[str, dict[str, int]] = {
     "sm_90a": {"max_registers": 255, "max_smem_bytes": 233_472},
     "sm_100": {"max_registers": 255, "max_smem_bytes": 233_472},
     "sm_100a": {"max_registers": 255, "max_smem_bytes": 233_472},
+    "sm_120": {"max_registers": 255, "max_smem_bytes": 102_400},
+    "sm_120a": {"max_registers": 255, "max_smem_bytes": 102_400},
 }
 
+_ROCM_CDNA3_FNUZ_ARCH_RE = re.compile(r"^gfx94[0-9a-f]+$")
+_ROCM_GFX_ARCH_RE = re.compile(r"^gfx[0-9a-f]{3,4}[a-z0-9]*$")
+
+_FP8_FNUZ_DTYPES: frozenset[str] = frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"})
+_FP8_OCP_DTYPES: frozenset[str] = frozenset({"fp8_e4m3fn", "fp8_e5m2"})
+_CUDA_ILLEGAL_FP8_DTYPES: frozenset[str] = _FP8_FNUZ_DTYPES
+
+_ROCM_CDNA3_ILLEGAL_FP8_TOKENS: tuple[str, ...] = (
+    "e4m3fn",
+    "fp8_ocp",
+    "ocp_fp8",
+    "f8f6f4",
+)
+_ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS: tuple[str, ...] = (
+    "float8_e4m3fnuz",
+    "e4m3fnuz",
+    "bf8_fnuz",
+    "fp8_fnuz",
+)
+
+_CDNA3_LIMITS: dict[str, Any] = {
+    "max_vgpr": 256,
+    "max_sgpr": 106,
+    "max_lds_bytes": 65_536,
+    "illegal_fp8_tokens": _ROCM_CDNA3_ILLEGAL_FP8_TOKENS,
+}
+_RDNA2_LIMITS: dict[str, Any] = {
+    "max_vgpr": 256,
+    "max_sgpr": 106,
+    "max_lds_bytes": 65_536,
+    "illegal_fp8_tokens": _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS,
+}
 _RDNA3_LIMITS: dict[str, Any] = {
     "max_vgpr": 256,
     "max_sgpr": 106,
     "max_lds_bytes": 65_536,
-    "illegal_fp8_tokens": ("float8_e4m3fnuz", "bf8_fnuz", "fp8_fnuz"),
+    "illegal_fp8_tokens": _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS,
 }
 _RDNA4_LIMITS: dict[str, Any] = {
     "max_vgpr": 256,
     "max_sgpr": 106,
     "max_lds_bytes": 65_536,
-    "illegal_fp8_tokens": ("float8_e4m3fnuz", "bf8_fnuz", "fp8_fnuz"),
+    "illegal_fp8_tokens": _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS,
 }
 ROCM_ARCH_LIMITS: dict[str, dict[str, Any]] = {
     "gfx90a": {
         "max_vgpr": 256,
         "max_sgpr": 106,
         "max_lds_bytes": 65_536,
-        "illegal_fp8_tokens": ("e4m3fnuz", "e4m3fn", "bf8_fnuz", "fp8_fnuz"),
+        "illegal_fp8_tokens": _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS,
     },
-    "gfx942": {
-        "max_vgpr": 256,
-        "max_sgpr": 106,
-        "max_lds_bytes": 65_536,
-        "illegal_fp8_tokens": ("e4m3fn", "fp8_ocp", "ocp_fp8", "f8f6f4"),
-    },
+    "gfx940": dict(_CDNA3_LIMITS),
+    "gfx941": dict(_CDNA3_LIMITS),
+    "gfx942": dict(_CDNA3_LIMITS),
     "gfx950": {
         "max_vgpr": 256,
         "max_sgpr": 106,
         "max_lds_bytes": 163_840,
-        "illegal_fp8_tokens": ("e4m3fnuz", "bf8_fnuz", "fp8_fnuz"),
+        "illegal_fp8_tokens": _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS,
     },
+    "gfx1030": dict(_RDNA2_LIMITS),
+    "gfx1031": dict(_RDNA2_LIMITS),
+    "gfx1032": dict(_RDNA2_LIMITS),
     "gfx1100": dict(_RDNA3_LIMITS),
     "gfx1101": dict(_RDNA3_LIMITS),
     "gfx1102": dict(_RDNA3_LIMITS),
+    "gfx1103": dict(_RDNA3_LIMITS),
+    "gfx1150": dict(_RDNA3_LIMITS),
+    "gfx1151": dict(_RDNA3_LIMITS),
     "gfx1200": dict(_RDNA4_LIMITS),
     "gfx1201": dict(_RDNA4_LIMITS),
-}
-
-_CUDA_ILLEGAL_FP8_DTYPES: frozenset[str] = frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"})
-_ROCM_ARCH_ILLEGAL_FP8_DTYPES: dict[str, frozenset[str]] = {
-    "gfx90a": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
-    "gfx942": frozenset({"fp8_e4m3fn", "fp8_e5m2"}),
-    "gfx950": frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
-    "gfx1100": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
-    "gfx1101": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
-    "gfx1102": frozenset({"fp8_e4m3fn", "fp8_e5m2", "fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
-    "gfx1200": frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
-    "gfx1201": frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"}),
 }
 
 _CUDA_ARCH_SM_RE = re.compile(r"^sm_(\d+)([a-z]*)$", re.IGNORECASE)
@@ -1276,6 +1310,24 @@ def _extract_cuda_sm_from_e_flags(
     return e_flags & 0xFF
 
 
+def _rocm_illegal_fp8_dtypes(arch: str) -> frozenset[str]:
+    norm = normalize_arch("amd", arch)
+    if _ROCM_CDNA3_FNUZ_ARCH_RE.fullmatch(norm):
+        return _FP8_OCP_DTYPES
+    if _ROCM_GFX_ARCH_RE.fullmatch(norm):
+        return _FP8_FNUZ_DTYPES
+    return frozenset()
+
+
+def _rocm_illegal_fp8_tokens(arch: str) -> tuple[str, ...]:
+    norm = normalize_arch("amd", arch)
+    if _ROCM_CDNA3_FNUZ_ARCH_RE.fullmatch(norm):
+        return _ROCM_CDNA3_ILLEGAL_FP8_TOKENS
+    if _ROCM_GFX_ARCH_RE.fullmatch(norm):
+        return _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS
+    return ()
+
+
 def _check_launch_table_fp8_legality(
     backend: Literal["cuda", "rocm"],
     arch: str | None,
@@ -1283,11 +1335,16 @@ def _check_launch_table_fp8_legality(
     location: str,
 ) -> list[DeviceAuditFinding]:
     findings: list[DeviceAuditFinding] = []
-    norm_arch = (arch or launch_table.architecture).lower()
+    raw_arch = arch or launch_table.architecture
+    norm_arch = (
+        normalize_arch("nvidia" if backend == "cuda" else "amd", raw_arch)
+        if raw_arch
+        else ""
+    )
     illegal = (
         _CUDA_ILLEGAL_FP8_DTYPES
         if backend == "cuda"
-        else _ROCM_ARCH_ILLEGAL_FP8_DTYPES.get(norm_arch, frozenset())
+        else _rocm_illegal_fp8_dtypes(norm_arch)
     )
     if not illegal:
         return findings
@@ -1488,7 +1545,7 @@ def audit_cuda_cubin_binary(
                 )
             )
 
-    limits = CUDA_ARCH_LIMITS.get((target_arch or "").lower())
+    limits = CUDA_ARCH_LIMITS.get(normalize_arch("nvidia", target_arch))
 
     if effective_tool_out is not None:
         cubin_meta = parse_cuobjdump_elf(effective_tool_out)
@@ -1539,7 +1596,7 @@ def audit_cuda_cubin_binary(
             )
 
         effective_limits = limits or CUDA_ARCH_LIMITS.get(
-            (cubin_meta.sm_arch or "").lower()
+            normalize_arch("nvidia", cubin_meta.sm_arch)
         )
         for kname, kmeta in cubin_meta.kernels.items():
             if (
@@ -1669,10 +1726,10 @@ def audit_rocm_hsaco_binary(
     actual_mach = header.e_flags & EF_AMDGPU_MACH_MASK
     actual_arch = ROCM_MACH_TO_ARCH.get(actual_mach)
     if target_arch is not None:
-        norm_target = target_arch.lower()
+        norm_target = normalize_arch("amd", target_arch)
         expected_mach = ROCM_EF_AMDGPU_MACH.get(norm_target)
         if expected_mach is None:
-            if not re.fullmatch(r"gfx[0-9a-f]{3,4}[a-z0-9]*", norm_target):
+            if not _ROCM_GFX_ARCH_RE.fullmatch(norm_target):
                 findings.append(
                     DeviceAuditFinding(
                         severity="error",
@@ -1765,7 +1822,7 @@ def audit_rocm_hsaco_binary(
                 )
             )
 
-    norm_arch = (target_arch or actual_arch or "").lower()
+    norm_arch = normalize_arch("amd", target_arch or actual_arch or "")
     limits = ROCM_ARCH_LIMITS.get(norm_arch)
 
     if effective_notes is not None:
@@ -1783,7 +1840,7 @@ def audit_rocm_hsaco_binary(
 
         if target_arch and hsaco_meta.target:
             notes_arch_m = re.search(r"(gfx\w+)", hsaco_meta.target, re.IGNORECASE)
-            if notes_arch_m and notes_arch_m.group(1).lower() != target_arch.lower():
+            if notes_arch_m and notes_arch_m.group(1).lower() != norm_arch:
                 findings.append(
                     DeviceAuditFinding(
                         severity="error",
@@ -1871,8 +1928,8 @@ def audit_rocm_hsaco_binary(
                         )
                     )
 
-    if isa_text and limits is not None:
-        for bad_tok in limits["illegal_fp8_tokens"]:
+    if isa_text:
+        for bad_tok in _rocm_illegal_fp8_tokens(norm_arch):
             pattern = rf"(?<![A-Za-z0-9]){re.escape(bad_tok)}(?![A-Za-z0-9])"
             if re.search(pattern, isa_text, re.IGNORECASE):
                 findings.append(
