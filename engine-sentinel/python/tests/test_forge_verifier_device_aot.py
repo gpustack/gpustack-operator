@@ -662,13 +662,21 @@ def test_rocm_hsaco_audit_golden_pass_hostcall_ban_fp8_legality_and_kernargs() -
     )
     assert [f for f in ok_findings if f.severity == "error"] == []
 
-    # 1. Verify all 8 EF_AMDGPU_MACH mappings are recognized cleanly.
+    # 1. Verify all 16 EF_AMDGPU_MACH mappings are recognized cleanly.
     for arch_name, mach_code in (
+        ("gfx1030", 0x36),
+        ("gfx1031", 0x37),
+        ("gfx1032", 0x38),
         ("gfx90a", 0x3F),
+        ("gfx940", 0x40),
         ("gfx1100", 0x41),
+        ("gfx1150", 0x43),
+        ("gfx1103", 0x44),
         ("gfx1101", 0x46),
         ("gfx1102", 0x47),
         ("gfx1200", 0x48),
+        ("gfx1151", 0x4A),
+        ("gfx941", 0x4B),
         ("gfx942", 0x4C),
         ("gfx1201", 0x4E),
         ("gfx950", 0x4F),
@@ -3041,17 +3049,17 @@ def test_allocate_device_aot_output_declarative_and_grouped_gemm_shapes() -> Non
         known_bin = Path(td) / "gfx942.hsaco"
         known_bin.write_bytes(_fake_hsaco(ROCM_EF_AMDGPU_MACH["gfx942"]))
         findings_mismatch = audit_rocm_hsaco_binary(
-            known_bin, expected_arch="gfx1151", invoke_tool=False
+            known_bin, expected_arch="gfx1250", invoke_tool=False
         )
         assert any(
             f.severity == "error" and f.code == "VERIFIER_ARCH_MISMATCH"
             for f in findings_mismatch
         )
 
-        future_bin = Path(td) / "gfx1151.hsaco"
+        future_bin = Path(td) / "gfx1250.hsaco"
         future_bin.write_bytes(_fake_hsaco(0x55))
         findings_info = audit_rocm_hsaco_binary(
-            future_bin, expected_arch="gfx1151", invoke_tool=False
+            future_bin, expected_arch="gfx1250", invoke_tool=False
         )
         assert not any(f.severity == "error" for f in findings_info)
         assert any(
@@ -4156,3 +4164,228 @@ def test_allocate_device_aot_output_moe_fused_block_fallback_shape() -> None:
         const_axes={"out_dim": 2048},
     )
     assert out_decl.shape == (16, 2048)
+
+
+@pytest.mark.parametrize(
+    (
+        "arch",
+        "mach_code",
+        "allowed_dtypes",
+        "illegal_dtypes",
+        "allowed_isa",
+        "illegal_isa",
+    ),
+    [
+        # Non-CDNA3 architectures accept OCP FP8 (software dequant or native) and reject FNUZ.
+        (
+            "gfx90a",
+            ROCM_EF_AMDGPU_MACH["gfx90a"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_mfma_f32_16x16x32_fp8_fnuz",
+        ),
+        (
+            "gfx1030",
+            ROCM_EF_AMDGPU_MACH["gfx1030"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_pk_f32_bf8_fnuz",
+        ),
+        (
+            "gfx1100",
+            ROCM_EF_AMDGPU_MACH["gfx1100"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_float8_e4m3fnuz",
+        ),
+        (
+            "gfx1101",
+            ROCM_EF_AMDGPU_MACH["gfx1101"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_e4m3fnuz",
+        ),
+        (
+            "gfx1102",
+            ROCM_EF_AMDGPU_MACH["gfx1102"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_fp8_fnuz",
+        ),
+        (
+            "gfx1151",
+            ROCM_EF_AMDGPU_MACH["gfx1151"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_e4m3fnuz",
+        ),
+        (
+            "gfx1200",
+            ROCM_EF_AMDGPU_MACH["gfx1200"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_e4m3fnuz",
+        ),
+        (
+            "gfx950",
+            ROCM_EF_AMDGPU_MACH["gfx950"],
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; v_mfma_f32_16x16x32_fp8_ocp",
+            "v_cvt_e4m3fnuz",
+        ),
+        # Unmapped future gfx* target degrades mach check to info while enforcing FNUZ fence.
+        (
+            "gfx1250",
+            0x55,
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            "s_nop 0 ; soft_dequant_e4m3fn_kernel",
+            "v_cvt_e4m3fnuz",
+        ),
+        # CDNA3 gfx94x targets strictly require FNUZ and reject OCP FP8 dtypes and ISA tokens.
+        (
+            "gfx940",
+            ROCM_EF_AMDGPU_MACH["gfx940"],
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            "v_mfma_f32_16x16x32_fp8_fp8",
+            "v_mfma_f32_16x16x32_fp8_ocp",
+        ),
+        (
+            "gfx941",
+            ROCM_EF_AMDGPU_MACH["gfx941"],
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            "v_mfma_f32_16x16x32_fp8_fp8",
+            "v_mfma_f32_16x16x32_f8f6f4",
+        ),
+        (
+            "gfx942",
+            ROCM_EF_AMDGPU_MACH["gfx942"],
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            "v_mfma_f32_16x16x32_fp8_fp8",
+            "v_mfma_f32_16x16x32_ocp_fp8",
+        ),
+        (
+            "gfx942:sramecc+:xnack-",
+            ROCM_EF_AMDGPU_MACH["gfx942"],
+            ("fp8_e4m3fnuz", "fp8_e5m2fnuz"),
+            ("fp8_e4m3fn", "fp8_e5m2"),
+            "v_mfma_f32_16x16x32_fp8_fp8",
+            "v_cvt_e4m3fn",
+        ),
+    ],
+)
+def test_rocm_fp8_legality_rule_based_zero_whitelist(
+    arch: str,
+    mach_code: int,
+    allowed_dtypes: tuple[str, ...],
+    illegal_dtypes: tuple[str, ...],
+    allowed_isa: str,
+    illegal_isa: str,
+) -> None:
+    hsaco = _make_elf64(e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=mach_code)
+    base_arch = arch.split(":", 1)[0]
+
+    for dtype in allowed_dtypes:
+        lt = _make_rmsnorm_launch_table(
+            architecture=base_arch, source_dsl="hip_cpp", dtype=dtype
+        )
+        findings = audit_rocm_hsaco_binary(
+            binary_bytes=hsaco,
+            expected_arch=arch,
+            launch_table=lt,
+            isa_text=allowed_isa,
+            invoke_tool=False,
+        )
+        errors = [f for f in findings if f.severity == "error"]
+        assert errors == [], f"{arch} unexpectedly rejected {dtype}: {errors}"
+
+    for dtype in illegal_dtypes:
+        lt = _make_rmsnorm_launch_table(
+            architecture=base_arch, source_dsl="hip_cpp", dtype=dtype
+        )
+        findings = audit_rocm_hsaco_binary(
+            binary_bytes=hsaco,
+            expected_arch=arch,
+            launch_table=lt,
+            invoke_tool=False,
+        )
+        assert any(
+            f.severity == "error" and f.code == "VERIFIER_FP8_FORMAT_ARCH_MISMATCH"
+            for f in findings
+        ), f"{arch} failed to reject illegal dtype {dtype}"
+
+    isa_findings = audit_rocm_hsaco_binary(
+        binary_bytes=hsaco,
+        expected_arch=arch,
+        isa_text=illegal_isa,
+        invoke_tool=False,
+    )
+    assert any(
+        f.severity == "error" and f.code == "VERIFIER_FP8_FORMAT_ARCH_MISMATCH"
+        for f in isa_findings
+    ), f"{arch} failed to reject illegal ISA token in {illegal_isa!r}"
+
+
+@pytest.mark.parametrize(
+    ("arch", "sm_num", "expected_smem_limit"),
+    [
+        ("sm_70", 70, None),
+        ("sm_75", 75, None),
+        ("sm_90", 90, 233_472),
+        ("sm_120", 120, 102_400),
+        ("sm_120a", 120, 102_400),
+        ("sm_130", 130, None),
+    ],
+)
+def test_cuda_fp8_legality_and_arch_limits_graceful_fallback(
+    arch: str,
+    sm_num: int,
+    expected_smem_limit: int | None,
+) -> None:
+    from gpustack_engine_sentinel.forge_verifier import CUDA_ARCH_LIMITS
+
+    cubin = _make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=sm_num)
+
+    if expected_smem_limit is None:
+        assert arch not in CUDA_ARCH_LIMITS
+    else:
+        assert CUDA_ARCH_LIMITS[arch]["max_smem_bytes"] == expected_smem_limit
+
+    for dtype in ("fp8_e4m3fn", "fp8_e5m2"):
+        lt = _make_rmsnorm_launch_table(
+            architecture=arch, source_dsl="triton", dtype=dtype
+        )
+        findings = audit_cuda_cubin_binary(
+            binary_bytes=cubin,
+            expected_arch=arch,
+            launch_table=lt,
+            invoke_tool=False,
+        )
+        errors = [f for f in findings if f.severity == "error"]
+        assert errors == [], f"{arch} unexpectedly rejected {dtype}: {errors}"
+
+    for bad_dtype in ("fp8_e4m3fnuz", "fp8_e5m2fnuz"):
+        lt = _make_rmsnorm_launch_table(
+            architecture=arch, source_dsl="triton", dtype=bad_dtype
+        )
+        findings = audit_cuda_cubin_binary(
+            binary_bytes=cubin,
+            expected_arch=arch,
+            launch_table=lt,
+            invoke_tool=False,
+        )
+        assert any(
+            f.severity == "error" and f.code == "VERIFIER_FP8_FORMAT_ARCH_MISMATCH"
+            for f in findings
+        ), f"{arch} failed to reject FNUZ dtype {bad_dtype}"
