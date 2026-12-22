@@ -936,3 +936,72 @@ func TestRecomputePinnedUsesLiveReaderForDeletedKernelArtifact(t *testing.T) {
 	require.NoError(t, staleCache.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-2"}, got2))
 	assert.Equal(t, []string{gen2Digest}, got2.Spec.Pinned, "active gen-2 must stay pinned")
 }
+
+func TestRecomputePinnedSoftQuarantineRequiresLiveOwningForger(t *testing.T) {
+	softDigest := numberedDigest("77777777", 1)
+	hardDigest := numberedDigest("88888888", 1)
+	now := meta.Now()
+
+	softMKA := testNodeStoreKernelArtifactForPins("team-a", "gen-soft", softDigest, "node-1")
+	softMKA.Status.Quarantined = true
+	softMKA.Status.QuarantineSeverity = workercore.ModelKernelArtifactQuarantineSeveritySoft
+	softMKA.Status.QuarantineReason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+	softMKA.Status.Resolved = &workercore.ModelKernelArtifactResolved{
+		ManifestDigest: softDigest, ResolvedTime: now, LastValidatedTime: &now,
+	}
+
+	hardMKA := testNodeStoreKernelArtifactForPins("team-a", "gen-hard", hardDigest, "node-1")
+	hardMKA.Status.Quarantined = true
+	hardMKA.Status.QuarantineSeverity = workercore.ModelKernelArtifactQuarantineSeverityHard
+	hardMKA.Status.QuarantineReason = "UnsupportedKernelArtifact"
+	hardMKA.Status.Resolved = &workercore.ModelKernelArtifactResolved{
+		ManifestDigest: hardDigest, ResolvedTime: now, LastValidatedTime: &now,
+	}
+
+	forger := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: "team-a",
+			Name:      "forger-a",
+			UID:       "uid-forger-a",
+		},
+	}
+	nms1 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-1"},
+		Status: workercore.NodeModelStoreStatus{
+			Models: []workercore.NodeModelStoreModel{
+				{Digest: softDigest, State: workercore.NodeModelStoreModelStateReady},
+				{Digest: hardDigest, State: workercore.NodeModelStoreModelStateReady},
+			},
+		},
+	}
+
+	r, cli := newTestModelPrefetchEnv(t, softMKA, hardMKA, forger, nms1)
+
+	// 1. Live owning forger keeps Soft-quarantined seedNode pinned, while Hard-quarantined drops immediately.
+	require.NoError(t, r.recomputePinned(context.Background()))
+	got1 := new(workercore.NodeModelStore)
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	assert.Equal(t, []string{softDigest}, got1.Spec.Pinned,
+		"Soft-quarantined artifact keeps seed pin while owning forger is live; Hard-quarantined must not")
+
+	// 2. Deleting the owning forger must trigger pin recomputation and release the Soft seedNode pin.
+	assert.True(t, modelDeploymentForgerPinChanged.Delete(ctrlevent.DeleteEvent{Object: forger}))
+	require.NoError(t, cli.Delete(context.Background(), forger))
+
+	require.NoError(t, r.recomputePinned(context.Background()))
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{Name: "node-1"}, got1))
+	assert.Empty(t, got1.Spec.Pinned,
+		"Soft-quarantined artifact must release seed pin once its owning forger is deleted")
+
+	// 3. Updating QuarantineReason alone on a legacy quarantined artifact (empty QuarantineSeverity)
+	// must trigger pin recomputation because EffectiveQuarantineSeverity derives from QuarantineReason.
+	legacyOld := softMKA.DeepCopy()
+	legacyOld.Status.QuarantineSeverity = ""
+	legacyOld.Status.QuarantineReason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+	legacyNew := legacyOld.DeepCopy()
+	legacyNew.Status.QuarantineReason = workercore.ModelDeploymentForgerReasonCanaryPodCrash
+	assert.True(t, modelKernelArtifactPinChanged.Update(ctrlevent.UpdateEvent{
+		ObjectOld: legacyOld,
+		ObjectNew: legacyNew,
+	}), "QuarantineReason change on legacy quarantined artifact must trigger pin recomputation")
+}

@@ -61,10 +61,11 @@ func TestModelKernelArtifactCRDSchemaAndConfigMapOmission(t *testing.T) {
 	status := root.Properties["status"]
 	for _, fieldName := range []string{
 		"observedGeneration", "resolved", "nodes",
-		"quarantined", "quarantineReason", "quarantineMessage", "conditions",
+		"quarantined", "quarantineReason", "quarantineMessage", "quarantineSeverity", "conditions",
 	} {
 		assert.Contains(t, status.Properties, fieldName)
 	}
+	assert.ElementsMatch(t, []string{`"Hard"`, `"Soft"`}, enumValues(t, status, "quarantineSeverity"))
 	resolved := status.Properties["resolved"]
 	assert.ElementsMatch(t, []string{`"Forge"`, `"Hub"`}, enumValues(t, resolved, "digestSource"))
 

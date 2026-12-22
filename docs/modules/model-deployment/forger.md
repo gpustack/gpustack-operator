@@ -263,6 +263,9 @@ spec:
         itlTargetMilliseconds: "40"  # optional; maxErrorRate defaults to 0.01
         latencyQuantile: "0.95"  # optional, default: 0.95; range (0, 1]
         maxErrorRate: "0.01"  # optional, default: 0.01; range [0, 1]
+      promoteArtifact:  # optional; promote an existing verified mkart without ForgeSandbox
+        name: qwen-decode-forger-decode-gen-1  # ModelKernelArtifact in this namespace
+        requestID: retry-1  # optional idempotency token (defaults to name); change to retry
   probe:
     steps: 4  # optional, default: 4; range 3..5
     cooldownSeconds: 600  # optional, default: 600; minimum 60 s between passes
@@ -486,8 +489,10 @@ Forged kernels and campaign snapshots are never stored in `ConfigMap`s or `Secre
   `batch` or `seq_len`. Engine patch upgrades (`0.8.5` → `0.8.6`) reuse existing bundles; minor
   upgrades, GPU architecture changes, or TP/EP edits trigger re-forging.
 - **Pin protection and quarantine**: Active, rollback, and latest `forgeStateRef` digests stay
-  pinned in `NodeModelStore.spec.pinned` so watermark GC does not evict them. Quarantined artifacts
-  (`status.quarantined: true`) release their pin and are never promoted or newly mounted.
+  pinned in `NodeModelStore.spec.pinned` so watermark GC does not evict them. `Hard`-quarantined
+  artifacts release their seed pin immediately; `Soft`-quarantined artifacts keep their seed pin
+  while retained within *`rollout.maxRetainedGenerations`* so verified bundles survive for explicit
+  re-promotion. Quarantined artifacts are never automatically promoted or newly mounted.
 - **Cross-cluster durability**: Because `nodeStore` lives on node disk, enable
   [Registry export](#registry-export) whenever forged kernels must outlive node wipes or be shared
   across clusters.
@@ -590,7 +595,12 @@ a readiness gate:
 - **Goodput measurement**: Goodput counts `2xx` completions meeting *TTFT* and *ITL* targets.
   Local checks enforce throughput, *TTFT*, *ITL*, and *`maxErrorRate`*.
 - **Rollback and quarantine**: Readiness timeouts or SLO failures revert *`kernelArtifactRef`* and
-  quarantine the `ModelKernelArtifact`. Inconclusive windows revert without quarantining.
+  quarantine the `ModelKernelArtifact` with `status.quarantineSeverity` set to `Hard` or `Soft`.
+  Inconclusive windows revert without quarantining.
+- **Hard vs. Soft quarantine**: `Hard` faults (`KernelLoadError`, `UnsupportedKernelArtifact`,
+  `KernelNotDispatched`, `CanaryPodCrash`, `SourceLost`, or unknown reasons) permanently block
+  re-promotion. `Soft` rollbacks (`CanarySLORegression`, or crash-free `RolloutTimeout`) stay
+  blocked from auto-mounting, keep their seed pin while retained, and allow explicit re-promotion.
 - **Bounded reopen**: Changing *`roles[].slo`* or observing sustained Goodput deficit reopens
   covered kernels up to *`maxReopenAttempts`* times per *`reopenWindowSeconds`*.
 
@@ -659,14 +669,53 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
   their own monitoring stack; enable with `--set observability.standaloneMonitoring.enabled=true`
   to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.
 - **Lifecycle Events**: `kubectl describe mdf <name>` records `ProbeCompleted`, `SandboxCreated`,
-  `ForgeStatePublished`, `KernelArtifactCreated`, `PromotionStarted`, and `GenerationPromoted` or
-  `GenerationRolledBack`.
+  `ForgeStatePublished`, `KernelArtifactCreated`, `QuarantineCleared`, `RepromotionStarted`,
+  `RepromotionSucceeded` (already active), `RepromotionRejected`, `PromotionStarted`, and
+  `GenerationPromoted` or `GenerationRolledBack`.
+
+### Re-promoting artifacts
+
+Re-promote an existing verified `ModelKernelArtifact` (for example, a `Soft`-quarantined
+`CanarySLORegression` bundle, a `Shadow`-published artifact, or a `CanarySLOInconclusive` revert)
+without re-running `ForgeSandbox` by setting *`spec.roles[].promoteArtifact`*:
+
+```diff
+ apiVersion: worker.gpustack.ai/v1
+ kind: ModelDeploymentForger
+ metadata:
+   name: qwen-decode-forger
+   namespace: team-a
+ spec:
+   mode: Active
+   roles:
+     - name: decode
++      promoteArtifact:
++        name: qwen-decode-forger-decode-gen-1
++        requestID: retry-after-baseline-fix-1  # optional; defaults to name
+```
+
+- **How `requestID` works**: *`requestID`* is an optional idempotency token (up to `64`
+  non-whitespace characters) that defaults to *`name`* when omitted. The controller edge-triggers
+  on the `(name, requestID)` pair against `status.roles[].lastPromoteRequest`.
+- **No retry loops**: Once `status.roles[].lastPromoteRequest.state` reaches a terminal state
+  (`Succeeded`, `RolledBack`, or `Rejected`), leaving *`promoteArtifact`* in `spec` does not
+  re-trigger promotion, and unrelated edits (`probe`, `slo`, `suspend`) never re-run it. To retry
+  the same artifact after a rollback, set a new *`requestID`*.
+- **Preflight checks**: Re-promotion requires `mode: Active` and a verified `nodeStore` artifact
+  owned by this forger. It checks `Resolved=True`, `Pinned=True`, ready `NodeModelStore` copies,
+  non-`DevOnly` `verifiedExecutionMode`, compatibility, replica-agnostic kernel topology digest,
+  and engine image digest, while always refusing `Hard`-quarantined artifacts.
+- **Canary safety preserved**: Accepted requests persist `Promoting`, clear `Soft` quarantine,
+  preserve `previousKernelArtifact`, skip `ForgeSandbox`, and run the full Canary readiness,
+  dispatch-hit, and SLO gate without double-billing LLM usage.
 
 ### Day-2 actions
 
 | Goal | Action | Effect |
 |---|---|---|
 | Stage rollout safety | Change *`spec.mode`* (`ObserveOnly`, `Shadow`, `Active`) | Switching to `ObserveOnly` aborts an active sandbox and skips state ingest. |
+| Re-promote verified artifact | Set *`spec.roles[].promoteArtifact`* (`name`, optional `requestID`) | Skips `ForgeSandbox`, clears `Soft` quarantine, and re-runs Canary promotion. |
+| Retry same artifact | Change *`spec.roles[].promoteArtifact.requestID`* | Starts a fresh re-promotion attempt for the same artifact name. |
 | Pause without deleting | Set *`spec.suspend`* to `true` | Releases target binding while preserving published artifacts. |
 | Clear `RunnerMisconfigured` | Edit *`spec.sandbox.runner`* (`image`, `command`, `args`, `env`, `envFrom`) | Updates runner fingerprint and resumes launches. |
 | Clear `BudgetExhausted` | Edit *`spec.sandbox`* (for example, raise budget env vars) | Updates sandbox fingerprint and resumes with cumulative usage. |
@@ -744,7 +793,8 @@ Separate transient holds (self-healing) from persistent holds (require a spec ed
 | Pin ceiling reached | `Blocked=True` (`PinnedCapacityExceeded`) | Delete unused `ModelPrefetch` pins or lower *`rollout.maxRetainedGenerations`*. |
 | Knowledge pack blocked | `Blocked=True` (`KnowledgePackNotReady`, `UnsupportedKnowledgePackSource`) | Wait for the hub `ModelArtifact` cache or switch to `artifactRef` below Kubernetes `1.35` / containerd `2.1`. |
 | Promotion refused | `Blocked=True` (`UnverifiedRunnerPromotionBlocked`) | Set *`sandbox.runner.executionMode`* to `BrokeredIsolatedWorker` or `BrokeredTemplateParameterized`. |
-| Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` | Check canary Goodput, worker kernel dispatch hits, and verifier traces before re-forging. |
+| Canary rolled back | `Ready=True` (`RollbackCompleted`), `mkart` `status.quarantined: true` | Inspect `status.quarantineSeverity` (`kubectl get mkart -o wide`). For `Soft` (`CanarySLORegression` or crash-free `RolloutTimeout`), set *`spec.roles[].promoteArtifact`* to re-run Canary without re-forging; for `Hard` faults, fix the root cause and re-forge. |
+| Re-promote rejected | `status.roles[].lastPromoteRequest.state: Rejected` | Check `lastPromoteRequest.reason` (`HardQuarantined`, `ModeNotActive`, `ArtifactNotFound`, `ArtifactNotResolved`, `UnsupportedSource`, `TargetDeploymentMismatch`, `UnverifiedRunnerPromotionBlocked`, `SourceLost`, `PeerSyncDisabled`, `CompatibilityMismatch`, `TopologyMismatch`, `EngineImageDigestMismatch`, `PinTimeout`, `PreflightTimeout`, `PromotionRejected`) and `RepromotionRejected` Events. |
 | Reopen skipped | Generation `Skipped` (`SLOGapUnreachableByKernel`, `ReopenBudgetExhausted`) | Scale replicas or parallelism when kernel share cannot close the gap, or wait for *`reopenWindowSeconds`*. |
 | SLO still below after promotion | `activeKernelArtifact` bound with positive `device_aot` dispatch hits, `gpustack_forger_slo_met` at `0` with sustained `gpustack_forger_slo_deficit_windows` | Kernel share hit its Amdahl ceiling or prefill bursts inflate *ITL* `p95`; keep the active bundle and scale replicas (`ModelDeploymentScaler`), disaggregate Prefill/Decode, or recalibrate *`spec.roles[].slo`*. |
 

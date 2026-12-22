@@ -3,6 +3,7 @@
 package v1alpha1
 
 import (
+	workerv1alpha1 "gpustack.ai/gpustack/api/worker/v1alpha1"
 	v1 "gpustack.ai/gpustack/pkg/kubeclients/applyconfiguration/api/v1"
 )
 
@@ -36,6 +37,12 @@ type ModelKernelArtifactStatusApplyConfiguration struct {
 	// Conditions reports Resolved, Degraded, and Pinned state for this kernel artifact.
 	//
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	// QuarantineSeverity classifies whether Quarantined is a Hard runtime fault (crash, load
+	// error, unsupported artifact, zero dispatch hits, compatibility/digest/source fault) or a
+	// Soft environmental or SLO rollback (CanarySLORegression, RolloutTimeout) eligible for
+	// explicit re-promotion. Empty when not quarantined.
+	//
+	QuarantineSeverity *workerv1alpha1.ModelKernelArtifactQuarantineSeverity `json:"quarantineSeverity,omitempty"`
 }
 
 // ModelKernelArtifactStatusApplyConfiguration constructs a declarative configuration of the ModelKernelArtifactStatus type for use with
@@ -102,5 +109,13 @@ func (b *ModelKernelArtifactStatusApplyConfiguration) WithConditions(values ...*
 		}
 		b.Conditions = append(b.Conditions, *values[i])
 	}
+	return b
+}
+
+// WithQuarantineSeverity sets the QuarantineSeverity field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the QuarantineSeverity field is set to the value of the last call.
+func (b *ModelKernelArtifactStatusApplyConfiguration) WithQuarantineSeverity(value workerv1alpha1.ModelKernelArtifactQuarantineSeverity) *ModelKernelArtifactStatusApplyConfiguration {
+	b.QuarantineSeverity = &value
 	return b
 }

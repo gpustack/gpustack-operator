@@ -2089,10 +2089,18 @@ func (r *ModelDeploymentForgerReconciler) revertInconclusivePromotion(
 		FinishedAt:     &finMeta,
 	})
 
+	isRepromotion := roleHasActiveRepromotionForArtifact(rs, artifactName)
 	rs.ActiveKernelArtifact = revertTarget
 	rs.PreviousKernelArtifact = ""
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 	recordForgerPromotionMetric(forgerPromotionOutcomeSkipped)
+	if isRepromotion {
+		rs.LastPromoteRequest.State = workercore.ModelDeploymentForgerPromoteRequestStateRolledBack
+		rs.LastPromoteRequest.Reason = reason
+		rs.LastPromoteRequest.Message = message
+		rs.LastPromoteRequest.ObservedGeneration = mdf.Generation
+		rs.LastPromoteRequest.CompletedAt = &finMeta
+	}
 
 	if r.Recorder != nil {
 		r.Recorder.Eventf(mdf, core.EventTypeWarning, reason,
@@ -2104,6 +2112,9 @@ func (r *ModelDeploymentForgerReconciler) revertInconclusivePromotion(
 	r.updateSummaryReadyCondition(mdf, now)
 	if err := r.updateStatus(ctx, before, mdf); err != nil {
 		return ctrl.Result{}, err
+	}
+	if isRepromotion {
+		recordForgerRepromotionMetric(forgerRepromotionResultRolledBack)
 	}
 	*before = *mdf.DeepCopy()
 	_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleName)

@@ -52,6 +52,10 @@ type ModelDeploymentForgerRoleStatusApplyConfiguration struct {
 	// artifact format (such as "python_source" or "device_aot") parsed from sentinel runtime_config.
 	//
 	KernelDispatchByFormat []ModelDeploymentForgerArtifactFormatDispatchApplyConfiguration `json:"kernelDispatchByFormat,omitempty"`
+	// LastPromoteRequest records the observed state and outcome of the most recent explicit
+	// spec.roles[].promoteArtifact request for this role.
+	//
+	LastPromoteRequest *ModelDeploymentForgerPromoteRequestStatusApplyConfiguration `json:"lastPromoteRequest,omitempty"`
 }
 
 // ModelDeploymentForgerRoleStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleStatus type for use with
@@ -160,5 +164,13 @@ func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithKernelDispatchBy
 		}
 		b.KernelDispatchByFormat = append(b.KernelDispatchByFormat, *values[i])
 	}
+	return b
+}
+
+// WithLastPromoteRequest sets the LastPromoteRequest field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LastPromoteRequest field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleStatusApplyConfiguration) WithLastPromoteRequest(value *ModelDeploymentForgerPromoteRequestStatusApplyConfiguration) *ModelDeploymentForgerRoleStatusApplyConfiguration {
+	b.LastPromoteRequest = value
 	return b
 }

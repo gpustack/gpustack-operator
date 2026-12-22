@@ -90,6 +90,9 @@ returning 0 says nothing about a `.sh` in the same commit.
 
 - Use `snake_case` for multi-word Go filenames (`instance_type.go`, never `instancetype.go`); accept
   interfaces and return concrete types.
+- Check and reuse helpers under `pkg/utils/` (`stringx` for hashing/hex/strings, `json` instead of
+  `encoding/json`, `slicex`, `mapx`, `ctrlclix`, `httpx`, `osx`, `waitx`, `datax`, etc.) before
+  writing ad-hoc stdlib wrappers.
 - Handle errors explicitly and do not use panics for control flow.
 - Document exported APIs with behavior and constraints. Keep comments in all source files plain
   and short, without emoji, decorative symbols or circled digits; never put spec task IDs in Go comments.

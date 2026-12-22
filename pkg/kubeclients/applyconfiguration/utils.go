@@ -1566,6 +1566,10 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerModelUsageApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerProbeSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerProbeSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerPromoteArtifactSpec"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerPromoteArtifactSpecApplyConfiguration{}
+	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerPromoteRequestStatus"):
+		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerPromoteRequestStatusApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleSLOSpec"):
 		return &applyconfigurationworkerv1alpha1.ModelDeploymentForgerRoleSLOSpecApplyConfiguration{}
 	case workerv1alpha1.SchemeGroupVersion.WithKind("ModelDeploymentForgerRoleSLOStatus"):

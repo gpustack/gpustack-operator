@@ -30,6 +30,10 @@ func TestModelDeploymentForgerCRDSchemaBoundsAndDefaults(t *testing.T) {
 	assert.InDelta(t, 1, *role.Properties["maxKernelsPerGeneration"].Minimum, 0)
 	require.NotNil(t, role.Properties["maxKernelsPerGeneration"].Maximum)
 	assert.InDelta(t, 16, *role.Properties["maxKernelsPerGeneration"].Maximum, 0)
+	promoteArtifact := role.Properties["promoteArtifact"]
+	assert.Contains(t, promoteArtifact.Properties, "name")
+	assert.Contains(t, promoteArtifact.Properties, "requestID")
+	assert.ElementsMatch(t, []string{"name"}, promoteArtifact.Required)
 
 	probe := spec.Properties["probe"]
 	require.NotNil(t, probe.Default)
@@ -90,6 +94,9 @@ func TestModelDeploymentForgerCRDSchemaBoundsAndDefaults(t *testing.T) {
 		`"Idle"`, `"Probing"`, `"Forging"`, `"Verifying"`, `"Publishing"`, `"Promoting"`,
 	}, enumValues(t, *roleStatus, "phase"))
 	assert.Contains(t, roleStatus.Properties, "kernelDispatchByFormat")
+	assert.Contains(t, roleStatus.Properties, "lastPromoteRequest")
+	lastPromote := roleStatus.Properties["lastPromoteRequest"]
+	assert.ElementsMatch(t, []string{`"Promoting"`, `"Succeeded"`, `"RolledBack"`, `"Rejected"`}, enumValues(t, lastPromote, "state"))
 	require.NotNil(t, roleStatus.Properties["generations"].MaxItems)
 	assert.Equal(t, int64(1), *roleStatus.Properties["generations"].MaxItems)
 	genStatus := roleStatus.Properties["generations"].Items.Schema

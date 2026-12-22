@@ -183,6 +183,47 @@ const (
 	// ModelDeploymentForgerReasonEnginePluginRequired says the target serving Pod does not have a
 	// ForgeEnginePlugin/v1 bundle staged for sentinel probing.
 	ModelDeploymentForgerReasonEnginePluginRequired = "EnginePluginRequired"
+
+	// ModelDeploymentForgerReasonCanaryPodCrash says a canary Pod mounting the candidate kernel
+	// artifact crashed before convergence.
+	ModelDeploymentForgerReasonCanaryPodCrash = "CanaryPodCrash"
+
+	// ModelDeploymentForgerReasonRolloutTimeout says a canary rollout did not converge within the
+	// configured failure timeout without observing a fatal container crash.
+	ModelDeploymentForgerReasonRolloutTimeout = "RolloutTimeout"
+
+	// ModelDeploymentForgerReasonRepromoted says an explicit promoteArtifact request converged
+	// through canary verification without running ForgeSandbox.
+	ModelDeploymentForgerReasonRepromoted = "Repromoted"
+
+	// ModelDeploymentForgerReasonHardQuarantined says an explicit promoteArtifact request targeted
+	// a Hard-quarantined ModelKernelArtifact and was refused.
+	ModelDeploymentForgerReasonHardQuarantined = "HardQuarantined"
+
+	// ModelDeploymentForgerReasonCompatibilityMismatch says an explicit promoteArtifact request
+	// targeted an artifact whose engine, version, manufacturer, architecture, or kernel keys do
+	// not match the target role.
+	ModelDeploymentForgerReasonCompatibilityMismatch = "CompatibilityMismatch"
+
+	// ModelDeploymentForgerReasonTopologyMismatch says an explicit promoteArtifact request targeted
+	// an artifact whose recorded topology digest does not match the current target role topology.
+	ModelDeploymentForgerReasonTopologyMismatch = "TopologyMismatch"
+
+	// ModelDeploymentForgerReasonEngineImageDigestMismatch says an explicit promoteArtifact request
+	// targeted an artifact whose recorded engine image digest does not match the target role.
+	ModelDeploymentForgerReasonEngineImageDigestMismatch = "EngineImageDigestMismatch"
+
+	// ModelDeploymentForgerReasonTargetDeploymentMismatch says an explicit promoteArtifact request
+	// targeted a forged artifact built for a different ModelDeployment.
+	ModelDeploymentForgerReasonTargetDeploymentMismatch = "TargetDeploymentMismatch"
+
+	// ModelDeploymentForgerReasonModeNotActive says an explicit promoteArtifact request cannot run
+	// while spec.mode is not Active.
+	ModelDeploymentForgerReasonModeNotActive = "ModeNotActive"
+
+	// ModelDeploymentForgerReasonAlreadyActive says an explicit promoteArtifact request named the
+	// ModelKernelArtifact already active and converged on the target role.
+	ModelDeploymentForgerReasonAlreadyActive = "AlreadyActive"
 )
 
 // ModelDeploymentForgerBinding is the JSON payload stored in the forger-binding annotation on a
@@ -382,6 +423,32 @@ type ModelDeploymentForgerRoleSpec struct {
 	//
 	// +optional
 	SLO *ModelDeploymentForgerRoleSLOSpec `json:"slo,omitempty" protobuf:"bytes,4,opt,name=slo"`
+
+	// PromoteArtifact optionally requests explicit promotion of an existing verified
+	// ModelKernelArtifact in this namespace onto this role without launching ForgeSandbox.
+	// Edge-triggered on (name, requestID) against status.roles[].lastPromoteRequest.
+	//
+	// +optional
+	PromoteArtifact *ModelDeploymentForgerPromoteArtifactSpec `json:"promoteArtifact,omitempty" protobuf:"bytes,5,opt,name=promoteArtifact"` // nolint: lll
+}
+
+// ModelDeploymentForgerPromoteArtifactSpec requests explicit promotion of an existing verified
+// ModelKernelArtifact onto one role through the forger's Canary gate without re-forging.
+type ModelDeploymentForgerPromoteArtifactSpec struct {
+	// Name is the ModelKernelArtifact in this namespace to promote onto this role.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=253
+	Name string `json:"name" protobuf:"bytes,1,name=name"`
+
+	// RequestID is an optional caller-chosen idempotency token. When omitted, Name acts as the
+	// effective token. Change RequestID to retry promotion of the same artifact after a terminal
+	// outcome.
+	//
+	// +optional
+	// +k8s:validation:maxLength=64
+	RequestID string `json:"requestID,omitempty" protobuf:"bytes,2,opt,name=requestID"`
 }
 
 // ModelDeploymentForgerSLOScope selects whether service-level objective throughput targets are
@@ -1087,6 +1154,81 @@ type ModelDeploymentForgerRoleStatus struct {
 	// +listMapKey=artifactFormat
 	// +k8s:validation:maxItems=8
 	KernelDispatchByFormat []ModelDeploymentForgerArtifactFormatDispatch `json:"kernelDispatchByFormat,omitempty" protobuf:"bytes,11,rep,name=kernelDispatchByFormat"` // nolint: lll
+
+	// LastPromoteRequest records the observed state and outcome of the most recent explicit
+	// spec.roles[].promoteArtifact request for this role.
+	//
+	// +optional
+	LastPromoteRequest *ModelDeploymentForgerPromoteRequestStatus `json:"lastPromoteRequest,omitempty" protobuf:"bytes,12,opt,name=lastPromoteRequest"` // nolint: lll
+}
+
+// ModelDeploymentForgerPromoteRequestState names the lifecycle state of an explicit
+// spec.roles[].promoteArtifact request.
+// +enum
+type ModelDeploymentForgerPromoteRequestState string
+
+const (
+	// ModelDeploymentForgerPromoteRequestStatePromoting indicates the requested artifact passed
+	// preflight validation and is rolling out under Canary verification.
+	ModelDeploymentForgerPromoteRequestStatePromoting ModelDeploymentForgerPromoteRequestState = "Promoting"
+
+	// ModelDeploymentForgerPromoteRequestStateSucceeded indicates the requested artifact converged
+	// across the target role or was already active.
+	ModelDeploymentForgerPromoteRequestStateSucceeded ModelDeploymentForgerPromoteRequestState = "Succeeded"
+
+	// ModelDeploymentForgerPromoteRequestStateRolledBack indicates the requested artifact failed
+	// Canary verification or timed out and was rolled back.
+	ModelDeploymentForgerPromoteRequestStateRolledBack ModelDeploymentForgerPromoteRequestState = "RolledBack"
+
+	// ModelDeploymentForgerPromoteRequestStateRejected indicates preflight validation refused the
+	// requested artifact before rollout began.
+	ModelDeploymentForgerPromoteRequestStateRejected ModelDeploymentForgerPromoteRequestState = "Rejected"
+)
+
+// ModelDeploymentForgerPromoteRequestStatus records the observed progress and terminal outcome of
+// one explicit spec.roles[].promoteArtifact request.
+type ModelDeploymentForgerPromoteRequestStatus struct {
+	// ArtifactName is the ModelKernelArtifact named by the request.
+	//
+	// +required
+	// +k8s:validation:minLength=1
+	// +k8s:validation:maxLength=253
+	ArtifactName string `json:"artifactName" protobuf:"bytes,1,name=artifactName"`
+
+	// RequestID is the effective idempotency token of the request (spec requestID, or artifactName
+	// when requestID was omitted).
+	//
+	// +optional
+	// +k8s:validation:maxLength=64
+	RequestID string `json:"requestID,omitempty" protobuf:"bytes,2,opt,name=requestID"`
+
+	// State is the current or terminal state of this promote request.
+	//
+	// +required
+	// +k8s:validation:enum=["Promoting","Succeeded","RolledBack","Rejected"]
+	State ModelDeploymentForgerPromoteRequestState `json:"state" protobuf:"bytes,3,name=state,casttype=ModelDeploymentForgerPromoteRequestState"` // nolint: lll
+
+	// Reason is a machine-readable reason code for State.
+	//
+	// +optional
+	Reason string `json:"reason,omitempty" protobuf:"bytes,4,opt,name=reason"`
+
+	// Message provides human-readable context for State.
+	//
+	// +optional
+	Message string `json:"message,omitempty" protobuf:"bytes,5,opt,name=message"`
+
+	// ObservedGeneration is the ModelDeploymentForger metadata.generation when this request was
+	// evaluated.
+	//
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,6,opt,name=observedGeneration"`
+
+	// CompletedAt records when this request reached a terminal state (Succeeded, RolledBack, or
+	// Rejected).
+	//
+	// +optional
+	CompletedAt *meta.Time `json:"completedAt,omitempty" protobuf:"bytes,7,opt,name=completedAt"`
 }
 
 // ModelDeploymentForgerArtifactFormatDispatch summarizes observed serving dispatch counters for one

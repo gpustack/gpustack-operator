@@ -28,6 +28,8 @@ const (
 	modelKernelArtifactMaxNameLen    = 253
 	modelKernelArtifactMaxUIDLen     = 128
 	modelKernelArtifactMaxVersionLen = 64
+
+	modelKernelArtifactForgerAnnotationPrefix = "forger.gpustack.ai/"
 )
 
 // modelKernelArtifactCommitPattern matches a full 40-character lowercase hexadecimal Git commit SHA.
@@ -105,18 +107,76 @@ func (*ModelKernelArtifactWebhook) ValidateDelete(
 func (r *ModelKernelArtifactWebhook) validateModelKernelArtifact(
 	ctx context.Context, mka, old *workercore.ModelKernelArtifact,
 ) field.ErrorList {
+	var errs field.ErrorList
+	errs = append(errs, r.validateModelKernelArtifactForgerAnnotations(ctx, old, mka)...)
+
 	specPath := field.NewPath("spec")
 	if old != nil {
 		if !kubemeta.DeepEqual(mka.Spec, old.Spec) {
-			return field.ErrorList{field.Invalid(specPath, mka.Spec, modelKernelArtifactIdentityMessage)}
+			errs = append(errs, field.Invalid(specPath, mka.Spec, modelKernelArtifactIdentityMessage))
 		}
-		// An unchanged spec was already validated at creation; metadata and finalizer updates must
-		// remain allowed without stranding stored artifacts.
+		// An unchanged spec was already validated at creation; non-forger metadata and finalizer
+		// updates remain allowed without stranding stored artifacts.
+		return errs
+	}
+
+	errs = append(errs, r.validateModelKernelArtifactSource(ctx, &mka.Spec.Source, specPath.Child("source"))...)
+	errs = append(errs, validateModelKernelArtifactCompatibility(&mka.Spec.Compatibility, specPath.Child("compatibility"))...)
+	return errs
+}
+
+func (r *ModelKernelArtifactWebhook) validateModelKernelArtifactForgerAnnotations(
+	ctx context.Context, old, mka *workercore.ModelKernelArtifact,
+) field.ErrorList {
+	var oldAnns map[string]string
+	if old != nil {
+		oldAnns = old.Annotations
+	}
+	newAnns := mka.Annotations
+
+	changedKeys := sets.New[string]()
+	for k, v := range newAnns {
+		if !strings.HasPrefix(k, modelKernelArtifactForgerAnnotationPrefix) {
+			continue
+		}
+		if oldV, ok := oldAnns[k]; !ok || oldV != v {
+			changedKeys.Insert(k)
+		}
+	}
+	for k := range oldAnns {
+		if !strings.HasPrefix(k, modelKernelArtifactForgerAnnotationPrefix) {
+			continue
+		}
+		if _, ok := newAnns[k]; !ok {
+			changedKeys.Insert(k)
+		}
+	}
+	if changedKeys.Len() == 0 {
 		return nil
 	}
 
-	errs := r.validateModelKernelArtifactSource(ctx, &mka.Spec.Source, specPath.Child("source"))
-	errs = append(errs, validateModelKernelArtifactCompatibility(&mka.Spec.Compatibility, specPath.Child("compatibility"))...)
+	req, err := ctrladmission.RequestFromContext(ctx)
+	if err != nil {
+		return field.ErrorList{field.Forbidden(
+			field.NewPath("metadata", "annotations"),
+			fmt.Sprintf("only the operator worker may manage %s* annotations: %v",
+				modelKernelArtifactForgerAnnotationPrefix, err),
+		)}
+	}
+	if r.worker != "" && req.UserInfo.Username == r.worker {
+		return nil
+	}
+
+	annPath := field.NewPath("metadata", "annotations")
+	keys := changedKeys.UnsortedList()
+	slices.Sort(keys)
+	errs := make(field.ErrorList, 0, len(keys))
+	for _, k := range keys {
+		errs = append(errs, field.Forbidden(annPath.Key(k), fmt.Sprintf(
+			"only the operator worker may set, change, or remove %q (caller %q)",
+			k, req.UserInfo.Username,
+		)))
+	}
 	return errs
 }
 

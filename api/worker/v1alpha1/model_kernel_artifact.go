@@ -88,6 +88,7 @@ const (
 // +k8s:crd-gen:printcolumn:name="Resolved",type="string",jsonPath=".status.conditions[?(@.type=='Resolved')].status"
 // +k8s:crd-gen:printcolumn:name="Ready",type="integer",jsonPath=".status.nodes.ready"
 // +k8s:crd-gen:printcolumn:name="Quarantined",type="boolean",jsonPath=".status.quarantined"
+// +k8s:crd-gen:printcolumn:name="Severity",type="string",jsonPath=".status.quarantineSeverity",priority=1
 // +k8s:crd-gen:printcolumn:name="Age",type="date",jsonPath=".metadata.creationTimestamp"
 type ModelKernelArtifact struct {
 	meta.TypeMeta   `json:",inline"`
@@ -289,7 +290,31 @@ type ModelKernelArtifactStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []gpustack.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,7,rep,name=conditions"` // nolint: lll
+
+	// QuarantineSeverity classifies whether Quarantined is a Hard runtime fault (crash, load
+	// error, unsupported artifact, zero dispatch hits, compatibility/digest/source fault) or a
+	// Soft environmental or SLO rollback (CanarySLORegression, RolloutTimeout) eligible for
+	// explicit re-promotion. Empty when not quarantined.
+	//
+	// +optional
+	// +k8s:validation:enum=["Hard","Soft"]
+	QuarantineSeverity ModelKernelArtifactQuarantineSeverity `json:"quarantineSeverity,omitempty" protobuf:"bytes,8,opt,name=quarantineSeverity,casttype=ModelKernelArtifactQuarantineSeverity"` // nolint: lll
 }
+
+// ModelKernelArtifactQuarantineSeverity classifies whether a quarantined ModelKernelArtifact hit a
+// Hard runtime/correctness fault or a Soft environmental/SLO rollback.
+// +enum
+type ModelKernelArtifactQuarantineSeverity string
+
+const (
+	// ModelKernelArtifactQuarantineSeverityHard indicates a runtime, crash, ABI, dispatch, or
+	// source fault that must never be re-promoted.
+	ModelKernelArtifactQuarantineSeverityHard ModelKernelArtifactQuarantineSeverity = "Hard"
+
+	// ModelKernelArtifactQuarantineSeveritySoft indicates an environmental or Canary SLO rollback
+	// where the verified bundle loaded cleanly and remains eligible for explicit re-promotion.
+	ModelKernelArtifactQuarantineSeveritySoft ModelKernelArtifactQuarantineSeverity = "Soft"
+)
 
 // ModelKernelArtifactResolved records the verified content identity of a resolved kernel source.
 type ModelKernelArtifactResolved struct {

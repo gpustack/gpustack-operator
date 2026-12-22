@@ -2295,3 +2295,139 @@ func TestModelDeploymentForgerTargetImprovementPercentRejectsNonNumeric(t *testi
 		})
 	}
 }
+
+func TestModelDeploymentForgerWebhookPromoteArtifact(t *testing.T) {
+	t.Parallel()
+
+	newMKA := func(name string, quarantined bool, sev workercore.ModelKernelArtifactQuarantineSeverity, reason string) *workercore.ModelKernelArtifact {
+		return &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: name},
+			Status: workercore.ModelKernelArtifactStatus{
+				Quarantined:        quarantined,
+				QuarantineSeverity: sev,
+				QuarantineReason:   reason,
+			},
+		}
+	}
+
+	t.Run("create validation", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name      string
+			objs      []ctrlcli.Object
+			promote   *workercore.ModelDeploymentForgerPromoteArtifactSpec
+			wantField string
+		}{
+			{
+				name:    "valid unquarantined artifact with requestID",
+				objs:    []ctrlcli.Object{newMKA("mk-gen-1", false, "", "")},
+				promote: &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-gen-1", RequestID: "retry-1"},
+			},
+			{
+				name: "valid Soft-quarantined artifact without requestID",
+				objs: []ctrlcli.Object{newMKA(
+					"mk-soft-1", true,
+					workercore.ModelKernelArtifactQuarantineSeveritySoft,
+					workercore.ModelDeploymentForgerReasonCanarySLORegression,
+				)},
+				promote: &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-soft-1"},
+			},
+			{
+				name: "valid legacy Soft-quarantined CanarySLORegression artifact",
+				objs: []ctrlcli.Object{newMKA(
+					"mk-legacy-soft", true, "",
+					workercore.ModelDeploymentForgerReasonCanarySLORegression,
+				)},
+				promote: &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-legacy-soft"},
+			},
+			{
+				name:    "missing artifact passes syntax-only admission",
+				promote: &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-not-yet-created"},
+			},
+			{
+				name:      "empty name rejected",
+				promote:   &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "   "},
+				wantField: "spec.roles[0].promoteArtifact.name",
+			},
+			{
+				name:      "invalid DNS-1123 name rejected",
+				promote:   &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "INVALID_NAME"},
+				wantField: "spec.roles[0].promoteArtifact.name",
+			},
+			{
+				name:      "whitespace in requestID rejected",
+				promote:   &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-gen-1", RequestID: "retry 1"},
+				wantField: "spec.roles[0].promoteArtifact.requestID",
+			},
+			{
+				name:      "oversized requestID rejected",
+				promote:   &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-gen-1", RequestID: strings.Repeat("a", 65)},
+				wantField: "spec.roles[0].promoteArtifact.requestID",
+			},
+			{
+				name: "Hard-quarantined artifact rejected",
+				objs: []ctrlcli.Object{newMKA(
+					"mk-hard-1", true,
+					workercore.ModelKernelArtifactQuarantineSeverityHard,
+					"KernelLoadError",
+				)},
+				promote:   &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-hard-1", RequestID: "r1"},
+				wantField: "spec.roles[0].promoteArtifact.name",
+			},
+			{
+				name: "legacy KernelNotDispatched artifact rejected as Hard",
+				objs: []ctrlcli.Object{newMKA(
+					"mk-legacy-hard", true, "",
+					workercore.ModelDeploymentForgerReasonKernelNotDispatched,
+				)},
+				promote:   &workercore.ModelDeploymentForgerPromoteArtifactSpec{Name: "mk-legacy-hard"},
+				wantField: "spec.roles[0].promoteArtifact.name",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				wh := newTestForgerWebhook(tc.objs...)
+				in := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+					m.Spec.Roles[0].PromoteArtifact = tc.promote
+				})
+				_, err := wh.ValidateCreate(context.Background(), in)
+				if tc.wantField == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.Error(t, err)
+				assertInvalidField(t, err, tc.wantField)
+			})
+		}
+	})
+
+	t.Run("unchanged promoteArtifact does not block suspend or mode change even if artifact later becomes Hard-quarantined", func(t *testing.T) {
+		t.Parallel()
+		hardMKA := newMKA(
+			"mk-gen-1", true,
+			workercore.ModelKernelArtifactQuarantineSeverityHard,
+			workercore.ModelDeploymentForgerReasonCanaryPodCrash,
+		)
+		wh := newTestForgerWebhook(hardMKA)
+
+		oldObj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Roles[0].PromoteArtifact = &workercore.ModelDeploymentForgerPromoteArtifactSpec{
+				Name:      "mk-gen-1",
+				RequestID: "r1",
+			}
+		})
+		suspended := oldObj.DeepCopy()
+		suspended.Spec.Suspend = true
+		_, err := wh.ValidateUpdate(context.Background(), oldObj, suspended)
+		require.NoError(t, err, "suspending with unchanged promoteArtifact must succeed")
+
+		retried := oldObj.DeepCopy()
+		retried.Spec.Roles[0].PromoteArtifact.RequestID = "r2"
+		_, err = wh.ValidateUpdate(context.Background(), oldObj, retried)
+		require.Error(t, err, "bumping requestID against a Hard-quarantined artifact must be rejected")
+		assertInvalidField(t, err, "spec.roles[0].promoteArtifact.name")
+	})
+}
