@@ -70,10 +70,11 @@ func newTestAPIService(svc apireg.ServiceReference, ca []byte) *apireg.APIServic
 			Name: testAPIServiceName,
 		},
 		Spec: apireg.APIServiceSpec{
-			Group:                "worker.gpustack.ai",
-			Version:              "v1alpha1",
-			GroupPriorityMinimum: 100,
-			VersionPriority:      100,
+			Group:                 "worker.gpustack.ai",
+			Version:               "v1alpha1",
+			GroupPriorityMinimum:  100,
+			VersionPriority:       100,
+			InsecureSkipTLSVerify: len(ca) == 0,
 			Service: &apireg.ServiceReference{
 				Namespace: svc.Namespace,
 				Name:      svc.Name,
@@ -274,22 +275,37 @@ func Test_restoreCRDs(t *testing.T) {
 // same way and are restored under the same constraints.
 func Test_restoreServices(t *testing.T) {
 	svcs := []*apireg.APIService{newTestAPIService(testServiceReference, []byte("expected-ca"))}
+	otherRef := apireg.ServiceReference{
+		Namespace: "gpustack-system",
+		Name:      "gpustack-server-operator-worker",
+		Port:      ptr.To[int32](443),
+	}
 
 	testCases := []struct {
 		name            string
 		seed            *apireg.APIService
 		wantUpdateCalls int
+		wantService     apireg.ServiceReference
 		wantCA          []byte
 	}{
 		{
 			name:            "creates a missing service",
 			wantUpdateCalls: 0,
+			wantService:     testServiceReference,
 			wantCA:          []byte("expected-ca"),
 		},
 		{
 			name:            "leaves another version of the service alone",
 			seed:            newTestAPIService(testServiceReference, []byte("other-ca")),
 			wantUpdateCalls: 0,
+			wantService:     testServiceReference,
+			wantCA:          []byte("other-ca"),
+		},
+		{
+			name:            "leaves a service referencing another backing service alone",
+			seed:            newTestAPIService(otherRef, []byte("other-ca")),
+			wantUpdateCalls: 0,
+			wantService:     otherRef,
 			wantCA:          []byte("other-ca"),
 		},
 	}
@@ -312,37 +328,108 @@ func Test_restoreServices(t *testing.T) {
 			actual, err := cli.ApiregistrationV1().APIServices().
 				Get(t.Context(), testAPIServiceName, meta.GetOptions{})
 			require.NoError(t, err)
+			require.NotNil(t, actual.Spec.Service)
+			assert.Equal(t, tc.wantService, *actual.Spec.Service)
 			assert.Equal(t, tc.wantCA, actual.Spec.CABundle)
 		})
 	}
 }
 
-// Test_InstallServices drives the same concurrent-boot path for the extension api services,
-// which the installer applies with an align function of its own.
+// Test_InstallServices drives the boot path for the extension api services, covering absent
+// creation, concurrent-boot conflict retries, zero-write idempotence, and stale backing service
+// reconciliation.
 func Test_InstallServices(t *testing.T) {
 	expectedCA := []byte("expected-ca")
 	getters := []ServiceGetter{newTestAPIService}
 
+	staleNameRef := apireg.ServiceReference{
+		Namespace: "gpustack-system",
+		Name:      "gpustack-server-operator-worker",
+		Port:      ptr.To[int32](443),
+	}
+	staleNamespaceRef := apireg.ServiceReference{
+		Namespace: "old-system",
+		Name:      "gpustack-worker",
+		Port:      ptr.To[int32](443),
+	}
+	stalePortRef := apireg.ServiceReference{
+		Namespace: "gpustack-system",
+		Name:      "gpustack-worker",
+		Port:      ptr.To[int32](31443),
+	}
+	nilServiceSeed := func() *apireg.APIService {
+		s := newTestAPIService(testServiceReference, expectedCA)
+		s.Spec.Service = nil
+		return s
+	}
+
 	testCases := []struct {
 		name            string
 		seed            *apireg.APIService
+		ca              []byte
 		conflicts       int
 		wantUpdateCalls int
 	}{
 		{
 			name:            "creates an absent service",
+			ca:              expectedCA,
 			wantUpdateCalls: 0,
 		},
 		{
 			name:            "retries a conflicting update",
 			seed:            newTestAPIService(testServiceReference, []byte("stale-ca")),
+			ca:              expectedCA,
 			conflicts:       1,
 			wantUpdateCalls: 2,
 		},
 		{
 			name:            "skips an aligned service",
-			seed:            newTestAPIService(testServiceReference, []byte("expected-ca")),
+			seed:            newTestAPIService(testServiceReference, expectedCA),
+			ca:              expectedCA,
 			wantUpdateCalls: 0,
+		},
+		{
+			name:            "reconciles a stale service name with unchanged CA",
+			seed:            newTestAPIService(staleNameRef, expectedCA),
+			ca:              expectedCA,
+			wantUpdateCalls: 1,
+		},
+		{
+			name:            "reconciles a stale service namespace with unchanged CA",
+			seed:            newTestAPIService(staleNamespaceRef, expectedCA),
+			ca:              expectedCA,
+			wantUpdateCalls: 1,
+		},
+		{
+			name:            "reconciles a stale port with matching service and CA",
+			seed:            newTestAPIService(stalePortRef, expectedCA),
+			ca:              expectedCA,
+			wantUpdateCalls: 1,
+		},
+		{
+			name:            "reconciles a non-empty CA bundle to enforce TLS verify",
+			seed:            newTestAPIService(testServiceReference, nil),
+			ca:              expectedCA,
+			wantUpdateCalls: 1,
+		},
+		{
+			name:            "reconciles an empty CA bundle to skip TLS verify",
+			seed:            newTestAPIService(testServiceReference, expectedCA),
+			ca:              nil,
+			wantUpdateCalls: 1,
+		},
+		{
+			name:            "reconciles a nil service reference with unchanged CA",
+			seed:            nilServiceSeed(),
+			ca:              expectedCA,
+			wantUpdateCalls: 1,
+		},
+		{
+			name:            "retries a conflicting update on a stale service reference",
+			seed:            newTestAPIService(staleNameRef, expectedCA),
+			ca:              expectedCA,
+			conflicts:       1,
+			wantUpdateCalls: 2,
 		},
 	}
 
@@ -358,7 +445,7 @@ func Test_InstallServices(t *testing.T) {
 			updates := &flakyUpdates{resource: testAPIResource, remain: tc.conflicts}
 			cli.PrependReactor("update", testAPIResource, updates.react)
 
-			err := InstallServices(t.Context(), cli, testServiceReference, expectedCA, getters)
+			err := InstallServices(t.Context(), cli, testServiceReference, tc.ca, getters)
 			require.NoError(t, err)
 
 			assert.Equal(t, tc.wantUpdateCalls, updates.count(), "update calls")
@@ -366,7 +453,10 @@ func Test_InstallServices(t *testing.T) {
 			actual, err := cli.ApiregistrationV1().APIServices().
 				Get(t.Context(), testAPIServiceName, meta.GetOptions{})
 			require.NoError(t, err)
-			assert.Equal(t, expectedCA, actual.Spec.CABundle)
+			require.NotNil(t, actual.Spec.Service)
+			assert.Equal(t, testServiceReference, *actual.Spec.Service)
+			assert.Equal(t, tc.ca, actual.Spec.CABundle)
+			assert.Equal(t, len(tc.ca) == 0, actual.Spec.InsecureSkipTLSVerify)
 		})
 	}
 }
