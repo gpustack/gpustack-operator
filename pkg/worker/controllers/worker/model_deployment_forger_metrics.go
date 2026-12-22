@@ -25,6 +25,12 @@ const (
 	forgerPromotionOutcomeRolledBack = "rolled_back"
 	forgerPromotionOutcomeFailed     = "failed"
 	forgerPromotionOutcomeSkipped    = "skipped"
+
+	forgerRepromotionResultStarted       = "started"
+	forgerRepromotionResultSucceeded     = "succeeded"
+	forgerRepromotionResultAlreadyActive = "already_active"
+	forgerRepromotionResultRolledBack    = "rolled_back"
+	forgerRepromotionResultRejected      = "rejected"
 )
 
 var (
@@ -64,6 +70,12 @@ var (
 		Name: "gpustack_forger_rollbacks_total",
 		Help: "Total automatic kernel artifact rollbacks triggered by ModelDeploymentForger, by reason.",
 	}, []string{"reason"})
+
+	// ForgerRepromotionsTotal counts explicit promoteArtifact re-promotion outcomes.
+	ForgerRepromotionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gpustack_forger_repromotions_total",
+		Help: "Total explicit ModelKernelArtifact re-promotions triggered by ModelDeploymentForger, by result.",
+	}, []string{"result"})
 
 	// ForgerKernelDispatchHitsTotal counts observed forged kernel execution deltas by mode.
 	ForgerKernelDispatchHitsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -117,6 +129,7 @@ func ForgerMetricCollectors() []prometheus.Collector {
 		ForgerSandboxRunsTotal,
 		ForgerPromotionsTotal,
 		ForgerRollbacksTotal,
+		ForgerRepromotionsTotal,
 		ForgerKernelDispatchHitsTotal,
 		ForgerKernelArtifactFormatDispatchHitsTotal,
 		ForgerKernelCompileBypassesTotal,
@@ -200,6 +213,14 @@ func recordForgerRollbackMetric(reason string) {
 		reason = "Unknown"
 	}
 	ForgerRollbacksTotal.WithLabelValues(reason).Inc()
+}
+
+func recordForgerRepromotionMetric(result string) {
+	ensureForgerMetricsRegistered()
+	if result == "" {
+		result = forgerRepromotionResultRejected
+	}
+	ForgerRepromotionsTotal.WithLabelValues(result).Inc()
 }
 
 func recordForgerCanarySLOVerdictMetric(verdict string) {

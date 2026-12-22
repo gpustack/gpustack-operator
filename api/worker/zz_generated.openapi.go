@@ -230,6 +230,8 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerList{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref),
 		v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref),
 		v1alpha1.ModelDeploymentForgerProbeSpec{}.OpenAPIModelName():                    schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerProbeSpec(ref),
+		v1alpha1.ModelDeploymentForgerPromoteArtifactSpec{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPromoteArtifactSpec(ref),
+		v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName():         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPromoteRequestStatus(ref),
 		v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName():                  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOSpec(ref),
 		v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref),
 		v1alpha1.ModelDeploymentForgerRoleSpec{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSpec(ref),
@@ -12574,6 +12576,108 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerProbeSpec(ref comm
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPromoteArtifactSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerPromoteArtifactSpec requests explicit promotion of an existing verified ModelKernelArtifact onto one role through the forger's Canary gate without re-forging.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the ModelKernelArtifact in this namespace to promote onto this role.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](253),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"requestID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RequestID is an optional caller-chosen idempotency token. When omitted, Name acts as the effective token. Change RequestID to retry promotion of the same artifact after a terminal outcome.",
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPromoteRequestStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerPromoteRequestStatus records the observed progress and terminal outcome of one explicit spec.roles[].promoteArtifact request.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"artifactName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ArtifactName is the ModelKernelArtifact named by the request.",
+							Default:     "",
+							MinLength:   ptr.To[int64](1),
+							MaxLength:   ptr.To[int64](253),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"requestID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RequestID is the effective idempotency token of the request (spec requestID, or artifactName when requestID was omitted).",
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"state": {
+						SchemaProps: spec.SchemaProps{
+							Description: "State is the current or terminal state of this promote request.\n\n\nPossible enum values:\n - `\"Promoting\"` indicates the requested artifact passed preflight validation and is rolling out under Canary verification.\n - `\"Rejected\"` indicates preflight validation refused the requested artifact before rollout began.\n - `\"RolledBack\"` indicates the requested artifact failed Canary verification or timed out and was rolled back.\n - `\"Succeeded\"` indicates the requested artifact converged across the target role or was already active.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"Promoting", "Rejected", "RolledBack", "Succeeded"},
+						},
+					},
+					"reason": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Reason is a machine-readable reason code for State.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"message": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Message provides human-readable context for State.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"observedGeneration": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ObservedGeneration is the ModelDeploymentForger metadata.generation when this request was evaluated.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"completedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CompletedAt records when this request reached a terminal state (Succeeded, RolledBack, or Rejected).",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"artifactName", "state"},
+			},
+		},
+		Dependencies: []string{
+			metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -12750,12 +12854,18 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSpec(ref commo
 							Ref:         ref(v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName()),
 						},
 					},
+					"promoteArtifact": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PromoteArtifact optionally requests explicit promotion of an existing verified ModelKernelArtifact in this namespace onto this role without launching ForgeSandbox. Edge-triggered on (name, requestID) against status.roles[].lastPromoteRequest.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerPromoteArtifactSpec{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"name"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerPromoteArtifactSpec{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOSpec{}.OpenAPIModelName()},
 	}
 }
 
@@ -12883,12 +12993,18 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleStatus(ref com
 							},
 						},
 					},
+					"lastPromoteRequest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LastPromoteRequest records the observed state and outcome of the most recent explicit spec.roles[].promoteArtifact request for this role.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"name"},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerArtifactFormatDispatch{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerRoleSLOStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerSandboxStatus{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerStateRef{}.OpenAPIModelName()},
 	}
 }
 
@@ -19162,6 +19278,14 @@ func schema_gpustack_api_worker_v1alpha1_ModelKernelArtifactStatus(ref common.Re
 									},
 								},
 							},
+						},
+					},
+					"quarantineSeverity": {
+						SchemaProps: spec.SchemaProps{
+							Description: "QuarantineSeverity classifies whether Quarantined is a Hard runtime fault (crash, load error, unsupported artifact, zero dispatch hits, compatibility/digest/source fault) or a Soft environmental or SLO rollback (CanarySLORegression, RolloutTimeout) eligible for explicit re-promotion. Empty when not quarantined.\n\n\nPossible enum values:\n - `\"Hard\"` indicates a runtime, crash, ABI, dispatch, or source fault that must never be re-promoted.\n - `\"Soft\"` indicates an environmental or Canary SLO rollback where the verified bundle loaded cleanly and remains eligible for explicit re-promotion.",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"Hard", "Soft"},
 						},
 					},
 				},

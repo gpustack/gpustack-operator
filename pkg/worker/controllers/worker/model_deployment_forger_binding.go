@@ -135,6 +135,14 @@ func hasTerminalGenerationOutcome(
 	if rs == nil || artifactName == "" {
 		return false
 	}
+	if rs.Phase == workercore.ModelDeploymentForgerRolePhasePromoting && rs.ActiveKernelArtifact == artifactName {
+		return false
+	}
+	if rs.LastPromoteRequest != nil &&
+		rs.LastPromoteRequest.State == workercore.ModelDeploymentForgerPromoteRequestStatePromoting &&
+		rs.LastPromoteRequest.ArtifactName == artifactName {
+		return false
+	}
 	for _, g := range rs.Generations {
 		if g.ArtifactName == artifactName &&
 			(g.Outcome == workercore.ModelDeploymentForgerGenerationOutcomePromoted ||
@@ -219,6 +227,29 @@ func (r *ModelDeploymentForgerReconciler) rollbackUncommittedPromotions(
 		}
 
 		r.forgetPromotion(mdf.UID, rs.Name)
+		if rs.LastPromoteRequest != nil &&
+			rs.LastPromoteRequest.State == workercore.ModelDeploymentForgerPromoteRequestStatePromoting {
+			finMeta := meta.NewTime(now)
+			abortReason := "PromotionAborted"
+			abortMsg := "in-flight re-promotion rolled back before convergence"
+			switch {
+			case !mdf.DeletionTimestamp.IsZero():
+				abortReason = "ForgerDeleted"
+				abortMsg = "in-flight re-promotion rolled back because the forger is being deleted"
+			case mdf.Spec.Suspend:
+				abortReason = workercore.ModelDeploymentForgerReasonSuspended
+				abortMsg = "in-flight re-promotion rolled back because the forger was suspended"
+			case effectiveForgerMode(mdf) != workercore.ModelDeploymentForgerModeActive:
+				abortReason = workercore.ModelDeploymentForgerReasonModeNotActive
+				abortMsg = "in-flight re-promotion rolled back because the forger left Active mode"
+			}
+			rs.LastPromoteRequest.State = workercore.ModelDeploymentForgerPromoteRequestStateRolledBack
+			rs.LastPromoteRequest.Reason = abortReason
+			rs.LastPromoteRequest.Message = abortMsg
+			rs.LastPromoteRequest.ObservedGeneration = mdf.Generation
+			rs.LastPromoteRequest.CompletedAt = &finMeta
+			recordForgerRepromotionMetric(forgerRepromotionResultRolledBack)
+		}
 		rs.ActiveKernelArtifact = revertTarget
 		rs.PreviousKernelArtifact = ""
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
@@ -391,7 +422,8 @@ func (r *ModelDeploymentForgerReconciler) recoverDecision(
 		if committedArtifact == "" {
 			continue
 		}
-		if hasTerminalGenerationOutcome(mdf.Name, rs, committedArtifact) {
+		activeRepromote := roleHasActiveRepromotionForArtifact(rs, committedArtifact)
+		if !activeRepromote && hasTerminalGenerationOutcome(mdf.Name, rs, committedArtifact) {
 			if rs.ActiveKernelArtifact == "" {
 				rs.ActiveKernelArtifact = committedArtifact
 			}
@@ -405,14 +437,18 @@ func (r *ModelDeploymentForgerReconciler) recoverDecision(
 			rs.Phase == workercore.ModelDeploymentForgerRolePhaseIdle ||
 			rs.Phase == "" {
 			rs.ActiveKernelArtifact = committedArtifact
-			if parsedGen, genOK := parseForgerArtifactGeneration(mdf.Name, rs.Name, committedArtifact); genOK && parsedGen > rs.ActiveGeneration {
-				rs.ActiveGeneration = parsedGen
+			if !activeRepromote {
+				if parsedGen, genOK := parseForgerArtifactGeneration(mdf.Name, rs.Name, committedArtifact); genOK && parsedGen > rs.ActiveGeneration {
+					rs.ActiveGeneration = parsedGen
+				}
 			}
 		}
 		if mdf.Spec.Mode == workercore.ModelDeploymentForgerModeActive && !mdf.Spec.Suspend {
 			rs.ActiveKernelArtifact = committedArtifact
-			if parsedGen, genOK := parseForgerArtifactGeneration(mdf.Name, rs.Name, committedArtifact); genOK && parsedGen > rs.ActiveGeneration {
-				rs.ActiveGeneration = parsedGen
+			if !activeRepromote {
+				if parsedGen, genOK := parseForgerArtifactGeneration(mdf.Name, rs.Name, committedArtifact); genOK && parsedGen > rs.ActiveGeneration {
+					rs.ActiveGeneration = parsedGen
+				}
 			}
 			rs.Phase = workercore.ModelDeploymentForgerRolePhasePromoting
 		}

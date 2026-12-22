@@ -634,6 +634,9 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 	block *forgerBlockState,
 	now time.Time,
 ) (ctrl.Result, error) {
+	if handled, res, err := r.reconcileRolePromoteRequest(ctx, before, mdf, md, roleSpec, mdRole, rs, block, now); handled {
+		return res, err
+	}
 	if r.forgerRunnerMisconfiguredHold(ctx, mdf, now) {
 		return ctrl.Result{RequeueAfter: forgerIdleRetryInterval}, nil
 	}
@@ -3304,10 +3307,17 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		}
 
 		verifiedExecMode := resolveSandboxVerifiedExecutionMode(mdf, pod, sb)
+		topoDigest, engineImgDigest := r.readSandboxInputAttestationDigests(ctx, mdf.Namespace, sb.ConfigMapName, md, mdRole)
 		mkaAnnotations := map[string]string{
 			forgerRunnerFingerprintAnnotationKey:     r.forgerRunnerFingerprintWithKnowledgePacks(ctx, mdf),
 			forgerTargetDeploymentAnnotationKey:      mdf.Spec.TargetRef.Name,
 			forgerVerifiedExecutionModeAnnotationKey: verifiedExecMode,
+		}
+		if topoDigest != "" {
+			mkaAnnotations[forgerTopologyDigestAnnotationKey] = topoDigest
+		}
+		if engineImgDigest != "" {
+			mkaAnnotations[forgerEngineImageDigestAnnotationKey] = engineImgDigest
 		}
 		if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
 			mkaAnnotations[forgerSLOFingerprintAnnotationKey] = rs.SLOState.SLOFingerprint
@@ -3696,6 +3706,10 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 
 	if mdRole.KernelArtifactRef == nil || mdRole.KernelArtifactRef.Name != activeName {
 		if commitErr := r.commitRoleKernelArtifact(ctx, mdf, md, roleSpec.Name, activeName, now); commitErr != nil {
+			if (kerrors.IsInvalid(commitErr) || kerrors.IsForbidden(commitErr)) &&
+				roleHasActiveRepromotionForArtifact(rs, mka.Name) {
+				return r.abortRejectedRepromotionCommit(ctx, before, mdf, roleSpec.Name, rs, mka, commitErr, now)
+			}
 			return ctrl.Result{}, commitErr
 		}
 		r.rememberPromotion(mdf.UID, roleSpec.Name, forgerPromotionAttempt{
@@ -3766,34 +3780,55 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 			}
 		}
 
+		isRepromotion := roleHasActiveRepromotionForArtifact(rs, mka.Name)
+		outcomeReason := "Promoted"
+		outcomeMsg := "kernel artifact converged across all live role replicas"
+		if isRepromotion {
+			outcomeReason = workercore.ModelDeploymentForgerReasonRepromoted
+			outcomeMsg = "re-promoted kernel artifact converged across all live role replicas"
+		}
+		var genUsage *workercore.ModelDeploymentForgerGenerationUsage
+		if ownGen, ok := parseForgerArtifactGeneration(mdf.Name, rs.Name, mka.Name); ok && ownGen == gen {
+			genUsage = r.resolveGenerationUsage(mdf, rs.Name, gen, mka)
+		}
+
 		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 		rs.ActiveKernelArtifact = mka.Name
 		rs.PreviousKernelArtifact = ""
+		if isRepromotion {
+			rs.LastPromoteRequest.State = workercore.ModelDeploymentForgerPromoteRequestStateSucceeded
+			rs.LastPromoteRequest.Reason = "Promoted"
+			rs.LastPromoteRequest.Message = outcomeMsg
+			rs.LastPromoteRequest.ObservedGeneration = mdf.Generation
+			rs.LastPromoteRequest.CompletedAt = &finMeta
+		}
 		r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 			Generation:     gen,
 			ArtifactName:   mka.Name,
 			ManifestDigest: manifestDigest,
 			Outcome:        workercore.ModelDeploymentForgerGenerationOutcomePromoted,
-			Reason:         "Promoted",
-			Message:        r.generationMessage(mdf, rs.Name, gen, "kernel artifact converged across all live role replicas"),
+			Reason:         outcomeReason,
+			Message:        r.generationMessage(mdf, rs.Name, gen, outcomeMsg),
 			StartedAt:      &startMeta,
 			FinishedAt:     &finMeta,
-			Usage:          r.resolveGenerationUsage(mdf, rs.Name, gen, mka),
+			Usage:          genUsage,
 		})
 		r.forgetPromotion(mdf.UID, roleSpec.Name)
 		recordForgerPromotionMetric(forgerPromotionOutcomePromoted)
 		r.updateRoleSLOStateOnPromotion(ctx, mdf, md, roleSpec, mdRole, rs, manifestDigest, now)
 
+		mdf.Status.ObservedGeneration = mdf.Generation
+		if err := r.updateStatus(ctx, before, mdf); err != nil {
+			return ctrl.Result{}, err
+		}
+		if isRepromotion {
+			recordForgerRepromotionMetric(forgerRepromotionResultSucceeded)
+		}
 		if r.Recorder != nil {
 			r.Recorder.Eventf(mdf, core.EventTypeNormal, "GenerationPromoted",
 				"ModelKernelArtifact %s converged across role %s replicas", mka.Name, roleSpec.Name)
 			r.Recorder.Eventf(mka, core.EventTypeNormal, "Promoted",
 				"converged across ModelDeployment %s role %s", md.Name, roleSpec.Name)
-		}
-
-		mdf.Status.ObservedGeneration = mdf.Generation
-		if err := r.updateStatus(ctx, before, mdf); err != nil {
-			return ctrl.Result{}, err
 		}
 		*before = *mdf.DeepCopy()
 		_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleSpec.Name)
@@ -3816,7 +3851,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 	if now.Sub(promotedAt) >= failureTimeout {
 		return r.rollbackPromotion(
 			ctx, before, mdf, md, roleSpec.Name, rs, mka,
-			"RolloutTimeout",
+			workercore.ModelDeploymentForgerReasonRolloutTimeout,
 			fmt.Sprintf("canary rollout of %q did not converge within %s", mka.Name, failureTimeout),
 			now,
 		)
@@ -3876,13 +3911,20 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 	}
 
 	var liveRolePods []core.Pod
+	var candidatePods []core.Pod
 	maxOrdinal := 0
 	for i := range allPods {
 		p := &allPods[i]
 		if modelDeploymentPodRole(p) != mdRole.Name {
 			continue
 		}
-		if p.DeletionTimestamp != nil || p.Status.Phase == core.PodFailed || p.Status.Phase == core.PodSucceeded {
+		if p.DeletionTimestamp != nil || p.Status.Phase == core.PodSucceeded {
+			continue
+		}
+		if podMountsKernelRender(p, rkRender) {
+			candidatePods = append(candidatePods, *p)
+		}
+		if p.Status.Phase == core.PodFailed {
 			continue
 		}
 		liveRolePods = append(liveRolePods, *p)
@@ -3924,6 +3966,14 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 					fmt.Sprintf("Pod %s readiness reported kernel_load_error %q for %s",
 						p.Name, readyState.KernelLoadError, mka.Name), nil, nil
 			}
+		}
+	}
+
+	for i := range candidatePods {
+		p := &candidatePods[i]
+		if crashDetail, crashed := canaryPodMainContainerCrash(p); crashed {
+			return false, workercore.ModelDeploymentForgerReasonCanaryPodCrash,
+				fmt.Sprintf("Pod %s crashed while mounting %s: %s", p.Name, mka.Name, crashDetail), nil, nil
 		}
 	}
 
@@ -4498,17 +4548,22 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		} else if failedMKA.Spec.Source.NodeStore != nil {
 			failedDigest = failedMKA.Spec.Source.NodeStore.ManifestDigest
 		}
-		if !failedMKA.Status.Quarantined || failedMKA.Status.QuarantineReason != reason {
+		severity := modelforger.ClassifyQuarantineSeverity(reason)
+		if !failedMKA.Status.Quarantined ||
+			failedMKA.Status.QuarantineReason != reason ||
+			failedMKA.Status.QuarantineSeverity != severity {
 			freshMKA := new(workercore.ModelKernelArtifact)
 			if getErr := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(failedMKA), freshMKA); getErr == nil {
 				freshMKA.Status.Quarantined = true
+				freshMKA.Status.QuarantineSeverity = severity
 				freshMKA.Status.QuarantineReason = reason
 				freshMKA.Status.QuarantineMessage = message
 				if stErr := r.Client.Status().Update(ctx, freshMKA); stErr != nil {
 					return ctrl.Result{}, stErr
 				}
 				if r.Recorder != nil {
-					r.Recorder.Eventf(freshMKA, core.EventTypeWarning, "Quarantined", "%s: %s", reason, message)
+					r.Recorder.Eventf(freshMKA, core.EventTypeWarning, "Quarantined",
+						"%s (%s): %s", reason, severity, message)
 				}
 			}
 		}
@@ -4531,6 +4586,18 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 	}
 	startMeta := meta.NewTime(startedAt)
 	finMeta := meta.NewTime(now)
+	isRepromotion := roleHasActiveRepromotionForArtifact(rs, failedName)
+	var genUsage *workercore.ModelDeploymentForgerGenerationUsage
+	if ownGen, ok := parseForgerArtifactGeneration(mdf.Name, roleName, failedName); ok && ownGen == gen {
+		genUsage = r.resolveGenerationUsage(mdf, roleName, gen, failedMKA)
+	}
+	if isRepromotion {
+		rs.LastPromoteRequest.State = workercore.ModelDeploymentForgerPromoteRequestStateRolledBack
+		rs.LastPromoteRequest.Reason = reason
+		rs.LastPromoteRequest.Message = message
+		rs.LastPromoteRequest.ObservedGeneration = mdf.Generation
+		rs.LastPromoteRequest.CompletedAt = &finMeta
+	}
 	r.commitGenerationOutcome(mdf, rs, workercore.ModelDeploymentForgerGenerationStatus{
 		Generation:     gen,
 		ArtifactName:   failedName,
@@ -4540,7 +4607,7 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		Message:        r.generationMessage(mdf, roleName, gen, message),
 		StartedAt:      &startMeta,
 		FinishedAt:     &finMeta,
-		Usage:          r.resolveGenerationUsage(mdf, roleName, gen, failedMKA),
+		Usage:          genUsage,
 	})
 
 	rs.ActiveKernelArtifact = revertTarget
@@ -4550,15 +4617,17 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 	recordForgerPromotionMetric(forgerPromotionOutcomeRolledBack)
 	recordForgerRollbackMetric(reason)
 
-	if r.Recorder != nil {
-		r.Recorder.Eventf(mdf, core.EventTypeWarning, "GenerationRolledBack",
-			"rolled back role %s from %q to %q (%s): %s", roleName, failedName, revertTarget, reason, message)
-	}
-
 	mdf.Status.ObservedGeneration = mdf.Generation
 	r.updateSummaryReadyCondition(mdf, now)
 	if err := r.updateStatus(ctx, before, mdf); err != nil {
 		return ctrl.Result{}, err
+	}
+	if isRepromotion {
+		recordForgerRepromotionMetric(forgerRepromotionResultRolledBack)
+	}
+	if r.Recorder != nil {
+		r.Recorder.Eventf(mdf, core.EventTypeWarning, "GenerationRolledBack",
+			"rolled back role %s from %q to %q (%s): %s", roleName, failedName, revertTarget, reason, message)
 	}
 	*before = *mdf.DeepCopy()
 	_ = r.pruneRetiredKernelArtifacts(ctx, mdf, md, roleName)
@@ -4606,6 +4675,11 @@ func (r *ModelDeploymentForgerReconciler) pruneRetiredKernelArtifacts(
 		if f == nil || !f.DeletionTimestamp.IsZero() {
 			return
 		}
+		for i := range f.Spec.Roles {
+			if pa := f.Spec.Roles[i].PromoteArtifact; pa != nil && strings.TrimSpace(pa.Name) != "" {
+				protected[strings.TrimSpace(pa.Name)] = struct{}{}
+			}
+		}
 		for i := range f.Status.Roles {
 			if f.Status.Roles[i].ActiveKernelArtifact != "" {
 				protected[f.Status.Roles[i].ActiveKernelArtifact] = struct{}{}
@@ -4615,6 +4689,11 @@ func (r *ModelDeploymentForgerReconciler) pruneRetiredKernelArtifacts(
 			}
 			if ref := f.Status.Roles[i].ForgeStateRef; ref != nil && ref.Name != "" {
 				protected[ref.Name] = struct{}{}
+			}
+			if pr := f.Status.Roles[i].LastPromoteRequest; pr != nil &&
+				pr.State == workercore.ModelDeploymentForgerPromoteRequestStatePromoting &&
+				strings.TrimSpace(pr.ArtifactName) != "" {
+				protected[strings.TrimSpace(pr.ArtifactName)] = struct{}{}
 			}
 		}
 	}
@@ -4677,7 +4756,7 @@ func (r *ModelDeploymentForgerReconciler) pruneRetiredKernelArtifacts(
 			retainedKernels[item.gen] = struct{}{}
 			continue
 		}
-		if item.mka.Status.Quarantined {
+		if modelforger.EffectiveQuarantineSeverity(item.mka) == workercore.ModelKernelArtifactQuarantineSeverityHard {
 			retainedKernels[item.gen] = struct{}{}
 			continue
 		}

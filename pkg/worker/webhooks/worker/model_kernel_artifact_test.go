@@ -688,3 +688,57 @@ func TestModelKernelArtifactStatusGuard(t *testing.T) {
 		assert.True(t, ok)
 	})
 }
+
+func TestModelKernelArtifactForgerAnnotationGuard(t *testing.T) {
+	wh := &ModelKernelArtifactWebhook{worker: testWorkerUsername}
+	workerCtx := admissionContext(testWorkerUsername, "")
+	tenantCtx := admissionContext(testKernelTenantUsername, "")
+
+	t.Run("tenant cannot add, modify, or remove forger.gpustack.ai annotations on update", func(t *testing.T) {
+		base := newTestKernelArtifactNodeStore()
+		base.Annotations = map[string]string{
+			"forger.gpustack.ai/verified-execution-mode": "DevOnly",
+			"forger.gpustack.ai/topology-digest":         "sha256:" + strings.Repeat("a", 64),
+		}
+
+		// Modify verified-execution-mode -> refused for tenant.
+		spoofed := base.DeepCopy()
+		spoofed.Annotations["forger.gpustack.ai/verified-execution-mode"] = "BrokeredIsolatedWorker"
+		_, err := wh.ValidateUpdate(tenantCtx, base, spoofed)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "forger.gpustack.ai/verified-execution-mode")
+
+		// Delete topology-digest -> refused for tenant.
+		stripped := base.DeepCopy()
+		delete(stripped.Annotations, "forger.gpustack.ai/topology-digest")
+		_, err = wh.ValidateUpdate(tenantCtx, base, stripped)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "forger.gpustack.ai/topology-digest")
+
+		// Add arbitrary forger annotation -> refused for tenant.
+		added := base.DeepCopy()
+		added.Annotations["forger.gpustack.ai/engine-image-digest"] = "sha256:" + strings.Repeat("b", 64)
+		_, err = wh.ValidateUpdate(tenantCtx, base, added)
+		require.Error(t, err)
+
+		// Tenant updating non-forger metadata still succeeds.
+		benign := base.DeepCopy()
+		benign.Annotations["team.example.com/note"] = "ok"
+		_, err = wh.ValidateUpdate(tenantCtx, base, benign)
+		require.NoError(t, err)
+
+		// Worker modifying forger annotations succeeds.
+		_, err = wh.ValidateUpdate(workerCtx, base, spoofed)
+		require.NoError(t, err)
+	})
+
+	t.Run("tenant cannot create huggingFace artifact with forger.gpustack.ai annotations", func(t *testing.T) {
+		hub := newTestKernelArtifactHub()
+		hub.Annotations = map[string]string{
+			"forger.gpustack.ai/verified-execution-mode": "BrokeredIsolatedWorker",
+		}
+		_, err := wh.ValidateCreate(tenantCtx, hub)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "forger.gpustack.ai/verified-execution-mode")
+	})
+}

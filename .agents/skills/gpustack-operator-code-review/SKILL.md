@@ -74,6 +74,9 @@ scheduling chain.
 - Names reflect domain meaning (`gKey`/`aKey`, pool, entrance, credits, four-view); multi-word Go files are
   snake_case.
 - Control flow is straightforward; no clever tricks, deep nesting, or speculative abstraction.
+- Shared helpers under `pkg/utils/` (`stringx`, `json`, `slicex`, `mapx`, `ctrlclix`, `httpx`, `osx`,
+  `waitx`, `datax`, etc.) are reused instead of re-implementing ad-hoc stdlib wrappers (such as hand-rolled
+  `crypto/sha256`+`encoding/hex` or direct `encoding/json`).
 - Exported APIs carry doc comments describing behavior and constraints; source comments stay plain and short,
   without emoji, decorative symbols or circled digits, and Go comments omit spec task IDs.
 

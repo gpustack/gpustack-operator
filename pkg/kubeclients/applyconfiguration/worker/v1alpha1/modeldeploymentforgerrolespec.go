@@ -22,6 +22,11 @@ type ModelDeploymentForgerRoleSpecApplyConfiguration struct {
 	// canary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.
 	//
 	SLO *ModelDeploymentForgerRoleSLOSpecApplyConfiguration `json:"slo,omitempty"`
+	// PromoteArtifact optionally requests explicit promotion of an existing verified
+	// ModelKernelArtifact in this namespace onto this role without launching ForgeSandbox.
+	// Edge-triggered on (name, requestID) against status.roles[].lastPromoteRequest.
+	//
+	PromoteArtifact *ModelDeploymentForgerPromoteArtifactSpecApplyConfiguration `json:"promoteArtifact,omitempty"`
 }
 
 // ModelDeploymentForgerRoleSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleSpec type for use with
@@ -59,5 +64,13 @@ func (b *ModelDeploymentForgerRoleSpecApplyConfiguration) WithMinSpeedupRatio(va
 // If called multiple times, the SLO field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleSpecApplyConfiguration) WithSLO(value *ModelDeploymentForgerRoleSLOSpecApplyConfiguration) *ModelDeploymentForgerRoleSpecApplyConfiguration {
 	b.SLO = value
+	return b
+}
+
+// WithPromoteArtifact sets the PromoteArtifact field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PromoteArtifact field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleSpecApplyConfiguration) WithPromoteArtifact(value *ModelDeploymentForgerPromoteArtifactSpecApplyConfiguration) *ModelDeploymentForgerRoleSpecApplyConfiguration {
+	b.PromoteArtifact = value
 	return b
 }

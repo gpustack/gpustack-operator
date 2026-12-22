@@ -1633,7 +1633,8 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		if rs.ActiveKernelArtifact != "" && rs.ActiveKernelArtifact != mkaName {
 			return ""
 		}
-		if hasTerminalGenerationOutcome(mdf.Name, rs, mkaName) {
+		if rs.Phase != workercore.ModelDeploymentForgerRolePhasePromoting &&
+			hasTerminalGenerationOutcome(mdf.Name, rs, mkaName) {
 			return ""
 		}
 	}

@@ -85,6 +85,12 @@ type forgerPromotionAttempt struct {
 	StartedAt    time.Time
 }
 
+type forgerRepromoteWait struct {
+	ArtifactName string
+	RequestID    string
+	StartedAt    time.Time
+}
+
 // forgerGenerationNote holds the status clauses one forge generation collected before its terminal
 // record: the mount decision at launch and the ingest answers. They have no typed field on the
 // generation, so they are prefixed to its message when the record is written.
@@ -128,6 +134,7 @@ type ModelDeploymentForgerReconciler struct {
 	mu                     sync.Mutex
 	probes                 map[string]forgerProbeAttempt
 	promotions             map[string]forgerPromotionAttempt
+	repromoteWaits         map[string]forgerRepromoteWait
 	notes                  map[string]forgerGenerationNote
 	usages                 map[string]forgerGenerationUsageEntry
 	billedUsageMetrics     map[string]int64
@@ -867,6 +874,35 @@ func (r *ModelDeploymentForgerReconciler) forgetPromotion(forgerUID types.UID, r
 	delete(r.promotions, forgerRoleStateKey(forgerUID, roleName))
 }
 
+func (r *ModelDeploymentForgerReconciler) rememberRepromoteWait(
+	forgerUID types.UID, roleName, artifactName, requestID string, now time.Time,
+) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.repromoteWaits == nil {
+		r.repromoteWaits = make(map[string]forgerRepromoteWait)
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	if existing, ok := r.repromoteWaits[key]; ok &&
+		existing.ArtifactName == artifactName &&
+		existing.RequestID == requestID &&
+		!existing.StartedAt.IsZero() {
+		return existing.StartedAt
+	}
+	r.repromoteWaits[key] = forgerRepromoteWait{
+		ArtifactName: artifactName,
+		RequestID:    requestID,
+		StartedAt:    now,
+	}
+	return now
+}
+
+func (r *ModelDeploymentForgerReconciler) forgetRepromoteWait(forgerUID types.UID, roleName string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.repromoteWaits, forgerRoleStateKey(forgerUID, roleName))
+}
+
 // rememberGenerationClause adds one clause to a generation's note. A clause already present is
 // left alone, so a fact recorded twice reads once.
 func (r *ModelDeploymentForgerReconciler) rememberGenerationClause(
@@ -1043,6 +1079,11 @@ func (r *ModelDeploymentForgerReconciler) forgetForgerState(forgerUID types.UID)
 	for k := range r.promotions {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.promotions, k)
+		}
+	}
+	for k := range r.repromoteWaits {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.repromoteWaits, k)
 		}
 	}
 	for k := range r.notes {

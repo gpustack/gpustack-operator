@@ -7531,6 +7531,27 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															MaxLength:   ptr.To[int64](253),
 															MinLength:   ptr.To[int64](1),
 														},
+														"promoteArtifact": {
+															Description: "PromoteArtifact optionally requests explicit promotion of an existing verified\nModelKernelArtifact in this namespace onto this role without launching ForgeSandbox.\nEdge-triggered on (name, requestID) against status.roles[].lastPromoteRequest.",
+															Type:        "object",
+															Required: []string{
+																"name",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"name": {
+																	Description: "Name is the ModelKernelArtifact in this namespace to promote onto this role.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](253),
+																	MinLength:   ptr.To[int64](1),
+																},
+																"requestID": {
+																	Description: "RequestID is an optional caller-chosen idempotency token. When omitted, Name acts as the\neffective token. Change RequestID to retry promotion of the same artifact after a terminal\noutcome.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](64),
+																},
+															},
+															Nullable: true,
+														},
 														"slo": {
 															Description: "SLO optionally declares role-level service-level objective targets for kernel forging and\ncanary Goodput evaluation, overriding targets derived from a bound ModelDeploymentScaler.",
 															Type:        "object",
@@ -8763,6 +8784,65 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																"artifactFormat",
 															},
 															XListType: ptr.To[string]("map"),
+														},
+														"lastPromoteRequest": {
+															Description: "LastPromoteRequest records the observed state and outcome of the most recent explicit\nspec.roles[].promoteArtifact request for this role.",
+															Type:        "object",
+															Required: []string{
+																"artifactName",
+																"state",
+															},
+															Properties: map[string]v1.JSONSchemaProps{
+																"artifactName": {
+																	Description: "ArtifactName is the ModelKernelArtifact named by the request.",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](253),
+																	MinLength:   ptr.To[int64](1),
+																},
+																"completedAt": {
+																	Description: "CompletedAt records when this request reached a terminal state (Succeeded, RolledBack, or\nRejected).",
+																	Type:        "string",
+																	Format:      "date-time",
+																	Nullable:    true,
+																},
+																"message": {
+																	Description: "Message provides human-readable context for State.",
+																	Type:        "string",
+																},
+																"observedGeneration": {
+																	Description: "ObservedGeneration is the ModelDeploymentForger metadata.generation when this request was\nevaluated.",
+																	Type:        "integer",
+																	Format:      "int64",
+																},
+																"reason": {
+																	Description: "Reason is a machine-readable reason code for State.",
+																	Type:        "string",
+																},
+																"requestID": {
+																	Description: "RequestID is the effective idempotency token of the request (spec requestID, or artifactName\nwhen requestID was omitted).",
+																	Type:        "string",
+																	MaxLength:   ptr.To[int64](64),
+																},
+																"state": {
+																	Description: "State is the current or terminal state of this promote request.",
+																	Type:        "string",
+																	Enum: []v1.JSON{
+																		{
+																			Raw: []byte(`"Promoting"`),
+																		},
+																		{
+																			Raw: []byte(`"Succeeded"`),
+																		},
+																		{
+																			Raw: []byte(`"RolledBack"`),
+																		},
+																		{
+																			Raw: []byte(`"Rejected"`),
+																		},
+																	},
+																},
+															},
+															Nullable: true,
 														},
 														"name": {
 															Description: "Name is the targeted role name in ModelDeployment.spec.roles.",
@@ -11798,6 +11878,18 @@ func crd_gpustack_api_worker_v1alpha1_ModelKernelArtifact() *v1.CustomResourceDe
 											Description: "QuarantineReason classifies why Quarantined was set.",
 											Type:        "string",
 										},
+										"quarantineSeverity": {
+											Description: "QuarantineSeverity classifies whether Quarantined is a Hard runtime fault (crash, load\nerror, unsupported artifact, zero dispatch hits, compatibility/digest/source fault) or a\nSoft environmental or SLO rollback (CanarySLORegression, RolloutTimeout) eligible for\nexplicit re-promotion. Empty when not quarantined.",
+											Type:        "string",
+											Enum: []v1.JSON{
+												{
+													Raw: []byte(`"Hard"`),
+												},
+												{
+													Raw: []byte(`"Soft"`),
+												},
+											},
+										},
 										"quarantined": {
 											Description: "Quarantined is true when a canary rollout or runtime load check failed on this bundle.\nQuarantined artifacts are never promoted or newly mounted, and quarantine persists across\nforger recreation.",
 											Type:        "boolean",
@@ -11913,6 +12005,14 @@ func crd_gpustack_api_worker_v1alpha1_ModelKernelArtifact() *v1.CustomResourceDe
 							Description: "",
 							Priority:    0,
 							JSONPath:    ".status.quarantined",
+						},
+						{
+							Name:        "Severity",
+							Type:        "string",
+							Format:      "",
+							Description: "",
+							Priority:    1,
+							JSONPath:    ".status.quarantineSeverity",
 						},
 						{
 							Name:        "Age",

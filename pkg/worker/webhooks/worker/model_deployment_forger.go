@@ -56,6 +56,7 @@ const (
 	modelDeploymentForgerMaxImagePullSecrets                = 32
 	modelDeploymentForgerMaxPartitionProfileLen             = 64
 	modelDeploymentForgerMaxNameLen                         = 253
+	modelDeploymentForgerMaxPromoteRequestIDLen             = 64
 	modelDeploymentForgerMinOutputSizeLimitByte             = 64 << 20
 	modelDeploymentForgerMaxOutputSizeLimitByte             = 16 << 30
 	modelDeploymentForgerMinTmpSizeLimitByte                = 2 << 30
@@ -332,7 +333,7 @@ func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForger(
 	errs = append(errs, validateModelDeploymentForgerTargetRef(effective)...)
 	errs = append(errs, validateModelDeploymentForgerTargetRefImmutable(old, mdf)...)
 	errs = append(errs, validateModelDeploymentForgerMode(effective)...)
-	errs = append(errs, validateModelDeploymentForgerRoles(effective)...)
+	errs = append(errs, r.validateModelDeploymentForgerRoles(ctx, old, effective)...)
 	errs = append(errs, validateModelDeploymentForgerProbe(&effective.Spec.Probe)...)
 	errs = append(errs, r.validateModelDeploymentForgerSandbox(
 		ctx, effective.Namespace, effective.Spec.Mode, &effective.Spec.Sandbox,
@@ -430,10 +431,19 @@ func validateModelDeploymentForgerMode(mdf *workercore.ModelDeploymentForger) fi
 	}
 }
 
-func validateModelDeploymentForgerRoles(mdf *workercore.ModelDeploymentForger) field.ErrorList {
+func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerRoles(
+	ctx context.Context, old, mdf *workercore.ModelDeploymentForger,
+) field.ErrorList {
 	rolesPath := field.NewPath("spec", "roles")
 	if len(mdf.Spec.Roles) == 0 {
 		return field.ErrorList{field.Required(rolesPath, "at least one target role is required")}
+	}
+
+	oldPromoteByRole := make(map[string]*workercore.ModelDeploymentForgerPromoteArtifactSpec)
+	if old != nil {
+		for i := range old.Spec.Roles {
+			oldPromoteByRole[old.Spec.Roles[i].Name] = old.Spec.Roles[i].PromoteArtifact
+		}
 	}
 
 	var errs field.ErrorList
@@ -479,9 +489,101 @@ func validateModelDeploymentForgerRoles(mdf *workercore.ModelDeploymentForger) f
 		if role.SLO != nil {
 			errs = append(errs, validateModelDeploymentForgerRoleSLO(role.SLO, rolePath.Child("slo"))...)
 		}
+		if role.PromoteArtifact != nil {
+			errs = append(errs, r.validateModelDeploymentForgerPromoteArtifact(
+				ctx, mdf.Namespace, oldPromoteByRole[role.Name], role.PromoteArtifact, rolePath.Child("promoteArtifact"),
+			)...)
+		}
 	}
 
 	return errs
+}
+
+func promoteArtifactSpecEqual(
+	a, b *workercore.ModelDeploymentForgerPromoteArtifactSpec,
+) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Name == b.Name && a.RequestID == b.RequestID
+}
+
+func (r *ModelDeploymentForgerWebhook) validateModelDeploymentForgerPromoteArtifact(
+	ctx context.Context,
+	namespace string,
+	oldSpec, newSpec *workercore.ModelDeploymentForgerPromoteArtifactSpec,
+	promotePath *field.Path,
+) field.ErrorList {
+	var errs field.ErrorList
+
+	namePath := promotePath.Child("name")
+	trimmedName := strings.TrimSpace(newSpec.Name)
+	switch {
+	case trimmedName == "":
+		errs = append(errs, field.Required(namePath, "must name a ModelKernelArtifact in this namespace"))
+	case len(newSpec.Name) > modelDeploymentForgerMaxNameLen || trimmedName != newSpec.Name:
+		errs = append(errs, field.Invalid(namePath, newSpec.Name,
+			fmt.Sprintf("must be at most %d characters without surrounding whitespace",
+				modelDeploymentForgerMaxNameLen)))
+	default:
+		if msgs := kvalidation.IsDNS1123Subdomain(newSpec.Name); len(msgs) > 0 {
+			errs = append(errs, field.Invalid(namePath, newSpec.Name, strings.Join(msgs, "; ")))
+		}
+	}
+
+	if newSpec.RequestID != "" {
+		reqPath := promotePath.Child("requestID")
+		if len(newSpec.RequestID) > modelDeploymentForgerMaxPromoteRequestIDLen {
+			errs = append(errs, field.Invalid(reqPath, newSpec.RequestID,
+				fmt.Sprintf("must be at most %d characters", modelDeploymentForgerMaxPromoteRequestIDLen)))
+		}
+		if strings.IndexFunc(newSpec.RequestID, unicode.IsSpace) >= 0 {
+			errs = append(errs, field.Invalid(reqPath, newSpec.RequestID, "must not contain whitespace"))
+		}
+	}
+
+	if len(errs) > 0 || r.APIReader == nil || promoteArtifactSpecEqual(oldSpec, newSpec) {
+		return errs
+	}
+
+	mka, err := r.readForgerKernelArtifact(ctx, namespace, newSpec.Name)
+	if err != nil {
+		return append(errs, field.InternalError(namePath, err))
+	}
+	if mka != nil && modelforger.EffectiveQuarantineSeverity(mka) == workercore.ModelKernelArtifactQuarantineSeverityHard {
+		reason := strings.TrimSpace(mka.Status.QuarantineReason)
+		if reason == "" {
+			reason = workercore.ModelDeploymentForgerReasonHardQuarantined
+		}
+		errs = append(errs, field.Forbidden(namePath, fmt.Sprintf(
+			"ModelKernelArtifact %q is Hard-quarantined (%s) and cannot be re-promoted",
+			mka.Name, reason,
+		)))
+	}
+
+	return errs
+}
+
+func (r *ModelDeploymentForgerWebhook) readForgerKernelArtifact(
+	ctx context.Context, namespace, name string,
+) (*workercore.ModelKernelArtifact, error) {
+	key := ctrlcli.ObjectKey{Namespace: namespace, Name: name}
+
+	mka := new(workercore.ModelKernelArtifact)
+	if err := r.APIReader.Get(ctx, key, mka); err == nil {
+		return mka, nil
+	} else if !kerrors.IsNotFound(err) {
+		return nil, fmt.Errorf("read ModelKernelArtifact %q: %w", name, err)
+	}
+
+	v1MKA := new(worker.ModelKernelArtifact)
+	if err := r.APIReader.Get(ctx, key, v1MKA); err == nil {
+		return (*workercore.ModelKernelArtifact)(v1MKA), nil
+	} else if !kerrors.IsNotFound(err) {
+		return nil, fmt.Errorf("read ModelKernelArtifact %q: %w", name, err)
+	}
+
+	return nil, nil
 }
 
 func validateModelDeploymentForgerRoleSLO(

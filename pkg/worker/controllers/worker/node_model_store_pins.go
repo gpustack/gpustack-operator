@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 
 	core "k8s.io/api/core/v1"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -17,6 +18,7 @@ import (
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubemeta"
+	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelstore"
 )
 
@@ -325,11 +327,36 @@ func sortedSetKeys(m map[string]struct{}) []string {
 	return out
 }
 
+func forgerOwnsKernelArtifactLive(
+	mka *workercore.ModelKernelArtifact,
+	forgers []workercore.ModelDeploymentForger,
+) bool {
+	if mka == nil || mka.Spec.Source.NodeStore == nil {
+		return false
+	}
+	ref := mka.Spec.Source.NodeStore.ForgerRef
+	if strings.TrimSpace(ref.Name) == "" {
+		return false
+	}
+	for i := range forgers {
+		mdf := &forgers[i]
+		if !mdf.DeletionTimestamp.IsZero() || mdf.Namespace != mka.Namespace || mdf.Name != ref.Name {
+			continue
+		}
+		if ref.UID != "" && mdf.UID != "" && string(mdf.UID) != ref.UID {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // kernelArtifactRequiredNodes returns the sorted node names that must pin a non-deleting nodeStore
-// ModelKernelArtifact: its seedNode (when not quarantined and while seedNode reports the digest
-// Ready or before initial resolution), every node hosting a live Pod of a referencing
-// ModelDeployment role or still mounting the artifact's CSI volume, and every node hosting a live
-// Pod of a ModelDeploymentForger target role that holds this artifact as previousKernelArtifact.
+// ModelKernelArtifact: its seedNode (when unquarantined, or Soft-quarantined with a live owning
+// forger, and while seedNode reports the digest Ready or before initial resolution), every node
+// hosting a live Pod of a referencing ModelDeployment role or still mounting the artifact's CSI
+// volume, and every node hosting a live Pod of a ModelDeploymentForger target role that holds this
+// artifact as previousKernelArtifact.
 func kernelArtifactRequiredNodes(
 	mka *workercore.ModelKernelArtifact,
 	stores []workercore.NodeModelStore,
@@ -346,7 +373,10 @@ func kernelArtifactRequiredNodes(
 	}
 
 	nodeSet := map[string]struct{}{}
-	if !mka.Status.Quarantined {
+	keepSeedPin := !mka.Status.Quarantined ||
+		(modelforger.EffectiveQuarantineSeverity(mka) == workercore.ModelKernelArtifactQuarantineSeveritySoft &&
+			forgerOwnsKernelArtifactLive(mka, forgers))
+	if keepSeedPin {
 		if seed := mka.Spec.Source.NodeStore.SeedNode; seed != "" {
 			if mka.Status.Resolved == nil {
 				nodeSet[seed] = struct{}{}
@@ -528,6 +558,8 @@ var modelKernelArtifactPinChanged = ctrlpredicate.Funcs{
 		return o.Generation != n.Generation ||
 			!o.DeletionTimestamp.Equal(n.DeletionTimestamp) ||
 			o.Status.Quarantined != n.Status.Quarantined ||
+			o.Status.QuarantineSeverity != n.Status.QuarantineSeverity ||
+			o.Status.QuarantineReason != n.Status.QuarantineReason ||
 			!kubemeta.DeepEqual(o.Status.Resolved, n.Status.Resolved)
 	},
 	GenericFunc: func(ctrlevent.GenericEvent) bool { return false },
@@ -591,12 +623,12 @@ var modelDeploymentKernelRefsChanged = ctrlpredicate.Funcs{
 
 var modelDeploymentForgerPinChanged = ctrlpredicate.Funcs{
 	CreateFunc: func(e ctrlevent.CreateEvent) bool {
-		mdf, ok := e.Object.(*workercore.ModelDeploymentForger)
-		return ok && len(modelDeploymentForgerPinRefs(mdf)) > 0
+		_, ok := e.Object.(*workercore.ModelDeploymentForger)
+		return ok
 	},
 	DeleteFunc: func(e ctrlevent.DeleteEvent) bool {
-		mdf, ok := e.Object.(*workercore.ModelDeploymentForger)
-		return ok && len(modelDeploymentForgerPinRefs(mdf)) > 0
+		_, ok := e.Object.(*workercore.ModelDeploymentForger)
+		return ok
 	},
 	UpdateFunc: func(e ctrlevent.UpdateEvent) bool {
 		o, ok := e.ObjectOld.(*workercore.ModelDeploymentForger)
