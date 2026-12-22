@@ -504,6 +504,7 @@ __all__ = [
     "SUPPORTED_DTYPE_NAMES",
     "canonical_dtype_name",
     "compare_outputs",
+    "is_low_bit_quant_float_dtype",
     "resolve_torch_dtype",
     "resolve_verifier_device",
     "validate_single_tensor_meta",
