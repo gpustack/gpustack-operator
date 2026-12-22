@@ -87,7 +87,8 @@ func hsaIterateAgents(cb IterateAgentsCallback) Return {
 	h := cgo.NewHandle(cb)
 	defer h.Delete()
 
-	ret := C.call_hsa_iterate_agents(unsafe.Pointer(&h))
+	ptr := unsafe.Pointer(&h)
+	ret := C.call_hsa_iterate_agents(ptr)
 	return Return(ret)
 }
 

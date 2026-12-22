@@ -58,13 +58,13 @@ func TestLibraryPaths(t *testing.T) {
 	missingDir := filepath.Join(tmp, "absent")
 
 	testCases := []struct {
-		name           string
-		smiLibPath     string
-		rocmHome       string
-		rocmPath       string
-		driverDir      string
-		toolkitDir     string
-		wantPaths      []string
+		name       string
+		smiLibPath string
+		rocmHome   string
+		rocmPath   string
+		driverDir  string
+		toolkitDir string
+		wantPaths  []string
 	}{
 		{
 			name:       "ROCM_SMI_LIB_PATH precedes hyhal, bare sonames, DTK toolkit, and ROCM_PATH",
