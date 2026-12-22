@@ -5,7 +5,9 @@ package rsmi
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -216,4 +218,80 @@ func TestRSMI_GetROCMVersion(t *testing.T) {
 		assert.Equal(t, STATUS_NOT_FOUND, ret)
 		assert.Empty(t, ver)
 	})
+}
+
+const rsmiDeviceFixtureSource = `
+#include "rocm_smi.h"
+#include <stdint.h>
+#include <stdio.h>
+
+rsmi_status_t rsmi_init(uint64_t init_flags) {
+    (void)init_flags;
+    return RSMI_STATUS_SUCCESS;
+}
+
+rsmi_status_t rsmi_dev_name_get(uint32_t dv_ind, char *name, size_t len) {
+    if (dv_ind == 0U) {
+        snprintf(name, len, "Hygon BW1100");
+        return RSMI_STATUS_SUCCESS;
+    }
+    snprintf(name, len, "dirty-buffer");
+    return RSMI_STATUS_NOT_FOUND;
+}
+
+rsmi_status_t rsmi_dev_id_get(uint32_t dv_ind, uint16_t *id) {
+    if (dv_ind == 0U) {
+        *id = 0x6430U;
+        return RSMI_STATUS_SUCCESS;
+    }
+    *id = 0x9999U;
+    return RSMI_STATUS_NOT_SUPPORTED;
+}
+`
+
+func TestDevice_GetNameAndGetId(t *testing.T) {
+	if os.Getenv("GPUSTACK_TEST_RSMI_DEV_MODE") == "run" {
+		lib := New()
+		require.Equal(t, STATUS_SUCCESS, lib.Init())
+
+		name, ret := lib.GetDeviceHandleByIndex(0).GetName()
+		assert.Equal(t, STATUS_SUCCESS, ret)
+		assert.Equal(t, "Hygon BW1100", name)
+
+		// Non-success return must discard any bytes left in the output buffer.
+		name, ret = lib.GetDeviceHandleByIndex(1).GetName()
+		assert.Equal(t, STATUS_NOT_FOUND, ret)
+		assert.Empty(t, name)
+
+		id, ret := lib.GetDeviceHandleByIndex(0).GetId()
+		assert.Equal(t, STATUS_SUCCESS, ret)
+		assert.Equal(t, uint16(0x6430), id)
+
+		id, ret = lib.GetDeviceHandleByIndex(1).GetId()
+		assert.Equal(t, STATUS_NOT_SUPPORTED, ret)
+		assert.Zero(t, id)
+		return
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "fixture_rsmi_dev.c")
+	require.NoError(t, os.WriteFile(src, []byte(rsmiDeviceFixtureSource), 0o600))
+
+	flags := make([]string, 0, 6)
+	if runtime.GOOS == "darwin" {
+		flags = append(flags, "-dynamiclib")
+	} else {
+		flags = append(flags, "-shared", "-fPIC")
+	}
+	flags = append(flags, "-I.", src, "-o", filepath.Join(dir, "librocm_smi64.so"))
+	output, err := exec.Command("cc", flags...).CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDevice_GetNameAndGetId$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"GPUSTACK_TEST_RSMI_DEV_MODE=run",
+		"ROCM_SMI_LIB_PATH="+dir,
+	)
+	output, err = cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
 }

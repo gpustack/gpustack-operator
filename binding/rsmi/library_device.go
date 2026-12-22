@@ -43,6 +43,20 @@ func (l Device) GetUniqueId() (string, Return) {
 	return "GPU-" + strconv.FormatUint(id, 16), ret
 }
 
+// GetId retrieves the PCI device ID of the device.
+func (l Device) GetId() (uint16, Return) {
+	if l.so.Lookup("rsmi_dev_id_get") != nil {
+		return 0, STATUS_FUNCTION_NOT_FOUND
+	}
+
+	var id uint16
+	ret := rsmiDevIdGet(l.index, &id)
+	if !ret.IsSuccess() {
+		return 0, ret
+	}
+	return id, ret
+}
+
 const MAX_NAME_LENGTH = 256
 
 // GetName retrieves the name of the device.
@@ -53,6 +67,9 @@ func (l Device) GetName() (string, Return) {
 
 	name := make([]byte, MAX_NAME_LENGTH)
 	ret := rsmiDevNameGet(l.index, &name[0], MAX_NAME_LENGTH)
+	if !ret.IsSuccess() {
+		return "", ret
+	}
 	return string(name[:clen(name)]), ret
 }
 

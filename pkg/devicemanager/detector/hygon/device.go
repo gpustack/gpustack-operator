@@ -218,13 +218,14 @@ func (in *hygon) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				n = in.amdgpu.GetMarketingName(physicalIndexes[0])
 			}
 			if n == "" {
-				// RSMI last, and it is the link that keeps a partitioned node nameable at all: it is
-				// unaffected by the mode and answers for every card, with the PCI device id itself
-				// when it can name nothing better. A card with no name yields an invalid label key and
-				// its group never syncs, so a plain model id beats nothing. Getting a product name
-				// there instead is a matter of the image's pci.ids knowing the device, which upstream
-				// does not.
+				// RSMI is unaffected by MIG mode, and on older DTK releases answers with the hex
+				// PCI device id when pci.ids lacks the board. On DTK 26.10 it returns NOT_FOUND
+				// with an empty string instead, so fall back to the PCI device id from sysfs or
+				// RSMI itself to keep the group nameable and its label key valid.
 				n, _ = dev.GetName()
+			}
+			if n == "" {
+				n = fallbackPCIDeviceModelName(pciDev.Device, dev.GetId)
 			}
 			return n
 		})
@@ -634,6 +635,22 @@ func isDeviceUnhealthy(dev rsmi.Device) bool {
 // accelerator unhealthy. A query the driver could not answer is not a fault, so it reads healthy.
 func evaluateDeviceUnhealthy(eccCount rsmi.ErrorCount, ret rsmi.Return) bool {
 	return ret.IsSuccess() && eccCount.Uncorrectable_err > 0
+}
+
+// fallbackPCIDeviceModelName formats a stable hex PCI device id (e.g. "0x6430") when neither
+// pci.ids, HSA, libdrm, nor rsmi_dev_name_get can name a card. This matches the format older
+// ROCm SMI releases returned from rsmi_dev_name_get for unlisted boards, keeping group IDs
+// stable across DTK upgrades and preventing empty Kubernetes label keys.
+func fallbackPCIDeviceModelName(pciDevice string, getID func() (uint16, rsmi.Return)) string {
+	if id := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(pciDevice)), "0x"); id != "" {
+		return "0x" + id
+	}
+	if getID != nil {
+		if id, ret := getID(); ret.IsSuccess() && id != 0 {
+			return fmt.Sprintf("0x%04x", id)
+		}
+	}
+	return ""
 }
 
 // modelNameCache resolves a card's name ONCE PER MODEL rather than once per card.

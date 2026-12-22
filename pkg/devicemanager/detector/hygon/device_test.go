@@ -139,7 +139,19 @@ rsmi_status_t rsmi_dev_memory_total_get(uint32_t dv_ind, rsmi_memory_type_t mem_
 
 rsmi_status_t rsmi_dev_name_get(uint32_t dv_ind, char *name, size_t len) {
     (void)dv_ind;
+    const char *err_env = fixture_env("GPUSTACK_TEST_RSMI_NAME_ERR");
+    if (err_env[0] != '\0')
+        return (rsmi_status_t)atoi(err_env);
     snprintf(name, len, "Hygon DCU Fixture");
+    return RSMI_STATUS_SUCCESS;
+}
+
+rsmi_status_t rsmi_dev_id_get(uint32_t dv_ind, uint16_t *id) {
+    (void)dv_ind;
+    const char *id_env = fixture_env("GPUSTACK_TEST_RSMI_DEV_ID");
+    if (id_env[0] == '\0')
+        return RSMI_STATUS_NOT_SUPPORTED;
+    *id = (uint16_t)strtoul(id_env, NULL, 0);
     return RSMI_STATUS_SUCCESS;
 }
 `
@@ -941,6 +953,226 @@ func TestMigCardFaultIsolation(t *testing.T) {
 				"LD_LIBRARY_PATH="+dir,
 				"DYLD_LIBRARY_PATH="+dir,
 			)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+		})
+	}
+}
+
+func TestFallbackPCIDeviceModelName(t *testing.T) {
+	testCases := []struct {
+		name      string
+		pciDevice string
+		getID     func() (uint16, rsmi.Return)
+		want      string
+	}{
+		{
+			name:      "sysfs bare hex device id gets 0x prefix",
+			pciDevice: "6430",
+			want:      "0x6430",
+		},
+		{
+			name:      "sysfs uppercase or prefixed hex is normalized",
+			pciDevice: " 0x643A ",
+			want:      "0x643a",
+		},
+		{
+			name: "RSMI GetId answers when sysfs device id is absent",
+			getID: func() (uint16, rsmi.Return) {
+				return 0x6430, rsmi.STATUS_SUCCESS
+			},
+			want: "0x6430",
+		},
+		{
+			name: "RSMI GetId zero-pads short hex ids to four digits",
+			getID: func() (uint16, rsmi.Return) {
+				return 0x00ab, rsmi.STATUS_SUCCESS
+			},
+			want: "0x00ab",
+		},
+		{
+			name: "failed RSMI GetId returns empty",
+			getID: func() (uint16, rsmi.Return) {
+				return 0x6430, rsmi.STATUS_NOT_SUPPORTED
+			},
+			want: "",
+		},
+		{
+			name: "zero RSMI GetId returns empty",
+			getID: func() (uint16, rsmi.Return) {
+				return 0, rsmi.STATUS_SUCCESS
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, fallbackPCIDeviceModelName(tc.pciDevice, tc.getID))
+		})
+	}
+}
+
+const hygonHSAFixtureSource = `
+#include "hsa_ext_amd.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+hsa_status_t hsa_init(void) { return HSA_STATUS_SUCCESS; }
+hsa_status_t hsa_shut_down(void) { return HSA_STATUS_SUCCESS; }
+
+hsa_status_t hsa_iterate_agents(hsa_status_t (*cb)(hsa_agent_t, void *), void *data) {
+#ifdef EMPTY_AGENTS
+    (void)cb;
+    (void)data;
+    return HSA_STATUS_SUCCESS;
+#else
+    for (uint64_t i = 1ULL; i <= 2ULL; i++) {
+        hsa_agent_t agent = { i };
+        hsa_status_t ret = cb(agent, data);
+        if (ret != HSA_STATUS_SUCCESS)
+            return ret;
+    }
+    return HSA_STATUS_SUCCESS;
+#endif
+}
+
+hsa_status_t hsa_agent_get_info(hsa_agent_t agent, hsa_agent_info_t attr, void *value) {
+    switch ((uint32_t)attr) {
+    case HSA_AGENT_INFO_DEVICE:
+        *(uint32_t *)value = HSA_DEVICE_TYPE_GPU;
+        return HSA_STATUS_SUCCESS;
+    case HSA_AGENT_INFO_NAME:
+        strncpy((char *)value, "gfx938", 64);
+        return HSA_STATUS_SUCCESS;
+    case HSA_AMD_AGENT_INFO_PRODUCT_NAME:
+        strncpy((char *)value, "BW1100", 64);
+        return HSA_STATUS_SUCCESS;
+    case HSA_AMD_AGENT_INFO_UUID:
+        snprintf((char *)value, 21, "GPU-%llu", (unsigned long long)agent.handle);
+        return HSA_STATUS_SUCCESS;
+    case HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT:
+        *(uint32_t *)value = 64U;
+        return HSA_STATUS_SUCCESS;
+    case HSA_AMD_AGENT_INFO_BDFID:
+        *(uint64_t *)value = (agent.handle << 8);
+        return HSA_STATUS_SUCCESS;
+    case HSA_AMD_AGENT_INFO_ASIC_FAMILY_ID:
+        *(uint32_t *)value = 141U;
+        return HSA_STATUS_SUCCESS;
+    default:
+        return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+    }
+}
+`
+
+func compileHygonHSAFixture(t *testing.T, dir string, emptyAgents bool) {
+	t.Helper()
+
+	src := filepath.Join(dir, "fixture_hsa.c")
+	require.NoError(t, os.WriteFile(src, []byte(hygonHSAFixtureSource), 0o600))
+
+	flags := make([]string, 0, 9)
+	if runtime.GOOS == "darwin" {
+		flags = append(flags, "-dynamiclib")
+	} else {
+		flags = append(flags, "-shared", "-fPIC")
+	}
+	if emptyAgents {
+		flags = append(flags, "-DEMPTY_AGENTS")
+	}
+	flags = append(flags, "-I../../../../binding/hsa", src, "-o", filepath.Join(dir, "libhsa-runtime64.so.1"))
+	output, err := exec.Command("cc", flags...).CombinedOutput()
+	require.NoError(t, err, "%s", output)
+}
+
+func TestUnlistedBoardNameFallbackAndHSAPrecedence(t *testing.T) {
+	if scenario := os.Getenv("GPUSTACK_TEST_HYGON_NAME_SCENARIO"); scenario != "" {
+		d := New(device.DetectorOptions{})
+		groups, err := d.DetectAccelerator(true)
+		require.NoError(t, err)
+		require.Len(t, groups, 1)
+		grp := groups[0]
+		require.Len(t, grp.Accelerators, 2)
+		assert.Equal(t, "GPU-1", grp.Accelerators[0].ID)
+		assert.Equal(t, "GPU-2", grp.Accelerators[1].ID)
+		assert.Equal(t, uint64(65536), grp.Memory)
+
+		switch scenario {
+		case "non_mig_rsmi_not_found_no_hsa":
+			assert.Equal(t, "0x6430", grp.Name)
+			assert.Equal(t, "0x6430", grp.ID)
+		case "mig_rsmi_not_found_skips_hsa":
+			assert.Equal(t, "0x6430", grp.Name)
+			assert.Equal(t, "0x6430", grp.ID)
+			assert.Equal(t, uint32(80), grp.Cores)
+			assert.Equal(t, int32(4), grp.Accelerators[0].Status.PhysicalSliced.Count)
+			assert.Equal(t, int32(4), grp.Accelerators[1].Status.PhysicalSliced.Count)
+		case "non_mig_driver_hsa_beats_stale_ld_path":
+			assert.Equal(t, "BW1100", grp.Name)
+			assert.Equal(t, "bw1100", grp.ID)
+			assert.Equal(t, uint32(64), grp.Cores)
+			assert.Equal(t, "gfx938", grp.ComputeCapability)
+		default:
+			t.Fatalf("unknown scenario %q", scenario)
+		}
+		return
+	}
+
+	rsmiOnlyDir := compileRSMIFixture(t)
+	driverWithHSADir := compileRSMIFixture(t)
+	compileDMIFixture(t, driverWithHSADir)
+	compileHygonHSAFixture(t, driverWithHSADir, false)
+
+	staleHSADir := t.TempDir()
+	compileHygonHSAFixture(t, staleHSADir, true)
+
+	testCases := []struct {
+		name     string
+		scenario string
+		extraEnv []string
+	}{
+		{
+			name:     "non-MIG falls back to hex PCI device id when rsmi_dev_name_get returns NOT_FOUND and HSA is absent",
+			scenario: "non_mig_rsmi_not_found_no_hsa",
+			extraEnv: []string{
+				"ROCM_SMI_LIB_PATH=" + rsmiOnlyDir,
+				"GPUSTACK_TEST_RSMI_COUNT=2",
+				"GPUSTACK_TEST_RSMI_NAME_ERR=" + strconv.Itoa(int(rsmi.STATUS_NOT_FOUND)),
+				"GPUSTACK_TEST_RSMI_DEV_ID=0x6430",
+			},
+		},
+		{
+			name:     "MIG mode falls back to hex PCI device id when rsmi_dev_name_get returns NOT_FOUND",
+			scenario: "mig_rsmi_not_found_skips_hsa",
+			extraEnv: []string{
+				"ROCM_SMI_LIB_PATH=" + driverWithHSADir,
+				"GPUSTACK_TEST_RSMI_COUNT=2",
+				"GPUSTACK_TEST_RSMI_NAME_ERR=" + strconv.Itoa(int(rsmi.STATUS_NOT_FOUND)),
+				"GPUSTACK_TEST_RSMI_DEV_ID=0x6430",
+				"GPUSTACK_TEST_DMI_MIG_MODE=enabled",
+			},
+		},
+		{
+			name:     "non-MIG loads driver HSA ahead of stale LD_LIBRARY_PATH copy and reports BW1100",
+			scenario: "non_mig_driver_hsa_beats_stale_ld_path",
+			extraEnv: []string{
+				"ROCM_SMI_LIB_PATH=" + driverWithHSADir,
+				"LD_LIBRARY_PATH=" + staleHSADir,
+				"GPUSTACK_TEST_RSMI_COUNT=2",
+				"GPUSTACK_TEST_RSMI_NAME_ERR=" + strconv.Itoa(int(rsmi.STATUS_NOT_FOUND)),
+				"GPUSTACK_TEST_RSMI_DEV_ID=0x6430",
+				"GPUSTACK_TEST_DMI_MIG_MODE=disabled",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestUnlistedBoardNameFallbackAndHSAPrecedence$", "-test.count=1")
+			cmd.Env = append(os.Environ(), "GPUSTACK_TEST_HYGON_NAME_SCENARIO="+tc.scenario)
+			cmd.Env = append(cmd.Env, tc.extraEnv...)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
 		})
