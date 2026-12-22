@@ -30,6 +30,11 @@ type DMI struct {
 	so binding.Library
 }
 
+var (
+	hygonDriverLibDir  = "/opt/hyhal/lib"
+	hygonToolkitLibDir = "/opt/dtk/lib"
+)
+
 // New creates a new DMI library instance.
 //
 // The library ships in the hyhal tree, which is not on the dynamic linker's search path, so the
@@ -37,25 +42,41 @@ type DMI struct {
 // caller exporting anything. The versioned soname is tried before the bare one because a host can
 // carry the former without the latter.
 func New(opts ...binding.LibraryOption) *DMI {
-	soPaths := []string{
-		"libhydmi_mig.so.1",
-		"libhydmi_mig.so",
-	}
-	for _, dir := range []string{
-		"/opt/hyhal/lib",
-		"/opt/dtk/lib",
-	} {
-		if s, err := os.Stat(dir); err == nil && s.IsDir() {
-			soPaths = append(soPaths,
-				filepath.Join(dir, "libhydmi_mig.so.1"),
-				filepath.Join(dir, "libhydmi_mig.so"),
-			)
-		}
-	}
-
-	so := binding.NewLibrary(soPaths, opts...)
+	so := binding.NewLibrary(libraryPaths(), opts...)
 
 	return &DMI{so: so}
+}
+
+func libraryPaths() []string {
+	var soPaths []string
+
+	if smiLibPath := os.Getenv("ROCM_SMI_LIB_PATH"); smiLibPath != "" {
+		soPaths = append(soPaths,
+			filepath.Join(smiLibPath, "libhydmi_mig.so.1"),
+			filepath.Join(smiLibPath, "libhydmi_mig.so"),
+		)
+	}
+
+	if s, err := os.Stat(hygonDriverLibDir); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(hygonDriverLibDir, "libhydmi_mig.so.1"),
+			filepath.Join(hygonDriverLibDir, "libhydmi_mig.so"),
+		)
+	}
+
+	soPaths = append(soPaths,
+		"libhydmi_mig.so.1",
+		"libhydmi_mig.so",
+	)
+
+	if s, err := os.Stat(hygonToolkitLibDir); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(hygonToolkitLibDir, "libhydmi_mig.so.1"),
+			filepath.Join(hygonToolkitLibDir, "libhydmi_mig.so"),
+		)
+	}
+
+	return soPaths
 }
 
 // Init loads the vendor library and resolves every function in it.

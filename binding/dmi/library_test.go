@@ -253,11 +253,83 @@ func TestDevice_MigDevices_FaultIsolation(t *testing.T) {
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(),
 				"GPUSTACK_TEST_DMI_SWEEP_SCENARIO="+tc.scenario,
+				"ROCM_SMI_LIB_PATH="+dir,
 				"LD_LIBRARY_PATH="+dir,
 				"DYLD_LIBRARY_PATH="+dir,
 			)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
+		})
+	}
+}
+
+func TestLibraryPaths(t *testing.T) {
+	tmp := t.TempDir()
+	driverDir := filepath.Join(tmp, "hyhal", "lib")
+	toolkitDir := filepath.Join(tmp, "dtk", "lib")
+	require.NoError(t, os.MkdirAll(driverDir, 0o755))
+	require.NoError(t, os.MkdirAll(toolkitDir, 0o755))
+	missingDir := filepath.Join(tmp, "absent")
+
+	testCases := []struct {
+		name       string
+		smiLibPath string
+		driverDir  string
+		toolkitDir string
+		wantPaths  []string
+	}{
+		{
+			name:       "ROCM_SMI_LIB_PATH precedes hyhal, bare sonames, and DTK toolkit",
+			smiLibPath: "/custom/driver/lib",
+			driverDir:  driverDir,
+			toolkitDir: toolkitDir,
+			wantPaths: []string{
+				"/custom/driver/lib/libhydmi_mig.so.1",
+				"/custom/driver/lib/libhydmi_mig.so",
+				filepath.Join(driverDir, "libhydmi_mig.so.1"),
+				filepath.Join(driverDir, "libhydmi_mig.so"),
+				"libhydmi_mig.so.1",
+				"libhydmi_mig.so",
+				filepath.Join(toolkitDir, "libhydmi_mig.so.1"),
+				filepath.Join(toolkitDir, "libhydmi_mig.so"),
+			},
+		},
+		{
+			name:       "Hygon host without ROCM_SMI_LIB_PATH prefers fixed driver dir ahead of bare sonames",
+			driverDir:  driverDir,
+			toolkitDir: toolkitDir,
+			wantPaths: []string{
+				filepath.Join(driverDir, "libhydmi_mig.so.1"),
+				filepath.Join(driverDir, "libhydmi_mig.so"),
+				"libhydmi_mig.so.1",
+				"libhydmi_mig.so",
+				filepath.Join(toolkitDir, "libhydmi_mig.so.1"),
+				filepath.Join(toolkitDir, "libhydmi_mig.so"),
+			},
+		},
+		{
+			name:       "host without hyhal or dtk keeps bare sonames only",
+			driverDir:  missingDir,
+			toolkitDir: missingDir,
+			wantPaths: []string{
+				"libhydmi_mig.so.1",
+				"libhydmi_mig.so",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origDriver, origToolkit := hygonDriverLibDir, hygonToolkitLibDir
+			hygonDriverLibDir = tc.driverDir
+			hygonToolkitLibDir = tc.toolkitDir
+			t.Cleanup(func() {
+				hygonDriverLibDir = origDriver
+				hygonToolkitLibDir = origToolkit
+			})
+
+			t.Setenv("ROCM_SMI_LIB_PATH", tc.smiLibPath)
+			assert.Equal(t, tc.wantPaths, libraryPaths())
 		})
 	}
 }

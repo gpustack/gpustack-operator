@@ -15,8 +15,7 @@ import "C"
 import (
 	"fmt"
 	"runtime"
-	"sync"
-	"sync/atomic"
+	"runtime/cgo"
 	"unsafe"
 )
 
@@ -67,31 +66,16 @@ func packPCharString(p *C.char) (raw string) {
 
 type IterateAgentsCallback = func(agent Agent, data unsafe.Pointer) Return
 
-var (
-	cbRegistry sync.Map // map[uintptr]IterateAgentsCallback
-	cbID       atomic.Uintptr
-)
-
-func registerCallback(cb IterateAgentsCallback) uintptr {
-	id := cbID.Add(1)
-	cbRegistry.Store(id, cb)
-	return id
-}
-
-func unregisterCallback(id uintptr) {
-	cbRegistry.Delete(id)
-}
-
 //export go_hsa_iterate_agents_cb
 func go_hsa_iterate_agents_cb(agent C.hsa_agent_t, data unsafe.Pointer) C.hsa_status_t {
-	id := uintptr(data)
-
-	v, ok := cbRegistry.Load(id)
+	if data == nil {
+		return C.HSA_STATUS_ERROR
+	}
+	h := *(*cgo.Handle)(data)
+	cb, ok := h.Value().(IterateAgentsCallback)
 	if !ok {
 		return C.HSA_STATUS_ERROR
 	}
-
-	cb := v.(func(Agent, unsafe.Pointer) Return)
 	return C.hsa_status_t(cb(*(*Agent)(unsafe.Pointer(&agent)), data))
 }
 
@@ -100,10 +84,11 @@ func hsaIterateAgents(cb IterateAgentsCallback) Return {
 		return Return(C.HSA_STATUS_ERROR_INVALID_ARGUMENT)
 	}
 
-	id := registerCallback(cb)
-	defer unregisterCallback(id)
+	h := cgo.NewHandle(cb)
+	defer h.Delete()
 
-	ret := C.call_hsa_iterate_agents(unsafe.Pointer(id))
+	ptr := unsafe.Pointer(&h)
+	ret := C.call_hsa_iterate_agents(ptr)
 	return Return(ret)
 }
 

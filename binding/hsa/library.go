@@ -10,18 +10,18 @@ import (
 	"gpustack.ai/gpustack/binding"
 )
 
-var home string
+var (
+	hygonDriverLibDir  = "/opt/hyhal/lib"
+	hygonToolkitLibDir = "/opt/dtk/hsa/lib"
+)
 
-func init() {
+func resolveHome() string {
 	for _, env := range []string{"ROCM_HOME", "ROCM_PATH"} {
-		home = os.Getenv(env)
-		if home != "" {
-			break
+		if v := os.Getenv(env); v != "" {
+			return v
 		}
 	}
-	if home == "" {
-		home = "/opt/rocm"
-	}
+	return "/opt/rocm"
 }
 
 const (
@@ -36,37 +36,54 @@ type HSA struct {
 // New creates a new HSA library instance.
 // It attempts to load the HSA library from the system and sets up the function pointers for the HSA API functions.
 func New(opts ...binding.LibraryOption) *HSA {
-	soPaths := []string{
-		"libhsa-runtime64.so.1",
-		"libhsa-runtime64.so",
-	}
-	{
-		// Hygon ships its HSA runtime under the hyhal tree rather than a ROCm one, so neither the
-		// dynamic linker's own search path nor home below reaches it. Naming it here is what makes
-		// the library loadable on that host without a caller exporting anything.
-		for _, soPathDir := range []string{
-			"/opt/hyhal/lib",
-			"/opt/dtk/hsa/lib",
-		} {
-			if s, err := os.Stat(soPathDir); err == nil && s.IsDir() {
-				soPaths = append(soPaths,
-					filepath.Join(soPathDir, "libhsa-runtime64.so.1"),
-					filepath.Join(soPathDir, "libhsa-runtime64.so"),
-				)
-			}
-		}
-
-		if s, err := os.Stat(home); err == nil && s.IsDir() {
-			soPaths = append(soPaths,
-				filepath.Join(home, "lib", "libhsa-runtime64.so.1"),
-				filepath.Join(home, "lib", "libhsa-runtime64.so"),
-			)
-		}
-	}
-
-	so := binding.NewLibrary(soPaths, opts...)
+	so := binding.NewLibrary(libraryPaths(), opts...)
 
 	return &HSA{so: so}
+}
+
+func libraryPaths() []string {
+	var soPaths []string
+
+	if smiLibPath := os.Getenv("ROCM_SMI_LIB_PATH"); smiLibPath != "" {
+		soPaths = append(soPaths,
+			filepath.Join(smiLibPath, "libhsa-runtime64.so.1"),
+			filepath.Join(smiLibPath, "libhsa-runtime64.so"),
+		)
+	}
+
+	// Hygon ships the driver's HSA runtime under /opt/hyhal/lib. Checking it before the dynamic
+	// linker search path ensures a host or container whose LD_LIBRARY_PATH or ldconfig carries
+	// DTK's older bundled runtime (which loads and initializes but enumerates zero GPU agents)
+	// resolves the driver copy without requiring ROCM_SMI_LIB_PATH. AMD ROCm hosts lack
+	// /opt/hyhal/lib, so their search order is unchanged.
+	if s, err := os.Stat(hygonDriverLibDir); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(hygonDriverLibDir, "libhsa-runtime64.so.1"),
+			filepath.Join(hygonDriverLibDir, "libhsa-runtime64.so"),
+		)
+	}
+
+	soPaths = append(soPaths,
+		"libhsa-runtime64.so.1",
+		"libhsa-runtime64.so",
+	)
+
+	if s, err := os.Stat(hygonToolkitLibDir); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(hygonToolkitLibDir, "libhsa-runtime64.so.1"),
+			filepath.Join(hygonToolkitLibDir, "libhsa-runtime64.so"),
+		)
+	}
+
+	home := resolveHome()
+	if s, err := os.Stat(home); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(home, "lib", "libhsa-runtime64.so.1"),
+			filepath.Join(home, "lib", "libhsa-runtime64.so"),
+		)
+	}
+
+	return soPaths
 }
 
 func (l *HSA) Init() Return {
@@ -80,7 +97,7 @@ func (l *HSA) Init() Return {
 }
 
 func (l *HSA) ShutDown() Return {
-	if l.so.Lookup("amdsmi_shut_down") != nil {
+	if l.so.Lookup("hsa_shut_down") != nil {
 		return STATUS_ERROR_FUNCTION_NOT_FOUND
 	}
 	ret := hsaShutDown()

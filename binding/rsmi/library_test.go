@@ -4,9 +4,14 @@
 package rsmi
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The table pins both halves of the predicate: every code that means the call could not be made,
@@ -40,4 +45,242 @@ func TestReturn_IsAPIUnavailable(t *testing.T) {
 				"Return(%d).IsAPIUnavailable()", tc.ret)
 		})
 	}
+}
+
+func TestLibraryPaths(t *testing.T) {
+	tmp := t.TempDir()
+	driverDir := filepath.Join(tmp, "hyhal", "lib")
+	dtkDir1 := filepath.Join(tmp, "dtk", "rocm_smi", "lib")
+	dtkDir2 := filepath.Join(tmp, "dtk", ".hyhal", "rocm_smi", "lib")
+	rocmDir := filepath.Join(tmp, "rocm")
+	require.NoError(t, os.MkdirAll(driverDir, 0o755))
+	require.NoError(t, os.MkdirAll(dtkDir1, 0o755))
+	require.NoError(t, os.MkdirAll(dtkDir2, 0o755))
+	require.NoError(t, os.MkdirAll(rocmDir, 0o755))
+	missingDir := filepath.Join(tmp, "absent")
+
+	testCases := []struct {
+		name        string
+		smiLibPath  string
+		rocmPath    string
+		driverDir   string
+		toolkitDirs []string
+		wantPaths   []string
+	}{
+		{
+			name:        "ROCM_SMI_LIB_PATH precedes hyhal, bare soname, DTK toolkit, and ROCM_PATH",
+			smiLibPath:  "/custom/driver/lib",
+			rocmPath:    rocmDir,
+			driverDir:   driverDir,
+			toolkitDirs: []string{dtkDir1, dtkDir2},
+			wantPaths: []string{
+				"/custom/driver/lib/librocm_smi64.so",
+				filepath.Join(driverDir, "librocm_smi64.so"),
+				"librocm_smi64.so",
+				filepath.Join(dtkDir1, "librocm_smi64.so"),
+				filepath.Join(dtkDir2, "librocm_smi64.so"),
+				filepath.Join(rocmDir, "lib", "librocm_smi64.so"),
+				filepath.Join(rocmDir, "rocm_smi", "lib", "librocm_smi64.so"),
+			},
+		},
+		{
+			name:        "Hygon host without ROCM_SMI_LIB_PATH prefers fixed driver dir ahead of bare soname",
+			rocmPath:    rocmDir,
+			driverDir:   driverDir,
+			toolkitDirs: []string{dtkDir1},
+			wantPaths: []string{
+				filepath.Join(driverDir, "librocm_smi64.so"),
+				"librocm_smi64.so",
+				filepath.Join(dtkDir1, "librocm_smi64.so"),
+				filepath.Join(rocmDir, "lib", "librocm_smi64.so"),
+				filepath.Join(rocmDir, "rocm_smi", "lib", "librocm_smi64.so"),
+			},
+		},
+		{
+			name:        "AMD host without hyhal dir keeps bare soname first",
+			rocmPath:    rocmDir,
+			driverDir:   missingDir,
+			toolkitDirs: []string{missingDir},
+			wantPaths: []string{
+				"librocm_smi64.so",
+				filepath.Join(rocmDir, "lib", "librocm_smi64.so"),
+				filepath.Join(rocmDir, "rocm_smi", "lib", "librocm_smi64.so"),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origDriver, origToolkit := hygonDriverLibDir, hygonToolkitLibDirs
+			hygonDriverLibDir = tc.driverDir
+			hygonToolkitLibDirs = tc.toolkitDirs
+			t.Cleanup(func() {
+				hygonDriverLibDir = origDriver
+				hygonToolkitLibDirs = origToolkit
+			})
+
+			t.Setenv("ROCM_SMI_LIB_PATH", tc.smiLibPath)
+			t.Setenv("ROCM_HOME", "")
+			t.Setenv("ROCM_PATH", tc.rocmPath)
+
+			assert.Equal(t, tc.wantPaths, libraryPaths())
+		})
+	}
+}
+
+func TestRSMI_GetROCMVersion(t *testing.T) {
+	type versionFile struct {
+		rootKey string
+		name    string
+		content string
+	}
+
+	testCases := []struct {
+		name        string
+		rocmPathKey string
+		files       []versionFile
+		wantRet     Return
+		wantVer     string
+	}{
+		{
+			name:        "explicit ROCM_PATH wins over DTK fallback",
+			rocmPathKey: "explicit",
+			files: []versionFile{
+				{rootKey: "explicit", name: "version", content: "6.4.2-custom\n"},
+				{rootKey: "dtk", name: "version", content: "26.10.0\n"},
+			},
+			wantRet: STATUS_SUCCESS,
+			wantVer: "6.4.2-custom",
+		},
+		{
+			name: "unset ROCM_PATH falls back to DTK version file and trims whitespace",
+			files: []versionFile{
+				{rootKey: "dtk", name: "version", content: "  26.10.0 \n"},
+				{rootKey: "hyhal", name: "version", content: "26.04.0\n"},
+			},
+			wantRet: STATUS_SUCCESS,
+			wantVer: "26.10.0",
+		},
+		{
+			name: "empty version file is skipped and next candidate answers",
+			files: []versionFile{
+				{rootKey: "dtk", name: "version", content: "   \n"},
+				{rootKey: "hyhal", name: "version-rocm", content: "26.10.1\n"},
+			},
+			wantRet: STATUS_SUCCESS,
+			wantVer: "26.10.1",
+		},
+		{
+			name:    "no version files returns NOT_FOUND",
+			wantRet: STATUS_NOT_FOUND,
+			wantVer: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			rootDirs := map[string]string{
+				"explicit": filepath.Join(tmp, "explicit"),
+				"dtk":      filepath.Join(tmp, "dtk"),
+				"hyhal":    filepath.Join(tmp, "hyhal"),
+				"rocm":     filepath.Join(tmp, "rocm"),
+			}
+			for _, f := range tc.files {
+				infoDir := filepath.Join(rootDirs[f.rootKey], ".info")
+				require.NoError(t, os.MkdirAll(infoDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(infoDir, f.name), []byte(f.content), 0o644))
+			}
+
+			origRoots, origDefault := hygonVersionRoots, defaultROCMHome
+			hygonVersionRoots = []string{rootDirs["dtk"], rootDirs["hyhal"]}
+			defaultROCMHome = rootDirs["rocm"]
+			t.Cleanup(func() {
+				hygonVersionRoots = origRoots
+				defaultROCMHome = origDefault
+			})
+			t.Setenv("ROCM_HOME", "")
+			t.Setenv("ROCM_PATH", rootDirs[tc.rocmPathKey])
+
+			ver, ret := (&RSMI{}).GetROCMVersion()
+			assert.Equal(t, tc.wantRet, ret)
+			assert.Equal(t, tc.wantVer, ver)
+		})
+	}
+}
+
+const rsmiDeviceFixtureSource = `
+#include "rocm_smi.h"
+#include <stdint.h>
+#include <stdio.h>
+
+rsmi_status_t rsmi_init(uint64_t init_flags) {
+    (void)init_flags;
+    return RSMI_STATUS_SUCCESS;
+}
+
+rsmi_status_t rsmi_dev_name_get(uint32_t dv_ind, char *name, size_t len) {
+    if (dv_ind == 0U) {
+        snprintf(name, len, "Hygon BW1100");
+        return RSMI_STATUS_SUCCESS;
+    }
+    snprintf(name, len, "dirty-buffer");
+    return RSMI_STATUS_NOT_FOUND;
+}
+
+rsmi_status_t rsmi_dev_id_get(uint32_t dv_ind, uint16_t *id) {
+    if (dv_ind == 0U) {
+        *id = 0x6430U;
+        return RSMI_STATUS_SUCCESS;
+    }
+    *id = 0x9999U;
+    return RSMI_STATUS_NOT_SUPPORTED;
+}
+`
+
+func TestDevice_GetNameAndGetId(t *testing.T) {
+	if os.Getenv("GPUSTACK_TEST_RSMI_DEV_MODE") == "run" {
+		lib := New()
+		require.Equal(t, STATUS_SUCCESS, lib.Init())
+
+		name, ret := lib.GetDeviceHandleByIndex(0).GetName()
+		assert.Equal(t, STATUS_SUCCESS, ret)
+		assert.Equal(t, "Hygon BW1100", name)
+
+		// Non-success return must discard any bytes left in the output buffer.
+		name, ret = lib.GetDeviceHandleByIndex(1).GetName()
+		assert.Equal(t, STATUS_NOT_FOUND, ret)
+		assert.Empty(t, name)
+
+		id, ret := lib.GetDeviceHandleByIndex(0).GetId()
+		assert.Equal(t, STATUS_SUCCESS, ret)
+		assert.Equal(t, uint16(0x6430), id)
+
+		id, ret = lib.GetDeviceHandleByIndex(1).GetId()
+		assert.Equal(t, STATUS_NOT_SUPPORTED, ret)
+		assert.Zero(t, id)
+		return
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "fixture_rsmi_dev.c")
+	require.NoError(t, os.WriteFile(src, []byte(rsmiDeviceFixtureSource), 0o600))
+
+	flags := make([]string, 0, 6)
+	if runtime.GOOS == "darwin" {
+		flags = append(flags, "-dynamiclib")
+	} else {
+		flags = append(flags, "-shared", "-fPIC")
+	}
+	flags = append(flags, "-I.", src, "-o", filepath.Join(dir, "librocm_smi64.so"))
+	output, err := exec.Command("cc", flags...).CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDevice_GetNameAndGetId$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"GPUSTACK_TEST_RSMI_DEV_MODE=run",
+		"ROCM_SMI_LIB_PATH="+dir,
+	)
+	output, err = cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
 }

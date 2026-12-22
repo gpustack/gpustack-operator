@@ -4,22 +4,39 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"gpustack.ai/gpustack/binding"
 )
 
-var home string
+var (
+	hygonDriverLibDir   = "/opt/hyhal/lib"
+	hygonToolkitLibDirs = []string{
+		"/opt/dtk/rocm_smi/lib",
+		"/opt/dtk/.hyhal/rocm_smi/lib",
+	}
+	hygonVersionRoots = []string{
+		"/opt/dtk",
+		"/opt/hyhal",
+	}
+	defaultROCMHome = "/opt/rocm"
+)
 
-func init() {
+func resolveExplicitHome() string {
 	for _, env := range []string{"ROCM_HOME", "ROCM_PATH"} {
-		home = os.Getenv(env)
-		if home != "" {
-			break
+		if v := os.Getenv(env); v != "" {
+			return v
 		}
 	}
-	if home == "" {
-		home = "/opt/rocm"
+	return ""
+}
+
+func resolveHome() string {
+	if v := resolveExplicitHome(); v != "" {
+		return v
 	}
+	return defaultROCMHome
 }
 
 const (
@@ -34,40 +51,45 @@ type RSMI struct {
 // New creates a new RSMI library instance.
 // It attempts to load the RSMI library from the system and sets up the function pointers for the RSMI API functions.
 func New(opts ...binding.LibraryOption) *RSMI {
-	soPaths := []string{
-		"librocm_smi64.so",
-	}
-	{
-		path := os.Getenv("ROCM_SMI_LIB_PATH")
-		if path != "" {
-			soPaths = append(soPaths,
-				filepath.Join(path, "librocm_smi64.so"),
-			)
-		}
-
-		for _, soPathDir := range []string{
-			"/opt/hyhal/lib",
-			"/opt/dtk/rocm_smi/lib",
-			"/opt/dtk/.hyhal/rocm_smi/lib",
-		} {
-			if s, err := os.Stat(soPathDir); err == nil && s.IsDir() {
-				soPaths = append(soPaths,
-					filepath.Join(soPathDir, "librocm_smi64.so"),
-				)
-			}
-		}
-
-		if s, err := os.Stat(home); err == nil && s.IsDir() {
-			soPaths = append(soPaths,
-				filepath.Join(home, "lib", "librocm_smi64.so"),
-				filepath.Join(home, "rocm_smi", "lib", "librocm_smi64.so"),
-			)
-		}
-	}
-
-	so := binding.NewLibrary(soPaths, opts...)
+	so := binding.NewLibrary(libraryPaths(), opts...)
 
 	return &RSMI{so: so}
+}
+
+func libraryPaths() []string {
+	var soPaths []string
+
+	if smiLibPath := os.Getenv("ROCM_SMI_LIB_PATH"); smiLibPath != "" {
+		soPaths = append(soPaths,
+			filepath.Join(smiLibPath, "librocm_smi64.so"),
+		)
+	}
+
+	if s, err := os.Stat(hygonDriverLibDir); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(hygonDriverLibDir, "librocm_smi64.so"),
+		)
+	}
+
+	soPaths = append(soPaths, "librocm_smi64.so")
+
+	for _, soPathDir := range hygonToolkitLibDirs {
+		if s, err := os.Stat(soPathDir); err == nil && s.IsDir() {
+			soPaths = append(soPaths,
+				filepath.Join(soPathDir, "librocm_smi64.so"),
+			)
+		}
+	}
+
+	home := resolveHome()
+	if s, err := os.Stat(home); err == nil && s.IsDir() {
+		soPaths = append(soPaths,
+			filepath.Join(home, "lib", "librocm_smi64.so"),
+			filepath.Join(home, "rocm_smi", "lib", "librocm_smi64.so"),
+		)
+	}
+
+	return soPaths
 }
 
 // Init initializes the RSMI library.
@@ -108,22 +130,36 @@ func (l *RSMI) Shutdown() Return {
 	return ret
 }
 
-// GetROCMVersion attempts to read the ROCM version from known file paths and returns it as a string.
+// GetROCMVersion attempts to read the ROCM or DTK version from known file paths and returns it as a string.
 func (l *RSMI) GetROCMVersion() (string, Return) {
-	for _, path := range []string{
-		filepath.Join(home, ".info", "version"),
-		filepath.Join(home, ".info", "version-rocm"),
-		filepath.Join(home, ".info", "version-dev"),
-		filepath.Join(home, ".info", "version-libs"),
-		filepath.Join(filepath.Dir(home), ".info", "version"),
-		filepath.Join(filepath.Dir(home), ".info", "version-rocm"),
-		filepath.Join(filepath.Dir(home), ".info", "version-dev"),
-		filepath.Join(filepath.Dir(home), ".info", "version-libs"),
-	} {
-		if s, err := os.Stat(path); err == nil && s.Mode().IsRegular() {
-			c, err := os.ReadFile(path)
-			if err == nil {
-				return string(c), STATUS_SUCCESS
+	candidates := make([]string, 0, len(hygonVersionRoots)+2)
+	candidates = append(candidates, resolveExplicitHome())
+	candidates = append(candidates, hygonVersionRoots...)
+	candidates = append(candidates, defaultROCMHome)
+
+	roots := make([]string, 0, len(candidates))
+	for _, r := range candidates {
+		if r != "" && !slices.Contains(roots, r) {
+			roots = append(roots, r)
+		}
+	}
+
+	versionFiles := []string{"version", "version-rocm", "version-dev", "version-libs"}
+	for _, root := range roots {
+		for _, base := range []string{root, filepath.Dir(root)} {
+			for _, name := range versionFiles {
+				path := filepath.Join(base, ".info", name)
+				s, err := os.Stat(path)
+				if err != nil || !s.Mode().IsRegular() {
+					continue
+				}
+				c, err := os.ReadFile(path)
+				if err != nil {
+					continue
+				}
+				if ver := strings.TrimSpace(string(c)); ver != "" {
+					return ver, STATUS_SUCCESS
+				}
 			}
 		}
 	}

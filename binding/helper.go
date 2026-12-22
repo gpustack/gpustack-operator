@@ -472,6 +472,13 @@ func GetLibFromPaths(paths []string) string {
 		}
 	}
 
+	for i := range paths {
+		if paths[i] != "" && !filepath.IsAbs(paths[i]) {
+			klog.V(4).InfoS("used fallback library name", "name", paths[i])
+			return paths[i]
+		}
+	}
+
 	klog.V(4).InfoS("used first library", "name", paths[0])
 	return paths[0]
 }
