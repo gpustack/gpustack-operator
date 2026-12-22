@@ -13,7 +13,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	klog "k8s.io/klog/v2"
 	apireg "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
-	"k8s.io/utils/ptr"
 
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes"
 	"gpustack.ai/gpustack/pkg/kubeclientset"
@@ -216,21 +215,22 @@ func InstallServices(ctx context.Context, cli kubernetes.Interface, svc apireg.S
 	svcs := MergeServices(svc, ca, getters)
 	for i := range svcs {
 		eSvc := svcs[i]
+		prevRef, nextRef := "", formatServiceRef(eSvc.Spec.Service)
 		svcAlignFn := func(aSvc *apireg.APIService) (_ *apireg.APIService, skip bool, err error) {
 			skip = true
-			// Nothing to update if the service reference is not the same.
-			if aSvc.Spec.Service.Namespace != eSvc.Spec.Service.Namespace ||
-				aSvc.Spec.Service.Name != eSvc.Spec.Service.Name {
-				return aSvc, skip, err
-			}
-			// Align service port.
-			if !ptr.Equal(aSvc.Spec.Service.Port, eSvc.Spec.Service.Port) {
-				aSvc.Spec.Service.Port = eSvc.Spec.Service.Port
+			prevRef = ""
+			// Align service reference, including when an existing APIService points to a
+			// removed release's Service, another namespace, or a local (nil) backend.
+			if !kubemeta.DeepEqual(aSvc.Spec.Service, eSvc.Spec.Service) {
+				if cur := formatServiceRef(aSvc.Spec.Service); cur != nextRef {
+					prevRef = cur
+				}
+				aSvc.Spec.Service = eSvc.Spec.Service.DeepCopy()
 				skip = false
 			}
 			// Align CA bundle.
 			if !bytes.Equal(aSvc.Spec.CABundle, eSvc.Spec.CABundle) {
-				aSvc.Spec.CABundle = eSvc.Spec.CABundle
+				aSvc.Spec.CABundle = bytes.Clone(eSvc.Spec.CABundle)
 				skip = false
 			}
 			// Align InsecureSkipTLSVerify.
@@ -246,9 +246,22 @@ func InstallServices(ctx context.Context, cli kubernetes.Interface, svc apireg.S
 			return fmt.Errorf("install api service %q: %w",
 				svcs[i].Name, err)
 		}
+		if prevRef != "" {
+			klog.InfoS("realigned api service backend reference",
+				"apiservice", eSvc.GetName(),
+				"from", prevRef,
+				"to", nextRef)
+		}
 	}
 
 	return nil
+}
+
+func formatServiceRef(ref *apireg.ServiceReference) string {
+	if ref == nil {
+		return "<local>"
+	}
+	return ref.Namespace + "/" + ref.Name
 }
 
 // EnsureServices restores the api services that go missing, until the given context is done. Every
