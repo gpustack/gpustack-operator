@@ -1552,6 +1552,26 @@ func hasExplicitThroughputTarget(sloCtx *modelforger.ForgeSLOContext) bool {
 		(sloCtx.TargetGenerationTokensPerSecond != nil && *sloCtx.TargetGenerationTokensPerSecond > 0)
 }
 
+// clearUnpromotedGoodputBaseline clears a pre-promotion Goodput baseline seed when no kernel
+// artifact is actively promoted or in-flight promotion for the role. A promoted or promoting
+// kernel's baseline (indicated by Promoting phase, PromotedManifestDigest, or
+// mdRole.KernelArtifactRef) is never disturbed; Shadow-mode ActiveKernelArtifact without
+// promotion does not block clearing.
+func clearUnpromotedGoodputBaseline(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	mdRole *workercore.ModelDeploymentRole,
+) {
+	if rs == nil || rs.SLOState == nil || rs.SLOState.PromotedGoodputBaseline == nil {
+		return
+	}
+	if rs.Phase == workercore.ModelDeploymentForgerRolePhasePromoting ||
+		strings.TrimSpace(rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest) != "" ||
+		(mdRole != nil && mdRole.KernelArtifactRef != nil && strings.TrimSpace(mdRole.KernelArtifactRef.Name) != "") {
+		return
+	}
+	rs.SLOState.PromotedGoodputBaseline = nil
+}
+
 func seedPrePromotionGoodputBaseline(
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	sloCtx *modelforger.ForgeSLOContext,
@@ -1568,7 +1588,8 @@ func seedPrePromotionGoodputBaseline(
 		rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{}
 	}
 	base := rs.SLOState.PromotedGoodputBaseline
-	if base.SampleCount > 0 || base.GoodputRequestsPerSecond != nil || base.GoodputGenerationTokensPerSecond != nil {
+	if strings.TrimSpace(base.PromotedManifestDigest) != "" ||
+		base.SampleCount > 0 || base.GoodputRequestsPerSecond != nil || base.GoodputGenerationTokensPerSecond != nil {
 		return
 	}
 	obsQuantile := defaultForgerSLOLatencyQuantile

@@ -33,7 +33,7 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
+        "w": 3,
         "x": 0,
         "y": 0
       },
@@ -95,8 +95,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 4,
+        "w": 3,
+        "x": 3,
         "y": 0
       },
       "fieldConfig": {
@@ -157,8 +157,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 8,
+        "w": 3,
+        "x": 6,
         "y": 0
       },
       "fieldConfig": {
@@ -220,7 +220,7 @@
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 12,
+        "x": 9,
         "y": 0
       },
       "fieldConfig": {
@@ -286,6 +286,63 @@
       ]
     },
     {
+      "id": 108,
+      "type": "stat",
+      "title": "Forging Time",
+      "description": "Cumulative ForgeSandbox wall-clock duration spent over a rolling 24h window (preserves elapsed forging time across generations).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 13,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dtdurations",
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(((label_join(sum by (forger_namespace, forger, target) (increase(gpustack_forger_phase_duration_seconds{forger_namespace=~\"$forger_namespace\",role=~\"$role\",stage=\"wall\"}[24h])), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join(sum by (forger_namespace, forger, target) (increase(gpustack_forger_phase_duration_seconds{forger_namespace=~\"$forger_namespace\",role=~\"$role\",stage=\"wall\"}[24h])), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
       "id": 102,
       "type": "stat",
       "title": "Total Tokens",
@@ -297,7 +354,7 @@
       "gridPos": {
         "h": 4,
         "w": 4,
-        "x": 16,
+        "x": 17,
         "y": 0
       },
       "fieldConfig": {
@@ -354,8 +411,8 @@
       },
       "gridPos": {
         "h": 4,
-        "w": 4,
-        "x": 20,
+        "w": 3,
+        "x": 21,
         "y": 0
       },
       "fieldConfig": {
@@ -661,6 +718,26 @@
                 "value": 95
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Forging Time"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "dtdurations"
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
           }
         ]
       },
@@ -714,6 +791,16 @@
           "format": "table",
           "instant": true,
           "refId": "Speedup"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "((label_join((sum by (forger_namespace, forger, target, role) (increase(gpustack_forger_phase_duration_seconds{forger_namespace=~\"$forger_namespace\",role=~\"$role\",stage=\"wall\"}[24h])) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((sum by (forger_namespace, forger, target, role) (increase(gpustack_forger_phase_duration_seconds{forger_namespace=~\"$forger_namespace\",role=~\"$role\",stage=\"wall\"}[24h])) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\")))",
+          "format": "table",
+          "instant": true,
+          "refId": "ForgingTime"
         }
       ],
       "title": "Fleet",
@@ -739,8 +826,9 @@
               "Value #Base": 3,
               "Value #SLO": 4,
               "Value #Speedup": 5,
-              "engine": 6,
-              "arch": 7
+              "Value #ForgingTime": 6,
+              "engine": 7,
+              "arch": 8
             },
             "renameByName": {
               "target_id": "Target",
@@ -750,7 +838,8 @@
               "Value #SLO": "SLO",
               "Value #Speedup": "Speedup",
               "engine": "Engine",
-              "arch": "GPU Arch"
+              "arch": "GPU Arch",
+              "Value #ForgingTime": "Forging Time"
             }
           }
         }
