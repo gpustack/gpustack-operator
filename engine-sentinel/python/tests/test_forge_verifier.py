@@ -3804,7 +3804,7 @@ def test_device_aot_plugin_launch_contract_verifier_trust_boundary_and_rpc(
 
 
 def test_evaluate_reference_fp32_quantized_skip_and_compiler_fallback(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     from gpustack_engine_sentinel.forge_verifier import (
         _evaluate_reference_fp32,
@@ -3900,15 +3900,18 @@ def test_evaluate_reference_fp32_quantized_skip_and_compiler_fallback(
 
     for lowp_dtype in ("bfloat16", "float16"):
         seen_fail.clear()
-        fb_out, fb_dt = _evaluate_reference_fp32(
-            ns_ft,
-            _compiler_fail_on_fp32,
-            [FT([1.0, 2.0], (2,), dtype=lowp_dtype)],
-            None,
-        )
+        caplog.clear()
+        with caplog.at_level("DEBUG", logger="gpustack_engine_sentinel.forge_verifier"):
+            fb_out, fb_dt = _evaluate_reference_fp32(
+                ns_ft,
+                _compiler_fail_on_fp32,
+                [FT([1.0, 2.0], (2,), dtype=lowp_dtype)],
+                None,
+            )
         assert fb_dt == lowp_dtype
         assert fb_out.dtype == lowp_dtype
         assert seen_fail == [lowp_dtype, "float32"]
+        assert "_FakeCompilationError" in caplog.text
 
     # BaseException (e.g. KeyboardInterrupt) must propagate instead of being swallowed.
     def _interrupt_on_fp32(x: Any) -> Any:

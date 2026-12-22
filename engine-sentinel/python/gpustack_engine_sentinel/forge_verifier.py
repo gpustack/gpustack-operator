@@ -14,6 +14,7 @@ import errno
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import platform
@@ -104,6 +105,7 @@ from gpustack_engine_sentinel.tensor_compare import (
     compare_outputs as _tensor_compare_outputs,
 )
 
+LOGGER = logging.getLogger(__name__)
 VERIFICATION_REPORT_SCHEMA_VERSION = "gpustack-forge-verification/v1"
 DEFAULT_INPUT_DIR = "/var/run/gpustack/forge/input"
 DEFAULT_OUTPUT_DIR = "/var/run/gpustack/forge/output"
@@ -4601,7 +4603,12 @@ def _evaluate_reference_fp32(
         if callable(cuda_sync):
             cuda_sync()
         return fp32_out, expected_dtypes
-    except Exception:
+    except Exception as exc:
+        LOGGER.debug(
+            "FP32 reference refinement failed (%s: %s); falling back to original-dtype reference",
+            type(exc).__name__,
+            exc,
+        )
         return orig_out, expected_dtypes
 
 
