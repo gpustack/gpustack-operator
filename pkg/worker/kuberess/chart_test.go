@@ -750,11 +750,14 @@ func TestChartNFDWorkerCreatesFeaturesDOnTheHost(t *testing.T) {
 // socket directory is derived from the driver name (upstream hardcodes one shared path —
 // "csi-nfsplugin" and "ru.yandex.s3.csi" — and so did these charts before the
 // host-coexistence patches), and the health ports the host-networked pods bind sit off
-// upstream's defaults: 29673 and 29672 for NFS, not 29653 and 29652; 29683 for S3, not
-// 29663. Reverting either fails no install that runs one driver: both come up alone, and
-// only the second one on a shared node crash-loops on the bind or dials a socket the other
-// driver owns. A render states what the pods actually ask for, which is why the guard lives
-// here rather than in the patch files alone.
+// upstream's defaults: 29673, 29672 and 19909 for NFS, not 29653, 29652 and 19809; 29683
+// and 19919 for S3, not 29663 and 19819. Reverting the socket directory or ports fails no
+// install that runs one driver: both come up alone, and only the second one on a shared
+// node crash-loops on the bind or dials a socket the other driver owns. The S3 node
+// container also passes PLUGIN_DIR equal to that derived directory so host systemd executes
+// the copied geesefs binary from the renamed path rather than upstream's hardcoded literal;
+// omitting PLUGIN_DIR breaks even a single-driver S3 mount. A render states what the pods
+// actually ask for, which is why the guard lives here rather than in the patch files alone.
 func TestChartCSIPluginsOwnTheirHostResources(t *testing.T) {
 	// controllerHealthPort zero means the controller takes no host network at all, so the
 	// case asserts that instead of a port.
@@ -764,7 +767,9 @@ func TestChartCSIPluginsOwnTheirHostResources(t *testing.T) {
 		driver               string
 		socketVolume         string
 		plugin               string
+		pluginDirEnv         string
 		nodeHealthPort       int
+		registrarHealthPort  int
 		controller           string
 		controllerHealthPort int
 	}{
@@ -775,56 +780,94 @@ func TestChartCSIPluginsOwnTheirHostResources(t *testing.T) {
 			socketVolume:         "socket-dir",
 			plugin:               "nfs",
 			nodeHealthPort:       29673,
+			registrarHealthPort:  19909,
 			controller:           "csi-nfs-controller",
 			controllerHealthPort: 29672,
 		},
 		{
-			name:           "csi-driver-s3",
-			daemonSet:      "csi-s3-node",
-			driver:         CSIProvisionerS3,
-			socketVolume:   "plugin-dir",
-			plugin:         "s3",
-			nodeHealthPort: 29683,
-			controller:     "csi-s3-controller",
+			name:                "csi-driver-s3",
+			daemonSet:           "csi-s3-node",
+			driver:              CSIProvisionerS3,
+			socketVolume:        "plugin-dir",
+			plugin:              "s3",
+			pluginDirEnv:        "PLUGIN_DIR",
+			nodeHealthPort:      29683,
+			registrarHealthPort: 19919,
+			controller:          "csi-s3-controller",
 		},
+	}
+
+	type csiNodeContainer struct {
+		Name string `yaml:"name"`
+		Env  []struct {
+			Name  string `yaml:"name"`
+			Value string `yaml:"value"`
+		} `yaml:"env"`
+		Args         []string `yaml:"args"`
+		VolumeMounts []struct {
+			Name      string `yaml:"name"`
+			MountPath string `yaml:"mountPath"`
+		} `yaml:"volumeMounts"`
+		Ports []struct {
+			Name          string `yaml:"name"`
+			ContainerPort int    `yaml:"containerPort"`
+		} `yaml:"ports"`
+		LivenessProbe *struct {
+			HTTPGet *struct {
+				Port any `yaml:"port"`
+			} `yaml:"httpGet"`
+		} `yaml:"livenessProbe"`
+	}
+
+	type csiNodePodSpec struct {
+		Volumes []struct {
+			Name     string `yaml:"name"`
+			HostPath *struct {
+				Path string `yaml:"path"`
+				Type string `yaml:"type"`
+			} `yaml:"hostPath"`
+		} `yaml:"volumes"`
+		Containers []csiNodeContainer `yaml:"containers"`
+	}
+
+	parseNodeSpec := func(t *testing.T, rendered map[string]renderedObject, name, daemonSetName string) csiNodePodSpec {
+		t.Helper()
+		node, ok := rendered["DaemonSet/"+SystemNamespaceName+"/"+daemonSetName]
+		require.True(t, ok, "the render carries the bundled %s node DaemonSet", name)
+
+		var daemonSet struct {
+			Spec struct {
+				Template struct {
+					Spec csiNodePodSpec `yaml:"spec"`
+				} `yaml:"template"`
+			} `yaml:"spec"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(node.manifest), &daemonSet))
+		return daemonSet.Spec.Template.Spec
+	}
+
+	findContainer := func(t *testing.T, spec csiNodePodSpec, name string) csiNodeContainer {
+		t.Helper()
+		idx := slices.IndexFunc(spec.Containers, func(c csiNodeContainer) bool {
+			return c.Name == name
+		})
+		require.GreaterOrEqual(t, idx, 0, "the node plugin runs container %s", name)
+		return spec.Containers[idx]
+	}
+
+	findEnv := func(c csiNodeContainer, name string) string {
+		for _, env := range c.Env {
+			if env.Name == name {
+				return env.Value
+			}
+		}
+		return ""
 	}
 
 	objects := renderChart(t, nil)
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			node, ok := objects["DaemonSet/"+SystemNamespaceName+"/"+tc.daemonSet]
-			require.True(t, ok, "the render carries the bundled %s node DaemonSet", tc.name)
-
-			var daemonSet struct {
-				Spec struct {
-					Template struct {
-						Spec struct {
-							Volumes []struct {
-								Name     string `yaml:"name"`
-								HostPath *struct {
-									Path string `yaml:"path"`
-									Type string `yaml:"type"`
-								} `yaml:"hostPath"`
-							} `yaml:"volumes"`
-							Containers []struct {
-								Name string `yaml:"name"`
-								Env  []struct {
-									Name  string `yaml:"name"`
-									Value string `yaml:"value"`
-								} `yaml:"env"`
-								Args          []string `yaml:"args"`
-								LivenessProbe *struct {
-									HTTPGet *struct {
-										Port int `yaml:"port"`
-									} `yaml:"httpGet"`
-								} `yaml:"livenessProbe"`
-							} `yaml:"containers"`
-						} `yaml:"spec"`
-					} `yaml:"template"`
-				} `yaml:"spec"`
-			}
-			require.NoError(t, yaml.Unmarshal([]byte(node.manifest), &daemonSet))
-			spec := daemonSet.Spec.Template.Spec
+			spec := parseNodeSpec(t, objects, tc.name, tc.daemonSet)
 
 			// The kubelet plugin directory the volume exposes, derived from the driver name
 			// rather than upstream's shared literal, so a cluster's own install owns a
@@ -844,44 +887,34 @@ func TestChartCSIPluginsOwnTheirHostResources(t *testing.T) {
 			assert.Equal(t, "DirectoryOrCreate", spec.Volumes[socketDirVolume].HostPath.Type,
 				"kubelet creates the plugin directory on first use so a fresh node starts the plugin")
 
-			registrar := -1
-			for i, container := range spec.Containers {
-				if container.Name == "node-driver-registrar" {
-					registrar = i
-				}
-			}
-			require.GreaterOrEqual(t, registrar, 0, "the node plugin runs node-driver-registrar")
-			registrationPath := ""
-			for _, env := range spec.Containers[registrar].Env {
-				if env.Name == "DRIVER_REG_SOCK_PATH" {
-					registrationPath = env.Value
-				}
-			}
-			assert.Equal(t, socketDir+"/csi.sock", registrationPath,
+			registrar := findContainer(t, spec, "node-driver-registrar")
+			assert.Equal(t, socketDir+"/csi.sock", findEnv(registrar, "DRIVER_REG_SOCK_PATH"),
 				"kubelet dials the socket the volume exposes — the two paths are one contract")
 
 			sidecarEndpoint := "localhost:" + strconv.Itoa(tc.nodeHealthPort)
-			sidecar := -1
-			for i, container := range spec.Containers {
-				if container.Name == "liveness-probe" {
-					sidecar = i
-				}
-			}
-			require.GreaterOrEqual(t, sidecar, 0, "the node plugin runs the liveness-probe sidecar")
-			assert.Contains(t, spec.Containers[sidecar].Args, "--http-endpoint="+sidecarEndpoint,
+			sidecar := findContainer(t, spec, "liveness-probe")
+			assert.Contains(t, sidecar.Args, "--http-endpoint="+sidecarEndpoint,
 				"the sidecar binds the chart's own node health port, off upstream's default")
 
-			plugin := -1
-			for i, container := range spec.Containers {
-				if container.Name == tc.plugin {
-					plugin = i
-				}
-			}
-			require.GreaterOrEqual(t, plugin, 0, "the node plugin runs its driver container")
-			require.NotNil(t, spec.Containers[plugin].LivenessProbe, "the driver container states a liveness probe")
-			require.NotNil(t, spec.Containers[plugin].LivenessProbe.HTTPGet, "the probe is an HTTP probe")
-			assert.Equal(t, tc.nodeHealthPort, spec.Containers[plugin].LivenessProbe.HTTPGet.Port,
+			plugin := findContainer(t, spec, tc.plugin)
+			require.NotNil(t, plugin.LivenessProbe, "the driver container states a liveness probe")
+			require.NotNil(t, plugin.LivenessProbe.HTTPGet, "the probe is an HTTP probe")
+			assert.Equal(t, tc.nodeHealthPort, plugin.LivenessProbe.HTTPGet.Port,
 				"kubelet probes the port the sidecar binds, off upstream's default")
+
+			if tc.pluginDirEnv != "" {
+				csiMountPath := ""
+				for _, mount := range plugin.VolumeMounts {
+					if mount.Name == tc.socketVolume {
+						csiMountPath = mount.MountPath
+					}
+				}
+				assert.Equal(t, "/csi", csiMountPath,
+					"the %s container mounts %s at /csi where geesefs is copied", tc.plugin, tc.socketVolume)
+				assert.Equal(t, socketDir, findEnv(plugin, tc.pluginDirEnv),
+					"the %s container passes %s equal to %s so host systemd executes the copied binary",
+					tc.plugin, tc.pluginDirEnv, tc.socketVolume)
+			}
 
 			var deployment struct {
 				Spec struct {
@@ -922,6 +955,63 @@ func TestChartCSIPluginsOwnTheirHostResources(t *testing.T) {
 				"the controller binds the chart's own health port, off upstream's default")
 		})
 	}
+
+	t.Run("registrar liveness ports off upstream defaults", func(t *testing.T) {
+		overridden := renderChart(t, map[string]any{
+			"csi-driver-nfs": map[string]any{
+				"nodeDriverRegistrar": map[string]any{
+					"livenessProbe": map[string]any{"enabled": true},
+				},
+			},
+			"csi-driver-s3": map[string]any{
+				"nodeDriverRegistrar": map[string]any{
+					"livenessProbe": map[string]any{"enabled": true},
+				},
+			},
+		})
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := parseNodeSpec(t, overridden, tc.name, tc.daemonSet)
+				registrar := findContainer(t, spec, "node-driver-registrar")
+				assert.Contains(t, registrar.Args,
+					"--http-endpoint=localhost:"+strconv.Itoa(tc.registrarHealthPort),
+					"the registrar binds the chart's own health port when enabled")
+				require.NotEmpty(t, registrar.Ports, "the registrar exposes its health port")
+				assert.Equal(t, tc.registrarHealthPort, registrar.Ports[0].ContainerPort,
+					"the registrar containerPort matches its health port")
+				require.NotNil(t, registrar.LivenessProbe, "the registrar states a liveness probe when enabled")
+				require.NotNil(t, registrar.LivenessProbe.HTTPGet, "the registrar probe is an HTTP probe")
+				assert.Equal(t, registrar.Ports[0].Name, registrar.LivenessProbe.HTTPGet.Port,
+					"kubelet probes the named health port the registrar exposes")
+			})
+		}
+	})
+
+	t.Run("csi-driver-s3 custom kubeletDir with trailing slash", func(t *testing.T) {
+		custom := renderChart(t, map[string]any{
+			"csi-driver-s3": map[string]any{
+				"kubeletDir": "/var/lib/k0s/kubelet/",
+			},
+		})
+		spec := parseNodeSpec(t, custom, "csi-driver-s3", "csi-s3-node")
+		wantDir := "/var/lib/k0s/kubelet/plugins/" + CSIProvisionerS3
+
+		pluginDirHost := ""
+		for _, volume := range spec.Volumes {
+			if volume.Name == "plugin-dir" && volume.HostPath != nil {
+				pluginDirHost = volume.HostPath.Path
+			}
+		}
+		assert.Equal(t, wantDir, pluginDirHost, "plugin-dir normalizes trailing slash on kubeletDir")
+
+		registrar := findContainer(t, spec, "node-driver-registrar")
+		assert.Equal(t, wantDir+"/csi.sock", findEnv(registrar, "DRIVER_REG_SOCK_PATH"),
+			"DRIVER_REG_SOCK_PATH follows normalized custom kubeletDir")
+
+		s3 := findContainer(t, spec, "s3")
+		assert.Equal(t, wantDir, findEnv(s3, "PLUGIN_DIR"),
+			"PLUGIN_DIR follows normalized custom kubeletDir")
+	})
 }
 
 // renderedWorkload is one workload of a rendered chart, and whether Helm runs it as a hook —

@@ -57,7 +57,7 @@ spec:
             - name: ADDRESS
               value: /csi/csi.sock
             - name: DRIVER_REG_SOCK_PATH
-              value: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}/csi.sock
+              value: {{ .Values.kubeletDir | trimSuffix "/" }}/plugins/{{ .Values.driver.name }}/csi.sock
             - name: KUBE_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -119,6 +119,8 @@ spec:
                   fieldPath: spec.nodeName
             - name: CSI_ENDPOINT
               value: unix:///csi/csi.sock
+            - name: PLUGIN_DIR
+              value: {{ .Values.kubeletDir | trimSuffix "/" }}/plugins/{{ .Values.driver.name }}
           livenessProbe:
             failureThreshold: 5
             httpGet:
@@ -155,7 +157,7 @@ spec:
             type: DirectoryOrCreate
         - name: plugin-dir
           hostPath:
-            path: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}
+            path: {{ .Values.kubeletDir | trimSuffix "/" }}/plugins/{{ .Values.driver.name }}
             type: DirectoryOrCreate
         - name: stage-dir
           hostPath:
