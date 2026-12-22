@@ -27,11 +27,53 @@ for p in doc.get("panels", []):
         all_panels.append(p)
 
 assert all_panels, "dashboard must contain at least one panel"
+gated_titles = {
+    "Forging",
+    "Promoting",
+    "Below SLO",
+    "Sandbox Best Speedup",
+    "Forging Time",
+    "Total Tokens",
+    "Total Cost",
+    "Fleet",
+    "Evolution",
+    "Forging Kernels",
+    "Forging Spend",
+    "Cumulative Phase Time",
+    "Warnings",
+}
+instant_titles = {
+    "Forging",
+    "Promoting",
+    "Below SLO",
+    "Sandbox Best Speedup",
+    "Forging Time",
+    "Total Tokens",
+    "Total Cost",
+    "Fleet",
+    "Evolution",
+    "Forging Kernels",
+    "Warnings",
+}
+seen_titles = set()
 for p in all_panels:
-    assert p["datasource"]["uid"] == "prometheus", p.get("title")
+    title = p.get("title")
+    seen_titles.add(title)
+    assert p["datasource"]["uid"] == "prometheus", title
     for t in p.get("targets", []):
-        assert t["datasource"]["uid"] == "prometheus", p.get("title")
-        assert isinstance(t.get("expr"), str) and t["expr"].strip(), p.get("title")
+        assert t["datasource"]["uid"] == "prometheus", title
+        expr = t.get("expr")
+        assert isinstance(expr, str) and expr.strip(), title
+        if title in gated_titles:
+            assert "gpustack_forger_role_info" in expr, f"{title}/{t.get('refId')} must gate on live gpustack_forger_role_info"
+        if title in instant_titles:
+            assert t.get("instant") is True, f"{title}/{t.get('refId')} must use instant query"
+
+assert gated_titles.issubset(seen_titles), f"missing expected panels: {gated_titles - seen_titles}"
+for var in doc.get("templating", {}).get("list", []):
+    q = var.get("query", {}).get("query", "")
+    assert "gpustack_forger_role_info" in q, var.get("name")
+    assert q.startswith("query_result("), f"template var {var.get('name')} must use instant query_result()"
 PY
 
 # 2. Default render must emit ZERO Prometheus or Grafana workloads/resources.
