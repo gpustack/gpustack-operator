@@ -3,7 +3,10 @@ package worker
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +28,7 @@ import (
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
 func TestModelDeploymentForgerCollector_PedanticRegistryAndLabelHygiene(t *testing.T) {
@@ -1166,5 +1170,322 @@ func TestModelDeploymentForgerCollector_CalibratedSLOTargetPrecedenceAndTermPinn
 			require.NotNil(t, tc.wantGenTPSTgt)
 			assertMetricValue(t, byName, "gpustack_forger_slo_target", map[string]string{"role": "Server", "metric": "gen_tps"}, *tc.wantGenTPSTgt)
 		})
+	}
+}
+
+func TestModelDeploymentForgerCollector_LifecycleEligibility(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	delTime := meta.NewTime(now.Add(-time.Minute))
+
+	baseForger := func(name, target string) *workercore.ModelDeploymentForger {
+		return &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Name:      name,
+				Namespace: "team-a",
+				UID:       types.UID("uid-" + name),
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: target},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles: []workercore.ModelDeploymentForgerRoleSpec{
+					{Name: "Server"},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				Usage: &workercore.ModelDeploymentForgerUsageSummary{
+					InputTokens:  1000,
+					OutputTokens: 200,
+					TotalTokens:  1200,
+					CostMicrousd: 500,
+				},
+				Roles: []workercore.ModelDeploymentForgerRoleStatus{
+					{
+						Name:             "Server",
+						Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+						ActiveGeneration: 2,
+						SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+							PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+								GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+								ServingSLOMet:                    false,
+								DeficitWindows:                   1,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name       string
+		withTarget bool
+		mutate     func(mdf *workercore.ModelDeploymentForger)
+		wantEmit   bool
+	}{
+		{
+			name:       "active bound forger is emitted normally",
+			withTarget: true,
+			mutate: func(mdf *workercore.ModelDeploymentForger) {
+				mdf.Status.Conditions = []gpustack.Condition{
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBound,
+						Status: meta.ConditionTrue,
+						Reason: workercore.ModelDeploymentForgerReasonBound,
+					},
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBlocked,
+						Status: meta.ConditionTrue,
+						Reason: workercore.ModelDeploymentForgerReasonSandboxQuotaPending,
+					},
+				}
+			},
+			wantEmit: true,
+		},
+		{
+			name:       "newly created pre-reconcile forger with existing target is emitted normally",
+			withTarget: true,
+			mutate:     func(_ *workercore.ModelDeploymentForger) {},
+			wantEmit:   true,
+		},
+		{
+			name:       "suspended forger is excluded from live metrics",
+			withTarget: true,
+			mutate: func(mdf *workercore.ModelDeploymentForger) {
+				mdf.Spec.Suspend = true
+				mdf.Status.Conditions = []gpustack.Condition{
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBound,
+						Status: meta.ConditionFalse,
+						Reason: workercore.ModelDeploymentForgerReasonSuspended,
+					},
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBlocked,
+						Status: meta.ConditionTrue,
+						Reason: workercore.ModelDeploymentForgerReasonSandboxQuotaPending,
+					},
+				}
+			},
+			wantEmit: false,
+		},
+		{
+			name:       "unbound orphaned forger with TargetNotFound is excluded",
+			withTarget: false,
+			mutate: func(mdf *workercore.ModelDeploymentForger) {
+				mdf.Status.Conditions = []gpustack.Condition{
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBound,
+						Status: meta.ConditionFalse,
+						Reason: workercore.ModelDeploymentForgerReasonTargetNotFound,
+					},
+				}
+			},
+			wantEmit: false,
+		},
+		{
+			name:       "unbound orphaned forger with TargetReplaced is excluded",
+			withTarget: true,
+			mutate: func(mdf *workercore.ModelDeploymentForger) {
+				mdf.Status.Conditions = []gpustack.Condition{
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBound,
+						Status: meta.ConditionFalse,
+						Reason: workercore.ModelDeploymentForgerReasonTargetReplaced,
+					},
+				}
+			},
+			wantEmit: false,
+		},
+		{
+			name:       "deleting forger is excluded",
+			withTarget: true,
+			mutate: func(mdf *workercore.ModelDeploymentForger) {
+				mdf.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+				mdf.DeletionTimestamp = &delTime
+				mdf.Status.Conditions = []gpustack.Condition{
+					{
+						Type:   workercore.ModelDeploymentForgerConditionTypeBound,
+						Status: meta.ConditionTrue,
+						Reason: workercore.ModelDeploymentForgerReasonBound,
+					},
+				}
+			},
+			wantEmit: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mdf := baseForger("forger-case", "target-md")
+			tc.mutate(mdf)
+
+			objs := []ctrlcli.Object{mdf}
+			if tc.withTarget {
+				objs = append(objs, &workercore.ModelDeployment{
+					ObjectMeta: meta.ObjectMeta{Name: "target-md", Namespace: "team-a"},
+					Spec: workercore.ModelDeploymentSpec{
+						Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-32B"},
+						Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+					},
+				})
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objs...).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			poller.round.Store(&ForgerLiveRound{CollectedAt: now})
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			collector.now = func() time.Time { return now }
+
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+
+			roleLabels := map[string]string{
+				"forger_namespace": "team-a",
+				"forger":           "forger-case",
+				"target":           "target-md",
+				"role":             "Server",
+			}
+			if !tc.wantEmit {
+				assert.Empty(t, families, "excluded forger must emit zero live gpustack_forger_* series")
+				assertMetricAbsent(t, byName, "gpustack_forger_role_info", roleLabels)
+				assertMetricAbsent(t, byName, "gpustack_forger_role_phase", roleLabels)
+				assertMetricAbsent(t, byName, "gpustack_forger_slo_met", roleLabels)
+				assertMetricAbsent(t, byName, "gpustack_forger_attention", roleLabels)
+				return
+			}
+
+			assertMetricValue(t, byName, "gpustack_forger_role_info", map[string]string{
+				"forger_namespace": "team-a",
+				"forger":           "forger-case",
+				"target":           "target-md",
+				"role":             "Server",
+				"engine":           "vllm",
+			}, 1)
+			assertMetricValue(t, byName, "gpustack_forger_role_phase", map[string]string{
+				"forger": "forger-case",
+				"role":   "Server",
+				"phase":  string(workercore.ModelDeploymentForgerRolePhaseForging),
+			}, 1)
+			assertMetricValue(t, byName, "gpustack_forger_active_generation", roleLabels, 2)
+			assertMetricValue(t, byName, "gpustack_forger_slo_met", roleLabels, 0)
+		})
+	}
+}
+
+func TestForgerLiveObservabilityDashboard_GatesLiveRoleInfo(t *testing.T) {
+	t.Parallel()
+
+	dashboardPath := filepath.Join(
+		"..", "..", "..", "..",
+		"deploy", "gpustack-operator", "chart", "files", "dashboards", "forger-live-observability.json",
+	)
+	raw, err := os.ReadFile(dashboardPath)
+	require.NoError(t, err)
+
+	type targetDef struct {
+		RefID   string `json:"refId"`
+		Expr    string `json:"expr"`
+		Instant bool   `json:"instant"`
+	}
+	type panelDef struct {
+		Title   string      `json:"title"`
+		Type    string      `json:"type"`
+		Targets []targetDef `json:"targets"`
+		Panels  []panelDef  `json:"panels"`
+	}
+	type templateVarDef struct {
+		Name  string `json:"name"`
+		Query struct {
+			Query string `json:"query"`
+		} `json:"query"`
+	}
+	var doc struct {
+		UID        string     `json:"uid"`
+		Panels     []panelDef `json:"panels"`
+		Templating struct {
+			List []templateVarDef `json:"list"`
+		} `json:"templating"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	assert.Equal(t, "gpustack-forger-live-observability", doc.UID)
+
+	byTitle := make(map[string]panelDef)
+	for _, p := range doc.Panels {
+		if p.Type == "row" {
+			for _, child := range p.Panels {
+				byTitle[child.Title] = child
+			}
+			continue
+		}
+		byTitle[p.Title] = p
+	}
+
+	mustGateAndInstant := []string{
+		"Forging",
+		"Promoting",
+		"Below SLO",
+		"Sandbox Best Speedup",
+		"Forging Time",
+		"Total Tokens",
+		"Total Cost",
+		"Fleet",
+		"Evolution",
+		"Forging Kernels",
+		"Warnings",
+	}
+	for _, title := range mustGateAndInstant {
+		p, ok := byTitle[title]
+		require.True(t, ok, "expected panel %q in dashboard", title)
+		require.NotEmpty(t, p.Targets, "panel %q must define queries", title)
+		for _, tgt := range p.Targets {
+			assert.Contains(t, tgt.Expr, "gpustack_forger_role_info",
+				"panel %q query %q must gate on live gpustack_forger_role_info", title, tgt.RefID)
+			assert.True(t, tgt.Instant,
+				"panel %q query %q must run as an instant query", title, tgt.RefID)
+		}
+	}
+
+	for _, title := range []string{
+		"Forging Spend",
+		"SLO TTFT (ms)",
+		"SLO ITL (ms)",
+		"Serving Goodput",
+		"Speedup & Hits",
+		"LLM Speed (tok/s)",
+		"Cumulative Phase Time",
+	} {
+		p, ok := byTitle[title]
+		require.True(t, ok, "expected panel %q in dashboard", title)
+		require.NotEmpty(t, p.Targets)
+		for _, tgt := range p.Targets {
+			assert.Contains(t, tgt.Expr, "gpustack_forger_role_info",
+				"panel %q query %q must gate on live gpustack_forger_role_info", title, tgt.RefID)
+		}
+	}
+
+	for title, p := range byTitle {
+		for _, tgt := range p.Targets {
+			assert.Contains(t, tgt.Expr, "gpustack_forger_role_info",
+				"every dashboard panel query (%q/%q) must gate on live gpustack_forger_role_info", title, tgt.RefID)
+		}
+	}
+
+	require.NotEmpty(t, doc.Templating.List)
+	for _, v := range doc.Templating.List {
+		assert.Contains(t, v.Query.Query, "gpustack_forger_role_info",
+			"template variable %q must derive from live gpustack_forger_role_info", v.Name)
+		assert.True(t, strings.HasPrefix(v.Query.Query, "query_result("),
+			"template variable %q must use instant query_result() rather than range label_values()", v.Name)
 	}
 }

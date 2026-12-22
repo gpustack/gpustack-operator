@@ -11,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlmanager "sigs.k8s.io/controller-runtime/pkg/manager"
@@ -348,6 +349,9 @@ func (c *ModelDeploymentForgerCollector) Collect(ch chan<- prometheus.Metric) {
 			continue
 		}
 		seenForgers[forgerKey] = struct{}{}
+		if !shouldEmitForgerLiveMetrics(mdf) {
+			continue
+		}
 
 		ns := mdf.Namespace
 		forgerName := mdf.Name
@@ -863,6 +867,24 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		}
 		ch <- forgerGauge(c.amdahlOptimizableShare, clampNonNegFloat64(sumPct/100.0, 1), ns, forgerName, target, rs.Name)
 	}
+}
+
+func shouldEmitForgerLiveMetrics(mdf *workercore.ModelDeploymentForger) bool {
+	if mdf == nil || !mdf.DeletionTimestamp.IsZero() || mdf.Spec.Suspend {
+		return false
+	}
+	for i := range mdf.Status.Conditions {
+		cond := &mdf.Status.Conditions[i]
+		if cond.Type != workercore.ModelDeploymentForgerConditionTypeBound {
+			continue
+		}
+		if cond.Status == meta.ConditionFalse &&
+			(cond.Reason == workercore.ModelDeploymentForgerReasonTargetNotFound ||
+				cond.Reason == workercore.ModelDeploymentForgerReasonTargetReplaced) {
+			return false
+		}
+	}
+	return true
 }
 
 func forgerGauge(desc *prometheus.Desc, value float64, labels ...string) prometheus.Metric {
