@@ -1113,7 +1113,7 @@ func TestModelDeploymentForger_RecalibrationRefreshesUnpromotedGoodputBaseline(t
 	assert.Empty(t, rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest)
 	assert.InDelta(t, 667.87, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
 
-	// Return role to Idle without promoting any kernel (e.g., cancelled/failed sandbox).
+	// Return role to Idle without promoting any kernel (e.g., canceled/failed sandbox).
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
 	rs.ActiveSandbox = nil
 	finNow := meta.NewTime(curNow)
