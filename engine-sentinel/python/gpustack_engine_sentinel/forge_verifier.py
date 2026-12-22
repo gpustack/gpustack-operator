@@ -86,8 +86,8 @@ from gpustack_engine_sentinel.protocol import (
 )
 from gpustack_engine_sentinel.tensor_compare import (
     CORE_STRESS_PROFILE_NAMES,
-    FP8_DTYPE_NAMES,
     STRESS_PROFILE_NAMES,
+    is_low_bit_quant_float_dtype,
     resolve_verifier_device,
     validate_single_tensor_meta,
 )
@@ -2310,13 +2310,33 @@ def _resolve_iter_counts(
 
 
 _INTEGER_DTYPE_NAMES: frozenset[str] = _FAMILY_INT_DTYPES | frozenset({"long", "int"})
-_LOWP_FLOAT_DTYPE_NAMES: frozenset[str] = (
-    _FAMILY_LOWP_DTYPES | FP8_DTYPE_NAMES | frozenset({"half"})
+_UPCASTABLE_HALF_FLOAT_DTYPE_NAMES: frozenset[str] = _FAMILY_LOWP_DTYPES | frozenset(
+    {"half"}
 )
 
 
 def _canonical_dtype_name(raw_dtype: Any) -> str:
     return _family_canonical_dtype_name(raw_dtype)
+
+
+def _is_quantized_tensor_dtype(raw_dtype: Any) -> bool:
+    """Return True for low-bit quantized float, quantized int, scale, or packed sub-byte dtypes."""
+    canon = _canonical_dtype_name(raw_dtype)
+    if not canon:
+        return False
+    return (
+        is_low_bit_quant_float_dtype(canon)
+        or canon.startswith(("qint", "quint", "mxfp", "nf4", "e8m0", "ue8m0"))
+        or canon.endswith(("_x2", "_x4", "e8m0fnu"))
+    )
+
+
+def _has_quantized_tensor_input(obj: Any) -> bool:
+    if isinstance(obj, (tuple, list)):
+        return any(_has_quantized_tensor_input(item) for item in obj)
+    if isinstance(obj, dict):
+        return any(_has_quantized_tensor_input(val) for val in obj.values())
+    return _is_quantized_tensor_dtype(getattr(obj, "dtype", None))
 
 
 def _is_real_torch_module(torch_mod: Any) -> bool:
@@ -2373,7 +2393,7 @@ def _upcast_float_inputs_to_fp32(torch_mod: Any, items: list[Any]) -> list[Any]:
     out: list[Any] = []
     for item in _clone_tensors(torch_mod, items):
         dt = _canonical_dtype_name(getattr(item, "dtype", None))
-        if dt in _LOWP_FLOAT_DTYPE_NAMES:
+        if dt in _UPCASTABLE_HALF_FLOAT_DTYPE_NAMES:
             float_fn = getattr(item, "float", None)
             to_fn = getattr(item, "to", None)
             if callable(float_fn):
@@ -4564,13 +4584,24 @@ def _evaluate_reference_fp32(
         cuda_sync()
     expected_dtypes = _extract_dtype_tree(orig_out)
 
+    # Quantized ops pair low-bit weights/activations with scales and kernel flags;
+    # upcasting tensors to FP32 breaks quantized contracts and can fail JIT compilation.
+    if _has_quantized_tensor_input(inputs):
+        return orig_out, expected_dtypes
+    if not any(
+        _canonical_dtype_name(getattr(item, "dtype", None))
+        in _UPCASTABLE_HALF_FLOAT_DTYPE_NAMES
+        for item in inputs
+    ):
+        return orig_out, expected_dtypes
+
     try:
         fp32_inputs = _upcast_float_inputs_to_fp32(torch_mod, inputs)
         fp32_out = ref_fn(*fp32_inputs)
         if callable(cuda_sync):
             cuda_sync()
         return fp32_out, expected_dtypes
-    except (TypeError, RuntimeError):
+    except Exception:
         return orig_out, expected_dtypes
 
 

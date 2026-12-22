@@ -3801,3 +3801,153 @@ def test_device_aot_plugin_launch_contract_verifier_trust_boundary_and_rpc(
                 if fd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(fd)
+
+
+def test_evaluate_reference_fp32_quantized_skip_and_compiler_fallback(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        _evaluate_reference_fp32,
+        _upcast_float_inputs_to_fp32,
+    )
+
+    fake_torch_dir = _write_fake_torch_module(tmp_path / "fake_torch_fp32_ref")
+    ns_ft: dict[str, Any] = {}
+    exec((fake_torch_dir / "torch.py").read_text("utf-8"), ns_ft)
+    FT = ns_ft["_FakeTensor"]
+
+    # 1. Quantized inputs mixed with bfloat16 skip FP32 upcast and invoke ref_fn once.
+    quant_calls: list[tuple[str, str]] = []
+
+    def _quant_ref(act: Any, weight: Any, scale: Any) -> Any:
+        quant_calls.append((act.dtype, weight.dtype))
+        return act
+
+    for quant_dtype in (
+        "float8_e4m3fn",
+        "float8_e4m3fnuz",
+        "float8_e5m2",
+        "float4_e2m1fn_x2",
+        "float8_e8m0fnu",
+        "ue8m0",
+        "qint8",
+    ):
+        quant_calls.clear()
+        inputs = [
+            FT([1.0, 2.0], (2,), dtype="bfloat16"),
+            FT([1.0, 2.0], (2,), dtype=quant_dtype),
+            FT([0.5], (1,), dtype="float32"),
+        ]
+        out, exp_dt = _evaluate_reference_fp32(ns_ft, _quant_ref, inputs, None)
+        assert exp_dt == "bfloat16"
+        assert out.dtype == "bfloat16"
+        assert quant_calls == [("bfloat16", quant_dtype)]
+
+    # Nested quantized input container also skips FP32 upcast.
+    nested_calls = 0
+
+    def _nested_quant_ref(act: Any, weights: list[Any]) -> Any:
+        nonlocal nested_calls
+        nested_calls += 1
+        return act
+
+    nested_out, nested_dt = _evaluate_reference_fp32(
+        ns_ft,
+        _nested_quant_ref,
+        [
+            FT([1.0, 2.0], (2,), dtype="bfloat16"),
+            [FT([1.0, 2.0], (2,), dtype="float8_e4m3fn")],
+        ],
+        None,
+    )
+    assert nested_dt == "bfloat16"
+    assert nested_out.dtype == "bfloat16"
+    assert nested_calls == 1
+
+    # Direct upcast helper only upcasts half/bfloat16, never quantized dtypes.
+    upcasted = _upcast_float_inputs_to_fp32(
+        ns_ft,
+        [
+            FT([1.0], (1,), dtype="bfloat16"),
+            FT([1.0], (1,), dtype="float16"),
+            FT([1.0], (1,), dtype="half"),
+            FT([1.0], (1,), dtype="float8_e4m3fn"),
+            FT([1.0], (1,), dtype="float4_e2m1fn_x2"),
+            FT([1.0], (1,), dtype="float8_e8m0fnu"),
+        ],
+    )
+    assert [t.dtype for t in upcasted] == [
+        "float32",
+        "float32",
+        "float32",
+        "float8_e4m3fn",
+        "float4_e2m1fn_x2",
+        "float8_e8m0fnu",
+    ]
+
+    # 2. Pure BF16/FP16 op whose ref_fn raises a custom Exception subclass (e.g. Triton
+    #    CompilationError) on FP32 inputs cleanly falls back to (orig_out, expected_dtypes).
+    class _FakeCompilationError(Exception):
+        pass
+
+    seen_fail: list[str] = []
+
+    def _compiler_fail_on_fp32(x: Any) -> Any:
+        seen_fail.append(x.dtype)
+        if x.dtype == "float32":
+            raise _FakeCompilationError("Unsupported lhs dtype")
+        return x
+
+    for lowp_dtype in ("bfloat16", "float16"):
+        seen_fail.clear()
+        fb_out, fb_dt = _evaluate_reference_fp32(
+            ns_ft,
+            _compiler_fail_on_fp32,
+            [FT([1.0, 2.0], (2,), dtype=lowp_dtype)],
+            None,
+        )
+        assert fb_dt == lowp_dtype
+        assert fb_out.dtype == lowp_dtype
+        assert seen_fail == [lowp_dtype, "float32"]
+
+    # BaseException (e.g. KeyboardInterrupt) must propagate instead of being swallowed.
+    def _interrupt_on_fp32(x: Any) -> Any:
+        if x.dtype == "float32":
+            raise KeyboardInterrupt("user interrupt")
+        return x
+
+    with pytest.raises(KeyboardInterrupt):
+        _evaluate_reference_fp32(
+            ns_ft, _interrupt_on_fp32, [FT([1.0, 2.0], (2,), dtype="bfloat16")], None
+        )
+
+    # 3. Pure BF16/FP16 op supporting FP32 still runs the FP32 refinement pass.
+    seen_ok: list[str] = []
+
+    def _fp32_capable_ref(x: Any) -> Any:
+        seen_ok.append(x.dtype)
+        return x
+
+    for lowp_dtype in ("bfloat16", "float16"):
+        seen_ok.clear()
+        fp32_out, exp_dt = _evaluate_reference_fp32(
+            ns_ft, _fp32_capable_ref, [FT([1.5, 2.5], (2,), dtype=lowp_dtype)], None
+        )
+        assert exp_dt == lowp_dtype
+        assert fp32_out.dtype == "float32"
+        assert seen_ok == [lowp_dtype, "float32"]
+
+    # Already-FP32 inputs skip redundant second invocation.
+    fp32_calls = 0
+
+    def _fp32_only_ref(x: Any) -> Any:
+        nonlocal fp32_calls
+        fp32_calls += 1
+        return x
+
+    same_out, same_dt = _evaluate_reference_fp32(
+        ns_ft, _fp32_only_ref, [FT([1.5, 2.5], (2,), dtype="float32")], None
+    )
+    assert same_dt == "float32"
+    assert same_out.dtype == "float32"
+    assert fp32_calls == 1
