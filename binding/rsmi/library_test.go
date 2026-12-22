@@ -129,95 +129,84 @@ func TestLibraryPaths(t *testing.T) {
 }
 
 func TestRSMI_GetROCMVersion(t *testing.T) {
-	writeVersion := func(t *testing.T, root, name, content string) {
-		t.Helper()
-		infoDir := filepath.Join(root, ".info")
-		require.NoError(t, os.MkdirAll(infoDir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(infoDir, name), []byte(content), 0o644))
+	type versionFile struct {
+		rootKey string
+		name    string
+		content string
 	}
 
-	t.Run("explicit ROCM_PATH wins over DTK fallback", func(t *testing.T) {
-		tmp := t.TempDir()
-		explicitRoot := filepath.Join(tmp, "explicit")
-		dtkRoot := filepath.Join(tmp, "dtk")
-		writeVersion(t, explicitRoot, "version", "6.4.2-custom\n")
-		writeVersion(t, dtkRoot, "version", "26.10.0\n")
+	testCases := []struct {
+		name        string
+		rocmPathKey string
+		files       []versionFile
+		wantRet     Return
+		wantVer     string
+	}{
+		{
+			name:        "explicit ROCM_PATH wins over DTK fallback",
+			rocmPathKey: "explicit",
+			files: []versionFile{
+				{rootKey: "explicit", name: "version", content: "6.4.2-custom\n"},
+				{rootKey: "dtk", name: "version", content: "26.10.0\n"},
+			},
+			wantRet: STATUS_SUCCESS,
+			wantVer: "6.4.2-custom",
+		},
+		{
+			name: "unset ROCM_PATH falls back to DTK version file and trims whitespace",
+			files: []versionFile{
+				{rootKey: "dtk", name: "version", content: "  26.10.0 \n"},
+				{rootKey: "hyhal", name: "version", content: "26.04.0\n"},
+			},
+			wantRet: STATUS_SUCCESS,
+			wantVer: "26.10.0",
+		},
+		{
+			name: "empty version file is skipped and next candidate answers",
+			files: []versionFile{
+				{rootKey: "dtk", name: "version", content: "   \n"},
+				{rootKey: "hyhal", name: "version-rocm", content: "26.10.1\n"},
+			},
+			wantRet: STATUS_SUCCESS,
+			wantVer: "26.10.1",
+		},
+		{
+			name:    "no version files returns NOT_FOUND",
+			wantRet: STATUS_NOT_FOUND,
+			wantVer: "",
+		},
+	}
 
-		origRoots, origDefault := hygonVersionRoots, defaultROCMHome
-		hygonVersionRoots = []string{dtkRoot}
-		defaultROCMHome = filepath.Join(tmp, "rocm")
-		t.Cleanup(func() {
-			hygonVersionRoots = origRoots
-			defaultROCMHome = origDefault
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			rootDirs := map[string]string{
+				"explicit": filepath.Join(tmp, "explicit"),
+				"dtk":      filepath.Join(tmp, "dtk"),
+				"hyhal":    filepath.Join(tmp, "hyhal"),
+				"rocm":     filepath.Join(tmp, "rocm"),
+			}
+			for _, f := range tc.files {
+				infoDir := filepath.Join(rootDirs[f.rootKey], ".info")
+				require.NoError(t, os.MkdirAll(infoDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(infoDir, f.name), []byte(f.content), 0o644))
+			}
+
+			origRoots, origDefault := hygonVersionRoots, defaultROCMHome
+			hygonVersionRoots = []string{rootDirs["dtk"], rootDirs["hyhal"]}
+			defaultROCMHome = rootDirs["rocm"]
+			t.Cleanup(func() {
+				hygonVersionRoots = origRoots
+				defaultROCMHome = origDefault
+			})
+			t.Setenv("ROCM_HOME", "")
+			t.Setenv("ROCM_PATH", rootDirs[tc.rocmPathKey])
+
+			ver, ret := (&RSMI{}).GetROCMVersion()
+			assert.Equal(t, tc.wantRet, ret)
+			assert.Equal(t, tc.wantVer, ver)
 		})
-		t.Setenv("ROCM_HOME", "")
-		t.Setenv("ROCM_PATH", explicitRoot)
-
-		ver, ret := (&RSMI{}).GetROCMVersion()
-		assert.Equal(t, STATUS_SUCCESS, ret)
-		assert.Equal(t, "6.4.2-custom", ver)
-	})
-
-	t.Run("unset ROCM_PATH falls back to DTK version file and trims whitespace", func(t *testing.T) {
-		tmp := t.TempDir()
-		dtkRoot := filepath.Join(tmp, "dtk")
-		hyhalRoot := filepath.Join(tmp, "hyhal")
-		writeVersion(t, dtkRoot, "version", "  26.10.0 \n")
-		writeVersion(t, hyhalRoot, "version", "26.04.0\n")
-
-		origRoots, origDefault := hygonVersionRoots, defaultROCMHome
-		hygonVersionRoots = []string{dtkRoot, hyhalRoot}
-		defaultROCMHome = filepath.Join(tmp, "rocm")
-		t.Cleanup(func() {
-			hygonVersionRoots = origRoots
-			defaultROCMHome = origDefault
-		})
-		t.Setenv("ROCM_HOME", "")
-		t.Setenv("ROCM_PATH", "")
-
-		ver, ret := (&RSMI{}).GetROCMVersion()
-		assert.Equal(t, STATUS_SUCCESS, ret)
-		assert.Equal(t, "26.10.0", ver)
-	})
-
-	t.Run("empty version file is skipped and next candidate answers", func(t *testing.T) {
-		tmp := t.TempDir()
-		dtkRoot := filepath.Join(tmp, "dtk")
-		hyhalRoot := filepath.Join(tmp, "hyhal")
-		writeVersion(t, dtkRoot, "version", "   \n")
-		writeVersion(t, hyhalRoot, "version-rocm", "26.10.1\n")
-
-		origRoots, origDefault := hygonVersionRoots, defaultROCMHome
-		hygonVersionRoots = []string{dtkRoot, hyhalRoot}
-		defaultROCMHome = filepath.Join(tmp, "rocm")
-		t.Cleanup(func() {
-			hygonVersionRoots = origRoots
-			defaultROCMHome = origDefault
-		})
-		t.Setenv("ROCM_HOME", "")
-		t.Setenv("ROCM_PATH", "")
-
-		ver, ret := (&RSMI{}).GetROCMVersion()
-		assert.Equal(t, STATUS_SUCCESS, ret)
-		assert.Equal(t, "26.10.1", ver)
-	})
-
-	t.Run("no version files returns NOT_FOUND", func(t *testing.T) {
-		tmp := t.TempDir()
-		origRoots, origDefault := hygonVersionRoots, defaultROCMHome
-		hygonVersionRoots = []string{filepath.Join(tmp, "dtk"), filepath.Join(tmp, "hyhal")}
-		defaultROCMHome = filepath.Join(tmp, "rocm")
-		t.Cleanup(func() {
-			hygonVersionRoots = origRoots
-			defaultROCMHome = origDefault
-		})
-		t.Setenv("ROCM_HOME", "")
-		t.Setenv("ROCM_PATH", "")
-
-		ver, ret := (&RSMI{}).GetROCMVersion()
-		assert.Equal(t, STATUS_NOT_FOUND, ret)
-		assert.Empty(t, ver)
-	})
+	}
 }
 
 const rsmiDeviceFixtureSource = `

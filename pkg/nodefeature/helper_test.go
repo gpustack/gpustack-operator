@@ -267,18 +267,20 @@ func TestExtractAcceleratableNodeKeys(t *testing.T) {
 			expected: nil,
 		},
 		{
-			name: "valid accelerator key is extracted alongside poisoned empty-id key",
+			name: "valid accelerator keys are extracted alongside poisoned empty-id key",
 			node: &core.Node{
 				ObjectMeta: meta.ObjectMeta{
 					Labels: map[string]string{
 						AcceleratableFeatureLabelPrefix + "hygon":        "true",
 						AcceleratableFeatureLabelPrefix + "hygon-":       "true",
 						AcceleratableFeatureLabelPrefix + "hygon-0x6430": "true",
+						AcceleratableFeatureLabelPrefix + "hygon-bw1100": "true",
 					},
 				},
 			},
 			expected: []string{
 				"hygon-0x6430",
+				"hygon-bw1100",
 			},
 		},
 	}
@@ -286,7 +288,7 @@ func TestExtractAcceleratableNodeKeys(t *testing.T) {
 	for _, cs := range cases {
 		t.Run(cs.name, func(t *testing.T) {
 			actual := ExtractAcceleratableNodeKeys(cs.node)
-			assert.Equal(t, cs.expected, actual, "unexpected node keys")
+			assert.ElementsMatch(t, cs.expected, actual, "unexpected node keys")
 		})
 	}
 }

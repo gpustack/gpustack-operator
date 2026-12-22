@@ -1,9 +1,12 @@
 package binding
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The array's length is the bound that does not depend on the library terminating its own buffer,
@@ -83,6 +86,57 @@ func TestResolvePCITopology(t *testing.T) {
 			root, switches := ResolvePCITopology(c.path)
 			assert.Equal(t, c.wantRoot, root)
 			assert.Equal(t, c.wantSwitches, switches)
+		})
+	}
+}
+
+func TestGetLibFromPaths(t *testing.T) {
+	tmp := t.TempDir()
+	existingLib := filepath.Join(tmp, "libexisting.so")
+	require.NoError(t, os.WriteFile(existingLib, []byte("stub"), 0o600))
+
+	missingAbs1 := filepath.Join(tmp, "missing1", "libtest.so")
+	missingAbs2 := filepath.Join(tmp, "missing2", "libtest.so")
+	bareName := "libgpustack_nonexistent_test.so.1"
+
+	t.Setenv("LD_LIBRARY_PATH", "")
+	t.Setenv("DYLD_LIBRARY_PATH", "")
+
+	cases := []struct {
+		name  string
+		paths []string
+		want  string
+	}{
+		{
+			name:  "empty paths returns empty string",
+			paths: nil,
+			want:  "",
+		},
+		{
+			name:  "existing absolute path wins over later bare soname",
+			paths: []string{existingLib, bareName},
+			want:  existingLib,
+		},
+		{
+			name:  "nonexistent absolute path falls back to first bare soname",
+			paths: []string{missingAbs1, bareName, missingAbs2},
+			want:  bareName,
+		},
+		{
+			name:  "existing absolute path after nonexistent absolute path is returned",
+			paths: []string{missingAbs1, existingLib, bareName},
+			want:  existingLib,
+		},
+		{
+			name:  "all nonexistent absolute paths fall back to first path",
+			paths: []string{missingAbs1, missingAbs2},
+			want:  missingAbs1,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, GetLibFromPaths(c.paths))
 		})
 	}
 }

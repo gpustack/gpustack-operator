@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gpustack.ai/gpustack/binding"
@@ -131,24 +132,17 @@ func (l *RSMI) Shutdown() Return {
 
 // GetROCMVersion attempts to read the ROCM or DTK version from known file paths and returns it as a string.
 func (l *RSMI) GetROCMVersion() (string, Return) {
-	roots := make([]string, 0, len(hygonVersionRoots)+2)
-	seen := make(map[string]struct{}, len(hygonVersionRoots)+2)
-	addRoot := func(r string) {
-		if r == "" {
-			return
-		}
-		if _, ok := seen[r]; ok {
-			return
-		}
-		seen[r] = struct{}{}
-		roots = append(roots, r)
-	}
+	candidates := make([]string, 0, len(hygonVersionRoots)+2)
+	candidates = append(candidates, resolveExplicitHome())
+	candidates = append(candidates, hygonVersionRoots...)
+	candidates = append(candidates, defaultROCMHome)
 
-	addRoot(resolveExplicitHome())
-	for _, r := range hygonVersionRoots {
-		addRoot(r)
+	roots := make([]string, 0, len(candidates))
+	for _, r := range candidates {
+		if r != "" && !slices.Contains(roots, r) {
+			roots = append(roots, r)
+		}
 	}
-	addRoot(defaultROCMHome)
 
 	versionFiles := []string{"version", "version-rocm", "version-dev", "version-libs"}
 	for _, root := range roots {

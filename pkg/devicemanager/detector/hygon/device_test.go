@@ -1121,6 +1121,9 @@ func TestUnlistedBoardNameFallbackAndHSAPrecedence(t *testing.T) {
 	}
 
 	rsmiOnlyDir := compileRSMIFixture(t)
+	compileDMIFixture(t, rsmiOnlyDir)
+	compileHygonHSAFixture(t, rsmiOnlyDir, true)
+
 	driverWithHSADir := compileRSMIFixture(t)
 	compileDMIFixture(t, driverWithHSADir)
 	compileHygonHSAFixture(t, driverWithHSADir, false)
@@ -1134,13 +1137,14 @@ func TestUnlistedBoardNameFallbackAndHSAPrecedence(t *testing.T) {
 		extraEnv []string
 	}{
 		{
-			name:     "non-MIG falls back to hex PCI device id when rsmi_dev_name_get returns NOT_FOUND and HSA is absent",
+			name:     "non-MIG falls back to hex PCI device id when rsmi_dev_name_get returns NOT_FOUND and HSA yields no agents",
 			scenario: "non_mig_rsmi_not_found_no_hsa",
 			extraEnv: []string{
 				"ROCM_SMI_LIB_PATH=" + rsmiOnlyDir,
 				"GPUSTACK_TEST_RSMI_COUNT=2",
 				"GPUSTACK_TEST_RSMI_NAME_ERR=" + strconv.Itoa(int(rsmi.STATUS_NOT_FOUND)),
 				"GPUSTACK_TEST_RSMI_DEV_ID=0x6430",
+				"GPUSTACK_TEST_DMI_MIG_MODE=disabled",
 			},
 		},
 		{
