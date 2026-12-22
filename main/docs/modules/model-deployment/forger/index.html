@@ -1493,6 +1493,9 @@ which collapses Goodput.</li>
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">itlTargetMilliseconds</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;40&#34;</span><span class="w">  </span><span class="c"># optional; maxErrorRate defaults to 0.01</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">latencyQuantile</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;0.95&#34;</span><span class="w">  </span><span class="c"># optional, default: 0.95; range (0, 1]</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">maxErrorRate</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;0.01&#34;</span><span class="w">  </span><span class="c"># optional, default: 0.01; range [0, 1]</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">promoteArtifact</span><span class="p">:</span><span class="w">  </span><span class="c"># optional; promote an existing verified mkart without ForgeSandbox</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">qwen-decode-forger-decode-gen-1 </span><span class="w"> </span><span class="c"># ModelKernelArtifact in this namespace</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span><span class="nt">requestID</span><span class="p">:</span><span class="w"> </span><span class="l">retry-1 </span><span class="w"> </span><span class="c"># optional idempotency token (defaults to name); change to retry</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">probe</span><span class="p">:</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">steps</span><span class="p">:</span><span class="w"> </span><span class="m">4</span><span class="w">  </span><span class="c"># optional, default: 4; range 3..5</span><span class="w">
 </span></span></span><span class="line"><span class="cl"><span class="w">    </span><span class="nt">cooldownSeconds</span><span class="p">:</span><span class="w"> </span><span class="m">600</span><span class="w">  </span><span class="c"># optional, default: 600; minimum 60 s between passes</span><span class="w">
@@ -1770,8 +1773,10 @@ hashing only static per-rank dimensions (after TP/EP sharding) and excluding dyn
 <code>batch</code> or <code>seq_len</code>. Engine patch upgrades (<code>0.8.5</code> → <code>0.8.6</code>) reuse existing bundles; minor
 upgrades, GPU architecture changes, or TP/EP edits trigger re-forging.</li>
 <li><strong>Pin protection and quarantine</strong>: Active, rollback, and latest <code>forgeStateRef</code> digests stay
-pinned in <code>NodeModelStore.spec.pinned</code> so watermark GC does not evict them. Quarantined artifacts
-(<code>status.quarantined: true</code>) release their pin and are never promoted or newly mounted.</li>
+pinned in <code>NodeModelStore.spec.pinned</code> so watermark GC does not evict them. <code>Hard</code>-quarantined
+artifacts release their seed pin immediately; <code>Soft</code>-quarantined artifacts keep their seed pin
+while retained within <em><code>rollout.maxRetainedGenerations</code></em> so verified bundles survive for explicit
+re-promotion. Quarantined artifacts are never automatically promoted or newly mounted.</li>
 <li><strong>Cross-cluster durability</strong>: Because <code>nodeStore</code> lives on node disk, enable
 <a href="#registry-export">Registry export</a>
  whenever forged kernels must outlive node wipes or be shared
@@ -1871,7 +1876,12 @@ digest before sibling replicas roll.</li>
 <li><strong>Goodput measurement</strong>: Goodput counts <code>2xx</code> completions meeting <em>TTFT</em> and <em>ITL</em> targets.
 Local checks enforce throughput, <em>TTFT</em>, <em>ITL</em>, and <em><code>maxErrorRate</code></em>.</li>
 <li><strong>Rollback and quarantine</strong>: Readiness timeouts or SLO failures revert <em><code>kernelArtifactRef</code></em> and
-quarantine the <code>ModelKernelArtifact</code>. Inconclusive windows revert without quarantining.</li>
+quarantine the <code>ModelKernelArtifact</code> with <code>status.quarantineSeverity</code> set to <code>Hard</code> or <code>Soft</code>.
+Inconclusive windows revert without quarantining.</li>
+<li><strong>Hard vs. Soft quarantine</strong>: <code>Hard</code> faults (<code>KernelLoadError</code>, <code>UnsupportedKernelArtifact</code>,
+<code>KernelNotDispatched</code>, <code>CanaryPodCrash</code>, <code>SourceLost</code>, or unknown reasons) permanently block
+re-promotion. <code>Soft</code> rollbacks (<code>CanarySLORegression</code>, or crash-free <code>RolloutTimeout</code>) stay
+blocked from auto-mounting, keep their seed pin while retained, and allow explicit re-promotion.</li>
 <li><strong>Bounded reopen</strong>: Changing <em><code>roles[].slo</code></em> or observing sustained Goodput deficit reopens
 covered kernels up to <em><code>maxReopenAttempts</code></em> times per <em><code>reopenWindowSeconds</code></em>.</li>
 </ul>
@@ -1953,8 +1963,45 @@ Provision <code>deploy/gpustack-operator/chart/files/dashboards/forger-live-obse
 their own monitoring stack; enable with <code>--set observability.standaloneMonitoring.enabled=true</code>
 to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.</li>
 <li><strong>Lifecycle Events</strong>: <code>kubectl describe mdf &lt;name&gt;</code> records <code>ProbeCompleted</code>, <code>SandboxCreated</code>,
-<code>ForgeStatePublished</code>, <code>KernelArtifactCreated</code>, <code>PromotionStarted</code>, and <code>GenerationPromoted</code> or
-<code>GenerationRolledBack</code>.</li>
+<code>ForgeStatePublished</code>, <code>KernelArtifactCreated</code>, <code>QuarantineCleared</code>, <code>RepromotionStarted</code>,
+<code>RepromotionSucceeded</code> (already active), <code>RepromotionRejected</code>, <code>PromotionStarted</code>, and
+<code>GenerationPromoted</code> or <code>GenerationRolledBack</code>.</li>
+</ul>
+<h3 id="re-promoting-artifacts">Re-promoting artifacts</h3>
+<p>Re-promote an existing verified <code>ModelKernelArtifact</code> (for example, a <code>Soft</code>-quarantined
+<code>CanarySLORegression</code> bundle, a <code>Shadow</code>-published artifact, or a <code>CanarySLOInconclusive</code> revert)
+without re-running <code>ForgeSandbox</code> by setting <em><code>spec.roles[].promoteArtifact</code></em>:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>diff</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-diff" data-lang="diff"><span class="line"><span class="cl"> apiVersion: worker.gpustack.ai/v1
+</span></span><span class="line"><span class="cl"> kind: ModelDeploymentForger
+</span></span><span class="line"><span class="cl"> metadata:
+</span></span><span class="line"><span class="cl">   name: qwen-decode-forger
+</span></span><span class="line"><span class="cl">   namespace: team-a
+</span></span><span class="line"><span class="cl"> spec:
+</span></span><span class="line"><span class="cl">   mode: Active
+</span></span><span class="line"><span class="cl">   roles:
+</span></span><span class="line"><span class="cl">     - name: decode
+</span></span><span class="line"><span class="cl"><span class="gi">+      promoteArtifact:
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        name: qwen-decode-forger-decode-gen-1
+</span></span></span><span class="line"><span class="cl"><span class="gi">+        requestID: retry-after-baseline-fix-1  # optional; defaults to name
+</span></span></span></code></pre></div>
+</div>
+<ul>
+<li><strong>How <code>requestID</code> works</strong>: <em><code>requestID</code></em> is an optional idempotency token (up to <code>64</code>
+non-whitespace characters) that defaults to <em><code>name</code></em> when omitted. The controller edge-triggers
+on the <code>(name, requestID)</code> pair against <code>status.roles[].lastPromoteRequest</code>.</li>
+<li><strong>No retry loops</strong>: Once <code>status.roles[].lastPromoteRequest.state</code> reaches a terminal state
+(<code>Succeeded</code>, <code>RolledBack</code>, or <code>Rejected</code>), leaving <em><code>promoteArtifact</code></em> in <code>spec</code> does not
+re-trigger promotion, and unrelated edits (<code>probe</code>, <code>slo</code>, <code>suspend</code>) never re-run it. To retry
+the same artifact after a rollback, set a new <em><code>requestID</code></em>.</li>
+<li><strong>Preflight checks</strong>: Re-promotion requires <code>mode: Active</code> and a verified <code>nodeStore</code> artifact
+owned by this forger. It checks <code>Resolved=True</code>, <code>Pinned=True</code>, ready <code>NodeModelStore</code> copies,
+non-<code>DevOnly</code> <code>verifiedExecutionMode</code>, compatibility, replica-agnostic kernel topology digest,
+and engine image digest, while always refusing <code>Hard</code>-quarantined artifacts.</li>
+<li><strong>Canary safety preserved</strong>: Accepted requests persist <code>Promoting</code>, clear <code>Soft</code> quarantine,
+preserve <code>previousKernelArtifact</code>, skip <code>ForgeSandbox</code>, and run the full Canary readiness,
+dispatch-hit, and SLO gate without double-billing LLM usage.</li>
 </ul>
 <h3 id="day-2-actions">Day-2 actions</h3>
 <table>
@@ -1970,6 +2017,16 @@ to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboa
 					<td>Stage rollout safety</td>
 					<td>Change <em><code>spec.mode</code></em> (<code>ObserveOnly</code>, <code>Shadow</code>, <code>Active</code>)</td>
 					<td>Switching to <code>ObserveOnly</code> aborts an active sandbox and skips state ingest.</td>
+			</tr>
+			<tr>
+					<td>Re-promote verified artifact</td>
+					<td>Set <em><code>spec.roles[].promoteArtifact</code></em> (<code>name</code>, optional <code>requestID</code>)</td>
+					<td>Skips <code>ForgeSandbox</code>, clears <code>Soft</code> quarantine, and re-runs Canary promotion.</td>
+			</tr>
+			<tr>
+					<td>Retry same artifact</td>
+					<td>Change <em><code>spec.roles[].promoteArtifact.requestID</code></em></td>
+					<td>Starts a fresh re-promotion attempt for the same artifact name.</td>
 			</tr>
 			<tr>
 					<td>Pause without deleting</td>
@@ -2187,7 +2244,12 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
 			<tr>
 					<td>Canary rolled back</td>
 					<td><code>Ready=True</code> (<code>RollbackCompleted</code>), <code>mkart</code> <code>status.quarantined: true</code></td>
-					<td>Check canary Goodput, worker kernel dispatch hits, and verifier traces before re-forging.</td>
+					<td>Inspect <code>status.quarantineSeverity</code> (<code>kubectl get mkart -o wide</code>). For <code>Soft</code> (<code>CanarySLORegression</code> or crash-free <code>RolloutTimeout</code>), set <em><code>spec.roles[].promoteArtifact</code></em> to re-run Canary without re-forging; for <code>Hard</code> faults, fix the root cause and re-forge.</td>
+			</tr>
+			<tr>
+					<td>Re-promote rejected</td>
+					<td><code>status.roles[].lastPromoteRequest.state: Rejected</code></td>
+					<td>Check <code>lastPromoteRequest.reason</code> (<code>HardQuarantined</code>, <code>ModeNotActive</code>, <code>ArtifactNotFound</code>, <code>ArtifactNotResolved</code>, <code>UnsupportedSource</code>, <code>TargetDeploymentMismatch</code>, <code>UnverifiedRunnerPromotionBlocked</code>, <code>SourceLost</code>, <code>PeerSyncDisabled</code>, <code>CompatibilityMismatch</code>, <code>TopologyMismatch</code>, <code>EngineImageDigestMismatch</code>, <code>PinTimeout</code>, <code>PreflightTimeout</code>, <code>PromotionRejected</code>) and <code>RepromotionRejected</code> Events.</td>
 			</tr>
 			<tr>
 					<td>Reopen skipped</td>
@@ -2252,6 +2314,7 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
     <li><a href="#operations">Operations</a>
       <ul>
         <li><a href="#observing-progress">Observing progress</a></li>
+        <li><a href="#re-promoting-artifacts">Re-promoting artifacts</a></li>
         <li><a href="#day-2-actions">Day-2 actions</a></li>
         <li><a href="#upgrade-and-downgrade">Upgrade and downgrade</a></li>
       </ul>
