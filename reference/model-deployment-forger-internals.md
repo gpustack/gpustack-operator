@@ -208,7 +208,7 @@ pack digest change reopens previously covered `LocalKernelKey` entries.
 ## Runner exit codes
 
 `model_deployment_forger_phases.go` maps a terminated `forge-runner` to an outcome in
-`reconcileSandboxRole`. The guide's [Sandbox runner](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md#sandbox-runner)
+`reconcileSandboxRole`. The guide's [Sandbox runner](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md#sandbox-runner)
 summarizes operator handling; exact transitions:
 
 | Exit signal | Generation outcome | Condition and recovery |
@@ -319,10 +319,16 @@ synthetic input generators, and engine-specific layer hooks live inside the stag
    `store.Marker{Source: "Forge", Kind: "Kernel" | "ForgeState"}`, and flushes `NodeModelStore.status`.
 
 Published kernel bundles create immutable `ModelKernelArtifact` (`<forger>-<role>-gen-<N>`)
-objects backed by `spec.source.nodeStore`. Only the operator worker identity can create `nodeStore`
-artifacts, binary kernel bundles never use `ConfigMap`s or `Secret`s, and original artifacts never
-re-point away from `nodeStore`. Quarantine (`status.quarantined: true`) persists across
-`ModelDeploymentForger` recreation; quarantined artifacts are never promoted or newly mounted.
+objects backed by `spec.source.nodeStore`, stamped with `forger.gpustack.ai/topology-digest` and
+`forger.gpustack.ai/engine-image-digest` alongside `verified-execution-mode` and
+`target-deployment`. Only the operator worker can create `nodeStore` artifacts, binary bundles
+never use `ConfigMap`s or `Secret`s, and original artifacts never re-point away from `nodeStore`.
+
+Quarantine (`status.quarantined: true`) persists across `ModelDeploymentForger` recreation and
+sets `status.quarantineSeverity` (`Hard` vs `Soft`; legacy objects infer from `quarantineReason`,
+failing closed to `Hard`). Quarantined artifacts never auto-promote or newly mount: `Soft`
+(`CanarySLORegression`, crash-free `RolloutTimeout`) allows explicit `promoteArtifact`, while
+`Hard` faults (`KernelLoadError`, `KernelNotDispatched`, `CanaryPodCrash`, etc.) are refused.
 
 ## State ingest ordering
 
@@ -331,7 +337,7 @@ cleanup branch in `reconcileSandboxRole`: a settled ingest precedes timeout, run
 verifier-failure, and `Pod`-failure cleanup, whatever the kernel verdict will be.
 
 An open ingest keeps the sandbox untouched and retries up to `10` minutes past the `Pod` deadline.
-The guide's [Campaign state](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md#campaign-state)
+The guide's [Campaign state](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md#campaign-state)
 summarizes operator behavior.
 
 `status.roles[].forgeStateRef` is the durable resume marker written before cleanup proceeds.
@@ -395,7 +401,7 @@ worker memory until the terminal record; `forgeStateRef` and Events survive work
 Administrators configure `ModelStore.spec.registryExport.profiles[]` (at most `8` profiles with
 unique IDs) on the public `worker.gpustack.ai/v1` API, and `NodeModelStoreReconciler` renders
 matching profiles onto each matched `Node`'s `NodeModelStore.spec.registryExport`. The guide's
-[Registry export](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md#registry-export) covers
+[Registry export](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md#registry-export) covers
 operator setup.
 
 The ingest queues the push after local publish and answers immediately so a slow registry never
@@ -537,10 +543,38 @@ Configure per-role targets under `spec.roles[].slo` (`scope` default `Role`, `me
 | `maxReopenAttempts` | `0..32` (default `3`) | Caps covered-key reopen passes within `reopenWindowSeconds`. |
 | `reopenWindowSeconds` | `60..604800` (default `86400`) | Rolling window for `reopenAttempts`. |
 
-Only a `Pass` verdict advances replacement slot 2. A `Fail` verdict (`CanarySLORegression` or
-`KernelNotDispatched`) reverts `kernelArtifactRef` and sets `status.quarantined: true` on the
-`ModelKernelArtifact`. Exceeding `maxInconclusiveWindows` or `rollout.failureTimeoutSeconds`
-reverts slot 1 without quarantining the artifact.
+Only a `Pass` verdict advances replacement slot 2. A `Fail` verdict (`CanarySLORegression`,
+`KernelNotDispatched`, or `KernelLoadError`) or candidate Pod crash (`CanaryPodCrash`) reverts
+`kernelArtifactRef` and sets `status.quarantined: true` with `status.quarantineSeverity` (`Soft`
+for `CanarySLORegression` and crash-free `RolloutTimeout`; `Hard` for all other reasons).
+
+Exceeding `maxInconclusiveWindows` reverts slot 1 without quarantining the artifact. Active
+`PhasePromoting` re-promotions always execute the full Canary SLO and dispatch-hit gate and never
+re-bill original ForgeSandbox LLM usage.
+
+### Explicit artifact re-promotion
+
+`spec.roles[].promoteArtifact` (`name`, optional `requestID` defaulting to `name`) edge-triggers
+explicit promotion of an existing verified `ModelKernelArtifact` against
+`status.roles[].lastPromoteRequest` (`Promoting`, `Succeeded`, `RolledBack`, `Rejected`):
+
+- **Admission guard**: `ModelDeploymentForgerWebhook` validates syntax on create/update and rejects
+  newly added or changed requests pointing to a `Hard`-quarantined artifact (`Forbidden`), while
+  leaving unchanged requests untouched so `suspend` and `mode` edits remain valid.
+  `ModelKernelArtifactWebhook` restricts all `forger.gpustack.ai/*` annotations to the worker
+  identity on create and update.
+- **Controller preflight**: In `Idle`, pending requests bypass probe cooldown,
+  `RunnerMisconfigured`, and `BudgetExhausted` holds. Preflight requires `mode: Active`, a
+  `nodeStore` artifact owned by this forger (`forgerRef.name`), non-`Hard` severity, explicit
+  eligible `verifiedExecutionMode`, `target-deployment` match, `Resolved=True`, and `Pinned=True`.
+- **Residency and compatibility**: Preflight waits on `Pinned=True` (bounded by
+  `failureTimeoutSeconds` → `PinTimeout`), then checks ready `NodeModelStore` residency, consumer
+  Peer Sync, `spec.compatibility`, replica-agnostic kernel `topology-digest`, and
+  `engine-image-digest`.
+- **Promotion transition**: Passing preflight clears `Soft` quarantine (restored if commit fails),
+  persists `Phase=Promoting`, `ActiveGeneration`, and `LastPromoteRequest=Promoting` before
+  committing `kernelArtifactRef`, preserves `previousKernelArtifact`, and bills ForgeSandbox LLM
+  usage only when `parseForgerArtifactGeneration == gen`.
 
 ### Covered key reopen
 
@@ -577,10 +611,10 @@ writer of `NodeModelStore.spec.pinned`, watching `ModelPrefetch`, `ModelKernelAr
 1. **Priority 1 (`ModelTransfer`)**: Admitted `ModelTransfer` source-generation digests reported on
    the `Node`.
 2. **Priority 2 (`ModelKernelArtifact` and `ModelDeploymentForgerStateArtifact`)**: Non-deleting
-   `nodeStore` kernel digests on `seedNode` (released on `status.quarantined: true`), `Node`s
-   hosting live `Pod`s referencing `spec.roles[*].kernelArtifactRef`, `Node`s protecting
-   `previousKernelArtifact` during rollout, and the `seedNode` of each `mdfsa` named by a
-   non-deleting forger's `status.roles[*].forgeStateRef`.
+   `nodeStore` kernel digests on `seedNode` (released on `Hard` quarantine; kept on `Soft` only
+   while a live owning forger exists within `rollout.maxRetainedGenerations`), live serving and
+   rollback `previousKernelArtifact` `Pod` `Node`s, and each live forger's `forgeStateRef`
+   `seedNode`.
 3. **Priority 3 (`ModelPrefetch`)**: Live `spec.retention.pinned` entries under `allowPinned: true`.
 
 Each `Node` caps independently at `256` entries (`1 > 2 > 3`, lexicographic tie-break). Cap
@@ -614,14 +648,16 @@ emits `PinnedCapacityExceeded` warning Events without blocking other `Node`s.
 
 Lifecycle Events emitted on `ModelDeploymentForger`: `ProbeCompleted`, `NoEligibleBottlenecks`,
 `ForgeKeysTrimmed`, `SandboxCreated`, `ForgeStatePublished`, `KernelArtifactCreated`,
-`ArtifactPublished`, `PromotionStarted`, `GenerationPromoted`, and `GenerationRolledBack`.
-`Quarantined` is emitted on `ModelKernelArtifact`.
+`ArtifactPublished`, `QuarantineCleared`, `RepromotionStarted`, `RepromotionSucceeded` (no-op when
+already active), `RepromotionRejected`, `PromotionStarted`, `GenerationPromoted`, and
+`GenerationRolledBack`. `Quarantined` and `QuarantineCleared` are emitted on `ModelKernelArtifact`.
 
 ### Worker Prometheus metrics
 
 - **Lifecycle counters and histograms**: `gpustack_forger_probes_total{engine,result}`,
   `gpustack_forger_probe_duration_seconds{engine}`, `gpustack_forger_sandbox_runs_total{mode,result}`,
-  `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`, and
+  `gpustack_forger_promotions_total{outcome}`, `gpustack_forger_rollbacks_total{reason}`,
+  `gpustack_forger_repromotions_total{result}`, and
   `gpustack_forger_canary_slo_verdicts_total{verdict}`.
 - **Dispatch and usage counters**: `gpustack_forger_kernel_dispatch_hits_total{mode}`,
   `gpustack_forger_kernel_artifact_format_dispatch_hits_total{artifact_format}`,
@@ -710,4 +746,4 @@ escapes removed, and slices are capped (`16` packs, `32` kernels, `20` events):
 
 ---
 
-**See also** — [Model Deployment Forger](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/modules/model-deployment/forger/index.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)
+**See also** — [Model Deployment Forger](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)

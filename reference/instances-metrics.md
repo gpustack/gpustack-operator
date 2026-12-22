@@ -541,6 +541,6 @@ it is accepted and never enforced, so the port stays open.
 
 ---
 
-**See also** — [Architecture](https://docs.gpustack.ai/gpustack-operator/v0.13.1/docs/getting-started/architecture/index.md) · [Device
+**See also** — [Architecture](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/getting-started/architecture/index.md) · [Device
 Discovery](devices-discovery.md) for how the Device Manager samples accelerators ·
-[Internals](https://github.com/gpustack/gpustack-operator/blob/14e9b3ba32c6d6824e290acb913b125ef06c5195/docs/contribute/internals.md) for the Device Manager's subcommands and flags.
+[Internals](https://github.com/gpustack/gpustack-operator/blob/a432cc1d8663e22ae2f9e7004b91f38589710ae1/docs/contribute/internals.md) for the Device Manager's subcommands and flags.

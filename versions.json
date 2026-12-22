@@ -1,6 +1,12 @@
 {
-  "latest": "v0.13.1",
+  "latest": "v0.13.2",
   "versions": [
+    {
+      "name": "v0.13.2",
+      "path": "v0.13.2/",
+      "commit": "a432cc1d8663e22ae2f9e7004b91f38589710ae1",
+      "kind": "stable"
+    },
     {
       "name": "v0.13.1",
       "path": "v0.13.1/",
@@ -145,6 +151,12 @@
       "name": "v0.13.1",
       "path": "v0.13.1/",
       "commit": "14e9b3ba32c6d6824e290acb913b125ef06c5195",
+      "kind": "stable"
+    },
+    {
+      "name": "v0.13.2",
+      "path": "v0.13.2/",
+      "commit": "a432cc1d8663e22ae2f9e7004b91f38589710ae1",
       "kind": "stable"
     },
     {
