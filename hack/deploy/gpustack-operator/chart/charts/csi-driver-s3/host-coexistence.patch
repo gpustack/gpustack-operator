@@ -1,5 +1,5 @@
 diff --git a/templates/csi-s3-node.yaml b/templates/csi-s3-node.yaml
-index 0f9101c7a..4cb01faef 100644
+index 0f9101c..9739fb9 100644
 --- a/templates/csi-s3-node.yaml
 +++ b/templates/csi-s3-node.yaml
 @@ -57,7 +57,7 @@ spec:
@@ -7,21 +7,30 @@ index 0f9101c7a..4cb01faef 100644
                value: /csi/csi.sock
              - name: DRIVER_REG_SOCK_PATH
 -              value: {{ .Values.kubeletDir }}/plugins/ru.yandex.s3.csi/csi.sock
-+              value: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}/csi.sock
++              value: {{ .Values.kubeletDir | trimSuffix "/" }}/plugins/{{ .Values.driver.name }}/csi.sock
              - name: KUBE_NODE_NAME
                valueFrom:
                  fieldRef:
-@@ -155,7 +155,7 @@ spec:
+@@ -119,6 +119,8 @@ spec:
+                   fieldPath: spec.nodeName
+             - name: CSI_ENDPOINT
+               value: unix:///csi/csi.sock
++            - name: PLUGIN_DIR
++              value: {{ .Values.kubeletDir | trimSuffix "/" }}/plugins/{{ .Values.driver.name }}
+           livenessProbe:
+             failureThreshold: 5
+             httpGet:
+@@ -155,7 +157,7 @@ spec:
              type: DirectoryOrCreate
          - name: plugin-dir
            hostPath:
 -            path: {{ .Values.kubeletDir }}/plugins/ru.yandex.s3.csi
-+            path: {{ .Values.kubeletDir }}/plugins/{{ .Values.driver.name }}
++            path: {{ .Values.kubeletDir | trimSuffix "/" }}/plugins/{{ .Values.driver.name }}
              type: DirectoryOrCreate
          - name: stage-dir
            hostPath:
 diff --git a/values.yaml b/values.yaml
-index b6b2a6863..26c4fffa2 100644
+index b6b2a68..26c4fff 100644
 --- a/values.yaml
 +++ b/values.yaml
 @@ -58,7 +58,10 @@ controller:
