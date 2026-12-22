@@ -1311,6 +1311,13 @@ def _extract_cuda_sm_from_e_flags(
 
 
 def _rocm_illegal_fp8_dtypes(arch: str) -> frozenset[str]:
+    """Return FP8 launch-table dtypes forbidden on a ROCm target.
+
+    CDNA3 (gfx94x) uses FNUZ hardware FP8 and rejects OCP FP8 dtypes. All other
+    valid gfx* targets (including non-native-FP8 targets such as gfx90a and
+    RDNA3) forbid CDNA3-only FNUZ dtypes while permitting OCP FP8 tensor inputs
+    for software-dequantized kernels without a static SKU allowlist.
+    """
     norm = normalize_arch("amd", arch)
     if _ROCM_CDNA3_FNUZ_ARCH_RE.fullmatch(norm):
         return _FP8_OCP_DTYPES
@@ -1320,6 +1327,12 @@ def _rocm_illegal_fp8_dtypes(arch: str) -> frozenset[str]:
 
 
 def _rocm_illegal_fp8_tokens(arch: str) -> tuple[str, ...]:
+    """Return FP8 ISA tokens forbidden on a ROCm target.
+
+    CDNA3 (gfx94x) rejects OCP FP8 ISA tokens; all other valid gfx* targets
+    reject CDNA3-only FNUZ tokens while allowing OCP FP8 symbol names in
+    software-dequantized kernels.
+    """
     norm = normalize_arch("amd", arch)
     if _ROCM_CDNA3_FNUZ_ARCH_RE.fullmatch(norm):
         return _ROCM_CDNA3_ILLEGAL_FP8_TOKENS
