@@ -123,8 +123,8 @@ func ExtractAcceleratableKeys(labels map[string]string) []string {
 		if strings.HasPrefix(k, AcceleratableFeatureLabelPrefix) {
 			if v == "true" {
 				v = strings.TrimPrefix(k, AcceleratableFeatureLabelPrefix)
-				manufacturer, _, found := strings.Cut(v, "-")
-				if found && IsKnownAcceleratableManufacturer(manufacturer) {
+				manufacturer, id, found := strings.Cut(v, "-")
+				if found && id != "" && IsKnownAcceleratableManufacturer(manufacturer) {
 					return v, true
 				}
 			}

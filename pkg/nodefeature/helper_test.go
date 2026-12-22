@@ -254,6 +254,33 @@ func TestExtractAcceleratableNodeKeys(t *testing.T) {
 			},
 			expected: nil,
 		},
+		{
+			name: "empty-id accelerator key is ignored",
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{
+					Labels: map[string]string{
+						AcceleratableFeatureLabelPrefix + "hygon":  "true",
+						AcceleratableFeatureLabelPrefix + "hygon-": "true",
+					},
+				},
+			},
+			expected: nil,
+		},
+		{
+			name: "valid accelerator key is extracted alongside poisoned empty-id key",
+			node: &core.Node{
+				ObjectMeta: meta.ObjectMeta{
+					Labels: map[string]string{
+						AcceleratableFeatureLabelPrefix + "hygon":        "true",
+						AcceleratableFeatureLabelPrefix + "hygon-":       "true",
+						AcceleratableFeatureLabelPrefix + "hygon-0x6430": "true",
+					},
+				},
+			},
+			expected: []string{
+				"hygon-0x6430",
+			},
+		},
 	}
 
 	for _, cs := range cases {
