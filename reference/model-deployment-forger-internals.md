@@ -208,7 +208,7 @@ pack digest change reopens previously covered `LocalKernelKey` entries.
 ## Runner exit codes
 
 `model_deployment_forger_phases.go` maps a terminated `forge-runner` to an outcome in
-`reconcileSandboxRole`. The guide's [Sandbox runner](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md#sandbox-runner)
+`reconcileSandboxRole`. The guide's [Sandbox runner](https://docs.gpustack.ai/gpustack-operator/v0.13.3/docs/modules/model-deployment/forger/index.md#sandbox-runner)
 summarizes operator handling; exact transitions:
 
 | Exit signal | Generation outcome | Condition and recovery |
@@ -337,7 +337,7 @@ cleanup branch in `reconcileSandboxRole`: a settled ingest precedes timeout, run
 verifier-failure, and `Pod`-failure cleanup, whatever the kernel verdict will be.
 
 An open ingest keeps the sandbox untouched and retries up to `10` minutes past the `Pod` deadline.
-The guide's [Campaign state](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md#campaign-state)
+The guide's [Campaign state](https://docs.gpustack.ai/gpustack-operator/v0.13.3/docs/modules/model-deployment/forger/index.md#campaign-state)
 summarizes operator behavior.
 
 `status.roles[].forgeStateRef` is the durable resume marker written before cleanup proceeds.
@@ -401,7 +401,7 @@ worker memory until the terminal record; `forgeStateRef` and Events survive work
 Administrators configure `ModelStore.spec.registryExport.profiles[]` (at most `8` profiles with
 unique IDs) on the public `worker.gpustack.ai/v1` API, and `NodeModelStoreReconciler` renders
 matching profiles onto each matched `Node`'s `NodeModelStore.spec.registryExport`. The guide's
-[Registry export](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md#registry-export) covers
+[Registry export](https://docs.gpustack.ai/gpustack-operator/v0.13.3/docs/modules/model-deployment/forger/index.md#registry-export) covers
 operator setup.
 
 The ingest queues the push after local publish and answers immediately so a slow registry never
@@ -746,4 +746,4 @@ escapes removed, and slices are capped (`16` packs, `32` kernels, `20` events):
 
 ---
 
-**See also** — [Model Deployment Forger](https://docs.gpustack.ai/gpustack-operator/v0.13.2/docs/modules/model-deployment/forger/index.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)
+**See also** — [Model Deployment Forger](https://docs.gpustack.ai/gpustack-operator/v0.13.3/docs/modules/model-deployment/forger/index.md) (operator configuration and troubleshooting) · [Node Model Store](model-delivery-node-store.md) (`NodeModelStore` contract, CSI mounts, and collection) · [Model Deployment Status](model-deployment-status.md) (`KernelsReady` condition and `forger-binding` annotations) · [Model Deployment Internals](model-deployment-internals.md) (compile-cache keys and admission refusals)
