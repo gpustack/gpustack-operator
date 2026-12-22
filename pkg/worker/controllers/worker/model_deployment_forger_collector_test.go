@@ -1456,13 +1456,28 @@ func TestForgerLiveObservabilityDashboard_GatesLiveRoleInfo(t *testing.T) {
 		}
 	}
 
-	for _, title := range []string{"Forging Spend", "Cumulative Phase Time"} {
+	for _, title := range []string{
+		"Forging Spend",
+		"SLO TTFT (ms)",
+		"SLO ITL (ms)",
+		"Serving Goodput",
+		"Speedup & Hits",
+		"LLM Speed (tok/s)",
+		"Cumulative Phase Time",
+	} {
 		p, ok := byTitle[title]
 		require.True(t, ok, "expected panel %q in dashboard", title)
 		require.NotEmpty(t, p.Targets)
 		for _, tgt := range p.Targets {
 			assert.Contains(t, tgt.Expr, "gpustack_forger_role_info",
-				"panel %q query %q must gate lookback range query on live gpustack_forger_role_info", title, tgt.RefID)
+				"panel %q query %q must gate on live gpustack_forger_role_info", title, tgt.RefID)
+		}
+	}
+
+	for title, p := range byTitle {
+		for _, tgt := range p.Targets {
+			assert.Contains(t, tgt.Expr, "gpustack_forger_role_info",
+				"every dashboard panel query (%q/%q) must gate on live gpustack_forger_role_info", title, tgt.RefID)
 		}
 	}
 

@@ -39,6 +39,11 @@ gated_titles = {
     "Evolution",
     "Forging Kernels",
     "Forging Spend",
+    "SLO TTFT (ms)",
+    "SLO ITL (ms)",
+    "Serving Goodput",
+    "Speedup & Hits",
+    "LLM Speed (tok/s)",
     "Cumulative Phase Time",
     "Warnings",
 }
@@ -64,8 +69,7 @@ for p in all_panels:
         assert t["datasource"]["uid"] == "prometheus", title
         expr = t.get("expr")
         assert isinstance(expr, str) and expr.strip(), title
-        if title in gated_titles:
-            assert "gpustack_forger_role_info" in expr, f"{title}/{t.get('refId')} must gate on live gpustack_forger_role_info"
+        assert "gpustack_forger_role_info" in expr, f"{title}/{t.get('refId')} must gate on live gpustack_forger_role_info"
         if title in instant_titles:
             assert t.get("instant") is True, f"{title}/{t.get('refId')} must use instant query"
 
