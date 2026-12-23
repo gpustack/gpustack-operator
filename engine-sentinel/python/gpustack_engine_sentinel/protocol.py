@@ -73,7 +73,10 @@ REQUIRED_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
     "generate_inputs",
     "install_dispatch",
 )
-OPTIONAL_ENGINE_PLUGIN_METHODS: tuple[str, ...] = ("resolve_launch_contract",)
+OPTIONAL_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
+    "resolve_launch_contract",
+    "collect_post_deploy_diagnostics",
+)
 
 ENGINE_VLLM = "vllm"
 ENGINE_SGLANG = "sglang"
@@ -480,6 +483,7 @@ class RankReceipt:
     kernel_dispatch_stats: dict[str, dict[str, int]] | None = None
     kernel_dispatch_by_format: dict[str, dict[str, int]] | None = None
     worker_ranks: list[dict[str, Any]] | None = None
+    plugin_post_deploy_diagnostics: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -503,6 +507,10 @@ class RankReceipt:
             out["kernel_dispatch_by_format"] = dict(self.kernel_dispatch_by_format)
         if self.worker_ranks is not None:
             out["worker_ranks"] = list(self.worker_ranks)
+        if self.plugin_post_deploy_diagnostics:
+            out["plugin_post_deploy_diagnostics"] = dict(
+                self.plugin_post_deploy_diagnostics
+            )
         return out
 
 
@@ -604,6 +612,7 @@ class RuntimeConfigResponse:
     kernel_dispatch_by_format: dict[str, dict[str, int]] | None = None
     worker_ranks: list[dict[str, Any]] | None = None
     runtime_environment: dict[str, str] | None = None
+    plugin_post_deploy_diagnostics: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -635,6 +644,10 @@ class RuntimeConfigResponse:
             out["worker_ranks"] = list(self.worker_ranks)
         if self.runtime_environment:
             out["runtime_environment"] = dict(self.runtime_environment)
+        if self.plugin_post_deploy_diagnostics:
+            out["plugin_post_deploy_diagnostics"] = dict(
+                self.plugin_post_deploy_diagnostics
+            )
         return out
 
 

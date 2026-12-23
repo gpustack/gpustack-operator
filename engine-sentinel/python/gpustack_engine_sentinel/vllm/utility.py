@@ -833,6 +833,13 @@ def _enrich_worker_report(worker: Any, raw: dict[str, Any]) -> dict[str, Any]:
             rank_entry["dispatch_manifest_digest"] = str(
                 out["dispatch_manifest_digest"]
             )
+        if (
+            isinstance(out.get("plugin_post_deploy_diagnostics"), dict)
+            and out["plugin_post_deploy_diagnostics"]
+        ):
+            rank_entry["plugin_post_deploy_diagnostics"] = dict(
+                out["plugin_post_deploy_diagnostics"]
+            )
         out["worker_ranks"] = [rank_entry]
     return out
 
@@ -924,6 +931,7 @@ def _has_kernel_report_fields(report: Any) -> bool:
             "kernel_load_error",
             "kernel_dispatch_stats",
             "worker_ranks",
+            "plugin_post_deploy_diagnostics",
         )
     )
 

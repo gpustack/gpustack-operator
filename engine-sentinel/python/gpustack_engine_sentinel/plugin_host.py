@@ -72,6 +72,7 @@ class LoadedEnginePlugin:
     generate_inputs: Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
     install_dispatch: Callable[[Any, dict[str, Any], Any], dict[str, Any]]
     resolve_launch_contract: Callable[..., Mapping[str, Any]] | None = None
+    collect_post_deploy_diagnostics: Callable[..., Mapping[str, Any]] | None = None
 
 
 def _fail(code: str, message: str, plugin_dir: Path | str | None = None) -> None:
@@ -1229,4 +1230,7 @@ def load_engine_plugin(
         generate_inputs=callables["generate_inputs"],
         install_dispatch=callables["install_dispatch"],
         resolve_launch_contract=optional_callables["resolve_launch_contract"],
+        collect_post_deploy_diagnostics=optional_callables[
+            "collect_post_deploy_diagnostics"
+        ],
     )

@@ -3042,3 +3042,1416 @@ def test_device_aot_launch_contract_execution_and_manifest_loading(
     assert isinstance(ov_fallback, DeviceAotKernelOverride)
     assert ov_fallback.launch_contract is None
     assert ov_fallback.ep_masked_zero_output is True
+
+
+def test_device_aot_all_none_output_kwargs_fast_path_and_slow_path_fresh_outs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug Fix 1: all-None output kwargs stay on fast path; slow path sets fresh_outputs=True when fresh."""
+    import inspect
+
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        ScalarBinding,
+        TensorBinding,
+    )
+    from gpustack_engine_sentinel.kernel_loader import DeviceAotKernelOverride
+
+    class _StubTensor:
+        _NEXT_PTR = 0x20000000
+
+        def __init__(self, shape: tuple[int, ...], dtype: str = "bfloat16") -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = "cpu"
+            self._ptr = _StubTensor._NEXT_PTR
+            _StubTensor._NEXT_PTR += 0x100000
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self) -> tuple[int, ...]:
+            return (self.shape[1], 1) if len(self.shape) == 2 else (1,)
+
+        def element_size(self) -> int:
+            return 2
+
+    class _StubTorch:
+        bfloat16 = "bfloat16"
+
+        @staticmethod
+        def empty(
+            shape: tuple[int, ...], device: Any = None, dtype: Any = None
+        ) -> _StubTensor:
+            del device
+            return _StubTensor(tuple(shape), str(dtype or "bfloat16"))
+
+    class _NoopBackend:
+        platform = "cuda"
+
+        def module_load_data(self, _b: bytes) -> tuple[int, int]:
+            return 0, 1
+
+        def module_get_function(self, _m: int, _s: str) -> tuple[int, int]:
+            return 0, 2
+
+        def materialize_function(self, _f: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _f: int, _sm: int) -> int:
+            return 0
+
+        def launch_prepacked(self, *_a: Any, **_kw: Any) -> int:
+            return 0
+
+    lt = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.0",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="x", dtype="bf16", min_align_bytes=16),
+                TensorBinding(name="residual", dtype="bf16", min_align_bytes=16),
+                TensorBinding(name="weight", dtype="bf16", min_align_bytes=16),
+            ),
+            outputs=(
+                TensorBinding(name="y", dtype="bf16", min_align_bytes=16),
+                TensorBinding(name="residual_out", dtype="bf16", min_align_bytes=16),
+            ),
+            scalars=(ScalarBinding(name="eps", kind="f32"),),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=None,
+                kernel_symbol="fused_add_rmsnorm_k",
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(128, 1, 1),
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                    KernelParamSpec(offset=16, size=8, source="input_ptr:2"),
+                    KernelParamSpec(offset=24, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=32, size=8, source="output_ptr:1"),
+                    KernelParamSpec(offset=40, size=4, source="scalar:eps"),
+                ),
+            ),
+        ),
+    )
+
+    cubin = tmp_path / "fused.cubin"
+    cubin.write_bytes(b"\x7fELF-fused")
+    ov = DeviceAotKernelOverride(
+        local_kernel_key="test:fused_add_rmsnorm",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=lt,
+    )
+    fn = ov.load_callable(backend=_NoopBackend(), torch_module=_StubTorch())
+
+    bind_calls = 0
+    orig_bind = inspect.Signature.bind
+
+    def _spy_bind(self_sig: Any, *a: Any, **kw: Any) -> Any:
+        nonlocal bind_calls
+        bind_calls += 1
+        return orig_bind(self_sig, *a, **kw)
+
+    monkeypatch.setattr(inspect.Signature, "bind", _spy_bind)
+
+    x = _StubTensor((4, 64))
+    r = _StubTensor((4, 64))
+    w = _StubTensor((64,))
+
+    # 1. All-None output kwargs MUST hit fast path with zero Signature.bind calls!
+    y1, r1 = fn(x, r, w, 1e-6, y=None, residual_out=None)
+    assert y1.shape == (4, 64) and r1.shape == (4, 64)
+    assert bind_calls == 0
+    assert ov.fast_path_hits == 1
+    assert ov.slow_path_bind_triggers == 0
+
+    # Partial all-None output kwarg also hits fast path.
+    y2, r2 = fn(x, r, w, y=None)
+    assert y2.shape == (4, 64) and r2.shape == (4, 64)
+    assert bind_calls == 0
+    assert ov.fast_path_hits == 2
+    assert ov.slow_path_bind_triggers == 0
+
+    # Unknown kwarg still fails closed via Signature.bind -> TypeError.
+    with pytest.raises(TypeError):
+        fn(x, r, w, bogus=None)
+    assert bind_calls == 1
+    assert ov.slow_path_bind_triggers == 1
+
+    # 2. Slow path (e.g. scalar kwarg eps=1e-5, all outputs freshly allocated) MUST pass fresh_outputs=True.
+    launcher = fn._gpustack_device_launcher
+    seen_fresh_flags: list[bool] = []
+    orig_launch = launcher.launch_tensors
+
+    def _spy_launch(*a: Any, **kw: Any) -> Any:
+        seen_fresh_flags.append(bool(kw.get("fresh_outputs", False)))
+        return orig_launch(*a, **kw)
+
+    monkeypatch.setattr(launcher, "launch_tensors", _spy_launch)
+
+    y3, r3 = fn(x, r, w, eps=1e-5)
+    assert y3.shape == (4, 64) and r3.shape == (4, 64)
+    assert seen_fresh_flags == [True]
+    assert ov.slow_path_bind_triggers == 2
+
+    # Slow path with caller-supplied output tensor MUST pass fresh_outputs=False.
+    caller_y = _StubTensor((4, 64))
+    y4, _ = fn(x, r, w, eps=1e-5, y=caller_y)
+    assert y4 is caller_y
+    assert seen_fresh_flags == [True, False]
+    assert ov.slow_path_bind_triggers == 3
+
+
+def test_device_aot_inplace_callable_fused_add_rmsnorm_and_rmsnorm(
+    tmp_path: Path,
+) -> None:
+    """In-place callables execute with 0 steady-state allocations and fail closed on unsafe aliasing."""
+    import ctypes
+    import struct
+    from typing import ClassVar
+
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        ScalarBinding,
+        TensorBinding,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        DeviceAotKernelOverride,
+        KernelDispatchRegistry,
+        KernelLoadStatus,
+        PluginDeviceLauncherAdapter,
+        _DeviceAotRuntimeFallback,
+        _DeviceAotShapeMismatch,
+    )
+
+    class _SimTensor:
+        _NEXT_PTR = 0x30000000
+        _MEMORY: ClassVar[dict[int, list[float]]] = {}
+        clone_calls: ClassVar[int] = 0
+
+        def __init__(
+            self,
+            values: list[float],
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "float32",
+            ptr: int | None = None,
+            device: Any = "cuda:0",
+            strides: tuple[int, ...] | None = None,
+        ) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = device
+            self._strides = strides
+            self._ptr = ptr if ptr is not None else _SimTensor._NEXT_PTR
+            if ptr is None:
+                _SimTensor._NEXT_PTR += 0x100000
+                _SimTensor._MEMORY[self._ptr] = list(values)
+            elif self._ptr not in _SimTensor._MEMORY:
+                _SimTensor._MEMORY[self._ptr] = list(values)
+
+        @property
+        def data(self) -> list[float]:
+            return _SimTensor._MEMORY[self._ptr]
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def stride(self) -> tuple[int, ...]:
+            if self._strides is not None:
+                return self._strides
+            if len(self.shape) == 2:
+                return (self.shape[1], 1)
+            if len(self.shape) == 1:
+                return (1,)
+            st = [1] * len(self.shape)
+            acc = 1
+            for idx in range(len(self.shape) - 1, -1, -1):
+                st[idx] = acc
+                acc *= max(1, self.shape[idx])
+            return tuple(st)
+
+        def element_size(self) -> int:
+            return 4
+
+        def clone(self) -> _SimTensor:
+            _SimTensor.clone_calls += 1
+            return _SimTensor(
+                list(self.data), self.shape, dtype=self.dtype, device=self.device
+            )
+
+    class _CountingTorch:
+        float32 = "float32"
+
+        def __init__(self, *, capturing: bool = False) -> None:
+            self.empty_calls = 0
+            self.equal_calls = 0
+            self.capturing = capturing
+            self.cuda = self
+
+        def is_initialized(self) -> bool:
+            return True
+
+        def is_current_stream_capturing(self) -> bool:
+            return self.capturing
+
+        def empty(
+            self, shape: tuple[int, ...], device: Any = None, dtype: Any = None
+        ) -> _SimTensor:
+            self.empty_calls += 1
+            n = 1
+            for d in shape:
+                n *= d
+            return _SimTensor(
+                [0.0] * n,
+                tuple(shape),
+                dtype=str(dtype or "float32"),
+                device=device or "cuda:0",
+            )
+
+        def equal(self, a: _SimTensor, b: _SimTensor) -> bool:
+            self.equal_calls += 1
+            return a.shape == b.shape and a.data == b.data
+
+    class _SimFusedAddBackend:
+        platform = "cuda"
+
+        def __init__(self, *, corrupt_when_aliased: bool = False) -> None:
+            self.corrupt_when_aliased = corrupt_when_aliased
+            self.launch_count = 0
+
+        def module_load_data(self, _b: bytes) -> tuple[int, int]:
+            return 0, 11
+
+        def module_get_function(self, _m: int, _s: str) -> tuple[int, int]:
+            return 0, 22
+
+        def materialize_function(self, _f: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _f: int, _sm: int) -> int:
+            return 0
+
+        def launch_prepacked(
+            self,
+            _fn: int,
+            _gx: int,
+            _gy: int,
+            _gz: int,
+            _bx: int,
+            _by: int,
+            _bz: int,
+            _smem: int,
+            _stream: int,
+            extra: Any,
+            _cfg: Any = None,
+            **_kw: Any,
+        ) -> int:
+            self.launch_count += 1
+            buf_ptr = int(extra[1])
+            buf_size = ctypes.c_size_t.from_address(int(extra[3])).value
+            raw = ctypes.string_at(buf_ptr, buf_size)
+            p_x, p_r, p_w, p_y, p_ro, _eps = struct.unpack("<QQQQQf", raw)
+            x_vals = list(_SimTensor._MEMORY[p_x])
+            r_vals = list(_SimTensor._MEMORY[p_r])
+            w_vals = list(_SimTensor._MEMORY[p_w])
+            n_cols = len(w_vals)
+            new_r = [xv + rv for xv, rv in zip(x_vals, r_vals, strict=True)]
+            new_y = [rv * w_vals[i % n_cols] for i, rv in enumerate(new_r)]
+            if self.corrupt_when_aliased and (p_y == p_x or p_ro == p_r):
+                new_y = [v + 999.0 for v in new_y]
+            _SimTensor._MEMORY[p_y][:] = new_y
+            _SimTensor._MEMORY[p_ro][:] = new_r
+            return 0
+
+    class _SimRmsNormBackend:
+        platform = "cuda"
+
+        def __init__(self, *, corrupt_when_aliased: bool = False) -> None:
+            self.corrupt_when_aliased = corrupt_when_aliased
+            self.launch_count = 0
+
+        def module_load_data(self, _b: bytes) -> tuple[int, int]:
+            return 0, 31
+
+        def module_get_function(self, _m: int, _s: str) -> tuple[int, int]:
+            return 0, 32
+
+        def materialize_function(self, _f: int) -> int:
+            return 0
+
+        def set_max_dynamic_smem(self, _f: int, _sm: int) -> int:
+            return 0
+
+        def launch_prepacked(
+            self,
+            _fn: int,
+            _gx: int,
+            _gy: int,
+            _gz: int,
+            _bx: int,
+            _by: int,
+            _bz: int,
+            _smem: int,
+            _stream: int,
+            extra: Any,
+            _cfg: Any = None,
+            **_kw: Any,
+        ) -> int:
+            self.launch_count += 1
+            buf_ptr = int(extra[1])
+            buf_size = ctypes.c_size_t.from_address(int(extra[3])).value
+            raw = ctypes.string_at(buf_ptr, buf_size)
+            p_x, p_w, p_y, _eps = struct.unpack("<QQQf", raw)
+            x_vals = list(_SimTensor._MEMORY[p_x])
+            w_vals = list(_SimTensor._MEMORY[p_w])
+            n_cols = len(w_vals)
+            new_y = [xv * w_vals[i % n_cols] for i, xv in enumerate(x_vals)]
+            if self.corrupt_when_aliased and p_y == p_x:
+                new_y = [v - 123.0 for v in new_y]
+            _SimTensor._MEMORY[p_y][:] = new_y
+            return 0
+
+    def _make_fused_table(*, certified: bool) -> LaunchTable:
+        return LaunchTable(
+            schema_version="gpustack-kernel-launch/v1",
+            source_dsl="triton",
+            architecture="sm_90a",
+            min_driver_version="550.0",
+            toolkit_version="12.6",
+            max_workspace_bytes=0,
+            inplace_aliasing_certified=certified,
+            abi_binding=AbiBinding(
+                inputs=(
+                    TensorBinding(name="x", dtype="fp32", min_align_bytes=4),
+                    TensorBinding(name="residual", dtype="fp32", min_align_bytes=4),
+                    TensorBinding(name="weight", dtype="fp32", min_align_bytes=4),
+                ),
+                outputs=(
+                    TensorBinding(name="y", dtype="fp32", min_align_bytes=4),
+                    TensorBinding(name="residual_out", dtype="fp32", min_align_bytes=4),
+                ),
+                scalars=(ScalarBinding(name="eps", kind="f32"),),
+            ),
+            buckets=(
+                LaunchBucket(
+                    axis="num_tokens",
+                    min_inclusive=1,
+                    max_inclusive=None,
+                    kernel_symbol="fused_k",
+                    grid_expr=("num_tokens", "1", "1"),
+                    block_dims=(64, 1, 1),
+                    kernel_params=(
+                        KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                        KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                        KernelParamSpec(offset=16, size=8, source="input_ptr:2"),
+                        KernelParamSpec(offset=24, size=8, source="output_ptr:0"),
+                        KernelParamSpec(offset=32, size=8, source="output_ptr:1"),
+                        KernelParamSpec(offset=40, size=4, source="scalar:eps"),
+                    ),
+                ),
+            ),
+        )
+
+    def _make_rms_table(*, certified: bool) -> LaunchTable:
+        return LaunchTable(
+            schema_version="gpustack-kernel-launch/v1",
+            source_dsl="triton",
+            architecture="sm_90a",
+            min_driver_version="550.0",
+            toolkit_version="12.6",
+            max_workspace_bytes=0,
+            inplace_aliasing_certified=certified,
+            abi_binding=AbiBinding(
+                inputs=(
+                    TensorBinding(name="x", dtype="fp32", min_align_bytes=4),
+                    TensorBinding(name="weight", dtype="fp32", min_align_bytes=4),
+                ),
+                outputs=(TensorBinding(name="y", dtype="fp32", min_align_bytes=4),),
+                scalars=(ScalarBinding(name="eps", kind="f32"),),
+            ),
+            buckets=(
+                LaunchBucket(
+                    axis="num_tokens",
+                    min_inclusive=1,
+                    max_inclusive=None,
+                    kernel_symbol="rms_k",
+                    grid_expr=("num_tokens", "1", "1"),
+                    block_dims=(64, 1, 1),
+                    kernel_params=(
+                        KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                        KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                        KernelParamSpec(offset=16, size=8, source="output_ptr:0"),
+                        KernelParamSpec(offset=24, size=4, source="scalar:eps"),
+                    ),
+                ),
+            ),
+        )
+
+    cubin = tmp_path / "k.cubin"
+    cubin.write_bytes(b"\x7fELF-k")
+
+    # 1. fused_add_rmsnorm uncertified: probes once, then zero allocations on steady-state calls.
+    torch_stub = _CountingTorch()
+    ov_probe = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:probe",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=False),
+    )
+    fn_probe = ov_probe.load_inplace_callable(
+        backend=_SimFusedAddBackend(), torch_module=torch_stub
+    )
+    assert fn_probe is not None
+    x = _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2))
+    r = _SimTensor([10.0, 20.0, 30.0, 40.0], (2, 2))
+    w = _SimTensor([2.0, 0.5], (2,))
+    ret = fn_probe(x, r, w, 1e-6)
+    assert ret is None
+    assert r.data == [11.0, 22.0, 33.0, 44.0]
+    assert x.data == [22.0, 11.0, 66.0, 22.0]
+    assert fn_probe._gpustack_inplace_alias_state == {(0, 0): True}
+    allocs_after_probe = torch_stub.empty_calls
+    assert allocs_after_probe == 2  # only probe's sep_out0/sep_out1
+
+    # Steady-state calls MUST allocate 0 tensors!
+    x2 = _SimTensor([2.0, 4.0, 6.0, 8.0], (2, 2))
+    r2 = _SimTensor([1.0, 1.0, 1.0, 1.0], (2, 2))
+    assert fn_probe(x2, r2, w, 1e-6) is None
+    assert torch_stub.empty_calls == allocs_after_probe
+    assert ov_probe.fast_path_hits == 2
+    assert ov_probe.slow_path_bind_triggers == 0
+
+    # 2. fused_add_rmsnorm with inplaceAliasingCertified=True: 0 allocations even on call #1!
+    torch_cert = _CountingTorch()
+    ov_cert = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:cert",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=True),
+    )
+    fn_cert = ov_cert.load_inplace_callable(
+        backend=_SimFusedAddBackend(), torch_module=torch_cert
+    )
+    assert fn_cert is not None
+    xc = _SimTensor([3.0, 4.0], (1, 2))
+    rc = _SimTensor([5.0, 6.0], (1, 2))
+    assert fn_cert(xc, rc, w, 1e-6) is None
+    assert torch_cert.empty_calls == 0
+    assert rc.data == [8.0, 10.0]
+    assert xc.data == [16.0, 5.0]
+
+    # 3. Bitwise alias probe failure fails closed without clobbering caller tensors and triggers stock_fallback.
+    ov_unsafe = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:unsafe",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=False),
+    )
+    reg = KernelDispatchRegistry()
+    status = KernelLoadStatus(
+        configured=True,
+        loaded_kernel_keys=["k:fused:unsafe"],
+        overrides={"k:fused:unsafe": ov_unsafe},
+    )
+    reg._status = status
+    adapter = PluginDeviceLauncherAdapter(reg, status)
+    fallback_calls: list[tuple[Any, ...]] = []
+    wrapped_unsafe = adapter.build_inplace_callable(
+        "k:fused:unsafe",
+        stock_fallback=lambda *a: fallback_calls.append(a),
+        backend=_SimFusedAddBackend(corrupt_when_aliased=True),
+        torch_module=_CountingTorch(),
+    )
+    assert wrapped_unsafe is not None
+    xu = _SimTensor([1.0, 2.0], (1, 2))
+    ru = _SimTensor([3.0, 4.0], (1, 2))
+    wrapped_unsafe(xu, ru, w, 1e-6)
+    assert len(fallback_calls) == 1
+    # Real caller tensors untouched by failed probe!
+    assert xu.data == [1.0, 2.0]
+    assert ru.data == [3.0, 4.0]
+    assert wrapped_unsafe._gpustack_inplace_alias_state == {(0, 0): False}
+    assert reg._stats["k:fused:unsafe"].runtime_fallbacks == 1
+
+    # Direct load_inplace_callable raises _DeviceAotRuntimeFallback when probe fails.
+    raw_unsafe = ov_unsafe.load_inplace_callable(
+        backend=_SimFusedAddBackend(corrupt_when_aliased=True),
+        torch_module=_CountingTorch(),
+    )
+    assert raw_unsafe is not None
+    with pytest.raises(_DeviceAotRuntimeFallback, match="aliasing probe failed"):
+        raw_unsafe(xu, ru, w, 1e-6)
+
+    # 4. rmsnorm destination-passing (disjoint out) + true in-place (out is x) + overlap guard.
+    torch_rms = _CountingTorch()
+    ov_rms = DeviceAotKernelOverride(
+        local_kernel_key="k:rms",
+        op_family="rmsnorm",
+        definition="rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_rms_table(certified=False),
+    )
+    fn_rms = ov_rms.load_inplace_callable(
+        backend=_SimRmsNormBackend(), torch_module=torch_rms
+    )
+    assert fn_rms is not None
+    xr = _SimTensor([2.0, 4.0], (1, 2))
+    out_r = _SimTensor([0.0, 0.0], (1, 2))
+    assert fn_rms(out_r, xr, w, 1e-6) is None
+    assert out_r.data == [4.0, 2.0]
+    assert torch_rms.empty_calls == 0  # disjoint destination-passing: 0 allocations!
+
+    # Partial overlap between out and x fails closed!
+    partial_out = _SimTensor([0.0, 0.0], (1, 2), ptr=xr.data_ptr() + 4)
+    with pytest.raises(_DeviceAotShapeMismatch, match="LAUNCH_STORAGE_OVERLAP"):
+        fn_rms(partial_out, xr, w, 1e-6)
+
+    # True in-place (out is x): probes once, then 0 allocations on repeat calls.
+    assert fn_rms(xr, xr, w, 1e-6) is None
+    assert xr.data == [4.0, 2.0]
+    assert torch_rms.empty_calls == 1
+    assert fn_rms(xr, xr, w, 1e-6) is None
+    assert xr.data == [8.0, 1.0]
+    assert torch_rms.empty_calls == 1
+
+    # Unsupported rmsnorm (0->0) probe failure fails closed.
+    fn_rms_bad = ov_rms.load_inplace_callable(
+        backend=_SimRmsNormBackend(corrupt_when_aliased=True),
+        torch_module=_CountingTorch(),
+    )
+    assert fn_rms_bad is not None
+    xr_safe = _SimTensor([5.0, 6.0], (1, 2))
+    with pytest.raises(_DeviceAotRuntimeFallback, match="aliasing probe failed"):
+        fn_rms_bad(xr_safe, xr_safe, w, 1e-6)
+    assert xr_safe.data == [5.0, 6.0]
+
+    # 5. Unsupported op family returns None cleanly.
+    ov_other = DeviceAotKernelOverride(
+        local_kernel_key="k:gemm",
+        op_family="moe_grouped_gemm",
+        definition="moe_grouped_gemm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_rms_table(certified=True),
+    )
+    assert ov_other.load_inplace_callable(backend=_SimRmsNormBackend()) is None
+    status.overrides["k:gemm"] = ov_other
+    assert adapter.build_inplace_callable("k:gemm") is None
+
+    # 6. Blocker #1: 1D/3D rank, cross-tensor shape, hidden_size, device-match/CPU, and strict-contiguity guards.
+    ov_guarded = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:guard",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        const_axes={"hidden_size": 2},
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=True),
+    )
+    fn_guard = ov_guarded.load_inplace_callable(
+        backend=_SimFusedAddBackend(), torch_module=_CountingTorch()
+    )
+    assert fn_guard is not None
+    # 1D x rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="2D tensor"):
+        fn_guard(_SimTensor([1.0, 2.0], (2,)), _SimTensor([1.0, 2.0], (2,)), w, 1e-6)
+    # 3D x rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="2D tensor"):
+        fn_guard(
+            _SimTensor([1.0] * 4, (1, 2, 2)),
+            _SimTensor([1.0] * 4, (1, 2, 2)),
+            w,
+            1e-6,
+        )
+    # Mismatched residual shape rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="residual shape"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2)),
+            w,
+            1e-6,
+        )
+    # Mismatched weight shape rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="weight shape"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2)),
+            _SimTensor([1.0, 2.0], (1, 2)),
+            _SimTensor([1.0, 2.0, 3.0], (3,)),
+            1e-6,
+        )
+    # Mismatched const_axes hidden_size rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="const_axes hidden_size"):
+        fn_guard(
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (1, 4)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (1, 4)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (4,)),
+            1e-6,
+        )
+    # CPU tensor rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="GPU device"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2), device="cpu"),
+            _SimTensor([1.0, 2.0], (1, 2), device="cpu"),
+            _SimTensor([1.0, 2.0], (2,), device="cpu"),
+            1e-6,
+        )
+    # Peer GPU mismatch (cuda:0 vs cuda:1) rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="device mismatch"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2), device="cuda:0"),
+            _SimTensor([1.0, 2.0], (1, 2), device="cuda:1"),
+            _SimTensor([1.0, 2.0], (2,), device="cuda:0"),
+            1e-6,
+        )
+    # Non-contiguous tensor rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="strictly contiguous"):
+        fn_guard(
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2), strides=(4, 1)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2)),
+            w,
+            1e-6,
+        )
+
+    # Same guards on rmsnorm destination-passing callable
+    ov_rms_guard = DeviceAotKernelOverride(
+        local_kernel_key="k:rms:guard",
+        op_family="rmsnorm",
+        definition="rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        const_axes={"hidden_size": 2},
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_rms_table(certified=True),
+    )
+    fn_rms_guard = ov_rms_guard.load_inplace_callable(
+        backend=_SimRmsNormBackend(), torch_module=_CountingTorch()
+    )
+    assert fn_rms_guard is not None
+    with pytest.raises(_DeviceAotShapeMismatch, match="out shape"):
+        fn_rms_guard(
+            _SimTensor([0.0] * 4, (2, 2)),
+            _SimTensor([1.0, 2.0], (1, 2)),
+            w,
+            1e-6,
+        )
+    with pytest.raises(_DeviceAotShapeMismatch, match="strictly contiguous"):
+        fn_rms_guard(
+            _SimTensor([0.0] * 4, (2, 2), strides=(1, 2)),
+            _SimTensor([1.0] * 4, (2, 2)),
+            w,
+            1e-6,
+        )
+
+    # 7. Nit #7: first-call uncertified load_inplace_callable during CUDA Graph capture
+    # must NOT call .clone() or torch.equal(), must fall back cleanly, and subsequent eager
+    # call must certify & run in-place.
+    cap_torch = _CountingTorch(capturing=True)
+    ov_cap = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:cap",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=False),
+    )
+    fn_cap = ov_cap.load_inplace_callable(
+        backend=_SimFusedAddBackend(), torch_module=cap_torch
+    )
+    assert fn_cap is not None
+    clones_before = _SimTensor.clone_calls
+    x_cap = _SimTensor([1.0, 2.0], (1, 2))
+    r_cap = _SimTensor([3.0, 4.0], (1, 2))
+    with pytest.raises(_DeviceAotRuntimeFallback, match="capture/compile"):
+        fn_cap(x_cap, r_cap, w, 1e-6)
+    assert _SimTensor.clone_calls == clones_before
+    assert cap_torch.equal_calls == 0
+    assert cap_torch.empty_calls == 0
+    assert fn_cap._gpustack_inplace_alias_state == {}
+    # Caller tensors untouched during aborted capture call.
+    assert x_cap.data == [1.0, 2.0] and r_cap.data == [3.0, 4.0]
+
+    # Subsequent eager call certifies once and succeeds in-place!
+    cap_torch.capturing = False
+    assert fn_cap(x_cap, r_cap, w, 1e-6) is None
+    assert fn_cap._gpustack_inplace_alias_state == {(0, 0): True}
+    assert r_cap.data == [4.0, 6.0]
+    assert x_cap.data == [8.0, 3.0]
+
+    # 8. Major #2: PluginDeviceLauncherAdapter.get_key_telemetry exposes all 7 counters.
+    telem_reg = KernelDispatchRegistry()
+    telem_status = KernelLoadStatus(
+        configured=True,
+        loaded_kernel_keys=["k:fused:cert"],
+        overrides={"k:fused:cert": ov_cert},
+    )
+    telem_reg._status = telem_status
+    telem_status.dispatch_stats = telem_reg._stats
+    telem_status.path_counters = telem_reg._path_counters
+    telem_adapter = PluginDeviceLauncherAdapter(telem_reg, telem_status)
+    telem_reg.record_execution_hit("k:fused:cert", compiled=True)
+    telem_reg.record_execution_hit("k:fused:cert", compiled=False)
+    telem_reg.record_shape_mismatch("k:fused:cert")
+    telem_reg.record_runtime_fallback("k:fused:cert")
+    telem_reg.record_slow_path_bind_trigger("k:fused:cert")
+    telem = telem_adapter.get_key_telemetry("k:fused:cert")
+    assert telem == {
+        "forged_executions": 2,
+        "compiled_hits": 1,
+        "graph_replay_hits": 0,
+        "runtime_fallbacks": 1,
+        "shape_mismatches": 1,
+        "fast_path_hits": 1,  # from ov_cert._path_counters
+        "slow_path_bind_triggers": 1,
+    }
+
+    # 9. Cross-PR addendum: LAUNCH_NO_BUCKET passthrough in build_callable / build_inplace_callable
+    # increments shape_mismatches without incrementing runtime_fallbacks!
+    capped_lt = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.0",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        inplace_aliasing_certified=True,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="x", dtype="fp32", min_align_bytes=4),
+                TensorBinding(name="weight", dtype="fp32", min_align_bytes=4),
+            ),
+            outputs=(TensorBinding(name="y", dtype="fp32", min_align_bytes=4),),
+            scalars=(ScalarBinding(name="eps", kind="f32"),),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=4,
+                kernel_symbol="rms_small",
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(64, 1, 1),
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                    KernelParamSpec(offset=16, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=24, size=4, source="scalar:eps"),
+                ),
+            ),
+        ),
+    )
+    ov_capped = DeviceAotKernelOverride(
+        local_kernel_key="k:rms:capped",
+        op_family="rmsnorm",
+        definition="rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=capped_lt,
+    )
+    cap_reg = KernelDispatchRegistry()
+    cap_status = KernelLoadStatus(
+        configured=True,
+        loaded_kernel_keys=["k:rms:capped"],
+        overrides={"k:rms:capped": ov_capped},
+    )
+    cap_reg._status = cap_status
+    cap_status.dispatch_stats = cap_reg._stats
+    cap_status.path_counters = cap_reg._path_counters
+    cap_adapter = PluginDeviceLauncherAdapter(cap_reg, cap_status)
+    no_bucket_fallbacks: list[str] = []
+    cap_callable = cap_adapter.build_callable(
+        "k:rms:capped",
+        stock_fallback=lambda *_a: no_bucket_fallbacks.append("callable") or "ok",
+        backend=_SimRmsNormBackend(),
+        torch_module=_CountingTorch(),
+    )
+    cap_inplace = cap_adapter.build_inplace_callable(
+        "k:rms:capped",
+        stock_fallback=lambda *_a: no_bucket_fallbacks.append("inplace"),
+        backend=_SimRmsNormBackend(),
+        torch_module=_CountingTorch(),
+    )
+    assert cap_inplace is not None
+    # num_tokens=8 exceeds bucket max_inclusive=4 -> LAUNCH_NO_BUCKET passthrough!
+    big_x = _SimTensor([1.0] * 16, (8, 2))
+    big_out = _SimTensor([0.0] * 16, (8, 2))
+    assert cap_callable(big_x, w, 1e-6) == "ok"
+    cap_inplace(big_out, big_x, w, 1e-6)
+    assert no_bucket_fallbacks == ["callable", "inplace"]
+    cap_telem = cap_adapter.get_key_telemetry("k:rms:capped")
+    assert cap_telem["shape_mismatches"] == 2
+    assert cap_telem["runtime_fallbacks"] == 0
+
+
+def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """collect_post_deploy_diagnostics wires through plugin_host, kernel_loader, and runtime_config."""
+    import asyncio
+    import hashlib
+    import json
+    import types
+
+    from gpustack_engine_sentinel.device_launcher import (
+        AbiBinding,
+        KernelParamSpec,
+        LaunchBucket,
+        LaunchTable,
+        TensorBinding,
+    )
+    from gpustack_engine_sentinel.kernel_loader import (
+        ARTIFACT_FORMAT_DEVICE_AOT,
+        ENV_KERNEL_ENABLE_DEVICE_AOT,
+        KernelDispatchRegistry,
+        aggregate_kernel_reports,
+        get_process_kernel_registry,
+        get_process_kernel_report,
+        install_plugin_dispatch,
+        reset_process_kernel_registry,
+    )
+    from gpustack_engine_sentinel.latch import BootLatch
+    from gpustack_engine_sentinel.plugin_host import (
+        PLUGIN_CHECKSUMS_FILENAME,
+        PLUGIN_MANIFEST_FILENAME,
+        load_engine_plugin,
+    )
+    from gpustack_engine_sentinel.probe import ProbeManager, format_local_kernel_key
+    from gpustack_engine_sentinel.protocol import (
+        DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+        ENV_KERNEL_ARTIFACT_DIR,
+        FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+        OPTIONAL_ENGINE_PLUGIN_METHODS,
+        EnginePluginLoadError,
+    )
+    from gpustack_engine_sentinel.server import SentinelControlPlane
+
+    assert "collect_post_deploy_diagnostics" in OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    def _stage_diag_plugin(
+        root: Path,
+        pkg_name: str,
+        extra_code: str,
+        *,
+        optional_methods: list[str] | None = None,
+    ) -> Path:
+        pkg_dir = root / "python" / pkg_name
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        init_b = b'"""diag plugin"""\n'
+        entry_src = (
+            "def discover_and_probe(ctx, budget): return {'capture_units': []}\n"
+            "def build_stock_callable(cu): return lambda *a, **kw: a[0]\n"
+            "def generate_inputs(cu, axes, **kw): return ((), {})\n"
+            "def install_dispatch(ctx, manifest, adapter):\n"
+            "    return {'tag': 'diag-handle', 'ctx_role': (ctx or {}).get('role', 'worker')}\n"
+            + extra_code
+        ).encode()
+        (pkg_dir / "__init__.py").write_bytes(init_b)
+        (pkg_dir / "entry.py").write_bytes(entry_src)
+        ih = hashlib.sha256(init_b).hexdigest()
+        eh = hashlib.sha256(entry_src).hexdigest()
+        spec_obj: dict[str, Any] = {
+            "protocolVersion": FORGE_ENGINE_PLUGIN_PROTOCOL_VERSION,
+            "entrypoint": f"{pkg_name}.entry",
+            "methods": [
+                "discover_and_probe",
+                "build_stock_callable",
+                "generate_inputs",
+                "install_dispatch",
+            ],
+            "checksums": {
+                f"python/{pkg_name}/__init__.py": f"sha256:{ih}",
+                f"python/{pkg_name}/entry.py": f"sha256:{eh}",
+            },
+        }
+        if optional_methods is not None:
+            spec_obj["optionalMethods"] = optional_methods
+        pm = root / PLUGIN_MANIFEST_FILENAME
+        pm.write_text(
+            json.dumps(
+                {
+                    "apiVersion": "forger.example.io/v1alpha1",
+                    "kind": "ForgeEnginePlugin",
+                    "spec": spec_obj,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (root / PLUGIN_CHECKSUMS_FILENAME).write_text(
+            f"{ih}  python/{pkg_name}/__init__.py\n"
+            f"{eh}  python/{pkg_name}/entry.py\n"
+            f"{hashlib.sha256(pm.read_bytes()).hexdigest()}  {PLUGIN_MANIFEST_FILENAME}\n",
+            encoding="utf-8",
+        )
+        return root
+
+    # 1. plugin_host binds optional collect_post_deploy_diagnostics, allows omission, fails closed if declared-missing.
+    legacy_p = load_engine_plugin(
+        _stage_diag_plugin(tmp_path / "p_legacy", "p_legacy", "")
+    )
+    assert legacy_p is not None
+    assert legacy_p.collect_post_deploy_diagnostics is None
+
+    with pytest.raises(EnginePluginLoadError) as exc_missing:
+        load_engine_plugin(
+            _stage_diag_plugin(
+                tmp_path / "p_decl_miss",
+                "p_decl_miss",
+                "",
+                optional_methods=["collect_post_deploy_diagnostics"],
+            )
+        )
+    assert exc_missing.value.code == "missing_methods"
+
+    active_p = load_engine_plugin(
+        _stage_diag_plugin(
+            tmp_path / "p_active",
+            "p_active",
+            "def collect_post_deploy_diagnostics(handle, engine_ctx=None):\n"
+            "    return {\n"
+            "        'installed_hooks': 3,\n"
+            "        'avg_dispatch_us': 1.25,\n"
+            "        'inplace_active': True,\n"
+            "        'handle_tag': handle['tag'],\n"
+            "        'ctx_role': (engine_ctx or {}).get('role', 'none'),\n"
+            "        'nan_metric': float('nan'),\n"
+            "    }\n",
+            optional_methods=["collect_post_deploy_diagnostics"],
+        )
+    )
+    assert active_p is not None
+    assert callable(active_p.collect_post_deploy_diagnostics)
+
+    # 2. Single-rank end-to-end: manifest -> install_plugin_dispatch -> get_process_kernel_report -> runtime_config.
+    reset_process_kernel_registry()
+    monkeypatch.setenv(ENV_KERNEL_ENABLE_DEVICE_AOT, "true")
+    art_dir = tmp_path / "diag_art"
+    bin_rel = "k/a.cubin"
+    lt_rel = "k/lt.json"
+    (art_dir / bin_rel).parent.mkdir(parents=True)
+    bin_bytes = b"\x7fELF-diag"
+    lt = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.0",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(TensorBinding(name="x", dtype="fp32", min_align_bytes=4),),
+            outputs=(TensorBinding(name="y", dtype="fp32", min_align_bytes=4),),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=None,
+                kernel_symbol="k0",
+                grid_expr=("1", "1", "1"),
+                block_dims=(32, 1, 1),
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                ),
+            ),
+        ),
+    )
+    lt_text = lt.to_json()
+    (art_dir / bin_rel).write_bytes(bin_bytes)
+    (art_dir / lt_rel).write_text(lt_text, encoding="utf-8")
+    bin_sha = f"sha256:{hashlib.sha256(bin_bytes).hexdigest()}"
+    lt_sha = f"sha256:{hashlib.sha256(lt_text.encode()).hexdigest()}"
+    kkey = format_local_kernel_key(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        arch="sm_90a",
+        op_family="rmsnorm",
+        const_axes={"hidden_size": 128},
+        input_dtypes=["float32"],
+        output_dtypes=["float32"],
+    )
+    (art_dir / "dispatch-manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": DISPATCH_MANIFEST_V2_SCHEMA_VERSION,
+                "compatibility": {
+                    "engine": "vLLM",
+                    "engineVersion": "0.8.5",
+                    "manufacturer": "nvidia",
+                    "architecture": "sm_90a",
+                },
+                "checksums": {bin_rel: bin_sha, lt_rel: lt_sha},
+                "entries": [
+                    {
+                        "localKernelKey": kkey,
+                        "artifactFormat": ARTIFACT_FORMAT_DEVICE_AOT,
+                        "deviceArtifact": {
+                            "sourceDsl": "triton",
+                            "deviceBinaryPath": bin_rel,
+                            "deviceBinarySha256": bin_sha,
+                            "launchTablePath": lt_rel,
+                            "launchTableSha256": lt_sha,
+                            "maxWorkspaceBytes": 0,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(ENV_KERNEL_ARTIFACT_DIR, str(art_dir))
+    reg = get_process_kernel_registry()
+    reg.set_worker_identity(rank=0, worker_boot_id="diag-boot-0")
+    reg.load_from_env(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        force=True,
+    )
+    reg.record_fast_path_hit(kkey)
+    reg.record_fast_path_hit(kkey)
+    install_plugin_dispatch({"role": "tp0"}, plugin=active_p)
+
+    report = get_process_kernel_report(engine="vLLM")
+    diag = report["plugin_post_deploy_diagnostics"]
+    assert diag["installed_hooks"] == 3
+    assert diag["avg_dispatch_us"] == 1.25
+    assert diag["inplace_active"] is True
+    assert diag["handle_tag"] == "diag-handle"
+    assert diag["ctx_role"] == "tp0"
+    assert diag["nan_metric"] is None
+    # Schema-clean: sentinel must NOT inject undocumented dispatch_path_counters or by_rank!
+    assert "dispatch_path_counters" not in diag
+    assert "by_rank" not in diag
+    assert report["worker_ranks"][0]["plugin_post_deploy_diagnostics"] == diag
+    assert reg.get_path_counters(kkey)[kkey] == {
+        "fast_path_hits": 2,
+        "slow_path_bind_triggers": 0,
+    }
+
+    class _SingleRankBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, str | None]:
+            return True, False, None
+
+        async def get_runtime_config(self) -> dict[str, Any]:
+            return {
+                "membership_epoch": 1,
+                "supported_fields": [],
+                "unsupported_fields": [],
+                "boot_defaults": {},
+                "ranks": [],
+                "values": {},
+            }
+
+        async def apply_runtime_config(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return await self.get_runtime_config()
+
+    latch = BootLatch(require_ack=False)
+    plane = SentinelControlPlane(
+        backend=_SingleRankBackend(),
+        latch=latch,
+        probe_manager=ProbeManager(
+            backend=_SingleRankBackend(),
+            latch=latch,
+            staging_root=tmp_path / "probe_single",
+            sweep_on_init=False,
+        ),
+    )
+    status_code, rc_single = asyncio.run(plane.handle_get_runtime_config())
+    assert status_code == 200
+    assert rc_single["plugin_post_deploy_diagnostics"]["installed_hooks"] == 3
+    assert "dispatch_path_counters" not in rc_single["plugin_post_deploy_diagnostics"]
+    # JSON serialization safety check (NaN sanitized to None).
+    json.dumps(rc_single, allow_nan=False)
+
+    # 3. Multi-rank aggregation sums int counters, averages floats, deduplicates dict/str warnings,
+    # keeps top-level schema clean (no by_rank), preserves per-rank on worker_ranks, and deduplicates same worker_boot_id.
+    r0 = {
+        "worker_boot_id": "boot-r0",
+        "rank": 0,
+        "loaded_kernel_keys": [kkey],
+        "dispatch_manifest_digest": "sha256:" + ("a" * 64),
+        "kernel_dispatch_stats": {
+            kkey: {"applicable_invocations": 10, "compiled_hits": 10}
+        },
+        "plugin_post_deploy_diagnostics": {
+            "installed_hooks": 4,
+            "avg_dispatch_us": 1.0,
+            "inplace_active": True,
+            "mode": "inplace",
+            "warnings": [
+                "minor_warn",
+                {"code": "W_ALIAS", "message": "fallback on bucket 1"},
+            ],
+        },
+    }
+    r1 = {
+        "worker_boot_id": "boot-r1",
+        "rank": 1,
+        "loaded_kernel_keys": [kkey],
+        "dispatch_manifest_digest": "sha256:" + ("a" * 64),
+        "kernel_dispatch_stats": {
+            kkey: {"applicable_invocations": 20, "compiled_hits": 20}
+        },
+        "plugin_post_deploy_diagnostics": {
+            "installed_hooks": 4,
+            "avg_dispatch_us": 3.0,
+            "inplace_active": True,
+            "mode": "inplace",
+            "warnings": [
+                "minor_warn",
+                {"message": "fallback on bucket 1", "code": "W_ALIAS"},
+                {"code": "W_RANK1", "message": "rank1 only"},
+            ],
+        },
+    }
+    agg = aggregate_kernel_reports([r0, r1])
+    agg_diag = agg["plugin_post_deploy_diagnostics"]
+    assert agg_diag["installed_hooks"] == 8
+    assert agg_diag["avg_dispatch_us"] == 2.0
+    assert agg_diag["inplace_active"] is True
+    assert agg_diag["mode"] == "inplace"
+    assert "by_rank" not in agg_diag
+    assert agg_diag["warnings"] == [
+        "minor_warn",
+        "W_ALIAS: fallback on bucket 1",
+        "W_RANK1: rank1 only",
+    ]
+    assert len(agg["worker_ranks"]) == 2
+    assert (
+        agg["worker_ranks"][0]["plugin_post_deploy_diagnostics"]["avg_dispatch_us"]
+        == 1.0
+    )
+    assert (
+        agg["worker_ranks"][1]["plugin_post_deploy_diagnostics"]["avg_dispatch_us"]
+        == 3.0
+    )
+
+    # Re-polling boot-r0 with monotonic update MUST NOT double-count boot-r1 or boot-r0!
+    r0_updated = dict(r0)
+    r0_updated["plugin_post_deploy_diagnostics"] = {
+        "installed_hooks": 4,
+        "avg_dispatch_us": 2.0,
+        "inplace_active": True,
+        "mode": "inplace",
+        "warnings": ["minor_warn"],
+    }
+    agg2 = aggregate_kernel_reports([agg, r0_updated])
+    assert agg2["plugin_post_deploy_diagnostics"]["installed_hooks"] == 8
+    assert agg2["plugin_post_deploy_diagnostics"]["avg_dispatch_us"] == 2.5
+
+    # Multi-rank SentinelControlPlane runtime_config exposure via worker_ranks.
+    class _MultiRankBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, str | None]:
+            return True, False, None
+
+        async def get_runtime_config(self) -> dict[str, Any]:
+            return {
+                "membership_epoch": 1,
+                "supported_fields": [],
+                "unsupported_fields": [],
+                "boot_defaults": {},
+                "ranks": [r0, r1],
+                "values": {},
+                "loaded_kernel_keys": [kkey],
+                "worker_ranks": agg["worker_ranks"],
+            }
+
+        async def apply_runtime_config(self, _req: dict[str, Any]) -> dict[str, Any]:
+            return await self.get_runtime_config()
+
+    multi_plane = SentinelControlPlane(
+        backend=_MultiRankBackend(),
+        latch=BootLatch(require_ack=False),
+        probe_manager=ProbeManager(
+            backend=_MultiRankBackend(),
+            latch=BootLatch(require_ack=False),
+            staging_root=tmp_path / "probe_multi",
+            sweep_on_init=False,
+        ),
+    )
+    sc_m, rc_multi = asyncio.run(multi_plane.handle_get_runtime_config())
+    assert sc_m == 200
+    assert rc_multi["plugin_post_deploy_diagnostics"]["installed_hooks"] == 8
+    assert rc_multi["plugin_post_deploy_diagnostics"]["avg_dispatch_us"] == 2.0
+    assert "by_rank" not in rc_multi["plugin_post_deploy_diagnostics"]
+    assert len(rc_multi["worker_ranks"]) == 2
+    assert (
+        rc_multi["worker_ranks"][1]["plugin_post_deploy_diagnostics"]["avg_dispatch_us"]
+        == 3.0
+    )
+
+    # 3b. Major #3 & Minor #6: vLLM utility/hooks & SGLang hooks forward plugin_post_deploy_diagnostics,
+    # and _sanitize_diagnostic_value enforces key/list/string bounds.
+    from gpustack_engine_sentinel.kernel_loader import _sanitize_diagnostic_value
+    from gpustack_engine_sentinel.sglang.hooks import (
+        STATE_NAMESPACE_KEY,
+        SGLangSentinelBackend,
+    )
+    from gpustack_engine_sentinel.vllm.hooks import VLLMSentinelBackend
+    from gpustack_engine_sentinel.vllm.utility import (
+        _enrich_worker_report,
+        _has_kernel_report_fields,
+    )
+
+    bounded = _sanitize_diagnostic_value(
+        {
+            **{f"k{i}": i for i in range(200)},
+            "long_list": list(range(100)),
+            "long_str": "a" * 2048,
+        }
+    )
+    assert len(bounded) == 128
+    bounded_shapes = _sanitize_diagnostic_value(
+        {
+            "long_list": list(range(100)),
+            "long_str": "x" * 2048,
+            "warnings": [{"code": f"W{i}", "message": "m" * 300} for i in range(40)],
+        }
+    )
+    assert len(bounded_shapes["long_list"]) == 64
+    assert len(bounded_shapes["long_str"]) == 1024
+    assert len(bounded_shapes["warnings"]) == 32
+    assert all(
+        isinstance(item, str) and len(item) == 256
+        for item in bounded_shapes["warnings"]
+    )
+
+    assert _has_kernel_report_fields({"plugin_post_deploy_diagnostics": {"ok": True}})
+    enriched = _enrich_worker_report(
+        types.SimpleNamespace(rank=0, _gpustack_worker_boot_id="vllm-wb-0"),
+        {
+            "loaded_kernel_keys": [kkey],
+            "plugin_post_deploy_diagnostics": {"installed_hooks": 5},
+        },
+    )
+    assert enriched["worker_ranks"][0]["plugin_post_deploy_diagnostics"] == {
+        "installed_hooks": 5
+    }
+    vllm_kfields = VLLMSentinelBackend._extract_rank_kernel_fields(enriched)
+    assert vllm_kfields["plugin_post_deploy_diagnostics"] == {"installed_hooks": 5}
+
+    class _FakeSglTm:
+        is_pause = False
+        gracefully_exit = False
+        server_status = "Healthy"
+
+        async def get_internal_state(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    STATE_NAMESPACE_KEY: {
+                        "rank_id": 0,
+                        "boot_id": "sgl-diag-0",
+                        "worker_boot_id": "sgl-diag-0",
+                        "membership_epoch": 1,
+                        "applied_digest": "d1",
+                        "supported_fields": [],
+                        "unsupported_fields": [],
+                        "boot_defaults": {},
+                        "values": {},
+                        "loaded_kernel_keys": [kkey],
+                        "plugin_post_deploy_diagnostics": {
+                            "installed_hooks": 2,
+                            "avg_dispatch_us": 1.5,
+                        },
+                    }
+                }
+            ]
+
+    sgl_backend = SGLangSentinelBackend(
+        types.SimpleNamespace(
+            _global_state=types.SimpleNamespace(tokenizer_manager=_FakeSglTm())
+        )
+    )
+    sgl_state = asyncio.run(sgl_backend.get_runtime_config())
+    assert sgl_state["plugin_post_deploy_diagnostics"] == {
+        "installed_hooks": 2,
+        "avg_dispatch_us": 1.5,
+    }
+    assert sgl_state["ranks"][0]["plugin_post_deploy_diagnostics"] == {
+        "installed_hooks": 2,
+        "avg_dispatch_us": 1.5,
+    }
+
+    # 4. Fail-open: legacy plugin without method AND broken plugin raising exception never break serving.
+    broken_p = types.SimpleNamespace(
+        install_dispatch=lambda *_a: {"h": 1},
+        collect_post_deploy_diagnostics=lambda *_a: (_ for _ in ()).throw(
+            RuntimeError("plugin diag exploded")
+        ),
+    )
+    local_reg = KernelDispatchRegistry()
+    assert local_reg.collect_plugin_post_deploy_diagnostics(plugin=legacy_p) == {}
+    assert (
+        local_reg.collect_plugin_post_deploy_diagnostics(
+            plugin=broken_p,  # type: ignore[arg-type]
+            handle={"h": 1},
+        )
+        == {}
+    )
+
+    reset_process_kernel_registry()
+    reg_clean = get_process_kernel_registry()
+    reg_clean.set_worker_identity(rank=0, worker_boot_id="legacy-boot-0")
+    reg_clean.load_from_env(
+        engine="vLLM",
+        engine_version="0.8.5",
+        manufacturer="nvidia",
+        architecture="sm_90a",
+        force=True,
+    )
+    install_plugin_dispatch({"role": "tp0"}, plugin=legacy_p)
+    legacy_report = get_process_kernel_report(engine="vLLM")
+    assert "plugin_post_deploy_diagnostics" not in legacy_report
+    sc_leg, rc_leg = asyncio.run(plane.handle_get_runtime_config())
+    assert sc_leg == 200
+    assert "plugin_post_deploy_diagnostics" not in rc_leg
+    reset_process_kernel_registry()

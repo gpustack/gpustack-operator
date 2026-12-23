@@ -102,6 +102,13 @@ class VLLMSentinelBackend:
             out["kernel_dispatch_stats"] = dict(res["kernel_dispatch_stats"])
         if isinstance(res.get("worker_ranks"), list):
             out["worker_ranks"] = list(res["worker_ranks"])
+        if (
+            isinstance(res.get("plugin_post_deploy_diagnostics"), dict)
+            and res["plugin_post_deploy_diagnostics"]
+        ):
+            out["plugin_post_deploy_diagnostics"] = dict(
+                res["plugin_post_deploy_diagnostics"]
+            )
         return out
 
     async def _call_probe_rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -299,6 +306,9 @@ class VLLMSentinelBackend:
                 worker_boot_id=kfields.get("worker_boot_id"),
                 kernel_dispatch_stats=kfields.get("kernel_dispatch_stats"),
                 worker_ranks=kfields.get("worker_ranks"),
+                plugin_post_deploy_diagnostics=kfields.get(
+                    "plugin_post_deploy_diagnostics"
+                ),
             )
             ranks.append(receipt.to_dict())
         ranks.sort(key=lambda r: r["rank_id"])
@@ -425,6 +435,9 @@ class VLLMSentinelBackend:
                 worker_boot_id=kfields.get("worker_boot_id"),
                 kernel_dispatch_stats=kfields.get("kernel_dispatch_stats"),
                 worker_ranks=kfields.get("worker_ranks"),
+                plugin_post_deploy_diagnostics=kfields.get(
+                    "plugin_post_deploy_diagnostics"
+                ),
             )
             ranks.append(receipt.to_dict())
         ranks.sort(key=lambda r: r["rank_id"])
