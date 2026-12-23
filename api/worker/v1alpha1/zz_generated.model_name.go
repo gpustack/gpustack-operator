@@ -581,6 +581,11 @@ func (in ModelDeploymentForgerCalibratedSLOTarget) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerConcurrencyRegimeBaseline) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerConcurrencyRegimeBaseline"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerDecision) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerDecision"
 }
@@ -623,6 +628,21 @@ func (in ModelDeploymentForgerList) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelDeploymentForgerModelUsage) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerModelUsage"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerPostDeployFeedback) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerPostDeployFeedback"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerPostDeployPluginDiagnostics) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelDeploymentForgerPostDeployRegimeDelta) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

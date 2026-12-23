@@ -43,6 +43,11 @@ type ModelDeploymentForgerSLOGateSpecApplyConfiguration struct {
 	// (60 to 604800, default 86400).
 	//
 	ReopenWindowSeconds *int32 `json:"reopenWindowSeconds,omitempty"`
+	// MaxRegimeGoodputRegressionPercent optionally caps the maximum tolerated relative drop in
+	// single-regime Goodput against the baseline window in [0, 100]. When omitted, the canary
+	// gate defaults to max(2 * maxGoodputRegressionPercent, 5) percent.
+	//
+	MaxRegimeGoodputRegressionPercent *resource.Quantity `json:"maxRegimeGoodputRegressionPercent,omitempty"`
 }
 
 // ModelDeploymentForgerSLOGateSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerSLOGateSpec type for use with
@@ -112,5 +117,13 @@ func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithMaxReopenAttemp
 // If called multiple times, the ReopenWindowSeconds field is set to the value of the last call.
 func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithReopenWindowSeconds(value int32) *ModelDeploymentForgerSLOGateSpecApplyConfiguration {
 	b.ReopenWindowSeconds = &value
+	return b
+}
+
+// WithMaxRegimeGoodputRegressionPercent sets the MaxRegimeGoodputRegressionPercent field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MaxRegimeGoodputRegressionPercent field is set to the value of the last call.
+func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithMaxRegimeGoodputRegressionPercent(value resource.Quantity) *ModelDeploymentForgerSLOGateSpecApplyConfiguration {
+	b.MaxRegimeGoodputRegressionPercent = &value
 	return b
 }

@@ -56,6 +56,10 @@ type ModelDeploymentForgerGoodputBaselineApplyConfiguration struct {
 	// evaluated, formatted as a decimal string.
 	//
 	LatencyQuantile *string `json:"latencyQuantile,omitempty"`
+	// ConcurrencyRegimes records per-concurrency-regime Goodput, latency, and throughput CV
+	// baseline statistics captured alongside the aggregate baseline window (at most 4 regimes).
+	//
+	ConcurrencyRegimes []ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration `json:"concurrencyRegimes,omitempty"`
 }
 
 // ModelDeploymentForgerGoodputBaselineApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerGoodputBaseline type for use with
@@ -157,5 +161,18 @@ func (b *ModelDeploymentForgerGoodputBaselineApplyConfiguration) WithDeficitWind
 // If called multiple times, the LatencyQuantile field is set to the value of the last call.
 func (b *ModelDeploymentForgerGoodputBaselineApplyConfiguration) WithLatencyQuantile(value string) *ModelDeploymentForgerGoodputBaselineApplyConfiguration {
 	b.LatencyQuantile = &value
+	return b
+}
+
+// WithConcurrencyRegimes adds the given value to the ConcurrencyRegimes field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the ConcurrencyRegimes field.
+func (b *ModelDeploymentForgerGoodputBaselineApplyConfiguration) WithConcurrencyRegimes(values ...*ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration) *ModelDeploymentForgerGoodputBaselineApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithConcurrencyRegimes")
+		}
+		b.ConcurrencyRegimes = append(b.ConcurrencyRegimes, *values[i])
+	}
 	return b
 }

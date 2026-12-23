@@ -7790,6 +7790,20 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 															Maximum: ptr.To[float64](32),
 															Minimum: ptr.To[float64](1),
 														},
+														"maxRegimeGoodputRegressionPercent": {
+															Description: "MaxRegimeGoodputRegressionPercent optionally caps the maximum tolerated relative drop in\nsingle-regime Goodput against the baseline window in [0, 100]. When omitted, the canary\ngate defaults to max(2 * maxGoodputRegressionPercent, 5) percent.",
+															Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+															AnyOf: []v1.JSONSchemaProps{
+																{
+																	Type: "integer",
+																},
+																{
+																	Type: "string",
+																},
+															},
+															Nullable:     true,
+															XIntOrString: true,
+														},
 														"maxReopenAttempts": {
 															Description: "MaxReopenAttempts caps how many times covered kernel keys may be reopened due to sustained\nGoodput deficit within ReopenWindowSeconds (0 to 32, default 3).",
 															Type:        "integer",
@@ -9025,6 +9039,255 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	},
 																	Nullable: true,
 																},
+																"lastPostDeployFeedback": {
+																	Description: "LastPostDeployFeedback retains a bounded ring buffer (at most 8 entries, oldest evicted first)\nof structured post-deploy rollback, hard-quarantine, and SLO-reopen feedback forwarded to\nsubsequent ForgeSandbox generations.",
+																	Type:        "array",
+																	MaxItems:    ptr.To[int64](8),
+																	Items: &v1.JSONSchemaPropsOrArray{
+																		Schema: &v1.JSONSchemaProps{
+																			Type: "object",
+																			Required: []string{
+																				"verdict",
+																			},
+																			Properties: map[string]v1.JSONSchemaProps{
+																				"affectedKernelKeys": {
+																					Description: "AffectedKernelKeys lists the canonical LocalKernelKeys carried by the evaluated artifact.",
+																					Type:        "array",
+																					MaxItems:    ptr.To[int64](128),
+																					Items: &v1.JSONSchemaPropsOrArray{
+																						Schema: &v1.JSONSchemaProps{
+																							Type: "string",
+																						},
+																					},
+																					Nullable:  true,
+																					XListType: ptr.To[string]("atomic"),
+																				},
+																				"aggregateGoodputDeltaPct": {
+																					Description: "AggregateGoodputDeltaPct is the aggregate generation-token Goodput percentage delta vs baseline.",
+																					Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																					AnyOf: []v1.JSONSchemaProps{
+																						{
+																							Type: "integer",
+																						},
+																						{
+																							Type: "string",
+																						},
+																					},
+																					Nullable:     true,
+																					XIntOrString: true,
+																				},
+																				"artifactName": {
+																					Description: "ArtifactName is the ModelKernelArtifact evaluated by this post-deploy event.",
+																					Type:        "string",
+																					MaxLength:   ptr.To[int64](253),
+																				},
+																				"generation": {
+																					Description: "Generation is the forge generation number associated with the evaluated artifact.",
+																					Type:        "integer",
+																					Format:      "int64",
+																				},
+																				"manifestDigest": {
+																					Description: "ManifestDigest is the content address of the evaluated kernel artifact, when known.",
+																					Type:        "string",
+																					MaxLength:   ptr.To[int64](128),
+																				},
+																				"message": {
+																					Description: "Message provides human-readable context for Verdict.",
+																					Type:        "string",
+																					MaxLength:   ptr.To[int64](1024),
+																				},
+																				"observedAt": {
+																					Description: "ObservedAt records when this post-deploy feedback entry was captured.",
+																					Type:        "string",
+																					Format:      "date-time",
+																					Nullable:    true,
+																				},
+																				"pluginDiagnostics": {
+																					Description: "PluginDiagnostics carries optional post-deploy runtime plugin diagnostics when reported.",
+																					Type:        "object",
+																					Properties: map[string]v1.JSONSchemaProps{
+																						"arFusionPreservedCount": {
+																							Description: "ARFusionPreservedCount counts preserved AllReduce+RMSNorm fusion sites.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"compiledHitsRatio": {
+																							Description: "CompiledHitsRatio is the fraction in [0, 1] of applicable invocations executed on compiled paths.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"dispatchMode": {
+																							Description: "DispatchMode names the active kernel dispatch mode reported by the runtime plugin.",
+																							Type:        "string",
+																							MaxLength:   ptr.To[int64](64),
+																						},
+																						"graphReplayRatio": {
+																							Description: "GraphReplayRatio is the fraction in [0, 1] of applicable invocations executed via graph replay.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"runtimeFallbacks": {
+																							Description: "RuntimeFallbacks counts runtime fallbacks to stock engine kernels.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"slowPathTriggers": {
+																							Description: "SlowPathTriggers counts slow-path dispatch fallback or recompilation triggers.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"warnings": {
+																							Description: "Warnings lists bounded diagnostic warning strings reported by the runtime plugin.",
+																							Type:        "array",
+																							MaxItems:    ptr.To[int64](32),
+																							Items: &v1.JSONSchemaPropsOrArray{
+																								Schema: &v1.JSONSchemaProps{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:  true,
+																							XListType: ptr.To[string]("atomic"),
+																						},
+																					},
+																					Nullable: true,
+																				},
+																				"reason": {
+																					Description: "Reason is a machine-readable classification for Verdict.",
+																					Type:        "string",
+																					MaxLength:   ptr.To[int64](128),
+																				},
+																				"regimeDeltas": {
+																					Description: "RegimeDeltas breaks down per-concurrency-regime Goodput and latency deltas.",
+																					Type:        "array",
+																					MaxItems:    ptr.To[int64](4),
+																					Items: &v1.JSONSchemaPropsOrArray{
+																						Schema: &v1.JSONSchemaProps{
+																							Type: "object",
+																							Required: []string{
+																								"regime",
+																							},
+																							Properties: map[string]v1.JSONSchemaProps{
+																								"goodputDeltaPct": {
+																									Description: "GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.",
+																									Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																									AnyOf: []v1.JSONSchemaProps{
+																										{
+																											Type: "integer",
+																										},
+																										{
+																											Type: "string",
+																										},
+																									},
+																									Nullable:     true,
+																									XIntOrString: true,
+																								},
+																								"itlDeltaMs": {
+																									Description: "ITLDeltaMs is the ITL delta in milliseconds (candidate minus baseline).",
+																									Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																									AnyOf: []v1.JSONSchemaProps{
+																										{
+																											Type: "integer",
+																										},
+																										{
+																											Type: "string",
+																										},
+																									},
+																									Nullable:     true,
+																									XIntOrString: true,
+																								},
+																								"regime": {
+																									Description: "Regime identifies the dyadic concurrency regime (\"low\", \"medium\", \"high\", or \"saturated\").",
+																									Type:        "string",
+																									Enum: []v1.JSON{
+																										{
+																											Raw: []byte(`"low"`),
+																										},
+																										{
+																											Raw: []byte(`"medium"`),
+																										},
+																										{
+																											Raw: []byte(`"high"`),
+																										},
+																										{
+																											Raw: []byte(`"saturated"`),
+																										},
+																									},
+																								},
+																								"sampleCount": {
+																									Description: "SampleCount is the number of completed requests observed in this regime.",
+																									Type:        "integer",
+																									Format:      "int64",
+																								},
+																								"ttftDeltaMs": {
+																									Description: "TTFTDeltaMs is the TTFT delta in milliseconds (candidate minus baseline).",
+																									Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																									AnyOf: []v1.JSONSchemaProps{
+																										{
+																											Type: "integer",
+																										},
+																										{
+																											Type: "string",
+																										},
+																									},
+																									Nullable:     true,
+																									XIntOrString: true,
+																								},
+																							},
+																						},
+																					},
+																					Nullable:  true,
+																					XListType: ptr.To[string]("atomic"),
+																				},
+																				"sourceSHA256ByKey": {
+																					Description: "SourceSHA256ByKey optionally maps affected LocalKernelKeys to their source SHA-256 digests.",
+																					Type:        "object",
+																					AdditionalProperties: &v1.JSONSchemaPropsOrBool{
+																						Allows: true,
+																						Schema: &v1.JSONSchemaProps{
+																							Type: "string",
+																						},
+																					},
+																					Nullable: true,
+																				},
+																				"verdict": {
+																					Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", or\n\"ReopenedPostPromotionSLO\").",
+																					Type:        "string",
+																					Enum: []v1.JSON{
+																						{
+																							Raw: []byte(`"RolledBackCanarySLO"`),
+																						},
+																						{
+																							Raw: []byte(`"QuarantinedHard"`),
+																						},
+																						{
+																							Raw: []byte(`"ReopenedPostPromotionSLO"`),
+																						},
+																					},
+																				},
+																			},
+																		},
+																	},
+																	Nullable:  true,
+																	XListType: ptr.To[string]("atomic"),
+																},
 																"lastReopenTime": {
 																	Description: "LastReopenTime records when covered kernel keys were most recently reopened for this role.",
 																	Type:        "string",
@@ -9035,6 +9298,218 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	Description: "LiveGoodput records the most recent live serving Goodput and tail-latency observation\nrefreshed across probes and Idle poller rounds, separate from the immutable promotion\nconvergence snapshot in PromotedGoodputBaseline.",
 																	Type:        "object",
 																	Properties: map[string]v1.JSONSchemaProps{
+																		"concurrencyRegimes": {
+																			Description: "ConcurrencyRegimes records per-concurrency-regime Goodput, latency, and throughput CV\nbaseline statistics captured alongside the aggregate baseline window (at most 4 regimes).",
+																			Type:        "array",
+																			MaxItems:    ptr.To[int64](4),
+																			Items: &v1.JSONSchemaPropsOrArray{
+																				Schema: &v1.JSONSchemaProps{
+																					Type: "object",
+																					Required: []string{
+																						"regime",
+																					},
+																					Properties: map[string]v1.JSONSchemaProps{
+																						"activeSeconds": {
+																							Description: "ActiveSeconds is the active occupancy time spent in this concurrency regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"errorRate": {
+																							Description: "ErrorRate is the server error or timeout fraction in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"goodputGenerationTokensPerSecond": {
+																							Description: "GoodputGenerationTokensPerSecond is the Goodput generation token rate within this regime's\nactive occupancy.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"goodputRequestsPerSecond": {
+																							Description: "GoodputRequestsPerSecond is the Goodput request rate within this regime's active occupancy.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"islP50": {
+																							Description: "ISLP50 is the median input prompt token length in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"itlMilliseconds": {
+																							Description: "ITLMilliseconds is the tail ITL in milliseconds at LatencyQuantile in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"itlP50Milliseconds": {
+																							Description: "ITLP50Milliseconds is the median ITL in milliseconds in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"maxConcurrency": {
+																							Description: "MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).",
+																							Type:        "integer",
+																							Format:      "int32",
+																						},
+																						"minConcurrency": {
+																							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",
+																							Type:        "integer",
+																							Format:      "int32",
+																						},
+																						"nGood": {
+																							Description: "NGood is the number of SLO-compliant requests observed in this regime.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"oslP50": {
+																							Description: "OSLP50 is the median output generation token length in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"regime": {
+																							Description: "Regime identifies the dyadic concurrency regime (\"low\", \"medium\", \"high\", or \"saturated\").",
+																							Type:        "string",
+																							Enum: []v1.JSON{
+																								{
+																									Raw: []byte(`"low"`),
+																								},
+																								{
+																									Raw: []byte(`"medium"`),
+																								},
+																								{
+																									Raw: []byte(`"high"`),
+																								},
+																								{
+																									Raw: []byte(`"saturated"`),
+																								},
+																							},
+																						},
+																						"requestTokPerSecCV": {
+																							Description: "RequestTokPerSecCV is the coefficient of variation of per-request token throughput in this\nregime, used for finite-sample noise-floor estimation.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"sampleCount": {
+																							Description: "SampleCount is the number of completed requests observed in this regime.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"ttftMilliseconds": {
+																							Description: "TTFTMilliseconds is the tail TTFT in milliseconds at LatencyQuantile in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"ttftP50Milliseconds": {
+																							Description: "TTFTP50Milliseconds is the median TTFT in milliseconds in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																					},
+																				},
+																			},
+																			Nullable: true,
+																			XListMapKeys: []string{
+																				"regime",
+																			},
+																			XListType: ptr.To[string]("map"),
+																		},
 																		"deficitWindows": {
 																			Description: "DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell\nbelow the configured target.",
 																			Type:        "integer",
@@ -9145,6 +9620,218 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	Description: "PromotedGoodputBaseline records the Goodput and tail-latency baseline observed when the\nactive kernel artifact converged.",
 																	Type:        "object",
 																	Properties: map[string]v1.JSONSchemaProps{
+																		"concurrencyRegimes": {
+																			Description: "ConcurrencyRegimes records per-concurrency-regime Goodput, latency, and throughput CV\nbaseline statistics captured alongside the aggregate baseline window (at most 4 regimes).",
+																			Type:        "array",
+																			MaxItems:    ptr.To[int64](4),
+																			Items: &v1.JSONSchemaPropsOrArray{
+																				Schema: &v1.JSONSchemaProps{
+																					Type: "object",
+																					Required: []string{
+																						"regime",
+																					},
+																					Properties: map[string]v1.JSONSchemaProps{
+																						"activeSeconds": {
+																							Description: "ActiveSeconds is the active occupancy time spent in this concurrency regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"errorRate": {
+																							Description: "ErrorRate is the server error or timeout fraction in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"goodputGenerationTokensPerSecond": {
+																							Description: "GoodputGenerationTokensPerSecond is the Goodput generation token rate within this regime's\nactive occupancy.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"goodputRequestsPerSecond": {
+																							Description: "GoodputRequestsPerSecond is the Goodput request rate within this regime's active occupancy.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"islP50": {
+																							Description: "ISLP50 is the median input prompt token length in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"itlMilliseconds": {
+																							Description: "ITLMilliseconds is the tail ITL in milliseconds at LatencyQuantile in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"itlP50Milliseconds": {
+																							Description: "ITLP50Milliseconds is the median ITL in milliseconds in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"maxConcurrency": {
+																							Description: "MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).",
+																							Type:        "integer",
+																							Format:      "int32",
+																						},
+																						"minConcurrency": {
+																							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",
+																							Type:        "integer",
+																							Format:      "int32",
+																						},
+																						"nGood": {
+																							Description: "NGood is the number of SLO-compliant requests observed in this regime.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"oslP50": {
+																							Description: "OSLP50 is the median output generation token length in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"regime": {
+																							Description: "Regime identifies the dyadic concurrency regime (\"low\", \"medium\", \"high\", or \"saturated\").",
+																							Type:        "string",
+																							Enum: []v1.JSON{
+																								{
+																									Raw: []byte(`"low"`),
+																								},
+																								{
+																									Raw: []byte(`"medium"`),
+																								},
+																								{
+																									Raw: []byte(`"high"`),
+																								},
+																								{
+																									Raw: []byte(`"saturated"`),
+																								},
+																							},
+																						},
+																						"requestTokPerSecCV": {
+																							Description: "RequestTokPerSecCV is the coefficient of variation of per-request token throughput in this\nregime, used for finite-sample noise-floor estimation.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"sampleCount": {
+																							Description: "SampleCount is the number of completed requests observed in this regime.",
+																							Type:        "integer",
+																							Format:      "int64",
+																						},
+																						"ttftMilliseconds": {
+																							Description: "TTFTMilliseconds is the tail TTFT in milliseconds at LatencyQuantile in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"ttftP50Milliseconds": {
+																							Description: "TTFTP50Milliseconds is the median TTFT in milliseconds in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																					},
+																				},
+																			},
+																			Nullable: true,
+																			XListMapKeys: []string{
+																				"regime",
+																			},
+																			XListType: ptr.To[string]("map"),
+																		},
 																		"deficitWindows": {
 																			Description: "DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell\nbelow the configured target.",
 																			Type:        "integer",

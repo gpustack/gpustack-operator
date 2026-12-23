@@ -122,6 +122,11 @@ const (
 	MaxBucketBaselinesPerKey = 64
 	// MaxBucketKeyLength caps canonical bucket key string length (e.g. "num_tokens=128").
 	MaxBucketKeyLength = 128
+	// MaxPostDeployFeedbackEntries caps the ring-buffered post-deploy feedback entries forwarded
+	// in forge-request.json.
+	MaxPostDeployFeedbackEntries = 8
+	// MaxPostDeployPluginWarnings caps diagnostic warnings per post-deploy feedback entry.
+	MaxPostDeployPluginWarnings = 32
 )
 
 var (
@@ -427,6 +432,45 @@ type ForgeModelProfile struct {
 	StepBreakdown       *ForgeStepBreakdown     `json:"stepBreakdown,omitempty"`
 }
 
+// ForgePostDeployRegimeDelta records per-concurrency-regime Goodput and latency deltas observed
+// during canary verification or steady-state post-promotion SLO evaluation.
+type ForgePostDeployRegimeDelta struct {
+	Regime          string   `json:"regime"`
+	GoodputDeltaPct float64  `json:"goodputDeltaPct"`
+	TTFTDeltaMs     *float64 `json:"ttftDeltaMs,omitempty"`
+	ITLDeltaMs      *float64 `json:"itlDeltaMs,omitempty"`
+	SampleCount     int64    `json:"sampleCount"`
+}
+
+// ForgePostDeployPluginDiagnostics carries optional post-deploy runtime plugin dispatch and
+// fusion diagnostics reported by the serving sentinel.
+type ForgePostDeployPluginDiagnostics struct {
+	DispatchMode           string   `json:"dispatchMode,omitempty"`
+	CompiledHitsRatio      *float64 `json:"compiledHitsRatio,omitempty"`
+	GraphReplayRatio       *float64 `json:"graphReplayRatio,omitempty"`
+	SlowPathTriggers       int64    `json:"slowPathTriggers,omitempty"`
+	RuntimeFallbacks       int64    `json:"runtimeFallbacks,omitempty"`
+	ARFusionPreservedCount int64    `json:"arFusionPreservedCount,omitempty"`
+	Warnings               []string `json:"warnings,omitempty"`
+}
+
+// ForgePostDeployFeedbackEntry carries structured post-deploy rollback, hard-quarantine, or
+// post-promotion SLO reopen telemetry forwarded in forge-request.json without affecting
+// sloFingerprint.
+type ForgePostDeployFeedbackEntry struct {
+	Generation               int64                             `json:"generation"`
+	ArtifactName             string                            `json:"artifactName,omitempty"`
+	ManifestDigest           string                            `json:"manifestDigest,omitempty"`
+	Verdict                  string                            `json:"verdict"`
+	Reason                   string                            `json:"reason,omitempty"`
+	Message                  string                            `json:"message,omitempty"`
+	AffectedKernelKeys       []string                          `json:"affectedKernelKeys,omitempty"`
+	SourceSHA256ByKey        map[string]string                 `json:"sourceSha256ByKey,omitempty"`
+	AggregateGoodputDeltaPct *float64                          `json:"aggregateGoodputDeltaPct,omitempty"`
+	RegimeDeltas             []ForgePostDeployRegimeDelta      `json:"regimeDeltas,omitempty"`
+	PluginDiagnostics        *ForgePostDeployPluginDiagnostics `json:"pluginDiagnostics,omitempty"`
+}
+
 // ForgeRequest matches forge-request.json mounted into /var/run/gpustack/forge/input/.
 type ForgeRequest struct {
 	SchemaVersion             string                        `json:"schemaVersion,omitempty"`
@@ -446,17 +490,18 @@ type ForgeRequest struct {
 	EngineImage               string                        `json:"engineImage,omitempty"`
 	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
 	// digest-pinned, or sha256(trimmed EngineImage reference) for state-attestation equality checks.
-	EngineImageDigest        string                       `json:"engineImageDigest,omitempty"`
-	ActiveKernelArtifact     string                       `json:"activeKernelArtifact,omitempty"`
-	ActiveKernelKeys         []string                     `json:"activeKernelKeys,omitempty"`
-	Topology                 *ForgeTopologyContext        `json:"topology,omitempty"`
-	SLO                      *ForgeSLOContext             `json:"slo,omitempty"`
-	TrafficSnapshot          *ForgeTrafficSnapshot        `json:"trafficSnapshot,omitempty"`
-	ModelProfile             *ForgeModelProfile           `json:"modelProfile,omitempty"`
-	PreviousStateAttestation *PreviousStateAttestation    `json:"previousStateAttestation,omitempty"`
-	CumulativeUsage          *ForgeRequestCumulativeUsage `json:"cumulativeUsage,omitempty"`
-	RuntimeEnvironment       *RuntimeEnvironment          `json:"runtimeEnvironment,omitempty"`
-	CaptureUnits             []json.RawMessage            `json:"captureUnits,omitempty"`
+	EngineImageDigest        string                         `json:"engineImageDigest,omitempty"`
+	ActiveKernelArtifact     string                         `json:"activeKernelArtifact,omitempty"`
+	ActiveKernelKeys         []string                       `json:"activeKernelKeys,omitempty"`
+	Topology                 *ForgeTopologyContext          `json:"topology,omitempty"`
+	SLO                      *ForgeSLOContext               `json:"slo,omitempty"`
+	TrafficSnapshot          *ForgeTrafficSnapshot          `json:"trafficSnapshot,omitempty"`
+	ModelProfile             *ForgeModelProfile             `json:"modelProfile,omitempty"`
+	PreviousStateAttestation *PreviousStateAttestation      `json:"previousStateAttestation,omitempty"`
+	CumulativeUsage          *ForgeRequestCumulativeUsage   `json:"cumulativeUsage,omitempty"`
+	RuntimeEnvironment       *RuntimeEnvironment            `json:"runtimeEnvironment,omitempty"`
+	CaptureUnits             []json.RawMessage              `json:"captureUnits,omitempty"`
+	PostDeployFeedback       []ForgePostDeployFeedbackEntry `json:"postDeployFeedback,omitempty"`
 }
 
 // AxisSpec describes one FlashInfer Trace Definition axis ("const" or "var").
@@ -1094,6 +1139,83 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 			if _, listed := seen[meta.LocalKernelKey]; !listed {
 				return fmt.Errorf("captureUnits[%d]: localKernelKey %q is not in targetKernelKeys",
 					i, meta.LocalKernelKey)
+			}
+		}
+	}
+	if len(req.PostDeployFeedback) > 0 {
+		if err := ValidatePostDeployFeedback(req.PostDeployFeedback); err != nil {
+			return fmt.Errorf("postDeployFeedback: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidatePostDeployFeedback verifies that post-deploy feedback entries are bounded and well-formed.
+func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
+	if len(entries) > MaxPostDeployFeedbackEntries {
+		return fmt.Errorf("entries length %d exceeds max %d", len(entries), MaxPostDeployFeedbackEntries)
+	}
+	for i := range entries {
+		e := &entries[i]
+		if e.Generation < 0 {
+			return fmt.Errorf("[%d].generation %d must not be negative", i, e.Generation)
+		}
+		switch workercore.ModelDeploymentForgerPostDeployVerdict(e.Verdict) {
+		case workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
+			workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
+			workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO:
+		default:
+			return fmt.Errorf("[%d].verdict %q is invalid", i, e.Verdict)
+		}
+		if e.ManifestDigest != "" {
+			if err := ValidateSHA256Digest(e.ManifestDigest); err != nil {
+				return fmt.Errorf("[%d].manifestDigest: %w", i, err)
+			}
+		}
+		if e.AggregateGoodputDeltaPct != nil &&
+			(math.IsNaN(*e.AggregateGoodputDeltaPct) || math.IsInf(*e.AggregateGoodputDeltaPct, 0)) {
+			return fmt.Errorf("[%d].aggregateGoodputDeltaPct must be finite", i)
+		}
+		if len(e.RegimeDeltas) > 4 {
+			return fmt.Errorf("[%d].regimeDeltas length %d exceeds max 4", i, len(e.RegimeDeltas))
+		}
+		for j := range e.RegimeDeltas {
+			rd := &e.RegimeDeltas[j]
+			switch rd.Regime {
+			case "low", "medium", "high", "saturated":
+			default:
+				return fmt.Errorf("[%d].regimeDeltas[%d].regime %q is invalid", i, j, rd.Regime)
+			}
+			if math.IsNaN(rd.GoodputDeltaPct) || math.IsInf(rd.GoodputDeltaPct, 0) {
+				return fmt.Errorf("[%d].regimeDeltas[%d].goodputDeltaPct must be finite", i, j)
+			}
+			if rd.TTFTDeltaMs != nil && (math.IsNaN(*rd.TTFTDeltaMs) || math.IsInf(*rd.TTFTDeltaMs, 0)) {
+				return fmt.Errorf("[%d].regimeDeltas[%d].ttftDeltaMs must be finite", i, j)
+			}
+			if rd.ITLDeltaMs != nil && (math.IsNaN(*rd.ITLDeltaMs) || math.IsInf(*rd.ITLDeltaMs, 0)) {
+				return fmt.Errorf("[%d].regimeDeltas[%d].itlDeltaMs must be finite", i, j)
+			}
+			if rd.SampleCount < 0 {
+				return fmt.Errorf("[%d].regimeDeltas[%d].sampleCount %d must not be negative", i, j, rd.SampleCount)
+			}
+		}
+		if pd := e.PluginDiagnostics; pd != nil {
+			if pd.CompiledHitsRatio != nil &&
+				(math.IsNaN(*pd.CompiledHitsRatio) || math.IsInf(*pd.CompiledHitsRatio, 0) ||
+					*pd.CompiledHitsRatio < 0 || *pd.CompiledHitsRatio > 1) {
+				return fmt.Errorf("[%d].pluginDiagnostics.compiledHitsRatio must be finite and in [0, 1]", i)
+			}
+			if pd.GraphReplayRatio != nil &&
+				(math.IsNaN(*pd.GraphReplayRatio) || math.IsInf(*pd.GraphReplayRatio, 0) ||
+					*pd.GraphReplayRatio < 0 || *pd.GraphReplayRatio > 1) {
+				return fmt.Errorf("[%d].pluginDiagnostics.graphReplayRatio must be finite and in [0, 1]", i)
+			}
+			if pd.SlowPathTriggers < 0 || pd.RuntimeFallbacks < 0 || pd.ARFusionPreservedCount < 0 {
+				return fmt.Errorf("[%d].pluginDiagnostics counters must not be negative", i)
+			}
+			if len(pd.Warnings) > MaxPostDeployPluginWarnings {
+				return fmt.Errorf("[%d].pluginDiagnostics.warnings length %d exceeds max %d",
+					i, len(pd.Warnings), MaxPostDeployPluginWarnings)
 			}
 		}
 	}

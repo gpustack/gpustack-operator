@@ -2431,3 +2431,49 @@ func TestModelDeploymentForgerWebhookPromoteArtifact(t *testing.T) {
 		assertInvalidField(t, err, "spec.roles[0].promoteArtifact.name")
 	})
 }
+
+func TestModelDeploymentForgerSLOGateMaxRegimeGoodputRegressionPercent(t *testing.T) {
+	t.Parallel()
+
+	wh := newTestForgerWebhook()
+
+	t.Run("omitted stays nil after defaulting and passes", func(t *testing.T) {
+		t.Parallel()
+		obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{Enabled: true}
+		})
+		require.NoError(t, wh.Default(context.Background(), obj))
+		require.Nil(t, obj.Spec.Rollout.SLOGate.MaxRegimeGoodputRegressionPercent)
+		_, err := wh.ValidateCreate(context.Background(), obj)
+		require.NoError(t, err)
+	})
+
+	t.Run("valid value in [0, 100] passes", func(t *testing.T) {
+		t.Parallel()
+		q := resource.MustParse("8.5")
+		obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+				Enabled:                           true,
+				MaxRegimeGoodputRegressionPercent: &q,
+			}
+		})
+		_, err := wh.ValidateCreate(context.Background(), obj)
+		require.NoError(t, err)
+	})
+
+	t.Run("negative and above 100 rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{"-1", "101"} {
+			q := resource.MustParse(raw)
+			obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                           true,
+					MaxRegimeGoodputRegressionPercent: &q,
+				}
+			})
+			_, err := wh.ValidateCreate(context.Background(), obj)
+			require.Error(t, err)
+			assertInvalidField(t, err, "spec.rollout.sloGate.maxRegimeGoodputRegressionPercent")
+		}
+	})
+}

@@ -1696,6 +1696,7 @@ func writeUnpromotedGoodputBaseline(
 	}
 	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	base.SampleCount = gw.TotalCompleted
+	base.ConcurrencyRegimes = concurrencyRegimeBaselinesFromWindow(gw)
 	return true
 }
 
@@ -2072,6 +2073,7 @@ func populateLiveGoodputFromWindow(
 	}
 	live.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	live.SampleCount = gw.TotalCompleted
+	live.ConcurrencyRegimes = concurrencyRegimeBaselinesFromWindow(gw)
 	live.PromotedManifestDigest = ""
 	live.PromotedTopologyDigest = ""
 	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget {
@@ -2176,6 +2178,7 @@ func populatePromotedGoodputBaselineFromWindow(
 	}
 	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	base.SampleCount = gw.TotalCompleted
+	base.ConcurrencyRegimes = concurrencyRegimeBaselinesFromWindow(gw)
 	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget && met {
 		base.ServingSLOMet = true
 	} else if hasTarget {
@@ -2244,11 +2247,18 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 	reopenAttempts := int32(0)
 	var lastReopen *meta.Time
 	var preservedCalibrated *workercore.ModelDeploymentForgerCalibratedSLOTarget
+	var preservedFeedback []workercore.ModelDeploymentForgerPostDeployFeedback
 	if rs.SLOState != nil {
 		reopenAttempts = rs.SLOState.ReopenAttempts
 		lastReopen = rs.SLOState.LastReopenTime
 		if ct := activeCalibratedTarget(roleSpec, rs, forgerTerm(mdf)); ct != nil {
 			preservedCalibrated = ct.DeepCopy()
+		}
+		if len(rs.SLOState.LastPostDeployFeedback) > 0 {
+			preservedFeedback = make([]workercore.ModelDeploymentForgerPostDeployFeedback, len(rs.SLOState.LastPostDeployFeedback))
+			for i := range rs.SLOState.LastPostDeployFeedback {
+				rs.SLOState.LastPostDeployFeedback[i].DeepCopyInto(&preservedFeedback[i])
+			}
 		}
 		if rs.SLOState.PromotedGoodputBaseline != nil {
 			prevTopo = rs.SLOState.PromotedGoodputBaseline.PromotedTopologyDigest
@@ -2293,6 +2303,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 		ReopenAttempts:          reopenAttempts,
 		LastReopenTime:          lastReopen,
 		CalibratedTarget:        preservedCalibrated,
+		LastPostDeployFeedback:  preservedFeedback,
 	}
 	if gw != nil && gw.TotalCompleted > 0 {
 		populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
@@ -2528,4 +2539,274 @@ func probeOpHookStatusMap(payload *runtimecontrol.ProbePayload) map[string]strin
 		return nil
 	}
 	return maps.Clone(payload.Capabilities.OpHooks)
+}
+
+const forgerSourceSHA256ByKeyAnnotationKey = "forger.gpustack.ai/source-sha256-by-key"
+
+func concurrencyRegimeBaselinesFromWindow(
+	gw *runtimecontrol.GoodputWindowResponse,
+) []workercore.ModelDeploymentForgerConcurrencyRegimeBaseline {
+	if gw == nil || len(gw.ConcurrencyRegimes) == 0 {
+		return nil
+	}
+	out := make([]workercore.ModelDeploymentForgerConcurrencyRegimeBaseline, 0, len(gw.ConcurrencyRegimes))
+	for _, regime := range canonicalConcurrencyRegimes {
+		m, ok := gw.ConcurrencyRegimes[regime]
+		if !ok || m.SampleCount <= 0 {
+			continue
+		}
+		entry := workercore.ModelDeploymentForgerConcurrencyRegimeBaseline{
+			Regime:                           regime,
+			MinConcurrency:                   int32(m.ConcurrencyRange[0]),
+			MaxConcurrency:                   int32(m.ConcurrencyRange[1]),
+			SampleCount:                      m.SampleCount,
+			NGood:                            m.NGood,
+			ActiveSeconds:                    forgerDecimalQuantity(m.ActiveSeconds),
+			GoodputRequestsPerSecond:         forgerDecimalQuantity(m.GoodputRequestsPerSecond),
+			GoodputGenerationTokensPerSecond: forgerDecimalQuantity(m.GoodputGenerationTokensPerSecond),
+			RequestTokPerSecCV:               forgerDecimalQuantity(m.RequestTokPerSecCV),
+			ErrorRate:                        forgerDecimalQuantity(m.ErrorRate),
+		}
+		if m.TTFTP50Milliseconds > 0 {
+			entry.TTFTP50Milliseconds = forgerDecimalQuantity(m.TTFTP50Milliseconds)
+		}
+		if m.TTFTMilliseconds > 0 {
+			entry.TTFTMilliseconds = forgerDecimalQuantity(m.TTFTMilliseconds)
+		}
+		if m.ITLP50Milliseconds > 0 {
+			entry.ITLP50Milliseconds = forgerDecimalQuantity(m.ITLP50Milliseconds)
+		}
+		if m.ITLMilliseconds > 0 {
+			entry.ITLMilliseconds = forgerDecimalQuantity(m.ITLMilliseconds)
+		}
+		if m.ISLP50 > 0 {
+			entry.ISLP50 = forgerDecimalQuantity(m.ISLP50)
+		}
+		if m.OSLP50 > 0 {
+			entry.OSLP50 = forgerDecimalQuantity(m.OSLP50)
+		}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[string]string {
+	if mka == nil || len(mka.Annotations) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(mka.Annotations[forgerSourceSHA256ByKeyAnnotationKey])
+	if raw == "" {
+		return nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(parsed))
+	for k, v := range parsed {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		if tk != "" && tv != "" {
+			out[tk] = tv
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func truncateFeedbackString(s string, maxLen int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxLen {
+		return trimmed
+	}
+	return trimmed[:maxLen]
+}
+
+func statusRegimeDeltasFromForge(
+	in []modelforger.ForgePostDeployRegimeDelta,
+) []workercore.ModelDeploymentForgerPostDeployRegimeDelta {
+	if len(in) == 0 {
+		return nil
+	}
+	limit := min(len(in), 4)
+	out := make([]workercore.ModelDeploymentForgerPostDeployRegimeDelta, 0, limit)
+	for i := 0; i < limit; i++ {
+		d := &in[i]
+		if d.Regime == "" {
+			continue
+		}
+		item := workercore.ModelDeploymentForgerPostDeployRegimeDelta{
+			Regime:          d.Regime,
+			GoodputDeltaPct: forgerDecimalQuantity(d.GoodputDeltaPct),
+			SampleCount:     max(int64(0), d.SampleCount),
+		}
+		if d.TTFTDeltaMs != nil {
+			item.TTFTDeltaMs = forgerDecimalQuantity(*d.TTFTDeltaMs)
+		}
+		if d.ITLDeltaMs != nil {
+			item.ITLDeltaMs = forgerDecimalQuantity(*d.ITLDeltaMs)
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func statusPluginDiagnosticsFromForge(
+	in *modelforger.ForgePostDeployPluginDiagnostics,
+) *workercore.ModelDeploymentForgerPostDeployPluginDiagnostics {
+	if in == nil {
+		return nil
+	}
+	out := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
+		DispatchMode:           truncateFeedbackString(in.DispatchMode, 64),
+		SlowPathTriggers:       max(int64(0), in.SlowPathTriggers),
+		RuntimeFallbacks:       max(int64(0), in.RuntimeFallbacks),
+		ARFusionPreservedCount: max(int64(0), in.ARFusionPreservedCount),
+	}
+	if in.CompiledHitsRatio != nil {
+		out.CompiledHitsRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.CompiledHitsRatio)))
+	}
+	if in.GraphReplayRatio != nil {
+		out.GraphReplayRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.GraphReplayRatio)))
+	}
+	if len(in.Warnings) > 0 {
+		limit := min(len(in.Warnings), modelforger.MaxPostDeployPluginWarnings)
+		out.Warnings = slices.Clone(in.Warnings[:limit])
+	}
+	return out
+}
+
+// appendPostDeployFeedback appends entry to rs.SLOState.LastPostDeployFeedback, retaining at most
+// modelforger.MaxPostDeployFeedbackEntries (8) entries in a FIFO ring buffer (oldest evicted first).
+func appendPostDeployFeedback(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	entry workercore.ModelDeploymentForgerPostDeployFeedback,
+) {
+	if rs == nil || entry.Verdict == "" {
+		return
+	}
+	if rs.SLOState == nil {
+		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+	}
+	entry.ArtifactName = truncateFeedbackString(entry.ArtifactName, 253)
+	entry.ManifestDigest = truncateFeedbackString(entry.ManifestDigest, 128)
+	entry.Reason = truncateFeedbackString(entry.Reason, 128)
+	entry.Message = truncateFeedbackString(entry.Message, 1024)
+	if len(entry.AffectedKernelKeys) > 128 {
+		entry.AffectedKernelKeys = slices.Clone(entry.AffectedKernelKeys[:128])
+	}
+	rs.SLOState.LastPostDeployFeedback = append(rs.SLOState.LastPostDeployFeedback, entry)
+	if excess := len(rs.SLOState.LastPostDeployFeedback) - modelforger.MaxPostDeployFeedbackEntries; excess > 0 {
+		rs.SLOState.LastPostDeployFeedback = append(
+			[]workercore.ModelDeploymentForgerPostDeployFeedback(nil),
+			rs.SLOState.LastPostDeployFeedback[excess:]...,
+		)
+	}
+}
+
+// forgePostDeployFeedbackFromStatus converts persisted role SLO post-deploy feedback entries into
+// the ForgeRequest wire schema, bounded to MaxPostDeployFeedbackEntries (8).
+func forgePostDeployFeedbackFromStatus(
+	sloState *workercore.ModelDeploymentForgerRoleSLOStatus,
+) []modelforger.ForgePostDeployFeedbackEntry {
+	if sloState == nil || len(sloState.LastPostDeployFeedback) == 0 {
+		return nil
+	}
+	src := sloState.LastPostDeployFeedback
+	if len(src) > modelforger.MaxPostDeployFeedbackEntries {
+		src = src[len(src)-modelforger.MaxPostDeployFeedbackEntries:]
+	}
+	out := make([]modelforger.ForgePostDeployFeedbackEntry, 0, len(src))
+	for i := range src {
+		fb := &src[i]
+		if fb.Verdict == "" {
+			continue
+		}
+		entry := modelforger.ForgePostDeployFeedbackEntry{
+			Generation:         max(int64(0), fb.Generation),
+			ArtifactName:       fb.ArtifactName,
+			Verdict:            string(fb.Verdict),
+			Reason:             fb.Reason,
+			Message:            fb.Message,
+			AffectedKernelKeys: slices.Clone(fb.AffectedKernelKeys),
+			SourceSHA256ByKey:  maps.Clone(fb.SourceSHA256ByKey),
+		}
+		if fb.ManifestDigest != "" && modelforger.ValidateSHA256Digest(fb.ManifestDigest) == nil {
+			entry.ManifestDigest = fb.ManifestDigest
+		}
+		if fb.AggregateGoodputDeltaPct != nil {
+			v := fb.AggregateGoodputDeltaPct.AsApproximateFloat64()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				entry.AggregateGoodputDeltaPct = &v
+			}
+		}
+		if len(fb.RegimeDeltas) > 0 {
+			rds := make([]modelforger.ForgePostDeployRegimeDelta, 0, min(len(fb.RegimeDeltas), 4))
+			for j := range fb.RegimeDeltas {
+				if len(rds) >= 4 {
+					break
+				}
+				rd := &fb.RegimeDeltas[j]
+				if rd.Regime == "" {
+					continue
+				}
+				deltaPct := 0.0
+				if rd.GoodputDeltaPct != nil {
+					deltaPct = rd.GoodputDeltaPct.AsApproximateFloat64()
+				}
+				item := modelforger.ForgePostDeployRegimeDelta{
+					Regime:          rd.Regime,
+					GoodputDeltaPct: deltaPct,
+					SampleCount:     max(int64(0), rd.SampleCount),
+				}
+				if rd.TTFTDeltaMs != nil {
+					v := rd.TTFTDeltaMs.AsApproximateFloat64()
+					if !math.IsNaN(v) && !math.IsInf(v, 0) {
+						item.TTFTDeltaMs = &v
+					}
+				}
+				if rd.ITLDeltaMs != nil {
+					v := rd.ITLDeltaMs.AsApproximateFloat64()
+					if !math.IsNaN(v) && !math.IsInf(v, 0) {
+						item.ITLDeltaMs = &v
+					}
+				}
+				rds = append(rds, item)
+			}
+			if len(rds) > 0 {
+				entry.RegimeDeltas = rds
+			}
+		}
+		if pd := fb.PluginDiagnostics; pd != nil {
+			fpd := &modelforger.ForgePostDeployPluginDiagnostics{
+				DispatchMode:           pd.DispatchMode,
+				SlowPathTriggers:       max(int64(0), pd.SlowPathTriggers),
+				RuntimeFallbacks:       max(int64(0), pd.RuntimeFallbacks),
+				ARFusionPreservedCount: max(int64(0), pd.ARFusionPreservedCount),
+				Warnings:               slices.Clone(pd.Warnings),
+			}
+			if pd.CompiledHitsRatio != nil {
+				v := min(1.0, max(0.0, pd.CompiledHitsRatio.AsApproximateFloat64()))
+				fpd.CompiledHitsRatio = &v
+			}
+			if pd.GraphReplayRatio != nil {
+				v := min(1.0, max(0.0, pd.GraphReplayRatio.AsApproximateFloat64()))
+				fpd.GraphReplayRatio = &v
+			}
+			entry.PluginDiagnostics = fpd
+		}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

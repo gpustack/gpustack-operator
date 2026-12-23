@@ -234,27 +234,29 @@ func applyModelDeploymentEnginePluginToPod(
 // ModelDeploymentKernelRuntimeRankState captures per-rank kernel loader fields from sentinel
 // /gpustack/v1/runtime_config.
 type ModelDeploymentKernelRuntimeRankState struct {
-	RankID                 int                                           `json:"rank_id"`
-	DispatchManifestDigest string                                        `json:"dispatch_manifest_digest,omitempty"`
-	LoadedKernelKeys       []string                                      `json:"loaded_kernel_keys,omitempty"`
-	KernelLoadError        string                                        `json:"kernel_load_error,omitempty"`
-	KernelDispatchStats    map[string]runtimecontrol.KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
-	WorkerRanks            []runtimecontrol.WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+	RankID                      int                                           `json:"rank_id"`
+	DispatchManifestDigest      string                                        `json:"dispatch_manifest_digest,omitempty"`
+	LoadedKernelKeys            []string                                      `json:"loaded_kernel_keys,omitempty"`
+	KernelLoadError             string                                        `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats         map[string]runtimecontrol.KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks                 []runtimecontrol.WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+	PluginPostDeployDiagnostics *runtimecontrol.PluginPostDeployDiagnostics   `json:"plugin_post_deploy_diagnostics,omitempty"`
 }
 
 // ModelDeploymentKernelRuntimeState captures sentinel /gpustack/v1/runtime_config kernel loader
 // state on a serving Pod.
 type ModelDeploymentKernelRuntimeState struct {
-	BootID                 string                                        `json:"boot_id,omitempty"`
-	Ready                  bool                                          `json:"ready,omitempty"`
-	Paused                 bool                                          `json:"paused,omitempty"`
-	DispatchManifestDigest string                                        `json:"dispatch_manifest_digest,omitempty"`
-	LoadedKernelKeys       []string                                      `json:"loaded_kernel_keys,omitempty"`
-	KernelLoadError        string                                        `json:"kernel_load_error,omitempty"`
-	KernelDispatchStats    map[string]runtimecontrol.KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
-	WorkerRanks            []runtimecontrol.WorkerRankKernelState        `json:"worker_ranks,omitempty"`
-	Ranks                  []ModelDeploymentKernelRuntimeRankState       `json:"ranks,omitempty"`
-	GoodputWindow          *runtimecontrol.GoodputWindowResponse         `json:"goodput_window,omitempty"`
+	BootID                      string                                        `json:"boot_id,omitempty"`
+	Ready                       bool                                          `json:"ready,omitempty"`
+	Paused                      bool                                          `json:"paused,omitempty"`
+	DispatchManifestDigest      string                                        `json:"dispatch_manifest_digest,omitempty"`
+	LoadedKernelKeys            []string                                      `json:"loaded_kernel_keys,omitempty"`
+	KernelLoadError             string                                        `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats         map[string]runtimecontrol.KernelDispatchStats `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks                 []runtimecontrol.WorkerRankKernelState        `json:"worker_ranks,omitempty"`
+	Ranks                       []ModelDeploymentKernelRuntimeRankState       `json:"ranks,omitempty"`
+	GoodputWindow               *runtimecontrol.GoodputWindowResponse         `json:"goodput_window,omitempty"`
+	PluginPostDeployDiagnostics *runtimecontrol.PluginPostDeployDiagnostics   `json:"plugin_post_deploy_diagnostics,omitempty"`
 }
 
 func (s *ModelDeploymentKernelRuntimeState) normalize() {
@@ -291,6 +293,14 @@ func (s *ModelDeploymentKernelRuntimeState) normalize() {
 			}
 			if len(agg) > 0 {
 				s.KernelDispatchStats = agg
+			}
+		}
+	}
+	if s.PluginPostDeployDiagnostics == nil && len(s.Ranks) > 0 {
+		for i := range s.Ranks {
+			if s.Ranks[i].PluginPostDeployDiagnostics != nil {
+				s.PluginPostDeployDiagnostics = cloneRuntimePluginDiagnostics(s.Ranks[i].PluginPostDeployDiagnostics)
+				break
 			}
 		}
 	}
@@ -930,26 +940,28 @@ func kernelRuntimeStateFromRuntimeConfig(rc *runtimecontrol.RuntimeConfigState) 
 		return nil
 	}
 	st := &ModelDeploymentKernelRuntimeState{
-		BootID:                 rc.BootID,
-		Ready:                  rc.Ready,
-		Paused:                 rc.Paused,
-		DispatchManifestDigest: rc.DispatchManifestDigest,
-		LoadedKernelKeys:       slices.Clone(rc.LoadedKernelKeys),
-		KernelLoadError:        rc.KernelLoadError,
-		KernelDispatchStats:    maps.Clone(rc.KernelDispatchStats),
-		WorkerRanks:            cloneWorkerRankStates(rc.WorkerRanks),
+		BootID:                      rc.BootID,
+		Ready:                       rc.Ready,
+		Paused:                      rc.Paused,
+		DispatchManifestDigest:      rc.DispatchManifestDigest,
+		LoadedKernelKeys:            slices.Clone(rc.LoadedKernelKeys),
+		KernelLoadError:             rc.KernelLoadError,
+		KernelDispatchStats:         maps.Clone(rc.KernelDispatchStats),
+		WorkerRanks:                 cloneWorkerRankStates(rc.WorkerRanks),
+		PluginPostDeployDiagnostics: cloneRuntimePluginDiagnostics(rc.PluginPostDeployDiagnostics),
 	}
 	if len(rc.Ranks) > 0 {
 		st.Ranks = make([]ModelDeploymentKernelRuntimeRankState, len(rc.Ranks))
 		for i := range rc.Ranks {
 			rk := &rc.Ranks[i]
 			st.Ranks[i] = ModelDeploymentKernelRuntimeRankState{
-				RankID:                 rk.RankID,
-				DispatchManifestDigest: rk.DispatchManifestDigest,
-				LoadedKernelKeys:       slices.Clone(rk.LoadedKernelKeys),
-				KernelLoadError:        rk.KernelLoadError,
-				KernelDispatchStats:    maps.Clone(rk.KernelDispatchStats),
-				WorkerRanks:            cloneWorkerRankStates(rk.WorkerRanks),
+				RankID:                      rk.RankID,
+				DispatchManifestDigest:      rk.DispatchManifestDigest,
+				LoadedKernelKeys:            slices.Clone(rk.LoadedKernelKeys),
+				KernelLoadError:             rk.KernelLoadError,
+				KernelDispatchStats:         maps.Clone(rk.KernelDispatchStats),
+				WorkerRanks:                 cloneWorkerRankStates(rk.WorkerRanks),
+				PluginPostDeployDiagnostics: cloneRuntimePluginDiagnostics(rk.PluginPostDeployDiagnostics),
 			}
 		}
 	}
@@ -1155,7 +1167,138 @@ const (
 	defaultSLOGateMaxRegressionPercent           = 2.0
 	canaryCohortMaxArrivalDrift                  = 0.30
 	canaryCohortMaxLengthDrift                   = 0.25
+
+	waveformReasonSystematicRegression = "WaveformSystematicRegression"
+	waveformReasonRegimeCliff          = "WaveformRegimeCliff"
+	waveformMinRegimeSamples           = int64(4)
+	waveformMinRegimeActiveSeconds     = 5.0
+	waveformMinNoiseFloor              = 0.005
+	waveformOneSidedZ90                = 1.645
 )
+
+var canonicalConcurrencyRegimes = []string{"low", "medium", "high", "saturated"}
+
+func cloneRuntimePluginDiagnostics(
+	in *runtimecontrol.PluginPostDeployDiagnostics,
+) *runtimecontrol.PluginPostDeployDiagnostics {
+	if in == nil {
+		return nil
+	}
+	out := &runtimecontrol.PluginPostDeployDiagnostics{
+		DispatchMode:           in.DispatchMode,
+		SlowPathTriggers:       in.SlowPathTriggers,
+		RuntimeFallbacks:       in.RuntimeFallbacks,
+		ARFusionPreservedCount: in.ARFusionPreservedCount,
+		Warnings:               slices.Clone(in.Warnings),
+	}
+	if in.CompiledHitsRatio != nil {
+		v := *in.CompiledHitsRatio
+		out.CompiledHitsRatio = &v
+	}
+	if in.GraphReplayRatio != nil {
+		v := *in.GraphReplayRatio
+		out.GraphReplayRatio = &v
+	}
+	return out
+}
+
+func forgePluginDiagnosticsFromRuntime(
+	in *runtimecontrol.PluginPostDeployDiagnostics,
+) *modelforger.ForgePostDeployPluginDiagnostics {
+	if in == nil {
+		return nil
+	}
+	out := &modelforger.ForgePostDeployPluginDiagnostics{
+		DispatchMode:           strings.TrimSpace(in.DispatchMode),
+		SlowPathTriggers:       max(int64(0), in.SlowPathTriggers),
+		RuntimeFallbacks:       max(int64(0), in.RuntimeFallbacks),
+		ARFusionPreservedCount: max(int64(0), in.ARFusionPreservedCount),
+	}
+	if in.CompiledHitsRatio != nil && !math.IsNaN(*in.CompiledHitsRatio) && !math.IsInf(*in.CompiledHitsRatio, 0) {
+		v := min(1.0, max(0.0, *in.CompiledHitsRatio))
+		out.CompiledHitsRatio = &v
+	}
+	if in.GraphReplayRatio != nil && !math.IsNaN(*in.GraphReplayRatio) && !math.IsInf(*in.GraphReplayRatio, 0) {
+		v := min(1.0, max(0.0, *in.GraphReplayRatio))
+		out.GraphReplayRatio = &v
+	}
+	if len(in.Warnings) > 0 {
+		seen := make(map[string]struct{}, len(in.Warnings))
+		for _, w := range in.Warnings {
+			trimmed := strings.TrimSpace(w)
+			if trimmed == "" {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			out.Warnings = append(out.Warnings, trimmed)
+			if len(out.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func pluginDiagnosticsFromAnsweringStates(
+	states []*ModelDeploymentKernelRuntimeState,
+) *modelforger.ForgePostDeployPluginDiagnostics {
+	var merged *modelforger.ForgePostDeployPluginDiagnostics
+	var compiledSum, graphSum float64
+	var compiledCount, graphCount int
+	seenWarn := map[string]struct{}{}
+	for _, st := range states {
+		if st == nil || st.PluginPostDeployDiagnostics == nil {
+			continue
+		}
+		cur := forgePluginDiagnosticsFromRuntime(st.PluginPostDeployDiagnostics)
+		if cur == nil {
+			continue
+		}
+		if merged == nil {
+			merged = &modelforger.ForgePostDeployPluginDiagnostics{
+				DispatchMode: cur.DispatchMode,
+			}
+		} else if merged.DispatchMode == "" {
+			merged.DispatchMode = cur.DispatchMode
+		}
+		if cur.CompiledHitsRatio != nil {
+			compiledSum += *cur.CompiledHitsRatio
+			compiledCount++
+		}
+		if cur.GraphReplayRatio != nil {
+			graphSum += *cur.GraphReplayRatio
+			graphCount++
+		}
+		merged.SlowPathTriggers += cur.SlowPathTriggers
+		merged.RuntimeFallbacks += cur.RuntimeFallbacks
+		merged.ARFusionPreservedCount += cur.ARFusionPreservedCount
+		for _, w := range cur.Warnings {
+			if _, dup := seenWarn[w]; dup {
+				continue
+			}
+			if len(merged.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+				break
+			}
+			seenWarn[w] = struct{}{}
+			merged.Warnings = append(merged.Warnings, w)
+		}
+	}
+	if merged == nil {
+		return nil
+	}
+	if compiledCount > 0 {
+		avg := compiledSum / float64(compiledCount)
+		merged.CompiledHitsRatio = &avg
+	}
+	if graphCount > 0 {
+		avg := graphSum / float64(graphCount)
+		merged.GraphReplayRatio = &avg
+	}
+	return merged
+}
 
 func cloneWorkerRankStates(in []runtimecontrol.WorkerRankKernelState) []runtimecontrol.WorkerRankKernelState {
 	if len(in) == 0 {
@@ -1278,6 +1421,19 @@ func effectiveSLOGateMaxRegressionFraction(gate *workercore.ModelDeploymentForge
 		}
 	}
 	return pct / 100.0
+}
+
+func effectiveSLOGateMaxRegimeRegressionFraction(
+	gate *workercore.ModelDeploymentForgerSLOGateSpec,
+	aggFrac float64,
+) float64 {
+	if gate != nil && gate.MaxRegimeGoodputRegressionPercent != nil {
+		parsed := gate.MaxRegimeGoodputRegressionPercent.AsApproximateFloat64()
+		if !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed >= 0 && parsed <= 100 {
+			return parsed / 100.0
+		}
+	}
+	return max(2.0*aggFrac, 0.05)
 }
 
 func effectiveSLOGateRequireDispatchHits(gate *workercore.ModelDeploymentForgerSLOGateSpec) bool {
@@ -1418,6 +1574,9 @@ func baselineSnapshotFromGoodputWindow(gw *runtimecontrol.GoodputWindowResponse)
 		snap.OSLP50 = ptr.To(gw.OSLQuantiles.P50)
 		snap.OSLP95 = ptr.To(gw.OSLQuantiles.P95)
 	}
+	if len(gw.ConcurrencyRegimes) > 0 {
+		snap.ConcurrencyRegimes = maps.Clone(gw.ConcurrencyRegimes)
+	}
 	return snap
 }
 
@@ -1446,11 +1605,340 @@ func baselineSnapshotFromPromotedStatus(
 	if rps <= 0 && tps <= 0 && base.SampleCount <= 0 {
 		return nil
 	}
-	return &modelDeploymentCanaryBaselineSnapshot{
+	snap := &modelDeploymentCanaryBaselineSnapshot{
 		GoodputRequestsPerSecond:         max(0.0, rps),
 		GoodputGenerationTokensPerSecond: max(0.0, tps),
 		SampleCount:                      base.SampleCount,
 	}
+	if len(base.ConcurrencyRegimes) > 0 {
+		regimes := make(map[string]runtimecontrol.ConcurrencyRegimeMetrics, len(base.ConcurrencyRegimes))
+		for i := range base.ConcurrencyRegimes {
+			r := &base.ConcurrencyRegimes[i]
+			if r.Regime == "" {
+				continue
+			}
+			m := runtimecontrol.ConcurrencyRegimeMetrics{
+				Regime:           r.Regime,
+				ConcurrencyRange: [2]int{int(r.MinConcurrency), int(r.MaxConcurrency)},
+				SampleCount:      r.SampleCount,
+				NGood:            r.NGood,
+			}
+			if r.ActiveSeconds != nil {
+				m.ActiveSeconds = max(0.0, r.ActiveSeconds.AsApproximateFloat64())
+			}
+			if r.GoodputRequestsPerSecond != nil {
+				m.GoodputRequestsPerSecond = max(0.0, r.GoodputRequestsPerSecond.AsApproximateFloat64())
+			}
+			if r.GoodputGenerationTokensPerSecond != nil {
+				m.GoodputGenerationTokensPerSecond = max(0.0, r.GoodputGenerationTokensPerSecond.AsApproximateFloat64())
+			}
+			if r.RequestTokPerSecCV != nil {
+				m.RequestTokPerSecCV = max(0.0, r.RequestTokPerSecCV.AsApproximateFloat64())
+			}
+			if r.TTFTP50Milliseconds != nil {
+				m.TTFTP50Milliseconds = max(0.0, r.TTFTP50Milliseconds.AsApproximateFloat64())
+			}
+			if r.TTFTMilliseconds != nil {
+				m.TTFTMilliseconds = max(0.0, r.TTFTMilliseconds.AsApproximateFloat64())
+			}
+			if r.ITLP50Milliseconds != nil {
+				m.ITLP50Milliseconds = max(0.0, r.ITLP50Milliseconds.AsApproximateFloat64())
+			}
+			if r.ITLMilliseconds != nil {
+				m.ITLMilliseconds = max(0.0, r.ITLMilliseconds.AsApproximateFloat64())
+			}
+			if r.ErrorRate != nil {
+				m.ErrorRate = max(0.0, r.ErrorRate.AsApproximateFloat64())
+			}
+			if r.ISLP50 != nil {
+				m.ISLP50 = max(0.0, r.ISLP50.AsApproximateFloat64())
+			}
+			if r.OSLP50 != nil {
+				m.OSLP50 = max(0.0, r.OSLP50.AsApproximateFloat64())
+			}
+			regimes[r.Regime] = m
+		}
+		if len(regimes) > 0 {
+			snap.ConcurrencyRegimes = regimes
+		}
+	}
+	return snap
+}
+
+type canaryWaveformEvalResult struct {
+	BothHaveRegimes          bool
+	ComparableCount          int
+	Inconclusive             bool
+	InconclusiveReason       string
+	Failed                   bool
+	WaveformReason           string
+	Message                  string
+	AggregateGoodputDeltaPct *float64
+	RegimeDeltas             []modelforger.ForgePostDeployRegimeDelta
+}
+
+func computeCanaryGoodputDeltas(
+	baseSnap *modelDeploymentCanaryBaselineSnapshot,
+	gw *runtimecontrol.GoodputWindowResponse,
+) (*float64, []modelforger.ForgePostDeployRegimeDelta) {
+	if baseSnap == nil || gw == nil {
+		return nil, nil
+	}
+	var aggDeltaPct *float64
+	if baseSnap.GoodputGenerationTokensPerSecond > 0 {
+		v := math.Round(((gw.GoodputGenerationTokensPerSecond-baseSnap.GoodputGenerationTokensPerSecond)/
+			baseSnap.GoodputGenerationTokensPerSecond)*100.0*1e4) / 1e4
+		aggDeltaPct = &v
+	} else if baseSnap.GoodputRequestsPerSecond > 0 {
+		v := math.Round(((gw.GoodputRequestsPerSecond-baseSnap.GoodputRequestsPerSecond)/
+			baseSnap.GoodputRequestsPerSecond)*100.0*1e4) / 1e4
+		aggDeltaPct = &v
+	}
+
+	var deltas []modelforger.ForgePostDeployRegimeDelta
+	for _, regime := range canonicalConcurrencyRegimes {
+		baseR, okB := baseSnap.ConcurrencyRegimes[regime]
+		candR, okC := gw.ConcurrencyRegimes[regime]
+		if !okB || !okC || baseR.GoodputGenerationTokensPerSecond <= 0 || candR.SampleCount <= 0 {
+			continue
+		}
+		deltaPct := math.Round(((candR.GoodputGenerationTokensPerSecond-baseR.GoodputGenerationTokensPerSecond)/
+			baseR.GoodputGenerationTokensPerSecond)*100.0*1e4) / 1e4
+		entry := modelforger.ForgePostDeployRegimeDelta{
+			Regime:          regime,
+			GoodputDeltaPct: deltaPct,
+			SampleCount:     candR.SampleCount,
+		}
+		if baseR.TTFTMilliseconds > 0 || candR.TTFTMilliseconds > 0 {
+			v := math.Round((candR.TTFTMilliseconds-baseR.TTFTMilliseconds)*1e3) / 1e3
+			entry.TTFTDeltaMs = &v
+		}
+		if baseR.ITLMilliseconds > 0 || candR.ITLMilliseconds > 0 {
+			v := math.Round((candR.ITLMilliseconds-baseR.ITLMilliseconds)*1e3) / 1e3
+			entry.ITLDeltaMs = &v
+		}
+		deltas = append(deltas, entry)
+	}
+	return aggDeltaPct, deltas
+}
+
+func evaluateCanaryWaveformGate(
+	baseSnap *modelDeploymentCanaryBaselineSnapshot,
+	gw *runtimecontrol.GoodputWindowResponse,
+	gate *workercore.ModelDeploymentForgerSLOGateSpec,
+	minSamples int64,
+	regFrac float64,
+	gateRPS, gateGenTPS bool,
+) canaryWaveformEvalResult {
+	aggDeltaPct, regimeDeltas := computeCanaryGoodputDeltas(baseSnap, gw)
+	res := canaryWaveformEvalResult{
+		AggregateGoodputDeltaPct: aggDeltaPct,
+		RegimeDeltas:             regimeDeltas,
+	}
+	if baseSnap == nil || gw == nil || len(baseSnap.ConcurrencyRegimes) == 0 || len(gw.ConcurrencyRegimes) == 0 {
+		return res
+	}
+	res.BothHaveRegimes = true
+
+	minRegimeSamples := max(waveformMinRegimeSamples, minSamples/4)
+	type regimeEval struct {
+		regime   string
+		base     runtimecontrol.ConcurrencyRegimeMetrics
+		cand     runtimecontrol.ConcurrencyRegimeMetrics
+		delta    float64
+		rpsDelta float64
+		hasRPS   bool
+		eta      float64
+		weight   float64
+	}
+	comp := make([]regimeEval, 0, len(canonicalConcurrencyRegimes))
+	for _, regime := range canonicalConcurrencyRegimes {
+		baseR, okB := baseSnap.ConcurrencyRegimes[regime]
+		candR, okC := gw.ConcurrencyRegimes[regime]
+		if !okB || !okC {
+			continue
+		}
+		if baseR.SampleCount < minRegimeSamples || candR.SampleCount < minRegimeSamples {
+			continue
+		}
+		if baseR.ActiveSeconds < waveformMinRegimeActiveSeconds || candR.ActiveSeconds < waveformMinRegimeActiveSeconds {
+			continue
+		}
+		if baseR.GoodputGenerationTokensPerSecond <= 0 {
+			continue
+		}
+		if baseR.ISLP50 > 0 && candR.ISLP50 > 0 {
+			if math.Abs(candR.ISLP50-baseR.ISLP50)/baseR.ISLP50 > canaryCohortMaxLengthDrift {
+				continue
+			}
+		}
+		if baseR.OSLP50 > 0 && candR.OSLP50 > 0 {
+			if math.Abs(candR.OSLP50-baseR.OSLP50)/baseR.OSLP50 > canaryCohortMaxLengthDrift {
+				continue
+			}
+		}
+
+		delta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) /
+			baseR.GoodputGenerationTokensPerSecond
+		var rpsDelta float64
+		hasRPS := baseR.GoodputRequestsPerSecond > 0
+		if hasRPS {
+			rpsDelta = (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) /
+				baseR.GoodputRequestsPerSecond
+		}
+		cvBase := 0.0
+		if !math.IsNaN(baseR.RequestTokPerSecCV) && !math.IsInf(baseR.RequestTokPerSecCV, 0) && baseR.RequestTokPerSecCV > 0 {
+			cvBase = baseR.RequestTokPerSecCV
+		}
+		cvCand := 0.0
+		if !math.IsNaN(candR.RequestTokPerSecCV) && !math.IsInf(candR.RequestTokPerSecCV, 0) && candR.RequestTokPerSecCV > 0 {
+			cvCand = candR.RequestTokPerSecCV
+		}
+		se := math.Sqrt((cvBase*cvBase)/float64(baseR.SampleCount) + (cvCand*cvCand)/float64(candR.SampleCount))
+		eta := max(waveformMinNoiseFloor, waveformOneSidedZ90*se)
+		weight := 1.0 / (eta * eta)
+		comp = append(comp, regimeEval{
+			regime:   regime,
+			base:     baseR,
+			cand:     candR,
+			delta:    delta,
+			rpsDelta: rpsDelta,
+			hasRPS:   hasRPS,
+			eta:      eta,
+			weight:   weight,
+		})
+	}
+
+	res.ComparableCount = len(comp)
+
+	// Rule 0: Both baseline and canary report concurrency regimes, yet ZERO comparable regimes overlap.
+	// Refuse to compare mismatched aggregates across disjoint concurrency regimes.
+	if len(comp) == 0 {
+		res.Inconclusive = true
+		res.InconclusiveReason = "canary_concurrency_regime_mismatch"
+		return res
+	}
+
+	// Rule 1: Single overlapping comparable regime -> align strictly on that matched regime r
+	// instead of comparing a single-regime canary against a multi-regime baseline aggregate.
+	if len(comp) == 1 {
+		r := comp[0]
+		matchedPct := math.Round(r.delta*100.0*1e4) / 1e4
+		res.AggregateGoodputDeltaPct = &matchedPct
+		effGenThreshold := max(regFrac, r.eta)
+		if gateGenTPS && r.delta < -effGenThreshold {
+			res.Failed = true
+			res.Message = fmt.Sprintf(
+				"canary matched regime %q goodput_generation_tokens_per_second %.4f regressed %+.2f%% "+
+					"below baseline %.4f (maxRegression %.2f%%, noiseFloor %.2f%%)",
+				r.regime, r.cand.GoodputGenerationTokensPerSecond, r.delta*100.0,
+				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0, r.eta*100.0,
+			)
+			return res
+		}
+		if gateRPS && r.hasRPS && r.rpsDelta < -regFrac {
+			res.Failed = true
+			res.Message = fmt.Sprintf(
+				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)",
+				r.regime, r.cand.GoodputRequestsPerSecond, r.rpsDelta*100.0,
+				r.base.GoodputRequestsPerSecond, regFrac*100.0,
+			)
+			return res
+		}
+		return res
+	}
+
+	// Rule 2+: Multi-regime waveform gate (|R_comp| >= 2).
+	var (
+		improvedCount     int
+		regressedCount    int
+		maxEta            float64
+		minDelta          = math.Inf(1)
+		worstRegime       string
+		weightedNum       float64
+		weightedDen       float64
+		matchedBaseGenTok float64
+		matchedCandGenTok float64
+		matchedBaseReqs   float64
+		matchedCandReqs   float64
+		summaryParts      = make([]string, 0, len(comp))
+	)
+	for _, r := range comp {
+		if r.delta > r.eta {
+			improvedCount++
+		}
+		if r.delta < -r.eta {
+			regressedCount++
+		}
+		if r.eta > maxEta {
+			maxEta = r.eta
+		}
+		if r.delta < minDelta {
+			minDelta = r.delta
+			worstRegime = r.regime
+		}
+		weightedNum += r.weight * r.delta
+		weightedDen += r.weight
+		matchedBaseGenTok += r.base.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
+		matchedCandGenTok += r.cand.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
+		if r.hasRPS {
+			matchedBaseReqs += r.base.GoodputRequestsPerSecond * r.cand.ActiveSeconds
+			matchedCandReqs += r.cand.GoodputRequestsPerSecond * r.cand.ActiveSeconds
+		}
+		summaryParts = append(summaryParts, fmt.Sprintf("%s=%+.2f%%(eta=%.2f%%)", r.regime, r.delta*100.0, r.eta*100.0))
+	}
+	weightedDelta := weightedNum / weightedDen
+	tauCliff := effectiveSLOGateMaxRegimeRegressionFraction(gate, regFrac)
+
+	// Rule 2a: Systematic Multi-Regime No-Win Regression.
+	sysThreshold := min(regFrac, maxEta)
+	if improvedCount == 0 && regressedCount >= 2 && weightedDelta < -sysThreshold {
+		res.Failed = true
+		res.WaveformReason = waveformReasonSystematicRegression
+		res.Message = fmt.Sprintf(
+			"%s: 0/%d regimes improved, %d significantly regressed, inverse-variance weighted delta %+.2f%% < -%.2f%% [%s]",
+			waveformReasonSystematicRegression, len(comp), regressedCount,
+			weightedDelta*100.0, sysThreshold*100.0, strings.Join(summaryParts, ", "),
+		)
+		return res
+	}
+
+	// Rule 2b: Single-Regime Cliff.
+	if minDelta < -tauCliff {
+		res.Failed = true
+		res.WaveformReason = waveformReasonRegimeCliff
+		res.Message = fmt.Sprintf(
+			"%s: regime %q Goodput delta %+.2f%% breached single-regime cliff -%.2f%% [%s]",
+			waveformReasonRegimeCliff, worstRegime, minDelta*100.0, tauCliff*100.0, strings.Join(summaryParts, ", "),
+		)
+		return res
+	}
+
+	// Rule 2c: Matched-Regime Aggregate Breach (mix-adjusted across R_comp).
+	if gateGenTPS && matchedBaseGenTok > 0 {
+		matchedGenDelta := (matchedCandGenTok - matchedBaseGenTok) / matchedBaseGenTok
+		if matchedGenDelta < -regFrac {
+			res.Failed = true
+			res.Message = fmt.Sprintf(
+				"canary matched-regime aggregate generation Goodput delta %+.2f%% fell below allowed -%.2f%% [%s]",
+				matchedGenDelta*100.0, regFrac*100.0, strings.Join(summaryParts, ", "),
+			)
+			return res
+		}
+	}
+	if gateRPS && matchedBaseReqs > 0 {
+		matchedRPSDelta := (matchedCandReqs - matchedBaseReqs) / matchedBaseReqs
+		if matchedRPSDelta < -regFrac {
+			res.Failed = true
+			res.Message = fmt.Sprintf(
+				"canary matched-regime aggregate request Goodput delta %+.2f%% fell below allowed -%.2f%% [%s]",
+				matchedRPSDelta*100.0, regFrac*100.0, strings.Join(summaryParts, ", "),
+			)
+			return res
+		}
+	}
+
+	return res
 }
 
 func canaryCohortComparable(
@@ -1738,11 +2226,14 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
 	}
 
+	pluginDiag := pluginDiagnosticsFromAnsweringStates(answeringStates)
+
 	for _, key := range hold.TargetKernelKeys {
 		if curDispatch[key].RuntimeFallbacks > hold.BaselineDispatch[key].RuntimeFallbacks {
 			hold.Verdict = modelDeploymentCanaryVerdictFail
 			hold.Reason = "KernelLoadError"
 			hold.Message = fmt.Sprintf("forged kernel %q triggered a runtime fallback during canary observation", key)
+			hold.PluginDiagnostics = pluginDiag
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -1867,8 +2358,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			hold.BaselineSnapshot = baseSnap
 		}
 	}
-	if cohortComparable, why := canaryCohortComparable(baseSnap, gw); !cohortComparable {
-		return markInconclusive(why)
+	bothHaveRegimes := baseSnap != nil && len(baseSnap.ConcurrencyRegimes) > 0 && len(gw.ConcurrencyRegimes) > 0
+	if !bothHaveRegimes {
+		if cohortComparable, why := canaryCohortComparable(baseSnap, gw); !cohortComparable {
+			return markInconclusive(why)
+		}
 	}
 
 	var deltaApplicable, deltaEager, deltaCompiled, deltaReplay, deltaBypass int64
@@ -1884,6 +2378,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	deltaForgedHits := deltaEager + deltaCompiled + deltaReplay
 	recordForgerKernelDispatchDeltaMetrics(deltaEager, deltaCompiled, deltaReplay, deltaBypass)
 
+	regFrac := effectiveSLOGateMaxRegressionFraction(gate)
+	gateRPS, gateGenTPS := canaryGoodputRegressionAxes(sloCtx)
+	waveformEval := evaluateCanaryWaveformGate(baseSnap, gw, gate, minSamples, regFrac, gateRPS, gateGenTPS)
+
 	if effectiveSLOGateRequireDispatchHits(gate) {
 		if len(curDispatch) == 0 && len(curBoots) == 0 {
 			return markInconclusive("missing worker-rank kernel dispatch telemetry")
@@ -1898,6 +2396,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 				"canary observed %d applicable invocations on target kernel keys with 0 forged execution hits (compile_bypasses_delta=%d)",
 				deltaApplicable, deltaBypass,
 			)
+			hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+			hold.RegimeDeltas = waveformEval.RegimeDeltas
+			hold.PluginDiagnostics = pluginDiag
 			slot.CanaryHold = hold
 			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -1907,9 +2408,30 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		}
 	}
 
-	regFrac := effectiveSLOGateMaxRegressionFraction(gate)
-	gateRPS, gateGenTPS := canaryGoodputRegressionAxes(sloCtx)
-	if baseSnap != nil {
+	if waveformEval.Inconclusive {
+		return markInconclusive(waveformEval.InconclusiveReason)
+	}
+
+	if waveformEval.Failed {
+		hold.Verdict = modelDeploymentCanaryVerdictFail
+		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+		hold.WaveformReason = waveformEval.WaveformReason
+		hold.Message = waveformEval.Message
+		hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+		hold.RegimeDeltas = waveformEval.RegimeDeltas
+		hold.PluginDiagnostics = pluginDiag
+		slot.CanaryHold = hold
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		recordForgerCanarySLOVerdictMetric("fail")
+		return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+	}
+
+	// Only fall back to raw aggregate Goodput comparison when concurrency_regimes is absent on
+	// baseline or canary (legacy engine-sentinel). When both report concurrency_regimes, regime
+	// alignment and waveform rules above own the Goodput regression decision.
+	if !waveformEval.BothHaveRegimes && baseSnap != nil {
 		if gateRPS && baseSnap.GoodputRequestsPerSecond > 0 {
 			minRps := baseSnap.GoodputRequestsPerSecond * (1.0 - regFrac)
 			if gw.GoodputRequestsPerSecond < minRps {
@@ -1919,6 +2441,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 					"canary goodput_requests_per_second %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
 					gw.GoodputRequestsPerSecond, minRps, baseSnap.GoodputRequestsPerSecond, regFrac*100.0,
 				)
+				hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+				hold.RegimeDeltas = waveformEval.RegimeDeltas
+				hold.PluginDiagnostics = pluginDiag
 				slot.CanaryHold = hold
 				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 					return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -1936,6 +2461,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 					"canary goodput_generation_tokens_per_second %.4f fell below allowed threshold %.4f (baseline %.4f, maxRegression %.2f%%)",
 					gw.GoodputGenerationTokensPerSecond, minTps, baseSnap.GoodputGenerationTokensPerSecond, regFrac*100.0,
 				)
+				hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+				hold.RegimeDeltas = waveformEval.RegimeDeltas
+				hold.PluginDiagnostics = pluginDiag
 				slot.CanaryHold = hold
 				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 					return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -1952,6 +2480,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			"canary error_ci_high %.4f exceeded maxErrorRate %.4f",
 			gw.ErrorCIHigh, *query.MaxErrorRate,
 		)
+		hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+		hold.RegimeDeltas = waveformEval.RegimeDeltas
+		hold.PluginDiagnostics = pluginDiag
 		slot.CanaryHold = hold
 		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
@@ -1963,6 +2494,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	hold.Verdict = modelDeploymentCanaryVerdictPass
 	hold.Reason = "CanarySLOPassed"
 	hold.Message = "canary replacement slot passed Goodput and kernel dispatch verification"
+	hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+	hold.RegimeDeltas = waveformEval.RegimeDeltas
+	hold.PluginDiagnostics = pluginDiag
 	slot.CanaryHold = hold
 	recordForgerCanarySLOVerdictMetric("pass")
 	if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {

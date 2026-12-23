@@ -815,3 +815,178 @@ def test_window_boundary_stationarity_case2_ramp_idle_onset_and_heavy_tail() -> 
     )
     assert 30 <= ov_straddle["completed_before_window"] <= 42
     assert 15 <= ov_straddle["prior_window_completed"] <= 25
+
+
+def test_concurrency_regime_integral_stratifies_bursts_and_excludes_warmup() -> None:
+    now = [0.0]
+    obs = GoodputObserver(clock=lambda: now[0])
+
+    # Phase 0 (cold-start warmup window [0, 30]): 4 sequential low-concurrency requests.
+    for i in range(4):
+        t0 = 2.0 + i * 5.0
+        t1 = t0 + 3.0
+        req_id, _ = obs.begin_request(arrival_ts=t0)
+        obs.end_request(
+            req_id,
+            SanitizedRequestRecord(
+                arrival_ts=t0,
+                finish_ts=t1,
+                prompt_tokens=128,
+                generation_tokens=100,
+                ttft_milliseconds=200.0,
+                itl_milliseconds=25.0,
+                status_code=200,
+            ),
+        )
+
+    # Phase 1 (steady window [30, 120]):
+    # 1a. Low regime (c=1): 6 sequential requests over [35, 47] (active_seconds == 12.0s).
+    for i in range(6):
+        t0 = 35.0 + i * 2.0
+        t1 = t0 + 2.0
+        req_id, _ = obs.begin_request(arrival_ts=t0)
+        obs.end_request(
+            req_id,
+            SanitizedRequestRecord(
+                arrival_ts=t0,
+                finish_ts=t1,
+                prompt_tokens=256,
+                generation_tokens=200 + (i % 2) * 20,  # introduces non-zero CV
+                ttft_milliseconds=40.0 + i * 2.0,
+                itl_milliseconds=9.0 + i * 0.5,
+                status_code=200,
+            ),
+        )
+
+    # 1b. High regime burst (c=32): 32 concurrent requests over [50, 60] (active_seconds == 10.0s).
+    high_ids: list[int] = []
+    for _ in range(32):
+        req_id, _ = obs.begin_request(arrival_ts=50.0)
+        high_ids.append(req_id)
+    for idx, req_id in enumerate(high_ids):
+        obs.end_request(
+            req_id,
+            SanitizedRequestRecord(
+                arrival_ts=50.0,
+                finish_ts=60.0,
+                prompt_tokens=512,
+                generation_tokens=300 if idx < 31 else 0,
+                ttft_milliseconds=120.0 + idx,
+                itl_milliseconds=18.0 + (idx % 4),
+                status_code=200 if idx < 31 else 504,
+                timed_out=(idx == 31),
+            ),
+        )
+
+    # 1c. Saturated regime burst (c=36): 36 concurrent requests over [70, 80] (active_seconds == 10.0s).
+    sat_ids: list[int] = []
+    for _ in range(36):
+        req_id, _ = obs.begin_request(arrival_ts=70.0)
+        sat_ids.append(req_id)
+    for req_id in sat_ids:
+        obs.end_request(
+            req_id,
+            SanitizedRequestRecord(
+                arrival_ts=70.0,
+                finish_ts=80.0,
+                prompt_tokens=1024,
+                generation_tokens=400,
+                ttft_milliseconds=250.0,
+                itl_milliseconds=24.0,
+                status_code=200,
+            ),
+        )
+
+    # Query steady-state window (30, 120] — warmup [0, 30] MUST be completely excluded!
+    now[0] = 120.0
+    win = obs.compute_window(
+        window_seconds=90.0,
+        latency_quantile=0.95,
+        start_ts=30.0,
+        end_ts=120.0,
+    )
+    assert win["completed_before_window"] == 4
+    regimes = win["concurrency_regimes"]
+    assert set(regimes.keys()) == {"low", "high", "saturated"}
+    assert "medium" not in regimes
+
+    low = regimes["low"]
+    assert low["regime"] == "low"
+    assert low["concurrency_range"] == [1, 2]
+    assert low["sample_count"] == 6
+    assert low["n_good"] == 6
+    # Warmup's 12s in [0, 30] must NOT leak into steady-state window [30, 120]!
+    assert low["active_seconds"] == pytest.approx(12.0, abs=1e-6)
+    assert low["goodput_requests_per_second"] == pytest.approx(6.0 / 12.0, rel=1e-5)
+    assert low["goodput_generation_tokens_per_second"] == pytest.approx(
+        (3 * 200 + 3 * 220) / 12.0, rel=1e-5
+    )
+    assert low["request_tok_per_sec_cv"] > 0.0
+    assert low["ttft_p50_milliseconds"] == pytest.approx(45.0, abs=0.1)
+    assert low["ttft_milliseconds"] >= low["ttft_p50_milliseconds"]
+    assert low["itl_p50_milliseconds"] == pytest.approx(10.25, abs=0.1)
+    assert low["itl_milliseconds"] >= low["itl_p50_milliseconds"]
+    assert low["error_rate"] == pytest.approx(0.0)
+    assert low["isl_p50"] == pytest.approx(256.0)
+    assert low["osl_p50"] == pytest.approx(210.0)
+
+    high = regimes["high"]
+    assert high["regime"] == "high"
+    assert high["concurrency_range"] == [9, 32]
+    assert high["sample_count"] == 32
+    assert high["n_good"] == 31
+    assert high["active_seconds"] == pytest.approx(10.0, abs=1e-6)
+    assert high["goodput_generation_tokens_per_second"] == pytest.approx(
+        31 * 300 / 10.0, rel=1e-5
+    )
+    assert high["error_rate"] == pytest.approx(1.0 / 32.0, rel=1e-5)
+    assert high["isl_p50"] == pytest.approx(512.0)
+    assert high["osl_p50"] == pytest.approx(300.0)
+
+    sat = regimes["saturated"]
+    assert sat["regime"] == "saturated"
+    assert sat["concurrency_range"] == [33, 0]
+    assert sat["sample_count"] == 36
+    assert sat["n_good"] == 36
+    assert sat["active_seconds"] == pytest.approx(10.0, abs=1e-6)
+    assert sat["goodput_generation_tokens_per_second"] == pytest.approx(
+        36 * 400 / 10.0, rel=1e-5
+    )
+    assert sat["request_tok_per_sec_cv"] == pytest.approx(0.0)
+
+    # Reset clears integral, timeline, and records cleanly.
+    obs.reset()
+    empty = obs.compute_window(window_seconds=60.0, start_ts=60.0, end_ts=120.0)
+    assert empty["concurrency_regimes"] == {}
+
+
+def test_concurrency_regime_timeline_eviction_does_not_leak_pre_eviction_occupancy() -> (
+    None
+):
+    obs = GoodputObserver(max_records=64, clock=lambda: 500.0)
+    # Drive > 192 transitions to evict early entries from _concurrency_timeline (maxlen=192).
+    for i in range(150):
+        t0 = float(i * 2)
+        t1 = t0 + 1.0
+        req_id, _ = obs.begin_request(arrival_ts=t0)
+        obs.end_request(
+            req_id,
+            SanitizedRequestRecord(
+                arrival_ts=t0,
+                finish_ts=t1,
+                prompt_tokens=64,
+                generation_tokens=100,
+                status_code=200,
+            ),
+        )
+    # Query a wide window whose start_ts precedes the earliest retained timeline entry;
+    # active_seconds must never exceed retained occupancy or eff_window_s.
+    win = obs.compute_window(window_seconds=400.0, start_ts=0.0, end_ts=400.0)
+    low = win["concurrency_regimes"]["low"]
+    assert 0.0 < low["active_seconds"] <= 150.0
+    # Query strictly within the retained tail (260, 300] -> exact 20 requests x 1.0s = 20.0s.
+    tail = obs.compute_window(window_seconds=40.0, start_ts=260.0, end_ts=300.0)
+    assert tail["concurrency_regimes"]["low"]["sample_count"] == 20
+    assert tail["concurrency_regimes"]["low"]["active_seconds"] == pytest.approx(
+        20.0, abs=1e-6
+    )

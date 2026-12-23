@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import re
@@ -9,12 +10,152 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 MAX_RETAINED_RECORDS = 16_384
 CLIENT_CANCEL_INCONCLUSIVE_THRESHOLD = 0.20
 _Z_95 = 1.959963984540054
+
+# Universal dyadic concurrency regimes: [min, max] where max=0 denotes unbounded.
+CONCURRENCY_REGIMES: tuple[tuple[str, int, int], ...] = (
+    ("low", 1, 2),
+    ("medium", 3, 8),
+    ("high", 9, 32),
+    ("saturated", 33, 0),
+)
+_REGIME_INDEX: dict[str, int] = {
+    name: idx for idx, (name, _, _) in enumerate(CONCURRENCY_REGIMES)
+}
+_REGIME_RANGES: dict[str, list[int]] = {
+    name: [lo, hi] for name, lo, hi in CONCURRENCY_REGIMES
+}
+
+
+def _classify_concurrency_regime(concurrency: float) -> str:
+    """Assign experienced or instantaneous concurrency (>= 1.0) to a dyadic regime."""
+    if not math.isfinite(concurrency) or concurrency <= 2.5:
+        return "low"
+    if concurrency <= 8.5:
+        return "medium"
+    if concurrency <= 32.5:
+        return "high"
+    return "saturated"
+
+
+def _cum_regime_seconds_at(
+    timeline_ts: Sequence[float],
+    timeline: Sequence[tuple[float, int, tuple[float, float, float, float]]],
+    q_ts: float,
+) -> list[float]:
+    if not timeline_ts:
+        return [0.0, 0.0, 0.0, 0.0]
+    idx = bisect.bisect_right(timeline_ts, q_ts) - 1
+    if idx < 0:
+        base = timeline[0][2]
+        return [base[0], base[1], base[2], base[3]]
+    t_k, n_k, snap = timeline[idx]
+    out = [snap[0], snap[1], snap[2], snap[3]]
+    if n_k > 0 and q_ts > t_k:
+        r_idx = _REGIME_INDEX[_classify_concurrency_regime(float(n_k))]
+        out[r_idx] += q_ts - t_k
+    return out
+
+
+def _reconstruct_record_concurrency(
+    all_records: Sequence[SanitizedRequestRecord],
+    eff_start: float,
+    eff_end: float,
+) -> tuple[dict[int, float], list[float]]:
+    """Reconstruct per-record experienced concurrency and window regime occupancy for
+    records inserted directly via record_completion() without begin/end_request transitions."""
+    events: list[tuple[float, int]] = []
+    for rec in all_records:
+        if rec.finish_ts >= rec.arrival_ts:
+            events.append((rec.arrival_ts, 1))
+            events.append((rec.finish_ts, -1))
+    if not events:
+        return {}, [0.0, 0.0, 0.0, 0.0]
+    # Process arrivals before departures at identical timestamps so concurrent bursts
+    # are counted together.
+    events.sort(key=lambda item: (item[0], -item[1]))
+
+    ts_points: list[float] = []
+    cum_integral: list[float] = []
+    n_after_list: list[int] = []
+    cum_regimes: list[tuple[float, float, float, float]] = []
+
+    n_cur = 0
+    integral = 0.0
+    reg_s = [0.0, 0.0, 0.0, 0.0]
+    last_t = events[0][0]
+
+    idx = 0
+    total_events = len(events)
+    while idx < total_events:
+        t = events[idx][0]
+        dt = t - last_t
+        if dt > 0.0 and n_cur > 0:
+            integral += n_cur * dt
+            r_idx = _REGIME_INDEX[_classify_concurrency_regime(float(n_cur))]
+            reg_s[r_idx] += dt
+        while idx < total_events and events[idx][0] == t:
+            n_cur = max(0, n_cur + events[idx][1])
+            idx += 1
+        ts_points.append(t)
+        cum_integral.append(integral)
+        n_after_list.append(n_cur)
+        cum_regimes.append((reg_s[0], reg_s[1], reg_s[2], reg_s[3]))
+        last_t = t
+
+    def _integral_at(q_t: float) -> float:
+        pos = bisect.bisect_right(ts_points, q_t) - 1
+        if pos < 0:
+            return 0.0
+        val = cum_integral[pos]
+        if n_after_list[pos] > 0 and q_t > ts_points[pos]:
+            val += n_after_list[pos] * (q_t - ts_points[pos])
+        return val
+
+    def _reg_at(q_t: float) -> list[float]:
+        pos = bisect.bisect_right(ts_points, q_t) - 1
+        if pos < 0:
+            return [0.0, 0.0, 0.0, 0.0]
+        snap = cum_regimes[pos]
+        out = [snap[0], snap[1], snap[2], snap[3]]
+        if n_after_list[pos] > 0 and q_t > ts_points[pos]:
+            r_idx = _REGIME_INDEX[
+                _classify_concurrency_regime(float(n_after_list[pos]))
+            ]
+            out[r_idx] += q_t - ts_points[pos]
+        return out
+
+    start_reg = _reg_at(eff_start)
+    end_reg = _reg_at(eff_end)
+    win_active = [max(0.0, end_reg[i] - start_reg[i]) for i in range(4)]
+
+    rec_conc: dict[int, float] = {}
+    for rec in all_records:
+        if rec.experienced_concurrency is not None:
+            continue
+        dur = max(rec.finish_ts - rec.arrival_ts, 1e-6)
+        delta_i = max(0.0, _integral_at(rec.finish_ts) - _integral_at(rec.arrival_ts))
+        rec_conc[id(rec)] = max(1.0, delta_i / dur)
+    return rec_conc, win_active
+
+
+def _sample_cv(values: Sequence[float]) -> float:
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    if mean <= 0.0 or not math.isfinite(mean):
+        return 0.0
+    var = sum((v - mean) ** 2 for v in values) / (n - 1)
+    if var <= 0.0 or not math.isfinite(var):
+        return 0.0
+    return math.sqrt(var) / mean
+
 
 INFERENCE_PATHS: frozenset[str] = frozenset(
     {
@@ -43,6 +184,7 @@ class SanitizedRequestRecord:
     status_code: int = 200
     timed_out: bool = False
     client_cancelled: bool = False
+    experienced_concurrency: float | None = None
 
 
 def _empirical_quantile(sorted_vals: Sequence[float], q: float) -> float:
@@ -160,11 +302,49 @@ class GoodputObserver:
         self._duration_clock = clock or time.monotonic
         self._records: deque[SanitizedRequestRecord] = deque(maxlen=self._max_records)
         self._in_flight_arrivals: dict[int, float] = {}
+        self._in_flight_start_integral: dict[int, float] = {}
         self._next_req_id = 0
+        self._last_integral_ts: float | None = None
+        self._concurrency_integral: float = 0.0
+        self._cum_regime_seconds: list[float] = [0.0, 0.0, 0.0, 0.0]
+        timeline_cap = self._max_records * 2 + 64
+        self._timeline_ts: deque[float] = deque(maxlen=timeline_cap)
+        self._concurrency_timeline: deque[
+            tuple[float, int, tuple[float, float, float, float]]
+        ] = deque(maxlen=timeline_cap)
         self._evicted_valid_finish_ts: deque[float] = deque(maxlen=self._max_records)
         self._evicted_overflow_count = 0
         self._evicted_overflow_min_ts: float | None = None
         self._evicted_overflow_max_ts: float | None = None
+
+    def _advance_integral_locked(self, ts: float) -> float:
+        """Advance cumulative concurrency integral I(t) and per-regime occupancy T_r in O(1)."""
+        if self._last_integral_ts is None:
+            self._last_integral_ts = ts
+            return ts
+        eff_ts = max(ts, self._last_integral_ts)
+        dt = eff_ts - self._last_integral_ts
+        n_cur = len(self._in_flight_arrivals)
+        if dt > 0.0 and n_cur > 0:
+            self._concurrency_integral += n_cur * dt
+            r_idx = _REGIME_INDEX[_classify_concurrency_regime(float(n_cur))]
+            self._cum_regime_seconds[r_idx] += dt
+        self._last_integral_ts = eff_ts
+        return eff_ts
+
+    def _record_timeline_locked(self, eff_ts: float) -> None:
+        n_after = len(self._in_flight_arrivals)
+        snap = (
+            self._cum_regime_seconds[0],
+            self._cum_regime_seconds[1],
+            self._cum_regime_seconds[2],
+            self._cum_regime_seconds[3],
+        )
+        if self._timeline_ts and self._timeline_ts[-1] == eff_ts:
+            self._concurrency_timeline[-1] = (eff_ts, n_after, snap)
+        else:
+            self._timeline_ts.append(eff_ts)
+            self._concurrency_timeline.append((eff_ts, n_after, snap))
 
     def _append_record_locked(self, record: SanitizedRequestRecord) -> None:
         if len(self._records) == self._records.maxlen:
@@ -193,10 +373,13 @@ class GoodputObserver:
         """Register an in-flight request; returns (req_token, concurrent_in_flight_before)."""
         ts = float(self._clock() if arrival_ts is None else arrival_ts)
         with self._lock:
+            eff_ts = self._advance_integral_locked(ts)
             before = len(self._in_flight_arrivals)
             self._next_req_id += 1
             req_id = self._next_req_id
             self._in_flight_arrivals[req_id] = ts
+            self._in_flight_start_integral[req_id] = self._concurrency_integral
+            self._record_timeline_locked(eff_ts)
             return req_id, before
 
     def end_request(
@@ -206,8 +389,22 @@ class GoodputObserver:
     ) -> None:
         """Complete an in-flight request and append its sanitized summary."""
         with self._lock:
+            eff_ts = self._advance_integral_locked(float(record.finish_ts))
+            start_ts: float | None = None
+            start_integral: float | None = None
             if req_id is not None:
-                self._in_flight_arrivals.pop(req_id, None)
+                start_ts = self._in_flight_arrivals.pop(req_id, None)
+                start_integral = self._in_flight_start_integral.pop(req_id, None)
+            self._record_timeline_locked(eff_ts)
+            if (
+                record.experienced_concurrency is None
+                and start_ts is not None
+                and start_integral is not None
+            ):
+                dur = max(float(record.finish_ts) - start_ts, 1e-6)
+                delta_i = max(0.0, self._concurrency_integral - start_integral)
+                exp_c = max(1.0, delta_i / dur)
+                record = replace(record, experienced_concurrency=exp_c)
             self._append_record_locked(record)
 
     def record_completion(self, record: SanitizedRequestRecord) -> None:
@@ -219,6 +416,12 @@ class GoodputObserver:
         with self._lock:
             self._records.clear()
             self._in_flight_arrivals.clear()
+            self._in_flight_start_integral.clear()
+            self._last_integral_ts = None
+            self._concurrency_integral = 0.0
+            self._cum_regime_seconds = [0.0, 0.0, 0.0, 0.0]
+            self._timeline_ts.clear()
+            self._concurrency_timeline.clear()
             self._evicted_valid_finish_ts.clear()
             self._evicted_overflow_count = 0
             self._evicted_overflow_min_ts = None
@@ -248,6 +451,8 @@ class GoodputObserver:
         with self._lock:
             all_records = list(self._records)
             active_arrivals = list(self._in_flight_arrivals.values())
+            timeline_ts = list(self._timeline_ts)
+            timeline = list(self._concurrency_timeline)
             evicted_finish_ts = list(self._evicted_valid_finish_ts)
             evicted_overflow_count = self._evicted_overflow_count
             evicted_overflow_min_ts = self._evicted_overflow_min_ts
@@ -309,26 +514,79 @@ class GoodputObserver:
         isl_samples: list[int] = []
         osl_samples: list[int] = []
 
+        # Compute exact per-regime active occupancy over (eff_start, eff_end] from the O(1)
+        # transition timeline, with sweep-line fallback only for records inserted via
+        # record_completion() without begin_request/end_request.
+        start_cum = _cum_regime_seconds_at(timeline_ts, timeline, eff_start)
+        end_cum = _cum_regime_seconds_at(timeline_ts, timeline, eff_end)
+        regime_active_seconds = [max(0.0, end_cum[i] - start_cum[i]) for i in range(4)]
+
+        needs_reconstruct = any(
+            rec.experienced_concurrency is None for rec in window_records
+        )
+        reconstructed_conc: dict[int, float] = {}
+        reconstructed_active = [0.0, 0.0, 0.0, 0.0]
+        if needs_reconstruct:
+            reconstructed_conc, reconstructed_active = _reconstruct_record_concurrency(
+                all_records, eff_start, eff_end
+            )
+            for idx in range(4):
+                if (
+                    regime_active_seconds[idx] <= 0.0
+                    and reconstructed_active[idx] > 0.0
+                ):
+                    regime_active_seconds[idx] = reconstructed_active[idx]
+
+        regime_buckets: dict[str, dict[str, Any]] = {
+            name: {
+                "sample_count": 0,
+                "n_good": 0,
+                "sum_good_gen_tokens": 0,
+                "error_or_timeout_count": 0,
+                "req_tok_per_sec": [],
+                "ttft": [],
+                "itl": [],
+                "isl": [],
+                "osl": [],
+            }
+            for name, _, _ in CONCURRENCY_REGIMES
+        }
+
         for rec in window_records:
             if rec.client_cancelled or rec.status_code == 499:
                 client_cancelled_count += 1
                 continue
 
+            exp_c = (
+                rec.experienced_concurrency
+                if rec.experienced_concurrency is not None
+                else reconstructed_conc.get(id(rec), 1.0)
+            )
+            regime_name = _classify_concurrency_regime(exp_c)
+            rb = regime_buckets[regime_name]
+
             total_completed += 1
+            rb["sample_count"] += 1
             prompt_toks = max(0, int(rec.prompt_tokens))
             gen_toks = max(0, int(rec.generation_tokens))
             isl_samples.append(prompt_toks)
             osl_samples.append(gen_toks)
+            rb["isl"].append(prompt_toks)
+            rb["osl"].append(gen_toks)
 
             is_server_err = (
                 rec.timed_out or rec.status_code >= 500 or rec.status_code in (408, 504)
             )
             if is_server_err:
                 error_or_timeout_count += 1
+                rb["error_or_timeout_count"] += 1
                 continue
 
             if not (200 <= rec.status_code < 300):
                 continue
+
+            req_dur_s = max(rec.finish_ts - rec.arrival_ts, 1e-6)
+            rb["req_tok_per_sec"].append(float(gen_toks) / req_dur_s)
 
             if (
                 first_window_completion_ts is None
@@ -351,6 +609,7 @@ class GoodputObserver:
                 else max(0.0, (rec.finish_ts - rec.arrival_ts) * 1000.0)
             )
             ttft_samples.append(eff_ttft)
+            rb["ttft"].append(eff_ttft)
 
             if rec.prefill_compute_milliseconds is not None and math.isfinite(
                 rec.prefill_compute_milliseconds
@@ -365,7 +624,9 @@ class GoodputObserver:
                 and rec.itl_milliseconds is not None
                 and math.isfinite(rec.itl_milliseconds)
             ):
-                itl_samples.append(max(0.0, float(rec.itl_milliseconds)))
+                eff_itl = max(0.0, float(rec.itl_milliseconds))
+                itl_samples.append(eff_itl)
+                rb["itl"].append(eff_itl)
 
             ttft_ok = (
                 True
@@ -385,6 +646,8 @@ class GoodputObserver:
                 n_good += 1
                 sum_good_generation_tokens += gen_toks
                 sum_good_tokens_sq += float(gen_toks * gen_toks)
+                rb["n_good"] += 1
+                rb["sum_good_gen_tokens"] += gen_toks
 
         ttft_samples.sort()
         prefill_compute_samples.sort()
@@ -435,6 +698,39 @@ class GoodputObserver:
             round((h2_n - h1_n) / math.sqrt(req_total), 6) if req_total > 0 else None
         )
 
+        concurrency_regimes: dict[str, dict[str, Any]] = {}
+        for idx, (regime_name, _, _) in enumerate(CONCURRENCY_REGIMES):
+            rb = regime_buckets[regime_name]
+            r_samples = int(rb["sample_count"])
+            if r_samples <= 0:
+                continue
+            r_active_s = regime_active_seconds[idx]
+            r_denom = max(r_active_s, 1e-6)
+            r_ttft = sorted(rb["ttft"])
+            r_itl = sorted(rb["itl"])
+            r_isl = sorted(float(v) for v in rb["isl"])
+            r_osl = sorted(float(v) for v in rb["osl"])
+            r_good = int(rb["n_good"])
+            r_good_toks = int(rb["sum_good_gen_tokens"])
+            r_err = int(rb["error_or_timeout_count"])
+            concurrency_regimes[regime_name] = {
+                "regime": regime_name,
+                "concurrency_range": list(_REGIME_RANGES[regime_name]),
+                "sample_count": r_samples,
+                "n_good": r_good,
+                "active_seconds": round(r_active_s, 6),
+                "goodput_requests_per_second": round(r_good / r_denom, 6),
+                "goodput_generation_tokens_per_second": round(r_good_toks / r_denom, 6),
+                "request_tok_per_sec_cv": round(_sample_cv(rb["req_tok_per_sec"]), 6),
+                "ttft_p50_milliseconds": round(_empirical_quantile(r_ttft, 0.50), 3),
+                "ttft_milliseconds": round(_empirical_quantile(r_ttft, eff_q), 3),
+                "itl_p50_milliseconds": round(_empirical_quantile(r_itl, 0.50), 3),
+                "itl_milliseconds": round(_empirical_quantile(r_itl, eff_q), 3),
+                "error_rate": round(r_err / r_samples, 6),
+                "isl_p50": round(_empirical_quantile(r_isl, 0.50), 3),
+                "osl_p50": round(_empirical_quantile(r_osl, 0.50), 3),
+            }
+
         return {
             "window_seconds": round(eff_window_s, 3),
             "window_start_ts": round(eff_start, 6),
@@ -478,6 +774,7 @@ class GoodputObserver:
             "error_ci_high": round(error_ci_high, 6),
             "isl_quantiles": _quantiles_summary(isl_samples),
             "osl_quantiles": _quantiles_summary(osl_samples),
+            "concurrency_regimes": concurrency_regimes,
             "inconclusive_reason": inconclusive_reason,
         }
 
@@ -652,6 +949,7 @@ async def observe_inference_asgi_call(
 
 __all__ = [
     "CLIENT_CANCEL_INCONCLUSIVE_THRESHOLD",
+    "CONCURRENCY_REGIMES",
     "INFERENCE_PATHS",
     "MAX_RETAINED_RECORDS",
     "GoodputObserver",

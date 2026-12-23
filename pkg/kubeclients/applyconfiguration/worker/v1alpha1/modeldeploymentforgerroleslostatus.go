@@ -38,6 +38,11 @@ type ModelDeploymentForgerRoleSLOStatusApplyConfiguration struct {
 	// convergence snapshot in PromotedGoodputBaseline.
 	//
 	LiveGoodput *ModelDeploymentForgerGoodputBaselineApplyConfiguration `json:"liveGoodput,omitempty"`
+	// LastPostDeployFeedback retains a bounded ring buffer (at most 8 entries, oldest evicted first)
+	// of structured post-deploy rollback, hard-quarantine, and SLO-reopen feedback forwarded to
+	// subsequent ForgeSandbox generations.
+	//
+	LastPostDeployFeedback []ModelDeploymentForgerPostDeployFeedbackApplyConfiguration `json:"lastPostDeployFeedback,omitempty"`
 }
 
 // ModelDeploymentForgerRoleSLOStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleSLOStatus type for use with
@@ -91,5 +96,18 @@ func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithCalibratedTar
 // If called multiple times, the LiveGoodput field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithLiveGoodput(value *ModelDeploymentForgerGoodputBaselineApplyConfiguration) *ModelDeploymentForgerRoleSLOStatusApplyConfiguration {
 	b.LiveGoodput = value
+	return b
+}
+
+// WithLastPostDeployFeedback adds the given value to the LastPostDeployFeedback field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the LastPostDeployFeedback field.
+func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithLastPostDeployFeedback(values ...*ModelDeploymentForgerPostDeployFeedbackApplyConfiguration) *ModelDeploymentForgerRoleSLOStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithLastPostDeployFeedback")
+		}
+		b.LastPostDeployFeedback = append(b.LastPostDeployFeedback, *values[i])
+	}
 	return b
 }

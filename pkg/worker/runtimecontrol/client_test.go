@@ -844,3 +844,113 @@ func TestRuntimeEnvironmentAndDispatchByFormatDecode(t *testing.T) {
 		}, payload.RuntimeEnvironment)
 	})
 }
+
+func TestGoodputWindowAndPluginPostDeployDiagnosticsDecode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("GoodputWindowResponse decodes concurrency_regimes including unbounded saturated", func(t *testing.T) {
+		t.Parallel()
+		raw := `{
+			"boot_id": "boot-wave",
+			"window_seconds": 60,
+			"total_completed": 68,
+			"n_good": 67,
+			"goodput_generation_tokens_per_second": 420.5,
+			"concurrency_regimes": {
+				"high": {
+					"regime": "high",
+					"concurrency_range": [9, 32],
+					"sample_count": 32,
+					"n_good": 31,
+					"active_seconds": 10.0,
+					"goodput_requests_per_second": 3.1,
+					"goodput_generation_tokens_per_second": 930.0,
+					"request_tok_per_sec_cv": 0.04,
+					"ttft_p50_milliseconds": 120.0,
+					"ttft_milliseconds": 150.0,
+					"itl_p50_milliseconds": 18.0,
+					"itl_milliseconds": 22.0,
+					"error_rate": 0.03125,
+					"isl_p50": 512.0,
+					"osl_p50": 300.0
+				},
+				"saturated": {
+					"regime": "saturated",
+					"concurrency_range": [33, 0],
+					"sample_count": 36,
+					"n_good": 36,
+					"active_seconds": 10.0,
+					"goodput_requests_per_second": 3.6,
+					"goodput_generation_tokens_per_second": 1440.0,
+					"request_tok_per_sec_cv": 0.02,
+					"ttft_p50_milliseconds": 240.0,
+					"ttft_milliseconds": 290.0,
+					"itl_p50_milliseconds": 24.0,
+					"itl_milliseconds": 29.0,
+					"error_rate": 0.0,
+					"isl_p50": 1024.0,
+					"osl_p50": 400.0
+				}
+			}
+		}`
+		var gw GoodputWindowResponse
+		require.NoError(t, json.Unmarshal([]byte(raw), &gw))
+		require.Len(t, gw.ConcurrencyRegimes, 2)
+		require.Equal(t, [2]int{9, 32}, gw.ConcurrencyRegimes["high"].ConcurrencyRange)
+		require.Equal(t, [2]int{33, 0}, gw.ConcurrencyRegimes["saturated"].ConcurrencyRange)
+		require.InDelta(t, 0.04, gw.ConcurrencyRegimes["high"].RequestTokPerSecCV, 1e-9)
+		require.InDelta(t, 1440.0, gw.ConcurrencyRegimes["saturated"].GoodputGenerationTokensPerSecond, 1e-9)
+	})
+
+	t.Run("RuntimeConfigState decodes plugin_post_deploy_diagnostics snake_case, camelCase, and absent fail-open", func(t *testing.T) {
+		t.Parallel()
+		var legacy RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(`{"engine":"vllm","boot_id":"b0","ready":true}`), &legacy))
+		require.Nil(t, legacy.PluginPostDeployDiagnostics)
+
+		var snake RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"engine": "vllm",
+			"boot_id": "b1",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"dispatch_mode": "torch_compile_graph",
+				"compiled_hits_ratio": 0.92,
+				"graph_replay_ratio": 0.85,
+				"slow_path_triggers": 3,
+				"runtime_fallbacks": 0,
+				"ar_fusion_preserved_count": 4,
+				"warnings": ["shape_guard_miss"]
+			}
+		}`), &snake))
+		require.NotNil(t, snake.PluginPostDeployDiagnostics)
+		require.Equal(t, "torch_compile_graph", snake.PluginPostDeployDiagnostics.DispatchMode)
+		require.NotNil(t, snake.PluginPostDeployDiagnostics.CompiledHitsRatio)
+		require.InDelta(t, 0.92, *snake.PluginPostDeployDiagnostics.CompiledHitsRatio, 1e-9)
+		require.NotNil(t, snake.PluginPostDeployDiagnostics.GraphReplayRatio)
+		require.InDelta(t, 0.85, *snake.PluginPostDeployDiagnostics.GraphReplayRatio, 1e-9)
+		require.Equal(t, int64(3), snake.PluginPostDeployDiagnostics.SlowPathTriggers)
+		require.Equal(t, int64(4), snake.PluginPostDeployDiagnostics.ARFusionPreservedCount)
+		require.Equal(t, []string{"shape_guard_miss"}, snake.PluginPostDeployDiagnostics.Warnings)
+
+		var camel RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"engine": "sglang",
+			"boot_id": "b2",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"dispatchMode": "eager_fallback",
+				"compiledHitsRatio": 0.0,
+				"graphReplayRatio": 0.5,
+				"slowPathTriggers": 1,
+				"runtimeFallbacks": 2,
+				"arFusionPreservedCount": 0
+			}
+		}`), &camel))
+		require.NotNil(t, camel.PluginPostDeployDiagnostics)
+		require.Equal(t, "eager_fallback", camel.PluginPostDeployDiagnostics.DispatchMode)
+		require.InDelta(t, 0.0, *camel.PluginPostDeployDiagnostics.CompiledHitsRatio, 1e-9)
+		require.InDelta(t, 0.5, *camel.PluginPostDeployDiagnostics.GraphReplayRatio, 1e-9)
+		require.Equal(t, int64(2), camel.PluginPostDeployDiagnostics.RuntimeFallbacks)
+	})
+}

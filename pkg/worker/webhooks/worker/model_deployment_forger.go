@@ -1506,6 +1506,14 @@ func validateModelDeploymentForgerSLOGate(
 			"must be between 0 and 100",
 		))
 	}
+	if gate.MaxRegimeGoodputRegressionPercent != nil &&
+		(gate.MaxRegimeGoodputRegressionPercent.Cmp(modelDeploymentForgerZeroQty) < 0 ||
+			gate.MaxRegimeGoodputRegressionPercent.Cmp(modelDeploymentForgerOneHundredQty) > 0) {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("maxRegimeGoodputRegressionPercent"), gate.MaxRegimeGoodputRegressionPercent.String(),
+			"must be between 0 and 100",
+		))
+	}
 	if gate.MaxInconclusiveWindows < modelDeploymentForgerMinInconclusiveWindows ||
 		gate.MaxInconclusiveWindows > modelDeploymentForgerMaxInconclusiveWindows {
 		errs = append(errs, field.Invalid(

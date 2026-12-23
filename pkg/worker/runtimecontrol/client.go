@@ -249,6 +249,80 @@ func (e *RuntimeEnvironment) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// PluginPostDeployDiagnostics captures optional post-deploy runtime plugin dispatch and fusion
+// diagnostics reported by /gpustack/v1/runtime_config. It accepts both snake_case (Python
+// sentinel) and camelCase JSON field names and fails open when absent.
+type PluginPostDeployDiagnostics struct {
+	DispatchMode           string   `json:"dispatch_mode,omitempty"`
+	CompiledHitsRatio      *float64 `json:"compiled_hits_ratio,omitempty"`
+	GraphReplayRatio       *float64 `json:"graph_replay_ratio,omitempty"`
+	SlowPathTriggers       int64    `json:"slow_path_triggers,omitempty"`
+	RuntimeFallbacks       int64    `json:"runtime_fallbacks,omitempty"`
+	ARFusionPreservedCount int64    `json:"ar_fusion_preserved_count,omitempty"`
+	Warnings               []string `json:"warnings,omitempty"`
+}
+
+// UnmarshalJSON decodes PluginPostDeployDiagnostics from either snake_case or camelCase fields.
+func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		DispatchMode           string   `json:"dispatch_mode"`
+		DispatchModeCamel      string   `json:"dispatchMode"`
+		CompiledHitsRatio      *float64 `json:"compiled_hits_ratio"`
+		CompiledHitsRatioCamel *float64 `json:"compiledHitsRatio"`
+		GraphReplayRatio       *float64 `json:"graph_replay_ratio"`
+		GraphReplayRatioCamel  *float64 `json:"graphReplayRatio"`
+		SlowPathTriggers       *int64   `json:"slow_path_triggers"`
+		SlowPathTriggersCamel  *int64   `json:"slowPathTriggers"`
+		RuntimeFallbacks       *int64   `json:"runtime_fallbacks"`
+		RuntimeFallbacksCamel  *int64   `json:"runtimeFallbacks"`
+		ARFusionPreservedCount *int64   `json:"ar_fusion_preserved_count"`
+		ARFusionPreservedCamel *int64   `json:"arFusionPreservedCount"`
+		Warnings               []string `json:"warnings"`
+	}
+	var raw wire
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if s := strings.TrimSpace(raw.DispatchMode); s != "" {
+		d.DispatchMode = s
+	} else {
+		d.DispatchMode = strings.TrimSpace(raw.DispatchModeCamel)
+	}
+	if raw.CompiledHitsRatio != nil {
+		v := *raw.CompiledHitsRatio
+		d.CompiledHitsRatio = &v
+	} else if raw.CompiledHitsRatioCamel != nil {
+		v := *raw.CompiledHitsRatioCamel
+		d.CompiledHitsRatio = &v
+	}
+	if raw.GraphReplayRatio != nil {
+		v := *raw.GraphReplayRatio
+		d.GraphReplayRatio = &v
+	} else if raw.GraphReplayRatioCamel != nil {
+		v := *raw.GraphReplayRatioCamel
+		d.GraphReplayRatio = &v
+	}
+	if raw.SlowPathTriggers != nil {
+		d.SlowPathTriggers = *raw.SlowPathTriggers
+	} else if raw.SlowPathTriggersCamel != nil {
+		d.SlowPathTriggers = *raw.SlowPathTriggersCamel
+	}
+	if raw.RuntimeFallbacks != nil {
+		d.RuntimeFallbacks = *raw.RuntimeFallbacks
+	} else if raw.RuntimeFallbacksCamel != nil {
+		d.RuntimeFallbacks = *raw.RuntimeFallbacksCamel
+	}
+	if raw.ARFusionPreservedCount != nil {
+		d.ARFusionPreservedCount = *raw.ARFusionPreservedCount
+	} else if raw.ARFusionPreservedCamel != nil {
+		d.ARFusionPreservedCount = *raw.ARFusionPreservedCamel
+	}
+	if len(raw.Warnings) > 0 {
+		d.Warnings = append([]string(nil), raw.Warnings...)
+	}
+	return nil
+}
+
 // KernelDispatchFormatStats records monotonic per-artifact-format kernel execution and fallback
 // counters reported by the engine sentinel.
 type KernelDispatchFormatStats struct {
@@ -274,43 +348,45 @@ func (s KernelDispatchFormatStats) EffectiveForgedExecutions() int64 {
 
 // RankReceipt captures per-rank convergence metadata returned by /gpustack/v1/runtime_config.
 type RankReceipt struct {
-	RankID                 int                                  `json:"rank_id"`
-	BootID                 string                               `json:"boot_id"`
-	MembershipEpoch        int64                                `json:"membership_epoch"`
-	AppliedDigest          string                               `json:"applied_digest"`
-	Values                 map[string]any                       `json:"values,omitempty"`
-	LoadedKernelKeys       []string                             `json:"loaded_kernel_keys,omitempty"`
-	DispatchManifestDigest string                               `json:"dispatch_manifest_digest,omitempty"`
-	KernelLoadError        string                               `json:"kernel_load_error,omitempty"`
-	WorkerBootID           string                               `json:"worker_boot_id,omitempty"`
-	KernelDispatchStats    map[string]KernelDispatchStats       `json:"kernel_dispatch_stats,omitempty"`
-	WorkerRanks            []WorkerRankKernelState              `json:"worker_ranks,omitempty"`
-	RuntimeEnvironment     *RuntimeEnvironment                  `json:"runtime_environment,omitempty"`
-	KernelDispatchByFormat map[string]KernelDispatchFormatStats `json:"kernel_dispatch_by_format,omitempty"`
+	RankID                      int                                  `json:"rank_id"`
+	BootID                      string                               `json:"boot_id"`
+	MembershipEpoch             int64                                `json:"membership_epoch"`
+	AppliedDigest               string                               `json:"applied_digest"`
+	Values                      map[string]any                       `json:"values,omitempty"`
+	LoadedKernelKeys            []string                             `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest      string                               `json:"dispatch_manifest_digest,omitempty"`
+	KernelLoadError             string                               `json:"kernel_load_error,omitempty"`
+	WorkerBootID                string                               `json:"worker_boot_id,omitempty"`
+	KernelDispatchStats         map[string]KernelDispatchStats       `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks                 []WorkerRankKernelState              `json:"worker_ranks,omitempty"`
+	RuntimeEnvironment          *RuntimeEnvironment                  `json:"runtime_environment,omitempty"`
+	KernelDispatchByFormat      map[string]KernelDispatchFormatStats `json:"kernel_dispatch_by_format,omitempty"`
+	PluginPostDeployDiagnostics *PluginPostDeployDiagnostics         `json:"plugin_post_deploy_diagnostics,omitempty"`
 }
 
 // RuntimeConfigState matches GET and POST /gpustack/v1/runtime_config responses.
 type RuntimeConfigState struct {
-	Engine                 string                               `json:"engine"`
-	BootID                 string                               `json:"boot_id"`
-	MembershipEpoch        int64                                `json:"membership_epoch"`
-	ObservedGeneration     *int64                               `json:"observed_generation"`
-	AppliedConfigDigest    string                               `json:"applied_config_digest"`
-	LastOperationID        string                               `json:"last_operation_id"`
-	Ready                  bool                                 `json:"ready"`
-	Paused                 bool                                 `json:"paused"`
-	SupportedFields        []string                             `json:"supported_fields"`
-	UnsupportedFields      []string                             `json:"unsupported_fields"`
-	BootDefaults           map[string]any                       `json:"boot_defaults"`
-	Ranks                  []RankReceipt                        `json:"ranks"`
-	Values                 map[string]any                       `json:"values"`
-	LoadedKernelKeys       []string                             `json:"loaded_kernel_keys,omitempty"`
-	DispatchManifestDigest string                               `json:"dispatch_manifest_digest,omitempty"`
-	KernelLoadError        string                               `json:"kernel_load_error,omitempty"`
-	KernelDispatchStats    map[string]KernelDispatchStats       `json:"kernel_dispatch_stats,omitempty"`
-	WorkerRanks            []WorkerRankKernelState              `json:"worker_ranks,omitempty"`
-	RuntimeEnvironment     *RuntimeEnvironment                  `json:"runtime_environment,omitempty"`
-	KernelDispatchByFormat map[string]KernelDispatchFormatStats `json:"kernel_dispatch_by_format,omitempty"`
+	Engine                      string                               `json:"engine"`
+	BootID                      string                               `json:"boot_id"`
+	MembershipEpoch             int64                                `json:"membership_epoch"`
+	ObservedGeneration          *int64                               `json:"observed_generation"`
+	AppliedConfigDigest         string                               `json:"applied_config_digest"`
+	LastOperationID             string                               `json:"last_operation_id"`
+	Ready                       bool                                 `json:"ready"`
+	Paused                      bool                                 `json:"paused"`
+	SupportedFields             []string                             `json:"supported_fields"`
+	UnsupportedFields           []string                             `json:"unsupported_fields"`
+	BootDefaults                map[string]any                       `json:"boot_defaults"`
+	Ranks                       []RankReceipt                        `json:"ranks"`
+	Values                      map[string]any                       `json:"values"`
+	LoadedKernelKeys            []string                             `json:"loaded_kernel_keys,omitempty"`
+	DispatchManifestDigest      string                               `json:"dispatch_manifest_digest,omitempty"`
+	KernelLoadError             string                               `json:"kernel_load_error,omitempty"`
+	KernelDispatchStats         map[string]KernelDispatchStats       `json:"kernel_dispatch_stats,omitempty"`
+	WorkerRanks                 []WorkerRankKernelState              `json:"worker_ranks,omitempty"`
+	RuntimeEnvironment          *RuntimeEnvironment                  `json:"runtime_environment,omitempty"`
+	KernelDispatchByFormat      map[string]KernelDispatchFormatStats `json:"kernel_dispatch_by_format,omitempty"`
+	PluginPostDeployDiagnostics *PluginPostDeployDiagnostics         `json:"plugin_post_deploy_diagnostics,omitempty"`
 }
 
 // QuantilesSummary holds p50/p90/p95/p99 token length quantiles for Goodput cohort comparison.
@@ -319,6 +395,26 @@ type QuantilesSummary struct {
 	P90 float64 `json:"p90"`
 	P95 float64 `json:"p95"`
 	P99 float64 `json:"p99"`
+}
+
+// ConcurrencyRegimeMetrics summarizes per-concurrency-regime Goodput, latency, and throughput CV
+// within a Goodput observation window.
+type ConcurrencyRegimeMetrics struct {
+	Regime                           string  `json:"regime"`
+	ConcurrencyRange                 [2]int  `json:"concurrency_range"`
+	SampleCount                      int64   `json:"sample_count"`
+	NGood                            int64   `json:"n_good"`
+	ActiveSeconds                    float64 `json:"active_seconds"`
+	GoodputRequestsPerSecond         float64 `json:"goodput_requests_per_second"`
+	GoodputGenerationTokensPerSecond float64 `json:"goodput_generation_tokens_per_second"`
+	RequestTokPerSecCV               float64 `json:"request_tok_per_sec_cv"`
+	TTFTP50Milliseconds              float64 `json:"ttft_p50_milliseconds"`
+	TTFTMilliseconds                 float64 `json:"ttft_milliseconds"`
+	ITLP50Milliseconds               float64 `json:"itl_p50_milliseconds"`
+	ITLMilliseconds                  float64 `json:"itl_milliseconds"`
+	ErrorRate                        float64 `json:"error_rate"`
+	ISLP50                           float64 `json:"isl_p50"`
+	OSLP50                           float64 `json:"osl_p50"`
 }
 
 // GoodputWindowQuery specifies optional query parameters for GET /gpustack/v1/goodput_window.
@@ -334,40 +430,41 @@ type GoodputWindowQuery struct {
 
 // GoodputWindowResponse matches GET /gpustack/v1/goodput_window responses.
 type GoodputWindowResponse struct {
-	BootID                                string           `json:"boot_id"`
-	WindowSeconds                         float64          `json:"window_seconds"`
-	WindowStartTS                         float64          `json:"window_start_ts"`
-	WindowEndTS                           float64          `json:"window_end_ts"`
-	LatencyQuantile                       float64          `json:"latency_quantile"`
-	MaxErrorRate                          float64          `json:"max_error_rate"`
-	NGood                                 int64            `json:"n_good"`
-	SumGoodGenerationTokens               int64            `json:"sum_good_generation_tokens"`
-	TotalCompleted                        int64            `json:"total_completed"`
-	ErrorOrTimeoutCount                   int64            `json:"error_or_timeout_count"`
-	ClientCancelledCount                  int64            `json:"client_cancelled_count"`
-	ClientCancelRate                      float64          `json:"client_cancel_rate"`
-	InFlightAtWindowStart                 *int64           `json:"in_flight_at_window_start,omitempty"`
-	InFlightAtWindowEnd                   int64            `json:"in_flight_at_window_end"`
-	CompletedBeforeWindow                 *int64           `json:"completed_before_window,omitempty"`
-	PriorWindowCompleted                  *int64           `json:"prior_window_completed,omitempty"`
-	FirstWindowCompletionTS               *float64         `json:"first_window_completion_ts,omitempty"`
-	HalfWindowTokenRampZ                  *float64         `json:"half_window_token_ramp_z,omitempty"`
-	HalfWindowRequestRampZ                *float64         `json:"half_window_request_ramp_z,omitempty"`
-	ArrivalRequestsPerSecond              float64          `json:"arrival_requests_per_second"`
-	GoodputRequestsPerSecond              float64          `json:"goodput_requests_per_second"`
-	GoodputRequestsPerSecondCILow         float64          `json:"goodput_requests_per_second_ci_low"`
-	GoodputGenerationTokensPerSecond      float64          `json:"goodput_generation_tokens_per_second"`
-	GoodputGenerationTokensPerSecondCILow float64          `json:"goodput_generation_tokens_per_second_ci_low"`
-	TTFTMilliseconds                      float64          `json:"ttft_milliseconds"`
-	TTFTMillisecondsCIHigh                float64          `json:"ttft_milliseconds_ci_high"`
-	PrefillComputeMilliseconds            float64          `json:"prefill_compute_milliseconds"`
-	ITLMilliseconds                       float64          `json:"itl_milliseconds"`
-	ITLMillisecondsCIHigh                 float64          `json:"itl_milliseconds_ci_high"`
-	ErrorRate                             float64          `json:"error_rate"`
-	ErrorCIHigh                           float64          `json:"error_ci_high"`
-	ISLQuantiles                          QuantilesSummary `json:"isl_quantiles"`
-	OSLQuantiles                          QuantilesSummary `json:"osl_quantiles"`
-	InconclusiveReason                    string           `json:"inconclusive_reason,omitempty"`
+	BootID                                string                              `json:"boot_id"`
+	WindowSeconds                         float64                             `json:"window_seconds"`
+	WindowStartTS                         float64                             `json:"window_start_ts"`
+	WindowEndTS                           float64                             `json:"window_end_ts"`
+	LatencyQuantile                       float64                             `json:"latency_quantile"`
+	MaxErrorRate                          float64                             `json:"max_error_rate"`
+	NGood                                 int64                               `json:"n_good"`
+	SumGoodGenerationTokens               int64                               `json:"sum_good_generation_tokens"`
+	TotalCompleted                        int64                               `json:"total_completed"`
+	ErrorOrTimeoutCount                   int64                               `json:"error_or_timeout_count"`
+	ClientCancelledCount                  int64                               `json:"client_cancelled_count"`
+	ClientCancelRate                      float64                             `json:"client_cancel_rate"`
+	InFlightAtWindowStart                 *int64                              `json:"in_flight_at_window_start,omitempty"`
+	InFlightAtWindowEnd                   int64                               `json:"in_flight_at_window_end"`
+	CompletedBeforeWindow                 *int64                              `json:"completed_before_window,omitempty"`
+	PriorWindowCompleted                  *int64                              `json:"prior_window_completed,omitempty"`
+	FirstWindowCompletionTS               *float64                            `json:"first_window_completion_ts,omitempty"`
+	HalfWindowTokenRampZ                  *float64                            `json:"half_window_token_ramp_z,omitempty"`
+	HalfWindowRequestRampZ                *float64                            `json:"half_window_request_ramp_z,omitempty"`
+	ArrivalRequestsPerSecond              float64                             `json:"arrival_requests_per_second"`
+	GoodputRequestsPerSecond              float64                             `json:"goodput_requests_per_second"`
+	GoodputRequestsPerSecondCILow         float64                             `json:"goodput_requests_per_second_ci_low"`
+	GoodputGenerationTokensPerSecond      float64                             `json:"goodput_generation_tokens_per_second"`
+	GoodputGenerationTokensPerSecondCILow float64                             `json:"goodput_generation_tokens_per_second_ci_low"`
+	TTFTMilliseconds                      float64                             `json:"ttft_milliseconds"`
+	TTFTMillisecondsCIHigh                float64                             `json:"ttft_milliseconds_ci_high"`
+	PrefillComputeMilliseconds            float64                             `json:"prefill_compute_milliseconds"`
+	ITLMilliseconds                       float64                             `json:"itl_milliseconds"`
+	ITLMillisecondsCIHigh                 float64                             `json:"itl_milliseconds_ci_high"`
+	ErrorRate                             float64                             `json:"error_rate"`
+	ErrorCIHigh                           float64                             `json:"error_ci_high"`
+	ISLQuantiles                          QuantilesSummary                    `json:"isl_quantiles"`
+	OSLQuantiles                          QuantilesSummary                    `json:"osl_quantiles"`
+	ConcurrencyRegimes                    map[string]ConcurrencyRegimeMetrics `json:"concurrency_regimes,omitempty"`
+	InconclusiveReason                    string                              `json:"inconclusive_reason,omitempty"`
 }
 
 // ApplyRuntimeConfigRequest matches POST /gpustack/v1/runtime_config request bodies.
