@@ -699,7 +699,7 @@ func (r *ModelDeploymentForgerReconciler) reconcileIdleRole(
 		if rem := podGoodputWindowWarmupRemaining(leaderPod, winSec, now); rem > 0 {
 			return ctrl.Result{RequeueAfter: rem}, nil
 		}
-		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, winSec, nil, nil)
+		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, winSec)
 		gw, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
 		if gwErr != nil {
 			ctrl.LoggerFrom(ctx).V(1).Info("goodput window read failed during idle steady-warmup check", "pod", leaderPod.Name, "err", gwErr)
@@ -985,7 +985,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				return ctrl.Result{RequeueAfter: rem}, nil
 			}
 		}
-		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, winSec, nil, nil)
+		q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, winSec)
 		readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
 		if gwErr != nil {
 			gwReadFailed = true

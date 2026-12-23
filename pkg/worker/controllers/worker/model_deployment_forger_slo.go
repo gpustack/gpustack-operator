@@ -747,12 +747,11 @@ func resolveRoleGoodputWindowQuery(
 	md *workercore.ModelDeployment,
 	roleName string,
 	windowSeconds float64,
-	startTS, endTS *float64,
 ) runtimecontrol.GoodputWindowQuery {
 	sloCtx := resolveForgeSLOContext(
 		ctx, reader, md, findForgerSpecRole(mdf, roleName), findModelDeploymentSpecRole(md, roleName), nil, nil,
 	)
-	return goodputWindowQueryFromSLO(sloCtx, windowSeconds, startTS, endTS)
+	return goodputWindowQueryFromSLO(sloCtx, windowSeconds, nil, nil)
 }
 
 func findForgerSpecRole(
@@ -2218,7 +2217,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 		if rem := podGoodputWindowWarmupRemaining(leader, winSec, now); rem > 0 {
 			warmupWait = rem
 		} else {
-			q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
+			q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0)
 			readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
 			if gwErr != nil {
 				ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)

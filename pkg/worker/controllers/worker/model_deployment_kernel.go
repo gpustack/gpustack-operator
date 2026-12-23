@@ -1687,7 +1687,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	curDispatch, curBoots := collectAnsweringDispatchAndBoots(answering, answeringStates)
 
 	if hold == nil {
-		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, nil, nil)
+		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds)
 		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query, roleMetric, windowSecInt, now)
 		// On single-replica rollouts (no co-running baseline peer), wait for a bounded post-ready
 		// warmup interval before starting the canary observation window so client reconnect backoff
