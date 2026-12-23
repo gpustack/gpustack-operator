@@ -2400,33 +2400,34 @@ def test_fast_positional_launcher_lock_free_thread_local_and_compiled_exprs(
     assert backend.launches[-1]["grid"] == (64, 2, 1)
 
     # Lock-free guarantee: holding state.lock MUST NOT block hot-path fast_inplace!
+    import threading
+
     state = launcher._devices[0]
+    barrier = threading.Barrier(2)
+
+    def _run_in_thread(tid: int) -> tuple[Any, int]:
+        barrier.wait(timeout=5.0)
+        res_t = fast_inplace(
+            _FakeTensor((12, 64), ptr=0x110000 + tid * 0x1000),
+            _FakeTensor((12, 64), ptr=0x210000 + tid * 0x1000),
+            w,
+            _FakeTensor((12, 64), ptr=0x110000 + tid * 0x1000),
+            _FakeTensor((12, 64), ptr=0x210000 + tid * 0x1000),
+            1e-6,
+            device_id=0,
+            stream_ptr=0xBEEF + tid,
+        )
+        addr_t = ctypes.addressof(fast_inplace._gpustack_tls.state[13][0].buffer)
+        barrier.wait(timeout=5.0)
+        return res_t, addr_t
+
     with state.lock:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futs = [
-                pool.submit(
-                    lambda tid=tid: (
-                        fast_inplace(
-                            _FakeTensor((12, 64), ptr=0x110000 + tid * 0x1000),
-                            _FakeTensor((12, 64), ptr=0x210000 + tid * 0x1000),
-                            w,
-                            _FakeTensor((12, 64), ptr=0x110000 + tid * 0x1000),
-                            _FakeTensor((12, 64), ptr=0x210000 + tid * 0x1000),
-                            1e-6,
-                            device_id=0,
-                            stream_ptr=0xBEEF + tid,
-                        ),
-                        ctypes.addressof(
-                            fast_inplace._gpustack_tls.state[13][0].buffer
-                        ),
-                    )
-                )
-                for tid in range(4)
-            ]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(_run_in_thread, tid) for tid in range(2)]
             results = [f.result(timeout=5.0) for f in futs]
     assert all(r_item.ok for r_item, _ in results)
     buf_addrs = {addr for _, addr in results}
-    assert len(buf_addrs) >= 2
+    assert len(buf_addrs) == 2
 
     # Partial overlap between out0 and input0 fails closed even with verified_aliases={0:0, 1:1}.
     partial_x = _FakeTensor((10, 64), ptr=0x100010, storage=x.untyped_storage())
