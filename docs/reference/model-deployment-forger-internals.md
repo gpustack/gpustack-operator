@@ -461,9 +461,9 @@ names no tenant and no credential (full errors stay in the node plugin log):
 
 `gpustack-engine-sentinel` (`GoodputObserver`, `MAX_RETAINED_RECORDS = 16384`) wraps ASGI calls on
 `/v1/completions`, `/v1/chat/completions`, `/v1/responses`, and `/generate` without storing prompt
-text. It records Unix wall-clock timestamps, monotonic *time to first token (TTFT)*, per-request
-P95 SSE *inter-token latency (ITL)* (for `generation_tokens >= 2`), and tail-8 KiB `usage` token
-counts (falling back to non-`[DONE]` SSE frames).
+text. It records Unix timestamps, monotonic *TTFT*, per-request SSE *TPOT* as *ITL* (when
+`generation_tokens >= 2` across >= 2 timed SSE chunks), and tail-8 KiB `usage` token counts
+(falling back to non-`[DONE]` SSE frames).
 
 Client cancellations (`499` or `http.disconnect`) are excluded from `total_completed`;
 `client_cancel_rate > 0.20` sets `inconclusive_reason: "high_client_cancellation_rate"`. Over

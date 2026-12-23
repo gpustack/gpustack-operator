@@ -372,9 +372,9 @@ async def observe_inference_asgi_call(
     response_completed = False
     client_disconnected = False
     first_chunk_mono: float | None = None
-    prev_chunk_mono: float | None = None
-    itl_deltas_ms: list[float] = []
+    last_chunk_mono: float | None = None
     sse_data_events = 0
+    sse_timed_chunks = 0
     is_event_stream = False
     tail_bytes = bytearray()
 
@@ -386,8 +386,8 @@ async def observe_inference_asgi_call(
         return msg
 
     async def _wrapped_send(message: dict[str, Any]) -> None:
-        nonlocal status_code, response_completed, first_chunk_mono, prev_chunk_mono
-        nonlocal sse_data_events, is_event_stream
+        nonlocal status_code, response_completed, first_chunk_mono, last_chunk_mono
+        nonlocal sse_data_events, sse_timed_chunks, is_event_stream
         msg_type = message.get("type")
         if msg_type == "http.response.start":
             status_code = int(message.get("status") or 200)
@@ -406,19 +406,19 @@ async def observe_inference_asgi_call(
                 ts_mono = dur_now_fn()
                 if is_event_stream:
                     # Count non-[DONE] SSE data frames for token timing without reading text.
+                    chunk_has_data = False
                     for line in body.splitlines():
                         stripped = line.strip()
                         if stripped.startswith(b"data:") and not stripped.endswith(
                             b"[DONE]"
                         ):
                             sse_data_events += 1
-                            if first_chunk_mono is None:
-                                first_chunk_mono = ts_mono
-                            elif prev_chunk_mono is not None:
-                                itl_deltas_ms.append(
-                                    max(0.0, (ts_mono - prev_chunk_mono) * 1000.0)
-                                )
-                            prev_chunk_mono = ts_mono
+                            chunk_has_data = True
+                    if chunk_has_data:
+                        sse_timed_chunks += 1
+                        if first_chunk_mono is None:
+                            first_chunk_mono = ts_mono
+                        last_chunk_mono = ts_mono
                 else:
                     if first_chunk_mono is None:
                         first_chunk_mono = ts_mono
@@ -473,10 +473,20 @@ async def observe_inference_asgi_call(
             else max(0.0, (finish_mono - arrival_mono) * 1000.0)
         )
         prefill_ms = eff_ttft if concurrent_before == 0 else None
+        eff_comp_toks = comp_toks or 0
+        # Compute per-request TPOT across the streaming decode span so multi-token
+        # SSE parser buffering does not inflate per-token ITL.
         itl_q_ms: float | None = None
-        if (comp_toks or 0) >= 2 and itl_deltas_ms:
-            itl_deltas_ms.sort()
-            itl_q_ms = _empirical_quantile(itl_deltas_ms, 0.95)
+        if (
+            is_event_stream
+            and eff_comp_toks >= 2
+            and sse_timed_chunks >= 2
+            and first_chunk_mono is not None
+            and last_chunk_mono is not None
+            and last_chunk_mono >= first_chunk_mono
+        ):
+            decode_span_ms = (last_chunk_mono - first_chunk_mono) * 1000.0
+            itl_q_ms = decode_span_ms / float(eff_comp_toks - 1)
 
         cancelled = bool(
             (client_disconnected and not response_completed) or status_code == 499
