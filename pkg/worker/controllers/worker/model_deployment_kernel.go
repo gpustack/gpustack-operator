@@ -1502,6 +1502,9 @@ func (r *ModelDeploymentReconciler) sampleCoRunningBaselineSnapshot(
 	excludeOrdinal int,
 	candidateRender *ModelDeploymentKernelRender,
 	query runtimecontrol.GoodputWindowQuery,
+	metric workercore.ModelDeploymentForgerSLOMetric,
+	windowSec int32,
+	now time.Time,
 ) *modelDeploymentCanaryBaselineSnapshot {
 	podList := new(core.PodList)
 	if err := r.deploymentReader().List(
@@ -1539,10 +1542,17 @@ func (r *ModelDeploymentReconciler) sampleCoRunningBaselineSnapshot(
 			continue
 		}
 		for _, ans := range answeringMembersOfStanding(md, role, v.Members) {
-			gw, err := r.readPodCanaryGoodputWindow(ctx, md, role, ans, nil, query)
-			if err == nil && gw != nil && gw.TotalCompleted > 0 {
-				return baselineSnapshotFromGoodputWindow(gw)
+			if windowSec > 0 && podGoodputWindowWarmupRemaining(ans, float64(windowSec), now) > 0 {
+				continue
 			}
+			gw, err := r.readPodCanaryGoodputWindow(ctx, md, role, ans, nil, query)
+			if err != nil || gw == nil {
+				continue
+			}
+			if steady, _ := goodputWindowSteadyWarmupRemaining(ans, gw, metric, windowSec, now); !steady {
+				continue
+			}
+			return baselineSnapshotFromGoodputWindow(gw)
 		}
 	}
 	return nil
@@ -1669,13 +1679,16 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	}
 
 	now := r.deploymentClockNow()
-	windowSeconds := float64(effectiveSLOGateWindowSeconds(gate))
-	windowDur := time.Duration(effectiveSLOGateWindowSeconds(gate)) * time.Second
+	roleSpec := findForgerSpecRole(mdf, role.Name)
+	roleMetric := effectiveRoleSLOMetric(roleSpec)
+	windowSecInt := effectiveSLOGateWindowSeconds(gate)
+	windowSeconds := float64(windowSecInt)
+	windowDur := time.Duration(windowSecInt) * time.Second
 	curDispatch, curBoots := collectAnsweringDispatchAndBoots(answering, answeringStates)
 
 	if hold == nil {
 		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds, nil, nil)
-		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
+		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query, roleMetric, windowSecInt, now)
 		// On single-replica rollouts (no co-running baseline peer), wait for a bounded post-ready
 		// warmup interval before starting the canary observation window so client reconnect backoff
 		// and cold KV prefix caches settle before comparing against the warmed historical baseline.
@@ -1821,6 +1834,20 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	if strings.TrimSpace(gw.InconclusiveReason) != "" {
 		return markInconclusive(gw.InconclusiveReason)
 	}
+	expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
+	if !expired && !hold.WarmupCompleted &&
+		gw.CompletedBeforeWindow != nil && *gw.CompletedBeforeWindow == 0 &&
+		gw.TotalCompleted > 0 {
+		nowMeta := meta.NewTime(now)
+		hold.WindowStartedAt = &nowMeta
+		hold.BaselineDispatch = curDispatch
+		hold.WarmupCompleted = true
+		slot.CanaryHold = hold
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		return "canary replacement slot 1 completed cold-start warmup window; starting steady-state Goodput observation"
+	}
 	minSamples := int64(effectiveSLOGateMinSamples(gate))
 	if gw.TotalCompleted < minSamples {
 		return markInconclusive(fmt.Sprintf("completed requests %d < minSamples %d", gw.TotalCompleted, minSamples))
@@ -1828,7 +1855,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 
 	baseSnap := hold.BaselineSnapshot
 	if baseSnap == nil {
-		baseSnap = r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query)
+		baseSnap = r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query, roleMetric, windowSecInt, now)
 		if baseSnap == nil && rs != nil && rs.SLOState != nil {
 			baseSnap = baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
 		}

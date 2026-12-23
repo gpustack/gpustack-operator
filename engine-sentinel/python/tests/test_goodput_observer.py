@@ -571,3 +571,209 @@ def test_coalesced_single_chunk_sse_omits_bogus_zero_itl(
     assert win["total_completed"] == 2
     assert win["n_good"] == 2
     assert win["itl_milliseconds"] == pytest.approx(20.0, abs=0.05)
+
+
+def test_window_boundary_stationarity_case2_ramp_idle_onset_and_heavy_tail() -> None:
+    # 1. Exact Case 2 cold-start ramp: Pod Ready at t=0, dead-air routing cutover until t=45,
+    # ramp during H1=(0, 90] and full steady-state during H2=(90, 180] and beyond.
+    obs = GoodputObserver(clock=lambda: 180.0)
+    # H1=(0, 90]: sparse warmup completions starting at t=48s (10 requests x 500 tok = 5,000 tok)
+    for i in range(10):
+        t = 48.0 + i * 4.0
+        obs.record_completion(
+            SanitizedRequestRecord(
+                arrival_ts=t - 3.0,
+                finish_ts=t,
+                prompt_tokens=256,
+                generation_tokens=500,
+                ttft_milliseconds=120.0,
+                itl_milliseconds=15.0,
+                status_code=200,
+            )
+        )
+    # H2=(90, 180]: full steady-state completions (54 requests x 500 tok = 27,000 tok -> ~300 tok/s)
+    # Total over [0, 180] = 32,000 / 180 = 177.8 tok/s (~Case 2's 179.2 tok/s cold-start distortion!)
+    for i in range(54):
+        t = 92.0 + i * 1.6
+        obs.record_completion(
+            SanitizedRequestRecord(
+                arrival_ts=t - 1.5,
+                finish_ts=t,
+                prompt_tokens=256,
+                generation_tokens=500,
+                ttft_milliseconds=100.0,
+                itl_milliseconds=14.0,
+                status_code=200,
+            )
+        )
+    # Also add a cancelled/504 record before window to prove only valid 2xx count for completed_before_window.
+    obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=-10.0,
+            finish_ts=-5.0,
+            prompt_tokens=64,
+            generation_tokens=0,
+            status_code=504,
+            timed_out=True,
+        )
+    )
+    obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=-8.0,
+            finish_ts=-2.0,
+            prompt_tokens=64,
+            generation_tokens=0,
+            status_code=499,
+            client_cancelled=True,
+        )
+    )
+
+    cold_win = obs.compute_window(window_seconds=180.0, start_ts=0.0, end_ts=180.0)
+    assert cold_win["in_flight_at_window_start"] == 0
+    assert cold_win["completed_before_window"] == 0
+    assert cold_win["prior_window_completed"] == 0
+    assert cold_win["first_window_completion_ts"] == pytest.approx(48.0)
+    # Studentized z_tok = (27000 - 5000) / sqrt(64 * 500^2) = 22000 / 4000 = 5.5 > 2.5758!
+    assert cold_win["half_window_token_ramp_z"] == pytest.approx(5.5, abs=1e-4)
+    assert cold_win["half_window_request_ramp_z"] == pytest.approx(5.5, abs=1e-4)
+
+    # Continue steady-state through t=270 (100 reqs across (180, 270] at ~278 tok/s).
+    for i in range(50):
+        t = 181.0 + i * 1.78
+        obs.record_completion(
+            SanitizedRequestRecord(
+                arrival_ts=t - 2.0,
+                finish_ts=t,
+                prompt_tokens=256,
+                generation_tokens=500,
+                ttft_milliseconds=100.0,
+                itl_milliseconds=14.0,
+                status_code=200,
+            )
+        )
+    # Steady window (90, 270]: carry-in request crossed t=90, completed_before_window == 10,
+    # prior_window_completed == 10, H1=(90, 180] has 54 reqs, H2=(180, 270] has 50 reqs -> |z| <= 2.5758!
+    steady_win = obs.compute_window(window_seconds=180.0, start_ts=90.0, end_ts=270.0)
+    assert steady_win["completed_before_window"] == 10
+    assert steady_win["prior_window_completed"] == 10
+    assert steady_win["first_window_completion_ts"] == pytest.approx(92.0)
+    assert steady_win["half_window_token_ramp_z"] is not None
+    assert abs(steady_win["half_window_token_ramp_z"]) <= 2.5758
+    assert steady_win["goodput_generation_tokens_per_second"] == pytest.approx(
+        (54 + 50) * 500.0 / 180.0, rel=1e-3
+    )
+
+    # 2. Mid-life idle -> active onset: completions existed long ago (t=100..200),
+    # then idle for 600s, then traffic starts mid-window at t=860 for window (800, 980].
+    idle_obs = GoodputObserver(clock=lambda: 980.0)
+    idle_obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=100.0,
+            finish_ts=102.0,
+            prompt_tokens=64,
+            generation_tokens=200,
+            status_code=200,
+        )
+    )
+    idle_obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=858.0,
+            finish_ts=860.0,
+            prompt_tokens=64,
+            generation_tokens=200,
+            status_code=200,
+        )
+    )
+    idle_win = idle_obs.compute_window(
+        window_seconds=180.0, start_ts=800.0, end_ts=980.0
+    )
+    assert idle_win["completed_before_window"] == 1
+    assert idle_win["in_flight_at_window_start"] == 0
+    assert idle_win["prior_window_completed"] == 0
+    assert idle_win["first_window_completion_ts"] == pytest.approx(860.0)
+
+    # Active in-flight request crossing eff_start is counted in in_flight_at_window_start.
+    active_tok, _ = idle_obs.begin_request(arrival_ts=795.0)
+    assert active_tok > 0
+    in_flight_win = idle_obs.compute_window(
+        window_seconds=180.0, start_ts=800.0, end_ts=980.0
+    )
+    assert in_flight_win["in_flight_at_window_start"] == 1
+
+    # 3. c=1 heavy-tailed 8K-token non-deadlock:
+    # Even if 1 request of 8192 tokens finishes in H1 and 3 finish in H2 (or 1 in H2, 0 in H1),
+    # self-normalizing compound-Poisson z_tok stays <= 2.5758.
+    heavy_obs = GoodputObserver(clock=lambda: 360.0)
+    heavy_obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=100.0,
+            finish_ts=175.0,
+            prompt_tokens=512,
+            generation_tokens=8192,
+            status_code=200,
+        )
+    )
+    heavy_obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=176.0,
+            finish_ts=250.0,
+            prompt_tokens=512,
+            generation_tokens=8192,
+            status_code=200,
+        )
+    )
+    heavy_obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=251.0,
+            finish_ts=300.0,
+            prompt_tokens=512,
+            generation_tokens=8192,
+            status_code=200,
+        )
+    )
+    heavy_obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=301.0,
+            finish_ts=355.0,
+            prompt_tokens=512,
+            generation_tokens=8192,
+            status_code=200,
+        )
+    )
+    heavy_win = heavy_obs.compute_window(
+        window_seconds=180.0, start_ts=180.0, end_ts=360.0
+    )
+    assert heavy_win["completed_before_window"] == 1
+    assert heavy_win["in_flight_at_window_start"] == 1
+    assert heavy_win["prior_window_completed"] == 1
+    # H1=(180,270] has 1 x 8192, H2=(270,360] has 2 x 8192 -> z = (2-1)/sqrt(3) = 0.57735 <= 2.5758
+    assert heavy_win["half_window_token_ramp_z"] == pytest.approx(
+        1.0 / (3.0**0.5), abs=1e-4
+    )
+    assert abs(heavy_win["half_window_token_ramp_z"]) <= 2.5758
+
+    # 4. Empty window returns None for first_window_completion_ts and ramp z-scores.
+    empty_obs = GoodputObserver(clock=lambda: 100.0)
+    empty_win = empty_obs.compute_window(
+        window_seconds=60.0, start_ts=40.0, end_ts=100.0
+    )
+    assert empty_win["first_window_completion_ts"] is None
+    assert empty_win["half_window_token_ramp_z"] is None
+    assert empty_win["half_window_request_ramp_z"] is None
+
+    # 5. Ring-buffer eviction preserves completed_before_window on high-RPS long-lived pods.
+    ring_obs = GoodputObserver(max_records=64, clock=lambda: 500.0)
+    for i in range(80):
+        ring_obs.record_completion(
+            SanitizedRequestRecord(
+                arrival_ts=float(i),
+                finish_ts=float(i) + 0.5,
+                prompt_tokens=16,
+                generation_tokens=16,
+                status_code=200,
+            )
+        )
+    ring_win = ring_obs.compute_window(
+        window_seconds=60.0, start_ts=440.0, end_ts=500.0
+    )
+    assert ring_win["completed_before_window"] == 80

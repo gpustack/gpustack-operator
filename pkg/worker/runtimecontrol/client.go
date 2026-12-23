@@ -346,7 +346,13 @@ type GoodputWindowResponse struct {
 	ErrorOrTimeoutCount                   int64            `json:"error_or_timeout_count"`
 	ClientCancelledCount                  int64            `json:"client_cancelled_count"`
 	ClientCancelRate                      float64          `json:"client_cancel_rate"`
+	InFlightAtWindowStart                 *int64           `json:"in_flight_at_window_start,omitempty"`
 	InFlightAtWindowEnd                   int64            `json:"in_flight_at_window_end"`
+	CompletedBeforeWindow                 *int64           `json:"completed_before_window,omitempty"`
+	PriorWindowCompleted                  *int64           `json:"prior_window_completed,omitempty"`
+	FirstWindowCompletionTS               *float64         `json:"first_window_completion_ts,omitempty"`
+	HalfWindowTokenRampZ                  *float64         `json:"half_window_token_ramp_z,omitempty"`
+	HalfWindowRequestRampZ                *float64         `json:"half_window_request_ramp_z,omitempty"`
 	ArrivalRequestsPerSecond              float64          `json:"arrival_requests_per_second"`
 	GoodputRequestsPerSecond              float64          `json:"goodput_requests_per_second"`
 	GoodputRequestsPerSecondCILow         float64          `json:"goodput_requests_per_second_ci_low"`

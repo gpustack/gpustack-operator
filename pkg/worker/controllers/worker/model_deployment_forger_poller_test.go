@@ -1567,3 +1567,130 @@ func TestModelDeploymentForgerPoller_IdleLiveSLOPollingAndHistoryPrecedence(t *t
 		})
 	}
 }
+
+func TestModelDeploymentForgerPoller_HoldsObservingDuringUnprimedColdRamp(t *testing.T) {
+	t.Parallel()
+
+	readyAt := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	md := &workercore.ModelDeployment{
+		ObjectMeta: meta.ObjectMeta{Name: "ripple-md", Namespace: "team-a"},
+		Spec: workercore.ModelDeploymentSpec{
+			Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+			Roles:  []workercore.ModelDeploymentRole{{Name: "Server", Replicas: 1}},
+		},
+	}
+	servingPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "ripple-md-server-0",
+			Namespace: "team-a",
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:             modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:         md.Name,
+				modelDeploymentLabelKeyComponent:        "Server",
+				modelDeploymentLabelKeyEndpointEligible: modelDeploymentEndpointEligibleValue,
+			},
+			Annotations: map[string]string{"prometheus.io/port": "8000"},
+		},
+		Spec: core.PodSpec{NodeName: "node-a"},
+		Status: core.PodStatus{
+			Phase: core.PodRunning,
+			PodIP: "10.0.0.11",
+			Conditions: []core.PodCondition{{
+				Type:               core.PodReady,
+				Status:             core.ConditionTrue,
+				LastTransitionTime: meta.NewTime(readyAt),
+			}},
+		},
+	}
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "ripple-forger", Namespace: "team-a", UID: "uid-poller-unprimed"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: md.Name},
+			Mode:      workercore.ModelDeploymentForgerModeActive,
+			Roles: []workercore.ModelDeploymentForgerRoleSpec{{
+				Name: "Server",
+				SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+					WindowSeconds:            180,
+					TargetImprovementPercent: ptr.To(resource.MustParse("3")),
+				},
+			}},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Binding: &workercore.ModelDeploymentForgerBindingStatus{
+				TargetUID:  "md-ripple-uid",
+				TargetName: md.Name,
+				Term:       1,
+			},
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+				Name:             "Server",
+				Phase:            workercore.ModelDeploymentForgerRolePhaseForging,
+				ActiveGeneration: 1,
+				SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+					CalibratedTarget: &workercore.ModelDeploymentForgerCalibratedSLOTarget{
+						BindingTerm:                     1,
+						TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("286.34")),
+					},
+				},
+			}},
+		},
+	}
+
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, servingPod, mdf).Build()
+	// Past T_ready + 180s, but CompletedBeforeWindow == 0 (unprimed cold-start ramp): poller must stay OBSERVING (nil).
+	gc := &fakePollerGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			TotalCompleted:                   64,
+			GoodputRequestsPerSecond:         0.35,
+			GoodputGenerationTokensPerSecond: 179.2,
+			InFlightAtWindowStart:            ptr.To[int64](0),
+			CompletedBeforeWindow:            ptr.To[int64](0),
+			PriorWindowCompleted:             ptr.To[int64](0),
+			HalfWindowTokenRampZ:             ptr.To(5.2),
+		},
+	}
+
+	now := readyAt.Add(185 * time.Second)
+	poller := NewModelDeploymentForgerPoller(
+		cli,
+		WithForgerPollerGoodputClient(gc),
+		WithForgerPollerSLOInterval(30*time.Second),
+		WithForgerPollerClock(func() time.Time { return now }),
+	)
+	key := ForgerHistoryKey{Namespace: "team-a", Forger: "ripple-forger", Role: "Server"}
+
+	poller.PollOnce(context.Background())
+	assert.Equal(t, 1, gc.callCount())
+	assert.Nil(t, poller.Snapshot().LiveSLO[key], "unprimed cold-start window must stay OBSERVING")
+
+	// Mid-life idle -> active onset (CompletedBeforeWindow > 0, zero carry-in & zero prior): also holds OBSERVING.
+	gc.setResponse(&runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                   20,
+		GoodputRequestsPerSecond:         0.12,
+		GoodputGenerationTokensPerSecond: 110.0,
+		InFlightAtWindowStart:            ptr.To[int64](0),
+		CompletedBeforeWindow:            ptr.To[int64](500),
+		PriorWindowCompleted:             ptr.To[int64](0),
+	}, nil)
+	now = now.Add(35 * time.Second)
+	poller.PollOnce(context.Background())
+	assert.Equal(t, 2, gc.callCount())
+	assert.Nil(t, poller.Snapshot().LiveSLO[key], "idle-to-active onset window must stay OBSERVING")
+
+	// Once pipeline is primed (CompletedBeforeWindow >= 1 and PriorWindowCompleted >= 1), poller publishes cleanly.
+	gc.setResponse(&runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                   104,
+		GoodputRequestsPerSecond:         0.58,
+		GoodputGenerationTokensPerSecond: 278.0,
+		InFlightAtWindowStart:            ptr.To[int64](4),
+		CompletedBeforeWindow:            ptr.To[int64](12),
+		PriorWindowCompleted:             ptr.To[int64](12),
+		HalfWindowTokenRampZ:             ptr.To(0.3),
+	}, nil)
+	now = now.Add(35 * time.Second)
+	poller.PollOnce(context.Background())
+	obs := poller.Snapshot().LiveSLO[key]
+	require.NotNil(t, obs)
+	assert.InDelta(t, 278.0, obs.GoodputGenerationTokensPerSecond, 0.001)
+	assert.True(t, obs.HasTarget)
+	assert.False(t, obs.ServingSLOMet)
+}

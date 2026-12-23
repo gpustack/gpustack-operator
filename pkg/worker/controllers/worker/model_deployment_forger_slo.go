@@ -46,6 +46,8 @@ const (
 	forgerSustainedDeficitWindowsNeeded   = int32(2)
 	forgerAutoCalibrationNoiseFloor       = 0.01
 	forgerAutoCalibrationKernelSpeedupCap = 2.0
+	forgerGoodputHalfWindowRampZThreshold = 2.5758
+	forgerGoodputRampRetryMaxWait         = 30 * time.Second
 )
 
 var forgerPinnedImageDigestRe = regexp.MustCompile(`^([^\s@]+)@(sha256:[a-f0-9]{64})$`)
@@ -805,6 +807,82 @@ func podGoodputWindowWarmupRemaining(pod *core.Pod, windowSeconds float64, now t
 		return windowDur
 	}
 	return windowDur - elapsed
+}
+
+func effectiveRoleSLOMetric(
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+) workercore.ModelDeploymentForgerSLOMetric {
+	if roleSpec != nil && roleSpec.SLO != nil && roleSpec.SLO.Metric != "" {
+		return roleSpec.SLO.Metric
+	}
+	return workercore.ModelDeploymentForgerSLOMetricGoodput
+}
+
+// goodputWindowPipelinePrimed reports whether the observation window started with an already-primed
+// serving pipeline (carry-in in-flight traffic at eff_start or completions in the preceding window)
+// rather than post-Ready routing dead-air or mid-life idle-to-active onset.
+// Older Sentinels and synthetic unit tests that omit CompletedBeforeWindow (nil) remain compatible.
+func goodputWindowPipelinePrimed(gw *runtimecontrol.GoodputWindowResponse) bool {
+	if gw == nil {
+		return false
+	}
+	if gw.CompletedBeforeWindow == nil {
+		return true
+	}
+	if *gw.CompletedBeforeWindow < 1 {
+		return false
+	}
+	hasCarryIn := gw.InFlightAtWindowStart != nil && *gw.InFlightAtWindowStart > 0
+	hasPrior := gw.PriorWindowCompleted != nil && *gw.PriorWindowCompleted >= 1
+	return hasCarryIn || hasPrior
+}
+
+// goodputWindowSteadyWarmupRemaining reports whether pod's Goodput observation window reflects a
+// warmed, primed, statistically stationary serving interval. When false, it returns the bounded
+// duration to wait before re-evaluating.
+func goodputWindowSteadyWarmupRemaining(
+	pod *core.Pod,
+	gw *runtimecontrol.GoodputWindowResponse,
+	metric workercore.ModelDeploymentForgerSLOMetric,
+	windowSec int32,
+	now time.Time,
+) (bool, time.Duration) {
+	if windowSec > 0 {
+		if rem := podGoodputWindowWarmupRemaining(pod, float64(windowSec), now); rem > 0 {
+			return false, rem
+		}
+	}
+	if gw == nil || gw.TotalCompleted <= 0 {
+		return false, forgerIdleRetryInterval
+	}
+	if !goodputWindowPipelinePrimed(gw) {
+		wait := forgerIdleRetryInterval
+		if gw.FirstWindowCompletionTS != nil && gw.WindowEndTS > 0 && windowSec > 0 {
+			remSec := *gw.FirstWindowCompletionTS + float64(windowSec) - gw.WindowEndTS
+			if !math.IsNaN(remSec) && !math.IsInf(remSec, 0) {
+				computed := time.Duration(remSec * float64(time.Second))
+				maxWait := max(forgerIdleRetryInterval, time.Duration(windowSec)*time.Second)
+				if computed > wait {
+					wait = min(computed, maxWait)
+				}
+			}
+		}
+		return false, wait
+	}
+	var z *float64
+	if metric == workercore.ModelDeploymentForgerSLOMetricRequestsPerSecond {
+		z = gw.HalfWindowRequestRampZ
+	} else {
+		z = gw.HalfWindowTokenRampZ
+	}
+	if z != nil && !math.IsNaN(*z) && !math.IsInf(*z, 0) && math.Abs(*z) > forgerGoodputHalfWindowRampZThreshold {
+		wait := min(time.Duration(windowSec/4)*time.Second, forgerGoodputRampRetryMaxWait)
+		if wait < forgerIdleRetryInterval {
+			wait = forgerIdleRetryInterval
+		}
+		return false, wait
+	}
+	return true, 0
 }
 
 func effectiveRoleSLOWindowSeconds(
@@ -1572,14 +1650,15 @@ func clearUnpromotedGoodputBaseline(
 	rs.SLOState.PromotedGoodputBaseline = nil
 }
 
-func seedPrePromotionGoodputBaseline(
+func writeUnpromotedGoodputBaseline(
 	rs *workercore.ModelDeploymentForgerRoleStatus,
 	sloCtx *modelforger.ForgeSLOContext,
 	gw *runtimecontrol.GoodputWindowResponse,
 	now time.Time,
-) {
+	overwrite bool,
+) bool {
 	if rs == nil || gw == nil || gw.TotalCompleted <= 0 {
-		return
+		return false
 	}
 	if rs.SLOState == nil {
 		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
@@ -1588,9 +1667,12 @@ func seedPrePromotionGoodputBaseline(
 		rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{}
 	}
 	base := rs.SLOState.PromotedGoodputBaseline
-	if strings.TrimSpace(base.PromotedManifestDigest) != "" ||
-		base.SampleCount > 0 || base.GoodputRequestsPerSecond != nil || base.GoodputGenerationTokensPerSecond != nil {
-		return
+	if strings.TrimSpace(base.PromotedManifestDigest) != "" {
+		return false
+	}
+	if !overwrite &&
+		(base.SampleCount > 0 || base.GoodputRequestsPerSecond != nil || base.GoodputGenerationTokensPerSecond != nil) {
+		return false
 	}
 	obsQuantile := defaultForgerSLOLatencyQuantile
 	if gw.LatencyQuantile > 0 && gw.LatencyQuantile <= 1 {
@@ -1605,12 +1687,76 @@ func seedPrePromotionGoodputBaseline(
 	base.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
 	if gw.TTFTMilliseconds > 0 {
 		base.TTFTMilliseconds = forgerDecimalQuantity(gw.TTFTMilliseconds)
+	} else if overwrite {
+		base.TTFTMilliseconds = nil
 	}
 	if gw.ITLMilliseconds > 0 {
 		base.ITLMilliseconds = forgerDecimalQuantity(gw.ITLMilliseconds)
+	} else if overwrite {
+		base.ITLMilliseconds = nil
 	}
 	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	base.SampleCount = gw.TotalCompleted
+	return true
+}
+
+func seedPrePromotionGoodputBaseline(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	sloCtx *modelforger.ForgeSLOContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+	now time.Time,
+) {
+	writeUnpromotedGoodputBaseline(rs, sloCtx, gw, now, false)
+}
+
+// refreshPreRolloutUnpromotedBaseline refreshes an unpromoted role's stock Goodput baseline
+// immediately before committing a candidate kernel rollout so single-replica Canary sloGate
+// compares against the immediately preceding steady-state stock window rather than a stale
+// pre-forge seed. A promoted kernel's baseline (PromotedManifestDigest != "" or
+// mdRole.KernelArtifactRef != nil) is never overwritten.
+func (r *ModelDeploymentForgerReconciler) refreshPreRolloutUnpromotedBaseline(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	now time.Time,
+) bool {
+	if rs == nil || md == nil || roleSpec == nil || mdRole == nil {
+		return false
+	}
+	if mdRole.KernelArtifactRef != nil && strings.TrimSpace(mdRole.KernelArtifactRef.Name) != "" {
+		return false
+	}
+	if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
+		strings.TrimSpace(rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest) != "" {
+		return false
+	}
+	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
+	if winSec <= 0 {
+		return false
+	}
+	leaderPod, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name)
+	if err != nil || leaderPod == nil {
+		return false
+	}
+	if podGoodputWindowWarmupRemaining(leaderPod, winSec, now) > 0 {
+		return false
+	}
+	topo, _ := buildForgeTopologyContext(md, mdRole)
+	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, nil)
+	q := goodputWindowQueryFromSLO(sloCtx, winSec, nil, nil)
+	gw, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leaderPod, q)
+	if gwErr != nil || gw == nil {
+		return false
+	}
+	if steady, _ := goodputWindowSteadyWarmupRemaining(
+		leaderPod, gw, effectiveRoleSLOMetric(roleSpec), int32(math.Round(winSec)), now,
+	); !steady {
+		return false
+	}
+	return writeUnpromotedGoodputBaseline(rs, sloCtx, gw, now, true)
 }
 
 func sloContextUsesCalibratedThroughputTarget(
@@ -2048,27 +2194,51 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 	manifestDigest string,
 	now time.Time,
 ) {
+	_ = r.updateRoleSLOStateOnPromotionWithWait(ctx, mdf, md, roleSpec, mdRole, rs, manifestDigest, now)
+}
+
+func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleSpec *workercore.ModelDeploymentForgerRoleSpec,
+	mdRole *workercore.ModelDeploymentRole,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	manifestDigest string,
+	now time.Time,
+) time.Duration {
 	if rs == nil {
-		return
+		return 0
 	}
 	topo, topoDigest := buildForgeTopologyContext(md, mdRole)
 	var gw *runtimecontrol.GoodputWindowResponse
+	var warmupWait time.Duration
 	winSec := effectiveRoleSLOWindowSeconds(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole)
 	if leader, err := r.selectHealthyLeaderPod(ctx, md, roleSpec.Name); err == nil && leader != nil {
-		if podGoodputWindowWarmupRemaining(leader, winSec, now) == 0 {
+		if rem := podGoodputWindowWarmupRemaining(leader, winSec, now); rem > 0 {
+			warmupWait = rem
+		} else {
 			q := resolveRoleGoodputWindowQuery(ctx, r.apiReaderOrClient(), mdf, md, roleSpec.Name, 0, nil, nil)
 			readGW, gwErr := r.readPodGoodputWindow(ctx, md, mdRole, leader, q)
 			if gwErr != nil {
 				ctrl.LoggerFrom(ctx).V(1).Info("goodput window unavailable during promotion SLO baseline snapshot", "pod", leader.Name, "err", gwErr)
-			} else {
-				gw = readGW
+			} else if readGW != nil {
+				if winSec <= 0 {
+					gw = readGW
+				} else if steady, wait := goodputWindowSteadyWarmupRemaining(
+					leader, readGW, effectiveRoleSLOMetric(roleSpec), int32(math.Round(winSec)), now,
+				); steady {
+					gw = readGW
+				} else {
+					warmupWait = wait
+				}
 			}
 		}
 	}
 	sloCtx := resolveForgeSLOContextForRole(ctx, r.apiReaderOrClient(), mdf, md, roleSpec, mdRole, rs, topo, gw)
 
 	if rs.SLOState == nil && sloCtx == nil && gw == nil && mdf.Spec.Rollout.SLOGate == nil {
-		return
+		return warmupWait
 	}
 
 	prevTopo := ""
@@ -2131,6 +2301,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 			rs.SLOState.LiveGoodput.DeficitWindows = 0
 		}
 	}
+	return warmupWait
 }
 
 func (r *ModelDeploymentForgerReconciler) syncTargetForgerWindow(

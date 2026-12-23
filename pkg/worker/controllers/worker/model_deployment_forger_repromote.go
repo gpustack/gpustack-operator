@@ -604,6 +604,10 @@ func (r *ModelDeploymentForgerReconciler) reconcileRolePromoteRequest(
 		ObservedGeneration: mdf.Generation,
 	}
 
+	// Refresh the unpromoted stock Goodput baseline right before committing the rollout so
+	// single-replica Canary sloGate compares against the immediately preceding steady-state window.
+	r.refreshPreRolloutUnpromotedBaseline(ctx, mdf, md, roleSpec, mdRole, rs, now)
+
 	// Persist Phase=Promoting and ActiveGeneration BEFORE committing ModelDeployment so the Canary
 	// SLO gate always observes PhasePromoting and controller restarts never lose generation state.
 	mdf.Status.ObservedGeneration = mdf.Generation

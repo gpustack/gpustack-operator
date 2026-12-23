@@ -920,7 +920,7 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 				scrapeCtx, cancel := context.WithTimeout(ctx, forgerPollerScrapeTimeout)
 				defer cancel()
 				gw, err := p.goodputClient.GetGoodputWindow(scrapeCtx, target, q)
-				if err != nil || gw == nil || gw.TotalCompleted <= 0 {
+				if err != nil || gw == nil || gw.TotalCompleted <= 0 || !goodputWindowPipelinePrimed(gw) {
 					return
 				}
 				useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(t.mdf, roleSpec, t.rs, sloCtx)

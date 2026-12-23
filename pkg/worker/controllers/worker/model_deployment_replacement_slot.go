@@ -121,6 +121,7 @@ type modelDeploymentCanaryHold struct {
 	BaselineWorkerBoots    map[string]string                             `json:"baselineWorkerBoots,omitempty"`
 	WindowStartedAt        *meta.Time                                    `json:"windowStartedAt,omitempty"`
 	HoldDeadline           *meta.Time                                    `json:"holdDeadline,omitempty"`
+	WarmupCompleted        bool                                          `json:"warmupCompleted,omitempty"`
 	InconclusiveWindows    int32                                         `json:"inconclusiveWindows,omitempty"`
 	Verdict                string                                        `json:"verdict,omitempty"`
 	Reason                 string                                        `json:"reason,omitempty"`
