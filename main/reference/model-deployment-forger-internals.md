@@ -586,10 +586,16 @@ Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodput
   jitter from triggering probe churn during cooldown.
 - **Reopen triggers and caps**: Changing `sloFingerprint` or observing two consecutive
   Goodput-deficit windows reopens covered `LocalKernelKey` entries within `maxReopenAttempts` per
-  `reopenWindowSeconds`. Promoting a new artifact digest or changing topology resets
-  `reopenAttempts` to `0`.
-- **Skip guards**: When non-overlapped kernel share cannot close the Goodput gap, the pass records
-  `Skipped` (`SLOGapUnreachableByKernel`); exhausting the budget records `ReopenBudgetExhausted`.
+  `reopenWindowSeconds`. Meeting the serving SLO on steady-state traffic, changing topology, or
+  expiring `reopenWindowSeconds` resets `reopenAttempts` to `0`; sub-target promotions preserve
+  `reopenAttempts` so repeated marginal rollouts terminate deterministically at
+  `ReopenBudgetExhausted`.
+- **Skip and deferral guards**: When total non-overlapped kernel share cannot close the Goodput
+  gap, the pass records `Skipped` (`SLOGapUnreachableByKernel`). When total share can close the gap
+  but unforged keys alone cannot during the first deficit window (`DeficitWindows == 1`), the pass
+  defers (`AwaitingSustainedSLODeficit`, staying `Idle` without burning a generation) so the second
+  deficit window reopens covered keys directly; exhausting the reopen budget records
+  `ReopenBudgetExhausted`.
 
 ## Content-class CSI isolation
 
