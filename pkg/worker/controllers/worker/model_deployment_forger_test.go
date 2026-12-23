@@ -11867,3 +11867,718 @@ func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing
 		})
 	}
 }
+
+func TestModelDeploymentForgerReforgePromotedMoEKernelWhenSLOBelow(t *testing.T) {
+	moeKey := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000001"
+	moeGemmKey := buildTestKernelKey(t, modelkernelkey.OpFamilyMoEGroupedGEMM, 4096)
+	moePermKey := buildTestKernelKey(t, modelkernelkey.OpFamilyMoEPermuteUnpermute, 4096)
+	rmsKey := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	fusedAddKey := buildTestKernelKey(t, modelkernelkey.OpFamilyFusedAddRMSNorm, 4096)
+	ropeKey := buildTestKernelKey(t, modelkernelkey.OpFamilyRopeKVAppend, 4096)
+
+	mkaDigest1 := "sha256:" + strings.Repeat("a", 64)
+	dispDigest1 := "sha256:" + strings.Repeat("b", 64)
+	curNow := time.Date(2026, 12, 23, 8, 0, 0, 0, time.UTC)
+
+	sentinel := newMockSentinelServer(t, moeKey)
+	sentinel.DefaultDispatchDigest = dispDigest1
+	sentinel.DefaultLoadedKeys = []string{moeKey}
+	sentinel.ProbePayload.Bottlenecks = []runtimecontrol.ProbeBottleneck{
+		{
+			LocalKernelKey:      moeKey,
+			OpFamily:            modelkernelkey.OpFamilyMoEFusedBlock,
+			GPUTimeUs:           4800.0,
+			GPUTimeSharePercent: 48.0,
+			CallCount:           32,
+		},
+		{
+			LocalKernelKey:      rmsKey,
+			OpFamily:            modelkernelkey.OpFamilyRMSNorm,
+			GPUTimeUs:           200.0,
+			GPUTimeSharePercent: 2.0,
+			CallCount:           32,
+		},
+		{
+			LocalKernelKey:      fusedAddKey,
+			OpFamily:            modelkernelkey.OpFamilyFusedAddRMSNorm,
+			GPUTimeUs:           140.0,
+			GPUTimeSharePercent: 1.4,
+			CallCount:           32,
+		},
+		{
+			LocalKernelKey:      ropeKey,
+			OpFamily:            modelkernelkey.OpFamilyRopeKVAppend,
+			GPUTimeUs:           100.0,
+			GPUTimeSharePercent: 1.0,
+			CallCount:           32,
+		},
+	}
+	sentinel.ProbePayload.Capabilities = &runtimecontrol.ProbeCapabilities{
+		OpHooks: map[string]string{
+			modelkernelkey.OpFamilyMoEFusedBlock:       "serving_hooked",
+			modelkernelkey.OpFamilyMoEGroupedGEMM:      "serving_hooked",
+			modelkernelkey.OpFamilyMoEPermuteUnpermute: "serving_hooked",
+			modelkernelkey.OpFamilyRMSNorm:             "serving_hooked",
+			modelkernelkey.OpFamilyFusedAddRMSNorm:     "serving_hooked",
+			modelkernelkey.OpFamilyRopeKVAppend:        "serving_hooked",
+		},
+	}
+	sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+		WindowElapsedUs:            60_000_000,
+		StepCount:                  120,
+		IsSaturated:                true,
+		NonOverlappedShareInterval: []float64{0.524, 0.524},
+		StageBaselines: []runtimecontrol.ProbeStageBaseline{{
+			StageID:    "step",
+			MeanStepUs: 10000.0,
+			StepCount:  120,
+		}},
+	}
+
+	node0 := newForgerTestNode("node-0")
+	nms0 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+		Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+		Status: workercore.NodeModelStoreStatus{
+			Models: []workercore.NodeModelStoreModel{
+				{Digest: mkaDigest1, State: workercore.NodeModelStoreModelStateReady, Source: workercore.NodeModelStoreModelSourceForge},
+			},
+		},
+	}
+
+	mka1Name := "qwen-decode-forger-decode-gen-1"
+	mka1 := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: "team-a",
+			Name:      mka1Name,
+			Labels: map[string]string{
+				modelforger.SandboxLabelRole: "decode",
+			},
+		},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+					ManifestDigest: mkaDigest1,
+					SeedNode:       "node-0",
+					ForgerRef:      workercore.ModelKernelArtifactForgerReference{Name: "qwen-decode-forger"},
+				},
+			},
+			Compatibility: workercore.ModelKernelArtifactCompatibility{
+				Engine:        "vLLM",
+				EngineVersion: "0.19",
+				Manufacturer:  nodefeature.ManufacturerNVIDIA,
+				Architecture:  "sm_90a",
+				KernelKeys:    []string{moeKey},
+			},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{
+				ManifestDigest:         mkaDigest1,
+				DispatchManifestDigest: dispDigest1,
+				ResolvedTime:           meta.NewTime(curNow.Add(-20 * time.Minute)),
+				DigestSource:           workercore.ModelKernelArtifactDigestSourceForge,
+			},
+			Nodes: &workercore.ModelArtifactNodes{Ready: 1},
+		},
+	}
+	ModelKernelArtifactConditionResolved.True(mka1, workercore.ModelKernelArtifactReasonResolved, "ready")
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka1Name}
+	})
+
+	topo, topoDigest := buildForgeTopologyContext(md, &md.Spec.Roles[0])
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+		f.Spec.Probe.CooldownSeconds = 60
+		f.Spec.Roles[0].MaxKernelsPerGeneration = 4
+		f.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+			Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+			WindowSeconds:                   60,
+			Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+			TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+		}
+		f.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+			MaxReopenAttempts:   ptr.To[int32](3),
+			ReopenWindowSeconds: 86400,
+		}
+		f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+			TargetUID:  string(md.UID),
+			TargetName: md.Name,
+			Term:       1,
+		}
+	})
+	sloCtx := resolveForgeSLOContext(context.Background(), nil, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], topo, nil)
+	require.NotNil(t, sloCtx)
+	prevTime := meta.NewTime(curNow.Add(-5 * time.Minute))
+	mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+		Name:                 "decode",
+		Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+		ActiveGeneration:     1,
+		ActiveKernelArtifact: mka1Name,
+		Generations: []workercore.ModelDeploymentForgerGenerationStatus{{
+			Generation:     1,
+			ArtifactName:   mka1Name,
+			ManifestDigest: mkaDigest1,
+			Outcome:        workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+			StartedAt:      &prevTime,
+			FinishedAt:     &prevTime,
+		}},
+		SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+			SLOFingerprint: sloCtx.SLOFingerprint,
+			PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+				ObservedAt:             &prevTime,
+				PromotedManifestDigest: mkaDigest1,
+				PromotedTopologyDigest: topoDigest,
+				SampleCount:            40,
+			},
+		},
+	}}
+
+	bindingRaw, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName: mdf.Name,
+		ForgerUID:  string(mdf.UID),
+		Term:       1,
+	})
+	require.NoError(t, err)
+	if md.Annotations == nil {
+		md.Annotations = map[string]string{}
+	}
+	md.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey] = string(bindingRaw)
+
+	leaderPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: md.Namespace,
+			Name:      "qwen-decode-0",
+			UID:       "pod-leader-0",
+			Labels: map[string]string{
+				modelDeploymentLabelKeyName:      modelDeploymentLabelValueName,
+				modelDeploymentLabelKeyInstance:  md.Name,
+				modelDeploymentLabelKeyComponent: "decode",
+			},
+		},
+		Spec: core.PodSpec{
+			NodeName: "node-0",
+			Containers: []core.Container{{
+				Name:  modelDeploymentMainContainerName,
+				Image: md.Spec.Engine.Image,
+			}},
+		},
+	}
+
+	cli := newForgerTestFakeClient(node0, nms0, mka1, md, mdf, leaderPod)
+	markServingPodReadyEligible(t, cli, leaderPod, "node-0", sentinel.Host, sentinel.Port)
+
+	goodputCli := &staticGoodputClient{
+		resp: &runtimecontrol.GoodputWindowResponse{
+			BootID:                                "boot-leader-1",
+			WindowSeconds:                         60,
+			TotalCompleted:                        40,
+			NGood:                                 40,
+			GoodputRequestsPerSecond:              0.8,
+			GoodputGenerationTokensPerSecond:      80.0,
+			GoodputGenerationTokensPerSecondCILow: 75.0,
+			TTFTMilliseconds:                      200.0,
+			TTFTMillisecondsCIHigh:                220.0,
+			ITLMilliseconds:                       20.0,
+			ITLMillisecondsCIHigh:                 24.0,
+			ErrorRate:                             0.0,
+			ErrorCIHigh:                           0.01,
+		},
+	}
+
+	rec := newForgeStateReconciler(cli, &recordingIngestClient{}, curNow)
+	recorder := ctrlrecord.NewFakeRecorder(32)
+	rec.Recorder = recorder
+	rec.Now = func() time.Time { return curNow }
+	rec.GoodputClient = goodputCli
+
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+	runProbePass := func() {
+		t.Helper()
+		for range 2 {
+			_, err := rec.Reconcile(ctx, req)
+			require.NoError(t, err)
+		}
+	}
+
+	// Window 1 (DeficitWindows == 1): total share 52.4% can close 1.25x deficit, but unforged
+	// side-ops (4.4%) alone cannot -> defer with AwaitingSustainedSLODeficit, stay Idle,
+	// burn zero generations and zero reopen attempts, emit no SLOGapUnreachableByKernel.
+	runProbePass()
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+	assert.Nil(t, rs.ActiveSandbox, "Window 1 must not launch a futile side-op sandbox")
+	assert.Equal(t, int64(1), rs.ActiveGeneration, "Window 1 deferral must burn zero generations")
+	require.Len(t, rs.Generations, 1, "Window 1 must not record SLOGapUnreachableByKernel or Skipped generation")
+	require.NotNil(t, rs.SLOState)
+	assert.Equal(t, int32(0), rs.SLOState.ReopenAttempts)
+	require.NotNil(t, rs.SLOState.LiveGoodput)
+	assert.Equal(t, int32(1), rs.SLOState.LiveGoodput.DeficitWindows)
+
+	var sawDeferEvent bool
+	for len(recorder.Events) > 0 {
+		ev := <-recorder.Events
+		assert.NotContains(t, ev, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel)
+		if strings.Contains(ev, "AwaitingSustainedSLODeficit") {
+			sawDeferEvent = true
+		}
+	}
+	assert.True(t, sawDeferEvent, "Window 1 must emit AwaitingSustainedSLODeficit normal event")
+
+	// Window 2 (after cooldown, DeficitWindows == 2): include redundant MoE constituent keys
+	// alongside moe_fused_block to verify constituent suppression during reopen.
+	sentinel.mu.Lock()
+	sentinel.ProbePayload.Bottlenecks = append(sentinel.ProbePayload.Bottlenecks,
+		runtimecontrol.ProbeBottleneck{
+			LocalKernelKey:      moeGemmKey,
+			OpFamily:            modelkernelkey.OpFamilyMoEGroupedGEMM,
+			GPUTimeUs:           3000.0,
+			GPUTimeSharePercent: 30.0,
+			CallCount:           32,
+		},
+		runtimecontrol.ProbeBottleneck{
+			LocalKernelKey:      moePermKey,
+			OpFamily:            modelkernelkey.OpFamilyMoEPermuteUnpermute,
+			GPUTimeUs:           1800.0,
+			GPUTimeSharePercent: 18.0,
+			CallCount:           32,
+		},
+	)
+	sentinel.mu.Unlock()
+
+	curNow = curNow.Add(90 * time.Second)
+	runProbePass()
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	assert.Equal(t, int64(2), rs.ActiveGeneration)
+	require.NotNil(t, rs.ActiveSandbox)
+	require.NotNil(t, rs.SLOState)
+	assert.Equal(t, int32(1), rs.SLOState.ReopenAttempts)
+	assert.NotNil(t, rs.SLOState.LastReopenTime)
+
+	var gen2CM core.ConfigMap
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.ConfigMapName}, &gen2CM))
+	var freq2 modelforger.ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(gen2CM.Data[modelforger.ForgeRequestFileName]), &freq2))
+	require.NotEmpty(t, freq2.TargetKernelKeys)
+	assert.Equal(t, moeKey, freq2.TargetKernelKeys[0], "dominant promoted moe_fused_block must be TargetKernelKeys[0]")
+	assert.NotContains(t, freq2.TargetKernelKeys, moeGemmKey, "redundant moe_grouped_gemm must be suppressed when moe_fused_block is selected")
+	assert.NotContains(t, freq2.TargetKernelKeys, moePermKey, "redundant moe_permute_unpermute must be suppressed when moe_fused_block is selected")
+	assert.Equal(t, []string{moeKey}, freq2.ActiveKernelKeys)
+	assert.Equal(t, mkaDigest1, freq2.ActiveKernelArtifact)
+
+	// When moe_fused_block is quarantined, constituent moe_grouped_gemm / moe_permute_unpermute
+	// remain eligible fallback targets rather than being suppressed.
+	var curMKA1 workercore.ModelKernelArtifact
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: mka1Name}, &curMKA1))
+	curMKA1.Status.Quarantined = true
+	require.NoError(t, cli.Status().Update(ctx, &curMKA1))
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+	rs.ActiveSandbox = nil
+	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+	curNow = curNow.Add(90 * time.Second)
+	runProbePass()
+
+	require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+	rs = findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+	require.NotNil(t, rs.ActiveSandbox)
+	var gen3CM core.ConfigMap
+	require.NoError(t, cli.Get(ctx, ctrlcli.ObjectKey{Namespace: md.Namespace, Name: rs.ActiveSandbox.ConfigMapName}, &gen3CM))
+	var freq3 modelforger.ForgeRequest
+	require.NoError(t, json.Unmarshal([]byte(gen3CM.Data[modelforger.ForgeRequestFileName]), &freq3))
+	assert.NotContains(t, freq3.TargetKernelKeys, moeKey)
+	assert.Contains(t, freq3.TargetKernelKeys, moeGemmKey, "quarantined moe_fused_block must allow moe_grouped_gemm fallback")
+	assert.Contains(t, freq3.TargetKernelKeys, moePermKey, "quarantined moe_fused_block must allow moe_permute_unpermute fallback")
+}
+
+func TestModelDeploymentForgerReforgeTerminatesWithoutInfiniteLoop(t *testing.T) {
+	moeKey := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000001"
+	rmsKey := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	mkaDigest1 := "sha256:" + strings.Repeat("1", 64)
+	mkaDigest2 := "sha256:" + strings.Repeat("2", 64)
+	mkaDigest3 := "sha256:" + strings.Repeat("3", 64)
+	dispDigest1 := "sha256:" + strings.Repeat("d", 64)
+
+	buildFixture := func(
+		t *testing.T,
+		shareInterval []float64,
+		bottlenecks []runtimecontrol.ProbeBottleneck,
+		maxReopen int32,
+		goodputGenTPS float64,
+		goodputGenTPSCILow float64,
+	) (
+		context.Context,
+		ctrlcli.Client,
+		*ModelDeploymentForgerReconciler,
+		*workercore.ModelDeployment,
+		*workercore.ModelDeploymentForger,
+		*staticGoodputClient,
+		*time.Time,
+	) {
+		t.Helper()
+		curNow := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+		sentinel := newMockSentinelServer(t, moeKey)
+		sentinel.DefaultDispatchDigest = dispDigest1
+		sentinel.DefaultLoadedKeys = []string{moeKey}
+		sentinel.ProbePayload.Bottlenecks = bottlenecks
+		sentinel.ProbePayload.Capabilities = &runtimecontrol.ProbeCapabilities{
+			OpHooks: map[string]string{
+				modelkernelkey.OpFamilyMoEFusedBlock: "serving_hooked",
+				modelkernelkey.OpFamilyRMSNorm:       "serving_hooked",
+			},
+		}
+		sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+			WindowElapsedUs:            60_000_000,
+			StepCount:                  120,
+			IsSaturated:                true,
+			NonOverlappedShareInterval: shareInterval,
+			StageBaselines: []runtimecontrol.ProbeStageBaseline{{
+				StageID:    "step",
+				MeanStepUs: 10000.0,
+				StepCount:  120,
+			}},
+		}
+
+		node0 := newForgerTestNode("node-0")
+		nms0 := &workercore.NodeModelStore{
+			ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+			Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+			Status: workercore.NodeModelStoreStatus{
+				Models: []workercore.NodeModelStoreModel{
+					{Digest: mkaDigest1, State: workercore.NodeModelStoreModelStateReady, Source: workercore.NodeModelStoreModelSourceForge},
+				},
+			},
+		}
+		mka1Name := "qwen-decode-forger-decode-gen-1"
+		mka1 := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: mka1Name},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest: mkaDigest1,
+						SeedNode:       "node-0",
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine:        "vLLM",
+					EngineVersion: "0.19",
+					Manufacturer:  nodefeature.ManufacturerNVIDIA,
+					Architecture:  "sm_90a",
+					KernelKeys:    []string{moeKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest:         mkaDigest1,
+					DispatchManifestDigest: dispDigest1,
+					ResolvedTime:           meta.NewTime(curNow.Add(-20 * time.Minute)),
+					DigestSource:           workercore.ModelKernelArtifactDigestSourceForge,
+				},
+				Nodes: &workercore.ModelArtifactNodes{Ready: 1},
+			},
+		}
+		ModelKernelArtifactConditionResolved.True(mka1, workercore.ModelKernelArtifactReasonResolved, "ready")
+
+		md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka1Name}
+		})
+		topo, topoDigest := buildForgeTopologyContext(md, &md.Spec.Roles[0])
+		mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+			f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+			f.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+			f.Spec.Probe.CooldownSeconds = 60
+			f.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+				Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+				WindowSeconds:                   60,
+				Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("100")),
+			}
+			f.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+				MaxReopenAttempts:   ptr.To(maxReopen),
+				ReopenWindowSeconds: 86400,
+			}
+			f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+				TargetUID:  string(md.UID),
+				TargetName: md.Name,
+				Term:       1,
+			}
+		})
+		sloCtx := resolveForgeSLOContext(context.Background(), nil, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], topo, nil)
+		require.NotNil(t, sloCtx)
+		prevTime := meta.NewTime(curNow.Add(-5 * time.Minute))
+		mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:                 "decode",
+			Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+			ActiveGeneration:     1,
+			ActiveKernelArtifact: mka1Name,
+			Generations: []workercore.ModelDeploymentForgerGenerationStatus{{
+				Generation:     1,
+				ArtifactName:   mka1Name,
+				ManifestDigest: mkaDigest1,
+				Outcome:        workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+				StartedAt:      &prevTime,
+				FinishedAt:     &prevTime,
+			}},
+			SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+				SLOFingerprint: sloCtx.SLOFingerprint,
+				PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+					ObservedAt:             &prevTime,
+					PromotedManifestDigest: mkaDigest1,
+					PromotedTopologyDigest: topoDigest,
+					SampleCount:            40,
+				},
+			},
+		}}
+		bindingRaw, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name,
+			ForgerUID:  string(mdf.UID),
+			Term:       1,
+		})
+		require.NoError(t, err)
+		if md.Annotations == nil {
+			md.Annotations = map[string]string{}
+		}
+		md.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey] = string(bindingRaw)
+
+		leaderPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: md.Namespace,
+				Name:      "qwen-decode-0",
+				UID:       "pod-leader-0",
+				Labels: map[string]string{
+					modelDeploymentLabelKeyName:      modelDeploymentLabelValueName,
+					modelDeploymentLabelKeyInstance:  md.Name,
+					modelDeploymentLabelKeyComponent: "decode",
+				},
+			},
+			Spec: core.PodSpec{
+				NodeName: "node-0",
+				Containers: []core.Container{{
+					Name:  modelDeploymentMainContainerName,
+					Image: md.Spec.Engine.Image,
+				}},
+			},
+		}
+
+		cli := newForgerTestFakeClient(node0, nms0, mka1, md, mdf, leaderPod)
+		markServingPodReadyEligible(t, cli, leaderPod, "node-0", sentinel.Host, sentinel.Port)
+
+		gwCli := &staticGoodputClient{
+			resp: &runtimecontrol.GoodputWindowResponse{
+				BootID:                                "boot-leader-1",
+				WindowSeconds:                         60,
+				TotalCompleted:                        40,
+				NGood:                                 40,
+				GoodputRequestsPerSecond:              0.8,
+				GoodputGenerationTokensPerSecond:      goodputGenTPS,
+				GoodputGenerationTokensPerSecondCILow: goodputGenTPSCILow,
+				TTFTMilliseconds:                      200.0,
+				TTFTMillisecondsCIHigh:                220.0,
+				ITLMilliseconds:                       20.0,
+				ITLMillisecondsCIHigh:                 24.0,
+				ErrorRate:                             0.0,
+				ErrorCIHigh:                           0.01,
+			},
+		}
+		rec := newForgeStateReconciler(cli, &recordingIngestClient{}, curNow)
+		rec.Now = func() time.Time { return curNow }
+		rec.GoodputClient = gwCli
+		return context.Background(), cli, rec, md, mdf, gwCli, &curNow
+	}
+
+	t.Run("total Amdahl unreachable emits SLOGapUnreachableByKernel immediately", func(t *testing.T) {
+		ctx, cli, rec, _, mdf, _, _ := buildFixture(
+			t,
+			[]float64{0.045, 0.045},
+			[]runtimecontrol.ProbeBottleneck{
+				{LocalKernelKey: moeKey, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 250.0, GPUTimeSharePercent: 2.5, CallCount: 32},
+				{LocalKernelKey: rmsKey, OpFamily: modelkernelkey.OpFamilyRMSNorm, GPUTimeUs: 200.0, GPUTimeSharePercent: 2.0, CallCount: 32},
+			},
+			3,
+			80.0,
+			75.0,
+		)
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+		for range 2 {
+			_, err := rec.Reconcile(ctx, req)
+			require.NoError(t, err)
+		}
+
+		var liveMDF workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+		rs := findForgerRoleStatus(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+		assert.Nil(t, rs.ActiveSandbox)
+		require.NotEmpty(t, rs.Generations)
+		lastGen := rs.Generations[len(rs.Generations)-1]
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, lastGen.Outcome)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, lastGen.Reason)
+	})
+
+	t.Run("sub-target promotion preserves ReopenAttempts until ReopenBudgetExhausted", func(t *testing.T) {
+		ctx, cli, rec, md, mdf, gwCli, curNow := buildFixture(
+			t,
+			[]float64{0.524, 0.524},
+			[]runtimecontrol.ProbeBottleneck{
+				{LocalKernelKey: moeKey, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 4800.0, GPUTimeSharePercent: 48.0, CallCount: 32},
+				{LocalKernelKey: rmsKey, OpFamily: modelkernelkey.OpFamilyRMSNorm, GPUTimeUs: 200.0, GPUTimeSharePercent: 2.0, CallCount: 32},
+			},
+			2,
+			80.0,
+			75.0,
+		)
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+		runProbePass := func() {
+			t.Helper()
+			for range 2 {
+				_, err := rec.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+		}
+
+		// Reopen cycle 1: Window 1 defers -> Window 2 reopens (ReopenAttempts == 1).
+		runProbePass()
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+
+		var liveMDF workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+		rs := findForgerRoleStatus(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		require.Equal(t, int32(1), rs.SLOState.ReopenAttempts)
+
+		// Promote marginal digest-v2 while live Goodput (84 < 100) still misses SLO ->
+		// ReopenAttempts MUST remain 1 (never reset on sub-target digest change).
+		gwCli.resp.GoodputGenerationTokensPerSecond = 84.0
+		gwCli.resp.GoodputGenerationTokensPerSecondCILow = 80.0
+		rec.updateRoleSLOStateOnPromotion(ctx, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, mkaDigest2, *curNow)
+		assert.Equal(t, int32(1), rs.SLOState.ReopenAttempts, "sub-target promotion must not reset ReopenAttempts")
+		assert.NotNil(t, rs.SLOState.LastReopenTime)
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		rs.ActiveSandbox = nil
+		require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+		// Reopen cycle 2: Window 1 defers -> Window 2 reopens (ReopenAttempts == 2).
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+		rs = findForgerRoleStatus(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		require.Equal(t, int32(2), rs.SLOState.ReopenAttempts)
+
+		// Promote marginal digest-v3 still below target (86 < 100) -> ReopenAttempts stays 2.
+		gwCli.resp.GoodputGenerationTokensPerSecond = 86.0
+		gwCli.resp.GoodputGenerationTokensPerSecondCILow = 82.0
+		rec.updateRoleSLOStateOnPromotion(ctx, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, mkaDigest3, *curNow)
+		assert.Equal(t, int32(2), rs.SLOState.ReopenAttempts)
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		rs.ActiveSandbox = nil
+		require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+		// Reopen cycle 3: Window 1 defers -> Window 2 hits ReopenBudgetExhausted deterministically!
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+		rs = findForgerRoleStatus(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+		assert.Nil(t, rs.ActiveSandbox)
+		assert.Equal(t, int32(2), rs.SLOState.ReopenAttempts)
+		lastGen := rs.Generations[len(rs.Generations)-1]
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, lastGen.Outcome)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonReopenBudgetExhausted, lastGen.Reason)
+	})
+
+	t.Run("promotion meeting SLO resets ReopenAttempts and holds with SLOMet", func(t *testing.T) {
+		ctx, cli, rec, md, mdf, gwCli, curNow := buildFixture(
+			t,
+			[]float64{0.524, 0.524},
+			[]runtimecontrol.ProbeBottleneck{
+				{LocalKernelKey: moeKey, OpFamily: modelkernelkey.OpFamilyMoEFusedBlock, GPUTimeUs: 4800.0, GPUTimeSharePercent: 48.0, CallCount: 32},
+				{LocalKernelKey: rmsKey, OpFamily: modelkernelkey.OpFamilyRMSNorm, GPUTimeUs: 200.0, GPUTimeSharePercent: 2.0, CallCount: 32},
+			},
+			2,
+			80.0,
+			75.0,
+		)
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+		runProbePass := func() {
+			t.Helper()
+			for range 2 {
+				_, err := rec.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+		}
+
+		// Consume one reopen attempt first.
+		runProbePass()
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+
+		var liveMDF workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+		rs := findForgerRoleStatus(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		require.Equal(t, int32(1), rs.SLOState.ReopenAttempts)
+
+		// Promote digest-v2 where serving Goodput meets SLO (110 >= 100, CILow 104 >= 100).
+		gwCli.resp.GoodputGenerationTokensPerSecond = 110.0
+		gwCli.resp.GoodputGenerationTokensPerSecondCILow = 104.0
+		rec.updateRoleSLOStateOnPromotion(ctx, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, mkaDigest2, *curNow)
+		assert.Equal(t, int32(0), rs.SLOState.ReopenAttempts, "SLO-met promotion must reset ReopenAttempts to 0")
+		assert.Nil(t, rs.SLOState.LastReopenTime)
+
+		// Also verify deferred post-promotion refresh resets ReopenAttempts when SLO is met
+		// after warmup completes.
+		nowMeta := meta.NewTime(*curNow)
+		rs.SLOState.ReopenAttempts = 1
+		rs.SLOState.LastReopenTime = &nowMeta
+		rs.SLOState.PromotedGoodputBaseline.SampleCount = 0
+		wait := rec.tryRefreshPostPromotionBaseline(ctx, &liveMDF, md, &liveMDF.Spec.Roles[0], &md.Spec.Roles[0], rs, *curNow)
+		assert.Zero(t, wait)
+		assert.Equal(t, int32(0), rs.SLOState.ReopenAttempts, "post-promotion refresh meeting SLO must reset ReopenAttempts to 0")
+		assert.Nil(t, rs.SLOState.LastReopenTime)
+
+		rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+		rs.ActiveSandbox = nil
+		require.NoError(t, cli.Status().Update(ctx, &liveMDF))
+
+		// Subsequent probe observes SLOMet and holds with zero sandbox launch.
+		*curNow = curNow.Add(90 * time.Second)
+		runProbePass()
+
+		require.NoError(t, cli.Get(ctx, req.NamespacedName, &liveMDF))
+		rs = findForgerRoleStatus(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rs.Phase)
+		assert.Nil(t, rs.ActiveSandbox)
+		assert.Equal(t, int32(0), rs.SLOState.ReopenAttempts)
+		lastGen := rs.Generations[len(rs.Generations)-1]
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomeSkipped, lastGen.Outcome)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOMet, lastGen.Reason)
+	})
+}
