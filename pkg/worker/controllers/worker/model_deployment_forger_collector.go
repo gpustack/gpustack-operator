@@ -87,6 +87,7 @@ type ModelDeploymentForgerCollector struct {
 	servingDispatchFallbacks *prometheus.Desc
 	sloTarget                *prometheus.Desc
 	sloObserved              *prometheus.Desc
+	sloPromotedBaseline      *prometheus.Desc
 	sloMet                   *prometheus.Desc
 	sloDeficitWindows        *prometheus.Desc
 	amdahlOptimizableShare   *prometheus.Desc
@@ -233,9 +234,14 @@ func NewModelDeploymentForgerCollector(
 			"Observed serving Goodput metric for a ModelDeploymentForger role by metric.",
 			append(append([]string{}, roleLabels...), "metric"), nil,
 		),
+		sloPromotedBaseline: prometheus.NewDesc(
+			forgerMetricPrefix+"slo_promoted_baseline",
+			"Serving Goodput baseline snapshot captured when the active promoted kernel converged, by metric.",
+			append(append([]string{}, roleLabels...), "metric"), nil,
+		),
 		sloMet: prometheus.NewDesc(
 			forgerMetricPrefix+"slo_met",
-			"Whether the role's promoted Goodput baseline satisfies configured SLO targets (0 or 1).",
+			"Whether the role's live or promoted Goodput satisfies configured SLO targets (0 or 1).",
 			roleLabels, nil,
 		),
 		sloDeficitWindows: prometheus.NewDesc(
@@ -282,6 +288,7 @@ func (c *ModelDeploymentForgerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.servingDispatchFallbacks
 	ch <- c.sloTarget
 	ch <- c.sloObserved
+	ch <- c.sloPromotedBaseline
 	ch <- c.sloMet
 	ch <- c.sloDeficitWindows
 	ch <- c.amdahlOptimizableShare
@@ -789,55 +796,95 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 		emitQuantityTarget("error_rate", tErr, lErr)
 	}
 
-	// SLO Observed + Met + DeficitWindows. Prefer the poller's fresh live Goodput observation
-	// (including ServingSLOMet when explicit targets exist) during active phases so observed curves
-	// and the slo_met badge never contradict each other by freezing at the pre-forging trigger window,
-	// while keeping sloState.promotedGoodputBaseline authoritative on the CR for Canary gating,
-	// deficit-window accounting, and fallback.
-	var base *workercore.ModelDeploymentForgerGoodputBaseline
+	// SLO Observed + Promoted Baseline + Met + DeficitWindows.
+	// Coherent source priority for BOTH slo_observed and slo_met:
+	//   1. Poller liveObs (SampleCount > 0, falling back missing TTFT/ITL to LiveGoodput then PromotedGoodputBaseline);
+	//   2. rs.SLOState.LiveGoodput (SampleCount > 0);
+	//   3. rs.SLOState.PromotedGoodputBaseline (SampleCount > 0 or populated metrics).
+	// gpustack_forger_slo_promoted_baseline is emitted strictly when PromotedGoodputBaseline != nil && SampleCount > 0.
+	var base, liveGP *workercore.ModelDeploymentForgerGoodputBaseline
 	if rs.SLOState != nil {
 		base = rs.SLOState.PromotedGoodputBaseline
+		liveGP = rs.SLOState.LiveGoodput
 	}
-	emitObservedQuantity := func(metric string, q *resource.Quantity) {
+	emitQuantity := func(desc *prometheus.Desc, metric string, q *resource.Quantity) {
 		if q == nil {
 			return
 		}
 		v := q.AsApproximateFloat64()
 		if !math.IsNaN(v) && !math.IsInf(v, 0) {
-			ch <- forgerGauge(c.sloObserved, v, ns, forgerName, target, rs.Name, metric)
+			ch <- forgerGauge(desc, v, ns, forgerName, target, rs.Name, metric)
 		}
+	}
+	emitObservedQuantity := func(metric string, q *resource.Quantity) {
+		emitQuantity(c.sloObserved, metric, q)
 	}
 	emitObservedFloat := func(metric string, v float64) {
 		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 			ch <- forgerGauge(c.sloObserved, v, ns, forgerName, target, rs.Name, metric)
 		}
 	}
-	if liveObs != nil && liveObs.SampleCount > 0 {
+
+	if base != nil && base.SampleCount > 0 {
+		emitQuantity(c.sloPromotedBaseline, "goodput_rps", base.GoodputRequestsPerSecond)
+		emitQuantity(c.sloPromotedBaseline, "gen_tps", base.GoodputGenerationTokensPerSecond)
+		emitQuantity(c.sloPromotedBaseline, "ttft_ms", base.TTFTMilliseconds)
+		emitQuantity(c.sloPromotedBaseline, "itl_ms", base.ITLMilliseconds)
+		emitQuantity(c.sloPromotedBaseline, "error_rate", base.ErrorRate)
+	}
+
+	baseHasMetrics := base != nil && (base.SampleCount > 0 || goodputBaselineHasObservedMetrics(base))
+	switch {
+	case liveObs != nil && liveObs.SampleCount > 0:
 		emitObservedFloat("goodput_rps", liveObs.GoodputRequestsPerSecond)
 		emitObservedFloat("gen_tps", liveObs.GoodputGenerationTokensPerSecond)
-		if liveObs.TTFTMilliseconds > 0 {
+		switch {
+		case liveObs.TTFTMilliseconds > 0:
 			emitObservedFloat("ttft_ms", liveObs.TTFTMilliseconds)
-		} else if base != nil {
+		case liveGP != nil && liveGP.TTFTMilliseconds != nil:
+			emitObservedQuantity("ttft_ms", liveGP.TTFTMilliseconds)
+		case base != nil:
 			emitObservedQuantity("ttft_ms", base.TTFTMilliseconds)
 		}
-		if liveObs.ITLMilliseconds > 0 {
+		switch {
+		case liveObs.ITLMilliseconds > 0:
 			emitObservedFloat("itl_ms", liveObs.ITLMilliseconds)
-		} else if base != nil {
+		case liveGP != nil && liveGP.ITLMilliseconds != nil:
+			emitObservedQuantity("itl_ms", liveGP.ITLMilliseconds)
+		case base != nil:
 			emitObservedQuantity("itl_ms", base.ITLMilliseconds)
 		}
 		emitObservedFloat("error_rate", liveObs.ErrorRate)
 		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
 			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
 		}
-		if liveObs.HasTarget {
+		switch {
+		case liveObs.HasTarget:
 			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveObs.ServingSLOMet), ns, forgerName, target, rs.Name)
-		} else if base != nil {
+		case liveGP != nil && liveGP.SampleCount > 0:
+			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveGP.ServingSLOMet), ns, forgerName, target, rs.Name)
+		case baseHasMetrics || (base != nil && base.ServingSLOMet):
 			ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
 		}
-		if base != nil {
-			ch <- forgerGauge(c.sloDeficitWindows, float64(base.DeficitWindows), ns, forgerName, target, rs.Name)
+	case liveGP != nil && liveGP.SampleCount > 0:
+		emitObservedQuantity("goodput_rps", liveGP.GoodputRequestsPerSecond)
+		emitObservedQuantity("gen_tps", liveGP.GoodputGenerationTokensPerSecond)
+		if liveGP.TTFTMilliseconds != nil {
+			emitObservedQuantity("ttft_ms", liveGP.TTFTMilliseconds)
+		} else if base != nil {
+			emitObservedQuantity("ttft_ms", base.TTFTMilliseconds)
 		}
-	} else if base != nil {
+		if liveGP.ITLMilliseconds != nil {
+			emitObservedQuantity("itl_ms", liveGP.ITLMilliseconds)
+		} else if base != nil {
+			emitObservedQuantity("itl_ms", base.ITLMilliseconds)
+		}
+		emitObservedQuantity("error_rate", liveGP.ErrorRate)
+		if liveSLO != nil && liveSLO.ObservedPromptTokensPerSecond != nil {
+			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
+		}
+		ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveGP.ServingSLOMet), ns, forgerName, target, rs.Name)
+	case baseHasMetrics:
 		emitObservedQuantity("goodput_rps", base.GoodputRequestsPerSecond)
 		emitObservedQuantity("gen_tps", base.GoodputGenerationTokensPerSecond)
 		emitObservedQuantity("ttft_ms", base.TTFTMilliseconds)
@@ -847,6 +894,11 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 			ch <- forgerGauge(c.sloObserved, *liveSLO.ObservedPromptTokensPerSecond, ns, forgerName, target, rs.Name, "prompt_tps")
 		}
 		ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
+	}
+
+	if liveGP != nil {
+		ch <- forgerGauge(c.sloDeficitWindows, float64(liveGP.DeficitWindows), ns, forgerName, target, rs.Name)
+	} else if base != nil {
 		ch <- forgerGauge(c.sloDeficitWindows, float64(base.DeficitWindows), ns, forgerName, target, rs.Name)
 	}
 
@@ -885,6 +937,17 @@ func shouldEmitForgerLiveMetrics(mdf *workercore.ModelDeploymentForger) bool {
 		}
 	}
 	return true
+}
+
+func goodputBaselineHasObservedMetrics(b *workercore.ModelDeploymentForgerGoodputBaseline) bool {
+	if b == nil {
+		return false
+	}
+	return b.GoodputRequestsPerSecond != nil ||
+		b.GoodputGenerationTokensPerSecond != nil ||
+		b.TTFTMilliseconds != nil ||
+		b.ITLMilliseconds != nil ||
+		b.ErrorRate != nil
 }
 
 func forgerGauge(desc *prometheus.Desc, value float64, labels ...string) prometheus.Metric {

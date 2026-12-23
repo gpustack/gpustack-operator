@@ -84,6 +84,161 @@ func forgerTerm(mdf *workercore.ModelDeploymentForger) int64 {
 	return mdf.Status.Binding.Term
 }
 
+// targetMountsOwnedPromotedKernelArtifact reports whether the target ModelDeployment currently
+// mounts at least one promoted ModelKernelArtifact owned by mdf (and no foreign forger holds the
+// target lease). Callers must invoke this after rollbackUncommittedPromotions and
+// cleanupRemovedRoles so uncommitted canaries and removed roles are excluded.
+func targetMountsOwnedPromotedKernelArtifact(
+	mdf *workercore.ModelDeploymentForger, md *workercore.ModelDeployment,
+) bool {
+	if mdf == nil || md == nil || !mdf.DeletionTimestamp.IsZero() {
+		return false
+	}
+	binding, hasBinding, bindErr := readForgerBinding(md)
+	if bindErr != nil {
+		return false
+	}
+	if hasBinding && binding.ForgerUID != string(mdf.UID) {
+		return false
+	}
+
+	decision, hasDecision, decErr := readForgerDecision(md)
+	ownedDecision := false
+	if decErr == nil && hasDecision {
+		ownedDecision, _, _ = parseForgerDecisionID(decision.DecisionID, string(mdf.UID))
+	}
+
+	for i := range md.Spec.Roles {
+		role := &md.Spec.Roles[i]
+		if role.KernelArtifactRef == nil {
+			continue
+		}
+		ref := strings.TrimSpace(role.KernelArtifactRef.Name)
+		if ref == "" {
+			continue
+		}
+		// If the decision annotation is unreadable while mdf already holds the binding lease,
+		// preserve the passive binding conservatively rather than stripping stage-engine-plugin.
+		if decErr != nil && hasBinding && binding.ForgerUID == string(mdf.UID) {
+			return true
+		}
+		if ownedDecision && decision.KernelArtifacts[role.Name] == ref {
+			return true
+		}
+		for j := range mdf.Status.Roles {
+			rs := &mdf.Status.Roles[j]
+			if rs.Name == role.Name && rs.ActiveKernelArtifact == ref &&
+				hasTerminalGenerationOutcome(mdf.Name, rs, ref) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// releaseOwnedForgerWindow removes the target ModelDeployment's forger-window annotation when it
+// is owned by mdf, unreadable, or expired, without touching forger-binding or forger-decision.
+func (r *ModelDeploymentForgerReconciler) releaseOwnedForgerWindow(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger, md *workercore.ModelDeployment,
+) error {
+	if mdf == nil || md == nil || md.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey] == "" {
+		return nil
+	}
+	win, winOK := readForgerWindow(md)
+	if winOK && win.OwnerUID != string(mdf.UID) && r.now().Before(win.ExpiresAt.Time) {
+		return nil
+	}
+
+	fresh := new(workercore.ModelDeployment)
+	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(md), fresh); err != nil {
+		return ctrlcli.IgnoreNotFound(err)
+	}
+	if fresh.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey] == "" {
+		*md = *fresh
+		return nil
+	}
+	curWin, curOK := readForgerWindow(fresh)
+	if curOK && curWin.OwnerUID != string(mdf.UID) && r.now().Before(curWin.ExpiresAt.Time) {
+		*md = *fresh
+		return nil
+	}
+	delete(fresh.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
+	if err := r.Client.Update(ctx, fresh); err != nil {
+		return err
+	}
+	*md = *fresh
+	return nil
+}
+
+// syncPassiveEnginePluginBinding keeps the target ModelDeployment's forger-binding annotation
+// intact while mdf is passive (ObserveOnly, Shadow, or Suspend) and the target still mounts an
+// owned promoted ModelKernelArtifact, so stage-engine-plugin stays mounted across serving Pod
+// restarts without bumping Term on steady reconciles.
+func (r *ModelDeploymentForgerReconciler) syncPassiveEnginePluginBinding(
+	ctx context.Context, mdf *workercore.ModelDeploymentForger, md *workercore.ModelDeployment,
+) error {
+	fresh := new(workercore.ModelDeployment)
+	if err := r.apiReaderOrClient().Get(ctx, ctrlcli.ObjectKeyFromObject(md), fresh); err != nil {
+		return ctrlcli.IgnoreNotFound(err)
+	}
+
+	binding, hasBinding, err := readForgerBinding(fresh)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "ignoring invalid forger binding annotation during passive sync", "target", fresh.Name)
+		return nil //nolint:nilerr // unreadable binding belongs to manual repair rather than blocking reconcile.
+	}
+	if hasBinding && binding.ForgerUID != string(mdf.UID) {
+		return nil
+	}
+
+	wantImg, wantPullPolicy := desiredForgerEnginePluginBinding(mdf)
+	effImg := wantImg
+	effPullPolicy := wantPullPolicy
+	if effImg == "" && hasBinding && strings.TrimSpace(binding.EnginePluginImage) != "" {
+		effImg = strings.TrimSpace(binding.EnginePluginImage)
+		effPullPolicy = binding.EnginePluginImagePullPolicy
+	}
+
+	term := max(modelDeploymentForgerInitialTerm, forgerTerm(mdf))
+	if hasBinding && binding.Term >= modelDeploymentForgerInitialTerm {
+		term = binding.Term
+	}
+
+	if hasBinding &&
+		binding.ForgerName == mdf.Name &&
+		binding.ForgerUID == string(mdf.UID) &&
+		binding.Term == term &&
+		binding.EnginePluginImage == effImg &&
+		binding.EnginePluginImagePullPolicy == effPullPolicy {
+		*md = *fresh
+		return nil
+	}
+	if !hasBinding && effImg == "" {
+		*md = *fresh
+		return nil
+	}
+
+	if fresh.Annotations == nil {
+		fresh.Annotations = make(map[string]string)
+	}
+	raw, marshalErr := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName:                  mdf.Name,
+		ForgerUID:                   string(mdf.UID),
+		Term:                        term,
+		EnginePluginImage:           effImg,
+		EnginePluginImagePullPolicy: effPullPolicy,
+	})
+	if marshalErr != nil {
+		return marshalErr
+	}
+	fresh.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey] = string(raw)
+	if err := r.Client.Update(ctx, fresh); err != nil {
+		return err
+	}
+	*md = *fresh
+	return nil
+}
+
 func (r *ModelDeploymentForgerReconciler) releaseOwnedBinding(
 	ctx context.Context, mdf *workercore.ModelDeploymentForger, md *workercore.ModelDeployment,
 ) error {

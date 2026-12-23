@@ -1794,6 +1794,143 @@ func forgerDecimalQuantity(value float64) *resource.Quantity {
 	return quantityPointerFloat(value)
 }
 
+func promotedGoodputBaselineConverged(base *workercore.ModelDeploymentForgerGoodputBaseline) bool {
+	return base != nil && strings.TrimSpace(base.PromotedManifestDigest) != "" && base.SampleCount > 0
+}
+
+func effectiveLiveOrPromotedSLO(
+	sloState *workercore.ModelDeploymentForgerRoleSLOStatus,
+) *workercore.ModelDeploymentForgerGoodputBaseline {
+	if sloState == nil {
+		return nil
+	}
+	if sloState.LiveGoodput != nil {
+		return sloState.LiveGoodput
+	}
+	return sloState.PromotedGoodputBaseline
+}
+
+func populateLiveGoodputFromWindow(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	sloCtx *modelforger.ForgeSLOContext,
+	gw *runtimecontrol.GoodputWindowResponse,
+	useCalibratedPointEstimate bool,
+	now time.Time,
+) {
+	if rs == nil || gw == nil || gw.TotalCompleted <= 0 {
+		return
+	}
+	if rs.SLOState == nil {
+		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+	}
+	var prevDeficit int32
+	if rs.SLOState.LiveGoodput != nil {
+		prevDeficit = rs.SLOState.LiveGoodput.DeficitWindows
+	} else if rs.SLOState.PromotedGoodputBaseline != nil {
+		prevDeficit = rs.SLOState.PromotedGoodputBaseline.DeficitWindows
+	}
+	if rs.SLOState.LiveGoodput == nil {
+		rs.SLOState.LiveGoodput = &workercore.ModelDeploymentForgerGoodputBaseline{}
+	}
+	live := rs.SLOState.LiveGoodput
+	obsQuantile := defaultForgerSLOLatencyQuantile
+	if gw.LatencyQuantile > 0 && gw.LatencyQuantile <= 1 {
+		obsQuantile = gw.LatencyQuantile
+	} else if sloCtx != nil && sloCtx.LatencyQuantile != nil && *sloCtx.LatencyQuantile > 0 && *sloCtx.LatencyQuantile <= 1 {
+		obsQuantile = *sloCtx.LatencyQuantile
+	}
+	nowMeta := meta.NewTime(now)
+	live.ObservedAt = &nowMeta
+	live.LatencyQuantile = priors.FormatLatencyQuantile(obsQuantile)
+	live.GoodputRequestsPerSecond = forgerDecimalQuantity(gw.GoodputRequestsPerSecond)
+	live.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(gw.GoodputGenerationTokensPerSecond)
+	if gw.TTFTMilliseconds > 0 {
+		live.TTFTMilliseconds = forgerDecimalQuantity(gw.TTFTMilliseconds)
+	} else {
+		live.TTFTMilliseconds = nil
+	}
+	if gw.ITLMilliseconds > 0 {
+		live.ITLMilliseconds = forgerDecimalQuantity(gw.ITLMilliseconds)
+	} else {
+		live.ITLMilliseconds = nil
+	}
+	live.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
+	live.SampleCount = gw.TotalCompleted
+	live.PromotedManifestDigest = ""
+	live.PromotedTopologyDigest = ""
+	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget {
+		live.ServingSLOMet = met
+		if met {
+			live.DeficitWindows = 0
+		} else {
+			live.DeficitWindows = prevDeficit + 1
+		}
+	} else {
+		live.ServingSLOMet = false
+		live.DeficitWindows = 0
+	}
+}
+
+// OverlayForgerLiveSLOIntoState overlays a fresh poller live SLO observation onto an in-memory
+// role SLOState.LiveGoodput without modifying PromotedGoodputBaseline.
+func OverlayForgerLiveSLOIntoState(
+	sloState **workercore.ModelDeploymentForgerRoleSLOStatus,
+	obs *ForgerLiveSLOObservation,
+) {
+	if sloState == nil || obs == nil || obs.SampleCount <= 0 {
+		return
+	}
+	if *sloState == nil {
+		*sloState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+	}
+	state := *sloState
+	if state.LiveGoodput != nil && state.LiveGoodput.ObservedAt != nil &&
+		!obs.ObservedAt.IsZero() && obs.ObservedAt.Before(state.LiveGoodput.ObservedAt.Time) {
+		return
+	}
+	var live *workercore.ModelDeploymentForgerGoodputBaseline
+	if state.LiveGoodput != nil {
+		live = state.LiveGoodput.DeepCopy()
+	} else {
+		live = &workercore.ModelDeploymentForgerGoodputBaseline{}
+		if state.PromotedGoodputBaseline != nil {
+			live.DeficitWindows = state.PromotedGoodputBaseline.DeficitWindows
+		}
+	}
+	if !obs.ObservedAt.IsZero() {
+		obsMeta := meta.NewTime(obs.ObservedAt)
+		live.ObservedAt = &obsMeta
+	}
+	live.GoodputRequestsPerSecond = forgerDecimalQuantity(obs.GoodputRequestsPerSecond)
+	live.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(obs.GoodputGenerationTokensPerSecond)
+	if obs.TTFTMilliseconds > 0 {
+		live.TTFTMilliseconds = forgerDecimalQuantity(obs.TTFTMilliseconds)
+	} else {
+		live.TTFTMilliseconds = nil
+	}
+	if obs.ITLMilliseconds > 0 {
+		live.ITLMilliseconds = forgerDecimalQuantity(obs.ITLMilliseconds)
+	} else {
+		live.ITLMilliseconds = nil
+	}
+	live.ErrorRate = forgerDecimalQuantity(obs.ErrorRate)
+	live.SampleCount = obs.SampleCount
+	if obs.LatencyQuantile != "" {
+		live.LatencyQuantile = obs.LatencyQuantile
+	} else if live.LatencyQuantile == "" && state.PromotedGoodputBaseline != nil {
+		live.LatencyQuantile = state.PromotedGoodputBaseline.LatencyQuantile
+	}
+	if obs.HasTarget {
+		live.ServingSLOMet = obs.ServingSLOMet
+	} else {
+		live.ServingSLOMet = false
+		live.DeficitWindows = 0
+	}
+	live.PromotedManifestDigest = ""
+	live.PromotedTopologyDigest = ""
+	state.LiveGoodput = live
+}
+
 func populatePromotedGoodputBaselineFromWindow(
 	base *workercore.ModelDeploymentForgerGoodputBaseline,
 	sloCtx *modelforger.ForgeSLOContext,
@@ -1917,6 +2054,13 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		ReopenAttempts:          reopenAttempts,
 		LastReopenTime:          lastReopen,
 		CalibratedTarget:        preservedCalibrated,
+	}
+	if gw != nil && gw.TotalCompleted > 0 {
+		useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
+		populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
+		if rs.SLOState.LiveGoodput != nil {
+			rs.SLOState.LiveGoodput.DeficitWindows = 0
+		}
 	}
 }
 

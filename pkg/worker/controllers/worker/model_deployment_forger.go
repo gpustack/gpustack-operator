@@ -257,6 +257,11 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		if mdf.Status.ObservedGeneration >= mdf.Generation {
 			r.cleanupAllForgerSandboxes(ctx, mdf)
 			before := mdf.DeepCopy()
+			for i := range mdf.Status.Roles {
+				if mdf.Status.Roles[i].SLOState != nil {
+					mdf.Status.Roles[i].SLOState.LiveGoodput = nil
+				}
+			}
 			r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBound, meta.ConditionFalse,
 				workercore.ModelDeploymentForgerReasonTargetReplaced,
 				"the target was replaced; edit the Forger spec to bind the new target", now)
@@ -295,8 +300,17 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		if err := r.cleanupRemovedRoles(ctx, mdf, md, now); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.releaseOwnedBinding(ctx, mdf, md); err != nil {
+		if err := r.releaseOwnedForgerWindow(ctx, mdf, md); err != nil {
 			return ctrl.Result{}, err
+		}
+		if targetMountsOwnedPromotedKernelArtifact(mdf, md) {
+			if err := r.syncPassiveEnginePluginBinding(ctx, mdf, md); err != nil {
+				return ctrl.Result{}, err
+			}
+		} else {
+			if err := r.releaseOwnedBinding(ctx, mdf, md); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 
 		if mdf.Spec.Suspend {
@@ -307,6 +321,9 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 				mdf.Status.Roles[i].ActiveSandbox = nil
 				mdf.Status.Roles[i].PreviousKernelArtifact = ""
 				mdf.Status.Roles[i].Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+				if mdf.Status.Roles[i].SLOState != nil {
+					mdf.Status.Roles[i].SLOState.LiveGoodput = nil
+				}
 			}
 			r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBound, meta.ConditionFalse,
 				workercore.ModelDeploymentForgerReasonSuspended, "the forger is suspended", now)
@@ -341,9 +358,11 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 			}
 		}
 
-		if binding, ok, bindErr := readForgerBinding(md); bindErr != nil {
+		binding, hasBinding, bindErr := readForgerBinding(md)
+		if bindErr != nil {
 			return r.reportInvalidBinding(ctx, mdf, md.Name, bindErr, now)
-		} else if ok && binding.ForgerUID != string(mdf.UID) {
+		}
+		if hasBinding && binding.ForgerUID != string(mdf.UID) {
 			return r.reportAlreadyBound(ctx, mdf, now)
 		}
 
@@ -355,6 +374,9 @@ func (r *ModelDeploymentForgerReconciler) Reconcile(
 		} else {
 			mdf.Status.Binding.TargetUID = string(md.UID)
 			mdf.Status.Binding.TargetName = md.Name
+		}
+		if hasBinding && binding.Term > mdf.Status.Binding.Term {
+			mdf.Status.Binding.Term = binding.Term
 		}
 		r.recoverDecision(ctx, mdf, md)
 		r.setCondition(mdf, workercore.ModelDeploymentForgerConditionTypeBound, meta.ConditionTrue,

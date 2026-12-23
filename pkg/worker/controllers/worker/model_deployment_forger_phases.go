@@ -1042,19 +1042,26 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		clearUnpromotedGoodputBaseline(rs, mdRole)
 	}
 	seedPrePromotionGoodputBaseline(rs, sloCtx, gw, now)
+	populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
 	if hasTarget {
-		if rs.SLOState == nil {
-			rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+		var curBase *workercore.ModelDeploymentForgerGoodputBaseline
+		if rs.SLOState != nil {
+			curBase = rs.SLOState.PromotedGoodputBaseline
 		}
-		if rs.SLOState.PromotedGoodputBaseline == nil {
-			rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{}
-		}
-		if sloMet {
-			rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
-			rs.SLOState.PromotedGoodputBaseline.ServingSLOMet = true
-		} else {
-			rs.SLOState.PromotedGoodputBaseline.DeficitWindows++
-			rs.SLOState.PromotedGoodputBaseline.ServingSLOMet = false
+		if !promotedGoodputBaselineConverged(curBase) {
+			if rs.SLOState == nil {
+				rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+			}
+			if rs.SLOState.PromotedGoodputBaseline == nil {
+				rs.SLOState.PromotedGoodputBaseline = &workercore.ModelDeploymentForgerGoodputBaseline{}
+			}
+			if sloMet {
+				rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
+				rs.SLOState.PromotedGoodputBaseline.ServingSLOMet = true
+			} else {
+				rs.SLOState.PromotedGoodputBaseline.DeficitWindows++
+				rs.SLOState.PromotedGoodputBaseline.ServingSLOMet = false
+			}
 		}
 	}
 
@@ -1073,8 +1080,8 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			rs.SLOState.SLOFingerprint = sloCtx.SLOFingerprint
 			sloChanged = false
 		}
-		sustainedDeficit := rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil &&
-			rs.SLOState.PromotedGoodputBaseline.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
+		effSLO := effectiveLiveOrPromotedSLO(rs.SLOState)
+		sustainedDeficit := effSLO != nil && effSLO.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
 
 		if len(coveredKeys) > 0 && (sloChanged || sustainedDeficit) {
 			if rs.SLOState == nil {
@@ -1129,7 +1136,10 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			nowMeta := meta.NewTime(now)
 			rs.SLOState.ReopenAttempts++
 			rs.SLOState.LastReopenTime = &nowMeta
-			if rs.SLOState.PromotedGoodputBaseline != nil {
+			if rs.SLOState.LiveGoodput != nil {
+				rs.SLOState.LiveGoodput.DeficitWindows = 0
+			}
+			if rs.SLOState.PromotedGoodputBaseline != nil && !promotedGoodputBaselineConverged(rs.SLOState.PromotedGoodputBaseline) {
 				rs.SLOState.PromotedGoodputBaseline.DeficitWindows = 0
 			}
 			if sloCtx != nil {
@@ -1608,6 +1618,7 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	}
 	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
 	populatePromotedGoodputBaselineFromWindow(base, sloCtx, gw, useCalibratedPoint, now)
+	populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
 	return 0
 }
 

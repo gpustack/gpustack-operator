@@ -32,6 +32,11 @@ type ModelDeploymentForgerRoleSLOStatusApplyConfiguration struct {
 	// without an explicit absolute throughput target.
 	//
 	CalibratedTarget *ModelDeploymentForgerCalibratedSLOTargetApplyConfiguration `json:"calibratedTarget,omitempty"`
+	// LiveGoodput records the most recent live serving Goodput and tail-latency observation
+	// refreshed across probes and Idle poller rounds, separate from the immutable promotion
+	// convergence snapshot in PromotedGoodputBaseline.
+	//
+	LiveGoodput *ModelDeploymentForgerGoodputBaselineApplyConfiguration `json:"liveGoodput,omitempty"`
 }
 
 // ModelDeploymentForgerRoleSLOStatusApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerRoleSLOStatus type for use with
@@ -77,5 +82,13 @@ func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithLastReopenTim
 // If called multiple times, the CalibratedTarget field is set to the value of the last call.
 func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithCalibratedTarget(value *ModelDeploymentForgerCalibratedSLOTargetApplyConfiguration) *ModelDeploymentForgerRoleSLOStatusApplyConfiguration {
 	b.CalibratedTarget = value
+	return b
+}
+
+// WithLiveGoodput sets the LiveGoodput field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the LiveGoodput field is set to the value of the last call.
+func (b *ModelDeploymentForgerRoleSLOStatusApplyConfiguration) WithLiveGoodput(value *ModelDeploymentForgerGoodputBaselineApplyConfiguration) *ModelDeploymentForgerRoleSLOStatusApplyConfiguration {
+	b.LiveGoodput = value
 	return b
 }

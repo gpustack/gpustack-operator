@@ -3209,6 +3209,11 @@ func (in *ModelDeploymentForgerRoleSLOStatus) DeepCopyInto(out *ModelDeploymentF
 		*out = new(ModelDeploymentForgerCalibratedSLOTarget)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.LiveGoodput != nil {
+		in, out := &in.LiveGoodput, &out.LiveGoodput
+		*out = new(ModelDeploymentForgerGoodputBaseline)
+		(*in).DeepCopyInto(*out)
+	}
 	return
 }
 

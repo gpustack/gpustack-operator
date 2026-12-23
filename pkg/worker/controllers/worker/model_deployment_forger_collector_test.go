@@ -1488,4 +1488,160 @@ func TestForgerLiveObservabilityDashboard_GatesLiveRoleInfo(t *testing.T) {
 		assert.True(t, strings.HasPrefix(v.Query.Query, "query_result("),
 			"template variable %q must use instant query_result() rather than range label_values()", v.Name)
 	}
+
+	// Panels 4 (SLO TTFT), 5 (SLO ITL), and 302 (Serving Goodput) must support $target_id == "ALL"
+	// and include a Promoted Baseline series querying gpustack_forger_slo_promoted_baseline.
+	for _, title := range []string{"SLO TTFT (ms)", "SLO ITL (ms)", "Serving Goodput"} {
+		p, ok := byTitle[title]
+		require.True(t, ok, "expected panel %q", title)
+		hasPromotedBaseline := false
+		for _, tgt := range p.Targets {
+			assert.Contains(t, tgt.Expr, `"ALL"`,
+				"panel %q query %q must include $target_id == ALL branch", title, tgt.RefID)
+			if tgt.RefID == "PromotedBaseline" {
+				hasPromotedBaseline = true
+				assert.Contains(t, tgt.Expr, "gpustack_forger_slo_promoted_baseline",
+					"panel %q PromotedBaseline query must read gpustack_forger_slo_promoted_baseline", title)
+			}
+		}
+		assert.True(t, hasPromotedBaseline, "panel %q must include PromotedBaseline series", title)
+	}
+}
+
+func TestModelDeploymentForgerCollector_LiveGoodputPriorityAndPromotedBaselineGauge(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 23, 11, 0, 0, 0, time.UTC)
+
+	promoted := &workercore.ModelDeploymentForgerGoodputBaseline{
+		GoodputRequestsPerSecond:         ptr.To(resource.MustParse("1.5")),
+		GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("320")),
+		TTFTMilliseconds:                 ptr.To(resource.MustParse("240")),
+		ITLMilliseconds:                  ptr.To(resource.MustParse("26")),
+		ErrorRate:                        ptr.To(resource.MustParse("0.001")),
+		SampleCount:                      120,
+		ServingSLOMet:                    true,
+		DeficitWindows:                   0,
+		PromotedManifestDigest:           "sha256:promoted1",
+	}
+	liveGP := &workercore.ModelDeploymentForgerGoodputBaseline{
+		GoodputRequestsPerSecond:         ptr.To(resource.MustParse("1.1")),
+		GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("260")),
+		TTFTMilliseconds:                 ptr.To(resource.MustParse("310")),
+		ITLMilliseconds:                  ptr.To(resource.MustParse("38")),
+		ErrorRate:                        ptr.To(resource.MustParse("0.004")),
+		SampleCount:                      85,
+		ServingSLOMet:                    false,
+		DeficitWindows:                   2,
+	}
+
+	cases := []struct {
+		name                string
+		promoted            *workercore.ModelDeploymentForgerGoodputBaseline
+		liveGP              *workercore.ModelDeploymentForgerGoodputBaseline
+		liveObs             *ForgerLiveSLOObservation
+		wantGenTPS          float64
+		wantTTFT            float64
+		wantSLOMet          float64
+		wantDeficit         float64
+		wantPromotedEmitted bool
+		wantPromotedGenTPS  float64
+		wantObservedAbsent  bool
+	}{
+		{
+			name:                "poller liveObs wins over LiveGoodput and PromotedGoodputBaseline; missing TTFT falls back to LiveGoodput",
+			promoted:            promoted.DeepCopy(),
+			liveGP:              liveGP.DeepCopy(),
+			liveObs:             &ForgerLiveSLOObservation{ObservedAt: now, GoodputRequestsPerSecond: 1.9, GoodputGenerationTokensPerSecond: 390, TTFTMilliseconds: 0, ITLMilliseconds: 21, ErrorRate: 0, SampleCount: 60, HasTarget: true, ServingSLOMet: true},
+			wantGenTPS:          390,
+			wantTTFT:            310, // falls back to LiveGoodput before PromotedGoodputBaseline
+			wantSLOMet:          1,
+			wantDeficit:         2, // sourced from LiveGoodput.DeficitWindows
+			wantPromotedEmitted: true,
+			wantPromotedGenTPS:  320,
+		},
+		{
+			name:                "CR LiveGoodput wins over PromotedGoodputBaseline when poller liveObs absent",
+			promoted:            promoted.DeepCopy(),
+			liveGP:              liveGP.DeepCopy(),
+			liveObs:             nil,
+			wantGenTPS:          260,
+			wantTTFT:            310,
+			wantSLOMet:          0,
+			wantDeficit:         2,
+			wantPromotedEmitted: true,
+			wantPromotedGenTPS:  320,
+		},
+		{
+			name:                "warmup placeholder PromotedGoodputBaseline with SampleCount=0 emits neither promoted_baseline nor bogus observed",
+			promoted:            &workercore.ModelDeploymentForgerGoodputBaseline{PromotedManifestDigest: "sha256:warming", SampleCount: 0},
+			liveGP:              nil,
+			liveObs:             nil,
+			wantDeficit:         0,
+			wantPromotedEmitted: false,
+			wantObservedAbsent:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "slo-prio-forger", Namespace: "team-a", UID: "uid-prio"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "slo-prio-md"},
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "Server"}},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{
+							Name:  "Server",
+							Phase: workercore.ModelDeploymentForgerRolePhaseIdle,
+							SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+								PromotedGoodputBaseline: tc.promoted,
+								LiveGoodput:             tc.liveGP,
+							},
+						},
+					},
+				},
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mdf).Build()
+			poller := NewModelDeploymentForgerPoller(cli)
+			key := ForgerHistoryKey{Namespace: "team-a", Forger: "slo-prio-forger", Role: "Server"}
+			round := &ForgerLiveRound{CollectedAt: now}
+			if tc.liveObs != nil {
+				round.LiveSLO = map[ForgerHistoryKey]*ForgerLiveSLOObservation{key: tc.liveObs}
+			}
+			poller.round.Store(round)
+
+			collector := NewModelDeploymentForgerCollector(cli, poller, func() bool { return true })
+			reg := prometheus.NewPedanticRegistry()
+			require.NoError(t, reg.Register(collector))
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			byName := make(map[string]*dto.MetricFamily, len(families))
+			for _, mf := range families {
+				byName[mf.GetName()] = mf
+			}
+
+			if tc.wantObservedAbsent {
+				assertMetricAbsent(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "gen_tps"})
+				assertMetricAbsent(t, byName, "gpustack_forger_slo_met", map[string]string{"role": "Server"})
+			} else {
+				assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "gen_tps"}, tc.wantGenTPS)
+				assertMetricValue(t, byName, "gpustack_forger_slo_observed", map[string]string{"role": "Server", "metric": "ttft_ms"}, tc.wantTTFT)
+				assertMetricValue(t, byName, "gpustack_forger_slo_met", map[string]string{"role": "Server"}, tc.wantSLOMet)
+			}
+			assertMetricValue(t, byName, "gpustack_forger_slo_deficit_windows", map[string]string{"role": "Server"}, tc.wantDeficit)
+			if tc.wantPromotedEmitted {
+				assertMetricValue(t, byName, "gpustack_forger_slo_promoted_baseline", map[string]string{"role": "Server", "metric": "gen_tps"}, tc.wantPromotedGenTPS)
+				assertMetricValue(t, byName, "gpustack_forger_slo_promoted_baseline", map[string]string{"role": "Server", "metric": "ttft_ms"}, 240)
+				assertMetricValue(t, byName, "gpustack_forger_slo_promoted_baseline", map[string]string{"role": "Server", "metric": "itl_ms"}, 26)
+			} else {
+				assertMetricAbsent(t, byName, "gpustack_forger_slo_promoted_baseline", map[string]string{"role": "Server", "metric": "gen_tps"})
+			}
+		})
+	}
 }

@@ -701,6 +701,19 @@
           "title": "securePort",
           "type": "integer"
         },
+        "stageLibs": {
+          "properties": {
+            "image": {
+              "description": "Per-initContainer image overrides (`repository`/`tag`/`pullPolicy`) for the\n`stage-libs` initContainer that stages `/etc/gpustack/lib` (logical-slicing preload\nlibraries and `engine-sentinel`) onto the host; unset keys fall back to the chart-level\n`image` (independent of `deviceManager.image`). Any override image must ship\n`/usr/bin/copy-dir.sh` and the `/etc/gpustack/lib` staging tree, or `stage-libs`\nfails and blocks the DaemonSet rollout.",
+              "required": [],
+              "title": "image",
+              "type": "object"
+            }
+          },
+          "required": [],
+          "title": "stageLibs",
+          "type": "object"
+        },
         "tolerations": {
           "description": "Tolerations for the device-manager DaemonSets. Defaults tolerate every taint\nso a manager schedules on any node carrying the matching accelerator.",
           "items": {

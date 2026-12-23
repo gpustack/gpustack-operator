@@ -1333,3 +1333,117 @@ func TestModelDeploymentForger_RecalibrationRefreshesUnpromotedGoodputBaseline(t
 	})
 	require.NotNil(t, boundRS.SLOState.PromotedGoodputBaseline, "bound mdRole.KernelArtifactRef must preserve baseline")
 }
+
+func TestModelDeploymentForger_LiveGoodputImmutabilityAndDeficitReopen(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	promotedAt := meta.NewTime(now.Add(-30 * time.Minute))
+	sloCtx := &modelforger.ForgeSLOContext{
+		Metric:                          string(workercore.ModelDeploymentForgerSLOMetricGoodput),
+		Scope:                           string(workercore.ModelDeploymentForgerSLOScopeRole),
+		WindowSeconds:                   60,
+		TargetGenerationTokensPerSecond: ptr.To(300.0),
+		TTFTTargetMilliseconds:          ptr.To(500.0),
+		ITLTargetMilliseconds:           ptr.To(40.0),
+		LatencyQuantile:                 ptr.To(0.95),
+		MaxErrorRate:                    ptr.To(0.01),
+	}
+
+	rs := &workercore.ModelDeploymentForgerRoleStatus{
+		Name:                 "decode",
+		Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+		ActiveKernelArtifact: "qwen-decode-forger-decode-gen-1",
+		SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+			PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+				GoodputRequestsPerSecond:         forgerDecimalQuantity(1.5),
+				GoodputGenerationTokensPerSecond: forgerDecimalQuantity(340.0),
+				TTFTMilliseconds:                 forgerDecimalQuantity(220.0),
+				ITLMilliseconds:                  forgerDecimalQuantity(25.0),
+				ErrorRate:                        forgerDecimalQuantity(0.0),
+				SampleCount:                      150,
+				ServingSLOMet:                    true,
+				ObservedAt:                       &promotedAt,
+				PromotedManifestDigest:           "sha256:promoted-converged-digest",
+				PromotedTopologyDigest:           "sha256:promoted-topo-digest",
+				DeficitWindows:                   0,
+				LatencyQuantile:                  "0.95",
+			},
+		},
+	}
+
+	assert.True(t, promotedGoodputBaselineConverged(rs.SLOState.PromotedGoodputBaseline))
+
+	// First degraded live window: updates LiveGoodput (DeficitWindows=1, ServingSLOMet=false)
+	// while keeping converged PromotedGoodputBaseline completely untouched.
+	degradedGW := &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        90,
+		GoodputRequestsPerSecond:              0.9,
+		GoodputRequestsPerSecondCILow:         0.8,
+		GoodputGenerationTokensPerSecond:      210.0,
+		GoodputGenerationTokensPerSecondCILow: 195.0,
+		TTFTMilliseconds:                      410.0,
+		TTFTMillisecondsCIHigh:                450.0,
+		ITLMilliseconds:                       52.0,
+		ITLMillisecondsCIHigh:                 58.0,
+		ErrorRate:                             0.0,
+		LatencyQuantile:                       0.95,
+	}
+	populateLiveGoodputFromWindow(rs, sloCtx, degradedGW, false, now)
+
+	require.NotNil(t, rs.SLOState.LiveGoodput)
+	assert.Empty(t, rs.SLOState.LiveGoodput.PromotedManifestDigest)
+	assert.Empty(t, rs.SLOState.LiveGoodput.PromotedTopologyDigest)
+	assert.Equal(t, int64(90), rs.SLOState.LiveGoodput.SampleCount)
+	assert.InDelta(t, 210.0, rs.SLOState.LiveGoodput.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	assert.False(t, rs.SLOState.LiveGoodput.ServingSLOMet)
+	assert.Equal(t, int32(1), rs.SLOState.LiveGoodput.DeficitWindows)
+	assert.Equal(t, int32(1), effectiveLiveOrPromotedSLO(rs.SLOState).DeficitWindows)
+
+	// PromotedGoodputBaseline must remain immutable.
+	assert.True(t, rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
+	assert.Equal(t, int32(0), rs.SLOState.PromotedGoodputBaseline.DeficitWindows)
+	assert.InDelta(t, 340.0, rs.SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	assert.Equal(t, promotedAt, *rs.SLOState.PromotedGoodputBaseline.ObservedAt)
+
+	// Second degraded window reaches sustained deficit threshold (2).
+	populateLiveGoodputFromWindow(rs, sloCtx, degradedGW, false, now.Add(time.Minute))
+	assert.Equal(t, int32(2), rs.SLOState.LiveGoodput.DeficitWindows)
+	assert.GreaterOrEqual(t, effectiveLiveOrPromotedSLO(rs.SLOState).DeficitWindows, forgerSustainedDeficitWindowsNeeded)
+
+	// Recovery window resets LiveGoodput.DeficitWindows to 0 and flips LiveGoodput.ServingSLOMet to true.
+	recoveredGW := &runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                        140,
+		GoodputRequestsPerSecond:              1.8,
+		GoodputRequestsPerSecondCILow:         1.6,
+		GoodputGenerationTokensPerSecond:      365.0,
+		GoodputGenerationTokensPerSecondCILow: 330.0,
+		TTFTMilliseconds:                      190.0,
+		TTFTMillisecondsCIHigh:                220.0,
+		ITLMilliseconds:                       22.0,
+		ITLMillisecondsCIHigh:                 26.0,
+		ErrorRate:                             0.0,
+		LatencyQuantile:                       0.95,
+	}
+	populateLiveGoodputFromWindow(rs, sloCtx, recoveredGW, false, now.Add(2*time.Minute))
+	assert.True(t, rs.SLOState.LiveGoodput.ServingSLOMet)
+	assert.Equal(t, int32(0), rs.SLOState.LiveGoodput.DeficitWindows)
+	assert.InDelta(t, 365.0, rs.SLOState.LiveGoodput.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+
+	// Overlay with no SLO target and zero latency clears stale ServingSLOMet, DeficitWindows, and latency fields.
+	rs.SLOState.LiveGoodput.DeficitWindows = 2
+	OverlayForgerLiveSLOIntoState(&rs.SLOState, &ForgerLiveSLOObservation{
+		ObservedAt:                       now.Add(3 * time.Minute),
+		GoodputRequestsPerSecond:         1.4,
+		GoodputGenerationTokensPerSecond: 310.0,
+		TTFTMilliseconds:                 0,
+		ITLMilliseconds:                  0,
+		ErrorRate:                        0,
+		SampleCount:                      40,
+		HasTarget:                        false,
+	})
+	assert.False(t, rs.SLOState.LiveGoodput.ServingSLOMet)
+	assert.Equal(t, int32(0), rs.SLOState.LiveGoodput.DeficitWindows)
+	assert.Nil(t, rs.SLOState.LiveGoodput.TTFTMilliseconds)
+	assert.Nil(t, rs.SLOState.LiveGoodput.ITLMilliseconds)
+}

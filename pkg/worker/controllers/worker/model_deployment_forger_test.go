@@ -5030,10 +5030,12 @@ func TestModelDeploymentForger_UncommittedCanaryRollbackOnExitAndRecovery(t *tes
 			require.NoError(t, err)
 
 			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
-			assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey])
 			if tc.prevArtifact == "" {
+				assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey])
 				assert.Nil(t, liveMD.Spec.Roles[0].KernelArtifactRef)
 			} else {
+				assert.NotEmpty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey],
+					"passive engine-plugin binding must stay intact while target mounts promoted previousKernelArtifact")
 				require.NotNil(t, liveMD.Spec.Roles[0].KernelArtifactRef)
 				assert.Equal(t, tc.prevArtifact, liveMD.Spec.Roles[0].KernelArtifactRef.Name)
 			}
@@ -11533,4 +11535,335 @@ func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
 		ModelProfile: &runtimecontrol.ProbeModelProfile{NumExperts: -1},
 	}
 	assert.Nil(t, buildSandboxModelProfile(context.Background(), badPayload))
+}
+
+func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	promotedArtifact := "qwen-decode-forger-decode-gen-1"
+
+	makeWindowRaw := func(ownerUID string) string {
+		raw, err := json.Marshal(workercore.ModelDeploymentForgerWindow{
+			Role:      "decode",
+			Phase:     string(workercore.ModelDeploymentForgerRolePhaseProbing),
+			OwnerUID:  ownerUID,
+			Term:      3,
+			StartedAt: meta.NewTime(now.Add(-10 * time.Second)),
+			ExpiresAt: meta.NewTime(now.Add(50 * time.Second)),
+		})
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	makeBindingRaw := func(name, uid string, term int64, img string, pullPolicy core.PullPolicy) string {
+		raw, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName:                  name,
+			ForgerUID:                   uid,
+			Term:                        term,
+			EnginePluginImage:           img,
+			EnginePluginImagePullPolicy: pullPolicy,
+		})
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	makeDecisionRaw := func(uid string, term int64, artifact string) string {
+		raw, err := json.Marshal(workercore.ModelDeploymentForgerDecision{
+			DecisionID:      formatForgerDecisionID(uid, term, 1, now.Add(-10*time.Minute)),
+			Term:            term,
+			KernelArtifacts: map[string]string{"decode": artifact},
+		})
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	cases := []struct {
+		name               string
+		mode               workercore.ModelDeploymentForgerMode
+		suspend            bool
+		runnerMode         workercore.ModelDeploymentForgerRunnerMode
+		runnerImage        string
+		runnerPullPolicy   core.PullPolicy
+		mountedArtifact    string
+		initialBinding     string
+		initialDecision    string
+		initialWindow      string
+		withSandboxPod     bool
+		withTerminalGen    bool
+		unrehydratedStatus bool
+		wantBindingExists  bool
+		wantTerm           int64
+		wantPluginImage    string
+		wantPullPolicy     core.PullPolicy
+		wantWindowCleared  bool
+		wantSandboxGone    bool
+		wantMDMutated      bool
+	}{
+		{
+			name:              "ObserveOnly preserves binding and clears window when promoted artifact mounted",
+			mode:              workercore.ModelDeploymentForgerModeObserveOnly,
+			runnerMode:        workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:       "registry.local/forgevo:v1.0.0",
+			runnerPullPolicy:  core.PullIfNotPresent,
+			mountedArtifact:   promotedArtifact,
+			initialBinding:    makeBindingRaw("qwen-decode-forger", "mdf-uid-1", 3, "registry.local/forgevo:v1.0.0", core.PullIfNotPresent),
+			initialDecision:   makeDecisionRaw("mdf-uid-1", 3, promotedArtifact),
+			initialWindow:     makeWindowRaw("mdf-uid-1"),
+			withSandboxPod:    true,
+			withTerminalGen:   true,
+			wantBindingExists: true,
+			wantTerm:          3,
+			wantPluginImage:   "registry.local/forgevo:v1.0.0",
+			wantPullPolicy:    core.PullIfNotPresent,
+			wantWindowCleared: true,
+			wantSandboxGone:   true,
+		},
+		{
+			name:              "Shadow preserves binding and updates runner image in place without bumping Term",
+			mode:              workercore.ModelDeploymentForgerModeShadow,
+			runnerMode:        workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:       "registry.local/forgevo:v2.0.0",
+			runnerPullPolicy:  core.PullAlways,
+			mountedArtifact:   promotedArtifact,
+			initialBinding:    makeBindingRaw("qwen-decode-forger", "mdf-uid-1", 4, "registry.local/forgevo:v1.0.0", core.PullIfNotPresent),
+			initialDecision:   makeDecisionRaw("mdf-uid-1", 4, promotedArtifact),
+			initialWindow:     makeWindowRaw("mdf-uid-1"),
+			withTerminalGen:   true,
+			wantBindingExists: true,
+			wantTerm:          4,
+			wantPluginImage:   "registry.local/forgevo:v2.0.0",
+			wantPullPolicy:    core.PullAlways,
+			wantWindowCleared: true,
+		},
+		{
+			name:              "Suspend preserves binding clears window aborts sandbox and clears LiveGoodput",
+			mode:              workercore.ModelDeploymentForgerModeActive,
+			suspend:           true,
+			runnerMode:        workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:       "registry.local/forgevo:v1.0.0",
+			runnerPullPolicy:  core.PullIfNotPresent,
+			mountedArtifact:   promotedArtifact,
+			initialBinding:    makeBindingRaw("qwen-decode-forger", "mdf-uid-1", 2, "registry.local/forgevo:v1.0.0", core.PullIfNotPresent),
+			initialDecision:   makeDecisionRaw("mdf-uid-1", 2, promotedArtifact),
+			initialWindow:     makeWindowRaw("mdf-uid-1"),
+			withSandboxPod:    true,
+			withTerminalGen:   true,
+			wantBindingExists: true,
+			wantTerm:          2,
+			wantPluginImage:   "registry.local/forgevo:v1.0.0",
+			wantPullPolicy:    core.PullIfNotPresent,
+			wantWindowCleared: true,
+			wantSandboxGone:   true,
+		},
+		{
+			name:              "ObserveOnly preserves existing EnginePluginImage when runner switches to Mock",
+			mode:              workercore.ModelDeploymentForgerModeObserveOnly,
+			runnerMode:        workercore.ModelDeploymentForgerRunnerModeMock,
+			mountedArtifact:   promotedArtifact,
+			initialBinding:    makeBindingRaw("qwen-decode-forger", "mdf-uid-1", 5, "registry.local/forgevo:v1.0.0", core.PullAlways),
+			initialDecision:   makeDecisionRaw("mdf-uid-1", 5, promotedArtifact),
+			withTerminalGen:   true,
+			wantBindingExists: true,
+			wantTerm:          5,
+			wantPluginImage:   "registry.local/forgevo:v1.0.0",
+			wantPullPolicy:    core.PullAlways,
+			wantWindowCleared: true,
+		},
+		{
+			name:              "ObserveOnly recovers missing binding from owned status terminal outcome",
+			mode:              workercore.ModelDeploymentForgerModeObserveOnly,
+			runnerMode:        workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:       "registry.local/forgevo:v1.1.0",
+			runnerPullPolicy:  core.PullIfNotPresent,
+			mountedArtifact:   promotedArtifact,
+			withTerminalGen:   true,
+			wantBindingExists: true,
+			wantTerm:          3,
+			wantPluginImage:   "registry.local/forgevo:v1.1.0",
+			wantPullPolicy:    core.PullIfNotPresent,
+			wantWindowCleared: true,
+		},
+		{
+			name:               "ObserveOnly preserves binding conservatively when decision annotation is unreadable and status is unrehydrated",
+			mode:               workercore.ModelDeploymentForgerModeObserveOnly,
+			runnerMode:         workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:        "registry.local/forgevo:v1.0.0",
+			runnerPullPolicy:   core.PullIfNotPresent,
+			mountedArtifact:    promotedArtifact,
+			initialBinding:     makeBindingRaw("qwen-decode-forger", "mdf-uid-1", 6, "registry.local/forgevo:v1.0.0", core.PullIfNotPresent),
+			initialDecision:    "{corrupt-decision-json",
+			withTerminalGen:    false,
+			unrehydratedStatus: true,
+			wantBindingExists:  true,
+			wantTerm:           6,
+			wantPluginImage:    "registry.local/forgevo:v1.0.0",
+			wantPullPolicy:     core.PullIfNotPresent,
+			wantWindowCleared:  true,
+		},
+		{
+			name:              "ObserveOnly never mutates untouched ModelDeployment with no promoted artifact",
+			mode:              workercore.ModelDeploymentForgerModeObserveOnly,
+			runnerMode:        workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:       "registry.local/forgevo:v1.0.0",
+			runnerPullPolicy:  core.PullIfNotPresent,
+			mountedArtifact:   "",
+			wantBindingExists: false,
+			wantWindowCleared: true,
+			wantMDMutated:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+				if tc.mountedArtifact != "" {
+					d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: tc.mountedArtifact}
+				}
+				d.Annotations = map[string]string{}
+				if tc.initialBinding != "" {
+					d.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey] = tc.initialBinding
+				}
+				if tc.initialDecision != "" {
+					d.Annotations[workercore.ModelDeploymentForgerDecisionAnnotationKey] = tc.initialDecision
+				}
+				if tc.initialWindow != "" {
+					d.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey] = tc.initialWindow
+				}
+			})
+
+			fin := meta.NewTime(now.Add(-5 * time.Minute))
+			var gens []workercore.ModelDeploymentForgerGenerationStatus
+			if tc.withTerminalGen {
+				gens = append(gens, workercore.ModelDeploymentForgerGenerationStatus{
+					Generation:   1,
+					ArtifactName: promotedArtifact,
+					Outcome:      workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+					FinishedAt:   &fin,
+				})
+			}
+
+			mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+				f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+				f.Spec.Mode = tc.mode
+				f.Spec.Suspend = tc.suspend
+				f.Spec.Sandbox.RunnerMode = tc.runnerMode
+				if tc.runnerMode == workercore.ModelDeploymentForgerRunnerModeExternal && tc.runnerImage != "" {
+					f.Spec.Sandbox.Runner = &workercore.ModelDeploymentForgerSandboxRunner{
+						Image:           tc.runnerImage,
+						ImagePullPolicy: tc.runnerPullPolicy,
+					}
+				} else {
+					f.Spec.Sandbox.Runner = nil
+				}
+				f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+					TargetUID:  string(md.UID),
+					TargetName: md.Name,
+					Term:       3,
+				}
+				rs := workercore.ModelDeploymentForgerRoleStatus{
+					Name:                 "decode",
+					Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+					ActiveGeneration:     1,
+					ActiveKernelArtifact: tc.mountedArtifact,
+					Generations:          gens,
+					SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+						LiveGoodput: &workercore.ModelDeploymentForgerGoodputBaseline{
+							SampleCount:   50,
+							ServingSLOMet: true,
+						},
+					},
+				}
+				if tc.withSandboxPod {
+					rs.Phase = workercore.ModelDeploymentForgerRolePhaseForging
+					rs.ActiveSandbox = &workercore.ModelDeploymentForgerSandboxStatus{
+						PodName: "forge-sb-passive",
+						PodUID:  "sb-uid-passive",
+					}
+				}
+				if !tc.unrehydratedStatus {
+					f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{rs}
+				}
+			})
+
+			objs := []ctrlcli.Object{md, mdf}
+			if tc.withSandboxPod {
+				objs = append(objs, &core.Pod{
+					ObjectMeta: meta.ObjectMeta{
+						Name:      "forge-sb-passive",
+						Namespace: mdf.Namespace,
+						UID:       "sb-uid-passive",
+						Labels: map[string]string{
+							modelforger.SandboxLabelName:     "model-deployment-forger",
+							modelforger.SandboxLabelInstance: modelforger.SafeLabelValue(mdf.Name),
+						},
+					},
+				})
+			}
+
+			var mdUpdates atomic.Int32
+			baseCli := newForgerTestFakeClient(objs...)
+			cli := interceptor.NewClient(baseCli.(ctrlcli.WithWatch), interceptor.Funcs{
+				Update: func(ctx context.Context, c ctrlcli.WithWatch, obj ctrlcli.Object, opts ...ctrlcli.UpdateOption) error {
+					if _, isMD := obj.(*workercore.ModelDeployment); isMD {
+						mdUpdates.Add(1)
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+
+			r := &ModelDeploymentForgerReconciler{
+				Client:        cli,
+				APIReader:     cli,
+				Recorder:      ctrlrecord.NewFakeRecorder(32),
+				Now:           func() time.Time { return now },
+				OperatorImage: "gpustack/gpustack-operator:test",
+			}
+			req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+			_, err := r.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+
+			var liveMD workercore.ModelDeployment
+			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+			if tc.wantWindowCleared {
+				assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerWindowAnnotationKey])
+			}
+			if !tc.wantBindingExists {
+				assert.Empty(t, liveMD.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey])
+				if !tc.wantMDMutated {
+					assert.Equal(t, int32(0), mdUpdates.Load(), "untouched target ModelDeployment must not be mutated")
+				}
+				return
+			}
+
+			binding, hasBinding, bindErr := readForgerBinding(&liveMD)
+			require.NoError(t, bindErr)
+			require.True(t, hasBinding)
+			assert.Equal(t, tc.wantTerm, binding.Term)
+			assert.Equal(t, tc.wantPluginImage, binding.EnginePluginImage)
+			assert.Equal(t, tc.wantPullPolicy, binding.EnginePluginImagePullPolicy)
+
+			if tc.wantSandboxGone {
+				assert.True(t, kerrors.IsNotFound(cli.Get(context.Background(), ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: "forge-sb-passive"}, &core.Pod{})))
+			}
+
+			// Steady second reconcile must not mutate md or bump Term.
+			beforeSecond := mdUpdates.Load()
+			_, err = r.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+			assert.Equal(t, beforeSecond, mdUpdates.Load(), "steady passive reconcile must not rewrite forger-binding")
+			require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+			binding2, hasBinding2, bindErr2 := readForgerBinding(&liveMD)
+			require.NoError(t, bindErr2)
+			require.True(t, hasBinding2)
+			assert.Equal(t, tc.wantTerm, binding2.Term)
+
+			if tc.suspend {
+				var liveMDF workercore.ModelDeploymentForger
+				require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &liveMDF))
+				rs := findForgerRoleStatus(&liveMDF, "decode")
+				require.NotNil(t, rs)
+				require.NotNil(t, rs.SLOState)
+				assert.Nil(t, rs.SLOState.LiveGoodput, "Suspend must clear LiveGoodput")
+			}
+		})
+	}
 }

@@ -9031,6 +9031,116 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	Format:      "date-time",
 																	Nullable:    true,
 																},
+																"liveGoodput": {
+																	Description: "LiveGoodput records the most recent live serving Goodput and tail-latency observation\nrefreshed across probes and Idle poller rounds, separate from the immutable promotion\nconvergence snapshot in PromotedGoodputBaseline.",
+																	Type:        "object",
+																	Properties: map[string]v1.JSONSchemaProps{
+																		"deficitWindows": {
+																			Description: "DeficitWindows counts consecutive post-promotion observation windows in which Goodput fell\nbelow the configured target.",
+																			Type:        "integer",
+																			Format:      "int32",
+																		},
+																		"errorRate": {
+																			Description: "ErrorRate is the observed server error or timeout fraction.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"goodputGenerationTokensPerSecond": {
+																			Description: "GoodputGenerationTokensPerSecond is the observed per-replica eligible generation token rate in\ngeneration tokens per second.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"goodputRequestsPerSecond": {
+																			Description: "GoodputRequestsPerSecond is the observed per-replica Goodput request rate in requests per\nsecond.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"itlMilliseconds": {
+																			Description: "ITLMilliseconds is the observed inter-token latency in milliseconds at LatencyQuantile.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																		"latencyQuantile": {
+																			Description: "LatencyQuantile is the tail quantile at which TTFTMilliseconds and ITLMilliseconds were\nevaluated, formatted as a decimal string.",
+																			Type:        "string",
+																			MaxLength:   ptr.To[int64](64),
+																		},
+																		"observedAt": {
+																			Description: "ObservedAt records when the baseline window completed.",
+																			Type:        "string",
+																			Format:      "date-time",
+																			Nullable:    true,
+																		},
+																		"promotedManifestDigest": {
+																			Description: "PromotedManifestDigest records the manifest digest of the ModelKernelArtifact active when\nthis baseline was established.",
+																			Type:        "string",
+																		},
+																		"promotedTopologyDigest": {
+																			Description: "PromotedTopologyDigest records the canonical role topology digest active when this baseline\nwas established.",
+																			Type:        "string",
+																		},
+																		"sampleCount": {
+																			Description: "SampleCount is the number of completed requests observed in the baseline window.",
+																			Type:        "integer",
+																			Format:      "int64",
+																		},
+																		"servingSLOMet": {
+																			Description: "ServingSLOMet indicates whether an explicit service-level objective target was configured and\njointly satisfied on promotion convergence.",
+																			Type:        "boolean",
+																		},
+																		"ttftMilliseconds": {
+																			Description: "TTFTMilliseconds is the observed time to first token in milliseconds at LatencyQuantile.",
+																			Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																			AnyOf: []v1.JSONSchemaProps{
+																				{
+																					Type: "integer",
+																				},
+																				{
+																					Type: "string",
+																				},
+																			},
+																			Nullable:     true,
+																			XIntOrString: true,
+																		},
+																	},
+																	Nullable: true,
+																},
 																"promotedGoodputBaseline": {
 																	Description: "PromotedGoodputBaseline records the Goodput and tail-latency baseline observed when the\nactive kernel artifact converged.",
 																	Type:        "object",

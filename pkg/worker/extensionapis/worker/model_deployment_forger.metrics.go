@@ -197,6 +197,9 @@ func (h *ModelDeploymentForgerMetricsHandler) OnGet(
 			rm.LastGeneration = rs.Generations[len(rs.Generations)-1].DeepCopy()
 		}
 		if round != nil {
+			if obs := round.LiveSLO[histKey]; obs != nil && obs.SampleCount > 0 {
+				workerctrl.OverlayForgerLiveSLOIntoState(&rm.SLOState, obs)
+			}
 			if hist := round.Histories[histKey]; len(hist) > 0 {
 				copied := make([]worker.ModelDeploymentForgerHistorySample, len(hist))
 				for k := range hist {
