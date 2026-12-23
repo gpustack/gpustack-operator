@@ -11577,26 +11577,26 @@ func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing
 	}
 
 	cases := []struct {
-		name              string
-		mode              workercore.ModelDeploymentForgerMode
-		suspend           bool
-		runnerMode        workercore.ModelDeploymentForgerRunnerMode
-		runnerImage       string
-		runnerPullPolicy  core.PullPolicy
-		mountedArtifact   string
-		initialBinding    string
-		initialDecision   string
-		initialWindow     string
+		name               string
+		mode               workercore.ModelDeploymentForgerMode
+		suspend            bool
+		runnerMode         workercore.ModelDeploymentForgerRunnerMode
+		runnerImage        string
+		runnerPullPolicy   core.PullPolicy
+		mountedArtifact    string
+		initialBinding     string
+		initialDecision    string
+		initialWindow      string
 		withSandboxPod     bool
 		withTerminalGen    bool
 		unrehydratedStatus bool
 		wantBindingExists  bool
-		wantTerm          int64
-		wantPluginImage   string
-		wantPullPolicy    core.PullPolicy
-		wantWindowCleared bool
-		wantSandboxGone   bool
-		wantMDMutated     bool
+		wantTerm           int64
+		wantPluginImage    string
+		wantPullPolicy     core.PullPolicy
+		wantWindowCleared  bool
+		wantSandboxGone    bool
+		wantMDMutated      bool
 	}{
 		{
 			name:              "ObserveOnly preserves binding and clears window when promoted artifact mounted",
