@@ -787,3 +787,31 @@ def test_window_boundary_stationarity_case2_ramp_idle_onset_and_heavy_tail() -> 
     )
     assert straddle_win["completed_before_window"] == 10
     assert straddle_win["prior_window_completed"] == 5
+
+    # Overflow beyond 2 * max_records (64 retained + 64 evicted deque + 72 overflowed = 200):
+    # verify both wholly-prior overflow and straddling overflow keep proportional counts without collapsing to 0/1.
+    overflow_obs = GoodputObserver(max_records=64, clock=lambda: 300.0)
+    for i in range(200):
+        overflow_obs.record_completion(
+            SanitizedRequestRecord(
+                arrival_ts=float(i),
+                finish_ts=float(i) + 0.5,
+                prompt_tokens=16,
+                generation_tokens=16,
+                status_code=200,
+            )
+        )
+    # Overflow range covers i=0..71 (finish_ts=0.5..71.5). Querying start_ts=72.0, window=40.0
+    # puts all 72 overflowed records <= eff_start with prior window (32.0, 72.0] intersecting [0.5, 71.5].
+    ov_full = overflow_obs.compute_window(
+        window_seconds=40.0, start_ts=72.0, end_ts=112.0
+    )
+    assert ov_full["completed_before_window"] == 72
+    assert 35 <= ov_full["prior_window_completed"] <= 45
+
+    # Straddling overflow: start_ts=36.0 splits [0.5, 71.5] roughly in half (~36 before, ~20 in prior (16, 36]).
+    ov_straddle = overflow_obs.compute_window(
+        window_seconds=20.0, start_ts=36.0, end_ts=56.0
+    )
+    assert 30 <= ov_straddle["completed_before_window"] <= 42
+    assert 15 <= ov_straddle["prior_window_completed"] <= 25

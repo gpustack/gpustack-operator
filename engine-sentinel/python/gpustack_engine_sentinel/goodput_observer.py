@@ -108,6 +108,40 @@ def _is_valid_completion(rec: SanitizedRequestRecord) -> bool:
     )
 
 
+def _estimate_overflow_counts(
+    count: int,
+    lo: float | None,
+    hi: float | None,
+    prior_start: float,
+    eff_start: float,
+) -> tuple[int, int]:
+    """Return (completed_before_window, prior_window_completed) for overflowed evictions.
+
+    Exact whenever the overflow range [lo, hi] lies wholly on one side of eff_start and
+    prior_start; uses bounded linear-density interpolation when [lo, hi] straddles either
+    boundary so sustained high-RPS churn never collapses counts to 0 or 1.
+    """
+    if count <= 0 or lo is None or hi is None or eff_start < lo:
+        return 0, 0
+    if hi <= eff_start:
+        if lo > prior_start:
+            return count, count
+        if hi <= prior_start:
+            return count, 0
+        span = hi - lo
+        if span <= 0.0:
+            return count, count
+        prior = max(1, min(count, round(count * (hi - prior_start) / span)))
+        return count, prior
+    span = hi - lo
+    before = max(1, min(count, round(count * (eff_start - lo) / span)))
+    overlap_lo = max(lo, prior_start)
+    if eff_start <= overlap_lo:
+        return before, 0
+    prior = max(1, min(before, round(count * (eff_start - overlap_lo) / span)))
+    return before, prior
+
+
 class GoodputObserver:
     """Thread-safe ring buffer computing sanitized per-request Goodput windows."""
 
@@ -221,17 +255,14 @@ class GoodputObserver:
 
         in_flight_at_start = sum(1 for ts in active_arrivals if ts <= eff_start)
         in_flight_at_end = sum(1 for ts in active_arrivals if ts <= eff_end)
-        completed_before_window = 0
         prior_start = eff_start - eff_window_s
-        prior_window_completed = 0
-        if evicted_overflow_count > 0 and evicted_overflow_min_ts is not None:
-            if (
-                evicted_overflow_max_ts is not None
-                and evicted_overflow_max_ts <= eff_start
-            ):
-                completed_before_window += evicted_overflow_count
-            elif evicted_overflow_min_ts <= eff_start:
-                completed_before_window += 1
+        completed_before_window, prior_window_completed = _estimate_overflow_counts(
+            evicted_overflow_count,
+            evicted_overflow_min_ts,
+            evicted_overflow_max_ts,
+            prior_start,
+            eff_start,
+        )
         for ts in evicted_finish_ts:
             if ts <= eff_start:
                 completed_before_window += 1
