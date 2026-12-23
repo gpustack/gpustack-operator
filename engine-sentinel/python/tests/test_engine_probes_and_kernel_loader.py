@@ -3246,6 +3246,7 @@ def test_device_aot_inplace_callable_fused_add_rmsnorm_and_rmsnorm(
     class _SimTensor:
         _NEXT_PTR = 0x30000000
         _MEMORY: ClassVar[dict[int, list[float]]] = {}
+        clone_calls: ClassVar[int] = 0
 
         def __init__(
             self,
@@ -3254,10 +3255,13 @@ def test_device_aot_inplace_callable_fused_add_rmsnorm_and_rmsnorm(
             *,
             dtype: str = "float32",
             ptr: int | None = None,
+            device: Any = "cuda:0",
+            strides: tuple[int, ...] | None = None,
         ) -> None:
             self.shape = shape
             self.dtype = dtype
-            self.device = "cpu"
+            self.device = device
+            self._strides = strides
             self._ptr = ptr if ptr is not None else _SimTensor._NEXT_PTR
             if ptr is None:
                 _SimTensor._NEXT_PTR += 0x100000
@@ -3273,32 +3277,59 @@ def test_device_aot_inplace_callable_fused_add_rmsnorm_and_rmsnorm(
             return self._ptr
 
         def stride(self) -> tuple[int, ...]:
-            return (self.shape[1], 1) if len(self.shape) == 2 else (1,)
+            if self._strides is not None:
+                return self._strides
+            if len(self.shape) == 2:
+                return (self.shape[1], 1)
+            if len(self.shape) == 1:
+                return (1,)
+            st = [1] * len(self.shape)
+            acc = 1
+            for idx in range(len(self.shape) - 1, -1, -1):
+                st[idx] = acc
+                acc *= max(1, self.shape[idx])
+            return tuple(st)
 
         def element_size(self) -> int:
             return 4
 
         def clone(self) -> _SimTensor:
-            return _SimTensor(list(self.data), self.shape, dtype=self.dtype)
+            _SimTensor.clone_calls += 1
+            return _SimTensor(
+                list(self.data), self.shape, dtype=self.dtype, device=self.device
+            )
 
     class _CountingTorch:
         float32 = "float32"
 
-        def __init__(self) -> None:
+        def __init__(self, *, capturing: bool = False) -> None:
             self.empty_calls = 0
+            self.equal_calls = 0
+            self.capturing = capturing
+            self.cuda = self
+
+        def is_initialized(self) -> bool:
+            return True
+
+        def is_current_stream_capturing(self) -> bool:
+            return self.capturing
 
         def empty(
             self, shape: tuple[int, ...], device: Any = None, dtype: Any = None
         ) -> _SimTensor:
-            del device
             self.empty_calls += 1
             n = 1
             for d in shape:
                 n *= d
-            return _SimTensor([0.0] * n, tuple(shape), dtype=str(dtype or "float32"))
+            return _SimTensor(
+                [0.0] * n,
+                tuple(shape),
+                dtype=str(dtype or "float32"),
+                device=device or "cuda:0",
+            )
 
-        @staticmethod
-        def equal(a: _SimTensor, b: _SimTensor) -> bool:
+        def equal(self, a: _SimTensor, b: _SimTensor) -> bool:
+            self.equal_calls += 1
             return a.shape == b.shape and a.data == b.data
 
     class _SimFusedAddBackend:
@@ -3644,6 +3675,256 @@ def test_device_aot_inplace_callable_fused_add_rmsnorm_and_rmsnorm(
     status.overrides["k:gemm"] = ov_other
     assert adapter.build_inplace_callable("k:gemm") is None
 
+    # 6. Blocker #1: 1D/3D rank, cross-tensor shape, hidden_size, device-match/CPU, and strict-contiguity guards.
+    ov_guarded = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:guard",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        const_axes={"hidden_size": 2},
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=True),
+    )
+    fn_guard = ov_guarded.load_inplace_callable(
+        backend=_SimFusedAddBackend(), torch_module=_CountingTorch()
+    )
+    assert fn_guard is not None
+    # 1D x rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="2D tensor"):
+        fn_guard(_SimTensor([1.0, 2.0], (2,)), _SimTensor([1.0, 2.0], (2,)), w, 1e-6)
+    # 3D x rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="2D tensor"):
+        fn_guard(
+            _SimTensor([1.0] * 4, (1, 2, 2)),
+            _SimTensor([1.0] * 4, (1, 2, 2)),
+            w,
+            1e-6,
+        )
+    # Mismatched residual shape rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="residual shape"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2)),
+            w,
+            1e-6,
+        )
+    # Mismatched weight shape rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="weight shape"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2)),
+            _SimTensor([1.0, 2.0], (1, 2)),
+            _SimTensor([1.0, 2.0, 3.0], (3,)),
+            1e-6,
+        )
+    # Mismatched const_axes hidden_size rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="const_axes hidden_size"):
+        fn_guard(
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (1, 4)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (1, 4)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (4,)),
+            1e-6,
+        )
+    # CPU tensor rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="GPU device"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2), device="cpu"),
+            _SimTensor([1.0, 2.0], (1, 2), device="cpu"),
+            _SimTensor([1.0, 2.0], (2,), device="cpu"),
+            1e-6,
+        )
+    # Peer GPU mismatch (cuda:0 vs cuda:1) rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="device mismatch"):
+        fn_guard(
+            _SimTensor([1.0, 2.0], (1, 2), device="cuda:0"),
+            _SimTensor([1.0, 2.0], (1, 2), device="cuda:1"),
+            _SimTensor([1.0, 2.0], (2,), device="cuda:0"),
+            1e-6,
+        )
+    # Non-contiguous tensor rejected
+    with pytest.raises(_DeviceAotShapeMismatch, match="strictly contiguous"):
+        fn_guard(
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2), strides=(4, 1)),
+            _SimTensor([1.0, 2.0, 3.0, 4.0], (2, 2)),
+            w,
+            1e-6,
+        )
+
+    # Same guards on rmsnorm destination-passing callable
+    ov_rms_guard = DeviceAotKernelOverride(
+        local_kernel_key="k:rms:guard",
+        op_family="rmsnorm",
+        definition="rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        const_axes={"hidden_size": 2},
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_rms_table(certified=True),
+    )
+    fn_rms_guard = ov_rms_guard.load_inplace_callable(
+        backend=_SimRmsNormBackend(), torch_module=_CountingTorch()
+    )
+    assert fn_rms_guard is not None
+    with pytest.raises(_DeviceAotShapeMismatch, match="out shape"):
+        fn_rms_guard(
+            _SimTensor([0.0] * 4, (2, 2)),
+            _SimTensor([1.0, 2.0], (1, 2)),
+            w,
+            1e-6,
+        )
+    with pytest.raises(_DeviceAotShapeMismatch, match="strictly contiguous"):
+        fn_rms_guard(
+            _SimTensor([0.0] * 4, (2, 2), strides=(1, 2)),
+            _SimTensor([1.0] * 4, (2, 2)),
+            w,
+            1e-6,
+        )
+
+    # 7. Nit #7: first-call uncertified load_inplace_callable during CUDA Graph capture
+    # must NOT call .clone() or torch.equal(), must fall back cleanly, and subsequent eager
+    # call must certify & run in-place.
+    cap_torch = _CountingTorch(capturing=True)
+    ov_cap = DeviceAotKernelOverride(
+        local_kernel_key="k:fused:cap",
+        op_family="fused_add_rmsnorm",
+        definition="fused_add_rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=_make_fused_table(certified=False),
+    )
+    fn_cap = ov_cap.load_inplace_callable(
+        backend=_SimFusedAddBackend(), torch_module=cap_torch
+    )
+    assert fn_cap is not None
+    clones_before = _SimTensor.clone_calls
+    x_cap = _SimTensor([1.0, 2.0], (1, 2))
+    r_cap = _SimTensor([3.0, 4.0], (1, 2))
+    with pytest.raises(_DeviceAotRuntimeFallback, match="capture/compile"):
+        fn_cap(x_cap, r_cap, w, 1e-6)
+    assert _SimTensor.clone_calls == clones_before
+    assert cap_torch.equal_calls == 0
+    assert cap_torch.empty_calls == 0
+    assert fn_cap._gpustack_inplace_alias_state == {}
+    # Caller tensors untouched during aborted capture call.
+    assert x_cap.data == [1.0, 2.0] and r_cap.data == [3.0, 4.0]
+
+    # Subsequent eager call certifies once and succeeds in-place!
+    cap_torch.capturing = False
+    assert fn_cap(x_cap, r_cap, w, 1e-6) is None
+    assert fn_cap._gpustack_inplace_alias_state == {(0, 0): True}
+    assert r_cap.data == [4.0, 6.0]
+    assert x_cap.data == [8.0, 3.0]
+
+    # 8. Major #2: PluginDeviceLauncherAdapter.get_key_telemetry exposes all 7 counters.
+    telem_reg = KernelDispatchRegistry()
+    telem_status = KernelLoadStatus(
+        configured=True,
+        loaded_kernel_keys=["k:fused:cert"],
+        overrides={"k:fused:cert": ov_cert},
+    )
+    telem_reg._status = telem_status
+    telem_status.dispatch_stats = telem_reg._stats
+    telem_status.path_counters = telem_reg._path_counters
+    telem_adapter = PluginDeviceLauncherAdapter(telem_reg, telem_status)
+    telem_reg.record_execution_hit("k:fused:cert", compiled=True)
+    telem_reg.record_execution_hit("k:fused:cert", compiled=False)
+    telem_reg.record_shape_mismatch("k:fused:cert")
+    telem_reg.record_runtime_fallback("k:fused:cert")
+    telem_reg.record_slow_path_bind_trigger("k:fused:cert")
+    telem = telem_adapter.get_key_telemetry("k:fused:cert")
+    assert telem == {
+        "forged_executions": 2,
+        "compiled_hits": 1,
+        "graph_replay_hits": 0,
+        "runtime_fallbacks": 1,
+        "shape_mismatches": 1,
+        "fast_path_hits": 1,  # from ov_cert._path_counters
+        "slow_path_bind_triggers": 1,
+    }
+
+    # 9. Cross-PR addendum: LAUNCH_NO_BUCKET passthrough in build_callable / build_inplace_callable
+    # increments shape_mismatches without incrementing runtime_fallbacks!
+    capped_lt = LaunchTable(
+        schema_version="gpustack-kernel-launch/v1",
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.0",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        inplace_aliasing_certified=True,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="x", dtype="fp32", min_align_bytes=4),
+                TensorBinding(name="weight", dtype="fp32", min_align_bytes=4),
+            ),
+            outputs=(TensorBinding(name="y", dtype="fp32", min_align_bytes=4),),
+            scalars=(ScalarBinding(name="eps", kind="f32"),),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=4,
+                kernel_symbol="rms_small",
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(64, 1, 1),
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                    KernelParamSpec(offset=16, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=24, size=4, source="scalar:eps"),
+                ),
+            ),
+        ),
+    )
+    ov_capped = DeviceAotKernelOverride(
+        local_kernel_key="k:rms:capped",
+        op_family="rmsnorm",
+        definition="rmsnorm",
+        library_path=cubin,
+        entrypoint="run",
+        device_binary_path=cubin,
+        launch_table_path=tmp_path / "lt.json",
+        launch_table=capped_lt,
+    )
+    cap_reg = KernelDispatchRegistry()
+    cap_status = KernelLoadStatus(
+        configured=True,
+        loaded_kernel_keys=["k:rms:capped"],
+        overrides={"k:rms:capped": ov_capped},
+    )
+    cap_reg._status = cap_status
+    cap_status.dispatch_stats = cap_reg._stats
+    cap_status.path_counters = cap_reg._path_counters
+    cap_adapter = PluginDeviceLauncherAdapter(cap_reg, cap_status)
+    no_bucket_fallbacks: list[str] = []
+    cap_callable = cap_adapter.build_callable(
+        "k:rms:capped",
+        stock_fallback=lambda *_a: no_bucket_fallbacks.append("callable") or "ok",
+        backend=_SimRmsNormBackend(),
+        torch_module=_CountingTorch(),
+    )
+    cap_inplace = cap_adapter.build_inplace_callable(
+        "k:rms:capped",
+        stock_fallback=lambda *_a: no_bucket_fallbacks.append("inplace"),
+        backend=_SimRmsNormBackend(),
+        torch_module=_CountingTorch(),
+    )
+    assert cap_inplace is not None
+    # num_tokens=8 exceeds bucket max_inclusive=4 -> LAUNCH_NO_BUCKET passthrough!
+    big_x = _SimTensor([1.0] * 16, (8, 2))
+    big_out = _SimTensor([0.0] * 16, (8, 2))
+    assert cap_callable(big_x, w, 1e-6) == "ok"
+    cap_inplace(big_out, big_x, w, 1e-6)
+    assert no_bucket_fallbacks == ["callable", "inplace"]
+    cap_telem = cap_adapter.get_key_telemetry("k:rms:capped")
+    assert cap_telem["shape_mismatches"] == 2
+    assert cap_telem["runtime_fallbacks"] == 0
+
 
 def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3883,11 +4164,14 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
     assert diag["handle_tag"] == "diag-handle"
     assert diag["ctx_role"] == "tp0"
     assert diag["nan_metric"] is None
-    assert diag["dispatch_path_counters"][kkey] == {
+    # Schema-clean: sentinel must NOT inject undocumented dispatch_path_counters or by_rank!
+    assert "dispatch_path_counters" not in diag
+    assert "by_rank" not in diag
+    assert report["worker_ranks"][0]["plugin_post_deploy_diagnostics"] == diag
+    assert reg.get_path_counters(kkey)[kkey] == {
         "fast_path_hits": 2,
         "slow_path_bind_triggers": 0,
     }
-    assert report["worker_ranks"][0]["plugin_post_deploy_diagnostics"] == diag
 
     class _SingleRankBackend:
         engine = "vllm"
@@ -3922,16 +4206,12 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
     status_code, rc_single = asyncio.run(plane.handle_get_runtime_config())
     assert status_code == 200
     assert rc_single["plugin_post_deploy_diagnostics"]["installed_hooks"] == 3
-    assert (
-        rc_single["plugin_post_deploy_diagnostics"]["dispatch_path_counters"][kkey][
-            "fast_path_hits"
-        ]
-        == 2
-    )
+    assert "dispatch_path_counters" not in rc_single["plugin_post_deploy_diagnostics"]
     # JSON serialization safety check (NaN sanitized to None).
     json.dumps(rc_single, allow_nan=False)
 
-    # 3. Multi-rank aggregation sums int counters, averages floats, preserves by_rank, and deduplicates same worker_boot_id.
+    # 3. Multi-rank aggregation sums int counters, averages floats, deduplicates dict/str warnings,
+    # keeps top-level schema clean (no by_rank), preserves per-rank on worker_ranks, and deduplicates same worker_boot_id.
     r0 = {
         "worker_boot_id": "boot-r0",
         "rank": 0,
@@ -3945,9 +4225,10 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
             "avg_dispatch_us": 1.0,
             "inplace_active": True,
             "mode": "inplace",
-            "dispatch_path_counters": {
-                kkey: {"fast_path_hits": 10, "slow_path_bind_triggers": 1}
-            },
+            "warnings": [
+                "minor_warn",
+                {"code": "W_ALIAS", "message": "fallback on bucket 1"},
+            ],
         },
     }
     r1 = {
@@ -3963,9 +4244,11 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
             "avg_dispatch_us": 3.0,
             "inplace_active": True,
             "mode": "inplace",
-            "dispatch_path_counters": {
-                kkey: {"fast_path_hits": 20, "slow_path_bind_triggers": 0}
-            },
+            "warnings": [
+                "minor_warn",
+                {"message": "fallback on bucket 1", "code": "W_ALIAS"},
+                {"code": "W_RANK1", "message": "rank1 only"},
+            ],
         },
     }
     agg = aggregate_kernel_reports([r0, r1])
@@ -3974,14 +4257,21 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
     assert agg_diag["avg_dispatch_us"] == 2.0
     assert agg_diag["inplace_active"] is True
     assert agg_diag["mode"] == "inplace"
-    assert agg_diag["dispatch_path_counters"][kkey] == {
-        "fast_path_hits": 30,
-        "slow_path_bind_triggers": 1,
-    }
-    assert len(agg_diag["by_rank"]) == 2
-    assert agg_diag["by_rank"][0]["rank"] == 0
-    assert agg_diag["by_rank"][0]["worker_boot_id"] == "boot-r0"
-    assert agg_diag["by_rank"][1]["diagnostics"]["avg_dispatch_us"] == 3.0
+    assert "by_rank" not in agg_diag
+    assert agg_diag["warnings"] == [
+        "minor_warn",
+        "W_ALIAS: fallback on bucket 1",
+        "W_RANK1: rank1 only",
+    ]
+    assert len(agg["worker_ranks"]) == 2
+    assert (
+        agg["worker_ranks"][0]["plugin_post_deploy_diagnostics"]["avg_dispatch_us"]
+        == 1.0
+    )
+    assert (
+        agg["worker_ranks"][1]["plugin_post_deploy_diagnostics"]["avg_dispatch_us"]
+        == 3.0
+    )
 
     # Re-polling boot-r0 with monotonic update MUST NOT double-count boot-r1 or boot-r0!
     r0_updated = dict(r0)
@@ -3990,17 +4280,11 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
         "avg_dispatch_us": 2.0,
         "inplace_active": True,
         "mode": "inplace",
-        "dispatch_path_counters": {
-            kkey: {"fast_path_hits": 15, "slow_path_bind_triggers": 1}
-        },
+        "warnings": ["minor_warn"],
     }
     agg2 = aggregate_kernel_reports([agg, r0_updated])
     assert agg2["plugin_post_deploy_diagnostics"]["installed_hooks"] == 8
     assert agg2["plugin_post_deploy_diagnostics"]["avg_dispatch_us"] == 2.5
-    assert agg2["plugin_post_deploy_diagnostics"]["dispatch_path_counters"][kkey] == {
-        "fast_path_hits": 35,
-        "slow_path_bind_triggers": 1,
-    }
 
     # Multi-rank SentinelControlPlane runtime_config exposure via worker_ranks.
     class _MultiRankBackend:
@@ -4038,7 +4322,104 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
     assert sc_m == 200
     assert rc_multi["plugin_post_deploy_diagnostics"]["installed_hooks"] == 8
     assert rc_multi["plugin_post_deploy_diagnostics"]["avg_dispatch_us"] == 2.0
-    assert len(rc_multi["plugin_post_deploy_diagnostics"]["by_rank"]) == 2
+    assert "by_rank" not in rc_multi["plugin_post_deploy_diagnostics"]
+    assert len(rc_multi["worker_ranks"]) == 2
+    assert (
+        rc_multi["worker_ranks"][1]["plugin_post_deploy_diagnostics"]["avg_dispatch_us"]
+        == 3.0
+    )
+
+    # 3b. Major #3 & Minor #6: vLLM utility/hooks & SGLang hooks forward plugin_post_deploy_diagnostics,
+    # and _sanitize_diagnostic_value enforces key/list/string bounds.
+    from gpustack_engine_sentinel.kernel_loader import _sanitize_diagnostic_value
+    from gpustack_engine_sentinel.sglang.hooks import (
+        STATE_NAMESPACE_KEY,
+        SGLangSentinelBackend,
+    )
+    from gpustack_engine_sentinel.vllm.hooks import VLLMSentinelBackend
+    from gpustack_engine_sentinel.vllm.utility import (
+        _enrich_worker_report,
+        _has_kernel_report_fields,
+    )
+
+    bounded = _sanitize_diagnostic_value(
+        {
+            **{f"k{i}": i for i in range(200)},
+            "long_list": list(range(100)),
+            "long_str": "a" * 2048,
+        }
+    )
+    assert len(bounded) == 128
+    bounded_shapes = _sanitize_diagnostic_value(
+        {
+            "long_list": list(range(100)),
+            "long_str": "x" * 2048,
+            "warnings": [{"code": f"W{i}", "message": "m" * 300} for i in range(40)],
+        }
+    )
+    assert len(bounded_shapes["long_list"]) == 64
+    assert len(bounded_shapes["long_str"]) == 1024
+    assert len(bounded_shapes["warnings"]) == 32
+    assert all(
+        isinstance(item, str) and len(item) == 256
+        for item in bounded_shapes["warnings"]
+    )
+
+    assert _has_kernel_report_fields({"plugin_post_deploy_diagnostics": {"ok": True}})
+    enriched = _enrich_worker_report(
+        types.SimpleNamespace(rank=0, _gpustack_worker_boot_id="vllm-wb-0"),
+        {
+            "loaded_kernel_keys": [kkey],
+            "plugin_post_deploy_diagnostics": {"installed_hooks": 5},
+        },
+    )
+    assert enriched["worker_ranks"][0]["plugin_post_deploy_diagnostics"] == {
+        "installed_hooks": 5
+    }
+    vllm_kfields = VLLMSentinelBackend._extract_rank_kernel_fields(enriched)
+    assert vllm_kfields["plugin_post_deploy_diagnostics"] == {"installed_hooks": 5}
+
+    class _FakeSglTm:
+        is_pause = False
+        gracefully_exit = False
+        server_status = "Healthy"
+
+        async def get_internal_state(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    STATE_NAMESPACE_KEY: {
+                        "rank_id": 0,
+                        "boot_id": "sgl-diag-0",
+                        "worker_boot_id": "sgl-diag-0",
+                        "membership_epoch": 1,
+                        "applied_digest": "d1",
+                        "supported_fields": [],
+                        "unsupported_fields": [],
+                        "boot_defaults": {},
+                        "values": {},
+                        "loaded_kernel_keys": [kkey],
+                        "plugin_post_deploy_diagnostics": {
+                            "installed_hooks": 2,
+                            "avg_dispatch_us": 1.5,
+                        },
+                    }
+                }
+            ]
+
+    sgl_backend = SGLangSentinelBackend(
+        types.SimpleNamespace(
+            _global_state=types.SimpleNamespace(tokenizer_manager=_FakeSglTm())
+        )
+    )
+    sgl_state = asyncio.run(sgl_backend.get_runtime_config())
+    assert sgl_state["plugin_post_deploy_diagnostics"] == {
+        "installed_hooks": 2,
+        "avg_dispatch_us": 1.5,
+    }
+    assert sgl_state["ranks"][0]["plugin_post_deploy_diagnostics"] == {
+        "installed_hooks": 2,
+        "avg_dispatch_us": 1.5,
+    }
 
     # 4. Fail-open: legacy plugin without method AND broken plugin raising exception never break serving.
     broken_p = types.SimpleNamespace(

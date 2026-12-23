@@ -1262,6 +1262,13 @@ class SGLangSentinelBackend:
             out["kernel_dispatch_stats"] = dict(rc["kernel_dispatch_stats"])
         if isinstance(rc.get("worker_ranks"), list):
             out["worker_ranks"] = list(rc["worker_ranks"])
+        if (
+            isinstance(rc.get("plugin_post_deploy_diagnostics"), dict)
+            and rc["plugin_post_deploy_diagnostics"]
+        ):
+            out["plugin_post_deploy_diagnostics"] = dict(
+                rc["plugin_post_deploy_diagnostics"]
+            )
         return out
 
     async def get_kernel_summary(self) -> dict[str, Any]:
@@ -1820,6 +1827,12 @@ class SGLangSentinelBackend:
                 if isinstance(rc.get("worker_ranks"), list)
                 else None
             )
+            p_diag = (
+                dict(rc["plugin_post_deploy_diagnostics"])
+                if isinstance(rc.get("plugin_post_deploy_diagnostics"), dict)
+                and rc["plugin_post_deploy_diagnostics"]
+                else None
+            )
             receipt = RankReceipt(
                 rank_id=rid,
                 boot_id=bid,
@@ -1832,6 +1845,7 @@ class SGLangSentinelBackend:
                 worker_boot_id=w_boot,
                 kernel_dispatch_stats=k_stats,
                 worker_ranks=w_ranks,
+                plugin_post_deploy_diagnostics=p_diag,
             )
             ranks.append(receipt.to_dict())
 

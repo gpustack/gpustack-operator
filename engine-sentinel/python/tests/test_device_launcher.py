@@ -2454,3 +2454,69 @@ def test_fast_positional_launcher_lock_free_thread_local_and_compiled_exprs(
     res_noop = fast_inplace(x_zero, r_zero, w, x_zero, r_zero, 1e-6, device_id=0)
     assert res_noop.ok is True and res_noop.noop is True
     assert len(backend.launches) == before_count
+
+    # Minor #4: bool and non-numeric scalar arguments fail closed into shape_mismatches.
+    res_bool_scalar = fast_inplace(x, r, w, x, r, True, device_id=0)
+    assert res_bool_scalar.ok is False
+    assert res_bool_scalar.reason == "shape_mismatches"
+    assert "LAUNCH_SCALAR_TYPE" in (res_bool_scalar.detail or "")
+
+    res_bad_scalar = fast_inplace(x, r, w, x, r, "not-a-float", device_id=0)
+    assert res_bad_scalar.ok is False
+    assert res_bad_scalar.reason == "shape_mismatches"
+    assert "LAUNCH_SCALAR_TYPE" in (res_bad_scalar.detail or "")
+
+    # Minor #5: verified_aliases with fresh_outputs=True still enforces overlap checks!
+    fast_verified_fresh = launcher.build_fast_positional_launcher(
+        3, 2, verified_aliases={1: 1}, fresh_outputs=True
+    )
+    # out0 overlaps input1 (residual) -> MUST fail closed even though fresh_outputs=True!
+    res_verified_ov = fast_verified_fresh(x, r, w, r, r, 1e-6, device_id=0)
+    assert res_verified_ov.ok is False
+    assert res_verified_ov.reason == "shape_mismatches"
+    assert "LAUNCH_STORAGE_OVERLAP" in (res_verified_ov.detail or "")
+
+    # Minor #4: optional None tensor referenced by dim/stride pack slot returns shape_mismatches (no AssertionError).
+    opt_table = LaunchTable(
+        schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.0",
+        toolkit_version="12.6",
+        max_workspace_bytes=0,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="x", dtype="bf16", min_align_bytes=16),
+                TensorBinding(
+                    name="opt",
+                    role="optional_tensor",
+                    dtype="bf16",
+                    min_align_bytes=16,
+                ),
+            ),
+            outputs=(TensorBinding(name="y", dtype="bf16", min_align_bytes=16),),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=None,
+                kernel_symbol="opt_dim_k",
+                grid_expr=("num_tokens", "1", "1"),
+                block_dims=(64, 1, 1),
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=16, size=4, source="dim:input:1:0"),
+                ),
+            ),
+        ),
+    )
+    opt_launcher = DeviceLauncher(
+        opt_table, binary_bytes=b"\x7fELF-opt", backend=_RecordingBackend()
+    )
+    fast_opt = opt_launcher.build_fast_positional_launcher(2, 1, fresh_outputs=True)
+    res_opt_none = fast_opt(x, None, _FakeTensor((10, 64), ptr=0x700000), stream_ptr=1)
+    assert res_opt_none.ok is False
+    assert res_opt_none.reason == "shape_mismatches"
+    assert "LAUNCH_PACK_ERROR" in (res_opt_none.detail or "")

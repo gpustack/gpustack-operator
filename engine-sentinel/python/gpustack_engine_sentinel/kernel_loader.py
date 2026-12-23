@@ -868,6 +868,133 @@ def is_ep_masked_moe_grouped_gemm(
     return experts_global > experts_local > 0
 
 
+def _parse_gpu_device(tensor: Any, op_label: str) -> tuple[str, int]:
+    """Require a GPU device (cuda/hip) and return normalized ``(device_type, device_index)``."""
+    dev = getattr(tensor, "device", None)
+    if dev is None:
+        raise _DeviceAotShapeMismatch(f"{op_label}: tensor is missing .device")
+    if isinstance(dev, str):
+        dev_s = dev.strip().lower()
+        if ":" in dev_s:
+            dev_type, raw_idx = dev_s.split(":", 1)
+            if dev_type not in ("cuda", "hip"):
+                raise _DeviceAotShapeMismatch(
+                    f"{op_label}: tensor must reside on a GPU device, got {dev!r}"
+                )
+            try:
+                dev_idx = int(raw_idx)
+            except ValueError as exc:
+                raise _DeviceAotShapeMismatch(
+                    f"{op_label}: invalid GPU device index in {dev!r}"
+                ) from exc
+            if dev_idx < 0:
+                raise _DeviceAotShapeMismatch(
+                    f"{op_label}: negative GPU device index in {dev!r}"
+                )
+            return dev_type, dev_idx
+        if dev_s in ("cuda", "hip"):
+            return dev_s, 0
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: tensor must reside on a GPU device, got {dev!r}"
+        )
+    dev_type = str(getattr(dev, "type", "") or "").strip().lower()
+    if dev_type not in ("cuda", "hip"):
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: tensor must reside on a GPU device, got {dev!r}"
+        )
+    raw_idx_obj = getattr(dev, "index", None)
+    if raw_idx_obj is None:
+        return dev_type, 0
+    if (
+        isinstance(raw_idx_obj, bool)
+        or not isinstance(raw_idx_obj, int)
+        or raw_idx_obj < 0
+    ):
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: invalid GPU device index {raw_idx_obj!r}"
+        )
+    return dev_type, raw_idx_obj
+
+
+def _require_strictly_contiguous_tensor(
+    tensor: Any, shape: tuple[int, ...], *, op_label: str, tensor_name: str
+) -> None:
+    stride_fn = getattr(tensor, "stride", None)
+    if callable(stride_fn):
+        try:
+            strides = tuple(int(s) for s in stride_fn())
+        except Exception as exc:
+            raise _DeviceAotShapeMismatch(
+                f"{op_label}: unable to read strides for {tensor_name}"
+            ) from exc
+        if not is_strictly_contiguous(shape, strides):
+            raise _DeviceAotShapeMismatch(
+                f"{op_label}: {tensor_name} shape={shape} strides={strides} is not strictly contiguous"
+            )
+        return
+    is_contig_fn = getattr(tensor, "is_contiguous", None)
+    if not callable(is_contig_fn) or not bool(is_contig_fn()):
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: {tensor_name} is not strictly contiguous"
+        )
+
+
+def _validate_inplace_norm_tensors(
+    x: Any,
+    paired: Any,
+    weight: Any,
+    *,
+    expected_hidden_size: int | None,
+    op_label: str,
+    paired_label: str,
+) -> tuple[tuple[int, int], int]:
+    """Validate 2D rank, cross-tensor shapes, matching GPU device, and strict contiguity."""
+    if x is None or paired is None or weight is None:
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: requires non-None x, {paired_label}, weight"
+        )
+    x_shape = _tensor_shape_tuple(x)
+    p_shape = _tensor_shape_tuple(paired)
+    w_shape = _tensor_shape_tuple(weight)
+    if x_shape is None or len(x_shape) != 2 or x_shape[0] < 0 or x_shape[1] <= 0:
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: x must be a 2D tensor with positive hidden dim, got shape={x_shape}"
+        )
+    if p_shape != x_shape:
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: {paired_label} shape={p_shape} does not match x shape={x_shape}"
+        )
+    if w_shape != (x_shape[1],):
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: weight shape={w_shape} does not match expected ({x_shape[1]},)"
+        )
+    if (
+        expected_hidden_size is not None
+        and expected_hidden_size > 0
+        and x_shape[1] != expected_hidden_size
+    ):
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: hidden_size={x_shape[1]} does not match const_axes hidden_size={expected_hidden_size}"
+        )
+
+    x_dev = _parse_gpu_device(x, op_label)
+    p_dev = _parse_gpu_device(paired, op_label)
+    w_dev = _parse_gpu_device(weight, op_label)
+    if x_dev != p_dev or x_dev != w_dev:
+        raise _DeviceAotShapeMismatch(
+            f"{op_label}: tensor device mismatch x={x_dev}, {paired_label}={p_dev}, weight={w_dev}"
+        )
+
+    _require_strictly_contiguous_tensor(x, x_shape, op_label=op_label, tensor_name="x")
+    _require_strictly_contiguous_tensor(
+        paired, p_shape, op_label=op_label, tensor_name=paired_label
+    )
+    _require_strictly_contiguous_tensor(
+        weight, w_shape, op_label=op_label, tensor_name="weight"
+    )
+    return (x_shape[0], x_shape[1]), x_dev[1]
+
+
 @dataclass
 class DispatchPathCounters:
     """Lightweight monotonic per-key fast/slow dispatch path counters."""
@@ -1453,6 +1580,14 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         bucket_axis_name = launch_table.buckets[0].axis
         out_shape_specs = self.output_shape_specs
         const_axes_map = self.const_axes
+        raw_hidden_axis = const_axes_map.get("hidden_size")
+        expected_hidden_size = (
+            int(raw_hidden_axis)
+            if isinstance(raw_hidden_axis, int)
+            and not isinstance(raw_hidden_axis, bool)
+            and raw_hidden_axis > 0
+            else None
+        )
         path_counters = self._path_counters
 
         if op_family == "fused_add_rmsnorm":
@@ -1577,29 +1712,25 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             def _launch_fused_add_inplace(
                 x: Any, residual: Any, weight: Any, eps: float = 1e-6
             ) -> None:
-                if x is None or residual is None or weight is None:
-                    raise _DeviceAotShapeMismatch(
-                        "fused_add_rmsnorm in-place launch requires non-None x, residual, weight"
-                    )
+                x_shape, dev_id = _validate_inplace_norm_tensors(
+                    x,
+                    residual,
+                    weight,
+                    expected_hidden_size=expected_hidden_size,
+                    op_label="fused_add_rmsnorm in-place",
+                    paired_label="residual",
+                )
                 if x is residual or x is weight or residual is weight:
                     raise _DeviceAotShapeMismatch(
                         "fused_add_rmsnorm in-place inputs must be distinct tensors"
                     )
-                dev_obj = getattr(x, "device", None)
-                dev_idx = getattr(dev_obj, "index", None)
-                dev_id = dev_idx if isinstance(dev_idx, int) and dev_idx >= 0 else 0
                 capturing, _ = _is_stream_capturing(torch_module)
 
                 if not pre_certified:
-                    first_shape = _tensor_shape_tuple(x)
-                    if not first_shape:
-                        raise _DeviceAotShapeMismatch(
-                            "Missing x shape for fused_add_rmsnorm in-place launch"
-                        )
-                    bucket_idx = launch_table.select_bucket_index(int(first_shape[0]))
+                    bucket_idx = launch_table.select_bucket_index(x_shape[0])
                     if bucket_idx is None:
                         raise _DeviceAotShapeMismatch(
-                            f"LAUNCH_NO_BUCKET: no bucket matches {bucket_axis_name}={first_shape[0]}"
+                            f"LAUNCH_NO_BUCKET: no bucket matches {bucket_axis_name}={x_shape[0]}"
                         )
                     state_key = (bucket_idx, dev_id)
                     cached = inplace_alias_state.get(state_key)
@@ -1759,13 +1890,14 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         def _launch_rmsnorm_inplace(
             out: Any, x: Any, weight: Any, eps: float = 1e-6
         ) -> None:
-            if out is None or x is None or weight is None:
-                raise _DeviceAotShapeMismatch(
-                    "rmsnorm destination-passing launch requires non-None out, x, weight"
-                )
-            dev_obj = getattr(x, "device", None)
-            dev_idx = getattr(dev_obj, "index", None)
-            dev_id = dev_idx if isinstance(dev_idx, int) and dev_idx >= 0 else 0
+            x_shape, dev_id = _validate_inplace_norm_tensors(
+                x,
+                out,
+                weight,
+                expected_hidden_size=expected_hidden_size,
+                op_label="rmsnorm destination-passing",
+                paired_label="out",
+            )
             capturing, _ = _is_stream_capturing(torch_module)
 
             out_aliases_x = out is x
@@ -1778,15 +1910,10 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
 
             if out_aliases_x:
                 if not pre_certified:
-                    first_shape = _tensor_shape_tuple(x)
-                    if not first_shape:
-                        raise _DeviceAotShapeMismatch(
-                            "Missing x shape for rmsnorm in-place launch"
-                        )
-                    bucket_idx = launch_table.select_bucket_index(int(first_shape[0]))
+                    bucket_idx = launch_table.select_bucket_index(x_shape[0])
                     if bucket_idx is None:
                         raise _DeviceAotShapeMismatch(
-                            f"LAUNCH_NO_BUCKET: no bucket matches {bucket_axis_name}={first_shape[0]}"
+                            f"LAUNCH_NO_BUCKET: no bucket matches {bucket_axis_name}={x_shape[0]}"
                         )
                     state_key = (bucket_idx, dev_id)
                     cached = rmsnorm_alias_state.get(state_key)
@@ -1960,14 +2087,48 @@ def _compute_stats_by_format(
 
 
 _MAX_DIAGNOSTIC_DEPTH = 6
+_MAX_DIAGNOSTIC_MAP_KEYS = 128
+_MAX_DIAGNOSTIC_LIST_LEN = 64
+_MAX_DIAGNOSTIC_STR_LEN = 1024
+_MAX_DIAGNOSTIC_WARNINGS = 32
+_MAX_DIAGNOSTIC_WARNING_STR_LEN = 256
+
+
+def _normalize_diagnostic_warnings(raw_warnings: Any) -> list[str]:
+    """Normalize warnings into Go/TS wire-compatible list[str] (<= 256 chars, max 32 items)."""
+    if not isinstance(raw_warnings, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_warnings:
+        if len(out) >= _MAX_DIAGNOSTIC_WARNINGS:
+            break
+        text = ""
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, Mapping):
+            code = str(item.get("code") or "").strip()
+            msg = str(item.get("message") or "").strip()
+            text = f"{code}: {msg}" if code and msg else code or msg
+        elif item is not None:
+            text = str(item).strip()
+        if not text:
+            continue
+        clipped = text[:_MAX_DIAGNOSTIC_WARNING_STR_LEN]
+        if clipped not in seen:
+            seen.add(clipped)
+            out.append(clipped)
+    return out
 
 
 def _sanitize_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
     """Convert arbitrary plugin diagnostic payload into bounded JSON-safe primitives."""
     if depth > _MAX_DIAGNOSTIC_DEPTH:
         return None
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return value[:_MAX_DIAGNOSTIC_STR_LEN]
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, Mapping):
@@ -1975,11 +2136,20 @@ def _sanitize_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
         for k, v in value.items():
             if not isinstance(k, str) or not k.strip():
                 continue
-            out[k] = _sanitize_diagnostic_value(v, depth=depth + 1)
+            if len(out) >= _MAX_DIAGNOSTIC_MAP_KEYS:
+                break
+            norm_k = k[:_MAX_DIAGNOSTIC_STR_LEN]
+            if norm_k == "warnings" and isinstance(v, (list, tuple)):
+                out[norm_k] = _normalize_diagnostic_warnings(v)
+            else:
+                out[norm_k] = _sanitize_diagnostic_value(v, depth=depth + 1)
         return out
     if isinstance(value, (list, tuple)):
-        return [_sanitize_diagnostic_value(item, depth=depth + 1) for item in value]
-    return str(value)
+        return [
+            _sanitize_diagnostic_value(item, depth=depth + 1)
+            for item in value[:_MAX_DIAGNOSTIC_LIST_LEN]
+        ]
+    return str(value)[:_MAX_DIAGNOSTIC_STR_LEN]
 
 
 def _invoke_plugin_diagnostics(
@@ -2079,17 +2249,34 @@ def _merge_diagnostic_dicts_across_ranks(dicts: list[dict[str, Any]]) -> dict[st
         elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
             out[key] = sum(float(v) for v in vals) / len(vals)
         elif all(isinstance(v, list) for v in vals):
+            if key == "warnings":
+                flat_warnings: list[Any] = []
+                for lst in vals:
+                    flat_warnings.extend(lst)
+                out[key] = _normalize_diagnostic_warnings(flat_warnings)
+                continue
             combined: list[Any] = []
             seen_scalars: set[Any] = set()
+            seen_structured: set[str] = set()
             for lst in vals:
                 for item in lst:
+                    if len(combined) >= _MAX_DIAGNOSTIC_LIST_LEN:
+                        break
                     if isinstance(item, (str, int, float, bool)):
                         marker = (type(item), item)
                         if marker not in seen_scalars:
                             seen_scalars.add(marker)
                             combined.append(item)
                     else:
-                        combined.append(copy.deepcopy(item))
+                        try:
+                            canon = json.dumps(
+                                item, sort_keys=True, separators=(",", ":")
+                            )
+                        except (TypeError, ValueError):
+                            canon = repr(item)
+                        if canon not in seen_structured:
+                            seen_structured.add(canon)
+                            combined.append(copy.deepcopy(item))
             out[key] = combined
         else:
             first = vals[0]
@@ -2107,25 +2294,15 @@ def _merge_diagnostic_dicts_across_ranks(dicts: list[dict[str, Any]]) -> dict[st
 def _merge_cross_rank_diagnostics(
     entries: list[tuple[int | None, str | None, dict[str, Any]]],
 ) -> dict[str, Any]:
-    """Merge diagnostics across distinct ranks, preserving rank-level details."""
+    """Merge diagnostics across distinct ranks without mutating plugin schema keys."""
     valid = [
-        (rank, w_bid, {k: v for k, v in diag.items() if k != "by_rank"})
-        for rank, w_bid, diag in entries
+        {k: v for k, v in diag.items() if k != "by_rank"}
+        for _, _, diag in entries
         if isinstance(diag, dict) and diag
     ]
     if not valid:
         return {}
-    merged = _merge_diagnostic_dicts_across_ranks([d for _, _, d in valid])
-    if len(valid) > 1:
-        by_rank: list[dict[str, Any]] = []
-        for idx, (rank, w_bid, diag) in enumerate(valid):
-            item: dict[str, Any] = {"rank": rank if rank is not None else idx}
-            if w_bid:
-                item["worker_boot_id"] = w_bid
-            item["diagnostics"] = copy.deepcopy(diag)
-            by_rank.append(item)
-        merged["by_rank"] = by_rank
-    return merged
+    return _merge_diagnostic_dicts_across_ranks(valid)
 
 
 @dataclass
@@ -2178,24 +2355,9 @@ class KernelLoadStatus:
             diag = _invoke_plugin_diagnostics(plugin, handle, engine_ctx)
             if diag:
                 plugin_diags.append(diag)
-        merged: dict[str, Any] = (
+        return (
             _merge_diagnostic_dicts_across_ranks(plugin_diags) if plugin_diags else {}
         )
-        path_snapshot = self._collect_path_counters_snapshot()
-        has_nonzero_path = any(
-            c["fast_path_hits"] > 0 or c["slow_path_bind_triggers"] > 0
-            for c in path_snapshot.values()
-        )
-        if path_snapshot and (has_nonzero_path or bool(merged)):
-            existing_pc = merged.get("dispatch_path_counters")
-            if isinstance(existing_pc, dict):
-                merged_pc = dict(existing_pc)
-                for k, v in path_snapshot.items():
-                    merged_pc.setdefault(k, v)
-                merged["dispatch_path_counters"] = merged_pc
-            else:
-                merged["dispatch_path_counters"] = path_snapshot
-        return merged
 
     def to_report(self) -> dict[str, Any]:
         """Return strictly additive wire fields when kernel loading is configured, else empty dict."""
@@ -3215,9 +3377,10 @@ class PluginDeviceLauncherAdapter:
                 raise RuntimeError(f"Kernel override {key!r} is disabled")
             try:
                 out = inner(*args, **kwargs)
-            except _DeviceAotShapeMismatch:
+            except _DeviceAotShapeMismatch as exc:
                 self._registry.record_shape_mismatch(key)
-                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if "LAUNCH_NO_BUCKET" not in str(exc):
+                    self._registry.record_runtime_fallback(key, torch_mod=torch_module)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise
@@ -3263,9 +3426,10 @@ class PluginDeviceLauncherAdapter:
                 raise RuntimeError(f"Kernel override {key!r} is disabled")
             try:
                 out = inner(*args, **kwargs)
-            except _DeviceAotShapeMismatch:
+            except _DeviceAotShapeMismatch as exc:
                 self._registry.record_shape_mismatch(key)
-                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if "LAUNCH_NO_BUCKET" not in str(exc):
+                    self._registry.record_runtime_fallback(key, torch_mod=torch_module)
                 if callable(stock_fallback):
                     return stock_fallback(*args, **kwargs)
                 raise
@@ -3311,6 +3475,30 @@ class PluginDeviceLauncherAdapter:
 
     def record_shape_mismatch(self, local_kernel_key: str) -> None:
         self._registry.record_shape_mismatch(local_kernel_key)
+
+    def get_key_telemetry(self, local_kernel_key: str) -> dict[str, int]:
+        """Return per-key dispatch & fast/slow-path telemetry for plugin diagnostics."""
+        key = str(local_kernel_key or "").strip()
+        with self._registry._lock:
+            st = self._registry._stats.get(key)
+            stats_d = (
+                st.to_dict() if st is not None else KernelKeyDispatchStats().to_dict()
+            )
+        path_d = self._registry.get_path_counters(key).get(
+            key, {"fast_path_hits": 0, "slow_path_bind_triggers": 0}
+        )
+        eager_hits = int(stats_d["eager_hits"])
+        compiled_hits = int(stats_d["compiled_hits"])
+        graph_replays = int(stats_d["graph_bound_replays"])
+        return {
+            "forged_executions": eager_hits + compiled_hits + graph_replays,
+            "compiled_hits": compiled_hits,
+            "graph_replay_hits": graph_replays,
+            "runtime_fallbacks": int(stats_d["runtime_fallbacks"]),
+            "shape_mismatches": int(stats_d["shape_mismatches"]),
+            "fast_path_hits": int(path_d.get("fast_path_hits", 0)),
+            "slow_path_bind_triggers": int(path_d.get("slow_path_bind_triggers", 0)),
+        }
 
 
 class KernelDispatchRegistry:

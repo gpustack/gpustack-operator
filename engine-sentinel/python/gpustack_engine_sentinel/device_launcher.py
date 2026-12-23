@@ -3683,19 +3683,23 @@ class DeviceLauncher:
                 val = scalar_vals[p_idx]
             elif kind_id == 3:
                 sh = in_shapes[p_idx]
-                assert sh is not None
+                if sh is None:
+                    raise IndexError(f"optional input:{p_idx} is None")
                 val = sh[dim]
             elif kind_id == 4:
                 sh = out_shapes[p_idx]
-                assert sh is not None
+                if sh is None:
+                    raise IndexError(f"optional output:{p_idx} is None")
                 val = sh[dim]
             elif kind_id == 5:
                 st = in_strides[p_idx]
-                assert st is not None
+                if st is None:
+                    raise IndexError(f"optional input:{p_idx} is None")
                 val = st[dim]
             elif kind_id == 6:
                 st = out_strides[p_idx]
-                assert st is not None
+                if st is None:
+                    raise IndexError(f"optional output:{p_idx} is None")
                 val = st[dim]
             elif kind_id == 7:
                 val = ws_ptr
@@ -3704,7 +3708,8 @@ class DeviceLauncher:
             elif kind_id == 9:
                 val = 0
             else:
-                assert tma_bytes is not None
+                if tma_bytes is None:
+                    raise KeyError(key)
                 val = tma_bytes[key]
             pack_fn(buf, offset, val)
 
@@ -3760,7 +3765,9 @@ class DeviceLauncher:
                     )
                 verified_alias_map[o_idx] = i_idx
 
-        skip_overlap = bool(fresh_outputs and not static_aliases)
+        skip_overlap = bool(
+            fresh_outputs and not static_aliases and not verified_alias_map
+        )
         in_bindings = tuple(
             (b.dtype, b.min_align_bytes, b.role == "optional_tensor", b.name)
             for b in abi.inputs
@@ -3951,10 +3958,21 @@ class DeviceLauncher:
                 return err
 
             for s_idx in range(n_scalars):
-                _, is_float, default_v = scalar_specs[s_idx]
+                sname, is_float, default_v = scalar_specs[s_idx]
                 pos = n_tensors + s_idx
                 raw_v = args[pos] if pos < n_args else default_v
-                scalar_vals[s_idx] = float(raw_v) if is_float else int(raw_v)
+                if isinstance(raw_v, bool):
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_SCALAR_TYPE: scalar {sname!r} must be numeric, got bool",
+                    )
+                try:
+                    scalar_vals[s_idx] = float(raw_v) if is_float else int(raw_v)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_SCALAR_TYPE: scalar {sname!r} coercion failed: {exc}",
+                    )
 
             if axis_scalar_idx >= 0:
                 eff_axis = int(scalar_vals[axis_scalar_idx])
