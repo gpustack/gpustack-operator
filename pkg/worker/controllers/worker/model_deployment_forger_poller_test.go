@@ -1400,3 +1400,170 @@ func TestCanonicalOpFamily(t *testing.T) {
 		})
 	}
 }
+
+func TestModelDeploymentForgerPoller_IdleLiveSLOPollingAndHistoryPrecedence(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	delTime := meta.NewTime(now.Add(-time.Minute))
+
+	cases := []struct {
+		name           string
+		declareSLO     bool
+		activeArtifact string
+		suspend        bool
+		deleting       bool
+		wantPolled     bool
+	}{
+		{
+			name:       "idle role with declared SLO is polled on cadence",
+			declareSLO: true,
+			wantPolled: true,
+		},
+		{
+			name:           "idle role mounting active kernel artifact is polled on cadence",
+			activeArtifact: "qwen-forger-server-gen-1",
+			wantPolled:     true,
+		},
+		{
+			name:       "suspended idle role with SLO is not polled",
+			declareSLO: true,
+			suspend:    true,
+			wantPolled: false,
+		},
+		{
+			name:       "deleting idle role with SLO is not polled",
+			declareSLO: true,
+			deleting:   true,
+			wantPolled: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mdRole := workercore.ModelDeploymentRole{Name: "Server", Replicas: 1}
+			if tc.activeArtifact != "" {
+				mdRole.KernelArtifactRef = &core.LocalObjectReference{Name: tc.activeArtifact}
+			}
+			md := &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen-md", Namespace: "team-a"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-35B"},
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+					Roles:  []workercore.ModelDeploymentRole{mdRole},
+				},
+			}
+			servingPod := &core.Pod{
+				ObjectMeta: meta.ObjectMeta{
+					Name:      "qwen-md-server-0",
+					Namespace: "team-a",
+					Labels: map[string]string{
+						modelDeploymentLabelKeyName:             modelDeploymentLabelValueName,
+						modelDeploymentLabelKeyInstance:         md.Name,
+						modelDeploymentLabelKeyComponent:        "Server",
+						modelDeploymentLabelKeyEndpointEligible: modelDeploymentEndpointEligibleValue,
+						modelDeploymentReplicaOrdinalLabel:      "0",
+					},
+				},
+				Spec: core.PodSpec{NodeName: "node-0"},
+				Status: core.PodStatus{
+					Phase: core.PodRunning,
+					PodIP: "10.0.0.10",
+					Conditions: []core.PodCondition{
+						{Type: core.PodReady, Status: core.ConditionTrue},
+					},
+				},
+			}
+
+			roleSpec := workercore.ModelDeploymentForgerRoleSpec{Name: "Server"}
+			if tc.declareSLO {
+				roleSpec.SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+					Metric:                workercore.ModelDeploymentForgerSLOMetricGoodput,
+					ITLTargetMilliseconds: ptr.To(resource.MustParse("35")),
+				}
+			}
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "team-a", UID: "uid-idle-slo"},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: md.Name},
+					Suspend:   tc.suspend,
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{roleSpec},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{
+						{
+							Name:                 "Server",
+							Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+							ActiveGeneration:     1,
+							ActiveKernelArtifact: tc.activeArtifact,
+							SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+								LiveGoodput: &workercore.ModelDeploymentForgerGoodputBaseline{
+									SampleCount:   50,
+									ServingSLOMet: false,
+								},
+								PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+									SampleCount:   100,
+									ServingSLOMet: true,
+								},
+							},
+						},
+					},
+				},
+			}
+			if tc.deleting {
+				mdf.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+				mdf.DeletionTimestamp = &delTime
+			}
+
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, servingPod, mdf).Build()
+			gc := &fakePollerGoodputClient{
+				resp: &runtimecontrol.GoodputWindowResponse{
+					TotalCompleted:                   90,
+					GoodputRequestsPerSecond:         3.1,
+					GoodputGenerationTokensPerSecond: 245.0,
+					TTFTMilliseconds:                 210.0,
+					TTFTMillisecondsCIHigh:           230.0,
+					ITLMilliseconds:                  28.0,
+					ITLMillisecondsCIHigh:            31.0,
+					ErrorRate:                        0.0,
+				},
+			}
+
+			curNow := now
+			poller := NewModelDeploymentForgerPoller(
+				cli,
+				WithForgerPollerGoodputClient(gc),
+				WithForgerPollerSLOInterval(30*time.Second),
+				WithForgerPollerClock(func() time.Time { return curNow }),
+			)
+			key := ForgerHistoryKey{Namespace: "team-a", Forger: "qwen-forger", Role: "Server"}
+
+			poller.PollOnce(context.Background())
+			round := poller.Snapshot()
+			require.NotNil(t, round)
+
+			if !tc.wantPolled {
+				assert.Equal(t, 0, gc.callCount())
+				assert.Nil(t, round.LiveSLO[key])
+				// History falls back to LiveGoodput.ServingSLOMet (false) ahead of PromotedGoodputBaseline (true).
+				require.Len(t, round.Histories[key], 1)
+				require.NotNil(t, round.Histories[key][0].SLOMet)
+				assert.False(t, *round.Histories[key][0].SLOMet)
+				return
+			}
+
+			assert.Equal(t, 1, gc.callCount())
+			obs := round.LiveSLO[key]
+			require.NotNil(t, obs)
+			assert.InDelta(t, 245.0, obs.GoodputGenerationTokensPerSecond, 0.001)
+			assert.Equal(t, "0.95", obs.LatencyQuantile)
+			if tc.declareSLO {
+				require.Len(t, round.Histories[key], 1)
+				require.NotNil(t, round.Histories[key][0].SLOMet)
+				assert.True(t, *round.Histories[key][0].SLOMet)
+			}
+		})
+	}
+}

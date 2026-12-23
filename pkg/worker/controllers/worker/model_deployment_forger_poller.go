@@ -36,6 +36,7 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/json"
 	"gpustack.ai/gpustack/pkg/utils/waitx"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+	"gpustack.ai/gpustack/pkg/worker/scaling/priors"
 )
 
 const (
@@ -169,6 +170,7 @@ type ForgerLiveSLOObservation struct {
 	ITLMilliseconds                  float64
 	ErrorRate                        float64
 	SampleCount                      int64
+	LatencyQuantile                  string
 	HasTarget                        bool
 	ServingSLOMet                    bool
 }
@@ -462,6 +464,40 @@ func isForgerRoleActiveForLiveSLO(phase workercore.ModelDeploymentForgerRolePhas
 	}
 }
 
+func shouldPollForgerRoleLiveSLO(
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+) bool {
+	if mdf == nil || rs == nil || mdf.Spec.Suspend || !mdf.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if isForgerRoleActiveForLiveSLO(rs.Phase) {
+		return true
+	}
+	if rs.Phase == workercore.ModelDeploymentForgerRolePhaseIdle || rs.Phase == "" {
+		if roleSpec := findForgerSpecRole(mdf, rs.Name); roleSpec != nil && roleSpec.SLO != nil {
+			return true
+		}
+		if strings.TrimSpace(rs.ActiveKernelArtifact) != "" {
+			return true
+		}
+		if md != nil {
+			if mdRole := findModelDeploymentSpecRole(md, rs.Name); mdRole != nil &&
+				mdRole.KernelArtifactRef != nil && strings.TrimSpace(mdRole.KernelArtifactRef.Name) != "" {
+				return true
+			}
+		}
+		if rs.SLOState != nil && (rs.SLOState.SLOFingerprint != "" ||
+			rs.SLOState.PromotedGoodputBaseline != nil ||
+			rs.SLOState.LiveGoodput != nil ||
+			rs.SLOState.CalibratedTarget != nil) {
+			return true
+		}
+	}
+	return false
+}
+
 // PollOnce executes one bounded polling round, updating poller-owned RingBuffer queues and
 // atomically publishing an immutable ForgerLiveRound via datax.Snapshot.
 func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
@@ -729,6 +765,8 @@ func (p *ModelDeploymentForgerPoller) PollOnce(ctx context.Context) {
 			}
 			if obs := liveSLO[key]; obs != nil && obs.SampleCount > 0 && obs.HasTarget {
 				sample.SLOMet = ptr.To(obs.ServingSLOMet)
+			} else if rs.SLOState != nil && rs.SLOState.LiveGoodput != nil && rs.SLOState.LiveGoodput.SampleCount > 0 {
+				sample.SLOMet = ptr.To(rs.SLOState.LiveGoodput.ServingSLOMet)
 			} else if rs.SLOState != nil && rs.SLOState.PromotedGoodputBaseline != nil {
 				sample.SLOMet = ptr.To(rs.SLOState.PromotedGoodputBaseline.ServingSLOMet)
 			}
@@ -804,9 +842,10 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 		for i := range forgers {
 			mdf := &forgers[i]
 			md := mdByKey[types.NamespacedName{Namespace: mdf.Namespace, Name: mdf.Spec.TargetRef.Name}]
-			for j := range mdf.Status.Roles {
-				rs := &mdf.Status.Roles[j]
-				if !isForgerRoleActiveForLiveSLO(rs.Phase) {
+			roles := EffectiveForgerRoleStatuses(mdf)
+			for j := range roles {
+				rs := &roles[j]
+				if !shouldPollForgerRoleLiveSLO(mdf, md, rs) {
 					continue
 				}
 				key := ForgerHistoryKey{Namespace: mdf.Namespace, Forger: mdf.Name, Role: rs.Name}
@@ -886,6 +925,12 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 				}
 				useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(t.mdf, roleSpec, t.rs, sloCtx)
 				hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint)
+				obsQuantile := defaultForgerSLOLatencyQuantile
+				if gw.LatencyQuantile > 0 && gw.LatencyQuantile <= 1 {
+					obsQuantile = gw.LatencyQuantile
+				} else if sloCtx != nil && sloCtx.LatencyQuantile != nil && *sloCtx.LatencyQuantile > 0 && *sloCtx.LatencyQuantile <= 1 {
+					obsQuantile = *sloCtx.LatencyQuantile
+				}
 				polledObs[i] = &ForgerLiveSLOObservation{
 					ObservedAt:                       now,
 					GoodputRequestsPerSecond:         sanitizeNonNegFloat64(gw.GoodputRequestsPerSecond),
@@ -894,6 +939,7 @@ func (p *ModelDeploymentForgerPoller) pollLiveSLOs(
 					ITLMilliseconds:                  sanitizeNonNegFloat64(gw.ITLMilliseconds),
 					ErrorRate:                        clampNonNegFloat64(gw.ErrorRate, 1),
 					SampleCount:                      gw.TotalCompleted,
+					LatencyQuantile:                  priors.FormatLatencyQuantile(obsQuantile),
 					HasTarget:                        hasTarget,
 					ServingSLOMet:                    met,
 				}

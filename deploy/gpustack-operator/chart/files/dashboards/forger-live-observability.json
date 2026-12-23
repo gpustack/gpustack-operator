@@ -1588,6 +1588,39 @@
                 "value": 3
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*Promoted Baseline.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    0,
+                    6
+                  ],
+                  "fill": "dot"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "light-purple",
+                  "mode": "fixed"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1611,7 +1644,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) (((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
           "legendFormat": "Observed ({{role}})",
           "refId": "Observed"
         },
@@ -1620,9 +1653,18 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) (((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
           "legendFormat": "Target ({{role}})",
           "refId": "Target"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (role) (((label_join((gpustack_forger_slo_promoted_baseline{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((gpustack_forger_slo_promoted_baseline{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"ttft_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
+          "legendFormat": "Promoted Baseline ({{role}})",
+          "refId": "PromotedBaseline"
         }
       ]
     },
@@ -1733,6 +1775,39 @@
                 "value": 3
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*Promoted Baseline.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    0,
+                    6
+                  ],
+                  "fill": "dot"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "light-purple",
+                  "mode": "fixed"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1756,7 +1831,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) (((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
           "legendFormat": "Observed ({{role}})",
           "refId": "Observed"
         },
@@ -1765,9 +1840,18 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) (((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
           "legendFormat": "Target ({{role}})",
           "refId": "Target"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (role) (((label_join((gpustack_forger_slo_promoted_baseline{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((gpustack_forger_slo_promoted_baseline{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"itl_ms\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
+          "legendFormat": "Promoted Baseline ({{role}})",
+          "refId": "PromotedBaseline"
         }
       ]
     },
@@ -1878,6 +1962,39 @@
                 "value": 3
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*Promoted Baseline.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    0,
+                    6
+                  ],
+                  "fill": "dot"
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "light-purple",
+                  "mode": "fixed"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1901,7 +2018,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) (((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((avg_over_time(gpustack_forger_slo_observed{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"}[3m]) and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
           "legendFormat": "Gen ({{role}})",
           "refId": "GenTPS"
         },
@@ -1910,9 +2027,18 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (role) ((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\"))",
+          "expr": "max by (role) (((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((gpustack_forger_slo_target{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
           "legendFormat": "Target ({{role}})",
           "refId": "Target"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (role) (((label_join((gpustack_forger_slo_promoted_baseline{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on(target_id) label_replace(vector(1), \"target_id\", \"$target_id\", \"\", \"\")) or ((label_join((gpustack_forger_slo_promoted_baseline{forger_namespace=~\"$forger_namespace\",role=~\"$role\",metric=\"gen_tps\"} and on (forger_namespace, forger, target, role) gpustack_forger_role_info{forger_namespace=~\"$forger_namespace\",role=~\"$role\"}), \"target_id\", \"/\", \"forger_namespace\", \"target\")) and on() (label_replace(vector(1), \"t\", \"$target_id\", \"\", \"\") and on(t) label_replace(vector(1), \"t\", \"ALL\", \"\", \"\"))))",
+          "legendFormat": "Promoted Baseline ({{role}})",
+          "refId": "PromotedBaseline"
         }
       ]
     },

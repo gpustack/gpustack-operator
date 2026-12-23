@@ -387,6 +387,12 @@ deviceManager:
   # -- Per-device-manager image overrides (`repository`/`tag`/`pullPolicy`); unset keys
   # fall back to the chart-level `image`.
   image: {}
+  stageLibs:
+    # -- Per-initContainer image overrides (`repository`/`tag`/`pullPolicy`) for the
+    # `stage-libs` initContainer that stages `/etc/gpustack/lib` (logical-slicing preload
+    # libraries and `engine-sentinel`) onto the host; unset keys fall back to the chart-level
+    # `image` (independent of `deviceManager.image`).
+    image: {}
   # -- Restrict who may reach the device-manager's secure port.
   #
   # That port serves `/metrics`, which lists every Instance running on the node — names,

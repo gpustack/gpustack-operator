@@ -12805,6 +12805,12 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref 
 							Ref:         ref(v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName()),
 						},
 					},
+					"liveGoodput": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LiveGoodput records the most recent live serving Goodput and tail-latency observation refreshed across probes and Idle poller rounds, separate from the immutable promotion convergence snapshot in PromotedGoodputBaseline.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},

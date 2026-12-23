@@ -2,6 +2,9 @@
 {{- $root := . }}
 {{- $image := include "gpustack-operator.image" (dict "root" $root "overrides" $root.Values.deviceManager.image) }}
 {{- $imagePullPolicy := include "gpustack-operator.imagePullPolicy" (dict "root" $root "overrides" $root.Values.deviceManager.image) }}
+{{- $stageLibsOverrides := ($root.Values.deviceManager.stageLibs | default dict).image | default dict }}
+{{- $stageLibsImage := include "gpustack-operator.image" (dict "root" $root "overrides" $stageLibsOverrides) }}
+{{- $stageLibsPullPolicy := include "gpustack-operator.imagePullPolicy" (dict "root" $root "overrides" $stageLibsOverrides) }}
 {{- $name := include "gpustack-operator.deviceManager.fullname" . }}
 {{- $securePort := .Values.deviceManager.securePort }}
 {{- if .Values.deviceManager.mock.enabled }}
@@ -253,8 +256,8 @@ spec:
         # into the image at /etc/gpustack/lib onto the host, idempotently (checksum
         # guarded), so the allocator can mount it into sliced workload containers.
         - name: stage-libs
-          image: {{ $image | quote }}
-          imagePullPolicy: {{ $imagePullPolicy }}
+          image: {{ $stageLibsImage | quote }}
+          imagePullPolicy: {{ $stageLibsPullPolicy }}
           command:
             - copy-dir.sh
             - /etc/gpustack/lib

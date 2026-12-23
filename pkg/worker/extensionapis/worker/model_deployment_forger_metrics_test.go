@@ -29,6 +29,7 @@ import (
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
 	"gpustack.ai/gpustack/pkg/modelforger"
 	workerctrl "gpustack.ai/gpustack/pkg/worker/controllers/worker"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 )
 
 func TestModelDeploymentForgerMetricsHandler_LiveScrapeAndIdleFallback(t *testing.T) {
@@ -773,4 +774,134 @@ func TestModelDeploymentForgerMetricsHandler_SkipsScrapeOutsideForgingPhase(t *t
 		})
 	}
 	assert.Equal(t, int64(0), hits.Load(), "handler must not dial :9095 outside Forging phase")
+}
+
+type fakeMetricsGoodputClient struct {
+	resp *runtimecontrol.GoodputWindowResponse
+}
+
+func (f *fakeMetricsGoodputClient) GetGoodputWindow(
+	_ context.Context, _ runtimecontrol.Target, _ runtimecontrol.GoodputWindowQuery,
+) (*runtimecontrol.GoodputWindowResponse, error) {
+	return f.resp, nil
+}
+
+func TestModelDeploymentForgerMetrics_OverlaysPollerLiveSLOIntoLiveGoodput(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	promotedAt := meta.NewTime(now.Add(-20 * time.Minute))
+
+	md := &workercore.ModelDeployment{
+		ObjectMeta: meta.ObjectMeta{Name: "qwen-md", Namespace: "ml-prod"},
+		Spec: workercore.ModelDeploymentSpec{
+			Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-32B"},
+			Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+			Roles: []workercore.ModelDeploymentRole{
+				{
+					Name:              "Server",
+					Replicas:          1,
+					KernelArtifactRef: &core.LocalObjectReference{Name: "qwen-forger-server-gen-1"},
+				},
+			},
+		},
+	}
+	servingPod := &core.Pod{
+		ObjectMeta: meta.ObjectMeta{
+			Name:      "qwen-md-server-0",
+			Namespace: "ml-prod",
+			Labels: map[string]string{
+				"app.kubernetes.io/name":                        "model-deployment",
+				"app.kubernetes.io/instance":                    md.Name,
+				"app.kubernetes.io/component":                   "Server",
+				"modeldeployment.gpustack.ai/endpoint-eligible": "true",
+				"modeldeployment.gpustack.ai/pod-ordinal":       "0",
+			},
+		},
+		Spec: core.PodSpec{NodeName: "node-0"},
+		Status: core.PodStatus{
+			Phase: core.PodRunning,
+			PodIP: "10.0.0.10",
+			Conditions: []core.PodCondition{
+				{Type: core.PodReady, Status: core.ConditionTrue},
+			},
+		},
+	}
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Name: "qwen-forger", Namespace: "ml-prod", UID: "uid-overlay"},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: md.Name},
+			Roles: []workercore.ModelDeploymentForgerRoleSpec{
+				{
+					Name: "Server",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+						Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+						TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("300")),
+					},
+				},
+			},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{
+				{
+					Name:                 "Server",
+					Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+					ActiveGeneration:     1,
+					ActiveKernelArtifact: "qwen-forger-server-gen-1",
+					SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+						PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+							GoodputRequestsPerSecond:         ptr.To(resource.MustParse("1.2")),
+							GoodputGenerationTokensPerSecond: ptr.To(resource.MustParse("280")),
+							SampleCount:                      100,
+							ServingSLOMet:                    false,
+							ObservedAt:                       &promotedAt,
+							PromotedManifestDigest:           "sha256:promoted-digest",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(md, servingPod, mdf).Build()
+	poller := workerctrl.NewModelDeploymentForgerPoller(
+		cli,
+		workerctrl.WithForgerPollerGoodputClient(&fakeMetricsGoodputClient{
+			resp: &runtimecontrol.GoodputWindowResponse{
+				TotalCompleted:                        160,
+				GoodputRequestsPerSecond:              1.9,
+				GoodputRequestsPerSecondCILow:         1.7,
+				GoodputGenerationTokensPerSecond:      345.0,
+				GoodputGenerationTokensPerSecondCILow: 320.0,
+				TTFTMilliseconds:                      195.0,
+				ITLMilliseconds:                       21.0,
+				ErrorRate:                             0.0,
+				LatencyQuantile:                       0.95,
+			},
+		}),
+		workerctrl.WithForgerPollerClock(func() time.Time { return now }),
+	)
+	poller.PollOnce(context.Background())
+
+	handler := &ModelDeploymentForgerMetricsHandler{
+		APIReader: cli,
+		Poller:    poller,
+		Now:       func() time.Time { return now },
+	}
+	obj, err := handler.OnGet(context.Background(), types.NamespacedName{Namespace: "ml-prod", Name: "qwen-forger"}, ctrlcli.GetOptions{})
+	require.NoError(t, err)
+	got := obj.(*worker.ModelDeploymentForgerMetrics)
+	require.Len(t, got.Roles, 1)
+	require.NotNil(t, got.Roles[0].SLOState)
+	require.NotNil(t, got.Roles[0].SLOState.LiveGoodput, "poller LiveSLO must overlay onto SLOState.LiveGoodput")
+	assert.InDelta(t, 345.0, got.Roles[0].SLOState.LiveGoodput.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	assert.InDelta(t, 195.0, got.Roles[0].SLOState.LiveGoodput.TTFTMilliseconds.AsApproximateFloat64(), 0.01)
+	assert.True(t, got.Roles[0].SLOState.LiveGoodput.ServingSLOMet)
+	assert.Empty(t, got.Roles[0].SLOState.LiveGoodput.PromotedManifestDigest)
+
+	// PromotedGoodputBaseline must stay untouched in memory.
+	require.NotNil(t, got.Roles[0].SLOState.PromotedGoodputBaseline)
+	assert.InDelta(t, 280.0, got.Roles[0].SLOState.PromotedGoodputBaseline.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+	assert.False(t, got.Roles[0].SLOState.PromotedGoodputBaseline.ServingSLOMet)
+	assert.Equal(t, "sha256:promoted-digest", got.Roles[0].SLOState.PromotedGoodputBaseline.PromotedManifestDigest)
 }

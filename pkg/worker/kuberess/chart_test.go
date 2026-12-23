@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1653,4 +1654,201 @@ func TestChartModelTransferAscendHostRoCE(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestChartDeviceManagerStageLibsImage pins that device-manager's stage-libs initContainer
+// resolves from deviceManager.stageLibs.image overlaid on chart-level image, completely decoupled
+// from deviceManager.image.
+func TestChartDeviceManagerStageLibsImage(t *testing.T) {
+	t.Parallel()
+
+	type containerSpec struct {
+		Name            string `yaml:"name"`
+		Image           string `yaml:"image"`
+		ImagePullPolicy string `yaml:"imagePullPolicy"`
+	}
+	type dsDoc struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					InitContainers []containerSpec `yaml:"initContainers"`
+					Containers     []containerSpec `yaml:"containers"`
+				} `yaml:"spec"`
+			} `yaml:"template"`
+		} `yaml:"spec"`
+	}
+
+	cases := []struct {
+		name            string
+		values          map[string]any
+		wantMainImage   string
+		wantMainPolicy  string
+		wantStageImage  string
+		wantStagePolicy string
+	}{
+		{
+			name: "default chart image applies to both main and stage-libs",
+			values: map[string]any{
+				"image": map[string]any{
+					"repository": "gpustack/gpustack-operator",
+					"tag":        "v1.2.3",
+					"pullPolicy": "IfNotPresent",
+				},
+			},
+			wantMainImage:   "gpustack/gpustack-operator:v1.2.3",
+			wantMainPolicy:  "IfNotPresent",
+			wantStageImage:  "gpustack/gpustack-operator:v1.2.3",
+			wantStagePolicy: "IfNotPresent",
+		},
+		{
+			name: "deviceManager.image override changes main only and leaves stage-libs on chart image",
+			values: map[string]any{
+				"image": map[string]any{
+					"repository": "gpustack/gpustack-operator",
+					"tag":        "v1.2.3",
+					"pullPolicy": "IfNotPresent",
+				},
+				"deviceManager": map[string]any{
+					"image": map[string]any{
+						"repository": "custom/device-manager",
+						"tag":        "v0.9.0-dm",
+						"pullPolicy": "Always",
+					},
+				},
+			},
+			wantMainImage:   "custom/device-manager:v0.9.0-dm",
+			wantMainPolicy:  "Always",
+			wantStageImage:  "gpustack/gpustack-operator:v1.2.3",
+			wantStagePolicy: "IfNotPresent",
+		},
+		{
+			name: "deviceManager.stageLibs.image overrides stage-libs independently of deviceManager.image",
+			values: map[string]any{
+				"global": map[string]any{
+					"imageRegistry": "registry.internal",
+				},
+				"image": map[string]any{
+					"repository": "gpustack/gpustack-operator",
+					"tag":        "v1.2.3",
+					"pullPolicy": "IfNotPresent",
+				},
+				"deviceManager": map[string]any{
+					"image": map[string]any{
+						"tag": "v0.9.0-dm",
+					},
+					"stageLibs": map[string]any{
+						"image": map[string]any{
+							"repository": "gpustack/gpustack-operator-libs",
+							"tag":        "v1.2.4-hotfix",
+							"pullPolicy": "Always",
+						},
+					},
+				},
+			},
+			wantMainImage:   "registry.internal/gpustack/gpustack-operator:v0.9.0-dm",
+			wantMainPolicy:  "IfNotPresent",
+			wantStageImage:  "registry.internal/gpustack/gpustack-operator-libs:v1.2.4-hotfix",
+			wantStagePolicy: "Always",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rendered := renderChart(t, tc.values)
+			dsObj, ok := rendered["DaemonSet/"+SystemNamespaceName+"/gpustack-operator-device-manager-nvidia"]
+			require.True(t, ok, "device-manager-nvidia DaemonSet must render")
+
+			var ds dsDoc
+			require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
+
+			var stageC, mainC *containerSpec
+			for i := range ds.Spec.Template.Spec.InitContainers {
+				if ds.Spec.Template.Spec.InitContainers[i].Name == "stage-libs" {
+					stageC = &ds.Spec.Template.Spec.InitContainers[i]
+				}
+			}
+			for i := range ds.Spec.Template.Spec.Containers {
+				if ds.Spec.Template.Spec.Containers[i].Name == "main" {
+					mainC = &ds.Spec.Template.Spec.Containers[i]
+				}
+			}
+			require.NotNil(t, stageC, "stage-libs initContainer must exist")
+			require.NotNil(t, mainC, "main container must exist")
+			assert.Equal(t, tc.wantMainImage, mainC.Image)
+			assert.Equal(t, tc.wantMainPolicy, mainC.ImagePullPolicy)
+			assert.Equal(t, tc.wantStageImage, stageC.Image)
+			assert.Equal(t, tc.wantStagePolicy, stageC.ImagePullPolicy)
+		})
+	}
+}
+
+// TestCopyDirScriptPrunesStaleEngineSentinelFiles verifies that copy-dir.sh stages updated files
+// atomically, prunes stale regular files and __pycache__/*.pyc under <dst>/engine-sentinel, and
+// leaves sibling <dst>/model-transfer completely untouched.
+func TestCopyDirScriptPrunesStaleEngineSentinelFiles(t *testing.T) {
+	t.Parallel()
+
+	scriptPath, err := filepath.Abs("../../../pack/gpustack-operator/rootfs/usr/bin/copy-dir.sh")
+	require.NoError(t, err)
+
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+
+	write := func(path, content string) {
+		t.Helper()
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+
+	// Source tree: new engine-sentinel v2 + a slicing shim file.
+	write(filepath.Join(src, "engine-sentinel", "sitecustomize.py"), "# v2\n")
+	write(filepath.Join(src, "engine-sentinel", "gpustack_engine_sentinel", "observer.py"), "VERSION = 2\n")
+	write(filepath.Join(src, "engine-sentinel", "gpustack_engine_sentinel-0.14.0.dist-info", "METADATA"), "Version: 0.14.0\n")
+	write(filepath.Join(src, "libvgpu.so"), "elf-v2")
+
+	// Pre-existing destination tree: old engine-sentinel files, stale __pycache__/*.pyc,
+	// old .dist-info metadata, AND a sibling model-transfer tree that must not be pruned.
+	write(filepath.Join(dst, "engine-sentinel", "sitecustomize.py"), "# v1\n")
+	write(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "removed_legacy.py"), "OLD = True\n")
+	write(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "__pycache__", "observer.cpython-312.pyc"), "stale-pyc")
+	write(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel-0.13.4.dist-info", "METADATA"), "Version: 0.13.4\n")
+	write(filepath.Join(dst, "model-transfer", "gpustack_model_transfer", "broker.py"), "KEEP_ME\n")
+	write(filepath.Join(dst, "model-transfer", "gpustack_model_transfer", "__pycache__", "broker.cpython-312.pyc"), "keep-pyc")
+
+	cmd := exec.Command("bash", scriptPath, src, dst)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "copy-dir.sh failed: %s", string(out))
+
+	// Updated files staged cleanly.
+	gotSite, err := os.ReadFile(filepath.Join(dst, "engine-sentinel", "sitecustomize.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "# v2\n", string(gotSite))
+	gotObs, err := os.ReadFile(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "observer.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "VERSION = 2\n", string(gotObs))
+	gotMeta, err := os.ReadFile(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel-0.14.0.dist-info", "METADATA"))
+	require.NoError(t, err)
+	assert.Equal(t, "Version: 0.14.0\n", string(gotMeta))
+	gotShim, err := os.ReadFile(filepath.Join(dst, "libvgpu.so"))
+	require.NoError(t, err)
+	assert.Equal(t, "elf-v2", string(gotShim))
+
+	// Stale engine-sentinel files, __pycache__/*.pyc, and old .dist-info dir pruned.
+	_, err = os.Stat(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "removed_legacy.py"))
+	assert.True(t, os.IsNotExist(err), "stale module under engine-sentinel must be pruned")
+	_, err = os.Stat(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "__pycache__", "observer.cpython-312.pyc"))
+	assert.True(t, os.IsNotExist(err), "stale __pycache__/*.pyc under engine-sentinel must be pruned")
+	_, err = os.Stat(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel-0.13.4.dist-info"))
+	assert.True(t, os.IsNotExist(err), "stale .dist-info directory under engine-sentinel must be pruned")
+
+	// Sibling model-transfer tree completely untouched.
+	gotTransfer, err := os.ReadFile(filepath.Join(dst, "model-transfer", "gpustack_model_transfer", "broker.py"))
+	require.NoError(t, err)
+	assert.Equal(t, "KEEP_ME\n", string(gotTransfer))
+	gotTransferPyc, err := os.ReadFile(filepath.Join(dst, "model-transfer", "gpustack_model_transfer", "__pycache__", "broker.cpython-312.pyc"))
+	require.NoError(t, err)
+	assert.Equal(t, "keep-pyc", string(gotTransferPyc))
 }

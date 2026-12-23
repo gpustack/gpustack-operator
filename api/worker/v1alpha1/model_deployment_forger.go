@@ -1296,6 +1296,13 @@ type ModelDeploymentForgerRoleSLOStatus struct {
 	//
 	// +optional
 	CalibratedTarget *ModelDeploymentForgerCalibratedSLOTarget `json:"calibratedTarget,omitempty" protobuf:"bytes,5,opt,name=calibratedTarget"` // nolint: lll
+
+	// LiveGoodput records the most recent live serving Goodput and tail-latency observation
+	// refreshed across probes and Idle poller rounds, separate from the immutable promotion
+	// convergence snapshot in PromotedGoodputBaseline.
+	//
+	// +optional
+	LiveGoodput *ModelDeploymentForgerGoodputBaseline `json:"liveGoodput,omitempty" protobuf:"bytes,6,opt,name=liveGoodput"` // nolint: lll
 }
 
 // ModelDeploymentForgerCalibratedSLOTarget records a baseline-anchored, Amdahl-feasible throughput

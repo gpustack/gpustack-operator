@@ -683,8 +683,9 @@ already active), `RepromotionRejected`, `PromotionStarted`, `GenerationPromoted`
     `gpustack_forger_kernel_best_speedup`, `gpustack_forger_candidates_evaluated`,
     `gpustack_forger_candidates_passed`, `gpustack_forger_serving_dispatch_hits`,
     `gpustack_forger_serving_dispatch_fallbacks`, `gpustack_forger_slo_target`,
-    `gpustack_forger_slo_observed`, `gpustack_forger_slo_met`,
-    `gpustack_forger_slo_deficit_windows`, `gpustack_forger_amdahl_optimizable_share_ratio`, and
+    `gpustack_forger_slo_observed`, `gpustack_forger_slo_promoted_baseline`,
+    `gpustack_forger_slo_met`, `gpustack_forger_slo_deficit_windows`,
+    `gpustack_forger_amdahl_optimizable_share_ratio`, and
     `gpustack_forger_attention{...,severity,code}`.
 
 ### Usage billing wire contract

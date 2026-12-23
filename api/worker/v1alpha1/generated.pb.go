@@ -7864,6 +7864,18 @@ func (m *ModelDeploymentForgerRoleSLOStatus) MarshalToSizedBuffer(dAtA []byte) (
 	_ = i
 	var l int
 	_ = l
+	if m.LiveGoodput != nil {
+		{
+			size, err := m.LiveGoodput.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x32
+	}
 	if m.CalibratedTarget != nil {
 		{
 			size, err := m.CalibratedTarget.MarshalToSizedBuffer(dAtA[:i])
@@ -19529,6 +19541,10 @@ func (m *ModelDeploymentForgerRoleSLOStatus) Size() (n int) {
 		l = m.CalibratedTarget.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	if m.LiveGoodput != nil {
+		l = m.LiveGoodput.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -24798,6 +24814,7 @@ func (this *ModelDeploymentForgerRoleSLOStatus) String() string {
 		`ReopenAttempts:` + fmt.Sprintf("%v", this.ReopenAttempts) + `,`,
 		`LastReopenTime:` + strings.Replace(fmt.Sprintf("%v", this.LastReopenTime), "Time", "v1.Time", 1) + `,`,
 		`CalibratedTarget:` + strings.Replace(this.CalibratedTarget.String(), "ModelDeploymentForgerCalibratedSLOTarget", "ModelDeploymentForgerCalibratedSLOTarget", 1) + `,`,
+		`LiveGoodput:` + strings.Replace(this.LiveGoodput.String(), "ModelDeploymentForgerGoodputBaseline", "ModelDeploymentForgerGoodputBaseline", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -50760,6 +50777,42 @@ func (m *ModelDeploymentForgerRoleSLOStatus) Unmarshal(dAtA []byte) error {
 				m.CalibratedTarget = &ModelDeploymentForgerCalibratedSLOTarget{}
 			}
 			if err := m.CalibratedTarget.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 6:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field LiveGoodput", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.LiveGoodput == nil {
+				m.LiveGoodput = &ModelDeploymentForgerGoodputBaseline{}
+			}
+			if err := m.LiveGoodput.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
 			iNdEx = postIndex

@@ -4299,6 +4299,13 @@ message ModelDeploymentForgerRoleSLOStatus {
   //
   // +optional
   optional ModelDeploymentForgerCalibratedSLOTarget calibratedTarget = 5;
+
+  // LiveGoodput records the most recent live serving Goodput and tail-latency observation
+  // refreshed across probes and Idle poller rounds, separate from the immutable promotion
+  // convergence snapshot in PromotedGoodputBaseline.
+  //
+  // +optional
+  optional ModelDeploymentForgerGoodputBaseline liveGoodput = 6;
 }
 
 // ModelDeploymentForgerRoleSpec configures kernel forging thresholds for one target role.
