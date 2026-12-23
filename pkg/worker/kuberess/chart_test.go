@@ -1803,9 +1803,10 @@ func TestCopyDirScriptPrunesStaleEngineSentinelFiles(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	}
 
-	// Source tree: new engine-sentinel v2 + a slicing shim file.
+	// Source tree: new engine-sentinel v2 (including one intentional precompiled .pyc) + a slicing shim file.
 	write(filepath.Join(src, "engine-sentinel", "sitecustomize.py"), "# v2\n")
 	write(filepath.Join(src, "engine-sentinel", "gpustack_engine_sentinel", "observer.py"), "VERSION = 2\n")
+	write(filepath.Join(src, "engine-sentinel", "gpustack_engine_sentinel", "__pycache__", "shipped.cpython-312.pyc"), "shipped-pyc")
 	write(filepath.Join(src, "engine-sentinel", "gpustack_engine_sentinel-0.14.0.dist-info", "METADATA"), "Version: 0.14.0\n")
 	write(filepath.Join(src, "libvgpu.so"), "elf-v2")
 
@@ -1836,7 +1837,11 @@ func TestCopyDirScriptPrunesStaleEngineSentinelFiles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "elf-v2", string(gotShim))
 
-	// Stale engine-sentinel files, __pycache__/*.pyc, and old .dist-info dir pruned.
+	// Stale engine-sentinel files, absent __pycache__/*.pyc, and old .dist-info dir pruned,
+	// while source-shipped __pycache__/*.pyc is retained.
+	gotShippedPyc, err := os.ReadFile(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "__pycache__", "shipped.cpython-312.pyc"))
+	require.NoError(t, err)
+	assert.Equal(t, "shipped-pyc", string(gotShippedPyc))
 	_, err = os.Stat(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "removed_legacy.py"))
 	assert.True(t, os.IsNotExist(err), "stale module under engine-sentinel must be pruned")
 	_, err = os.Stat(filepath.Join(dst, "engine-sentinel", "gpustack_engine_sentinel", "__pycache__", "observer.cpython-312.pyc"))

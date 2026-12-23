@@ -31,10 +31,14 @@ sha256_file() {
 }
 
 copy_file() {
-    if cp --preserve=mode,timestamps "$1" "$2" 2>/dev/null; then
+    local err_out
+    if err_out="$(cp --preserve=mode,timestamps "$1" "$2" 2>&1)"; then
         return 0
     fi
-    cp -p "$1" "$2"
+    if ! cp -p "$1" "$2"; then
+        [[ -n "${err_out}" ]] && printf '%s\n' "${err_out}" >&2
+        return 1
+    fi
 }
 
 mkdir -p "${dst}"
@@ -72,13 +76,15 @@ done < <(cd "${src}" && find . -type f -print0)
 
 # Prune stale regular files and bytecode caches under <dst>/engine-sentinel that
 # no longer exist in <src>/engine-sentinel (for example prior .dist-info metadata,
-# removed modules, or __pycache__/*.pyc), leaving sibling trees untouched.
+# removed modules, or runtime-generated __pycache__/*.pyc). Gated on <src>/engine-sentinel
+# being present so staging a different tree into <dst> never removes sibling trees
+# (such as <dst>/model-transfer or an independently staged engine-sentinel).
 if [[ -d "${src}/engine-sentinel" && -d "${dst}/engine-sentinel" ]]; then
     while IFS= read -r -d '' rel; do
         rel="${rel#./}"
         d_file="${dst}/engine-sentinel/${rel}"
         s_file="${src}/engine-sentinel/${rel}"
-        if [[ "${rel}" == *"__pycache__/"*.pyc ]] || [[ ! -f "${s_file}" ]]; then
+        if [[ ! -e "${s_file}" && ! -L "${s_file}" ]]; then
             rm -f "${d_file}"
         fi
     done < <(cd "${dst}/engine-sentinel" && find . -type f -print0)
@@ -86,7 +92,7 @@ if [[ -d "${src}/engine-sentinel" && -d "${dst}/engine-sentinel" ]]; then
     while IFS= read -r -d '' rel_dir; do
         rel_dir="${rel_dir#./}"
         [[ -z "${rel_dir}" || "${rel_dir}" == "." ]] && continue
-        if [[ "${rel_dir}" == *"__pycache__" ]] || [[ ! -d "${src}/engine-sentinel/${rel_dir}" ]]; then
+        if [[ ! -d "${src}/engine-sentinel/${rel_dir}" ]]; then
             rmdir "${dst}/engine-sentinel/${rel_dir}" 2>/dev/null || true
         fi
     done < <(cd "${dst}/engine-sentinel" && find . -depth -type d -print0)

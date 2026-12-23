@@ -117,6 +117,11 @@ func targetMountsOwnedPromotedKernelArtifact(
 		if ref == "" {
 			continue
 		}
+		// If the decision annotation is unreadable while mdf already holds the binding lease,
+		// preserve the passive binding conservatively rather than stripping stage-engine-plugin.
+		if decErr != nil && hasBinding && binding.ForgerUID == string(mdf.UID) {
+			return true
+		}
 		if ownedDecision && decision.KernelArtifacts[role.Name] == ref {
 			return true
 		}

@@ -11587,9 +11587,10 @@ func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing
 		initialBinding    string
 		initialDecision   string
 		initialWindow     string
-		withSandboxPod    bool
-		withTerminalGen   bool
-		wantBindingExists bool
+		withSandboxPod     bool
+		withTerminalGen    bool
+		unrehydratedStatus bool
+		wantBindingExists  bool
 		wantTerm          int64
 		wantPluginImage   string
 		wantPullPolicy    core.PullPolicy
@@ -11682,6 +11683,23 @@ func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing
 			wantWindowCleared: true,
 		},
 		{
+			name:               "ObserveOnly preserves binding conservatively when decision annotation is unreadable and status is unrehydrated",
+			mode:               workercore.ModelDeploymentForgerModeObserveOnly,
+			runnerMode:         workercore.ModelDeploymentForgerRunnerModeExternal,
+			runnerImage:        "registry.local/forgevo:v1.0.0",
+			runnerPullPolicy:   core.PullIfNotPresent,
+			mountedArtifact:    promotedArtifact,
+			initialBinding:     makeBindingRaw("qwen-decode-forger", "mdf-uid-1", 6, "registry.local/forgevo:v1.0.0", core.PullIfNotPresent),
+			initialDecision:    "{corrupt-decision-json",
+			withTerminalGen:    false,
+			unrehydratedStatus: true,
+			wantBindingExists:  true,
+			wantTerm:           6,
+			wantPluginImage:    "registry.local/forgevo:v1.0.0",
+			wantPullPolicy:     core.PullIfNotPresent,
+			wantWindowCleared:  true,
+		},
+		{
 			name:              "ObserveOnly never mutates untouched ModelDeployment with no promoted artifact",
 			mode:              workercore.ModelDeploymentForgerModeObserveOnly,
 			runnerMode:        workercore.ModelDeploymentForgerRunnerModeExternal,
@@ -11761,7 +11779,9 @@ func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing
 						PodUID:  "sb-uid-passive",
 					}
 				}
-				f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{rs}
+				if !tc.unrehydratedStatus {
+					f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{rs}
+				}
 			})
 
 			objs := []ctrlcli.Object{md, mdf}

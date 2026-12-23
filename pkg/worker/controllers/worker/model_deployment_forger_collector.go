@@ -863,7 +863,7 @@ func (c *ModelDeploymentForgerCollector) collectSLO(
 			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveObs.ServingSLOMet), ns, forgerName, target, rs.Name)
 		case liveGP != nil && liveGP.SampleCount > 0:
 			ch <- forgerGauge(c.sloMet, forgerBoolFloat(liveGP.ServingSLOMet), ns, forgerName, target, rs.Name)
-		case baseHasMetrics:
+		case baseHasMetrics || (base != nil && base.ServingSLOMet):
 			ch <- forgerGauge(c.sloMet, forgerBoolFloat(base.ServingSLOMet), ns, forgerName, target, rs.Name)
 		}
 	case liveGP != nil && liveGP.SampleCount > 0:

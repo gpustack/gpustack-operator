@@ -1905,9 +1905,13 @@ func OverlayForgerLiveSLOIntoState(
 	live.GoodputGenerationTokensPerSecond = forgerDecimalQuantity(obs.GoodputGenerationTokensPerSecond)
 	if obs.TTFTMilliseconds > 0 {
 		live.TTFTMilliseconds = forgerDecimalQuantity(obs.TTFTMilliseconds)
+	} else {
+		live.TTFTMilliseconds = nil
 	}
 	if obs.ITLMilliseconds > 0 {
 		live.ITLMilliseconds = forgerDecimalQuantity(obs.ITLMilliseconds)
+	} else {
+		live.ITLMilliseconds = nil
 	}
 	live.ErrorRate = forgerDecimalQuantity(obs.ErrorRate)
 	live.SampleCount = obs.SampleCount
@@ -1918,6 +1922,9 @@ func OverlayForgerLiveSLOIntoState(
 	}
 	if obs.HasTarget {
 		live.ServingSLOMet = obs.ServingSLOMet
+	} else {
+		live.ServingSLOMet = false
+		live.DeficitWindows = 0
 	}
 	live.PromotedManifestDigest = ""
 	live.PromotedTopologyDigest = ""

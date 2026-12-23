@@ -1429,4 +1429,21 @@ func TestModelDeploymentForger_LiveGoodputImmutabilityAndDeficitReopen(t *testin
 	assert.True(t, rs.SLOState.LiveGoodput.ServingSLOMet)
 	assert.Equal(t, int32(0), rs.SLOState.LiveGoodput.DeficitWindows)
 	assert.InDelta(t, 365.0, rs.SLOState.LiveGoodput.GoodputGenerationTokensPerSecond.AsApproximateFloat64(), 0.01)
+
+	// Overlay with no SLO target and zero latency clears stale ServingSLOMet, DeficitWindows, and latency fields.
+	rs.SLOState.LiveGoodput.DeficitWindows = 2
+	OverlayForgerLiveSLOIntoState(&rs.SLOState, &ForgerLiveSLOObservation{
+		ObservedAt:                       now.Add(3 * time.Minute),
+		GoodputRequestsPerSecond:         1.4,
+		GoodputGenerationTokensPerSecond: 310.0,
+		TTFTMilliseconds:                 0,
+		ITLMilliseconds:                  0,
+		ErrorRate:                        0,
+		SampleCount:                      40,
+		HasTarget:                        false,
+	})
+	assert.False(t, rs.SLOState.LiveGoodput.ServingSLOMet)
+	assert.Equal(t, int32(0), rs.SLOState.LiveGoodput.DeficitWindows)
+	assert.Nil(t, rs.SLOState.LiveGoodput.TTFTMilliseconds)
+	assert.Nil(t, rs.SLOState.LiveGoodput.ITLMilliseconds)
 }
