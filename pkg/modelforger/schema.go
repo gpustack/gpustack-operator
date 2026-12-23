@@ -1019,8 +1019,8 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 		}
 	}
 	if len(req.ActiveKernelKeys) > 0 {
-		if req.ActiveKernelArtifact == "none" {
-			return errors.New(`activeKernelKeys must be empty when activeKernelArtifact is "none"`)
+		if req.ActiveKernelArtifact == "" || req.ActiveKernelArtifact == "none" {
+			return errors.New(`activeKernelArtifact must be set (and not "none") when activeKernelKeys is present`)
 		}
 		seenActive := make(map[string]struct{}, len(req.ActiveKernelKeys))
 		for i, rawKey := range req.ActiveKernelKeys {

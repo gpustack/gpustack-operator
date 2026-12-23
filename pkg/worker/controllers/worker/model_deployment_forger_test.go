@@ -12205,6 +12205,26 @@ func TestModelDeploymentForgerReforgePromotedMoEKernelWhenSLOBelow(t *testing.T)
 	assert.NotContains(t, freq3.TargetKernelKeys, moeKey)
 	assert.Contains(t, freq3.TargetKernelKeys, moeGemmKey, "quarantined moe_fused_block must allow moe_grouped_gemm fallback")
 	assert.Contains(t, freq3.TargetKernelKeys, moePermKey, "quarantined moe_fused_block must allow moe_permute_unpermute fallback")
+
+	// Transient API errors while reading the active ModelKernelArtifact must propagate so
+	// launchForgeSandbox requeues instead of degrading activeKernelKeys to empty.
+	transientErr := errors.New("apiserver temporary unavailable")
+	errCli := interceptor.NewClient(cli.(ctrlcli.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c ctrlcli.WithWatch, key ctrlcli.ObjectKey, obj ctrlcli.Object, opts ...ctrlcli.GetOption) error {
+			if _, isMKA := obj.(*workercore.ModelKernelArtifact); isMKA {
+				return transientErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	errRec := &ModelDeploymentForgerReconciler{Client: errCli, APIReader: errCli}
+	_, _, gotErr := errRec.resolveActiveKernelArtifactForLaunch(ctx, &liveMDF, &md.Spec.Roles[0], modelkernelkey.CompatibilityTarget{
+		Engine:        "vLLM",
+		EngineVersion: "0.19",
+		Manufacturer:  nodefeature.ManufacturerNVIDIA,
+		Arch:          "sm_90a",
+	})
+	require.ErrorIs(t, gotErr, transientErr)
 }
 
 func TestModelDeploymentForgerReforgeTerminatesWithoutInfiniteLoop(t *testing.T) {

@@ -1871,12 +1871,20 @@ func TestValidateForgeRequestActiveKernelContext(t *testing.T) {
 			wantErr: "activeKernelArtifact",
 		},
 		{
+			name: "empty artifact with non-empty activeKernelKeys",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = ""
+				r.ActiveKernelKeys = []string{moeKey}
+			},
+			wantErr: "activeKernelArtifact must be set",
+		},
+		{
 			name: "none artifact with non-empty activeKernelKeys",
 			mutate: func(r *ForgeRequest) {
 				r.ActiveKernelArtifact = "none"
 				r.ActiveKernelKeys = []string{moeKey}
 			},
-			wantErr: "activeKernelKeys must be empty",
+			wantErr: "activeKernelArtifact must be set",
 		},
 		{
 			name: "malformed activeKernelKey",

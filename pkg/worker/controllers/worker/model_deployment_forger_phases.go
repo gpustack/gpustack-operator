@@ -1500,7 +1500,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	stateRes := r.resolveForgeStateForLaunch(ctx, mdf, md, mdRole, rs, hw, normEngineVersion)
 	prevStateAtt := extractPreviousStateAttestation(stateRes.artifact)
 	runtimeEnv := r.readRoleRuntimeEnvironmentForLaunch(ctx, md, mdRole, roleSpec.Name)
-	activeKernelArtifact, activeKernelKeys := r.resolveActiveKernelArtifactForLaunch(ctx, mdf, mdRole, targetCompat)
+	activeKernelArtifact, activeKernelKeys, err := r.resolveActiveKernelArtifactForLaunch(ctx, mdf, mdRole, targetCompat)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	cm, items, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
 		Forger:     mdf,
@@ -1736,22 +1739,25 @@ func (r *ModelDeploymentForgerReconciler) resolveActiveKernelArtifactForLaunch(
 	mdf *workercore.ModelDeploymentForger,
 	mdRole *workercore.ModelDeploymentRole,
 	targetCompat modelkernelkey.CompatibilityTarget,
-) (string, []string) {
+) (string, []string, error) {
 	if mdf == nil || mdRole == nil || mdRole.KernelArtifactRef == nil {
-		return "none", nil
+		return "none", nil, nil
 	}
 	activeRefName := strings.TrimSpace(mdRole.KernelArtifactRef.Name)
 	if activeRefName == "" {
-		return "none", nil
+		return "none", nil, nil
 	}
 	mka := new(workercore.ModelKernelArtifact)
 	if err := r.apiReaderOrClient().Get(
 		ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: activeRefName}, mka,
 	); err != nil {
-		return activeRefName, nil
+		if kerrors.IsNotFound(err) {
+			return activeRefName, nil, nil
+		}
+		return "", nil, err
 	}
 	if mka.DeletionTimestamp != nil || mka.Status.Quarantined || !ModelKernelArtifactConditionResolved.IsTrue(mka) {
-		return activeRefName, nil
+		return activeRefName, nil, nil
 	}
 	activeArtifact := activeRefName
 	if mka.Status.Resolved != nil && strings.TrimSpace(mka.Status.Resolved.ManifestDigest) != "" {
@@ -1779,7 +1785,7 @@ func (r *ModelDeploymentForgerReconciler) resolveActiveKernelArtifactForLaunch(
 		seen[rawKey] = struct{}{}
 		activeKeys = append(activeKeys, rawKey)
 	}
-	return activeArtifact, slices.Clone(activeKeys)
+	return activeArtifact, slices.Clone(activeKeys), nil
 }
 
 // resolveSandboxRuntimeClassName returns the cluster RuntimeClass required for the sandbox
