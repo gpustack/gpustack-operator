@@ -292,7 +292,8 @@ node.
 ### Denglin DLML
 
 Denglin discovery runs through DLML (`binding/dlml`), dynamically loading `libdlml.so` injected by
-the `dlrt` container runtime (`runtimeInjectsDriver: true`). Unless `noPciCheck` is set, the
+the `dlrt` container runtime (`runtimeInjectsDriver: true`). The Device Manager requests
+`DENGLIN_DEVICES=all` so DLRT exposes every manageable device. Unless `noPciCheck` is set, the
 detector pre-checks sysfs PCI devices for vendor `1e27` across the default acceleratable classes
 and joins DLML entries with sysfs records by normalized BDF.
 

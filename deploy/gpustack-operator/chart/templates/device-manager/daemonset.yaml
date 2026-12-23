@@ -310,6 +310,11 @@ spec:
             - name: NVIDIA_MIG_MONITOR_DEVICES
               value: "all"
             {{- end }}
+            # DLRT injects its management library and devices only for an explicit selection.
+            {{- if eq $manu "denglin" }}
+            - name: DENGLIN_DEVICES
+              value: "all"
+            {{- end }}
             # User-supplied env next, so a misconfiguration can never shadow the
             # managed downward-API and PCI-vendor variables below (last value wins),
             # while the vendor-runtime declarations above stay overridable.

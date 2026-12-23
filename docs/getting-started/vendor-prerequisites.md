@@ -184,10 +184,13 @@ both whole-card and sliced allocations and sets `CAMBRICON_VISIBLE_DEVICES` for 
 ### Denglin
 
 **Install before GPUStack** — install the Denglin host driver suite and register the `dlrt` OCI
-runtime (`/usr/local/bin/dlgpu_runtime`) in containerd on every Denglin `Node` (and in Docker's
-`daemon.json` when running Docker self-checks or `preflight`). Per
-[Container toolkit requirements](#container-toolkit-requirements), GPUStack renders `RuntimeClass`
-`dlrt` and sets `DENGLIN_DEVICES` only; `dlrt` injects `libdlml.so` and the granted device nodes.
+runtime (`/usr/local/bin/dlgpu_runtime`) in containerd on every Denglin `Node`, and in Docker for
+self-checks.
+
+GPUStack renders `RuntimeClass` `dlrt` and sets `DENGLIN_DEVICES=all` for its Device Manager;
+workloads receive the granted physical minors. Per
+[Container toolkit requirements](#container-toolkit-requirements), `dlrt` injects `libdlml.so` and
+the selected device nodes.
 
 **Self-check** — confirm the host PCI count matches the installed cards:
 
@@ -200,7 +203,7 @@ With `dlrt` registered in Docker's `daemon.json`
 reachable inside a `dlrt` container:
 
 ```bash
-docker run --rm --runtime dlrt ubuntu:24.04 sh -c 'ldconfig -p | grep libdlml.so'
+docker run --rm --runtime dlrt -e DENGLIN_DEVICES=all ubuntu:24.04 sh -c 'ldconfig -p | grep libdlml.so'
 ```
 
 Disable any competing Denglin Kubernetes device plugin advertising `denglinai.com/gpu` before
