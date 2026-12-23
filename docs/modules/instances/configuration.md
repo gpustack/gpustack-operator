@@ -135,6 +135,12 @@ When *`spec.sshPublicKey`* is set, the operator adds an `sshd` sidecar (`instanc
 grants narrow cgroup access to `main`'s allocated device or partition without extra quota
 ([Pod request examples](../devices/requests.md#pod-request-examples)).
 
+Each session enters `main`'s namespaces and root filesystem and runs the image's own login
+shell — `bash` or `zsh` if the image provides one, else `/bin/sh` — with every Linux capability
+dropped first; device access still comes from the allocated device-cgroup grant. The image needs
+nothing beyond a shell: BusyBox-only images such as plain Alpine work, and so do images without
+`util-linux`.
+
 Once `PHASE` is `Ready`, forward port `22` and connect as `root`:
 
 ```bash

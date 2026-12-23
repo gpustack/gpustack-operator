@@ -22,9 +22,13 @@ for pid in /proc/[0-9]*; do
   TARGET_PID=$pid
   break
 done
+# Fail closed: a workload that makes the scan find nothing (every process named
+# sshd, or none running) must not be handed a shell in the sidecar, which still
+# holds every capability at this point. The client sees the message and the
+# session closes.
 if [ -z "${TARGET_PID:-}" ]; then
-  echo "WARNING: unable to find a suitable target process" >&2
-  exec /bin/sh -l
+  echo "gpustack: no workload process found to serve this session" >&2
+  exit 1
 fi
 
 TARGET_ROOT="/proc/$TARGET_PID/root"
@@ -199,14 +203,10 @@ get_process_info() {
     return
   fi
 
-  ret="$(nsenter \
-    --target "$TARGET_PID" \
-    --pid \
-    -- \
-    sh -c 'find /proc -maxdepth 1 -type d -name "[0-9]*" | wc -l' \
-    2>/dev/null \
-    | tr -d ' '
-  )"
+  # The pod shares one PID namespace, so the sidecar's own /proc shows the same
+  # processes the workload sees; count them here instead of joining the namespace
+  # just to run a shell there.
+  ret="$(find /proc -maxdepth 1 -type d -name "[0-9]*" 2>/dev/null | wc -l | tr -d ' ')"
 
   [ -n "$ret" ] && echo "$ret" || echo "N/A"
 }
@@ -229,11 +229,9 @@ get_user_info() {
 get_disk_info() {
   VOLUME_MOUNT_PATH="${VOLUME_MOUNT_PATH:-/workspace}"
   if [ -e "$TARGET_ROOT/$VOLUME_MOUNT_PATH" ]; then
-    ret="$(nsenter \
-      --target "$TARGET_PID" \
-      --mount \
-      -- \
-      df -P "$VOLUME_MOUNT_PATH" 2>/dev/null \
+    # df through the /proc/<pid>/root path measures the workload's filesystem
+    # without joining its namespaces, so no workload binary is executed here.
+    ret="$(df -P "$TARGET_ROOT/$VOLUME_MOUNT_PATH" 2>/dev/null \
       | awk 'NR==2 && NF>=6 {print $3, $2, $5}'
     )"
     if [ -n "$ret" ]; then
@@ -260,11 +258,9 @@ get_disk_info() {
 }
 
 get_ip_info() {
-  nsenter \
-    --target "$TARGET_PID" \
-    --net \
-    -- \
-    ip -o -4 addr show scope global 2>/dev/null \
+  # The pod shares one network namespace, so the sidecar's own interfaces are the
+  # workload's interfaces.
+  ip -o -4 addr show scope global 2>/dev/null \
     | awk '{print $4}' \
     | cut -d/ -f1
 }
@@ -322,30 +318,34 @@ print_banner() {
 # Environment preparation
 ###############################################################################
 
+# The workload program must see its own environment: the session runs with main's
+# environ, so GPU limits, visible devices and the rest of the workload's variables
+# still reach every process the SSH session launches. None of that environ may enter
+# THIS shell on the way: with the workload's PATH or LD_PRELOAD imported, every
+# command this script runs before the drop would resolve through the workload's
+# filesystem — a PATH entry can name /proc/<pid>/root paths, which reach into the
+# workload image from here — and would run workload code with the sidecar's caps. So
+# the environ is filtered onto a descriptor that the drop helper reads only at the
+# final exec, and the workload's variables reach its program without ever reaching
+# this script. The filter keeps the historical import exclusions, the historical
+# unset list (which never took effect: its pipeline ran the unsets in a subshell)
+# and IFS, a live variable of this shell.
 prepare_environment() {
   if [ -r "/proc/$TARGET_PID/environ" ]; then
     tmpfile="$(mktemp)"
 
     tr '\0' '\n' <"/proc/$TARGET_PID/environ" \
-      | grep -Ev '^(KUBE|.*_POD_|.*_PORT|.*_ADDR=|.*_PROTO=|.*_HOST=)' \
+      | grep -Ev '^(KUBE|IFS=|SSH_|SHELL=|.*_POD_|.*_PORT|.*_ADDR=|.*_PROTO=|.*_HOST=)' \
       >"$tmpfile" || true
+    printf 'TERM=xterm-256color\n' >>"$tmpfile"
 
-    while IFS= read -r var; do
-      export "$var"
-    done <"$tmpfile"
-
+    exec 6<"$tmpfile"
     rm -f "$tmpfile"
+    GPUSTACK_ENVIRON_FD=6
+    export GPUSTACK_ENVIRON_FD
   fi
 
   export TERM=xterm-256color
-
-  env | while IFS='=' read -r name _; do
-    case "$name" in
-      SSH_*|KUBE_*|SHELL)
-        unset "$name"
-        ;;
-    esac
-  done
 }
 
 ###############################################################################
@@ -360,29 +360,31 @@ REQUEST="${SSH_ORIGINAL_COMMAND:-}"
 
 prepare_environment
 
-nsenter_bin="$(command -v nsenter)"
-chroot_bin="$(command -v chroot)"
-setpriv_bin="$(command -v setpriv)"
-
-# enter runs its arguments inside the target's namespaces/rootfs, confined. nsenter
-# needs the sidecar's caps to cross namespaces; setpriv then drops every capability
-# before the target program starts: --bounding-set=-all prevents any capability from
-# ever being regained and --inh-caps=-all clears the inheritable set, so the program
-# runs with an empty effective set. Device access and GPU slicing still work (they
-# come from the device-cgroup grant, not a capability), while host escapes such as
-# mknod are denied. Every path below hands control off through this same chain.
+# enter runs its arguments inside the target's namespaces/rootfs, confined. The
+# sidecar's own BusyBox nsenter joins the target's namespaces and sets the root
+# directory; joining the mount namespace alone already leaves the process rooted in
+# the target's filesystem, so every path after it is looked up there. gpustack-capdrop
+# then performs the drop: it clears the supplementary groups, empties the bounding set
+# and clears the inheritable set, and the exec of the plain target shell that follows
+# is left with an empty effective set — no capability survives that exec, so a setuid
+# or file-capability binary in the target image cannot regain what was dropped. The
+# drop must be the last privileged step, and nothing before it may come from the
+# target image: a workload may ship only BusyBox applets, whose setpriv rejects these
+# operations, or no setpriv or chroot at all, and any target file would run here
+# holding the sidecar's caps. So both privileged binaries are the sidecar's own:
+# nsenter by absolute path, running before the join under the sidecar's own loader
+# and PATH, and the drop helper through the descriptor /proc/self/fd/4, opened before
+# the join — the kernel follows the descriptor to the sidecar's file, and no path is
+# looked up in the target's filesystem before the drop. Every container runtime
+# mounts /proc, so the descriptor is always reachable. The workload's environment
+# reaches its program the same way, on GPUSTACK_ENVIRON_FD, and never this shell.
+# Device access and GPU slicing still work (they come from the device-cgroup grant,
+# not a capability), while host escapes such as mknod are denied. Every path below
+# hands control off through this same chain.
 enter() {
-  exec "$nsenter_bin" \
-    --target "$TARGET_PID" \
-    --mount \
-    --uts \
-    --ipc \
-    --net \
-    --pid \
-    -- \
-    "$chroot_bin" "$TARGET_ROOT" \
-    "$setpriv_bin" --clear-groups \
-      --bounding-set=-all --inh-caps=-all \
+  exec 4</usr/local/bin/gpustack-capdrop
+  exec /bin/busybox nsenter -F -t "$TARGET_PID" -m -u -i -n -p -r -- \
+    /proc/self/fd/4 \
     "$@"
 }
 
@@ -398,24 +400,14 @@ case "$REQUEST" in
   "/usr/lib/ssh/sftp-server"|internal-sftp)
     # SFTP subsystem (sftp, sshfs, default scp): serve the target's files, not the
     # sidecar's. OpenSSH's internal-sftp would operate on the sidecar's Alpine
-    # filesystem, so instead stage the bundled static server into the target's rootfs
-    # and run it there under the same confinement. Match the exact path pinned by the
-    # sidecar's sftp Subsystem directive — a glob would also swallow a user exec command
-    # that merely ends in /sftp-server and silently discard it. The copy uses the
-    # sidecar's privileges and runs before the cap-drop; the staged binary lives on the
-    # target's /tmp and vanishes with the Pod. Stage it atomically: a concurrent session
-    # (an sshfs mount holds a long-lived channel) may be executing the staged binary, so
-    # write a fresh inode and rename it into place — rename never truncates the running
-    # file (no ETXTBSY) and leaves no partial-write window for a racing exec.
-    staged=/tmp/.gpustack-sftp-server
-    # Create the target's /tmp only if the image lacks it, with the standard sticky
-    # 01777 (not mkdir's default 0755) so software in the chroot still gets a proper
-    # /tmp; never re-permission a /tmp the image already ships.
-    [ -d "${TARGET_ROOT}/tmp" ] || mkdir -m 1777 "${TARGET_ROOT}/tmp"
-    cp /usr/local/bin/gpustack-sftp-server "${TARGET_ROOT}${staged}.$$"
-    chmod 0755 "${TARGET_ROOT}${staged}.$$"
-    mv -f "${TARGET_ROOT}${staged}.$$" "${TARGET_ROOT}${staged}"
-    enter "$staged"
+    # filesystem, so instead run the bundled static server inside the target's rootfs,
+    # under the same confinement. Match the exact path pinned by the sidecar's sftp
+    # Subsystem directive — a glob would also swallow a user exec command that merely
+    # ends in /sftp-server and silently discard it. The server is reached the way the
+    # drop helper is: opened before the join and executed through the descriptor, so
+    # no path is looked up in the target's filesystem and nothing is written into it.
+    exec 5</usr/local/bin/gpustack-sftp-server
+    enter /proc/self/fd/5
     ;;
   *)
     # Non-interactive command exec: run the request inside the target and return only

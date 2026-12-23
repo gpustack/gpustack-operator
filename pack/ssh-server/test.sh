@@ -4,8 +4,9 @@
 # The image is not a shell in a box. It is an SSH server that runs beside a workload container
 # and serves THAT container: the session is forced through /chroot.sh, which finds the workload
 # process in the shared PID namespace and enters its mount, network, UTS, IPC and PID namespaces
-# before dropping every capability. The SFTP server is a Go program staged into the workload's
-# filesystem so it serves the workload's files rather than the sidecar's.
+# before dropping every capability. The SFTP server is a Go program that runs inside the
+# workload's filesystem, reached through an inherited descriptor, so it serves the workload's
+# files rather than the sidecar's.
 #
 # A container that answers an SSH login proves none of that. A login that returns the workload's
 # filesystem, an SFTP transfer that lands in the workload's /tmp, and a forwarded connection that
@@ -18,6 +19,10 @@
 #   image        the runtime version, the sshd version, and the image's architecture
 #   sshd config  the effective configuration, including the keywords the image overrides
 #   login        an authenticated session that lands in the workload container
+#   env          the session keeps the workload's own environment (the GPU variables ride this path)
+#   caps         the login shell's effective and bounding capability sets are empty
+#   busybox      the same login lands in the workload when the workload image provides only
+#                BusyBox applets, and again with that workload's setpriv and chroot removed
 #   denial       an invalid key is refused
 #   sftp         a byte-exact round trip that lands in the workload container
 #   forwarding   a forwarded connection that reaches the workload's listener on the shared Pod
@@ -56,6 +61,11 @@ source "${script_dir}/lib.sh"
 # replaces, which is how the upgrade is shown not to have changed the behavior.
 EXPECTED_ALPINE="${EXPECTED_ALPINE:-3.24.3}"
 EXPECTED_OPENSSH="${EXPECTED_OPENSSH:-OpenSSH_10.3}"
+
+# The workload flavor whose session must not depend on the workload's own tools: a plain
+# Alpine with no util-linux, whose setpriv is the BusyBox applet that rejects the options
+# the entry chain passes. The sidecar's own static capdrop performs the drop instead.
+BUSYBOX_WORKLOAD="${BUSYBOX_WORKLOAD:-alpine:${EXPECTED_ALPINE}}"
 
 fails=0
 pass() {
@@ -140,6 +150,9 @@ TARGET="${PREFIX}-target"
 SIDECAR="${PREFIX}-ssh"
 AUTHCMD="${PREFIX}-authcmd"
 PREEXISTING="${PREFIX}-preexisting"
+BUSYBOX_PAUSE="${PREFIX}-busybox-pause"
+BUSYBOX_TARGET="${PREFIX}-busybox-target"
+BUSYBOX_SIDECAR="${PREFIX}-busybox-ssh"
 WORK="$(mktemp -d)"
 FORWARD_PID=""
 forward_port=""
@@ -157,7 +170,8 @@ function cleanup() {
     wait "$FORWARD_PID" 2> /dev/null || true
   fi
   # Only the containers this run created. The image itself is the input and is left alone.
-  docker rm -f "$PAUSE" "$TARGET" "$SIDECAR" "$AUTHCMD" "$PREEXISTING" > /dev/null 2>&1 || true
+  docker rm -f "$PAUSE" "$TARGET" "$SIDECAR" "$AUTHCMD" "$PREEXISTING" \
+    "$BUSYBOX_PAUSE" "$BUSYBOX_TARGET" "$BUSYBOX_SIDECAR" > /dev/null 2>&1 || true
   rm -rf "$WORK"
   return $rc
 }
@@ -189,13 +203,6 @@ check "the image architecture matches the docker server" "$host_platform" "$imag
 
 echo
 echo "== the sshd configuration the image ships =="
-# The SFTP binary the image ships is copied out so the staged copy can be compared with it.
-# Comparing the bytes proves the server that served the transfer is the image's own program
-# and not the SSH daemon's internal one.
-sftp_bin="${WORK}/gpustack-sftp-server"
-sftp_cid="$(docker create "$IMAGE")"
-docker cp "${sftp_cid}:/usr/local/bin/gpustack-sftp-server" "$sftp_bin" > /dev/null
-docker rm "$sftp_cid" > /dev/null
 # The configuration is read from a container that runs the image's own entrypoint, so the
 # AuthorizedKeysCommand the entrypoint adds is part of what is read.
 authkeys="${WORK}/authorized_keys"
@@ -251,6 +258,7 @@ docker run -d --name "$TARGET" \
   --pid="container:$PAUSE" \
   --network="container:$PAUSE" \
   -v "${WORK}/${MARKER_NAME}:${MARKER_PATH}:ro" \
+  -e GPUSTACK_SSH_SMOKE_ENV=preserved-6837 \
   --entrypoint /bin/sh "$IMAGE" -c 'exec sleep 3600' > /dev/null
 docker run -d --name "$SIDECAR" \
   --pid="container:$PAUSE" \
@@ -288,12 +296,82 @@ SSH_OPTS=(
 echo
 echo "== an authenticated session lands in the workload container =="
 login_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" root@127.0.0.1 \
-  'cat /'"$MARKER_NAME"'; echo "---"; cat /etc/alpine-release; echo "---"; ls /proc | grep -c "^[0-9]"' 2>&1 || true)"
+  'cat /'"$MARKER_NAME"'; echo "---"; cat /etc/alpine-release; echo "---"; ls /proc | grep -c "^[0-9]"; echo "---"; echo "env=$GPUSTACK_SSH_SMOKE_ENV"' 2>&1 || true)"
 check_contains "the session reads the workload's own file" "$MARKER_CONTENT" "$login_out"
 check_contains "the session runs in the workload's Alpine" "$EXPECTED_ALPINE" "$login_out"
+check_contains "the session sees the workload's environment" "env=preserved-6837" "$login_out"
 session_rc=0
 ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" root@127.0.0.1 true > /dev/null 2>&1 || session_rc=$?
 check "the session succeeds" "0" "$session_rc"
+
+echo
+echo "== the login shell is capability-confined =="
+# The entry chain drops every capability before the workload program starts, so the shell
+# that serves the request reports an empty effective set. The bounding set is what keeps a
+# setuid or file-capability binary in the workload image from regaining what the effective
+# set lost, so both registers are asserted.
+caps_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$SSH_PORT" root@127.0.0.1 \
+  'awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+check_contains "the login shell has an empty effective capability set" \
+  "CapEff: 0000000000000000" "$caps_out"
+check_contains "the login shell has an empty bounding capability set" \
+  "CapBnd: 0000000000000000" "$caps_out"
+
+echo
+echo "== the same login works when the workload provides only BusyBox applets =="
+# A plain Alpine workload ships the BusyBox applets, not util-linux: its setpriv has
+# no --clear-groups and no --bounding-set, and an image may ship no setpriv or chroot
+# at all. The entry chain must resolve nothing but the workload's own shell from the
+# workload image: it enters the namespaces and root with its own static binaries,
+# reached through inherited descriptors, and never executes a workload file before
+# the capability drop. This topology repeats the login with exactly such a workload.
+docker run -d --name "$BUSYBOX_PAUSE" -p 127.0.0.1::22 --entrypoint /bin/sh "$IMAGE" -c 'exec sleep 3600' > /dev/null
+sleep 1
+docker run -d --name "$BUSYBOX_TARGET" \
+  --pid="container:$BUSYBOX_PAUSE" \
+  --network="container:$BUSYBOX_PAUSE" \
+  -v "${WORK}/${MARKER_NAME}:${MARKER_PATH}:ro" \
+  --entrypoint /bin/sh "$BUSYBOX_WORKLOAD" -c 'exec sleep 3600' > /dev/null
+docker run -d --name "$BUSYBOX_SIDECAR" \
+  --pid="container:$BUSYBOX_PAUSE" \
+  --network="container:$BUSYBOX_PAUSE" \
+  --cap-add SYS_ADMIN \
+  -e SSH_PUBLIC_KEY="$(cat "$authkeys")" \
+  "$IMAGE" > /dev/null
+
+BUSYBOX_PORT="$(docker port "$BUSYBOX_PAUSE" 22/tcp 2>/dev/null | head -1 | sed 's/.*://')"
+if [[ -z "$BUSYBOX_PORT" ]]; then
+  echo "the published BusyBox workload SSH port could not be read" >&2
+  exit 1
+fi
+if ! wait_for "the BusyBox workload sidecar to accept a connection on port ${BUSYBOX_PORT}" 30 \
+  port_accepts "$BUSYBOX_PORT"; then
+  exit 1
+fi
+
+busybox_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$BUSYBOX_PORT" root@127.0.0.1 \
+  'cat /'"$MARKER_NAME"'; echo ---; awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+check_contains "the BusyBox workload session reads the workload's own file" \
+  "$MARKER_CONTENT" "$busybox_out"
+
+# The workload image must be able to lack setpriv and chroot altogether: the entry
+# chain reaches its own binaries through inherited descriptors, so no path is looked
+# up in the workload's filesystem before the drop. The removal runs between
+# sessions — a removal still running while a session opens could be picked as the
+# target process, which is why this runs after the checks above.
+docker exec "$BUSYBOX_TARGET" sh -c 'rm -f "$(command -v chroot)" "$(command -v setpriv)"' > /dev/null 2>&1 || true
+notool_out="$(ssh "${SSH_OPTS[@]}" -i "${WORK}/id" -p "$BUSYBOX_PORT" root@127.0.0.1 \
+  'cat /'"$MARKER_NAME"'; echo ---; awk "/^(CapEff|CapBnd)/{print \$1, \$2}" /proc/self/status' 2>&1 || true)"
+check_contains "the session survives a workload without setpriv and chroot" \
+  "$MARKER_CONTENT" "$notool_out"
+check_contains "the setpriv-less workload shell has an empty effective capability set" \
+  "CapEff: 0000000000000000" "$notool_out"
+check_contains "the setpriv-less workload shell has an empty bounding capability set" \
+  "CapBnd: 0000000000000000" "$notool_out"
+check_contains "the BusyBox workload login shell has an empty effective capability set" \
+  "CapEff: 0000000000000000" "$busybox_out"
+check_contains "the BusyBox workload login shell has an empty bounding capability set" \
+  "CapBnd: 0000000000000000" "$busybox_out"
 
 echo
 echo "== an invalid key is refused =="
@@ -348,20 +426,15 @@ else
   pass "the file did not land in the sidecar container"
 fi
 
-# The SFTP server the image ships is staged into the workload's filesystem and run there. Its
-# presence in the workload and its absence from the sidecar is what makes the transfer serve
-# the workload's files instead of the sidecar's.
-if docker cp "${TARGET}:/tmp/.gpustack-sftp-server" "${WORK}/staged-server" > /dev/null 2>&1; then
-  pass "the bundled SFTP server is staged in the workload container"
-  check "the staged SFTP server is the image's binary" "$(sha256_of "$sftp_bin")" \
-    "$(sha256_of "${WORK}/staged-server")"
+# The entry path writes nothing into either filesystem: the SFTP server is reached
+# through an inherited descriptor and runs inside the workload, so no staged file is
+# left behind. Which server served the transfer is proven by where the bytes land,
+# which the checks above assert.
+if docker cp "${TARGET}:/tmp/.gpustack-sftp-server" "${WORK}/staged-server" > /dev/null 2>&1 \
+  || docker cp "${TARGET}:/tmp/.gpustack-capdrop" "${WORK}/staged-capdrop" > /dev/null 2>&1; then
+  fail "the session left a staged file in the workload container"
 else
-  fail "the bundled SFTP server was not staged in the workload container"
-fi
-if docker cp "${SIDECAR}:/tmp/.gpustack-sftp-server" "${WORK}/staged-sidecar" > /dev/null 2>&1; then
-  fail "the bundled SFTP server is also staged in the sidecar container"
-else
-  pass "the bundled SFTP server is not staged in the sidecar container"
+  pass "the session left no staged file in the workload container"
 fi
 
 echo
