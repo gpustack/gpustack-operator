@@ -2062,7 +2062,7 @@ func TestPostDeployFeedbackSanitizerAndWireBounds(t *testing.T) {
 	)
 
 	// Multi-byte UTF-8 truncation must never split a rune.
-	cjk := "内核回退🚀测试"
+	cjk := "内核回退\U0001f680测试"
 	for maxB := 1; maxB <= len(cjk)+4; maxB++ {
 		out := SanitizePostDeployText(cjk, maxB, true)
 		require.True(t, utf8.ValidString(out), "maxB=%d produced invalid UTF-8: %q", maxB, out)
