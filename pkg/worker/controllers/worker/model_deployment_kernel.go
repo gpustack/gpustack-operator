@@ -1209,10 +1209,10 @@ func forgePluginDiagnosticsFromRuntime(
 		return nil
 	}
 	out := &modelforger.ForgePostDeployPluginDiagnostics{
-		DispatchMode:           strings.TrimSpace(in.DispatchMode),
-		SlowPathTriggers:       max(int64(0), in.SlowPathTriggers),
-		RuntimeFallbacks:       max(int64(0), in.RuntimeFallbacks),
-		ARFusionPreservedCount: max(int64(0), in.ARFusionPreservedCount),
+		DispatchMode:           modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+		SlowPathTriggers:       modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
+		RuntimeFallbacks:       modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
+		ARFusionPreservedCount: modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
 	}
 	if in.CompiledHitsRatio != nil && !math.IsNaN(*in.CompiledHitsRatio) && !math.IsInf(*in.CompiledHitsRatio, 0) {
 		v := min(1.0, max(0.0, *in.CompiledHitsRatio))
@@ -1225,15 +1225,15 @@ func forgePluginDiagnosticsFromRuntime(
 	if len(in.Warnings) > 0 {
 		seen := make(map[string]struct{}, len(in.Warnings))
 		for _, w := range in.Warnings {
-			trimmed := strings.TrimSpace(w)
-			if trimmed == "" {
+			cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+			if cleaned == "" {
 				continue
 			}
-			if _, dup := seen[trimmed]; dup {
+			if _, dup := seen[cleaned]; dup {
 				continue
 			}
-			seen[trimmed] = struct{}{}
-			out.Warnings = append(out.Warnings, trimmed)
+			seen[cleaned] = struct{}{}
+			out.Warnings = append(out.Warnings, cleaned)
 			if len(out.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
 				break
 			}
@@ -1272,9 +1272,9 @@ func pluginDiagnosticsFromAnsweringStates(
 			graphSum += *cur.GraphReplayRatio
 			graphCount++
 		}
-		merged.SlowPathTriggers += cur.SlowPathTriggers
-		merged.RuntimeFallbacks += cur.RuntimeFallbacks
-		merged.ARFusionPreservedCount += cur.ARFusionPreservedCount
+		merged.SlowPathTriggers = modelforger.ClampPostDeployCounter(merged.SlowPathTriggers + cur.SlowPathTriggers)
+		merged.RuntimeFallbacks = modelforger.ClampPostDeployCounter(merged.RuntimeFallbacks + cur.RuntimeFallbacks)
+		merged.ARFusionPreservedCount = modelforger.ClampPostDeployCounter(merged.ARFusionPreservedCount + cur.ARFusionPreservedCount)
 		for _, w := range cur.Warnings {
 			if _, dup := seenWarn[w]; dup {
 				continue
@@ -1699,7 +1699,16 @@ func computeCanaryGoodputDeltas(
 	for _, regime := range canonicalConcurrencyRegimes {
 		baseR, okB := baseSnap.ConcurrencyRegimes[regime]
 		candR, okC := gw.ConcurrencyRegimes[regime]
-		if !okB || !okC || baseR.GoodputGenerationTokensPerSecond <= 0 || candR.SampleCount <= 0 {
+		if !okB || !okC {
+			continue
+		}
+		if baseR.SampleCount < waveformMinRegimeSamples || candR.SampleCount < waveformMinRegimeSamples {
+			continue
+		}
+		if baseR.ActiveSeconds < waveformMinRegimeActiveSeconds || candR.ActiveSeconds < waveformMinRegimeActiveSeconds {
+			continue
+		}
+		if baseR.GoodputGenerationTokensPerSecond <= 0 {
 			continue
 		}
 		deltaPct := math.Round(((candR.GoodputGenerationTokensPerSecond-baseR.GoodputGenerationTokensPerSecond)/
@@ -1707,7 +1716,7 @@ func computeCanaryGoodputDeltas(
 		entry := modelforger.ForgePostDeployRegimeDelta{
 			Regime:          regime,
 			GoodputDeltaPct: deltaPct,
-			SampleCount:     candR.SampleCount,
+			SampleCount:     modelforger.ClampPostDeployCounter(candR.SampleCount),
 		}
 		if baseR.TTFTMilliseconds > 0 || candR.TTFTMilliseconds > 0 {
 			v := math.Round((candR.TTFTMilliseconds-baseR.TTFTMilliseconds)*1e3) / 1e3
@@ -1764,7 +1773,13 @@ func evaluateCanaryWaveformGate(
 		if baseR.ActiveSeconds < waveformMinRegimeActiveSeconds || candR.ActiveSeconds < waveformMinRegimeActiveSeconds {
 			continue
 		}
-		if baseR.GoodputGenerationTokensPerSecond <= 0 {
+		if gateGenTPS && baseR.GoodputGenerationTokensPerSecond <= 0 {
+			continue
+		}
+		if !gateGenTPS && gateRPS && baseR.GoodputRequestsPerSecond <= 0 {
+			continue
+		}
+		if !gateGenTPS && !gateRPS && baseR.GoodputGenerationTokensPerSecond <= 0 {
 			continue
 		}
 		if baseR.ISLP50 > 0 && candR.ISLP50 > 0 {
@@ -1778,8 +1793,11 @@ func evaluateCanaryWaveformGate(
 			}
 		}
 
-		delta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) /
-			baseR.GoodputGenerationTokensPerSecond
+		var delta float64
+		if baseR.GoodputGenerationTokensPerSecond > 0 {
+			delta = (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) /
+				baseR.GoodputGenerationTokensPerSecond
+		}
 		var rpsDelta float64
 		hasRPS := baseR.GoodputRequestsPerSecond > 0
 		if hasRPS {
@@ -1823,16 +1841,27 @@ func evaluateCanaryWaveformGate(
 	// instead of comparing a single-regime canary against a multi-regime baseline aggregate.
 	if len(comp) == 1 {
 		r := comp[0]
-		matchedPct := math.Round(r.delta*100.0*1e4) / 1e4
+		// If the single matched regime only covered a small minority sub-bucket (< minSamples)
+		// while non-overlapping regimes carried the majority of the canary window, mark
+		// Inconclusive rather than rendering a verdict on a tiny slice or relaxing regFrac.
+		if r.cand.SampleCount < minSamples && len(gw.ConcurrencyRegimes) > 1 {
+			res.Inconclusive = true
+			res.InconclusiveReason = "canary_concurrency_regime_minority_overlap"
+			return res
+		}
+		primaryDelta := r.delta
+		if !gateGenTPS && gateRPS && r.hasRPS {
+			primaryDelta = r.rpsDelta
+		}
+		matchedPct := math.Round(primaryDelta*100.0*1e4) / 1e4
 		res.AggregateGoodputDeltaPct = &matchedPct
-		effGenThreshold := max(regFrac, r.eta)
-		if gateGenTPS && r.delta < -effGenThreshold {
+		if gateGenTPS && r.delta < -regFrac {
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched regime %q goodput_generation_tokens_per_second %.4f regressed %+.2f%% "+
-					"below baseline %.4f (maxRegression %.2f%%, noiseFloor %.2f%%)",
+					"below baseline %.4f (maxRegression %.2f%%)",
 				r.regime, r.cand.GoodputGenerationTokensPerSecond, r.delta*100.0,
-				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0, r.eta*100.0,
+				r.base.GoodputGenerationTokensPerSecond, regFrac*100.0,
 			)
 			return res
 		}
@@ -1863,55 +1892,65 @@ func evaluateCanaryWaveformGate(
 		matchedCandReqs   float64
 		summaryParts      = make([]string, 0, len(comp))
 	)
+	useRPSWaveform := !gateGenTPS && gateRPS
 	for _, r := range comp {
-		if r.delta > r.eta {
+		axisDelta := r.delta
+		if useRPSWaveform && r.hasRPS {
+			axisDelta = r.rpsDelta
+		}
+		if axisDelta > r.eta {
 			improvedCount++
 		}
-		if r.delta < -r.eta {
+		if axisDelta < -r.eta {
 			regressedCount++
 		}
 		if r.eta > maxEta {
 			maxEta = r.eta
 		}
-		if r.delta < minDelta {
-			minDelta = r.delta
+		if axisDelta < minDelta {
+			minDelta = axisDelta
 			worstRegime = r.regime
 		}
-		weightedNum += r.weight * r.delta
+		weightedNum += r.weight * axisDelta
 		weightedDen += r.weight
-		matchedBaseGenTok += r.base.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
-		matchedCandGenTok += r.cand.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
+		if r.base.GoodputGenerationTokensPerSecond > 0 {
+			matchedBaseGenTok += r.base.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
+			matchedCandGenTok += r.cand.GoodputGenerationTokensPerSecond * r.cand.ActiveSeconds
+		}
 		if r.hasRPS {
 			matchedBaseReqs += r.base.GoodputRequestsPerSecond * r.cand.ActiveSeconds
 			matchedCandReqs += r.cand.GoodputRequestsPerSecond * r.cand.ActiveSeconds
 		}
-		summaryParts = append(summaryParts, fmt.Sprintf("%s=%+.2f%%(eta=%.2f%%)", r.regime, r.delta*100.0, r.eta*100.0))
+		summaryParts = append(summaryParts, fmt.Sprintf("%s=%+.2f%%(eta=%.2f%%)", r.regime, axisDelta*100.0, r.eta*100.0))
 	}
 	weightedDelta := weightedNum / weightedDen
 	tauCliff := effectiveSLOGateMaxRegimeRegressionFraction(gate, regFrac)
 
-	// Rule 2a: Systematic Multi-Regime No-Win Regression.
-	sysThreshold := min(regFrac, maxEta)
-	if improvedCount == 0 && regressedCount >= 2 && weightedDelta < -sysThreshold {
-		res.Failed = true
-		res.WaveformReason = waveformReasonSystematicRegression
-		res.Message = fmt.Sprintf(
-			"%s: 0/%d regimes improved, %d significantly regressed, inverse-variance weighted delta %+.2f%% < -%.2f%% [%s]",
-			waveformReasonSystematicRegression, len(comp), regressedCount,
-			weightedDelta*100.0, sysThreshold*100.0, strings.Join(summaryParts, ", "),
-		)
-		return res
-	}
+	// Rule 2a & 2b: Honor gateGenTPS (or fall back to RPS waveform when !gateGenTPS && gateRPS).
+	if gateGenTPS || gateRPS {
+		// Rule 2a: Systematic Multi-Regime No-Win Regression.
+		sysThreshold := min(regFrac, maxEta)
+		if improvedCount == 0 && regressedCount >= 2 && weightedDelta < -sysThreshold {
+			res.Failed = true
+			res.WaveformReason = waveformReasonSystematicRegression
+			res.Message = fmt.Sprintf(
+				"%s: 0/%d regimes improved, %d significantly regressed, inverse-variance weighted delta %+.2f%% < -%.2f%% [%s]",
+				waveformReasonSystematicRegression, len(comp), regressedCount,
+				weightedDelta*100.0, sysThreshold*100.0, strings.Join(summaryParts, ", "),
+			)
+			return res
+		}
 
-	// Rule 2b: Single-Regime Cliff.
-	if minDelta < -tauCliff {
-		res.Failed = true
-		res.WaveformReason = waveformReasonRegimeCliff
-		res.Message = fmt.Sprintf(
-			"%s: regime %q Goodput delta %+.2f%% breached single-regime cliff -%.2f%% [%s]",
-			waveformReasonRegimeCliff, worstRegime, minDelta*100.0, tauCliff*100.0, strings.Join(summaryParts, ", "),
-		)
-		return res
+		// Rule 2b: Single-Regime Cliff.
+		if minDelta < -tauCliff {
+			res.Failed = true
+			res.WaveformReason = waveformReasonRegimeCliff
+			res.Message = fmt.Sprintf(
+				"%s: regime %q Goodput delta %+.2f%% breached single-regime cliff -%.2f%% [%s]",
+				waveformReasonRegimeCliff, worstRegime, minDelta*100.0, tauCliff*100.0, strings.Join(summaryParts, ", "),
+			)
+			return res
+		}
 	}
 
 	// Rule 2c: Matched-Regime Aggregate Breach (mix-adjusted across R_comp).

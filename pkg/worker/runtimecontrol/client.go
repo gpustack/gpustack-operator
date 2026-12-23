@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -262,64 +264,324 @@ type PluginPostDeployDiagnostics struct {
 	Warnings               []string `json:"warnings,omitempty"`
 }
 
-// UnmarshalJSON decodes PluginPostDeployDiagnostics from either snake_case or camelCase fields.
+// UnmarshalJSON decodes PluginPostDeployDiagnostics fail-open from flat snake_case/camelCase
+// fields as well as gpustack-forge-post-deploy-diag/v1 *ByKey maps and polymorphic warnings
+// ([]string or []{code, localKernelKey, message}). Unexpected subfield shapes are ignored so
+// optional plugin telemetry can never break GetRuntimeConfig().
 func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
-	type wire struct {
-		DispatchMode           string   `json:"dispatch_mode"`
-		DispatchModeCamel      string   `json:"dispatchMode"`
-		CompiledHitsRatio      *float64 `json:"compiled_hits_ratio"`
-		CompiledHitsRatioCamel *float64 `json:"compiledHitsRatio"`
-		GraphReplayRatio       *float64 `json:"graph_replay_ratio"`
-		GraphReplayRatioCamel  *float64 `json:"graphReplayRatio"`
-		SlowPathTriggers       *int64   `json:"slow_path_triggers"`
-		SlowPathTriggersCamel  *int64   `json:"slowPathTriggers"`
-		RuntimeFallbacks       *int64   `json:"runtime_fallbacks"`
-		RuntimeFallbacksCamel  *int64   `json:"runtimeFallbacks"`
-		ARFusionPreservedCount *int64   `json:"ar_fusion_preserved_count"`
-		ARFusionPreservedCamel *int64   `json:"arFusionPreservedCount"`
-		Warnings               []string `json:"warnings"`
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
 	}
-	var raw wire
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+	var raw map[string]stdjson.RawMessage
+	if json.Unmarshal(trimmed, &raw) != nil || len(raw) == 0 {
+		// Fail-open: malformed plugin diagnostics payload must not fail runtime_config decoding.
+		return nil //nolint:nilerr // intentional fail-open for optional plugin telemetry
 	}
-	if s := strings.TrimSpace(raw.DispatchMode); s != "" {
-		d.DispatchMode = s
+
+	readString := func(keys ...string) string {
+		for _, k := range keys {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var s string
+			if json.Unmarshal(v, &s) == nil {
+				if ts := strings.TrimSpace(s); ts != "" {
+					return ts
+				}
+			}
+		}
+		return ""
+	}
+	readFloatPtr := func(keys ...string) *float64 {
+		for _, k := range keys {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var f float64
+			if json.Unmarshal(v, &f) == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return &f
+			}
+		}
+		return nil
+	}
+	readInt64Ptr := func(keys ...string) *int64 {
+		for _, k := range keys {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var n int64
+			if json.Unmarshal(v, &n) == nil {
+				return &n
+			}
+		}
+		return nil
+	}
+	readFloatMap := func(keys ...string) map[string]float64 {
+		for _, k := range keys {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var m map[string]stdjson.RawMessage
+			if json.Unmarshal(v, &m) != nil || len(m) == 0 {
+				continue
+			}
+			out := make(map[string]float64, len(m))
+			for mk, mv := range m {
+				var f float64
+				if json.Unmarshal(mv, &f) == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+					out[mk] = f
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		return nil
+	}
+	readInt64Map := func(keys ...string) map[string]int64 {
+		for _, k := range keys {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var m map[string]stdjson.RawMessage
+			if json.Unmarshal(v, &m) != nil || len(m) == 0 {
+				continue
+			}
+			out := make(map[string]int64, len(m))
+			for mk, mv := range m {
+				var n int64
+				if json.Unmarshal(mv, &n) == nil {
+					out[mk] = n
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		return nil
+	}
+
+	// DispatchMode: flat field, or synthesized from dispatchModeByKey / dispatch_mode_by_key.
+	d.DispatchMode = readString("dispatch_mode", "dispatchMode")
+	if d.DispatchMode == "" {
+		for _, k := range []string{"dispatchModeByKey", "dispatch_mode_by_key"} {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var byKey map[string]stdjson.RawMessage
+			if json.Unmarshal(v, &byKey) != nil || len(byKey) == 0 {
+				continue
+			}
+			modeSet := map[string]struct{}{}
+			for _, mv := range byKey {
+				var single string
+				if json.Unmarshal(mv, &single) == nil {
+					if ts := strings.TrimSpace(single); ts != "" {
+						modeSet[ts] = struct{}{}
+					}
+					continue
+				}
+				var list []string
+				if json.Unmarshal(mv, &list) == nil {
+					for _, item := range list {
+						if ts := strings.TrimSpace(item); ts != "" {
+							modeSet[ts] = struct{}{}
+						}
+					}
+				}
+			}
+			if len(modeSet) > 0 {
+				modes := make([]string, 0, len(modeSet))
+				for m := range modeSet {
+					modes = append(modes, m)
+				}
+				sort.Strings(modes)
+				d.DispatchMode = strings.Join(modes, ",")
+				break
+			}
+		}
+	}
+
+	// CompiledHitsRatio: flat field, or mean across compiledHitsRatioByKey.
+	d.CompiledHitsRatio = readFloatPtr("compiled_hits_ratio", "compiledHitsRatio")
+	if d.CompiledHitsRatio == nil {
+		if byKey := readFloatMap("compiledHitsRatioByKey", "compiled_hits_ratio_by_key"); len(byKey) > 0 {
+			sum := 0.0
+			for _, val := range byKey {
+				sum += val
+			}
+			avg := sum / float64(len(byKey))
+			d.CompiledHitsRatio = &avg
+		}
+	}
+
+	// GraphReplayRatio: flat field, or mean across graphReplayRatioByKey.
+	d.GraphReplayRatio = readFloatPtr("graph_replay_ratio", "graphReplayRatio")
+	if d.GraphReplayRatio == nil {
+		if byKey := readFloatMap("graphReplayRatioByKey", "graph_replay_ratio_by_key"); len(byKey) > 0 {
+			sum := 0.0
+			for _, val := range byKey {
+				sum += val
+			}
+			avg := sum / float64(len(byKey))
+			d.GraphReplayRatio = &avg
+		}
+	}
+
+	// Parse optional dispatch_path_counters per-key map for slow-path / fallback synthesis.
+	type pathCounter struct {
+		slowPath int64
+		fallback int64
+	}
+	pathCounters := map[string]pathCounter{}
+	for _, k := range []string{"dispatch_path_counters", "dispatchPathCounters"} {
+		v, ok := raw[k]
+		if !ok {
+			continue
+		}
+		var byKey map[string]stdjson.RawMessage
+		if json.Unmarshal(v, &byKey) != nil || len(byKey) == 0 {
+			continue
+		}
+		for mk, mv := range byKey {
+			var fields map[string]stdjson.RawMessage
+			if json.Unmarshal(mv, &fields) != nil {
+				continue
+			}
+			var pc pathCounter
+			for _, sk := range []string{"slow_path_bind_triggers", "slowPathBindTriggers", "slow_path_triggers", "slowPathTriggers"} {
+				if sv, exists := fields[sk]; exists {
+					var n int64
+					if json.Unmarshal(sv, &n) == nil && n > pc.slowPath {
+						pc.slowPath = n
+					}
+				}
+			}
+			for _, fk := range []string{"runtime_fallbacks", "runtimeFallbacks"} {
+				if fv, exists := fields[fk]; exists {
+					var n int64
+					if json.Unmarshal(fv, &n) == nil && n > pc.fallback {
+						pc.fallback = n
+					}
+				}
+			}
+			pathCounters[mk] = pc
+		}
+		if len(pathCounters) > 0 {
+			break
+		}
+	}
+
+	// SlowPathTriggers: flat field, or per-key sum of max(slowPathBindTriggersByKey[k], dispatch_path_counters[k].slow_path_bind_triggers).
+	if v := readInt64Ptr("slow_path_triggers", "slowPathTriggers"); v != nil {
+		d.SlowPathTriggers = *v
 	} else {
-		d.DispatchMode = strings.TrimSpace(raw.DispatchModeCamel)
+		byKey := readInt64Map("slowPathBindTriggersByKey", "slow_path_bind_triggers_by_key")
+		if len(byKey) > 0 || len(pathCounters) > 0 {
+			unionKeys := make(map[string]struct{}, len(byKey)+len(pathCounters))
+			for k := range byKey {
+				unionKeys[k] = struct{}{}
+			}
+			for k := range pathCounters {
+				unionKeys[k] = struct{}{}
+			}
+			var total int64
+			for k := range unionKeys {
+				v := max(byKey[k], pathCounters[k].slowPath)
+				if v > 0 {
+					total += v
+				}
+			}
+			d.SlowPathTriggers = total
+		}
 	}
-	if raw.CompiledHitsRatio != nil {
-		v := *raw.CompiledHitsRatio
-		d.CompiledHitsRatio = &v
-	} else if raw.CompiledHitsRatioCamel != nil {
-		v := *raw.CompiledHitsRatioCamel
-		d.CompiledHitsRatio = &v
+
+	// RuntimeFallbacks: flat field, or per-key sum of max(runtimeFallbacksByKey[k], dispatch_path_counters[k].runtime_fallbacks).
+	if v := readInt64Ptr("runtime_fallbacks", "runtimeFallbacks"); v != nil {
+		d.RuntimeFallbacks = *v
+	} else {
+		byKey := readInt64Map("runtimeFallbacksByKey", "runtime_fallbacks_by_key")
+		if len(byKey) > 0 || len(pathCounters) > 0 {
+			unionKeys := make(map[string]struct{}, len(byKey)+len(pathCounters))
+			for k := range byKey {
+				unionKeys[k] = struct{}{}
+			}
+			for k := range pathCounters {
+				unionKeys[k] = struct{}{}
+			}
+			var total int64
+			for k := range unionKeys {
+				v := max(byKey[k], pathCounters[k].fallback)
+				if v > 0 {
+					total += v
+				}
+			}
+			d.RuntimeFallbacks = total
+		}
 	}
-	if raw.GraphReplayRatio != nil {
-		v := *raw.GraphReplayRatio
-		d.GraphReplayRatio = &v
-	} else if raw.GraphReplayRatioCamel != nil {
-		v := *raw.GraphReplayRatioCamel
-		d.GraphReplayRatio = &v
+
+	// ARFusionPreservedCount: flat field, or sum of arFusionPreservedCountByKey.
+	if v := readInt64Ptr("ar_fusion_preserved_count", "arFusionPreservedCount"); v != nil {
+		d.ARFusionPreservedCount = *v
+	} else if byKey := readInt64Map("arFusionPreservedCountByKey", "ar_fusion_preserved_count_by_key"); len(byKey) > 0 {
+		var total int64
+		for _, val := range byKey {
+			if val > 0 {
+				total += val
+			}
+		}
+		d.ARFusionPreservedCount = total
 	}
-	if raw.SlowPathTriggers != nil {
-		d.SlowPathTriggers = *raw.SlowPathTriggers
-	} else if raw.SlowPathTriggersCamel != nil {
-		d.SlowPathTriggers = *raw.SlowPathTriggersCamel
+
+	// Polymorphic warnings: accept both []string and []{code, localKernelKey, message}.
+	if rawWarns, ok := raw["warnings"]; ok {
+		var items []stdjson.RawMessage
+		if json.Unmarshal(rawWarns, &items) == nil && len(items) > 0 {
+			seen := make(map[string]struct{}, len(items))
+			for _, item := range items {
+				var formatted string
+				var s string
+				if json.Unmarshal(item, &s) == nil {
+					formatted = strings.TrimSpace(s)
+				} else {
+					var obj map[string]any
+					if json.Unmarshal(item, &obj) == nil {
+						code, _ := obj["code"].(string)
+						msg, _ := obj["message"].(string)
+						code = strings.TrimSpace(code)
+						msg = strings.TrimSpace(msg)
+						switch {
+						case code != "" && msg != "":
+							formatted = code + ": " + msg
+						case msg != "":
+							formatted = msg
+						case code != "":
+							formatted = code
+						}
+					}
+				}
+				if formatted == "" {
+					continue
+				}
+				if _, dup := seen[formatted]; dup {
+					continue
+				}
+				seen[formatted] = struct{}{}
+				d.Warnings = append(d.Warnings, formatted)
+				if len(d.Warnings) >= 32 {
+					break
+				}
+			}
+		}
 	}
-	if raw.RuntimeFallbacks != nil {
-		d.RuntimeFallbacks = *raw.RuntimeFallbacks
-	} else if raw.RuntimeFallbacksCamel != nil {
-		d.RuntimeFallbacks = *raw.RuntimeFallbacksCamel
-	}
-	if raw.ARFusionPreservedCount != nil {
-		d.ARFusionPreservedCount = *raw.ARFusionPreservedCount
-	} else if raw.ARFusionPreservedCamel != nil {
-		d.ARFusionPreservedCount = *raw.ARFusionPreservedCamel
-	}
-	if len(raw.Warnings) > 0 {
-		d.Warnings = append([]string(nil), raw.Warnings...)
-	}
+
 	return nil
 }
 

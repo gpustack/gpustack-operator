@@ -531,11 +531,9 @@ class GoodputObserver:
                 all_records, eff_start, eff_end
             )
             for idx in range(4):
-                if (
-                    regime_active_seconds[idx] <= 0.0
-                    and reconstructed_active[idx] > 0.0
-                ):
-                    regime_active_seconds[idx] = reconstructed_active[idx]
+                regime_active_seconds[idx] = max(
+                    regime_active_seconds[idx], reconstructed_active[idx]
+                )
 
         regime_buckets: dict[str, dict[str, Any]] = {
             name: {
@@ -705,7 +703,6 @@ class GoodputObserver:
             if r_samples <= 0:
                 continue
             r_active_s = regime_active_seconds[idx]
-            r_denom = max(r_active_s, 1e-6)
             r_ttft = sorted(rb["ttft"])
             r_itl = sorted(rb["itl"])
             r_isl = sorted(float(v) for v in rb["isl"])
@@ -713,14 +710,20 @@ class GoodputObserver:
             r_good = int(rb["n_good"])
             r_good_toks = int(rb["sum_good_gen_tokens"])
             r_err = int(rb["error_or_timeout_count"])
+            if r_active_s > 0.0:
+                r_goodput_rps = r_good / r_active_s
+                r_goodput_tps = r_good_toks / r_active_s
+            else:
+                r_goodput_rps = 0.0
+                r_goodput_tps = 0.0
             concurrency_regimes[regime_name] = {
                 "regime": regime_name,
                 "concurrency_range": list(_REGIME_RANGES[regime_name]),
                 "sample_count": r_samples,
                 "n_good": r_good,
                 "active_seconds": round(r_active_s, 6),
-                "goodput_requests_per_second": round(r_good / r_denom, 6),
-                "goodput_generation_tokens_per_second": round(r_good_toks / r_denom, 6),
+                "goodput_requests_per_second": round(r_goodput_rps, 6),
+                "goodput_generation_tokens_per_second": round(r_goodput_tps, 6),
                 "request_tok_per_sec_cv": round(_sample_cv(rb["req_tok_per_sec"]), 6),
                 "ttft_p50_milliseconds": round(_empirical_quantile(r_ttft, 0.50), 3),
                 "ttft_milliseconds": round(_empirical_quantile(r_ttft, eff_q), 3),

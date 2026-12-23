@@ -953,4 +953,92 @@ func TestGoodputWindowAndPluginPostDeployDiagnosticsDecode(t *testing.T) {
 		require.InDelta(t, 0.5, *camel.PluginPostDeployDiagnostics.GraphReplayRatio, 1e-9)
 		require.Equal(t, int64(2), camel.PluginPostDeployDiagnostics.RuntimeFallbacks)
 	})
+
+	t.Run("RuntimeConfigState synthesizes gpustack-forge-post-deploy-diag/v1 *ByKey maps and polymorphic warnings", func(t *testing.T) {
+		t.Parallel()
+		const goldenDiag = `{
+			"engine": "vllm",
+			"boot_id": "boot-diag-v1",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"schemaVersion": "gpustack-forge-post-deploy-diag/v1",
+				"dispatchModeByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": "torch_compile_graph",
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": ["torch_compile_graph", "eager"]
+				},
+				"compiledHitsRatioByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 1.0,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 0.5
+				},
+				"graphReplayRatioByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 0.9,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 0.7
+				},
+				"slowPathBindTriggersByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 3,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 1
+				},
+				"dispatch_path_counters": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": {
+						"slow_path_bind_triggers": 2,
+						"runtime_fallbacks": 1
+					},
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": {
+						"slow_path_bind_triggers": 4,
+						"runtime_fallbacks": 0
+					}
+				},
+				"arFusionPreservedCountByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 2,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 3
+				},
+				"warnings": [
+					"plain_string_warning",
+					{
+						"code": "SLOW_PATH_BIND",
+						"localKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa",
+						"message": "dynamic shape triggered slow path"
+					},
+					"plain_string_warning"
+				]
+			}
+		}`
+		var state RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(goldenDiag), &state))
+		require.NotNil(t, state.PluginPostDeployDiagnostics)
+		d := state.PluginPostDeployDiagnostics
+		require.Equal(t, "eager,torch_compile_graph", d.DispatchMode)
+		require.NotNil(t, d.CompiledHitsRatio)
+		require.InDelta(t, 0.75, *d.CompiledHitsRatio, 1e-9)
+		require.NotNil(t, d.GraphReplayRatio)
+		require.InDelta(t, 0.80, *d.GraphReplayRatio, 1e-9)
+		// Per-key max(3,2) + max(1,4) == 7 (no double counting across ByKey and dispatch_path_counters).
+		require.Equal(t, int64(7), d.SlowPathTriggers)
+		require.Equal(t, int64(1), d.RuntimeFallbacks)
+		require.Equal(t, int64(5), d.ARFusionPreservedCount)
+		require.Equal(t, []string{
+			"plain_string_warning",
+			"SLOW_PATH_BIND: dynamic shape triggered slow path",
+		}, d.Warnings)
+	})
+
+	t.Run("RuntimeConfigState plugin_post_deploy_diagnostics is fail-open on malformed shapes", func(t *testing.T) {
+		t.Parallel()
+		for _, payload := range []string{
+			`{"engine":"vllm","boot_id":"b-str","ready":true,"plugin_post_deploy_diagnostics":"unexpected-string"}`,
+			`{"engine":"vllm","boot_id":"b-arr","ready":true,"plugin_post_deploy_diagnostics":[1,2,3]}`,
+			`{"engine":"vllm","boot_id":"b-bad-fields","ready":true,"plugin_post_deploy_diagnostics":{
+				"dispatch_mode": 42,
+				"compiled_hits_ratio": "not-a-float",
+				"graph_replay_ratio": {"bad": true},
+				"slow_path_triggers": "nan",
+				"warnings": {"not": "an-array"}
+			}}`,
+		} {
+			var state RuntimeConfigState
+			require.NoError(t, json.Unmarshal([]byte(payload), &state))
+			require.Equal(t, "vllm", state.Engine)
+			require.True(t, state.Ready)
+		}
+	})
 }

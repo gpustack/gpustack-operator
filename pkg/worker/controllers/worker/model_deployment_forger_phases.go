@@ -3599,6 +3599,9 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
 			mkaAnnotations[forgerSLOFingerprintAnnotationKey] = rs.SLOState.SLOFingerprint
 		}
+		if srcMapJSON := encodeSourceSHA256ByKeyAnnotation(ingestResp.SourceSHA256ByKey); srcMapJSON != "" {
+			mkaAnnotations[forgerSourceSHA256ByKeyAnnotationKey] = srcMapJSON
+		}
 		if kernelUsage := generationUsageFromIngest(ingestResp.Usage); kernelUsage != nil {
 			r.rememberGenerationUsage(mdf.UID, roleSpec.Name, gen, kernelUsage)
 			if usageJSON := encodeGenerationUsageAnnotation(kernelUsage); usageJSON != "" {

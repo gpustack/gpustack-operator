@@ -231,7 +231,9 @@ type dispatchManifestEntry struct {
 	LocalKernelKey string                  `json:"localKernelKey"`
 	ArtifactFormat string                  `json:"artifactFormat,omitempty"`
 	LibraryPath    string                  `json:"libraryPath,omitempty"`
+	LibrarySHA256  string                  `json:"librarySha256,omitempty"`
 	SolutionPath   string                  `json:"solutionPath,omitempty"`
+	SolutionSHA256 string                  `json:"solutionSha256,omitempty"`
 	TracePath      string                  `json:"tracePath,omitempty"`
 	DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
 	IRHash16       string                  `json:"irHash16,omitempty"`
@@ -2129,6 +2131,7 @@ func (s *Server) tryReusePublished(
 		FileCount:              manifest.FileCount,
 		SeedNode:               s.NodeID,
 		KernelKeys:             hashedKernelKeys,
+		SourceSHA256ByKey:      extractSourceSHA256ByKey(plan.kind, recordBuf.Bytes(), entries),
 		Usage:                  extractIngestUsage(plan.kind, recordBuf.Bytes(), usageBuf.Bytes()),
 	}, true, nil
 }
@@ -2472,8 +2475,77 @@ func (s *Server) copyAndPublish(
 		FileCount:              manifest.FileCount,
 		SeedNode:               s.NodeID,
 		KernelKeys:             copiedKernelKeys,
+		SourceSHA256ByKey:      extractSourceSHA256ByKey(plan.kind, recordBuf.Bytes(), entries),
 		Usage:                  extractIngestUsage(plan.kind, recordBuf.Bytes(), usageBuf.Bytes()),
 	}, nil
+}
+
+// extractSourceSHA256ByKey maps each canonical localKernelKey in dispatch-manifest.json to its
+// verified content SHA-256 digest: librarySha256 (verified file digest) for python_source, and
+// solutionSha256 (falling back to deviceBinarySha256) for device_aot.
+func extractSourceSHA256ByKey(
+	kind string, dispatchRaw []byte, entries []modelartifact.ManifestEntry,
+) map[string]string {
+	if kind != store.MarkerKindKernel || len(dispatchRaw) == 0 {
+		return nil
+	}
+	var dm dispatchManifest
+	if err := json.Unmarshal(dispatchRaw, &dm); err != nil || len(dm.Entries) == 0 {
+		return nil
+	}
+	fileDigests := make(map[string]string, len(entries))
+	for _, e := range entries {
+		if e.Path != "" && isCanonicalSHA256Digest(e.Digest) {
+			fileDigests[e.Path] = e.Digest
+		}
+	}
+	resolveDigest := func(relPath, explicit string) string {
+		p := strings.TrimSpace(relPath)
+		if p != "" {
+			if d, ok := fileDigests[p]; ok && isCanonicalSHA256Digest(d) {
+				return d
+			}
+			if d, ok := dm.Checksums[p]; ok && isCanonicalSHA256Digest(d) {
+				return d
+			}
+		}
+		if d := strings.TrimSpace(explicit); isCanonicalSHA256Digest(d) {
+			return d
+		}
+		return ""
+	}
+
+	out := make(map[string]string, len(dm.Entries))
+	for _, e := range dm.Entries {
+		key := strings.TrimSpace(e.LocalKernelKey)
+		if key == "" || len(key) > 256 || key == "__proto__" || key == "constructor" || key == "prototype" {
+			continue
+		}
+		format := strings.TrimSpace(e.ArtifactFormat)
+		if format == "" {
+			format = artifactFormatPythonSource
+		}
+		var digest string
+		switch format {
+		case artifactFormatPythonSource:
+			digest = resolveDigest(e.LibraryPath, e.LibrarySHA256)
+		case artifactFormatDeviceAOT:
+			digest = resolveDigest(e.SolutionPath, e.SolutionSHA256)
+			if digest == "" && e.DeviceArtifact != nil {
+				digest = resolveDigest(e.DeviceArtifact.DeviceBinaryPath, e.DeviceArtifact.DeviceBinarySHA256)
+			}
+		}
+		if digest != "" {
+			out[key] = digest
+			if len(out) >= 128 {
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // extractIngestUsage extracts optional per-generation usage from snapshot-manifest.json (for state

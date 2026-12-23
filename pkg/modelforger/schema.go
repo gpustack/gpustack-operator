@@ -125,13 +125,34 @@ const (
 	// MaxPostDeployFeedbackEntries caps the ring-buffered post-deploy feedback entries forwarded
 	// in forge-request.json.
 	MaxPostDeployFeedbackEntries = 8
+	// MaxPostDeployFeedbackBytes caps the serialized JSON byte size of postDeployFeedback (64 KiB).
+	MaxPostDeployFeedbackBytes = 64 * 1024
 	// MaxPostDeployPluginWarnings caps diagnostic warnings per post-deploy feedback entry.
 	MaxPostDeployPluginWarnings = 32
+	// MaxPostDeployAffectedKernelKeys caps affectedKernelKeys per post-deploy feedback entry.
+	MaxPostDeployAffectedKernelKeys = 128
+	// MaxPostDeploySourceSHA256Entries caps sourceSha256ByKey entries per post-deploy feedback entry.
+	MaxPostDeploySourceSHA256Entries = 128
+	// MaxPostDeployArtifactNameBytes caps artifactName byte length.
+	MaxPostDeployArtifactNameBytes = 253
+	// MaxPostDeployManifestDigestBytes caps manifestDigest byte length.
+	MaxPostDeployManifestDigestBytes = 128
+	// MaxPostDeployReasonBytes caps reason byte length.
+	MaxPostDeployReasonBytes = 128
+	// MaxPostDeployMessageBytes caps message byte length.
+	MaxPostDeployMessageBytes = 1024
+	// MaxPostDeployDispatchModeBytes caps pluginDiagnostics.dispatchMode byte length.
+	MaxPostDeployDispatchModeBytes = 64
+	// MaxPostDeployKernelKeyBytes caps each kernel key string in affectedKernelKeys / sourceSha256ByKey.
+	MaxPostDeployKernelKeyBytes = 256
+	// MaxPostDeployWarningBytes caps each warning string in pluginDiagnostics.warnings.
+	MaxPostDeployWarningBytes = 1024
 )
 
 var (
 	sha256DigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 	irHash16Pattern     = regexp.MustCompile(`^[a-f0-9]{16}$`)
+	ansiEscapePattern   = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 )
 
 // ErrDeviceAOTDisabled reports that gpustack-forge-dispatch/v2 or device_aot artifacts are rejected
@@ -1150,15 +1171,104 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	return nil
 }
 
-// ValidatePostDeployFeedback verifies that post-deploy feedback entries are bounded and well-formed.
+// IsForbiddenPostDeployMapKey reports whether a map key could trigger JavaScript prototype
+// pollution in downstream consumers.
+func IsForbiddenPostDeployMapKey(k string) bool {
+	switch k {
+	case "__proto__", "constructor", "prototype":
+		return true
+	default:
+		return false
+	}
+}
+
+// ClampPostDeployCounter bounds an integer counter to [0, math.MaxInt32].
+func ClampPostDeployCounter(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return v
+}
+
+// SanitizePostDeployText strips ANSI escape sequences and ASCII control characters (< 0x20 or
+// 0x7f), optionally collapsing tabs/CR/LF to single spaces for free-text fields, validates UTF-8,
+// and truncates cleanly at a UTF-8 rune boundary <= maxBytes.
+func SanitizePostDeployText(s string, maxBytes int, collapseWhitespace bool) string {
+	if s == "" || maxBytes <= 0 {
+		return ""
+	}
+	cleaned := strings.ToValidUTF8(s, "")
+	if strings.ContainsRune(cleaned, '\x1b') {
+		cleaned = ansiEscapePattern.ReplaceAllString(cleaned, "")
+	}
+	var b strings.Builder
+	b.Grow(min(len(cleaned), maxBytes))
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f {
+			if collapseWhitespace && (r == '\t' || r == '\n' || r == '\r') {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(b.String())
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	// Truncate strictly on a valid UTF-8 rune boundary <= maxBytes.
+	cut := 0
+	for idx := range trimmed {
+		if idx > maxBytes {
+			break
+		}
+		cut = idx
+	}
+	return strings.TrimSpace(trimmed[:cut])
+}
+
+func validatePostDeployString(val, fieldName string, maxBytes int) error {
+	if val == "" {
+		return nil
+	}
+	if len(val) > maxBytes {
+		return fmt.Errorf("%s exceeds %d-byte limit (%d bytes)", fieldName, maxBytes, len(val))
+	}
+	if !utf8.ValidString(val) {
+		return fmt.Errorf("%s must be valid UTF-8", fieldName)
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", fieldName)
+		}
+	}
+	return nil
+}
+
+// ValidatePostDeployFeedback verifies that post-deploy feedback entries are bounded, UTF-8 clean,
+// control-character free, and well-formed within the 64 KiB serialized wire budget.
 func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 	if len(entries) > MaxPostDeployFeedbackEntries {
 		return fmt.Errorf("entries length %d exceeds max %d", len(entries), MaxPostDeployFeedbackEntries)
 	}
 	for i := range entries {
 		e := &entries[i]
-		if e.Generation < 0 {
-			return fmt.Errorf("[%d].generation %d must not be negative", i, e.Generation)
+		if e.Generation < 0 || e.Generation > math.MaxInt32 {
+			return fmt.Errorf("[%d].generation %d must be in [0, %d]", i, e.Generation, math.MaxInt32)
+		}
+		if err := validatePostDeployString(e.ArtifactName, fmt.Sprintf("[%d].artifactName", i), MaxPostDeployArtifactNameBytes); err != nil {
+			return err
+		}
+		if err := validatePostDeployString(e.ManifestDigest, fmt.Sprintf("[%d].manifestDigest", i), MaxPostDeployManifestDigestBytes); err != nil {
+			return err
+		}
+		if e.ManifestDigest != "" {
+			if err := ValidateSHA256Digest(e.ManifestDigest); err != nil {
+				return fmt.Errorf("[%d].manifestDigest: %w", i, err)
+			}
 		}
 		switch workercore.ModelDeploymentForgerPostDeployVerdict(e.Verdict) {
 		case workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
@@ -1167,9 +1277,37 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 		default:
 			return fmt.Errorf("[%d].verdict %q is invalid", i, e.Verdict)
 		}
-		if e.ManifestDigest != "" {
-			if err := ValidateSHA256Digest(e.ManifestDigest); err != nil {
-				return fmt.Errorf("[%d].manifestDigest: %w", i, err)
+		if err := validatePostDeployString(e.Reason, fmt.Sprintf("[%d].reason", i), MaxPostDeployReasonBytes); err != nil {
+			return err
+		}
+		if err := validatePostDeployString(e.Message, fmt.Sprintf("[%d].message", i), MaxPostDeployMessageBytes); err != nil {
+			return err
+		}
+		if len(e.AffectedKernelKeys) > MaxPostDeployAffectedKernelKeys {
+			return fmt.Errorf("[%d].affectedKernelKeys length %d exceeds max %d",
+				i, len(e.AffectedKernelKeys), MaxPostDeployAffectedKernelKeys)
+		}
+		for j, k := range e.AffectedKernelKeys {
+			if k == "" {
+				return fmt.Errorf("[%d].affectedKernelKeys[%d] must not be empty", i, j)
+			}
+			if err := validatePostDeployString(k, fmt.Sprintf("[%d].affectedKernelKeys[%d]", i, j), MaxPostDeployKernelKeyBytes); err != nil {
+				return err
+			}
+		}
+		if len(e.SourceSHA256ByKey) > MaxPostDeploySourceSHA256Entries {
+			return fmt.Errorf("[%d].sourceSha256ByKey length %d exceeds max %d",
+				i, len(e.SourceSHA256ByKey), MaxPostDeploySourceSHA256Entries)
+		}
+		for k, v := range e.SourceSHA256ByKey {
+			if k == "" || IsForbiddenPostDeployMapKey(k) {
+				return fmt.Errorf("[%d].sourceSha256ByKey key %q is invalid", i, k)
+			}
+			if err := validatePostDeployString(k, fmt.Sprintf("[%d].sourceSha256ByKey key", i), MaxPostDeployKernelKeyBytes); err != nil {
+				return err
+			}
+			if err := ValidateSHA256Digest(v); err != nil {
+				return fmt.Errorf("[%d].sourceSha256ByKey[%q]: %w", i, k, err)
 			}
 		}
 		if e.AggregateGoodputDeltaPct != nil &&
@@ -1195,11 +1333,15 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 			if rd.ITLDeltaMs != nil && (math.IsNaN(*rd.ITLDeltaMs) || math.IsInf(*rd.ITLDeltaMs, 0)) {
 				return fmt.Errorf("[%d].regimeDeltas[%d].itlDeltaMs must be finite", i, j)
 			}
-			if rd.SampleCount < 0 {
-				return fmt.Errorf("[%d].regimeDeltas[%d].sampleCount %d must not be negative", i, j, rd.SampleCount)
+			if rd.SampleCount < 0 || rd.SampleCount > math.MaxInt32 {
+				return fmt.Errorf("[%d].regimeDeltas[%d].sampleCount %d must be in [0, %d]", i, j, rd.SampleCount, math.MaxInt32)
 			}
 		}
 		if pd := e.PluginDiagnostics; pd != nil {
+			dmField := fmt.Sprintf("[%d].pluginDiagnostics.dispatchMode", i)
+			if err := validatePostDeployString(pd.DispatchMode, dmField, MaxPostDeployDispatchModeBytes); err != nil {
+				return err
+			}
 			if pd.CompiledHitsRatio != nil &&
 				(math.IsNaN(*pd.CompiledHitsRatio) || math.IsInf(*pd.CompiledHitsRatio, 0) ||
 					*pd.CompiledHitsRatio < 0 || *pd.CompiledHitsRatio > 1) {
@@ -1210,13 +1352,30 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 					*pd.GraphReplayRatio < 0 || *pd.GraphReplayRatio > 1) {
 				return fmt.Errorf("[%d].pluginDiagnostics.graphReplayRatio must be finite and in [0, 1]", i)
 			}
-			if pd.SlowPathTriggers < 0 || pd.RuntimeFallbacks < 0 || pd.ARFusionPreservedCount < 0 {
-				return fmt.Errorf("[%d].pluginDiagnostics counters must not be negative", i)
+			if pd.SlowPathTriggers < 0 || pd.SlowPathTriggers > math.MaxInt32 ||
+				pd.RuntimeFallbacks < 0 || pd.RuntimeFallbacks > math.MaxInt32 ||
+				pd.ARFusionPreservedCount < 0 || pd.ARFusionPreservedCount > math.MaxInt32 {
+				return fmt.Errorf("[%d].pluginDiagnostics counters must be in [0, %d]", i, math.MaxInt32)
 			}
 			if len(pd.Warnings) > MaxPostDeployPluginWarnings {
 				return fmt.Errorf("[%d].pluginDiagnostics.warnings length %d exceeds max %d",
 					i, len(pd.Warnings), MaxPostDeployPluginWarnings)
 			}
+			for j, w := range pd.Warnings {
+				if err := validatePostDeployString(w, fmt.Sprintf("[%d].pluginDiagnostics.warnings[%d]", i, j), MaxPostDeployWarningBytes); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if len(entries) > 0 {
+		raw, err := json.Marshal(entries)
+		if err != nil {
+			return fmt.Errorf("encode postDeployFeedback: %w", err)
+		}
+		if len(raw) > MaxPostDeployFeedbackBytes {
+			return fmt.Errorf("serialized postDeployFeedback exceeds %d-byte limit (%d bytes)",
+				MaxPostDeployFeedbackBytes, len(raw))
 		}
 	}
 	return nil

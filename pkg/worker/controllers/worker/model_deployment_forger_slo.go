@@ -2593,6 +2593,45 @@ func concurrencyRegimeBaselinesFromWindow(
 	return out
 }
 
+func sanitizeSourceSHA256ByKey(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make(map[string]string, min(len(keys), modelforger.MaxPostDeploySourceSHA256Entries))
+	for _, rawKey := range keys {
+		tk := modelforger.SanitizePostDeployText(rawKey, modelforger.MaxPostDeployKernelKeyBytes, false)
+		tv := modelforger.SanitizePostDeployText(in[rawKey], modelforger.MaxPostDeployManifestDigestBytes, false)
+		if tk == "" || modelforger.IsForbiddenPostDeployMapKey(tk) || modelforger.ValidateSHA256Digest(tv) != nil {
+			continue
+		}
+		out[tk] = tv
+		if len(out) >= modelforger.MaxPostDeploySourceSHA256Entries {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func encodeSourceSHA256ByKeyAnnotation(in map[string]string) string {
+	clean := sanitizeSourceSHA256ByKey(in)
+	if len(clean) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[string]string {
 	if mka == nil || len(mka.Annotations) == 0 {
 		return nil
@@ -2605,26 +2644,7 @@ func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[s
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(parsed))
-	for k, v := range parsed {
-		tk := strings.TrimSpace(k)
-		tv := strings.TrimSpace(v)
-		if tk != "" && tv != "" {
-			out[tk] = tv
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func truncateFeedbackString(s string, maxLen int) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxLen {
-		return trimmed
-	}
-	return trimmed[:maxLen]
+	return sanitizeSourceSHA256ByKey(parsed)
 }
 
 func statusRegimeDeltasFromForge(
@@ -2643,7 +2663,7 @@ func statusRegimeDeltasFromForge(
 		item := workercore.ModelDeploymentForgerPostDeployRegimeDelta{
 			Regime:          d.Regime,
 			GoodputDeltaPct: forgerDecimalQuantity(d.GoodputDeltaPct),
-			SampleCount:     max(int64(0), d.SampleCount),
+			SampleCount:     modelforger.ClampPostDeployCounter(d.SampleCount),
 		}
 		if d.TTFTDeltaMs != nil {
 			item.TTFTDeltaMs = forgerDecimalQuantity(*d.TTFTDeltaMs)
@@ -2666,10 +2686,10 @@ func statusPluginDiagnosticsFromForge(
 		return nil
 	}
 	out := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
-		DispatchMode:           truncateFeedbackString(in.DispatchMode, 64),
-		SlowPathTriggers:       max(int64(0), in.SlowPathTriggers),
-		RuntimeFallbacks:       max(int64(0), in.RuntimeFallbacks),
-		ARFusionPreservedCount: max(int64(0), in.ARFusionPreservedCount),
+		DispatchMode:           modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+		SlowPathTriggers:       modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
+		RuntimeFallbacks:       modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
+		ARFusionPreservedCount: modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
 	}
 	if in.CompiledHitsRatio != nil {
 		out.CompiledHitsRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.CompiledHitsRatio)))
@@ -2678,8 +2698,47 @@ func statusPluginDiagnosticsFromForge(
 		out.GraphReplayRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.GraphReplayRatio)))
 	}
 	if len(in.Warnings) > 0 {
-		limit := min(len(in.Warnings), modelforger.MaxPostDeployPluginWarnings)
-		out.Warnings = slices.Clone(in.Warnings[:limit])
+		seen := make(map[string]struct{}, min(len(in.Warnings), modelforger.MaxPostDeployPluginWarnings))
+		for _, w := range in.Warnings {
+			cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+			if cleaned == "" {
+				continue
+			}
+			if _, dup := seen[cleaned]; dup {
+				continue
+			}
+			seen[cleaned] = struct{}{}
+			out.Warnings = append(out.Warnings, cleaned)
+			if len(out.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func sanitizeAffectedKernelKeys(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(in), modelforger.MaxPostDeployAffectedKernelKeys))
+	seen := make(map[string]struct{}, min(len(in), modelforger.MaxPostDeployAffectedKernelKeys))
+	for _, raw := range in {
+		cleaned := modelforger.SanitizePostDeployText(raw, modelforger.MaxPostDeployKernelKeyBytes, false)
+		if cleaned == "" {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+		if len(out) >= modelforger.MaxPostDeployAffectedKernelKeys {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -2696,12 +2755,51 @@ func appendPostDeployFeedback(
 	if rs.SLOState == nil {
 		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
 	}
-	entry.ArtifactName = truncateFeedbackString(entry.ArtifactName, 253)
-	entry.ManifestDigest = truncateFeedbackString(entry.ManifestDigest, 128)
-	entry.Reason = truncateFeedbackString(entry.Reason, 128)
-	entry.Message = truncateFeedbackString(entry.Message, 1024)
-	if len(entry.AffectedKernelKeys) > 128 {
-		entry.AffectedKernelKeys = slices.Clone(entry.AffectedKernelKeys[:128])
+	entry.Generation = modelforger.ClampPostDeployCounter(entry.Generation)
+	entry.ArtifactName = modelforger.SanitizePostDeployText(entry.ArtifactName, modelforger.MaxPostDeployArtifactNameBytes, false)
+	entry.ManifestDigest = modelforger.SanitizePostDeployText(entry.ManifestDigest, modelforger.MaxPostDeployManifestDigestBytes, false)
+	entry.Reason = modelforger.SanitizePostDeployText(entry.Reason, modelforger.MaxPostDeployReasonBytes, true)
+	entry.Message = modelforger.SanitizePostDeployText(entry.Message, modelforger.MaxPostDeployMessageBytes, true)
+	entry.AffectedKernelKeys = sanitizeAffectedKernelKeys(entry.AffectedKernelKeys)
+	entry.SourceSHA256ByKey = sanitizeSourceSHA256ByKey(entry.SourceSHA256ByKey)
+	if len(entry.RegimeDeltas) > 0 {
+		limit := min(len(entry.RegimeDeltas), 4)
+		cleanRegimes := make([]workercore.ModelDeploymentForgerPostDeployRegimeDelta, 0, limit)
+		for i := 0; i < limit; i++ {
+			d := entry.RegimeDeltas[i]
+			d.SampleCount = modelforger.ClampPostDeployCounter(d.SampleCount)
+			cleanRegimes = append(cleanRegimes, d)
+		}
+		entry.RegimeDeltas = cleanRegimes
+	}
+	if entry.PluginDiagnostics != nil {
+		pd := entry.PluginDiagnostics
+		cleanPD := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
+			DispatchMode:           modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+			CompiledHitsRatio:      pd.CompiledHitsRatio,
+			GraphReplayRatio:       pd.GraphReplayRatio,
+			SlowPathTriggers:       modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
+			RuntimeFallbacks:       modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
+			ARFusionPreservedCount: modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+		}
+		if len(pd.Warnings) > 0 {
+			seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
+			for _, w := range pd.Warnings {
+				cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+				if cleaned == "" {
+					continue
+				}
+				if _, dup := seen[cleaned]; dup {
+					continue
+				}
+				seen[cleaned] = struct{}{}
+				cleanPD.Warnings = append(cleanPD.Warnings, cleaned)
+				if len(cleanPD.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+					break
+				}
+			}
+		}
+		entry.PluginDiagnostics = cleanPD
 	}
 	rs.SLOState.LastPostDeployFeedback = append(rs.SLOState.LastPostDeployFeedback, entry)
 	if excess := len(rs.SLOState.LastPostDeployFeedback) - modelforger.MaxPostDeployFeedbackEntries; excess > 0 {
@@ -2713,7 +2811,7 @@ func appendPostDeployFeedback(
 }
 
 // forgePostDeployFeedbackFromStatus converts persisted role SLO post-deploy feedback entries into
-// the ForgeRequest wire schema, bounded to MaxPostDeployFeedbackEntries (8).
+// the ForgeRequest wire schema, bounded to MaxPostDeployFeedbackEntries (8) and 64 KiB serialized.
 func forgePostDeployFeedbackFromStatus(
 	sloState *workercore.ModelDeploymentForgerRoleSLOStatus,
 ) []modelforger.ForgePostDeployFeedbackEntry {
@@ -2731,16 +2829,17 @@ func forgePostDeployFeedbackFromStatus(
 			continue
 		}
 		entry := modelforger.ForgePostDeployFeedbackEntry{
-			Generation:         max(int64(0), fb.Generation),
-			ArtifactName:       fb.ArtifactName,
+			Generation:         modelforger.ClampPostDeployCounter(fb.Generation),
+			ArtifactName:       modelforger.SanitizePostDeployText(fb.ArtifactName, modelforger.MaxPostDeployArtifactNameBytes, false),
 			Verdict:            string(fb.Verdict),
-			Reason:             fb.Reason,
-			Message:            fb.Message,
-			AffectedKernelKeys: slices.Clone(fb.AffectedKernelKeys),
-			SourceSHA256ByKey:  maps.Clone(fb.SourceSHA256ByKey),
+			Reason:             modelforger.SanitizePostDeployText(fb.Reason, modelforger.MaxPostDeployReasonBytes, true),
+			Message:            modelforger.SanitizePostDeployText(fb.Message, modelforger.MaxPostDeployMessageBytes, true),
+			AffectedKernelKeys: sanitizeAffectedKernelKeys(fb.AffectedKernelKeys),
+			SourceSHA256ByKey:  sanitizeSourceSHA256ByKey(fb.SourceSHA256ByKey),
 		}
-		if fb.ManifestDigest != "" && modelforger.ValidateSHA256Digest(fb.ManifestDigest) == nil {
-			entry.ManifestDigest = fb.ManifestDigest
+		cleanDigest := modelforger.SanitizePostDeployText(fb.ManifestDigest, modelforger.MaxPostDeployManifestDigestBytes, false)
+		if cleanDigest != "" && modelforger.ValidateSHA256Digest(cleanDigest) == nil {
+			entry.ManifestDigest = cleanDigest
 		}
 		if fb.AggregateGoodputDeltaPct != nil {
 			v := fb.AggregateGoodputDeltaPct.AsApproximateFloat64()
@@ -2765,7 +2864,7 @@ func forgePostDeployFeedbackFromStatus(
 				item := modelforger.ForgePostDeployRegimeDelta{
 					Regime:          rd.Regime,
 					GoodputDeltaPct: deltaPct,
-					SampleCount:     max(int64(0), rd.SampleCount),
+					SampleCount:     modelforger.ClampPostDeployCounter(rd.SampleCount),
 				}
 				if rd.TTFTDeltaMs != nil {
 					v := rd.TTFTDeltaMs.AsApproximateFloat64()
@@ -2787,11 +2886,27 @@ func forgePostDeployFeedbackFromStatus(
 		}
 		if pd := fb.PluginDiagnostics; pd != nil {
 			fpd := &modelforger.ForgePostDeployPluginDiagnostics{
-				DispatchMode:           pd.DispatchMode,
-				SlowPathTriggers:       max(int64(0), pd.SlowPathTriggers),
-				RuntimeFallbacks:       max(int64(0), pd.RuntimeFallbacks),
-				ARFusionPreservedCount: max(int64(0), pd.ARFusionPreservedCount),
-				Warnings:               slices.Clone(pd.Warnings),
+				DispatchMode:           modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+				SlowPathTriggers:       modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
+				RuntimeFallbacks:       modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
+				ARFusionPreservedCount: modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+			}
+			if len(pd.Warnings) > 0 {
+				seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
+				for _, w := range pd.Warnings {
+					cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+					if cleaned == "" {
+						continue
+					}
+					if _, dup := seen[cleaned]; dup {
+						continue
+					}
+					seen[cleaned] = struct{}{}
+					fpd.Warnings = append(fpd.Warnings, cleaned)
+					if len(fpd.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+						break
+					}
+				}
 			}
 			if pd.CompiledHitsRatio != nil {
 				v := min(1.0, max(0.0, pd.CompiledHitsRatio.AsApproximateFloat64()))
@@ -2804,6 +2919,14 @@ func forgePostDeployFeedbackFromStatus(
 			entry.PluginDiagnostics = fpd
 		}
 		out = append(out, entry)
+	}
+	// Enforce 64 KiB serialized wire budget by dropping oldest entries first.
+	for len(out) > 0 {
+		raw, err := json.Marshal(out)
+		if err == nil && len(raw) <= modelforger.MaxPostDeployFeedbackBytes {
+			break
+		}
+		out = out[1:]
 	}
 	if len(out) == 0 {
 		return nil

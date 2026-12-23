@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -512,6 +515,201 @@ func TestCanaryWaveformSLOGate(t *testing.T) {
 		assert.Empty(t, why)
 		assert.Equal(t, modelDeploymentCanaryVerdictPass, hold.Verdict)
 	})
+
+	t.Run("Single overlapping regime (|R_comp|==1) rejects -10pct regression even at high CV without max(regFrac, eta) loophole", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 200.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 200.0, 0.40, 70, 14, 512, 256),
+			},
+		}
+		// High CV (0.40) yields eta ~ 0.147 > 0.10, yet a -10% drop MUST fail under maxGoodputRegressionPercent="2".
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 180.0, // -10%
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 180.0, 0.40, 75, 15, 512, 256),
+			},
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		require.Contains(t, why, "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, hold.Verdict)
+	})
+
+	t.Run("Single overlapping minority regime marks Inconclusive when non-overlapping regimes carry majority", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 100.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low": makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 40, 10, 512, 256),
+			},
+		}
+		// Canary has 10 samples in "low" (< minSamples=30) and 40 samples in "high" (not in baseline).
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   50,
+			NGood:                            50,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 500.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":  makeTestRegime("low", [2]int{1, 2}, 10, 10.0, 2.0, 102.0, 0.02, 40, 10, 512, 256),
+				"high": makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 700.0, 0.02, 140, 20, 512, 256),
+			},
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		require.Contains(t, why, "canary_concurrency_regime_minority_overlap")
+		assert.Empty(t, hold.Verdict)
+		assert.Equal(t, int32(1), hold.InconclusiveWindows)
+	})
+
+	t.Run("RPS-only SLO target honors !gateGenTPS && gateRPS in waveform Rule 2a", func(t *testing.T) {
+		t.Parallel()
+		// Reuse evaluateReplacementSlotCanarySLOGate with an RPS-only Role SLO (TargetRequestsPerSecond set, TargetGenTPS nil).
+		clockNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		mka := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "wave-rps-decode-gen-1"},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+						SizeBytes: 1024, FileCount: 2, SeedNode: "node-0",
+						ForgerRef: workercore.ModelKernelArtifactForgerReference{Name: "wave-rps", UID: "mdf-uid-rps"},
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine: "vLLM", EngineVersion: "0.19", Manufacturer: "nvidia", Architecture: "sm_90a",
+					KernelKeys: []string{targetKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+					ResolvedTime: meta.NewTime(clockNow.Add(-5 * time.Minute)),
+				},
+			},
+		}
+		ModelKernelArtifactConditionResolved.True(mka, workercore.ModelKernelArtifactReasonResolved, "resolved")
+
+		rpsTarget := resource.MustParse("2")
+		maxReg := resource.MustParse("5")
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80, CompletedBeforeWindow: ptr.To[int64](10),
+			GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 0.02, 70, 13, 512, 256),
+			},
+		}
+		// GenTPS improves (+5%), while RPS systematically regresses (-3% low, -4% medium) -> RPS-only gate MUST FAIL!
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80, CompletedBeforeWindow: ptr.To[int64](10),
+			GoodputRequestsPerSecond: 1.93, GoodputGenerationTokensPerSecond: 420.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 1.94, 105.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 1.92, 420.0, 0.02, 70, 13, 512, 256),
+			},
+		}
+		rs := workercore.ModelDeploymentForgerRoleStatus{
+			Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration: 1, ActiveKernelArtifact: mka.Name,
+		}
+		require.True(t, writeUnpromotedGoodputBaseline(&rs, nil, baseGW, clockNow.Add(-2*time.Minute), true))
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "team-a", Name: "wave-rps", UID: "mdf-uid-rps", Generation: 1,
+				Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles: []workercore.ModelDeploymentForgerRoleSpec{{
+					Name: "decode", MaxKernelsPerGeneration: 4, MinSpeedupRatio: "1.05",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{TargetRequestsPerSecond: &rpsTarget},
+				}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					MaxRetainedGenerations: 3, FailureTimeoutSeconds: 600,
+					SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+						Enabled: true, ObservationWindowSeconds: 60, MinSamples: 30,
+						MaxGoodputRegressionPercent: &maxReg, MaxInconclusiveWindows: 3,
+					},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				ObservedGeneration: 1,
+				Binding:            &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-rps-uid", TargetName: "qwen", Term: 1},
+				Roles:              []workercore.ModelDeploymentForgerRoleStatus{rs},
+			},
+		}
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1,
+		})
+		require.NoError(t, err)
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-rps-uid"
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+		})
+		startMeta := meta.NewTime(clockNow.Add(-65 * time.Second))
+		deadlineMeta := meta.NewTime(clockNow.Add(5 * time.Minute))
+		slot := modelDeploymentReplacementSlot{
+			Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness: true, DispatchManifestDigest: dispatchDigest,
+			CanaryHold: &modelDeploymentCanaryHold{
+				CanaryPodUIDs: []types.UID{"pod-rps-0"}, ArtifactName: mka.Name, ArtifactDigest: manifestDigest,
+				DispatchManifestDigest: dispatchDigest, TargetKernelKeys: []string{targetKey},
+				Role: "decode", BindingTerm: 1, InitialReplicas: 1,
+				BaselineSnapshot:    baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline),
+				BaselineDispatch:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 10, CompiledHits: 10}},
+				BaselineWorkerBoots: map[string]string{"canary-0/rank-0": "wb-0"},
+				WindowStartedAt:     &startMeta, HoldDeadline: &deadlineMeta, WarmupCompleted: true,
+			},
+		}
+		rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+		require.NoError(t, err)
+		md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+		cli := newForgerTestFakeClient(md, mka, mdf)
+		pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-rps-0"}}
+		st := &ModelDeploymentKernelRuntimeState{
+			BootID: "boot-rps", Ready: true, DispatchManifestDigest: dispatchDigest, LoadedKernelKeys: []string{targetKey},
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID: "wb-0", Rank: 0, DispatchManifestDigest: dispatchDigest, LoadedKernelKeys: []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 110, CompiledHits: 110}},
+			}},
+			GoodputWindow: candGW,
+		}
+		st.normalize()
+		rec := &ModelDeploymentReconciler{
+			Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(8),
+			clock: func() time.Time { return clockNow },
+			runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 8000}, nil
+			},
+			KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+				return st, nil
+			},
+		}
+		why := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
+		)
+		require.Contains(t, why, "WaveformSystematicRegression")
+	})
 }
 
 func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *testing.T) {
@@ -1010,6 +1208,75 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		assert.Equal(t, "ReopenedPostPromotionSLO", freq.PostDeployFeedback[0].Verdict)
 		assert.Equal(t, "SustainedSLODeficit", freq.PostDeployFeedback[0].Reason)
 		assert.Equal(t, origFP, freq.SLO.SLOFingerprint)
+	})
+
+	t.Run("sanitizer cleans UTF-8/ANSI/counters, annotation helper validates digests, and wire builder caps 64KiB", func(t *testing.T) {
+		t.Parallel()
+
+		// Annotation encoder/decoder rejects bad digests and prototype-pollution keys.
+		encoded := encodeSourceSHA256ByKeyAnnotation(map[string]string{
+			targetKey:     sourceHash,
+			"__proto__":   sourceHash,
+			"bad-digest":  "not-sha256",
+			"constructor": sourceHash,
+		})
+		require.NotEmpty(t, encoded)
+		mka := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Annotations: map[string]string{
+				forgerSourceSHA256ByKeyAnnotationKey: encoded,
+			}},
+		}
+		decoded := extractArtifactSourceSHA256ByKey(mka)
+		require.Equal(t, map[string]string{targetKey: sourceHash}, decoded)
+
+		// appendPostDeployFeedback strips ANSI escapes, truncates multi-byte UTF-8 cleanly, and clamps counters.
+		rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}
+		appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+			Generation:         int64(math.MaxInt32) + 50,
+			ArtifactName:       "\x1b[31mart\x1b[0m\nname",
+			ManifestDigest:     digest1,
+			Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
+			Reason:             "bad\x1b[33m\nreason\x00",
+			Message:            strings.Repeat("内核", 600),
+			AffectedKernelKeys: []string{targetKey, "has\x1b[31mansi"},
+			SourceSHA256ByKey:  map[string]string{targetKey: sourceHash, "__proto__": sourceHash, "x": "bad"},
+			PluginDiagnostics: &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
+				DispatchMode:     "torch\x1b[0m\ncompile",
+				SlowPathTriggers: int64(math.MaxInt32) + 7,
+				Warnings:         []string{"\x1b[31mwarn\x1b[0m\t1"},
+			},
+		})
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		fb := rs.SLOState.LastPostDeployFeedback[0]
+		assert.Equal(t, int64(math.MaxInt32), fb.Generation)
+		assert.Equal(t, "artname", fb.ArtifactName)
+		assert.Equal(t, "bad reason", fb.Reason)
+		assert.True(t, utf8.ValidString(fb.Message))
+		assert.LessOrEqual(t, len(fb.Message), modelforger.MaxPostDeployMessageBytes)
+		assert.Equal(t, map[string]string{targetKey: sourceHash}, fb.SourceSHA256ByKey)
+		assert.Equal(t, "torchcompile", fb.PluginDiagnostics.DispatchMode)
+		assert.Equal(t, int64(math.MaxInt32), fb.PluginDiagnostics.SlowPathTriggers)
+		assert.Equal(t, []string{"warn 1"}, fb.PluginDiagnostics.Warnings)
+
+		// Wire builder enforces 64 KiB cap by dropping oldest entries while keeping newest valid.
+		rsBig := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}
+		bigWarnings := make([]string, modelforger.MaxPostDeployPluginWarnings)
+		for i := range bigWarnings {
+			bigWarnings[i] = fmt.Sprintf("w-%02d-%s", i, strings.Repeat("w", 900))
+		}
+		for i := int64(1); i <= 4; i++ {
+			appendPostDeployFeedback(rsBig, workercore.ModelDeploymentForgerPostDeployFeedback{
+				Generation:        i,
+				ArtifactName:      fmt.Sprintf("gen-%d", i),
+				Verdict:           workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
+				PluginDiagnostics: &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{Warnings: bigWarnings},
+			})
+		}
+		wire := forgePostDeployFeedbackFromStatus(rsBig.SLOState)
+		require.NotEmpty(t, wire)
+		require.Less(t, len(wire), 4, "oldest oversized entries must be dropped to fit 64 KiB wire budget")
+		assert.Equal(t, int64(4), wire[len(wire)-1].Generation)
+		require.NoError(t, modelforger.ValidatePostDeployFeedback(wire))
 	})
 }
 

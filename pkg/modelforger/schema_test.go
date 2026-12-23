@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
@@ -2050,4 +2051,129 @@ func TestValidateForgeRequestPostDeployFeedbackAndSLOFingerprintInvariance(t *te
 			CompiledHitsRatio: &badRatio,
 		}},
 	}), "compiledHitsRatio")
+}
+
+func TestPostDeployFeedbackSanitizerAndWireBounds(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rmsKey      = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+		validDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	// Multi-byte UTF-8 truncation must never split a rune.
+	cjk := "内核回退🚀测试"
+	for maxB := 1; maxB <= len(cjk)+4; maxB++ {
+		out := SanitizePostDeployText(cjk, maxB, true)
+		require.True(t, utf8.ValidString(out), "maxB=%d produced invalid UTF-8: %q", maxB, out)
+		require.LessOrEqual(t, len(out), maxB)
+	}
+
+	// ANSI escape codes and ASCII control characters are stripped; whitespace collapsed on free text.
+	dirty := "\x1b[31mERROR\x1b[0m:\tline1\nline2\r\x00\x07\x7f"
+	require.Equal(t, "ERROR: line1 line2", SanitizePostDeployText(dirty, 128, true))
+	require.Equal(t, "ERROR:line1line2", SanitizePostDeployText(dirty, 128, false))
+
+	// Invalid UTF-8 bytes are stripped cleanly.
+	require.Equal(t, "ab", SanitizePostDeployText("a\xff\xfeb", 32, false))
+
+	// Counter clamping to [0, math.MaxInt32].
+	require.Equal(t, int64(0), ClampPostDeployCounter(-5))
+	require.Equal(t, int64(42), ClampPostDeployCounter(42))
+	require.Equal(t, int64(math.MaxInt32), ClampPostDeployCounter(int64(math.MaxInt32)+99))
+
+	// ValidatePostDeployFeedback rejects control chars, invalid UTF-8, forbidden keys,
+	// invalid digests, oversized counters/fields, and > 64 KiB serialized payloads.
+	cases := []struct {
+		name    string
+		entries []ForgePostDeployFeedbackEntry
+		wantErr string
+	}{
+		{
+			name: "ANSI escape in message",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard", Message: "\x1b[31mbad\x1b[0m",
+			}},
+			wantErr: "control character",
+		},
+		{
+			name: "newline in reason",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard", Reason: "line1\nline2",
+			}},
+			wantErr: "control character",
+		},
+		{
+			name: "invalid UTF-8 in warning",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{Warnings: []string{"bad\xffutf8"}},
+			}},
+			wantErr: "must be valid UTF-8",
+		},
+		{
+			name: "prototype pollution key in sourceSha256ByKey",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				SourceSHA256ByKey: map[string]string{"__proto__": validDigest},
+			}},
+			wantErr: "is invalid",
+		},
+		{
+			name: "invalid digest in sourceSha256ByKey",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				SourceSHA256ByKey: map[string]string{rmsKey: "not-a-sha256"},
+			}},
+			wantErr: "sourceSha256ByKey",
+		},
+		{
+			name: "counter exceeding MaxInt32",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					SlowPathTriggers: int64(math.MaxInt32) + 1,
+				},
+			}},
+			wantErr: "counters must be in",
+		},
+		{
+			name: "overlong artifactName",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard", ArtifactName: strings.Repeat("a", MaxPostDeployArtifactNameBytes+1),
+			}},
+			wantErr: "artifactName",
+		},
+		{
+			name: "overlong dispatchMode",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					DispatchMode: strings.Repeat("m", MaxPostDeployDispatchModeBytes+1),
+				},
+			}},
+			wantErr: "dispatchMode",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.ErrorContains(t, ValidatePostDeployFeedback(tc.entries), tc.wantErr)
+		})
+	}
+
+	// Serialized payload exceeding 64 KiB fails validation.
+	bigWarnings := make([]string, MaxPostDeployPluginWarnings)
+	for i := range bigWarnings {
+		bigWarnings[i] = strings.Repeat("w", 900)
+	}
+	bigEntries := make([]ForgePostDeployFeedbackEntry, 3)
+	for i := range bigEntries {
+		bigEntries[i] = ForgePostDeployFeedbackEntry{
+			Generation:        int64(i + 1),
+			Verdict:           "RolledBackCanarySLO",
+			PluginDiagnostics: &ForgePostDeployPluginDiagnostics{Warnings: bigWarnings},
+		}
+	}
+	require.ErrorContains(t, ValidatePostDeployFeedback(bigEntries), "65536-byte limit")
 }

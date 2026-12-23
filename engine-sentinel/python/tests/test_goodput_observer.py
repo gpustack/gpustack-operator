@@ -990,3 +990,74 @@ def test_concurrency_regime_timeline_eviction_does_not_leak_pre_eviction_occupan
     assert tail["concurrency_regimes"]["low"]["active_seconds"] == pytest.approx(
         20.0, abs=1e-6
     )
+
+
+def test_concurrency_regime_zero_occupancy_and_mixed_completion_safety() -> None:
+    # 1. Request spans c=1 for 7s then c=11 for 3s -> experienced concurrency = (1*7 + 11*3)/10 = 4.0 ("medium"),
+    # even though instantaneous concurrency jumped directly from 1 to 11 so medium active_seconds == 0.0!
+    obs = GoodputObserver(clock=lambda: 20.0)
+    r0, _ = obs.begin_request(arrival_ts=0.0)
+    burst_ids: list[int] = []
+    for _ in range(10):
+        rid, _ = obs.begin_request(arrival_ts=7.0)
+        burst_ids.append(rid)
+    obs.end_request(
+        r0,
+        SanitizedRequestRecord(
+            arrival_ts=0.0,
+            finish_ts=10.0,
+            prompt_tokens=64,
+            generation_tokens=200,
+            ttft_milliseconds=50.0,
+            itl_milliseconds=10.0,
+            status_code=200,
+        ),
+    )
+    for rid in burst_ids:
+        obs.end_request(
+            rid,
+            SanitizedRequestRecord(
+                arrival_ts=7.0,
+                finish_ts=10.0,
+                prompt_tokens=64,
+                generation_tokens=100,
+                ttft_milliseconds=50.0,
+                itl_milliseconds=10.0,
+                status_code=200,
+            ),
+        )
+    win = obs.compute_window(window_seconds=20.0, start_ts=0.0, end_ts=20.0)
+    med = win["concurrency_regimes"]["medium"]
+    assert med["sample_count"] == 1
+    assert med["active_seconds"] == pytest.approx(0.0)
+    # Zero occupancy must report 0.0 goodput rather than dividing by 1e-6 (~1e8 tok/s).
+    assert med["goodput_requests_per_second"] == pytest.approx(0.0)
+    assert med["goodput_generation_tokens_per_second"] == pytest.approx(0.0)
+
+    # 2. Mixed begin_request() (short 1s) + record_completion() (long 10s) uses max(timeline, reconstructed).
+    mixed = GoodputObserver(clock=lambda: 30.0)
+    rid, _ = mixed.begin_request(arrival_ts=1.0)
+    mixed.end_request(
+        rid,
+        SanitizedRequestRecord(
+            arrival_ts=1.0,
+            finish_ts=2.0,
+            prompt_tokens=64,
+            generation_tokens=50,
+            status_code=200,
+        ),
+    )
+    mixed.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=5.0,
+            finish_ts=15.0,
+            prompt_tokens=64,
+            generation_tokens=100,
+            status_code=200,
+        )
+    )
+    mwin = mixed.compute_window(window_seconds=30.0, start_ts=0.0, end_ts=30.0)
+    assert mwin["concurrency_regimes"]["low"]["sample_count"] == 2
+    assert mwin["concurrency_regimes"]["low"]["active_seconds"] == pytest.approx(
+        11.0, abs=1e-6
+    )
