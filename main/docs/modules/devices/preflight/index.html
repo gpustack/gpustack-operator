@@ -1288,13 +1288,15 @@ probe containers pass <code>--runtime ascend</code> automatically under <code>do
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --privileged --network<span class="o">=</span>host --runtime dlrt <span class="se">\
+</span></span></span><span class="line"><span class="cl">  -e <span class="nv">DENGLIN_DEVICES</span><span class="o">=</span>all <span class="se">\
 </span></span></span><span class="line"><span class="cl">  -v /:/host -v /dev:/dev -v /sys:/sys <span class="se">\
 </span></span></span><span class="line"><span class="cl">  gpustack/gpustack-operator:&lt;tag&gt; <span class="se">\
 </span></span></span><span class="line"><span class="cl">  gpustack-operator device-manager preflight --manufacturer<span class="o">=</span>denglin</span></span></code></pre></div>
 </div>
-<p>Pass <code>--runtime dlrt</code> so the Denglin container runtime injects <code>libdlml.so</code>. Denglin does not
-support logical slicing or hardware partitioning; <code>preflight</code> verifies DLML detection and records
-an explanatory <code>note</code> without per-card driver or slice probes.</p>
+<p>Pass <code>--runtime dlrt</code> with <code>DENGLIN_DEVICES=all</code> so the Denglin container runtime injects
+<code>libdlml.so</code> and all manageable devices. Denglin does not support logical slicing or hardware
+partitioning; <code>preflight</code> verifies DLML detection and records an explanatory <code>note</code> without
+per-card driver or slice probes.</p>
 <h3 id="hygon">Hygon</h3>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>

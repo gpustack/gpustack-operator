@@ -1432,11 +1432,13 @@ both whole-card and sliced allocations and sets <code>CAMBRICON_VISIBLE_DEVICES<
 <code>cambricon-container-runtime</code>, so <code>cntoolkit</code> is not required.</p>
 <h3 id="denglin">Denglin</h3>
 <p><strong>Install before GPUStack</strong> — install the Denglin host driver suite and register the <code>dlrt</code> OCI
-runtime (<code>/usr/local/bin/dlgpu_runtime</code>) in containerd on every Denglin <code>Node</code> (and in Docker&rsquo;s
-<code>daemon.json</code> when running Docker self-checks or <code>preflight</code>). Per
+runtime (<code>/usr/local/bin/dlgpu_runtime</code>) in containerd on every Denglin <code>Node</code>, and in Docker for
+self-checks.</p>
+<p>GPUStack renders <code>RuntimeClass</code> <code>dlrt</code> and sets <code>DENGLIN_DEVICES=all</code> for its Device Manager;
+workloads receive the granted physical minors. Per
 <a href="#container-toolkit-requirements">Container toolkit requirements</a>
-, GPUStack renders <code>RuntimeClass</code>
-<code>dlrt</code> and sets <code>DENGLIN_DEVICES</code> only; <code>dlrt</code> injects <code>libdlml.so</code> and the granted device nodes.</p>
+, <code>dlrt</code> injects <code>libdlml.so</code> and
+the selected device nodes.</p>
 <p><strong>Self-check</strong> — confirm the host PCI count matches the installed cards:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
@@ -1447,7 +1449,7 @@ runtime (<code>/usr/local/bin/dlgpu_runtime</code>) in containerd on every Dengl
 reachable inside a <code>dlrt</code> container:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
-  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --runtime dlrt ubuntu:24.04 sh -c <span class="s1">&#39;ldconfig -p | grep libdlml.so&#39;</span></span></span></code></pre></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">docker run --rm --runtime dlrt -e <span class="nv">DENGLIN_DEVICES</span><span class="o">=</span>all ubuntu:24.04 sh -c <span class="s1">&#39;ldconfig -p | grep libdlml.so&#39;</span></span></span></code></pre></div>
 </div>
 <p>Disable any competing Denglin Kubernetes device plugin advertising <code>denglinai.com/gpu</code> before
 deploying GPUStack.</p>
