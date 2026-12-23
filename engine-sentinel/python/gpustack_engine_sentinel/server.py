@@ -190,6 +190,7 @@ class SentinelControlPlane:
                 "kernel_dispatch_stats",
                 "kernel_dispatch_by_format",
                 "worker_ranks",
+                "plugin_post_deploy_diagnostics",
             )
         )
         if top_has:
@@ -214,6 +215,20 @@ class SentinelControlPlane:
                 )
             if isinstance(state_dict.get("worker_ranks"), list):
                 summary["worker_ranks"] = list(state_dict["worker_ranks"])
+            raw_plugin_diag = state_dict.get("plugin_post_deploy_diagnostics")
+            if isinstance(raw_plugin_diag, dict) and raw_plugin_diag:
+                summary["plugin_post_deploy_diagnostics"] = dict(raw_plugin_diag)
+            elif isinstance(summary.get("worker_ranks"), list) and any(
+                isinstance(item, dict)
+                and isinstance(item.get("plugin_post_deploy_diagnostics"), dict)
+                and item.get("plugin_post_deploy_diagnostics")
+                for item in summary["worker_ranks"]
+            ):
+                derived = aggregate_kernel_reports(
+                    [{"worker_ranks": summary["worker_ranks"]}]
+                ).get("plugin_post_deploy_diagnostics")
+                if isinstance(derived, dict) and derived:
+                    summary["plugin_post_deploy_diagnostics"] = derived
             if summary:
                 self._last_kernel_summary = dict(summary)
             return summary
@@ -231,6 +246,7 @@ class SentinelControlPlane:
                     "kernel_dispatch_stats",
                     "kernel_dispatch_by_format",
                     "worker_ranks",
+                    "plugin_post_deploy_diagnostics",
                 )
             )
         ]
@@ -440,6 +456,7 @@ class SentinelControlPlane:
         if isinstance(by_format, dict) and by_format:
             values["kernel_dispatch_by_format"] = dict(by_format)
 
+        plugin_diag = kernel_summary.get("plugin_post_deploy_diagnostics")
         resp = RuntimeConfigResponse(
             engine=self.backend.engine,
             boot_id=snap.boot_id,
@@ -471,6 +488,11 @@ class SentinelControlPlane:
             runtime_environment=(
                 dict(runtime_env)
                 if runtime_env and (explicit_runtime_env or bool(kernel_summary))
+                else None
+            ),
+            plugin_post_deploy_diagnostics=(
+                dict(plugin_diag)
+                if isinstance(plugin_diag, dict) and plugin_diag
                 else None
             ),
         )

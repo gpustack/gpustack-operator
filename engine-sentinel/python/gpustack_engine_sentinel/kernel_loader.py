@@ -868,6 +868,20 @@ def is_ep_masked_moe_grouped_gemm(
     return experts_global > experts_local > 0
 
 
+@dataclass
+class DispatchPathCounters:
+    """Lightweight monotonic per-key fast/slow dispatch path counters."""
+
+    fast_path_hits: int = 0
+    slow_path_bind_triggers: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "fast_path_hits": int(self.fast_path_hits),
+            "slow_path_bind_triggers": int(self.slow_path_bind_triggers),
+        }
+
+
 @dataclass(frozen=True)
 class DeviceAotKernelOverride(LoadedKernelOverride):
     """Verified pure-device AOT kernel override backed by ``DeviceLauncher``."""
@@ -884,6 +898,20 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
     output_shape_specs: tuple[tuple[int | str, ...], ...] = ()
     ep_masked_zero_output: bool = False
     launch_contract: DeviceAotLaunchContract | None = None
+    _path_counters: DispatchPathCounters = field(
+        default_factory=DispatchPathCounters,
+        compare=False,
+        repr=False,
+        hash=False,
+    )
+
+    @property
+    def fast_path_hits(self) -> int:
+        return int(self._path_counters.fast_path_hits)
+
+    @property
+    def slow_path_bind_triggers(self) -> int:
+        return int(self._path_counters.slow_path_bind_triggers)
 
     def create_launcher(
         self,
@@ -948,6 +976,11 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             )
         # Support optional explicit destination-passing output tensors.
         out_kw_names = [o.name for o in abi.outputs if o.alias_of is None]
+        out_kw_name_set = frozenset(
+            oname
+            for oname in out_kw_names
+            if oname not in in_names and oname not in scalar_names
+        )
         for oname in out_kw_names:
             if oname not in in_names and oname not in scalar_names:
                 sig_params.append(
@@ -965,9 +998,11 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             (sc.name, sc.kind in ("f32", "f64"), 1e-6 if sc.name == "eps" else 0)
             for sc in abi.scalars
         )
+        has_alias_of_output = any(ob.alias_of is not None for ob in abi.outputs)
         has_simple_outputs = all(
             ob.alias_of is None and ob.role != "optional_tensor" for ob in abi.outputs
         )
+        path_counters = self._path_counters
         # Per-(bucket_idx, dev_id) bitwise-verified alias cache: absent=unchecked, True=safe, False=unsafe.
         alias_residual_state: dict[tuple[int, int], bool] = {}
         launch_table = self.launch_table
@@ -1022,6 +1057,23 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             and abi.outputs[1].role != "optional_tensor"
             and n_inputs >= 2
             and 1 not in prezero_output_indices
+        )
+        fast_launch_fresh = (
+            launcher.build_fast_positional_launcher(
+                n_inputs, len(abi.outputs), fresh_outputs=True
+            )
+            if has_simple_outputs
+            else None
+        )
+        fast_launch_residual_alias = (
+            launcher.build_fast_positional_launcher(
+                n_inputs,
+                len(abi.outputs),
+                verified_aliases={1: 1},
+                fresh_outputs=True,
+            )
+            if (has_simple_outputs and can_alias_fused_residual)
+            else None
         )
 
         def _resolve_alias_bucket_index(
@@ -1132,8 +1184,14 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
             caller_supplied_out_indices: set[int] = set()
             verified_aliases: dict[int, int] | None = None
             capturing, _ = _is_stream_capturing(torch_module)
+            fast_kwargs_ok = not kwargs or all(
+                k in out_kw_name_set and v is None for k, v in kwargs.items()
+            )
+            used_fast_path = False
+            use_residual_alias = False
+            fast_scalar_args: list[int | float] = []
             if (
-                not kwargs
+                fast_kwargs_ok
                 and (
                     n_inputs <= len(args) <= n_inputs + n_scalars
                     or (
@@ -1144,6 +1202,8 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                 )
                 and has_simple_outputs
             ):
+                used_fast_path = True
+                path_counters.fast_path_hits += 1
                 in_tensors = list(args[:n_inputs])
                 scalar_vals: dict[str, int | float] = {}
                 for idx, (sname, is_float, default_v) in enumerate(scalar_specs):
@@ -1152,7 +1212,9 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                         if (n_inputs + idx) < len(args)
                         else default_v
                     )
-                    scalar_vals[sname] = float(raw_v) if is_float else int(raw_v)
+                    coerced: int | float = float(raw_v) if is_float else int(raw_v)
+                    scalar_vals[sname] = coerced
+                    fast_scalar_args.append(coerced)
                 primary = next((t for t in in_tensors if t is not None), None)
                 dev_id = 0
                 if primary is not None:
@@ -1161,24 +1223,28 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     if isinstance(dev_idx, int) and dev_idx >= 0:
                         dev_id = dev_idx
 
-                use_residual_alias = False
                 if can_alias_fused_residual and _can_alias_fused_add_residual(
                     in_tensors[0], in_tensors[1], abi.outputs[1], torch_module
                 ):
-                    bucket_idx = _resolve_alias_bucket_index(in_tensors, scalar_vals)
-                    if bucket_idx is not None:
-                        state_key = (bucket_idx, dev_id)
-                        cached_alias = alias_residual_state.get(state_key)
-                        if cached_alias is True:
-                            use_residual_alias = True
-                        elif (
-                            cached_alias is None
-                            and not capturing
-                            and not _is_torch_compiling()
-                        ):
-                            use_residual_alias = _verify_residual_alias_once(
-                                in_tensors, scalar_vals, primary, dev_id, state_key
-                            )
+                    if launch_table.inplace_aliasing_certified:
+                        use_residual_alias = True
+                    else:
+                        bucket_idx = _resolve_alias_bucket_index(
+                            in_tensors, scalar_vals
+                        )
+                        if bucket_idx is not None:
+                            state_key = (bucket_idx, dev_id)
+                            cached_alias = alias_residual_state.get(state_key)
+                            if cached_alias is True:
+                                use_residual_alias = True
+                            elif (
+                                cached_alias is None
+                                and not capturing
+                                and not _is_torch_compiling()
+                            ):
+                                use_residual_alias = _verify_residual_alias_once(
+                                    in_tensors, scalar_vals, primary, dev_id, state_key
+                                )
 
                 if use_residual_alias:
                     out0 = _allocate_device_aot_output(
@@ -1218,6 +1284,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     ]
                     fresh_outs = True
             else:
+                path_counters.slow_path_bind_triggers += 1
                 bound = adapter_sig.bind(*args, **kwargs)
                 bound.apply_defaults()
                 in_tensors = [bound.arguments[name] for name in in_names]
@@ -1263,6 +1330,7 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                                 const_axes=const_axes_map,
                             )
                         )
+                fresh_outs = not caller_supplied_out_indices and not has_alias_of_output
 
             if prezero_output_indices:
                 if caller_supplied_out_indices:
@@ -1295,15 +1363,29 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
                     ):
                         _zero_tensor_inplace(out_tensors[prezero_idx])
 
-            res = launcher.launch_tensors(
-                in_tensors,
-                out_tensors,
-                scalar_vals,
-                device_id=dev_id,
-                in_graph_capture=capturing,
-                fresh_outputs=fresh_outs,
-                verified_aliases=verified_aliases,
-            )
+            if used_fast_path and fast_launch_fresh is not None:
+                target_fast = (
+                    fast_launch_residual_alias
+                    if (use_residual_alias and fast_launch_residual_alias is not None)
+                    else fast_launch_fresh
+                )
+                res = target_fast(
+                    *in_tensors,
+                    *out_tensors,
+                    *fast_scalar_args,
+                    device_id=dev_id,
+                    in_graph_capture=capturing,
+                )
+            else:
+                res = launcher.launch_tensors(
+                    in_tensors,
+                    out_tensors,
+                    scalar_vals,
+                    device_id=dev_id,
+                    in_graph_capture=capturing,
+                    fresh_outputs=fresh_outs,
+                    verified_aliases=verified_aliases,
+                )
             if not res.ok:
                 if res.reason == "shape_mismatches":
                     raise _DeviceAotShapeMismatch(
@@ -1322,7 +1404,446 @@ class DeviceAotKernelOverride(LoadedKernelOverride):
         _device_aot_dispatch._gpustack_device_aot_op_family = op_family  # type: ignore[attr-defined]
         _device_aot_dispatch.__forgevo_is_device_aot__ = True  # type: ignore[attr-defined]
         _device_aot_dispatch._gpustack_alias_residual_state = alias_residual_state  # type: ignore[attr-defined]
+        _device_aot_dispatch._gpustack_path_counters = path_counters  # type: ignore[attr-defined]
         return _device_aot_dispatch
+
+    def load_inplace_callable(
+        self,
+        *,
+        backend: DriverBackend | None = None,
+        torch_module: Any | None = None,
+        workspace_allocator: Callable[[int, int], tuple[Any, int]] | None = None,
+    ) -> Callable[..., None] | None:
+        """Build a zero-allocation in-place / destination-passing fast positional callable.
+
+        Supported operator families:
+        - ``fused_add_rmsnorm`` (3 inputs ``x, residual, weight``, 2 outputs ``y, residual_out``):
+          certifies ``(0->0, 1->1)`` bitwise in-place safety once per ``(bucket_idx, dev_id)``
+          (or trusts ``launch_table.inplace_aliasing_certified``) and returns
+          ``_launch_inplace(x, residual, weight, eps=1e-6) -> None``.
+        - ``rmsnorm`` (2 inputs ``x, weight``, 1 output ``y``):
+          returns destination-passing ``_launch_inplace(out, x, weight, eps=1e-6) -> None``
+          writing into caller-supplied ``out`` (verifying non-overlap with ``x`` unless
+          ``(0->0)`` aliasing is certified).
+
+        Returns ``None`` cleanly for unsupported op families or incompatible ABIs.
+        """
+        if self.launch_table is None or self.device_binary_path is None:
+            return None
+        op_family = self.op_family.strip().lower()
+        if op_family not in ("fused_add_rmsnorm", "rmsnorm"):
+            return None
+
+        launch_table = self.launch_table
+        abi = launch_table.abi_binding
+        if len(abi.scalars) > 1:
+            return None
+        if self.launch_contract is not None:
+            validated_contract = validate_device_aot_launch_contract(
+                self.launch_contract,
+                abi_outputs=abi.outputs,
+            )
+            prezero_output_indices = validated_contract.prezero_output_indices
+        else:
+            prezero_output_indices = ()
+
+        has_scalar = len(abi.scalars) == 1
+        scalar_name = abi.scalars[0].name if has_scalar else ""
+        scalar_is_float = abi.scalars[0].kind in ("f32", "f64") if has_scalar else True
+        bucket_axis_name = launch_table.buckets[0].axis
+        out_shape_specs = self.output_shape_specs
+        const_axes_map = self.const_axes
+        path_counters = self._path_counters
+
+        if op_family == "fused_add_rmsnorm":
+            if (
+                len(abi.inputs) != 3
+                or len(abi.outputs) != 2
+                or abi.outputs[0].role == "optional_tensor"
+                or abi.outputs[1].role == "optional_tensor"
+                or abi.outputs[0].alias_of not in (None, 0)
+                or abi.outputs[1].alias_of not in (None, 1)
+                or 0 in prezero_output_indices
+                or 1 in prezero_output_indices
+            ):
+                return None
+
+            launcher = self.create_launcher(
+                backend=backend,
+                torch_module=torch_module,
+                workspace_allocator=workspace_allocator,
+            )
+            fast_launch = launcher.build_fast_positional_launcher(
+                3, 2, verified_aliases={0: 0, 1: 1}, fresh_outputs=False
+            )
+            pre_certified = bool(
+                launch_table.inplace_aliasing_certified
+                or (abi.outputs[0].alias_of == 0 and abi.outputs[1].alias_of == 1)
+            )
+            inplace_alias_state: dict[tuple[int, int], bool] = {}
+
+            def _verify_fused_add_inplace_once(
+                x: Any,
+                residual: Any,
+                weight: Any,
+                eps: float,
+                dev_id: int,
+                state_key: tuple[int, int],
+            ) -> bool:
+                clone_x = getattr(x, "clone", None)
+                clone_r = getattr(residual, "clone", None)
+                if not (callable(clone_x) and callable(clone_r)):
+                    inplace_alias_state[state_key] = False
+                    return False
+                try:
+                    probe_x_sep = clone_x()
+                    probe_r_sep = clone_r()
+                    probe_x_inp = clone_x()
+                    probe_r_inp = clone_r()
+                    sc_val: int | float = float(eps) if scalar_is_float else int(eps)
+                    sc_dict: dict[str, int | float] = (
+                        {scalar_name: sc_val} if has_scalar else {}
+                    )
+                    in_list = [x, residual, weight]
+                    sep_out0 = _allocate_device_aot_output(
+                        op_family,
+                        x,
+                        abi.outputs[0].dtype,
+                        scalars=sc_dict,
+                        torch_mod=torch_module,
+                        output_name=abi.outputs[0].name,
+                        in_tensors=in_list,
+                        output_shape_spec=(
+                            out_shape_specs[0] if len(out_shape_specs) > 0 else None
+                        ),
+                        const_axes=const_axes_map,
+                    )
+                    sep_out1 = _allocate_device_aot_output(
+                        op_family,
+                        x,
+                        abi.outputs[1].dtype,
+                        scalars=sc_dict,
+                        torch_mod=torch_module,
+                        output_name=abi.outputs[1].name,
+                        in_tensors=in_list,
+                        output_shape_spec=(
+                            out_shape_specs[1] if len(out_shape_specs) > 1 else None
+                        ),
+                        const_axes=const_axes_map,
+                    )
+                    r_sep = launcher.launch_tensors(
+                        [probe_x_sep, probe_r_sep, weight],
+                        [sep_out0, sep_out1],
+                        sc_dict,
+                        device_id=dev_id,
+                        in_graph_capture=False,
+                        fresh_outputs=True,
+                    )
+                    if has_scalar:
+                        r_inp = fast_launch(
+                            probe_x_inp,
+                            probe_r_inp,
+                            weight,
+                            probe_x_inp,
+                            probe_r_inp,
+                            sc_val,
+                            device_id=dev_id,
+                            in_graph_capture=False,
+                        )
+                    else:
+                        r_inp = fast_launch(
+                            probe_x_inp,
+                            probe_r_inp,
+                            weight,
+                            probe_x_inp,
+                            probe_r_inp,
+                            device_id=dev_id,
+                            in_graph_capture=False,
+                        )
+                    if r_sep.noop or r_inp.noop:
+                        inplace_alias_state[state_key] = False
+                        return False
+                    safe = (
+                        r_sep.ok
+                        and r_inp.ok
+                        and _tensors_bitwise_equal(sep_out0, probe_x_inp, torch_module)
+                        and _tensors_bitwise_equal(sep_out1, probe_r_inp, torch_module)
+                    )
+                except Exception:
+                    safe = False
+                inplace_alias_state[state_key] = safe
+                return safe
+
+            def _launch_fused_add_inplace(
+                x: Any, residual: Any, weight: Any, eps: float = 1e-6
+            ) -> None:
+                if x is None or residual is None or weight is None:
+                    raise _DeviceAotShapeMismatch(
+                        "fused_add_rmsnorm in-place launch requires non-None x, residual, weight"
+                    )
+                if x is residual or x is weight or residual is weight:
+                    raise _DeviceAotShapeMismatch(
+                        "fused_add_rmsnorm in-place inputs must be distinct tensors"
+                    )
+                dev_obj = getattr(x, "device", None)
+                dev_idx = getattr(dev_obj, "index", None)
+                dev_id = dev_idx if isinstance(dev_idx, int) and dev_idx >= 0 else 0
+                capturing, _ = _is_stream_capturing(torch_module)
+
+                if not pre_certified:
+                    first_shape = _tensor_shape_tuple(x)
+                    if not first_shape:
+                        raise _DeviceAotShapeMismatch(
+                            "Missing x shape for fused_add_rmsnorm in-place launch"
+                        )
+                    bucket_idx = launch_table.select_bucket_index(int(first_shape[0]))
+                    if bucket_idx is None:
+                        raise _DeviceAotShapeMismatch(
+                            f"LAUNCH_NO_BUCKET: no bucket matches {bucket_axis_name}={first_shape[0]}"
+                        )
+                    state_key = (bucket_idx, dev_id)
+                    cached = inplace_alias_state.get(state_key)
+                    if cached is False:
+                        raise _DeviceAotRuntimeFallback(
+                            "fused_add_rmsnorm (0->0, 1->1) in-place aliasing probe failed"
+                        )
+                    if cached is None:
+                        if capturing or _is_torch_compiling():
+                            raise _DeviceAotRuntimeFallback(
+                                "Cannot run fused_add_rmsnorm in-place aliasing probe during capture/compile"
+                            )
+                        if not _verify_fused_add_inplace_once(
+                            x, residual, weight, eps, dev_id, state_key
+                        ):
+                            raise _DeviceAotRuntimeFallback(
+                                "fused_add_rmsnorm (0->0, 1->1) in-place aliasing probe failed"
+                            )
+
+                if has_scalar:
+                    sc_val: int | float = float(eps) if scalar_is_float else int(eps)
+                    res = fast_launch(
+                        x,
+                        residual,
+                        weight,
+                        x,
+                        residual,
+                        sc_val,
+                        device_id=dev_id,
+                        in_graph_capture=capturing,
+                    )
+                else:
+                    res = fast_launch(
+                        x,
+                        residual,
+                        weight,
+                        x,
+                        residual,
+                        device_id=dev_id,
+                        in_graph_capture=capturing,
+                    )
+                if not res.ok:
+                    if res.reason == "shape_mismatches":
+                        raise _DeviceAotShapeMismatch(
+                            res.detail or "fused_add_rmsnorm in-place shape mismatch"
+                        )
+                    raise _DeviceAotRuntimeFallback(
+                        res.detail
+                        or f"fused_add_rmsnorm in-place runtime fallback (status={res.driver_status})"
+                    )
+                path_counters.fast_path_hits += 1
+
+            _launch_fused_add_inplace._gpustack_device_launcher = launcher  # type: ignore[attr-defined]
+            _launch_fused_add_inplace._gpustack_device_aot_op_family = op_family  # type: ignore[attr-defined]
+            _launch_fused_add_inplace.__forgevo_is_device_aot__ = True  # type: ignore[attr-defined]
+            _launch_fused_add_inplace._gpustack_inplace_alias_state = (  # type: ignore[attr-defined]
+                inplace_alias_state
+            )
+            _launch_fused_add_inplace._gpustack_path_counters = path_counters  # type: ignore[attr-defined]
+            return _launch_fused_add_inplace
+
+        # rmsnorm: destination-passing _launch_inplace(out, x, weight, eps=1e-6) -> None
+        if (
+            len(abi.inputs) != 2
+            or len(abi.outputs) != 1
+            or abi.outputs[0].role == "optional_tensor"
+            or abi.outputs[0].alias_of not in (None, 0)
+            or 0 in prezero_output_indices
+        ):
+            return None
+
+        launcher = self.create_launcher(
+            backend=backend,
+            torch_module=torch_module,
+            workspace_allocator=workspace_allocator,
+        )
+        fast_launch_disjoint = launcher.build_fast_positional_launcher(
+            2, 1, verified_aliases=None, fresh_outputs=False
+        )
+        fast_launch_alias = launcher.build_fast_positional_launcher(
+            2, 1, verified_aliases={0: 0}, fresh_outputs=False
+        )
+        pre_certified = bool(
+            launch_table.inplace_aliasing_certified or abi.outputs[0].alias_of == 0
+        )
+        rmsnorm_alias_state: dict[tuple[int, int], bool] = {}
+
+        def _verify_rmsnorm_inplace_once(
+            x: Any,
+            weight: Any,
+            eps: float,
+            dev_id: int,
+            state_key: tuple[int, int],
+        ) -> bool:
+            clone_x = getattr(x, "clone", None)
+            if not callable(clone_x):
+                rmsnorm_alias_state[state_key] = False
+                return False
+            try:
+                probe_x_sep = clone_x()
+                probe_x_inp = clone_x()
+                sc_val: int | float = float(eps) if scalar_is_float else int(eps)
+                sc_dict: dict[str, int | float] = (
+                    {scalar_name: sc_val} if has_scalar else {}
+                )
+                sep_out = _allocate_device_aot_output(
+                    op_family,
+                    x,
+                    abi.outputs[0].dtype,
+                    scalars=sc_dict,
+                    torch_mod=torch_module,
+                    output_name=abi.outputs[0].name,
+                    in_tensors=[x, weight],
+                    output_shape_spec=(
+                        out_shape_specs[0] if len(out_shape_specs) > 0 else None
+                    ),
+                    const_axes=const_axes_map,
+                )
+                r_sep = launcher.launch_tensors(
+                    [probe_x_sep, weight],
+                    [sep_out],
+                    sc_dict,
+                    device_id=dev_id,
+                    in_graph_capture=False,
+                    fresh_outputs=True,
+                )
+                if has_scalar:
+                    r_inp = fast_launch_alias(
+                        probe_x_inp,
+                        weight,
+                        probe_x_inp,
+                        sc_val,
+                        device_id=dev_id,
+                        in_graph_capture=False,
+                    )
+                else:
+                    r_inp = fast_launch_alias(
+                        probe_x_inp,
+                        weight,
+                        probe_x_inp,
+                        device_id=dev_id,
+                        in_graph_capture=False,
+                    )
+                if r_sep.noop or r_inp.noop:
+                    rmsnorm_alias_state[state_key] = False
+                    return False
+                safe = (
+                    r_sep.ok
+                    and r_inp.ok
+                    and _tensors_bitwise_equal(sep_out, probe_x_inp, torch_module)
+                )
+            except Exception:
+                safe = False
+            rmsnorm_alias_state[state_key] = safe
+            return safe
+
+        def _launch_rmsnorm_inplace(
+            out: Any, x: Any, weight: Any, eps: float = 1e-6
+        ) -> None:
+            if out is None or x is None or weight is None:
+                raise _DeviceAotShapeMismatch(
+                    "rmsnorm destination-passing launch requires non-None out, x, weight"
+                )
+            dev_obj = getattr(x, "device", None)
+            dev_idx = getattr(dev_obj, "index", None)
+            dev_id = dev_idx if isinstance(dev_idx, int) and dev_idx >= 0 else 0
+            capturing, _ = _is_stream_capturing(torch_module)
+
+            out_aliases_x = out is x
+            if not out_aliases_x:
+                out_ptr_fn = getattr(out, "data_ptr", None)
+                x_ptr_fn = getattr(x, "data_ptr", None)
+                if callable(out_ptr_fn) and callable(x_ptr_fn):
+                    with contextlib.suppress(Exception):
+                        out_aliases_x = int(out_ptr_fn()) == int(x_ptr_fn())
+
+            if out_aliases_x:
+                if not pre_certified:
+                    first_shape = _tensor_shape_tuple(x)
+                    if not first_shape:
+                        raise _DeviceAotShapeMismatch(
+                            "Missing x shape for rmsnorm in-place launch"
+                        )
+                    bucket_idx = launch_table.select_bucket_index(int(first_shape[0]))
+                    if bucket_idx is None:
+                        raise _DeviceAotShapeMismatch(
+                            f"LAUNCH_NO_BUCKET: no bucket matches {bucket_axis_name}={first_shape[0]}"
+                        )
+                    state_key = (bucket_idx, dev_id)
+                    cached = rmsnorm_alias_state.get(state_key)
+                    if cached is False:
+                        raise _DeviceAotRuntimeFallback(
+                            "rmsnorm (0->0) in-place aliasing probe failed"
+                        )
+                    if cached is None:
+                        if capturing or _is_torch_compiling():
+                            raise _DeviceAotRuntimeFallback(
+                                "Cannot run rmsnorm in-place aliasing probe during capture/compile"
+                            )
+                        if not _verify_rmsnorm_inplace_once(
+                            x, weight, eps, dev_id, state_key
+                        ):
+                            raise _DeviceAotRuntimeFallback(
+                                "rmsnorm (0->0) in-place aliasing probe failed"
+                            )
+                target_launch = fast_launch_alias
+            else:
+                target_launch = fast_launch_disjoint
+
+            if has_scalar:
+                sc_val: int | float = float(eps) if scalar_is_float else int(eps)
+                res = target_launch(
+                    x,
+                    weight,
+                    out,
+                    sc_val,
+                    device_id=dev_id,
+                    in_graph_capture=capturing,
+                )
+            else:
+                res = target_launch(
+                    x,
+                    weight,
+                    out,
+                    device_id=dev_id,
+                    in_graph_capture=capturing,
+                )
+            if not res.ok:
+                if res.reason == "shape_mismatches":
+                    raise _DeviceAotShapeMismatch(
+                        res.detail or "rmsnorm destination-passing shape mismatch"
+                    )
+                raise _DeviceAotRuntimeFallback(
+                    res.detail
+                    or f"rmsnorm destination-passing runtime fallback (status={res.driver_status})"
+                )
+            path_counters.fast_path_hits += 1
+
+        _launch_rmsnorm_inplace._gpustack_device_launcher = launcher  # type: ignore[attr-defined]
+        _launch_rmsnorm_inplace._gpustack_device_aot_op_family = op_family  # type: ignore[attr-defined]
+        _launch_rmsnorm_inplace.__forgevo_is_device_aot__ = True  # type: ignore[attr-defined]
+        _launch_rmsnorm_inplace._gpustack_inplace_alias_state = rmsnorm_alias_state  # type: ignore[attr-defined]
+        _launch_rmsnorm_inplace._gpustack_path_counters = path_counters  # type: ignore[attr-defined]
+        return _launch_rmsnorm_inplace
 
 
 def _read_nonneg_int_attr(obj: Any, *names: str) -> int:
@@ -1438,6 +1959,175 @@ def _compute_stats_by_format(
     return {k: by_format[k] for k in sorted(by_format)}
 
 
+_MAX_DIAGNOSTIC_DEPTH = 6
+
+
+def _sanitize_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
+    """Convert arbitrary plugin diagnostic payload into bounded JSON-safe primitives."""
+    if depth > _MAX_DIAGNOSTIC_DEPTH:
+        return None
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not k.strip():
+                continue
+            out[k] = _sanitize_diagnostic_value(v, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_diagnostic_value(item, depth=depth + 1) for item in value]
+    return str(value)
+
+
+def _invoke_plugin_diagnostics(
+    plugin: Any, handle: Any, engine_ctx: Any = None
+) -> dict[str, Any]:
+    """Fail-open invocation of optional ForgeEnginePlugin/v1 collect_post_deploy_diagnostics."""
+    if plugin is None:
+        return {}
+    collector = getattr(plugin, "collect_post_deploy_diagnostics", None)
+    if not callable(collector):
+        return {}
+    try:
+        try:
+            raw = collector(handle, engine_ctx)
+        except TypeError:
+            sig = inspect.signature(collector)
+            positional = [
+                p
+                for p in sig.parameters.values()
+                if p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_varargs = any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL
+                for p in sig.parameters.values()
+            )
+            if not has_varargs and len(positional) == 1:
+                raw = collector(handle)
+            else:
+                raise
+        if not isinstance(raw, Mapping):
+            return {}
+        sanitized = _sanitize_diagnostic_value(raw)
+        return sanitized if isinstance(sanitized, dict) else {}
+    except Exception:
+        LOGGER.debug(
+            "ForgeEnginePlugin/v1 collect_post_deploy_diagnostics failed; failing open",
+            exc_info=True,
+        )
+        return {}
+
+
+def _merge_same_boot_diagnostics(
+    prev: dict[str, Any], curr: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge repeated snapshots for the same worker_boot_id without double-counting."""
+    merged = copy.deepcopy(prev)
+    for k, v in curr.items():
+        if k == "by_rank":
+            continue
+        if k not in merged:
+            merged[k] = copy.deepcopy(v)
+            continue
+        old = merged[k]
+        if isinstance(old, dict) and isinstance(v, dict):
+            merged[k] = _merge_same_boot_diagnostics(old, v)
+        elif (
+            isinstance(old, int)
+            and not isinstance(old, bool)
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+        ):
+            merged[k] = max(old, v)
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def _merge_diagnostic_dicts_across_ranks(dicts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge per-rank diagnostic dicts: sum ints, average floats, recurse dicts."""
+    cleaned = [
+        {k: v for k, v in d.items() if k != "by_rank"}
+        for d in dicts
+        if isinstance(d, dict)
+    ]
+    if not cleaned:
+        return {}
+    if len(cleaned) == 1:
+        return copy.deepcopy(cleaned[0])
+
+    all_keys = sorted({k for d in cleaned for k in d})
+    out: dict[str, Any] = {}
+    for key in all_keys:
+        vals = [d[key] for d in cleaned if key in d and d[key] is not None]
+        if not vals:
+            out[key] = None
+            continue
+        if all(isinstance(v, dict) for v in vals):
+            out[key] = _merge_diagnostic_dicts_across_ranks(vals)
+        elif all(isinstance(v, bool) for v in vals):
+            out[key] = all(vals)
+        elif all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
+            out[key] = sum(vals)
+        elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            out[key] = sum(float(v) for v in vals) / len(vals)
+        elif all(isinstance(v, list) for v in vals):
+            combined: list[Any] = []
+            seen_scalars: set[Any] = set()
+            for lst in vals:
+                for item in lst:
+                    if isinstance(item, (str, int, float, bool)):
+                        marker = (type(item), item)
+                        if marker not in seen_scalars:
+                            seen_scalars.add(marker)
+                            combined.append(item)
+                    else:
+                        combined.append(copy.deepcopy(item))
+            out[key] = combined
+        else:
+            first = vals[0]
+            if all(v == first for v in vals[1:]):
+                out[key] = copy.deepcopy(first)
+            else:
+                uniq: list[Any] = []
+                for v in vals:
+                    if v not in uniq:
+                        uniq.append(copy.deepcopy(v))
+                out[key] = uniq
+    return out
+
+
+def _merge_cross_rank_diagnostics(
+    entries: list[tuple[int | None, str | None, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Merge diagnostics across distinct ranks, preserving rank-level details."""
+    valid = [
+        (rank, w_bid, {k: v for k, v in diag.items() if k != "by_rank"})
+        for rank, w_bid, diag in entries
+        if isinstance(diag, dict) and diag
+    ]
+    if not valid:
+        return {}
+    merged = _merge_diagnostic_dicts_across_ranks([d for _, _, d in valid])
+    if len(valid) > 1:
+        by_rank: list[dict[str, Any]] = []
+        for idx, (rank, w_bid, diag) in enumerate(valid):
+            item: dict[str, Any] = {"rank": rank if rank is not None else idx}
+            if w_bid:
+                item["worker_boot_id"] = w_bid
+            item["diagnostics"] = copy.deepcopy(diag)
+            by_rank.append(item)
+        merged["by_rank"] = by_rank
+    return merged
+
+
 @dataclass
 class KernelLoadStatus:
     """Per-process kernel dispatch manifest load outcome."""
@@ -1457,6 +2147,55 @@ class KernelLoadStatus:
     preallocated_workspaces: dict[int, int] = field(default_factory=dict)
     dispatch_manifest: dict[str, Any] | None = None
     plugin_dispatch_handles: list[Any] = field(default_factory=list)
+    path_counters: dict[str, DispatchPathCounters] = field(default_factory=dict)
+    plugin_diagnostic_bindings: list[tuple[Any, Any, Any]] = field(default_factory=list)
+
+    def _collect_path_counters_snapshot(self) -> dict[str, dict[str, int]]:
+        snapshot: dict[str, dict[str, int]] = {}
+        for key, ctr in self.path_counters.items():
+            snapshot[key] = ctr.to_dict()
+        for key, ov in self.overrides.items():
+            if isinstance(ov, DeviceAotKernelOverride):
+                ov_d = ov._path_counters.to_dict()
+                if key in snapshot:
+                    snapshot[key] = {
+                        "fast_path_hits": snapshot[key]["fast_path_hits"]
+                        + ov_d["fast_path_hits"],
+                        "slow_path_bind_triggers": snapshot[key][
+                            "slow_path_bind_triggers"
+                        ]
+                        + ov_d["slow_path_bind_triggers"],
+                    }
+                else:
+                    snapshot[key] = ov_d
+        return {k: snapshot[k] for k in sorted(snapshot)}
+
+    def _collect_diagnostics_snapshot(
+        self, bindings_snapshot: list[tuple[Any, Any, Any]]
+    ) -> dict[str, Any]:
+        plugin_diags: list[dict[str, Any]] = []
+        for plugin, handle, engine_ctx in bindings_snapshot:
+            diag = _invoke_plugin_diagnostics(plugin, handle, engine_ctx)
+            if diag:
+                plugin_diags.append(diag)
+        merged: dict[str, Any] = (
+            _merge_diagnostic_dicts_across_ranks(plugin_diags) if plugin_diags else {}
+        )
+        path_snapshot = self._collect_path_counters_snapshot()
+        has_nonzero_path = any(
+            c["fast_path_hits"] > 0 or c["slow_path_bind_triggers"] > 0
+            for c in path_snapshot.values()
+        )
+        if path_snapshot and (has_nonzero_path or bool(merged)):
+            existing_pc = merged.get("dispatch_path_counters")
+            if isinstance(existing_pc, dict):
+                merged_pc = dict(existing_pc)
+                for k, v in path_snapshot.items():
+                    merged_pc.setdefault(k, v)
+                merged["dispatch_path_counters"] = merged_pc
+            else:
+                merged["dispatch_path_counters"] = path_snapshot
+        return merged
 
     def to_report(self) -> dict[str, Any]:
         """Return strictly additive wire fields when kernel loading is configured, else empty dict."""
@@ -1472,6 +2211,7 @@ class KernelLoadStatus:
         with get_process_kernel_registry()._lock:
             raw_stats_items = [(k, v.to_dict()) for k, v in self.dispatch_stats.items()]
             handles_snapshot = list(self.plugin_dispatch_handles)
+            bindings_snapshot = list(self.plugin_diagnostic_bindings)
         stats_dict = dict(sorted(raw_stats_items, key=lambda kv: kv[0]))
         for handle in handles_snapshot:
             for key, plugin_counters in _extract_plugin_handle_stats(handle).items():
@@ -1480,10 +2220,13 @@ class KernelLoadStatus:
                 else:
                     stats_dict[key] = dict(plugin_counters)
         stats_dict = dict(sorted(stats_dict.items(), key=lambda kv: kv[0]))
+        plugin_diag = self._collect_diagnostics_snapshot(bindings_snapshot)
         if self.worker_boot_id:
             out["worker_boot_id"] = self.worker_boot_id
         if self.rank is not None:
             out["rank"] = int(self.rank)
+        if plugin_diag:
+            out["plugin_post_deploy_diagnostics"] = plugin_diag
         if stats_dict or self.loaded_kernel_keys:
             for key in self.loaded_kernel_keys:
                 stats_dict.setdefault(key, KernelKeyDispatchStats().to_dict())
@@ -1503,6 +2246,10 @@ class KernelLoadStatus:
                 if self.dispatch_manifest_digest:
                     rank_entry["dispatch_manifest_digest"] = (
                         self.dispatch_manifest_digest
+                    )
+                if plugin_diag:
+                    rank_entry["plugin_post_deploy_diagnostics"] = copy.deepcopy(
+                        plugin_diag
                     )
                 out["worker_ranks"] = [rank_entry]
         return out
@@ -2486,6 +3233,63 @@ class PluginDeviceLauncherAdapter:
 
         return _plugin_dispatched
 
+    def build_inplace_callable(
+        self,
+        local_kernel_key: str,
+        *,
+        stock_fallback: Callable[..., Any] | None = None,
+        backend: DriverBackend | None = None,
+        torch_module: Any | None = None,
+        workspace_allocator: Callable[[int, int], tuple[Any, int]] | None = None,
+    ) -> Callable[..., Any] | None:
+        """Build a metered zero-alloc in-place/destination-passing callable, or None."""
+        ov = self.get_override(local_kernel_key)
+        if ov is None:
+            return None
+        inner = ov.load_inplace_callable(
+            backend=backend,
+            torch_module=torch_module,
+            workspace_allocator=workspace_allocator,
+        )
+        if inner is None:
+            return None
+        key = ov.local_kernel_key
+
+        def _plugin_dispatched_inplace(*args: Any, **kwargs: Any) -> Any:
+            if self._registry.is_override_disabled(key):
+                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if callable(stock_fallback):
+                    return stock_fallback(*args, **kwargs)
+                raise RuntimeError(f"Kernel override {key!r} is disabled")
+            try:
+                out = inner(*args, **kwargs)
+            except _DeviceAotShapeMismatch:
+                self._registry.record_shape_mismatch(key)
+                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if callable(stock_fallback):
+                    return stock_fallback(*args, **kwargs)
+                raise
+            except Exception:
+                self._registry.record_runtime_fallback(key, torch_mod=torch_module)
+                if callable(stock_fallback):
+                    return stock_fallback(*args, **kwargs)
+                raise
+            self._registry.record_execution_hit(
+                key, compiled=True, torch_mod=torch_module
+            )
+            return out
+
+        _plugin_dispatched_inplace._gpustack_device_launcher = getattr(  # type: ignore[attr-defined]
+            inner, "_gpustack_device_launcher", None
+        )
+        _plugin_dispatched_inplace._gpustack_path_counters = getattr(  # type: ignore[attr-defined]
+            inner, "_gpustack_path_counters", None
+        )
+        _plugin_dispatched_inplace._gpustack_inplace_alias_state = getattr(  # type: ignore[attr-defined]
+            inner, "_gpustack_inplace_alias_state", None
+        )
+        return _plugin_dispatched_inplace
+
     def record_forged_execution(
         self,
         local_kernel_key: str,
@@ -2520,6 +3324,7 @@ class KernelDispatchRegistry:
         self._registered_targets: set[str] = set()
         self._disabled_keys: set[str] = set()
         self._stats: dict[str, KernelKeyDispatchStats] = {}
+        self._path_counters: dict[str, DispatchPathCounters] = {}
 
     @property
     def worker_boot_id(self) -> str:
@@ -2589,6 +3394,54 @@ class KernelDispatchRegistry:
         with self._lock:
             st = self._stats_for_unlocked(local_kernel_key)
             st.shape_mismatches += 1
+
+    def _path_counters_for_unlocked(
+        self, local_kernel_key: str
+    ) -> DispatchPathCounters:
+        ctr = self._path_counters.get(local_kernel_key)
+        if ctr is None:
+            ctr = DispatchPathCounters()
+            self._path_counters[local_kernel_key] = ctr
+            self._status.path_counters[local_kernel_key] = ctr
+        return ctr
+
+    def record_fast_path_hit(self, local_kernel_key: str) -> None:
+        with self._lock:
+            self._path_counters_for_unlocked(local_kernel_key).fast_path_hits += 1
+
+    def record_slow_path_bind_trigger(self, local_kernel_key: str) -> None:
+        with self._lock:
+            self._path_counters_for_unlocked(
+                local_kernel_key
+            ).slow_path_bind_triggers += 1
+
+    def get_path_counters(
+        self, local_kernel_key: str | None = None
+    ) -> dict[str, dict[str, int]]:
+        with self._lock:
+            snap = self._status._collect_path_counters_snapshot()
+            for key, ctr in self._path_counters.items():
+                if key not in snap:
+                    snap[key] = ctr.to_dict()
+        if local_kernel_key is not None:
+            k = str(local_kernel_key).strip()
+            return {k: snap[k]} if k in snap else {}
+        return {k: snap[k] for k in sorted(snap)}
+
+    def collect_plugin_post_deploy_diagnostics(
+        self,
+        *,
+        handle: Any | None = None,
+        engine_ctx: Any = None,
+        plugin: LoadedEnginePlugin | None = None,
+    ) -> dict[str, Any]:
+        """Safely invoke active plugin collect_post_deploy_diagnostics (fail-open -> {})."""
+        if plugin is not None:
+            return _invoke_plugin_diagnostics(plugin, handle, engine_ctx)
+        with self._lock:
+            bindings = list(self._status.plugin_diagnostic_bindings)
+            status = self._status
+        return status._collect_diagnostics_snapshot(bindings)
 
     def record_runtime_fallback(
         self, local_kernel_key: str, *, torch_mod: Any | None = None
@@ -2692,12 +3545,14 @@ class KernelDispatchRegistry:
                 self._stats = {
                     k: KernelKeyDispatchStats() for k in loaded.loaded_kernel_keys
                 }
+                self._path_counters = {}
             else:
                 for k in loaded.loaded_kernel_keys:
                     self._stats.setdefault(k, KernelKeyDispatchStats())
             loaded.worker_boot_id = self._worker_boot_id
             loaded.rank = self._rank
             loaded.dispatch_stats = self._stats
+            loaded.path_counters = self._path_counters
             self._status = loaded
             if force:
                 self._disabled_keys.clear()
@@ -2735,14 +3590,38 @@ class KernelDispatchRegistry:
         with self._lock:
             self._registered_targets.add(target_name)
 
-    def register_plugin_dispatch_handle(self, handle: Any) -> None:
+    def register_plugin_dispatch_handle(
+        self,
+        handle: Any,
+        *,
+        plugin: LoadedEnginePlugin | None = None,
+        engine_ctx: Any = None,
+    ) -> None:
         if handle is None:
             return
+        raw_handle = handle
         if isinstance(handle, Mapping) and handle.get("handle") is not None:
             handle = handle["handle"]
         with self._lock:
             if handle not in self._status.plugin_dispatch_handles:
                 self._status.plugin_dispatch_handles.append(handle)
+            if plugin is not None:
+                replaced = False
+                for idx, (existing_p, existing_h, existing_ctx) in enumerate(
+                    self._status.plugin_diagnostic_bindings
+                ):
+                    if existing_p is plugin and existing_h is raw_handle:
+                        self._status.plugin_diagnostic_bindings[idx] = (
+                            plugin,
+                            raw_handle,
+                            engine_ctx if engine_ctx is not None else existing_ctx,
+                        )
+                        replaced = True
+                        break
+                if not replaced:
+                    self._status.plugin_diagnostic_bindings.append(
+                        (plugin, raw_handle, engine_ctx)
+                    )
 
     def install_plugin_dispatch(
         self,
@@ -2787,7 +3666,9 @@ class KernelDispatchRegistry:
         )
         handle = active_plugin.install_dispatch(engine_ctx, manifest_copy, adapter)
         if handle is not None:
-            self.register_plugin_dispatch_handle(handle)
+            self.register_plugin_dispatch_handle(
+                handle, plugin=active_plugin, engine_ctx=engine_ctx
+            )
         return handle
 
     @property
@@ -2803,6 +3684,7 @@ class KernelDispatchRegistry:
             self._registered_targets.clear()
             self._disabled_keys.clear()
             self._stats.clear()
+            self._path_counters.clear()
 
 
 _PROCESS_REGISTRY = KernelDispatchRegistry()
@@ -2895,6 +3777,7 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             or "kernel_dispatch_stats" in r
             or "kernel_dispatch_by_format" in r
             or "worker_ranks" in r
+            or "plugin_post_deploy_diagnostics" in r
         )
     ]
     if not present:
@@ -2921,6 +3804,7 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     by_boot_id: dict[str, dict[str, Any]] = {}
     anonymous_stats: list[dict[str, dict[str, int]]] = []
     anonymous_by_format: list[dict[str, dict[str, int]]] = []
+    anonymous_diags: list[tuple[int | None, dict[str, Any]]] = []
 
     def _parse_stats_map(raw_map: Any) -> dict[str, dict[str, int]]:
         parsed_map: dict[str, dict[str, int]] = {}
@@ -2933,18 +3817,27 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         w_bid = str(entry.get("worker_boot_id") or entry.get("boot_id") or "").strip()
         parsed_stats = _parse_stats_map(entry.get("kernel_dispatch_stats"))
         parsed_by_fmt = _parse_stats_map(entry.get("kernel_dispatch_by_format"))
+        raw_diag = entry.get("plugin_post_deploy_diagnostics")
+        parsed_diag: dict[str, Any] | None = (
+            {k: copy.deepcopy(v) for k, v in raw_diag.items() if k != "by_rank"}
+            if isinstance(raw_diag, dict) and raw_diag
+            else None
+        )
+        rank_val = entry.get("rank", entry.get("rank_id"))
+        rank_opt = (
+            int(rank_val)
+            if isinstance(rank_val, int) and not isinstance(rank_val, bool)
+            else None
+        )
         if not w_bid:
             if parsed_stats:
                 anonymous_stats.append(parsed_stats)
             if parsed_by_fmt:
                 anonymous_by_format.append(parsed_by_fmt)
+            if parsed_diag:
+                anonymous_diags.append((rank_opt, parsed_diag))
             return
-        rank_val = entry.get("rank", entry.get("rank_id", 0))
-        rank_int = (
-            int(rank_val)
-            if isinstance(rank_val, int) and not isinstance(rank_val, bool)
-            else 0
-        )
+        rank_int = rank_opt if rank_opt is not None else 0
         entry_digest = str(entry.get("dispatch_manifest_digest") or "").strip()
         existing = by_boot_id.get(w_bid)
         if existing is None:
@@ -2958,6 +3851,8 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 rec["kernel_dispatch_by_format"] = parsed_by_fmt
             if entry_digest:
                 rec["dispatch_manifest_digest"] = entry_digest
+            if parsed_diag:
+                rec["plugin_post_deploy_diagnostics"] = parsed_diag
             by_boot_id[w_bid] = rec
         else:
             prev_digest = str(existing.get("dispatch_manifest_digest") or "").strip()
@@ -2973,6 +3868,10 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                     existing["kernel_dispatch_by_format"] = parsed_by_fmt
                 else:
                     existing.pop("kernel_dispatch_by_format", None)
+                if parsed_diag:
+                    existing["plugin_post_deploy_diagnostics"] = parsed_diag
+                else:
+                    existing.pop("plugin_post_deploy_diagnostics", None)
             else:
                 if entry_digest and not prev_digest:
                     existing["dispatch_manifest_digest"] = entry_digest
@@ -2993,6 +3892,14 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                         else:
                             merged_fmt[fmt_name] = dict(v)
                     existing["kernel_dispatch_by_format"] = merged_fmt
+                if parsed_diag:
+                    prev_diag = existing.get("plugin_post_deploy_diagnostics")
+                    if isinstance(prev_diag, dict):
+                        existing["plugin_post_deploy_diagnostics"] = (
+                            _merge_same_boot_diagnostics(prev_diag, parsed_diag)
+                        )
+                    else:
+                        existing["plugin_post_deploy_diagnostics"] = parsed_diag
 
     for r in present:
         nested = r.get("worker_ranks")
@@ -3004,12 +3911,18 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             "kernel_dispatch_stats" in r
             or "kernel_dispatch_by_format" in r
             or "worker_boot_id" in r
+            or "plugin_post_deploy_diagnostics" in r
         ):
             _ingest_worker_entry(r)
 
     summed_stats: dict[str, dict[str, int]] = {}
     summed_by_format: dict[str, dict[str, int]] = {}
-    for w_entry in by_boot_id.values():
+    ordered_workers = sorted(
+        by_boot_id.values(),
+        key=lambda item: (int(item["rank"]), str(item["worker_boot_id"])),
+    )
+    diag_entries: list[tuple[int | None, str | None, dict[str, Any]]] = []
+    for w_entry in ordered_workers:
         for k, v in w_entry["kernel_dispatch_stats"].items():
             summed_stats[k] = (
                 _sum_stats(summed_stats[k], v) if k in summed_stats else dict(v)
@@ -3019,6 +3932,11 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 _sum_stats(summed_by_format[fmt_name], v)
                 if fmt_name in summed_by_format
                 else dict(v)
+            )
+        w_diag = w_entry.get("plugin_post_deploy_diagnostics")
+        if isinstance(w_diag, dict) and w_diag:
+            diag_entries.append(
+                (int(w_entry["rank"]), str(w_entry["worker_boot_id"]), w_diag)
             )
     for anon in anonymous_stats:
         for k, v in anon.items():
@@ -3032,6 +3950,8 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
                 if fmt_name in summed_by_format
                 else dict(v)
             )
+    for rank_opt, anon_diag in anonymous_diags:
+        diag_entries.append((rank_opt, None, anon_diag))
 
     out: dict[str, Any] = {"loaded_kernel_keys": common_keys}
     if digests:
@@ -3052,11 +3972,11 @@ def aggregate_kernel_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         out["kernel_dispatch_by_format"] = {
             k: summed_by_format[k] for k in sorted(summed_by_format)
         }
-    if by_boot_id:
-        out["worker_ranks"] = sorted(
-            by_boot_id.values(),
-            key=lambda item: (int(item["rank"]), str(item["worker_boot_id"])),
-        )
+    if ordered_workers:
+        out["worker_ranks"] = ordered_workers
+    merged_diags = _merge_cross_rank_diagnostics(diag_entries)
+    if merged_diags:
+        out["plugin_post_deploy_diagnostics"] = merged_diags
     return out
 
 
@@ -3211,6 +4131,7 @@ __all__ = [
     "UNSUPPORTED_KERNEL_ARTIFACT_ERROR",
     "DeviceAotKernelOverride",
     "DeviceAotLaunchContract",
+    "DispatchPathCounters",
     "KernelDispatchRegistry",
     "KernelKeyDispatchStats",
     "KernelLoadStatus",

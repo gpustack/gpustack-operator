@@ -2227,3 +2227,230 @@ def test_cuda_cooperative_launch_attribute_enum_and_kernel_params() -> None:
     assert ctypes.c_uint64.from_address(kparams[1]).value == 0x200000
     assert ctypes.c_uint64.from_address(kparams[2]).value == 0x900000
     assert ctypes.c_uint32.from_address(kparams[3]).value == 4
+
+
+def test_launch_table_inplace_aliasing_certified_roundtrip_and_validation() -> None:
+    """LaunchTable.inplace_aliasing_certified defaults to False and validates fail-closed."""
+    default_table = _make_rmsnorm_table()
+    assert default_table.inplace_aliasing_certified is False
+    default_dict = default_table.to_dict()
+    assert "inplaceAliasingCertified" not in default_dict
+    assert LaunchTable.from_dict(default_dict).inplace_aliasing_certified is False
+
+    certified_dict = dict(default_dict)
+    certified_dict["inplaceAliasingCertified"] = True
+    certified = LaunchTable.from_dict(certified_dict)
+    assert certified.inplace_aliasing_certified is True
+    assert certified.to_dict()["inplaceAliasingCertified"] is True
+    assert LaunchTable.from_json(certified.to_json()).inplace_aliasing_certified is True
+
+    for bad_val in ("true", 1, []):
+        bad_dict = dict(default_dict)
+        bad_dict["inplaceAliasingCertified"] = bad_val
+        with pytest.raises(LaunchTableError) as exc_info:
+            LaunchTable.from_dict(bad_dict)
+        assert exc_info.value.code == "LAUNCH_INVALID_TYPE"
+
+
+def test_fast_positional_launcher_lock_free_thread_local_and_compiled_exprs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """build_fast_positional_launcher is lock-free, thread-local, AST-free, and alias-safe."""
+    import concurrent.futures
+
+    import gpustack_engine_sentinel.device_launcher as dl_mod
+
+    table = LaunchTable(
+        schema_version=LAUNCH_TABLE_SCHEMA_VERSION,
+        source_dsl="triton",
+        architecture="sm_90a",
+        min_driver_version="550.0",
+        toolkit_version="12.6",
+        max_workspace_bytes=4096,
+        inplace_aliasing_certified=True,
+        abi_binding=AbiBinding(
+            inputs=(
+                TensorBinding(name="x", dtype="bf16", min_align_bytes=16),
+                TensorBinding(name="residual", dtype="bf16", min_align_bytes=16),
+                TensorBinding(name="weight", dtype="bf16", min_align_bytes=16),
+            ),
+            outputs=(
+                TensorBinding(name="y", dtype="bf16", min_align_bytes=16),
+                TensorBinding(name="residual_out", dtype="bf16", min_align_bytes=16),
+            ),
+            scalars=(ScalarBinding(name="eps", kind="f32"),),
+        ),
+        specialization_predicates=(
+            SpecializationPredicate(
+                kind="stride_eq", target="input:0", dim=-1, value=1
+            ),
+            SpecializationPredicate(
+                kind="dim_divisible", target="input:0", dim=-1, divisor=8
+            ),
+        ),
+        buckets=(
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=1,
+                max_inclusive=32,
+                kernel_symbol="fused_small",
+                grid_expr=("cdiv(num_tokens, 4)", "1", "1"),
+                block_dims=(128, 1, 1),
+                dynamic_smem_bytes=1024,
+                workspace_bytes_expr="num_tokens * 16",
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                    KernelParamSpec(offset=16, size=8, source="input_ptr:2"),
+                    KernelParamSpec(offset=24, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=32, size=8, source="output_ptr:1"),
+                    KernelParamSpec(offset=40, size=4, source="scalar:eps"),
+                    KernelParamSpec(offset=44, size=4, source="dim:input:0:0"),
+                    KernelParamSpec(offset=48, size=8, source="workspace_ptr"),
+                ),
+            ),
+            LaunchBucket(
+                axis="num_tokens",
+                min_inclusive=33,
+                max_inclusive=None,
+                kernel_symbol="fused_large",
+                grid_expr=("min(cdiv(num_tokens, 8), 64)", "2", "1"),
+                block_dims=(256, 1, 1),
+                dynamic_smem_bytes=2048,
+                workspace_bytes_expr="0",
+                kernel_params=(
+                    KernelParamSpec(offset=0, size=8, source="input_ptr:0"),
+                    KernelParamSpec(offset=8, size=8, source="input_ptr:1"),
+                    KernelParamSpec(offset=16, size=8, source="input_ptr:2"),
+                    KernelParamSpec(offset=24, size=8, source="output_ptr:0"),
+                    KernelParamSpec(offset=32, size=8, source="output_ptr:1"),
+                    KernelParamSpec(offset=40, size=4, source="scalar:eps"),
+                    KernelParamSpec(offset=44, size=4, source="dim:input:0:0"),
+                ),
+            ),
+        ),
+    )
+
+    stream_calls: list[int] = []
+    fake_torch = types.SimpleNamespace(
+        _C=types.SimpleNamespace(
+            _cuda_getCurrentRawStream=lambda dev: (
+                stream_calls.append(dev) or (0xCAFE00 + dev)
+            )
+        )
+    )
+    backend = _RecordingBackend(platform="cuda")
+    launcher = DeviceLauncher(
+        table,
+        binary_bytes=b"\x7fELF-fast-pos",
+        backend=backend,
+        torch_module=fake_torch,
+        workspace_allocator=lambda nbytes, _dev: (bytearray(nbytes), 0x880000),
+    )
+
+    # Arity and verified_aliases bounds fail closed at build time.
+    with pytest.raises(ValueError, match="arity mismatch"):
+        launcher.build_fast_positional_launcher(2, 2)
+    with pytest.raises(ValueError, match="out of bounds"):
+        launcher.build_fast_positional_launcher(3, 2, verified_aliases={2: 0})
+
+    fast_inplace = launcher.build_fast_positional_launcher(
+        3, 2, verified_aliases={0: 0, 1: 1}, fresh_outputs=False
+    )
+
+    # Prove zero AST eval on the hot path by poisoning _eval_ast_node after build!
+    def _forbid_ast(*_a: Any, **_kw: Any) -> int:
+        raise AssertionError("AST eval must not run on fast positional hot path")
+
+    monkeypatch.setattr(dl_mod, "_eval_ast_node", _forbid_ast)
+
+    x = _FakeTensor((10, 64), ptr=0x100000)
+    r = _FakeTensor((10, 64), ptr=0x200000)
+    w = _FakeTensor((64,), ptr=0x300000)
+
+    # Bucket 0: num_tokens=10 -> cdiv(10, 4) = 3, workspace = 160 B.
+    res0 = fast_inplace(x, r, w, x, r, 1e-5, device_id=0)
+    assert res0.ok is True
+    assert res0.bucket_index == 0
+    assert stream_calls == [0]
+    launch0 = backend.launches[-1]
+    assert launch0["grid"] == (3, 1, 1)
+    assert launch0["block"] == (128, 1, 1)
+    assert launch0["stream_ptr"] == 0xCAFE00
+    p_x, p_r, p_w, p_y, p_ro, eps_v, n_tok, ws_p = struct.unpack(
+        "<QQQQQfIQ", launch0["kernarg_bytes"]
+    )
+    assert (p_x, p_r, p_w, p_y, p_ro, n_tok, ws_p) == (
+        0x100000,
+        0x200000,
+        0x300000,
+        0x100000,
+        0x200000,
+        10,
+        0x880000,
+    )
+    assert abs(eps_v - 1e-5) < 1e-7
+
+    # Bucket 1: num_tokens=640 -> min(cdiv(640, 8), 64) = 64.
+    x_big = _FakeTensor((640, 64), ptr=0x400000)
+    r_big = _FakeTensor((640, 64), ptr=0x500000)
+    res1 = fast_inplace(x_big, r_big, w, x_big, r_big, 1e-6, device_id=0)
+    assert res1.ok is True
+    assert res1.bucket_index == 1
+    assert backend.launches[-1]["grid"] == (64, 2, 1)
+
+    # Lock-free guarantee: holding state.lock MUST NOT block hot-path fast_inplace!
+    state = launcher._devices[0]
+    with state.lock:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(
+                    lambda tid=tid: (
+                        fast_inplace(
+                            _FakeTensor((12, 64), ptr=0x110000 + tid * 0x1000),
+                            _FakeTensor((12, 64), ptr=0x210000 + tid * 0x1000),
+                            w,
+                            _FakeTensor((12, 64), ptr=0x110000 + tid * 0x1000),
+                            _FakeTensor((12, 64), ptr=0x210000 + tid * 0x1000),
+                            1e-6,
+                            device_id=0,
+                            stream_ptr=0xBEEF + tid,
+                        ),
+                        ctypes.addressof(
+                            fast_inplace._gpustack_tls.state[13][0].buffer
+                        ),
+                    )
+                )
+                for tid in range(4)
+            ]
+            results = [f.result(timeout=5.0) for f in futs]
+    assert all(r_item.ok for r_item, _ in results)
+    buf_addrs = {addr for _, addr in results}
+    assert len(buf_addrs) >= 2
+
+    # Partial overlap between out0 and input0 fails closed even with verified_aliases={0:0, 1:1}.
+    partial_x = _FakeTensor((10, 64), ptr=0x100010, storage=x.untyped_storage())
+    res_partial = fast_inplace(x, r, w, partial_x, r, 1e-6, device_id=0)
+    assert res_partial.ok is False
+    assert res_partial.reason == "shape_mismatches"
+    assert "LAUNCH_ALIAS_MISMATCH" in (res_partial.detail or "")
+
+    # Non-aliased overlap (out0 overlaps residual/input1) fails closed.
+    res_cross = fast_inplace(x, r, w, r, x, 1e-6, device_id=0)
+    assert res_cross.ok is False
+    assert res_cross.reason == "shape_mismatches"
+    assert "LAUNCH_STORAGE_OVERLAP" in (res_cross.detail or "")
+
+    # Negative stride fails closed.
+    bad_stride = _FakeTensor((10, 64), ptr=0x600000, strides=(-64, 1))
+    res_neg = fast_inplace(bad_stride, r, w, bad_stride, r, 1e-6, device_id=0)
+    assert res_neg.ok is False
+    assert res_neg.reason == "shape_mismatches"
+
+    # Zero-axis noop succeeds without launching.
+    before_count = len(backend.launches)
+    x_zero = _FakeTensor((0, 64), ptr=0x100000)
+    r_zero = _FakeTensor((0, 64), ptr=0x200000)
+    res_noop = fast_inplace(x_zero, r_zero, w, x_zero, r_zero, 1e-6, device_id=0)
+    assert res_noop.ok is True and res_noop.noop is True
+    assert len(backend.launches) == before_count

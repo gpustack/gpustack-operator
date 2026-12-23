@@ -440,6 +440,188 @@ def eval_bounded_int_expr(expr: str, variables: Mapping[str, int]) -> int:
     return _eval_ast_node(tree, variables, expr)
 
 
+def _compile_axis_ast_node(
+    node: ast.AST, axis_name: str, expr: str
+) -> tuple[int | None, Callable[[int], int] | None]:
+    """Compile a validated bounded integer AST into a direct single-axis closure (zero eval()).
+
+    Returns ``(const_val, None)`` when the node folds to a compile-time integer constant,
+    ``(None, fn)`` when the node depends only on ``axis_name``, or ``(None, None)`` if it
+    references any other variable name.
+    """
+    if isinstance(node, ast.Expression):
+        return _compile_axis_ast_node(node.body, axis_name, expr)
+    if isinstance(node, ast.Constant):
+        return _check_int64(int(node.value), expr), None
+    if isinstance(node, ast.Name):
+        if node.id == axis_name:
+            return None, lambda x: x
+        return None, None
+    if isinstance(node, ast.UnaryOp):
+        c_val, fn = _compile_axis_ast_node(node.operand, axis_name, expr)
+        is_neg = isinstance(node.op, ast.USub)
+        if c_val is not None:
+            return _check_int64(-c_val if is_neg else c_val, expr), None
+        if fn is None:
+            return None, None
+        if not is_neg:
+            return None, fn
+        return None, lambda x, _fn=fn, _e=expr: _check_int64(-_fn(x), _e)
+    if isinstance(node, ast.BinOp):
+        lc, lfn = _compile_axis_ast_node(node.left, axis_name, expr)
+        rc, rfn = _compile_axis_ast_node(node.right, axis_name, expr)
+        if (lc is None and lfn is None) or (rc is None and rfn is None):
+            return None, None
+        if lc is not None and rc is not None:
+            if isinstance(node.op, ast.Add):
+                return _check_int64(lc + rc, expr), None
+            if isinstance(node.op, ast.Sub):
+                return _check_int64(lc - rc, expr), None
+            if isinstance(node.op, ast.Mult):
+                return _check_int64(lc * rc, expr), None
+            if rc == 0:
+                return None, lambda _x, _e=expr: _raise_expr_div_zero(_e)
+            if isinstance(node.op, ast.FloorDiv):
+                return _check_int64(lc // rc, expr), None
+            return _check_int64(lc % rc, expr), None
+        lf = (lambda _x, _c=lc: _c) if lc is not None else lfn
+        rf = (lambda _x, _c=rc: _c) if rc is not None else rfn
+        assert lf is not None
+        assert rf is not None
+        if isinstance(node.op, ast.Add):
+            return None, lambda x, _l=lf, _r=rf, _e=expr: _check_int64(
+                _l(x) + _r(x), _e
+            )
+        if isinstance(node.op, ast.Sub):
+            return None, lambda x, _l=lf, _r=rf, _e=expr: _check_int64(
+                _l(x) - _r(x), _e
+            )
+        if isinstance(node.op, ast.Mult):
+            return None, lambda x, _l=lf, _r=rf, _e=expr: _check_int64(
+                _l(x) * _r(x), _e
+            )
+        if isinstance(node.op, ast.FloorDiv):
+
+            def _div(
+                x: int,
+                _l: Callable[[int], int] = lf,
+                _r: Callable[[int], int] = rf,
+                _e: str = expr,
+            ) -> int:
+                rv = _r(x)
+                if rv == 0:
+                    raise LaunchTableError(
+                        "LAUNCH_EXPR_DIV_ZERO", f"Division by zero in {_e!r}"
+                    )
+                return _check_int64(_l(x) // rv, _e)
+
+            return None, _div
+
+        def _mod(
+            x: int,
+            _l: Callable[[int], int] = lf,
+            _r: Callable[[int], int] = rf,
+            _e: str = expr,
+        ) -> int:
+            rv = _r(x)
+            if rv == 0:
+                raise LaunchTableError(
+                    "LAUNCH_EXPR_DIV_ZERO", f"Division by zero in {_e!r}"
+                )
+            return _check_int64(_l(x) % rv, _e)
+
+        return None, _mod
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn_name = node.func.id
+        compiled_args = [_compile_axis_ast_node(a, axis_name, expr) for a in node.args]
+        if any(c is None and f is None for c, f in compiled_args):
+            return None, None
+        if all(c is not None for c, _ in compiled_args):
+            const_vals = [c for c, _ in compiled_args if c is not None]
+            if fn_name == "cdiv":
+                num, den = const_vals
+                if den <= 0:
+                    return None, lambda _x, _e=expr: _raise_cdiv_nonpositive(_e)
+                return _check_int64((num + den - 1) // den, expr), None
+            if fn_name == "min":
+                return min(const_vals), None
+            return max(const_vals), None
+        if fn_name == "cdiv":
+            (nc, nfn), (dc, dfn) = compiled_args
+            nf = (lambda _x, _c=nc: _c) if nc is not None else nfn
+            assert nf is not None
+            if dc is not None:
+                if dc <= 0:
+                    return None, lambda _x, _e=expr: _raise_cdiv_nonpositive(_e)
+                dm1 = dc - 1
+                return None, lambda x, _n=nf, _d=dc, _dm1=dm1, _e=expr: _check_int64(
+                    (_n(x) + _dm1) // _d, _e
+                )
+            assert dfn is not None
+
+            def _cdiv(
+                x: int,
+                _n: Callable[[int], int] = nf,
+                _d: Callable[[int], int] = dfn,
+                _e: str = expr,
+            ) -> int:
+                dv = _d(x)
+                if dv <= 0:
+                    raise LaunchTableError(
+                        "LAUNCH_EXPR_DIV_ZERO",
+                        f"cdiv divisor must be positive in {_e!r}",
+                    )
+                return _check_int64((_n(x) + dv - 1) // dv, _e)
+
+            return None, _cdiv
+        arg_fns = tuple(
+            (lambda _x, _c=c: _c) if c is not None else f
+            for c, f in compiled_args
+            if c is not None or f is not None
+        )
+        if fn_name == "min":
+            if len(arg_fns) == 2:
+                f0, f1 = arg_fns
+                return (
+                    None,
+                    lambda x, _a=f0, _b=f1: (
+                        av if (av := _a(x)) <= (bv := _b(x)) else bv
+                    ),
+                )
+            return None, lambda x, _fs=arg_fns: min(f(x) for f in _fs)
+        if len(arg_fns) == 2:
+            f0, f1 = arg_fns
+            return (
+                None,
+                lambda x, _a=f0, _b=f1: av if (av := _a(x)) >= (bv := _b(x)) else bv,
+            )
+        return None, lambda x, _fs=arg_fns: max(f(x) for f in _fs)
+    return None, None
+
+
+def _raise_expr_div_zero(expr: str) -> int:
+    raise LaunchTableError("LAUNCH_EXPR_DIV_ZERO", f"Division by zero in {expr!r}")
+
+
+def _raise_cdiv_nonpositive(expr: str) -> int:
+    raise LaunchTableError(
+        "LAUNCH_EXPR_DIV_ZERO", f"cdiv divisor must be positive in {expr!r}"
+    )
+
+
+def _compile_fast_axis_expr(
+    expr: str, axis_name: str
+) -> tuple[int | None, Callable[[int], int] | None]:
+    """Compile a validated launch expression into a constant or zero-AST axis callable."""
+    stripped = expr.strip()
+    if stripped.isascii() and stripped.isdigit() and len(stripped) <= 19:
+        return _check_int64(int(stripped), expr), None
+    if stripped == axis_name:
+        return None, lambda x: x
+    tree = _compile_validated_ast(expr)
+    return _compile_axis_ast_node(tree, axis_name, expr)
+
+
 # ---------------------------------------------------------------------------
 # gpustack-kernel-launch/v1 Schema Dataclasses
 # ---------------------------------------------------------------------------
@@ -1142,8 +1324,14 @@ class LaunchTable:
     specialization_predicates: tuple[SpecializationPredicate, ...] = ()
     tma_descriptors: tuple[TmaDescriptorSpec, ...] = ()
     buckets: tuple[LaunchBucket, ...] = ()
+    inplace_aliasing_certified: bool = False
 
     def validate(self, *, max_workspace_cap: int = MAX_DEFAULT_WORKSPACE_BYTES) -> None:
+        if not isinstance(self.inplace_aliasing_certified, bool):
+            raise LaunchTableError(
+                "LAUNCH_INVALID_TYPE",
+                "inplaceAliasingCertified must be a boolean",
+            )
         if self.schema_version != LAUNCH_TABLE_SCHEMA_VERSION:
             raise LaunchTableError(
                 "LAUNCH_INVALID_SCHEMA_VERSION",
@@ -1254,7 +1442,7 @@ class LaunchTable:
         return self.buckets[idx] if idx is not None else None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schemaVersion": self.schema_version,
             "sourceDsl": self.source_dsl,
             "architecture": self.architecture,
@@ -1268,6 +1456,9 @@ class LaunchTable:
             "tmaDescriptors": [t.to_dict() for t in self.tma_descriptors],
             "buckets": [b.to_dict() for b in self.buckets],
         }
+        if self.inplace_aliasing_certified:
+            out["inplaceAliasingCertified"] = True
+        return out
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, sort_keys=False)
@@ -1280,6 +1471,12 @@ class LaunchTable:
         preds_raw = obj.get("specializationPredicates")
         tma_raw = obj.get("tmaDescriptors")
         buckets_raw = obj.get("buckets")
+        inplace_raw = obj.get("inplaceAliasingCertified", False)
+        if not isinstance(inplace_raw, bool):
+            raise LaunchTableError(
+                "LAUNCH_INVALID_TYPE",
+                "inplaceAliasingCertified must be a boolean",
+            )
         if preds_raw is None:
             preds_raw = []
         if tma_raw is None:
@@ -1326,6 +1523,7 @@ class LaunchTable:
             ),
             tma_descriptors=tuple(TmaDescriptorSpec.from_dict(t) for t in tma_raw),
             buckets=tuple(LaunchBucket.from_dict(b) for b in buckets_raw),
+            inplace_aliasing_certified=inplace_raw,
         )
         table.validate(max_workspace_cap=max_workspace_cap)
         return table
@@ -2647,23 +2845,10 @@ class DeviceLauncher:
             return get_device_workspace(device_id)[2]
         return 0
 
-    def _get_or_create_kernarg_entry(
-        self,
-        state: _DeviceState,
-        bucket_idx: int,
-        sig_key: tuple[Any, ...],
-        pack_plan: KernargPackPlan,
-        is_rocm: bool,
+    @staticmethod
+    def _allocate_kernarg_entry(
+        pack_plan: KernargPackPlan, is_rocm: bool
     ) -> _CachedKernargEntry:
-        cache_key = (bucket_idx, sig_key)
-        entry = state.kernarg_cache.get(cache_key)
-        if entry is not None:
-            return entry
-
-        if len(state.kernarg_cache) >= self._max_cache_entries:
-            oldest_key = next(iter(state.kernarg_cache))
-            del state.kernarg_cache[oldest_key]
-
         p_ptr = (
             HIP_LAUNCH_PARAM_BUFFER_POINTER
             if is_rocm
@@ -2692,13 +2877,32 @@ class DeviceLauncher:
                 *(ctypes.c_void_p(buf_addr + slot.offset) for slot in pack_plan.slots)
             )
         )
-        entry = _CachedKernargEntry(
+        return _CachedKernargEntry(
             buffer=buf,
             size_c=size_c,
             extra=extra,
             cuda_config=cuda_cfg,
             kernel_params=kernel_params,
         )
+
+    def _get_or_create_kernarg_entry(
+        self,
+        state: _DeviceState,
+        bucket_idx: int,
+        sig_key: tuple[Any, ...],
+        pack_plan: KernargPackPlan,
+        is_rocm: bool,
+    ) -> _CachedKernargEntry:
+        cache_key = (bucket_idx, sig_key)
+        entry = state.kernarg_cache.get(cache_key)
+        if entry is not None:
+            return entry
+
+        if len(state.kernarg_cache) >= self._max_cache_entries:
+            oldest_key = next(iter(state.kernarg_cache))
+            del state.kernarg_cache[oldest_key]
+
+        entry = self._allocate_kernarg_entry(pack_plan, is_rocm)
         state.kernarg_cache[cache_key] = entry
         return entry
 
@@ -3174,6 +3378,871 @@ class DeviceLauncher:
         return LaunchResult(
             ok=True, fallback=False, noop=False, bucket_index=bucket_idx
         )
+
+    def _fill_fast_tensor_arrays(
+        self,
+        args: tuple[Any, ...],
+        offset: int,
+        arity: int,
+        bindings: tuple[tuple[str, int, bool, str], ...],
+        ptrs: list[int],
+        shapes: list[tuple[int, ...] | None],
+        strides_arr: list[tuple[int, ...] | None],
+        dtypes: list[str],
+        eb_arr: list[int],
+        ranges_arr: list[_TensorRange | None],
+        *,
+        is_output: bool,
+        skip_overlap: bool,
+    ) -> tuple[tuple[int, ...] | None, LaunchResult | None]:
+        label = "output" if is_output else "input"
+        missing_code = "LAUNCH_MISSING_OUTPUT" if is_output else "LAUNCH_MISSING_INPUT"
+        first_shape: tuple[int, ...] | None = None
+        for idx in range(arity):
+            tensor = args[offset + idx]
+            exp_dtype, min_align, is_opt, bname = bindings[idx]
+            if tensor is None:
+                if not is_opt:
+                    return None, self._fallback(
+                        "shape_mismatches",
+                        f"{missing_code}: required {label}:{idx} ({bname}) is None",
+                    )
+                ptrs[idx] = 0
+                shapes[idx] = None
+                strides_arr[idx] = None
+                dtypes[idx] = ""
+                eb_arr[idx] = 0
+                if not skip_overlap:
+                    ranges_arr[idx] = None
+                continue
+            shape = _tensor_shape(tensor)
+            strides = _tensor_strides(tensor, shape)
+            dtype = canonical_dlpack_dtype(tensor.dtype)
+            elem_bytes = _tensor_elem_bytes(tensor, dtype)
+            ptr = int(tensor.data_ptr())
+            if not skip_overlap:
+                try:
+                    ranges_arr[idx] = _tensor_byte_range(
+                        tensor, shape, strides, elem_bytes
+                    )
+                except OverflowError as exc:
+                    return None, self._fallback(
+                        "shape_mismatches", f"LAUNCH_INT64_OVERFLOW: {exc}"
+                    )
+            elif ptr < 0 or ptr > INT64_MAX:
+                return None, self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_INT64_OVERFLOW: ptr {ptr} out of bounds",
+                )
+            elif any(d < 0 or d > INT64_MAX for d in shape) or any(
+                s < 0 or s > INT64_MAX for s in strides
+            ):
+                return None, self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_INT64_OVERFLOW: {label}:{idx} shape/stride out of int64 bounds",
+                )
+            if dtype != exp_dtype:
+                return None, self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_DTYPE_MISMATCH: {label}:{idx} got {dtype!r}, expected {exp_dtype!r}",
+                )
+            if ptr % min_align != 0:
+                return None, self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_ALIGN_MISMATCH: {label}:{idx} ptr=0x{ptr:x} not aligned to {min_align}",
+                )
+            ptrs[idx] = ptr
+            shapes[idx] = shape
+            strides_arr[idx] = strides
+            dtypes[idx] = dtype
+            eb_arr[idx] = elem_bytes
+            if first_shape is None and shape:
+                first_shape = shape
+        return first_shape, None
+
+    def _validate_fast_overlap(
+        self,
+        args: tuple[Any, ...],
+        in_arity: int,
+        out_arity: int,
+        in_ptrs: list[int],
+        in_shapes: list[tuple[int, ...] | None],
+        in_strides: list[tuple[int, ...] | None],
+        in_dtypes: list[str],
+        in_ranges: list[_TensorRange | None],
+        out_ptrs: list[int],
+        out_shapes: list[tuple[int, ...] | None],
+        out_strides: list[tuple[int, ...] | None],
+        out_dtypes: list[str],
+        out_ranges: list[_TensorRange | None],
+        static_aliases: dict[int, int],
+        verified_alias_map: dict[int, int],
+    ) -> LaunchResult | None:
+        for out_idx in range(out_arity):
+            if out_shapes[out_idx] is None:
+                continue
+            out_t = args[in_arity + out_idx]
+            o_range = out_ranges[out_idx]
+            static_in = static_aliases.get(out_idx)
+            verified_in = verified_alias_map.get(out_idx)
+            for in_idx in range(in_arity):
+                if in_shapes[in_idx] is None:
+                    continue
+                in_t = args[in_idx]
+                if static_in == in_idx:
+                    if out_t is not in_t and (
+                        out_ptrs[out_idx] != in_ptrs[in_idx]
+                        or out_shapes[out_idx] != in_shapes[in_idx]
+                        or out_strides[out_idx] != in_strides[in_idx]
+                        or out_dtypes[out_idx] != in_dtypes[in_idx]
+                    ):
+                        return self._fallback(
+                            "shape_mismatches",
+                            f"LAUNCH_ALIAS_MISMATCH: output:{out_idx} must exactly alias input:{in_idx}",
+                        )
+                elif verified_in == in_idx:
+                    if (
+                        out_t is not in_t
+                        and _ranges_overlap(o_range, in_ranges[in_idx])
+                        and (
+                            out_ptrs[out_idx] != in_ptrs[in_idx]
+                            or out_shapes[out_idx] != in_shapes[in_idx]
+                            or out_strides[out_idx] != in_strides[in_idx]
+                            or out_dtypes[out_idx] != in_dtypes[in_idx]
+                        )
+                    ):
+                        return self._fallback(
+                            "shape_mismatches",
+                            f"LAUNCH_ALIAS_MISMATCH: output:{out_idx} partially overlaps input:{in_idx}",
+                        )
+                elif out_t is in_t or _ranges_overlap(o_range, in_ranges[in_idx]):
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_STORAGE_OVERLAP: non-aliased output:{out_idx} overlaps input:{in_idx}",
+                    )
+            for other_idx in range(out_idx + 1, out_arity):
+                if out_shapes[other_idx] is None:
+                    continue
+                if out_t is args[in_arity + other_idx] or _ranges_overlap(
+                    o_range, out_ranges[other_idx]
+                ):
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_STORAGE_OVERLAP: output:{out_idx} overlaps output:{other_idx}",
+                    )
+        return None
+
+    def _validate_fast_predicates(
+        self,
+        in_ptrs: list[int],
+        in_shapes: list[tuple[int, ...] | None],
+        in_strides: list[tuple[int, ...] | None],
+        in_dtypes: list[str],
+        out_ptrs: list[int],
+        out_shapes: list[tuple[int, ...] | None],
+        out_strides: list[tuple[int, ...] | None],
+        out_dtypes: list[str],
+    ) -> LaunchResult | None:
+        for (
+            is_out,
+            p_idx,
+            kind,
+            align_bytes,
+            dim,
+            divisor,
+            value,
+            target,
+        ) in self._compiled_predicates:
+            p_shape = out_shapes[p_idx] if is_out else in_shapes[p_idx]
+            if p_shape is None:
+                continue
+            p_ptr = out_ptrs[p_idx] if is_out else in_ptrs[p_idx]
+            p_strides = out_strides[p_idx] if is_out else in_strides[p_idx]
+            p_dtype = out_dtypes[p_idx] if is_out else in_dtypes[p_idx]
+            assert p_strides is not None
+            if kind == "ptr_align":
+                assert align_bytes is not None
+                if p_ptr % align_bytes != 0:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_PREDICATE_ALIGN: {target} ptr=0x{p_ptr:x} "
+                        f"not aligned to {align_bytes} B",
+                    )
+            elif kind == "dim_divisible":
+                assert dim is not None
+                assert divisor is not None
+                dim_idx = dim + len(p_shape) if dim < 0 else dim
+                if not (0 <= dim_idx < len(p_shape)) or p_shape[dim_idx] % divisor != 0:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_PREDICATE_DIV: {target} dim[{dim}] "
+                        f"not divisible by {divisor} (shape={p_shape})",
+                    )
+            elif kind == "dim_eq":
+                assert dim is not None
+                assert isinstance(value, int)
+                dim_idx = dim + len(p_shape) if dim < 0 else dim
+                if not (0 <= dim_idx < len(p_shape)) or p_shape[dim_idx] != value:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_PREDICATE_DIM_EQ: {target} dim[{dim}] != "
+                        f"{value} (shape={p_shape})",
+                    )
+            elif kind == "stride_eq":
+                assert dim is not None
+                assert isinstance(value, int)
+                dim_idx = dim + len(p_strides) if dim < 0 else dim
+                if not (0 <= dim_idx < len(p_strides)) or p_strides[dim_idx] != value:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_PREDICATE_STRIDE_EQ: {target} stride[{dim}] != "
+                        f"{value} (strides={p_strides})",
+                    )
+            elif kind == "dtype_exact":
+                if p_dtype != value:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_PREDICATE_DTYPE: {target} dtype={p_dtype!r} != {value!r}",
+                    )
+            elif kind == "contiguous" and not is_strictly_contiguous(
+                p_shape, p_strides
+            ):
+                return self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_PREDICATE_CONTIGUOUS: {target} shape={p_shape} "
+                    f"strides={p_strides} is not strictly row-major contiguous",
+                )
+        return None
+
+    def _encode_fast_tma(
+        self,
+        backend: DriverBackend,
+        tma_targets: tuple[tuple[TmaDescriptorSpec, bool, int], ...],
+        in_ptrs: list[int],
+        in_shapes: list[tuple[int, ...] | None],
+        in_strides: list[tuple[int, ...] | None],
+        in_dtypes: list[str],
+        in_eb: list[int],
+        out_ptrs: list[int],
+        out_shapes: list[tuple[int, ...] | None],
+        out_strides: list[tuple[int, ...] | None],
+        out_dtypes: list[str],
+        out_eb: list[int],
+    ) -> tuple[dict[str, bytes] | None, LaunchResult | None]:
+        tma_bytes: dict[str, bytes] = {}
+        for tma, t_is_out, t_idx in tma_targets:
+            t_shape = out_shapes[t_idx] if t_is_out else in_shapes[t_idx]
+            if t_shape is None:
+                return None, self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_TMA_MISSING_TARGET: TMA target {tma.target} is None",
+                )
+            t_ptr = out_ptrs[t_idx] if t_is_out else in_ptrs[t_idx]
+            t_strides = out_strides[t_idx] if t_is_out else in_strides[t_idx]
+            assert t_strides is not None
+            t_dtype = out_dtypes[t_idx] if t_is_out else in_dtypes[t_idx]
+            t_eb = out_eb[t_idx] if t_is_out else in_eb[t_idx]
+            t_status, encoded = backend.encode_tma_descriptor(
+                spec=tma,
+                data_ptr=t_ptr,
+                dtype=t_dtype,
+                shape=t_shape,
+                strides=t_strides,
+                elem_bytes=t_eb,
+            )
+            if t_status != 0 or len(encoded) != 128:
+                return None, self._fallback(
+                    "runtime_fallbacks",
+                    f"LAUNCH_TMA_ENCODE_FAILED: descriptor {tma.name!r} status={t_status}",
+                    driver_status=t_status,
+                )
+            tma_bytes[tma.name] = encoded
+        return tma_bytes, None
+
+    @staticmethod
+    def _pack_fast_kernargs(
+        buf: Any,
+        pos_ops: tuple[tuple[int, int, int, int, str, Callable[..., Any]], ...],
+        in_ptrs: list[int],
+        out_ptrs: list[int],
+        scalar_vals: list[Any],
+        in_shapes: list[tuple[int, ...] | None],
+        out_shapes: list[tuple[int, ...] | None],
+        in_strides: list[tuple[int, ...] | None],
+        out_strides: list[tuple[int, ...] | None],
+        ws_ptr: int,
+        g_scratch_ptr: int,
+        tma_bytes: dict[str, bytes] | None,
+    ) -> None:
+        for kind_id, offset, p_idx, dim, key, pack_fn in pos_ops:
+            if kind_id == 0:
+                val: Any = in_ptrs[p_idx]
+            elif kind_id == 1:
+                val = out_ptrs[p_idx]
+            elif kind_id == 2:
+                val = scalar_vals[p_idx]
+            elif kind_id == 3:
+                sh = in_shapes[p_idx]
+                assert sh is not None
+                val = sh[dim]
+            elif kind_id == 4:
+                sh = out_shapes[p_idx]
+                assert sh is not None
+                val = sh[dim]
+            elif kind_id == 5:
+                st = in_strides[p_idx]
+                assert st is not None
+                val = st[dim]
+            elif kind_id == 6:
+                st = out_strides[p_idx]
+                assert st is not None
+                val = st[dim]
+            elif kind_id == 7:
+                val = ws_ptr
+            elif kind_id == 8:
+                val = g_scratch_ptr
+            elif kind_id == 9:
+                val = 0
+            else:
+                assert tma_bytes is not None
+                val = tma_bytes[key]
+            pack_fn(buf, offset, val)
+
+    def build_fast_positional_launcher(
+        self,
+        in_arity: int,
+        out_arity: int,
+        *,
+        verified_aliases: Mapping[int, int] | None = None,
+        fresh_outputs: bool = True,
+    ) -> Callable[..., LaunchResult]:
+        """Pre-compile a lock-free, zero-allocation positional launcher callable.
+
+        Returned callable signature::
+
+            fast_launch(
+                in_0, ..., in_{in_arity-1},
+                out_0, ..., out_{out_arity-1},
+                [scalar_0, ..., scalar_{n_scalars-1}],
+                *,
+                device_id=0,
+                stream_ptr=None,
+                in_graph_capture=False,
+            ) -> LaunchResult
+
+        Pre-compiles per-thread ``threading.local()`` kernarg buffers, ``CULaunchConfig``,
+        and ``kernel_params`` (eliminating ``state.lock`` on the hot path), caches
+        ``torch._C._cuda_getCurrentRawStream``, compiles single-axis bucket selection and
+        grid/workspace dimension expressions without per-call AST traversal, and packs
+        kernargs directly via C-level ``struct.Struct.pack_into``.
+        """
+        abi = self.table.abi_binding
+        if in_arity != len(abi.inputs) or out_arity != len(abi.outputs):
+            raise ValueError(
+                f"build_fast_positional_launcher arity mismatch: expected "
+                f"({len(abi.inputs)}, {len(abi.outputs)}), got ({in_arity}, {out_arity})"
+            )
+
+        static_aliases: dict[int, int] = {
+            idx: ob.alias_of
+            for idx, ob in enumerate(abi.outputs)
+            if ob.alias_of is not None
+        }
+        verified_alias_map: dict[int, int] = {}
+        if verified_aliases:
+            for raw_o, raw_i in verified_aliases.items():
+                o_idx = int(raw_o)
+                i_idx = int(raw_i)
+                if not (0 <= o_idx < out_arity) or not (0 <= i_idx < in_arity):
+                    raise ValueError(
+                        f"verified_aliases entry ({o_idx} -> {i_idx}) out of bounds "
+                        f"for arity ({in_arity}, {out_arity})"
+                    )
+                verified_alias_map[o_idx] = i_idx
+
+        skip_overlap = bool(fresh_outputs and not static_aliases)
+        in_bindings = tuple(
+            (b.dtype, b.min_align_bytes, b.role == "optional_tensor", b.name)
+            for b in abi.inputs
+        )
+        out_bindings = tuple(
+            (b.dtype, b.min_align_bytes, b.role == "optional_tensor", b.name)
+            for b in abi.outputs
+        )
+        scalar_specs = tuple(
+            (sc.name, sc.kind in ("f32", "f64"), 1e-6 if sc.name == "eps" else 0)
+            for sc in abi.scalars
+        )
+        scalar_pos_map = {sc.name: idx for idx, sc in enumerate(abi.scalars)}
+        n_scalars = len(abi.scalars)
+        n_tensors = in_arity + out_arity
+        axis_name = self.table.buckets[0].axis
+        axis_scalar_idx = scalar_pos_map.get(axis_name, -1)
+
+        buckets = self.table.buckets
+        single_bucket = len(buckets) == 1
+        b0_min = buckets[0].min_inclusive
+        b0_max = (
+            buckets[0].max_inclusive
+            if buckets[0].max_inclusive is not None
+            else INT64_MAX
+        )
+        sorted_bucket_ranges = tuple(
+            sorted(
+                (
+                    (
+                        b.min_inclusive,
+                        b.max_inclusive if b.max_inclusive is not None else INT64_MAX,
+                        idx,
+                    )
+                    for idx, b in enumerate(buckets)
+                ),
+                key=lambda item: item[0],
+            )
+        )
+
+        compiled_buckets = tuple(
+            (
+                *_compile_fast_axis_expr(b.grid_expr[0], b.axis),
+                b.grid_expr[0],
+                *_compile_fast_axis_expr(b.grid_expr[1], b.axis),
+                b.grid_expr[1],
+                *_compile_fast_axis_expr(b.grid_expr[2], b.axis),
+                b.grid_expr[2],
+                *_compile_fast_axis_expr(b.workspace_bytes_expr, b.axis),
+                b.workspace_bytes_expr,
+                *b.block_dims,
+                b.dynamic_smem_bytes,
+                b.cluster_dims,
+                b.cooperative_grid,
+                b.pdl_enabled,
+                b.kernel_symbol,
+                tuple(
+                    (
+                        _KERNARG_KIND_IDS.get(slot.kind, 10),
+                        slot.offset,
+                        scalar_pos_map[slot.key]
+                        if slot.kind == "scalar"
+                        else slot.index,
+                        slot.dim,
+                        slot.key,
+                        struct.Struct(slot.struct_fmt).pack_into,
+                    )
+                    for slot in build_kernarg_pack_plan(b, abi).slots
+                ),
+            )
+            for b in buckets
+        )
+
+        has_predicates = bool(self._compiled_predicates)
+        tma_targets = tuple(
+            (tma, tma.target.startswith("output:"), int(tma.target.split(":", 1)[1]))
+            for tma in self.table.tma_descriptors
+        )
+        has_tma = bool(tma_targets)
+        has_workspace = self._has_workspace
+        use_shared_workspace = self._use_shared_workspace
+        is_triton = self.table.source_dsl == "triton"
+        devices_map = self._devices
+        tls = threading.local()
+
+        cached_stream_fn: list[Callable[[int], int] | None] = [self._raw_stream_fn]
+        if cached_stream_fn[0] is None:
+            tmod = self._torch_module
+            if tmod is None:
+                import sys as _sys
+
+                tmod = _sys.modules.get("torch")
+            c_mod = getattr(tmod, "_C", None) if tmod is not None else None
+            fast_sfn = (
+                getattr(c_mod, "_cuda_getCurrentRawStream", None)
+                if c_mod is not None
+                else None
+            )
+            if callable(fast_sfn):
+                cached_stream_fn[0] = fast_sfn
+                self._raw_stream_fn = fast_sfn
+
+        def _get_tls_state() -> Any:
+            st = getattr(tls, "state", None)
+            if st is None:
+                st = (
+                    [0] * in_arity,
+                    [None] * in_arity,
+                    [None] * in_arity,
+                    [""] * in_arity,
+                    [0] * in_arity,
+                    [None] * in_arity,
+                    [0] * out_arity,
+                    [None] * out_arity,
+                    [None] * out_arity,
+                    [""] * out_arity,
+                    [0] * out_arity,
+                    [None] * out_arity,
+                    [0] * n_scalars,
+                    {},
+                )
+                tls.state = st
+            return st
+
+        def _fast_launch(
+            *args: Any,
+            device_id: int = 0,
+            stream_ptr: int | None = None,
+            in_graph_capture: bool = False,
+        ) -> LaunchResult:
+            n_args = len(args)
+            if n_args < n_tensors or n_args > n_tensors + n_scalars:
+                return self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_ARITY_MISMATCH: expected {n_tensors}..{n_tensors + n_scalars} "
+                    f"positional args, got {n_args}",
+                )
+
+            (
+                in_ptrs,
+                in_shapes,
+                in_strides,
+                in_dtypes,
+                in_eb,
+                in_ranges,
+                out_ptrs,
+                out_shapes,
+                out_strides,
+                out_dtypes,
+                out_eb,
+                out_ranges,
+                scalar_vals,
+                bucket_scratch,
+            ) = _get_tls_state()
+
+            first_in_shape, err = self._fill_fast_tensor_arrays(
+                args,
+                0,
+                in_arity,
+                in_bindings,
+                in_ptrs,
+                in_shapes,
+                in_strides,
+                in_dtypes,
+                in_eb,
+                in_ranges,
+                is_output=False,
+                skip_overlap=skip_overlap,
+            )
+            if err is not None:
+                return err
+
+            _, err = self._fill_fast_tensor_arrays(
+                args,
+                in_arity,
+                out_arity,
+                out_bindings,
+                out_ptrs,
+                out_shapes,
+                out_strides,
+                out_dtypes,
+                out_eb,
+                out_ranges,
+                is_output=True,
+                skip_overlap=skip_overlap,
+            )
+            if err is not None:
+                return err
+
+            for s_idx in range(n_scalars):
+                _, is_float, default_v = scalar_specs[s_idx]
+                pos = n_tensors + s_idx
+                raw_v = args[pos] if pos < n_args else default_v
+                scalar_vals[s_idx] = float(raw_v) if is_float else int(raw_v)
+
+            if axis_scalar_idx >= 0:
+                eff_axis = int(scalar_vals[axis_scalar_idx])
+            elif first_in_shape is not None:
+                eff_axis = int(first_in_shape[0])
+            else:
+                return self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_AXIS_UNRESOLVED: axis {axis_name!r} could not be derived",
+                )
+            if eff_axis < 0 or eff_axis > INT64_MAX:
+                return self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_INT64_OVERFLOW: axis {axis_name}={eff_axis} outside [0, INT64_MAX]",
+                )
+            if eff_axis == 0:
+                return LaunchResult(ok=True, fallback=False, noop=True)
+
+            if not skip_overlap:
+                ov_err = self._validate_fast_overlap(
+                    args,
+                    in_arity,
+                    out_arity,
+                    in_ptrs,
+                    in_shapes,
+                    in_strides,
+                    in_dtypes,
+                    in_ranges,
+                    out_ptrs,
+                    out_shapes,
+                    out_strides,
+                    out_dtypes,
+                    out_ranges,
+                    static_aliases,
+                    verified_alias_map,
+                )
+                if ov_err is not None:
+                    return ov_err
+
+            if has_predicates:
+                pred_err = self._validate_fast_predicates(
+                    in_ptrs,
+                    in_shapes,
+                    in_strides,
+                    in_dtypes,
+                    out_ptrs,
+                    out_shapes,
+                    out_strides,
+                    out_dtypes,
+                )
+                if pred_err is not None:
+                    return pred_err
+
+            if single_bucket:
+                if b0_min <= eff_axis <= b0_max:
+                    bucket_idx = 0
+                else:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_NO_BUCKET: no bucket matches {axis_name}={eff_axis}",
+                    )
+            else:
+                bucket_idx = -1
+                for lo, hi, b_idx in sorted_bucket_ranges:
+                    if eff_axis < lo:
+                        break
+                    if eff_axis <= hi:
+                        bucket_idx = b_idx
+                        break
+                if bucket_idx < 0:
+                    return self._fallback(
+                        "shape_mismatches",
+                        f"LAUNCH_NO_BUCKET: no bucket matches {axis_name}={eff_axis}",
+                    )
+
+            (
+                gx_c,
+                gx_fn,
+                gx_raw,
+                gy_c,
+                gy_fn,
+                gy_raw,
+                gz_c,
+                gz_fn,
+                gz_raw,
+                ws_c,
+                ws_fn,
+                ws_raw,
+                bx,
+                by,
+                bz,
+                smem,
+                cluster_dims,
+                cooperative_grid,
+                pdl_enabled,
+                kernel_symbol,
+                pos_ops,
+            ) = compiled_buckets[bucket_idx]
+
+            try:
+                gx = (
+                    gx_c
+                    if gx_c is not None
+                    else (
+                        gx_fn(eff_axis)
+                        if gx_fn is not None
+                        else eval_bounded_int_expr(gx_raw, {axis_name: eff_axis})
+                    )
+                )
+                gy = (
+                    gy_c
+                    if gy_c is not None
+                    else (
+                        gy_fn(eff_axis)
+                        if gy_fn is not None
+                        else eval_bounded_int_expr(gy_raw, {axis_name: eff_axis})
+                    )
+                )
+                gz = (
+                    gz_c
+                    if gz_c is not None
+                    else (
+                        gz_fn(eff_axis)
+                        if gz_fn is not None
+                        else eval_bounded_int_expr(gz_raw, {axis_name: eff_axis})
+                    )
+                )
+                req_ws = (
+                    ws_c
+                    if ws_c is not None
+                    else (
+                        ws_fn(eff_axis)
+                        if ws_fn is not None
+                        else eval_bounded_int_expr(ws_raw, {axis_name: eff_axis})
+                    )
+                )
+            except LaunchTableError as exc:
+                return self._fallback("shape_mismatches", str(exc))
+
+            if gx <= 0 or gy <= 0 or gz <= 0:
+                return self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_ZERO_GRID: non-empty {axis_name}={eff_axis} evaluated to zero grid ({gx}, {gy}, {gz})",
+                )
+            if gx > UINT32_MAX or gy > UINT32_MAX or gz > UINT32_MAX:
+                return self._fallback(
+                    "shape_mismatches",
+                    f"LAUNCH_INT64_OVERFLOW: grid ({gx}, {gy}, {gz}) exceeds uint32 range",
+                )
+
+            state = devices_map.get(device_id)
+            if state is None:
+                state = self.ensure_initialized(device_id)
+
+            if req_ws != 0 or has_workspace:
+                if req_ws > state.workspace_bytes and use_shared_workspace:
+                    state = self.ensure_initialized(device_id)
+                if req_ws < 0 or req_ws > state.workspace_bytes:
+                    return self._fallback(
+                        "runtime_fallbacks",
+                        f"LAUNCH_WORKSPACE_EXCEEDED: required {req_ws} B > allocated {state.workspace_bytes} B",
+                    )
+                ws_ptr = state.workspace_ptr if req_ws > 0 else 0
+            else:
+                ws_ptr = 0
+
+            backend = self._backend
+            if backend is None:
+                backend = self._get_backend()
+
+            tma_bytes: dict[str, bytes] | None = None
+            if has_tma:
+                tma_bytes, tma_err = self._encode_fast_tma(
+                    backend,
+                    tma_targets,
+                    in_ptrs,
+                    in_shapes,
+                    in_strides,
+                    in_dtypes,
+                    in_eb,
+                    out_ptrs,
+                    out_shapes,
+                    out_strides,
+                    out_dtypes,
+                    out_eb,
+                )
+                if tma_err is not None:
+                    return tma_err
+
+            if stream_ptr is not None:
+                eff_stream = int(stream_ptr)
+            else:
+                sfn = cached_stream_fn[0]
+                if sfn is not None:
+                    eff_stream = int(sfn(device_id))
+                else:
+                    eff_stream = self._resolve_raw_stream(device_id, None)
+                    if self._raw_stream_fn is not None:
+                        cached_stream_fn[0] = self._raw_stream_fn
+
+            slot = state.slots[bucket_idx]
+            entry = bucket_scratch.get(bucket_idx)
+            if entry is None:
+                entry = self._allocate_kernarg_entry(
+                    slot.pack_plan, backend.platform == "rocm"
+                )
+                bucket_scratch[bucket_idx] = entry
+
+            try:
+                self._pack_fast_kernargs(
+                    entry.buffer,
+                    pos_ops,
+                    in_ptrs,
+                    out_ptrs,
+                    scalar_vals,
+                    in_shapes,
+                    out_shapes,
+                    in_strides,
+                    out_strides,
+                    ws_ptr,
+                    ws_ptr if (req_ws > 0 and is_triton) else 0,
+                    tma_bytes,
+                )
+            except (
+                struct.error,
+                IndexError,
+                KeyError,
+                OverflowError,
+                ValueError,
+            ) as exc:
+                return self._fallback("shape_mismatches", f"LAUNCH_PACK_ERROR: {exc}")
+
+            if getattr(backend, "_supports_kernel_params", False):
+                status = int(
+                    backend.launch_prepacked(
+                        slot.func_handle,
+                        gx,
+                        gy,
+                        gz,
+                        bx,
+                        by,
+                        bz,
+                        smem,
+                        eff_stream,
+                        entry.extra,
+                        entry.cuda_config,
+                        cluster_dims=cluster_dims,
+                        cooperative_grid=cooperative_grid,
+                        pdl_enabled=pdl_enabled,
+                        kernel_params=entry.kernel_params,
+                    )
+                )
+            else:
+                status = int(
+                    backend.launch_prepacked(
+                        slot.func_handle,
+                        gx,
+                        gy,
+                        gz,
+                        bx,
+                        by,
+                        bz,
+                        smem,
+                        eff_stream,
+                        entry.extra,
+                        entry.cuda_config,
+                        cluster_dims=cluster_dims,
+                        cooperative_grid=cooperative_grid,
+                        pdl_enabled=pdl_enabled,
+                    )
+                )
+            if status != 0:
+                return self._fallback(
+                    "runtime_fallbacks",
+                    f"LAUNCH_DRIVER_ERROR: kernel {kernel_symbol!r} returned status {status}",
+                    driver_status=status,
+                )
+
+            if in_graph_capture:
+                self.stats.graph_bound_replays += 1
+            else:
+                self.stats.eager_hits += 1
+            return LaunchResult(
+                ok=True, fallback=False, noop=False, bucket_index=bucket_idx
+            )
+
+        _fast_launch._gpustack_tls = tls  # type: ignore[attr-defined]
+        return _fast_launch
 
 
 __all__ = [
