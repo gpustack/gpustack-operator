@@ -82,14 +82,16 @@ docker run --rm --privileged --network=host \
 
 ```bash
 docker run --rm --privileged --network=host --runtime dlrt \
+  -e DENGLIN_DEVICES=all \
   -v /:/host -v /dev:/dev -v /sys:/sys \
   gpustack/gpustack-operator:<tag> \
   gpustack-operator device-manager preflight --manufacturer=denglin
 ```
 
-Pass `--runtime dlrt` so the Denglin container runtime injects `libdlml.so`. Denglin does not
-support logical slicing or hardware partitioning; `preflight` verifies DLML detection and records
-an explanatory `note` without per-card driver or slice probes.
+Pass `--runtime dlrt` with `DENGLIN_DEVICES=all` so the Denglin container runtime injects
+`libdlml.so` and all manageable devices. Denglin does not support logical slicing or hardware
+partitioning; `preflight` verifies DLML detection and records an explanatory `note` without
+per-card driver or slice probes.
 
 ### Hygon
 

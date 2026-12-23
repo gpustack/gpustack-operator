@@ -175,8 +175,8 @@ func TestChartRuntimeClassesFollowTheRuntimeInjectors(t *testing.T) {
 }
 
 // TestChartDenglinDeviceManagerAndRuntimeClass pins Denglin's rendered chart contract: RuntimeClass
-// dlrt with handler dlrt, device-manager-denglin running under dlrt with the standard PCI vendor
-// NFD selector, and no Denglin hostPath driver volume.
+// dlrt with handler dlrt, device-manager-denglin running under dlrt with all devices selected for
+// DLRT injection, the standard PCI vendor NFD selector, and no Denglin hostPath driver volume.
 func TestChartDenglinDeviceManagerAndRuntimeClass(t *testing.T) {
 	rendered := renderChart(t, nil)
 
@@ -196,7 +196,14 @@ func TestChartDenglinDeviceManagerAndRuntimeClass(t *testing.T) {
 				Spec struct {
 					RuntimeClassName string            `yaml:"runtimeClassName"`
 					NodeSelector     map[string]string `yaml:"nodeSelector"`
-					Volumes          []struct {
+					Containers       []struct {
+						Name string `yaml:"name"`
+						Env  []struct {
+							Name  string `yaml:"name"`
+							Value string `yaml:"value"`
+						} `yaml:"env"`
+					} `yaml:"containers"`
+					Volumes []struct {
 						Name string `yaml:"name"`
 					} `yaml:"volumes"`
 				} `yaml:"spec"`
@@ -205,6 +212,19 @@ func TestChartDenglinDeviceManagerAndRuntimeClass(t *testing.T) {
 	}
 	require.NoError(t, yaml.Unmarshal([]byte(dsObj.manifest), &ds))
 	assert.Equal(t, "dlrt", ds.Spec.Template.Spec.RuntimeClassName)
+	var managerEnv map[string]string
+	for _, container := range ds.Spec.Template.Spec.Containers {
+		if container.Name != "main" {
+			continue
+		}
+		managerEnv = make(map[string]string, len(container.Env))
+		for _, env := range container.Env {
+			managerEnv[env.Name] = env.Value
+		}
+	}
+	require.NotNil(t, managerEnv, "the Denglin Device Manager main container renders")
+	assert.Equal(t, "all", managerEnv["DENGLIN_DEVICES"],
+		"dlrt injects DLML and devices only when the Device Manager makes an explicit selection")
 	assert.Equal(t, map[string]string{
 		"feature.node.kubernetes.io/pci-1e27.present": "true",
 	}, ds.Spec.Template.Spec.NodeSelector)
