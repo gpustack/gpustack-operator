@@ -11,6 +11,7 @@ import pytest
 from gpustack_engine_sentinel.goodput_observer import (
     GoodputObserver,
     SanitizedRequestRecord,
+    observe_inference_asgi_call,
 )
 from gpustack_engine_sentinel.latch import BootLatch
 from gpustack_engine_sentinel.probe import ProbeManager
@@ -372,3 +373,201 @@ def test_default_clock_aligns_with_unix_epoch_window_queries(tmp_path: Any) -> N
     assert body["sum_good_generation_tokens"] == 5
     assert body["window_start_ts"] > 1_700_000_000.0
     assert body["window_end_ts"] > body["window_start_ts"]
+
+
+async def _run_sse_stream(
+    observer: GoodputObserver,
+    clock_val: list[float],
+    chunks: list[tuple[float, bytes]],
+) -> None:
+    """Drive observe_inference_asgi_call with timed SSE chunks [(delay_s, body), ...]."""
+
+    async def _sse_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        del scope
+        await receive()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream; charset=utf-8")],
+            }
+        )
+        for idx, (delay_s, body) in enumerate(chunks):
+            clock_val[0] += delay_s
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": body,
+                    "more_body": idx < len(chunks) - 1,
+                }
+            )
+
+    async def _recv() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def _noop_send(_msg: dict[str, Any]) -> None:
+        return None
+
+    await observe_inference_asgi_call(
+        observer,
+        _sse_app,
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions"},
+        _recv,
+        _noop_send,
+        clock=lambda: clock_val[0],
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "name",
+        "chunks",
+        "expected_itl_ms",
+        "expected_good",
+        "expected_good_tokens",
+    ),
+    [
+        (
+            "buffered_sse_parser_burst_reports_tpot",
+            [
+                (0.040, b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'),
+                (0.007, b'data: {"choices":[{"delta":{"content":"b"}}]}\n\n'),
+                (0.007, b'data: {"choices":[{"delta":{"content":"c"}}]}\n\n'),
+                # 140ms parser-buffered tool-call chunk emitting ~20 tokens in one SSE frame.
+                (0.140, b'data: {"choices":[{"delta":{"tool_calls":[{}]}}]}\n\n'),
+                (
+                    0.014,
+                    b'data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":64,"completion_tokens":25}}\n\n',
+                ),
+                # Trailing [DONE] teardown jitter must not stretch decode span.
+                (0.012, b"data: [DONE]\n\n"),
+            ],
+            168.0 / 24.0,
+            1,
+            25,
+        ),
+        (
+            "slow_gpu_decode_breaches_itl_slo",
+            [
+                (0.050, b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'),
+                (0.390, b'data: {"choices":[{"delta":{"content":"b"}}]}\n\n'),
+                (0.390, b'data: {"choices":[{"delta":{"content":"c"}}]}\n\n'),
+                (0.390, b'data: {"choices":[{"delta":{"content":"d"}}]}\n\n'),
+                (
+                    0.390,
+                    (
+                        b'data: {"choices":[{"delta":{"content":"e"}}],"usage":{"prompt_tokens":64,"completion_tokens":25}}\n\n'
+                        b"data: [DONE]\n\n"
+                    ),
+                ),
+            ],
+            1560.0 / 24.0,
+            0,
+            0,
+        ),
+        (
+            "streaming_without_usage_falls_back_to_sse_data_events",
+            [
+                (0.030, b'data: {"choices":[{"delta":{"content":"t1"}}]}\n\n'),
+                (0.010, b'data: {"choices":[{"delta":{"content":"t2"}}]}\n\n'),
+                (0.010, b'data: {"choices":[{"delta":{"content":"t3"}}]}\n\n'),
+                (0.010, b'data: {"choices":[{"delta":{"content":"t4"}}]}\n\n'),
+                (
+                    0.010,
+                    (
+                        b'data: {"choices":[{"delta":{"content":"t5"}}]}\n\n'
+                        b"data: [DONE]\n\n"
+                    ),
+                ),
+            ],
+            40.0 / 4.0,
+            1,
+            5,
+        ),
+    ],
+)
+def test_observe_inference_asgi_call_computes_per_request_tpot(
+    name: str,
+    chunks: list[tuple[float, bytes]],
+    expected_itl_ms: float,
+    expected_good: int,
+    expected_good_tokens: int,
+) -> None:
+    del name
+    clock_val = [100.0]
+    obs = GoodputObserver(clock=lambda: clock_val[0])
+    asyncio.run(_run_sse_stream(obs, clock_val, chunks))
+
+    win = obs.compute_window(
+        window_seconds=60.0,
+        itl_target_milliseconds=50.0,
+        latency_quantile=0.95,
+    )
+    assert win["total_completed"] == 1
+    assert win["n_good"] == expected_good
+    assert win["sum_good_generation_tokens"] == expected_good_tokens
+    assert win["itl_milliseconds"] == pytest.approx(expected_itl_ms, abs=0.05)
+
+
+@pytest.mark.parametrize(
+    ("name", "chunks"),
+    [
+        (
+            "single_frame_coalesced_sse",
+            [
+                (
+                    0.180,
+                    b'data: {"choices":[{"delta":{"content":"all tokens"}}],"usage":{"prompt_tokens":32,"completion_tokens":25}}\n\n',
+                ),
+                (0.005, b"data: [DONE]\n\n"),
+            ],
+        ),
+        (
+            "single_chunk_multi_event_coalesced_sse",
+            [
+                (
+                    0.180,
+                    (
+                        b'data: {"choices":[{"delta":{"content":"all tokens"}}]}\n\n'
+                        b'data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":25}}\n\n'
+                        b"data: [DONE]\n\n"
+                    ),
+                ),
+            ],
+        ),
+    ],
+)
+def test_coalesced_single_chunk_sse_omits_bogus_zero_itl(
+    name: str,
+    chunks: list[tuple[float, bytes]],
+) -> None:
+    del name
+    clock_val = [200.0]
+    obs = GoodputObserver(clock=lambda: clock_val[0])
+    asyncio.run(_run_sse_stream(obs, clock_val, chunks))
+
+    assert len(obs._records) == 1
+    assert obs._records[0].generation_tokens == 25
+    assert obs._records[0].itl_milliseconds is None
+
+    # Adding a real 20ms-TPOT request must keep window p50 at 20.0ms (no 0.0ms pollution).
+    obs.record_completion(
+        SanitizedRequestRecord(
+            arrival_ts=201.0,
+            finish_ts=202.0,
+            prompt_tokens=32,
+            generation_tokens=10,
+            ttft_milliseconds=40.0,
+            itl_milliseconds=20.0,
+            status_code=200,
+        )
+    )
+    clock_val[0] = 205.0
+    win = obs.compute_window(
+        window_seconds=60.0,
+        itl_target_milliseconds=50.0,
+        latency_quantile=0.50,
+    )
+    assert win["total_completed"] == 2
+    assert win["n_good"] == 2
+    assert win["itl_milliseconds"] == pytest.approx(20.0, abs=0.05)
