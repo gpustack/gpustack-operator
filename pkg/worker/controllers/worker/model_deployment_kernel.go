@@ -1842,6 +1842,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		hold.WindowStartedAt = &nowMeta
 		hold.BaselineDispatch = curDispatch
 		hold.WarmupCompleted = true
+		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() {
+			extended := meta.NewTime(hold.HoldDeadline.Time.Add(windowDur))
+			hold.HoldDeadline = &extended
+		}
 		slot.CanaryHold = hold
 		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)

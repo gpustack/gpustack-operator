@@ -127,19 +127,32 @@ class GoodputObserver:
         self._records: deque[SanitizedRequestRecord] = deque(maxlen=self._max_records)
         self._in_flight_arrivals: dict[int, float] = {}
         self._next_req_id = 0
-        self._evicted_valid_completions = 0
-        self._evicted_max_finish_ts: float | None = None
+        self._evicted_valid_finish_ts: deque[float] = deque(maxlen=self._max_records)
+        self._evicted_overflow_count = 0
+        self._evicted_overflow_min_ts: float | None = None
+        self._evicted_overflow_max_ts: float | None = None
 
     def _append_record_locked(self, record: SanitizedRequestRecord) -> None:
         if len(self._records) == self._records.maxlen:
             evicted = self._records[0]
             if _is_valid_completion(evicted):
-                self._evicted_valid_completions += 1
                 if (
-                    self._evicted_max_finish_ts is None
-                    or evicted.finish_ts > self._evicted_max_finish_ts
+                    len(self._evicted_valid_finish_ts)
+                    == self._evicted_valid_finish_ts.maxlen
                 ):
-                    self._evicted_max_finish_ts = evicted.finish_ts
+                    overflow_ts = self._evicted_valid_finish_ts[0]
+                    self._evicted_overflow_count += 1
+                    if (
+                        self._evicted_overflow_min_ts is None
+                        or overflow_ts < self._evicted_overflow_min_ts
+                    ):
+                        self._evicted_overflow_min_ts = overflow_ts
+                    if (
+                        self._evicted_overflow_max_ts is None
+                        or overflow_ts > self._evicted_overflow_max_ts
+                    ):
+                        self._evicted_overflow_max_ts = overflow_ts
+                self._evicted_valid_finish_ts.append(evicted.finish_ts)
         self._records.append(record)
 
     def begin_request(self, arrival_ts: float | None = None) -> tuple[int, int]:
@@ -172,8 +185,10 @@ class GoodputObserver:
         with self._lock:
             self._records.clear()
             self._in_flight_arrivals.clear()
-            self._evicted_valid_completions = 0
-            self._evicted_max_finish_ts = None
+            self._evicted_valid_finish_ts.clear()
+            self._evicted_overflow_count = 0
+            self._evicted_overflow_min_ts = None
+            self._evicted_overflow_max_ts = None
 
     def compute_window(
         self,
@@ -199,22 +214,29 @@ class GoodputObserver:
         with self._lock:
             all_records = list(self._records)
             active_arrivals = list(self._in_flight_arrivals.values())
-            evicted_valid = self._evicted_valid_completions
-            evicted_max_ts = self._evicted_max_finish_ts
+            evicted_finish_ts = list(self._evicted_valid_finish_ts)
+            evicted_overflow_count = self._evicted_overflow_count
+            evicted_overflow_min_ts = self._evicted_overflow_min_ts
+            evicted_overflow_max_ts = self._evicted_overflow_max_ts
 
         in_flight_at_start = sum(1 for ts in active_arrivals if ts <= eff_start)
         in_flight_at_end = sum(1 for ts in active_arrivals if ts <= eff_end)
-        completed_before_window = (
-            evicted_valid
-            if (
-                evicted_valid > 0
-                and evicted_max_ts is not None
-                and evicted_max_ts <= eff_start
-            )
-            else 0
-        )
+        completed_before_window = 0
         prior_start = eff_start - eff_window_s
         prior_window_completed = 0
+        if evicted_overflow_count > 0 and evicted_overflow_min_ts is not None:
+            if (
+                evicted_overflow_max_ts is not None
+                and evicted_overflow_max_ts <= eff_start
+            ):
+                completed_before_window += evicted_overflow_count
+            elif evicted_overflow_min_ts <= eff_start:
+                completed_before_window += 1
+        for ts in evicted_finish_ts:
+            if ts <= eff_start:
+                completed_before_window += 1
+                if prior_start < ts:
+                    prior_window_completed += 1
         window_records: list[SanitizedRequestRecord] = []
         arrived_in_window = sum(
             1 for ts in active_arrivals if eff_start < ts <= eff_end

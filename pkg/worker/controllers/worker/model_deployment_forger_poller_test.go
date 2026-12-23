@@ -1676,7 +1676,22 @@ func TestModelDeploymentForgerPoller_HoldsObservingDuringUnprimedColdRamp(t *tes
 	assert.Equal(t, 2, gc.callCount())
 	assert.Nil(t, poller.Snapshot().LiveSLO[key], "idle-to-active onset window must stay OBSERVING")
 
-	// Once pipeline is primed (CompletedBeforeWindow >= 1 and PriorWindowCompleted >= 1), poller publishes cleanly.
+	// Primed pipeline but steep half-window ramp (|z| > 2.5758): also holds OBSERVING.
+	gc.setResponse(&runtimecontrol.GoodputWindowResponse{
+		TotalCompleted:                   80,
+		GoodputRequestsPerSecond:         0.45,
+		GoodputGenerationTokensPerSecond: 215.0,
+		InFlightAtWindowStart:            ptr.To[int64](3),
+		CompletedBeforeWindow:            ptr.To[int64](12),
+		PriorWindowCompleted:             ptr.To[int64](12),
+		HalfWindowTokenRampZ:             ptr.To(3.4),
+	}, nil)
+	now = now.Add(35 * time.Second)
+	poller.PollOnce(context.Background())
+	assert.Equal(t, 3, gc.callCount())
+	assert.Nil(t, poller.Snapshot().LiveSLO[key], "primed-but-ramping window must stay OBSERVING")
+
+	// Once pipeline is primed and stationary (|z| <= 2.5758), poller publishes cleanly.
 	gc.setResponse(&runtimecontrol.GoodputWindowResponse{
 		TotalCompleted:                   104,
 		GoodputRequestsPerSecond:         0.58,

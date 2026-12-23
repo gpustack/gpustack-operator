@@ -761,7 +761,8 @@ def test_window_boundary_stationarity_case2_ramp_idle_onset_and_heavy_tail() -> 
     assert empty_win["half_window_token_ramp_z"] is None
     assert empty_win["half_window_request_ramp_z"] is None
 
-    # 5. Ring-buffer eviction preserves completed_before_window on high-RPS long-lived pods.
+    # 5. Ring-buffer eviction preserves exact completed_before_window and prior_window_completed,
+    # including when evicted records straddle eff_start under high-RPS bursts.
     ring_obs = GoodputObserver(max_records=64, clock=lambda: 500.0)
     for i in range(80):
         ring_obs.record_completion(
@@ -777,3 +778,12 @@ def test_window_boundary_stationarity_case2_ramp_idle_onset_and_heavy_tail() -> 
         window_seconds=60.0, start_ts=440.0, end_ts=500.0
     )
     assert ring_win["completed_before_window"] == 80
+
+    # Straddling eviction: records i=0..15 were evicted (finish_ts=0.5..15.5); query start_ts=10.0,
+    # window_seconds=5.0 -> evicted records finish_ts <= 10.0 are i=0..9 (10 total), of which
+    # prior window (5.0, 10.0] contains i=5..9 (5 total), while i=10..15 finished after eff_start!
+    straddle_win = ring_obs.compute_window(
+        window_seconds=5.0, start_ts=10.0, end_ts=15.0
+    )
+    assert straddle_win["completed_before_window"] == 10
+    assert straddle_win["prior_window_completed"] == 5

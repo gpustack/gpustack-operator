@@ -2621,9 +2621,11 @@ func TestModelDeploymentKernel_CanaryColdStartOneTimeWarmupDiscardAndCoRunningSt
 			require.NotNil(t, slot0.CanaryHold)
 			assert.False(t, slot0.CanaryHold.WarmupCompleted)
 			assert.Equal(t, int32(0), slot0.CanaryHold.InconclusiveWindows)
+			require.NotNil(t, slot0.CanaryHold.HoldDeadline)
+			initialDeadline := slot0.CanaryHold.HoldDeadline.Time
 
 			// Advance 65s with cold-start window (CompletedBeforeWindow==0, TotalCompleted==12):
-			// must advance WindowStartedAt + BaselineDispatch + WarmupCompleted=true with ZERO InconclusiveWindows!
+			// must advance WindowStartedAt + BaselineDispatch + WarmupCompleted=true + extend HoldDeadline by windowDur with ZERO InconclusiveWindows!
 			canaryPhase.Store(1)
 			clockNow = clockNow.Add(65 * time.Second)
 			_, err = mdRec.Reconcile(context.Background(), mdReq)
@@ -2636,6 +2638,9 @@ func TestModelDeploymentKernel_CanaryColdStartOneTimeWarmupDiscardAndCoRunningSt
 			assert.Equal(t, int32(0), slot1.CanaryHold.InconclusiveWindows, "one-time cold-start discard must not increment InconclusiveWindows")
 			assert.Equal(t, int64(10), slot1.CanaryHold.BaselineDispatch[targetKey].GraphBoundReplays)
 			assert.Equal(t, clockNow.Unix(), slot1.CanaryHold.WindowStartedAt.Unix())
+			require.NotNil(t, slot1.CanaryHold.HoldDeadline)
+			assert.Equal(t, initialDeadline.Add(60*time.Second).Unix(), slot1.CanaryHold.HoldDeadline.Unix(),
+				"one-time warmup discard must extend HoldDeadline by windowDur")
 
 			// Advance another 65s with steady window (CompletedBeforeWindow==12, 288 tok/s): passes Canary gate!
 			canaryPhase.Store(2)
