@@ -46,6 +46,9 @@ type authorityInventory struct {
 
 // RequireAuthorityInventory enables crash-safe authority inventory for the
 // production broker. An established ledger with a missing inventory holds.
+// When only the recorded node name differs on a strictly virgin ledger, the
+// broker performs a crash-safe re-initialization with a new ledger identity.
+// On error, callers must close the broker rather than continue serving.
 func (b *Broker) RequireAuthorityInventory(node string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -68,20 +71,11 @@ func (b *Broker) RequireAuthorityInventory(node string) error {
 	if err != nil {
 		return err
 	}
-	if len(raw) > authorityMaxDataBytes || rejectDuplicateJSONKeys(string(raw)) != nil {
-		return fmt.Errorf("%w: authority inventory is corrupt", ErrReservationUnavailable)
+	inventory, err := decodeAuthorityInventory(raw)
+	if err != nil {
+		return err
 	}
-	var inventory authorityInventory
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&inventory); err != nil {
-		return fmt.Errorf("%w: authority inventory is corrupt", ErrReservationUnavailable)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("%w: authority inventory has trailing data", ErrReservationUnavailable)
-	}
-	if inventory.Version != 1 || inventory.Node != node || inventory.Scope != b.scope ||
+	if inventory.Version != 1 || inventory.Node == "" || inventory.Scope != b.scope ||
 		inventory.LedgerIdentity != b.ledger.identity || inventory.Bindings == nil {
 		return fmt.Errorf("%w: authority inventory identity changed", ErrReservationUnavailable)
 	}
@@ -90,17 +84,102 @@ func (b *Broker) RequireAuthorityInventory(node string) error {
 			return fmt.Errorf("%w: authority inventory is incomplete", ErrReservationUnavailable)
 		}
 	}
-	b.inventory, b.inventoryRequired = &inventory, true
+	if inventory.Node != node {
+		reinitialized, err := b.reinitializeVirginLedgerLocked(inventory, node)
+		if err != nil {
+			return err
+		}
+		b.inventory, b.inventoryRequired, b.inventoryVerified = reinitialized, true, false
+		return nil
+	}
+	b.inventory, b.inventoryRequired = inventory, true
 	return nil
 }
 
-func (b *Broker) writeInventory(inventory *authorityInventory) error {
+func decodeAuthorityInventory(raw []byte) (*authorityInventory, error) {
+	if len(raw) > authorityMaxDataBytes || rejectDuplicateJSONKeys(string(raw)) != nil {
+		return nil, fmt.Errorf("%w: authority inventory is corrupt", ErrReservationUnavailable)
+	}
+	var inventory authorityInventory
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&inventory); err != nil {
+		return nil, fmt.Errorf("%w: authority inventory is corrupt", ErrReservationUnavailable)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("%w: authority inventory has trailing data", ErrReservationUnavailable)
+	}
+	return &inventory, nil
+}
+
+func marshalAuthorityInventory(inventory *authorityInventory) ([]byte, error) {
 	raw, err := json.Marshal(inventory)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(raw) > authorityMaxDataBytes {
-		return fmt.Errorf("%w: authority inventory exceeds its bound", ErrReservationUnavailable)
+		return nil, fmt.Errorf("%w: authority inventory exceeds its bound", ErrReservationUnavailable)
+	}
+	return raw, nil
+}
+
+func (b *Broker) reinitializeVirginLedgerLocked(inventory *authorityInventory, node string) (*authorityInventory, error) {
+	wrap := func(detail string, err error) error {
+		if errors.Is(err, ErrReservationUnavailable) {
+			return fmt.Errorf("%s: %w", detail, err)
+		}
+		return fmt.Errorf("%w: %s: %w", ErrReservationUnavailable, detail, err)
+	}
+	if len(inventory.Bindings) != 0 || len(b.records) != 0 || len(b.sessions) != 0 || len(b.operations) != 0 {
+		return nil, fmt.Errorf("%w: authority inventory identity changed: node %q != %q on non-empty ledger",
+			ErrReservationUnavailable, inventory.Node, node)
+	}
+	hasOpLayout, err := checkVirginLedgerOnDisk(b.root, b.scope, b.ledger.identity)
+	if err != nil {
+		return nil, wrap(fmt.Sprintf("authority inventory identity changed: node %q != %q", inventory.Node, node), err)
+	}
+	if b.operationsReady && !hasOpLayout {
+		return nil, fmt.Errorf("%w: authority inventory identity changed: operation journal layout is missing",
+			ErrReservationUnavailable)
+	}
+	newIdentity, err := mintLedgerIdentity(b.ledger.identity)
+	if err != nil {
+		return nil, wrap("reinitialize virgin ledger identity", err)
+	}
+	marker := ledgerReinit{
+		LayoutVersion:      layoutVersion,
+		Scope:              b.scope,
+		OldIdentity:        b.ledger.identity,
+		NewIdentity:        newIdentity,
+		OldNode:            inventory.Node,
+		NewNode:            node,
+		HasOperationLayout: hasOpLayout,
+	}
+	raw, err := json.Marshal(marker)
+	if err != nil {
+		return nil, wrap("encode ledger reinitialization marker", err)
+	}
+	if err := writeSynced(filepath.Join(b.root, reinitializingFile), raw); err != nil {
+		return nil, wrap("persist ledger reinitialization marker", err)
+	}
+	if err := applyLedgerReinit(b.root, b.scope, &marker); err != nil {
+		return nil, wrap("apply ledger reinitialization", err)
+	}
+	b.ledger.identity = newIdentity
+	return &authorityInventory{
+		Version:        1,
+		Node:           node,
+		Scope:          b.scope,
+		LedgerIdentity: newIdentity,
+		Bindings:       map[string]inventoryBinding{},
+	}, nil
+}
+
+func (b *Broker) writeInventory(inventory *authorityInventory) error {
+	raw, err := marshalAuthorityInventory(inventory)
+	if err != nil {
+		return err
 	}
 	return writeSynced(filepath.Join(b.root, authorityInventoryFile), raw)
 }
@@ -230,7 +309,8 @@ func (b *Broker) VerifyAuthorityInventory(ctx context.Context, reader ctrlcli.Re
 			if entry.NodeName == "" {
 				return fmt.Errorf("%w: authority entry has no node identity", ErrReservationUnavailable)
 			}
-			if entry.NodeName != inventory.Node || entry.NodeScope != inventory.Scope {
+			if entry.NodeScope != inventory.Scope ||
+				(entry.NodeName != inventory.Node && entry.LedgerIdentity != inventory.LedgerIdentity) {
 				continue
 			}
 			localEntryBindings[doc.BindingUID] = true
@@ -238,7 +318,7 @@ func (b *Broker) VerifyAuthorityInventory(ctx context.Context, reader ctrlcli.Re
 				return fmt.Errorf("%w: orphan authority has no recorded pin", ErrReservationUnavailable)
 			}
 			rec, ok := records[entry.Generation]
-			if entry.LedgerIdentity != inventory.LedgerIdentity || !ok || rec.BindingUID != doc.BindingUID ||
+			if entry.LedgerIdentity != inventory.LedgerIdentity || entry.NodeName != inventory.Node || !ok || rec.BindingUID != doc.BindingUID ||
 				rec.ReservationID != entry.ReservationID || rec.State == StateReleased {
 				return fmt.Errorf("%w: authority entry has no matching local owner", ErrReservationUnavailable)
 			}
