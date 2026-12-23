@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	kubefake "gpustack.ai/gpustack/pkg/kubeclients/kubernetes/fake"
+	"gpustack.ai/gpustack/pkg/modeltransfer/broker"
 )
 
 func validOptions() *Options {
@@ -337,6 +339,72 @@ func TestCompleteOpensStoreAndBroker(t *testing.T) {
 	assert.Equal(t, float32(defaultKubeConnQPS), cfg.RestConfig.QPS)
 	assert.Equal(t, defaultKubeConnBurst, cfg.RestConfig.Burst)
 	t.Cleanup(func() { _ = cfg.Close() })
+}
+
+func TestCompleteReinitializesVirginLedgerOnNodeChange(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, brokerRoot string)
+		wantErr bool
+	}{
+		{
+			name: "virgin ledger re-initializes cleanly under new node name",
+		},
+		{
+			name: "non-virgin ledger with issued counter fails closed",
+			mutate: func(t *testing.T, brokerRoot string) {
+				require.NoError(t, os.WriteFile(filepath.Join(brokerRoot, "next-generation"), []byte("1\n"), 0o600))
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheRoot, brokerRoot := t.TempDir(), t.TempDir()
+			restCfg := &rest.Config{Host: "https://127.0.0.1"}
+
+			opts1 := validOptions()
+			opts1.CacheRoot, opts1.BrokerRoot = cacheRoot, brokerRoot
+			opts1.NodeName = "node-1"
+			cfg1, err := opts1.complete(restCfg)
+			require.NoError(t, err)
+			require.NoError(t, cfg1.Close())
+
+			id1Raw, err := os.ReadFile(filepath.Join(brokerRoot, "identity"))
+			require.NoError(t, err)
+			id1 := strings.TrimSpace(string(id1Raw))
+
+			if tc.mutate != nil {
+				tc.mutate(t, brokerRoot)
+			}
+
+			opts2 := validOptions()
+			opts2.CacheRoot, opts2.BrokerRoot = cacheRoot, brokerRoot
+			opts2.NodeName = "node-2"
+			cfg2, err := opts2.complete(restCfg)
+			if tc.wantErr {
+				require.ErrorIs(t, err, broker.ErrReservationUnavailable)
+				require.ErrorContains(t, err, "initialize authority inventory")
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, cfg2.Close())
+
+			id2Raw, err := os.ReadFile(filepath.Join(brokerRoot, "identity"))
+			require.NoError(t, err)
+			id2 := strings.TrimSpace(string(id2Raw))
+			assert.NotEqual(t, id1, id2)
+
+			// A third start on node-2 keeps the rotated identity.
+			cfg3, err := opts2.complete(restCfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, cfg3.Close()) })
+			id3Raw, err := os.ReadFile(filepath.Join(brokerRoot, "identity"))
+			require.NoError(t, err)
+			assert.Equal(t, id2, strings.TrimSpace(string(id3Raw)))
+		})
+	}
 }
 
 // TestLiveWorkersReadsAcrossNamespaces exercises the listing helper; production supplies
