@@ -1752,29 +1752,100 @@ func sloContractChangedIgnoringRoleReplicas(
 	return true
 }
 
-func kernelAmdahlGapUnreachable(
-	snap *modelforger.ForgeTrafficSnapshot, requiredFactor float64,
-) (bool, string) {
-	if snap == nil || !snap.IsSaturated || requiredFactor <= 1.0 {
-		return false, ""
+func trafficSnapshotShareUpperBound(snap *modelforger.ForgeTrafficSnapshot) (float64, bool) {
+	if snap == nil || !snap.IsSaturated {
+		return 0, false
 	}
-	var sHigh float64
-	hasBound := false
 	if snap.NonOverlappedShareInterval.Tuple != nil {
-		sHigh = snap.NonOverlappedShareInterval.Tuple[1]
-		hasBound = true
-	} else if len(snap.NonOverlappedShareInterval.ByKey) > 0 {
+		return min(1.0, max(0.0, snap.NonOverlappedShareInterval.Tuple[1])), true
+	}
+	if len(snap.NonOverlappedShareInterval.ByKey) > 0 {
+		var sHigh float64
 		for _, iv := range snap.NonOverlappedShareInterval.ByKey {
 			sHigh += max(0.0, iv[1])
 		}
-		sHigh = min(1.0, sHigh)
-		hasBound = true
+		return min(1.0, sHigh), true
 	}
+	return 0, false
+}
+
+func amdahlGapUnreachableForShare(sHigh, requiredFactor float64) (bool, float64) {
+	if requiredFactor <= 1.0 || sHigh >= 1.0 {
+		return false, 0
+	}
+	maxSpeedup := 1.0 / max(1e-6, 1.0-sHigh)
+	return maxSpeedup+1e-9 < requiredFactor, maxSpeedup
+}
+
+func selectedShareUpperBound(
+	trafficSnap *modelforger.ForgeTrafficSnapshot,
+	payload *runtimecontrol.ProbePayload,
+	candidateKeys []string,
+) (float64, bool) {
+	sHighTotal, hasBound := trafficSnapshotShareUpperBound(trafficSnap)
+	if !hasBound {
+		return 0, false
+	}
+	if len(candidateKeys) == 0 {
+		return 0, true
+	}
+	want := make(map[string]struct{}, len(candidateKeys))
+	for _, k := range candidateKeys {
+		if k != "" {
+			want[k] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return 0, true
+	}
+	maxShareByKey := make(map[string]float64, len(want))
+	if payload != nil {
+		for i := range payload.Bottlenecks {
+			b := payload.Bottlenecks[i]
+			if _, ok := want[b.LocalKernelKey]; !ok {
+				continue
+			}
+			pct := b.GPUTimeSharePercent
+			if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 {
+				continue
+			}
+			share := min(1.0, pct/100.0)
+			if prev, seen := maxShareByKey[b.LocalKernelKey]; !seen || share > prev {
+				maxShareByKey[b.LocalKernelKey] = share
+			}
+		}
+	}
+	if len(maxShareByKey) < len(want) && len(trafficSnap.NonOverlappedShareInterval.ByKey) > 0 {
+		for k := range want {
+			if _, ok := maxShareByKey[k]; ok {
+				continue
+			}
+			if iv, ok := trafficSnap.NonOverlappedShareInterval.ByKey[k]; ok {
+				maxShareByKey[k] = min(1.0, max(0.0, iv[1]))
+			}
+		}
+	}
+	if len(maxShareByKey) < len(want) {
+		return 0, false
+	}
+	var sumShare float64
+	for _, share := range maxShareByKey {
+		sumShare += share
+	}
+	return min(sHighTotal, min(1.0, sumShare)), true
+}
+
+func kernelAmdahlGapUnreachable(
+	snap *modelforger.ForgeTrafficSnapshot, requiredFactor float64,
+) (bool, string) {
+	if requiredFactor <= 1.0 {
+		return false, ""
+	}
+	sHigh, hasBound := trafficSnapshotShareUpperBound(snap)
 	if !hasBound || sHigh >= 1.0 {
 		return false, ""
 	}
-	maxSpeedup := 1.0 / max(1e-6, 1.0-sHigh)
-	if maxSpeedup+1e-9 < requiredFactor {
+	if unreachable, maxSpeedup := amdahlGapUnreachableForShare(sHigh, requiredFactor); unreachable {
 		return true, fmt.Sprintf(
 			"certified non-overlapped kernel share upper bound %.3f caps maximum achievable speedup at %.3fx, below required %.3fx to close SLO gap",
 			sHigh, maxSpeedup, requiredFactor,
@@ -2000,7 +2071,6 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		return
 	}
 
-	prevDigest := ""
 	prevTopo := ""
 	reopenAttempts := int32(0)
 	var lastReopen *meta.Time
@@ -2012,11 +2082,12 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 			preservedCalibrated = ct.DeepCopy()
 		}
 		if rs.SLOState.PromotedGoodputBaseline != nil {
-			prevDigest = rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest
 			prevTopo = rs.SLOState.PromotedGoodputBaseline.PromotedTopologyDigest
 		}
 	}
-	if (manifestDigest != "" && manifestDigest != prevDigest) || (topoDigest != "" && topoDigest != prevTopo) {
+	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
+	hasTarget, sloMet, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint)
+	if (prevTopo != "" && topoDigest != "" && topoDigest != prevTopo) || (hasTarget && sloMet) {
 		reopenAttempts = 0
 		lastReopen = nil
 	}
@@ -2044,7 +2115,6 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		LatencyQuantile:        priors.FormatLatencyQuantile(obsQuantile),
 	}
 	if gw != nil {
-		useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
 		populatePromotedGoodputBaselineFromWindow(baseline, sloCtx, gw, useCalibratedPoint, now)
 	}
 
@@ -2056,7 +2126,6 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotion(
 		CalibratedTarget:        preservedCalibrated,
 	}
 	if gw != nil && gw.TotalCompleted > 0 {
-		useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
 		populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
 		if rs.SLOState.LiveGoodput != nil {
 			rs.SLOState.LiveGoodput.DeficitWindows = 0

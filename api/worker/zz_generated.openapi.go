@@ -12788,7 +12788,7 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref 
 					},
 					"reopenAttempts": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets to 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.",
+							Description: "ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets to 0 when the serving SLO is met on steady-state traffic, the role topology changes, or ReopenWindowSeconds expires.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},

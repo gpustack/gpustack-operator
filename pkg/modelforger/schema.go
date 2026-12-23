@@ -447,6 +447,8 @@ type ForgeRequest struct {
 	// EngineImageDigest carries the pinned @sha256:<64 hex> image digest when EngineImage is
 	// digest-pinned, or sha256(trimmed EngineImage reference) for state-attestation equality checks.
 	EngineImageDigest        string                       `json:"engineImageDigest,omitempty"`
+	ActiveKernelArtifact     string                       `json:"activeKernelArtifact,omitempty"`
+	ActiveKernelKeys         []string                     `json:"activeKernelKeys,omitempty"`
 	Topology                 *ForgeTopologyContext        `json:"topology,omitempty"`
 	SLO                      *ForgeSLOContext             `json:"slo,omitempty"`
 	TrafficSnapshot          *ForgeTrafficSnapshot        `json:"trafficSnapshot,omitempty"`
@@ -1009,6 +1011,33 @@ func ValidateForgeRequest(req *ForgeRequest) error {
 	if req.EngineImageDigest != "" {
 		if err := ValidateSHA256Digest(req.EngineImageDigest); err != nil {
 			return fmt.Errorf("engineImageDigest: %w", err)
+		}
+	}
+	if req.ActiveKernelArtifact != "" {
+		if err := validateBoundedCleanStringWithLimit(req.ActiveKernelArtifact, "activeKernelArtifact", 253); err != nil {
+			return err
+		}
+	}
+	if len(req.ActiveKernelKeys) > 0 {
+		if req.ActiveKernelArtifact == "" || req.ActiveKernelArtifact == "none" {
+			return errors.New(`activeKernelArtifact must be set (and not "none") when activeKernelKeys is present`)
+		}
+		seenActive := make(map[string]struct{}, len(req.ActiveKernelKeys))
+		for i, rawKey := range req.ActiveKernelKeys {
+			parsed, err := modelkernelkey.ParseWithCapabilities(rawKey, targetCaps)
+			if err != nil {
+				return fmt.Errorf("activeKernelKeys[%d]: %w", i, err)
+			}
+			if excluded, reason := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
+				return fmt.Errorf("activeKernelKeys[%d]: excluded operator (%s)", i, reason)
+			}
+			if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, target, targetCaps); err != nil {
+				return fmt.Errorf("activeKernelKeys[%d]: %w", i, err)
+			}
+			if _, dup := seenActive[rawKey]; dup {
+				return fmt.Errorf("duplicate activeKernelKey %q", rawKey)
+			}
+			seenActive[rawKey] = struct{}{}
 		}
 	}
 	if req.Topology != nil {

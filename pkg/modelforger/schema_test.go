@@ -1812,3 +1812,119 @@ func TestValidateForgeRequestWallTimeBudgetSeconds(t *testing.T) {
 	req.WallTimeBudgetSeconds = -1
 	require.ErrorContains(t, ValidateForgeRequest(req), "wallTimeBudgetSeconds")
 }
+
+func TestValidateForgeRequestActiveKernelContext(t *testing.T) {
+	t.Parallel()
+	rmsKey := "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	moeKey := "vllm/0.19/nvidia/sm_90a/moe_fused_block/289038ca00000001"
+	validDigest := "sha256:" + strings.Repeat("a", 64)
+
+	baseReq := func() *ForgeRequest {
+		return &ForgeRequest{
+			SchemaVersion:    ForgeRequestSchemaVersion,
+			Engine:           "vLLM",
+			EngineVersion:    "0.19",
+			Manufacturer:     "nvidia",
+			Architecture:     "sm_90a",
+			TargetKernelKeys: []string{moeKey, rmsKey},
+			MinSpeedupRatio:  1.05,
+			Atol:             1e-2,
+			Rtol:             1e-2,
+		}
+	}
+
+	// Active artifact digest + active moe_fused_block key round-trip cleanly.
+	withActive := baseReq()
+	withActive.ActiveKernelArtifact = validDigest
+	withActive.ActiveKernelKeys = []string{moeKey}
+	require.NoError(t, ValidateForgeRequest(withActive))
+	raw, err := json.Marshal(withActive)
+	require.NoError(t, err)
+	var decoded ForgeRequest
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, validDigest, decoded.ActiveKernelArtifact)
+	require.Equal(t, []string{moeKey}, decoded.ActiveKernelKeys)
+	require.NoError(t, ValidateForgeRequest(&decoded))
+
+	// Explicit "none" with empty activeKernelKeys is valid and omits activeKernelKeys on wire.
+	withNone := baseReq()
+	withNone.ActiveKernelArtifact = "none"
+	require.NoError(t, ValidateForgeRequest(withNone))
+	rawNone, err := json.Marshal(withNone)
+	require.NoError(t, err)
+	require.Contains(t, string(rawNone), `"activeKernelArtifact":"none"`)
+	require.NotContains(t, string(rawNone), `"activeKernelKeys"`)
+
+	cases := []struct {
+		name    string
+		mutate  func(*ForgeRequest)
+		wantErr string
+	}{
+		{
+			name:    "whitespace-only activeKernelArtifact",
+			mutate:  func(r *ForgeRequest) { r.ActiveKernelArtifact = "   " },
+			wantErr: "activeKernelArtifact",
+		},
+		{
+			name:    "overlong activeKernelArtifact",
+			mutate:  func(r *ForgeRequest) { r.ActiveKernelArtifact = strings.Repeat("a", 254) },
+			wantErr: "activeKernelArtifact",
+		},
+		{
+			name: "empty artifact with non-empty activeKernelKeys",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = ""
+				r.ActiveKernelKeys = []string{moeKey}
+			},
+			wantErr: "activeKernelArtifact must be set",
+		},
+		{
+			name: "none artifact with non-empty activeKernelKeys",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = "none"
+				r.ActiveKernelKeys = []string{moeKey}
+			},
+			wantErr: "activeKernelArtifact must be set",
+		},
+		{
+			name: "malformed activeKernelKey",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = validDigest
+				r.ActiveKernelKeys = []string{"not-a-valid-key"}
+			},
+			wantErr: "activeKernelKeys[0]",
+		},
+		{
+			name: "excluded activeKernelKey",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = validDigest
+				r.ActiveKernelKeys = []string{"vllm/0.19/nvidia/sm_90a/gemm/0123456789abcdef"}
+			},
+			wantErr: "excluded",
+		},
+		{
+			name: "incompatible arch in activeKernelKeys",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = validDigest
+				r.ActiveKernelKeys = []string{"vllm/0.19/nvidia/sm_80/rmsnorm/0123456789abcdef"}
+			},
+			wantErr: "activeKernelKeys[0]",
+		},
+		{
+			name: "duplicate activeKernelKey",
+			mutate: func(r *ForgeRequest) {
+				r.ActiveKernelArtifact = validDigest
+				r.ActiveKernelKeys = []string{moeKey, moeKey}
+			},
+			wantErr: "duplicate activeKernelKey",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := baseReq()
+			tc.mutate(req)
+			require.ErrorContains(t, ValidateForgeRequest(req), tc.wantErr)
+		})
+	}
+}

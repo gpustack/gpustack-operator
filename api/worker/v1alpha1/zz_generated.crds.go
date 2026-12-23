@@ -9252,7 +9252,7 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																	Nullable: true,
 																},
 																"reopenAttempts": {
-																	Description: "ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets\nto 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.",
+																	Description: "ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets\nto 0 when the serving SLO is met on steady-state traffic, the role topology changes, or\nReopenWindowSeconds expires.",
 																	Type:        "integer",
 																	Format:      "int32",
 																},

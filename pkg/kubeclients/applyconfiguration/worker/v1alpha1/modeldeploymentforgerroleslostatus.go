@@ -21,7 +21,8 @@ type ModelDeploymentForgerRoleSLOStatusApplyConfiguration struct {
 	//
 	PromotedGoodputBaseline *ModelDeploymentForgerGoodputBaselineApplyConfiguration `json:"promotedGoodputBaseline,omitempty"`
 	// ReopenAttempts counts covered-key reopen passes executed within ReopenWindowSeconds; resets
-	// to 0 when a new ModelKernelArtifact digest is promoted or the role topology changes.
+	// to 0 when the serving SLO is met on steady-state traffic, the role topology changes, or
+	// ReopenWindowSeconds expires.
 	//
 	ReopenAttempts *int32 `json:"reopenAttempts,omitempty"`
 	// LastReopenTime records when covered kernel keys were most recently reopened for this role.

@@ -1065,7 +1065,13 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		}
 	}
 
+	if hasTarget && sloMet && rs.SLOState != nil {
+		rs.SLOState.ReopenAttempts = 0
+		rs.SLOState.LastReopenTime = nil
+	}
+
 	sloChanged := false
+	sustainedDeficit := false
 
 	if mode != workercore.ModelDeploymentForgerModeObserveOnly {
 		if sloCtx != nil && rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" &&
@@ -1081,7 +1087,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			sloChanged = false
 		}
 		effSLO := effectiveLiveOrPromotedSLO(rs.SLOState)
-		sustainedDeficit := effSLO != nil && effSLO.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
+		sustainedDeficit = effSLO != nil && effSLO.DeficitWindows >= forgerSustainedDeficitWindowsNeeded
 
 		if len(coveredKeys) > 0 && (sloChanged || sustainedDeficit) {
 			if rs.SLOState == nil {
@@ -1090,6 +1096,7 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			if rs.SLOState.LastReopenTime != nil &&
 				now.Sub(rs.SLOState.LastReopenTime.Time) >= effectiveReopenWindowDuration(mdf) {
 				rs.SLOState.ReopenAttempts = 0
+				rs.SLOState.LastReopenTime = nil
 			}
 			if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
 				return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
@@ -1189,7 +1196,12 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 			modelkernelkey.SupportsFP8BlockScaledGEMMArch(hw.Manufacturer, hw.Arch),
 		AllowCaptureUnits: allowCaptureUnits,
 	}
+	type eligibleBottleneck struct {
+		bottleneck runtimecontrol.ProbeBottleneck
+		opFamily   string
+	}
 	var observed []workercore.ModelDeploymentForgerBottleneck
+	var eligible []eligibleBottleneck
 	var selectedKeys []string
 	baselineLatencies := map[string]float64{}
 	seenObserved := map[string]struct{}{}
@@ -1238,15 +1250,46 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		if _, quarantined := quarantinedKeys[b.LocalKernelKey]; quarantined {
 			continue
 		}
-		if len(selectedKeys) < maxKernels {
-			selectedKeys = append(selectedKeys, b.LocalKernelKey)
-			if b.GPUTimeUs > 0 && !math.IsNaN(b.GPUTimeUs) && !math.IsInf(b.GPUTimeUs, 0) {
-				perCall := b.GPUTimeUs
-				if b.CallCount > 1 {
-					perCall = b.GPUTimeUs / float64(b.CallCount)
-				}
-				baselineLatencies[b.LocalKernelKey] = perCall
+		eligible = append(eligible, eligibleBottleneck{
+			bottleneck: b,
+			opFamily:   parsed.OpFamily,
+		})
+	}
+
+	suppressMoEConstituents := false
+	nonConstituentRank := 0
+	for _, c := range eligible {
+		if c.opFamily == modelkernelkey.OpFamilyMoEGroupedGEMM ||
+			c.opFamily == modelkernelkey.OpFamilyMoEPermuteUnpermute {
+			continue
+		}
+		if nonConstituentRank < maxKernels && c.opFamily == modelkernelkey.OpFamilyMoEFusedBlock {
+			suppressMoEConstituents = true
+			break
+		}
+		nonConstituentRank++
+		if nonConstituentRank >= maxKernels {
+			break
+		}
+	}
+
+	for _, c := range eligible {
+		if suppressMoEConstituents &&
+			(c.opFamily == modelkernelkey.OpFamilyMoEGroupedGEMM ||
+				c.opFamily == modelkernelkey.OpFamilyMoEPermuteUnpermute) {
+			continue
+		}
+		if len(selectedKeys) >= maxKernels {
+			break
+		}
+		b := c.bottleneck
+		selectedKeys = append(selectedKeys, b.LocalKernelKey)
+		if b.GPUTimeUs > 0 && !math.IsNaN(b.GPUTimeUs) && !math.IsInf(b.GPUTimeUs, 0) {
+			perCall := b.GPUTimeUs
+			if b.CallCount > 1 {
+				perCall = b.GPUTimeUs / float64(b.CallCount)
 			}
+			baselineLatencies[b.LocalKernelKey] = perCall
 		}
 	}
 
@@ -1262,25 +1305,58 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 		return ctrl.Result{RequeueAfter: cooldown}, nil
 	}
 
+	if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
+		if rs.ActiveGeneration < 1 {
+			nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs)
+			if genErr != nil {
+				return ctrl.Result{}, genErr
+			}
+			rs.ActiveGeneration = nextGen
+		}
+		return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
+	}
+
+	if hasTarget && !sloMet {
+		if unreachable, why := kernelAmdahlGapUnreachable(trafficSnap, deficitRatio); unreachable {
+			if rs.ActiveGeneration < 1 {
+				nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs)
+				if genErr != nil {
+					return ctrl.Result{}, genErr
+				}
+				rs.ActiveGeneration = nextGen
+			}
+			r.recordSkippedGeneration(
+				mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, why, startedAt, now,
+			)
+			return ctrl.Result{RequeueAfter: cooldown}, nil
+		}
+		if len(coveredKeys) > 0 && !sloChanged && !sustainedDeficit {
+			if sHighUnforged, hasBound := selectedShareUpperBound(trafficSnap, probeResp.Payload, selectedKeys); hasBound {
+				if unreachable, maxSpeedup := amdahlGapUnreachableForShare(sHighUnforged, deficitRatio); unreachable {
+					restoreUnburnedActiveGeneration(mdf, rs)
+					rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+					if r.Recorder != nil {
+						var deficitCount int32
+						if effSLO := effectiveLiveOrPromotedSLO(rs.SLOState); effSLO != nil {
+							deficitCount = effSLO.DeficitWindows
+						}
+						r.Recorder.Eventf(mdf, core.EventTypeNormal, "AwaitingSustainedSLODeficit",
+							"deferred forging unforged keys on role %s (unforged share upper bound %.3f caps speedup at %.3fx, "+
+								"below required %.3fx; awaiting sustained SLO deficit %d/%d before reopening covered keys)",
+							roleSpec.Name, sHighUnforged, maxSpeedup, deficitRatio, deficitCount, forgerSustainedDeficitWindowsNeeded)
+					}
+					return ctrl.Result{RequeueAfter: cooldown}, nil
+				}
+			}
+		}
+	}
+
 	if rs.ActiveGeneration < 1 {
 		nextGen, genErr := r.nextGenerationNumber(ctx, mdf, roleSpec.Name, rs)
 		if genErr != nil {
 			return ctrl.Result{}, genErr
 		}
 		rs.ActiveGeneration = nextGen
-	}
-
-	if hasTarget && sloMet && !sloChanged && hasExplicitThroughputTarget(sloCtx) {
-		return r.skipGenerationSLOMet(mdf, rs, startedAt, now, cooldown), nil
-	}
-
-	if hasTarget && !sloMet {
-		if unreachable, why := kernelAmdahlGapUnreachable(trafficSnap, deficitRatio); unreachable {
-			r.recordSkippedGeneration(
-				mdf, rs, workercore.ModelDeploymentForgerReasonSLOGapUnreachableByKernel, why, startedAt, now,
-			)
-			return ctrl.Result{RequeueAfter: cooldown}, nil
-		}
 	}
 
 	if len(selectedKeys) == 0 {
@@ -1424,6 +1500,10 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 	stateRes := r.resolveForgeStateForLaunch(ctx, mdf, md, mdRole, rs, hw, normEngineVersion)
 	prevStateAtt := extractPreviousStateAttestation(stateRes.artifact)
 	runtimeEnv := r.readRoleRuntimeEnvironmentForLaunch(ctx, md, mdRole, roleSpec.Name)
+	activeKernelArtifact, activeKernelKeys, err := r.resolveActiveKernelArtifactForLaunch(ctx, mdf, mdRole, targetCompat)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	cm, items, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
 		Forger:     mdf,
@@ -1446,6 +1526,8 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			Rtol:                      thresholds.Rtol,
 			EngineImage:               engineImg,
 			EngineImageDigest:         engineImgDigest,
+			ActiveKernelArtifact:      activeKernelArtifact,
+			ActiveKernelKeys:          activeKernelKeys,
 			Topology:                  topo,
 			SLO:                       sloCtx,
 			TrafficSnapshot:           trafficSnap,
@@ -1619,7 +1701,91 @@ func (r *ModelDeploymentForgerReconciler) tryRefreshPostPromotionBaseline(
 	useCalibratedPoint := sloContextUsesCalibratedThroughputTarget(mdf, roleSpec, rs, sloCtx)
 	populatePromotedGoodputBaselineFromWindow(base, sloCtx, gw, useCalibratedPoint, now)
 	populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
+	if hasTarget, sloMet, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPoint); hasTarget && sloMet && rs.SLOState != nil {
+		rs.SLOState.ReopenAttempts = 0
+		rs.SLOState.LastReopenTime = nil
+	}
 	return 0
+}
+
+func restoreUnburnedActiveGeneration(
+	mdf *workercore.ModelDeploymentForger,
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+) {
+	if rs == nil {
+		return
+	}
+	var highest int64
+	for i := range rs.Generations {
+		if rs.Generations[i].Generation > highest {
+			highest = rs.Generations[i].Generation
+		}
+	}
+	if mdf != nil && rs.ActiveKernelArtifact != "" {
+		if gen, ok := parseForgerArtifactGeneration(mdf.Name, rs.Name, rs.ActiveKernelArtifact); ok && gen > highest {
+			highest = gen
+		}
+	}
+	if rs.ForgeStateRef != nil && rs.ForgeStateRef.Generation > highest {
+		highest = rs.ForgeStateRef.Generation
+	}
+	if rs.ActiveGeneration > highest {
+		rs.ActiveGeneration = highest
+	}
+}
+
+func (r *ModelDeploymentForgerReconciler) resolveActiveKernelArtifactForLaunch(
+	ctx context.Context,
+	mdf *workercore.ModelDeploymentForger,
+	mdRole *workercore.ModelDeploymentRole,
+	targetCompat modelkernelkey.CompatibilityTarget,
+) (string, []string, error) {
+	if mdf == nil || mdRole == nil || mdRole.KernelArtifactRef == nil {
+		return "none", nil, nil
+	}
+	activeRefName := strings.TrimSpace(mdRole.KernelArtifactRef.Name)
+	if activeRefName == "" {
+		return "none", nil, nil
+	}
+	mka := new(workercore.ModelKernelArtifact)
+	if err := r.apiReaderOrClient().Get(
+		ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: activeRefName}, mka,
+	); err != nil {
+		if kerrors.IsNotFound(err) {
+			return activeRefName, nil, nil
+		}
+		return "", nil, err
+	}
+	if mka.DeletionTimestamp != nil || mka.Status.Quarantined || !ModelKernelArtifactConditionResolved.IsTrue(mka) {
+		return activeRefName, nil, nil
+	}
+	activeArtifact := activeRefName
+	if mka.Status.Resolved != nil && strings.TrimSpace(mka.Status.Resolved.ManifestDigest) != "" {
+		activeArtifact = strings.TrimSpace(mka.Status.Resolved.ManifestDigest)
+	} else if mka.Spec.Source.NodeStore != nil && strings.TrimSpace(mka.Spec.Source.NodeStore.ManifestDigest) != "" {
+		activeArtifact = strings.TrimSpace(mka.Spec.Source.NodeStore.ManifestDigest)
+	}
+	targetCaps := modelkernelkey.CapabilitiesFromTargetArch(targetCompat)
+	seen := make(map[string]struct{}, len(mka.Spec.Compatibility.KernelKeys))
+	activeKeys := make([]string, 0, len(mka.Spec.Compatibility.KernelKeys))
+	for _, rawKey := range mka.Spec.Compatibility.KernelKeys {
+		parsed, err := modelkernelkey.ParseWithCapabilities(rawKey, targetCaps)
+		if err != nil {
+			continue
+		}
+		if excluded, _ := modelkernelkey.IsExcludedWithCapabilities(parsed.OpFamily, targetCaps); excluded {
+			continue
+		}
+		if err := modelkernelkey.MatchCompatibilityWithCapabilities(parsed, targetCompat, targetCaps); err != nil {
+			continue
+		}
+		if _, dup := seen[rawKey]; dup {
+			continue
+		}
+		seen[rawKey] = struct{}{}
+		activeKeys = append(activeKeys, rawKey)
+	}
+	return activeArtifact, slices.Clone(activeKeys), nil
 }
 
 // resolveSandboxRuntimeClassName returns the cluster RuntimeClass required for the sandbox
