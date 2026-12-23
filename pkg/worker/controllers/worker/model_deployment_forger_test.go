@@ -10389,8 +10389,13 @@ func TestModelDeploymentForger_PreviousStateAttestationAndCoveredKeyReopen(t *te
 	r.GoodputClient = goodputCli
 	req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
 
-	// Generation 1: Finalizer -> Probing -> Forging.
+	// Generation 1: Finalizer -> Probing (window 1 defers explicit SLO until 2 consecutive deficit windows) -> cooldown -> Probing (window 2) -> Forging.
 	for range 3 {
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	curNow = curNow.Add(effectiveProbeCooldown(mdf) + time.Second)
+	for range 2 {
 		_, err = r.Reconcile(ctx, req)
 		require.NoError(t, err)
 	}
@@ -12154,6 +12159,10 @@ func TestModelDeploymentForgerReforgePromotedMoEKernelWhenSLOBelow(t *testing.T)
 	)
 	sentinel.mu.Unlock()
 
+	// After quarantining moe_fused_block (coveredKeys now empty, DeficitWindows reset to 0 on prior reopen),
+	// explicit SLO requires 2 consecutive deficit windows before launching the fallback generation.
+	curNow = curNow.Add(90 * time.Second)
+	runProbePass()
 	curNow = curNow.Add(90 * time.Second)
 	runProbePass()
 
@@ -12190,6 +12199,10 @@ func TestModelDeploymentForgerReforgePromotedMoEKernelWhenSLOBelow(t *testing.T)
 	rs.ActiveSandbox = nil
 	require.NoError(t, cli.Status().Update(ctx, &liveMDF))
 
+	// After quarantining moe_fused_block (coveredKeys now empty, DeficitWindows reset to 0 on prior reopen),
+	// explicit SLO requires 2 consecutive deficit windows before launching the fallback generation.
+	curNow = curNow.Add(90 * time.Second)
+	runProbePass()
 	curNow = curNow.Add(90 * time.Second)
 	runProbePass()
 

@@ -99,6 +99,49 @@ def _quantiles_summary(values: Sequence[int | float]) -> dict[str, float]:
     }
 
 
+def _is_valid_completion(rec: SanitizedRequestRecord) -> bool:
+    return (
+        not rec.client_cancelled
+        and rec.status_code != 499
+        and not rec.timed_out
+        and 200 <= rec.status_code < 300
+    )
+
+
+def _estimate_overflow_counts(
+    count: int,
+    lo: float | None,
+    hi: float | None,
+    prior_start: float,
+    eff_start: float,
+) -> tuple[int, int]:
+    """Return (completed_before_window, prior_window_completed) for overflowed evictions.
+
+    Exact whenever the overflow range [lo, hi] lies wholly on one side of eff_start and
+    prior_start; uses bounded linear-density interpolation when [lo, hi] straddles either
+    boundary so sustained high-RPS churn never collapses counts to 0 or 1.
+    """
+    if count <= 0 or lo is None or hi is None or eff_start < lo:
+        return 0, 0
+    if hi <= eff_start:
+        if lo > prior_start:
+            return count, count
+        if hi <= prior_start:
+            return count, 0
+        span = hi - lo
+        if span <= 0.0:
+            return count, count
+        prior = max(1, min(count, round(count * (hi - prior_start) / span)))
+        return count, prior
+    span = hi - lo
+    before = max(1, min(count, round(count * (eff_start - lo) / span)))
+    overlap_lo = max(lo, prior_start)
+    if eff_start <= overlap_lo:
+        return before, 0
+    prior = max(1, min(before, round(count * (eff_start - overlap_lo) / span)))
+    return before, prior
+
+
 class GoodputObserver:
     """Thread-safe ring buffer computing sanitized per-request Goodput windows."""
 
@@ -118,6 +161,33 @@ class GoodputObserver:
         self._records: deque[SanitizedRequestRecord] = deque(maxlen=self._max_records)
         self._in_flight_arrivals: dict[int, float] = {}
         self._next_req_id = 0
+        self._evicted_valid_finish_ts: deque[float] = deque(maxlen=self._max_records)
+        self._evicted_overflow_count = 0
+        self._evicted_overflow_min_ts: float | None = None
+        self._evicted_overflow_max_ts: float | None = None
+
+    def _append_record_locked(self, record: SanitizedRequestRecord) -> None:
+        if len(self._records) == self._records.maxlen:
+            evicted = self._records[0]
+            if _is_valid_completion(evicted):
+                if (
+                    len(self._evicted_valid_finish_ts)
+                    == self._evicted_valid_finish_ts.maxlen
+                ):
+                    overflow_ts = self._evicted_valid_finish_ts[0]
+                    self._evicted_overflow_count += 1
+                    if (
+                        self._evicted_overflow_min_ts is None
+                        or overflow_ts < self._evicted_overflow_min_ts
+                    ):
+                        self._evicted_overflow_min_ts = overflow_ts
+                    if (
+                        self._evicted_overflow_max_ts is None
+                        or overflow_ts > self._evicted_overflow_max_ts
+                    ):
+                        self._evicted_overflow_max_ts = overflow_ts
+                self._evicted_valid_finish_ts.append(evicted.finish_ts)
+        self._records.append(record)
 
     def begin_request(self, arrival_ts: float | None = None) -> tuple[int, int]:
         """Register an in-flight request; returns (req_token, concurrent_in_flight_before)."""
@@ -138,17 +208,21 @@ class GoodputObserver:
         with self._lock:
             if req_id is not None:
                 self._in_flight_arrivals.pop(req_id, None)
-            self._records.append(record)
+            self._append_record_locked(record)
 
     def record_completion(self, record: SanitizedRequestRecord) -> None:
         """Directly append a sanitized request completion record."""
         with self._lock:
-            self._records.append(record)
+            self._append_record_locked(record)
 
     def reset(self) -> None:
         with self._lock:
             self._records.clear()
             self._in_flight_arrivals.clear()
+            self._evicted_valid_finish_ts.clear()
+            self._evicted_overflow_count = 0
+            self._evicted_overflow_min_ts = None
+            self._evicted_overflow_max_ts = None
 
     def compute_window(
         self,
@@ -174,8 +248,26 @@ class GoodputObserver:
         with self._lock:
             all_records = list(self._records)
             active_arrivals = list(self._in_flight_arrivals.values())
+            evicted_finish_ts = list(self._evicted_valid_finish_ts)
+            evicted_overflow_count = self._evicted_overflow_count
+            evicted_overflow_min_ts = self._evicted_overflow_min_ts
+            evicted_overflow_max_ts = self._evicted_overflow_max_ts
 
+        in_flight_at_start = sum(1 for ts in active_arrivals if ts <= eff_start)
         in_flight_at_end = sum(1 for ts in active_arrivals if ts <= eff_end)
+        prior_start = eff_start - eff_window_s
+        completed_before_window, prior_window_completed = _estimate_overflow_counts(
+            evicted_overflow_count,
+            evicted_overflow_min_ts,
+            evicted_overflow_max_ts,
+            prior_start,
+            eff_start,
+        )
+        for ts in evicted_finish_ts:
+            if ts <= eff_start:
+                completed_before_window += 1
+                if prior_start < ts:
+                    prior_window_completed += 1
         window_records: list[SanitizedRequestRecord] = []
         arrived_in_window = sum(
             1 for ts in active_arrivals if eff_start < ts <= eff_end
@@ -184,10 +276,25 @@ class GoodputObserver:
         for rec in all_records:
             if eff_start < rec.arrival_ts <= eff_end:
                 arrived_in_window += 1
+            if rec.arrival_ts <= eff_start < rec.finish_ts:
+                in_flight_at_start += 1
             if rec.arrival_ts <= eff_end < rec.finish_ts:
                 in_flight_at_end += 1
+            if _is_valid_completion(rec) and rec.finish_ts <= eff_start:
+                completed_before_window += 1
+                if prior_start < rec.finish_ts:
+                    prior_window_completed += 1
             if eff_start < rec.finish_ts <= eff_end:
                 window_records.append(rec)
+
+        mid_ts = (eff_start + eff_end) / 2.0
+        first_window_completion_ts: float | None = None
+        h1_n = 0
+        h2_n = 0
+        h1_toks = 0
+        h2_toks = 0
+        h1_toks_sq = 0.0
+        h2_toks_sq = 0.0
 
         n_good = 0
         sum_good_generation_tokens = 0
@@ -222,6 +329,20 @@ class GoodputObserver:
 
             if not (200 <= rec.status_code < 300):
                 continue
+
+            if (
+                first_window_completion_ts is None
+                or rec.finish_ts < first_window_completion_ts
+            ):
+                first_window_completion_ts = rec.finish_ts
+            if rec.finish_ts <= mid_ts:
+                h1_n += 1
+                h1_toks += gen_toks
+                h1_toks_sq += float(gen_toks * gen_toks)
+            else:
+                h2_n += 1
+                h2_toks += gen_toks
+                h2_toks_sq += float(gen_toks * gen_toks)
 
             eff_ttft = (
                 float(rec.ttft_milliseconds)
@@ -303,6 +424,17 @@ class GoodputObserver:
         itl_q = _empirical_quantile(itl_samples, eff_q)
         itl_ci_high = _order_stat_ci_high(itl_samples, eff_q)
 
+        tok_var = h1_toks_sq + h2_toks_sq
+        half_window_token_ramp_z = (
+            round((h2_toks - h1_toks) / math.sqrt(tok_var), 6)
+            if tok_var > 0.0
+            else None
+        )
+        req_total = h1_n + h2_n
+        half_window_request_ramp_z = (
+            round((h2_n - h1_n) / math.sqrt(req_total), 6) if req_total > 0 else None
+        )
+
         return {
             "window_seconds": round(eff_window_s, 3),
             "window_start_ts": round(eff_start, 6),
@@ -315,7 +447,17 @@ class GoodputObserver:
             "error_or_timeout_count": error_or_timeout_count,
             "client_cancelled_count": client_cancelled_count,
             "client_cancel_rate": round(cancel_rate, 6),
+            "in_flight_at_window_start": in_flight_at_start,
             "in_flight_at_window_end": in_flight_at_end,
+            "completed_before_window": completed_before_window,
+            "prior_window_completed": prior_window_completed,
+            "first_window_completion_ts": (
+                round(first_window_completion_ts, 6)
+                if first_window_completion_ts is not None
+                else None
+            ),
+            "half_window_token_ramp_z": half_window_token_ramp_z,
+            "half_window_request_ramp_z": half_window_request_ramp_z,
             "arrival_requests_per_second": round(arrived_in_window / eff_window_s, 6),
             "goodput_requests_per_second": round(goodput_requests_per_second, 6),
             "goodput_requests_per_second_ci_low": round(
