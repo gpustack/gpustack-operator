@@ -543,4 +543,4 @@ it is accepted and never enforced, so the port stays open.
 
 **See also** — [Architecture](../docs/getting-started/architecture/index.md) · [Device
 Discovery](devices-discovery.md) for how the Device Manager samples accelerators ·
-[Internals](https://github.com/gpustack/gpustack-operator/blob/578a2e504079bc8cd2f45afcf7b52c24fc9eee41/docs/contribute/internals.md) for the Device Manager's subcommands and flags.
+[Internals](https://github.com/gpustack/gpustack-operator/blob/558dabd06ffc1aa556dbf99c17e7cb5af7300282/docs/contribute/internals.md) for the Device Manager's subcommands and flags.

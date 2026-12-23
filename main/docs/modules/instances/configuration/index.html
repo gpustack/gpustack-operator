@@ -1348,6 +1348,11 @@ later removed, is admitted and leaves the <code>Pod</code> <code>Pending</code>.
 grants narrow cgroup access to <code>main</code>&rsquo;s allocated device or partition without extra quota
 (<a href="/gpustack-operator/main/docs/modules/devices/requests/#pod-request-examples">Pod request examples</a>
 ).</p>
+<p>Each session enters <code>main</code>&rsquo;s namespaces and root filesystem and runs the image&rsquo;s own login
+shell — <code>bash</code> or <code>zsh</code> if the image provides one, else <code>/bin/sh</code> — with every Linux capability
+dropped first; device access still comes from the allocated device-cgroup grant. The image needs
+nothing beyond a shell: BusyBox-only images such as plain Alpine work, and so do images without
+<code>util-linux</code>.</p>
 <p>Once <code>PHASE</code> is <code>Ready</code>, forward port <code>22</code> and connect as <code>root</code>:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
