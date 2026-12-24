@@ -198,6 +198,8 @@ def test_fx_observer_wraps_compile_fx_and_torch_compile_backend_passively(
 
 def test_fx_observer_caps_nodes_graphs_bytes_and_fallback_walk() -> None:
     fx_observer.reset_fx_observer_state()
+    assert fx_observer.MAX_FX_NODES_PER_GRAPH == 512
+    assert fx_observer.MAX_FX_GRAPHS_BYTES == 128 * 1024
 
     # Fallback live_graph_module walk when compile-time buffer is empty.
     many_nodes = [

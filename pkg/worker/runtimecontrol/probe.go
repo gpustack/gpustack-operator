@@ -1,11 +1,13 @@
 package runtimecontrol
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -276,6 +278,30 @@ type ProbeModelProfile struct {
 	EPSize              int                     `json:"ep_size,omitempty"`
 	Quantization        *ProbeModelQuantization `json:"quantization,omitempty"`
 	StepBreakdown       *ProbeStepBreakdown     `json:"step_breakdown,omitempty"`
+	PluginExtensions    json.RawMessage         `json:"plugin_extensions,omitempty"`
+}
+
+// UnmarshalJSON decodes ProbeModelProfile accepting both snake_case plugin_extensions and
+// camelCase pluginExtensions as opaque JSON pass-through payloads.
+func (p *ProbeModelProfile) UnmarshalJSON(data []byte) error {
+	type alias ProbeModelProfile
+	var aux struct {
+		alias
+		PluginExtensionsCamel json.RawMessage `json:"pluginExtensions,omitempty"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*p = ProbeModelProfile(aux.alias)
+	if trimmed := bytes.TrimSpace(p.PluginExtensions); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		p.PluginExtensions = nil
+	}
+	if len(p.PluginExtensions) == 0 {
+		if trimmed := bytes.TrimSpace(aux.PluginExtensionsCamel); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			p.PluginExtensions = slices.Clone(trimmed)
+		}
+	}
+	return nil
 }
 
 // ProbePayload carries the distilled FlashInfer Trace definitions, workloads, and bottlenecks.

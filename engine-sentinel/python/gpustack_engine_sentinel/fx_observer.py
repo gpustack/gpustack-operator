@@ -20,7 +20,7 @@ from typing import Any
 from gpustack_engine_sentinel.protocol import ENV_ENABLE
 
 MAX_FX_GRAPHS = 16
-MAX_FX_NODES_PER_GRAPH = 128
+MAX_FX_NODES_PER_GRAPH = 512
 MAX_FX_ARGS_PER_NODE = 12
 MAX_FX_LIST_LEN = 8
 MAX_FX_STR_LEN = 128

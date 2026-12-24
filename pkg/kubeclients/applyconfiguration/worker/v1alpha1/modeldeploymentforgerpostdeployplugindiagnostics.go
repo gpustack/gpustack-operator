@@ -33,6 +33,21 @@ type ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration struct {
 	// Warnings lists bounded diagnostic warning strings reported by the runtime plugin.
 	//
 	Warnings []string `json:"warnings,omitempty"`
+	// GraphCaptureOnlyCount counts active kernel bindings restricted to graph capture replay.
+	//
+	GraphCaptureOnlyCount *int32 `json:"graphCaptureOnlyCount,omitempty"`
+	// NonGraphPassthroughs counts invocations that bypassed forged dispatch outside graph capture.
+	//
+	NonGraphPassthroughs *int64 `json:"nonGraphPassthroughs,omitempty"`
+	// CompilerFusionsPreservedCount counts native compiler multi-op fusions preserved by the plugin.
+	//
+	CompilerFusionsPreservedCount *int32 `json:"compilerFusionsPreservedCount,omitempty"`
+	// CompileRangeEndpoints records sorted positive token-count compile range split endpoints.
+	//
+	CompileRangeEndpoints []int32 `json:"compileRangeEndpoints,omitempty"`
+	// MeasuredHostDispatchUs is the calibrated host dispatch overhead in microseconds.
+	//
+	MeasuredHostDispatchUs *resource.Quantity `json:"measuredHostDispatchUs,omitempty"`
 }
 
 // ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerPostDeployPluginDiagnostics type for use with
@@ -96,5 +111,47 @@ func (b *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration) Wit
 	for i := range values {
 		b.Warnings = append(b.Warnings, values[i])
 	}
+	return b
+}
+
+// WithGraphCaptureOnlyCount sets the GraphCaptureOnlyCount field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the GraphCaptureOnlyCount field is set to the value of the last call.
+func (b *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration) WithGraphCaptureOnlyCount(value int32) *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration {
+	b.GraphCaptureOnlyCount = &value
+	return b
+}
+
+// WithNonGraphPassthroughs sets the NonGraphPassthroughs field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NonGraphPassthroughs field is set to the value of the last call.
+func (b *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration) WithNonGraphPassthroughs(value int64) *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration {
+	b.NonGraphPassthroughs = &value
+	return b
+}
+
+// WithCompilerFusionsPreservedCount sets the CompilerFusionsPreservedCount field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the CompilerFusionsPreservedCount field is set to the value of the last call.
+func (b *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration) WithCompilerFusionsPreservedCount(value int32) *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration {
+	b.CompilerFusionsPreservedCount = &value
+	return b
+}
+
+// WithCompileRangeEndpoints adds the given value to the CompileRangeEndpoints field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the CompileRangeEndpoints field.
+func (b *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration) WithCompileRangeEndpoints(values ...int32) *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration {
+	for i := range values {
+		b.CompileRangeEndpoints = append(b.CompileRangeEndpoints, values[i])
+	}
+	return b
+}
+
+// WithMeasuredHostDispatchUs sets the MeasuredHostDispatchUs field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MeasuredHostDispatchUs field is set to the value of the last call.
+func (b *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration) WithMeasuredHostDispatchUs(value resource.Quantity) *ModelDeploymentForgerPostDeployPluginDiagnosticsApplyConfiguration {
+	b.MeasuredHostDispatchUs = &value
 	return b
 }

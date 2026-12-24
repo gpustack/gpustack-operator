@@ -3224,6 +3224,16 @@ func (in *ModelDeploymentForgerPostDeployPluginDiagnostics) DeepCopyInto(out *Mo
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.CompileRangeEndpoints != nil {
+		in, out := &in.CompileRangeEndpoints, &out.CompileRangeEndpoints
+		*out = make([]int32, len(*in))
+		copy(*out, *in)
+	}
+	if in.MeasuredHostDispatchUs != nil {
+		in, out := &in.MeasuredHostDispatchUs, &out.MeasuredHostDispatchUs
+		x := (*in).DeepCopy()
+		*out = &x
+	}
 	return
 }
 

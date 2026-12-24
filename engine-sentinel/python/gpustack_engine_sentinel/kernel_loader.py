@@ -2092,6 +2092,18 @@ _MAX_DIAGNOSTIC_LIST_LEN = 64
 _MAX_DIAGNOSTIC_STR_LEN = 1024
 _MAX_DIAGNOSTIC_WARNINGS = 32
 _MAX_DIAGNOSTIC_WARNING_STR_LEN = 256
+_FORBIDDEN_DIAGNOSTIC_KEYS: frozenset[str] = frozenset(
+    {"__proto__", "constructor", "prototype"}
+)
+_AVERAGED_NUMERIC_DIAGNOSTIC_KEYS: frozenset[str] = frozenset(
+    {"measuredHostDispatchUs", "measured_host_dispatch_us"}
+)
+
+
+def _strip_diagnostic_control_chars(text: str) -> str:
+    if not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return text
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)
 
 
 def _normalize_diagnostic_warnings(raw_warnings: Any) -> list[str]:
@@ -2128,17 +2140,21 @@ def _sanitize_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, str):
-        return value[:_MAX_DIAGNOSTIC_STR_LEN]
+        return _strip_diagnostic_control_chars(value)[:_MAX_DIAGNOSTIC_STR_LEN]
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for k, v in value.items():
-            if not isinstance(k, str) or not k.strip():
+            if not isinstance(k, str):
+                continue
+            norm_k = _strip_diagnostic_control_chars(k).strip()[
+                :_MAX_DIAGNOSTIC_STR_LEN
+            ]
+            if not norm_k or norm_k in _FORBIDDEN_DIAGNOSTIC_KEYS:
                 continue
             if len(out) >= _MAX_DIAGNOSTIC_MAP_KEYS:
                 break
-            norm_k = k[:_MAX_DIAGNOSTIC_STR_LEN]
             if norm_k == "warnings" and isinstance(v, (list, tuple)):
                 out[norm_k] = _normalize_diagnostic_warnings(v)
             else:
@@ -2149,7 +2165,7 @@ def _sanitize_diagnostic_value(value: Any, *, depth: int = 0) -> Any:
             _sanitize_diagnostic_value(item, depth=depth + 1)
             for item in value[:_MAX_DIAGNOSTIC_LIST_LEN]
         ]
-    return str(value)[:_MAX_DIAGNOSTIC_STR_LEN]
+    return _strip_diagnostic_control_chars(str(value))[:_MAX_DIAGNOSTIC_STR_LEN]
 
 
 def _invoke_plugin_diagnostics(
@@ -2210,7 +2226,8 @@ def _merge_same_boot_diagnostics(
         if isinstance(old, dict) and isinstance(v, dict):
             merged[k] = _merge_same_boot_diagnostics(old, v)
         elif (
-            isinstance(old, int)
+            k not in _AVERAGED_NUMERIC_DIAGNOSTIC_KEYS
+            and isinstance(old, int)
             and not isinstance(old, bool)
             and isinstance(v, int)
             and not isinstance(v, bool)
@@ -2244,6 +2261,10 @@ def _merge_diagnostic_dicts_across_ranks(dicts: list[dict[str, Any]]) -> dict[st
             out[key] = _merge_diagnostic_dicts_across_ranks(vals)
         elif all(isinstance(v, bool) for v in vals):
             out[key] = all(vals)
+        elif key in _AVERAGED_NUMERIC_DIAGNOSTIC_KEYS and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals
+        ):
+            out[key] = sum(float(v) for v in vals) / len(vals)
         elif all(isinstance(v, int) and not isinstance(v, bool) for v in vals):
             out[key] = sum(vals)
         elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):

@@ -69,7 +69,7 @@ OP_CUSTOM_OP = "custom_op"
 OP_FX_SUBGRAPH = "fx_subgraph"
 CAPTURE_UNIT_OP_FAMILIES: frozenset[str] = frozenset({OP_CUSTOM_OP, OP_FX_SUBGRAPH})
 MIN_FX_SUBGRAPH_NODES = 2
-MAX_FX_SUBGRAPH_NODES = 5
+MAX_FX_SUBGRAPH_NODES = 12
 MAX_CAPTURE_ID_LENGTH = 128
 
 _MAX_TOP_RANKED_DEFINITIONS = 16
@@ -78,6 +78,11 @@ _RAW_EVENT_DEFAULT_CAP = 512
 _RAW_META_MAX_MODULES = 256
 _RAW_META_MAX_CONFIG_KEYS = 256
 MAX_MODEL_PROFILE_BYTES = 4096
+MAX_MODEL_PROFILE_PLUGIN_EXTENSIONS_BYTES = 2048
+_MAX_PLUGIN_EXTENSIONS_DEPTH = 16
+_FORBIDDEN_MODEL_PROFILE_KEYS: frozenset[str] = frozenset(
+    {"__proto__", "constructor", "prototype"}
+)
 
 _GPU_EXEC_CATEGORIES: frozenset[str] = frozenset(
     {"kernel", "gpu_kernel", "hip_kernel", "gpu_op", "cuda_graph"}
@@ -1294,6 +1299,69 @@ def _coerce_nonneg_float_opt(val: Any) -> float | None:
     return f
 
 
+def _has_control_chars(s: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s)
+
+
+def _validate_plugin_extensions_node(val: Any, *, depth: int) -> tuple[bool, Any]:
+    if depth > _MAX_PLUGIN_EXTENSIONS_DEPTH:
+        return False, None
+    if val is None or isinstance(val, bool):
+        return True, val
+    if isinstance(val, int):
+        return True, val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return False, None
+        return True, val
+    if isinstance(val, str):
+        if _has_control_chars(val):
+            return False, None
+        return True, val
+    if isinstance(val, (list, tuple)):
+        out_list: list[Any] = []
+        for item in val:
+            ok, clean_item = _validate_plugin_extensions_node(item, depth=depth + 1)
+            if not ok:
+                return False, None
+            out_list.append(clean_item)
+        return True, out_list
+    if isinstance(val, Mapping):
+        out_dict: dict[str, Any] = {}
+        for k, v in val.items():
+            if (
+                not isinstance(k, str)
+                or not k
+                or k in _FORBIDDEN_MODEL_PROFILE_KEYS
+                or _has_control_chars(k)
+            ):
+                return False, None
+            ok, clean_v = _validate_plugin_extensions_node(v, depth=depth + 1)
+            if not ok:
+                return False, None
+            out_dict[k] = clean_v
+        return True, out_dict
+    return False, None
+
+
+def sanitize_model_profile_plugin_extensions(raw: Any) -> dict[str, Any] | None:
+    """Validate an opaque plugin_extensions JSON object (<= 2048 UTF-8 bytes, fail-closed)."""
+    if not isinstance(raw, Mapping):
+        return None
+    ok, clean = _validate_plugin_extensions_node(raw, depth=0)
+    if not ok or not isinstance(clean, dict) or not clean:
+        return None
+    try:
+        encoded = json.dumps(clean, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) > MAX_MODEL_PROFILE_PLUGIN_EXTENSIONS_BYTES:
+        return None
+    return clean
+
+
 def sanitize_model_profile(raw: Any) -> dict[str, Any] | None:
     """Validate and normalize an optional plugin-emitted ModelProfile into bounded snake_case JSON."""
     if not isinstance(raw, Mapping):
@@ -1382,6 +1450,12 @@ def sanitize_model_profile(raw: Any) -> dict[str, Any] | None:
                 sout[snake] = round(fv, 3)
         if sout:
             out["step_breakdown"] = sout
+
+    raw_ext = _pick_profile_field(raw, "plugin_extensions", "pluginExtensions")
+    if raw_ext is not None:
+        san_ext = sanitize_model_profile_plugin_extensions(raw_ext)
+        if san_ext is not None:
+            out["plugin_extensions"] = san_ext
 
     if not out:
         return None
@@ -1976,6 +2050,7 @@ class ProbeManager:
             "max_shm_bytes": max_shm_bytes,
             "wall_clock_cap_seconds": self._wall_clock_cap_seconds,
             "max_payload_bytes": PROBE_MAX_PAYLOAD_BYTES,
+            "max_subgraph_nodes": MAX_FX_SUBGRAPH_NODES,
             "engine_version": req.engine_version or "0.0.0",
             "manufacturer": req.manufacturer or "nvidia",
             "architecture": req.architecture or "unknown",

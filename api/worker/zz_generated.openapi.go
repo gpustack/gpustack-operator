@@ -12886,6 +12886,53 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployPluginDi
 							},
 						},
 					},
+					"graphCaptureOnlyCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GraphCaptureOnlyCount counts active kernel bindings restricted to graph capture replay.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"nonGraphPassthroughs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NonGraphPassthroughs counts invocations that bypassed forged dispatch outside graph capture.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"compilerFusionsPreservedCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CompilerFusionsPreservedCount counts native compiler multi-op fusions preserved by the plugin.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"compileRangeEndpoints": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "CompileRangeEndpoints records sorted positive token-count compile range split endpoints.",
+							MaxItems:    ptr.To[int64](32),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"integer"},
+										Format: "int32",
+									},
+								},
+							},
+						},
+					},
+					"measuredHostDispatchUs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MeasuredHostDispatchUs is the calibrated host dispatch overhead in microseconds.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},

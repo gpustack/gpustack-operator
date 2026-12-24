@@ -2204,3 +2204,70 @@ def test_single_op_custom_op_capture_unit_with_canonical_op_family_key_and_model
     ]
     with pytest.raises(ValueError, match="undeclared keyword argument"):
         _normalize_plugin_generated_inputs((["t_x", "t_w"], {"bogus": 1}), cu_with_eps)
+
+
+def test_probe_manager_passes_max_subgraph_nodes_and_preserves_plugin_extensions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import types
+
+    from gpustack_engine_sentinel import probe as probe_mod
+    from gpustack_engine_sentinel.probe import ProbeManager
+
+    seen_budgets: list[dict[str, Any]] = []
+
+    class _BudgetPlugin:
+        protocol_version = "gpustack-forge-engine-plugin/v1"
+
+        def discover_and_probe(
+            self, engine_ctx: dict[str, Any], budget: dict[str, Any]
+        ) -> dict[str, Any]:
+            del engine_ctx
+            seen_budgets.append(dict(budget))
+            return {
+                "definitions": [],
+                "workloads": [],
+                "bottlenecks": [],
+                "model_profile": {
+                    "numLayers": 32,
+                    "pluginExtensions": {
+                        "schemaVersion": "gpustack-forge-structural-profile/v1",
+                        "compilerState": {"maxGraphCaptureTokens": 256},
+                    },
+                },
+            }
+
+    class _FakeBackend:
+        engine = "vllm"
+
+        async def check_live(self) -> tuple[bool, bool, dict[str, Any]]:
+            return True, False, {}
+
+    class _FakeLatch:
+        boot_id = "boot-budget-test"
+
+        def check_expected_boot_id(self, expected: str | None) -> None:
+            del expected
+
+        def snapshot(self) -> Any:
+            return types.SimpleNamespace(boot_id=self.boot_id, paused=False)
+
+    monkeypatch.setattr(probe_mod, "load_engine_plugin", lambda: _BudgetPlugin())
+    pm = ProbeManager(
+        backend=_FakeBackend(),
+        latch=_FakeLatch(),
+        staging_root=tmp_path / "shm",
+        cooldown_seconds=0.0,
+        wall_clock_cap_seconds=10.0,
+    )
+    status, resp = asyncio.run(
+        pm.start_probe({"expected_boot_id": "boot-budget-test", "steps": 3})
+    )
+    assert status == 200
+    assert resp["state"] == "completed"
+    assert seen_budgets and seen_budgets[0]["max_subgraph_nodes"] == 12
+    assert resp["payload"]["model_profile"]["plugin_extensions"] == {
+        "schemaVersion": "gpustack-forge-structural-profile/v1",
+        "compilerState": {"maxGraphCaptureTokens": 256},
+    }

@@ -533,3 +533,58 @@ def test_load_optional_resolve_launch_contract_fails_closed(tmp_path: Path) -> N
     with pytest.raises(EnginePluginLoadError) as exc_schema:
         load_engine_plugin(bad_opt_schema)
     assert exc_schema.value.code == "manifest_invalid"
+
+
+def test_load_optional_topology_and_dispatch_policy_hooks(tmp_path: Path) -> None:
+    from gpustack_engine_sentinel.protocol import OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    assert "introspect_execution_topology" in OPTIONAL_ENGINE_PLUGIN_METHODS
+    assert "resolve_dispatch_policy" in OPTIONAL_ENGINE_PLUGIN_METHODS
+
+    # Legacy plugin omitting new optional hooks loads cleanly with None attributes.
+    legacy_root = _stage_plugin_bundle(
+        tmp_path / "legacy_no_topo", pkg_name="legacy_no_topo_plugin"
+    )
+    legacy = load_engine_plugin(legacy_root)
+    assert legacy is not None
+    assert legacy.introspect_execution_topology is None
+    assert legacy.resolve_dispatch_policy is None
+
+    # Plugin providing both optional hooks binds them cleanly.
+    full_code = (
+        _SAMPLE_PLUGIN_CODE
+        + "\ndef introspect_execution_topology(engine_ctx):\n"
+        + "    return {'schemaVersion': 'gpustack-forge-structural-profile/v1'}\n"
+        + "\ndef resolve_dispatch_policy(engine_ctx, dispatch_manifest):\n"
+        + "    return {'compileRangeSplitEndpoints': [24, 256]}\n"
+    )
+    full_root = _stage_plugin_bundle(
+        tmp_path / "with_topo_policy",
+        pkg_name="with_topo_policy_plugin",
+        module_code=full_code,
+        optional_methods=[
+            "introspect_execution_topology",
+            "resolve_dispatch_policy",
+        ],
+    )
+    loaded = load_engine_plugin(full_root)
+    assert loaded is not None
+    assert callable(loaded.introspect_execution_topology)
+    assert callable(loaded.resolve_dispatch_policy)
+    assert loaded.introspect_execution_topology({})["schemaVersion"] == (
+        "gpustack-forge-structural-profile/v1"
+    )
+    assert loaded.resolve_dispatch_policy({}, {})["compileRangeSplitEndpoints"] == [
+        24,
+        256,
+    ]
+
+    # Declaring either hook in optionalMethods when missing fails closed.
+    missing_root = _stage_plugin_bundle(
+        tmp_path / "missing_topo_hook",
+        pkg_name="missing_topo_hook_plugin",
+        optional_methods=["introspect_execution_topology"],
+    )
+    with pytest.raises(EnginePluginLoadError) as exc_miss:
+        load_engine_plugin(missing_root)
+    assert exc_miss.value.code == "missing_methods"

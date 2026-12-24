@@ -1484,14 +1484,22 @@ func TestCaptureUnitAndIRHash16Validation(t *testing.T) {
 			wantErr: "does not match localKernelKey opFamily",
 		},
 		{
-			name:    "rejects fx_subgraph with fewer than 2 nodes",
-			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"aten.silu"}]}`),
-			wantErr: "nodes length 1 must be in [2, 5]",
+			name: "accepts fx_subgraph at MaxFXSubgraphNodes (12) boundary",
+			raw: json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c12","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":` +
+				`[{"target":"a1"},{"target":"a2"},{"target":"a3"},{"target":"a4"},{"target":"a5"},{"target":"a6"},` +
+				`{"target":"a7"},{"target":"a8"},{"target":"a9"},{"target":"a10"},{"target":"a11"},{"target":"a12"}]}`),
 		},
 		{
-			name:    "rejects fx_subgraph with more than 5 nodes",
-			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"a"},{"target":"b"},{"target":"c"},{"target":"d"},{"target":"e"},{"target":"f"}]}`),
-			wantErr: "nodes length 6 must be in [2, 5]",
+			name:    "rejects fx_subgraph with fewer than 2 nodes",
+			raw:     json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c1","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":[{"target":"aten.silu"}]}`),
+			wantErr: "nodes length 1 must be in [2, 12]",
+		},
+		{
+			name: "rejects fx_subgraph with more than 12 nodes",
+			raw: json.RawMessage(`{"schemaVersion":"gpustack-forge-capture/v1","captureId":"c13","kind":"fx_subgraph","localKernelKey":"` + fxKey + `","nodes":` +
+				`[{"target":"a1"},{"target":"a2"},{"target":"a3"},{"target":"a4"},{"target":"a5"},{"target":"a6"},` +
+				`{"target":"a7"},{"target":"a8"},{"target":"a9"},{"target":"a10"},{"target":"a11"},{"target":"a12"},{"target":"a13"}]}`),
+			wantErr: "nodes length 13 must be in [2, 12]",
 		},
 		{
 			name:    "rejects custom_op collective exclusion",
@@ -1697,6 +1705,40 @@ func TestModelProfileAndBucketBaselinesValidation(t *testing.T) {
 		Quantization: &ForgeModelQuantization{WeightBlockSize: []int{1, 2, 3, 4, 5}},
 	}
 	require.ErrorContains(t, ValidateForgeRequest(&badBlock), "weightBlockSize")
+
+	// Validate opaque bounded PluginExtensions on ModelProfile.
+	exact2048 := json.RawMessage(`{"p":"` + strings.Repeat("x", MaxModelProfilePluginExtensionsBytes-len(`{"p":""}`)) + `"}`)
+	require.Len(t, exact2048, MaxModelProfilePluginExtensionsBytes)
+	over2048 := json.RawMessage(`{"p":"` + strings.Repeat("x", MaxModelProfilePluginExtensionsBytes-len(`{"p":""}`)+1) + `"}`)
+	extCases := []struct {
+		name    string
+		raw     json.RawMessage
+		wantErr string
+	}{
+		{name: "valid nested opaque object", raw: json.RawMessage(`{"schemaVersion":"gpustack-forge-structural-profile/v1","compilerState":{"maxGraphCaptureTokens":256}}`)},
+		{name: "accepts exact 2048-byte object", raw: exact2048},
+		{name: "rejects 2049-byte object", raw: over2048, wantErr: "exceeds 2048-byte limit"},
+		{name: "rejects JSON array", raw: json.RawMessage(`[1,2,3]`), wantErr: "must be a JSON object"},
+		{name: "rejects JSON null", raw: json.RawMessage(`null`), wantErr: "must be a JSON object"},
+		{name: "rejects whitespace-only raw", raw: json.RawMessage(`   `), wantErr: "must be a JSON object"},
+		{name: "rejects top-level __proto__", raw: json.RawMessage(`{"__proto__":{"polluted":true}}`), wantErr: "forbidden key"},
+		{name: "rejects nested constructor key", raw: json.RawMessage(`{"nested":{"constructor":"bad"}}`), wantErr: "forbidden key"},
+		{name: "rejects nested prototype key", raw: json.RawMessage(`{"nested":[{"prototype":1}]}`), wantErr: "forbidden key"},
+		{name: "rejects control char in key", raw: json.RawMessage(`{"bad\nkey":1}`), wantErr: "control character"},
+		{name: "rejects control char in string value", raw: json.RawMessage(`{"ok":"bad\u0000val"}`), wantErr: "control character"},
+	}
+	for _, tc := range extCases {
+		t.Run("PluginExtensions/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			prof := &ForgeModelProfile{PluginExtensions: tc.raw}
+			err := ValidateModelProfile(prof)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
 func TestValidateVerificationReport_PartialPassRules(t *testing.T) {
@@ -1998,13 +2040,18 @@ func TestValidateForgeRequestPostDeployFeedbackAndSLOFingerprintInvariance(t *te
 				SampleCount:     40,
 			}},
 			PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
-				DispatchMode:           "torch_compile_graph",
-				CompiledHitsRatio:      &compRatio,
-				GraphReplayRatio:       &graphRatio,
-				SlowPathTriggers:       2,
-				RuntimeFallbacks:       0,
-				ARFusionPreservedCount: 3,
-				Warnings:               []string{"recomp_guard"},
+				DispatchMode:                  "torch_compile_graph",
+				CompiledHitsRatio:             &compRatio,
+				GraphReplayRatio:              &graphRatio,
+				SlowPathTriggers:              2,
+				RuntimeFallbacks:              0,
+				ARFusionPreservedCount:        3,
+				Warnings:                      []string{"recomp_guard"},
+				GraphCaptureOnlyCount:         2,
+				NonGraphPassthroughs:          14,
+				CompilerFusionsPreservedCount: 5,
+				CompileRangeEndpoints:         []int{24, 256},
+				MeasuredHostDispatchUs:        &ttftDelta,
 			},
 		}},
 	}
@@ -2020,6 +2067,11 @@ func TestValidateForgeRequestPostDeployFeedbackAndSLOFingerprintInvariance(t *te
 	require.Contains(t, string(raw), `"regimeDeltas"`)
 	require.Contains(t, string(raw), `"pluginDiagnostics"`)
 	require.Contains(t, string(raw), `"arFusionPreservedCount"`)
+	require.Contains(t, string(raw), `"graphCaptureOnlyCount"`)
+	require.Contains(t, string(raw), `"nonGraphPassthroughs"`)
+	require.Contains(t, string(raw), `"compilerFusionsPreservedCount"`)
+	require.Contains(t, string(raw), `"compileRangeEndpoints"`)
+	require.Contains(t, string(raw), `"measuredHostDispatchUs"`)
 
 	var decoded ForgeRequest
 	require.NoError(t, json.Unmarshal(raw, &decoded))
@@ -2153,6 +2205,46 @@ func TestPostDeployFeedbackSanitizerAndWireBounds(t *testing.T) {
 				},
 			}},
 			wantErr: "dispatchMode",
+		},
+		{
+			name: "negative compilerFusionsPreservedCount",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					CompilerFusionsPreservedCount: -1,
+				},
+			}},
+			wantErr: "counters must be in",
+		},
+		{
+			name: "non-positive compileRangeEndpoints entry",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					CompileRangeEndpoints: []int{0, 64},
+				},
+			}},
+			wantErr: "compileRangeEndpoints[0]",
+		},
+		{
+			name: "compileRangeEndpoints exceeds max length",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					CompileRangeEndpoints: make([]int, MaxPostDeployCompileRangeEndpoints+1),
+				},
+			}},
+			wantErr: "compileRangeEndpoints length",
+		},
+		{
+			name: "negative measuredHostDispatchUs",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					MeasuredHostDispatchUs: func() *float64 { v := -1.5; return &v }(),
+				},
+			}},
+			wantErr: "measuredHostDispatchUs",
 		},
 	}
 	for _, tc := range cases {

@@ -9127,6 +9127,19 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							Type:        "integer",
 																							Format:      "int64",
 																						},
+																						"compileRangeEndpoints": {
+																							Description: "CompileRangeEndpoints records sorted positive token-count compile range split endpoints.",
+																							Type:        "array",
+																							MaxItems:    ptr.To[int64](32),
+																							Items: &v1.JSONSchemaPropsOrArray{
+																								Schema: &v1.JSONSchemaProps{
+																									Type:   "integer",
+																									Format: "int32",
+																								},
+																							},
+																							Nullable:  true,
+																							XListType: ptr.To[string]("atomic"),
+																						},
 																						"compiledHitsRatio": {
 																							Description: "CompiledHitsRatio is the fraction in [0, 1] of applicable invocations executed on compiled paths.",
 																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
@@ -9141,10 +9154,20 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							Nullable:     true,
 																							XIntOrString: true,
 																						},
+																						"compilerFusionsPreservedCount": {
+																							Description: "CompilerFusionsPreservedCount counts native compiler multi-op fusions preserved by the plugin.",
+																							Type:        "integer",
+																							Format:      "int32",
+																						},
 																						"dispatchMode": {
 																							Description: "DispatchMode names the active kernel dispatch mode reported by the runtime plugin.",
 																							Type:        "string",
 																							MaxLength:   ptr.To[int64](64),
+																						},
+																						"graphCaptureOnlyCount": {
+																							Description: "GraphCaptureOnlyCount counts active kernel bindings restricted to graph capture replay.",
+																							Type:        "integer",
+																							Format:      "int32",
 																						},
 																						"graphReplayRatio": {
 																							Description: "GraphReplayRatio is the fraction in [0, 1] of applicable invocations executed via graph replay.",
@@ -9159,6 +9182,25 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							},
 																							Nullable:     true,
 																							XIntOrString: true,
+																						},
+																						"measuredHostDispatchUs": {
+																							Description: "MeasuredHostDispatchUs is the calibrated host dispatch overhead in microseconds.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"nonGraphPassthroughs": {
+																							Description: "NonGraphPassthroughs counts invocations that bypassed forged dispatch outside graph capture.",
+																							Type:        "integer",
+																							Format:      "int64",
 																						},
 																						"runtimeFallbacks": {
 																							Description: "RuntimeFallbacks counts runtime fallbacks to stock engine kernels.",

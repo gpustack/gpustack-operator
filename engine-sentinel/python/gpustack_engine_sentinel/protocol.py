@@ -76,6 +76,8 @@ REQUIRED_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
 OPTIONAL_ENGINE_PLUGIN_METHODS: tuple[str, ...] = (
     "resolve_launch_contract",
     "collect_post_deploy_diagnostics",
+    "introspect_execution_topology",
+    "resolve_dispatch_policy",
 )
 
 ENGINE_VLLM = "vllm"

@@ -428,10 +428,10 @@ func TestProbePayload_EnginePluginAndCaptureUnitsRoundTrip(t *testing.T) {
 	require.Len(t, resp.Payload.CaptureUnits, 1)
 	require.JSONEq(t, string(unit), string(resp.Payload.CaptureUnits[0]))
 
-	// ModelProfile round-trips losslessly through ProbePayload.
+	// ModelProfile round-trips losslessly through ProbePayload (including opaque plugin_extensions).
 	profileSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"boot_id":"boot-mp","state":"completed","payload":{"schema_version":"flashinfer-trace/v1","engine":"vllm","engine_version":"0.34.0","manufacturer":"nvidia","architecture":"sm_89","definitions":[],"workloads":[],"bottlenecks":[],"model_profile":{"model_class":"Qwen3MoeForCausalLM","is_moe":true,"num_layers":48,"num_experts":128,"top_k":8,"quantization":{"method":"fp8","weight_block_size":[128,128]},"step_breakdown":{"moe_us":912.5,"total_gpu_time_us":1500.0}},"diagnostics":{}}}`))
+		_, _ = w.Write([]byte(`{"boot_id":"boot-mp","state":"completed","payload":{"schema_version":"flashinfer-trace/v1","engine":"vllm","engine_version":"0.34.0","manufacturer":"nvidia","architecture":"sm_89","definitions":[],"workloads":[],"bottlenecks":[],"model_profile":{"model_class":"Qwen3MoeForCausalLM","is_moe":true,"num_layers":48,"num_experts":128,"top_k":8,"quantization":{"method":"fp8","weight_block_size":[128,128]},"step_breakdown":{"moe_us":912.5,"total_gpu_time_us":1500.0},"plugin_extensions":{"schemaVersion":"gpustack-forge-structural-profile/v1","compilerState":{"maxGraphCaptureTokens":256}}},"diagnostics":{}}}`))
 	}))
 	defer profileSrv.Close()
 	mpResp, err := client.GetProbe(context.Background(), targetFromServer(t, profileSrv))
@@ -445,4 +445,18 @@ func TestProbePayload_EnginePluginAndCaptureUnitsRoundTrip(t *testing.T) {
 	require.Equal(t, []int{128, 128}, mpResp.Payload.ModelProfile.Quantization.WeightBlockSize)
 	require.NotNil(t, mpResp.Payload.ModelProfile.StepBreakdown)
 	require.InDelta(t, 912.5, mpResp.Payload.ModelProfile.StepBreakdown.MoEUs, 1e-6)
+	require.JSONEq(
+		t,
+		`{"schemaVersion":"gpustack-forge-structural-profile/v1","compilerState":{"maxGraphCaptureTokens":256}}`,
+		string(mpResp.Payload.ModelProfile.PluginExtensions),
+	)
+
+	// ProbeModelProfile also decodes camelCase pluginExtensions and omits null cleanly.
+	var camelProf ProbeModelProfile
+	require.NoError(t, json.Unmarshal([]byte(`{"pluginExtensions":{"k":1}}`), &camelProf))
+	require.JSONEq(t, `{"k":1}`, string(camelProf.PluginExtensions))
+
+	var nullProf ProbeModelProfile
+	require.NoError(t, json.Unmarshal([]byte(`{"plugin_extensions":null}`), &nullProf))
+	require.Nil(t, nullProf.PluginExtensions)
 }

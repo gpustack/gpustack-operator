@@ -27,6 +27,7 @@ import (
 	"gpustack.ai/gpustack/pkg/modelforger"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/system"
+	"gpustack.ai/gpustack/pkg/utils/slicex"
 	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
 	"gpustack.ai/gpustack/pkg/worker/scaling/priors"
 	"gpustack.ai/gpustack/pkg/worker/settings"
@@ -2700,6 +2701,15 @@ func statusRegimeDeltasFromForge(
 	return out
 }
 
+func sanitizeCompileRangeEndpointsInt32(in []int32) []int32 {
+	tmp := slicex.FilterTransform(in, func(ep int32) (int, bool) {
+		return int(ep), ep > 0
+	})
+	return slicex.Transform(modelforger.SanitizePostDeployCompileRangeEndpoints(tmp), func(ep int) int32 {
+		return int32(ep)
+	})
+}
+
 func statusPluginDiagnosticsFromForge(
 	in *modelforger.ForgePostDeployPluginDiagnostics,
 ) *workercore.ModelDeploymentForgerPostDeployPluginDiagnostics {
@@ -2707,16 +2717,29 @@ func statusPluginDiagnosticsFromForge(
 		return nil
 	}
 	out := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
-		DispatchMode:           modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
-		SlowPathTriggers:       modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
-		RuntimeFallbacks:       modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
-		ARFusionPreservedCount: modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
+		DispatchMode:                  modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+		SlowPathTriggers:              modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
+		RuntimeFallbacks:              modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
+		ARFusionPreservedCount:        modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
+		GraphCaptureOnlyCount:         int32(modelforger.ClampPostDeployCounter(int64(in.GraphCaptureOnlyCount))),
+		NonGraphPassthroughs:          modelforger.ClampPostDeployCounter(in.NonGraphPassthroughs),
+		CompilerFusionsPreservedCount: int32(modelforger.ClampPostDeployCounter(int64(in.CompilerFusionsPreservedCount))),
+		CompileRangeEndpoints: slicex.Transform(
+			modelforger.SanitizePostDeployCompileRangeEndpoints(in.CompileRangeEndpoints),
+			func(ep int) int32 { return int32(ep) },
+		),
 	}
 	if in.CompiledHitsRatio != nil {
 		out.CompiledHitsRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.CompiledHitsRatio)))
 	}
 	if in.GraphReplayRatio != nil {
 		out.GraphReplayRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.GraphReplayRatio)))
+	}
+	if in.MeasuredHostDispatchUs != nil {
+		v := *in.MeasuredHostDispatchUs
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+			out.MeasuredHostDispatchUs = forgerDecimalQuantity(v)
+		}
 	}
 	if len(in.Warnings) > 0 {
 		seen := make(map[string]struct{}, min(len(in.Warnings), modelforger.MaxPostDeployPluginWarnings))
@@ -2796,12 +2819,17 @@ func appendPostDeployFeedback(
 	if entry.PluginDiagnostics != nil {
 		pd := entry.PluginDiagnostics
 		cleanPD := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
-			DispatchMode:           modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
-			CompiledHitsRatio:      pd.CompiledHitsRatio,
-			GraphReplayRatio:       pd.GraphReplayRatio,
-			SlowPathTriggers:       modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
-			RuntimeFallbacks:       modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
-			ARFusionPreservedCount: modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+			DispatchMode:                  modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+			CompiledHitsRatio:             pd.CompiledHitsRatio,
+			GraphReplayRatio:              pd.GraphReplayRatio,
+			SlowPathTriggers:              modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
+			RuntimeFallbacks:              modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
+			ARFusionPreservedCount:        modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+			GraphCaptureOnlyCount:         int32(modelforger.ClampPostDeployCounter(int64(pd.GraphCaptureOnlyCount))),
+			NonGraphPassthroughs:          modelforger.ClampPostDeployCounter(pd.NonGraphPassthroughs),
+			CompilerFusionsPreservedCount: int32(modelforger.ClampPostDeployCounter(int64(pd.CompilerFusionsPreservedCount))),
+			CompileRangeEndpoints:         sanitizeCompileRangeEndpointsInt32(pd.CompileRangeEndpoints),
+			MeasuredHostDispatchUs:        pd.MeasuredHostDispatchUs,
 		}
 		if len(pd.Warnings) > 0 {
 			seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
@@ -2907,10 +2935,20 @@ func forgePostDeployFeedbackFromStatus(
 		}
 		if pd := fb.PluginDiagnostics; pd != nil {
 			fpd := &modelforger.ForgePostDeployPluginDiagnostics{
-				DispatchMode:           modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
-				SlowPathTriggers:       modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
-				RuntimeFallbacks:       modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
-				ARFusionPreservedCount: modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+				DispatchMode:                  modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+				SlowPathTriggers:              modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
+				RuntimeFallbacks:              modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
+				ARFusionPreservedCount:        modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+				GraphCaptureOnlyCount:         int(modelforger.ClampPostDeployCounter(int64(pd.GraphCaptureOnlyCount))),
+				NonGraphPassthroughs:          modelforger.ClampPostDeployCounter(pd.NonGraphPassthroughs),
+				CompilerFusionsPreservedCount: int(modelforger.ClampPostDeployCounter(int64(pd.CompilerFusionsPreservedCount))),
+			}
+			if len(pd.CompileRangeEndpoints) > 0 {
+				fpd.CompileRangeEndpoints = modelforger.SanitizePostDeployCompileRangeEndpoints(
+					slicex.FilterTransform(pd.CompileRangeEndpoints, func(ep int32) (int, bool) {
+						return int(ep), ep > 0
+					}),
+				)
 			}
 			if len(pd.Warnings) > 0 {
 				seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
@@ -2936,6 +2974,12 @@ func forgePostDeployFeedbackFromStatus(
 			if pd.GraphReplayRatio != nil {
 				v := min(1.0, max(0.0, pd.GraphReplayRatio.AsApproximateFloat64()))
 				fpd.GraphReplayRatio = &v
+			}
+			if pd.MeasuredHostDispatchUs != nil {
+				v := pd.MeasuredHostDispatchUs.AsApproximateFloat64()
+				if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+					fpd.MeasuredHostDispatchUs = &v
+				}
 			}
 			entry.PluginDiagnostics = fpd
 		}

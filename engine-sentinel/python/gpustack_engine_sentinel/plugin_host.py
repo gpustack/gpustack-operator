@@ -73,6 +73,8 @@ class LoadedEnginePlugin:
     install_dispatch: Callable[[Any, dict[str, Any], Any], dict[str, Any]]
     resolve_launch_contract: Callable[..., Mapping[str, Any]] | None = None
     collect_post_deploy_diagnostics: Callable[..., Mapping[str, Any]] | None = None
+    introspect_execution_topology: Callable[..., Mapping[str, Any]] | None = None
+    resolve_dispatch_policy: Callable[..., Mapping[str, Any]] | None = None
 
 
 def _fail(code: str, message: str, plugin_dir: Path | str | None = None) -> None:
@@ -1233,4 +1235,8 @@ def load_engine_plugin(
         collect_post_deploy_diagnostics=optional_callables[
             "collect_post_deploy_diagnostics"
         ],
+        introspect_execution_topology=optional_callables[
+            "introspect_execution_topology"
+        ],
+        resolve_dispatch_policy=optional_callables["resolve_dispatch_policy"],
     )

@@ -1960,6 +1960,14 @@ func buildSandboxModelProfile(
 			TotalGPUTimeUs:  src.StepBreakdown.TotalGPUTimeUs,
 		}
 	}
+	if trimmed := bytes.TrimSpace(src.PluginExtensions); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, trimmed); err == nil {
+			out.PluginExtensions = compacted.Bytes()
+		} else {
+			out.PluginExtensions = slices.Clone(trimmed)
+		}
+	}
 	if err := modelforger.ValidateModelProfile(out); err != nil {
 		ctrllog.FromContext(ctx).Info("dropping invalid probe model profile", "error", err.Error())
 		return nil
