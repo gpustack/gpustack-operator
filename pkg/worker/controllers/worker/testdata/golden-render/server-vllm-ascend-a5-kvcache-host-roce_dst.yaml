@@ -7,7 +7,7 @@ metadata:
     kueue.x-k8s.io/role-hash: main
     kvcache.gpustack.ai/client-config: '{"metadata_server":"P2PHANDSHAKE","master_server_address":"shared-kv-master.gpustack-system.svc:50051","protocol":"ascend","device_name":"","mode":"standalone-store","global_segment_size":0,"local_buffer_size":134217728,"tenant_id":"chat"}'
     modeldeployment.gpustack.ai/pod-spec-hash: 880571cc03c26302cb5ef4aa852e00bc5cfdcb487bfac93437195b6ce26638e3
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: main
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -106,6 +106,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE

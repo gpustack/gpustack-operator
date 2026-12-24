@@ -8,15 +8,16 @@ import (
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 )
 
-// The environment names an engine's startup caches honor, and the subdirectory of the cache
-// mount each one owns.
+// The environment names an engine's startup and JIT caches honor, and the subdirectory of the
+// cache mount each one owns.
 //
 // An engine opens several caches before it serves its first token, and each of them defaults to
 // a path on the container's writable layer. The pod's ephemeral-storage limit measures that
 // layer, so a cache that grows there evicts the pod that is filling it, while the same bytes on
-// the host-backed cache mount do not count against the limit at all.
+// the host-backed cache mount do not count against the limit at all and persist across restarts.
 //
-// The seven names below are the distinct roots those caches take at vLLM v0.32.0:
+// The names below are the distinct shared runtime and JIT cache roots honored across vLLM and
+// SGLang (NVIDIA CUDA and AMD ROCm):
 //
 //   - HF_HUB_CACHE is where huggingface_hub downloads model weights and tokenizer files. It
 //     is the cache that filled the container's writable layer in the recorded evictions, so it
@@ -33,6 +34,22 @@ import (
 //     is a directory under the temporary directory, which is the container's writable layer.
 //   - TRITON_CACHE_DIR is where triton's compiled kernels are kept. Its default is under the
 //     home directory, beside the cache root rather than inside it.
+//   - DG_JIT_CACHE_DIR is where DeepGEMM stores JIT-compiled GEMM kernels (defaulting to
+//     ~/.deep_gemm). SGLang overwrites it from SGLANG_DG_CACHE_DIR, which points at the same
+//     deep_gemm subdirectory.
+//   - TORCH_EXTENSIONS_DIR is where PyTorch C++/CUDA/HIP JIT extensions compile (defaulting to
+//     ~/.cache/torch_extensions, which TORCH_HOME does not cover).
+//   - TVM_FFI_CACHE_DIR is where TVM-FFI (used by FlashInfer, SGLang, and vLLM) caches compiled
+//     FFI modules (defaulting to ~/.cache/tvm-ffi).
+//   - CUDA_CACHE_PATH is where the NVIDIA driver caches PTX-to-SASS JIT output (defaulting to
+//     ~/.nv/ComputeCache).
+//   - AITER_JIT_DIR is where AMD ROCm AITER stores JIT-compiled kernels.
+//   - MIOPEN_USER_DB_PATH is where AMD MIOpen stores user tuning/find databases (defaulting to
+//     ~/.config/miopen).
+//   - MIOPEN_CUSTOM_CACHE_DIR is where AMD MIOpen stores compiled binary kernel caches
+//     (defaulting to ~/.cache/miopen).
+//   - CCACHE_DIR is where ccache stores compiler objects during JIT builds (defaulting to
+//     ~/.cache/ccache).
 //
 // THE HUB TOKEN IS DELIBERATELY NOT RELOCATED. huggingface_hub keeps its token and its datasets
 // cache under HF_HOME, which follows XDG_CACHE_HOME when nothing pins it; pointing that root at
@@ -41,12 +58,14 @@ import (
 // container's own filesystem, so a token written there leaves the pod with the pod. The datasets
 // cache stays local with it: a serving replica downloads weights, not datasets.
 //
-// NONE OF THESE IS THE ENGINE'S OWN CACHE ROOT. That one is VLLM_CACHE_ROOT or SGLANG_CACHE_DIR,
-// rendered by modelDeploymentCompileCacheDefaultedEnv, and this table does not repeat it.
+// NONE OF THESE IS THE ENGINE'S OWN CACHE ROOT. Engine-specific variables (VLLM_CACHE_ROOT,
+// SGLANG_CACHE_DIR, SGLANG_JIT_CACHE_DIR, SGLANG_DG_CACHE_DIR) are rendered by
+// modelDeploymentCompileCacheDefaultedEnv, and this table does not repeat them.
 //
 // NOTE: this mapping is coupled to where those libraries put their caches and to the variable
-// each of them reads. If a future version of vLLM, torch, triton, flashinfer or the Hugging
-// Face library changes a default location or a variable name, update this table accordingly.
+// each of them reads. If a future version of vLLM, SGLang, torch, triton, flashinfer, deep_gemm,
+// tvm-ffi, aiter, miopen, or the Hugging Face library changes a default location or a variable
+// name, update this table accordingly.
 const (
 	// modelDeploymentHFHubCacheEnv is where huggingface_hub downloads weights and tokenizers.
 	modelDeploymentHFHubCacheEnv = "HF_HUB_CACHE"
@@ -72,6 +91,30 @@ const (
 
 	// modelDeploymentTritonCacheDirEnv is where triton keeps its compiled kernels.
 	modelDeploymentTritonCacheDirEnv = "TRITON_CACHE_DIR"
+
+	// modelDeploymentDGJITCacheDirEnv is where DeepGEMM stores JIT-compiled GEMM kernels.
+	modelDeploymentDGJITCacheDirEnv = "DG_JIT_CACHE_DIR"
+
+	// modelDeploymentTorchExtensionsDirEnv is where PyTorch C++/CUDA/HIP JIT extensions build.
+	modelDeploymentTorchExtensionsDirEnv = "TORCH_EXTENSIONS_DIR"
+
+	// modelDeploymentTVMFFICacheDirEnv is where TVM-FFI caches compiled modules.
+	modelDeploymentTVMFFICacheDirEnv = "TVM_FFI_CACHE_DIR"
+
+	// modelDeploymentCUDACachePathEnv is where the NVIDIA driver caches PTX-to-SASS JIT output.
+	modelDeploymentCUDACachePathEnv = "CUDA_CACHE_PATH"
+
+	// modelDeploymentAITERJITDirEnv is where AMD ROCm AITER stores JIT-compiled kernels.
+	modelDeploymentAITERJITDirEnv = "AITER_JIT_DIR"
+
+	// modelDeploymentMIOpenUserDBPathEnv is where AMD MIOpen stores user tuning databases.
+	modelDeploymentMIOpenUserDBPathEnv = "MIOPEN_USER_DB_PATH"
+
+	// modelDeploymentMIOpenCustomCacheDirEnv is where AMD MIOpen stores compiled kernel caches.
+	modelDeploymentMIOpenCustomCacheDirEnv = "MIOPEN_CUSTOM_CACHE_DIR"
+
+	// modelDeploymentCCacheDirEnv is where ccache stores compiler objects during JIT builds.
+	modelDeploymentCCacheDirEnv = "CCACHE_DIR"
 )
 
 // modelDeploymentRuntimeCache is one cache environment name and the subdirectory of the cache
@@ -95,6 +138,14 @@ var modelDeploymentRuntimeCaches = []modelDeploymentRuntimeCache{
 	{Name: modelDeploymentFlashInferWorkspaceBaseEnv, SubDir: "flashinfer"},
 	{Name: modelDeploymentTorchInductorCacheDirEnv, SubDir: "inductor"},
 	{Name: modelDeploymentTritonCacheDirEnv, SubDir: "triton"},
+	{Name: modelDeploymentDGJITCacheDirEnv, SubDir: "deep_gemm"},
+	{Name: modelDeploymentTorchExtensionsDirEnv, SubDir: "torch-extensions"},
+	{Name: modelDeploymentTVMFFICacheDirEnv, SubDir: "tvm-ffi"},
+	{Name: modelDeploymentCUDACachePathEnv, SubDir: "nv"},
+	{Name: modelDeploymentAITERJITDirEnv, SubDir: "aiter"},
+	{Name: modelDeploymentMIOpenUserDBPathEnv, SubDir: "miopen/db"},
+	{Name: modelDeploymentMIOpenCustomCacheDirEnv, SubDir: "miopen/cache"},
+	{Name: modelDeploymentCCacheDirEnv, SubDir: "ccache"},
 }
 
 // modelDeploymentRuntimeCacheEnvNames are the names of the table, for the registry that
@@ -107,6 +158,14 @@ var modelDeploymentRuntimeCacheEnvNames = []string{
 	modelDeploymentFlashInferWorkspaceBaseEnv,
 	modelDeploymentTorchInductorCacheDirEnv,
 	modelDeploymentTritonCacheDirEnv,
+	modelDeploymentDGJITCacheDirEnv,
+	modelDeploymentTorchExtensionsDirEnv,
+	modelDeploymentTVMFFICacheDirEnv,
+	modelDeploymentCUDACachePathEnv,
+	modelDeploymentAITERJITDirEnv,
+	modelDeploymentMIOpenUserDBPathEnv,
+	modelDeploymentMIOpenCustomCacheDirEnv,
+	modelDeploymentCCacheDirEnv,
 }
 
 // modelDeploymentRuntimeCacheDefaultedEnv returns the defaulted environment entries that point

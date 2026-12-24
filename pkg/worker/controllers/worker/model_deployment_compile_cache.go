@@ -738,19 +738,32 @@ func modelDeploymentCompileCachePathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
-// modelDeploymentCompileCacheDefaultedEnv returns the defaulted environment variable
-// pointing the engine's compilation cache to ModelDeploymentCompileCacheMountPath.
+// modelDeploymentCompileCacheDefaultedEnv returns the defaulted engine-specific environment
+// variables pointing the engine's compilation and JIT caches to ModelDeploymentCompileCacheMountPath.
 //
-// IT IS THE CACHE ROOT ALONE. The operator does not name the directory an engine builds inside
-// it, because vLLM partitions that tree by rank and DP rank itself and SGLang does not: writing
-// past their partitioning would put two ranks in one directory and have them overwrite each
-// other's generated code. An engine with no such variable gets nothing rather than a wrong one.
+// For vLLM, VLLM_CACHE_ROOT alone covers vLLM's own cache tree (including torch_compile_cache
+// and assets); the operator does not set compilation_config.cache_dir because vLLM partitions
+// that tree by rank and DP rank itself.
+//
+// For SGLang, SGLANG_CACHE_DIR covers its general cache root, while SGLANG_JIT_CACHE_DIR
+// redirects sgl_kernel_jit kernels (SGLang's cache.py defaults to ~/.cache/sglang/jit and
+// ignores SGLANG_CACHE_DIR) and SGLANG_DG_CACHE_DIR redirects DeepGEMM (SGLang's
+// deep_gemm_wrapper overwrites DG_JIT_CACHE_DIR from SGLANG_DG_CACHE_DIR, so both share the
+// deep_gemm subdirectory).
+//
+// An engine with no known cache variables gets nothing rather than a wrong one.
 func modelDeploymentCompileCacheDefaultedEnv(engine string) []core.EnvVar {
 	switch engine {
 	case workercore.ModelDeploymentEngineVLLM:
-		return []core.EnvVar{{Name: "VLLM_CACHE_ROOT", Value: ModelDeploymentCompileCacheMountPath}}
+		return []core.EnvVar{
+			{Name: "VLLM_CACHE_ROOT", Value: ModelDeploymentCompileCacheMountPath},
+		}
 	case workercore.ModelDeploymentEngineSGLang:
-		return []core.EnvVar{{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath}}
+		return []core.EnvVar{
+			{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath},
+			{Name: "SGLANG_JIT_CACHE_DIR", Value: path.Join(ModelDeploymentCompileCacheMountPath, "sglang-jit")},
+			{Name: "SGLANG_DG_CACHE_DIR", Value: path.Join(ModelDeploymentCompileCacheMountPath, "deep_gemm")},
+		}
 	}
 
 	return nil

@@ -7,7 +7,7 @@ metadata:
     kueue.x-k8s.io/podset-required-topology: topology.kubernetes.io/zone
     kueue.x-k8s.io/role-hash: main
     modeldeployment.gpustack.ai/pod-spec-hash: 8cc4d9fe369345ff58fe73536982d0664de3d8f7443a153e2a0beb676d37e20a
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: main
     prometheus.io/path: /metrics
     prometheus.io/port: "9000"
@@ -66,6 +66,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE

@@ -29,6 +29,14 @@ var runtimeCacheEnvLayout = []struct {
 	{name: "FLASHINFER_WORKSPACE_BASE", subDir: "flashinfer"},
 	{name: "TORCHINDUCTOR_CACHE_DIR", subDir: "inductor"},
 	{name: "TRITON_CACHE_DIR", subDir: "triton"},
+	{name: "DG_JIT_CACHE_DIR", subDir: "deep_gemm"},
+	{name: "TORCH_EXTENSIONS_DIR", subDir: "torch-extensions"},
+	{name: "TVM_FFI_CACHE_DIR", subDir: "tvm-ffi"},
+	{name: "CUDA_CACHE_PATH", subDir: "nv"},
+	{name: "AITER_JIT_DIR", subDir: "aiter"},
+	{name: "MIOPEN_USER_DB_PATH", subDir: "miopen/db"},
+	{name: "MIOPEN_CUSTOM_CACHE_DIR", subDir: "miopen/cache"},
+	{name: "CCACHE_DIR", subDir: "ccache"},
 }
 
 // TestModelDeploymentRuntimeCacheDefaultedEnv pins where each engine is told its startup caches

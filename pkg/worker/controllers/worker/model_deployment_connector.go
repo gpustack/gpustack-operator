@@ -683,12 +683,12 @@ func ModelDeploymentServedModelNames(engine string, args []string) ([]string, bo
 // limits, socket lane count, and admission timeout whenever the shared store or point-to-point leg
 // runs over TCP. They are defaulted so a workload may override any of them in role.Env.
 //
-// VLLM_CACHE_ROOT and SGLANG_CACHE_DIR are where each engine keeps its compiled graphs and
-// kernels, which the renderer points at ModelDeploymentCompileCacheMountPath. They are defaulted
-// rather than owned for one reason: a user who mounts the cache somewhere else, or who runs an
-// image whose engine spells the variable differently, must be able to say so. An entry in
-// role.Env wins over the rendered one, and asking for a name this operator does not render is not
-// a conflict to refuse.
+// VLLM_CACHE_ROOT, SGLANG_CACHE_DIR, SGLANG_JIT_CACHE_DIR and SGLANG_DG_CACHE_DIR are where each
+// engine keeps its compiled graphs and JIT kernels, which the renderer points at
+// ModelDeploymentCompileCacheMountPath. They are defaulted rather than owned for one reason: a
+// user who mounts the cache somewhere else, or who runs an image whose engine spells the variable
+// differently, must be able to say so. An entry in role.Env wins over the rendered one, and asking
+// for a name this operator does not render is not a conflict to refuse.
 //
 // The runtime cache names are defaulted for the same reason and for one more: each of them is
 // where an engine keeps a cache that grows while it starts, and the rendered value moves that
@@ -710,6 +710,8 @@ var modelDeploymentDefaultedEnvNames = slices.Concat([]string{
 	inject.AscendMFTransferProtocolEnv,
 	"VLLM_CACHE_ROOT",
 	"SGLANG_CACHE_DIR",
+	"SGLANG_JIT_CACHE_DIR",
+	"SGLANG_DG_CACHE_DIR",
 }, modelDeploymentRuntimeCacheEnvNames)
 
 // ModelDeploymentOwnsArg reports whether the named argument belongs to the operator on this engine.
