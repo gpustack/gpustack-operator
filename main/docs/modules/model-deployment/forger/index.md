@@ -747,7 +747,7 @@ Before downgrading to a release without `ModelDeploymentForger`, run these steps
 | Category | Status | Scope |
 |---|---|---|
 | Unconditional operators | Supported | `rmsnorm`, `layernorm`, `rope_kv_append`, `activation_quant`, `moe_router_topk`, `moe_permute_unpermute`, `paged_attention`, `ragged_prefill_attention`, `mla_local`, `speculative_verify`, `sampling_logits`, `custom_elementwise_fusion`, `moe_grouped_gemm` |
-| Plugin capture units | Supported | `custom_op` and `fx_subgraph` (`2`–`5` nodes) when a verified `ForgeEnginePlugin/v1` bundle is staged; host-sync calls remain excluded |
+| Plugin capture units | Supported | `custom_op` and `fx_subgraph` (`2`–`12` nodes) when a verified `ForgeEnginePlugin/v1` bundle is staged; host-sync calls remain excluded |
 | Capability-gated GEMM | Supported | `fp8_block_scaled_gemm` on `nvidia/sm_90a`, `nvidia/sm_100a`, `amd/gfx942`, and `amd/gfx950` only |
 | Dense and ungated GEMM | Excluded | `cublas*`, `hipblas*`, `rocblas*`, `aten::mm`, `deep_gemm*`, `mxfp8_gemm`, `nvfp4_gemm` |
 | Multi-GPU collectives | Excluded | `nccl*`, `rccl*`, `hccl*`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all` |
