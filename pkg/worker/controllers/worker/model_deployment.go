@@ -1753,10 +1753,15 @@ func (r *ModelDeploymentReconciler) convergeModelDeploymentEndpointEligibility(
 		// members judged, and the marker follows that judgement in the same write. A role it can
 		// never ask about has no judgement to follow, and its members keep the discovery membership
 		// they always had.
-		candidate := modelDeploymentRouterCandidateOf(md,
-			modelDeploymentRoleJudged(md, &effective), eligible,
-			modelDeploymentShapeOfMember(pod, view, md.Spec.Engine.Name),
-			pod.Labels[modelDeploymentRouterCandidateLabel] == modelDeploymentEndpointEligibleValue)
+		candidate := false
+		if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			answering = false
+		} else {
+			candidate = modelDeploymentRouterCandidateOf(md,
+				modelDeploymentRoleJudged(md, &effective), eligible,
+				modelDeploymentShapeOfMember(pod, view, md.Spec.Engine.Name),
+				pod.Labels[modelDeploymentRouterCandidateLabel] == modelDeploymentEndpointEligibleValue)
+		}
 		patched := pod.DeepCopy()
 		changed := modelDeploymentApplyLabel(
 			patched, modelDeploymentLabelKeyEndpointEligible, eligible,
@@ -2634,14 +2639,16 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 		encoderURLs := modelDeploymentEPDEncoderURLs(md)
 		var protocols []string
 		if len(role.Command) == 0 &&
-			roleKind != workercore.ModelDeploymentRoleKindEncode {
+			roleKind != workercore.ModelDeploymentRoleKindEncode &&
+			roleKind != workercore.ModelDeploymentRoleKindTokenize {
 			protocols = interfaceProtocols
 		}
 		efaActive := awsEFAEnabled || slices.Contains(protocols, "efa")
-		if in.Artifact != nil && manufacturer != nodefeature.ManufacturerAscend {
+		if in.Artifact != nil && !in.Artifact.MetadataOnly && manufacturer != nodefeature.ManufacturerAscend {
 			in.Artifact.ModelTransferEFA = efaActive
 		}
 		remoteDelivery := in.Artifact != nil &&
+			!in.Artifact.MetadataOnly &&
 			in.Artifact.Delivery == workercore.ModelDeploymentModelDeliveryRemote
 		kvDirectProtocol := modelDeploymentAscendKVDirectProtocol(md, role, manufacturer, family)
 		rdmaStoreCovered := len(protocols) > 0 &&

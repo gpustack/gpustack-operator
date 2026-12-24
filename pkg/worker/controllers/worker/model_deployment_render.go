@@ -552,12 +552,8 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 		model, defaulted := md.Spec.Model.Name, in.Connector.DefaultedArgs
 		if artifact != nil {
 			model = artifact.model()
-			defaulted = append(slices.Clone(defaulted), []string{ModelDeploymentServedModelNameArg, md.Spec.Model.Name})
-		} else if roleKind == workercore.ModelDeploymentRoleKindTokenize {
-			// A managed Tokenize serves spec.model.name too, and its render entrypoint takes the
-			// repository as the model argument: the defaulted group is what keeps the name the
-			// router advertises. It stays a DEFAULTED group, so a role naming its own
-			// --served-model-name keeps the one it wrote.
+		}
+		if artifact != nil || roleKind == workercore.ModelDeploymentRoleKindTokenize {
 			defaulted = append(slices.Clone(defaulted), []string{ModelDeploymentServedModelNameArg, md.Spec.Model.Name})
 		}
 		// A managed Tokenize runs the engine's standalone GPU-less render entrypoint rather than
@@ -2870,14 +2866,9 @@ func modelDeploymentRoleSupportsEngineSentinelCommon(
 	if md == nil || role == nil || len(role.Command) > 0 {
 		return false
 	}
-	if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
-		return false
-	}
-	// A Tokenize role runs the engine's render entrypoint, which serves no inference the
-	// sentinel's routes and probes gate; its own /health is the entrypoint's. The guard is explicit
-	// rather than left to the CPU-only accelerator test above it, so a role that ever names an
-	// accelerator type keeps the same answer.
-	if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+	kind := ModelDeploymentEffectiveRoleKind(role)
+	if kind == workercore.ModelDeploymentRoleKindEncode ||
+		kind == workercore.ModelDeploymentRoleKindTokenize {
 		return false
 	}
 	engine := md.Spec.Engine.Name

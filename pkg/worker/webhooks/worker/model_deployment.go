@@ -1562,12 +1562,12 @@ func validateModelDeploymentRouter(md *workercore.ModelDeployment) field.ErrorLi
 				fmt.Sprintf("every routed role must use TCP serving ports; role %q uses %s",
 					role.Name, port)))
 		}
+		if workerctrl.ModelDeploymentRoleServingScheme(md.Spec.Engine.Name, role) == core.URISchemeHTTPS {
+			errs = append(errs, field.Invalid(field.NewPath("spec", "router"), md.Spec.Router,
+				fmt.Sprintf("managed router supports plaintext engine endpoints only; role %q uses HTTPS",
+					role.Name)))
+		}
 		if workerctrl.ModelDeploymentEffectiveRoleKind(role) != workercore.ModelDeploymentRoleKindTokenize {
-			if workerctrl.ModelDeploymentRoleServingScheme(md.Spec.Engine.Name, role) == core.URISchemeHTTPS {
-				errs = append(errs, field.Invalid(field.NewPath("spec", "router"), md.Spec.Router,
-					fmt.Sprintf("managed router supports plaintext engine endpoints only; role %q uses HTTPS",
-						role.Name)))
-			}
 			ports = append(ports, workerctrl.ModelDeploymentRoleServingPort(md, role))
 		}
 		errs = append(errs, validateModelDeploymentRouterPorts(md, role)...)
@@ -3929,8 +3929,10 @@ func validateModelDeploymentRoleRuntimeControlScopeAtPath(
 	if len(role.Command) > 0 {
 		errs = append(errs, field.Forbidden(fldPath, "not supported on unmanaged roles that specify spec.roles[].command"))
 	}
-	if workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
-		errs = append(errs, field.Forbidden(fldPath, "not supported on Encode roles"))
+	kind := workerctrl.ModelDeploymentEffectiveRoleKind(role)
+	if kind == workercore.ModelDeploymentRoleKindEncode ||
+		kind == workercore.ModelDeploymentRoleKindTokenize {
+		errs = append(errs, field.Forbidden(fldPath, fmt.Sprintf("not supported on %s roles", kind)))
 	}
 	if role.AcceleratorType == "" {
 		errs = append(errs, field.Forbidden(fldPath, "requires spec.roles[].acceleratorType; CPU-only roles are not supported"))

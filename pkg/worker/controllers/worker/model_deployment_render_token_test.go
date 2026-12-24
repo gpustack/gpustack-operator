@@ -562,3 +562,64 @@ func TestModelDeploymentStampRouterCandidate_SkipsTakeOverTokenize(t *testing.T)
 	assert.NotContains(t, pod.Labels, modelDeploymentRouterCandidateLabel,
 		"a take-over Tokenize Pod must never be stamped as a router answering candidate")
 }
+
+func TestConvergeModelDeploymentEndpointEligibility_NeverStampsTokenizeCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command []string
+	}{
+		{name: "managed tokenize"},
+		{name: "takeover tokenize", command: []string{"python3", "-m", "custom_tok"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := newRenderDeployment(func(md *workercore.ModelDeployment) {
+				md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
+				md.Spec.Roles = []workercore.ModelDeploymentRole{
+					{
+						Name:     "tokenize",
+						Kind:     workercore.ModelDeploymentRoleKindTokenize,
+						Replicas: 1,
+						Image:    "vllm/vllm-openai:v0.19.0",
+						Command:  tc.command,
+					},
+					{
+						Name:            "main",
+						Kind:            workercore.ModelDeploymentRoleKindServer,
+						Replicas:        1,
+						AcceleratorType: "h20-8x",
+						Image:           "vllm/vllm-openai:v0.19.0",
+					},
+				}
+			})
+			cli := newModelDeploymentClient(md, newRenderAcceleratorType(),
+				newRenderBinding(), newRenderPool(), newRenderBackend())
+
+			_, err := reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+
+			// Mark pods Ready and reconcile again so endpoint-eligibility convergence runs.
+			for _, pod := range replicaPods(t, cli) {
+				p := pod.DeepCopy()
+				p.Status.Phase = core.PodRunning
+				p.Status.Conditions = []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}
+				require.NoError(t, cli.Status().Update(context.Background(), p))
+			}
+
+			_, err = reconcileModelDeployment(t, cli)
+			require.NoError(t, err)
+
+			var tok *core.Pod
+			for _, pod := range replicaPods(t, cli) {
+				if pod.Labels[modelDeploymentLabelKeyComponent] == "tokenize" {
+					p := pod
+					tok = &p
+				}
+			}
+			require.NotNil(t, tok)
+			assert.NotContains(t, tok.Labels, modelDeploymentRouterCandidateLabel,
+				"reconcile must never stamp router-candidate onto a Tokenize Pod")
+			assert.NotContains(t, tok.Labels, modelDeploymentLabelKeyAPIAnswering,
+				"reconcile must never stamp api-answering onto a Tokenize Pod")
+		})
+	}
+}

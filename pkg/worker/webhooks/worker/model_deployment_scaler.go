@@ -1348,6 +1348,11 @@ func (r *ModelDeploymentScalerWebhook) validateModelDeploymentScalerAgainstTarge
 				"the target does not have a role with this name, so there is nothing to scale"))
 			continue
 		}
+		if workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			errs = append(errs, field.Invalid(rolePath.Child("name"), bounds.Name,
+				"this role is a Tokenize role and cannot be autoscaled; scale its CPU replicas "+
+					"directly on the ModelDeployment"))
+		}
 		if len(role.Command) > 0 {
 			errs = append(errs, field.Invalid(rolePath.Child("name"), bounds.Name,
 				"this role runs a command of its own, and a scaler cannot tell what that command "+
@@ -1359,6 +1364,24 @@ func (r *ModelDeploymentScalerWebhook) validateModelDeploymentScalerAgainstTarge
 					"members of one replica, so another replica would add no capacity"))
 		}
 		errs = append(errs, validateModelDeploymentScalerRoleNames(md, role, bounds, rolePath)...)
+	}
+
+	ratiosPath := field.NewPath("spec", "ratios")
+	for i := range s.Spec.Ratios {
+		ratio := &s.Spec.Ratios[i]
+		for _, pair := range []struct {
+			child string
+			name  string
+		}{
+			{"numeratorRole", ratio.NumeratorRole},
+			{"denominatorRole", ratio.DenominatorRole},
+		} {
+			if role, ok := declared[pair.name]; ok &&
+				workerctrl.ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+				errs = append(errs, field.Invalid(ratiosPath.Index(i).Child(pair.child), pair.name,
+					"this role is a Tokenize role and cannot participate in scaler ratios"))
+			}
+		}
 	}
 
 	if s.Spec.Algorithm.CapacityPrior != nil {
@@ -1630,6 +1653,9 @@ func validateModelDeploymentScalerTokenThroughputRoles(
 			kind = workercore.ModelDeploymentRoleKindServer
 		}
 
+		if kind == workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
 		if kind == workercore.ModelDeploymentRoleKindEncode {
 			if !coupled[bounds.Name] {
 				errs = append(errs, field.Invalid(rolePath.Child("name"), bounds.Name,
@@ -1682,7 +1708,7 @@ func validateModelDeploymentScalerPredictiveCapacities(
 			capacity = predictive.PrefillTokenCapacityPerReplica
 		case workercore.ModelDeploymentRoleKindDecode:
 			capacity = predictive.DecodeTokenCapacityPerReplica
-		case workercore.ModelDeploymentRoleKindEncode:
+		case workercore.ModelDeploymentRoleKindEncode, workercore.ModelDeploymentRoleKindTokenize:
 			continue
 		default:
 			capacity = predictive.ServerTokenCapacityPerReplica

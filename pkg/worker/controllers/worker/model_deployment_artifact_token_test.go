@@ -110,23 +110,28 @@ func TestModelDeploymentArtifactTokenizeMetadataOnlyRender(t *testing.T) {
 			name: "a remote delivery",
 			base: &ModelDeploymentArtifactRender{
 				Delivery: workercore.ModelDeploymentModelDeliveryRemote,
-				// Backend, fallback and source facts a Tokenize role must not carry.
+				// Backend, fallback and source facts a Tokenize role must not carry, while
+				// ModelTransferConfigMap stays so air-gapped CPU nodes can fetch metadata from
+				// in-cluster model-transfer sources via kubelet's CSI token.
 				ModelTransferBackend: "nixl", ModelTransferFallback: workercore.ModelDeploymentModelDeliveryNode,
 				ModelTransferPolicy: settings.ModelArtifactRemoteDeliveryPrefer, SourceReady: true,
-				ArtifactName: "qwen", ArtifactUID: "artifact-uid-1", ManifestDigest: testArtifactDigest,
+				ModelTransferConfigMap: "qwen-model-transfer-client",
+				ArtifactName:           "qwen", ArtifactUID: "artifact-uid-1", ManifestDigest: testArtifactDigest,
 			},
 		},
 		{
 			name: "a node delivery",
 			base: &ModelDeploymentArtifactRender{
-				Delivery:     workercore.ModelDeploymentModelDeliveryNode,
-				ArtifactName: "qwen", ArtifactUID: "artifact-uid-1", ManifestDigest: testArtifactDigest,
+				Delivery:               workercore.ModelDeploymentModelDeliveryNode,
+				ModelTransferConfigMap: "qwen-model-transfer-client",
+				ArtifactName:           "qwen", ArtifactUID: "artifact-uid-1", ManifestDigest: testArtifactDigest,
 			},
 		},
 	} {
 		t.Run(delivery.name, func(t *testing.T) {
 			metadata := delivery.base.metadataOnlyForTokenize()
 			require.True(t, metadata.MetadataOnly)
+			assert.Equal(t, "qwen-model-transfer-client", metadata.ModelTransferConfigMap)
 
 			volumes, mounts := metadata.volumes(false)
 			require.Len(t, volumes, 1, "the metadata view is the only volume: no token, no wheel")
@@ -140,6 +145,7 @@ func TestModelDeploymentArtifactTokenizeMetadataOnlyRender(t *testing.T) {
 				modelArtifactVolumeAttrArtifactUID:             "artifact-uid-1",
 				modelArtifactVolumeAttrDigest:                  testArtifactDigest,
 				modelDeploymentModelTransferVolumeAttrDelivery: modelDeploymentModelTransferDeliveryMetadata,
+				modelstore.ModelTransferClientConfigAttribute:  "qwen-model-transfer-client",
 			}, csi.VolumeAttributes)
 			assert.Equal(t, ModelDeploymentModelMountPath, mounts[0].MountPath)
 			assert.True(t, mounts[0].ReadOnly)

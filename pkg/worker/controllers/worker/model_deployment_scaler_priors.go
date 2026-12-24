@@ -920,6 +920,9 @@ func modelDeploymentScalerWholeUnitFingerprint(
 ) (string, error) {
 	canonicalRoles := make([]workercore.ModelDeploymentRole, 0, len(target.Spec.Roles))
 	for i := range target.Spec.Roles {
+		if modelDeploymentRoleIsTokenize(&target.Spec.Roles[i]) {
+			continue
+		}
 		roleCopy := target.Spec.Roles[i].DeepCopy()
 		roleCopy.Replicas = 0
 		canonicalRoles = append(canonicalRoles, *roleCopy)
@@ -1190,7 +1193,9 @@ func modelDeploymentScalerPriorRequested(scaler *workercore.ModelDeploymentScale
 func modelDeploymentScalerCapacityFields(
 	algorithm *workercore.ModelDeploymentScalerAlgorithmSpec, kind workercore.ModelDeploymentRoleKind,
 ) []modelDeploymentScalerCapacityField {
-	if kind == workercore.ModelDeploymentRoleKindEncode || algorithm.Type == workercore.ModelDeploymentScalerAlgorithmTypeProportional {
+	if kind == workercore.ModelDeploymentRoleKindEncode ||
+		kind == workercore.ModelDeploymentRoleKindTokenize ||
+		algorithm.Type == workercore.ModelDeploymentScalerAlgorithmTypeProportional {
 		return nil
 	}
 	var fields []modelDeploymentScalerCapacityField

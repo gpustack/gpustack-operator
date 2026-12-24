@@ -238,10 +238,9 @@ func (a *ModelDeploymentArtifactRender) volumes(takeOver bool) ([]core.Volume, [
 }
 
 // metadataOnlyForTokenize returns the render a Tokenize role mounts under a Node or Remote
-// delivery: the metadata-only view at the model mount path, with the transfer session's facts
-// cleared. The role never loads weights, so it needs no backend, no fallback, no source readiness
-// and no discovery view; keeping them would put a broker's session onto a Pod that dials none, and
-// a binding hash that moved with the source's health.
+// delivery: the metadata-only view at the model mount path, preserving ModelTransferConfigMap so
+// model-manager can fetch missing metadata over in-cluster mTLS without internet access while
+// clearing the GPU transfer session fields.
 func (a *ModelDeploymentArtifactRender) metadataOnlyForTokenize() *ModelDeploymentArtifactRender {
 	out := *a
 	out.MetadataOnly = true
@@ -249,7 +248,6 @@ func (a *ModelDeploymentArtifactRender) metadataOnlyForTokenize() *ModelDeployme
 	out.ModelTransferEFA = false
 	out.ModelTransferAscendA5 = false
 	out.ModelTransferAscendHostRoCE = false
-	out.ModelTransferConfigMap = ""
 	out.ModelTransferFallback = ""
 	out.ModelTransferPolicy = ""
 	out.SourceReady = false
@@ -261,19 +259,23 @@ func (a *ModelDeploymentArtifactRender) metadataOnlyForTokenize() *ModelDeployme
 
 // metadataOnlyVolumes is what a metadata-only role mounts: the node plugin's read-only view of the
 // artifact's config and tokenizer files, addressed by the digest through the same volume attribute
-// a remote replica's view carries, and nothing else -- no broker token, no staged wheel, no
-// discovery ConfigMap. The complete-tree materializer never runs for a volume with the attribute,
-// which is what keeps a full weight tree off a CPU node.
+// a remote replica's view carries, plus the public discovery ConfigMap attribute when available so
+// air-gapped CPU nodes can fetch metadata from in-cluster model-transfer sources via kubelet's CSI
+// token without mounting broker credentials, a staged wheel, or full weights.
 func (a *ModelDeploymentArtifactRender) metadataOnlyVolumes() ([]core.Volume, []core.VolumeMount) {
+	attrs := map[string]string{
+		modelArtifactVolumeAttrArtifact:                a.ArtifactName,
+		modelArtifactVolumeAttrArtifactUID:             a.ArtifactUID,
+		modelArtifactVolumeAttrDigest:                  a.ManifestDigest,
+		modelDeploymentModelTransferVolumeAttrDelivery: modelDeploymentModelTransferDeliveryMetadata,
+	}
+	if a.ModelTransferConfigMap != "" {
+		attrs[modelstore.ModelTransferClientConfigAttribute] = a.ModelTransferConfigMap
+	}
 	csi := &core.CSIVolumeSource{
-		Driver:   modelstore.DriverName,
-		ReadOnly: ptr.To(true),
-		VolumeAttributes: map[string]string{
-			modelArtifactVolumeAttrArtifact:                a.ArtifactName,
-			modelArtifactVolumeAttrArtifactUID:             a.ArtifactUID,
-			modelArtifactVolumeAttrDigest:                  a.ManifestDigest,
-			modelDeploymentModelTransferVolumeAttrDelivery: modelDeploymentModelTransferDeliveryMetadata,
-		},
+		Driver:           modelstore.DriverName,
+		ReadOnly:         ptr.To(true),
+		VolumeAttributes: attrs,
 	}
 
 	return []core.Volume{{

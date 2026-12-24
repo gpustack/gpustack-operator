@@ -465,7 +465,7 @@ func TestValidateModelDeployment_TokenizeParallelismExemption(t *testing.T) {
 
 // TestValidateModelDeployment_TokenizeLLMDRouterKVEventsModelName confirms the `@` refusal reaches
 // a single-Pod DP TEPD deployment automatically: declaring Tokenize is what lets the prefiller
-// publish under llm-d-router, and the publisher the T2 plumbing enables is what this rule reads.
+// publish under llm-d-router, and the publisher the Tokenize KV-events plumbing enables is what this rule reads.
 func TestValidateModelDeployment_TokenizeLLMDRouterKVEventsModelName(t *testing.T) {
 	t.Parallel()
 
@@ -1094,4 +1094,98 @@ func TestValidateModelDeploymentRouter_TokenizeOwnPortAdmitted(t *testing.T) {
 
 	errs := validateModelDeploymentRouter(md)
 	assert.Empty(t, errs, "a Tokenize role may use its own serving port without failing router admission")
+
+	httpsMD := md.DeepCopy()
+	httpsMD.Spec.Roles[0].ExtraArgs = []string{"--ssl-keyfile", "/tls/key.pem", "--ssl-certfile", "/tls/cert.pem"}
+	httpsErrs := validateModelDeploymentRouter(httpsMD)
+	require.NotEmpty(t, httpsErrs, "a Tokenize role with HTTPS must still be refused under a managed router")
+	assert.Contains(t, httpsErrs.ToAggregate().Error(), "plaintext engine endpoints only")
+}
+
+func TestModelDeploymentScalerWebhook_RefusesTokenizeTarget(t *testing.T) {
+	t.Parallel()
+
+	md := modelDeployment(workercore.ModelDeploymentEngineVLLM,
+		tokenizeRole(nil),
+		role(func(r *workercore.ModelDeploymentRole) {
+			r.Name, r.Kind = "server", workercore.ModelDeploymentRoleKindServer
+		}),
+	)
+	md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
+
+	qty := resource.MustParse("100")
+	cases := []struct {
+		name   string
+		scaler *workercore.ModelDeploymentScaler
+		want   string
+	}{
+		{
+			name: "token throughput bounds naming tokenize",
+			scaler: &workercore.ModelDeploymentScaler{
+				Spec: workercore.ModelDeploymentScalerSpec{
+					Roles: []workercore.ModelDeploymentScalerRoleBounds{
+						{Name: "tokenize", MinReplicas: 1, MaxReplicas: 4},
+						{Name: "server", MinReplicas: 1, MaxReplicas: 4},
+					},
+					Algorithm: workercore.ModelDeploymentScalerAlgorithmSpec{
+						Type: workercore.ModelDeploymentScalerAlgorithmTypeTokenThroughput,
+						TokenThroughput: &workercore.ModelDeploymentScalerTokenThroughputSpec{
+							ServerTargetTokensPerSecond: &qty,
+						},
+					},
+				},
+			},
+			want: "Tokenize role and cannot be autoscaled",
+		},
+		{
+			name: "predictive bounds naming tokenize",
+			scaler: &workercore.ModelDeploymentScaler{
+				Spec: workercore.ModelDeploymentScalerSpec{
+					Roles: []workercore.ModelDeploymentScalerRoleBounds{
+						{Name: "tokenize", MinReplicas: 1, MaxReplicas: 4},
+						{Name: "server", MinReplicas: 1, MaxReplicas: 4},
+					},
+					Algorithm: workercore.ModelDeploymentScalerAlgorithmSpec{
+						Type: workercore.ModelDeploymentScalerAlgorithmTypePredictive,
+						Predictive: &workercore.ModelDeploymentScalerPredictiveSpec{
+							ServerTokenCapacityPerReplica: &qty,
+							TokenThroughput: workercore.ModelDeploymentScalerTokenThroughputSpec{
+								ServerTargetTokensPerSecond: &qty,
+							},
+						},
+					},
+				},
+			},
+			want: "Tokenize role and cannot be autoscaled",
+		},
+		{
+			name: "ratio referencing tokenize",
+			scaler: &workercore.ModelDeploymentScaler{
+				Spec: workercore.ModelDeploymentScalerSpec{
+					Roles: []workercore.ModelDeploymentScalerRoleBounds{
+						{Name: "server", MinReplicas: 1, MaxReplicas: 4},
+					},
+					Ratios: []workercore.ModelDeploymentScalerRoleRatio{
+						{NumeratorRole: "tokenize", DenominatorRole: "server"},
+					},
+					Algorithm: workercore.ModelDeploymentScalerAlgorithmSpec{
+						Type: workercore.ModelDeploymentScalerAlgorithmTypeTokenThroughput,
+						TokenThroughput: &workercore.ModelDeploymentScalerTokenThroughputSpec{
+							ServerTargetTokensPerSecond: &qty,
+						},
+					},
+				},
+			},
+			want: "cannot participate in scaler ratios",
+		},
+	}
+
+	w := &ModelDeploymentScalerWebhook{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := w.validateModelDeploymentScalerAgainstTarget(context.Background(), tc.scaler, md, false)
+			require.NotEmpty(t, errs)
+			assert.Contains(t, errs.ToAggregate().Error(), tc.want)
+		})
+	}
 }

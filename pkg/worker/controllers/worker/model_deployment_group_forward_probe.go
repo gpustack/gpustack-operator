@@ -315,8 +315,9 @@ func observeModelDeploymentGroupForward(
 	// "there is nothing to verify" would be a claim nobody made an observation for. The directed
 	// pair probe is the path that answers it, and it needs both groups' snapshots; this call site
 	// carries one of them, so the group is held with the reason that names the probe that would.
-	if workercore.ModelDeploymentRoleKindPrefill == ModelDeploymentEffectiveRoleKind(role) ||
-		workercore.ModelDeploymentRoleKindDecode == ModelDeploymentEffectiveRoleKind(role) {
+	kind := ModelDeploymentEffectiveRoleKind(role)
+	if kind == workercore.ModelDeploymentRoleKindPrefill ||
+		kind == workercore.ModelDeploymentRoleKindDecode {
 		if !known {
 			return modelDeploymentGroupForwardUnsupportedFor(
 				"engine " + engineName + " has no group-forward observation this operator has verified",
@@ -340,7 +341,7 @@ func observeModelDeploymentGroupForward(
 	// which the health predicate reads as a hold on a healthy group. NotApplicable says the
 	// observation does not exist for the role, which is a different fact from the engine not
 	// offering one, and only the former keeps an encoder out of the hold.
-	if workercore.ModelDeploymentRoleKindEncode == ModelDeploymentEffectiveRoleKind(role) {
+	if kind == workercore.ModelDeploymentRoleKindEncode {
 		return modelDeploymentGroupForward{
 			State: modelDeploymentGroupForwardNotApplicable,
 			Reason: "a replica of the Encode role serves no tokens, so its forward path has no " +
@@ -356,7 +357,7 @@ func observeModelDeploymentGroupForward(
 	// the health predicate reads as a hold on a healthy group. NotApplicable says the observation
 	// does not exist for the role, which keeps a healthy tokenizer out of the hold the way an
 	// encoder is kept out of it.
-	if workercore.ModelDeploymentRoleKindTokenize == ModelDeploymentEffectiveRoleKind(role) {
+	if kind == workercore.ModelDeploymentRoleKindTokenize {
 		return modelDeploymentGroupForward{
 			State: modelDeploymentGroupForwardNotApplicable,
 			Reason: "a replica of the Tokenize role renders prompts rather than serving tokens, so its " +

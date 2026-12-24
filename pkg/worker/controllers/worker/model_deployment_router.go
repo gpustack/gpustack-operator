@@ -705,7 +705,8 @@ func renderModelDeploymentRouterObjectsWithProxy(
 					kind != workercore.ModelDeploymentRoleKindDecode {
 					continue
 				}
-				if !isPD && kind == workercore.ModelDeploymentRoleKindEncode {
+				if !isPD && (kind == workercore.ModelDeploymentRoleKindEncode ||
+					kind == workercore.ModelDeploymentRoleKindTokenize) {
 					continue
 				}
 				reading, err := scanModelDeploymentParallelism(
@@ -1173,7 +1174,7 @@ func modelDeploymentRouterTokenizeAffinity(md *workercore.ModelDeployment) *core
 	tokenizeKind, _ := ModelDeploymentRoleUpstreamKind(workercore.ModelDeploymentRoleKindTokenize)
 	return &core.Affinity{PodAffinity: &core.PodAffinity{
 		PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{{
-			Weight: 50,
+			Weight: modelDeploymentTokenizeRouterAffinityWeight,
 			PodAffinityTerm: core.PodAffinityTerm{
 				LabelSelector: &meta.LabelSelector{MatchLabels: map[string]string{
 					modelDeploymentLabelKeyName:     modelDeploymentLabelValueName,
@@ -1396,7 +1397,7 @@ func alignModelDeploymentRouterDeployment(actual, expected *app.Deployment) (cha
 		actualPod.Spec.Volumes = expectedPod.Spec.Volumes
 		changed = true
 	}
-	if !kubemeta.DeepEqual(actualPod.Spec.Affinity, expectedPod.Spec.Affinity) {
+	if expectedPod.Spec.Affinity != nil && !kubemeta.DeepEqual(actualPod.Spec.Affinity, expectedPod.Spec.Affinity) {
 		actualPod.Spec.Affinity = expectedPod.Spec.Affinity
 		changed = true
 	}
