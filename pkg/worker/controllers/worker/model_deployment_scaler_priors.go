@@ -86,6 +86,12 @@ func ModelDeploymentScalerNeedsCapacityPrior(scaler *workercore.ModelDeploymentS
 		roles = target.Spec.Roles
 	}
 	for _, role := range roles {
+		// A TOKENIZE ROLE HAS NO CAPACITY TO STATE, because it serves no generation traffic:
+		// the kind is excluded before the fields are read, so it neither demands a catalog
+		// prior nor refuses one.
+		if modelDeploymentRoleIsTokenize(&role) {
+			continue
+		}
 		effective := scaler.Spec.Algorithm.DeepCopy()
 		for _, field := range modelDeploymentScalerCapacityFields(effective, ModelDeploymentEffectiveRoleKind(&role)) {
 			if *field.value == nil {
@@ -113,6 +119,11 @@ func ResolveModelDeploymentScalerCapacityPriors(
 	}
 	if !modelDeploymentScalerPriorRequested(scaler) {
 		for _, role := range target.Spec.Roles {
+			// A TOKENIZE ROLE CARRIES NO ALGORITHM, because the planner never reads one for it
+			// and an entry would state a capacity for a role the scaler does not actuate.
+			if modelDeploymentRoleIsTokenize(&role) {
+				continue
+			}
 			result.Algorithms[role.Name] = *scaler.Spec.Algorithm.DeepCopy()
 		}
 		return result, nil
@@ -120,6 +131,12 @@ func ResolveModelDeploymentScalerCapacityPriors(
 
 	needsCatalog := false
 	for _, role := range target.Spec.Roles {
+		// A TOKENIZE ROLE IS NOT A CATALOG ROLE, because the catalog measures serving
+		// capacity and a CPU-only preprocessing role holds none: excluding it here is what
+		// lets a TEPD deployment resolve as EPD, a TPD as PD, and a TS as Server.
+		if modelDeploymentRoleIsTokenize(&role) {
+			continue
+		}
 		kind := ModelDeploymentEffectiveRoleKind(&role)
 		switch kind {
 		case workercore.ModelDeploymentRoleKindServer, workercore.ModelDeploymentRoleKindPrefill,
@@ -156,6 +173,10 @@ func modelDeploymentScalerResolveExplicitPriors(
 	scaler *workercore.ModelDeploymentScaler, target *workercore.ModelDeployment, result *ModelDeploymentScalerCapacityPriors,
 ) (*ModelDeploymentScalerCapacityPriors, error) {
 	for _, role := range target.Spec.Roles {
+		// A TOKENIZE ROLE STATES NO EXPLICIT CAPACITY, because it holds none to state.
+		if modelDeploymentRoleIsTokenize(&role) {
+			continue
+		}
 		effective := scaler.Spec.Algorithm.DeepCopy()
 		fields := modelDeploymentScalerCapacityFields(effective, ModelDeploymentEffectiveRoleKind(&role))
 		status := workercore.ModelDeploymentScalerResolvedCapacityPriorStatus{Name: role.Name}
@@ -186,6 +207,11 @@ func modelDeploymentScalerResolveAggregatedLoop(
 		Mode:       ModelDeploymentScalerPriorModeAggregated,
 	}
 	for _, role := range target.Spec.Roles {
+		// A TOKENIZE ROLE IS NOT RESOLVED, because the aggregated loop resolves serving
+		// capacity per role and a Tokenize role serves nothing the catalog measured.
+		if modelDeploymentRoleIsTokenize(&role) {
+			continue
+		}
 		effective, status, err := modelDeploymentScalerResolveSingleRole(ctx, reader, scaler, target, &role, catalog, quantile)
 		if err != nil {
 			return nil, err
@@ -501,6 +527,10 @@ func modelDeploymentScalerDisaggregatedRoles(target *workercore.ModelDeployment)
 	for i := range target.Spec.Roles {
 		role := &target.Spec.Roles[i]
 		switch ModelDeploymentEffectiveRoleKind(role) {
+		case workercore.ModelDeploymentRoleKindTokenize:
+			// A TOKENIZE ROLE IS NO STAGE OF THE PAIR, so it is neither counted nor refused:
+			// reading it as a mixed kind would refuse every TPD and TEPD deployment.
+			continue
 		case workercore.ModelDeploymentRoleKindEncode:
 			if set.encode != nil {
 				return set, modelDeploymentScalerPriorRefusal(role.Name, "multiple Encode roles are not supported by disaggregated capacity priors")
@@ -950,6 +980,12 @@ func solveFixedWholeUnitVector(
 	roleNames := make(map[string]struct{}, len(target.Spec.Roles))
 	orderedNames := make([]string, 0, len(target.Spec.Roles))
 	for i := range target.Spec.Roles {
+		// A TOKENIZE ROLE IS OUTSIDE THE RATIO GRAPH, because the unit vector describes the
+		// GPU stages alone: demanding its bounds or a ratio edge would refuse every TPD and
+		// TEPD deployment whose scaler states only the stages it scales.
+		if modelDeploymentRoleIsTokenize(&target.Spec.Roles[i]) {
+			continue
+		}
 		name := target.Spec.Roles[i].Name
 		if _, dup := roleNames[name]; dup {
 			return nil, 0, 0, modelDeploymentScalerPriorRefusal(name, "duplicate role name in target deployment")

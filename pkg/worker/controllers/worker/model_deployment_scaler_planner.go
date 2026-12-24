@@ -255,6 +255,11 @@ func (r *ModelDeploymentScalerReconciler) planWithPriors(
 		metricsReasons = make([]string, 0)
 		for i := range md.Spec.Roles {
 			role := &md.Spec.Roles[i]
+			// A TOKENIZE ROLE IS NOT PLANNED, because it is none of the scaler's: planning it
+			// would wait for gauges it does not expose and recommend replicas the user owns.
+			if modelDeploymentRoleIsTokenize(role) {
+				continue
+			}
 			observation, found := observations[role.Name]
 			if !found {
 				observation = algorithm.RoleObservation{
@@ -625,8 +630,14 @@ func (ratioCoupledAlgorithm) Recommend(
 }
 
 func deploymentReplicaVector(md *workercore.ModelDeployment) map[string]int32 {
+	// A TOKENIZE ROLE IS NOT IN THE VECTOR, because the vector is the set of roles the scaler
+	// may actuate: a Tokenize role's replicas belong to the user alone, and a baseline, a
+	// commit, or a restore that carried them would overwrite the user's manual count.
 	vector := make(map[string]int32, len(md.Spec.Roles))
 	for _, role := range md.Spec.Roles {
+		if modelDeploymentRoleIsTokenize(&role) {
+			continue
+		}
 		vector[role.Name] = role.Replicas
 	}
 	return vector
@@ -645,6 +656,9 @@ func targetRolesEligibility(
 		if !ok {
 			return fmt.Sprintf("the target role %q does not exist", bound.Name)
 		}
+		if modelDeploymentRoleIsTokenize(&role) {
+			return fmt.Sprintf("the target role %q is a Tokenize role and cannot be autoscaled", bound.Name)
+		}
 		if len(role.Command) > 0 {
 			return fmt.Sprintf("the target role %q runs a custom command and cannot be autoscaled", bound.Name)
 		}
@@ -660,6 +674,9 @@ func targetRolesEligibility(
 			role, ok := declared[name]
 			if !ok {
 				return fmt.Sprintf("the ratio role %q does not exist", name)
+			}
+			if modelDeploymentRoleIsTokenize(&role) {
+				return fmt.Sprintf("the ratio role %q is a Tokenize role and cannot be autoscaled", name)
 			}
 			if len(role.Command) > 0 {
 				return fmt.Sprintf("the ratio role %q runs a custom command and cannot be autoscaled", name)
@@ -677,7 +694,16 @@ func currentVectorConflict(
 	roles []workercore.ModelDeploymentRole,
 	vector map[string]int32,
 ) string {
-	if len(spec.Roles) != len(roles) {
+	// THE TOKENIZE ROLES ARE NOT COUNTED, because the bounds state the scaler's own roles and
+	// a Tokenize role is none of them: counting it would hold every TEPD, TPD, and TS
+	// deployment at BoundsConflict for a role the scaler never touches.
+	managed := 0
+	for i := range roles {
+		if !modelDeploymentRoleIsTokenize(&roles[i]) {
+			managed++
+		}
+	}
+	if len(spec.Roles) != managed {
 		return workercore.ModelDeploymentScalerReasonBoundsConflict
 	}
 	for _, bound := range spec.Roles {
@@ -776,13 +802,28 @@ func shouldRestoreScaleDownAbort(
 }
 
 func wholeUnitMultiplier(roles []workercore.ModelDeploymentRole, unitVector map[string]int32) (int32, bool) {
-	if len(unitVector) == 0 || len(unitVector) != len(roles) {
+	if len(unitVector) == 0 {
+		return 0, false
+	}
+	// THE TOKENIZE ROLES ARE NOT COUNTED, because the unit vector describes the GPU stages a
+	// prior resolved and a CPU-only role is no stage of the unit.
+	managed := 0
+	for i := range roles {
+		if !modelDeploymentRoleIsTokenize(&roles[i]) {
+			managed++
+		}
+	}
+	if len(unitVector) != managed {
 		return 0, false
 	}
 	seen := make(map[string]struct{}, len(roles))
 	var kCur int32
+	first := true
 	for i := range roles {
 		role := roles[i]
+		if modelDeploymentRoleIsTokenize(&role) {
+			continue
+		}
 		if _, dup := seen[role.Name]; dup {
 			return 0, false
 		}
@@ -795,8 +836,9 @@ func wholeUnitMultiplier(roles []workercore.ModelDeploymentRole, unitVector map[
 		if k < 1 {
 			return 0, false
 		}
-		if i == 0 {
+		if first {
 			kCur = k
+			first = false
 		} else if k != kCur {
 			return 0, false
 		}
@@ -897,6 +939,11 @@ func buildWholeUnitObservation(
 	roleObs := make(map[string]algorithm.RoleObservation, len(md.Spec.Roles))
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
+		// A TOKENIZE ROLE HOLDS NO OBSERVATION, because the unit observation is read from
+		// the GPU stages alone and a CPU-only role contributes no signal to it.
+		if modelDeploymentRoleIsTokenize(role) {
+			continue
+		}
 		obs, found := observations[role.Name]
 		if !found {
 			obs = algorithm.RoleObservation{
@@ -1046,6 +1093,11 @@ func (r *ModelDeploymentScalerReconciler) planWholeUnitStates(
 	}
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
+		// A TOKENIZE ROLE IS NOT PLANNED, because the unit's stages are the GPU roles and a
+		// CPU-only role would take the unit's recommendation onto replicas the user owns.
+		if modelDeploymentRoleIsTokenize(role) {
+			continue
+		}
 		obs := roleObs[role.Name]
 		unit := uPrior.UnitVector[role.Name]
 		rawReplicas := checkedMulInt32(rawUnits, unit)

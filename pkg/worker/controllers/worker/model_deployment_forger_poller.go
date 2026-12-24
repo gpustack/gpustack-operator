@@ -472,6 +472,14 @@ func shouldPollForgerRoleLiveSLO(
 	if mdf == nil || rs == nil || mdf.Spec.Suspend || !mdf.DeletionTimestamp.IsZero() {
 		return false
 	}
+	// A TOKENIZE ROLE IS NEVER POLLED, whatever phase its status carries: the role exposes
+	// no goodput window and no phase it was left in turns a CPU preprocessing Pod into a
+	// serving endpoint worth reading.
+	if md != nil {
+		if mdRole := findModelDeploymentSpecRole(md, rs.Name); mdRole != nil && modelDeploymentRoleIsTokenize(mdRole) {
+			return false
+		}
+	}
 	if isForgerRoleActiveForLiveSLO(rs.Phase) {
 		return true
 	}

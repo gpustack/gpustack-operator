@@ -410,7 +410,7 @@ Key conventions:
       Acceptance: Healthy `Tokenize` Pods with absent inference gauges are not marked partial in `/metrics`, while scrape/connection failures still mark partial (reconciled with T0 `/metrics` finding); `GroupForward` treats `Tokenize` as `NotApplicable`; `Tokenize` scale-down and retirement follow the bounded withdrawal + drain + settle window without treating absent gauges as idle.
       Verify: `GOTOOLCHAIN=local go test ./pkg/worker/extensionapis/worker/ ./pkg/worker/controllers/worker/ -count=1`
 
-- [ ] **T8 · `ModelDeploymentScaler` and `ModelDeploymentForger` exclusion of `Tokenize`**
+- [x] **T8 · `ModelDeploymentScaler` and `ModelDeploymentForger` exclusion of `Tokenize`**
       Blocked by: T2
       Owns: `pkg/worker/controllers/worker/model_deployment_scaler*.go`, `pkg/worker/controllers/worker/model_deployment_forger*.go`, `pkg/worker/scaling/**`
       Gate: review
