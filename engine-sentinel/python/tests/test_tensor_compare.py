@@ -322,3 +322,192 @@ def test_subnormal_ulp_floor_for_fp8_tiny_and_fp16_underflow() -> None:
     low_fp16_zero = _FakeTensor([0.0, 0.0, 0.0, 0.0], (2, 2), dtype="float16")
     ok_low, _, _ = compare_outputs(low_fp16_zero, low_fp16_ref, atol=1e-2, rtol=1e-2)
     assert ok_low is False
+
+
+def test_uniform_large_tensor_uses_true_rms_across_pure_python_and_vectorized_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from gpustack_engine_sentinel.tensor_compare import _effective_rms_atol
+
+    n = 10_000
+    # True RMS of N=10,000 ones is 1.0 (ref_norm = 100.0, NOT max/sqrt(N) = 0.01).
+    assert _effective_rms_atol(
+        1e-2,
+        scale_atol_by_rms=True,
+        ref_norm=100.0,
+        finite_count=n,
+        cand_dtype="bfloat16",
+    ) == pytest.approx(1e-2)
+
+    # 1. Pure-Python path: with rtol=0.0, diff=0.008 passes iff tol_atol == 1e-2 (true RMS == 1.0).
+    ref_py = _FakeTensor([1.0] * n, (n,), dtype="bfloat16")
+    cand_py = _FakeTensor([1.008] * n, (n,), dtype="bfloat16")
+    ok_py, abs_py, _ = compare_outputs(cand_py, ref_py, atol=1e-2, rtol=0.0)
+    assert ok_py is True
+    assert abs_py == pytest.approx(0.008, abs=1e-6)
+
+    # 2. Vectorized torch path via a lightweight real-Tensor-like stub (no _vals attribute).
+    class _VecTensor:
+        def __init__(self, data: list[float | bool], dtype: str = "bfloat16") -> None:
+            self._data = list(data)
+            self.shape = (len(self._data),)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._data)
+
+        def detach(self) -> _VecTensor:
+            return self
+
+        def float(self) -> _VecTensor:
+            return _VecTensor([float(v) for v in self._data], dtype="float32")
+
+        def reshape(self, _dim: int) -> _VecTensor:
+            return self
+
+        def abs(self) -> _VecTensor:
+            return _VecTensor([abs(float(v)) for v in self._data], dtype=self.dtype)
+
+        def max(self) -> _VecTensor:
+            return _VecTensor([max(float(v) for v in self._data)], dtype=self.dtype)
+
+        def sum(self) -> _VecTensor:
+            return _VecTensor([sum(float(v) for v in self._data)], dtype=self.dtype)
+
+        def all(self) -> _VecTensor:
+            return _VecTensor([all(bool(v) for v in self._data)], dtype="bool")
+
+        def any(self) -> _VecTensor:
+            return _VecTensor([any(bool(v) for v in self._data)], dtype="bool")
+
+        def item(self) -> float | bool:
+            return self._data[0]
+
+        def clamp(self, **kwargs: float) -> _VecTensor:
+            lo = float(kwargs["min"])
+            return _VecTensor([max(float(v), lo) for v in self._data], dtype=self.dtype)
+
+        def __sub__(self, other: _VecTensor | float) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [
+                        float(a) - float(b)
+                        for a, b in zip(self._data, other._data, strict=True)
+                    ],
+                    dtype=self.dtype,
+                )
+            return _VecTensor(
+                [float(a) - float(other) for a in self._data], dtype=self.dtype
+            )
+
+        def __add__(self, other: _VecTensor | float) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [
+                        float(a) + float(b)
+                        for a, b in zip(self._data, other._data, strict=True)
+                    ],
+                    dtype=self.dtype,
+                )
+            return _VecTensor(
+                [float(a) + float(other) for a in self._data], dtype=self.dtype
+            )
+
+        def __radd__(self, other: float) -> _VecTensor:
+            return self.__add__(other)
+
+        def __mul__(self, other: _VecTensor | float) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [
+                        float(a) * float(b)
+                        for a, b in zip(self._data, other._data, strict=True)
+                    ],
+                    dtype=self.dtype,
+                )
+            return _VecTensor(
+                [float(a) * float(other) for a in self._data], dtype=self.dtype
+            )
+
+        def __rmul__(self, other: float) -> _VecTensor:
+            return self.__mul__(other)
+
+        def __truediv__(self, other: _VecTensor | float) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [
+                        float(a) / float(b)
+                        for a, b in zip(self._data, other._data, strict=True)
+                    ],
+                    dtype=self.dtype,
+                )
+            return _VecTensor(
+                [float(a) / float(other) for a in self._data], dtype=self.dtype
+            )
+
+        def __le__(self, other: _VecTensor | float) -> _VecTensor:
+            if isinstance(other, _VecTensor):
+                return _VecTensor(
+                    [
+                        float(a) <= float(b)
+                        for a, b in zip(self._data, other._data, strict=True)
+                    ],
+                    dtype="bool",
+                )
+            return _VecTensor(
+                [float(a) <= float(other) for a in self._data], dtype="bool"
+            )
+
+        def __gt__(self, other: float) -> _VecTensor:
+            return _VecTensor(
+                [float(a) > float(other) for a in self._data], dtype="bool"
+            )
+
+        def __and__(self, other: _VecTensor) -> _VecTensor:
+            return _VecTensor(
+                [
+                    bool(a) and bool(b)
+                    for a, b in zip(self._data, other._data, strict=True)
+                ],
+                dtype="bool",
+            )
+
+        def __or__(self, other: _VecTensor) -> _VecTensor:
+            return _VecTensor(
+                [
+                    bool(a) or bool(b)
+                    for a, b in zip(self._data, other._data, strict=True)
+                ],
+                dtype="bool",
+            )
+
+    vec_torch = SimpleNamespace(
+        Tensor=_VecTensor,
+        isneginf=lambda t: _VecTensor(
+            [v == float("-inf") for v in t._data], dtype="bool"
+        ),
+        isfinite=lambda t: _VecTensor(
+            [math.isfinite(float(v)) for v in t._data], dtype="bool"
+        ),
+        zeros_like=lambda t: _VecTensor([0.0] * len(t._data), dtype=t.dtype),
+        where=lambda cond, a, b: _VecTensor(
+            [
+                av if bool(cv) else bv
+                for cv, av, bv in zip(cond._data, a._data, b._data, strict=True)
+            ],
+            dtype=a.dtype,
+        ),
+        linalg=SimpleNamespace(
+            vector_norm=lambda t: _VecTensor(
+                [math.sqrt(sum(float(v) * float(v) for v in t._data))], dtype="float32"
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", vec_torch)
+    ref_vec = _VecTensor([1.0] * n, dtype="bfloat16")
+    cand_vec = _VecTensor([1.008] * n, dtype="bfloat16")
+    ok_vec, abs_vec, _ = compare_outputs(cand_vec, ref_vec, atol=1e-2, rtol=0.0)
+    assert ok_vec is True
+    assert abs_vec == pytest.approx(0.008, abs=1e-6)

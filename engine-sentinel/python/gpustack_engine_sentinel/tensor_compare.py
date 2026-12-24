@@ -278,13 +278,11 @@ def _effective_rms_atol(
     ref_norm: float,
     finite_count: int,
     cand_dtype: str = "",
-    ref_scale: float | None = None,
 ) -> float:
     """Scale ``atol`` by ``min(1.0, RMS(ref))`` with zero slack on zero-ref and subnormal-ULP floor on nonzero-ref."""
     if not scale_atol_by_rms or finite_count <= 0:
         return base_atol
-    eff_scale = ref_scale if ref_scale is not None else ref_norm
-    if eff_scale <= 0.0:
+    if ref_norm <= 0.0:
         return 0.0
     ref_rms = ref_norm / math.sqrt(float(finite_count))
     scaled = base_atol * min(1.0, ref_rms)
@@ -423,7 +421,6 @@ def _try_vectorized_torch_compare(
         ref_norm=ref_norm,
         finite_count=finite_count,
         cand_dtype=cand_dtype,
-        ref_scale=ref_scale,
     )
     within_tol = both_neg_inf | (diff <= (tol_atol + eff_rtol * abs_ref))
     matched = int(within_tol.sum().item())
@@ -623,7 +620,6 @@ def compare_outputs(
         ref_norm=ref_norm,
         finite_count=finite_count,
         cand_dtype=cand_dtype,
-        ref_scale=ref_scale,
     )
 
     matched = neg_inf_matches

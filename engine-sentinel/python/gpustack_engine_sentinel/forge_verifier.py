@@ -5620,7 +5620,11 @@ def _verify_graph_gate_outputs(
                 )
                 if not stale_ok and graph_ok:
                     graph_ok = False
-                    graph_reason = stale_reason
+                    graph_reason = (
+                        stale_reason
+                        if "device error" in stale_reason.lower()
+                        else f"Multi-buffer CUDA Graph replay parity failed ({stale_reason})"
+                    )
             prev_ref_by_slot[slot_key] = ref_cpu
         r_ok, r_abs, r_rel = _compare_outputs(
             cand_out,
