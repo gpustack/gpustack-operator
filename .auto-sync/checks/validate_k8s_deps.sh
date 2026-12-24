@@ -260,11 +260,10 @@ if autosync::is_check_only_unchanged "${BASELINE_DIR}" "${AUTOSYNC_CANDIDATE_ROO
 fi
 
 # 5. Double make generate + make lint drift check and RACE=false make test.
+# k8s-deps cannot modify Python files (enforced by scope.v1), so skip Python lint
+# to avoid coupling Go/Kubernetes syncs to offline uv/ruff caches.
 autosync::run_in_module_path_copy "${AUTOSYNC_CANDIDATE_ROOT}" make generate
-lint_env=("AUTOSYNC_IN_VALIDATOR=true")
-if [[ -z "${UV_CACHE_DIR:-}" || ! -d "${UV_CACHE_DIR}" ]]; then
-  lint_env+=("GPUSTACK_SKIP_PYTHON_LINT=true")
-fi
+lint_env=("AUTOSYNC_IN_VALIDATOR=true" "GPUSTACK_SKIP_PYTHON_LINT=true")
 env "${lint_env[@]}" make -C "${AUTOSYNC_CANDIDATE_ROOT}" lint
 autosync::run_in_module_path_copy "${AUTOSYNC_CANDIDATE_ROOT}" make generate
 if ! (cd "${AUTOSYNC_CANDIDATE_ROOT}" && GOFLAGS="" go mod tidy); then

@@ -738,13 +738,11 @@ PY
     if [[ -z "${AUTOSYNC_K8S_DEPS_FIXTURE_DIR:-}" || "${AUTOSYNC_WARM_TOOLS:-false}" == "true" ]]; then
       local lint_env=(
         "AUTOSYNC_IN_VALIDATOR=true"
+        "GPUSTACK_SKIP_PYTHON_LINT=true"
         "GOMODCACHE=${stage_dir}/go-mod"
         "GOCACHE=${stage_dir}/go-cache"
         "PATH=${stage_dir}/.sbin:${stage_dir}/.sbin/protoc/bin:${PATH}"
       )
-      if [[ -z "${UV_CACHE_DIR:-}" || ! -d "${UV_CACHE_DIR}" ]]; then
-        lint_env+=("GPUSTACK_SKIP_PYTHON_LINT=true")
-      fi
       if ! autosync::ensure_ephemeral_git "${work_repo}" >> "${staging_log}" 2>&1 || \
          ! env "${lint_env[@]}" make -C "${work_repo}" lint >> "${staging_log}" 2>&1 || \
          ! GOMODCACHE="${stage_dir}/go-mod" \
