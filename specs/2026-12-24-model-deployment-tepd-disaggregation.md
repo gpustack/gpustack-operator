@@ -383,7 +383,7 @@ Key conventions:
       Acceptance: Allows `TEPD`, `TPD`, and `TS` (at most one `Tokenize`, `spec.router` required, no router-name allowlist); refuses `Tokenize` alone, `acceleratorType`, positive `resources.accelerator`, `size != 1` (path `size`), Elastic EP (on `Tokenize` or mixed with `Tokenize`), External/Hybrid DP, `resources.interface`, `pause: true`, and managed `SGLang` `Tokenize` without `command`; allows take-over `command` on `Tokenize` in EPD/TEPD; enforces managed `engineVersion` presence and same `(major, minor, patch)` version line across managed `Tokenize` and managed `Encode`/`Prefill`/`Decode`/`Server` (skipping take-over roles); exempts `Tokenize` from EPD platform checks, KV pool/dtype checks, and the scaler replica-edit fence.
       Verify: `GOTOOLCHAIN=local go test ./pkg/worker/webhooks/worker/ -count=1`
 
-- [ ] **T4 · Router renderer (`pkg/worker/kvcache/router`): `llm-d-router` & argv selector hygiene**
+- [x] **T4 · Router renderer (`pkg/worker/kvcache/router`): `llm-d-router` & argv selector hygiene**
       Blocked by: T2
       Owns: `pkg/worker/kvcache/router/**`
       Gate: review

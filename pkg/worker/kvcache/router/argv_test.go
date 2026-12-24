@@ -1217,4 +1217,6 @@ func TestVLLMRouterKVAware_ForRoleKind(t *testing.T) {
 	assert.False(t, kv.ForRoleKind("prefill"))
 	assert.True(t, kv.ForRoleKind("decode"))
 	assert.False(t, kv.ForRoleKind("encode"))
+	assert.False(t, kv.ForRoleKind("tokenize"),
+		"a tokenizer keeps no KV cache, so no subscriber is started for its kind")
 }
