@@ -85,7 +85,7 @@ spec:
     image: example/engine:tag
   roles:
     - name: prefill  # becomes the Kueue PodSet name
-      kind: Prefill  # enum: Server (default), Prefill, Decode, Encode
+      kind: Prefill  # enum: Server (default), Prefill, Decode, Encode, Tokenize
       replicas: 2
       acceleratorType: gpustack--nvidia-h20-linux-amd64
       resources:
@@ -104,6 +104,46 @@ spec:
 
 [Prefill and Decode](prefill-decode.md) covers connectors, *`spec.router`*, direct transfer
 transports and per-role `Service`s.
+
+### Tokenize role
+
+`kind: Tokenize` declares a CPU-only render server for disaggregated tokenization. The served shape
+is a *Server* role, a *prefill/decode (PD)* pair, or an *encode/prefill/decode (EPD)* triad; the
+tokenized shapes are *TS*, *TPD* and *tokenize/encode/prefill/decode (TEPD)*. Declare at most one
+*Tokenize* role, always with *`spec.router`*, and never alone:
+
+- CPU-only: *`acceleratorType`*, a positive *`resources.accelerator`* and *`resources.interface`*
+  are refused.
+- Single-`Pod` instances (`size: 1`); *`pause: true`* is refused.
+- No *elastic expert parallelism (Elastic EP)* and no external or hybrid data-parallel shape.
+- Replicas schedule through kube-scheduler directly, with no Kueue `Pod` group.
+
+On `vLLM`, a managed *Tokenize* role runs `vllm launch render <model>` with `/health` probes. It
+loads tokenizer and config files without model weights and renders no KV-transfer, KV-events,
+encoder-cache or engine-sentinel configuration, so GPU roles need no `--enable-scale-out` behind
+`llm-d-router`.
+
+`SGLang` has no managed render server, so its *Tokenize* role must set
+*`roles[].command`*; a take-over *Tokenize* role is also allowed on vLLM, including inside a
+*TEPD* deployment.
+
+*`model.artifactRef`* deliveries reach it differently: `Engine`, `PVC` and `Image` deliveries work
+as declared, and a `Remote` (`Require` or `Prefer`) or `Node` delivery mounts a read-only
+metadata-only CSI view (`delivery=metadata` plus the discovery `ConfigMap`). CPU nodes then fetch
+config and tokenizer files from in-cluster `model-transfer` sources without pulling weights, and
+`Require` never blocks the deployment on the *Tokenize* role.
+
+Admission requires a managed *Tokenize* role to share every managed serving and encoding role's
+`(major, minor, patch)` *`engineVersion`* release line ([Engine Compatibility](engine-versions.md)).
+Keep `--chat-template`, `--tokenizer`, `--tokenizer-mode`, `--enable-lora` and the parser flags
+(`--enable-auto-tool-choice`, `--reasoning-parser`) aligned across roles: the router forwards this
+role's token IDs and the serving roles execute them.
+
+*`ModelDeploymentScaler`* ignores *Tokenize*: a scaler binding cannot name the role in its roles or
+ratios, and the replica-edit fence skips it, so scale its replicas manually. Scale-down follows the
+same bounded withdrawal, drain and settle window as *Encode*. Before downgrading the operator to a
+release that predates `Tokenize`, delete every `ModelDeployment` declaring `kind: Tokenize`; an
+older operator cannot map the unknown role kind.
 
 ### Topology placement
 
@@ -362,7 +402,7 @@ Schema and validating webhook checks reject these configurations at apply time:
 
 | Category | Rejected cases |
 |---|---|
-| Role structure | `> 10` roles, duplicate role `name`, `replicas > 1024`, `size > 64`, `kind: Server` mixed with other kinds, frozen identity edits, DNS-1035 / colliding `<deployment>-<role>` `Service` names, unnameable members |
+| Role structure | `> 10` roles, duplicate role `name`, `replicas > 1024`, `size > 64`, `kind: Server` mixed with other serving kinds, frozen identity edits, DNS-1035 / colliding `<deployment>-<role>` `Service` names, unnameable members |
 | Resources and placement | Unsupported accelerator mode or whole-card count over pool capacity, accelerator request without `acceleratorType`, slice percentage paired with partition profile, *PD* both logically slicing the same group, invalid `topology.requiredLevel` |
 | Transfer and interfaces | Negative/fractional or unsupported `resources.interface`, incompatible `kvTransfer.backend` (`HIXL` off Ascend, `NIXL` on Ascend, mixed Ascend/non-Ascend *PD*), new binding to mixed-protocol backend |
 | Owned keys and ports | Owned arguments/env on managed roles (including conditional `--kv-cache-dtype`; see [Operator-owned keys](#operator-owned-keys)), `--port` mismatching first `ports` entry, reserved listener ports (`5557`/`5558`, `8998`), unparseable parallel flags or per-member width exceeding cards, `ConfigMap` mounts overlapping `/var/lib/gpustack/kernels` (`ConfigMapKernelMountForbidden`) |
@@ -383,7 +423,7 @@ then gets a `RenderFailed` warning Event until the status converges.
 
 ### Readiness and status
 
-Check the phase and the `ROLES` summary, such as `1R2S` or `1R1E1P1D`. Then list the conditions:
+Check the phase and the `ROLES` summary, such as `1R2S`, `1R1E1P1D` or `1R2T1E1P1D`. Then list the conditions:
 
 ```bash
 kubectl -n <namespace> get modeldeployment <name>
@@ -404,7 +444,7 @@ The operator omits probes for a take-over *`roles[].command`*, a custom `--host`
 | `QuotaReserved` | `PodGroupIncomplete` | Inspect missing replica `Pod`s and events. Kueue creates no `Workload` for missing replicas. |
 | `QuotaReserved` | `NoQueueInReservedNamespace` | Recreate the `ModelDeployment` in a workload namespace. Reserved namespaces have no `LocalQueue` and never schedule workloads. |
 | `ReplicasUpToDate` | `UpToDate`, `RolloutInProgress`, `ReplacementInProgress`, `RolloutHeldByCache`, `RolloutHeldByWeights` | Wait for one-per-pass turnover. If a rollout is held, repair the `KVCachePoolBinding` or the `ModelArtifact` (`WeightsReady`). |
-| `RoleKindsReady` | `AllKindsReady`, `KindsNotReady` | Inspect `Pod` logs and events for any role kind (`Encode`, `Prefill`, `Decode`, `Server`) with zero ready replicas. |
+| `RoleKindsReady` | `AllKindsReady`, `KindsNotReady` | Inspect `Pod` logs and events for any role kind (`Tokenize`, `Encode`, `Prefill`, `Decode`, `Server`) with zero ready replicas. |
 | `CacheAttached` | `CacheActive`, `CacheOperationsFailing`, `NoObservationAvailable`, `Unmanaged` | On `CacheOperationsFailing`, inspect engine and `KVCacheBackend` logs. `NoObservationAvailable` is normal while idle. |
 
 For `RouterReady`, `EndpointEligibility` and per-group router qualification, see
