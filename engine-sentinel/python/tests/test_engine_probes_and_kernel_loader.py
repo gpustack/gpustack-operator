@@ -4365,6 +4365,59 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
         for item in bounded_shapes["warnings"]
     )
 
+    # Additive Rev 2 post-deploy diagnostic fields survive sanitization and multi-rank merge,
+    # while prototype-pollution keys and control characters are stripped.
+    from gpustack_engine_sentinel.kernel_loader import (
+        _merge_diagnostic_dicts_across_ranks,
+    )
+
+    rev2_sanitized = _sanitize_diagnostic_value(
+        {
+            "executionModeByKey": {
+                "k1": "graph_capture_only",
+                "k2": "graph_and_eager",
+                "__proto__": "evil",
+            },
+            "compileRangeSplitEndpoints": [24, 256],
+            "nonGraphPassthroughsByKey": {"k1": 5},
+            "compilerFusionsPreservedCount": 3,
+            "measuredHostDispatchUs": 64,
+            "__proto__": {"polluted": True},
+            "constructor": "bad",
+            "ctrl\x00key": "val\x1b[31m\n",
+        }
+    )
+    assert rev2_sanitized["executionModeByKey"] == {
+        "k1": "graph_capture_only",
+        "k2": "graph_and_eager",
+    }
+    assert rev2_sanitized["compileRangeSplitEndpoints"] == [24, 256]
+    assert rev2_sanitized["nonGraphPassthroughsByKey"] == {"k1": 5}
+    assert rev2_sanitized["compilerFusionsPreservedCount"] == 3
+    assert rev2_sanitized["measuredHostDispatchUs"] == 64
+    assert "__proto__" not in rev2_sanitized
+    assert "constructor" not in rev2_sanitized
+
+    rev2_merged = _merge_diagnostic_dicts_across_ranks(
+        [
+            rev2_sanitized,
+            {
+                "executionModeByKey": {
+                    "k1": "graph_capture_only",
+                    "k2": "graph_and_eager",
+                },
+                "compileRangeSplitEndpoints": [24, 256],
+                "nonGraphPassthroughsByKey": {"k1": 7},
+                "compilerFusionsPreservedCount": 2,
+                "measuredHostDispatchUs": 66,
+            },
+        ]
+    )
+    assert rev2_merged["nonGraphPassthroughsByKey"] == {"k1": 12}
+    assert rev2_merged["compilerFusionsPreservedCount"] == 5
+    assert rev2_merged["measuredHostDispatchUs"] == 65.0
+    assert rev2_merged["compileRangeSplitEndpoints"] == [24, 256]
+
     assert _has_kernel_report_fields({"plugin_post_deploy_diagnostics": {"ok": True}})
     enriched = _enrich_worker_report(
         types.SimpleNamespace(rank=0, _gpustack_worker_boot_id="vllm-wb-0"),

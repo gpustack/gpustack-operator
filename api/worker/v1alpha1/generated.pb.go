@@ -7940,6 +7940,34 @@ func (m *ModelDeploymentForgerPostDeployPluginDiagnostics) MarshalToSizedBuffer(
 	_ = i
 	var l int
 	_ = l
+	if m.MeasuredHostDispatchUs != nil {
+		{
+			size, err := m.MeasuredHostDispatchUs.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x62
+	}
+	if len(m.CompileRangeEndpoints) > 0 {
+		for iNdEx := len(m.CompileRangeEndpoints) - 1; iNdEx >= 0; iNdEx-- {
+			i = encodeVarintGenerated(dAtA, i, uint64(m.CompileRangeEndpoints[iNdEx]))
+			i--
+			dAtA[i] = 0x58
+		}
+	}
+	i = encodeVarintGenerated(dAtA, i, uint64(m.CompilerFusionsPreservedCount))
+	i--
+	dAtA[i] = 0x50
+	i = encodeVarintGenerated(dAtA, i, uint64(m.NonGraphPassthroughs))
+	i--
+	dAtA[i] = 0x48
+	i = encodeVarintGenerated(dAtA, i, uint64(m.GraphCaptureOnlyCount))
+	i--
+	dAtA[i] = 0x40
 	if len(m.Warnings) > 0 {
 		for iNdEx := len(m.Warnings) - 1; iNdEx >= 0; iNdEx-- {
 			i -= len(m.Warnings[iNdEx])
@@ -20066,6 +20094,18 @@ func (m *ModelDeploymentForgerPostDeployPluginDiagnostics) Size() (n int) {
 			n += 1 + l + sovGenerated(uint64(l))
 		}
 	}
+	n += 1 + sovGenerated(uint64(m.GraphCaptureOnlyCount))
+	n += 1 + sovGenerated(uint64(m.NonGraphPassthroughs))
+	n += 1 + sovGenerated(uint64(m.CompilerFusionsPreservedCount))
+	if len(m.CompileRangeEndpoints) > 0 {
+		for _, e := range m.CompileRangeEndpoints {
+			n += 1 + sovGenerated(uint64(e))
+		}
+	}
+	if m.MeasuredHostDispatchUs != nil {
+		l = m.MeasuredHostDispatchUs.Size()
+		n += 1 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -25504,6 +25544,11 @@ func (this *ModelDeploymentForgerPostDeployPluginDiagnostics) String() string {
 		`RuntimeFallbacks:` + fmt.Sprintf("%v", this.RuntimeFallbacks) + `,`,
 		`ARFusionPreservedCount:` + fmt.Sprintf("%v", this.ARFusionPreservedCount) + `,`,
 		`Warnings:` + fmt.Sprintf("%v", this.Warnings) + `,`,
+		`GraphCaptureOnlyCount:` + fmt.Sprintf("%v", this.GraphCaptureOnlyCount) + `,`,
+		`NonGraphPassthroughs:` + fmt.Sprintf("%v", this.NonGraphPassthroughs) + `,`,
+		`CompilerFusionsPreservedCount:` + fmt.Sprintf("%v", this.CompilerFusionsPreservedCount) + `,`,
+		`CompileRangeEndpoints:` + fmt.Sprintf("%v", this.CompileRangeEndpoints) + `,`,
+		`MeasuredHostDispatchUs:` + strings.Replace(fmt.Sprintf("%v", this.MeasuredHostDispatchUs), "Quantity", "resource.Quantity", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -51807,6 +51852,175 @@ func (m *ModelDeploymentForgerPostDeployPluginDiagnostics) Unmarshal(dAtA []byte
 				return io.ErrUnexpectedEOF
 			}
 			m.Warnings = append(m.Warnings, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
+		case 8:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field GraphCaptureOnlyCount", wireType)
+			}
+			m.GraphCaptureOnlyCount = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.GraphCaptureOnlyCount |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field NonGraphPassthroughs", wireType)
+			}
+			m.NonGraphPassthroughs = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.NonGraphPassthroughs |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CompilerFusionsPreservedCount", wireType)
+			}
+			m.CompilerFusionsPreservedCount = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.CompilerFusionsPreservedCount |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 11:
+			if wireType == 0 {
+				var v int32
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowGenerated
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					v |= int32(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				m.CompileRangeEndpoints = append(m.CompileRangeEndpoints, v)
+			} else if wireType == 2 {
+				var packedLen int
+				for shift := uint(0); ; shift += 7 {
+					if shift >= 64 {
+						return ErrIntOverflowGenerated
+					}
+					if iNdEx >= l {
+						return io.ErrUnexpectedEOF
+					}
+					b := dAtA[iNdEx]
+					iNdEx++
+					packedLen |= int(b&0x7F) << shift
+					if b < 0x80 {
+						break
+					}
+				}
+				if packedLen < 0 {
+					return ErrInvalidLengthGenerated
+				}
+				postIndex := iNdEx + packedLen
+				if postIndex < 0 {
+					return ErrInvalidLengthGenerated
+				}
+				if postIndex > l {
+					return io.ErrUnexpectedEOF
+				}
+				var elementCount int
+				var count int
+				for _, integer := range dAtA[iNdEx:postIndex] {
+					if integer < 128 {
+						count++
+					}
+				}
+				elementCount = count
+				if elementCount != 0 && len(m.CompileRangeEndpoints) == 0 {
+					m.CompileRangeEndpoints = make([]int32, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v int32
+					for shift := uint(0); ; shift += 7 {
+						if shift >= 64 {
+							return ErrIntOverflowGenerated
+						}
+						if iNdEx >= l {
+							return io.ErrUnexpectedEOF
+						}
+						b := dAtA[iNdEx]
+						iNdEx++
+						v |= int32(b&0x7F) << shift
+						if b < 0x80 {
+							break
+						}
+					}
+					m.CompileRangeEndpoints = append(m.CompileRangeEndpoints, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field CompileRangeEndpoints", wireType)
+			}
+		case 12:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MeasuredHostDispatchUs", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.MeasuredHostDispatchUs == nil {
+				m.MeasuredHostDispatchUs = &resource.Quantity{}
+			}
+			if err := m.MeasuredHostDispatchUs.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

@@ -255,13 +255,18 @@ func (e *RuntimeEnvironment) UnmarshalJSON(data []byte) error {
 // diagnostics reported by /gpustack/v1/runtime_config. It accepts both snake_case (Python
 // sentinel) and camelCase JSON field names and fails open when absent.
 type PluginPostDeployDiagnostics struct {
-	DispatchMode           string   `json:"dispatch_mode,omitempty"`
-	CompiledHitsRatio      *float64 `json:"compiled_hits_ratio,omitempty"`
-	GraphReplayRatio       *float64 `json:"graph_replay_ratio,omitempty"`
-	SlowPathTriggers       int64    `json:"slow_path_triggers,omitempty"`
-	RuntimeFallbacks       int64    `json:"runtime_fallbacks,omitempty"`
-	ARFusionPreservedCount int64    `json:"ar_fusion_preserved_count,omitempty"`
-	Warnings               []string `json:"warnings,omitempty"`
+	DispatchMode                  string   `json:"dispatch_mode,omitempty"`
+	CompiledHitsRatio             *float64 `json:"compiled_hits_ratio,omitempty"`
+	GraphReplayRatio              *float64 `json:"graph_replay_ratio,omitempty"`
+	SlowPathTriggers              int64    `json:"slow_path_triggers,omitempty"`
+	RuntimeFallbacks              int64    `json:"runtime_fallbacks,omitempty"`
+	ARFusionPreservedCount        int64    `json:"ar_fusion_preserved_count,omitempty"`
+	Warnings                      []string `json:"warnings,omitempty"`
+	GraphCaptureOnlyCount         int      `json:"graph_capture_only_count,omitempty"`
+	NonGraphPassthroughs          int64    `json:"non_graph_passthroughs,omitempty"`
+	CompilerFusionsPreservedCount int      `json:"compiler_fusions_preserved_count,omitempty"`
+	CompileRangeEndpoints         []int    `json:"compile_range_endpoints,omitempty"`
+	MeasuredHostDispatchUs        *float64 `json:"measured_host_dispatch_us,omitempty"`
 }
 
 // UnmarshalJSON decodes PluginPostDeployDiagnostics fail-open from flat snake_case/camelCase
@@ -375,7 +380,7 @@ func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
 			if !ok {
 				continue
 			}
-			var byKey map[string]stdjson.RawMessage
+			var byKey map[string]json.RawMessage
 			if json.Unmarshal(v, &byKey) != nil || len(byKey) == 0 {
 				continue
 			}
@@ -538,6 +543,119 @@ func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
 			}
 		}
 		d.ARFusionPreservedCount = total
+	}
+
+	// GraphCaptureOnlyCount: flat field, or count of graph_capture_only entries in executionModeByKey.
+	if v := readInt64Ptr("graph_capture_only_count", "graphCaptureOnlyCount"); v != nil {
+		if *v > 0 {
+			d.GraphCaptureOnlyCount = int(min(*v, int64(math.MaxInt32)))
+		}
+	} else {
+		for _, k := range []string{"executionModeByKey", "execution_mode_by_key"} {
+			v, ok := raw[k]
+			if !ok {
+				continue
+			}
+			var byKey map[string]json.RawMessage
+			if json.Unmarshal(v, &byKey) != nil || len(byKey) == 0 {
+				continue
+			}
+			count := 0
+			for _, mv := range byKey {
+				var single string
+				if json.Unmarshal(mv, &single) == nil {
+					if strings.TrimSpace(single) == "graph_capture_only" {
+						count++
+					}
+					continue
+				}
+				var list []string
+				if json.Unmarshal(mv, &list) == nil {
+					for _, item := range list {
+						if strings.TrimSpace(item) == "graph_capture_only" {
+							count++
+							break
+						}
+					}
+				}
+			}
+			if count > 0 {
+				d.GraphCaptureOnlyCount = min(count, math.MaxInt32)
+			}
+			break
+		}
+	}
+
+	// NonGraphPassthroughs: flat field, or sum of nonGraphPassthroughsByKey.
+	if v := readInt64Ptr("non_graph_passthroughs", "nonGraphPassthroughs"); v != nil {
+		if *v > 0 {
+			d.NonGraphPassthroughs = min(*v, int64(math.MaxInt32))
+		}
+	} else if byKey := readInt64Map("nonGraphPassthroughsByKey", "non_graph_passthroughs_by_key"); len(byKey) > 0 {
+		var total int64
+		for _, val := range byKey {
+			if val > 0 {
+				total += val
+			}
+		}
+		d.NonGraphPassthroughs = min(total, int64(math.MaxInt32))
+	}
+
+	// CompilerFusionsPreservedCount: flat field, or sum of compilerFusionsPreservedCountByKey.
+	if v := readInt64Ptr("compiler_fusions_preserved_count", "compilerFusionsPreservedCount"); v != nil {
+		if *v > 0 {
+			d.CompilerFusionsPreservedCount = int(min(*v, int64(math.MaxInt32)))
+		}
+	} else if byKey := readInt64Map("compilerFusionsPreservedCountByKey", "compiler_fusions_preserved_count_by_key"); len(byKey) > 0 {
+		var total int64
+		for _, val := range byKey {
+			if val > 0 {
+				total += val
+			}
+		}
+		d.CompilerFusionsPreservedCount = int(min(total, int64(math.MaxInt32)))
+	}
+
+	// CompileRangeEndpoints: sorted unique positive integers from compileRangeSplitEndpoints / compileRangeEndpoints.
+	for _, k := range []string{
+		"compile_range_split_endpoints",
+		"compileRangeSplitEndpoints",
+		"compile_range_endpoints",
+		"compileRangeEndpoints",
+	} {
+		v, ok := raw[k]
+		if !ok {
+			continue
+		}
+		var items []json.RawMessage
+		if json.Unmarshal(v, &items) != nil || len(items) == 0 {
+			continue
+		}
+		seenEP := make(map[int]struct{}, len(items))
+		endpoints := make([]int, 0, len(items))
+		for _, item := range items {
+			var n int64
+			if json.Unmarshal(item, &n) == nil && n > 0 && n <= math.MaxInt32 {
+				ep := int(n)
+				if _, dup := seenEP[ep]; !dup {
+					seenEP[ep] = struct{}{}
+					endpoints = append(endpoints, ep)
+				}
+			}
+		}
+		if len(endpoints) > 0 {
+			sort.Ints(endpoints)
+			if len(endpoints) > 32 {
+				endpoints = endpoints[:32]
+			}
+			d.CompileRangeEndpoints = endpoints
+			break
+		}
+	}
+
+	// MeasuredHostDispatchUs: flat finite non-negative float64.
+	if v := readFloatPtr("measured_host_dispatch_us", "measuredHostDispatchUs"); v != nil && *v >= 0 {
+		d.MeasuredHostDispatchUs = v
 	}
 
 	// Polymorphic warnings: accept both []string and []{code, localKernelKey, message}.

@@ -1185,11 +1185,15 @@ func cloneRuntimePluginDiagnostics(
 		return nil
 	}
 	out := &runtimecontrol.PluginPostDeployDiagnostics{
-		DispatchMode:           in.DispatchMode,
-		SlowPathTriggers:       in.SlowPathTriggers,
-		RuntimeFallbacks:       in.RuntimeFallbacks,
-		ARFusionPreservedCount: in.ARFusionPreservedCount,
-		Warnings:               slices.Clone(in.Warnings),
+		DispatchMode:                  in.DispatchMode,
+		SlowPathTriggers:              in.SlowPathTriggers,
+		RuntimeFallbacks:              in.RuntimeFallbacks,
+		ARFusionPreservedCount:        in.ARFusionPreservedCount,
+		Warnings:                      slices.Clone(in.Warnings),
+		GraphCaptureOnlyCount:         in.GraphCaptureOnlyCount,
+		NonGraphPassthroughs:          in.NonGraphPassthroughs,
+		CompilerFusionsPreservedCount: in.CompilerFusionsPreservedCount,
+		CompileRangeEndpoints:         slices.Clone(in.CompileRangeEndpoints),
 	}
 	if in.CompiledHitsRatio != nil {
 		v := *in.CompiledHitsRatio
@@ -1198,6 +1202,10 @@ func cloneRuntimePluginDiagnostics(
 	if in.GraphReplayRatio != nil {
 		v := *in.GraphReplayRatio
 		out.GraphReplayRatio = &v
+	}
+	if in.MeasuredHostDispatchUs != nil {
+		v := *in.MeasuredHostDispatchUs
+		out.MeasuredHostDispatchUs = &v
 	}
 	return out
 }
@@ -1209,10 +1217,14 @@ func forgePluginDiagnosticsFromRuntime(
 		return nil
 	}
 	out := &modelforger.ForgePostDeployPluginDiagnostics{
-		DispatchMode:           modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
-		SlowPathTriggers:       modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
-		RuntimeFallbacks:       modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
-		ARFusionPreservedCount: modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
+		DispatchMode:                  modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+		SlowPathTriggers:              modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
+		RuntimeFallbacks:              modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
+		ARFusionPreservedCount:        modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
+		GraphCaptureOnlyCount:         int(modelforger.ClampPostDeployCounter(int64(in.GraphCaptureOnlyCount))),
+		NonGraphPassthroughs:          modelforger.ClampPostDeployCounter(in.NonGraphPassthroughs),
+		CompilerFusionsPreservedCount: int(modelforger.ClampPostDeployCounter(int64(in.CompilerFusionsPreservedCount))),
+		CompileRangeEndpoints:         modelforger.SanitizePostDeployCompileRangeEndpoints(in.CompileRangeEndpoints),
 	}
 	if in.CompiledHitsRatio != nil && !math.IsNaN(*in.CompiledHitsRatio) && !math.IsInf(*in.CompiledHitsRatio, 0) {
 		v := min(1.0, max(0.0, *in.CompiledHitsRatio))
@@ -1221,6 +1233,12 @@ func forgePluginDiagnosticsFromRuntime(
 	if in.GraphReplayRatio != nil && !math.IsNaN(*in.GraphReplayRatio) && !math.IsInf(*in.GraphReplayRatio, 0) {
 		v := min(1.0, max(0.0, *in.GraphReplayRatio))
 		out.GraphReplayRatio = &v
+	}
+	if in.MeasuredHostDispatchUs != nil {
+		v := *in.MeasuredHostDispatchUs
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+			out.MeasuredHostDispatchUs = &v
+		}
 	}
 	if len(in.Warnings) > 0 {
 		seen := make(map[string]struct{}, len(in.Warnings))
@@ -1246,9 +1264,10 @@ func pluginDiagnosticsFromAnsweringStates(
 	states []*ModelDeploymentKernelRuntimeState,
 ) *modelforger.ForgePostDeployPluginDiagnostics {
 	var merged *modelforger.ForgePostDeployPluginDiagnostics
-	var compiledSum, graphSum float64
-	var compiledCount, graphCount int
+	var compiledSum, graphSum, hostDispatchSum float64
+	var compiledCount, graphCount, hostDispatchCount int
 	seenWarn := map[string]struct{}{}
+	var allEndpoints []int
 	for _, st := range states {
 		if st == nil || st.PluginPostDeployDiagnostics == nil {
 			continue
@@ -1272,9 +1291,21 @@ func pluginDiagnosticsFromAnsweringStates(
 			graphSum += *cur.GraphReplayRatio
 			graphCount++
 		}
+		if cur.MeasuredHostDispatchUs != nil {
+			hostDispatchSum += *cur.MeasuredHostDispatchUs
+			hostDispatchCount++
+		}
 		merged.SlowPathTriggers = modelforger.ClampPostDeployCounter(merged.SlowPathTriggers + cur.SlowPathTriggers)
 		merged.RuntimeFallbacks = modelforger.ClampPostDeployCounter(merged.RuntimeFallbacks + cur.RuntimeFallbacks)
 		merged.ARFusionPreservedCount = modelforger.ClampPostDeployCounter(merged.ARFusionPreservedCount + cur.ARFusionPreservedCount)
+		merged.GraphCaptureOnlyCount = max(merged.GraphCaptureOnlyCount, cur.GraphCaptureOnlyCount)
+		merged.NonGraphPassthroughs = modelforger.ClampPostDeployCounter(merged.NonGraphPassthroughs + cur.NonGraphPassthroughs)
+		merged.CompilerFusionsPreservedCount = int(modelforger.ClampPostDeployCounter(
+			int64(merged.CompilerFusionsPreservedCount) + int64(cur.CompilerFusionsPreservedCount),
+		))
+		if len(cur.CompileRangeEndpoints) > 0 {
+			allEndpoints = append(allEndpoints, cur.CompileRangeEndpoints...)
+		}
 		for _, w := range cur.Warnings {
 			if _, dup := seenWarn[w]; dup {
 				continue
@@ -1296,6 +1327,13 @@ func pluginDiagnosticsFromAnsweringStates(
 	if graphCount > 0 {
 		avg := graphSum / float64(graphCount)
 		merged.GraphReplayRatio = &avg
+	}
+	if hostDispatchCount > 0 {
+		avg := hostDispatchSum / float64(hostDispatchCount)
+		merged.MeasuredHostDispatchUs = &avg
+	}
+	if len(allEndpoints) > 0 {
+		merged.CompileRangeEndpoints = modelforger.SanitizePostDeployCompileRangeEndpoints(allEndpoints)
 	}
 	return merged
 }

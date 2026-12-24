@@ -827,13 +827,18 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 						SampleCount:     40,
 					}},
 					PluginDiagnostics: &modelforger.ForgePostDeployPluginDiagnostics{
-						DispatchMode:           "torch_compile_graph",
-						CompiledHitsRatio:      &compRatio,
-						GraphReplayRatio:       &graphRatio,
-						SlowPathTriggers:       3,
-						RuntimeFallbacks:       0,
-						ARFusionPreservedCount: 2,
-						Warnings:               []string{"high_c_slowdown"},
+						DispatchMode:                  "torch_compile_graph",
+						CompiledHitsRatio:             &compRatio,
+						GraphReplayRatio:              &graphRatio,
+						SlowPathTriggers:              3,
+						RuntimeFallbacks:              0,
+						ARFusionPreservedCount:        2,
+						Warnings:                      []string{"high_c_slowdown"},
+						GraphCaptureOnlyCount:         2,
+						NonGraphPassthroughs:          19,
+						CompilerFusionsPreservedCount: 4,
+						CompileRangeEndpoints:         []int{24, 256},
+						MeasuredHostDispatchUs:        func() *float64 { v := 63.5; return &v }(),
 					},
 				},
 			},
@@ -909,6 +914,24 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		assert.Equal(t, "high", fb1.RegimeDeltas[0].Regime)
 		require.NotNil(t, fb1.PluginDiagnostics)
 		assert.Equal(t, "torch_compile_graph", fb1.PluginDiagnostics.DispatchMode)
+		assert.Equal(t, int32(2), fb1.PluginDiagnostics.GraphCaptureOnlyCount)
+		assert.Equal(t, int64(19), fb1.PluginDiagnostics.NonGraphPassthroughs)
+		assert.Equal(t, int32(4), fb1.PluginDiagnostics.CompilerFusionsPreservedCount)
+		assert.Equal(t, []int32{24, 256}, fb1.PluginDiagnostics.CompileRangeEndpoints)
+		require.NotNil(t, fb1.PluginDiagnostics.MeasuredHostDispatchUs)
+		assert.InDelta(t, 63.5, fb1.PluginDiagnostics.MeasuredHostDispatchUs.AsApproximateFloat64(), 1e-3)
+
+		// Round-trip status -> ForgeRequest wire preserves all additive plugin diagnostics.
+		wireRoundTrip := forgePostDeployFeedbackFromStatus(rs.SLOState)
+		require.Len(t, wireRoundTrip, 1)
+		require.NoError(t, modelforger.ValidatePostDeployFeedback(wireRoundTrip))
+		require.NotNil(t, wireRoundTrip[0].PluginDiagnostics)
+		assert.Equal(t, 2, wireRoundTrip[0].PluginDiagnostics.GraphCaptureOnlyCount)
+		assert.Equal(t, int64(19), wireRoundTrip[0].PluginDiagnostics.NonGraphPassthroughs)
+		assert.Equal(t, 4, wireRoundTrip[0].PluginDiagnostics.CompilerFusionsPreservedCount)
+		assert.Equal(t, []int{24, 256}, wireRoundTrip[0].PluginDiagnostics.CompileRangeEndpoints)
+		require.NotNil(t, wireRoundTrip[0].PluginDiagnostics.MeasuredHostDispatchUs)
+		assert.InDelta(t, 63.5, *wireRoundTrip[0].PluginDiagnostics.MeasuredHostDispatchUs, 1e-3)
 
 		// 2. Hard quarantine rollback records QuarantinedHard.
 		rs.ActiveGeneration = 2

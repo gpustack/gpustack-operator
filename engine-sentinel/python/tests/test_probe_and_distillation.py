@@ -235,6 +235,29 @@ def test_validate_capture_unit_accepts_single_op_and_fx_and_blocks_excluded() ->
         }
     )
     assert cu_fx["kind"] == "fx_subgraph"
+    assert probe_mod.MAX_FX_SUBGRAPH_NODES == 12
+
+    # Boundary: 12 nodes accepted, 13 nodes rejected.
+    cu_fx_12 = validate_capture_unit(
+        {
+            "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+            "captureId": "fx_012",
+            "kind": "fx_subgraph",
+            "localKernelKey": key_fx,
+            "nodes": [{"target": f"aten.op_{i}"} for i in range(12)],
+        }
+    )
+    assert len(cu_fx_12["nodes"]) == 12
+    with pytest.raises(ValueError, match=r"\[2, 12\]"):
+        validate_capture_unit(
+            {
+                "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+                "captureId": "fx_013",
+                "kind": "fx_subgraph",
+                "localKernelKey": key_fx,
+                "nodes": [{"target": f"aten.op_{i}"} for i in range(13)],
+            }
+        )
 
     # Excluded targetOp or FX node fails closed
     with pytest.raises(ValueError):
@@ -763,3 +786,41 @@ def test_sanitize_model_profile_normalizes_camel_and_enforces_bounds() -> None:
     # Non-finite / negative / invalid types are stripped; empty profiles return None.
     assert probe_mod.sanitize_model_profile({"numLayers": -1, "isMoE": "yes"}) is None
     assert probe_mod.sanitize_model_profile("not-a-dict") is None
+
+    # Opaque bounded plugin_extensions / pluginExtensions validation.
+    ext_payload = {
+        "schemaVersion": "gpustack-forge-structural-profile/v1",
+        "compilerState": {"maxGraphCaptureTokens": 256, "inductorEnabled": True},
+    }
+    prof_ext = probe_mod.sanitize_model_profile({"pluginExtensions": ext_payload})
+    assert prof_ext == {"plugin_extensions": ext_payload}
+
+    exact_blob = "a" * (
+        probe_mod.MAX_MODEL_PROFILE_PLUGIN_EXTENSIONS_BYTES - len('{"p":""}')
+    )
+    assert probe_mod.sanitize_model_profile(
+        {"plugin_extensions": {"p": exact_blob}}
+    ) == {"plugin_extensions": {"p": exact_blob}}
+    # Over 2048 bytes, non-dict, prototype-pollution keys, and control chars are rejected.
+    assert (
+        probe_mod.sanitize_model_profile({"plugin_extensions": {"p": exact_blob + "x"}})
+        is None
+    )
+    assert probe_mod.sanitize_model_profile({"plugin_extensions": [1, 2, 3]}) is None
+    assert (
+        probe_mod.sanitize_model_profile(
+            {"plugin_extensions": {"nested": {"__proto__": {"x": 1}}}}
+        )
+        is None
+    )
+    assert (
+        probe_mod.sanitize_model_profile({"plugin_extensions": {"constructor": "bad"}})
+        is None
+    )
+    assert (
+        probe_mod.sanitize_model_profile({"plugin_extensions": {"ok": "has\x00ctrl"}})
+        is None
+    )
+    assert (
+        probe_mod.sanitize_model_profile({"plugin_extensions": {"bad\nkey": 1}}) is None
+    )

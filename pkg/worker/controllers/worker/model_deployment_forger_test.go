@@ -11514,6 +11514,7 @@ func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
 				MoEUs:          920.5,
 				TotalGPUTimeUs: 1500.0,
 			},
+			PluginExtensions: json.RawMessage(`{ "schemaVersion": "gpustack-forge-structural-profile/v1", "compilerState": { "maxGraphCaptureTokens": 256 } }`),
 		},
 	}
 
@@ -11534,12 +11535,33 @@ func TestBuildSandboxModelProfileAndBucketBaselineLatencies(t *testing.T) {
 	assert.Equal(t, []int{128, 128}, prof.Quantization.WeightBlockSize)
 	require.NotNil(t, prof.StepBreakdown)
 	assert.InDelta(t, 920.5, prof.StepBreakdown.MoEUs, 1e-6)
+	assert.JSONEq(
+		t,
+		`{"schemaVersion":"gpustack-forge-structural-profile/v1","compilerState":{"maxGraphCaptureTokens":256}}`,
+		string(prof.PluginExtensions),
+	)
 
-	// Invalid negative profile drops cleanly to nil rather than breaking sandbox launch.
+	// Invalid negative profile or polluted/oversized PluginExtensions drops cleanly to nil.
 	badPayload := &runtimecontrol.ProbePayload{
 		ModelProfile: &runtimecontrol.ProbeModelProfile{NumExperts: -1},
 	}
 	assert.Nil(t, buildSandboxModelProfile(context.Background(), badPayload))
+
+	pollutedPayload := &runtimecontrol.ProbePayload{
+		ModelProfile: &runtimecontrol.ProbeModelProfile{
+			NumLayers:        32,
+			PluginExtensions: json.RawMessage(`{"__proto__":{"polluted":true}}`),
+		},
+	}
+	assert.Nil(t, buildSandboxModelProfile(context.Background(), pollutedPayload))
+
+	oversizedExtPayload := &runtimecontrol.ProbePayload{
+		ModelProfile: &runtimecontrol.ProbeModelProfile{
+			NumLayers:        32,
+			PluginExtensions: json.RawMessage(`{"blob":"` + strings.Repeat("a", modelforger.MaxModelProfilePluginExtensionsBytes) + `"}`),
+		},
+	}
+	assert.Nil(t, buildSandboxModelProfile(context.Background(), oversizedExtPayload))
 }
 
 func TestModelDeploymentForger_PassiveEnginePluginBindingPreservation(t *testing.T) {

@@ -992,6 +992,18 @@ func TestGoodputWindowAndPluginPostDeployDiagnosticsDecode(t *testing.T) {
 					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 2,
 					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 3
 				},
+				"executionModeByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": "graph_capture_only",
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": "graph_and_eager",
+					"vllm/0.19/nvidia/sm_90a/dense_gemv/cccc": ["graph_capture_only", "graph_and_eager"]
+				},
+				"compileRangeSplitEndpoints": [256, 24, 24, -1, 0],
+				"nonGraphPassthroughsByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 12,
+					"vllm/0.19/nvidia/sm_90a/dense_gemv/cccc": 8
+				},
+				"compilerFusionsPreservedCount": 4,
+				"measuredHostDispatchUs": 64.5,
 				"warnings": [
 					"plain_string_warning",
 					{
@@ -1016,6 +1028,12 @@ func TestGoodputWindowAndPluginPostDeployDiagnosticsDecode(t *testing.T) {
 		require.Equal(t, int64(7), d.SlowPathTriggers)
 		require.Equal(t, int64(1), d.RuntimeFallbacks)
 		require.Equal(t, int64(5), d.ARFusionPreservedCount)
+		require.Equal(t, 2, d.GraphCaptureOnlyCount)
+		require.Equal(t, int64(20), d.NonGraphPassthroughs)
+		require.Equal(t, 4, d.CompilerFusionsPreservedCount)
+		require.Equal(t, []int{24, 256}, d.CompileRangeEndpoints)
+		require.NotNil(t, d.MeasuredHostDispatchUs)
+		require.InDelta(t, 64.5, *d.MeasuredHostDispatchUs, 1e-9)
 		require.Equal(t, []string{
 			"plain_string_warning",
 			"SLOW_PATH_BIND: dynamic shape triggered slow path",

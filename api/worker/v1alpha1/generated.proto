@@ -4307,6 +4307,33 @@ message ModelDeploymentForgerPostDeployPluginDiagnostics {
   // +listType=atomic
   // +k8s:validation:maxItems=32
   repeated string warnings = 7;
+
+  // GraphCaptureOnlyCount counts active kernel bindings restricted to graph capture replay.
+  //
+  // +optional
+  optional int32 graphCaptureOnlyCount = 8;
+
+  // NonGraphPassthroughs counts invocations that bypassed forged dispatch outside graph capture.
+  //
+  // +optional
+  optional int64 nonGraphPassthroughs = 9;
+
+  // CompilerFusionsPreservedCount counts native compiler multi-op fusions preserved by the plugin.
+  //
+  // +optional
+  optional int32 compilerFusionsPreservedCount = 10;
+
+  // CompileRangeEndpoints records sorted positive token-count compile range split endpoints.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=32
+  repeated int32 compileRangeEndpoints = 11;
+
+  // MeasuredHostDispatchUs is the calibrated host dispatch overhead in microseconds.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity measuredHostDispatchUs = 12;
 }
 
 // ModelDeploymentForgerPostDeployRegimeDelta records per-concurrency-regime Goodput and latency

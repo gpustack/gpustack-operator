@@ -1411,6 +1411,33 @@ type ModelDeploymentForgerPostDeployPluginDiagnostics struct {
 	// +listType=atomic
 	// +k8s:validation:maxItems=32
 	Warnings []string `json:"warnings,omitempty" protobuf:"bytes,7,rep,name=warnings"`
+
+	// GraphCaptureOnlyCount counts active kernel bindings restricted to graph capture replay.
+	//
+	// +optional
+	GraphCaptureOnlyCount int32 `json:"graphCaptureOnlyCount,omitempty" protobuf:"varint,8,opt,name=graphCaptureOnlyCount"` // nolint: lll
+
+	// NonGraphPassthroughs counts invocations that bypassed forged dispatch outside graph capture.
+	//
+	// +optional
+	NonGraphPassthroughs int64 `json:"nonGraphPassthroughs,omitempty" protobuf:"varint,9,opt,name=nonGraphPassthroughs"` // nolint: lll
+
+	// CompilerFusionsPreservedCount counts native compiler multi-op fusions preserved by the plugin.
+	//
+	// +optional
+	CompilerFusionsPreservedCount int32 `json:"compilerFusionsPreservedCount,omitempty" protobuf:"varint,10,opt,name=compilerFusionsPreservedCount"` // nolint: lll
+
+	// CompileRangeEndpoints records sorted positive token-count compile range split endpoints.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=32
+	CompileRangeEndpoints []int32 `json:"compileRangeEndpoints,omitempty" protobuf:"varint,11,rep,name=compileRangeEndpoints"` // nolint: lll
+
+	// MeasuredHostDispatchUs is the calibrated host dispatch overhead in microseconds.
+	//
+	// +optional
+	MeasuredHostDispatchUs *resource.Quantity `json:"measuredHostDispatchUs,omitempty" protobuf:"bytes,12,opt,name=measuredHostDispatchUs"` // nolint: lll
 }
 
 // ModelDeploymentForgerPostDeployFeedback records structured post-deploy rollback, hard-quarantine,

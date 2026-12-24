@@ -37,7 +37,7 @@ const (
 	// MinFXSubgraphNodes is the minimum node count for a valid fx_subgraph CaptureUnit.
 	MinFXSubgraphNodes = 2
 	// MaxFXSubgraphNodes is the maximum node count for a valid fx_subgraph CaptureUnit.
-	MaxFXSubgraphNodes = 5
+	MaxFXSubgraphNodes = 12
 	// MaxCaptureIDLength bounds CaptureUnit captureId identifiers.
 	MaxCaptureIDLength = 128
 	// MaxCaptureUnitBytes caps a single CaptureUnit JSON payload to keep ForgeRequest and ConfigMap
@@ -118,6 +118,10 @@ const (
 
 	// MaxModelProfileBytes caps serialized modelProfile JSON inside forge-request.json.
 	MaxModelProfileBytes = 4 << 10
+	// MaxModelProfilePluginExtensionsBytes caps opaque modelProfile.pluginExtensions JSON objects (2 KiB).
+	MaxModelProfilePluginExtensionsBytes = 2 << 10
+	// MaxPostDeployCompileRangeEndpoints caps compileRangeEndpoints entries in pluginDiagnostics.
+	MaxPostDeployCompileRangeEndpoints = 32
 	// MaxBucketBaselinesPerKey caps per-bucket baseline entries per LocalKernelKey.
 	MaxBucketBaselinesPerKey = 64
 	// MaxBucketKeyLength caps canonical bucket key string length (e.g. "num_tokens=128").
@@ -451,6 +455,7 @@ type ForgeModelProfile struct {
 	EPSize              int                     `json:"epSize,omitempty"`
 	Quantization        *ForgeModelQuantization `json:"quantization,omitempty"`
 	StepBreakdown       *ForgeStepBreakdown     `json:"stepBreakdown,omitempty"`
+	PluginExtensions    json.RawMessage         `json:"pluginExtensions,omitempty"`
 }
 
 // ForgePostDeployRegimeDelta records per-concurrency-regime Goodput and latency deltas observed
@@ -466,13 +471,18 @@ type ForgePostDeployRegimeDelta struct {
 // ForgePostDeployPluginDiagnostics carries optional post-deploy runtime plugin dispatch and
 // fusion diagnostics reported by the serving sentinel.
 type ForgePostDeployPluginDiagnostics struct {
-	DispatchMode           string   `json:"dispatchMode,omitempty"`
-	CompiledHitsRatio      *float64 `json:"compiledHitsRatio,omitempty"`
-	GraphReplayRatio       *float64 `json:"graphReplayRatio,omitempty"`
-	SlowPathTriggers       int64    `json:"slowPathTriggers,omitempty"`
-	RuntimeFallbacks       int64    `json:"runtimeFallbacks,omitempty"`
-	ARFusionPreservedCount int64    `json:"arFusionPreservedCount,omitempty"`
-	Warnings               []string `json:"warnings,omitempty"`
+	DispatchMode                  string   `json:"dispatchMode,omitempty"`
+	CompiledHitsRatio             *float64 `json:"compiledHitsRatio,omitempty"`
+	GraphReplayRatio              *float64 `json:"graphReplayRatio,omitempty"`
+	SlowPathTriggers              int64    `json:"slowPathTriggers,omitempty"`
+	RuntimeFallbacks              int64    `json:"runtimeFallbacks,omitempty"`
+	ARFusionPreservedCount        int64    `json:"arFusionPreservedCount,omitempty"`
+	Warnings                      []string `json:"warnings,omitempty"`
+	GraphCaptureOnlyCount         int      `json:"graphCaptureOnlyCount,omitempty"`
+	NonGraphPassthroughs          int64    `json:"nonGraphPassthroughs,omitempty"`
+	CompilerFusionsPreservedCount int      `json:"compilerFusionsPreservedCount,omitempty"`
+	CompileRangeEndpoints         []int    `json:"compileRangeEndpoints,omitempty"`
+	MeasuredHostDispatchUs        *float64 `json:"measuredHostDispatchUs,omitempty"`
 }
 
 // ForgePostDeployFeedbackEntry carries structured post-deploy rollback, hard-quarantine, or
@@ -1354,8 +1364,26 @@ func ValidatePostDeployFeedback(entries []ForgePostDeployFeedbackEntry) error {
 			}
 			if pd.SlowPathTriggers < 0 || pd.SlowPathTriggers > math.MaxInt32 ||
 				pd.RuntimeFallbacks < 0 || pd.RuntimeFallbacks > math.MaxInt32 ||
-				pd.ARFusionPreservedCount < 0 || pd.ARFusionPreservedCount > math.MaxInt32 {
+				pd.ARFusionPreservedCount < 0 || pd.ARFusionPreservedCount > math.MaxInt32 ||
+				pd.GraphCaptureOnlyCount < 0 || pd.GraphCaptureOnlyCount > math.MaxInt32 ||
+				pd.NonGraphPassthroughs < 0 || pd.NonGraphPassthroughs > math.MaxInt32 ||
+				pd.CompilerFusionsPreservedCount < 0 || pd.CompilerFusionsPreservedCount > math.MaxInt32 {
 				return fmt.Errorf("[%d].pluginDiagnostics counters must be in [0, %d]", i, math.MaxInt32)
+			}
+			if len(pd.CompileRangeEndpoints) > MaxPostDeployCompileRangeEndpoints {
+				return fmt.Errorf("[%d].pluginDiagnostics.compileRangeEndpoints length %d exceeds max %d",
+					i, len(pd.CompileRangeEndpoints), MaxPostDeployCompileRangeEndpoints)
+			}
+			for j, ep := range pd.CompileRangeEndpoints {
+				if ep <= 0 || ep > math.MaxInt32 {
+					return fmt.Errorf("[%d].pluginDiagnostics.compileRangeEndpoints[%d] %d must be in [1, %d]",
+						i, j, ep, math.MaxInt32)
+				}
+			}
+			if pd.MeasuredHostDispatchUs != nil &&
+				(math.IsNaN(*pd.MeasuredHostDispatchUs) || math.IsInf(*pd.MeasuredHostDispatchUs, 0) ||
+					*pd.MeasuredHostDispatchUs < 0) {
+				return fmt.Errorf("[%d].pluginDiagnostics.measuredHostDispatchUs must be finite and >= 0", i)
 			}
 			if len(pd.Warnings) > MaxPostDeployPluginWarnings {
 				return fmt.Errorf("[%d].pluginDiagnostics.warnings length %d exceeds max %d",
@@ -1534,12 +1562,125 @@ func ValidateModelProfile(mp *ForgeModelProfile) error {
 			}
 		}
 	}
+	if len(mp.PluginExtensions) > 0 {
+		if err := ValidateModelProfilePluginExtensions(mp.PluginExtensions); err != nil {
+			return fmt.Errorf("pluginExtensions: %w", err)
+		}
+	}
 	encoded, err := json.Marshal(mp)
 	if err != nil {
 		return fmt.Errorf("marshal modelProfile: %w", err)
 	}
 	if len(encoded) > MaxModelProfileBytes {
 		return fmt.Errorf("modelProfile exceeds %d-byte limit (%d bytes)", MaxModelProfileBytes, len(encoded))
+	}
+	return nil
+}
+
+const maxPluginExtensionsDepth = 16
+
+// SanitizePostDeployCompileRangeEndpoints filters positive bounded endpoints, deduplicates,
+// sorts ascending, and caps to MaxPostDeployCompileRangeEndpoints.
+func SanitizePostDeployCompileRangeEndpoints(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(in))
+	out := make([]int, 0, len(in))
+	for _, ep := range in {
+		if ep <= 0 || ep > math.MaxInt32 {
+			continue
+		}
+		if _, dup := seen[ep]; dup {
+			continue
+		}
+		seen[ep] = struct{}{}
+		out = append(out, ep)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	if len(out) > MaxPostDeployCompileRangeEndpoints {
+		out = out[:MaxPostDeployCompileRangeEndpoints]
+	}
+	return out
+}
+
+// ValidateModelProfilePluginExtensions verifies that an opaque ForgeModelProfile.PluginExtensions
+// payload is a valid UTF-8 JSON object within MaxModelProfilePluginExtensionsBytes (2 KiB) and
+// contains no prototype-pollution keys or ASCII control characters.
+func ValidateModelProfilePluginExtensions(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return errors.New("must be a JSON object")
+	}
+	if len(trimmed) > MaxModelProfilePluginExtensionsBytes {
+		return fmt.Errorf("exceeds %d-byte limit (%d bytes)", MaxModelProfilePluginExtensionsBytes, len(trimmed))
+	}
+	if !utf8.Valid(trimmed) {
+		return errors.New("must be valid UTF-8")
+	}
+	if trimmed[0] != '{' {
+		return errors.New("must be a JSON object")
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return fmt.Errorf("must be a valid JSON object: %w", err)
+	}
+	if decoded == nil {
+		return errors.New("must be a JSON object")
+	}
+	return validatePluginExtensionsValue(decoded, 0)
+}
+
+func validatePluginExtensionsValue(v any, depth int) error {
+	if depth > maxPluginExtensionsDepth {
+		return fmt.Errorf("nesting depth exceeds max %d", maxPluginExtensionsDepth)
+	}
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, elem := range typed {
+			if IsForbiddenPostDeployMapKey(k) {
+				return fmt.Errorf("contains forbidden key %q", k)
+			}
+			if err := validateNoControlCharsUTF8(k, "key"); err != nil {
+				return err
+			}
+			if err := validatePluginExtensionsValue(elem, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, elem := range typed {
+			if err := validatePluginExtensionsValue(elem, depth+1); err != nil {
+				return err
+			}
+		}
+	case string:
+		if err := validateNoControlCharsUTF8(typed, "string value"); err != nil {
+			return err
+		}
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return errors.New("contains non-finite number")
+		}
+	case bool, nil:
+	}
+	return nil
+}
+
+func validateNoControlCharsUTF8(s, label string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%s must be valid UTF-8", label)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s contains forbidden control character", label)
+		}
 	}
 	return nil
 }
