@@ -151,10 +151,15 @@ rules:
       - worker.gpustack.ai
     resources:
       - modelkernelartifacts
-      - modelkernelartifacts/source
     verbs:
       - get
       - list
+  - apiGroups:
+      - worker.gpustack.ai
+    resources:
+      - modelkernelartifacts/source
+    verbs:
+      - get
 ```
 
 A subject with that `Role` in `team-a` reads `team-a`'s progress and is refused another namespace's.

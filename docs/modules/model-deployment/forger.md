@@ -732,10 +732,15 @@ SSH access or node cache inspection.
         - worker.gpustack.ai
       resources:
         - modelkernelartifacts
-        - modelkernelartifacts/source
       verbs:
         - get
         - list
+    - apiGroups:
+        - worker.gpustack.ai
+      resources:
+        - modelkernelartifacts/source
+      verbs:
+        - get
   ```
 
   Verify access with

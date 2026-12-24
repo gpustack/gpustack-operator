@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -595,4 +596,319 @@ func TestModelKernelArtifactSourceHandler_LegacyFallbackCrossNode(t *testing.T) 
 		"LICENSE":                licRaw,
 		"sources/legacy_rms.cu":  string(srcBytes),
 	}, files)
+}
+
+func TestModelKernelArtifactSourceHandler_StreamingSurvivesProbeTimeout(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("d", 64)
+	key := "vllm/0.19/nvidia/sm_90a/rmsnorm/1111111111111111"
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("projected-jwt"), 0o600))
+
+	// Plugin sends 200 OK immediately, then trickles body chunks past the 100ms probe timeout.
+	srv, ip, port := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "=== "+key+" (sources/rms.cu) ===\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(180 * time.Millisecond)
+		_, _ = io.WriteString(w, "__global__ void slow_stream_ok() {}\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	})
+
+	mka := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "slow-stream-art"},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				HuggingFace: &workercore.ModelArtifactHubSource{Repository: "org/repo", Revision: strings.Repeat("1", 40)},
+			},
+			Compatibility: workercore.ModelKernelArtifactCompatibility{KernelKeys: []string{key}},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{ManifestDigest: digest},
+		},
+	}
+
+	cli := buildIndexedSourceFakeClient(
+		t, mka, makeReadyNodeModelStore("node-a", digest), makeReadyPluginPod("node-a", ip, port),
+	)
+	h := &ModelKernelArtifactSourceHandler{
+		APIReader:  cli,
+		Client:     cli,
+		TokenFile:  tokenFile,
+		HTTPClient: srv.Client(),
+		Timeout:    100 * time.Millisecond,
+	}
+
+	obj, err := h.Get(sourceReqCtx("team-a"), "slow-stream-art", &worker.ModelKernelArtifactSourceOptions{})
+	require.NoError(t, err)
+	body, ct := readStreamAll(t, obj)
+	assert.Equal(t, "text/plain; charset=utf-8", ct)
+	assert.Contains(t, string(body), "__global__ void slow_stream_ok() {}")
+}
+
+func TestModelKernelArtifactSourceHandler_FailClosedOnMissingCABundle(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("e", 64)
+	key := "vllm/0.19/nvidia/sm_90a/rmsnorm/1111111111111111"
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("secret-ingest-token"), 0o600))
+
+	var contacted atomic.Int32
+	_, ip, port := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		contacted.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mka := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "ca-failclosed-art"},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				HuggingFace: &workercore.ModelArtifactHubSource{Repository: "org/repo", Revision: strings.Repeat("1", 40)},
+			},
+			Compatibility: workercore.ModelKernelArtifactCompatibility{KernelKeys: []string{key}},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{ManifestDigest: digest},
+		},
+	}
+
+	cli := buildIndexedSourceFakeClient(
+		t, mka, makeReadyNodeModelStore("node-a", digest), makeReadyPluginPod("node-a", ip, port),
+	)
+	h := &ModelKernelArtifactSourceHandler{
+		APIReader: cli,
+		Client:    cli,
+		TokenFile: tokenFile,
+		CAFile:    filepath.Join(t.TempDir(), "missing-ca.crt"),
+	}
+
+	_, err := h.Get(sourceReqCtx("team-a"), "ca-failclosed-art", &worker.ModelKernelArtifactSourceOptions{})
+	require.Error(t, err)
+	assert.True(t, kerrors.IsInternalError(err), "got %v", err)
+	assert.Contains(t, err.Error(), "refusing unverified TLS")
+	assert.Zero(t, contacted.Load(), "must never dial or send bearer token when CA file is missing")
+}
+
+func TestModelKernelArtifactSourceHandler_OversizedStreamErrorsInsteadOfTruncating(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("f", 64)
+	key := "vllm/0.19/nvidia/sm_90a/rmsnorm/1111111111111111"
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("projected-jwt"), 0o600))
+
+	// Case 1: Chunked stream exceeding MaxStreamBytes surfaces an error instead of silent EOF.
+	chunkedSrv, cIP, cPort := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/gzip")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), 100))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("b"), 100))
+	})
+	mka := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "oversized-art"},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				HuggingFace: &workercore.ModelArtifactHubSource{Repository: "org/repo", Revision: strings.Repeat("1", 40)},
+			},
+			Compatibility: workercore.ModelKernelArtifactCompatibility{KernelKeys: []string{key}},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{ManifestDigest: digest},
+		},
+	}
+	cli := buildIndexedSourceFakeClient(
+		t, mka, makeReadyNodeModelStore("node-a", digest), makeReadyPluginPod("node-a", cIP, cPort),
+	)
+	h := &ModelKernelArtifactSourceHandler{
+		APIReader:      cli,
+		Client:         cli,
+		TokenFile:      tokenFile,
+		HTTPClient:     chunkedSrv.Client(),
+		MaxStreamBytes: 128,
+	}
+
+	obj, err := h.Get(sourceReqCtx("team-a"), "oversized-art", &worker.ModelKernelArtifactSourceOptions{
+		Format: worker.ModelKernelArtifactSourceFormatTarGz,
+	})
+	require.NoError(t, err)
+	streamer := obj.(rest.ResourceStreamer)
+	rc, _, _, err := streamer.InputStream(context.Background(), "worker.gpustack.ai/v1", "*/*")
+	require.NoError(t, err)
+	_, rerr := io.ReadAll(rc)
+	_ = rc.Close()
+	require.ErrorIs(t, rerr, errKernelSourceStreamLimitExceeded)
+
+	// Case 2: Known oversized Content-Length fails immediately before returning a stream.
+	clSrv, clIP, clPort := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		payload := bytes.Repeat([]byte("z"), 256)
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	})
+	cli2 := buildIndexedSourceFakeClient(
+		t, mka, makeReadyNodeModelStore("node-a", digest), makeReadyPluginPod("node-a", clIP, clPort),
+	)
+	h2 := &ModelKernelArtifactSourceHandler{
+		APIReader:      cli2,
+		Client:         cli2,
+		TokenFile:      tokenFile,
+		HTTPClient:     clSrv.Client(),
+		MaxStreamBytes: 128,
+	}
+	_, err = h2.Get(sourceReqCtx("team-a"), "oversized-art", &worker.ModelKernelArtifactSourceOptions{
+		Format: worker.ModelKernelArtifactSourceFormatTarGz,
+	})
+	require.Error(t, err)
+	assert.True(t, kerrors.IsInternalError(err), "got %v", err)
+}
+
+func TestModelKernelArtifactSourceHandler_LegacyFallbackPrefers503OverPartial404(t *testing.T) {
+	t.Parallel()
+
+	kernelDigest := "sha256:" + strings.Repeat("3", 64)
+	stateDigest1 := "sha256:" + strings.Repeat("4", 64)
+	stateDigest2 := "sha256:" + strings.Repeat("5", 64)
+	key := "vllm/0.19/nvidia/sm_90a/rmsnorm/1111111111111111"
+	devBinSHA := "sha256:" + strings.Repeat("9", 64)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("projected-jwt"), 0o600))
+
+	kernelSrv, kIP, kPort := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(modelstore.KernelSourceLegacyMissingResponse{
+			Reason:              modelstore.KernelSourceReasonLegacySourcesMissing,
+			DispatchManifestRaw: `{"entries":[]}`,
+			Entries: []modelstore.KernelSourceLegacyEntry{
+				{LocalKernelKey: key, Slug: "rms", Extension: ".cu", DeviceBinarySHA256: devBinSHA},
+			},
+		})
+	})
+
+	state1Srv, s1IP, s1Port := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found in gen 2", http.StatusNotFound)
+	})
+	_ = state1Srv
+
+	state2Srv, s2IP, s2Port := startFakePluginServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "temporary backend error", http.StatusInternalServerError)
+	})
+	_ = state2Srv
+
+	mka := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: "team-a",
+			Name:      "legacy-art",
+			Labels: map[string]string{
+				modelforger.SandboxLabelInstance:   "qwen-forger",
+				modelforger.SandboxLabelRole:       "decode",
+				modelforger.SandboxLabelGeneration: "2",
+			},
+		},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+					ManifestDigest: kernelDigest,
+					SeedNode:       "node-k",
+					ForgerRef:      workercore.ModelKernelArtifactForgerReference{Name: "qwen-forger", UID: "uid-42"},
+				},
+			},
+			Compatibility: workercore.ModelKernelArtifactCompatibility{KernelKeys: []string{key}},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{ManifestDigest: kernelDigest},
+		},
+	}
+	makeSA := func(name string, gen int64, digest, seed string) *workercore.ModelDeploymentForgerStateArtifact {
+		return &workercore.ModelDeploymentForgerStateArtifact{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "team-a",
+				Name:      name,
+				Labels: map[string]string{
+					modelforger.SandboxLabelInstance: "qwen-forger",
+					modelforger.SandboxLabelRole:     "decode",
+				},
+			},
+			Spec: workercore.ModelDeploymentForgerStateArtifactSpec{
+				Source: workercore.ModelDeploymentForgerStateArtifactSource{
+					NodeStore: &workercore.ModelDeploymentForgerStateArtifactNodeStoreSource{
+						ManifestDigest: digest,
+						SeedNode:       seed,
+					},
+				},
+				ForgerRef:  workercore.ModelDeploymentForgerStateArtifactForgerReference{Name: "qwen-forger", UID: "uid-42"},
+				Role:       "decode",
+				Generation: gen,
+			},
+			Status: workercore.ModelDeploymentForgerStateArtifactStatus{
+				Resolved: &workercore.ModelArtifactResolved{ManifestDigest: digest},
+				Conditions: []gpustack.Condition{
+					{Type: workercore.ModelDeploymentForgerStateArtifactConditionTypeResolved, Status: meta.ConditionTrue},
+				},
+			},
+		}
+	}
+
+	cli := buildIndexedSourceFakeClient(
+		t,
+		mka,
+		makeSA("sa-gen-2", 2, stateDigest1, "node-s1"),
+		makeSA("sa-gen-3", 3, stateDigest2, "node-s2"),
+		makeReadyNodeModelStore("node-k", kernelDigest),
+		makeReadyNodeModelStore("node-s1", stateDigest1),
+		makeReadyNodeModelStore("node-s2", stateDigest2),
+		makeReadyPluginPod("node-k", kIP, kPort),
+		makeReadyPluginPod("node-s1", s1IP, s1Port),
+		makeReadyPluginPod("node-s2", s2IP, s2Port),
+	)
+
+	testClient := kernelSrv.Client()
+	tr := testClient.Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.InsecureSkipVerify = true // nolint: gosec
+	testClient.Transport = tr
+
+	h := &ModelKernelArtifactSourceHandler{
+		APIReader:  cli,
+		Client:     cli,
+		TokenFile:  tokenFile,
+		HTTPClient: testClient,
+	}
+
+	// Candidate 1 answered 404, candidate 2 returned 500 -> must return 503 (not definitive 404).
+	_, err := h.Get(sourceReqCtx("team-a"), "legacy-art", &worker.ModelKernelArtifactSourceOptions{})
+	require.Error(t, err)
+	assert.True(t, kerrors.IsServiceUnavailable(err), "expected 503 when another candidate failed transiently, got %v", err)
+
+	// When only candidate 1 exists and answers 404 -> returns definitive 404 Not Found.
+	cliOnly404 := buildIndexedSourceFakeClient(
+		t,
+		mka,
+		makeSA("sa-gen-2", 2, stateDigest1, "node-s1"),
+		makeReadyNodeModelStore("node-k", kernelDigest),
+		makeReadyNodeModelStore("node-s1", stateDigest1),
+		makeReadyPluginPod("node-k", kIP, kPort),
+		makeReadyPluginPod("node-s1", s1IP, s1Port),
+	)
+	h404 := &ModelKernelArtifactSourceHandler{
+		APIReader:  cliOnly404,
+		Client:     cliOnly404,
+		TokenFile:  tokenFile,
+		HTTPClient: testClient,
+	}
+	_, err = h404.Get(sourceReqCtx("team-a"), "legacy-art", &worker.ModelKernelArtifactSourceOptions{})
+	require.Error(t, err)
+	assert.True(t, kerrors.IsNotFound(err), "expected 404 when every eligible candidate answered 404, got %v", err)
 }

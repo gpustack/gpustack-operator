@@ -138,11 +138,18 @@ func NormalizeKernelSourceArchivePaths(in []KernelSourceEntry) []KernelSourceEnt
 		if !IsValidKernelSourceExtension(ext) {
 			ext = ".py"
 		}
+		if !kernelSourceSlugPattern.MatchString(stem) {
+			stem = fmt.Sprintf("k%d", i+1)
+		}
 		suffix := hexTag
-		if suffix == "" {
+		if !kernelSourceSlugPattern.MatchString(suffix) {
 			suffix = fmt.Sprintf("%d", i+1)
 		}
 		maxStem := 128 - 1 - len(suffix)
+		if maxStem < 1 {
+			suffix = fmt.Sprintf("%d", i+1)
+			maxStem = 128 - 1 - len(suffix)
+		}
 		if len(stem) > maxStem {
 			stem = stem[:maxStem]
 		}
@@ -155,6 +162,10 @@ func NormalizeKernelSourceArchivePaths(in []KernelSourceEntry) []KernelSourceEnt
 			}
 			altSuffix := fmt.Sprintf("%s_%d", suffix, n)
 			ms := 128 - 1 - len(altSuffix)
+			if ms < 1 {
+				altSuffix = fmt.Sprintf("%d", n)
+				ms = 128 - 1 - len(altSuffix)
+			}
 			s := stem
 			if len(s) > ms {
 				s = s[:ms]

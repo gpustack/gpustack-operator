@@ -72,8 +72,11 @@ type ModelKernelArtifactSourceHandler struct {
 	ServerName string
 	// HTTPClient overrides the default HTTPS client for tests.
 	HTTPClient *http.Client
-	// Timeout overrides _ModelKernelArtifactSourceTimeout when positive.
+	// Timeout overrides _ModelKernelArtifactSourceTimeout when positive (bounds metadata lookups
+	// and waiting for plugin response headers, not the duration of an established 200 OK stream).
 	Timeout time.Duration
+	// MaxStreamBytes overrides modelstore.MaxKernelSourceTotalBytes when positive (for tests).
+	MaxStreamBytes int64
 
 	clientMu      sync.Mutex
 	defaultClient *http.Client
@@ -158,16 +161,19 @@ func (h *ModelKernelArtifactSourceHandler) Get(
 	if timeout <= 0 {
 		timeout = _ModelKernelArtifactSourceTimeout
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	keepCancel := false
-	defer func() {
-		if !keepCancel {
-			cancel()
-		}
-	}()
+	maxStreamBytes := h.MaxStreamBytes
+	if maxStreamBytes <= 0 {
+		maxStreamBytes = modelstore.MaxKernelSourceTotalBytes
+	}
+
+	// Bound API lookups and plugin probing by timeout; once a 200 OK stream begins, detach its
+	// context from the probe deadline so slow transfers are bounded by client cancellation and
+	// maxStreamBytes rather than being truncated mid-stream at 20s.
+	probeCtx, probeCancel := context.WithTimeout(ctx, timeout)
+	defer probeCancel()
 
 	mka := new(workercore.ModelKernelArtifact)
-	if err := h.APIReader.Get(reqCtx, key, mka, ctrlclix.WithoutQuorum); err != nil {
+	if err := h.APIReader.Get(probeCtx, key, mka, ctrlclix.WithoutQuorum); err != nil {
 		return nil, err
 	}
 
@@ -194,12 +200,12 @@ func (h *ModelKernelArtifactSourceHandler) Get(
 		seedNode = mka.Spec.Source.NodeStore.SeedNode
 	}
 
-	pods, err := listModelManagerPluginPods(reqCtx, h.APIReader)
+	pods, err := listModelManagerPluginPods(probeCtx, h.APIReader)
 	if err != nil {
 		return nil, kerrors.NewServiceUnavailable(fmt.Sprintf("SourceUnavailable: list model-manager plugins: %v", err))
 	}
 
-	candidates, err := h.readyNodePodsForDigest(reqCtx, digest, seedNode, pods)
+	candidates, err := h.readyNodePodsForDigest(probeCtx, digest, seedNode, pods)
 	if err != nil {
 		return nil, kerrors.NewServiceUnavailable(fmt.Sprintf("SourceUnavailable: list NodeModelStores: %v", err))
 	}
@@ -228,28 +234,47 @@ func (h *ModelKernelArtifactSourceHandler) Get(
 	contentType := sourceContentTypeForFormat(format)
 	var lastErr error
 	for _, pod := range candidates {
-		resp, callErr := postKernelSources(reqCtx, httpClient, pod, token, pluginReq)
+		// Use a cancelable context derived from caller ctx (without the 20s probe deadline),
+		// guarded by a header-timeout timer that is disarmed immediately once 200 OK arrives.
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		headerTimer := time.AfterFunc(timeout, streamCancel)
+
+		resp, callErr := postKernelSources(streamCtx, httpClient, pod, token, pluginReq)
 		if callErr != nil {
+			headerTimer.Stop()
+			streamCancel()
 			lastErr = callErr
-			ctrllog.FromContext(reqCtx).V(2).Info("kernel-sources call failed; trying next ready node",
+			ctrllog.FromContext(probeCtx).V(2).Info("kernel-sources call failed; trying next ready node",
 				"node", pod.Spec.NodeName, "error", callErr.Error())
 			continue
 		}
 
 		if resp.StatusCode == http.StatusOK {
-			keepCancel = true
+			if !headerTimer.Stop() {
+				// Header timer raced and fired right as Do returned; fail over cleanly.
+				_ = resp.Body.Close()
+				streamCancel()
+				lastErr = fmt.Errorf("plugin on node %s timed out waiting for response headers", pod.Spec.NodeName)
+				continue
+			}
+			if resp.ContentLength > maxStreamBytes {
+				_ = resp.Body.Close()
+				streamCancel()
+				return nil, kerrors.NewInternalError(fmt.Errorf(
+					"plugin on node %s advertised %d bytes, exceeding %d byte limit",
+					pod.Spec.NodeName, resp.ContentLength, maxStreamBytes,
+				))
+			}
 			return &ModelKernelArtifactSourceStream{
-				ReadCloser: &boundedCancelReadCloser{
-					rc:     resp.Body,
-					lr:     io.LimitReader(resp.Body, modelstore.MaxKernelSourceTotalBytes),
-					cancel: cancel,
-				},
+				ReadCloser:  newBoundedCancelReadCloser(resp.Body, maxStreamBytes, streamCancel),
 				ContentType: contentType,
 			}, nil
 		}
 
+		headerTimer.Stop()
 		if resp.StatusCode == http.StatusNotFound {
 			raw, rerr := readAndCloseBounded(resp.Body, _ModelKernelArtifactSourceMaxLegacyMetaBytes)
+			streamCancel()
 			if rerr != nil {
 				lastErr = rerr
 				continue
@@ -258,14 +283,9 @@ func (h *ModelKernelArtifactSourceHandler) Get(
 			if jerr := json.Unmarshal(raw, &legacyResp); jerr == nil {
 				switch legacyResp.Reason {
 				case modelstore.KernelSourceReasonLegacySourcesMissing:
-					stream, ferr := h.streamLegacyFallback(
-						reqCtx, cancel, httpClient, token, mka, format, &legacyResp, pods,
+					return h.streamLegacyFallback(
+						probeCtx, httpClient, token, mka, format, maxStreamBytes, &legacyResp, pods,
 					)
-					if ferr != nil {
-						return nil, ferr
-					}
-					keepCancel = true
-					return stream, nil
 				case modelstore.KernelSourceReasonKernelKeyNotFound:
 					return nil, statusNotFound(fmt.Sprintf("kernelKey %q not found in ModelKernelArtifact %q", kernelKey, name))
 				}
@@ -275,6 +295,7 @@ func (h *ModelKernelArtifactSourceHandler) Get(
 		}
 
 		errRaw, _ := readAndCloseBounded(resp.Body, _ModelKernelArtifactSourceMaxErrorBodyBytes)
+		streamCancel()
 		lastErr = fmt.Errorf("plugin on node %s returned %s: %s", pod.Spec.NodeName, resp.Status, strings.TrimSpace(string(errRaw)))
 	}
 
@@ -286,12 +307,12 @@ func (h *ModelKernelArtifactSourceHandler) Get(
 }
 
 func (h *ModelKernelArtifactSourceHandler) streamLegacyFallback(
-	ctx context.Context,
-	cancel context.CancelFunc,
+	probeCtx context.Context,
 	httpClient *http.Client,
 	token string,
 	mka *workercore.ModelKernelArtifact,
 	format string,
+	maxStreamBytes int64,
 	legacyResp *modelstore.KernelSourceLegacyMissingResponse,
 	pods map[string]*core.Pod,
 ) (*ModelKernelArtifactSourceStream, error) {
@@ -323,7 +344,7 @@ func (h *ModelKernelArtifactSourceHandler) streamLegacyFallback(
 		})
 	}
 
-	stateCandidates, err := h.findSiblingStateArtifacts(ctx, mka)
+	stateCandidates, err := h.findSiblingStateArtifacts(probeCtx, mka)
 	if err != nil {
 		return nil, kerrors.NewServiceUnavailable(fmt.Sprintf("SourceUnavailable: list sibling state artifacts: %v", err))
 	}
@@ -344,7 +365,7 @@ func (h *ModelKernelArtifactSourceHandler) streamLegacyFallback(
 		if sa.Spec.Source.NodeStore != nil {
 			saSeed = sa.Spec.Source.NodeStore.SeedNode
 		}
-		nodePods, nerr := h.readyNodePodsForDigest(ctx, saDigest, saSeed, pods)
+		nodePods, nerr := h.readyNodePodsForDigest(probeCtx, saDigest, saSeed, pods)
 		if nerr != nil {
 			sawUnavailable = true
 			lastErr = nerr
@@ -360,35 +381,33 @@ func (h *ModelKernelArtifactSourceHandler) streamLegacyFallback(
 			ManifestDigest: saDigest,
 			Allowlist:      allowlist,
 		}
+		candidateAnswered404 := false
 		for _, pod := range nodePods {
-			resp, callErr := postKernelSources(ctx, httpClient, pod, token, req)
+			resp, callErr := postKernelSources(probeCtx, httpClient, pod, token, req)
 			if callErr != nil {
-				sawUnavailable = true
 				lastErr = callErr
 				continue
 			}
 			if resp.StatusCode == http.StatusOK {
-				raw, rerr := readAndCloseBounded(resp.Body, modelstore.MaxKernelSourceTotalBytes)
+				raw, rerr := readAndCloseBounded(resp.Body, maxStreamBytes)
 				if rerr != nil {
-					sawUnavailable = true
 					lastErr = rerr
 					continue
 				}
 				var stateResp modelstore.KernelSourceForgeStateResponse
 				if jerr := json.Unmarshal(raw, &stateResp); jerr != nil {
-					sawUnavailable = true
 					lastErr = jerr
 					continue
 				}
 				entries, berr := buildLegacySourceEntries(allowlist, stateResp.Sources)
 				if berr != nil {
-					sawNotFound = true
+					candidateAnswered404 = true
 					lastErr = berr
 					continue
 				}
 				return streamEntriesViaPipe(
-					cancel,
 					format,
+					maxStreamBytes,
 					[]byte(legacyResp.DispatchManifestRaw),
 					[]byte(legacyResp.LicenseRaw),
 					entries,
@@ -396,28 +415,34 @@ func (h *ModelKernelArtifactSourceHandler) streamLegacyFallback(
 			}
 			errRaw, _ := readAndCloseBounded(resp.Body, _ModelKernelArtifactSourceMaxErrorBodyBytes)
 			if resp.StatusCode == http.StatusNotFound {
-				sawNotFound = true
+				candidateAnswered404 = true
 				lastErr = fmt.Errorf("state artifact %s on node %s: %s", sa.Name, pod.Spec.NodeName, strings.TrimSpace(string(errRaw)))
 				break
 			}
-			sawUnavailable = true
 			lastErr = fmt.Errorf("state artifact %s on node %s returned %s", sa.Name, pod.Spec.NodeName, resp.Status)
+		}
+		if candidateAnswered404 {
+			sawNotFound = true
+		} else {
+			sawUnavailable = true
 		}
 	}
 
-	if sawNotFound {
-		msg := "allowlisted source blobs not found in sibling ModelDeploymentForgerStateArtifact"
-		if lastErr != nil {
-			msg = fmt.Sprintf("%s: %v", msg, lastErr)
-		}
-		return nil, statusNotFound(msg)
-	}
+	// Only return a definitive 404 Not Found when every eligible state artifact was actually
+	// reached and answered 404. If any candidate could not be probed, surface 503 so callers retry.
 	if sawUnavailable {
 		msg := "SourceUnavailable: no ready model-manager plugin Pod could stream sibling state artifact"
 		if lastErr != nil {
 			msg = fmt.Sprintf("%s: %v", msg, lastErr)
 		}
 		return nil, kerrors.NewServiceUnavailable(msg)
+	}
+	if sawNotFound {
+		msg := "allowlisted source blobs not found in sibling ModelDeploymentForgerStateArtifact"
+		if lastErr != nil {
+			msg = fmt.Sprintf("%s: %v", msg, lastErr)
+		}
+		return nil, statusNotFound(msg)
 	}
 	return nil, statusNotFound("no eligible sibling ModelDeploymentForgerStateArtifact holds the legacy kernel sources")
 }
@@ -570,25 +595,25 @@ func (h *ModelKernelArtifactSourceHandler) httpClient() (*http.Client, error) {
 	if strings.TrimSpace(h.CAFile) != "" {
 		caFile = strings.TrimSpace(h.CAFile)
 	}
-	if pemBytes, err := os.ReadFile(caFile); err == nil {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("model-manager CA file %q contains no valid PEM certificates", caFile)
-		}
-		tlsCfg.RootCAs = pool
-		serverName := strings.TrimSpace(h.ServerName)
-		if serverName == "" {
-			serverName = fmt.Sprintf(
-				"%s.%s.svc.cluster.local",
-				system.ModelManagerServiceAccount.Get(),
-				kuberess.SystemNamespaceName,
-			)
-		}
-		tlsCfg.ServerName = serverName
-	} else {
-		// #nosec G402 -- self-signed fallback only when cert-manager CA bundle is not mounted.
-		tlsCfg.InsecureSkipVerify = true
+	pemBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		// Fail closed: never send the projected ingest bearer token over an unverified TLS channel.
+		return nil, fmt.Errorf("read model-manager CA file %q: %w; refusing unverified TLS", caFile, err)
 	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("model-manager CA file %q contains no valid PEM certificates", caFile)
+	}
+	tlsCfg.RootCAs = pool
+	serverName := strings.TrimSpace(h.ServerName)
+	if serverName == "" {
+		serverName = fmt.Sprintf(
+			"%s.%s.svc.cluster.local",
+			system.ModelManagerServiceAccount.Get(),
+			kuberess.SystemNamespaceName,
+		)
+	}
+	tlsCfg.ServerName = serverName
 
 	transport := httpx.Transport(httpx.TransportOptions().WithoutProxy().WithTLSClientConfig(tlsCfg))
 	h.defaultClient = &http.Client{
@@ -724,6 +749,7 @@ func buildLegacySourceEntries(
 		if !ok {
 			return nil, fmt.Errorf("missing source for %q in forgeState response", a.LocalKernelKey)
 		}
+		delete(sources, a.LocalKernelKey)
 		raw := []byte(src)
 		if err := modelstore.ValidatePlainTextKernelSource(raw, modelstore.MaxKernelSourceFileBytes); err != nil {
 			return nil, fmt.Errorf("invalid source for %q: %w", a.LocalKernelKey, err)
@@ -742,8 +768,8 @@ func buildLegacySourceEntries(
 }
 
 func streamEntriesViaPipe(
-	cancel context.CancelFunc,
 	format string,
+	maxStreamBytes int64,
 	dispatchManifest, license []byte,
 	entries []modelstore.KernelSourceEntry,
 ) *ModelKernelArtifactSourceStream {
@@ -758,11 +784,7 @@ func streamEntriesViaPipe(
 		_ = pw.CloseWithError(werr)
 	}()
 	return &ModelKernelArtifactSourceStream{
-		ReadCloser: &boundedCancelReadCloser{
-			rc:     pr,
-			lr:     io.LimitReader(pr, modelstore.MaxKernelSourceTotalBytes),
-			cancel: cancel,
-		},
+		ReadCloser:  newBoundedCancelReadCloser(pr, maxStreamBytes, nil),
 		ContentType: sourceContentTypeForFormat(format),
 	}
 }
@@ -778,15 +800,37 @@ func statusNotFound(msg string) error {
 	}
 }
 
+var errKernelSourceStreamLimitExceeded = errors.New("kernel source stream exceeded maximum size limit")
+
+// boundedCancelReadCloser streams up to limit bytes from rc and fails with
+// errKernelSourceStreamLimitExceeded (never silent EOF) if upstream emits more than limit bytes.
 type boundedCancelReadCloser struct {
 	rc     io.ReadCloser
-	lr     io.Reader
+	limit  int64
+	read   int64
 	cancel context.CancelFunc
 	once   sync.Once
 }
 
+func newBoundedCancelReadCloser(rc io.ReadCloser, limit int64, cancel context.CancelFunc) *boundedCancelReadCloser {
+	return &boundedCancelReadCloser{rc: rc, limit: limit, cancel: cancel}
+}
+
 func (b *boundedCancelReadCloser) Read(p []byte) (int, error) {
-	return b.lr.Read(p)
+	if b.read > b.limit {
+		return 0, errKernelSourceStreamLimitExceeded
+	}
+	rem := b.limit - b.read + 1
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.rc.Read(p)
+	b.read += int64(n)
+	if b.read > b.limit {
+		over := b.read - b.limit
+		return n - int(over), fmt.Errorf("%w (%d bytes)", errKernelSourceStreamLimitExceeded, b.limit)
+	}
+	return n, err
 }
 
 func (b *boundedCancelReadCloser) Close() error {
