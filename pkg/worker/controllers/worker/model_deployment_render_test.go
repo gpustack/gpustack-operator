@@ -4447,7 +4447,7 @@ func TestRenderModelDeploymentPod_CPUOnlyUnqueuedRole(t *testing.T) {
 }
 
 func TestRenderModelDeploymentPod_UpgradeHashStabilityWithFamily(t *testing.T) {
-	require.Equal(t, 9, modelDeploymentRenderVersion, "render version must match current baseline")
+	require.Equal(t, 10, modelDeploymentRenderVersion, "render version must match current baseline")
 
 	storeConnection := func(protocol string) *ModelDeploymentConnectorInput {
 		return &ModelDeploymentConnectorInput{
@@ -5774,7 +5774,7 @@ func TestRenderModelDeploymentPod_AscendA5RemoteModelTransfer(t *testing.T) {
 	})
 
 	t.Run("pod-spec-hash stays stable on non-A5 and non-Remote renders and moves across A5 Remote modes", func(t *testing.T) {
-		assert.Equal(t, 9, modelDeploymentRenderVersion)
+		assert.Equal(t, 10, modelDeploymentRenderVersion)
 		md910 := newRenderDeployment(func(md *workercore.ModelDeployment) {
 			md.Spec.KVCache = nil
 			md.Spec.Roles[0].AcceleratorType = "atlas-910b"
