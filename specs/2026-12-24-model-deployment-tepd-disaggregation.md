@@ -397,7 +397,7 @@ Key conventions:
       Acceptance: Managed `vLLM` `Tokenize` renders `vllm launch render <model> --host 0.0.0.0 --port <port> --served-model-name <name>` with `/health` probes, no KV/EC/sentinel/sidecar/Kueue queue labels, and soft `Tokenize -> Router` hostname affinity (`weight: 50`) without altering P/D/E affinities; decode sidecar adds `--forward-prompt-token-ids` only when `Tokenize` + `vLLM` + `llm-d-router` is declared; `Remote` (`Require`/`Prefer`) and `Node` `ModelArtifact` deliveries special-case `Tokenize` before `modelTransferForRole` to mount the read-only metadata-only CSI view with no broker/wheel/`--load-format model-transfer`/placement preference and never block the deployment; `modelDeploymentRenderVersion` stays `10`.
       Verify: `GOTOOLCHAIN=local go test ./pkg/worker/controllers/worker/ -count=1`
 
-- [ ] **T6 · Controller router wiring & reciprocal `Router -> Tokenize` affinity**
+- [x] **T6 · Controller router wiring & reciprocal `Router -> Tokenize` affinity**
       Blocked by: T2, T4
       Owns: `pkg/worker/controllers/worker/model_deployment_router.go`, `pkg/worker/controllers/worker/model_deployment_router_*test.go`
       Gate: review
