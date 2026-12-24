@@ -60,6 +60,8 @@ CORE_STRESS_PROFILE_NAMES: tuple[str, ...] = (
 
 DEFAULT_ATOL = 1e-2
 DEFAULT_RTOL = 1e-2
+DEFAULT_SCALE_ATOL_BY_RMS = True
+DEFAULT_MAX_REL_L2 = 0.25
 
 _DTYPE_ALIASES: dict[str, str] = {
     "long": "int64",
@@ -219,6 +221,47 @@ def validate_single_tensor_meta(
     return cand_shape, cand_dtype
 
 
+def _effective_rms_atol(
+    base_atol: float,
+    *,
+    scale_atol_by_rms: bool,
+    ref_norm: float,
+    finite_count: int,
+) -> float:
+    """Scale ``atol`` by ``min(1.0, RMS(ref))`` so zero-ref has zero slack and low-RMS branches cannot hide under flat atol."""
+    if not scale_atol_by_rms or finite_count <= 0:
+        return base_atol
+    ref_rms = ref_norm / math.sqrt(float(finite_count))
+    return base_atol * min(1.0, ref_rms)
+
+
+def _validate_max_rel_l2(max_rel_l2: float | None) -> float | None:
+    if max_rel_l2 is None:
+        return None
+    if isinstance(max_rel_l2, bool) or not isinstance(max_rel_l2, (int, float)):
+        raise ValueError(
+            f"max_rel_l2 must be a finite float or None, got {max_rel_l2!r}"
+        )
+    parsed = float(max_rel_l2)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"max_rel_l2 must be finite and >= 0.0, got {max_rel_l2!r}")
+    return parsed
+
+
+def _vector_norm_scaled(torch_mod: Any, tensor: Any, scale: float) -> float:
+    """Compute overflow-safe L2 norm using a positive magnitude scale."""
+    if scale <= 0.0:
+        return 0.0
+    scaled = tensor / scale
+    linalg_mod = getattr(torch_mod, "linalg", None)
+    vec_norm_fn = (
+        getattr(linalg_mod, "vector_norm", None) if linalg_mod is not None else None
+    )
+    if callable(vec_norm_fn):
+        return scale * float(vec_norm_fn(scaled).item())
+    return scale * math.sqrt(float((scaled * scaled).sum().item()))
+
+
 def _try_vectorized_torch_compare(
     cand_out: Any,
     ref_out: Any,
@@ -228,6 +271,8 @@ def _try_vectorized_torch_compare(
     eff_rtol: float,
     min_matched_ratio: float,
     min_cos: float | None,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
+    max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
 ) -> tuple[bool, float, float] | None:
     """Fast vectorized comparison for real torch.Tensor outputs; returns None for fake tensors."""
     if hasattr(cand_out, "_vals") or hasattr(ref_out, "_vals"):
@@ -297,13 +342,32 @@ def _try_vectorized_torch_compare(
     zeros = torch_mod.zeros_like(c)
     c_fin = torch_mod.where(both_neg_inf, zeros, c)
     r_fin = torch_mod.where(both_neg_inf, zeros, r)
+    finite_count = numel - int(both_neg_inf.sum().item())
     diff = (c_fin - r_fin).abs()
     abs_ref = r_fin.abs()
     max_abs = float(diff.max().item())
-    within_tol = both_neg_inf | (diff <= (eff_atol + eff_rtol * abs_ref))
+
+    ref_scale = float(abs_ref.max().item()) if finite_count > 0 else 0.0
+    if ref_scale > 0.0:
+        ref_norm = _vector_norm_scaled(torch_mod, r_fin, ref_scale)
+        diff_norm = _vector_norm_scaled(torch_mod, c_fin - r_fin, ref_scale)
+        rel_l2 = (diff_norm / ref_norm) if ref_norm > 0.0 else 0.0
+    else:
+        ref_norm = 0.0
+        rel_l2 = 0.0
+
+    tol_atol = _effective_rms_atol(
+        eff_atol,
+        scale_atol_by_rms=scale_atol_by_rms,
+        ref_norm=ref_norm,
+        finite_count=finite_count,
+    )
+    within_tol = both_neg_inf | (diff <= (tol_atol + eff_rtol * abs_ref))
     matched = int(within_tol.sum().item())
 
-    excess = diff - eff_atol
+    excess_pass = diff - eff_atol
+    excess_fail = diff - tol_atol
+    excess = torch_mod.where(within_tol, excess_pass, excess_fail)
     has_excess = excess > 0.0
     if bool(has_excess.any().item()):
         if bool((has_excess & (abs_ref == 0.0)).any().item()):
@@ -320,6 +384,10 @@ def _try_vectorized_torch_compare(
     all_ok = (
         (matched == numel) if min_matched_ratio >= 1.0 else (ratio >= min_matched_ratio)
     )
+    if max_rel_l2 is not None and ref_scale > 0.0 and rel_l2 > max_rel_l2:
+        all_ok = False
+        if math.isfinite(max_rel):
+            max_rel = max(max_rel, rel_l2)
     if all_ok and min_cos is not None:
         dot = float((c_fin * r_fin).sum().item())
         na = float((c_fin * c_fin).sum().item())
@@ -343,17 +411,21 @@ def compare_outputs(
     rtol: float = DEFAULT_RTOL,
     expected_dtypes: Any = None,
     inputs: Sequence[Any] | None = None,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
+    max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
 ) -> tuple[bool, float, float]:
     """Compare candidate vs reference tensor or tuple/list PyTree outputs op-agnostically.
 
     Enforces exact container arity, shape parity, dtype parity, finiteness (allowing matching
     ``-inf`` values), exact equality on integer/bool tensors, vectorized ``allclose`` on
-    floating-point tensors, and FP8 quantization-aware tolerances (``>= 99%`` matched elements
-    and cosine similarity ``>= 0.998`` when caller keeps default tolerances).
+    floating-point tensors with per-output RMS-scaled ``atol`` and ``max_rel_l2`` degeneracy
+    guard, and FP8 quantization-aware tolerances (``>= 99%`` matched elements and cosine
+    similarity ``>= 0.998`` when caller keeps default tolerances).
     """
     del (
         inputs
     )  # Reserved for signature compatibility; comparison is strictly op-agnostic.
+    eff_max_rel_l2 = _validate_max_rel_l2(max_rel_l2)
 
     if isinstance(ref_out, (tuple, list)) or isinstance(cand_out, (tuple, list)):
         if not (
@@ -382,6 +454,8 @@ def compare_outputs(
                 atol=atol,
                 rtol=rtol,
                 expected_dtypes=exp_dt,
+                scale_atol_by_rms=scale_atol_by_rms,
+                max_rel_l2=eff_max_rel_l2,
             )
             all_ok = all_ok and item_ok
             max_abs = max(max_abs, item_abs)
@@ -405,6 +479,8 @@ def compare_outputs(
             eff_rtol=rtol,
             min_matched_ratio=1.0,
             min_cos=None,
+            scale_atol_by_rms=False,
+            max_rel_l2=None,
         )
         if vec_int is not None:
             return vec_int
@@ -437,6 +513,8 @@ def compare_outputs(
         eff_rtol=eff_rtol,
         min_matched_ratio=min_matched_ratio,
         min_cos=min_cos,
+        scale_atol_by_rms=scale_atol_by_rms,
+        max_rel_l2=eff_max_rel_l2,
     )
     if vec_res is not None:
         return vec_res
@@ -446,25 +524,60 @@ def compare_outputs(
     if len(cand_vals) != len(ref_vals) or not ref_vals:
         raise RuntimeError("Empty or mismatched tensor element buffer")
 
-    matched = 0
+    finite_pairs: list[tuple[float, float]] = []
+    ref_scale = 0.0
+    neg_inf_matches = 0
+    for cv, rv in zip(cand_vals, ref_vals, strict=True):
+        if cv == float("-inf") and rv == float("-inf"):
+            neg_inf_matches += 1
+            continue
+        if not (math.isfinite(cv) and math.isfinite(rv)):
+            return False, float("inf"), float("inf")
+        abs_rv = abs(rv)
+        if abs_rv > ref_scale:
+            ref_scale = abs_rv
+        finite_pairs.append((cv, rv))
+
+    finite_count = len(finite_pairs)
+    if ref_scale > 0.0:
+        ref_sq_sum = 0.0
+        diff_sq_sum = 0.0
+        for cv, rv in finite_pairs:
+            sr = rv / ref_scale
+            sd = (cv - rv) / ref_scale
+            ref_sq_sum += sr * sr
+            diff_sq_sum += sd * sd
+        ref_norm = ref_scale * math.sqrt(ref_sq_sum)
+        diff_norm = ref_scale * math.sqrt(diff_sq_sum)
+        rel_l2 = (diff_norm / ref_norm) if ref_norm > 0.0 else 0.0
+    else:
+        ref_norm = 0.0
+        rel_l2 = 0.0
+
+    tol_atol = _effective_rms_atol(
+        eff_atol,
+        scale_atol_by_rms=scale_atol_by_rms,
+        ref_norm=ref_norm,
+        finite_count=finite_count,
+    )
+
+    matched = neg_inf_matches
     max_abs = 0.0
     max_rel = 0.0
     dot = 0.0
     na = 0.0
     nb = 0.0
-    for cv, rv in zip(cand_vals, ref_vals, strict=True):
-        if cv == float("-inf") and rv == float("-inf"):
-            matched += 1
-            continue
-        if not (math.isfinite(cv) and math.isfinite(rv)):
-            return False, float("inf"), float("inf")
+    for cv, rv in finite_pairs:
         diff = abs(cv - rv)
         abs_ref = abs(rv)
         if diff > max_abs:
             max_abs = diff
-        if diff <= (eff_atol + eff_rtol * abs_ref):
+        elem_ok = diff <= (tol_atol + eff_rtol * abs_ref)
+        if elem_ok:
             matched += 1
-        excess = diff - eff_atol
+            excess = diff - eff_atol
+        else:
+            excess = diff - tol_atol
         if excess > 0.0:
             rel = (excess / abs_ref) if abs_ref > 0.0 else float("inf")
             if rel > max_rel:
@@ -479,6 +592,10 @@ def compare_outputs(
         if min_matched_ratio >= 1.0
         else (ratio >= min_matched_ratio)
     )
+    if eff_max_rel_l2 is not None and ref_scale > 0.0 and rel_l2 > eff_max_rel_l2:
+        all_ok = False
+        if math.isfinite(max_rel):
+            max_rel = max(max_rel, rel_l2)
     if all_ok and min_cos is not None:
         if na <= 1e-24 and nb <= 1e-24:
             cos_sim = 1.0
@@ -494,7 +611,9 @@ def compare_outputs(
 __all__ = [
     "CORE_STRESS_PROFILE_NAMES",
     "DEFAULT_ATOL",
+    "DEFAULT_MAX_REL_L2",
     "DEFAULT_RTOL",
+    "DEFAULT_SCALE_ATOL_BY_RMS",
     "ENV_VERIFY_REQUIRE_GPU",
     "FLOAT_DTYPE_NAMES",
     "FP8_DTYPE_NAMES",

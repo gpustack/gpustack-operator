@@ -165,3 +165,108 @@ def test_future_nvfp4_mxfp_and_vendor_custom_dtypes_are_not_blocked() -> None:
     v_ref = _FakeTensor([1.0, 2.0], (1, 2), dtype="vendor_fp6_e3m2")
     v_ok = _FakeTensor([1.001, 2.001], (1, 2), dtype="vendor_fp6_e3m2")
     assert compare_outputs(v_ok, v_ref)[0] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "cand_vals", "ref_vals", "kwargs", "want_ok"),
+    [
+        (
+            "zero_ref_exact_zero_passes",
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            {"atol": 1e-2, "rtol": 1e-2},
+            True,
+        ),
+        (
+            "zero_ref_nonzero_noise_fails_zero_slack",
+            [1e-4, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            {"atol": 1e-2, "rtol": 1e-2},
+            False,
+        ),
+        (
+            "low_rms_constant_zero_blocked_by_rms_atol_and_rel_l2",
+            [0.0, 0.0, 0.0, 0.0],
+            [1e-3, -1e-3, 1e-3, -1e-3],
+            {"atol": 1e-2, "rtol": 1e-2},
+            False,
+        ),
+        (
+            "low_rms_accurate_candidate_passes",
+            [1.005e-3, -0.995e-3, 1.004e-3, -0.996e-3],
+            [1e-3, -1e-3, 1e-3, -1e-3],
+            {"atol": 1e-2, "rtol": 1e-2},
+            True,
+        ),
+        (
+            "flat_atol_still_blocks_constant_zero_via_max_rel_l2",
+            [0.0, 0.0, 0.0, 0.0],
+            [5e-3, -5e-3, 5e-3, -5e-3],
+            {
+                "atol": 1e-2,
+                "rtol": 1e-2,
+                "scale_atol_by_rms": False,
+                "max_rel_l2": 0.25,
+            },
+            False,
+        ),
+        (
+            "opt_out_flat_atol_and_no_rel_l2_preserves_legacy_mode",
+            [0.0, 0.0, 0.0, 0.0],
+            [5e-3, -5e-3, 5e-3, -5e-3],
+            {
+                "atol": 1e-2,
+                "rtol": 1e-2,
+                "scale_atol_by_rms": False,
+                "max_rel_l2": None,
+            },
+            True,
+        ),
+        (
+            "tight_max_rel_l2_rejects_systematic_bias",
+            [1.08, 1.08, 1.08, 1.08],
+            [1.0, 1.0, 1.0, 1.0],
+            {"atol": 0.1, "rtol": 0.1, "max_rel_l2": 0.05},
+            False,
+        ),
+    ],
+)
+def test_rms_scaled_atol_and_max_rel_l2_degeneracy_guard(
+    name: str,
+    cand_vals: list[float],
+    ref_vals: list[float],
+    kwargs: dict[str, Any],
+    want_ok: bool,
+) -> None:
+    del name
+    cand = _FakeTensor(cand_vals, (2, 2), dtype="bfloat16")
+    ref = _FakeTensor(ref_vals, (2, 2), dtype="bfloat16")
+    ok, _max_abs, _max_rel = compare_outputs(cand, ref, **kwargs)
+    assert ok is want_ok
+
+
+def test_per_output_rms_scaling_on_multi_output_pytree_and_invalid_max_rel_l2() -> None:
+    # Multi-output PyTree: high-RMS primary branch is exact, low-RMS secondary branch is zeroed -> rejected.
+    high_ref = _FakeTensor([10.0, -10.0, 10.0, -10.0], (2, 2), dtype="bfloat16")
+    high_cand = _FakeTensor([10.0, -10.0, 10.0, -10.0], (2, 2), dtype="bfloat16")
+    low_ref = _FakeTensor([2e-3, -2e-3, 2e-3, -2e-3], (2, 2), dtype="bfloat16")
+    low_zero = _FakeTensor([0.0, 0.0, 0.0, 0.0], (2, 2), dtype="bfloat16")
+    low_good = _FakeTensor(
+        [2.005e-3, -1.995e-3, 2.004e-3, -1.996e-3], (2, 2), dtype="bfloat16"
+    )
+
+    bad_ok, _, bad_rel = compare_outputs(
+        (high_cand, low_zero), (high_ref, low_ref), atol=1e-2, rtol=1e-2
+    )
+    assert bad_ok is False
+    assert math.isfinite(bad_rel) and bad_rel >= 1.0
+
+    good_ok, _, _ = compare_outputs(
+        (high_cand, low_good), (high_ref, low_ref), atol=1e-2, rtol=1e-2
+    )
+    assert good_ok is True
+
+    with pytest.raises(ValueError, match="max_rel_l2"):
+        compare_outputs(high_cand, high_ref, max_rel_l2=-0.1)
+    with pytest.raises(ValueError, match="max_rel_l2"):
+        compare_outputs(high_cand, high_ref, max_rel_l2=float("nan"))

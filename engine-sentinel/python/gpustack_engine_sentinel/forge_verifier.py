@@ -13,6 +13,7 @@ import ctypes
 import errno
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import math
@@ -87,7 +88,11 @@ from gpustack_engine_sentinel.protocol import (
 )
 from gpustack_engine_sentinel.tensor_compare import (
     CORE_STRESS_PROFILE_NAMES,
+    DEFAULT_MAX_REL_L2,
+    DEFAULT_SCALE_ATOL_BY_RMS,
+    FLOAT_DTYPE_NAMES,
     STRESS_PROFILE_NAMES,
+    is_discrete_or_packed_dtype,
     is_low_bit_quant_float_dtype,
     resolve_verifier_device,
     validate_single_tensor_meta,
@@ -145,6 +150,9 @@ MUTABLE_OP_FAMILIES: frozenset[str] = frozenset(
 )
 DEFAULT_L2_FLUSH_MIN_BYTES = 64 * 1024 * 1024
 DEFAULT_L2_FLUSH_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_GUARD_CANARY_ROWS = 64
+GUARD_INT_POISON_SENTINEL = -13
+GUARD_UINT_POISON_SENTINEL = 0xA5
 EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO = 0.05
 EMPTY_GRAPH_MIN_EAGER_PROBE_MS = 0.005
 EMPTY_GRAPH_TRUE_EMPTY_FLOOR_US = 0.25
@@ -415,6 +423,8 @@ class VerificationThresholds:
     min_speedup_ratio: float = DEFAULT_MIN_SPEEDUP_RATIO
     atol: float = DEFAULT_ATOL
     rtol: float = DEFAULT_RTOL
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS
+    max_rel_l2: float | None = DEFAULT_MAX_REL_L2
 
 
 @dataclass
@@ -2741,6 +2751,8 @@ def _compare_outputs(
     rtol: float = DEFAULT_RTOL,
     expected_dtypes: Any = None,
     inputs: Sequence[Any] | None = None,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
+    max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
 ) -> tuple[bool, float, float]:
     """Validate shape/dtype/non-empty and compute (allclose_ok, max_abs_error, max_relative_error)."""
     del op_family, inputs
@@ -2750,6 +2762,8 @@ def _compare_outputs(
         atol=atol,
         rtol=rtol,
         expected_dtypes=expected_dtypes,
+        scale_atol_by_rms=scale_atol_by_rms,
+        max_rel_l2=max_rel_l2,
     )
 
 
@@ -3151,12 +3165,636 @@ def _verify_outputs_not_poisoned(
             continue
 
 
-def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
-    """Allocate one reusable per-device L2-flush scratch buffer sized ``[64 MiB, 256 MiB]``."""
-    if device != "cuda":
+def _slice_leading_rows(tensor: Any, start: int, length: int) -> Any:
+    """Return a zero-copy dim-0 slice ``tensor[start : start + length]`` with ``narrow`` fallback."""
+    try:
+        return tensor[start : start + length]
+    except Exception:
+        narrow_fn = getattr(tensor, "narrow", None)
+        if callable(narrow_fn):
+            return narrow_fn(0, start, length)
+        raise
+
+
+def _resolve_guard_poison_spec(dtype_name: str, tensor: Any) -> tuple[str, Any] | None:
+    """Return ``('nan', nan)`` for float/FP8 tensors or ``('value', sentinel)`` for integers."""
+    canon = _family_canonical_dtype_name(dtype_name)
+    if not canon or canon == "bool":
+        return None
+    is_fp_fn = getattr(tensor, "is_floating_point", None)
+    is_fp: bool | None = None
+    if callable(is_fp_fn):
+        with contextlib.suppress(Exception):
+            is_fp = bool(is_fp_fn())
+    if is_fp is True or (
+        is_fp is None
+        and (
+            canon in FLOAT_DTYPE_NAMES
+            or is_low_bit_quant_float_dtype(canon)
+            or any(
+                tok in canon
+                for tok in ("float", "bfloat", "half", "fp8", "fp16", "bf16")
+            )
+        )
+    ):
+        return ("nan", float("nan"))
+    if canon.startswith("uint"):
+        return ("value", GUARD_UINT_POISON_SENTINEL)
+    if canon in _FAMILY_INT_DTYPES or canon.startswith("int"):
+        return ("value", GUARD_INT_POISON_SENTINEL)
+    return None
+
+
+def _allocate_guard_row_backing(
+    torch_mod: Any,
+    template_tensor: Any,
+    *,
+    guard_rows: int = DEFAULT_GUARD_CANARY_ROWS,
+) -> tuple[Any, Any, tuple[str, Any]] | None:
+    """Allocate a poisoned ``[M + guard_rows, ...]`` backing buffer and zero-offset ``[:M]`` view."""
+    if guard_rows <= 0:
+        return None
+    shape = getattr(template_tensor, "shape", None)
+    if shape is None:
+        return None
+    dims = tuple(int(d) for d in shape)
+    if not dims or dims[0] <= 0 or any(d <= 0 for d in dims):
+        return None
+    raw_dtype = getattr(template_tensor, "dtype", None)
+    poison_spec = _resolve_guard_poison_spec(str(raw_dtype or ""), template_tensor)
+    if poison_spec is None:
         return None
     empty_fn = getattr(torch_mod, "empty", None)
     if not callable(empty_fn):
+        return None
+    backing_shape = (dims[0] + int(guard_rows), *dims[1:])
+    dev = getattr(template_tensor, "device", None)
+    try:
+        if dev is not None:
+            backing = empty_fn(backing_shape, dtype=raw_dtype, device=dev)
+        else:
+            backing = empty_fn(backing_shape, dtype=raw_dtype)
+    except TypeError:
+        try:
+            backing = empty_fn(backing_shape, dtype=raw_dtype)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+    fill_fn = getattr(backing, "fill_", None)
+    if not callable(fill_fn):
+        return None
+    try:
+        fill_fn(poison_spec[1])
+    except Exception:
+        if poison_spec[0] == "nan":
+            try:
+                fill_fn(-3.5)
+                poison_spec = ("value", -3.5)
+            except Exception:
+                return None
+        else:
+            return None
+
+    try:
+        view = _slice_leading_rows(backing, 0, dims[0])
+        tail = _slice_leading_rows(backing, dims[0], int(guard_rows))
+    except Exception:
+        return None
+
+    if tuple(int(d) for d in getattr(view, "shape", ())) != dims:
+        return None
+    if tuple(int(d) for d in getattr(tail, "shape", ())) != (
+        int(guard_rows),
+        *dims[1:],
+    ):
+        return None
+    dp_backing = getattr(backing, "data_ptr", None)
+    dp_view = getattr(view, "data_ptr", None)
+    if callable(dp_backing) and callable(dp_view):
+        try:
+            if int(dp_backing()) != int(dp_view()):
+                return None
+        except Exception:
+            return None
+    return backing, view, poison_spec
+
+
+def _repoison_guard_row_backing(backing: Any, poison_spec: tuple[str, Any]) -> None:
+    """Re-fill the entire ``[M + guard_rows, ...]`` backing buffer with its poison value."""
+    fill_fn = getattr(backing, "fill_", None)
+    if callable(fill_fn):
+        fill_fn(poison_spec[1])
+
+
+def _extract_flat_values_for_guard(tensor: Any, *, as_float: bool) -> list[Any]:
+    vals = getattr(tensor, "_vals", None)
+    if isinstance(vals, list):
+        return [float(v) if as_float else int(v) for v in vals]
+    cur = tensor
+    if callable(getattr(cur, "detach", None)):
+        cur = cur.detach()
+    if callable(getattr(cur, "cpu", None)):
+        cur = cur.cpu()
+    if as_float and callable(getattr(cur, "float", None)):
+        cur = cur.float()
+    if callable(getattr(cur, "reshape", None)):
+        cur = cur.reshape(-1)
+    if callable(getattr(cur, "tolist", None)):
+        raw = cur.tolist()
+        if isinstance(raw, list):
+            return [float(v) if as_float else int(v) for v in raw]
+        return [float(raw) if as_float else int(raw)]
+    raise RuntimeError("GUARD_ROW_OVERRUN: unable to inspect guard-row canary tail")
+
+
+def _check_guard_row_canary(
+    backing: Any,
+    valid_rows: int,
+    poison_spec: tuple[str, Any],
+    torch_mod: Any,
+    *,
+    label: str = "",
+) -> None:
+    """Fail closed if any element in ``backing[valid_rows:]`` was overwritten."""
+    backing_shape = tuple(int(d) for d in backing.shape)
+    guard_rows = backing_shape[0] - int(valid_rows)
+    if guard_rows <= 0:
+        return
+    tail = _slice_leading_rows(backing, int(valid_rows), guard_rows)
+    prefix = f"{label}: " if label else ""
+
+    tensor_cls = getattr(torch_mod, "Tensor", None)
+    is_real_torch_tensor = (
+        isinstance(tensor_cls, type)
+        and isinstance(tail, tensor_cls)
+        and not hasattr(tail, "_vals")
+    )
+
+    if poison_spec[0] == "nan":
+        isnan_fn = getattr(torch_mod, "isnan", None)
+        if is_real_torch_tensor and callable(isnan_fn):
+            tail_f = tail.detach().float()
+            nan_mask = isnan_fn(tail_f)
+            if not bool(nan_mask.all().item()):
+                corrupted = int((~nan_mask).sum().item())
+                raise RuntimeError(
+                    f"GUARD_ROW_OVERRUN: {prefix}{corrupted} element(s) overwritten in "
+                    f"{guard_rows} guard rows past M={valid_rows}"
+                )
+            return
+        flat_f = _extract_flat_values_for_guard(tail, as_float=True)
+        corrupted = sum(1 for v in flat_f if not math.isnan(v))
+        if corrupted > 0:
+            raise RuntimeError(
+                f"GUARD_ROW_OVERRUN: {prefix}{corrupted} element(s) overwritten in "
+                f"{guard_rows} guard rows past M={valid_rows}"
+            )
+        return
+
+    sentinel = poison_spec[1]
+    if is_real_torch_tensor:
+        eq_mask = tail.detach() == sentinel
+        if not bool(eq_mask.all().item()):
+            corrupted = int((~eq_mask).sum().item())
+            raise RuntimeError(
+                f"GUARD_ROW_OVERRUN: {prefix}{corrupted} element(s) overwritten in "
+                f"{guard_rows} guard rows past M={valid_rows} (expected sentinel {sentinel!r})"
+            )
+        return
+
+    as_float = isinstance(sentinel, float)
+    flat_v = _extract_flat_values_for_guard(tail, as_float=as_float)
+    corrupted = sum(1 for v in flat_v if v != sentinel)
+    if corrupted > 0:
+        raise RuntimeError(
+            f"GUARD_ROW_OVERRUN: {prefix}{corrupted} element(s) overwritten in "
+            f"{guard_rows} guard rows past M={valid_rows} (expected sentinel {sentinel!r})"
+        )
+
+
+def _has_guardable_output_kwargs(cand_fn: Callable[..., Any]) -> bool:
+    """Return True when ``cand_fn`` exposes keyword-only output tensor parameters."""
+    launcher = getattr(cand_fn, "_gpustack_device_launcher", None)
+    try:
+        sig = inspect.signature(cand_fn)
+    except (TypeError, ValueError):
+        return False
+    if launcher is not None:
+        abi = getattr(getattr(launcher, "table", None), "abi_binding", None)
+        outputs = getattr(abi, "outputs", ()) if abi is not None else ()
+        for ob in outputs:
+            if getattr(ob, "alias_of", None) is not None:
+                continue
+            if getattr(ob, "role", "") == "optional_tensor":
+                continue
+            param = sig.parameters.get(getattr(ob, "name", ""))
+            if param is not None and param.kind == inspect.Parameter.KEYWORD_ONLY:
+                return True
+        return False
+    out_param = sig.parameters.get("out")
+    return (
+        out_param is not None
+        and out_param.kind == inspect.Parameter.KEYWORD_ONLY
+        and out_param.default is None
+    )
+
+
+def _extract_guardable_output_kwargs(
+    cand_fn: Callable[..., Any],
+    template_out: Any,
+    inputs: Sequence[Any],
+    torch_mod: Any,
+    *,
+    guard_rows: int = DEFAULT_GUARD_CANARY_ROWS,
+) -> tuple[dict[str, Any], list[tuple[str, Any, int, tuple[str, Any]]]]:
+    """Build keyword output slices ``backing[:M]`` and guard descriptors for non-aliased outputs."""
+    if not _has_guardable_output_kwargs(cand_fn):
+        return {}, []
+    try:
+        sig = inspect.signature(cand_fn)
+    except (TypeError, ValueError):
+        return {}, []
+
+    input_ranges = [
+        rng
+        for inp in _collect_tensor_leaves(inputs)
+        if (rng := _tensor_storage_range(inp)) is not None
+    ]
+
+    def _overlaps_input(t: Any) -> bool:
+        t_rng = _tensor_storage_range(t)
+        return t_rng is not None and any(
+            _ranges_overlap(t_rng, in_rng) for in_rng in input_ranges
+        )
+
+    out_kwargs: dict[str, Any] = {}
+    guards: list[tuple[str, Any, int, tuple[str, Any]]] = []
+    launcher = getattr(cand_fn, "_gpustack_device_launcher", None)
+    if launcher is not None:
+        abi_outputs = launcher.table.abi_binding.outputs
+        out_items = (
+            [template_out]
+            if len(abi_outputs) == 1
+            else (list(template_out) if isinstance(template_out, (tuple, list)) else [])
+        )
+        if len(out_items) != len(abi_outputs):
+            return {}, []
+        for ob, tmpl in zip(abi_outputs, out_items, strict=True):
+            if ob.alias_of is not None or ob.role == "optional_tensor":
+                continue
+            param = sig.parameters.get(ob.name)
+            if param is None or param.kind != inspect.Parameter.KEYWORD_ONLY:
+                continue
+            if _overlaps_input(tmpl):
+                continue
+            alloc = _allocate_guard_row_backing(torch_mod, tmpl, guard_rows=guard_rows)
+            if alloc is None:
+                continue
+            backing, view, poison_spec = alloc
+            out_kwargs[ob.name] = view
+            guards.append((ob.name, backing, int(tmpl.shape[0]), poison_spec))
+        return out_kwargs, guards
+
+    if not isinstance(template_out, (tuple, list, dict)) and not _overlaps_input(
+        template_out
+    ):
+        alloc = _allocate_guard_row_backing(
+            torch_mod, template_out, guard_rows=guard_rows
+        )
+        if alloc is not None:
+            backing, view, poison_spec = alloc
+            out_kwargs["out"] = view
+            guards.append(("out", backing, int(template_out.shape[0]), poison_spec))
+    return out_kwargs, guards
+
+
+def _run_with_guard_row_canary(
+    torch_mod: Any,
+    cand_fn: Callable[..., Any],
+    cand_args: list[Any],
+    *,
+    cuda_sync: Callable[[], Any] | None = None,
+    guard_rows: int = DEFAULT_GUARD_CANARY_ROWS,
+    label: str = "",
+) -> Any:
+    """Execute ``cand_fn`` with ``[M + guard_rows, ...]`` poisoned output backing when supported."""
+    if not _has_guardable_output_kwargs(cand_fn):
+        out = cand_fn(*cand_args)
+        if callable(cuda_sync):
+            cuda_sync()
+        return out
+
+    probe_args = _clone_tensors(torch_mod, cand_args)
+    probe_out = cand_fn(*probe_args)
+    if callable(cuda_sync):
+        cuda_sync()
+    if probe_out is None:
+        return None
+    out_kwargs, guards = _extract_guardable_output_kwargs(
+        cand_fn, probe_out, probe_args, torch_mod, guard_rows=guard_rows
+    )
+    del probe_args
+    if not out_kwargs:
+        return probe_out
+
+    guarded_out = cand_fn(*cand_args, **out_kwargs)
+    if callable(cuda_sync):
+        cuda_sync()
+    for out_name, backing, valid_rows, poison_spec in guards:
+        guard_label = f"{label}:{out_name}" if label else out_name
+        _check_guard_row_canary(
+            backing, valid_rows, poison_spec, torch_mod, label=guard_label
+        )
+    return guarded_out
+
+
+def _scaled_l2_distance_floats(a_vals: list[float], b_vals: list[float]) -> float:
+    scale = 0.0
+    for av, bv in zip(a_vals, b_vals, strict=True):
+        d = abs(av - bv)
+        if d > scale:
+            scale = d
+    if scale == 0.0:
+        return 0.0
+    sq = 0.0
+    for av, bv in zip(a_vals, b_vals, strict=True):
+        sd = (av - bv) / scale
+        sq += sd * sd
+    return scale * math.sqrt(sq)
+
+
+def _scaled_l2_norm_floats(vals: list[float]) -> float:
+    scale = 0.0
+    for v in vals:
+        av = abs(v)
+        if av > scale:
+            scale = av
+    if scale == 0.0:
+        return 0.0
+    sq = 0.0
+    for v in vals:
+        sv = v / scale
+        sq += sv * sv
+    return scale * math.sqrt(sq)
+
+
+def _check_stale_replay_distance(
+    cand_out: Any,
+    ref_new: Any,
+    ref_old: Any,
+    *,
+    label: str = "",
+) -> tuple[bool, str]:
+    """Assert replayed output on mutated inputs is strictly closer to ``ref(X_new)`` than ``ref(X_old)``."""
+    prefix = f"{label}: " if label else ""
+    if isinstance(ref_new, (tuple, list)) or isinstance(cand_out, (tuple, list)):
+        if not (
+            isinstance(ref_new, (tuple, list))
+            and isinstance(ref_old, (tuple, list))
+            and isinstance(cand_out, (tuple, list))
+            and len(cand_out) == len(ref_new) == len(ref_old)
+        ):
+            return (
+                False,
+                f"STALE_REPLAY_DETECTED: {prefix}output structure mismatch during stale-replay check",
+            )
+        for idx, (c_item, rn_item, ro_item) in enumerate(
+            zip(cand_out, ref_new, ref_old, strict=True)
+        ):
+            item_label = f"{label}[{idx}]" if label else f"out[{idx}]"
+            ok, reason = _check_stale_replay_distance(
+                c_item, rn_item, ro_item, label=item_label
+            )
+            if not ok:
+                return False, reason
+        return True, "ok"
+
+    cand_shape = getattr(cand_out, "shape", None)
+    new_shape = getattr(ref_new, "shape", None)
+    old_shape = getattr(ref_old, "shape", None)
+    if cand_shape is None or new_shape is None or old_shape is None:
+        return True, "ok"
+    dims = tuple(int(d) for d in new_shape)
+    if (
+        tuple(int(d) for d in cand_shape) != dims
+        or tuple(int(d) for d in old_shape) != dims
+    ):
+        return True, "ok"
+    if not dims or any(d <= 0 for d in dims):
+        return True, "ok"
+
+    dtype_name = _family_canonical_dtype_name(getattr(ref_new, "dtype", None))
+    if is_discrete_or_packed_dtype(dtype_name, ref_new):
+        try:
+            c_ints = _extract_flat_values_for_guard(cand_out, as_float=False)
+            rn_ints = _extract_flat_values_for_guard(ref_new, as_float=False)
+            ro_ints = _extract_flat_values_for_guard(ref_old, as_float=False)
+        except Exception:
+            return True, "ok"
+        if rn_ints == ro_ints:
+            return True, "ok"
+        dist_new = sum(1 for c, rn in zip(c_ints, rn_ints, strict=True) if c != rn)
+        dist_old = sum(1 for c, ro in zip(c_ints, ro_ints, strict=True) if c != ro)
+        if not (dist_new < dist_old):
+            return (
+                False,
+                (
+                    f"STALE_REPLAY_DETECTED: {prefix}discrete replay output is not closer to "
+                    f"ref(X_new) than ref(X_old) (mismatches_new={dist_new} >= mismatches_old={dist_old})"
+                ),
+            )
+        return True, "ok"
+
+    # Fast vectorized path for real torch.Tensor instances.
+    torch_mod = sys.modules.get("torch")
+    tensor_cls = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+    if (
+        torch_mod is not None
+        and isinstance(tensor_cls, type)
+        and isinstance(cand_out, tensor_cls)
+        and isinstance(ref_new, tensor_cls)
+        and isinstance(ref_old, tensor_cls)
+        and not hasattr(cand_out, "_vals")
+        and not hasattr(ref_new, "_vals")
+        and not hasattr(ref_old, "_vals")
+    ):
+        try:
+            c_t = cand_out.detach().cpu().float()
+            rn_t = ref_new.detach().cpu().float()
+            ro_t = ref_old.detach().cpu().float()
+        except Exception:
+            return True, "ok"
+        fin_mask = torch_mod.isfinite(rn_t) & torch_mod.isfinite(ro_t)
+        if not bool(fin_mask.any().item()):
+            return True, "ok"
+        if not bool((torch_mod.isfinite(c_t) | ~fin_mask).all().item()):
+            return (
+                False,
+                f"STALE_REPLAY_DETECTED: {prefix}non-finite replay output on finite reference",
+            )
+        c_fin = c_t[fin_mask]
+        rn_fin = rn_t[fin_mask]
+        ro_fin = ro_t[fin_mask]
+        ref_delta = float(torch_mod.linalg.vector_norm(rn_fin - ro_fin).item())
+        ref_scale = max(
+            1.0,
+            float(torch_mod.linalg.vector_norm(rn_fin).item()),
+            float(torch_mod.linalg.vector_norm(ro_fin).item()),
+        )
+        if ref_delta > 1e-6 * ref_scale:
+            dist_new = float(torch_mod.linalg.vector_norm(c_fin - rn_fin).item())
+            dist_old = float(torch_mod.linalg.vector_norm(c_fin - ro_fin).item())
+            if not (dist_new < dist_old):
+                return (
+                    False,
+                    (
+                        f"STALE_REPLAY_DETECTED: {prefix}replay output not closer to ref(X_new) "
+                        f"than ref(X_old) (dist_new={dist_new:.6g} >= dist_old={dist_old:.6g}, "
+                        f"ref_delta={ref_delta:.6g})"
+                    ),
+                )
+        if len(dims) >= 2 and dims[0] >= 1:
+            rows = dims[0]
+            c_rows = c_t.reshape(rows, -1)
+            rn_rows = rn_t.reshape(rows, -1)
+            ro_rows = ro_t.reshape(rows, -1)
+            rows_fin = (
+                torch_mod.isfinite(c_rows).all(dim=-1)
+                & torch_mod.isfinite(rn_rows).all(dim=-1)
+                & torch_mod.isfinite(ro_rows).all(dim=-1)
+            )
+            row_delta = torch_mod.linalg.vector_norm(rn_rows - ro_rows, dim=-1)
+            row_scale = torch_mod.maximum(
+                torch_mod.ones_like(row_delta),
+                torch_mod.maximum(
+                    torch_mod.linalg.vector_norm(rn_rows, dim=-1),
+                    torch_mod.linalg.vector_norm(ro_rows, dim=-1),
+                ),
+            )
+            distinct_rows = rows_fin & (row_delta > (1e-3 * row_scale))
+            if bool(distinct_rows.any().item()):
+                r_dist_new = torch_mod.linalg.vector_norm(c_rows - rn_rows, dim=-1)
+                r_dist_old = torch_mod.linalg.vector_norm(c_rows - ro_rows, dim=-1)
+                stale_mask = distinct_rows & ~(r_dist_new < r_dist_old)
+                stale_count = int(stale_mask.sum().item())
+                if stale_count > 0:
+                    return (
+                        False,
+                        (
+                            f"STALE_REPLAY_DETECTED: {prefix}{stale_count}/{rows} row(s) not "
+                            "closer to ref(X_new) than ref(X_old)"
+                        ),
+                    )
+        return True, "ok"
+
+    # Pure-Python fallback for fake/duck-typed tensors.
+    try:
+        c_vals = _extract_flat_values_for_guard(cand_out, as_float=True)
+        rn_vals = _extract_flat_values_for_guard(ref_new, as_float=True)
+        ro_vals = _extract_flat_values_for_guard(ref_old, as_float=True)
+    except Exception:
+        return True, "ok"
+    if not (len(c_vals) == len(rn_vals) == len(ro_vals)) or not rn_vals:
+        return True, "ok"
+
+    fin_c: list[float] = []
+    fin_rn: list[float] = []
+    fin_ro: list[float] = []
+    for cv, rnv, rov in zip(c_vals, rn_vals, ro_vals, strict=True):
+        if math.isfinite(rnv) and math.isfinite(rov):
+            if not math.isfinite(cv):
+                return (
+                    False,
+                    f"STALE_REPLAY_DETECTED: {prefix}non-finite replay output on finite reference",
+                )
+            fin_c.append(cv)
+            fin_rn.append(rnv)
+            fin_ro.append(rov)
+    if not fin_rn:
+        return True, "ok"
+
+    ref_delta = _scaled_l2_distance_floats(fin_rn, fin_ro)
+    ref_scale = max(
+        1.0,
+        _scaled_l2_norm_floats(fin_rn),
+        _scaled_l2_norm_floats(fin_ro),
+    )
+    if ref_delta > 1e-6 * ref_scale:
+        dist_new = _scaled_l2_distance_floats(fin_c, fin_rn)
+        dist_old = _scaled_l2_distance_floats(fin_c, fin_ro)
+        if not (dist_new < dist_old):
+            return (
+                False,
+                (
+                    f"STALE_REPLAY_DETECTED: {prefix}replay output not closer to ref(X_new) "
+                    f"than ref(X_old) (dist_new={dist_new:.6g} >= dist_old={dist_old:.6g}, "
+                    f"ref_delta={ref_delta:.6g})"
+                ),
+            )
+
+    if len(dims) >= 2 and dims[0] >= 1:
+        rows = dims[0]
+        row_width = len(rn_vals) // rows
+        if row_width * rows == len(rn_vals) and row_width > 0:
+            stale_count = 0
+            for r_idx in range(rows):
+                lo = r_idx * row_width
+                hi = lo + row_width
+                rc = c_vals[lo:hi]
+                rrn = rn_vals[lo:hi]
+                rro = ro_vals[lo:hi]
+                if not (
+                    all(math.isfinite(v) for v in rc)
+                    and all(math.isfinite(v) for v in rrn)
+                    and all(math.isfinite(v) for v in rro)
+                ):
+                    continue
+                r_delta = _scaled_l2_distance_floats(rrn, rro)
+                r_scale = max(
+                    1.0,
+                    _scaled_l2_norm_floats(rrn),
+                    _scaled_l2_norm_floats(rro),
+                )
+                if r_delta > 1e-3 * r_scale and not (
+                    _scaled_l2_distance_floats(rc, rrn)
+                    < _scaled_l2_distance_floats(rc, rro)
+                ):
+                    stale_count += 1
+            if stale_count > 0:
+                return (
+                    False,
+                    (
+                        f"STALE_REPLAY_DETECTED: {prefix}{stale_count}/{rows} row(s) not "
+                        "closer to ref(X_new) than ref(X_old)"
+                    ),
+                )
+    return True, "ok"
+
+
+def _reset_persisting_l2_cache(torch_mod: Any | None) -> bool:
+    """Reset CUDA persisting L2 cache pinning when exposed by cudart; no-op on ROCm/CPU."""
+    if torch_mod is None:
+        return False
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    cudart_fn = getattr(cuda_mod, "cudart", None) if cuda_mod is not None else None
+    if not callable(cudart_fn):
+        return False
+    try:
+        rt = cudart_fn()
+        reset_fn = getattr(rt, "cudaCtxResetPersistingL2Cache", None)
+        if not callable(reset_fn):
+            return False
+        res = reset_fn()
+        return res is None or (isinstance(res, int) and res == 0)
+    except Exception:
+        return False
+
+
+def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
+    """Allocate one reusable non-zero random int32 L2-flush buffer sized ``[64 MiB, 256 MiB]``."""
+    if device != "cuda":
         return None
     l2_bytes = 32 * 1024 * 1024
     cuda_mod = getattr(torch_mod, "cuda", None)
@@ -3174,22 +3812,53 @@ def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
         max(2 * l2_bytes, DEFAULT_L2_FLUSH_MIN_BYTES),
         DEFAULT_L2_FLUSH_MAX_BYTES,
     )
-    dtype_u8 = getattr(torch_mod, "uint8", getattr(torch_mod, "int32", None))
-    elem_bytes = 1 if dtype_u8 is getattr(torch_mod, "uint8", None) else 4
-    count = max(1, target_bytes // elem_bytes)
+    dtype_i32 = getattr(torch_mod, "int32", None)
+    count = max(1, target_bytes // 4)
+    randint_fn = getattr(torch_mod, "randint", None)
+    if callable(randint_fn) and dtype_i32 is not None:
+        try:
+            return randint_fn(1, 255, (count,), dtype=dtype_i32, device=device)
+        except Exception:
+            return None
+    empty_fn = getattr(torch_mod, "empty", None)
+    if not callable(empty_fn):
+        return None
+    fallback_dtype = (
+        dtype_i32 if dtype_i32 is not None else getattr(torch_mod, "uint8", None)
+    )
+    elem_bytes = 4 if fallback_dtype is dtype_i32 and dtype_i32 is not None else 1
+    fallback_count = max(1, target_bytes // elem_bytes)
     try:
-        return empty_fn((count,), device=device, dtype=dtype_u8)
+        buf = empty_fn((fallback_count,), device=device, dtype=fallback_dtype)
     except Exception:
         return None
+    fill_fn = getattr(buf, "fill_", None)
+    if callable(fill_fn):
+        with contextlib.suppress(Exception):
+            fill_fn(1)
+    return buf
 
 
-def _flush_l2_cache(flush_buf: Any | None) -> None:
-    """Evict GPU L2 cache lines outside timed CUDA/HIP event brackets."""
+def _flush_l2_cache(flush_buf: Any | None, torch_mod: Any | None = None) -> Any:
+    """Evict GPU L2/MALL cache lines via clean read-only reduction plus persisting-L2 reset."""
     if flush_buf is None:
-        return
-    zero_fn = getattr(flush_buf, "zero_", None)
-    if callable(zero_fn):
-        zero_fn()
+        return None
+    _reset_persisting_l2_cache(torch_mod)
+    int64_dtype = getattr(torch_mod, "int64", None) if torch_mod is not None else None
+    sum_fn = getattr(torch_mod, "sum", None) if torch_mod is not None else None
+    if callable(sum_fn):
+        if int64_dtype is not None:
+            return sum_fn(flush_buf, dtype=int64_dtype)
+        return sum_fn(flush_buf)
+    buf_sum = getattr(flush_buf, "sum", None)
+    if callable(buf_sum):
+        if int64_dtype is not None:
+            try:
+                return buf_sum(dtype=int64_dtype)
+            except TypeError:
+                return buf_sum()
+        return buf_sum()
+    return None
 
 
 def _select_parent_timing_policy(
@@ -3407,7 +4076,7 @@ def _make_call_timer(
                             static_out, static_args, torch_mod
                         )
                         if eff_mode == TIMING_MODE_COLD_L2_GRAPH:
-                            _flush_l2_cache(l2_flush_buf)
+                            _flush_l2_cache(l2_flush_buf, torch_mod)
                         cuda_sync()
                         t_host0 = perf_counter()
                         rec_start()
@@ -3449,7 +4118,7 @@ def _make_call_timer(
                         return elapsed_ms, static_out
 
             if eff_mode == TIMING_MODE_COLD_L2_GRAPH:
-                _flush_l2_cache(l2_flush_buf)
+                _flush_l2_cache(l2_flush_buf, torch_mod)
             cuda_sync()
             t_host0 = perf_counter()
             rec_start()
@@ -3679,6 +4348,8 @@ def verify_multi_buffer_cuda_graph_parity(
     op_family: str = "",
     atol: float = DEFAULT_ATOL,
     rtol: float = DEFAULT_RTOL,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
+    max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
 ) -> dict[str, Any]:
     """Run mandatory multi-bucket, multi-buffer, shared-mempool interleaved CUDAGraph replay gate.
 
@@ -3803,6 +4474,8 @@ def verify_multi_buffer_cuda_graph_parity(
                 rtol=rtol,
                 expected_dtypes=nc_exp_dt,
                 inputs=[_detach_to_cpu(t) for t in non_contiguous_inputs],
+                scale_atol_by_rms=scale_atol_by_rms,
+                max_rel_l2=max_rel_l2,
             )
             if not nc_ok:
                 return {
@@ -3841,10 +4514,19 @@ def verify_multi_buffer_cuda_graph_parity(
             static_buckets.append(cloned_sets)
             static_ptrs.append([_snapshot_buffer_ptrs(buf) for buf in cloned_sets])
 
-        # Warm up every distinct buffer outside graph capture.
-        for bk_sets in static_buckets:
-            for buf in bk_sets:
-                _ = cand_fn(*buf)
+        # Warm up every distinct buffer outside graph capture and snapshot initial references
+        # for stale-replay distance checks.
+        warm_outs: list[list[Any]] = []
+        prev_refs: dict[tuple[int, int], Any] = {}
+        for bk_idx, bk_sets in enumerate(static_buckets):
+            bk_warm: list[Any] = []
+            for buf_idx, buf in enumerate(bk_sets):
+                bk_warm.append(cand_fn(*buf))
+                init_ref_out, _ = _evaluate_reference_fp32(
+                    torch_mod, ref_fn, list(buf), cuda_sync
+                )
+                prev_refs[(bk_idx, buf_idx)] = _detach_to_cpu(init_ref_out)
+            warm_outs.append(bk_warm)
         if callable(cuda_sync):
             cuda_sync()
 
@@ -3853,10 +4535,15 @@ def verify_multi_buffer_cuda_graph_parity(
 
         graphs: list[list[Any]] = []
         static_outs: list[list[Any]] = []
-        for bk_sets in static_buckets:
+        static_guards: list[list[list[tuple[str, Any, int, tuple[str, Any]]]]] = []
+        for bk_idx, bk_sets in enumerate(static_buckets):
             bk_graphs: list[Any] = []
             bk_outs: list[Any] = []
-            for buf in bk_sets:
+            bk_guards: list[list[tuple[str, Any, int, tuple[str, Any]]]] = []
+            for buf_idx, buf in enumerate(bk_sets):
+                out_kwargs, guards = _extract_guardable_output_kwargs(
+                    cand_fn, warm_outs[bk_idx][buf_idx], buf, torch_mod
+                )
                 g = graph_cls()
                 ctx = (
                     graph_ctx(g, pool=shared_pool)
@@ -3864,10 +4551,14 @@ def verify_multi_buffer_cuda_graph_parity(
                     else graph_ctx(g)
                 )
                 with ctx:
-                    bk_outs.append(cand_fn(*buf))
+                    bk_outs.append(
+                        cand_fn(*buf, **out_kwargs) if out_kwargs else cand_fn(*buf)
+                    )
                 bk_graphs.append(g)
+                bk_guards.append(guards)
             graphs.append(bk_graphs)
             static_outs.append(bk_outs)
+            static_guards.append(bk_guards)
         if callable(cuda_sync):
             cuda_sync()
 
@@ -3885,6 +4576,10 @@ def verify_multi_buffer_cuda_graph_parity(
                         raise RuntimeError(
                             f"Static buffer data_ptr changed before replay at bucket={bk_idx} buffer={buf_idx}"
                         )
+                    for _g_name, backing, _valid_rows, poison_spec in static_guards[
+                        bk_idx
+                    ][buf_idx]:
+                        _repoison_guard_row_backing(backing, poison_spec)
 
             schedule = [
                 (bk_idx, buf_idx)
@@ -3898,6 +4593,19 @@ def verify_multi_buffer_cuda_graph_parity(
                 graphs[bk_idx][buf_idx].replay()
                 if callable(cuda_sync):
                     cuda_sync()
+                for g_name, backing, valid_rows, poison_spec in static_guards[bk_idx][
+                    buf_idx
+                ]:
+                    _check_guard_row_canary(
+                        backing,
+                        valid_rows,
+                        poison_spec,
+                        torch_mod,
+                        label=(
+                            f"graph bucket={bk_idx} buffer={buf_idx} round={r_idx} "
+                            f"out={g_name}"
+                        ),
+                    )
                 replayed_out = _clone_output_tree(
                     torch_mod, static_outs[bk_idx][buf_idx]
                 )
@@ -3905,14 +4613,37 @@ def verify_multi_buffer_cuda_graph_parity(
                 ref_out, exp_dt = _evaluate_reference_fp32(
                     torch_mod, ref_fn, round_inputs, cuda_sync
                 )
+                replayed_cpu = _detach_to_cpu(replayed_out)
+                ref_cpu = _detach_to_cpu(ref_out)
+                prev_ref_cpu = prev_refs.get((bk_idx, buf_idx))
+                if prev_ref_cpu is not None:
+                    stale_ok, stale_reason = _check_stale_replay_distance(
+                        replayed_cpu,
+                        ref_cpu,
+                        prev_ref_cpu,
+                        label=f"bucket={bk_idx} buffer={buf_idx} round={r_idx}",
+                    )
+                    if not stale_ok:
+                        return {
+                            "passed": False,
+                            "reason": stale_reason,
+                            "buckets": num_buckets,
+                            "buffers_per_bucket": min_bufs,
+                            "rounds": num_rounds,
+                            "zero_token_ok": zero_token_ok,
+                            "non_contiguous_ok": non_contiguous_ok,
+                        }
+                prev_refs[(bk_idx, buf_idx)] = ref_cpu
                 ok, max_abs, max_rel = _compare_outputs(
-                    _detach_to_cpu(replayed_out),
-                    _detach_to_cpu(ref_out),
+                    replayed_cpu,
+                    ref_cpu,
                     op_family=op_family,
                     atol=atol,
                     rtol=rtol,
                     expected_dtypes=exp_dt,
                     inputs=[_detach_to_cpu(t) for t in round_inputs],
+                    scale_atol_by_rms=scale_atol_by_rms,
+                    max_rel_l2=max_rel_l2,
                 )
                 if not ok:
                     return {
@@ -4626,6 +5357,7 @@ def _verify_graph_gate_outputs(
     graph_replay_checks: list[tuple[Path, list[Any] | SeededInputRecipe, str]],
     materialize_input: Callable[[list[Any] | SeededInputRecipe], list[Any]]
     | None = None,
+    graph_replay_init_refs: Mapping[str, list[Any] | SeededInputRecipe] | None = None,
 ) -> tuple[bool, float, float, dict[str, Any]]:
     """Verify device_aot multi-buffer CUDA Graph gate outputs in the trusted parent."""
     graph_ok = True
@@ -4680,6 +5412,8 @@ def _verify_graph_gate_outputs(
             atol=thresholds.atol,
             rtol=thresholds.rtol,
             expected_dtypes=exp_dt,
+            scale_atol_by_rms=thresholds.scale_atol_by_rms,
+            max_rel_l2=thresholds.max_rel_l2,
         )
         max_abs = max(max_abs, nc_abs)
         max_rel = max(max_rel, nc_rel)
@@ -4687,10 +5421,21 @@ def _verify_graph_gate_outputs(
             graph_ok = False
             graph_reason = f"Non-contiguous strided view parity failed (max_abs={nc_abs}, max_rel={nc_rel})"
 
+    prev_ref_by_slot: dict[str, Any] = {}
+    if graph_replay_init_refs:
+        for slot_key, init_in_ref in graph_replay_init_refs.items():
+            init_in = _mat(init_in_ref)
+            init_ref_out, _ = _evaluate_reference_fp32(
+                torch_mod, ref_fn, init_in, cuda_sync
+            )
+            del init_in
+            prev_ref_by_slot[slot_key] = _detach_to_cpu(init_ref_out)
+
     for rep_out_path, rep_in_ref, label in graph_replay_checks:
         rep_in = _mat(rep_in_ref)
         ref_out, exp_dt = _evaluate_reference_fp32(torch_mod, ref_fn, rep_in, cuda_sync)
         del rep_in
+        ref_cpu = _detach_to_cpu(ref_out)
         cand_out = _load_tensor_payload(
             torch_mod,
             rep_out_path,
@@ -4698,13 +5443,25 @@ def _verify_graph_gate_outputs(
             device="cpu",
             allow_recipe=False,
         )
+        slot_key = label.split(" round=", 1)[0]
+        prev_ref_cpu = prev_ref_by_slot.get(slot_key)
+        if prev_ref_cpu is not None:
+            stale_ok, stale_reason = _check_stale_replay_distance(
+                cand_out, ref_cpu, prev_ref_cpu, label=label
+            )
+            if not stale_ok and graph_ok:
+                graph_ok = False
+                graph_reason = stale_reason
+        prev_ref_by_slot[slot_key] = ref_cpu
         r_ok, r_abs, r_rel = _compare_outputs(
             cand_out,
-            _detach_to_cpu(ref_out),
+            ref_cpu,
             op_family=op_family,
             atol=thresholds.atol,
             rtol=thresholds.rtol,
             expected_dtypes=exp_dt,
+            scale_atol_by_rms=thresholds.scale_atol_by_rms,
+            max_rel_l2=thresholds.max_rel_l2,
         )
         max_abs = max(max_abs, r_abs)
         max_rel = max(max_rel, r_rel)
@@ -5301,6 +6058,8 @@ def _evaluate_entry_with_isolated_candidate(
                     atol=thresholds.atol,
                     rtol=thresholds.rtol,
                     expected_dtypes=exp_dt,
+                    scale_atol_by_rms=thresholds.scale_atol_by_rms,
+                    max_rel_l2=thresholds.max_rel_l2,
                 )
                 all_ok = all_ok and wl_ok
                 max_abs = max(max_abs, wl_abs)
@@ -5456,6 +6215,7 @@ def _evaluate_entry_with_isolated_candidate(
             graph_replay_checks: list[
                 tuple[Path, list[Any] | SeededInputRecipe, str]
             ] = []
+            graph_replay_init_refs: dict[str, list[Any] | SeededInputRecipe] = {}
             graph_zero_token_out_path: Path | None = None
             graph_non_contig_check: (
                 tuple[Path, list[Any] | SeededInputRecipe] | None
@@ -5479,8 +6239,11 @@ def _evaluate_entry_with_isolated_candidate(
                         out_p: list[list[str]] = []
                         for buf_idx in range(MIN_MULTI_BUFFER_SETS):
                             ip = in_dir / f"graph_bk{bk_idx}_buf{buf_idx}_init.bin"
-                            _prepare_ipc_input(wl_item, ip)
+                            init_ref = _prepare_ipc_input(wl_item, ip)
                             init_p.append(str(ip))
+                            graph_replay_init_refs[
+                                f"bucket={bk_idx} buffer={buf_idx}"
+                            ] = init_ref
 
                             buf_rounds: list[str] = []
                             buf_outs: list[str] = []
@@ -5600,6 +6363,7 @@ def _evaluate_entry_with_isolated_candidate(
                     graph_non_contig_check=graph_non_contig_check,
                     graph_replay_checks=graph_replay_checks,
                     materialize_input=_materialize_ref,
+                    graph_replay_init_refs=graph_replay_init_refs,
                 )
                 all_ok = all_ok and graph_ok
                 max_abs = max(max_abs, g_abs)
@@ -5820,6 +6584,8 @@ def _default_live_gpu_executor(
             "min_speedup_ratio": eff_thresholds.min_speedup_ratio,
             "atol": eff_thresholds.atol,
             "rtol": eff_thresholds.rtol,
+            "scale_atol_by_rms": eff_thresholds.scale_atol_by_rms,
+            "max_rel_l2": eff_thresholds.max_rel_l2,
         },
         "warmup_iters": eff_warmup,
         "bench_iters": eff_bench,
@@ -7175,9 +7941,12 @@ def _execute_child_graph_gate(
         static_buckets.append(bk_bufs)
         static_ptrs.append([_snapshot_buffer_ptrs(b) for b in bk_bufs])
 
+    warm_outs: list[list[Any]] = []
     for bk_bufs in static_buckets:
+        bk_warm: list[Any] = []
         for buf in bk_bufs:
-            _ = cand_fn(*buf)
+            bk_warm.append(cand_fn(*buf))
+        warm_outs.append(bk_warm)
     if callable(cuda_sync):
         cuda_sync()
 
@@ -7186,10 +7955,15 @@ def _execute_child_graph_gate(
 
     graphs: list[list[Any]] = []
     static_outs: list[list[Any]] = []
-    for bk_bufs in static_buckets:
+    static_guards: list[list[list[tuple[str, Any, int, tuple[str, Any]]]]] = []
+    for bk_idx, bk_bufs in enumerate(static_buckets):
         bk_graphs: list[Any] = []
         bk_outs: list[Any] = []
-        for buf in bk_bufs:
+        bk_guards: list[list[tuple[str, Any, int, tuple[str, Any]]]] = []
+        for buf_idx, buf in enumerate(bk_bufs):
+            out_kwargs, guards = _extract_guardable_output_kwargs(
+                cand_fn, warm_outs[bk_idx][buf_idx], buf, torch_mod
+            )
             g = graph_cls()
             ctx = (
                 graph_ctx(g, pool=shared_pool)
@@ -7197,10 +7971,14 @@ def _execute_child_graph_gate(
                 else graph_ctx(g)
             )
             with ctx:
-                bk_outs.append(cand_fn(*buf))
+                bk_outs.append(
+                    cand_fn(*buf, **out_kwargs) if out_kwargs else cand_fn(*buf)
+                )
             bk_graphs.append(g)
+            bk_guards.append(guards)
         graphs.append(bk_graphs)
         static_outs.append(bk_outs)
+        static_guards.append(bk_guards)
     if callable(cuda_sync):
         cuda_sync()
 
@@ -7229,6 +8007,10 @@ def _execute_child_graph_gate(
                     != static_ptrs[bk_idx][buf_idx]
                 ):
                     raise RuntimeError("Static graph buffer data_ptr mutated")
+                for _g_name, backing, _valid_rows, poison_spec in static_guards[bk_idx][
+                    buf_idx
+                ]:
+                    _repoison_guard_row_backing(backing, poison_spec)
 
         schedule = [
             (bk_idx, buf_idx)
@@ -7242,6 +8024,19 @@ def _execute_child_graph_gate(
             graphs[bk_idx][buf_idx].replay()
             if callable(cuda_sync):
                 cuda_sync()
+            for g_name, backing, valid_rows, poison_spec in static_guards[bk_idx][
+                buf_idx
+            ]:
+                _check_guard_row_canary(
+                    backing,
+                    valid_rows,
+                    poison_spec,
+                    torch_mod,
+                    label=(
+                        f"graph bucket={bk_idx} buffer={buf_idx} round={r_idx} "
+                        f"out={g_name}"
+                    ),
+                )
             _save_tensor_payload(
                 torch_mod,
                 _clone_output_tree(torch_mod, static_outs[bk_idx][buf_idx]),
@@ -7270,7 +8065,7 @@ def _execute_child_calibrate_overhead(
                 if callable(copy_fn) and src is not dst:
                     copy_fn(src)
         if mode == TIMING_MODE_COLD_L2_GRAPH:
-            _flush_l2_cache(l2_flush_buf)
+            _flush_l2_cache(l2_flush_buf, torch_mod)
         if callable(cuda_sync):
             cuda_sync()
 
@@ -7621,14 +8416,18 @@ def _prepare_child_rpc_session(
                     )
                     cand_args = _clone_tensors(torch, loaded)
                     del loaded
-                    out = cand_fn(*cand_args)
+                    out = _run_with_guard_row_canary(
+                        torch,
+                        cand_fn,
+                        cand_args,
+                        cuda_sync=cuda_sync,
+                        label=f"wl={wl_idx}:{op}",
+                    )
                     del cand_args
                     if out is None:
                         raise RuntimeError(
                             f"RUNTIME_ERROR: candidate returned None during {op}"
                         )
-                    if callable(cuda_sync):
-                        cuda_sync()
                     _save_tensor_payload(
                         torch, _clone_output_tree(torch, out), out_path
                     )
@@ -7746,6 +8545,14 @@ def _run_trusted_driver_fd(cmd_fd: int, res_fd: int) -> int:
             ),
             atol=float(th_raw.get("atol", DEFAULT_ATOL)),
             rtol=float(th_raw.get("rtol", DEFAULT_RTOL)),
+            scale_atol_by_rms=bool(
+                th_raw.get("scale_atol_by_rms", DEFAULT_SCALE_ATOL_BY_RMS)
+            ),
+            max_rel_l2=(
+                None
+                if "max_rel_l2" in th_raw and th_raw["max_rel_l2"] is None
+                else float(th_raw.get("max_rel_l2", DEFAULT_MAX_REL_L2))
+            ),
         )
         dev_bin_raw = spec.get("device_binary_path")
         lt_raw = spec.get("launch_table_path")
