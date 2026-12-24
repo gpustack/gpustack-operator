@@ -942,3 +942,113 @@ func TestCaptureUnitKernelKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestNVFP4AndMXFP4KernelKeys(t *testing.T) {
+	nvfp4Spec := BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.34.0",
+		Manufacturer:  "nvidia",
+		Arch:          "sm_100a",
+		OpFamily:      OpFamilyCustomOp,
+		ConstAxes: map[string]int64{
+			"n_local": 1024,
+			"k_local": 4096,
+		},
+		InputDtypes: []string{
+			"float4_e2m1fn_x2",
+			"float4_e2m1fn_x2",
+			"float8_e4m3fn",
+			"float8_e4m3fn",
+			"float32",
+		},
+		OutputDtypes: []string{"bfloat16"},
+		Constants: map[string]any{
+			"quant_format": "nvfp4_w4a4",
+			"group_size":   int64(16),
+		},
+	}
+	nvfp4Caps := OpCapabilities{
+		Manufacturer:      "nvidia",
+		Arch:              "sm_100a",
+		AllowCaptureUnits: true,
+	}
+	kNVFP4, err := BuildWithCapabilities(nvfp4Spec, nvfp4Caps)
+	if err != nil {
+		t.Fatalf("BuildWithCapabilities(nvfp4) unexpected error: %v", err)
+	}
+	wantNVFP4Hash, err := ComputeSignatureHash(
+		nvfp4Spec.ConstAxes,
+		nvfp4Spec.InputDtypes,
+		nvfp4Spec.OutputDtypes,
+		nvfp4Spec.Constants,
+	)
+	if err != nil {
+		t.Fatalf("ComputeSignatureHash(nvfp4) unexpected error: %v", err)
+	}
+	if kNVFP4.SignatureHash16 != wantNVFP4Hash {
+		t.Fatalf("NVFP4 SignatureHash16 = %q, want %q", kNVFP4.SignatureHash16, wantNVFP4Hash)
+	}
+
+	// Prefixed torch./c10:: dtype tokens canonicalize identically to the same SignatureHash16.
+	prefixedNVFP4 := nvfp4Spec
+	prefixedNVFP4.InputDtypes = []string{
+		"torch.float4_e2m1fn_x2",
+		"c10::float4_e2m1fn_x2",
+		"torch.float8_e4m3fn",
+		"float8_e4m3fn",
+		"torch.float32",
+	}
+	kNVFP4Prefixed, err := BuildWithCapabilities(prefixedNVFP4, nvfp4Caps)
+	if err != nil {
+		t.Fatalf("BuildWithCapabilities(prefixed nvfp4) unexpected error: %v", err)
+	}
+	if kNVFP4Prefixed.SignatureHash16 != kNVFP4.SignatureHash16 {
+		t.Fatalf("prefixed NVFP4 hash %q != %q", kNVFP4Prefixed.SignatureHash16, kNVFP4.SignatureHash16)
+	}
+
+	mxfp4Spec := BuildSpec{
+		Engine:        "vLLM",
+		EngineVersion: "0.34.0",
+		Manufacturer:  "amd",
+		Arch:          "gfx950",
+		OpFamily:      OpFamilyCustomOp,
+		ConstAxes: map[string]int64{
+			"n_local": 1024,
+			"k_local": 4096,
+		},
+		InputDtypes: []string{
+			"float4_e2m1fn_x2",
+			"float4_e2m1fn_x2",
+			"float8_e8m0fnu",
+			"float8_e8m0fnu",
+		},
+		OutputDtypes: []string{"bfloat16"},
+		Constants: map[string]any{
+			"quant_format": "mxfp4_w4a4",
+			"group_size":   int64(32),
+		},
+	}
+	mxfp4Caps := OpCapabilities{
+		Manufacturer:      "amd",
+		Arch:              "gfx950",
+		AllowCaptureUnits: true,
+	}
+	kMXFP4, err := BuildWithCapabilities(mxfp4Spec, mxfp4Caps)
+	if err != nil {
+		t.Fatalf("BuildWithCapabilities(mxfp4) unexpected error: %v", err)
+	}
+	if kMXFP4.SignatureHash16 == kNVFP4.SignatureHash16 {
+		t.Fatalf("MXFP4 and NVFP4 keys collided on SignatureHash16 %q", kMXFP4.SignatureHash16)
+	}
+	rawMXFP4, err := FormatWithCapabilities(kMXFP4, mxfp4Caps)
+	if err != nil {
+		t.Fatalf("FormatWithCapabilities(mxfp4) unexpected error: %v", err)
+	}
+	parsedMXFP4, err := ParseWithCapabilities(rawMXFP4, mxfp4Caps)
+	if err != nil {
+		t.Fatalf("ParseWithCapabilities(%q) unexpected error: %v", rawMXFP4, err)
+	}
+	if parsedMXFP4.SignatureHash16 != kMXFP4.SignatureHash16 {
+		t.Fatalf("round-trip MXFP4 SignatureHash16 = %q, want %q", parsedMXFP4.SignatureHash16, kMXFP4.SignatureHash16)
+	}
+}

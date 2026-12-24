@@ -18,6 +18,8 @@ exclude = [
     ".tox",
     ".nox",
     ".ruff_cache",
+    # Byte-identical pure-stdlib mirror of forgevo's dtype_quant_registry.py (SHA-256 locked).
+    "gpustack_engine_sentinel/dtype_quant_registry.py",
 ]
 
 [lint]

@@ -14,6 +14,20 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+from gpustack_engine_sentinel.dtype_quant_registry import (
+    DTYPE_PROFILE_REGISTRY,
+    TIER_QUANT_8BIT,
+    QuantPrecisionTier,
+    compute_dual_reference_bounds,
+    get_dtype_profile,
+    get_precision_tier,
+    is_discrete_dtype,
+    is_low_bit_float_dtype,
+)
+from gpustack_engine_sentinel.dtype_quant_registry import (
+    canonical_dtype_name as _registry_canonical_dtype_name,
+)
+
 ENV_VERIFY_REQUIRE_GPU = "GPUSTACK_FORGE_VERIFY_REQUIRE_GPU"
 
 _DTYPE_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -73,30 +87,16 @@ QUANTIZED_INPUT_MIN_MATCHED_RATIO = 0.95
 QUANTIZED_INPUT_MIN_COS = 0.995
 QUANTIZED_INPUT_MAX_REL_L2 = 0.10
 
-# Minimum positive subnormal step (1 ULP at zero) for low-precision floating-point formats.
+# Minimum positive subnormal step (1 ULP at zero) for low-precision floating-point formats,
+# derived from the declarative DtypeProfile registry.
 DTYPE_MIN_SUBNORMAL_ULP: dict[str, float] = {
-    "float8_e4m3fn": 2.0**-9,
-    "float8_e4m3fnuz": 2.0**-10,
-    "float8_e5m2": 2.0**-16,
-    "float8_e5m2fnuz": 2.0**-17,
-    "float16": 2.0**-24,
-    "bfloat16": 2.0**-133,
+    name: prof.min_subnormal_ulp
+    for name, prof in DTYPE_PROFILE_REGISTRY.items()
+    if prof.is_floating and prof.bit_width <= 16
 }
 
-_DTYPE_ALIASES: dict[str, str] = {
-    "long": "int64",
-    "int": "int32",
+_EXTRA_DTYPE_ALIASES: dict[str, str] = {
     "short": "int16",
-    "half": "float16",
-    "double": "float64",
-    "fp32": "float32",
-    "fp16": "float16",
-    "bf16": "bfloat16",
-    "fp8_e4m3fn": "float8_e4m3fn",
-    "fp8_e4m3fnuz": "float8_e4m3fnuz",
-    "fp8_e5m2": "float8_e5m2",
-    "fp8_e5m2fnuz": "float8_e5m2fnuz",
-    "fp8_e8m0fnu": "float8_e8m0fnu",
     "nvfp4": "float4_e2m1fn_x2",
     "fp4_e2m1fn_x2": "float4_e2m1fn_x2",
 }
@@ -105,12 +105,12 @@ _DTYPE_ALIASES: dict[str, str] = {
 def is_discrete_or_packed_dtype(dtype_name: str, tensor: Any | None = None) -> bool:
     """Return True for integer, bool, or bit-packed storage dtypes (e.g. NVFP4/E8M0/vendor packed)."""
     canon = canonical_dtype_name(dtype_name)
-    if (
-        canon in INTEGER_DTYPE_NAMES
-        or canon == "bool"
-        or canon.startswith(("int", "uint", "qint", "quint"))
-        or canon.endswith(("_x2", "_x4", "e8m0fnu"))
-    ):
+    if is_discrete_dtype(canon):
+        return True
+    prof = get_dtype_profile(canon)
+    if prof is not None and (prof.packing_factor > 1 or prof.name == "float8_e8m0fnu"):
+        return True
+    if canon.startswith(("qint", "quint")) or canon.endswith(("_x2", "_x4", "e8m0fnu")):
         return True
     if tensor is not None:
         is_fp_fn = getattr(tensor, "is_floating_point", None)
@@ -126,18 +126,15 @@ def is_discrete_or_packed_dtype(dtype_name: str, tensor: Any | None = None) -> b
 def is_low_bit_quant_float_dtype(dtype_name: str) -> bool:
     """Return True for sub-16-bit floating-point formats (FP8/FP6/FP4) requiring quant-aware tolerances."""
     canon = canonical_dtype_name(dtype_name)
-    return canon in FP8_DTYPE_NAMES or canon.startswith(
-        ("float8", "fp8", "float6", "fp6", "float4", "fp4")
-    )
+    if is_low_bit_float_dtype(canon):
+        return True
+    return canon.startswith(("float8", "fp8", "float6", "fp6", "float4", "fp4"))
 
 
 def canonical_dtype_name(raw_dtype: Any) -> str:
     """Normalize a dtype object or string without falling back to float32."""
-    if raw_dtype is None:
-        return ""
-    text = str(raw_dtype).strip().lower()
-    text = text.removeprefix("torch.").removeprefix("c10::")
-    return _DTYPE_ALIASES.get(text, text)
+    canon = _registry_canonical_dtype_name(raw_dtype)
+    return _EXTRA_DTYPE_ALIASES.get(canon, canon)
 
 
 def resolve_torch_dtype(torch_mod: Any, raw_dtype: Any) -> tuple[str, Any]:
@@ -470,148 +467,80 @@ def _try_vectorized_torch_compare(
     return all_ok, max_abs, max_rel
 
 
-def compare_outputs(
-    cand_out: Any,
-    ref_out: Any,
+def _resolve_precision_tier_arg(
+    precision_tier: QuantPrecisionTier | str | None,
     *,
-    atol: float = DEFAULT_ATOL,
-    rtol: float = DEFAULT_RTOL,
-    expected_dtypes: Any = None,
-    inputs: Sequence[Any] | None = None,
-    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
-    max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
-    quantized_inputs: bool = False,
-) -> tuple[bool, float, float]:
-    """Compare candidate vs reference tensor or tuple/list PyTree outputs op-agnostically.
+    quantized_inputs: bool,
+) -> QuantPrecisionTier | None:
+    if precision_tier is not None:
+        if isinstance(precision_tier, QuantPrecisionTier):
+            return precision_tier
+        return get_precision_tier(precision_tier)
+    if quantized_inputs:
+        return TIER_QUANT_8BIT
+    return None
 
-    Enforces exact container arity, shape parity, dtype parity, finiteness (allowing matching
-    ``-inf`` values), exact equality on integer/bool tensors, vectorized ``allclose`` on
-    floating-point tensors with per-output RMS-scaled ``atol`` and ``max_rel_l2`` degeneracy
-    guard, FP8 output tolerances (``>= 99%`` matched elements and cosine similarity
-    ``>= 0.998`` when caller keeps default tolerances), and quantized-input float tolerances
-    when ``quantized_inputs=True`` with default tolerances (RMS-scaled ``atol >= 0.10``,
-    ``rtol >= 0.08``, ``>= 95%`` matched elements, cosine ``>= 0.995``, and ``max_rel_l2 <= 0.10``).
 
-    Returns ``(all_ok, max_abs, max_rel)``. For floating-point outputs, ``max_rel`` holds
-    the maximum element-wise relative excess beyond the effective ``atol``; when the
-    tensor-level ``max_rel_l2`` guard trips, ``max_rel`` is raised to
-    ``max(max_rel, rel_l2)`` while preserving the 3-tuple return contract.
-    """
-    del (
-        inputs
-    )  # Reserved for signature compatibility; comparison is strictly op-agnostic.
-    eff_max_rel_l2 = _validate_max_rel_l2(max_rel_l2)
-
-    if isinstance(ref_out, (tuple, list)) or isinstance(cand_out, (tuple, list)):
-        if not (
-            isinstance(ref_out, (tuple, list))
-            and isinstance(cand_out, (tuple, list))
-            and len(cand_out) == len(ref_out)
-            and len(ref_out) > 0
-        ):
-            raise RuntimeError("Candidate and reference output structure mismatch")
-
-        exp_list = (
-            expected_dtypes
-            if isinstance(expected_dtypes, list)
-            and len(expected_dtypes) == len(ref_out)
-            else [None] * len(ref_out)
-        )
-        all_ok = True
-        max_abs = 0.0
-        max_rel = 0.0
-        for cand_item, ref_item, exp_dt in zip(
-            cand_out, ref_out, exp_list, strict=True
-        ):
-            item_ok, item_abs, item_rel = compare_outputs(
-                cand_item,
-                ref_item,
-                atol=atol,
-                rtol=rtol,
-                expected_dtypes=exp_dt,
-                scale_atol_by_rms=scale_atol_by_rms,
-                max_rel_l2=eff_max_rel_l2,
-                quantized_inputs=quantized_inputs,
-            )
-            all_ok = all_ok and item_ok
-            max_abs = max(max_abs, item_abs)
-            max_rel = max(max_rel, item_rel)
-        return all_ok, max_abs, max_rel
-
-    exp_dt_str = expected_dtypes if isinstance(expected_dtypes, str) else None
-    _, cand_dtype = validate_single_tensor_meta(
-        cand_out, ref_out, expected_dtype=exp_dt_str
-    )
-
-    if int(ref_out.numel()) == 0 and int(cand_out.numel()) == 0:
-        return True, 0.0, 0.0
-
-    if is_discrete_or_packed_dtype(cand_dtype, cand_out):
-        vec_int = _try_vectorized_torch_compare(
-            cand_out,
-            ref_out,
-            cand_dtype=cand_dtype,
-            eff_atol=atol,
-            eff_rtol=rtol,
-            min_matched_ratio=1.0,
-            min_cos=None,
-            scale_atol_by_rms=False,
-            max_rel_l2=None,
-        )
-        if vec_int is not None:
-            return vec_int
-        cand_ints = _tensor_flat_ints(cand_out)
-        ref_ints = _tensor_flat_ints(ref_out)
-        if cand_ints == ref_ints:
-            return True, 0.0, 0.0
-        max_diff = float(
-            max(abs(cv - rv) for cv, rv in zip(cand_ints, ref_ints, strict=True))
-        )
-        return False, max_diff, max_diff
-
+def _resolve_effective_tolerances(
+    *,
+    cand_dtype: str,
+    atol: float,
+    rtol: float,
+    max_rel_l2: float | None,
+    resolved_tier: QuantPrecisionTier | None,
+) -> tuple[float, float, float, float | None, float | None]:
+    """Compute ``(eff_atol, eff_rtol, min_matched_ratio, min_cos, eff_max_rel_l2)``."""
     eff_atol = atol
     eff_rtol = rtol
     min_matched_ratio = 1.0
     min_cos: float | None = None
+    eff_max_rel_l2 = _validate_max_rel_l2(max_rel_l2)
     caller_left_default_tol = (atol >= DEFAULT_ATOL) and (rtol >= DEFAULT_RTOL)
 
-    if is_low_bit_quant_float_dtype(cand_dtype) and caller_left_default_tol:
+    is_quant_leaf = is_low_bit_quant_float_dtype(cand_dtype)
+    if is_quant_leaf and caller_left_default_tol:
         eff_atol = max(eff_atol, 2e-2)
         eff_rtol = max(eff_rtol, 2e-2)
         min_matched_ratio = 0.99
         min_cos = 0.998
 
-    if quantized_inputs and caller_left_default_tol:
-        eff_atol = max(eff_atol, QUANTIZED_INPUT_ATOL)
-        eff_rtol = max(eff_rtol, QUANTIZED_INPUT_RTOL)
-        min_matched_ratio = min(min_matched_ratio, QUANTIZED_INPUT_MIN_MATCHED_RATIO)
-        min_cos = (
-            QUANTIZED_INPUT_MIN_COS
-            if min_cos is None
-            else max(min_cos, QUANTIZED_INPUT_MIN_COS)
-        )
+    if resolved_tier is not None and caller_left_default_tol:
+        eff_atol = resolved_tier.base_atol
+        eff_rtol = resolved_tier.rtol
+        min_matched_ratio = resolved_tier.min_matched_ratio
+        if is_quant_leaf and resolved_tier.tier_id in (
+            "quant_8bit",
+            "quant_8bit_output",
+        ):
+            min_cos = (
+                0.998
+                if resolved_tier.min_cos is None
+                else max(0.998, resolved_tier.min_cos)
+            )
+        else:
+            min_cos = resolved_tier.min_cos
         eff_max_rel_l2 = (
-            min(eff_max_rel_l2, QUANTIZED_INPUT_MAX_REL_L2)
+            min(eff_max_rel_l2, resolved_tier.max_rel_l2)
             if eff_max_rel_l2 is not None
-            else QUANTIZED_INPUT_MAX_REL_L2
+            else resolved_tier.max_rel_l2
         )
 
-    vec_res = _try_vectorized_torch_compare(
-        cand_out,
-        ref_out,
-        cand_dtype=cand_dtype,
-        eff_atol=eff_atol,
-        eff_rtol=eff_rtol,
-        min_matched_ratio=min_matched_ratio,
-        min_cos=min_cos,
-        scale_atol_by_rms=scale_atol_by_rms,
-        max_rel_l2=eff_max_rel_l2,
-    )
-    if vec_res is not None:
-        return vec_res
+    return eff_atol, eff_rtol, min_matched_ratio, min_cos, eff_max_rel_l2
 
-    cand_vals = _tensor_flat_floats(cand_out)
-    ref_vals = _tensor_flat_floats(ref_out)
+
+def _compare_float_sequences(
+    cand_vals: Sequence[float],
+    ref_vals: Sequence[float],
+    *,
+    cand_dtype: str,
+    eff_atol: float,
+    eff_rtol: float,
+    min_matched_ratio: float,
+    min_cos: float | None,
+    scale_atol_by_rms: bool,
+    eff_max_rel_l2: float | None,
+) -> tuple[bool, float, float]:
+    """Compare equal-length float sequences with fail-closed NaN/Inf and RMS/rel_l2 guards."""
     if len(cand_vals) != len(ref_vals) or not ref_vals:
         raise RuntimeError("Empty or mismatched tensor element buffer")
 
@@ -699,6 +628,480 @@ def compare_outputs(
     return all_ok, max_abs, max_rel
 
 
+def compare_outputs(
+    cand_out: Any,
+    ref_out: Any,
+    *,
+    atol: float = DEFAULT_ATOL,
+    rtol: float = DEFAULT_RTOL,
+    expected_dtypes: Any = None,
+    inputs: Sequence[Any] | None = None,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
+    max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
+    precision_tier: QuantPrecisionTier | str | None = None,
+    quantized_inputs: bool = False,
+) -> tuple[bool, float, float]:
+    """Compare candidate vs reference tensor or tuple/list PyTree outputs op-agnostically.
+
+    Enforces exact container arity, shape parity, dtype parity, finiteness (allowing matching
+    ``-inf`` values and rejecting all-NaN / any-NaN references), exact equality on
+    integer/bool/packed tensors, vectorized ``allclose`` on floating-point tensors with
+    per-output RMS-scaled ``atol`` and ``max_rel_l2`` degeneracy guard, FP8 output tolerances,
+    and declarative ``QuantPrecisionTier`` envelopes (with ``quantized_inputs=True`` mapped
+    to ``TIER_QUANT_8BIT`` when ``precision_tier`` is omitted).
+
+    Returns ``(all_ok, max_abs, max_rel)``.
+    """
+    del (
+        inputs
+    )  # Reserved for signature compatibility; comparison is strictly op-agnostic.
+    resolved_tier = _resolve_precision_tier_arg(
+        precision_tier, quantized_inputs=quantized_inputs
+    )
+    eff_max_rel_l2 = _validate_max_rel_l2(max_rel_l2)
+
+    if isinstance(ref_out, (tuple, list)) or isinstance(cand_out, (tuple, list)):
+        if not (
+            isinstance(ref_out, (tuple, list))
+            and isinstance(cand_out, (tuple, list))
+            and len(cand_out) == len(ref_out)
+            and len(ref_out) > 0
+        ):
+            raise RuntimeError("Candidate and reference output structure mismatch")
+
+        exp_list = (
+            expected_dtypes
+            if isinstance(expected_dtypes, list)
+            and len(expected_dtypes) == len(ref_out)
+            else [None] * len(ref_out)
+        )
+        all_ok = True
+        max_abs = 0.0
+        max_rel = 0.0
+        for cand_item, ref_item, exp_dt in zip(
+            cand_out, ref_out, exp_list, strict=True
+        ):
+            item_ok, item_abs, item_rel = compare_outputs(
+                cand_item,
+                ref_item,
+                atol=atol,
+                rtol=rtol,
+                expected_dtypes=exp_dt,
+                scale_atol_by_rms=scale_atol_by_rms,
+                max_rel_l2=eff_max_rel_l2,
+                precision_tier=resolved_tier,
+                quantized_inputs=quantized_inputs,
+            )
+            all_ok = all_ok and item_ok
+            max_abs = max(max_abs, item_abs)
+            max_rel = max(max_rel, item_rel)
+        return all_ok, max_abs, max_rel
+
+    exp_dt_str = expected_dtypes if isinstance(expected_dtypes, str) else None
+    _, cand_dtype = validate_single_tensor_meta(
+        cand_out, ref_out, expected_dtype=exp_dt_str
+    )
+
+    if int(ref_out.numel()) == 0 and int(cand_out.numel()) == 0:
+        return True, 0.0, 0.0
+
+    if is_discrete_or_packed_dtype(cand_dtype, cand_out):
+        vec_int = _try_vectorized_torch_compare(
+            cand_out,
+            ref_out,
+            cand_dtype=cand_dtype,
+            eff_atol=atol,
+            eff_rtol=rtol,
+            min_matched_ratio=1.0,
+            min_cos=None,
+            scale_atol_by_rms=False,
+            max_rel_l2=None,
+        )
+        if vec_int is not None:
+            return vec_int
+        cand_ints = _tensor_flat_ints(cand_out)
+        ref_ints = _tensor_flat_ints(ref_out)
+        if cand_ints == ref_ints:
+            return True, 0.0, 0.0
+        max_diff = float(
+            max(abs(cv - rv) for cv, rv in zip(cand_ints, ref_ints, strict=True))
+        )
+        return False, max_diff, max_diff
+
+    eff_atol, eff_rtol, min_matched_ratio, min_cos, eff_max_rel_l2 = (
+        _resolve_effective_tolerances(
+            cand_dtype=cand_dtype,
+            atol=atol,
+            rtol=rtol,
+            max_rel_l2=eff_max_rel_l2,
+            resolved_tier=resolved_tier,
+        )
+    )
+
+    vec_res = _try_vectorized_torch_compare(
+        cand_out,
+        ref_out,
+        cand_dtype=cand_dtype,
+        eff_atol=eff_atol,
+        eff_rtol=eff_rtol,
+        min_matched_ratio=min_matched_ratio,
+        min_cos=min_cos,
+        scale_atol_by_rms=scale_atol_by_rms,
+        max_rel_l2=eff_max_rel_l2,
+    )
+    if vec_res is not None:
+        return vec_res
+
+    cand_vals = _tensor_flat_floats(cand_out)
+    ref_vals = _tensor_flat_floats(ref_out)
+    return _compare_float_sequences(
+        cand_vals,
+        ref_vals,
+        cand_dtype=cand_dtype,
+        eff_atol=eff_atol,
+        eff_rtol=eff_rtol,
+        min_matched_ratio=min_matched_ratio,
+        min_cos=min_cos,
+        scale_atol_by_rms=scale_atol_by_rms,
+        eff_max_rel_l2=eff_max_rel_l2,
+    )
+
+
+def _cosine_similarity_floats(
+    a_vals: Sequence[float], b_vals: Sequence[float]
+) -> float:
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for av, bv in zip(a_vals, b_vals, strict=True):
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+    if na <= 1e-24 and nb <= 1e-24:
+        return 1.0
+    if na <= 1e-24 or nb <= 1e-24:
+        return 0.0
+    return dot / math.sqrt(na * nb)
+
+
+def _check_tri_finite_and_nan(
+    cand_vals: Sequence[float],
+    stock_vals: Sequence[float],
+    fp32_vals: Sequence[float],
+) -> tuple[
+    bool,
+    list[float],
+    list[float],
+    list[float],
+    list[str],
+]:
+    """Extract finite triples while enforcing fail-closed all-NaN / any-NaN reference guards."""
+    if not (len(cand_vals) == len(stock_vals) == len(fp32_vals)) or not fp32_vals:
+        raise RuntimeError("Empty or mismatched dual-reference tensor buffer")
+
+    nan_fp32_count = sum(1 for v in fp32_vals if math.isnan(v))
+    if nan_fp32_count == len(fp32_vals):
+        return (
+            False,
+            [],
+            [],
+            [],
+            [
+                (
+                    f"VERIFIER_PARITY_ALL_NAN_REFERENCE: fp32 reference contains 0 non-NaN elements "
+                    f"(len={len(fp32_vals)})"
+                )
+            ],
+        )
+    if nan_fp32_count > 0:
+        first_nan = next(i for i, v in enumerate(fp32_vals) if math.isnan(v))
+        return (
+            False,
+            [],
+            [],
+            [],
+            [
+                (
+                    f"VERIFIER_PARITY_NAN_REFERENCE: fp32 reference emitted NaN at idx={first_nan} "
+                    f"({nan_fp32_count}/{len(fp32_vals)} NaN elements)"
+                )
+            ],
+        )
+
+    nan_stock_count = sum(1 for v in stock_vals if math.isnan(v))
+    if nan_stock_count == len(stock_vals):
+        return (
+            False,
+            [],
+            [],
+            [],
+            [
+                (
+                    f"VERIFIER_PARITY_ALL_NAN_REFERENCE: stock reference contains 0 non-NaN elements "
+                    f"(len={len(stock_vals)})"
+                )
+            ],
+        )
+    if nan_stock_count > 0:
+        first_nan = next(i for i, v in enumerate(stock_vals) if math.isnan(v))
+        return (
+            False,
+            [],
+            [],
+            [],
+            [
+                (
+                    f"VERIFIER_PARITY_NAN_REFERENCE: stock reference emitted NaN at idx={first_nan} "
+                    f"({nan_stock_count}/{len(stock_vals)} NaN elements)"
+                )
+            ],
+        )
+
+    fin_c: list[float] = []
+    fin_s: list[float] = []
+    fin_f: list[float] = []
+    for idx, (cv, sv, fv) in enumerate(
+        zip(cand_vals, stock_vals, fp32_vals, strict=True)
+    ):
+        if cv == float("-inf") and sv == float("-inf") and fv == float("-inf"):
+            continue
+        if not (math.isfinite(cv) and math.isfinite(sv) and math.isfinite(fv)):
+            return (
+                False,
+                [],
+                [],
+                [],
+                [
+                    (
+                        f"VERIFIER_PARITY_NONFINITE_MISMATCH: non-finite mismatch at idx={idx} "
+                        f"(cand={cv}, stock={sv}, fp32={fv})"
+                    )
+                ],
+            )
+        fin_c.append(cv)
+        fin_s.append(sv)
+        fin_f.append(fv)
+
+    return True, fin_c, fin_s, fin_f, []
+
+
+def _try_vectorized_dual_reference_extract(
+    cand_out: Any,
+    stock_out: Any,
+    fp32_ref_out: Any,
+) -> tuple[bool, list[float], list[float], list[float]] | None:
+    """Convert real torch.Tensor dual-reference triples to float lists or None for non-torch."""
+    if (
+        hasattr(cand_out, "_vals")
+        or hasattr(stock_out, "_vals")
+        or hasattr(fp32_ref_out, "_vals")
+    ):
+        return None
+    if not (
+        callable(getattr(cand_out, "detach", None))
+        and callable(getattr(stock_out, "detach", None))
+        and callable(getattr(fp32_ref_out, "detach", None))
+        and callable(getattr(cand_out, "reshape", None))
+    ):
+        return None
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        try:
+            import torch as torch_mod  # type: ignore[no-redef]
+        except Exception:
+            return None
+    tensor_cls = getattr(torch_mod, "Tensor", None)
+    if isinstance(tensor_cls, type) and not (
+        isinstance(cand_out, tensor_cls)
+        and isinstance(stock_out, tensor_cls)
+        and isinstance(fp32_ref_out, tensor_cls)
+    ):
+        return None
+    c_vals = [float(v) for v in cand_out.detach().cpu().float().reshape(-1).tolist()]
+    s_vals = [float(v) for v in stock_out.detach().cpu().float().reshape(-1).tolist()]
+    f_vals = [
+        float(v) for v in fp32_ref_out.detach().cpu().float().reshape(-1).tolist()
+    ]
+    return True, c_vals, s_vals, f_vals
+
+
+def compare_outputs_dual_reference(
+    cand_out: Any,
+    stock_out: Any,
+    fp32_ref_out: Any,
+    *,
+    precision_tier: QuantPrecisionTier | str,
+    num_quant_blocks: int = 1,
+    output_dtype: str | None = None,
+    atol: float | None = None,
+    rtol: float | None = None,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
+    max_rel_l2: float | None = None,
+) -> tuple[bool, float, float, list[str]]:
+    """Enforce static ``QuantPrecisionTier`` + 4-bit Dual-Reference Non-Degradation Invariant.
+
+    Compares ``cand_out`` simultaneously against ``stock_out`` and exact ``fp32_ref_out``.
+    Violations fail closed with ``VERIFIER_DUAL_REF_L2_EXCEEDED`` and/or
+    ``VERIFIER_DUAL_REF_COSINE_EXCEEDED`` (plus ``VERIFIER_PARITY_ALL_NAN_REFERENCE`` /
+    ``VERIFIER_PARITY_NAN_REFERENCE`` on non-finite references).
+    """
+    tier = (
+        precision_tier
+        if isinstance(precision_tier, QuantPrecisionTier)
+        else get_precision_tier(precision_tier)
+    )
+
+    if (
+        isinstance(cand_out, (tuple, list))
+        or isinstance(stock_out, (tuple, list))
+        or isinstance(fp32_ref_out, (tuple, list))
+    ):
+        if not (
+            isinstance(cand_out, (tuple, list))
+            and isinstance(stock_out, (tuple, list))
+            and isinstance(fp32_ref_out, (tuple, list))
+            and len(cand_out) == len(stock_out) == len(fp32_ref_out)
+            and len(cand_out) > 0
+        ):
+            raise RuntimeError("Candidate and dual-reference output structure mismatch")
+        all_ok = True
+        max_abs = 0.0
+        max_rel = 0.0
+        all_errors: list[str] = []
+        for c_item, s_item, f_item in zip(
+            cand_out, stock_out, fp32_ref_out, strict=True
+        ):
+            item_ok, item_abs, item_rel, item_errs = compare_outputs_dual_reference(
+                c_item,
+                s_item,
+                f_item,
+                precision_tier=tier,
+                num_quant_blocks=num_quant_blocks,
+                output_dtype=output_dtype,
+                atol=atol,
+                rtol=rtol,
+                scale_atol_by_rms=scale_atol_by_rms,
+                max_rel_l2=max_rel_l2,
+            )
+            all_ok = all_ok and item_ok
+            max_abs = max(max_abs, item_abs)
+            max_rel = max(max_rel, item_rel)
+            all_errors.extend(item_errs)
+        return all_ok, max_abs, max_rel, all_errors
+
+    exp_dt_str = canonical_dtype_name(output_dtype) if output_dtype else None
+    cand_shape, cand_dtype = validate_single_tensor_meta(
+        cand_out, stock_out, expected_dtype=exp_dt_str or None
+    )
+    if getattr(fp32_ref_out, "shape", None) is None or not callable(
+        getattr(fp32_ref_out, "numel", None)
+    ):
+        raise RuntimeError("FP32 reference output is not a valid tensor")
+    fp32_shape = tuple(int(d) for d in fp32_ref_out.shape)
+    if fp32_shape != cand_shape:
+        raise RuntimeError(
+            f"Output shape mismatch: candidate {cand_shape} != fp32 reference {fp32_shape}"
+        )
+
+    if int(cand_out.numel()) == 0:
+        return True, 0.0, 0.0, []
+
+    if is_discrete_or_packed_dtype(cand_dtype, cand_out):
+        ok_s, abs_s, rel_s = compare_outputs(
+            cand_out,
+            stock_out,
+            expected_dtypes=cand_dtype,
+            precision_tier=tier,
+        )
+        errs = (
+            []
+            if ok_s
+            else [
+                f"VERIFIER_DISCRETE_MISMATCH: max_diff={abs_s} against stock reference"
+            ]
+        )
+        return ok_s, abs_s, rel_s, errs
+
+    eff_atol = tier.base_atol if atol is None else float(atol)
+    eff_rtol = tier.rtol if rtol is None else float(rtol)
+    eff_max_rel_l2 = (
+        tier.max_rel_l2 if max_rel_l2 is None else _validate_max_rel_l2(max_rel_l2)
+    )
+
+    vec_extract = _try_vectorized_dual_reference_extract(
+        cand_out, stock_out, fp32_ref_out
+    )
+    if vec_extract is not None:
+        _, cand_vals, stock_vals, fp32_vals = vec_extract
+    else:
+        cand_vals = _tensor_flat_floats(cand_out)
+        stock_vals = _tensor_flat_floats(stock_out)
+        fp32_vals = _tensor_flat_floats(fp32_ref_out)
+
+    fin_ok, fin_c, fin_s, fin_f, fin_errs = _check_tri_finite_and_nan(
+        cand_vals, stock_vals, fp32_vals
+    )
+    if not fin_ok:
+        return False, float("inf"), float("inf"), fin_errs
+
+    static_ok, max_abs, max_rel = _compare_float_sequences(
+        cand_vals,
+        fp32_vals,
+        cand_dtype=cand_dtype,
+        eff_atol=eff_atol,
+        eff_rtol=eff_rtol,
+        min_matched_ratio=tier.min_matched_ratio,
+        min_cos=tier.min_cos,
+        scale_atol_by_rms=scale_atol_by_rms,
+        eff_max_rel_l2=eff_max_rel_l2,
+    )
+    errors: list[str] = []
+    if not static_ok:
+        errors.append(
+            f"VERIFIER_STATIC_TIER_FAILED ({tier.tier_id}): max_abs={max_abs:.6g}, max_rel={max_rel:.6g}"
+        )
+
+    if not fin_f:
+        return static_ok, max_abs, max_rel, errors
+
+    fp32_norm = scaled_l2_norm_floats(fin_f)
+    denom = max(fp32_norm, 1e-12)
+    e_cand = scaled_l2_distance_floats(fin_c, fin_f) / denom
+    e_stock = scaled_l2_distance_floats(fin_s, fin_f) / denom
+    cos_cand = _cosine_similarity_floats(fin_c, fin_f)
+    cos_stock = _cosine_similarity_floats(fin_s, fin_f)
+
+    if tier.requires_dual_reference:
+        stat_margin, out_ulp_floor, max_cand_rel_l2, min_cand_cosine = (
+            compute_dual_reference_bounds(
+                num_quant_blocks=num_quant_blocks,
+                output_dtype=exp_dt_str or cand_dtype,
+                stock_rel_l2=e_stock,
+                stock_cosine=cos_stock,
+            )
+        )
+        if e_cand > max_cand_rel_l2:
+            static_ok = False
+            if math.isfinite(max_rel):
+                max_rel = max(max_rel, e_cand)
+            errors.append(
+                f"VERIFIER_DUAL_REF_L2_EXCEEDED: cand_rel_l2={e_cand:.6f} > "
+                f"limit={max_cand_rel_l2:.6f} (stock_rel_l2={e_stock:.6f}, "
+                f"stat_margin={stat_margin:.4f}, out_ulp={out_ulp_floor:.6f})"
+            )
+        if cos_cand < min_cand_cosine:
+            static_ok = False
+            if math.isfinite(max_rel):
+                max_rel = max(max_rel, 1.0 - cos_cand)
+            errors.append(
+                f"VERIFIER_DUAL_REF_COSINE_EXCEEDED: cand_cos={cos_cand:.6f} < "
+                f"limit={min_cand_cosine:.6f} (stock_cos={cos_stock:.6f}, "
+                f"stat_margin={stat_margin:.4f})"
+            )
+
+    return static_ok, max_abs, max_rel, errors
+
+
 __all__ = [
     "CORE_STRESS_PROFILE_NAMES",
     "DEFAULT_ATOL",
@@ -721,7 +1124,9 @@ __all__ = [
     "SUPPORTED_DTYPE_NAMES",
     "canonical_dtype_name",
     "compare_outputs",
+    "compare_outputs_dual_reference",
     "dtype_min_subnormal_ulp",
+    "is_discrete_or_packed_dtype",
     "is_low_bit_quant_float_dtype",
     "resolve_torch_dtype",
     "resolve_verifier_device",

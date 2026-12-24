@@ -4437,3 +4437,205 @@ def test_partial_pass_manifest_filter_drops_failed_entry_source_path() -> None:
     assert "LICENSE" in filtered["checksums"]
     assert "sources/act_drop.cu" not in filtered["checksums"]
     assert "kernels/act_drop/kernel.cubin" not in filtered["checksums"]
+
+
+def test_launch_table_admits_fp4_and_e8m0_and_validate_capture_unit_quant_roles() -> (
+    None
+):
+    """Admit fp4_e2m1_x2/float4_e2m1fn_x2/fp8_e8m0fnu/float8_e8m0fnu in ABI & validate CaptureUnit."""
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel.device_launcher import (
+        ALLOWED_DLPACK_DTYPES,
+        DLPACK_DTYPE_BYTES,
+        LaunchTable,
+        canonical_dlpack_dtype,
+    )
+    from gpustack_engine_sentinel.kernel_loader import _dlpack_to_torch_dtype
+    from gpustack_engine_sentinel.probe import (
+        CAPTURE_UNIT_SCHEMA_VERSION,
+        format_local_kernel_key,
+        validate_capture_unit,
+    )
+
+    for tok in ("fp4_e2m1_x2", "float4_e2m1fn_x2", "fp8_e8m0fnu", "float8_e8m0fnu"):
+        assert tok in ALLOWED_DLPACK_DTYPES
+        assert DLPACK_DTYPE_BYTES[tok] == 1
+
+    assert canonical_dlpack_dtype("float4_e2m1fn_x2") == "fp4_e2m1_packed"
+    assert canonical_dlpack_dtype("fp4_e2m1_x2") == "fp4_e2m1_packed"
+    assert canonical_dlpack_dtype("float8_e8m0fnu") == "ue8m0"
+    assert canonical_dlpack_dtype("fp8_e8m0fnu") == "ue8m0"
+
+    stub_torch = SimpleNamespace(
+        float4_e2m1fn_x2="torch.float4_e2m1fn_x2",
+        float8_e8m0fnu="torch.float8_e8m0fnu",
+    )
+    assert _dlpack_to_torch_dtype(stub_torch, "fp4_e2m1_x2") == "torch.float4_e2m1fn_x2"
+    assert (
+        _dlpack_to_torch_dtype(stub_torch, "float8_e8m0fnu") == "torch.float8_e8m0fnu"
+    )
+
+    cubin_100a = _make_elf64(e_type=ET_EXEC, e_machine=EM_CUDA, e_flags=100)
+    base_lt = _make_rmsnorm_launch_table(
+        architecture="sm_100a",
+        source_dsl="cuda_cpp_ptx",
+        dtype="fp4_e2m1_x2",
+    )
+    lt_nvfp4_dict = base_lt.to_dict()
+    lt_nvfp4_dict["abiBinding"]["inputs"] = [
+        {"name": "x", "role": "tensor", "dtype": "fp4_e2m1_x2", "minAlignBytes": 16},
+        {
+            "name": "w",
+            "role": "tensor",
+            "dtype": "float4_e2m1fn_x2",
+            "minAlignBytes": 16,
+        },
+        {
+            "name": "scale",
+            "role": "tensor",
+            "dtype": "fp8_e8m0fnu",
+            "minAlignBytes": 16,
+        },
+        {
+            "name": "scale2",
+            "role": "tensor",
+            "dtype": "float8_e8m0fnu",
+            "minAlignBytes": 16,
+        },
+    ]
+    lt_nvfp4_dict["abiBinding"]["outputs"] = [
+        {"name": "out", "role": "tensor", "dtype": "bf16", "minAlignBytes": 16},
+    ]
+    lt_nvfp4_dict["specializationPredicates"] = [
+        {"kind": "dtype_exact", "target": "input:0", "value": "fp4_e2m1_x2"},
+        {"kind": "dtype_exact", "target": "input:2", "value": "fp8_e8m0fnu"},
+    ]
+    lt_nvfp4_dict["buckets"][0]["kernelParams"] = [
+        {"name": "x", "source": "input_ptr:0", "kind": "ptr", "offset": 0, "size": 8},
+        {"name": "w", "source": "input_ptr:1", "kind": "ptr", "offset": 8, "size": 8},
+        {
+            "name": "scale",
+            "source": "input_ptr:2",
+            "kind": "ptr",
+            "offset": 16,
+            "size": 8,
+        },
+        {
+            "name": "scale2",
+            "source": "input_ptr:3",
+            "kind": "ptr",
+            "offset": 24,
+            "size": 8,
+        },
+        {
+            "name": "out",
+            "source": "output_ptr:0",
+            "kind": "ptr",
+            "offset": 32,
+            "size": 8,
+        },
+        {"name": "eps", "source": "scalar:eps", "kind": "f32", "offset": 40, "size": 4},
+        {
+            "name": "num_tokens",
+            "source": "dim:input:0:0",
+            "kind": "i32",
+            "offset": 44,
+            "size": 4,
+        },
+    ]
+    lt_nvfp4 = LaunchTable.from_json(json.dumps(lt_nvfp4_dict))
+    findings_cuda = audit_cuda_cubin_binary(
+        binary_bytes=cubin_100a,
+        expected_arch="sm_100a",
+        launch_table=lt_nvfp4,
+        invoke_tool=False,
+    )
+    assert [f for f in findings_cuda if f.severity == "error"] == []
+
+    hsaco_950 = _make_elf64(
+        e_type=ET_DYN, e_machine=EM_AMDGPU, e_flags=ROCM_EF_AMDGPU_MACH["gfx950"]
+    )
+    lt_mxfp4_dict = dict(lt_nvfp4_dict)
+    lt_mxfp4_dict["architecture"] = "gfx950"
+    lt_mxfp4_dict["sourceDsl"] = "hip_cpp"
+    lt_mxfp4_dict["minDriverVersion"] = "6.2"
+    lt_mxfp4_dict["toolkitVersion"] = "6.2"
+    lt_mxfp4 = LaunchTable.from_json(json.dumps(lt_mxfp4_dict))
+    findings_rocm = audit_rocm_hsaco_binary(
+        binary_bytes=hsaco_950,
+        expected_arch="gfx950",
+        launch_table=lt_mxfp4,
+        invoke_tool=False,
+    )
+    assert [f for f in findings_rocm if f.severity == "error"] == []
+
+    # validate_capture_unit accepts valid quantFormat + role and rejects invalid/incompatible ones
+    key_nvfp4 = format_local_kernel_key(
+        engine="vllm",
+        engine_version="0.34.0",
+        manufacturer="nvidia",
+        arch="sm_100a",
+        op_family="custom_op",
+        const_axes={"k_local": 4096},
+        input_dtypes=["uint8", "uint8", "float8_e4m3fn", "float8_e4m3fn"],
+        output_dtypes=["bfloat16"],
+    )
+    cu_ok = validate_capture_unit(
+        {
+            "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+            "captureId": "cap_nvfp4_ok",
+            "kind": "custom_op",
+            "localKernelKey": key_nvfp4,
+            "targetOp": "torch.ops.vllm.cutlass_scaled_fp4_mm",
+            "quantFormat": "nvfp4_w4a4",
+            "inputs": [
+                {"name": "x", "dtype": "uint8", "role": "activation"},
+                {"name": "weight", "dtype": "uint8", "role": "weight"},
+                {"name": "x_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+                {"name": "w_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+                {"name": "topk_ids", "dtype": "int32", "role": "routing_index"},
+            ],
+        }
+    )
+    assert cu_ok["quantFormat"] == "nvfp4_w4a4"
+
+    # Unknown quantFormat fails closed
+    with pytest.raises(ValueError, match="quantFormat"):
+        validate_capture_unit(
+            {
+                "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+                "captureId": "cap_bad_qf",
+                "kind": "custom_op",
+                "localKernelKey": key_nvfp4,
+                "targetOp": "torch.ops.vllm.cutlass_scaled_fp4_mm",
+                "quantFormat": "unknown_quant_9bit",
+            }
+        )
+
+    # Unknown tensor role fails closed
+    with pytest.raises(ValueError, match="role"):
+        validate_capture_unit(
+            {
+                "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+                "captureId": "cap_bad_role",
+                "kind": "custom_op",
+                "localKernelKey": key_nvfp4,
+                "targetOp": "torch.ops.vllm.cutlass_scaled_fp4_mm",
+                "inputs": [{"name": "x", "dtype": "uint8", "role": "bogus_role"}],
+            }
+        )
+
+    # Role + dtype mismatch against quantFormat fails closed
+    with pytest.raises(ValueError, match="CAPTURE_UNIT_QUANT_ROLE_DTYPE_MISMATCH"):
+        validate_capture_unit(
+            {
+                "schemaVersion": CAPTURE_UNIT_SCHEMA_VERSION,
+                "captureId": "cap_role_mismatch",
+                "kind": "custom_op",
+                "localKernelKey": key_nvfp4,
+                "targetOp": "torch.ops.vllm.cutlass_scaled_fp4_mm",
+                "quantFormat": "nvfp4_w4a4",
+                "inputs": [{"name": "weight", "dtype": "int32", "role": "weight"}],
+            }
+        )
