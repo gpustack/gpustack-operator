@@ -6,7 +6,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: mig
     modeldeployment.gpustack.ai/pod-spec-hash: 9d91f505cbffc87a86c43ab92feeabd8f16e4fdf0e992d55f3b4c75648a2a3db
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: mig
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -61,6 +61,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE
@@ -156,7 +172,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: sliced
     modeldeployment.gpustack.ai/pod-spec-hash: 24572c1c90b1b8ed4eb5a1a0685e2866e6699b30e8c4b74acc2eb668225af01a
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: sliced
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -211,6 +227,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE

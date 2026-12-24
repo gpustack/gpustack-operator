@@ -7,7 +7,7 @@ metadata:
     kueue.x-k8s.io/role-hash: ascend-a5-roce
     model-transfer.gpustack.ai/delivery: Remote
     modeldeployment.gpustack.ai/pod-spec-hash: f56b4e186dee41c0d9693c1b589fe447734790bf6c72edfb0ad7872f80af2dd8
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: ascend-a5-roce
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -74,6 +74,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: GPUSTACK_MODEL_TRANSFER_ARTIFACT
       value: qwen-72b
     - name: GPUSTACK_MODEL_TRANSFER_ARTIFACT_UID
@@ -249,7 +265,7 @@ metadata:
     kueue.x-k8s.io/role-hash: ascend-a5-ub
     model-transfer.gpustack.ai/delivery: Remote
     modeldeployment.gpustack.ai/pod-spec-hash: 7264b9a012e72d64d7bb8a1c03f682b9c7d8d3dfbdc52c93cf8d9c17a4ff2262
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: ascend-a5-ub
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -316,6 +332,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: GPUSTACK_MODEL_TRANSFER_ARTIFACT
       value: qwen-72b
     - name: GPUSTACK_MODEL_TRANSFER_ARTIFACT_UID

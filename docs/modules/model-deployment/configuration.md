@@ -198,9 +198,14 @@ If a non-privileged role enables Engram host-memory offload, the operator grants
 ### Compilation cache and timeout
 
 Managed roles mount the `DirectoryOrCreate` `HostPath` volume `gpustack-compile-cache` at
-`/var/lib/gpustack/cache`. The operator also defaults `VLLM_CACHE_ROOT` or `SGLANG_CACHE_DIR` and
-seven startup cache paths: `HF_HUB_CACHE`, `HF_XET_CACHE`, `PIP_CACHE_DIR`, `TORCH_HOME`,
-`FLASHINFER_WORKSPACE_BASE`, `TORCHINDUCTOR_CACHE_DIR` and `TRITON_CACHE_DIR`.
+`/var/lib/gpustack/cache`. The operator defaults `VLLM_CACHE_ROOT` on vLLM, or `SGLANG_CACHE_DIR`,
+`SGLANG_JIT_CACHE_DIR`, and `SGLANG_DG_CACHE_DIR` on SGLang.
+
+Shared runtime and JIT cache paths are also defaulted: `HF_HUB_CACHE`, `HF_XET_CACHE`,
+`PIP_CACHE_DIR`, `TORCH_HOME`, `FLASHINFER_WORKSPACE_BASE`, `TORCHINDUCTOR_CACHE_DIR`,
+`TRITON_CACHE_DIR`, `DG_JIT_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, `TVM_FFI_CACHE_DIR`,
+`CUDA_CACHE_PATH`, `AITER_JIT_DIR`, `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR`, and
+`CCACHE_DIR`.
 
 `HF_HOME` credentials stay on container storage. To override the mount, use *`additionalVolumes`*.
 To override a variable, set it in *`roles[].env`*.

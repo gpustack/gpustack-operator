@@ -6,7 +6,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: decode
     modeldeployment.gpustack.ai/pod-spec-hash: 9d72355027b7662e48edcd274affe28c46a51934c7dbec015fabc51fcb478f6c
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: decode
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -79,6 +79,10 @@ spec:
       value: "60000"
     - name: SGLANG_CACHE_DIR
       value: /var/lib/gpustack/cache
+    - name: SGLANG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/sglang-jit
+    - name: SGLANG_DG_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -93,6 +97,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     image: lmsysorg/sglang:v0.5.18
@@ -182,7 +202,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: encode
     modeldeployment.gpustack.ai/pod-spec-hash: 75f0df8a4825d6d49aece8bd313a9074a3e9675c30af0e965751b873f9c4de46
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: encode
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -240,6 +260,10 @@ spec:
       value: "1"
     - name: SGLANG_CACHE_DIR
       value: /var/lib/gpustack/cache
+    - name: SGLANG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/sglang-jit
+    - name: SGLANG_DG_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -254,6 +278,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     image: lmsysorg/sglang:v0.5.18
     lifecycle:
       preStop:
@@ -354,7 +394,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: prefill
     modeldeployment.gpustack.ai/pod-spec-hash: 3593ac2d2b1f73e8b58911e99aa3ad68acc72af8408e2905c1c64330d06383c9
-    modeldeployment.gpustack.ai/render-version: "8"
+    modeldeployment.gpustack.ai/render-version: "9"
     note.gpustack.ai/role: prefill
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -441,6 +481,10 @@ spec:
       value: "60000"
     - name: SGLANG_CACHE_DIR
       value: /var/lib/gpustack/cache
+    - name: SGLANG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/sglang-jit
+    - name: SGLANG_DG_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -455,6 +499,22 @@ spec:
       value: /var/lib/gpustack/cache/inductor
     - name: TRITON_CACHE_DIR
       value: /var/lib/gpustack/cache/triton
+    - name: DG_JIT_CACHE_DIR
+      value: /var/lib/gpustack/cache/deep_gemm
+    - name: TORCH_EXTENSIONS_DIR
+      value: /var/lib/gpustack/cache/torch-extensions
+    - name: TVM_FFI_CACHE_DIR
+      value: /var/lib/gpustack/cache/tvm-ffi
+    - name: CUDA_CACHE_PATH
+      value: /var/lib/gpustack/cache/nv
+    - name: AITER_JIT_DIR
+      value: /var/lib/gpustack/cache/aiter
+    - name: MIOPEN_USER_DB_PATH
+      value: /var/lib/gpustack/cache/miopen/db
+    - name: MIOPEN_CUSTOM_CACHE_DIR
+      value: /var/lib/gpustack/cache/miopen/cache
+    - name: CCACHE_DIR
+      value: /var/lib/gpustack/cache/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     image: lmsysorg/sglang:v0.5.18

@@ -992,9 +992,13 @@ func TestModelDeploymentCompileCacheDefaultedEnv(t *testing.T) {
 			wantEnv: []core.EnvVar{{Name: "VLLM_CACHE_ROOT", Value: ModelDeploymentCompileCacheMountPath}},
 		},
 		{
-			name:    "SGLang spells the same root its own way",
-			engine:  workercore.ModelDeploymentEngineSGLang,
-			wantEnv: []core.EnvVar{{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath}},
+			name:   "SGLang spells the root and extra JIT/DeepGEMM caches its own way",
+			engine: workercore.ModelDeploymentEngineSGLang,
+			wantEnv: []core.EnvVar{
+				{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath},
+				{Name: "SGLANG_JIT_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath + "/sglang-jit"},
+				{Name: "SGLANG_DG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath + "/deep_gemm"},
+			},
 		},
 		{
 			name:    "an engine with no such variable gets nothing rather than a wrong one",
@@ -1009,8 +1013,13 @@ func TestModelDeploymentCompileCacheDefaultedEnv(t *testing.T) {
 		})
 	}
 
-	t.Run("both names are defaulted, so a role's own entry wins", func(t *testing.T) {
-		for _, name := range []string{"VLLM_CACHE_ROOT", "SGLANG_CACHE_DIR"} {
+	t.Run("all engine compile cache names are defaulted, so a role's own entry wins", func(t *testing.T) {
+		for _, name := range []string{
+			"VLLM_CACHE_ROOT",
+			"SGLANG_CACHE_DIR",
+			"SGLANG_JIT_CACHE_DIR",
+			"SGLANG_DG_CACHE_DIR",
+		} {
 			assert.True(t, ModelDeploymentDefaultsEnv(name), "%s is a default, not a refusal", name)
 			for _, engine := range []string{
 				workercore.ModelDeploymentEngineVLLM, workercore.ModelDeploymentEngineSGLang,
