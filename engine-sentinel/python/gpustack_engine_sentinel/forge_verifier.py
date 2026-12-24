@@ -2342,6 +2342,7 @@ def _is_quantized_tensor_dtype(raw_dtype: Any) -> bool:
         return False
     return (
         is_low_bit_quant_float_dtype(canon)
+        or canon == "int8"
         or canon.startswith(("qint", "quint", "mxfp", "nf4", "e8m0", "ue8m0"))
         or canon.endswith(("_x2", "_x4", "e8m0fnu"))
     )
@@ -2755,6 +2756,7 @@ def _compare_outputs(
     rtol: float = DEFAULT_RTOL,
     expected_dtypes: Any = None,
     inputs: Sequence[Any] | None = None,
+    quantized_inputs: bool | None = None,
     scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
     max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
 ) -> tuple[bool, float, float]:
@@ -2763,7 +2765,12 @@ def _compare_outputs(
     ``max_relative_error`` tracks the maximum element-wise relative excess beyond the effective
     ``atol`` and is raised to ``max(max_relative_error, rel_l2)`` when ``max_rel_l2`` trips.
     """
-    del op_family, inputs
+    del op_family
+    has_quant_inputs = (
+        bool(quantized_inputs)
+        if quantized_inputs is not None
+        else (_has_quantized_tensor_input(inputs) if inputs is not None else False)
+    )
     return _tensor_compare_outputs(
         cand_out,
         ref_out,
@@ -2772,6 +2779,7 @@ def _compare_outputs(
         expected_dtypes=expected_dtypes,
         scale_atol_by_rms=scale_atol_by_rms,
         max_rel_l2=max_rel_l2,
+        quantized_inputs=has_quant_inputs,
     )
 
 
@@ -4316,7 +4324,7 @@ def _verify_reference_determinism(
             op_family=op_family,
             atol=1e-6,
             rtol=1e-6,
-            inputs=[_detach_to_cpu(t) for t in inputs],
+            quantized_inputs=False,
         )
         if not ok:
             raise RuntimeError(
@@ -4622,7 +4630,7 @@ def verify_multi_buffer_cuda_graph_parity(
                 atol=atol,
                 rtol=rtol,
                 expected_dtypes=nc_exp_dt,
-                inputs=[_detach_to_cpu(t) for t in non_contiguous_inputs],
+                quantized_inputs=_has_quantized_tensor_input(non_contiguous_inputs),
                 scale_atol_by_rms=scale_atol_by_rms,
                 max_rel_l2=max_rel_l2,
             )
@@ -4793,7 +4801,7 @@ def verify_multi_buffer_cuda_graph_parity(
                     atol=atol,
                     rtol=rtol,
                     expected_dtypes=exp_dt,
-                    inputs=[_detach_to_cpu(t) for t in round_inputs],
+                    quantized_inputs=_has_quantized_tensor_input(round_inputs),
                     scale_atol_by_rms=scale_atol_by_rms,
                     max_rel_l2=max_rel_l2,
                 )
@@ -5552,6 +5560,7 @@ def _verify_graph_gate_outputs(
     if graph_non_contig_check is not None:
         nc_out_path, nc_in_ref = graph_non_contig_check
         nc_in_tensors = _mat(nc_in_ref)
+        nc_has_quant_in = _has_quantized_tensor_input(nc_in_tensors)
         ref_out, exp_dt = _evaluate_reference_fp32(
             torch_mod, ref_fn, nc_in_tensors, cuda_sync
         )
@@ -5570,6 +5579,7 @@ def _verify_graph_gate_outputs(
             atol=thresholds.atol,
             rtol=thresholds.rtol,
             expected_dtypes=exp_dt,
+            quantized_inputs=nc_has_quant_in,
             scale_atol_by_rms=thresholds.scale_atol_by_rms,
             max_rel_l2=thresholds.max_rel_l2,
         )
@@ -5596,6 +5606,7 @@ def _verify_graph_gate_outputs(
             rep_out_path, rep_in_ref, label = replay_entry
             slot_key = None
         rep_in = _mat(rep_in_ref)
+        rep_has_quant_in = _has_quantized_tensor_input(rep_in)
         ref_out, exp_dt = _evaluate_reference_fp32(torch_mod, ref_fn, rep_in, cuda_sync)
         del rep_in
         ref_cpu = _detach_to_cpu(ref_out)
@@ -5633,6 +5644,7 @@ def _verify_graph_gate_outputs(
             atol=thresholds.atol,
             rtol=thresholds.rtol,
             expected_dtypes=exp_dt,
+            quantized_inputs=rep_has_quant_in,
             scale_atol_by_rms=thresholds.scale_atol_by_rms,
             max_rel_l2=thresholds.max_rel_l2,
         )
@@ -6212,6 +6224,7 @@ def _evaluate_entry_with_isolated_candidate(
             ) -> None:
                 nonlocal all_ok, max_abs, max_rel
                 wl_in = _materialize_ref(wl_in_ref)
+                has_quant_in = _has_quantized_tensor_input(wl_in)
                 ref_out, exp_dt = _evaluate_reference_fp32(
                     torch, ref_fn, wl_in, cuda_sync
                 )
@@ -6231,6 +6244,7 @@ def _evaluate_entry_with_isolated_candidate(
                     atol=thresholds.atol,
                     rtol=thresholds.rtol,
                     expected_dtypes=exp_dt,
+                    quantized_inputs=has_quant_in,
                     scale_atol_by_rms=thresholds.scale_atol_by_rms,
                     max_rel_l2=thresholds.max_rel_l2,
                 )
@@ -6524,6 +6538,7 @@ def _evaluate_entry_with_isolated_candidate(
                 if wl_idx not in verified_workloads:
                     _verify_and_cleanup_workload(wl_idx)
 
+            base_parity_ok = all_ok
             graph_gate_report: dict[str, Any] | None = None
             if graph_gate_spec is not None:
                 graph_ok, g_abs, g_rel, graph_gate_report = _verify_graph_gate_outputs(
@@ -6580,6 +6595,7 @@ def _evaluate_entry_with_isolated_candidate(
         "status": "PASSED",
         "correctness": {
             "allclose_passed": all_ok,
+            "base_allclose_passed": base_parity_ok,
             "max_abs_error": max_abs,
             "max_relative_error": max_rel,
         },
@@ -6814,6 +6830,31 @@ def _evaluate_candidate_verdict(
     if status != "PASSED":
         return False, f"evaluation status is {status!r}, expected 'PASSED'"
 
+    correctness = evaluation.get("correctness")
+    if (
+        isinstance(correctness, dict)
+        and "base_allclose_passed" in correctness
+        and correctness["base_allclose_passed"] is not None
+    ):
+        base_allclose_passed = correctness["base_allclose_passed"]
+        if not isinstance(base_allclose_passed, bool):
+            return False, "invalid base_allclose_passed"
+        if not base_allclose_passed:
+            ok_abs, max_abs = _parse_eval_numeric_field(correctness, "max_abs_error")
+            ok_rel, max_rel = _parse_eval_numeric_field(
+                correctness, "max_relative_error"
+            )
+            if not ok_abs or not ok_rel:
+                return False, "invalid max_abs_error or max_relative_error"
+            if not math.isfinite(max_abs) or max_abs < 0.0:
+                return False, f"non-finite or negative max_abs_error: {max_abs}"
+            if not math.isfinite(max_rel) or max_rel < 0.0:
+                return False, f"non-finite or negative max_relative_error: {max_rel}"
+            return (
+                False,
+                f"element-wise allclose check failed (max_abs_error={max_abs}, max_relative_error={max_rel})",
+            )
+
     graph_gate = evaluation.get("graph_gate")
     if graph_gate is not None and (
         not isinstance(graph_gate, dict) or graph_gate.get("passed") is not True
@@ -6823,7 +6864,6 @@ def _evaluate_candidate_verdict(
         )
         return False, reason or "multi-buffer CUDA Graph replay parity gate failed"
 
-    correctness = evaluation.get("correctness")
     if not isinstance(correctness, dict):
         return False, "missing evaluation.correctness"
     ok_abs, max_abs = _parse_eval_numeric_field(correctness, "max_abs_error")

@@ -3954,3 +3954,363 @@ def test_evaluate_reference_fp32_quantized_skip_and_compiler_fallback(
     assert same_dt == "float32"
     assert same_out.dtype == "float32"
     assert fp32_calls == 1
+
+
+def test_quantized_input_parity_and_zero_cpu_copy_across_verifier_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_compare_outputs, _verify_pair, and graph-gate paths honor quantized inputs with zero CPU copy."""
+    import math
+    from types import SimpleNamespace
+
+    import gpustack_engine_sentinel.forge_verifier as fv
+    from gpustack_engine_sentinel.forge_verifier import VerificationThresholds
+
+    class _NoCpuCopyWeight:
+        def __init__(self, shape: tuple[int, ...], dtype: str) -> None:
+            self.shape = tuple(shape)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return math.prod(self.shape)
+
+        def clone(self) -> _NoCpuCopyWeight:
+            return self
+
+        def detach(self) -> _NoCpuCopyWeight:
+            return self
+
+        def cpu(self) -> _NoCpuCopyWeight:
+            raise AssertionError("Quantized weight tensor must not be copied to CPU")
+
+    class _SimpleTensor:
+        def __init__(
+            self, vals: list[float], shape: tuple[int, ...], dtype: str = "bfloat16"
+        ) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+        def clone(self) -> _SimpleTensor:
+            return _SimpleTensor(list(self._vals), self.shape, self.dtype)
+
+        def detach(self) -> _SimpleTensor:
+            return self
+
+        def cpu(self) -> _SimpleTensor:
+            return self
+
+    # 1. Quantized-input detection covers FP8, FP4, and INT8 without touching .cpu().
+    for q_dt in (
+        "float8_e4m3fn",
+        "float8_e4m3fnuz",
+        "float4_e2m1fn_x2",
+        "int8",
+        "qint8",
+    ):
+        assert fv._has_quantized_tensor_input([_NoCpuCopyWeight((4, 4), q_dt)]) is True
+    for non_q_dt in ("bfloat16", "float16", "float32", "int32", "int64"):
+        assert (
+            fv._has_quantized_tensor_input([_NoCpuCopyWeight((4, 4), non_q_dt)])
+            is False
+        )
+
+    # Construct deterministic BF16 tensors matching the live H200 W8A8 profile (~4.25% rel_l2).
+    n = 256
+    raw_ref = [math.sin(0.73 * i + 0.25) + 0.35 * math.cos(1.91 * i) for i in range(n)]
+    ref_rms_raw = math.sqrt(sum(v * v for v in raw_ref) / n)
+    ref_vals = [v * (0.01296 / ref_rms_raw) for v in raw_ref]
+    raw_err = [math.sin(2.41 * i + 0.7) * math.cos(0.53 * i + 0.3) for i in range(n)]
+    ref_norm = math.sqrt(sum(v * v for v in ref_vals))
+    err_norm = math.sqrt(sum(v * v for v in raw_err))
+    w8a8_vals = [
+        r + e * (0.0425 * ref_norm / err_norm)
+        for r, e in zip(ref_vals, raw_err, strict=True)
+    ]
+    buggy_vals = [
+        r + e * (0.15 * ref_norm / err_norm)
+        for r, e in zip(ref_vals, raw_err, strict=True)
+    ]
+
+    ref_t = _SimpleTensor(ref_vals, (1, n), dtype="bfloat16")
+    cand_w8a8 = _SimpleTensor(w8a8_vals, (1, n), dtype="bfloat16")
+    cand_buggy = _SimpleTensor(buggy_vals, (1, n), dtype="bfloat16")
+    fp8_weight = _NoCpuCopyWeight((32, 16), "float8_e4m3fn")
+    bf16_weight = _NoCpuCopyWeight((32, 16), "bfloat16")
+
+    # 2. _compare_outputs uses inputs without calling .cpu() and rejects non-quantized / buggy cases.
+    ok_q, _, _ = fv._compare_outputs(cand_w8a8, ref_t, inputs=[ref_t, fp8_weight])
+    assert ok_q is True
+    ok_nonq, _, _ = fv._compare_outputs(cand_w8a8, ref_t, inputs=[ref_t, bf16_weight])
+    assert ok_nonq is False
+    ok_bug, _, _ = fv._compare_outputs(cand_buggy, ref_t, inputs=[ref_t, fp8_weight])
+    assert ok_bug is False
+
+    # 3. _verify_graph_gate_outputs passes non-contiguous + replay checks for quantized inputs
+    #    without calling .cpu() on FP8 weights, and fails closed on genuinely buggy outputs.
+    load_torch = SimpleNamespace(
+        _FakeTensor=lambda vals, shape, dtype="bfloat16": _SimpleTensor(
+            vals, shape, dtype=dtype
+        ),
+        bfloat16="bfloat16",
+        float32="float32",
+    )
+    nc_out_path = tmp_path / "nc_out.bin"
+    rep_out_path = tmp_path / "rep_out.bin"
+    bug_out_path = tmp_path / "bug_out.bin"
+    fv._save_tensor_payload(load_torch, cand_w8a8, nc_out_path)
+    fv._save_tensor_payload(load_torch, cand_w8a8, rep_out_path)
+    fv._save_tensor_payload(load_torch, cand_buggy, bug_out_path)
+
+    init_vals = [-v for v in ref_vals]
+    init_in = [_SimpleTensor(init_vals, (1, n), dtype="bfloat16"), fp8_weight]
+    active_in = [_SimpleTensor(ref_vals, (1, n), dtype="bfloat16"), fp8_weight]
+
+    gate_ok, _, _, gate_report = fv._verify_graph_gate_outputs(
+        torch_mod=load_torch,
+        ref_fn=lambda x, _w: x,
+        io_dir=tmp_path,
+        op_family="moe_fused_block",
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        cuda_sync=None,
+        graph_gate_spec={"bucket_init_paths": [["init"]]},
+        graph_zero_token_out_path=None,
+        graph_non_contig_check=(nc_out_path, active_in),
+        graph_replay_checks=[
+            (rep_out_path, active_in, "bucket=0 buffer=0 round=0", (0, 0))
+        ],
+        graph_replay_init_refs={(0, 0): init_in},
+    )
+    assert gate_ok is True
+    assert gate_report["passed"] is True
+    assert gate_report["non_contiguous_ok"] is True
+
+    bad_gate_ok, _, _, bad_gate_report = fv._verify_graph_gate_outputs(
+        torch_mod=load_torch,
+        ref_fn=lambda x, _w: x,
+        io_dir=tmp_path,
+        op_family="moe_fused_block",
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        cuda_sync=None,
+        graph_gate_spec={"bucket_init_paths": [["init"]]},
+        graph_zero_token_out_path=None,
+        graph_non_contig_check=(bug_out_path, active_in),
+        graph_replay_checks=[],
+    )
+    assert bad_gate_ok is False
+    assert bad_gate_report["non_contiguous_ok"] is False
+
+    # 4. _evaluate_entry_with_isolated_candidate (_verify_pair) detects quantized inputs without
+    #    calling .cpu() on FP8 weights and records base_allclose_passed=True.
+    fake_torch_mod = SimpleNamespace(
+        _FakeTensor=_SimpleTensor,
+        bfloat16="bfloat16",
+        float32="float32",
+        float8_e4m3fn="float8_e4m3fn",
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+    lib_path = tmp_path / "cand.py"
+    lib_path.write_text("def run(x, w): return x\n", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_mod)
+    monkeypatch.setattr(
+        fv, "resolve_callable_baseline_source", lambda _fn: ("engine_native", "stub")
+    )
+    monkeypatch.setattr(
+        fv,
+        "_save_tensor_payload",
+        lambda _t, _obj, dst: Path(dst).write_bytes(b"stub"),
+    )
+    monkeypatch.setattr(
+        fv,
+        "_load_tensor_payload",
+        lambda _t, _src, **_kw: cand_w8a8,
+    )
+
+    def _fake_child_runner(
+        **kwargs: Any,
+    ) -> tuple[list[list[float]], list[list[float]]]:
+        _paths, out_path, _ref_iter = kwargs["prepare_bench_attempt"](0, 0, 0)
+        Path(out_path).write_bytes(b"stub")
+        kwargs["on_workload_complete"](0)
+        return [[1.0]], [[0.5]]
+
+    monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fake_child_runner)
+
+    stub_plugin = SimpleNamespace(
+        build_stock_callable=lambda _cu: lambda x, _w: x,
+        generate_inputs=lambda *_a, **_kw: [
+            _SimpleTensor(ref_vals, (1, n), dtype="bfloat16"),
+            fp8_weight,
+        ],
+    )
+    cu = {
+        "schemaVersion": "gpustack-forge-capture-unit/v1",
+        "opFamily": "moe_fused_block",
+        "axes": {"num_tokens": {"kind": "var", "min": 1, "max": 16}},
+        "constAxes": {"hidden_size": n},
+        "inputs": [
+            {"name": "x", "shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"},
+            {"name": "w", "shape": [32, 16], "dtype": "float8_e4m3fn"},
+        ],
+        "outputs": [
+            {"name": "out", "shape": ["num_tokens", "hidden_size"], "dtype": "bfloat16"}
+        ],
+    }
+    eval_res = fv._evaluate_entry_with_isolated_candidate(
+        lib_path=lib_path,
+        entrypoint="run",
+        op_family="moe_fused_block",
+        definition={"axes": cu["axes"]},
+        workloads=[{"axes": {"num_tokens": 1}}],
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        warmup_iters=0,
+        bench_iters=1,
+        capture_unit=cu,
+        engine_plugin=stub_plugin,  # type: ignore[arg-type]
+    )
+    assert eval_res["correctness"]["base_allclose_passed"] is True
+    assert eval_res["correctness"]["allclose_passed"] is True
+
+    # Genuinely buggy candidate (rel_l2=0.15) fails _verify_pair and sets base_allclose_passed=False.
+    monkeypatch.setattr(
+        fv,
+        "_load_tensor_payload",
+        lambda _t, _src, **_kw: cand_buggy,
+    )
+    bad_eval_res = fv._evaluate_entry_with_isolated_candidate(
+        lib_path=lib_path,
+        entrypoint="run",
+        op_family="moe_fused_block",
+        definition={"axes": cu["axes"]},
+        workloads=[{"axes": {"num_tokens": 1}}],
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        warmup_iters=0,
+        bench_iters=1,
+        capture_unit=cu,
+        engine_plugin=stub_plugin,  # type: ignore[arg-type]
+    )
+    assert bad_eval_res["correctness"]["base_allclose_passed"] is False
+    assert bad_eval_res["correctness"]["allclose_passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("name", "evaluation", "want_ok", "want_substr", "forbid_substr"),
+    [
+        (
+            "both_base_and_graph_fail_reports_base_parity_first",
+            {
+                "status": "PASSED",
+                "correctness": {
+                    "allclose_passed": False,
+                    "base_allclose_passed": False,
+                    "max_abs_error": 0.12,
+                    "max_relative_error": 0.34,
+                },
+                "graph_gate": {
+                    "passed": False,
+                    "reason": "Non-contiguous strided view parity failed (max_abs=0.12, max_rel=0.34)",
+                },
+                "performance": {"speedup_factor": 1.25},
+            },
+            False,
+            "element-wise allclose check failed (max_abs_error=0.12, max_relative_error=0.34)",
+            "Non-contiguous",
+        ),
+        (
+            "base_passes_graph_fails_reports_graph_gate_reason",
+            {
+                "status": "PASSED",
+                "correctness": {
+                    "allclose_passed": False,
+                    "base_allclose_passed": True,
+                    "max_abs_error": 0.05,
+                    "max_relative_error": 0.2,
+                },
+                "graph_gate": {
+                    "passed": False,
+                    "reason": "Non-contiguous strided view parity failed (max_abs=0.05, max_rel=0.2)",
+                },
+                "performance": {"speedup_factor": 1.25},
+            },
+            False,
+            "Non-contiguous strided view parity failed",
+            "element-wise allclose",
+        ),
+        (
+            "legacy_payload_without_base_flag_still_reports_graph_gate",
+            {
+                "status": "PASSED",
+                "correctness": {
+                    "allclose_passed": False,
+                    "max_abs_error": 0.05,
+                    "max_relative_error": 0.2,
+                },
+                "graph_gate": {
+                    "passed": False,
+                    "reason": "stale TMA pointer detected",
+                },
+                "performance": {"speedup_factor": 1.25},
+            },
+            False,
+            "stale TMA pointer detected",
+            None,
+        ),
+        (
+            "invalid_non_bool_base_allclose_passed_fails_closed",
+            {
+                "status": "PASSED",
+                "correctness": {
+                    "allclose_passed": True,
+                    "base_allclose_passed": "yes",
+                    "max_abs_error": 0.0,
+                    "max_relative_error": 0.0,
+                },
+                "performance": {"speedup_factor": 1.25},
+            },
+            False,
+            "invalid base_allclose_passed",
+            None,
+        ),
+        (
+            "base_and_graph_both_pass_succeeds",
+            {
+                "status": "PASSED",
+                "correctness": {
+                    "allclose_passed": True,
+                    "base_allclose_passed": True,
+                    "max_abs_error": 0.0022,
+                    "max_relative_error": 0.0425,
+                },
+                "graph_gate": {"passed": True, "reason": "ok"},
+                "performance": {"speedup_factor": 1.25},
+            },
+            True,
+            "ok",
+            None,
+        ),
+    ],
+)
+def test_evaluate_candidate_verdict_prioritizes_base_parity_over_graph_gate(
+    name: str,
+    evaluation: dict[str, Any],
+    want_ok: bool,
+    want_substr: str,
+    forbid_substr: str | None,
+) -> None:
+    del name
+    from gpustack_engine_sentinel.forge_verifier import (
+        VerificationThresholds,
+        _evaluate_candidate_verdict,
+    )
+
+    th = VerificationThresholds(min_speedup_ratio=1.05, atol=1e-2, rtol=1e-2)
+    ok, reason = _evaluate_candidate_verdict(evaluation, th)
+    assert ok is want_ok
+    assert want_substr in reason
+    if forbid_substr is not None:
+        assert forbid_substr not in reason

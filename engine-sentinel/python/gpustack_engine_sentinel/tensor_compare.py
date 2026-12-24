@@ -64,6 +64,15 @@ DEFAULT_SCALE_ATOL_BY_RMS = True
 DEFAULT_MAX_REL_L2 = 0.25
 DEFAULT_REL_DENOM_FLOOR = 1e-8
 
+# Physics-grounded parity bounds for quantized-input ops (e.g. W8A8 FP8/INT8, FP4)
+# whose dynamic activation quantization introduces irreducible ~3-5% L2 noise relative
+# to an exact BF16/FP32 oracle while keeping RMS-scaled atol, cosine, and L2 guards strict.
+QUANTIZED_INPUT_ATOL = 0.10
+QUANTIZED_INPUT_RTOL = 0.08
+QUANTIZED_INPUT_MIN_MATCHED_RATIO = 0.95
+QUANTIZED_INPUT_MIN_COS = 0.995
+QUANTIZED_INPUT_MAX_REL_L2 = 0.10
+
 # Minimum positive subnormal step (1 ULP at zero) for low-precision floating-point formats.
 DTYPE_MIN_SUBNORMAL_ULP: dict[str, float] = {
     "float8_e4m3fn": 2.0**-9,
@@ -471,14 +480,17 @@ def compare_outputs(
     inputs: Sequence[Any] | None = None,
     scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
     max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
+    quantized_inputs: bool = False,
 ) -> tuple[bool, float, float]:
     """Compare candidate vs reference tensor or tuple/list PyTree outputs op-agnostically.
 
     Enforces exact container arity, shape parity, dtype parity, finiteness (allowing matching
     ``-inf`` values), exact equality on integer/bool tensors, vectorized ``allclose`` on
     floating-point tensors with per-output RMS-scaled ``atol`` and ``max_rel_l2`` degeneracy
-    guard, and FP8 quantization-aware tolerances (``>= 99%`` matched elements and cosine
-    similarity ``>= 0.998`` when caller keeps default tolerances).
+    guard, FP8 output tolerances (``>= 99%`` matched elements and cosine similarity
+    ``>= 0.998`` when caller keeps default tolerances), and quantized-input float tolerances
+    when ``quantized_inputs=True`` with default tolerances (RMS-scaled ``atol >= 0.10``,
+    ``rtol >= 0.08``, ``>= 95%`` matched elements, cosine ``>= 0.995``, and ``max_rel_l2 <= 0.10``).
 
     Returns ``(all_ok, max_abs, max_rel)``. For floating-point outputs, ``max_rel`` holds
     the maximum element-wise relative excess beyond the effective ``atol``; when the
@@ -519,6 +531,7 @@ def compare_outputs(
                 expected_dtypes=exp_dt,
                 scale_atol_by_rms=scale_atol_by_rms,
                 max_rel_l2=eff_max_rel_l2,
+                quantized_inputs=quantized_inputs,
             )
             all_ok = all_ok and item_ok
             max_abs = max(max_abs, item_abs)
@@ -567,6 +580,21 @@ def compare_outputs(
         eff_rtol = max(eff_rtol, 2e-2)
         min_matched_ratio = 0.99
         min_cos = 0.998
+
+    if quantized_inputs and caller_left_default_tol:
+        eff_atol = max(eff_atol, QUANTIZED_INPUT_ATOL)
+        eff_rtol = max(eff_rtol, QUANTIZED_INPUT_RTOL)
+        min_matched_ratio = min(min_matched_ratio, QUANTIZED_INPUT_MIN_MATCHED_RATIO)
+        min_cos = (
+            QUANTIZED_INPUT_MIN_COS
+            if min_cos is None
+            else max(min_cos, QUANTIZED_INPUT_MIN_COS)
+        )
+        eff_max_rel_l2 = (
+            min(eff_max_rel_l2, QUANTIZED_INPUT_MAX_REL_L2)
+            if eff_max_rel_l2 is not None
+            else QUANTIZED_INPUT_MAX_REL_L2
+        )
 
     vec_res = _try_vectorized_torch_compare(
         cand_out,
@@ -684,6 +712,11 @@ __all__ = [
     "FP8_DTYPE_NAMES",
     "INTEGER_DTYPE_NAMES",
     "LOWP_FLOAT_DTYPE_NAMES",
+    "QUANTIZED_INPUT_ATOL",
+    "QUANTIZED_INPUT_MAX_REL_L2",
+    "QUANTIZED_INPUT_MIN_COS",
+    "QUANTIZED_INPUT_MIN_MATCHED_RATIO",
+    "QUANTIZED_INPUT_RTOL",
     "STRESS_PROFILE_NAMES",
     "SUPPORTED_DTYPE_NAMES",
     "canonical_dtype_name",

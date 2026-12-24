@@ -511,3 +511,218 @@ def test_uniform_large_tensor_uses_true_rms_across_pure_python_and_vectorized_pa
     ok_vec, abs_vec, _ = compare_outputs(cand_vec, ref_vec, atol=1e-2, rtol=0.0)
     assert ok_vec is True
     assert abs_vec == pytest.approx(0.008, abs=1e-6)
+
+    # 3. Vectorized torch path also honors quantized_inputs=True vs False consistently.
+    n_q = 256
+    base_ref = [0.01296 * math.sin(0.37 * i + 0.1) * math.sqrt(2.0) for i in range(n_q)]
+    noise_q = [0.00055 * math.cos(1.13 * i + 0.4) * math.sqrt(2.0) for i in range(n_q)]
+    cand_q = [r + d for r, d in zip(base_ref, noise_q, strict=True)]
+    ok_q_off, _, _ = compare_outputs(
+        _VecTensor(cand_q, dtype="bfloat16"),
+        _VecTensor(base_ref, dtype="bfloat16"),
+        quantized_inputs=False,
+    )
+    ok_q_on, _, _ = compare_outputs(
+        _VecTensor(cand_q, dtype="bfloat16"),
+        _VecTensor(base_ref, dtype="bfloat16"),
+        quantized_inputs=True,
+    )
+    assert ok_q_off is False
+    assert ok_q_on is True
+
+
+def _build_h200_w8a8_profile(
+    n: int = 4096,
+    *,
+    target_rms: float = 0.01296,
+    target_rel_l2: float = 0.0425,
+    peak_outlier: float = 0.00220,
+) -> tuple[list[float], list[float]]:
+    """Build deterministic BF16 reference/candidate vectors matching the live H200 W8A8 profile."""
+    raw_ref = [math.sin(0.73 * i + 0.25) + 0.35 * math.cos(1.91 * i) for i in range(n)]
+    ref_rms_raw = math.sqrt(sum(v * v for v in raw_ref) / n)
+    ref_vals = [v * (target_rms / ref_rms_raw) for v in raw_ref]
+
+    # Build zero-mean orthogonal-ish quantization noise with realistic tail peak (~0.00220).
+    raw_err = [math.sin(2.41 * i + 0.7) * math.cos(0.53 * i + 0.3) for i in range(n)]
+    # Scale body to target_rel_l2 while placing a controlled peak outlier matching max_abs.
+    ref_norm = math.sqrt(sum(v * v for v in ref_vals))
+    err_norm_raw = math.sqrt(sum(v * v for v in raw_err))
+    err_vals = [v * (target_rel_l2 * ref_norm / err_norm_raw) for v in raw_err]
+    err_vals[0] = peak_outlier
+    cand_vals = [r + e for r, e in zip(ref_vals, err_vals, strict=True)]
+    return cand_vals, ref_vals
+
+
+@pytest.mark.parametrize(
+    ("case_name", "cand_mode", "kwargs", "want_ok"),
+    [
+        (
+            "h200_w8a8_profile_passes_with_quantized_inputs",
+            "h200_w8a8",
+            {"quantized_inputs": True},
+            True,
+        ),
+        (
+            "h200_w8a8_profile_rejected_without_quantized_inputs",
+            "h200_w8a8",
+            {"quantized_inputs": False},
+            False,
+        ),
+        (
+            "explicit_tighter_atol_rtol_enforced_even_with_quantized_inputs",
+            "h200_w8a8",
+            {"atol": 1e-3, "rtol": 1e-3, "quantized_inputs": True},
+            False,
+        ),
+        (
+            "explicit_tighter_rtol_only_enforced_with_quantized_inputs",
+            "h200_w8a8",
+            {"atol": 1e-2, "rtol": 1e-3, "quantized_inputs": True},
+            False,
+        ),
+        (
+            "buggy_kernel_rel_l2_0p15_rejected_with_quantized_inputs",
+            "rel_l2_0p15",
+            {"quantized_inputs": True},
+            False,
+        ),
+        (
+            "buggy_kernel_cos_0p98_rejected_with_quantized_inputs",
+            "cos_0p98",
+            {"quantized_inputs": True},
+            False,
+        ),
+        (
+            "degenerate_zero_output_rejected_with_quantized_inputs",
+            "zeros",
+            {"quantized_inputs": True},
+            False,
+        ),
+        (
+            "degenerate_constant_output_rejected_with_quantized_inputs",
+            "constant",
+            {"quantized_inputs": True},
+            False,
+        ),
+        (
+            "nan_output_rejected_with_quantized_inputs",
+            "nan",
+            {"quantized_inputs": True},
+            False,
+        ),
+        (
+            "zero_ref_nonzero_noise_rejected_with_quantized_inputs",
+            "zero_ref_noise",
+            {"quantized_inputs": True},
+            False,
+        ),
+    ],
+)
+def test_quantized_input_parity_profile_and_bug_guards(
+    case_name: str,
+    cand_mode: str,
+    kwargs: dict[str, Any],
+    want_ok: bool,
+) -> None:
+    del case_name
+    cand_w8a8, ref_vals = _build_h200_w8a8_profile()
+    n = len(ref_vals)
+
+    if cand_mode == "h200_w8a8":
+        cand_vals = cand_w8a8
+        # Verify the synthetic fixture faithfully matches the empirical H200 W8A8 measurements.
+        ref_norm = math.sqrt(sum(r * r for r in ref_vals))
+        diff_norm = math.sqrt(
+            sum((c - r) ** 2 for c, r in zip(cand_vals, ref_vals, strict=True))
+        )
+        dot = sum(c * r for c, r in zip(cand_vals, ref_vals, strict=True))
+        cand_norm = math.sqrt(sum(c * c for c in cand_vals))
+        assert ref_norm / math.sqrt(n) == pytest.approx(0.01296, rel=1e-3)
+        assert diff_norm / ref_norm == pytest.approx(0.0425, abs=0.005)
+        assert dot / (cand_norm * ref_norm) == pytest.approx(0.9991, abs=0.0005)
+        assert max(
+            abs(c - r) for c, r in zip(cand_vals, ref_vals, strict=True)
+        ) == pytest.approx(0.00220, abs=1e-4)
+    elif cand_mode == "rel_l2_0p15":
+        cand_vals, ref_vals = _build_h200_w8a8_profile(
+            target_rel_l2=0.15, peak_outlier=0.0020
+        )
+    elif cand_mode == "cos_0p98":
+        # Rotate ref by angle theta where cos(theta) = 0.98 using an orthogonal component.
+        ortho = [ref_vals[(i + 1) % n] for i in range(n)]
+        dot_or = sum(o * r for o, r in zip(ortho, ref_vals, strict=True))
+        rr = sum(r * r for r in ref_vals)
+        ortho = [o - (dot_or / rr) * r for o, r in zip(ortho, ref_vals, strict=True)]
+        o_norm = math.sqrt(sum(o * o for o in ortho))
+        r_norm = math.sqrt(rr)
+        theta = math.acos(0.98)
+        cand_vals = [
+            math.cos(theta) * r + math.sin(theta) * (r_norm / o_norm) * o
+            for r, o in zip(ref_vals, ortho, strict=True)
+        ]
+    elif cand_mode == "zeros":
+        cand_vals = [0.0] * n
+    elif cand_mode == "constant":
+        cand_vals = [0.01296] * n
+    elif cand_mode == "nan":
+        cand_vals = list(cand_w8a8)
+        cand_vals[17] = float("nan")
+    elif cand_mode == "zero_ref_noise":
+        ref_vals = [0.0] * 64
+        cand_vals = [1e-4] + [0.0] * 63
+        n = 64
+    else:
+        raise AssertionError(f"Unhandled mode {cand_mode!r}")
+
+    ok, _max_abs, _max_rel = compare_outputs(
+        _FakeTensor(cand_vals, (1, n), dtype="bfloat16"),
+        _FakeTensor(ref_vals, (1, n), dtype="bfloat16"),
+        **kwargs,
+    )
+    assert ok is want_ok
+
+
+def test_quantized_inputs_pytree_propagation_and_fp8_output_cosine_preserved() -> None:
+    cand_w8a8, ref_vals = _build_h200_w8a8_profile(n=256)
+    bf16_cand = _FakeTensor(cand_w8a8, (1, 256), dtype="bfloat16")
+    bf16_ref = _FakeTensor(ref_vals, (1, 256), dtype="bfloat16")
+    idx_ref = _FakeTensor([0, 3, 2, 1], (2, 2), dtype="int64")
+    idx_ok = _FakeTensor([0, 3, 2, 1], (2, 2), dtype="int64")
+    idx_bad = _FakeTensor([0, 2, 2, 1], (2, 2), dtype="int64")
+
+    # Multi-output PyTree propagates quantized_inputs to float leaves while keeping int exact.
+    ok_tree, _, _ = compare_outputs(
+        (bf16_cand, idx_ok),
+        (bf16_ref, idx_ref),
+        expected_dtypes=["bfloat16", "int64"],
+        quantized_inputs=True,
+    )
+    assert ok_tree is True
+    bad_tree, _, _ = compare_outputs(
+        (bf16_cand, idx_bad),
+        (bf16_ref, idx_ref),
+        expected_dtypes=["bfloat16", "int64"],
+        quantized_inputs=True,
+    )
+    assert bad_tree is False
+
+    # FP8 output + quantized_inputs keeps the stricter 0.998 cosine threshold (rejects cos=0.996).
+    n = 256
+    fp8_ref = [math.sin(0.5 * i + 0.2) for i in range(n)]
+    ortho = [fp8_ref[(i + 1) % n] for i in range(n)]
+    dot_or = sum(o * r for o, r in zip(ortho, fp8_ref, strict=True))
+    rr = sum(r * r for r in fp8_ref)
+    ortho = [o - (dot_or / rr) * r for o, r in zip(ortho, fp8_ref, strict=True)]
+    scale = math.sqrt(rr) / math.sqrt(sum(o * o for o in ortho))
+    theta = math.acos(0.996)
+    fp8_cand = [
+        math.cos(theta) * r + math.sin(theta) * scale * o
+        for r, o in zip(fp8_ref, ortho, strict=True)
+    ]
+    ok_fp8, _, _ = compare_outputs(
+        _FakeTensor(fp8_cand, (n,), dtype="float8_e4m3fn"),
+        _FakeTensor(fp8_ref, (n,), dtype="float8_e4m3fn"),
+        quantized_inputs=True,
+    )
+    assert ok_fp8 is False
