@@ -1634,6 +1634,9 @@ def quantize_scalar_to_profile(value: float, raw_dtype: Any) -> float:
         clamped = 0.0 if (not prof.is_signed and value < 0.0) else float(value)
 
     if clamped == 0.0:
+        if prof.is_floating and prof.mantissa_bits == 0:
+            # E8M0 has no zero representation: byte 0x00 decodes to min_subnormal_ulp (2**-127).
+            return prof.min_subnormal_ulp
         return clamped if prof.has_negative_zero else 0.0
 
     # 4-bit E2M1 lattice with exact IEEE RNE midpoint ties (0.25->0.0, 2.5->2.0, 5.0->4.0)

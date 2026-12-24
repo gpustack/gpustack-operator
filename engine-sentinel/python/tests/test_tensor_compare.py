@@ -762,7 +762,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "b90ff1601c71dce7252bfe64776e784498d99b564b21cdb028621041ace082a2"
+        == "a59523ea82c4fe5182a3add6bb2133b99ca733bbcadb97ec252cac120555f740"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
@@ -1134,6 +1134,7 @@ def test_dual_reference_and_registry_coverage_edges(
     assert reg.quantize_scalar_to_profile(12.3, "int8") == 12.0
     assert reg.quantize_scalar_to_profile(-5.0, "uint8") == 0.0
     assert reg.quantize_scalar_to_profile(-0.7, "bool") == 0.0
+    assert reg.quantize_scalar_to_profile(0.0, "float8_e8m0fnu") == 2.0**-127
     assert reg.quantize_scalar_to_profile(0.5, "float8_e8m0fnu") == 0.5
     assert reg.quantize_scalar_to_profile(1.0, "float8_e8m0fnu") == 1.0
     assert reg.quantize_scalar_to_profile(2.0, "float8_e8m0fnu") == 2.0
