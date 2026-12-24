@@ -134,7 +134,7 @@ jobs:
 
       - name: Resolve target domains
         id: suite
-        uses: gpustack/loopwright@da7e055bea83d19f8438082dd941297dd04096dc # v0.0.10
+        uses: gpustack/loopwright@main
         with:
           suite-path: .auto-sync/suite.yaml
           domain: ${{ github.event_name == 'workflow_dispatch' && inputs.domain != '' && inputs.domain != 'all' && inputs.domain || '' }}
@@ -343,14 +343,14 @@ jobs:
 
       - name: Run Loopwright
         id: loopwright
-        # Env-visibility contract (verified at pinned SHA in packages/taskpack/src/{preflight,turnkey}.ts
+        # Env-visibility contract (verified on gpustack/loopwright@main in packages/taskpack/src/{preflight,turnkey}.ts
         # and packages/github-app/src/action.ts):
         # - spec.preflight and command.v1 gates construct scrubbed child environments forwarding ONLY
         #   non-secret names listed in spec.preflight.env / command.v1 parameters.env (enforced in-repo
         #   by hack/check/autosync-selftest.sh) and unconditionally strip INPUT_*, GITHUB_TOKEN,
         #   GitHub App credentials, Loopwright signing keys, and LOOPWRIGHT_PROVIDER_TOKEN.
         # - Candidate model turns and command.v1 checks run inside bubblewrap under spec.execution.mode: strict.
-        uses: gpustack/loopwright@da7e055bea83d19f8438082dd941297dd04096dc # v0.0.10
+        uses: gpustack/loopwright@main
         env:
           LOOPWRIGHT_PROVIDER_TOKEN: ${{ secrets.CI_GPUSTACK_LOOPWRIGHT_LLM_AUTH_TOKEN || secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

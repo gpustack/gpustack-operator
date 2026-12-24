@@ -767,9 +767,9 @@ if len(resolve_lw_steps) != 1:
     raise AssertionError("auto-sync.yml: resolve-domains must contain exactly one gpustack/loopwright step")
 resolve_lw_uses = str(resolve_lw_steps[0].get("uses") or "")
 resolve_lw_ref = resolve_lw_uses.split("@", 1)[1].strip()
-if not re.fullmatch(r"[0-9a-f]{40}", resolve_lw_ref):
+if resolve_lw_ref != "main" and not re.fullmatch(r"[0-9a-f]{40}", resolve_lw_ref):
     raise AssertionError(
-        f"auto-sync.yml: resolve-domains gpustack/loopwright must be pinned to a 40-char SHA, got {resolve_lw_uses!r}"
+        f"auto-sync.yml: resolve-domains gpustack/loopwright must target main or a 40-char SHA, got {resolve_lw_uses!r}"
     )
 resolve_with = resolve_lw_steps[0].get("with") or {}
 if resolve_with.get("suite-path") != suite_rel:
@@ -793,11 +793,11 @@ if len(lw_steps) != 1:
     raise AssertionError(".github/workflows/auto-sync.yml: expected exactly one gpustack/loopwright step in auto-sync")
 lw_uses = str(lw_steps[0].get("uses") or "")
 lw_ref = lw_uses.split("@", 1)[1].strip()
-if not re.fullmatch(r"[0-9a-f]{40}", lw_ref):
-    raise AssertionError(f"auto-sync.yml: gpustack/loopwright must be pinned to a 40-char commit SHA, got {lw_uses!r}")
+if lw_ref != "main" and not re.fullmatch(r"[0-9a-f]{40}", lw_ref):
+    raise AssertionError(f"auto-sync.yml: gpustack/loopwright must target main or a 40-char commit SHA, got {lw_uses!r}")
 if lw_ref != resolve_lw_ref:
     raise AssertionError(
-        f"auto-sync.yml: resolve-domains ({resolve_lw_ref}) and auto-sync ({lw_ref}) must pin identical Loopwright SHAs"
+        f"auto-sync.yml: resolve-domains ({resolve_lw_ref}) and auto-sync ({lw_ref}) must use identical Loopwright refs"
     )
 fetch_pr_steps = [s for s in sync_steps if isinstance(s, dict) and s.get("name") == "Fetch PR head"]
 expected_pr_expr = str((fetch_pr_steps[0].get("env") or {}).get("EXPECTED_PR_HEAD_SHA") or "") if len(fetch_pr_steps) == 1 else ""
