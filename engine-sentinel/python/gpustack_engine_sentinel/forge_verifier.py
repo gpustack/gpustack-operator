@@ -6982,7 +6982,7 @@ def _resolve_verified_manifest_path(
 
 def _collect_entry_artifact_paths(entry: Mapping[str, Any]) -> set[str]:
     paths: set[str] = set()
-    for field_name in ("libraryPath", "solutionPath", "tracePath"):
+    for field_name in ("libraryPath", "solutionPath", "tracePath", "sourcePath"):
         raw = entry.get(field_name)
         if isinstance(raw, str) and raw.strip():
             paths.add(raw.strip())

@@ -16,6 +16,7 @@ pipelines, SLO canary gating, store-local CSI isolation, pin union, conditions, 
 - [Registry export pipeline](#registry-export-pipeline)
 - [SLO canary and reopen](#slo-canary-and-reopen)
 - [Content-class CSI isolation](#content-class-csi-isolation)
+- [Kernel source export](#kernel-source-export)
 - [Single-writer pin union](#single-writer-pin-union)
 - [Bindings and metrics](#bindings-and-metrics)
 
@@ -606,6 +607,30 @@ Each role persists `status.roles[].sloState` (`sloFingerprint`, `promotedGoodput
 | `authorizeKernelMount` | Informer lookup in `csi.storage.k8s.io/pod.namespace` | Requires matching `UID`, `nodeStore` or `huggingFace` source, `Resolved=True`, `status.quarantined == false`, and `manifestDigest` |
 | `authorizeStateMount` | Informer lookup in `csi.storage.k8s.io/pod.namespace` | Requires matching `UID`, `nodeStore` source, `Resolved=True`, and `manifestDigest` |
 | `authorizeMarkerKind` | Reads `Store.ReadMarker(hex)` before bind mount | Enforces 1:1 class match (`Kernel` ↔ `ModelKernelArtifact`, `ForgeState` ↔ `ModelDeploymentForgerStateArtifact`, `""`/`Model` ↔ `ModelArtifact`), refusing mismatches with `PermissionDenied` |
+
+## Kernel source export
+
+`ModelKernelArtifact` exposes the read-only `source` subresource
+(`GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<name>/source`,
+`pkg/worker/extensionapis/worker/model_kernel_artifact.source.go`), backed by
+`POST /model/v1/kernel-sources` on `model-manager`'s secure port (`pkg/modelmanager/kernel_sources.go`).
+
+- **Self-contained kernel trees**: `dispatch-manifest.json` entries optionally declare
+  `sourcePath` (`^(?:inherited/[0-9a-f]{8}/)?sources/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:cu|hip|py)$`)
+  and `sourceSha256` covered by top-level `checksums`. `forge_verifier.py` partial-pass filtering
+  and `ingest/merge.go` cumulative base-tree merging preserve `sourcePath`/`sourceSha256` 1:1,
+  and `extractSourceSHA256ByKey` prefers `sourceSha256` over `solutionSha256` on `device_aot`.
+- **Fail-closed plugin boundary**: `POST /model/v1/kernel-sources` requires `gpustack-model-ingest`
+  `TokenReview` authentication, enforces `Marker.Kind == "Kernel"` (or `"ForgeState"` in fallback
+  mode; `"Model"` returns `403`), opens files with `O_NOFOLLOW` and `Nlink == 1`, verifies SHA-256
+  against both `manifest.json` and `dispatch-manifest.json`, rejects ELF magic and NUL bytes, and
+  caps files at `1 MiB`, metadata at `4 MiB`, output at `16 MiB`, streams at `8`, and timeouts at
+  `15 s` (plugin) / `20 s` (worker).
+- **Legacy `ForgeState` fallback**: Pre-embedded `Kernel` trees return HTTP `404`
+  (`LegacySourcesMissing`) with verified `dispatch-manifest.json`, optional `LICENSE`, and
+  per-entry digests without touching `kernels/*`. The worker locates the lowest resolved
+  `ModelDeploymentForgerStateArtifact` (`generation >= mkaGen`) and extracts only allowlisted CAS
+  blobs or `recordedDeviceBinarySha256`-bound `verified-incumbents.json` sources from `campaign-snapshot.tar.zst`.
 
 ## Single-writer pin union
 

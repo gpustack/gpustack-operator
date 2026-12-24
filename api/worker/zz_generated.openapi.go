@@ -93,6 +93,8 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.ModelDeploymentScalerList{}.OpenAPIModelName():                               schema_gpustack_api_worker_v1_ModelDeploymentScalerList(ref),
 		v1.ModelKernelArtifact{}.OpenAPIModelName():                                     schema_gpustack_api_worker_v1_ModelKernelArtifact(ref),
 		v1.ModelKernelArtifactList{}.OpenAPIModelName():                                 schema_gpustack_api_worker_v1_ModelKernelArtifactList(ref),
+		v1.ModelKernelArtifactSourceObject{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1_ModelKernelArtifactSourceObject(ref),
+		v1.ModelKernelArtifactSourceOptions{}.OpenAPIModelName():                        schema_gpustack_api_worker_v1_ModelKernelArtifactSourceOptions(ref),
 		v1.ModelPrefetch{}.OpenAPIModelName():                                           schema_gpustack_api_worker_v1_ModelPrefetch(ref),
 		v1.ModelPrefetchList{}.OpenAPIModelName():                                       schema_gpustack_api_worker_v1_ModelPrefetchList(ref),
 		v1.ModelStore{}.OpenAPIModelName():                                              schema_gpustack_api_worker_v1_ModelStore(ref),
@@ -4900,6 +4902,82 @@ func schema_gpustack_api_worker_v1_ModelKernelArtifactList(ref common.ReferenceC
 		},
 		Dependencies: []string{
 			v1.ModelKernelArtifact{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_ModelKernelArtifactSourceObject(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelKernelArtifactSourceObject is the subresource of ModelKernelArtifact for streaming verified kernel source files.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_ModelKernelArtifactSourceOptions(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelKernelArtifactSourceOptions is the query options of the ModelKernelArtifact source subresource.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"format": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Format selects the output representation: \"text\" (default, text/plain) or \"tar.gz\" (application/gzip archive containing sources/, LICENSE, and dispatch-manifest.json).",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"kernelKey": {
+						SchemaProps: spec.SchemaProps{
+							Description: "KernelKey optionally filters the output to one canonical single-GPU LocalKernelKey.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
 	}
 }
 

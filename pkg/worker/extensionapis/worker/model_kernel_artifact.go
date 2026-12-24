@@ -42,7 +42,9 @@ func (h *ModelKernelArtifactHandler) SetupHandler(
 		*worker.ModelKernelArtifact, *worker.ModelKernelArtifactList,
 		*workercore.ModelKernelArtifact, *workercore.ModelKernelArtifactList,
 	](table, h, opts.Manager.GetClient().(ctrlcli.WithWatch), opts.Manager.GetAPIReader())
-	return gvr, map[string]rest.Storage{}, nil
+	return gvr, map[string]rest.Storage{
+		"source": newModelKernelArtifactSourceHandler(h.ObjectInfo, opts),
+	}, nil
 }
 
 func modelKernelArtifactTable() (rest.TableConvertor, error) {

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"net/http"
 	"os"
@@ -24,7 +23,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -98,6 +96,11 @@ var (
 	safeUIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 	safeNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
 	irHash16Pattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
+	// DispatchSourceRelPathPattern matches allowlisted plain-text kernel source paths under
+	// sources/ or inherited/<hex8>/sources/.
+	DispatchSourceRelPathPattern = regexp.MustCompile(
+		`^(?:inherited/[0-9a-f]{8}/)?sources/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:cu|hip|py)$`,
+	)
 )
 
 // TokenReviewer is the Kubernetes TokenReview API surface needed to authenticate ingest requests.
@@ -235,6 +238,8 @@ type dispatchManifestEntry struct {
 	SolutionPath   string                  `json:"solutionPath,omitempty"`
 	SolutionSHA256 string                  `json:"solutionSha256,omitempty"`
 	TracePath      string                  `json:"tracePath,omitempty"`
+	SourcePath     string                  `json:"sourcePath,omitempty"`
+	SourceSHA256   string                  `json:"sourceSha256,omitempty"`
 	DeviceArtifact *dispatchDeviceArtifact `json:"deviceArtifact,omitempty"`
 	IRHash16       string                  `json:"irHash16,omitempty"`
 }
@@ -1106,6 +1111,9 @@ func validateDispatchManifest(raw []byte, wantVerifiedEntries int) (validatedDis
 		if _, err := collectManifestEntryFiles(e); err != nil {
 			return out, fmt.Errorf("entry %d: %w", i, err)
 		}
+		if err := validateDispatchSourceRef(i, e.SourcePath, e.SourceSHA256, out.checksums); err != nil {
+			return out, err
+		}
 
 		if _, dup := seen[rawKey]; !dup {
 			seen[rawKey] = struct{}{}
@@ -1161,6 +1169,36 @@ func validateDispatchDeviceArtifact(
 	}
 	if listed, ok := checksums[launchPath]; !ok || listed != dev.LaunchTableSHA256 {
 		return fmt.Errorf("entry %d deviceArtifact.launchTablePath %q checksum mismatch", index, launchPath)
+	}
+	return nil
+}
+
+func validateDispatchSourceRef(index int, rawPath, rawSHA string, checksums map[string]string) error {
+	srcPath := strings.TrimSpace(rawPath)
+	srcSHA := strings.TrimSpace(rawSHA)
+	if srcPath == "" && srcSHA == "" {
+		return nil
+	}
+	if srcPath == "" {
+		return fmt.Errorf("entry %d sourceSha256 requires sourcePath", index)
+	}
+	if err := validateRelativePath(srcPath, strings.Count(srcPath, "/")+1); err != nil {
+		return fmt.Errorf("entry %d sourcePath: %w", index, err)
+	}
+	if !DispatchSourceRelPathPattern.MatchString(srcPath) {
+		return fmt.Errorf("entry %d sourcePath %q is not an allowlisted plain-text source path", index, srcPath)
+	}
+	if srcSHA != "" && !isCanonicalSHA256Digest(srcSHA) {
+		return fmt.Errorf("entry %d sourceSha256 %q is invalid", index, srcSHA)
+	}
+	if len(checksums) > 0 {
+		listed, ok := checksums[srcPath]
+		if !ok {
+			return fmt.Errorf("entry %d sourcePath %q is missing from checksums", index, srcPath)
+		}
+		if srcSHA != "" && listed != srcSHA {
+			return fmt.Errorf("entry %d sourcePath %q checksum mismatch", index, srcPath)
+		}
 	}
 	return nil
 }
@@ -1564,6 +1602,14 @@ func collectManifestEntryFiles(e dispatchManifestEntry) ([]string, error) {
 	}
 	if err := appendValidated("tracePath", e.TracePath); err != nil {
 		return nil, err
+	}
+	if trimmedSrc := strings.TrimSpace(e.SourcePath); trimmedSrc != "" {
+		if !DispatchSourceRelPathPattern.MatchString(trimmedSrc) {
+			return nil, fmt.Errorf("entry %q sourcePath %q is not an allowlisted plain-text source path", e.LocalKernelKey, trimmedSrc)
+		}
+		if err := appendValidated("sourcePath", trimmedSrc); err != nil {
+			return nil, err
+		}
 	}
 	if e.DeviceArtifact != nil {
 		if err := appendValidated("deviceArtifact.deviceBinaryPath", e.DeviceArtifact.DeviceBinaryPath); err != nil {
@@ -2528,9 +2574,15 @@ func extractSourceSHA256ByKey(
 		var digest string
 		switch format {
 		case artifactFormatPythonSource:
-			digest = resolveDigest(e.LibraryPath, e.LibrarySHA256)
+			digest = resolveDigest(e.SourcePath, e.SourceSHA256)
+			if digest == "" {
+				digest = resolveDigest(e.LibraryPath, e.LibrarySHA256)
+			}
 		case artifactFormatDeviceAOT:
-			digest = resolveDigest(e.SolutionPath, e.SolutionSHA256)
+			digest = resolveDigest(e.SourcePath, e.SourceSHA256)
+			if digest == "" {
+				digest = resolveDigest(e.SolutionPath, e.SolutionSHA256)
+			}
 			if digest == "" && e.DeviceArtifact != nil {
 				digest = resolveDigest(e.DeviceArtifact.DeviceBinaryPath, e.DeviceArtifact.DeviceBinarySHA256)
 			}
@@ -2811,53 +2863,13 @@ func readSortedDirNames(dir *os.File) ([]string, error) {
 }
 
 func openDirNoFollow(absPath string) (*os.File, error) {
-	fd, err := openatRetryEINTR(unix.AT_FDCWD, absPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_DIRECTORY|unix.O_CLOEXEC)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), absPath), nil
+	return store.OpenDirNoFollow(absPath)
 }
 
 func openSubdirNoFollow(parent *os.File, name string) (*os.File, error) {
-	if strings.ContainsRune(name, '/') || name == "" || name == "." || name == ".." {
-		return nil, fs.ErrInvalid
-	}
-	fd, err := openatRetryEINTR(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_DIRECTORY|unix.O_CLOEXEC)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), name), nil
+	return store.OpenSubdirNoFollow(parent, name)
 }
 
 func openRegularSingleLinkAt(parent *os.File, name string) (*os.File, int64, error) {
-	if strings.ContainsRune(name, '/') || name == "" || name == "." || name == ".." {
-		return nil, 0, fs.ErrInvalid
-	}
-	fd, err := openatRetryEINTR(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
-	if err != nil {
-		return nil, 0, err
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return nil, 0, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Close(fd)
-		return nil, 0, errors.New("not a regular file")
-	}
-	if st.Nlink != 1 {
-		_ = unix.Close(fd)
-		return nil, 0, fmt.Errorf("hardlink count %d != 1", st.Nlink)
-	}
-	return os.NewFile(uintptr(fd), name), st.Size, nil
-}
-
-func openatRetryEINTR(dirfd int, path string, flags int) (int, error) {
-	for {
-		fd, err := unix.Openat(dirfd, path, flags, 0)
-		if !errors.Is(err, unix.EINTR) {
-			return fd, err
-		}
-	}
+	return store.OpenRegularSingleLinkAt(parent, name)
 }

@@ -184,7 +184,7 @@ func (s *Server) mergeBaseKernelTree(
 				relocated[relPath] = dstRel
 				return dstRel, existingDigest, nil
 			}
-			dstRel = path.Join(inheritedPrefix, relPath)
+			dstRel = path.Join(inheritedPrefix, stripInheritedSourcePrefix(relPath))
 			if err := validateRelativePath(dstRel, strings.Count(dstRel, "/")+1); err != nil {
 				return "", "", err
 			}
@@ -319,6 +319,9 @@ func (s *Server) mergeBaseKernelTree(
 			return "", nil, err
 		}
 		if err := rewritePathField(cloned, "tracePath", "traceSha256"); err != nil {
+			return "", nil, err
+		}
+		if err := rewritePathField(cloned, "sourcePath", "sourceSha256"); err != nil {
 			return "", nil, err
 		}
 		if devMap, ok := cloned["deviceArtifact"].(map[string]any); ok {
@@ -463,4 +466,19 @@ func rawCompatibilityMatches(aRaw, bRaw any) bool {
 	aa, err1 := modelkernelkey.NormalizeArch(amf, str(am, "architecture"))
 	ba, err2 := modelkernelkey.NormalizeArch(bmf, str(bm, "architecture"))
 	return err1 == nil && err2 == nil && aa == ba
+}
+
+// stripInheritedSourcePrefix removes a single leading "inherited/<hex8>/" prefix from a
+// sourcePath so multi-generation slug collisions keep matching DispatchSourceRelPathPattern
+// ("inherited/<hex8>/sources/<slug>.<ext>") instead of nesting inherited prefixes.
+func stripInheritedSourcePrefix(relPath string) string {
+	if !strings.HasPrefix(relPath, "inherited/") {
+		return relPath
+	}
+	rest := strings.TrimPrefix(relPath, "inherited/")
+	prefix, after, ok := strings.Cut(rest, "/")
+	if !ok || len(prefix) != 8 || !strings.HasPrefix(after, "sources/") {
+		return relPath
+	}
+	return after
 }

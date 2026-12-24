@@ -1483,6 +1483,28 @@ message ModelKernelArtifactList {
   repeated ModelKernelArtifact items = 2;
 }
 
+// ModelKernelArtifactSourceObject is the subresource of ModelKernelArtifact for streaming
+// verified kernel source files.
+//
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+message ModelKernelArtifactSourceObject {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta metadata = 1;
+}
+
+// ModelKernelArtifactSourceOptions is the query options of the ModelKernelArtifact source
+// subresource.
+//
+// +k8s:conversion-gen:explicit-from=net/url.Values
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+message ModelKernelArtifactSourceOptions {
+  // Format selects the output representation: "text" (default, text/plain) or "tar.gz"
+  // (application/gzip archive containing sources/, LICENSE, and dispatch-manifest.json).
+  optional string format = 1;
+
+  // KernelKey optionally filters the output to one canonical single-GPU LocalKernelKey.
+  optional string kernelKey = 2;
+}
+
 // ModelPrefetch is the v1 view of a namespace's model residency: what is being warmed where, and
 // how far it has got.
 //

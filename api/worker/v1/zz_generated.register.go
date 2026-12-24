@@ -112,6 +112,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&ModelDeploymentScalerList{},
 		&ModelKernelArtifact{},
 		&ModelKernelArtifactList{},
+		&ModelKernelArtifactSourceObject{},
+		&ModelKernelArtifactSourceOptions{},
 		&ModelPrefetch{},
 		&ModelPrefetchList{},
 		&ModelStore{},

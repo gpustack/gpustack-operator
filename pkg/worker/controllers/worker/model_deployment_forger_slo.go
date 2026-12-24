@@ -2563,7 +2563,11 @@ func probeOpHookStatusMap(payload *runtimecontrol.ProbePayload) map[string]strin
 	return maps.Clone(payload.Capabilities.OpHooks)
 }
 
-const forgerSourceSHA256ByKeyAnnotationKey = "forger.gpustack.ai/source-sha256-by-key"
+// ForgerSourceSHA256ByKeyAnnotationKey stores the sanitized JSON map from canonical
+// LocalKernelKey to verified source SHA-256 digest on ModelKernelArtifact objects.
+const ForgerSourceSHA256ByKeyAnnotationKey = "forger.gpustack.ai/source-sha256-by-key"
+
+const forgerSourceSHA256ByKeyAnnotationKey = ForgerSourceSHA256ByKeyAnnotationKey
 
 func concurrencyRegimeBaselinesFromWindow(
 	gw *runtimecontrol.GoodputWindowResponse,
@@ -2654,11 +2658,13 @@ func encodeSourceSHA256ByKeyAnnotation(in map[string]string) string {
 	return string(raw)
 }
 
-func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[string]string {
+// ExtractArtifactSourceSHA256ByKey parses and sanitizes the per-kernel source SHA-256 annotation
+// on a ModelKernelArtifact.
+func ExtractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[string]string {
 	if mka == nil || len(mka.Annotations) == 0 {
 		return nil
 	}
-	raw := strings.TrimSpace(mka.Annotations[forgerSourceSHA256ByKeyAnnotationKey])
+	raw := strings.TrimSpace(mka.Annotations[ForgerSourceSHA256ByKeyAnnotationKey])
 	if raw == "" {
 		return nil
 	}
@@ -2667,6 +2673,10 @@ func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[s
 		return nil
 	}
 	return sanitizeSourceSHA256ByKey(parsed)
+}
+
+func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[string]string {
+	return ExtractArtifactSourceSHA256ByKey(mka)
 }
 
 func statusRegimeDeltasFromForge(
