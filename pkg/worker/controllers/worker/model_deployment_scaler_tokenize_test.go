@@ -280,7 +280,8 @@ func TestModelDeploymentScalerTokenizeBoundsAndEligibility(t *testing.T) {
 	t.Run("a surplus Tokenize Pod does not hold the plan as a retirement", func(t *testing.T) {
 		md := &workercore.ModelDeployment{Spec: workercore.ModelDeploymentSpec{Roles: roles}}
 		current := deploymentReplicaVector(md)
-		pods := []core.Pod{scalerTokenizeOwnedPod(md, "tokenize", 5), scalerTokenizeOwnedPod(md, "server", 0)}
+		pods := make([]core.Pod, 0, 3)
+		pods = append(pods, scalerTokenizeOwnedPod(md, "tokenize", 5), scalerTokenizeOwnedPod(md, "server", 0))
 		assert.False(t, hasSurplusDeploymentPod(pods, current),
 			"a manually scaled-down Tokenize role is none of the scaler's business")
 		pods = append(pods, scalerTokenizeOwnedPod(md, "server", 3))

@@ -30,12 +30,14 @@ func TestModelDeploymentForger_TokenizeRoleExcludedFromTargets(t *testing.T) {
 			// must not read as a hold on the GPU role it forges.
 			d.Status.Roles = []workercore.ModelDeploymentRoleStatus{
 				{Name: "decode", Kind: workercore.ModelDeploymentRoleKindServer},
-				{Name: "tokenize", Kind: workercore.ModelDeploymentRoleKindTokenize,
+				{
+					Name: "tokenize", Kind: workercore.ModelDeploymentRoleKindTokenize,
 					RuntimeControl: &workercore.ModelDeploymentRoleRuntimeControlStatus{
 						ObservedGeneration: 1,
 						Synced:             false,
 						Reason:             ModelDeploymentReasonRuntimeControlReconciling,
-					}},
+					},
+				},
 			}
 		})
 		mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {

@@ -63,7 +63,7 @@ func validateModelDeploymentTokenize(md *workercore.ModelDeployment) field.Error
 			hasDecode = true
 		}
 	}
-	if !hasServer && !(hasPrefill && hasDecode) {
+	if !hasServer && (!hasPrefill || !hasDecode) {
 		errs = append(errs, field.Required(
 			field.NewPath("spec", "roles").Index(tokenizeIdx).Child("kind"),
 			`a "Tokenize" role cannot stand alone: it hands rendered prompts to a serving shape, `+

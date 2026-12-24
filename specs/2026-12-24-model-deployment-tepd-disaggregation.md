@@ -419,7 +419,7 @@ Key conventions:
 
 **Phase 3. Golden fixtures, E2E, benchmark, and documentation.**
 
-- [ ] **T9 · Golden YAML and legacy render verification**
+- [x] **T9 · Golden YAML and legacy render verification**
       Blocked by: T3, T5, T6, T7, T8
       Owns: `pkg/worker/controllers/worker/testdata/golden-render/**`, `pkg/worker/controllers/worker/model_deployment_golden_yaml_test.go`, `pkg/worker/controllers/worker/model_deployment_legacy_render_test.go`
       Acceptance: All 43 existing golden YAML fixtures and all `testdata/legacy-render` JSON fixtures stay byte-identical with `modelDeploymentRenderVersion == 10`; new golden scenarios cover `tepd-vllm-nvidia`, `tpd-vllm`, `ts-vllm`, and `ts-vllm-router` (with `Tokenize` listed first).

@@ -314,7 +314,7 @@ func TestObserveModelDeploymentKVEventsPublishing_PreservesTransitionTime(t *tes
 }
 
 func TestObserveModelDeploymentKVEventsPublishing_TEPD(t *testing.T) {
-	makeTEPD := func(prefillSize int32, prefillExtra []string, tokCmd []string) *workercore.ModelDeployment {
+	makeTEPD := func(prefillSize int32, prefillExtra, tokCmd []string) *workercore.ModelDeployment {
 		return &workercore.ModelDeployment{
 			Spec: workercore.ModelDeploymentSpec{
 				Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-VL-8B-Instruct"},

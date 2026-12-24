@@ -67,7 +67,7 @@ func TestModelDeploymentGoldenYAML(t *testing.T) {
 	})
 
 	scenarios := buildGoldenYAMLScenarios()
-	require.Len(t, scenarios, 43)
+	require.Len(t, scenarios, 47)
 
 	goldenDir := filepath.Join("testdata", "golden-render")
 	if *legacyRenderUpdate {
@@ -1924,6 +1924,168 @@ func buildGoldenYAMLScenarios() []goldenYAMLScenario {
 							ReplicaSize:       1,
 							Resources:         &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
 							KernelArtifactRef: &core.LocalObjectReference{Name: "qwen-kernels-hub"},
+						},
+					},
+				},
+			},
+		},
+
+		// 10. Disaggregated Tokenization (TEPD / TPD / TS) (4 scenarios)
+		{
+			name: "tepd-vllm-nvidia",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Namespace: "default", Name: "qwen-vl"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:      workercore.ModelDeploymentModel{Name: vlModelID},
+					Engine:     workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM, Image: vllmImage},
+					Router:     &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD},
+					KVTransfer: &workercore.ModelDeploymentKVTransfer{Backend: "NIXL"},
+					Roles: []workercore.ModelDeploymentRole{
+						{
+							Name:        "tokenize",
+							Kind:        workercore.ModelDeploymentRoleKindTokenize,
+							Image:       vllmImage,
+							Replicas:    2,
+							ReplicaSize: 1,
+							Resources: &workercore.ModelDeploymentRoleResources{
+								CPU: ptr.To(resource.MustParse("4")),
+								RAM: ptr.To(resource.MustParse("8Gi")),
+							},
+						},
+						{
+							Name:            "encode",
+							Kind:            workercore.ModelDeploymentRoleKindEncode,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
+						},
+						{
+							Name:            "prefill",
+							Kind:            workercore.ModelDeploymentRoleKindPrefill,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
+						},
+						{
+							Name:            "decode",
+							Kind:            workercore.ModelDeploymentRoleKindDecode,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "tpd-vllm",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Namespace: "default", Name: "qwen"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:  workercore.ModelDeploymentModel{Name: modelID},
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM, Image: vllmImage},
+					Router: &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD},
+					Roles: []workercore.ModelDeploymentRole{
+						{
+							Name:        "tokenize",
+							Kind:        workercore.ModelDeploymentRoleKindTokenize,
+							Image:       vllmImage,
+							Replicas:    1,
+							ReplicaSize: 1,
+							Resources: &workercore.ModelDeploymentRoleResources{
+								CPU: ptr.To(resource.MustParse("4")),
+								RAM: ptr.To(resource.MustParse("8Gi")),
+							},
+						},
+						{
+							Name:            "prefill",
+							Kind:            workercore.ModelDeploymentRoleKindPrefill,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
+						},
+						{
+							Name:            "decode",
+							Kind:            workercore.ModelDeploymentRoleKindDecode,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "ts-vllm",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Namespace: "default", Name: "qwen"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:  workercore.ModelDeploymentModel{Name: modelID},
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM, Image: vllmImage},
+					Router: &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD},
+					Roles: []workercore.ModelDeploymentRole{
+						{
+							Name:        "tokenize",
+							Kind:        workercore.ModelDeploymentRoleKindTokenize,
+							Image:       vllmImage,
+							Replicas:    1,
+							ReplicaSize: 1,
+							Resources: &workercore.ModelDeploymentRoleResources{
+								CPU: ptr.To(resource.MustParse("4")),
+								RAM: ptr.To(resource.MustParse("8Gi")),
+							},
+						},
+						{
+							Name:            "main",
+							Kind:            workercore.ModelDeploymentRoleKindServer,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "ts-vllm-router",
+			md: &workercore.ModelDeployment{
+				ObjectMeta: meta.ObjectMeta{Namespace: "default", Name: "qwen"},
+				Spec: workercore.ModelDeploymentSpec{
+					Model:  workercore.ModelDeploymentModel{Name: modelID},
+					Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM, Image: vllmImage},
+					Router: &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterVLLM},
+					Roles: []workercore.ModelDeploymentRole{
+						{
+							Name:        "tokenize",
+							Kind:        workercore.ModelDeploymentRoleKindTokenize,
+							Image:       vllmImage,
+							Replicas:    1,
+							ReplicaSize: 1,
+							Resources: &workercore.ModelDeploymentRoleResources{
+								CPU: ptr.To(resource.MustParse("4")),
+								RAM: ptr.To(resource.MustParse("8Gi")),
+							},
+						},
+						{
+							Name:            "main",
+							Kind:            workercore.ModelDeploymentRoleKindServer,
+							AcceleratorType: "h20-8x",
+							Image:           vllmImage,
+							Replicas:        1,
+							ReplicaSize:     1,
+							Resources:       &workercore.ModelDeploymentRoleResources{Accelerator: ptr.To(qty1)},
 						},
 					},
 				},
