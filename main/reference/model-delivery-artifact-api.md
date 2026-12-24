@@ -9,6 +9,7 @@ stores nothing.
 
 - [Resources](#resources)
 - [Progress subresource](#progress-subresource)
+- [Source subresource](#source-subresource)
 - [Authorization](#authorization)
 - [GPUStack server capabilities](#gpustack-server-capabilities)
 - [Prerequisites and limitations](#prerequisites-and-limitations)
@@ -18,6 +19,7 @@ stores nothing.
 | Resource | Scope | Verbs | Printer columns |
 | --- | --- | --- | --- |
 | `modelartifacts.v1.worker.gpustack.ai` | namespaced | create, get, list, watch, update, patch, delete; subresource `progress` | Name, Source, Revision (12 characters), Size, Ready, Downloading, Resolved; Age with `-o wide` |
+| `modelkernelartifacts.v1.worker.gpustack.ai` | namespaced | create, get, list, watch, update, patch, delete; subresource `source` | Name, Source, Engine, Arch, Size, Ready, Resolved, Quarantined; Age with `-o wide` |
 | `modelprefetches.v1.worker.gpustack.ai` | namespaced | create, get, list, watch, update, patch, delete | Name, Artifact, Binding, Ready, Desired, Available; Age with `-o wide` |
 | `nodemodelstores.v1.worker.gpustack.ai` | cluster | `get`, `list`, `watch`, `delete` | Name, Ready, Used, Models, Downloading; Age with `-o wide` |
 
@@ -79,11 +81,43 @@ failureReasons:
 - **The counts describe the content.** Artifacts with the same digest, in any namespace, see the same
   nodes; only numbers cross.
 
+## Source subresource
+
+`GET /apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<name>/source` streams
+allowlisted plain-text GPU kernel sources (`.cu`, `.hip`, `.py`) from a ready `model-manager`
+plugin `Pod`. It supports `ModelKernelArtifactSourceOptions` query parameters `format` (`text`
+default, or `tar.gz`) and `kernelKey` (one canonical `LocalKernelKey`, `/` URL-encoded as `%2F`).
+
+```bash
+kubectl get --raw \
+  "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<name>/source"
+
+kubectl get --raw \
+  "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<name>/source?format=tar.gz" \
+  > kernel-sources.tar.gz
+```
+
+- **`format=text` (`text/plain; charset=utf-8`)**: Streams entries sorted by ascending
+  `LocalKernelKey`, each preceded by `=== <localKernelKey> (sources/<slug>.<ext>) ===` and
+  separated by one blank line.
+- **`format=tar.gz` (`application/gzip`)**: Streams a deterministic gzipped tar archive (`mode`
+  `0444`, `uid`/`gid` `0`, `mtime` epoch `0`) containing only `dispatch-manifest.json`, `LICENSE`,
+  and `sources/<slug>.<ext>` sorted lexicographically.
+- **Status codes**: `200` streams verified source; `400` (`ImageSourceUnsupported`) rejects
+  *`spec.source.image`*; `404` reports a missing artifact, absent `kernelKey`, or legacy artifact
+  without a resolvable sibling `ModelDeploymentForgerStateArtifact`; `409` (`ArtifactNotResolved`)
+  reports an unresolved artifact; `422` rejects invalid options; `503` (`SourceUnavailable`)
+  reports no ready plugin `Pod` holding the digest.
+- **Quarantine and legacy fallback**: Quarantined artifacts remain readable for post-mortem
+  inspection. Pre-embedded `nodeStore` artifacts transparently resolve allowlisted plain-text
+  source blobs from the sibling `ModelDeploymentForgerStateArtifact` without exposing binaries.
+
 ## Authorization
 
 The aggregated API server authorizes each request with Kubernetes RBAC through delegated
-authorization: `get` on `modelartifacts/progress` in the artifact's namespace. `get modelartifacts`
-alone does not grant it. The chart grants tenants nothing in this group; an administrator gives a
+authorization: `get` on `modelartifacts/progress` or `modelkernelartifacts/source` in the
+artifact's namespace. `get modelartifacts` or `get modelkernelartifacts` alone does not grant
+either subresource. The chart grants tenants nothing in this group; an administrator gives a
 tenant's subjects a `Role` such as:
 
 ```yaml
@@ -102,6 +136,30 @@ rules:
       - get
       - list
       - watch
+```
+
+Grant forged kernel source inspection separately with a dedicated `Role`:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kernel-source-auditor
+  namespace: team-a
+rules:
+  - apiGroups:
+      - worker.gpustack.ai
+    resources:
+      - modelkernelartifacts
+    verbs:
+      - get
+      - list
+  - apiGroups:
+      - worker.gpustack.ai
+    resources:
+      - modelkernelartifacts/source
+    verbs:
+      - get
 ```
 
 A subject with that `Role` in `team-a` reads `team-a`'s progress and is refused another namespace's.
