@@ -548,12 +548,21 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 		// With an artifact the engine loads the weights from where they are delivered and serves
 		// them under spec.model.name, which the defaulted served-name group keeps true when the
 		// model argument is a path or a repository rather than that name.
+		roleKind := ModelDeploymentEffectiveRoleKind(role)
 		model, defaulted := md.Spec.Model.Name, in.Connector.DefaultedArgs
 		if artifact != nil {
 			model = artifact.model()
 			defaulted = append(slices.Clone(defaulted), []string{ModelDeploymentServedModelNameArg, md.Spec.Model.Name})
+		} else if roleKind == workercore.ModelDeploymentRoleKindTokenize {
+			// A managed Tokenize serves spec.model.name too, and its render entrypoint takes the
+			// repository as the model argument: the defaulted group is what keeps the name the
+			// router advertises. It stays a DEFAULTED group, so a role naming its own
+			// --served-model-name keeps the one it wrote.
+			defaulted = append(slices.Clone(defaulted), []string{ModelDeploymentServedModelNameArg, md.Spec.Model.Name})
 		}
-		command, err = ModelDeploymentEngineCommand(md.Spec.Engine.Name, model)
+		// A managed Tokenize runs the engine's standalone GPU-less render entrypoint rather than
+		// the serving command; every other kind keeps the command it always ran.
+		command, err = ModelDeploymentEngineCommandForRole(md.Spec.Engine.Name, model, roleKind)
 		if err != nil {
 			return nil, err
 		}
@@ -896,6 +905,12 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 			ctx, role, enginePort, scheme, md.Spec.Engine.Name, in.NativeSidecar,
 			manufacturer, in.ECConnector, sidecarBackend,
 		)
+		// The token-forwarding flag rides the sidecar alone, and only when a tokenizer stage the
+		// router actually calls stands behind it: otherwise the sidecar would forward IDs no stage
+		// produced, or name a flag a router that never calls a tokenizer does not read.
+		if modelDeploymentSidecarForwardsPromptTokenIDs(md) {
+			sidecar.Args = append(sidecar.Args, modelDeploymentForwardPromptTokenIDsArg)
+		}
 		if in.NativeSidecar {
 			pod.Spec.InitContainers = []core.Container{sidecar}
 		} else {
@@ -989,7 +1004,8 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 func modelDeploymentStampRouterCandidate(
 	pod *core.Pod, md *workercore.ModelDeployment, role *workercore.ModelDeploymentRole, member int,
 ) {
-	if md.Spec.Router == nil {
+	if md.Spec.Router == nil ||
+		ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
 		return
 	}
 	managed, _ := modelDeploymentMemberExecution(pod)
@@ -1315,6 +1331,23 @@ func modelDeploymentCommandPort(engine string, command []string) (int32, error) 
 		return int32(port), nil
 	}
 	return 0, fmt.Errorf("%s is missing", modelDeploymentEnginePortArg)
+}
+
+// modelDeploymentForwardPromptTokenIDsArg is the decode sidecar's flag that forwards the token IDs
+// a Tokenize stage produced to the GPU workers, so they execute the IDs rather than re-tokenizing
+// the prompt. It is an Alpha PreRequest plugin flag (llm-d/llm-d-router@v1.1.0
+// `pkg/epp/framework/plugins/requesthandling/forwardtokens`), enabled by the
+// --allow-experimental-plugins=true the router's argv already carries.
+const modelDeploymentForwardPromptTokenIDsArg = "--forward-prompt-token-ids"
+
+// modelDeploymentSidecarForwardsPromptTokenIDs reports whether the decode sidecar should forward
+// token IDs: a Tokenize role is declared, the engine is the one whose workers read the forwarded
+// IDs, and the router is the one that wires a token producer to the tokenizer's Service. Anything
+// else keeps the flag off, because the sidecar would forward IDs no stage produced.
+func modelDeploymentSidecarForwardsPromptTokenIDs(md *workercore.ModelDeployment) bool {
+	return ModelDeploymentDeclaresTokenizer(md) &&
+		md.Spec.Engine.Name == workercore.ModelDeploymentEngineVLLM &&
+		md.Spec.Router != nil && md.Spec.Router.Name == workercore.ModelDeploymentRouterLLMD
 }
 
 // renderModelDeploymentRoutingSidecar builds the decode Pod's routing proxy. Which handshake it
@@ -2026,7 +2059,10 @@ func modelDeploymentRoleNeedsFabricCapabilities(
 	if role != nil && role.Resources != nil && role.Resources.Interface != nil && role.Resources.Interface.Sign() > 0 {
 		return true
 	}
-	if artifact != nil && artifact.Delivery == workercore.ModelDeploymentModelDeliveryRemote {
+	// A METADATA-ONLY render registers no host memory: it reads a mounted view, so the capabilities
+	// a transfer session needs would name hardware this role never touches.
+	if artifact != nil && artifact.Delivery == workercore.ModelDeploymentModelDeliveryRemote &&
+		!artifact.MetadataOnly {
 		return true
 	}
 
@@ -2835,6 +2871,13 @@ func modelDeploymentRoleSupportsEngineSentinelCommon(
 		return false
 	}
 	if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindEncode {
+		return false
+	}
+	// A Tokenize role runs the engine's render entrypoint, which serves no inference the
+	// sentinel's routes and probes gate; its own /health is the entrypoint's. The guard is explicit
+	// rather than left to the CPU-only accelerator test above it, so a role that ever names an
+	// accelerator type keeps the same answer.
+	if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
 		return false
 	}
 	engine := md.Spec.Engine.Name

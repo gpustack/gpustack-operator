@@ -390,7 +390,7 @@ Key conventions:
       Acceptance: `renderLLMD` never emits a `tokenize` filter or profile, wires `token-producer` (`vllm.url`) to `TokenizerEndpoint` on TEPD/TPD/TS (both precise single-Pod DP and approx multi-Pod DP), emits `precise-prefix-cache-producer` + `prefixMatchInfoProducerName` on single-Pod DP TEPD, and emits `forward-prompt-token-ids` (`trustCallerTokenIDs: false`) whenever `Tokenize` + `vLLM` is active; `renderArgvRouter` preserves `Tokenize` exclusion across `vllm-router`, `sgl-router`, and `sglang-gateway`; deployments without `Tokenize` render byte-identically.
       Verify: `GOTOOLCHAIN=local go test ./pkg/worker/kvcache/router/ -count=1`
 
-- [ ] **T5 · Pod rendering, `Tokenize -> Router` affinity, decode sidecar flag, and metadata-only `ModelArtifact`**
+- [x] **T5 · Pod rendering, `Tokenize -> Router` affinity, decode sidecar flag, and metadata-only `ModelArtifact`**
       Blocked by: T2
       Owns: `pkg/worker/controllers/worker/model_deployment.go`, `pkg/worker/controllers/worker/model_deployment_render.go`, `pkg/worker/controllers/worker/model_deployment_render_*test.go`, `pkg/worker/controllers/worker/model_deployment_connector_epd.go`, `pkg/worker/controllers/worker/model_deployment_artifact.go`, `pkg/worker/controllers/worker/model_deployment_artifact_*test.go`, `pkg/worker/controllers/worker/model_deployment_transfer.go`, `pkg/worker/controllers/worker/model_deployment_transfer_*test.go`, `pkg/worker/controllers/worker/model_deployment_group_shape.go`
       Gate: review

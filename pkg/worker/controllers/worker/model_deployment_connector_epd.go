@@ -406,21 +406,27 @@ func modelDeploymentCreateRoleOrder(md *workercore.ModelDeployment) []*workercor
 	return append(ordered, encoders...)
 }
 
-// modelDeploymentEPDPodAffinity renders the soft co-location preference one replica of a deployment
-// declaring an encoder carries, or nil for a deployment declaring none, which must render exactly
-// as it did before the preference existed.
+// modelDeploymentEPDPodAffinity renders the soft co-location preferences one replica of a
+// disaggregated deployment carries, or nil for a shape that carries none, which must render
+// exactly as it did before the preference existed.
 //
-// THE WEIGHTS FOLLOW THE TRANSFER LEG. Prefill and decode exchange KV cache on every token, so
+// THE WEIGHTS FOLLOW THE TRANSFER LEGS. Prefill and decode exchange KV cache on every token, so
 // their pair is the one co-location buys the most and carries the larger weight; the encoder's
-// output reaches the prefiller once per request, so that pair carries the smaller one. Every term
-// is a preference and none is a requirement: a cluster too tight to co-locate a pair still
-// schedules it, merely spread out.
+// output reaches the prefiller once per request, so that pair carries the smaller one. The
+// tokenizer's every call rides the router's own leg, so its preference names the router Pod
+// rather than any GPU role. Every term is a preference and none is a requirement: a cluster too
+// tight to co-locate a pair still schedules it, merely spread out.
 //
-// The terms select the way the Services do -- one deployment instance, one role kind -- and are
-// scored on the node hostname, the level the transfer leg actually measures.
+// The terms select the way the Services do -- one deployment instance, one role kind, or the
+// router's own labels -- and are scored on the node hostname, the level the transfer legs
+// actually measure.
 func modelDeploymentEPDPodAffinity(
 	md *workercore.ModelDeployment, role *workercore.ModelDeploymentRole,
 ) *core.PodAffinity {
+	kind := ModelDeploymentEffectiveRoleKind(role)
+	if kind == workercore.ModelDeploymentRoleKindTokenize {
+		return modelDeploymentTokenizeRouterAffinity(md)
+	}
 	if !modelDeploymentDeclaresEncoder(md) {
 		return nil
 	}
@@ -440,7 +446,7 @@ func modelDeploymentEPDPodAffinity(
 		}
 	}
 
-	switch ModelDeploymentEffectiveRoleKind(role) {
+	switch kind {
 	case workercore.ModelDeploymentRoleKindPrefill:
 		return &core.PodAffinity{
 			PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{
@@ -462,6 +468,42 @@ func modelDeploymentEPDPodAffinity(
 		}
 	default:
 		return nil
+	}
+}
+
+// modelDeploymentTokenizeRouterAffinityWeight is the soft weight a Tokenize replica's router
+// preference carries: half the prefill/decode pair's, because the router-to-tokenizer leg moves one
+// small request per call where the pair's leg moves KV cache on every token.
+const modelDeploymentTokenizeRouterAffinityWeight = int32(50)
+
+// modelDeploymentTokenizeRouterAffinity renders the soft preference a Tokenize replica carries
+// toward its deployment's own router Pod, or nil for a deployment naming no router, which renders
+// as it did before the preference existed.
+//
+// THE PREFERENCE NAMES THE ROUTER AND NO GPU ROLE, because the tokenizer's every call rides the
+// router's own HTTP leg -- it never dials the prefiller -- and a term toward a GPU role would pull
+// CPU-heavy tokenization onto nodes the inference engines are paying for. It is the router's
+// DEPLOYMENT-WIDE labels rather than a role's, because the router is rendered outside the role
+// list and carries no role-kind label to select on. It stays a preference, so a CPU pool with no
+// room beside the router still schedules the tokenizer, merely elsewhere; the reciprocal term on
+// the router's own Deployment is what converges the first rollout.
+func modelDeploymentTokenizeRouterAffinity(md *workercore.ModelDeployment) *core.PodAffinity {
+	if md.Spec.Router == nil {
+		return nil
+	}
+
+	return &core.PodAffinity{
+		PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{{
+			Weight: modelDeploymentTokenizeRouterAffinityWeight,
+			PodAffinityTerm: core.PodAffinityTerm{
+				LabelSelector: &meta.LabelSelector{MatchLabels: map[string]string{
+					modelDeploymentLabelKeyName:     modelDeploymentLabelValueName,
+					modelDeploymentLabelKeyInstance: md.Name,
+					modelDeploymentRouterLabelKey:   md.Spec.Router.Name,
+				}},
+				TopologyKey: core.LabelHostname,
+			},
+		}},
 	}
 }
 

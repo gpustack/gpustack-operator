@@ -123,6 +123,15 @@ type ModelDeploymentArtifactRender struct {
 	// to an engine download.
 	VerifiedNodeOnly bool
 
+	// MetadataOnly says this render mounts the node plugin's read-only metadata view of the
+	// artifact rather than any complete tree. It is set for a Tokenize role under a Node or Remote
+	// delivery, before the per-role transfer resolution: the role reads config and tokenizer files
+	// alone, so it carries no broker token, no staged wheel and no load format, a Require policy
+	// never blocks on its CPU-only pool, and the nodes holding the weights are never its placement.
+	// It is derived from the role's kind and the delivery, both of which the binding hash already
+	// covers, so the flag itself takes no part in it.
+	MetadataOnly bool `json:"-"`
+
 	// ArtifactName, ArtifactUID and ManifestDigest are what a node-delivered volume names, as hints
 	// the node's plugin checks against the API before it mounts anything.
 	ArtifactName   string
@@ -178,9 +187,11 @@ func (a *ModelDeploymentArtifactRender) args() []string {
 // volumes are the weights' volumes and the main container's mounts of them. A role that replaced
 // its command line gets the claim, and nothing for an engine download: its command's author
 // downloads the weights. A remote delivery mounts the metadata-only view, the broker token, and
-// the staged wheel directory.
+// the staged wheel directory. A metadata-only render mounts the view alone.
 func (a *ModelDeploymentArtifactRender) volumes(takeOver bool) ([]core.Volume, []core.VolumeMount) {
 	switch {
+	case a.MetadataOnly:
+		return a.metadataOnlyVolumes()
 	case a.Delivery == workercore.ModelDeploymentModelDeliveryRemote:
 		return a.modelTransferVolumes()
 	case a.Delivery == workercore.ModelDeploymentModelDeliveryNode:
@@ -224,6 +235,52 @@ func (a *ModelDeploymentArtifactRender) volumes(takeOver bool) ([]core.Volume, [
 			Name: modelDeploymentModelCacheVolumeName, MountPath: ModelDeploymentModelCachePath,
 		}}
 	}
+}
+
+// metadataOnlyForTokenize returns the render a Tokenize role mounts under a Node or Remote
+// delivery: the metadata-only view at the model mount path, with the transfer session's facts
+// cleared. The role never loads weights, so it needs no backend, no fallback, no source readiness
+// and no discovery view; keeping them would put a broker's session onto a Pod that dials none, and
+// a binding hash that moved with the source's health.
+func (a *ModelDeploymentArtifactRender) metadataOnlyForTokenize() *ModelDeploymentArtifactRender {
+	out := *a
+	out.MetadataOnly = true
+	out.ModelTransferBackend = ""
+	out.ModelTransferEFA = false
+	out.ModelTransferAscendA5 = false
+	out.ModelTransferAscendHostRoCE = false
+	out.ModelTransferConfigMap = ""
+	out.ModelTransferFallback = ""
+	out.ModelTransferPolicy = ""
+	out.SourceReady = false
+	out.ModelTransferSourceManufacturers = nil
+	out.ModelTransferBaseRender = nil
+
+	return &out
+}
+
+// metadataOnlyVolumes is what a metadata-only role mounts: the node plugin's read-only view of the
+// artifact's config and tokenizer files, addressed by the digest through the same volume attribute
+// a remote replica's view carries, and nothing else -- no broker token, no staged wheel, no
+// discovery ConfigMap. The complete-tree materializer never runs for a volume with the attribute,
+// which is what keeps a full weight tree off a CPU node.
+func (a *ModelDeploymentArtifactRender) metadataOnlyVolumes() ([]core.Volume, []core.VolumeMount) {
+	csi := &core.CSIVolumeSource{
+		Driver:   modelstore.DriverName,
+		ReadOnly: ptr.To(true),
+		VolumeAttributes: map[string]string{
+			modelArtifactVolumeAttrArtifact:                a.ArtifactName,
+			modelArtifactVolumeAttrArtifactUID:             a.ArtifactUID,
+			modelArtifactVolumeAttrDigest:                  a.ManifestDigest,
+			modelDeploymentModelTransferVolumeAttrDelivery: modelDeploymentModelTransferDeliveryMetadata,
+		},
+	}
+
+	return []core.Volume{{
+		Name: modelDeploymentModelVolumeName, VolumeSource: core.VolumeSource{CSI: csi},
+	}}, []core.VolumeMount{{
+		Name: modelDeploymentModelVolumeName, MountPath: ModelDeploymentModelMountPath, ReadOnly: true,
+	}}
 }
 
 // nodeVolumeSource is the node plugin's inline volume. Its attributes are hints the plugin checks

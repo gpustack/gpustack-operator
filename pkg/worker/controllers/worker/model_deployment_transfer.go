@@ -674,7 +674,7 @@ const modelDeploymentModelTransferAscendHostRoCEGlobalResourceConfig = inject.As
 // ASCEND_GLOBAL_RESOURCE_CONFIG on Host RoCE or ASCEND_LOCAL_COMM_RES on UB. It is a no-op
 // for every other delivery.
 func (a *ModelDeploymentArtifactRender) applyModelTransfer(c *core.Container, engine string) {
-	if a.Delivery != workercore.ModelDeploymentModelDeliveryRemote {
+	if a.Delivery != workercore.ModelDeploymentModelDeliveryRemote || a.MetadataOnly {
 		return
 	}
 	eng := workercore.ModelDeploymentEngineVLLM
@@ -1291,7 +1291,14 @@ func modelDeploymentModelTransferWeightsVoice(
 	}
 	var waiting int32
 	awaitingSource := false
-	for _, role := range holder.Spec.Roles {
+	for i := range holder.Spec.Roles {
+		role := &holder.Spec.Roles[i]
+		// A Tokenize role mounts a metadata view rather than weights: it is no load this
+		// condition waits on, and counting it would hold a CPU-only stage against a source it
+		// never reads and block the deployment's weights voice on a role that never serves.
+		if ModelDeploymentEffectiveRoleKind(role) == workercore.ModelDeploymentRoleKindTokenize {
+			continue
+		}
 		roleWaiting := max(0, role.Replicas-loaded[role.Name])
 		waiting += roleWaiting
 		if roleWaiting > 0 && !weights.sourceReadyForRole(role.Name) {
