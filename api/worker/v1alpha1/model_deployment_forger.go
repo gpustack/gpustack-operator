@@ -1024,6 +1024,13 @@ type ModelDeploymentForgerSLOGateSpec struct {
 	// +k8s:validation:minimum=60
 	// +k8s:validation:maximum=604800
 	ReopenWindowSeconds int32 `json:"reopenWindowSeconds,omitempty" protobuf:"varint,8,opt,name=reopenWindowSeconds"`
+
+	// MaxRegimeGoodputRegressionPercent optionally caps the maximum tolerated relative drop in
+	// single-regime Goodput against the baseline window in [0, 100]. When omitted, the canary
+	// gate defaults to max(2 * maxGoodputRegressionPercent, 5) percent.
+	//
+	// +optional
+	MaxRegimeGoodputRegressionPercent *resource.Quantity `json:"maxRegimeGoodputRegressionPercent,omitempty" protobuf:"bytes,9,opt,name=maxRegimeGoodputRegressionPercent"` // nolint: lll
 }
 
 // ModelDeploymentForgerStatus defines the observed closed-loop state of ModelDeploymentForger.
@@ -1304,6 +1311,180 @@ type ModelDeploymentForgerRoleSLOStatus struct {
 	//
 	// +optional
 	LiveGoodput *ModelDeploymentForgerGoodputBaseline `json:"liveGoodput,omitempty" protobuf:"bytes,6,opt,name=liveGoodput"` // nolint: lll
+
+	// LastPostDeployFeedback retains a bounded ring buffer (at most 8 entries, oldest evicted first)
+	// of structured post-deploy rollback, hard-quarantine, and SLO-reopen feedback forwarded to
+	// subsequent ForgeSandbox generations.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=8
+	LastPostDeployFeedback []ModelDeploymentForgerPostDeployFeedback `json:"lastPostDeployFeedback,omitempty" protobuf:"bytes,7,rep,name=lastPostDeployFeedback"` // nolint: lll
+}
+
+// ModelDeploymentForgerPostDeployVerdict classifies the post-deploy event that generated a
+// structured feedback entry for subsequent forge generations.
+// +enum
+type ModelDeploymentForgerPostDeployVerdict string
+
+const (
+	// ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO indicates canary SLO verification
+	// failed and rolled back the candidate artifact.
+	ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO ModelDeploymentForgerPostDeployVerdict = "RolledBackCanarySLO" // nolint: lll
+
+	// ModelDeploymentForgerPostDeployVerdictQuarantinedHard indicates the candidate artifact hit a
+	// hard runtime, crash, load, dispatch, or source fault and was hard-quarantined.
+	ModelDeploymentForgerPostDeployVerdictQuarantinedHard ModelDeploymentForgerPostDeployVerdict = "QuarantinedHard" // nolint: lll
+
+	// ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO indicates a promoted artifact
+	// suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.
+	ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO ModelDeploymentForgerPostDeployVerdict = "ReopenedPostPromotionSLO" // nolint: lll
+)
+
+// ModelDeploymentForgerPostDeployRegimeDelta records per-concurrency-regime Goodput and latency
+// deltas observed during canary verification or steady-state post-promotion evaluation.
+type ModelDeploymentForgerPostDeployRegimeDelta struct {
+	// Regime identifies the dyadic concurrency regime ("low", "medium", "high", or "saturated").
+	//
+	// +required
+	// +k8s:validation:enum=["low","medium","high","saturated"]
+	Regime string `json:"regime" protobuf:"bytes,1,name=regime"`
+
+	// GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.
+	//
+	// +optional
+	GoodputDeltaPct *resource.Quantity `json:"goodputDeltaPct,omitempty" protobuf:"bytes,2,opt,name=goodputDeltaPct"`
+
+	// TTFTDeltaMs is the TTFT delta in milliseconds (candidate minus baseline).
+	//
+	// +optional
+	TTFTDeltaMs *resource.Quantity `json:"ttftDeltaMs,omitempty" protobuf:"bytes,3,opt,name=ttftDeltaMs"`
+
+	// ITLDeltaMs is the ITL delta in milliseconds (candidate minus baseline).
+	//
+	// +optional
+	ITLDeltaMs *resource.Quantity `json:"itlDeltaMs,omitempty" protobuf:"bytes,4,opt,name=itlDeltaMs"`
+
+	// SampleCount is the number of completed requests observed in this regime.
+	//
+	// +optional
+	SampleCount int64 `json:"sampleCount,omitempty" protobuf:"varint,5,opt,name=sampleCount"`
+}
+
+// ModelDeploymentForgerPostDeployPluginDiagnostics records optional runtime plugin dispatch and
+// fusion diagnostics reported by the serving sentinel during post-deploy evaluation.
+type ModelDeploymentForgerPostDeployPluginDiagnostics struct {
+	// DispatchMode names the active kernel dispatch mode reported by the runtime plugin.
+	//
+	// +optional
+	// +k8s:validation:maxLength=64
+	DispatchMode string `json:"dispatchMode,omitempty" protobuf:"bytes,1,opt,name=dispatchMode"`
+
+	// CompiledHitsRatio is the fraction in [0, 1] of applicable invocations executed on compiled paths.
+	//
+	// +optional
+	CompiledHitsRatio *resource.Quantity `json:"compiledHitsRatio,omitempty" protobuf:"bytes,2,opt,name=compiledHitsRatio"` // nolint: lll
+
+	// GraphReplayRatio is the fraction in [0, 1] of applicable invocations executed via graph replay.
+	//
+	// +optional
+	GraphReplayRatio *resource.Quantity `json:"graphReplayRatio,omitempty" protobuf:"bytes,3,opt,name=graphReplayRatio"` // nolint: lll
+
+	// SlowPathTriggers counts slow-path dispatch fallback or recompilation triggers.
+	//
+	// +optional
+	SlowPathTriggers int64 `json:"slowPathTriggers,omitempty" protobuf:"varint,4,opt,name=slowPathTriggers"`
+
+	// RuntimeFallbacks counts runtime fallbacks to stock engine kernels.
+	//
+	// +optional
+	RuntimeFallbacks int64 `json:"runtimeFallbacks,omitempty" protobuf:"varint,5,opt,name=runtimeFallbacks"`
+
+	// ARFusionPreservedCount counts preserved AllReduce+RMSNorm fusion sites.
+	//
+	// +optional
+	ARFusionPreservedCount int64 `json:"arFusionPreservedCount,omitempty" protobuf:"varint,6,opt,name=arFusionPreservedCount"` // nolint: lll
+
+	// Warnings lists bounded diagnostic warning strings reported by the runtime plugin.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=32
+	Warnings []string `json:"warnings,omitempty" protobuf:"bytes,7,rep,name=warnings"`
+}
+
+// ModelDeploymentForgerPostDeployFeedback records structured post-deploy rollback, hard-quarantine,
+// or post-promotion SLO reopen telemetry persisted per role and injected into ForgeRequest.
+type ModelDeploymentForgerPostDeployFeedback struct {
+	// Generation is the forge generation number associated with the evaluated artifact.
+	//
+	// +optional
+	Generation int64 `json:"generation,omitempty" protobuf:"varint,1,opt,name=generation"`
+
+	// ArtifactName is the ModelKernelArtifact evaluated by this post-deploy event.
+	//
+	// +optional
+	// +k8s:validation:maxLength=253
+	ArtifactName string `json:"artifactName,omitempty" protobuf:"bytes,2,opt,name=artifactName"`
+
+	// ManifestDigest is the content address of the evaluated kernel artifact, when known.
+	//
+	// +optional
+	// +k8s:validation:maxLength=128
+	ManifestDigest string `json:"manifestDigest,omitempty" protobuf:"bytes,3,opt,name=manifestDigest"`
+
+	// Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard", or
+	// "ReopenedPostPromotionSLO").
+	//
+	// +required
+	// +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO"]
+	Verdict ModelDeploymentForgerPostDeployVerdict `json:"verdict" protobuf:"bytes,4,name=verdict,casttype=ModelDeploymentForgerPostDeployVerdict"` // nolint: lll
+
+	// Reason is a machine-readable classification for Verdict.
+	//
+	// +optional
+	// +k8s:validation:maxLength=128
+	Reason string `json:"reason,omitempty" protobuf:"bytes,5,opt,name=reason"`
+
+	// Message provides human-readable context for Verdict.
+	//
+	// +optional
+	// +k8s:validation:maxLength=1024
+	Message string `json:"message,omitempty" protobuf:"bytes,6,opt,name=message"`
+
+	// AffectedKernelKeys lists the canonical LocalKernelKeys carried by the evaluated artifact.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=128
+	AffectedKernelKeys []string `json:"affectedKernelKeys,omitempty" protobuf:"bytes,7,rep,name=affectedKernelKeys"`
+
+	// SourceSHA256ByKey optionally maps affected LocalKernelKeys to their source SHA-256 digests.
+	//
+	// +optional
+	SourceSHA256ByKey map[string]string `json:"sourceSHA256ByKey,omitempty" protobuf:"bytes,8,rep,name=sourceSHA256ByKey"` // nolint: lll
+
+	// AggregateGoodputDeltaPct is the aggregate generation-token Goodput percentage delta vs baseline.
+	//
+	// +optional
+	AggregateGoodputDeltaPct *resource.Quantity `json:"aggregateGoodputDeltaPct,omitempty" protobuf:"bytes,9,opt,name=aggregateGoodputDeltaPct"` // nolint: lll
+
+	// RegimeDeltas breaks down per-concurrency-regime Goodput and latency deltas.
+	//
+	// +optional
+	// +listType=atomic
+	// +k8s:validation:maxItems=4
+	RegimeDeltas []ModelDeploymentForgerPostDeployRegimeDelta `json:"regimeDeltas,omitempty" protobuf:"bytes,10,rep,name=regimeDeltas"` // nolint: lll
+
+	// PluginDiagnostics carries optional post-deploy runtime plugin diagnostics when reported.
+	//
+	// +optional
+	PluginDiagnostics *ModelDeploymentForgerPostDeployPluginDiagnostics `json:"pluginDiagnostics,omitempty" protobuf:"bytes,11,opt,name=pluginDiagnostics"` // nolint: lll
+
+	// ObservedAt records when this post-deploy feedback entry was captured.
+	//
+	// +optional
+	ObservedAt *meta.Time `json:"observedAt,omitempty" protobuf:"bytes,12,opt,name=observedAt"`
 }
 
 // ModelDeploymentForgerCalibratedSLOTarget records a baseline-anchored, Amdahl-feasible throughput
@@ -1425,6 +1606,102 @@ type ModelDeploymentForgerGoodputBaseline struct {
 	// +optional
 	// +k8s:validation:maxLength=64
 	LatencyQuantile string `json:"latencyQuantile,omitempty" protobuf:"bytes,12,opt,name=latencyQuantile"`
+
+	// ConcurrencyRegimes records per-concurrency-regime Goodput, latency, and throughput CV
+	// baseline statistics captured alongside the aggregate baseline window (at most 4 regimes).
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=regime
+	// +k8s:validation:maxItems=4
+	ConcurrencyRegimes []ModelDeploymentForgerConcurrencyRegimeBaseline `json:"concurrencyRegimes,omitempty" protobuf:"bytes,13,rep,name=concurrencyRegimes"` // nolint: lll
+}
+
+// ModelDeploymentForgerConcurrencyRegimeBaseline records per-concurrency-regime Goodput, latency,
+// and throughput coefficient-of-variation baseline metrics for waveform canary comparison.
+type ModelDeploymentForgerConcurrencyRegimeBaseline struct {
+	// Regime identifies the dyadic concurrency regime ("low", "medium", "high", or "saturated").
+	//
+	// +required
+	// +k8s:validation:enum=["low","medium","high","saturated"]
+	Regime string `json:"regime" protobuf:"bytes,1,name=regime"`
+
+	// MinConcurrency is the inclusive lower concurrency bound of this regime.
+	//
+	// +optional
+	MinConcurrency int32 `json:"minConcurrency,omitempty" protobuf:"varint,2,opt,name=minConcurrency"`
+
+	// MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).
+	//
+	// +optional
+	MaxConcurrency int32 `json:"maxConcurrency,omitempty" protobuf:"varint,3,opt,name=maxConcurrency"`
+
+	// SampleCount is the number of completed requests observed in this regime.
+	//
+	// +optional
+	SampleCount int64 `json:"sampleCount,omitempty" protobuf:"varint,4,opt,name=sampleCount"`
+
+	// NGood is the number of SLO-compliant requests observed in this regime.
+	//
+	// +optional
+	NGood int64 `json:"nGood,omitempty" protobuf:"varint,5,opt,name=nGood"`
+
+	// ActiveSeconds is the active occupancy time spent in this concurrency regime.
+	//
+	// +optional
+	ActiveSeconds *resource.Quantity `json:"activeSeconds,omitempty" protobuf:"bytes,6,opt,name=activeSeconds"`
+
+	// GoodputRequestsPerSecond is the Goodput request rate within this regime's active occupancy.
+	//
+	// +optional
+	GoodputRequestsPerSecond *resource.Quantity `json:"goodputRequestsPerSecond,omitempty" protobuf:"bytes,7,opt,name=goodputRequestsPerSecond"` // nolint: lll
+
+	// GoodputGenerationTokensPerSecond is the Goodput generation token rate within this regime's
+	// active occupancy.
+	//
+	// +optional
+	GoodputGenerationTokensPerSecond *resource.Quantity `json:"goodputGenerationTokensPerSecond,omitempty" protobuf:"bytes,8,opt,name=goodputGenerationTokensPerSecond"` // nolint: lll
+
+	// RequestTokPerSecCV is the coefficient of variation of per-request token throughput in this
+	// regime, used for finite-sample noise-floor estimation.
+	//
+	// +optional
+	RequestTokPerSecCV *resource.Quantity `json:"requestTokPerSecCV,omitempty" protobuf:"bytes,9,opt,name=requestTokPerSecCV"` // nolint: lll
+
+	// TTFTP50Milliseconds is the median TTFT in milliseconds in this regime.
+	//
+	// +optional
+	TTFTP50Milliseconds *resource.Quantity `json:"ttftP50Milliseconds,omitempty" protobuf:"bytes,10,opt,name=ttftP50Milliseconds"` // nolint: lll
+
+	// TTFTMilliseconds is the tail TTFT in milliseconds at LatencyQuantile in this regime.
+	//
+	// +optional
+	TTFTMilliseconds *resource.Quantity `json:"ttftMilliseconds,omitempty" protobuf:"bytes,11,opt,name=ttftMilliseconds"` // nolint: lll
+
+	// ITLP50Milliseconds is the median ITL in milliseconds in this regime.
+	//
+	// +optional
+	ITLP50Milliseconds *resource.Quantity `json:"itlP50Milliseconds,omitempty" protobuf:"bytes,12,opt,name=itlP50Milliseconds"` // nolint: lll
+
+	// ITLMilliseconds is the tail ITL in milliseconds at LatencyQuantile in this regime.
+	//
+	// +optional
+	ITLMilliseconds *resource.Quantity `json:"itlMilliseconds,omitempty" protobuf:"bytes,13,opt,name=itlMilliseconds"` // nolint: lll
+
+	// ErrorRate is the server error or timeout fraction in this regime.
+	//
+	// +optional
+	ErrorRate *resource.Quantity `json:"errorRate,omitempty" protobuf:"bytes,14,opt,name=errorRate"`
+
+	// ISLP50 is the median input prompt token length in this regime.
+	//
+	// +optional
+	ISLP50 *resource.Quantity `json:"islP50,omitempty" protobuf:"bytes,15,opt,name=islP50"`
+
+	// OSLP50 is the median output generation token length in this regime.
+	//
+	// +optional
+	OSLP50 *resource.Quantity `json:"oslP50,omitempty" protobuf:"bytes,16,opt,name=oslP50"`
 }
 
 // ModelDeploymentForgerRolePhase names the closed-loop phase of one targeted role.

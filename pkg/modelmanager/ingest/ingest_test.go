@@ -2937,3 +2937,56 @@ func TestCollectManifestEntryFiles_RejectsInvalidAndReservedPaths(t *testing.T) 
 	_, err = validateDispatchManifest(rawV1BadTrace, 1)
 	require.ErrorContains(t, err, "reserved control file")
 }
+
+func TestIngestSourceSHA256ByKeyExtractionAndReuse(t *testing.T) {
+	t.Run("python_source extracts verified library file digest on publish and reuse", func(t *testing.T) {
+		forger, pod := validForgerAndSandboxPod()
+		env := newIngestTestEnv(t, forger, pod)
+		writeValidSandboxFiles(t, env.kubeletDir, testPodUID)
+		wantLibDigest := "sha256:" + stringx.SumBySHA256("def run(x):\n    return x\n")
+
+		rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp modelstore.IngestTreeResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, map[string]string{testKernelKey: wantLibDigest}, resp.SourceSHA256ByKey)
+
+		// Reuse path must preserve SourceSHA256ByKey identically.
+		rec2 := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+		require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+		var resp2 modelstore.IngestTreeResponse
+		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
+		require.Equal(t, resp.SourceSHA256ByKey, resp2.SourceSHA256ByKey)
+	})
+
+	t.Run("device_aot partial-pass populates solutionSha256 for passing keys only and supports deviceBinarySha256 fallback", func(t *testing.T) {
+		forger, pod := validForgerAndSandboxPod()
+		env := newIngestTestEnv(t, forger, pod)
+		_, _, _, _, passingKeys, droppedKey := writePartialPassV2SandboxFiles(t, env.kubeletDir, testPodUID)
+
+		rec := doIngestRequest(t, env.handler, "worker-ingest-jwt", defaultIngestRequest())
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp modelstore.IngestTreeResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.SourceSHA256ByKey, 2)
+		require.Equal(t, "sha256:"+stringx.SumBySHA256(`{"name":"moe_a","definition":"moe_grouped_gemm_a"}`), resp.SourceSHA256ByKey[passingKeys[0]])
+		require.Equal(t, "sha256:"+stringx.SumBySHA256(`{"name":"moe_b","definition":"moe_grouped_gemm_b"}`), resp.SourceSHA256ByKey[passingKeys[1]])
+		require.NotContains(t, resp.SourceSHA256ByKey, droppedKey)
+
+		// Direct helper check for device_aot deviceBinarySha256 fallback when solutionPath/solutionSha256 absent.
+		binDigest := "sha256:" + strings.Repeat("d", 64)
+		raw := []byte(fmt.Sprintf(`{
+			"schemaVersion": "gpustack-forge-dispatch/v2",
+			"entries": [{
+				"localKernelKey": %q,
+				"artifactFormat": "device_aot",
+				"deviceArtifact": {
+					"deviceBinaryPath": "kernels/a/kernel.cubin",
+					"deviceBinarySha256": %q
+				}
+			}]
+		}`, testKernelKey, binDigest))
+		got := extractSourceSHA256ByKey(store.MarkerKindKernel, raw, nil)
+		require.Equal(t, map[string]string{testKernelKey: binDigest}, got)
+	})
+}

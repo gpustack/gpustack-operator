@@ -494,5 +494,6 @@ type IngestTreeResponse struct {
 	FileCount              int64               `json:"fileCount"`
 	SeedNode               string              `json:"seedNode"`
 	KernelKeys             []string            `json:"kernelKeys,omitempty"`
+	SourceSHA256ByKey      map[string]string   `json:"sourceSha256ByKey,omitempty"`
 	Usage                  *IngestUsageSummary `json:"usage,omitempty"`
 }

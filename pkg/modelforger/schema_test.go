@@ -5,10 +5,12 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/modelkernelkey"
 	"gpustack.ai/gpustack/pkg/modelmanager/ingest"
 	"gpustack.ai/gpustack/pkg/utils/json"
@@ -1927,4 +1929,251 @@ func TestValidateForgeRequestActiveKernelContext(t *testing.T) {
 			require.ErrorContains(t, ValidateForgeRequest(req), tc.wantErr)
 		})
 	}
+}
+
+func TestValidateForgeRequestPostDeployFeedbackAndSLOFingerprintInvariance(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rmsKey      = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+		validDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	topo := &ForgeTopologyContext{
+		RoleName: "decode",
+		Replicas: 1,
+		Parallelism: workercore.ModelDeploymentRoleParallelismStatus{
+			LoadBalance: workercore.ModelDeploymentLoadBalanceInternal,
+			Source: workercore.ModelDeploymentParallelismSourceStatus{
+				Kind:     workercore.ModelDeploymentParallelismSourceKindUnknown,
+				Complete: true,
+			},
+		},
+	}
+	targetTPS := 200.0
+	slo := &ForgeSLOContext{
+		Source:                          "forger_role_override",
+		Scope:                           "Role",
+		WindowSeconds:                   60,
+		Metric:                          "Goodput",
+		TargetGenerationTokensPerSecond: &targetTPS,
+	}
+	fpBefore, err := ComputeStableSLOFingerprint(slo, topo)
+	require.NoError(t, err)
+	slo.SLOFingerprint = fpBefore
+
+	aggDelta := -2.27
+	ttftDelta := 4.5
+	itlDelta := 1.2
+	compRatio := 0.91
+	graphRatio := 0.88
+
+	req := &ForgeRequest{
+		SchemaVersion:    ForgeRequestSchemaVersion,
+		Engine:           "vLLM",
+		EngineVersion:    "0.19",
+		Manufacturer:     "nvidia",
+		Architecture:     "sm_90a",
+		TargetKernelKeys: []string{rmsKey},
+		MinSpeedupRatio:  DefaultMinSpeedupRatio,
+		Atol:             DefaultAtol,
+		Rtol:             DefaultRtol,
+		Topology:         topo,
+		SLO:              slo,
+		PostDeployFeedback: []ForgePostDeployFeedbackEntry{{
+			Generation:               2,
+			ArtifactName:             "forger-decode-gen-2",
+			ManifestDigest:           validDigest,
+			Verdict:                  "RolledBackCanarySLO",
+			Reason:                   "WaveformSystematicRegression",
+			Message:                  "0/3 regimes improved",
+			AffectedKernelKeys:       []string{rmsKey},
+			SourceSHA256ByKey:        map[string]string{rmsKey: validDigest},
+			AggregateGoodputDeltaPct: &aggDelta,
+			RegimeDeltas: []ForgePostDeployRegimeDelta{{
+				Regime:          "medium",
+				GoodputDeltaPct: -3.5,
+				TTFTDeltaMs:     &ttftDelta,
+				ITLDeltaMs:      &itlDelta,
+				SampleCount:     40,
+			}},
+			PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+				DispatchMode:           "torch_compile_graph",
+				CompiledHitsRatio:      &compRatio,
+				GraphReplayRatio:       &graphRatio,
+				SlowPathTriggers:       2,
+				RuntimeFallbacks:       0,
+				ARFusionPreservedCount: 3,
+				Warnings:               []string{"recomp_guard"},
+			},
+		}},
+	}
+
+	require.NoError(t, ValidateForgeRequest(req))
+
+	// Wire JSON must preserve exact shared camelCase keys and round-trip cleanly.
+	raw, err := json.Marshal(req)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"postDeployFeedback"`)
+	require.Contains(t, string(raw), `"sourceSha256ByKey"`)
+	require.Contains(t, string(raw), `"aggregateGoodputDeltaPct"`)
+	require.Contains(t, string(raw), `"regimeDeltas"`)
+	require.Contains(t, string(raw), `"pluginDiagnostics"`)
+	require.Contains(t, string(raw), `"arFusionPreservedCount"`)
+
+	var decoded ForgeRequest
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.NoError(t, ValidateForgeRequest(&decoded))
+	require.Equal(t, req.PostDeployFeedback, decoded.PostDeployFeedback)
+
+	// Adding or mutating PostDeployFeedback must never change sloFingerprint.
+	fpAfter, err := ComputeStableSLOFingerprint(decoded.SLO, decoded.Topology)
+	require.NoError(t, err)
+	require.Equal(t, fpBefore, fpAfter)
+
+	// Negative validation checks.
+	tooMany := make([]ForgePostDeployFeedbackEntry, MaxPostDeployFeedbackEntries+1)
+	for i := range tooMany {
+		tooMany[i] = ForgePostDeployFeedbackEntry{Generation: int64(i + 1), Verdict: "QuarantinedHard"}
+	}
+	require.ErrorContains(t, ValidatePostDeployFeedback(tooMany), "exceeds max 8")
+	require.ErrorContains(t, ValidatePostDeployFeedback([]ForgePostDeployFeedbackEntry{
+		{Generation: 1, Verdict: "BogusVerdict"},
+	}), "verdict")
+	require.ErrorContains(t, ValidatePostDeployFeedback([]ForgePostDeployFeedbackEntry{
+		{Generation: 1, Verdict: "RolledBackCanarySLO", RegimeDeltas: []ForgePostDeployRegimeDelta{
+			{Regime: "ultra", GoodputDeltaPct: -1.0, SampleCount: 10},
+		}},
+	}), "regime")
+	badRatio := 1.5
+	require.ErrorContains(t, ValidatePostDeployFeedback([]ForgePostDeployFeedbackEntry{
+		{Generation: 1, Verdict: "QuarantinedHard", PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+			CompiledHitsRatio: &badRatio,
+		}},
+	}), "compiledHitsRatio")
+}
+
+func TestPostDeployFeedbackSanitizerAndWireBounds(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rmsKey      = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+		validDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	// Multi-byte UTF-8 truncation must never split a rune.
+	cjk := "内核回退\U0001f680测试"
+	for maxB := 1; maxB <= len(cjk)+4; maxB++ {
+		out := SanitizePostDeployText(cjk, maxB, true)
+		require.True(t, utf8.ValidString(out), "maxB=%d produced invalid UTF-8: %q", maxB, out)
+		require.LessOrEqual(t, len(out), maxB)
+	}
+
+	// ANSI escape codes and ASCII control characters are stripped; whitespace collapsed on free text.
+	dirty := "\x1b[31mERROR\x1b[0m:\tline1\nline2\r\x00\x07\x7f"
+	require.Equal(t, "ERROR: line1 line2", SanitizePostDeployText(dirty, 128, true))
+	require.Equal(t, "ERROR:line1line2", SanitizePostDeployText(dirty, 128, false))
+
+	// Invalid UTF-8 bytes are stripped cleanly.
+	require.Equal(t, "ab", SanitizePostDeployText("a\xff\xfeb", 32, false))
+
+	// Counter clamping to [0, math.MaxInt32].
+	require.Equal(t, int64(0), ClampPostDeployCounter(-5))
+	require.Equal(t, int64(42), ClampPostDeployCounter(42))
+	require.Equal(t, int64(math.MaxInt32), ClampPostDeployCounter(int64(math.MaxInt32)+99))
+
+	// ValidatePostDeployFeedback rejects control chars, invalid UTF-8, forbidden keys,
+	// invalid digests, oversized counters/fields, and > 64 KiB serialized payloads.
+	cases := []struct {
+		name    string
+		entries []ForgePostDeployFeedbackEntry
+		wantErr string
+	}{
+		{
+			name: "ANSI escape in message",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard", Message: "\x1b[31mbad\x1b[0m",
+			}},
+			wantErr: "control character",
+		},
+		{
+			name: "newline in reason",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard", Reason: "line1\nline2",
+			}},
+			wantErr: "control character",
+		},
+		{
+			name: "invalid UTF-8 in warning",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{Warnings: []string{"bad\xffutf8"}},
+			}},
+			wantErr: "must be valid UTF-8",
+		},
+		{
+			name: "prototype pollution key in sourceSha256ByKey",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				SourceSHA256ByKey: map[string]string{"__proto__": validDigest},
+			}},
+			wantErr: "is invalid",
+		},
+		{
+			name: "invalid digest in sourceSha256ByKey",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				SourceSHA256ByKey: map[string]string{rmsKey: "not-a-sha256"},
+			}},
+			wantErr: "sourceSha256ByKey",
+		},
+		{
+			name: "counter exceeding MaxInt32",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					SlowPathTriggers: int64(math.MaxInt32) + 1,
+				},
+			}},
+			wantErr: "counters must be in",
+		},
+		{
+			name: "overlong artifactName",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard", ArtifactName: strings.Repeat("a", MaxPostDeployArtifactNameBytes+1),
+			}},
+			wantErr: "artifactName",
+		},
+		{
+			name: "overlong dispatchMode",
+			entries: []ForgePostDeployFeedbackEntry{{
+				Generation: 1, Verdict: "QuarantinedHard",
+				PluginDiagnostics: &ForgePostDeployPluginDiagnostics{
+					DispatchMode: strings.Repeat("m", MaxPostDeployDispatchModeBytes+1),
+				},
+			}},
+			wantErr: "dispatchMode",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.ErrorContains(t, ValidatePostDeployFeedback(tc.entries), tc.wantErr)
+		})
+	}
+
+	// Serialized payload exceeding 64 KiB fails validation.
+	bigWarnings := make([]string, MaxPostDeployPluginWarnings)
+	for i := range bigWarnings {
+		bigWarnings[i] = strings.Repeat("w", 900)
+	}
+	bigEntries := make([]ForgePostDeployFeedbackEntry, 3)
+	for i := range bigEntries {
+		bigEntries[i] = ForgePostDeployFeedbackEntry{
+			Generation:        int64(i + 1),
+			Verdict:           "RolledBackCanarySLO",
+			PluginDiagnostics: &ForgePostDeployPluginDiagnostics{Warnings: bigWarnings},
+		}
+	}
+	require.ErrorContains(t, ValidatePostDeployFeedback(bigEntries), "65536-byte limit")
 }

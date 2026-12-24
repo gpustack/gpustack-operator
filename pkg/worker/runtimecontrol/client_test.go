@@ -844,3 +844,201 @@ func TestRuntimeEnvironmentAndDispatchByFormatDecode(t *testing.T) {
 		}, payload.RuntimeEnvironment)
 	})
 }
+
+func TestGoodputWindowAndPluginPostDeployDiagnosticsDecode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("GoodputWindowResponse decodes concurrency_regimes including unbounded saturated", func(t *testing.T) {
+		t.Parallel()
+		raw := `{
+			"boot_id": "boot-wave",
+			"window_seconds": 60,
+			"total_completed": 68,
+			"n_good": 67,
+			"goodput_generation_tokens_per_second": 420.5,
+			"concurrency_regimes": {
+				"high": {
+					"regime": "high",
+					"concurrency_range": [9, 32],
+					"sample_count": 32,
+					"n_good": 31,
+					"active_seconds": 10.0,
+					"goodput_requests_per_second": 3.1,
+					"goodput_generation_tokens_per_second": 930.0,
+					"request_tok_per_sec_cv": 0.04,
+					"ttft_p50_milliseconds": 120.0,
+					"ttft_milliseconds": 150.0,
+					"itl_p50_milliseconds": 18.0,
+					"itl_milliseconds": 22.0,
+					"error_rate": 0.03125,
+					"isl_p50": 512.0,
+					"osl_p50": 300.0
+				},
+				"saturated": {
+					"regime": "saturated",
+					"concurrency_range": [33, 0],
+					"sample_count": 36,
+					"n_good": 36,
+					"active_seconds": 10.0,
+					"goodput_requests_per_second": 3.6,
+					"goodput_generation_tokens_per_second": 1440.0,
+					"request_tok_per_sec_cv": 0.02,
+					"ttft_p50_milliseconds": 240.0,
+					"ttft_milliseconds": 290.0,
+					"itl_p50_milliseconds": 24.0,
+					"itl_milliseconds": 29.0,
+					"error_rate": 0.0,
+					"isl_p50": 1024.0,
+					"osl_p50": 400.0
+				}
+			}
+		}`
+		var gw GoodputWindowResponse
+		require.NoError(t, json.Unmarshal([]byte(raw), &gw))
+		require.Len(t, gw.ConcurrencyRegimes, 2)
+		require.Equal(t, [2]int{9, 32}, gw.ConcurrencyRegimes["high"].ConcurrencyRange)
+		require.Equal(t, [2]int{33, 0}, gw.ConcurrencyRegimes["saturated"].ConcurrencyRange)
+		require.InDelta(t, 0.04, gw.ConcurrencyRegimes["high"].RequestTokPerSecCV, 1e-9)
+		require.InDelta(t, 1440.0, gw.ConcurrencyRegimes["saturated"].GoodputGenerationTokensPerSecond, 1e-9)
+	})
+
+	t.Run("RuntimeConfigState decodes plugin_post_deploy_diagnostics snake_case, camelCase, and absent fail-open", func(t *testing.T) {
+		t.Parallel()
+		var legacy RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(`{"engine":"vllm","boot_id":"b0","ready":true}`), &legacy))
+		require.Nil(t, legacy.PluginPostDeployDiagnostics)
+
+		var snake RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"engine": "vllm",
+			"boot_id": "b1",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"dispatch_mode": "torch_compile_graph",
+				"compiled_hits_ratio": 0.92,
+				"graph_replay_ratio": 0.85,
+				"slow_path_triggers": 3,
+				"runtime_fallbacks": 0,
+				"ar_fusion_preserved_count": 4,
+				"warnings": ["shape_guard_miss"]
+			}
+		}`), &snake))
+		require.NotNil(t, snake.PluginPostDeployDiagnostics)
+		require.Equal(t, "torch_compile_graph", snake.PluginPostDeployDiagnostics.DispatchMode)
+		require.NotNil(t, snake.PluginPostDeployDiagnostics.CompiledHitsRatio)
+		require.InDelta(t, 0.92, *snake.PluginPostDeployDiagnostics.CompiledHitsRatio, 1e-9)
+		require.NotNil(t, snake.PluginPostDeployDiagnostics.GraphReplayRatio)
+		require.InDelta(t, 0.85, *snake.PluginPostDeployDiagnostics.GraphReplayRatio, 1e-9)
+		require.Equal(t, int64(3), snake.PluginPostDeployDiagnostics.SlowPathTriggers)
+		require.Equal(t, int64(4), snake.PluginPostDeployDiagnostics.ARFusionPreservedCount)
+		require.Equal(t, []string{"shape_guard_miss"}, snake.PluginPostDeployDiagnostics.Warnings)
+
+		var camel RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(`{
+			"engine": "sglang",
+			"boot_id": "b2",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"dispatchMode": "eager_fallback",
+				"compiledHitsRatio": 0.0,
+				"graphReplayRatio": 0.5,
+				"slowPathTriggers": 1,
+				"runtimeFallbacks": 2,
+				"arFusionPreservedCount": 0
+			}
+		}`), &camel))
+		require.NotNil(t, camel.PluginPostDeployDiagnostics)
+		require.Equal(t, "eager_fallback", camel.PluginPostDeployDiagnostics.DispatchMode)
+		require.InDelta(t, 0.0, *camel.PluginPostDeployDiagnostics.CompiledHitsRatio, 1e-9)
+		require.InDelta(t, 0.5, *camel.PluginPostDeployDiagnostics.GraphReplayRatio, 1e-9)
+		require.Equal(t, int64(2), camel.PluginPostDeployDiagnostics.RuntimeFallbacks)
+	})
+
+	t.Run("RuntimeConfigState synthesizes gpustack-forge-post-deploy-diag/v1 *ByKey maps and polymorphic warnings", func(t *testing.T) {
+		t.Parallel()
+		const goldenDiag = `{
+			"engine": "vllm",
+			"boot_id": "boot-diag-v1",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"schemaVersion": "gpustack-forge-post-deploy-diag/v1",
+				"dispatchModeByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": "torch_compile_graph",
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": ["torch_compile_graph", "eager"]
+				},
+				"compiledHitsRatioByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 1.0,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 0.5
+				},
+				"graphReplayRatioByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 0.9,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 0.7
+				},
+				"slowPathBindTriggersByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 3,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 1
+				},
+				"dispatch_path_counters": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": {
+						"slow_path_bind_triggers": 2,
+						"runtime_fallbacks": 1
+					},
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": {
+						"slow_path_bind_triggers": 4,
+						"runtime_fallbacks": 0
+					}
+				},
+				"arFusionPreservedCountByKey": {
+					"vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa": 2,
+					"vllm/0.19/nvidia/sm_90a/moe_grouped_gemm/bbbb": 3
+				},
+				"warnings": [
+					"plain_string_warning",
+					{
+						"code": "SLOW_PATH_BIND",
+						"localKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/aaaa",
+						"message": "dynamic shape triggered slow path"
+					},
+					"plain_string_warning"
+				]
+			}
+		}`
+		var state RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(goldenDiag), &state))
+		require.NotNil(t, state.PluginPostDeployDiagnostics)
+		d := state.PluginPostDeployDiagnostics
+		require.Equal(t, "eager,torch_compile_graph", d.DispatchMode)
+		require.NotNil(t, d.CompiledHitsRatio)
+		require.InDelta(t, 0.75, *d.CompiledHitsRatio, 1e-9)
+		require.NotNil(t, d.GraphReplayRatio)
+		require.InDelta(t, 0.80, *d.GraphReplayRatio, 1e-9)
+		// Per-key max(3,2) + max(1,4) == 7 (no double counting across ByKey and dispatch_path_counters).
+		require.Equal(t, int64(7), d.SlowPathTriggers)
+		require.Equal(t, int64(1), d.RuntimeFallbacks)
+		require.Equal(t, int64(5), d.ARFusionPreservedCount)
+		require.Equal(t, []string{
+			"plain_string_warning",
+			"SLOW_PATH_BIND: dynamic shape triggered slow path",
+		}, d.Warnings)
+	})
+
+	t.Run("RuntimeConfigState plugin_post_deploy_diagnostics is fail-open on malformed shapes", func(t *testing.T) {
+		t.Parallel()
+		for _, payload := range []string{
+			`{"engine":"vllm","boot_id":"b-str","ready":true,"plugin_post_deploy_diagnostics":"unexpected-string"}`,
+			`{"engine":"vllm","boot_id":"b-arr","ready":true,"plugin_post_deploy_diagnostics":[1,2,3]}`,
+			`{"engine":"vllm","boot_id":"b-bad-fields","ready":true,"plugin_post_deploy_diagnostics":{
+				"dispatch_mode": 42,
+				"compiled_hits_ratio": "not-a-float",
+				"graph_replay_ratio": {"bad": true},
+				"slow_path_triggers": "nan",
+				"warnings": {"not": "an-array"}
+			}}`,
+		} {
+			var state RuntimeConfigState
+			require.NoError(t, json.Unmarshal([]byte(payload), &state))
+			require.Equal(t, "vllm", state.Engine)
+			require.True(t, state.Ready)
+		}
+	})
+}

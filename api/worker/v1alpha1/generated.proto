@@ -3771,6 +3771,93 @@ message ModelDeploymentForgerCalibratedSLOTarget {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time calibratedAt = 8;
 }
 
+// ModelDeploymentForgerConcurrencyRegimeBaseline records per-concurrency-regime Goodput, latency,
+// and throughput coefficient-of-variation baseline metrics for waveform canary comparison.
+message ModelDeploymentForgerConcurrencyRegimeBaseline {
+  // Regime identifies the dyadic concurrency regime ("low", "medium", "high", or "saturated").
+  //
+  // +required
+  // +k8s:validation:enum=["low","medium","high","saturated"]
+  optional string regime = 1;
+
+  // MinConcurrency is the inclusive lower concurrency bound of this regime.
+  //
+  // +optional
+  optional int32 minConcurrency = 2;
+
+  // MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).
+  //
+  // +optional
+  optional int32 maxConcurrency = 3;
+
+  // SampleCount is the number of completed requests observed in this regime.
+  //
+  // +optional
+  optional int64 sampleCount = 4;
+
+  // NGood is the number of SLO-compliant requests observed in this regime.
+  //
+  // +optional
+  optional int64 nGood = 5;
+
+  // ActiveSeconds is the active occupancy time spent in this concurrency regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity activeSeconds = 6;
+
+  // GoodputRequestsPerSecond is the Goodput request rate within this regime's active occupancy.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity goodputRequestsPerSecond = 7;
+
+  // GoodputGenerationTokensPerSecond is the Goodput generation token rate within this regime's
+  // active occupancy.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity goodputGenerationTokensPerSecond = 8;
+
+  // RequestTokPerSecCV is the coefficient of variation of per-request token throughput in this
+  // regime, used for finite-sample noise-floor estimation.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity requestTokPerSecCV = 9;
+
+  // TTFTP50Milliseconds is the median TTFT in milliseconds in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity ttftP50Milliseconds = 10;
+
+  // TTFTMilliseconds is the tail TTFT in milliseconds at LatencyQuantile in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity ttftMilliseconds = 11;
+
+  // ITLP50Milliseconds is the median ITL in milliseconds in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity itlP50Milliseconds = 12;
+
+  // ITLMilliseconds is the tail ITL in milliseconds at LatencyQuantile in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity itlMilliseconds = 13;
+
+  // ErrorRate is the server error or timeout fraction in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity errorRate = 14;
+
+  // ISLP50 is the median input prompt token length in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity islP50 = 15;
+
+  // OSLP50 is the median output generation token length in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity oslP50 = 16;
+}
+
 // ModelDeploymentForgerDecision is the JSON payload stored in the forger-decision annotation on a
 // target ModelDeployment to allow controller restart recovery without duplicate promotions.
 message ModelDeploymentForgerDecision {
@@ -3989,6 +4076,15 @@ message ModelDeploymentForgerGoodputBaseline {
   // +optional
   // +k8s:validation:maxLength=64
   optional string latencyQuantile = 12;
+
+  // ConcurrencyRegimes records per-concurrency-regime Goodput, latency, and throughput CV
+  // baseline statistics captured alongside the aggregate baseline window (at most 4 regimes).
+  //
+  // +optional
+  // +listType=map
+  // +listMapKey=regime
+  // +k8s:validation:maxItems=4
+  repeated ModelDeploymentForgerConcurrencyRegimeBaseline concurrencyRegimes = 13;
 }
 
 // ModelDeploymentForgerKnowledgePack declares one read-only external knowledge pack mounted into
@@ -4095,6 +4191,152 @@ message ModelDeploymentForgerModelUsage {
   //
   // +optional
   optional int64 cachedTokens = 9;
+}
+
+// ModelDeploymentForgerPostDeployFeedback records structured post-deploy rollback, hard-quarantine,
+// or post-promotion SLO reopen telemetry persisted per role and injected into ForgeRequest.
+message ModelDeploymentForgerPostDeployFeedback {
+  // Generation is the forge generation number associated with the evaluated artifact.
+  //
+  // +optional
+  optional int64 generation = 1;
+
+  // ArtifactName is the ModelKernelArtifact evaluated by this post-deploy event.
+  //
+  // +optional
+  // +k8s:validation:maxLength=253
+  optional string artifactName = 2;
+
+  // ManifestDigest is the content address of the evaluated kernel artifact, when known.
+  //
+  // +optional
+  // +k8s:validation:maxLength=128
+  optional string manifestDigest = 3;
+
+  // Verdict classifies the post-deploy outcome ("RolledBackCanarySLO", "QuarantinedHard", or
+  // "ReopenedPostPromotionSLO").
+  //
+  // +required
+  // +k8s:validation:enum=["RolledBackCanarySLO","QuarantinedHard","ReopenedPostPromotionSLO"]
+  optional string verdict = 4;
+
+  // Reason is a machine-readable classification for Verdict.
+  //
+  // +optional
+  // +k8s:validation:maxLength=128
+  optional string reason = 5;
+
+  // Message provides human-readable context for Verdict.
+  //
+  // +optional
+  // +k8s:validation:maxLength=1024
+  optional string message = 6;
+
+  // AffectedKernelKeys lists the canonical LocalKernelKeys carried by the evaluated artifact.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=128
+  repeated string affectedKernelKeys = 7;
+
+  // SourceSHA256ByKey optionally maps affected LocalKernelKeys to their source SHA-256 digests.
+  //
+  // +optional
+  map<string, string> sourceSHA256ByKey = 8;
+
+  // AggregateGoodputDeltaPct is the aggregate generation-token Goodput percentage delta vs baseline.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity aggregateGoodputDeltaPct = 9;
+
+  // RegimeDeltas breaks down per-concurrency-regime Goodput and latency deltas.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=4
+  repeated ModelDeploymentForgerPostDeployRegimeDelta regimeDeltas = 10;
+
+  // PluginDiagnostics carries optional post-deploy runtime plugin diagnostics when reported.
+  //
+  // +optional
+  optional ModelDeploymentForgerPostDeployPluginDiagnostics pluginDiagnostics = 11;
+
+  // ObservedAt records when this post-deploy feedback entry was captured.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time observedAt = 12;
+}
+
+// ModelDeploymentForgerPostDeployPluginDiagnostics records optional runtime plugin dispatch and
+// fusion diagnostics reported by the serving sentinel during post-deploy evaluation.
+message ModelDeploymentForgerPostDeployPluginDiagnostics {
+  // DispatchMode names the active kernel dispatch mode reported by the runtime plugin.
+  //
+  // +optional
+  // +k8s:validation:maxLength=64
+  optional string dispatchMode = 1;
+
+  // CompiledHitsRatio is the fraction in [0, 1] of applicable invocations executed on compiled paths.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity compiledHitsRatio = 2;
+
+  // GraphReplayRatio is the fraction in [0, 1] of applicable invocations executed via graph replay.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity graphReplayRatio = 3;
+
+  // SlowPathTriggers counts slow-path dispatch fallback or recompilation triggers.
+  //
+  // +optional
+  optional int64 slowPathTriggers = 4;
+
+  // RuntimeFallbacks counts runtime fallbacks to stock engine kernels.
+  //
+  // +optional
+  optional int64 runtimeFallbacks = 5;
+
+  // ARFusionPreservedCount counts preserved AllReduce+RMSNorm fusion sites.
+  //
+  // +optional
+  optional int64 arFusionPreservedCount = 6;
+
+  // Warnings lists bounded diagnostic warning strings reported by the runtime plugin.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=32
+  repeated string warnings = 7;
+}
+
+// ModelDeploymentForgerPostDeployRegimeDelta records per-concurrency-regime Goodput and latency
+// deltas observed during canary verification or steady-state post-promotion evaluation.
+message ModelDeploymentForgerPostDeployRegimeDelta {
+  // Regime identifies the dyadic concurrency regime ("low", "medium", "high", or "saturated").
+  //
+  // +required
+  // +k8s:validation:enum=["low","medium","high","saturated"]
+  optional string regime = 1;
+
+  // GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity goodputDeltaPct = 2;
+
+  // TTFTDeltaMs is the TTFT delta in milliseconds (candidate minus baseline).
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity ttftDeltaMs = 3;
+
+  // ITLDeltaMs is the ITL delta in milliseconds (candidate minus baseline).
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity itlDeltaMs = 4;
+
+  // SampleCount is the number of completed requests observed in this regime.
+  //
+  // +optional
+  optional int64 sampleCount = 5;
 }
 
 // ModelDeploymentForgerProbeSpec configures bounded short-window sentinel profiling.
@@ -4307,6 +4549,15 @@ message ModelDeploymentForgerRoleSLOStatus {
   //
   // +optional
   optional ModelDeploymentForgerGoodputBaseline liveGoodput = 6;
+
+  // LastPostDeployFeedback retains a bounded ring buffer (at most 8 entries, oldest evicted first)
+  // of structured post-deploy rollback, hard-quarantine, and SLO-reopen feedback forwarded to
+  // subsequent ForgeSandbox generations.
+  //
+  // +optional
+  // +listType=atomic
+  // +k8s:validation:maxItems=8
+  repeated ModelDeploymentForgerPostDeployFeedback lastPostDeployFeedback = 7;
 }
 
 // ModelDeploymentForgerRoleSpec configures kernel forging thresholds for one target role.
@@ -4524,6 +4775,13 @@ message ModelDeploymentForgerSLOGateSpec {
   // +k8s:validation:minimum=60
   // +k8s:validation:maximum=604800
   optional int32 reopenWindowSeconds = 8;
+
+  // MaxRegimeGoodputRegressionPercent optionally caps the maximum tolerated relative drop in
+  // single-regime Goodput against the baseline window in [0, 100]. When omitted, the canary
+  // gate defaults to max(2 * maxGoodputRegressionPercent, 5) percent.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity maxRegimeGoodputRegressionPercent = 9;
 }
 
 // ModelDeploymentForgerSandboxEnvVar represents one environment variable injected into

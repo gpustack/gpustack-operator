@@ -220,6 +220,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerBindingStatus{}.OpenAPIModelName():                schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBindingStatus(ref),
 		v1alpha1.ModelDeploymentForgerBottleneck{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerBottleneck(ref),
 		v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerCalibratedSLOTarget(ref),
+		v1alpha1.ModelDeploymentForgerConcurrencyRegimeBaseline{}.OpenAPIModelName():    schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConcurrencyRegimeBaseline(ref),
 		v1alpha1.ModelDeploymentForgerDecision{}.OpenAPIModelName():                     schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref),
 		v1alpha1.ModelDeploymentForgerGenerationStatus{}.OpenAPIModelName():             schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationStatus(ref),
 		v1alpha1.ModelDeploymentForgerGenerationUsage{}.OpenAPIModelName():              schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGenerationUsage(ref),
@@ -229,6 +230,9 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1alpha1.ModelDeploymentForgerKnowledgePackSource{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerKnowledgePackSource(ref),
 		v1alpha1.ModelDeploymentForgerList{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerList(ref),
 		v1alpha1.ModelDeploymentForgerModelUsage{}.OpenAPIModelName():                   schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref),
+		v1alpha1.ModelDeploymentForgerPostDeployFeedback{}.OpenAPIModelName():           schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback(ref),
+		v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics{}.OpenAPIModelName():  schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployPluginDiagnostics(ref),
+		v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta{}.OpenAPIModelName():        schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployRegimeDelta(ref),
 		v1alpha1.ModelDeploymentForgerProbeSpec{}.OpenAPIModelName():                    schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerProbeSpec(ref),
 		v1alpha1.ModelDeploymentForgerPromoteArtifactSpec{}.OpenAPIModelName():          schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPromoteArtifactSpec(ref),
 		v1alpha1.ModelDeploymentForgerPromoteRequestStatus{}.OpenAPIModelName():         schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPromoteRequestStatus(ref),
@@ -11972,6 +11976,124 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerCalibratedSLOTarge
 	}
 }
 
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerConcurrencyRegimeBaseline(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerConcurrencyRegimeBaseline records per-concurrency-regime Goodput, latency, and throughput coefficient-of-variation baseline metrics for waveform canary comparison.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"regime": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Regime identifies the dyadic concurrency regime (\"low\", \"medium\", \"high\", or \"saturated\").",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"minConcurrency": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"maxConcurrency": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"sampleCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SampleCount is the number of completed requests observed in this regime.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"nGood": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NGood is the number of SLO-compliant requests observed in this regime.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"activeSeconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ActiveSeconds is the active occupancy time spent in this concurrency regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"goodputRequestsPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GoodputRequestsPerSecond is the Goodput request rate within this regime's active occupancy.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"goodputGenerationTokensPerSecond": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GoodputGenerationTokensPerSecond is the Goodput generation token rate within this regime's active occupancy.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"requestTokPerSecCV": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RequestTokPerSecCV is the coefficient of variation of per-request token throughput in this regime, used for finite-sample noise-floor estimation.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"ttftP50Milliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TTFTP50Milliseconds is the median TTFT in milliseconds in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"ttftMilliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TTFTMilliseconds is the tail TTFT in milliseconds at LatencyQuantile in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"itlP50Milliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ITLP50Milliseconds is the median ITL in milliseconds in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"itlMilliseconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ITLMilliseconds is the tail ITL in milliseconds at LatencyQuantile in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"errorRate": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ErrorRate is the server error or timeout fraction in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"islP50": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ISLP50 is the median input prompt token length in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"oslP50": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OSLP50 is the median output generation token length in this regime.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"regime"},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName()},
+	}
+}
+
 func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerDecision(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -12317,11 +12439,33 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerGoodputBaseline(re
 							Format:      "",
 						},
 					},
+					"concurrencyRegimes": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"regime",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ConcurrencyRegimes records per-concurrency-regime Goodput, latency, and throughput CV baseline statistics captured alongside the aggregate baseline window (at most 4 regimes).",
+							MaxItems:    ptr.To[int64](4),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerConcurrencyRegimeBaseline{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerConcurrencyRegimeBaseline{}.OpenAPIModelName(), resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
 	}
 }
 
@@ -12535,6 +12679,267 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerModelUsage(ref com
 				Required: []string{"model"},
 			},
 		},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployFeedback(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerPostDeployFeedback records structured post-deploy rollback, hard-quarantine, or post-promotion SLO reopen telemetry persisted per role and injected into ForgeRequest.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"generation": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Generation is the forge generation number associated with the evaluated artifact.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"artifactName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ArtifactName is the ModelKernelArtifact evaluated by this post-deploy event.",
+							MaxLength:   ptr.To[int64](253),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"manifestDigest": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ManifestDigest is the content address of the evaluated kernel artifact, when known.",
+							MaxLength:   ptr.To[int64](128),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"verdict": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Verdict classifies the post-deploy outcome (\"RolledBackCanarySLO\", \"QuarantinedHard\", or \"ReopenedPostPromotionSLO\").\n\n\nPossible enum values:\n - `\"QuarantinedHard\"` indicates the candidate artifact hit a hard runtime, crash, load, dispatch, or source fault and was hard-quarantined.\n - `\"ReopenedPostPromotionSLO\"` indicates a promoted artifact suffered a sustained steady-state serving SLO deficit and reopened covered kernel keys.\n - `\"RolledBackCanarySLO\"` indicates canary SLO verification failed and rolled back the candidate artifact.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+							Enum:        []interface{}{"QuarantinedHard", "ReopenedPostPromotionSLO", "RolledBackCanarySLO"},
+						},
+					},
+					"reason": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Reason is a machine-readable classification for Verdict.",
+							MaxLength:   ptr.To[int64](128),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"message": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Message provides human-readable context for Verdict.",
+							MaxLength:   ptr.To[int64](1024),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"affectedKernelKeys": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "AffectedKernelKeys lists the canonical LocalKernelKeys carried by the evaluated artifact.",
+							MaxItems:    ptr.To[int64](128),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"sourceSHA256ByKey": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SourceSHA256ByKey optionally maps affected LocalKernelKeys to their source SHA-256 digests.",
+							Type:        []string{"object"},
+							AdditionalProperties: &spec.SchemaOrBool{
+								Allows: true,
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"aggregateGoodputDeltaPct": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AggregateGoodputDeltaPct is the aggregate generation-token Goodput percentage delta vs baseline.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"regimeDeltas": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RegimeDeltas breaks down per-concurrency-regime Goodput and latency deltas.",
+							MaxItems:    ptr.To[int64](4),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"pluginDiagnostics": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PluginDiagnostics carries optional post-deploy runtime plugin diagnostics when reported.",
+							Ref:         ref(v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics{}.OpenAPIModelName()),
+						},
+					},
+					"observedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ObservedAt records when this post-deploy feedback entry was captured.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"verdict"},
+			},
+		},
+		Dependencies: []string{
+			v1alpha1.ModelDeploymentForgerPostDeployPluginDiagnostics{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPostDeployRegimeDelta{}.OpenAPIModelName(), resource.Quantity{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployPluginDiagnostics(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerPostDeployPluginDiagnostics records optional runtime plugin dispatch and fusion diagnostics reported by the serving sentinel during post-deploy evaluation.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"dispatchMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DispatchMode names the active kernel dispatch mode reported by the runtime plugin.",
+							MaxLength:   ptr.To[int64](64),
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"compiledHitsRatio": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CompiledHitsRatio is the fraction in [0, 1] of applicable invocations executed on compiled paths.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"graphReplayRatio": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GraphReplayRatio is the fraction in [0, 1] of applicable invocations executed via graph replay.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"slowPathTriggers": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SlowPathTriggers counts slow-path dispatch fallback or recompilation triggers.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"runtimeFallbacks": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RuntimeFallbacks counts runtime fallbacks to stock engine kernels.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"arFusionPreservedCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ARFusionPreservedCount counts preserved AllReduce+RMSNorm fusion sites.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"warnings": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Warnings lists bounded diagnostic warning strings reported by the runtime plugin.",
+							MaxItems:    ptr.To[int64](32),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerPostDeployRegimeDelta(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ModelDeploymentForgerPostDeployRegimeDelta records per-concurrency-regime Goodput and latency deltas observed during canary verification or steady-state post-promotion evaluation.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"regime": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Regime identifies the dyadic concurrency regime (\"low\", \"medium\", \"high\", or \"saturated\").",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"goodputDeltaPct": {
+						SchemaProps: spec.SchemaProps{
+							Description: "GoodputDeltaPct is the relative generation-token Goodput percentage delta vs baseline.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"ttftDeltaMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TTFTDeltaMs is the TTFT delta in milliseconds (candidate minus baseline).",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"itlDeltaMs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ITLDeltaMs is the ITL delta in milliseconds (candidate minus baseline).",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
+						},
+					},
+					"sampleCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SampleCount is the number of completed requests observed in this regime.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+				},
+				Required: []string{"regime"},
+			},
+		},
+		Dependencies: []string{
+			resource.Quantity{}.OpenAPIModelName()},
 	}
 }
 
@@ -12811,11 +13216,30 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerRoleSLOStatus(ref 
 							Ref:         ref(v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName()),
 						},
 					},
+					"lastPostDeployFeedback": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "LastPostDeployFeedback retains a bounded ring buffer (at most 8 entries, oldest evicted first) of structured post-deploy rollback, hard-quarantine, and SLO-reopen feedback forwarded to subsequent ForgeSandbox generations.",
+							MaxItems:    ptr.To[int64](8),
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1alpha1.ModelDeploymentForgerPostDeployFeedback{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+			v1alpha1.ModelDeploymentForgerCalibratedSLOTarget{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerGoodputBaseline{}.OpenAPIModelName(), v1alpha1.ModelDeploymentForgerPostDeployFeedback{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
 	}
 }
 
@@ -13122,6 +13546,12 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSLOGateSpec(ref co
 							Maximum:     ptr.To[float64](604800),
 							Type:        []string{"integer"},
 							Format:      "int32",
+						},
+					},
+					"maxRegimeGoodputRegressionPercent": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxRegimeGoodputRegressionPercent optionally caps the maximum tolerated relative drop in single-regime Goodput against the baseline window in [0, 100]. When omitted, the canary gate defaults to max(2 * maxGoodputRegressionPercent, 5) percent.",
+							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},
 				},

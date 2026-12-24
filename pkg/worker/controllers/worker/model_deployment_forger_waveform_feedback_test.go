@@ -1,0 +1,1284 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrlrecord "k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/modelforger"
+	"gpustack.ai/gpustack/pkg/worker/runtimecontrol"
+)
+
+func makeTestRegime(
+	name string, rng [2]int, samples int64, activeSec, rps, genTPS, cv, ttft, itl, isl, osl float64,
+) runtimecontrol.ConcurrencyRegimeMetrics {
+	return runtimecontrol.ConcurrencyRegimeMetrics{
+		Regime:                           name,
+		ConcurrencyRange:                 rng,
+		SampleCount:                      samples,
+		NGood:                            samples,
+		ActiveSeconds:                    activeSec,
+		GoodputRequestsPerSecond:         rps,
+		GoodputGenerationTokensPerSecond: genTPS,
+		RequestTokPerSecCV:               cv,
+		TTFTP50Milliseconds:              ttft * 0.8,
+		TTFTMilliseconds:                 ttft,
+		ITLP50Milliseconds:               itl * 0.85,
+		ITLMilliseconds:                  itl,
+		ErrorRate:                        0,
+		ISLP50:                           isl,
+		OSLP50:                           osl,
+	}
+}
+
+func TestCanaryWaveformSLOGate(t *testing.T) {
+	t.Parallel()
+
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	const manifestDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const dispatchDigest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+	runCanaryScenario := func(
+		t *testing.T,
+		maxRegPct string,
+		maxRegimeRegPct string,
+		baseGW *runtimecontrol.GoodputWindowResponse,
+		candGW *runtimecontrol.GoodputWindowResponse,
+		pluginDiag *runtimecontrol.PluginPostDeployDiagnostics,
+	) (string, *modelDeploymentCanaryHold) {
+		t.Helper()
+		clockNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+		mka := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "wave-forger-decode-gen-1"},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest:         manifestDigest,
+						DispatchManifestDigest: dispatchDigest,
+						SizeBytes:              4096,
+						FileCount:              3,
+						SeedNode:               "node-0",
+						ForgerRef: workercore.ModelKernelArtifactForgerReference{
+							Name: "wave-forger",
+							UID:  "mdf-uid-wave",
+						},
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine:        "vLLM",
+					EngineVersion: "0.19",
+					Manufacturer:  "nvidia",
+					Architecture:  "sm_90a",
+					KernelKeys:    []string{targetKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest:         manifestDigest,
+					DispatchManifestDigest: dispatchDigest,
+					ResolvedTime:           meta.NewTime(clockNow.Add(-5 * time.Minute)),
+				},
+			},
+		}
+		ModelKernelArtifactConditionResolved.True(mka, workercore.ModelKernelArtifactReasonResolved, "resolved")
+
+		maxRegQty := resource.MustParse(maxRegPct)
+		gateSpec := &workercore.ModelDeploymentForgerSLOGateSpec{
+			Enabled:                     true,
+			ObservationWindowSeconds:    60,
+			MinSamples:                  30,
+			MaxGoodputRegressionPercent: &maxRegQty,
+			MaxInconclusiveWindows:      3,
+		}
+		if maxRegimeRegPct != "" {
+			q := resource.MustParse(maxRegimeRegPct)
+			gateSpec.MaxRegimeGoodputRegressionPercent = &q
+		}
+
+		rs := workercore.ModelDeploymentForgerRoleStatus{
+			Name:                 "decode",
+			Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration:     1,
+			ActiveKernelArtifact: mka.Name,
+		}
+		// Persist baseline through PromotedGoodputBaseline to also prove single-replica round-trip!
+		if baseGW != nil {
+			require.True(t, writeUnpromotedGoodputBaseline(&rs, nil, baseGW, clockNow.Add(-2*time.Minute), true))
+		}
+
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace:  "team-a",
+				Name:       "wave-forger",
+				UID:        "mdf-uid-wave",
+				Generation: 1,
+				Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode", MaxKernelsPerGeneration: 4, MinSpeedupRatio: "1.05"}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					MaxRetainedGenerations: 3,
+					FailureTimeoutSeconds:  600,
+					SLOGate:                gateSpec,
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				ObservedGeneration: 1,
+				Binding:            &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-wave-uid", TargetName: "qwen", Term: 1},
+				Roles:              []workercore.ModelDeploymentForgerRoleStatus{rs},
+			},
+		}
+
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name,
+			ForgerUID:  string(mdf.UID),
+			Term:       1,
+		})
+		require.NoError(t, err)
+
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-wave-uid"
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			d.Annotations = map[string]string{
+				workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON),
+			}
+		})
+
+		baseSnap := baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+		if baseGW != nil {
+			// Also carry aggregate arrival/length quantiles as co-running snapshots do.
+			baseSnap.OfferedRequestsPerSecond = baseGW.ArrivalRequestsPerSecond
+			if baseGW.ISLQuantiles.P50 > 0 {
+				baseSnap.ISLP50 = ptr.To(baseGW.ISLQuantiles.P50)
+				baseSnap.ISLP95 = ptr.To(baseGW.ISLQuantiles.P95)
+			}
+			if baseGW.OSLQuantiles.P50 > 0 {
+				baseSnap.OSLP50 = ptr.To(baseGW.OSLQuantiles.P50)
+				baseSnap.OSLP95 = ptr.To(baseGW.OSLQuantiles.P95)
+			}
+		}
+
+		startMeta := meta.NewTime(clockNow.Add(-65 * time.Second))
+		deadlineMeta := meta.NewTime(clockNow.Add(5 * time.Minute))
+		slot := modelDeploymentReplacementSlot{
+			Role:                   "decode",
+			Ordinal:                0,
+			Phase:                  modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness:       true,
+			DispatchManifestDigest: dispatchDigest,
+			CanaryHold: &modelDeploymentCanaryHold{
+				CanaryPodUIDs:          []types.UID{"pod-canary-0"},
+				ArtifactName:           mka.Name,
+				ArtifactDigest:         manifestDigest,
+				DispatchManifestDigest: dispatchDigest,
+				TargetKernelKeys:       []string{targetKey},
+				Role:                   "decode",
+				BindingTerm:            1,
+				InitialReplicas:        1,
+				BaselineSnapshot:       baseSnap,
+				BaselineDispatch: map[string]runtimecontrol.KernelDispatchStats{
+					targetKey: {ApplicableInvocations: 10, CompiledHits: 10},
+				},
+				BaselineWorkerBoots: map[string]string{"canary-0/rank-0": "wb-0"},
+				WindowStartedAt:     &startMeta,
+				HoldDeadline:        &deadlineMeta,
+				WarmupCompleted:     true,
+			},
+		}
+		rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+		require.NoError(t, err)
+		md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+		cli := newForgerTestFakeClient(md, mka, mdf)
+		rec := &ModelDeploymentReconciler{
+			Client:    cli,
+			APIReader: cli,
+			Recorder:  ctrlrecord.NewFakeRecorder(32),
+			clock:     func() time.Time { return clockNow },
+			runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 8000}, nil
+			},
+			KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+				return &ModelDeploymentKernelRuntimeState{
+					BootID:                      "boot-canary-0",
+					Ready:                       true,
+					DispatchManifestDigest:      dispatchDigest,
+					LoadedKernelKeys:            []string{targetKey},
+					PluginPostDeployDiagnostics: pluginDiag,
+					WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+						WorkerBootID:           "wb-0",
+						Rank:                   0,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{
+							targetKey: {ApplicableInvocations: 110, CompiledHits: 110},
+						},
+					}},
+					GoodputWindow: candGW,
+				}, nil
+			},
+		}
+
+		canaryPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-canary-0"},
+		}
+		state := &ModelDeploymentKernelRuntimeState{
+			BootID:                      "boot-canary-0",
+			Ready:                       true,
+			DispatchManifestDigest:      dispatchDigest,
+			LoadedKernelKeys:            []string{targetKey},
+			PluginPostDeployDiagnostics: pluginDiag,
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID:           "wb-0",
+				Rank:                   0,
+				DispatchManifestDigest: dispatchDigest,
+				LoadedKernelKeys:       []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{
+					targetKey: {ApplicableInvocations: 110, CompiledHits: 110},
+				},
+			}},
+			GoodputWindow: candGW,
+		}
+		state.normalize()
+
+		why := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), md, &md.Spec.Roles[0], slot,
+			[]*core.Pod{canaryPod}, []*core.Pod{canaryPod}, []*ModelDeploymentKernelRuntimeState{state},
+		)
+
+		var updatedMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &updatedMD))
+		updatedSlot, held := modelDeploymentReplacementSlotsOf(&updatedMD).slotFor("decode")
+		require.True(t, held)
+		return why, updatedSlot.CanaryHold
+	}
+
+	t.Run("Case 2 systematic negative waveform fails with WaveformSystematicRegression even under 5pct aggregate tolerance", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         2.0,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 400.0,
+			ISLQuantiles:                     runtimecontrol.QuantilesSummary{P50: 512, P95: 1024},
+			OSLQuantiles:                     runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 50, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 0.03, 80, 14, 512, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 700.0, 0.04, 150, 20, 512, 256),
+			},
+		}
+		// Systematic negative deltas: low -0.9%, medium -3.5%, high -8.6%, aggregate -2.27% (within 5%!).
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         2.0,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 390.92, // -2.27%
+			ISLQuantiles:                     runtimecontrol.QuantilesSummary{P50: 512, P95: 1024},
+			OSLQuantiles:                     runtimecontrol.QuantilesSummary{P50: 256, P95: 512},
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 99.1, 0.02, 52, 10.5, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 386.0, 0.03, 84, 14.8, 512, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 639.8, 0.04, 165, 22.0, 512, 256),
+			},
+		}
+		pluginDiag := &runtimecontrol.PluginPostDeployDiagnostics{
+			DispatchMode:           "torch_compile_graph",
+			CompiledHitsRatio:      ptr.To(0.88),
+			GraphReplayRatio:       ptr.To(0.82),
+			SlowPathTriggers:       4,
+			RuntimeFallbacks:       0,
+			ARFusionPreservedCount: 2,
+			Warnings:               []string{"recomp_under_high_c"},
+		}
+		why, hold := runCanaryScenario(t, "5", "", baseGW, candGW, pluginDiag)
+		require.Contains(t, why, "CanarySLORegression")
+		require.Contains(t, why, "WaveformSystematicRegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, hold.Verdict)
+		assert.Equal(t, workercore.ModelDeploymentForgerReasonCanarySLORegression, hold.Reason)
+		assert.Equal(t, waveformReasonSystematicRegression, hold.WaveformReason)
+		require.NotNil(t, hold.AggregateGoodputDeltaPct)
+		assert.InDelta(t, -2.27, *hold.AggregateGoodputDeltaPct, 0.05)
+		require.Len(t, hold.RegimeDeltas, 3)
+		assert.Equal(t, "low", hold.RegimeDeltas[0].Regime)
+		assert.InDelta(t, -0.9, hold.RegimeDeltas[0].GoodputDeltaPct, 0.05)
+		assert.Equal(t, "high", hold.RegimeDeltas[2].Regime)
+		assert.InDelta(t, -8.6, hold.RegimeDeltas[2].GoodputDeltaPct, 0.05)
+		require.NotNil(t, hold.PluginDiagnostics)
+		assert.Equal(t, "torch_compile_graph", hold.PluginDiagnostics.DispatchMode)
+		assert.Equal(t, int64(4), hold.PluginDiagnostics.SlowPathTriggers)
+	})
+
+	t.Run("Single-regime minor crossover (A100 MoE medium -1.4pct, low +4pct, high +0.1pct, agg +1.2pct) PASSES", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         2.0,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 0.02, 70, 13, 512, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 700.0, 0.02, 130, 19, 512, 256),
+			},
+		}
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   120,
+			NGood:                            120,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         2.0,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 404.8, // +1.2%
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 104.0, 0.02, 38, 9.6, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 394.4, 0.02, 71, 13.2, 512, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 700.7, 0.02, 130, 19, 512, 256),
+			},
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		assert.Empty(t, why)
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, hold.Verdict)
+	})
+
+	t.Run("Single-regime cliff fails under default cliff and passes when maxRegimeGoodputRegressionPercent relaxes cliff", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 300.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 500.0, 0.02, 70, 13, 512, 256),
+			},
+		}
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 310.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 105.0, 0.02, 38, 9.5, 512, 256),   // +5%
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 440.0, 0.02, 78, 15, 512, 256), // -12% cliff!
+			},
+		}
+		whyFail, holdFail := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		require.Contains(t, whyFail, "WaveformRegimeCliff")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holdFail.Verdict)
+		assert.Equal(t, waveformReasonRegimeCliff, holdFail.WaveformReason)
+
+		// Relaxing cliff to 15% and aggregate tolerance to 10% allows this cliff to pass.
+		whyPass, holdPass := runCanaryScenario(t, "10", "15", baseGW, candGW, nil)
+		assert.Empty(t, whyPass)
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, holdPass.Verdict)
+	})
+
+	t.Run("Zero overlapping comparable regimes (|R_comp|==0) marks Inconclusive instead of comparing mismatched aggregates", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         2.0,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 700.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"high": makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 700.0, 0.02, 140, 20, 512, 256),
+			},
+		}
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         1.0,
+			GoodputRequestsPerSecond:         1.0,
+			GoodputGenerationTokensPerSecond: 100.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low": makeTestRegime("low", [2]int{1, 2}, 40, 40.0, 1.0, 100.0, 0.02, 40, 10, 512, 256),
+			},
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		require.Contains(t, why, "canary_concurrency_regime_mismatch")
+		assert.Empty(t, hold.Verdict, "must restart inconclusive window rather than failing CanarySLORegression")
+		assert.Equal(t, int32(1), hold.InconclusiveWindows)
+	})
+
+	t.Run("Single overlapping comparable regime (|R_comp|==1) aligns low vs low cleanly even when baseline had low+medium", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   80,
+			NGood:                            80,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         3.0,
+			GoodputRequestsPerSecond:         3.0,
+			GoodputGenerationTokensPerSecond: 300.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 1.0, 100.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 5.0, 500.0, 0.02, 80, 15, 512, 256),
+			},
+		}
+		// Canary received low-only traffic (raw aggregate 102 vs baseline 300, arrival 1.0 vs 3.0),
+		// but within matched regime "low" it improved +2% (102 vs 100) -> PASS!
+		candPassGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         1.0,
+			GoodputRequestsPerSecond:         1.0,
+			GoodputGenerationTokensPerSecond: 102.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low": makeTestRegime("low", [2]int{1, 2}, 40, 40.0, 1.0, 102.0, 0.02, 39, 9.8, 512, 256),
+			},
+		}
+		whyPass, holdPass := runCanaryScenario(t, "2", "", baseGW, candPassGW, nil)
+		assert.Empty(t, whyPass)
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, holdPass.Verdict)
+
+		// When matched regime "low" itself regresses -4% (96 vs 100 > maxRegression 2%) -> FAIL!
+		candFailGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         1.0,
+			GoodputRequestsPerSecond:         1.0,
+			GoodputGenerationTokensPerSecond: 96.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low": makeTestRegime("low", [2]int{1, 2}, 40, 40.0, 1.0, 96.0, 0.02, 43, 10.6, 512, 256),
+			},
+		}
+		whyFail, holdFail := runCanaryScenario(t, "2", "", baseGW, candFailGW, nil)
+		require.Contains(t, whyFail, "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holdFail.Verdict)
+	})
+
+	t.Run("Legacy sentinel without concurrency_regimes degrades cleanly to aggregate gate", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   50,
+			NGood:                            50,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         1.0,
+			GoodputRequestsPerSecond:         1.0,
+			GoodputGenerationTokensPerSecond: 200.0,
+		}
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   50,
+			NGood:                            50,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			ArrivalRequestsPerSecond:         1.0,
+			GoodputRequestsPerSecond:         1.0,
+			GoodputGenerationTokensPerSecond: 197.0, // -1.5% within 2% -> PASS
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		assert.Empty(t, why)
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, hold.Verdict)
+	})
+
+	t.Run("Single overlapping regime (|R_comp|==1) rejects -10pct regression even at high CV without max(regFrac, eta) loophole", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 200.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 200.0, 0.40, 70, 14, 512, 256),
+			},
+		}
+		// High CV (0.40) yields eta ~ 0.147 > 0.10, yet a -10% drop MUST fail under maxGoodputRegressionPercent="2".
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 180.0, // -10%
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 180.0, 0.40, 75, 15, 512, 256),
+			},
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		require.Contains(t, why, "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, hold.Verdict)
+	})
+
+	t.Run("Single overlapping minority regime marks Inconclusive when non-overlapping regimes carry majority", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 100.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low": makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 40, 10, 512, 256),
+			},
+		}
+		// Canary has 10 samples in "low" (< minSamples=30) and 40 samples in "high" (not in baseline).
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   50,
+			NGood:                            50,
+			CompletedBeforeWindow:            ptr.To[int64](10),
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 500.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":  makeTestRegime("low", [2]int{1, 2}, 10, 10.0, 2.0, 102.0, 0.02, 40, 10, 512, 256),
+				"high": makeTestRegime("high", [2]int{9, 32}, 40, 20.0, 2.0, 700.0, 0.02, 140, 20, 512, 256),
+			},
+		}
+		why, hold := runCanaryScenario(t, "2", "", baseGW, candGW, nil)
+		require.Contains(t, why, "canary_concurrency_regime_minority_overlap")
+		assert.Empty(t, hold.Verdict)
+		assert.Equal(t, int32(1), hold.InconclusiveWindows)
+	})
+
+	t.Run("RPS-only SLO target honors !gateGenTPS && gateRPS in waveform Rule 2a", func(t *testing.T) {
+		t.Parallel()
+		// Reuse evaluateReplacementSlotCanarySLOGate with an RPS-only Role SLO (TargetRequestsPerSecond set, TargetGenTPS nil).
+		clockNow := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		mka := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "wave-rps-decode-gen-1"},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+						SizeBytes: 1024, FileCount: 2, SeedNode: "node-0",
+						ForgerRef: workercore.ModelKernelArtifactForgerReference{Name: "wave-rps", UID: "mdf-uid-rps"},
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine: "vLLM", EngineVersion: "0.19", Manufacturer: "nvidia", Architecture: "sm_90a",
+					KernelKeys: []string{targetKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+					ResolvedTime: meta.NewTime(clockNow.Add(-5 * time.Minute)),
+				},
+			},
+		}
+		ModelKernelArtifactConditionResolved.True(mka, workercore.ModelKernelArtifactReasonResolved, "resolved")
+
+		rpsTarget := resource.MustParse("2")
+		maxReg := resource.MustParse("5")
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80, CompletedBeforeWindow: ptr.To[int64](10),
+			GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 400.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 2.0, 100.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 400.0, 0.02, 70, 13, 512, 256),
+			},
+		}
+		// GenTPS improves (+5%), while RPS systematically regresses (-3% low, -4% medium) -> RPS-only gate MUST FAIL!
+		candGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80, CompletedBeforeWindow: ptr.To[int64](10),
+			GoodputRequestsPerSecond: 1.93, GoodputGenerationTokensPerSecond: 420.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 1.94, 105.0, 0.02, 40, 10, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 1.92, 420.0, 0.02, 70, 13, 512, 256),
+			},
+		}
+		rs := workercore.ModelDeploymentForgerRoleStatus{
+			Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration: 1, ActiveKernelArtifact: mka.Name,
+		}
+		require.True(t, writeUnpromotedGoodputBaseline(&rs, nil, baseGW, clockNow.Add(-2*time.Minute), true))
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "team-a", Name: "wave-rps", UID: "mdf-uid-rps", Generation: 1,
+				Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles: []workercore.ModelDeploymentForgerRoleSpec{{
+					Name: "decode", MaxKernelsPerGeneration: 4, MinSpeedupRatio: "1.05",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{TargetRequestsPerSecond: &rpsTarget},
+				}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					MaxRetainedGenerations: 3, FailureTimeoutSeconds: 600,
+					SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+						Enabled: true, ObservationWindowSeconds: 60, MinSamples: 30,
+						MaxGoodputRegressionPercent: &maxReg, MaxInconclusiveWindows: 3,
+					},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				ObservedGeneration: 1,
+				Binding:            &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-rps-uid", TargetName: "qwen", Term: 1},
+				Roles:              []workercore.ModelDeploymentForgerRoleStatus{rs},
+			},
+		}
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1,
+		})
+		require.NoError(t, err)
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-rps-uid"
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+		})
+		startMeta := meta.NewTime(clockNow.Add(-65 * time.Second))
+		deadlineMeta := meta.NewTime(clockNow.Add(5 * time.Minute))
+		slot := modelDeploymentReplacementSlot{
+			Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness: true, DispatchManifestDigest: dispatchDigest,
+			CanaryHold: &modelDeploymentCanaryHold{
+				CanaryPodUIDs: []types.UID{"pod-rps-0"}, ArtifactName: mka.Name, ArtifactDigest: manifestDigest,
+				DispatchManifestDigest: dispatchDigest, TargetKernelKeys: []string{targetKey},
+				Role: "decode", BindingTerm: 1, InitialReplicas: 1,
+				BaselineSnapshot:    baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline),
+				BaselineDispatch:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 10, CompiledHits: 10}},
+				BaselineWorkerBoots: map[string]string{"canary-0/rank-0": "wb-0"},
+				WindowStartedAt:     &startMeta, HoldDeadline: &deadlineMeta, WarmupCompleted: true,
+			},
+		}
+		rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+		require.NoError(t, err)
+		md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+		cli := newForgerTestFakeClient(md, mka, mdf)
+		pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-rps-0"}}
+		st := &ModelDeploymentKernelRuntimeState{
+			BootID: "boot-rps", Ready: true, DispatchManifestDigest: dispatchDigest, LoadedKernelKeys: []string{targetKey},
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID: "wb-0", Rank: 0, DispatchManifestDigest: dispatchDigest, LoadedKernelKeys: []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 110, CompiledHits: 110}},
+			}},
+			GoodputWindow: candGW,
+		}
+		st.normalize()
+		rec := &ModelDeploymentReconciler{
+			Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(8),
+			clock: func() time.Time { return clockNow },
+			runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 8000}, nil
+			},
+			KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+				return st, nil
+			},
+		}
+		why := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
+		)
+		require.Contains(t, why, "WaveformSystematicRegression")
+	})
+}
+
+func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *testing.T) {
+	t.Parallel()
+
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	const digest1 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const digest2 = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const sourceHash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+	t.Run("ring buffer caps at 8 entries and survives promotion baseline update", func(t *testing.T) {
+		t.Parallel()
+		rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}
+		for i := int64(1); i <= 10; i++ {
+			appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+				Generation:     i,
+				ArtifactName:   fmt.Sprintf("forger-decode-gen-%d", i),
+				ManifestDigest: digest1,
+				Verdict:        workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
+				Reason:         waveformReasonSystematicRegression,
+				Message:        fmt.Sprintf("gen %d regressed", i),
+			})
+		}
+		require.NotNil(t, rs.SLOState)
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, modelforger.MaxPostDeployFeedbackEntries)
+		assert.Equal(t, int64(3), rs.SLOState.LastPostDeployFeedback[0].Generation)
+		assert.Equal(t, int64(10), rs.SLOState.LastPostDeployFeedback[7].Generation)
+
+		// Promotion status refresh must preserve the persisted LastPostDeployFeedback ring buffer.
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "f1", UID: "uid-f1"},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				Roles: []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+			},
+		}
+		md := newKernelTestDeployment()
+		cli := newForgerTestFakeClient(md, mdf)
+		rec := &ModelDeploymentForgerReconciler{Client: cli, APIReader: cli}
+		rec.updateRoleSLOStateOnPromotion(
+			context.Background(), mdf, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], rs, digest2, time.Now(),
+		)
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, modelforger.MaxPostDeployFeedbackEntries)
+		assert.Equal(t, int64(3), rs.SLOState.LastPostDeployFeedback[0].Generation)
+		assert.Equal(t, int64(10), rs.SLOState.LastPostDeployFeedback[7].Generation)
+	})
+
+	t.Run("rollback persists RolledBackCanarySLO and QuarantinedHard, and ForgeRequest carries postDeployFeedback without changing sloFingerprint", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+
+		sourceMapJSON, err := json.Marshal(map[string]string{targetKey: sourceHash})
+		require.NoError(t, err)
+
+		mkaSLO := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "team-a",
+				Name:      "fb-forger-decode-gen-1",
+				Annotations: map[string]string{
+					forgerSourceSHA256ByKeyAnnotationKey: string(sourceMapJSON),
+				},
+			},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest:         digest1,
+						DispatchManifestDigest: digest2,
+						SizeBytes:              1024,
+						FileCount:              2,
+						SeedNode:               "node-0",
+						ForgerRef:              workercore.ModelKernelArtifactForgerReference{Name: "fb-forger", UID: "uid-fb"},
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine: "vLLM", EngineVersion: "0.19", Manufacturer: "nvidia", Architecture: "sm_90a",
+					KernelKeys: []string{targetKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest: digest1, DispatchManifestDigest: digest2, ResolvedTime: meta.NewTime(now),
+				},
+			},
+		}
+
+		mkaHard := mkaSLO.DeepCopy()
+		mkaHard.Name = "fb-forger-decode-gen-2"
+
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: "fb-forger", ForgerUID: "uid-fb", Term: 1,
+		})
+		require.NoError(t, err)
+
+		aggDelta := -2.27
+		ttftDelta := 5.0
+		itlDelta := 1.4
+		compRatio := 0.90
+		graphRatio := 0.85
+		slotsJSON, err := json.Marshal(modelDeploymentReplacementSlots{
+			"decode": {
+				Role:    "decode",
+				Ordinal: 0,
+				CanaryHold: &modelDeploymentCanaryHold{
+					ArtifactName:             mkaSLO.Name,
+					TargetKernelKeys:         []string{targetKey},
+					Verdict:                  modelDeploymentCanaryVerdictFail,
+					Reason:                   workercore.ModelDeploymentForgerReasonCanarySLORegression,
+					WaveformReason:           waveformReasonSystematicRegression,
+					Message:                  "WaveformSystematicRegression: 0/3 improved",
+					AggregateGoodputDeltaPct: &aggDelta,
+					RegimeDeltas: []modelforger.ForgePostDeployRegimeDelta{{
+						Regime:          "high",
+						GoodputDeltaPct: -8.6,
+						TTFTDeltaMs:     &ttftDelta,
+						ITLDeltaMs:      &itlDelta,
+						SampleCount:     40,
+					}},
+					PluginDiagnostics: &modelforger.ForgePostDeployPluginDiagnostics{
+						DispatchMode:           "torch_compile_graph",
+						CompiledHitsRatio:      &compRatio,
+						GraphReplayRatio:       &graphRatio,
+						SlowPathTriggers:       3,
+						RuntimeFallbacks:       0,
+						ARFusionPreservedCount: 2,
+						Warnings:               []string{"high_c_slowdown"},
+					},
+				},
+			},
+		})
+		require.NoError(t, err)
+
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-fb-uid"
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mkaSLO.Name}
+			d.Annotations = map[string]string{
+				workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON),
+				modelDeploymentReplacementSlotsAnnotation:            string(slotsJSON),
+			}
+		})
+
+		targetTPSQty := resource.MustParse("400")
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: "team-a",
+				Name:      "fb-forger",
+				UID:       "uid-fb",
+			},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: md.Name},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles: []workercore.ModelDeploymentForgerRoleSpec{{
+					Name: "decode",
+					SLO: &workercore.ModelDeploymentForgerRoleSLOSpec{
+						TargetGenerationTokensPerSecond: &targetTPSQty,
+					},
+				}},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: string(md.UID), TargetName: md.Name, Term: 1},
+				Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+					Name:                 "decode",
+					Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+					ActiveGeneration:     1,
+					ActiveKernelArtifact: mkaSLO.Name,
+				}},
+			},
+		}
+
+		cli := newForgerTestFakeClient(md, mkaSLO, mkaHard, mdf)
+		rec := &ModelDeploymentForgerReconciler{
+			Client:    cli,
+			APIReader: cli,
+			Recorder:  ctrlrecord.NewFakeRecorder(32),
+		}
+
+		// 1. Canary SLO rollback records RolledBackCanarySLO with full waveform & plugin diagnostics.
+		before := mdf.DeepCopy()
+		rs := forgerRoleStatusPtr(mdf, "decode")
+		_, err = rec.rollbackPromotion(
+			context.Background(), before, mdf, md, "decode", rs, mkaSLO,
+			workercore.ModelDeploymentForgerReasonCanarySLORegression,
+			"WaveformSystematicRegression: 0/3 improved", now,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, rs.SLOState)
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		fb1 := rs.SLOState.LastPostDeployFeedback[0]
+		assert.Equal(t, int64(1), fb1.Generation)
+		assert.Equal(t, mkaSLO.Name, fb1.ArtifactName)
+		assert.Equal(t, digest1, fb1.ManifestDigest)
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO, fb1.Verdict)
+		assert.Equal(t, waveformReasonSystematicRegression, fb1.Reason)
+		assert.Equal(t, []string{targetKey}, fb1.AffectedKernelKeys)
+		assert.Equal(t, map[string]string{targetKey: sourceHash}, fb1.SourceSHA256ByKey)
+		require.NotNil(t, fb1.AggregateGoodputDeltaPct)
+		assert.InDelta(t, -2.27, fb1.AggregateGoodputDeltaPct.AsApproximateFloat64(), 1e-4)
+		require.Len(t, fb1.RegimeDeltas, 1)
+		assert.Equal(t, "high", fb1.RegimeDeltas[0].Regime)
+		require.NotNil(t, fb1.PluginDiagnostics)
+		assert.Equal(t, "torch_compile_graph", fb1.PluginDiagnostics.DispatchMode)
+
+		// 2. Hard quarantine rollback records QuarantinedHard.
+		rs.ActiveGeneration = 2
+		rs.ActiveKernelArtifact = mkaHard.Name
+		rs.Phase = workercore.ModelDeploymentForgerRolePhasePromoting
+		before = mdf.DeepCopy()
+		_, err = rec.rollbackPromotion(
+			context.Background(), before, mdf, md, "decode", rs, mkaHard,
+			"KernelLoadError", "kernel ABI mismatch", now.Add(time.Minute),
+		)
+		require.NoError(t, err)
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 2)
+		fb2 := rs.SLOState.LastPostDeployFeedback[1]
+		assert.Equal(t, int64(2), fb2.Generation)
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard, fb2.Verdict)
+		assert.Equal(t, "KernelLoadError", fb2.Reason)
+
+		// 3. Reopen feedback can also be appended and converted into ForgeRequest without changing sloFingerprint.
+		appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+			Generation:         2,
+			ArtifactName:       mkaHard.Name,
+			ManifestDigest:     digest1,
+			Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO,
+			Reason:             "SustainedSLODeficit",
+			Message:            "reopened 1 covered kernel keys",
+			AffectedKernelKeys: []string{targetKey},
+		})
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 3)
+
+		topo, _ := buildForgeTopologyContext(md, &md.Spec.Roles[0])
+		sloWithoutFB := resolveForgeSLOContextForRole(
+			context.Background(), cli, mdf, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], rs, topo, nil,
+		)
+		require.NotNil(t, sloWithoutFB)
+		fpExpected := sloWithoutFB.SLOFingerprint
+
+		fbWire := forgePostDeployFeedbackFromStatus(rs.SLOState)
+		require.Len(t, fbWire, 3)
+		cm, _, err := modelforger.BuildInputConfigMap(modelforger.InputConfigMapSpec{
+			Forger:     mdf,
+			Name:       "fb-forger-decode-gen-3-input",
+			RoleName:   "decode",
+			Generation: 3,
+			Request: modelforger.ForgeRequest{
+				SchemaVersion:      modelforger.ForgeRequestSchemaVersion,
+				Engine:             "vLLM",
+				EngineVersion:      "0.19",
+				Manufacturer:       "nvidia",
+				Architecture:       "sm_90a",
+				TargetKernelKeys:   []string{targetKey},
+				MinSpeedupRatio:    modelforger.DefaultMinSpeedupRatio,
+				Atol:               modelforger.DefaultAtol,
+				Rtol:               modelforger.DefaultRtol,
+				Topology:           topo,
+				SLO:                sloWithoutFB,
+				PostDeployFeedback: fbWire,
+			},
+		})
+		require.NoError(t, err)
+
+		var decodedReq modelforger.ForgeRequest
+		require.NoError(t, json.Unmarshal([]byte(cm.Data[modelforger.ForgeRequestFileName]), &decodedReq))
+		require.Len(t, decodedReq.PostDeployFeedback, 3)
+		assert.Equal(t, "RolledBackCanarySLO", decodedReq.PostDeployFeedback[0].Verdict)
+		assert.Equal(t, waveformReasonSystematicRegression, decodedReq.PostDeployFeedback[0].Reason)
+		assert.Equal(t, "QuarantinedHard", decodedReq.PostDeployFeedback[1].Verdict)
+		assert.Equal(t, "ReopenedPostPromotionSLO", decodedReq.PostDeployFeedback[2].Verdict)
+		assert.Equal(t, fpExpected, decodedReq.SLO.SLOFingerprint)
+
+		recomputedFP, err := modelforger.ComputeStableSLOFingerprint(decodedReq.SLO, decodedReq.Topology)
+		require.NoError(t, err)
+		assert.Equal(t, fpExpected, recomputedFP)
+	})
+
+	t.Run("sustained post-promotion SLO deficit reopen persists ReopenedPostPromotionSLO and injects postDeployFeedback into ForgeSandbox ConfigMap", func(t *testing.T) {
+		t.Parallel()
+		curNow := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+
+		sentinel := newMockSentinelServer(t, targetKey)
+		sentinel.DefaultDispatchDigest = digest2
+		sentinel.DefaultLoadedKeys = []string{targetKey}
+		sentinel.ProbePayload.Bottlenecks = []runtimecontrol.ProbeBottleneck{{
+			LocalKernelKey:      targetKey,
+			OpFamily:            "rmsnorm",
+			GPUTimeSharePercent: 45.0,
+			GPUTimeUs:           500.0,
+			CallCount:           10,
+		}}
+		sentinel.ProbePayload.WindowMetrics = &runtimecontrol.ProbeWindowMetrics{
+			WindowElapsedUs:            100000,
+			StepCount:                  4,
+			IsSaturated:                true,
+			NonOverlappedShareInterval: []float64{0.35, 0.50},
+		}
+
+		node0 := newForgerTestNode("node-0")
+		nms0 := &workercore.NodeModelStore{
+			ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+			Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+			Status: workercore.NodeModelStoreStatus{
+				Models: []workercore.NodeModelStoreModel{
+					{Digest: digest1, State: workercore.NodeModelStoreModelStateReady, Source: workercore.NodeModelStoreModelSourceForge},
+				},
+			},
+		}
+
+		mka1Name := "qwen-decode-forger-decode-gen-1"
+		mka1 := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: mka1Name},
+			Spec: workercore.ModelKernelArtifactSpec{
+				Source: workercore.ModelKernelArtifactSource{
+					NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+						ManifestDigest:         digest1,
+						DispatchManifestDigest: digest2,
+						SizeBytes:              4096,
+						FileCount:              3,
+						SeedNode:               "node-0",
+						ForgerRef:              workercore.ModelKernelArtifactForgerReference{Name: "qwen-decode-forger"},
+					},
+				},
+				Compatibility: workercore.ModelKernelArtifactCompatibility{
+					Engine: "vLLM", EngineVersion: "0.19", Manufacturer: "nvidia", Architecture: "sm_90a",
+					KernelKeys: []string{targetKey},
+				},
+			},
+			Status: workercore.ModelKernelArtifactStatus{
+				Resolved: &workercore.ModelKernelArtifactResolved{
+					ManifestDigest: digest1, DispatchManifestDigest: digest2, ResolvedTime: meta.NewTime(curNow.Add(-10 * time.Minute)),
+				},
+				Nodes: &workercore.ModelArtifactNodes{Ready: 1},
+			},
+		}
+		ModelKernelArtifactConditionResolved.True(mka1, workercore.ModelKernelArtifactReasonResolved, "resolved")
+
+		md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka1Name}
+		})
+		topo, topoDigest := buildForgeTopologyContext(md, &md.Spec.Roles[0])
+
+		mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+			f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+			f.Spec.Mode = workercore.ModelDeploymentForgerModeActive
+			f.Spec.Probe.CooldownSeconds = 60
+			f.Spec.Probe.MinActiveRequests = ptr.To[int32](0)
+			f.Spec.Roles[0].MaxKernelsPerGeneration = 4
+			f.Spec.Roles[0].SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{
+				Scope:                           workercore.ModelDeploymentForgerSLOScopeRole,
+				WindowSeconds:                   60,
+				Metric:                          workercore.ModelDeploymentForgerSLOMetricGoodput,
+				TargetGenerationTokensPerSecond: ptr.To(resource.MustParse("200")),
+			}
+			f.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+				MaxReopenAttempts:   ptr.To[int32](3),
+				ReopenWindowSeconds: 86400,
+			}
+			f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+				TargetUID: string(md.UID), TargetName: md.Name, Term: 1,
+			}
+		})
+		sloCtx := resolveForgeSLOContext(context.Background(), nil, md, &mdf.Spec.Roles[0], &md.Spec.Roles[0], topo, nil)
+		require.NotNil(t, sloCtx)
+		origFP := sloCtx.SLOFingerprint
+
+		prevTime := meta.NewTime(curNow.Add(-5 * time.Minute))
+		basePromotedGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			GoodputRequestsPerSecond:         2.0,
+			GoodputGenerationTokensPerSecond: 210.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 2.0, 210.0, 0.02, 70, 12, 512, 256),
+			},
+		}
+		mdf.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:                 "decode",
+			Phase:                workercore.ModelDeploymentForgerRolePhaseIdle,
+			ActiveGeneration:     1,
+			ActiveKernelArtifact: mka1Name,
+			Generations: []workercore.ModelDeploymentForgerGenerationStatus{{
+				Generation:     1,
+				ArtifactName:   mka1Name,
+				ManifestDigest: digest1,
+				Outcome:        workercore.ModelDeploymentForgerGenerationOutcomePromoted,
+				StartedAt:      &prevTime,
+				FinishedAt:     &prevTime,
+			}},
+			SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+				SLOFingerprint: origFP,
+				PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+					ObservedAt:                       &prevTime,
+					PromotedManifestDigest:           digest1,
+					PromotedTopologyDigest:           topoDigest,
+					GoodputRequestsPerSecond:         forgerDecimalQuantity(2.0),
+					GoodputGenerationTokensPerSecond: forgerDecimalQuantity(210.0),
+					SampleCount:                      40,
+					ConcurrencyRegimes:               concurrencyRegimeBaselinesFromWindow(basePromotedGW),
+				},
+				LiveGoodput: &workercore.ModelDeploymentForgerGoodputBaseline{
+					ObservedAt:     &prevTime,
+					SampleCount:    40,
+					DeficitWindows: forgerSustainedDeficitWindowsNeeded - 1,
+				},
+			},
+		}}
+
+		bindingRaw, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1,
+		})
+		require.NoError(t, err)
+		if md.Annotations == nil {
+			md.Annotations = map[string]string{}
+		}
+		md.Annotations[workercore.ModelDeploymentForgerBindingAnnotationKey] = string(bindingRaw)
+
+		leaderPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{
+				Namespace: md.Namespace,
+				Name:      "qwen-decode-0",
+				UID:       "pod-leader-reopen-0",
+				Labels: map[string]string{
+					modelDeploymentLabelKeyName:      modelDeploymentLabelValueName,
+					modelDeploymentLabelKeyInstance:  md.Name,
+					modelDeploymentLabelKeyComponent: "decode",
+				},
+			},
+			Spec: core.PodSpec{
+				NodeName:   "node-0",
+				Containers: []core.Container{{Name: modelDeploymentMainContainerName, Image: md.Spec.Engine.Image}},
+			},
+		}
+
+		cli := newForgerTestFakeClient(node0, nms0, mka1, md, mdf, leaderPod)
+		markServingPodReadyEligible(t, cli, leaderPod, "node-0", sentinel.Host, sentinel.Port)
+
+		goodputCli := &staticGoodputClient{
+			resp: &runtimecontrol.GoodputWindowResponse{
+				BootID:                                "boot-leader-reopen",
+				WindowSeconds:                         60,
+				TotalCompleted:                        40,
+				NGood:                                 40,
+				GoodputRequestsPerSecond:              1.5,
+				GoodputGenerationTokensPerSecond:      150.0,
+				GoodputGenerationTokensPerSecondCILow: 140.0,
+				TTFTMilliseconds:                      90.0,
+				TTFTMillisecondsCIHigh:                100.0,
+				ITLMilliseconds:                       15.0,
+				ITLMillisecondsCIHigh:                 17.0,
+				ErrorRate:                             0.0,
+				ErrorCIHigh:                           0.01,
+				ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+					"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 20.0, 1.5, 150.0, 0.02, 90, 15, 512, 256),
+				},
+			},
+		}
+
+		rec := newForgeStateReconciler(cli, &recordingIngestClient{}, curNow)
+		rec.Recorder = ctrlrecord.NewFakeRecorder(32)
+		rec.Now = func() time.Time { return curNow }
+		rec.GoodputClient = goodputCli
+
+		req := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+		for range 2 {
+			_, err = rec.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+		}
+
+		var liveMDF workercore.ModelDeploymentForger
+		require.NoError(t, cli.Get(context.Background(), req.NamespacedName, &liveMDF))
+		rs := forgerRoleStatusPtr(&liveMDF, "decode")
+		require.NotNil(t, rs)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseForging, rs.Phase)
+		require.NotNil(t, rs.SLOState)
+		assert.Equal(t, int32(1), rs.SLOState.ReopenAttempts)
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		fb := rs.SLOState.LastPostDeployFeedback[0]
+		assert.Equal(t, workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO, fb.Verdict)
+		assert.Equal(t, "SustainedSLODeficit", fb.Reason)
+		assert.Equal(t, int64(1), fb.Generation)
+		assert.Equal(t, mka1Name, fb.ArtifactName)
+		assert.Equal(t, []string{targetKey}, fb.AffectedKernelKeys)
+		require.NotNil(t, fb.AggregateGoodputDeltaPct)
+		assert.InDelta(t, -28.57, fb.AggregateGoodputDeltaPct.AsApproximateFloat64(), 0.1)
+		require.Len(t, fb.RegimeDeltas, 1)
+		assert.Equal(t, "medium", fb.RegimeDeltas[0].Regime)
+
+		// Verify the launched ForgeSandbox ConfigMap carries postDeployFeedback and preserves sloFingerprint.
+		require.NotNil(t, rs.ActiveSandbox)
+		var inputCM core.ConfigMap
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKey{
+			Namespace: md.Namespace, Name: rs.ActiveSandbox.ConfigMapName,
+		}, &inputCM))
+		var freq modelforger.ForgeRequest
+		require.NoError(t, json.Unmarshal([]byte(inputCM.Data[modelforger.ForgeRequestFileName]), &freq))
+		require.Len(t, freq.PostDeployFeedback, 1)
+		assert.Equal(t, "ReopenedPostPromotionSLO", freq.PostDeployFeedback[0].Verdict)
+		assert.Equal(t, "SustainedSLODeficit", freq.PostDeployFeedback[0].Reason)
+		assert.Equal(t, origFP, freq.SLO.SLOFingerprint)
+	})
+
+	t.Run("sanitizer cleans UTF-8/ANSI/counters, annotation helper validates digests, and wire builder caps 64KiB", func(t *testing.T) {
+		t.Parallel()
+
+		// Annotation encoder/decoder rejects bad digests and prototype-pollution keys.
+		encoded := encodeSourceSHA256ByKeyAnnotation(map[string]string{
+			targetKey:     sourceHash,
+			"__proto__":   sourceHash,
+			"bad-digest":  "not-sha256",
+			"constructor": sourceHash,
+		})
+		require.NotEmpty(t, encoded)
+		mka := &workercore.ModelKernelArtifact{
+			ObjectMeta: meta.ObjectMeta{Annotations: map[string]string{
+				forgerSourceSHA256ByKeyAnnotationKey: encoded,
+			}},
+		}
+		decoded := extractArtifactSourceSHA256ByKey(mka)
+		require.Equal(t, map[string]string{targetKey: sourceHash}, decoded)
+
+		// appendPostDeployFeedback strips ANSI escapes, truncates multi-byte UTF-8 cleanly, and clamps counters.
+		rs := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}
+		appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+			Generation:         int64(math.MaxInt32) + 50,
+			ArtifactName:       "\x1b[31mart\x1b[0m\nname",
+			ManifestDigest:     digest1,
+			Verdict:            workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard,
+			Reason:             "bad\x1b[33m\nreason\x00",
+			Message:            strings.Repeat("内核", 600),
+			AffectedKernelKeys: []string{targetKey, "has\x1b[31mansi"},
+			SourceSHA256ByKey:  map[string]string{targetKey: sourceHash, "__proto__": sourceHash, "x": "bad"},
+			PluginDiagnostics: &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
+				DispatchMode:     "torch\x1b[0m\ncompile",
+				SlowPathTriggers: int64(math.MaxInt32) + 7,
+				Warnings:         []string{"\x1b[31mwarn\x1b[0m\t1"},
+			},
+		})
+		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
+		fb := rs.SLOState.LastPostDeployFeedback[0]
+		assert.Equal(t, int64(math.MaxInt32), fb.Generation)
+		assert.Equal(t, "artname", fb.ArtifactName)
+		assert.Equal(t, "bad reason", fb.Reason)
+		assert.True(t, utf8.ValidString(fb.Message))
+		assert.LessOrEqual(t, len(fb.Message), modelforger.MaxPostDeployMessageBytes)
+		assert.Equal(t, map[string]string{targetKey: sourceHash}, fb.SourceSHA256ByKey)
+		assert.Equal(t, "torchcompile", fb.PluginDiagnostics.DispatchMode)
+		assert.Equal(t, int64(math.MaxInt32), fb.PluginDiagnostics.SlowPathTriggers)
+		assert.Equal(t, []string{"warn 1"}, fb.PluginDiagnostics.Warnings)
+
+		// Wire builder enforces 64 KiB cap by dropping oldest entries while keeping newest valid.
+		rsBig := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}
+		bigWarnings := make([]string, modelforger.MaxPostDeployPluginWarnings)
+		for i := range bigWarnings {
+			bigWarnings[i] = fmt.Sprintf("w-%02d-%s", i, strings.Repeat("w", 900))
+		}
+		for i := int64(1); i <= 4; i++ {
+			appendPostDeployFeedback(rsBig, workercore.ModelDeploymentForgerPostDeployFeedback{
+				Generation:        i,
+				ArtifactName:      fmt.Sprintf("gen-%d", i),
+				Verdict:           workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO,
+				PluginDiagnostics: &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{Warnings: bigWarnings},
+			})
+		}
+		wire := forgePostDeployFeedbackFromStatus(rsBig.SLOState)
+		require.NotEmpty(t, wire)
+		require.Less(t, len(wire), 4, "oldest oversized entries must be dropped to fit 64 KiB wire budget")
+		assert.Equal(t, int64(4), wire[len(wire)-1].Generation)
+		require.NoError(t, modelforger.ValidatePostDeployFeedback(wire))
+	})
+}
+
+// Verify ctrl.Request import stays cleanly used if extended; keep compiler happy.
+var _ = ctrl.Request{}

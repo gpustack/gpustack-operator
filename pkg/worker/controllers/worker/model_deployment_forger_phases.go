@@ -19,6 +19,7 @@ import (
 	core "k8s.io/api/core/v1"
 	node "k8s.io/api/node/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -1163,11 +1164,68 @@ func (r *ModelDeploymentForgerReconciler) finishCompletedProbe(
 				)
 				return ctrl.Result{RequeueAfter: cooldown}, nil
 			}
+			reopenCoveredKeys := sortedSetKeys(coveredKeys)
 			coveredKeys = map[string]struct{}{}
 			reopened = true
 			nowMeta := meta.NewTime(now)
 			rs.SLOState.ReopenAttempts++
 			rs.SLOState.LastReopenTime = &nowMeta
+			if sustainedDeficit {
+				reopenArtifact := strings.TrimSpace(rs.ActiveKernelArtifact)
+				if reopenArtifact == "" && mdRole != nil && mdRole.KernelArtifactRef != nil {
+					reopenArtifact = strings.TrimSpace(mdRole.KernelArtifactRef.Name)
+				}
+				reopenGen := rs.ActiveGeneration
+				if parsedGen, ok := parseForgerArtifactGeneration(mdf.Name, roleSpec.Name, reopenArtifact); ok {
+					reopenGen = parsedGen
+				}
+				var reopenDigest string
+				var reopenSources map[string]string
+				if rs.SLOState.PromotedGoodputBaseline != nil {
+					reopenDigest = strings.TrimSpace(rs.SLOState.PromotedGoodputBaseline.PromotedManifestDigest)
+				}
+				if reopenArtifact != "" {
+					activeMKA := new(workercore.ModelKernelArtifact)
+					if getErr := r.apiReaderOrClient().Get(
+						ctx, ctrlcli.ObjectKey{Namespace: mdf.Namespace, Name: reopenArtifact}, activeMKA,
+					); getErr == nil {
+						if reopenDigest == "" && activeMKA.Status.Resolved != nil {
+							reopenDigest = strings.TrimSpace(activeMKA.Status.Resolved.ManifestDigest)
+						}
+						reopenSources = extractArtifactSourceSHA256ByKey(activeMKA)
+					}
+				}
+				baseSnap := baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+				aggDeltaPct, regimeDeltas := computeCanaryGoodputDeltas(baseSnap, gw)
+				var reopenPluginDiag *modelforger.ForgePostDeployPluginDiagnostics
+				if leaderPod != nil {
+					if t, tErr := r.resolveSentinelTarget(ctx, md, mdRole, leaderPod); tErr == nil {
+						if rc, rcErr := r.probeClient().GetRuntimeConfig(ctx, t); rcErr == nil && rc != nil {
+							reopenPluginDiag = pluginDiagnosticsFromAnsweringStates(
+								[]*ModelDeploymentKernelRuntimeState{kernelRuntimeStateFromRuntimeConfig(rc)},
+							)
+						}
+					}
+				}
+				var aggQty *resource.Quantity
+				if aggDeltaPct != nil {
+					aggQty = forgerDecimalQuantity(*aggDeltaPct)
+				}
+				appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+					Generation:               reopenGen,
+					ArtifactName:             reopenArtifact,
+					ManifestDigest:           reopenDigest,
+					Verdict:                  workercore.ModelDeploymentForgerPostDeployVerdictReopenedPostPromotionSLO,
+					Reason:                   "SustainedSLODeficit",
+					Message:                  fmt.Sprintf("reopened %d covered kernel keys after sustained post-promotion SLO deficit", len(reopenCoveredKeys)),
+					AffectedKernelKeys:       reopenCoveredKeys,
+					SourceSHA256ByKey:        reopenSources,
+					AggregateGoodputDeltaPct: aggQty,
+					RegimeDeltas:             statusRegimeDeltasFromForge(regimeDeltas),
+					PluginDiagnostics:        statusPluginDiagnosticsFromForge(reopenPluginDiag),
+					ObservedAt:               &nowMeta,
+				})
+			}
 			if rs.SLOState.LiveGoodput != nil {
 				rs.SLOState.LiveGoodput.DeficitWindows = 0
 			}
@@ -1575,6 +1633,7 @@ func (r *ModelDeploymentForgerReconciler) launchForgeSandbox(
 			CumulativeUsage:           forgeRequestCumulativeUsageFromStatus(mdf.Status.Usage),
 			RuntimeEnvironment:        runtimeEnv,
 			CaptureUnits:              captureUnits,
+			PostDeployFeedback:        forgePostDeployFeedbackFromStatus(rs.SLOState),
 		},
 		Definitions:  defs,
 		Workloads:    workloads,
@@ -3540,6 +3599,9 @@ func (r *ModelDeploymentForgerReconciler) reconcilePublishingRole(
 		if rs.SLOState != nil && rs.SLOState.SLOFingerprint != "" {
 			mkaAnnotations[forgerSLOFingerprintAnnotationKey] = rs.SLOState.SLOFingerprint
 		}
+		if srcMapJSON := encodeSourceSHA256ByKeyAnnotation(ingestResp.SourceSHA256ByKey); srcMapJSON != "" {
+			mkaAnnotations[forgerSourceSHA256ByKeyAnnotationKey] = srcMapJSON
+		}
 		if kernelUsage := generationUsageFromIngest(ingestResp.Usage); kernelUsage != nil {
 			r.rememberGenerationUsage(mdf.UID, roleSpec.Name, gen, kernelUsage)
 			if usageJSON := encodeGenerationUsageAnnotation(kernelUsage); usageJSON != "" {
@@ -4777,6 +4839,18 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		startedAt = tracked.StartedAt
 	}
 
+	var matchedCanaryHold *modelDeploymentCanaryHold
+	if slot, slotHeld := modelDeploymentReplacementSlotsOf(md).slotFor(roleName); slotHeld && slot.CanaryHold != nil {
+		targetName := failedName
+		if failedMKA != nil && failedMKA.Name != "" {
+			targetName = failedMKA.Name
+		}
+		if targetName == "" || slot.CanaryHold.ArtifactName == targetName {
+			matchedCanaryHold = slot.CanaryHold
+		}
+	}
+
+	severity := modelforger.ClassifyQuarantineSeverity(reason)
 	if failedMKA != nil {
 		failedName = failedMKA.Name
 		if failedMKA.Status.Resolved != nil {
@@ -4784,7 +4858,6 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 		} else if failedMKA.Spec.Source.NodeStore != nil {
 			failedDigest = failedMKA.Spec.Source.NodeStore.ManifestDigest
 		}
-		severity := modelforger.ClassifyQuarantineSeverity(reason)
 		if !failedMKA.Status.Quarantined ||
 			failedMKA.Status.QuarantineReason != reason ||
 			failedMKA.Status.QuarantineSeverity != severity {
@@ -4802,6 +4875,8 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 						"%s (%s): %s", reason, severity, message)
 				}
 			}
+		} else if effSev := modelforger.EffectiveQuarantineSeverity(failedMKA); effSev != "" {
+			severity = effSev
 		}
 	}
 
@@ -4849,6 +4924,50 @@ func (r *ModelDeploymentForgerReconciler) rollbackPromotion(
 	rs.ActiveKernelArtifact = revertTarget
 	rs.PreviousKernelArtifact = ""
 	rs.Phase = workercore.ModelDeploymentForgerRolePhaseIdle
+
+	var fbVerdict workercore.ModelDeploymentForgerPostDeployVerdict
+	switch {
+	case severity == workercore.ModelKernelArtifactQuarantineSeverityHard:
+		fbVerdict = workercore.ModelDeploymentForgerPostDeployVerdictQuarantinedHard
+	case reason == workercore.ModelDeploymentForgerReasonCanarySLORegression:
+		fbVerdict = workercore.ModelDeploymentForgerPostDeployVerdictRolledBackCanarySLO
+	}
+	if fbVerdict != "" {
+		fbReason := reason
+		var affectedKeys []string
+		var aggQty *resource.Quantity
+		var regimeDeltas []workercore.ModelDeploymentForgerPostDeployRegimeDelta
+		var pluginDiag *workercore.ModelDeploymentForgerPostDeployPluginDiagnostics
+		if matchedCanaryHold != nil {
+			if strings.TrimSpace(matchedCanaryHold.WaveformReason) != "" {
+				fbReason = strings.TrimSpace(matchedCanaryHold.WaveformReason)
+			}
+			affectedKeys = slices.Clone(matchedCanaryHold.TargetKernelKeys)
+			if matchedCanaryHold.AggregateGoodputDeltaPct != nil {
+				aggQty = forgerDecimalQuantity(*matchedCanaryHold.AggregateGoodputDeltaPct)
+			}
+			regimeDeltas = statusRegimeDeltasFromForge(matchedCanaryHold.RegimeDeltas)
+			pluginDiag = statusPluginDiagnosticsFromForge(matchedCanaryHold.PluginDiagnostics)
+		}
+		if len(affectedKeys) == 0 && failedMKA != nil && len(failedMKA.Spec.Compatibility.KernelKeys) > 0 {
+			affectedKeys = slices.Clone(failedMKA.Spec.Compatibility.KernelKeys)
+			slices.Sort(affectedKeys)
+		}
+		appendPostDeployFeedback(rs, workercore.ModelDeploymentForgerPostDeployFeedback{
+			Generation:               gen,
+			ArtifactName:             failedName,
+			ManifestDigest:           failedDigest,
+			Verdict:                  fbVerdict,
+			Reason:                   fbReason,
+			Message:                  message,
+			AffectedKernelKeys:       affectedKeys,
+			SourceSHA256ByKey:        extractArtifactSourceSHA256ByKey(failedMKA),
+			AggregateGoodputDeltaPct: aggQty,
+			RegimeDeltas:             regimeDeltas,
+			PluginDiagnostics:        pluginDiag,
+			ObservedAt:               &finMeta,
+		})
+	}
 
 	recordForgerPromotionMetric(forgerPromotionOutcomeRolledBack)
 	recordForgerRollbackMetric(reason)

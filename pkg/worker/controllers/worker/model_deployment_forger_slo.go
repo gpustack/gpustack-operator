@@ -1696,6 +1696,7 @@ func writeUnpromotedGoodputBaseline(
 	}
 	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	base.SampleCount = gw.TotalCompleted
+	base.ConcurrencyRegimes = concurrencyRegimeBaselinesFromWindow(gw)
 	return true
 }
 
@@ -2072,6 +2073,7 @@ func populateLiveGoodputFromWindow(
 	}
 	live.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	live.SampleCount = gw.TotalCompleted
+	live.ConcurrencyRegimes = concurrencyRegimeBaselinesFromWindow(gw)
 	live.PromotedManifestDigest = ""
 	live.PromotedTopologyDigest = ""
 	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget {
@@ -2176,6 +2178,7 @@ func populatePromotedGoodputBaselineFromWindow(
 	}
 	base.ErrorRate = forgerDecimalQuantity(gw.ErrorRate)
 	base.SampleCount = gw.TotalCompleted
+	base.ConcurrencyRegimes = concurrencyRegimeBaselinesFromWindow(gw)
 	if hasTarget, met, _ := goodputWindowMeetsRoleSLO(sloCtx, gw, useCalibratedPointEstimate); hasTarget && met {
 		base.ServingSLOMet = true
 	} else if hasTarget {
@@ -2244,11 +2247,18 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 	reopenAttempts := int32(0)
 	var lastReopen *meta.Time
 	var preservedCalibrated *workercore.ModelDeploymentForgerCalibratedSLOTarget
+	var preservedFeedback []workercore.ModelDeploymentForgerPostDeployFeedback
 	if rs.SLOState != nil {
 		reopenAttempts = rs.SLOState.ReopenAttempts
 		lastReopen = rs.SLOState.LastReopenTime
 		if ct := activeCalibratedTarget(roleSpec, rs, forgerTerm(mdf)); ct != nil {
 			preservedCalibrated = ct.DeepCopy()
+		}
+		if len(rs.SLOState.LastPostDeployFeedback) > 0 {
+			preservedFeedback = make([]workercore.ModelDeploymentForgerPostDeployFeedback, len(rs.SLOState.LastPostDeployFeedback))
+			for i := range rs.SLOState.LastPostDeployFeedback {
+				rs.SLOState.LastPostDeployFeedback[i].DeepCopyInto(&preservedFeedback[i])
+			}
 		}
 		if rs.SLOState.PromotedGoodputBaseline != nil {
 			prevTopo = rs.SLOState.PromotedGoodputBaseline.PromotedTopologyDigest
@@ -2293,6 +2303,7 @@ func (r *ModelDeploymentForgerReconciler) updateRoleSLOStateOnPromotionWithWait(
 		ReopenAttempts:          reopenAttempts,
 		LastReopenTime:          lastReopen,
 		CalibratedTarget:        preservedCalibrated,
+		LastPostDeployFeedback:  preservedFeedback,
 	}
 	if gw != nil && gw.TotalCompleted > 0 {
 		populateLiveGoodputFromWindow(rs, sloCtx, gw, useCalibratedPoint, now)
@@ -2528,4 +2539,397 @@ func probeOpHookStatusMap(payload *runtimecontrol.ProbePayload) map[string]strin
 		return nil
 	}
 	return maps.Clone(payload.Capabilities.OpHooks)
+}
+
+const forgerSourceSHA256ByKeyAnnotationKey = "forger.gpustack.ai/source-sha256-by-key"
+
+func concurrencyRegimeBaselinesFromWindow(
+	gw *runtimecontrol.GoodputWindowResponse,
+) []workercore.ModelDeploymentForgerConcurrencyRegimeBaseline {
+	if gw == nil || len(gw.ConcurrencyRegimes) == 0 {
+		return nil
+	}
+	out := make([]workercore.ModelDeploymentForgerConcurrencyRegimeBaseline, 0, len(gw.ConcurrencyRegimes))
+	for _, regime := range canonicalConcurrencyRegimes {
+		m, ok := gw.ConcurrencyRegimes[regime]
+		if !ok || m.SampleCount <= 0 {
+			continue
+		}
+		entry := workercore.ModelDeploymentForgerConcurrencyRegimeBaseline{
+			Regime:                           regime,
+			MinConcurrency:                   int32(m.ConcurrencyRange[0]),
+			MaxConcurrency:                   int32(m.ConcurrencyRange[1]),
+			SampleCount:                      m.SampleCount,
+			NGood:                            m.NGood,
+			ActiveSeconds:                    forgerDecimalQuantity(m.ActiveSeconds),
+			GoodputRequestsPerSecond:         forgerDecimalQuantity(m.GoodputRequestsPerSecond),
+			GoodputGenerationTokensPerSecond: forgerDecimalQuantity(m.GoodputGenerationTokensPerSecond),
+			RequestTokPerSecCV:               forgerDecimalQuantity(m.RequestTokPerSecCV),
+			ErrorRate:                        forgerDecimalQuantity(m.ErrorRate),
+		}
+		if m.TTFTP50Milliseconds > 0 {
+			entry.TTFTP50Milliseconds = forgerDecimalQuantity(m.TTFTP50Milliseconds)
+		}
+		if m.TTFTMilliseconds > 0 {
+			entry.TTFTMilliseconds = forgerDecimalQuantity(m.TTFTMilliseconds)
+		}
+		if m.ITLP50Milliseconds > 0 {
+			entry.ITLP50Milliseconds = forgerDecimalQuantity(m.ITLP50Milliseconds)
+		}
+		if m.ITLMilliseconds > 0 {
+			entry.ITLMilliseconds = forgerDecimalQuantity(m.ITLMilliseconds)
+		}
+		if m.ISLP50 > 0 {
+			entry.ISLP50 = forgerDecimalQuantity(m.ISLP50)
+		}
+		if m.OSLP50 > 0 {
+			entry.OSLP50 = forgerDecimalQuantity(m.OSLP50)
+		}
+		out = append(out, entry)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeSourceSHA256ByKey(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make(map[string]string, min(len(keys), modelforger.MaxPostDeploySourceSHA256Entries))
+	for _, rawKey := range keys {
+		tk := modelforger.SanitizePostDeployText(rawKey, modelforger.MaxPostDeployKernelKeyBytes, false)
+		tv := modelforger.SanitizePostDeployText(in[rawKey], modelforger.MaxPostDeployManifestDigestBytes, false)
+		if tk == "" || modelforger.IsForbiddenPostDeployMapKey(tk) || modelforger.ValidateSHA256Digest(tv) != nil {
+			continue
+		}
+		out[tk] = tv
+		if len(out) >= modelforger.MaxPostDeploySourceSHA256Entries {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func encodeSourceSHA256ByKeyAnnotation(in map[string]string) string {
+	clean := sanitizeSourceSHA256ByKey(in)
+	if len(clean) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func extractArtifactSourceSHA256ByKey(mka *workercore.ModelKernelArtifact) map[string]string {
+	if mka == nil || len(mka.Annotations) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(mka.Annotations[forgerSourceSHA256ByKeyAnnotationKey])
+	if raw == "" {
+		return nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
+		return nil
+	}
+	return sanitizeSourceSHA256ByKey(parsed)
+}
+
+func statusRegimeDeltasFromForge(
+	in []modelforger.ForgePostDeployRegimeDelta,
+) []workercore.ModelDeploymentForgerPostDeployRegimeDelta {
+	if len(in) == 0 {
+		return nil
+	}
+	limit := min(len(in), 4)
+	out := make([]workercore.ModelDeploymentForgerPostDeployRegimeDelta, 0, limit)
+	for i := 0; i < limit; i++ {
+		d := &in[i]
+		if d.Regime == "" {
+			continue
+		}
+		item := workercore.ModelDeploymentForgerPostDeployRegimeDelta{
+			Regime:          d.Regime,
+			GoodputDeltaPct: forgerDecimalQuantity(d.GoodputDeltaPct),
+			SampleCount:     modelforger.ClampPostDeployCounter(d.SampleCount),
+		}
+		if d.TTFTDeltaMs != nil {
+			item.TTFTDeltaMs = forgerDecimalQuantity(*d.TTFTDeltaMs)
+		}
+		if d.ITLDeltaMs != nil {
+			item.ITLDeltaMs = forgerDecimalQuantity(*d.ITLDeltaMs)
+		}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func statusPluginDiagnosticsFromForge(
+	in *modelforger.ForgePostDeployPluginDiagnostics,
+) *workercore.ModelDeploymentForgerPostDeployPluginDiagnostics {
+	if in == nil {
+		return nil
+	}
+	out := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
+		DispatchMode:           modelforger.SanitizePostDeployText(in.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+		SlowPathTriggers:       modelforger.ClampPostDeployCounter(in.SlowPathTriggers),
+		RuntimeFallbacks:       modelforger.ClampPostDeployCounter(in.RuntimeFallbacks),
+		ARFusionPreservedCount: modelforger.ClampPostDeployCounter(in.ARFusionPreservedCount),
+	}
+	if in.CompiledHitsRatio != nil {
+		out.CompiledHitsRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.CompiledHitsRatio)))
+	}
+	if in.GraphReplayRatio != nil {
+		out.GraphReplayRatio = forgerDecimalQuantity(min(1.0, max(0.0, *in.GraphReplayRatio)))
+	}
+	if len(in.Warnings) > 0 {
+		seen := make(map[string]struct{}, min(len(in.Warnings), modelforger.MaxPostDeployPluginWarnings))
+		for _, w := range in.Warnings {
+			cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+			if cleaned == "" {
+				continue
+			}
+			if _, dup := seen[cleaned]; dup {
+				continue
+			}
+			seen[cleaned] = struct{}{}
+			out.Warnings = append(out.Warnings, cleaned)
+			if len(out.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func sanitizeAffectedKernelKeys(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(in), modelforger.MaxPostDeployAffectedKernelKeys))
+	seen := make(map[string]struct{}, min(len(in), modelforger.MaxPostDeployAffectedKernelKeys))
+	for _, raw := range in {
+		cleaned := modelforger.SanitizePostDeployText(raw, modelforger.MaxPostDeployKernelKeyBytes, false)
+		if cleaned == "" {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+		if len(out) >= modelforger.MaxPostDeployAffectedKernelKeys {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// appendPostDeployFeedback appends entry to rs.SLOState.LastPostDeployFeedback, retaining at most
+// modelforger.MaxPostDeployFeedbackEntries (8) entries in a FIFO ring buffer (oldest evicted first).
+func appendPostDeployFeedback(
+	rs *workercore.ModelDeploymentForgerRoleStatus,
+	entry workercore.ModelDeploymentForgerPostDeployFeedback,
+) {
+	if rs == nil || entry.Verdict == "" {
+		return
+	}
+	if rs.SLOState == nil {
+		rs.SLOState = &workercore.ModelDeploymentForgerRoleSLOStatus{}
+	}
+	entry.Generation = modelforger.ClampPostDeployCounter(entry.Generation)
+	entry.ArtifactName = modelforger.SanitizePostDeployText(entry.ArtifactName, modelforger.MaxPostDeployArtifactNameBytes, false)
+	entry.ManifestDigest = modelforger.SanitizePostDeployText(entry.ManifestDigest, modelforger.MaxPostDeployManifestDigestBytes, false)
+	entry.Reason = modelforger.SanitizePostDeployText(entry.Reason, modelforger.MaxPostDeployReasonBytes, true)
+	entry.Message = modelforger.SanitizePostDeployText(entry.Message, modelforger.MaxPostDeployMessageBytes, true)
+	entry.AffectedKernelKeys = sanitizeAffectedKernelKeys(entry.AffectedKernelKeys)
+	entry.SourceSHA256ByKey = sanitizeSourceSHA256ByKey(entry.SourceSHA256ByKey)
+	if len(entry.RegimeDeltas) > 0 {
+		limit := min(len(entry.RegimeDeltas), 4)
+		cleanRegimes := make([]workercore.ModelDeploymentForgerPostDeployRegimeDelta, 0, limit)
+		for i := 0; i < limit; i++ {
+			d := entry.RegimeDeltas[i]
+			d.SampleCount = modelforger.ClampPostDeployCounter(d.SampleCount)
+			cleanRegimes = append(cleanRegimes, d)
+		}
+		entry.RegimeDeltas = cleanRegimes
+	}
+	if entry.PluginDiagnostics != nil {
+		pd := entry.PluginDiagnostics
+		cleanPD := &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
+			DispatchMode:           modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+			CompiledHitsRatio:      pd.CompiledHitsRatio,
+			GraphReplayRatio:       pd.GraphReplayRatio,
+			SlowPathTriggers:       modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
+			RuntimeFallbacks:       modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
+			ARFusionPreservedCount: modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+		}
+		if len(pd.Warnings) > 0 {
+			seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
+			for _, w := range pd.Warnings {
+				cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+				if cleaned == "" {
+					continue
+				}
+				if _, dup := seen[cleaned]; dup {
+					continue
+				}
+				seen[cleaned] = struct{}{}
+				cleanPD.Warnings = append(cleanPD.Warnings, cleaned)
+				if len(cleanPD.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+					break
+				}
+			}
+		}
+		entry.PluginDiagnostics = cleanPD
+	}
+	rs.SLOState.LastPostDeployFeedback = append(rs.SLOState.LastPostDeployFeedback, entry)
+	if excess := len(rs.SLOState.LastPostDeployFeedback) - modelforger.MaxPostDeployFeedbackEntries; excess > 0 {
+		rs.SLOState.LastPostDeployFeedback = append(
+			[]workercore.ModelDeploymentForgerPostDeployFeedback(nil),
+			rs.SLOState.LastPostDeployFeedback[excess:]...,
+		)
+	}
+}
+
+// forgePostDeployFeedbackFromStatus converts persisted role SLO post-deploy feedback entries into
+// the ForgeRequest wire schema, bounded to MaxPostDeployFeedbackEntries (8) and 64 KiB serialized.
+func forgePostDeployFeedbackFromStatus(
+	sloState *workercore.ModelDeploymentForgerRoleSLOStatus,
+) []modelforger.ForgePostDeployFeedbackEntry {
+	if sloState == nil || len(sloState.LastPostDeployFeedback) == 0 {
+		return nil
+	}
+	src := sloState.LastPostDeployFeedback
+	if len(src) > modelforger.MaxPostDeployFeedbackEntries {
+		src = src[len(src)-modelforger.MaxPostDeployFeedbackEntries:]
+	}
+	out := make([]modelforger.ForgePostDeployFeedbackEntry, 0, len(src))
+	for i := range src {
+		fb := &src[i]
+		if fb.Verdict == "" {
+			continue
+		}
+		entry := modelforger.ForgePostDeployFeedbackEntry{
+			Generation:         modelforger.ClampPostDeployCounter(fb.Generation),
+			ArtifactName:       modelforger.SanitizePostDeployText(fb.ArtifactName, modelforger.MaxPostDeployArtifactNameBytes, false),
+			Verdict:            string(fb.Verdict),
+			Reason:             modelforger.SanitizePostDeployText(fb.Reason, modelforger.MaxPostDeployReasonBytes, true),
+			Message:            modelforger.SanitizePostDeployText(fb.Message, modelforger.MaxPostDeployMessageBytes, true),
+			AffectedKernelKeys: sanitizeAffectedKernelKeys(fb.AffectedKernelKeys),
+			SourceSHA256ByKey:  sanitizeSourceSHA256ByKey(fb.SourceSHA256ByKey),
+		}
+		cleanDigest := modelforger.SanitizePostDeployText(fb.ManifestDigest, modelforger.MaxPostDeployManifestDigestBytes, false)
+		if cleanDigest != "" && modelforger.ValidateSHA256Digest(cleanDigest) == nil {
+			entry.ManifestDigest = cleanDigest
+		}
+		if fb.AggregateGoodputDeltaPct != nil {
+			v := fb.AggregateGoodputDeltaPct.AsApproximateFloat64()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				entry.AggregateGoodputDeltaPct = &v
+			}
+		}
+		if len(fb.RegimeDeltas) > 0 {
+			rds := make([]modelforger.ForgePostDeployRegimeDelta, 0, min(len(fb.RegimeDeltas), 4))
+			for j := range fb.RegimeDeltas {
+				if len(rds) >= 4 {
+					break
+				}
+				rd := &fb.RegimeDeltas[j]
+				if rd.Regime == "" {
+					continue
+				}
+				deltaPct := 0.0
+				if rd.GoodputDeltaPct != nil {
+					deltaPct = rd.GoodputDeltaPct.AsApproximateFloat64()
+				}
+				item := modelforger.ForgePostDeployRegimeDelta{
+					Regime:          rd.Regime,
+					GoodputDeltaPct: deltaPct,
+					SampleCount:     modelforger.ClampPostDeployCounter(rd.SampleCount),
+				}
+				if rd.TTFTDeltaMs != nil {
+					v := rd.TTFTDeltaMs.AsApproximateFloat64()
+					if !math.IsNaN(v) && !math.IsInf(v, 0) {
+						item.TTFTDeltaMs = &v
+					}
+				}
+				if rd.ITLDeltaMs != nil {
+					v := rd.ITLDeltaMs.AsApproximateFloat64()
+					if !math.IsNaN(v) && !math.IsInf(v, 0) {
+						item.ITLDeltaMs = &v
+					}
+				}
+				rds = append(rds, item)
+			}
+			if len(rds) > 0 {
+				entry.RegimeDeltas = rds
+			}
+		}
+		if pd := fb.PluginDiagnostics; pd != nil {
+			fpd := &modelforger.ForgePostDeployPluginDiagnostics{
+				DispatchMode:           modelforger.SanitizePostDeployText(pd.DispatchMode, modelforger.MaxPostDeployDispatchModeBytes, false),
+				SlowPathTriggers:       modelforger.ClampPostDeployCounter(pd.SlowPathTriggers),
+				RuntimeFallbacks:       modelforger.ClampPostDeployCounter(pd.RuntimeFallbacks),
+				ARFusionPreservedCount: modelforger.ClampPostDeployCounter(pd.ARFusionPreservedCount),
+			}
+			if len(pd.Warnings) > 0 {
+				seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
+				for _, w := range pd.Warnings {
+					cleaned := modelforger.SanitizePostDeployText(w, modelforger.MaxPostDeployWarningBytes, true)
+					if cleaned == "" {
+						continue
+					}
+					if _, dup := seen[cleaned]; dup {
+						continue
+					}
+					seen[cleaned] = struct{}{}
+					fpd.Warnings = append(fpd.Warnings, cleaned)
+					if len(fpd.Warnings) >= modelforger.MaxPostDeployPluginWarnings {
+						break
+					}
+				}
+			}
+			if pd.CompiledHitsRatio != nil {
+				v := min(1.0, max(0.0, pd.CompiledHitsRatio.AsApproximateFloat64()))
+				fpd.CompiledHitsRatio = &v
+			}
+			if pd.GraphReplayRatio != nil {
+				v := min(1.0, max(0.0, pd.GraphReplayRatio.AsApproximateFloat64()))
+				fpd.GraphReplayRatio = &v
+			}
+			entry.PluginDiagnostics = fpd
+		}
+		out = append(out, entry)
+	}
+	// Enforce 64 KiB serialized wire budget by dropping oldest entries first.
+	for len(out) > 0 {
+		raw, err := json.Marshal(out)
+		if err == nil && len(raw) <= modelforger.MaxPostDeployFeedbackBytes {
+			break
+		}
+		out = out[1:]
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
