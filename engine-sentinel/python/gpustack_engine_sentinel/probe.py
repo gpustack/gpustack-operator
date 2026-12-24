@@ -35,10 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from gpustack_engine_sentinel.dtype_quant_registry import (
-    ALLOWED_TENSOR_ROLES as _ALLOWED_CAPTURE_TENSOR_ROLES,
-)
-from gpustack_engine_sentinel.dtype_quant_registry import (
     get_quant_format_spec,
+    normalize_tensor_role,
     resolve_tensor_role_and_quant_spec,
 )
 from gpustack_engine_sentinel.plugin_host import (
@@ -745,8 +743,7 @@ def validate_capture_unit(unit: Any) -> dict[str, Any]:
                 continue
             raw_role = spec.get("role")
             if raw_role not in (None, "") and (
-                not isinstance(raw_role, str)
-                or raw_role.strip().lower() not in _ALLOWED_CAPTURE_TENSOR_ROLES
+                not isinstance(raw_role, str) or normalize_tensor_role(raw_role) is None
             ):
                 raise ValueError(
                     f"Unsupported CaptureUnit {io_key}[{idx}].role: {raw_role!r}"

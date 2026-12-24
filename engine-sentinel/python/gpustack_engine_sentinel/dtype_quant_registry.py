@@ -42,6 +42,35 @@ ALLOWED_TENSOR_ROLES: frozenset[str] = frozenset(
     }
 )
 
+# Declarative normalization map for op-specific / legacy CaptureUnit wire roles
+# emitted by vLLM/SGLang MoE, RoPE, and RMSNorm producers onto canonical TensorRole.
+TENSOR_ROLE_ALIASES: Mapping[str, TensorRole] = {
+    "routing": "routing_index",
+    "expert_map": "routing_index",
+    "group_offsets": "routing_index",
+    "sorted_token_ids": "routing_index",
+    "routing_block_ids": "routing_index",
+    "num_tokens_post_padded": "routing_index",
+    "positions": "routing_index",
+    "topk_weights": "state",
+    "cos_sin_cache": "state",
+    "residual": "activation",
+    "tensor": "activation",
+}
+
+
+def normalize_tensor_role(raw_role: Any) -> TensorRole | None:
+    """Normalize a canonical or legacy op-specific CaptureUnit tensor role, or return None."""
+    if not isinstance(raw_role, str):
+        return None
+    norm = raw_role.strip().lower()
+    if not norm:
+        return None
+    if norm in ALLOWED_TENSOR_ROLES:
+        return norm  # type: ignore[return-value]
+    return TENSOR_ROLE_ALIASES.get(norm)
+
+
 ScaleLayoutKind = Literal[
     "none",
     "scalar",
@@ -1765,15 +1794,15 @@ def resolve_tensor_role_and_quant_spec(
     # Tier 1: Explicit roles + Canonical Routing-Name Fence
     for name, dt, norm_role, item_qf in parsed_items:
         nlow = name.lower()
-        if norm_role in ALLOWED_TENSOR_ROLES:
-            role_val: TensorRole = norm_role  # type: ignore[assignment]
-            if item_qf is not None and role_val in item_qf.tensor_role_constraints:
-                if dt and dt not in item_qf.tensor_role_constraints[role_val]:
+        canonical_role = normalize_tensor_role(norm_role)
+        if canonical_role is not None:
+            if item_qf is not None and canonical_role in item_qf.tensor_role_constraints:
+                if dt and dt not in item_qf.tensor_role_constraints[canonical_role]:
                     raise ValueError(
-                        f"CAPTURE_UNIT_QUANT_ROLE_DTYPE_MISMATCH: input {name!r} role={role_val!r} "
+                        f"CAPTURE_UNIT_QUANT_ROLE_DTYPE_MISMATCH: input {name!r} role={canonical_role!r} "
                         f"dtype={dt!r} is incompatible with quantFormat={item_qf.name!r}"
                     )
-            roles[name] = role_val
+            roles[name] = canonical_role
             continue
         if nlow in CANONICAL_ROUTING_INDEX_NAMES:
             roles[name] = "routing_index"
@@ -2003,6 +2032,7 @@ __all__ = [
     "DUAL_REFERENCE_SIGMA_CONFIDENCE",
     "PRECISION_TIER_REGISTRY",
     "QUANT_FORMAT_REGISTRY",
+    "TENSOR_ROLE_ALIASES",
     "TIER_EXACT_FP32",
     "TIER_QUANT_4BIT_MXFP4",
     "TIER_QUANT_4BIT_NVFP4",
@@ -2037,6 +2067,7 @@ __all__ = [
     "legal_dtypes_for_arch",
     "normalize_gpu_arch",
     "normalize_gpu_manufacturer",
+    "normalize_tensor_role",
     "parse_nvidia_sm_num",
     "pred_all_gpu",
     "pred_cdna3_fnuz_arch",
