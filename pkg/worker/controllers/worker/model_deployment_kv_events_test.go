@@ -312,3 +312,57 @@ func TestObserveModelDeploymentKVEventsPublishing_PreservesTransitionTime(t *tes
 
 	assert.Equal(t, want, holder.Status.Conditions[0].LastTransitionTime)
 }
+
+func TestObserveModelDeploymentKVEventsPublishing_TEPD(t *testing.T) {
+	makeTEPD := func(prefillSize int32, prefillExtra []string, tokCmd []string) *workercore.ModelDeployment {
+		return &workercore.ModelDeployment{
+			Spec: workercore.ModelDeploymentSpec{
+				Model:  workercore.ModelDeploymentModel{Name: "Qwen/Qwen3-VL-8B-Instruct"},
+				Engine: workercore.ModelDeploymentEngine{Name: workercore.ModelDeploymentEngineVLLM},
+				Router: &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD},
+				Roles: []workercore.ModelDeploymentRole{
+					{Name: "tokenize", Kind: workercore.ModelDeploymentRoleKindTokenize, Command: tokCmd},
+					{Name: "encode", Kind: workercore.ModelDeploymentRoleKindEncode},
+					{
+						Name:        "prefill",
+						Kind:        workercore.ModelDeploymentRoleKindPrefill,
+						ReplicaSize: prefillSize,
+						ExtraArgs:   prefillExtra,
+					},
+					{Name: "decode", Kind: workercore.ModelDeploymentRoleKindDecode},
+				},
+			},
+		}
+	}
+
+	t.Run("single_pod_dp_tepd_publishes_kv_events", func(t *testing.T) {
+		md := makeTEPD(1, nil, nil)
+		assert.False(t, modelDeploymentLLMDRouterDisablesKVEvents(md))
+
+		holder := new(workercore.ModelDeployment)
+		observeModelDeploymentKVEvents(md, holder, nil)
+		assert.Equal(t, string(meta.ConditionTrue), ModelDeploymentConditionKVEventsPublishing.GetStatus(holder))
+		assert.Equal(t, modelDeploymentReasonKVEventsPublishing, ModelDeploymentConditionKVEventsPublishing.GetReason(holder))
+		assert.Equal(t, "all 1 producing roles are configured to publish cache events",
+			ModelDeploymentConditionKVEventsPublishing.GetMessage(holder))
+	})
+
+	t.Run("takeover_tokenize_does_not_mark_kv_events_unknown", func(t *testing.T) {
+		md := makeTEPD(1, nil, []string{"python3", "-m", "custom_tok"})
+		holder := new(workercore.ModelDeployment)
+		observeModelDeploymentKVEvents(md, holder, nil)
+		assert.Equal(t, string(meta.ConditionTrue), ModelDeploymentConditionKVEventsPublishing.GetStatus(holder))
+		assert.Equal(t, modelDeploymentReasonKVEventsPublishing, ModelDeploymentConditionKVEventsPublishing.GetReason(holder))
+	})
+
+	t.Run("multi_pod_dp_tepd_reports_multi_pod_dp_fallback", func(t *testing.T) {
+		md := makeTEPD(2, []string{"--data-parallel-size", "2"}, nil)
+		assert.True(t, modelDeploymentLLMDRouterDisablesKVEvents(md))
+
+		holder := new(workercore.ModelDeployment)
+		observeModelDeploymentKVEvents(md, holder, nil)
+		assert.Equal(t, string(meta.ConditionTrue), ModelDeploymentConditionKVEventsPublishing.GetStatus(holder))
+		assert.Equal(t, modelDeploymentReasonKVEventsNotApplicable, ModelDeploymentConditionKVEventsPublishing.GetReason(holder))
+		assert.Contains(t, ModelDeploymentConditionKVEventsPublishing.GetMessage(holder), "multi-Pod vLLM data-parallel")
+	})
+}

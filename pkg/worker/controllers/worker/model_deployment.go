@@ -2692,6 +2692,7 @@ func (r *ModelDeploymentReconciler) renderModelDeploymentRolePodsWithKernels(
 		}
 
 		if roleKind != workercore.ModelDeploymentRoleKindEncode &&
+			roleKind != workercore.ModelDeploymentRoleKindTokenize &&
 			ModelDeploymentMaySynthesizeConnector(md) &&
 			(connection != nil || kvTransfer || publishKVEvents || routingSidecar) {
 			roleConnection := ModelDeploymentConnectorInput{}

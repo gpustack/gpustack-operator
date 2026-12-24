@@ -1071,6 +1071,20 @@ func ModelDeploymentEngineUpstreamName(engine string) (string, bool) {
 	}
 }
 
+// ModelDeploymentDeclaresTokenizer reports whether the deployment declares at least one Tokenize role.
+func ModelDeploymentDeclaresTokenizer(md *workercore.ModelDeployment) bool {
+	if md == nil {
+		return false
+	}
+	for i := range md.Spec.Roles {
+		if ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i]) == workercore.ModelDeploymentRoleKindTokenize {
+			return true
+		}
+	}
+
+	return false
+}
+
 // ModelDeploymentRoleUpstreamKind returns the spelling consumed by routers and Pod selectors.
 //
 // "encode" is the spelling the role-label filter and the per-role Service selector match on for
@@ -1086,6 +1100,8 @@ func ModelDeploymentRoleUpstreamKind(kind workercore.ModelDeploymentRoleKind) (s
 		return "decode", true
 	case workercore.ModelDeploymentRoleKindEncode:
 		return "encode", true
+	case workercore.ModelDeploymentRoleKindTokenize:
+		return "tokenize", true
 	default:
 		return "", false
 	}
@@ -1107,6 +1123,8 @@ func modelDeploymentRoleKindFromUpstream(upstream string) workercore.ModelDeploy
 		return workercore.ModelDeploymentRoleKindDecode
 	case "encode":
 		return workercore.ModelDeploymentRoleKindEncode
+	case "tokenize":
+		return workercore.ModelDeploymentRoleKindTokenize
 	default:
 		return ""
 	}
@@ -1140,7 +1158,8 @@ func modelDeploymentKVEventsConfig(
 		return false, "", false
 	}
 	kind := ModelDeploymentEffectiveRoleKind(role)
-	if kind == workercore.ModelDeploymentRoleKindEncode {
+	if kind == workercore.ModelDeploymentRoleKindEncode ||
+		kind == workercore.ModelDeploymentRoleKindTokenize {
 		return false, "", false
 	}
 	upstreamKind, ok := ModelDeploymentRoleUpstreamKind(kind)
@@ -1246,6 +1265,8 @@ func modelDeploymentInjectRole(kind workercore.ModelDeploymentRoleKind) (inject.
 		return inject.RoleDecode, true
 	case workercore.ModelDeploymentRoleKindEncode:
 		return inject.RoleEncode, true
+	// Tokenize participates in neither KV transfer nor encoder-cache connectors, so it has no
+	// inject.Role entry and connector synthesis skips it.
 	default:
 		return "", false
 	}
@@ -1263,6 +1284,10 @@ func modelDeploymentInjectRole(kind workercore.ModelDeploymentRoleKind) (inject.
 // supported only when EVERY engine this API value can map to renders it. That is the one answer that
 // cannot become wrong once the vendor is observed.
 func ModelDeploymentSupportsRoleKind(engine string, kind workercore.ModelDeploymentRoleKind) bool {
+	if kind == workercore.ModelDeploymentRoleKindTokenize {
+		return engine == workercore.ModelDeploymentEngineVLLM
+	}
+
 	role, ok := modelDeploymentInjectRole(kind)
 	if !ok {
 		return false
@@ -1324,6 +1349,27 @@ func ModelDeploymentEngineCommand(engine, model string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("unsupported engine %q", engine)
 	}
+}
+
+// ModelDeploymentEngineCommandForRole renders the base engine argv for a specific role kind.
+// Managed Tokenize roles use the engine's standalone GPU-less render entrypoint rather than the
+// full serving command; all other kinds delegate to ModelDeploymentEngineCommand.
+func ModelDeploymentEngineCommandForRole(
+	engine, model string, kind workercore.ModelDeploymentRoleKind,
+) ([]string, error) {
+	if model == "" {
+		return nil, errors.New("model name is empty")
+	}
+	if kind == workercore.ModelDeploymentRoleKindTokenize {
+		switch engine {
+		case workercore.ModelDeploymentEngineVLLM:
+			return []string{"vllm", "launch", "render", model}, nil
+		default:
+			return nil, fmt.Errorf("engine %q does not support a managed Tokenize command", engine)
+		}
+	}
+
+	return ModelDeploymentEngineCommand(engine, model)
 }
 
 // The --kv-transfer-config document is `inject`'s too. It renders the same two keys from a struct

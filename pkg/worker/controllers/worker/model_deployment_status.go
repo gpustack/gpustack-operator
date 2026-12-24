@@ -382,7 +382,8 @@ func modelDeploymentRoleSummary(
 	var other strings.Builder
 	for _, role := range roles {
 		switch role.Kind {
-		case workercore.ModelDeploymentRoleKindServer,
+		case workercore.ModelDeploymentRoleKindTokenize,
+			workercore.ModelDeploymentRoleKindServer,
 			workercore.ModelDeploymentRoleKindEncode,
 			workercore.ModelDeploymentRoleKindPrefill,
 			workercore.ModelDeploymentRoleKindDecode:
@@ -395,14 +396,13 @@ func modelDeploymentRoleSummary(
 	// another summary in a glance, so a deployment written encoder-first and one written
 	// encoder-last have to render the same letters in the same places.
 	//
-	// THE SERVER LETTER STAYS IN FRONT. A server and an encoder are not one deployment's shape --
-	// admission refuses the pair -- so their relative position is not observable on any deployment
-	// that can be admitted, and keeping it where every deployment without an encoder already puts
-	// it is the reading that changes nothing.
+	// TOKENIZE SITS FIRST IN PIPELINE ORDER (T before S/E/P/D), matching the request path
+	// (R -> T -> E -> P -> D or R -> T -> S) while leaving summaries without Tokenize identical.
 	for _, kind := range []struct {
 		name workercore.ModelDeploymentRoleKind
 		code string
 	}{
+		{workercore.ModelDeploymentRoleKindTokenize, "T"},
 		{workercore.ModelDeploymentRoleKindServer, "S"},
 		{workercore.ModelDeploymentRoleKindEncode, "E"},
 		{workercore.ModelDeploymentRoleKindPrefill, "P"},

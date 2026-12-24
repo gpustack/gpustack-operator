@@ -65,7 +65,7 @@ func observeModelDeploymentKVEvents(
 		}
 		if modelDeploymentLLMDRouterDisablesKVEvents(md) {
 			msg := "multi-Pod vLLM data-parallel roles behind llm-d-router use approximate prefix tracking rather than cache events"
-			if modelDeploymentDeclaresEncoder(md) {
+			if modelDeploymentDeclaresEncoder(md) && !ModelDeploymentDeclaresTokenizer(md) {
 				msg = "vLLM encode/prefill/decode behind llm-d-router uses approximate prefix tracking rather than cache events"
 			}
 			ModelDeploymentConditionKVEventsPublishing.True(holder,
@@ -93,7 +93,8 @@ func observeModelDeploymentKVEvents(
 	for i := range md.Spec.Roles {
 		role := &md.Spec.Roles[i]
 		kind := ModelDeploymentEffectiveRoleKind(role)
-		if kind == workercore.ModelDeploymentRoleKindEncode {
+		if kind == workercore.ModelDeploymentRoleKindEncode ||
+			kind == workercore.ModelDeploymentRoleKindTokenize {
 			continue
 		}
 		switch md.Spec.Router.Name {

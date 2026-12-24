@@ -107,7 +107,8 @@ func ModelDeploymentStandaloneInterfaceProtocol(
 		return ""
 	}
 	kind := ModelDeploymentEffectiveRoleKind(role)
-	if kind == workercore.ModelDeploymentRoleKindEncode {
+	if kind == workercore.ModelDeploymentRoleKindEncode ||
+		kind == workercore.ModelDeploymentRoleKindTokenize {
 		return ""
 	}
 	standalone := len(role.Command) > 0 ||

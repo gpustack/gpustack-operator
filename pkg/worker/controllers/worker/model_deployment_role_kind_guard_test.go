@@ -158,6 +158,16 @@ var expectedRoleKinds = []roleKindExpectations{
 		// is the renderer's business, not the guard's.
 		EngineSupportVLLM: true, EngineSupportSGLang: true,
 	},
+	{
+		Kind:       workercore.ModelDeploymentRoleKindTokenize,
+		InjectRole: "", InjectOK: false,
+		Upstream: "tokenize", UpstreamOK: true,
+		PairPrefill: false, PairDecode: false,
+		UsesKVTransfer: false, RoutesViaSidecar: false, PublishesKVEvents: false,
+		// Tokenize is a CPU-only preprocessing stage with no KV or EC connector leg.
+		// vLLM exposes a managed standalone render command ("vllm launch render"); SGLang does not.
+		EngineSupportVLLM: true, EngineSupportSGLang: false,
+	},
 }
 
 // expectationFor finds the expectation row that names the kind, asserting it exists. A new kind
@@ -181,7 +191,7 @@ func expectationFor(t *testing.T, kind workercore.ModelDeploymentRoleKind) roleK
 // does not name, and it reports the dropped value by name.
 func TestModelDeploymentRoleKindGuardEnumTracksCRD(t *testing.T) {
 	crdValues := crdSpecRoleKindValues(t)
-	require.Equal(t, []string{"Server", "Prefill", "Decode", "Encode"}, crdValues,
+	require.Equal(t, []string{"Server", "Prefill", "Decode", "Encode", "Tokenize"}, crdValues,
 		"the spec kind enum carries the values the guard treats as exhaustive")
 }
 
@@ -375,11 +385,15 @@ func TestModelDeploymentRoleKindGuard(t *testing.T) {
 			want := expectationFor(t, kind)
 			t.Run(string(kind), func(t *testing.T) {
 				md := newRenderDeployment(func(md *workercore.ModelDeployment) {
+					accel := "h20-8x"
+					if kind == workercore.ModelDeploymentRoleKindTokenize {
+						accel = ""
+					}
 					md.Spec.Roles = []workercore.ModelDeploymentRole{{
 						Name:            "x",
 						Kind:            kind,
 						Replicas:        1,
-						AcceleratorType: "h20-8x",
+						AcceleratorType: accel,
 						Image:           "vllm/vllm-openai:v0.25.1",
 					}}
 					md.Spec.Router = &workercore.ModelDeploymentRouter{Name: workercore.ModelDeploymentRouterLLMD}
@@ -522,6 +536,40 @@ func TestEncodeProducesNoKVEvents(t *testing.T) {
 	// selector-spelling change silently regressed.
 	assert.Equal(t, "encode", pods[0].Labels[modelDeploymentLabelKeyRoleKind],
 		"the role-kind label must carry the spelling selectors match on")
+}
+
+func TestModelDeploymentFrontRole_SkipsTokenize(t *testing.T) {
+	testCases := []struct {
+		name  string
+		roles []workercore.ModelDeploymentRole
+		want  string
+	}{
+		{
+			name: "tokenize_first_before_server",
+			roles: []workercore.ModelDeploymentRole{
+				{Name: "tok", Kind: workercore.ModelDeploymentRoleKindTokenize},
+				{Name: "srv", Kind: workercore.ModelDeploymentRoleKindServer},
+			},
+			want: "srv",
+		},
+		{
+			name: "tokenize_and_encode_before_prefill",
+			roles: []workercore.ModelDeploymentRole{
+				{Name: "tok", Kind: workercore.ModelDeploymentRoleKindTokenize},
+				{Name: "enc", Kind: workercore.ModelDeploymentRoleKindEncode},
+				{Name: "pre", Kind: workercore.ModelDeploymentRoleKindPrefill},
+				{Name: "dec", Kind: workercore.ModelDeploymentRoleKindDecode},
+			},
+			want: "pre",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := &workercore.ModelDeployment{Spec: workercore.ModelDeploymentSpec{Roles: tc.roles}}
+			assert.Equal(t, tc.want, modelDeploymentFrontRole(md).Name)
+		})
+	}
 }
 
 // TestRoleKind_ExpectationTable_Exhaustive pins that every kind the CRD declares has an

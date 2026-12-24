@@ -219,7 +219,9 @@ func renderModelDeploymentService(
 // renders an address instead of nothing.
 func modelDeploymentFrontRole(md *workercore.ModelDeployment) *workercore.ModelDeploymentRole {
 	for i := range md.Spec.Roles {
-		if ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i]) != workercore.ModelDeploymentRoleKindEncode {
+		kind := ModelDeploymentEffectiveRoleKind(&md.Spec.Roles[i])
+		if kind != workercore.ModelDeploymentRoleKindEncode &&
+			kind != workercore.ModelDeploymentRoleKindTokenize {
 			return &md.Spec.Roles[i]
 		}
 	}
@@ -399,7 +401,7 @@ func modelDeploymentRoleJudged(
 	switch ModelDeploymentEffectiveRoleKind(role) {
 	case workercore.ModelDeploymentRoleKindPrefill, workercore.ModelDeploymentRoleKindDecode:
 		return false
-	case workercore.ModelDeploymentRoleKindEncode:
+	case workercore.ModelDeploymentRoleKindEncode, workercore.ModelDeploymentRoleKindTokenize:
 		return true
 	}
 
