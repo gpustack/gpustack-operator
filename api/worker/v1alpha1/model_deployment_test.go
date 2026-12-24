@@ -143,8 +143,8 @@ func TestModelDeploymentEnumSpellings(t *testing.T) {
 		old          []string
 		defaultValue string
 	}{
-		{"spec role kind", []string{"spec", "roles", "[]", "kind"}, []string{`"Server"`, `"Prefill"`, `"Decode"`, `"Encode"`}, []string{`"server"`, `"prefill"`, `"decode"`, `"encode"`}, `"Server"`},
-		{"status role kind", []string{"status", "roles", "[]", "kind"}, []string{`"Server"`, `"Prefill"`, `"Decode"`, `"Encode"`}, []string{`"server"`, `"prefill"`, `"decode"`, `"encode"`}, ""},
+		{"spec role kind", []string{"spec", "roles", "[]", "kind"}, []string{`"Server"`, `"Prefill"`, `"Decode"`, `"Encode"`, `"Tokenize"`}, []string{`"server"`, `"prefill"`, `"decode"`, `"encode"`, `"tokenize"`}, `"Server"`},
+		{"status role kind", []string{"status", "roles", "[]", "kind"}, []string{`"Server"`, `"Prefill"`, `"Decode"`, `"Encode"`, `"Tokenize"`}, []string{`"server"`, `"prefill"`, `"decode"`, `"encode"`, `"tokenize"`}, ""},
 		{"engine name", []string{"spec", "engine", "name"}, []string{`"vLLM"`, `"SGLang"`}, []string{`"vllm"`, `"sglang"`}, ""},
 		{"cache connector", []string{"spec", "kvCache", "connector"}, []string{`"Mooncake"`}, []string{`"mooncake"`}, `"Mooncake"`},
 		{"direct backend", []string{"spec", "kvTransfer", "backend"}, []string{`"Mooncake"`, `"NIXL"`, `"HIXL"`}, []string{`"Auto"`, `"mooncake"`, `"nixl"`, `"hixl"`}, ""},

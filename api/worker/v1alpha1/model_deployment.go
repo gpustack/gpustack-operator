@@ -347,7 +347,7 @@ type ModelDeploymentRole struct {
 	// so such a deployment renders exactly as it did.
 	//
 	// +k8s:validation:default="Server"
-	// +k8s:validation:enum=["Server","Prefill","Decode","Encode"]
+	// +k8s:validation:enum=["Server","Prefill","Decode","Encode","Tokenize"]
 	Kind ModelDeploymentRoleKind `json:"kind,omitempty" protobuf:"bytes,8,opt,name=kind,casttype=ModelDeploymentRoleKind"`
 
 	// Replicas is how many independent serving instances this role runs. The instances are
@@ -671,6 +671,9 @@ const (
 	// ModelDeploymentRoleKindEncode is a role that runs the multimodal encoder and hands its
 	// output to a prefiller rather than producing tokens itself.
 	ModelDeploymentRoleKindEncode ModelDeploymentRoleKind = "Encode"
+	// ModelDeploymentRoleKindTokenize is a CPU-only role that tokenizes and renders prompts into
+	// token IDs and multimodal features for a router rather than generating output tokens itself.
+	ModelDeploymentRoleKindTokenize ModelDeploymentRoleKind = "Tokenize"
 )
 
 // ModelDeploymentPort defines one port a role's replica exposes beside the engine's own.
@@ -1400,7 +1403,7 @@ type ModelDeploymentRoleStatus struct {
 	// figure down with the kind. The marker sits on the field because the type's own enum marker is a
 	// Go-level one and does not become schema validation.
 	//
-	// +k8s:validation:enum=["Server","Prefill","Decode","Encode"]
+	// +k8s:validation:enum=["Server","Prefill","Decode","Encode","Tokenize"]
 	Kind ModelDeploymentRoleKind `json:"kind" protobuf:"bytes,5,name=kind,casttype=ModelDeploymentRoleKind"`
 
 	// AssignedFlavors is the set of ResourceFlavors Kueue assigned to this role's replicas for

@@ -6184,7 +6184,7 @@ message ModelDeploymentRole {
   // so such a deployment renders exactly as it did.
   //
   // +k8s:validation:default="Server"
-  // +k8s:validation:enum=["Server","Prefill","Decode","Encode"]
+  // +k8s:validation:enum=["Server","Prefill","Decode","Encode","Tokenize"]
   optional string kind = 8;
 
   // Replicas is how many independent serving instances this role runs. The instances are
@@ -6702,7 +6702,7 @@ message ModelDeploymentRoleStatus {
   // figure down with the kind. The marker sits on the field because the type's own enum marker is a
   // Go-level one and does not become schema validation.
   //
-  // +k8s:validation:enum=["Server","Prefill","Decode","Encode"]
+  // +k8s:validation:enum=["Server","Prefill","Decode","Encode","Tokenize"]
   optional string kind = 5;
 
   // AssignedFlavors is the set of ResourceFlavors Kueue assigned to this role's replicas for
