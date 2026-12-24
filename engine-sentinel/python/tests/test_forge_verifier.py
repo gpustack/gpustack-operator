@@ -4004,20 +4004,23 @@ def test_quantized_input_parity_and_zero_cpu_copy_across_verifier_paths(
         def cpu(self) -> _SimpleTensor:
             return self
 
-    # 1. Quantized-input detection covers FP8, FP4, and INT8 without touching .cpu().
-    for q_dt in (
-        "float8_e4m3fn",
-        "float8_e4m3fnuz",
-        "float4_e2m1fn_x2",
-        "int8",
-        "qint8",
+    # 1. Quantized-input precision tier detection covers FP8, FP4, and INT8 without touching .cpu(),
+    #    while keeping unpaired int32/uint8/bfloat16/float16/float32 at strict non-quantized tiers.
+    for q_dt, want_tier in (
+        ("float8_e4m3fn", "quant_8bit"),
+        ("float8_e4m3fnuz", "quant_8bit"),
+        ("float4_e2m1fn_x2", "quant_4bit_weight_only"),
+        ("int8", "quant_8bit"),
+        ("qint8", "quant_8bit"),
     ):
-        assert fv._has_quantized_tensor_input([_NoCpuCopyWeight((4, 4), q_dt)]) is True
-    for non_q_dt in ("bfloat16", "float16", "float32", "int32", "int64"):
         assert (
-            fv._has_quantized_tensor_input([_NoCpuCopyWeight((4, 4), non_q_dt)])
-            is False
+            fv.resolve_verifier_precision_tier([_NoCpuCopyWeight((4, 4), q_dt)]).tier_id
+            == want_tier
         )
+    for non_q_dt in ("bfloat16", "float16", "float32", "int32", "int64", "uint8"):
+        assert fv.resolve_verifier_precision_tier(
+            [_NoCpuCopyWeight((4, 4), non_q_dt)]
+        ).tier_id in ("exact_fp32", "standard_half")
 
     # Construct deterministic BF16 tensors matching the live H200 W8A8 profile (~4.25% rel_l2).
     n = 256
@@ -4314,3 +4317,262 @@ def test_evaluate_candidate_verdict_prioritizes_base_parity_over_graph_gate(
     assert want_substr in reason
     if forbid_substr is not None:
         assert forbid_substr not in reason
+
+
+def test_verifier_disambiguates_routing_indices_w4a16_nvfp4_and_dual_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify role-aware QuantPrecisionTier resolution, itemsize queries, dual-ref, and NaN rejection."""
+    from types import SimpleNamespace
+
+    import gpustack_engine_sentinel.forge_verifier as fv
+    from gpustack_engine_sentinel.forge_verifier import VerificationThresholds
+
+    class _FakeTensor:
+        def __init__(
+            self,
+            vals: list[float | int],
+            shape: tuple[int, ...],
+            dtype: str = "bfloat16",
+        ) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+        def clone(self) -> _FakeTensor:
+            return _FakeTensor(list(self._vals), self.shape, self.dtype)
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+    # 1. _dtype_itemsize_bytes / _tensor_element_size_bytes query DtypeProfile.storage_bytes
+    assert fv._dtype_itemsize_bytes("float4_e2m1fn_x2") == 1
+    assert fv._dtype_itemsize_bytes("float8_e8m0fnu") == 1
+    assert fv._dtype_itemsize_bytes("bfloat16") == 2
+    assert fv._dtype_itemsize_bytes("float32") == 4
+    assert (
+        fv._tensor_element_size_bytes(
+            _FakeTensor([0], (1,), "float4_e2m1fn_x2"), "float4_e2m1fn_x2"
+        )
+        == 1
+    )
+    assert (
+        fv._tensor_element_size_bytes(
+            _FakeTensor([0], (1,), "float8_e8m0fnu"), "float8_e8m0fnu"
+        )
+        == 1
+    )
+
+    # 2. int32 routing index stays standard_half (0.04 drift rejected), while int32 W4A16 weight
+    #    resolves quant_4bit_weight_only (0.03 drift accepted).
+    cu_routing = {
+        "inputs": [
+            {"name": "x", "dtype": "bfloat16", "role": "activation"},
+            {"name": "topk_ids", "dtype": "int32", "role": "routing_index"},
+            {"name": "expert_map", "dtype": "uint8", "role": "routing_index"},
+        ]
+    }
+    tier_routing = fv.resolve_verifier_precision_tier(
+        [
+            _FakeTensor([1.0] * 4, (1, 4), "bfloat16"),
+            _FakeTensor([0, 1], (2,), "int32"),
+            _FakeTensor([0, 1], (2,), "uint8"),
+        ],
+        capture_unit=cu_routing,
+        output_dtype="bfloat16",
+    )
+    assert tier_routing.tier_id == "standard_half"
+    assert (
+        fv._compare_outputs(
+            _FakeTensor([1.04, 1.0, 1.0, 1.0], (1, 4), "bfloat16"),
+            _FakeTensor([1.0, 1.0, 1.0, 1.0], (1, 4), "bfloat16"),
+            precision_tier=tier_routing,
+        )[0]
+        is False
+    )
+
+    cu_w4a16 = {
+        "quantFormat": "w4a16_awq_int32",
+        "inputs": [
+            {"name": "x", "dtype": "float16", "role": "activation"},
+            {"name": "qweight", "dtype": "int32", "role": "weight"},
+            {"name": "scales", "dtype": "float16", "role": "scale"},
+        ],
+    }
+    tier_w4a16 = fv.resolve_verifier_precision_tier(
+        [
+            _FakeTensor([1.0] * 4, (1, 4), "float16"),
+            _FakeTensor([1, 2], (2,), "int32"),
+            _FakeTensor([1.0], (1,), "float16"),
+        ],
+        capture_unit=cu_w4a16,
+        output_dtype="float16",
+    )
+    assert tier_w4a16.tier_id == "quant_4bit_weight_only"
+    assert (
+        fv._compare_outputs(
+            _FakeTensor([1.03, 1.0, 1.0, 1.0], (1, 4), "float16"),
+            _FakeTensor([1.0, 1.0, 1.0, 1.0], (1, 4), "float16"),
+            precision_tier=tier_w4a16,
+        )[0]
+        is True
+    )
+
+    # 3. uint8 NVFP4 & MXFP4 weight recognition
+    cu_nvfp4 = {
+        "schemaVersion": "gpustack-forge-capture/v1",
+        "captureId": "cap_nvfp4",
+        "kind": "custom_op",
+        "localKernelKey": "vllm/0.34/nvidia/sm_100a/custom_op/1111111111111111",
+        "targetOp": "torch.ops.vllm.cutlass_scaled_fp4_mm",
+        "quantFormat": "nvfp4_w4a4",
+        "denseLinearSpec": {"kLocal": 4096},
+        "axes": {"num_tokens": {"kind": "var", "min": 1, "max": 16}},
+        "constAxes": {"n_local": 1024, "k_local": 4096},
+        "inputs": [
+            {"name": "x", "dtype": "uint8", "role": "activation"},
+            {"name": "weight", "dtype": "uint8", "role": "weight"},
+            {"name": "x_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+            {"name": "w_scale", "dtype": "float8_e4m3fn", "role": "scale"},
+        ],
+        "outputs": [{"name": "out", "dtype": "bfloat16"}],
+    }
+    tier_nvfp4 = fv.resolve_verifier_precision_tier(
+        [
+            _FakeTensor([0x12] * 4, (4, 1), "uint8"),
+            _FakeTensor([0x34] * 4, (4, 1), "uint8"),
+            _FakeTensor([1.0], (1,), "float8_e4m3fn"),
+            _FakeTensor([1.0], (1,), "float8_e4m3fn"),
+        ],
+        capture_unit=cu_nvfp4,
+        output_dtype="bfloat16",
+    )
+    assert tier_nvfp4.tier_id == "quant_4bit_nvfp4"
+    assert tier_nvfp4.requires_dual_reference is True
+
+    cu_mxfp4 = {
+        "quantFormat": "mxfp4_w4a4",
+        "inputs": [
+            {"name": "x", "dtype": "uint8", "role": "activation"},
+            {"name": "weight", "dtype": "uint8", "role": "weight"},
+            {"name": "x_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+            {"name": "w_scale", "dtype": "float8_e8m0fnu", "role": "scale"},
+        ],
+    }
+    tier_mxfp4 = fv.resolve_verifier_precision_tier(
+        [
+            _FakeTensor([0x12] * 4, (4, 1), "uint8"),
+            _FakeTensor([0x34] * 4, (4, 1), "uint8"),
+            _FakeTensor([127], (1,), "float8_e8m0fnu"),
+            _FakeTensor([127], (1,), "float8_e8m0fnu"),
+        ],
+        capture_unit=cu_mxfp4,
+        output_dtype="bfloat16",
+    )
+    assert tier_mxfp4.tier_id == "quant_4bit_mxfp4"
+    assert tier_mxfp4.requires_dual_reference is True
+
+    # 4. 4-bit Dual-Reference in _evaluate_entry_with_isolated_candidate rejects degraded
+    #    candidates that sit below the 0.18 static cap.
+    fake_torch_mod = SimpleNamespace(
+        _FakeTensor=_FakeTensor,
+        bfloat16="bfloat16",
+        float32="float32",
+        uint8="uint8",
+        cuda=SimpleNamespace(is_available=lambda: False),
+    )
+    lib_path = tmp_path / "cand_nvfp4.py"
+    lib_path.write_text("def run(*args): return args[0]\n", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_mod)
+    monkeypatch.setattr(
+        fv, "resolve_callable_baseline_source", lambda _fn: ("engine_native", "stub")
+    )
+    monkeypatch.setattr(
+        fv, "_save_tensor_payload", lambda _t, _obj, dst: Path(dst).write_bytes(b"stub")
+    )
+
+    def _fake_child_runner(
+        **kwargs: Any,
+    ) -> tuple[list[list[float]], list[list[float]]]:
+        _paths, out_path, _ref_iter = kwargs["prepare_bench_attempt"](0, 0, 0)
+        Path(out_path).write_bytes(b"stub")
+        kwargs["on_workload_complete"](0)
+        return [[1.0]], [[0.5]]
+
+    monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fake_child_runner)
+
+    # Stock output has e_stock = 0.05 vs fp32 [1.0]*1024; degraded cand has e_cand = 0.15 < 0.18 static cap
+    n_out = 1024
+    stock_out_t = _FakeTensor(
+        [1.05 if i % 2 == 0 else 0.95 for i in range(n_out)], (4, 256), "bfloat16"
+    )
+    fp32_out_t = _FakeTensor([1.0] * n_out, (4, 256), "float32")
+    good_cand_t = _FakeTensor(
+        [1.052 if i % 2 == 0 else 0.948 for i in range(n_out)], (4, 256), "bfloat16"
+    )
+    degraded_cand_t = _FakeTensor(
+        [1.15 if i % 2 == 0 else 0.85 for i in range(n_out)], (4, 256), "bfloat16"
+    )
+
+    stub_plugin = SimpleNamespace(
+        build_stock_callable=lambda _cu: lambda *_a: stock_out_t,
+        build_fp32_reference_callable=lambda _cu: lambda *_a: fp32_out_t,
+        generate_inputs=lambda *_a, **_kw: [
+            _FakeTensor([0x12] * 4, (4, 1), "uint8"),
+            _FakeTensor([0x34] * 4, (4, 1), "uint8"),
+            _FakeTensor([1.0], (1,), "float8_e4m3fn"),
+            _FakeTensor([1.0], (1,), "float8_e4m3fn"),
+        ],
+    )
+
+    monkeypatch.setattr(fv, "_load_tensor_payload", lambda _t, _s, **_kw: good_cand_t)
+    ok_res = fv._evaluate_entry_with_isolated_candidate(
+        lib_path=lib_path,
+        entrypoint="run",
+        op_family="custom_op",
+        definition={"axes": cu_nvfp4["axes"]},
+        workloads=[{"axes": {"num_tokens": 4}}],
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        warmup_iters=0,
+        bench_iters=1,
+        capture_unit=cu_nvfp4,
+        engine_plugin=stub_plugin,  # type: ignore[arg-type]
+    )
+    assert ok_res["correctness"]["allclose_passed"] is True
+
+    monkeypatch.setattr(
+        fv, "_load_tensor_payload", lambda _t, _s, **_kw: degraded_cand_t
+    )
+    bad_res = fv._evaluate_entry_with_isolated_candidate(
+        lib_path=lib_path,
+        entrypoint="run",
+        op_family="custom_op",
+        definition={"axes": cu_nvfp4["axes"]},
+        workloads=[{"axes": {"num_tokens": 4}}],
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        warmup_iters=0,
+        bench_iters=1,
+        capture_unit=cu_nvfp4,
+        engine_plugin=stub_plugin,  # type: ignore[arg-type]
+    )
+    assert bad_res["correctness"]["allclose_passed"] is False
+    assert any(
+        "VERIFIER_DUAL_REF_L2_EXCEEDED" in msg
+        for msg in bad_res["correctness"]["dual_reference_errors"]
+    )
+
+    # 5. All-NaN reference fails closed (never vacuous pass)
+    all_nan_t = _FakeTensor([float("nan")] * 4, (1, 4), "bfloat16")
+    assert fv._compare_outputs(all_nan_t, all_nan_t) == (
+        False,
+        float("inf"),
+        float("inf"),
+    )

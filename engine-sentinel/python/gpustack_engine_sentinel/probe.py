@@ -34,6 +34,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from gpustack_engine_sentinel.dtype_quant_registry import (
+    ALLOWED_TENSOR_ROLES as _ALLOWED_CAPTURE_TENSOR_ROLES,
+)
+from gpustack_engine_sentinel.dtype_quant_registry import (
+    get_quant_format_spec,
+    resolve_tensor_role_and_quant_spec,
+)
 from gpustack_engine_sentinel.plugin_host import (
     LoadedEnginePlugin,
     load_engine_plugin,
@@ -701,6 +708,61 @@ def validate_capture_unit(unit: Any) -> dict[str, Any]:
                 raise ValueError(
                     f"fx_subgraph nodes[{idx}] must specify a target or op name"
                 )
+
+    raw_unit_qf = unit.get("quantFormat")
+    if raw_unit_qf is None:
+        raw_unit_qf = unit.get("quant_format")
+    if raw_unit_qf not in (None, "") and (
+        not isinstance(raw_unit_qf, str) or get_quant_format_spec(raw_unit_qf) is None
+    ):
+        raise ValueError(f"Unsupported CaptureUnit quantFormat: {raw_unit_qf!r}")
+
+    dense_spec = unit.get("denseLinearSpec")
+    if dense_spec is None:
+        dense_spec = unit.get("dense_linear_spec")
+    if dense_spec is not None:
+        if not isinstance(dense_spec, dict):
+            raise ValueError("CaptureUnit denseLinearSpec must be a JSON object")
+        raw_dspec_qf = dense_spec.get("quantFormat")
+        if raw_dspec_qf is None:
+            raw_dspec_qf = dense_spec.get("quant_format")
+        if raw_dspec_qf not in (None, "") and (
+            not isinstance(raw_dspec_qf, str)
+            or get_quant_format_spec(raw_dspec_qf) is None
+        ):
+            raise ValueError(
+                f"Unsupported CaptureUnit denseLinearSpec.quantFormat: {raw_dspec_qf!r}"
+            )
+
+    for io_key in ("inputs", "outputs"):
+        io_specs = unit.get(io_key)
+        if io_specs is None:
+            continue
+        if not isinstance(io_specs, list):
+            raise ValueError(f"CaptureUnit {io_key} must be a list when provided")
+        for idx, spec in enumerate(io_specs):
+            if not isinstance(spec, dict):
+                continue
+            raw_role = spec.get("role")
+            if raw_role not in (None, "") and (
+                not isinstance(raw_role, str)
+                or raw_role.strip().lower() not in _ALLOWED_CAPTURE_TENSOR_ROLES
+            ):
+                raise ValueError(
+                    f"Unsupported CaptureUnit {io_key}[{idx}].role: {raw_role!r}"
+                )
+            raw_spec_qf = spec.get("quantFormat")
+            if raw_spec_qf is None:
+                raw_spec_qf = spec.get("quant_format")
+            if raw_spec_qf not in (None, "") and (
+                not isinstance(raw_spec_qf, str)
+                or get_quant_format_spec(raw_spec_qf) is None
+            ):
+                raise ValueError(
+                    f"Unsupported CaptureUnit {io_key}[{idx}].quantFormat: {raw_spec_qf!r}"
+                )
+
+    resolve_tensor_role_and_quant_spec(capture_unit=unit)
     return dict(unit)
 
 

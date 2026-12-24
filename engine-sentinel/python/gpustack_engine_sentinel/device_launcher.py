@@ -47,7 +47,11 @@ ALLOWED_DLPACK_DTYPES: frozenset[str] = frozenset(
         "fp8_e5m2",
         "fp8_e5m2fnuz",
         "ue8m0",
+        "fp8_e8m0fnu",
+        "float8_e8m0fnu",
         "fp4_e2m1_packed",
+        "fp4_e2m1_x2",
+        "float4_e2m1fn_x2",
         "int8",
         "int16",
         "int32",
@@ -127,7 +131,11 @@ _CU_TENSOR_MAP_DATA_TYPE: dict[str, int] = {
     "fp8_e4m3fn": 0,
     "fp8_e5m2": 0,
     "ue8m0": 0,
+    "fp8_e8m0fnu": 0,
+    "float8_e8m0fnu": 0,
     "fp4_e2m1_packed": 0,
+    "fp4_e2m1_x2": 0,
+    "float4_e2m1fn_x2": 0,
     "uint16": 1,
     "int16": 1,
     "uint32": 2,
@@ -174,8 +182,16 @@ _DLPACK_DTYPE_ALIASES: dict[str, str] = {
     "float8_e5m2fnuz": "fp8_e5m2fnuz",
     "fp8_e5m2fnuz": "fp8_e5m2fnuz",
     "e5m2fnuz": "fp8_e5m2fnuz",
+    "float8_e8m0fnu": "ue8m0",
+    "fp8_e8m0fnu": "ue8m0",
+    "e8m0": "ue8m0",
     "ue8m0": "ue8m0",
+    "float4_e2m1fn_x2": "fp4_e2m1_packed",
+    "fp4_e2m1fn_x2": "fp4_e2m1_packed",
+    "fp4_e2m1_x2": "fp4_e2m1_packed",
     "fp4_e2m1_packed": "fp4_e2m1_packed",
+    "fp4_e2m1": "fp4_e2m1_packed",
+    "e2m1": "fp4_e2m1_packed",
     "int8": "int8",
     "int16": "int16",
     "int32": "int32",
@@ -199,7 +215,11 @@ DLPACK_DTYPE_BYTES: dict[str, int] = {
     "fp8_e5m2": 1,
     "fp8_e5m2fnuz": 1,
     "ue8m0": 1,
+    "fp8_e8m0fnu": 1,
+    "float8_e8m0fnu": 1,
     "fp4_e2m1_packed": 1,
+    "fp4_e2m1_x2": 1,
+    "float4_e2m1fn_x2": 1,
     "int8": 1,
     "int16": 2,
     "int32": 4,
@@ -2990,7 +3010,8 @@ class DeviceLauncher:
                         f"{value} (strides={strides})"
                     )
             elif kind == "dtype_exact":
-                if dtype != value:
+                exp_dt = canonical_dlpack_dtype(value)
+                if dtype != exp_dt:
                     return (
                         f"LAUNCH_PREDICATE_DTYPE: {target} dtype={dtype!r} != {value!r}"
                     )
@@ -3161,7 +3182,8 @@ class DeviceLauncher:
             if meta is None:
                 continue
             ptr, _, _, dtype, _ = meta
-            if dtype != binding.dtype:
+            exp_dt = canonical_dlpack_dtype(binding.dtype)
+            if dtype != exp_dt:
                 return self._fallback(
                     "shape_mismatches",
                     f"LAUNCH_DTYPE_MISMATCH: input:{idx} got {dtype!r}, expected {binding.dtype!r}",
@@ -3175,7 +3197,8 @@ class DeviceLauncher:
             if meta is None:
                 continue
             ptr, _, _, dtype, _ = meta
-            if dtype != binding.dtype:
+            exp_dt = canonical_dlpack_dtype(binding.dtype)
+            if dtype != exp_dt:
                 return self._fallback(
                     "shape_mismatches",
                     f"LAUNCH_DTYPE_MISMATCH: output:{idx} got {dtype!r}, expected {binding.dtype!r}",
@@ -3441,7 +3464,7 @@ class DeviceLauncher:
                     "shape_mismatches",
                     f"LAUNCH_INT64_OVERFLOW: {label}:{idx} shape/stride out of int64 bounds",
                 )
-            if dtype != exp_dtype:
+            if dtype != canonical_dlpack_dtype(exp_dtype):
                 return None, self._fallback(
                     "shape_mismatches",
                     f"LAUNCH_DTYPE_MISMATCH: {label}:{idx} got {dtype!r}, expected {exp_dtype!r}",
@@ -3599,7 +3622,7 @@ class DeviceLauncher:
                         f"{value} (strides={p_strides})",
                     )
             elif kind == "dtype_exact":
-                if p_dtype != value:
+                if p_dtype != canonical_dlpack_dtype(value):
                     return self._fallback(
                         "shape_mismatches",
                         f"LAUNCH_PREDICATE_DTYPE: {target} dtype={p_dtype!r} != {value!r}",

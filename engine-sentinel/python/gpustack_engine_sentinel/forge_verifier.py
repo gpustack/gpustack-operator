@@ -47,6 +47,20 @@ from gpustack_engine_sentinel.device_launcher import (
     get_max_kernel_workspace_bytes,
     is_strictly_contiguous,
 )
+from gpustack_engine_sentinel.dtype_quant_registry import (
+    TIER_QUANT_4BIT_NVFP4,
+    TIER_QUANT_4BIT_WEIGHT_ONLY,
+    TIER_QUANT_8BIT,
+    QuantPrecisionTier,
+    dtype_storage_bytes,
+    get_dtype_profile,
+    is_cdna3_fnuz_arch,
+    is_fp8_family_dtype,
+    is_low_bit_float_dtype,
+    resolve_precision_tier,
+    resolve_tensor_role_and_quant_spec,
+    validate_dtype_arch_legality,
+)
 from gpustack_engine_sentinel.kernel_loader import (
     DeviceAotKernelOverride,
     _extract_aligned_output_shape_specs,
@@ -111,6 +125,9 @@ from gpustack_engine_sentinel.tensor_compare import (
 )
 from gpustack_engine_sentinel.tensor_compare import (
     compare_outputs as _tensor_compare_outputs,
+)
+from gpustack_engine_sentinel.tensor_compare import (
+    compare_outputs_dual_reference as _tensor_compare_outputs_dual_reference,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -213,12 +230,7 @@ CUDA_ARCH_LIMITS: dict[str, dict[str, int]] = {
     "sm_120a": {"max_registers": 255, "max_smem_bytes": 102_400},
 }
 
-_ROCM_CDNA3_FNUZ_ARCH_RE = re.compile(r"^gfx94[0-9a-f]+$")
 _ROCM_GFX_ARCH_RE = re.compile(r"^gfx[0-9a-f]{3,4}[a-z0-9]*$")
-
-_FP8_FNUZ_DTYPES: frozenset[str] = frozenset({"fp8_e4m3fnuz", "fp8_e5m2fnuz"})
-_FP8_OCP_DTYPES: frozenset[str] = frozenset({"fp8_e4m3fn", "fp8_e5m2"})
-_CUDA_ILLEGAL_FP8_DTYPES: frozenset[str] = _FP8_FNUZ_DTYPES
 
 _ROCM_CDNA3_ILLEGAL_FP8_TOKENS: tuple[str, ...] = (
     "e4m3fn",
@@ -1326,22 +1338,6 @@ def _extract_cuda_sm_from_e_flags(
     return e_flags & 0xFF
 
 
-def _rocm_illegal_fp8_dtypes(arch: str) -> frozenset[str]:
-    """Return FP8 launch-table dtypes forbidden on a ROCm target.
-
-    CDNA3 (gfx94x) uses FNUZ hardware FP8 and rejects OCP FP8 dtypes. All other
-    valid gfx* targets (including non-native-FP8 targets such as gfx90a and
-    RDNA3) forbid CDNA3-only FNUZ dtypes while permitting OCP FP8 tensor inputs
-    for software-dequantized kernels without a static SKU allowlist.
-    """
-    norm = normalize_arch("amd", arch)
-    if _ROCM_CDNA3_FNUZ_ARCH_RE.fullmatch(norm):
-        return _FP8_OCP_DTYPES
-    if _ROCM_GFX_ARCH_RE.fullmatch(norm):
-        return _FP8_FNUZ_DTYPES
-    return frozenset()
-
-
 def _rocm_illegal_fp8_tokens(arch: str) -> tuple[str, ...]:
     """Return FP8 ISA tokens forbidden on a ROCm target.
 
@@ -1350,32 +1346,30 @@ def _rocm_illegal_fp8_tokens(arch: str) -> tuple[str, ...]:
     software-dequantized kernels.
     """
     norm = normalize_arch("amd", arch)
-    if _ROCM_CDNA3_FNUZ_ARCH_RE.fullmatch(norm):
+    if is_cdna3_fnuz_arch(norm):
         return _ROCM_CDNA3_ILLEGAL_FP8_TOKENS
     if _ROCM_GFX_ARCH_RE.fullmatch(norm):
         return _ROCM_NON_CDNA3_ILLEGAL_FP8_TOKENS
     return ()
 
 
-def _check_launch_table_fp8_legality(
+def _check_launch_table_dtype_legality(
     backend: Literal["cuda", "rocm"],
     arch: str | None,
     launch_table: LaunchTable,
     location: str,
 ) -> list[DeviceAuditFinding]:
+    """Validate launch-table input/output/predicate dtypes against declarative DtypeProfile arch rules."""
     findings: list[DeviceAuditFinding] = []
+    manu = "nvidia" if backend == "cuda" else "amd"
     raw_arch = arch or launch_table.architecture
-    norm_arch = (
-        normalize_arch("nvidia" if backend == "cuda" else "amd", raw_arch)
-        if raw_arch
-        else ""
-    )
-    illegal = (
-        _CUDA_ILLEGAL_FP8_DTYPES
-        if backend == "cuda"
-        else _rocm_illegal_fp8_dtypes(norm_arch)
-    )
-    if not illegal:
+    norm_arch = normalize_arch(manu, raw_arch) if raw_arch else ""
+    if not norm_arch:
+        if backend == "cuda":
+            norm_arch = "sm_80"
+        else:
+            return findings
+    if backend == "rocm" and not _ROCM_GFX_ARCH_RE.fullmatch(norm_arch):
         return findings
 
     dtypes: list[tuple[str, str]] = [
@@ -1386,14 +1380,28 @@ def _check_launch_table_fp8_legality(
             dtypes.append((f"predicate:{pred.target}", pred.value))
 
     for label, dtype in dtypes:
-        if dtype.lower() in illegal:
+        if get_dtype_profile(dtype) is None:
+            continue
+        try:
+            validate_dtype_arch_legality(
+                dtype,
+                norm_arch,
+                manufacturer=manu,
+                allow_software_dequant=True,
+            )
+        except ValueError as exc:
+            code = (
+                "VERIFIER_FP8_FORMAT_ARCH_MISMATCH"
+                if is_fp8_family_dtype(dtype)
+                else "VERIFIER_DTYPE_ARCH_MISMATCH"
+            )
             findings.append(
                 DeviceAuditFinding(
                     severity="error",
-                    code="VERIFIER_FP8_FORMAT_ARCH_MISMATCH",
+                    code=code,
                     message=(
-                        f"Illegal FP8 dtype {dtype!r} on {backend} target {norm_arch!r} "
-                        f"(declared in launch-table {label})"
+                        f"Illegal dtype {dtype!r} on {backend} target {norm_arch!r} "
+                        f"(declared in launch-table {label}): {exc}"
                     ),
                     location=location,
                 )
@@ -1689,7 +1697,7 @@ def audit_cuda_cubin_binary(
                         )
                     )
         findings.extend(
-            _check_launch_table_fp8_legality("cuda", target_arch, launch_table, loc)
+            _check_launch_table_dtype_legality("cuda", target_arch, launch_table, loc)
         )
 
     return findings
@@ -2000,7 +2008,7 @@ def audit_rocm_hsaco_binary(
                         )
                     )
         findings.extend(
-            _check_launch_table_fp8_legality("rocm", norm_arch, launch_table, loc)
+            _check_launch_table_dtype_legality("rocm", norm_arch, launch_table, loc)
         )
 
     return findings
@@ -2335,25 +2343,208 @@ def _canonical_dtype_name(raw_dtype: Any) -> str:
     return _family_canonical_dtype_name(raw_dtype)
 
 
-def _is_quantized_tensor_dtype(raw_dtype: Any) -> bool:
-    """Return True for low-bit quantized float, quantized int, scale, or packed sub-byte dtypes."""
-    canon = _canonical_dtype_name(raw_dtype)
-    if not canon:
-        return False
-    return (
-        is_low_bit_quant_float_dtype(canon)
-        or canon == "int8"
-        or canon.startswith(("qint", "quint", "mxfp", "nf4", "e8m0", "ue8m0"))
-        or canon.endswith(("_x2", "_x4", "e8m0fnu"))
-    )
-
-
-def _has_quantized_tensor_input(obj: Any) -> bool:
+def _flatten_runtime_tensors(obj: Any) -> list[Any]:
+    if obj is None:
+        return []
     if isinstance(obj, (tuple, list)):
-        return any(_has_quantized_tensor_input(item) for item in obj)
-    if isinstance(obj, dict):
-        return any(_has_quantized_tensor_input(val) for val in obj.values())
-    return _is_quantized_tensor_dtype(getattr(obj, "dtype", None))
+        out: list[Any] = []
+        for item in obj:
+            out.extend(_flatten_runtime_tensors(item))
+        return out
+    if isinstance(obj, Mapping):
+        if "dtype" in obj and ("name" in obj or "role" in obj or "shape" in obj):
+            return [obj]
+        out = []
+        for val in obj.values():
+            out.extend(_flatten_runtime_tensors(val))
+        return out
+    return [obj]
+
+
+def _extract_lt_input_specs(launch_table: Any) -> Sequence[Any]:
+    if launch_table is None:
+        return ()
+    abi = (
+        launch_table.get("abiBinding")
+        if isinstance(launch_table, Mapping)
+        else getattr(launch_table, "abi_binding", None)
+    )
+    if abi is None:
+        return ()
+    raw_in = (
+        abi.get("inputs") if isinstance(abi, Mapping) else getattr(abi, "inputs", None)
+    )
+    if isinstance(raw_in, Sequence) and not isinstance(raw_in, (str, bytes)):
+        return raw_in
+    return ()
+
+
+def _pair_inputs_with_names(
+    flat_inputs: Sequence[Any],
+    *,
+    capture_unit: Mapping[str, Any] | Any | None,
+    launch_table: Any | None,
+) -> list[Any]:
+    if not flat_inputs:
+        return []
+    if isinstance(flat_inputs[0], Mapping):
+        return list(flat_inputs)
+    cu_inputs = (
+        capture_unit.get("inputs")
+        if isinstance(capture_unit, Mapping)
+        else getattr(capture_unit, "inputs", None)
+    )
+    if (
+        not isinstance(cu_inputs, Sequence) or not cu_inputs
+    ) and launch_table is not None:
+        lt_inputs = _extract_lt_input_specs(launch_table)
+        if len(lt_inputs) == len(flat_inputs):
+            paired: list[dict[str, Any]] = []
+            for tensor, binding in zip(flat_inputs, lt_inputs, strict=True):
+                b_name = (
+                    binding.get("name")
+                    if isinstance(binding, Mapping)
+                    else getattr(binding, "name", None)
+                )
+                t_dt = getattr(tensor, "dtype", None)
+                b_dt = (
+                    binding.get("dtype")
+                    if isinstance(binding, Mapping)
+                    else getattr(binding, "dtype", None)
+                )
+                paired.append(
+                    {
+                        "name": str(b_name or ""),
+                        "dtype": _canonical_dtype_name(t_dt)
+                        or _canonical_dtype_name(b_dt),
+                    }
+                )
+            return paired
+    return list(flat_inputs)
+
+
+def resolve_verifier_precision_tier(
+    inputs: Any = (),
+    *,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
+    output_dtype: str | None = None,
+    is_output_quant_leaf: bool = False,
+) -> QuantPrecisionTier:
+    """Resolve the declarative ``QuantPrecisionTier`` for verifier parity checks."""
+    flat = _flatten_runtime_tensors(inputs)
+    eff_inputs = _pair_inputs_with_names(
+        flat, capture_unit=capture_unit, launch_table=launch_table
+    )
+    tier = resolve_precision_tier(
+        inputs=eff_inputs,
+        capture_unit=capture_unit,
+        launch_table=launch_table,
+        output_dtype=output_dtype,
+        is_output_quant_leaf=is_output_quant_leaf,
+    )
+    if tier.tier_id in ("exact_fp32", "standard_half") and capture_unit is None:
+        raw_dts = [
+            _canonical_dtype_name(
+                item.get("dtype")
+                if isinstance(item, Mapping)
+                else getattr(item, "dtype", None)
+            )
+            for item in flat
+        ]
+        fp4_count = sum(1 for dt in raw_dts if dt == "float4_e2m1fn_x2")
+        if fp4_count >= 2:
+            return TIER_QUANT_4BIT_NVFP4
+        if fp4_count == 1:
+            return TIER_QUANT_4BIT_WEIGHT_ONLY
+        if any(dt.startswith(("qint", "quint")) for dt in raw_dts):
+            return TIER_QUANT_8BIT
+    return tier
+
+
+def _should_skip_fp32_ref_upcast(
+    inputs: Any,
+    *,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
+) -> bool:
+    """Return True when inputs belong to a quantized op contract that forbids FP32 upcast."""
+    tier = resolve_verifier_precision_tier(
+        inputs, capture_unit=capture_unit, launch_table=launch_table
+    )
+    if tier.tier_id not in ("exact_fp32", "standard_half"):
+        return True
+    for item in _flatten_runtime_tensors(inputs):
+        raw_dt = (
+            item.get("dtype")
+            if isinstance(item, Mapping)
+            else getattr(item, "dtype", None)
+        )
+        canon = _canonical_dtype_name(raw_dt)
+        if is_low_bit_float_dtype(canon) or canon.startswith(("qint", "quint")):
+            return True
+    return False
+
+
+def _estimate_num_quant_blocks(
+    inputs: Any,
+    cand_out: Any,
+    *,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
+) -> int:
+    """Estimate independent quant blocks ``max(1, M * N_out * ceil(K / G))`` for dual-ref bounds."""
+    flat = _flatten_runtime_tensors(inputs)
+    eff_inputs = _pair_inputs_with_names(
+        flat, capture_unit=capture_unit, launch_table=launch_table
+    )
+    roles, qspec = resolve_tensor_role_and_quant_spec(
+        eff_inputs, capture_unit=capture_unit, launch_table=launch_table
+    )
+    group_k = (
+        qspec.group_size[1]
+        if qspec is not None
+        and qspec.group_size is not None
+        and qspec.group_size[1] > 0
+        else 16
+    )
+    k_local: int | None = None
+    if isinstance(capture_unit, Mapping):
+        dspec = capture_unit.get("denseLinearSpec") or capture_unit.get(
+            "dense_linear_spec"
+        )
+        if isinstance(dspec, Mapping):
+            raw_k = dspec.get("kLocal") or dspec.get("k_local")
+            if isinstance(raw_k, int) and raw_k > 0:
+                k_local = raw_k
+        if k_local is None:
+            c_axes = capture_unit.get("constAxes") or capture_unit.get("const_axes")
+            if isinstance(c_axes, Mapping):
+                raw_k = c_axes.get("k_local") or c_axes.get("k")
+                if isinstance(raw_k, int) and raw_k > 0:
+                    k_local = raw_k
+    if k_local is None and flat:
+        packing = qspec.packing_factor if qspec is not None else 1
+        for idx, item in enumerate(flat):
+            nm = (
+                str(eff_inputs[idx].get("name") or f"input:{idx}")
+                if idx < len(eff_inputs) and isinstance(eff_inputs[idx], Mapping)
+                else f"input:{idx}"
+            )
+            if roles.get(nm) in ("activation", "weight"):
+                shp = getattr(item, "shape", None)
+                if shp and len(shp) >= 1 and int(shp[-1]) > 0:
+                    k_local = int(shp[-1]) * max(1, packing)
+                    break
+
+    out_leaf = (
+        cand_out[0] if isinstance(cand_out, (tuple, list)) and cand_out else cand_out
+    )
+    out_numel = 1
+    if callable(getattr(out_leaf, "numel", None)):
+        out_numel = max(1, int(out_leaf.numel()))
+    k_blocks = max(1, (k_local + group_k - 1) // group_k) if k_local else 1
+    return max(1, out_numel * k_blocks)
 
 
 def _is_real_torch_module(torch_mod: Any) -> bool:
@@ -2528,23 +2719,10 @@ class SeededInputRecipe:
 
 
 def _dtype_itemsize_bytes(dtype_name: str) -> int:
-    canon = _family_canonical_dtype_name(dtype_name)
-    if canon in ("float64", "int64"):
-        return 8
-    if canon in ("float32", "int32"):
-        return 4
-    if canon in ("float16", "bfloat16", "int16"):
-        return 2
-    if canon in (
-        "float8_e4m3fn",
-        "float8_e4m3fnuz",
-        "float8_e5m2",
-        "int8",
-        "uint8",
-        "bool",
-    ):
-        return 1
-    return 4
+    prof = get_dtype_profile(dtype_name)
+    if prof is not None:
+        return prof.storage_bytes
+    return dtype_storage_bytes(dtype_name, default=4)
 
 
 def _resolve_seeded_recipe_threshold_bytes() -> int:
@@ -2756,6 +2934,9 @@ def _compare_outputs(
     rtol: float = DEFAULT_RTOL,
     expected_dtypes: Any = None,
     inputs: Sequence[Any] | None = None,
+    precision_tier: QuantPrecisionTier | str | None = None,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
     quantized_inputs: bool | None = None,
     scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
     max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
@@ -2766,11 +2947,19 @@ def _compare_outputs(
     ``atol`` and is raised to ``max(max_relative_error, rel_l2)`` when ``max_rel_l2`` trips.
     """
     del op_family
-    has_quant_inputs = (
-        bool(quantized_inputs)
-        if quantized_inputs is not None
-        else (_has_quantized_tensor_input(inputs) if inputs is not None else False)
-    )
+    eff_tier: QuantPrecisionTier | str | None = precision_tier
+    if (
+        eff_tier is None
+        and quantized_inputs is None
+        and (inputs is not None or capture_unit is not None or launch_table is not None)
+    ):
+        out_dt = expected_dtypes if isinstance(expected_dtypes, str) else None
+        eff_tier = resolve_verifier_precision_tier(
+            inputs if inputs is not None else (),
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+            output_dtype=out_dt,
+        )
     return _tensor_compare_outputs(
         cand_out,
         ref_out,
@@ -2779,7 +2968,10 @@ def _compare_outputs(
         expected_dtypes=expected_dtypes,
         scale_atol_by_rms=scale_atol_by_rms,
         max_rel_l2=max_rel_l2,
-        quantized_inputs=has_quant_inputs,
+        precision_tier=eff_tier,
+        quantized_inputs=bool(quantized_inputs)
+        if quantized_inputs is not None
+        else False,
     )
 
 
@@ -3229,16 +3421,10 @@ def _tensor_element_size_bytes(tensor: Any, raw_dtype: Any) -> int:
             size = int(es_fn())
             if size > 0:
                 return size
-    canon = _family_canonical_dtype_name(raw_dtype)
-    if canon in ("float64", "int64", "uint64"):
-        return 8
-    if canon in ("float32", "int32", "uint32"):
-        return 4
-    if canon in ("float16", "bfloat16", "int16", "uint16"):
-        return 2
-    if canon.startswith(("float8", "fp8", "int8", "uint8")) or canon == "bool":
-        return 1
-    return 4
+    prof = get_dtype_profile(raw_dtype)
+    if prof is not None:
+        return prof.storage_bytes
+    return dtype_storage_bytes(raw_dtype, default=4)
 
 
 def _first_tail_float_value(tail: Any) -> float | None:
@@ -4503,6 +4689,8 @@ def verify_multi_buffer_cuda_graph_parity(
     rtol: float = DEFAULT_RTOL,
     scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
     max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
 ) -> dict[str, Any]:
     """Run mandatory multi-bucket, multi-buffer, shared-mempool interleaved CUDAGraph replay gate.
 
@@ -4621,7 +4809,18 @@ def verify_multi_buffer_cuda_graph_parity(
                 label="graph_parity:non_contiguous",
             )
             nc_ref, nc_exp_dt = _evaluate_reference_fp32(
-                torch_mod, ref_fn, list(non_contiguous_inputs), cuda_sync
+                torch_mod,
+                ref_fn,
+                list(non_contiguous_inputs),
+                cuda_sync,
+                capture_unit=capture_unit,
+                launch_table=launch_table,
+            )
+            nc_tier = resolve_verifier_precision_tier(
+                non_contiguous_inputs,
+                capture_unit=capture_unit,
+                launch_table=launch_table,
+                output_dtype=nc_exp_dt if isinstance(nc_exp_dt, str) else None,
             )
             nc_ok, nc_abs, nc_rel = _compare_outputs(
                 _detach_to_cpu(nc_cand),
@@ -4630,7 +4829,7 @@ def verify_multi_buffer_cuda_graph_parity(
                 atol=atol,
                 rtol=rtol,
                 expected_dtypes=nc_exp_dt,
-                quantized_inputs=_has_quantized_tensor_input(non_contiguous_inputs),
+                precision_tier=nc_tier,
                 scale_atol_by_rms=scale_atol_by_rms,
                 max_rel_l2=max_rel_l2,
             )
@@ -4768,7 +4967,12 @@ def verify_multi_buffer_cuda_graph_parity(
                 )
                 round_inputs = list(mutated_rounds[bk_idx][buf_idx][r_idx])
                 ref_out, exp_dt = _evaluate_reference_fp32(
-                    torch_mod, ref_fn, round_inputs, cuda_sync
+                    torch_mod,
+                    ref_fn,
+                    round_inputs,
+                    cuda_sync,
+                    capture_unit=capture_unit,
+                    launch_table=launch_table,
                 )
                 replayed_cpu = _detach_to_cpu(replayed_out)
                 ref_cpu = _detach_to_cpu(ref_out)
@@ -4794,6 +4998,12 @@ def verify_multi_buffer_cuda_graph_parity(
                             "non_contiguous_ok": non_contiguous_ok,
                         }
                 prev_refs[(bk_idx, buf_idx)] = ref_cpu
+                round_tier = resolve_verifier_precision_tier(
+                    round_inputs,
+                    capture_unit=capture_unit,
+                    launch_table=launch_table,
+                    output_dtype=exp_dt if isinstance(exp_dt, str) else None,
+                )
                 ok, max_abs, max_rel = _compare_outputs(
                     replayed_cpu,
                     ref_cpu,
@@ -4801,7 +5011,7 @@ def verify_multi_buffer_cuda_graph_parity(
                     atol=atol,
                     rtol=rtol,
                     expected_dtypes=exp_dt,
-                    quantized_inputs=_has_quantized_tensor_input(round_inputs),
+                    precision_tier=round_tier,
                     scale_atol_by_rms=scale_atol_by_rms,
                     max_rel_l2=max_rel_l2,
                 )
@@ -5471,6 +5681,9 @@ def _evaluate_reference_fp32(
     ref_fn: Callable[..., Any],
     inputs: list[Any],
     cuda_sync: Callable[[], Any] | None,
+    *,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
 ) -> tuple[Any, Any]:
     orig_out = ref_fn(*_clone_tensors(torch_mod, inputs))
     if callable(cuda_sync):
@@ -5479,7 +5692,9 @@ def _evaluate_reference_fp32(
 
     # Quantized ops pair low-bit weights/activations with scales and kernel flags;
     # upcasting tensors to FP32 breaks quantized contracts and can fail JIT compilation.
-    if _has_quantized_tensor_input(inputs):
+    if _should_skip_fp32_ref_upcast(
+        inputs, capture_unit=capture_unit, launch_table=launch_table
+    ):
         return orig_out, expected_dtypes
     if not any(
         _canonical_dtype_name(getattr(item, "dtype", None))
@@ -5524,6 +5739,9 @@ def _verify_graph_gate_outputs(
         tuple[int, int] | str, list[Any] | SeededInputRecipe
     ]
     | None = None,
+    capture_unit: Mapping[str, Any] | Any | None = None,
+    launch_table: Any | None = None,
+    fp32_ref_fn: Callable[..., Any] | None = None,
 ) -> tuple[bool, float, float, dict[str, Any]]:
     """Verify device_aot multi-buffer CUDA Graph gate outputs in the trusted parent."""
     graph_ok = True
@@ -5560,11 +5778,26 @@ def _verify_graph_gate_outputs(
     if graph_non_contig_check is not None:
         nc_out_path, nc_in_ref = graph_non_contig_check
         nc_in_tensors = _mat(nc_in_ref)
-        nc_has_quant_in = _has_quantized_tensor_input(nc_in_tensors)
         ref_out, exp_dt = _evaluate_reference_fp32(
-            torch_mod, ref_fn, nc_in_tensors, cuda_sync
+            torch_mod,
+            ref_fn,
+            nc_in_tensors,
+            cuda_sync,
+            capture_unit=capture_unit,
+            launch_table=launch_table,
         )
-        del nc_in_tensors
+        nc_tier = resolve_verifier_precision_tier(
+            nc_in_tensors,
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+            output_dtype=exp_dt if isinstance(exp_dt, str) else None,
+        )
+        nc_fp32_cpu: Any = None
+        if nc_tier.requires_dual_reference and callable(fp32_ref_fn):
+            nc_fp32_raw = fp32_ref_fn(*_clone_tensors(torch_mod, nc_in_tensors))
+            if callable(cuda_sync):
+                cuda_sync()
+            nc_fp32_cpu = _detach_to_cpu(nc_fp32_raw)
         cand_out = _load_tensor_payload(
             torch_mod,
             nc_out_path,
@@ -5572,29 +5805,57 @@ def _verify_graph_gate_outputs(
             device="cpu",
             allow_recipe=False,
         )
-        nc_ok, nc_abs, nc_rel = _compare_outputs(
-            cand_out,
-            _detach_to_cpu(ref_out),
-            op_family=op_family,
-            atol=thresholds.atol,
-            rtol=thresholds.rtol,
-            expected_dtypes=exp_dt,
-            quantized_inputs=nc_has_quant_in,
-            scale_atol_by_rms=thresholds.scale_atol_by_rms,
-            max_rel_l2=thresholds.max_rel_l2,
-        )
+        if nc_fp32_cpu is not None:
+            nc_blocks = _estimate_num_quant_blocks(
+                nc_in_tensors,
+                cand_out,
+                capture_unit=capture_unit,
+                launch_table=launch_table,
+            )
+            nc_ok, nc_abs, nc_rel, nc_errs = _tensor_compare_outputs_dual_reference(
+                cand_out,
+                _detach_to_cpu(ref_out),
+                nc_fp32_cpu,
+                precision_tier=nc_tier,
+                num_quant_blocks=nc_blocks,
+                output_dtype=exp_dt if isinstance(exp_dt, str) else None,
+                scale_atol_by_rms=thresholds.scale_atol_by_rms,
+            )
+            del nc_in_tensors
+        else:
+            del nc_in_tensors
+            nc_errs = []
+            nc_ok, nc_abs, nc_rel = _compare_outputs(
+                cand_out,
+                _detach_to_cpu(ref_out),
+                op_family=op_family,
+                atol=thresholds.atol,
+                rtol=thresholds.rtol,
+                expected_dtypes=exp_dt,
+                precision_tier=nc_tier,
+                scale_atol_by_rms=thresholds.scale_atol_by_rms,
+                max_rel_l2=thresholds.max_rel_l2,
+            )
         max_abs = max(max_abs, nc_abs)
         max_rel = max(max_rel, nc_rel)
         if not nc_ok and graph_ok:
             graph_ok = False
-            graph_reason = f"Non-contiguous strided view parity failed (max_abs={nc_abs}, max_rel={nc_rel})"
+            detail_msg = (
+                "; ".join(nc_errs) if nc_errs else f"max_abs={nc_abs}, max_rel={nc_rel}"
+            )
+            graph_reason = f"Non-contiguous strided view parity failed ({detail_msg})"
 
     prev_ref_by_slot: dict[tuple[int, int] | str, Any] = {}
     if graph_replay_init_refs:
         for init_slot_key, init_in_ref in graph_replay_init_refs.items():
             init_in = _mat(init_in_ref)
             init_ref_out, _ = _evaluate_reference_fp32(
-                torch_mod, ref_fn, init_in, cuda_sync
+                torch_mod,
+                ref_fn,
+                init_in,
+                cuda_sync,
+                capture_unit=capture_unit,
+                launch_table=launch_table,
             )
             del init_in
             prev_ref_by_slot[init_slot_key] = _detach_to_cpu(init_ref_out)
@@ -5606,9 +5867,26 @@ def _verify_graph_gate_outputs(
             rep_out_path, rep_in_ref, label = replay_entry
             slot_key = None
         rep_in = _mat(rep_in_ref)
-        rep_has_quant_in = _has_quantized_tensor_input(rep_in)
-        ref_out, exp_dt = _evaluate_reference_fp32(torch_mod, ref_fn, rep_in, cuda_sync)
-        del rep_in
+        ref_out, exp_dt = _evaluate_reference_fp32(
+            torch_mod,
+            ref_fn,
+            rep_in,
+            cuda_sync,
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+        )
+        rep_tier = resolve_verifier_precision_tier(
+            rep_in,
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+            output_dtype=exp_dt if isinstance(exp_dt, str) else None,
+        )
+        rep_fp32_cpu: Any = None
+        if rep_tier.requires_dual_reference and callable(fp32_ref_fn):
+            rep_fp32_raw = fp32_ref_fn(*_clone_tensors(torch_mod, rep_in))
+            if callable(cuda_sync):
+                cuda_sync()
+            rep_fp32_cpu = _detach_to_cpu(rep_fp32_raw)
         ref_cpu = _detach_to_cpu(ref_out)
         cand_out = _load_tensor_payload(
             torch_mod,
@@ -5637,24 +5915,47 @@ def _verify_graph_gate_outputs(
                         else f"Multi-buffer CUDA Graph replay parity failed ({stale_reason})"
                     )
             prev_ref_by_slot[slot_key] = ref_cpu
-        r_ok, r_abs, r_rel = _compare_outputs(
-            cand_out,
-            ref_cpu,
-            op_family=op_family,
-            atol=thresholds.atol,
-            rtol=thresholds.rtol,
-            expected_dtypes=exp_dt,
-            quantized_inputs=rep_has_quant_in,
-            scale_atol_by_rms=thresholds.scale_atol_by_rms,
-            max_rel_l2=thresholds.max_rel_l2,
-        )
+        if rep_fp32_cpu is not None:
+            rep_blocks = _estimate_num_quant_blocks(
+                rep_in,
+                cand_out,
+                capture_unit=capture_unit,
+                launch_table=launch_table,
+            )
+            r_ok, r_abs, r_rel, r_errs = _tensor_compare_outputs_dual_reference(
+                cand_out,
+                ref_cpu,
+                rep_fp32_cpu,
+                precision_tier=rep_tier,
+                num_quant_blocks=rep_blocks,
+                output_dtype=exp_dt if isinstance(exp_dt, str) else None,
+                scale_atol_by_rms=thresholds.scale_atol_by_rms,
+            )
+            del rep_in
+        else:
+            del rep_in
+            r_errs = []
+            r_ok, r_abs, r_rel = _compare_outputs(
+                cand_out,
+                ref_cpu,
+                op_family=op_family,
+                atol=thresholds.atol,
+                rtol=thresholds.rtol,
+                expected_dtypes=exp_dt,
+                precision_tier=rep_tier,
+                scale_atol_by_rms=thresholds.scale_atol_by_rms,
+                max_rel_l2=thresholds.max_rel_l2,
+            )
         max_abs = max(max_abs, r_abs)
         max_rel = max(max_rel, r_rel)
         if not r_ok and graph_ok:
             graph_ok = False
+            detail_msg = (
+                "; ".join(r_errs) if r_errs else f"max_abs={r_abs}, max_rel={r_rel}"
+            )
             graph_reason = (
                 f"Multi-buffer CUDA Graph replay parity failed (possible stale pointer) "
-                f"at {label} (max_abs={r_abs}, max_rel={r_rel})"
+                f"at {label} ({detail_msg})"
             )
 
     report = {
@@ -6015,6 +6316,100 @@ def _resolve_parent_device_aot_launch_contract(
     return contract.to_dict() if contract is not None else None
 
 
+def _resolve_fp32_reference_callable(
+    engine_plugin: LoadedEnginePlugin | None,
+    ref_fn: Callable[..., Any],
+    definition: Mapping[str, Any] | None,
+    capture_unit: Mapping[str, Any] | None,
+) -> Callable[..., Any] | None:
+    """Resolve optional exact-FP32 dual-reference callable for 4-bit quantized ops."""
+    build_fp32_fn = getattr(engine_plugin, "build_fp32_reference_callable", None)
+    if callable(build_fp32_fn):
+        return build_fp32_fn(capture_unit)
+    ref_attr = getattr(ref_fn, "__gpustack_fp32_reference__", None)
+    if callable(ref_attr):
+        return ref_attr
+    if isinstance(definition, Mapping):
+        def_fn = definition.get("fp32_reference_fn")
+        if callable(def_fn):
+            return def_fn
+    return None
+
+
+def _verify_single_output_pair(
+    *,
+    torch_mod: Any,
+    ref_fn: Callable[..., Any],
+    fp32_ref_fn: Callable[..., Any] | None,
+    wl_in: list[Any],
+    out_path: Path,
+    io_dir: Path,
+    op_family: str,
+    out_dtype: str,
+    thresholds: VerificationThresholds,
+    cuda_sync: Callable[[], Any] | None,
+    capture_unit: Mapping[str, Any] | Any | None,
+    launch_table: Any | None,
+) -> tuple[bool, float, float, list[str]]:
+    """Evaluate stock/fp32 references and verify one candidate output file."""
+    ref_out, exp_dt = _evaluate_reference_fp32(
+        torch_mod,
+        ref_fn,
+        wl_in,
+        cuda_sync,
+        capture_unit=capture_unit,
+        launch_table=launch_table,
+    )
+    wl_tier = resolve_verifier_precision_tier(
+        wl_in,
+        capture_unit=capture_unit,
+        launch_table=launch_table,
+        output_dtype=exp_dt if isinstance(exp_dt, str) else out_dtype,
+    )
+    fp32_cpu: Any = None
+    if wl_tier.requires_dual_reference and callable(fp32_ref_fn):
+        fp32_raw = fp32_ref_fn(*_clone_tensors(torch_mod, wl_in))
+        if callable(cuda_sync):
+            cuda_sync()
+        fp32_cpu = _detach_to_cpu(fp32_raw)
+    cand_out = _load_tensor_payload(
+        torch_mod,
+        out_path,
+        expected_dir=io_dir,
+        device="cpu",
+        allow_recipe=False,
+    )
+    ref_cpu = _detach_to_cpu(ref_out)
+    if fp32_cpu is not None:
+        num_q_blocks = _estimate_num_quant_blocks(
+            wl_in,
+            cand_out,
+            capture_unit=capture_unit,
+            launch_table=launch_table,
+        )
+        return _tensor_compare_outputs_dual_reference(
+            cand_out,
+            ref_cpu,
+            fp32_cpu,
+            precision_tier=wl_tier,
+            num_quant_blocks=num_q_blocks,
+            output_dtype=exp_dt if isinstance(exp_dt, str) else out_dtype,
+            scale_atol_by_rms=thresholds.scale_atol_by_rms,
+        )
+    wl_ok, wl_abs, wl_rel = _compare_outputs(
+        cand_out,
+        ref_cpu,
+        op_family=op_family,
+        atol=thresholds.atol,
+        rtol=thresholds.rtol,
+        expected_dtypes=exp_dt,
+        precision_tier=wl_tier,
+        scale_atol_by_rms=thresholds.scale_atol_by_rms,
+        max_rel_l2=thresholds.max_rel_l2,
+    )
+    return wl_ok, wl_abs, wl_rel, []
+
+
 def _evaluate_entry_with_isolated_candidate(
     *,
     lib_path: Path,
@@ -6215,6 +6610,11 @@ def _evaluate_entry_with_isolated_candidate(
             all_ok = True
             max_abs = 0.0
             max_rel = 0.0
+            dual_ref_errors: list[str] = []
+
+            fp32_ref_fn = _resolve_fp32_reference_callable(
+                engine_plugin, ref_fn, definition, capture_unit
+            )
 
             def _track_wl_path(wl_idx: int, path: Path) -> None:
                 wl_tmp_paths.setdefault(wl_idx, []).append(path)
@@ -6224,30 +6624,23 @@ def _evaluate_entry_with_isolated_candidate(
             ) -> None:
                 nonlocal all_ok, max_abs, max_rel
                 wl_in = _materialize_ref(wl_in_ref)
-                has_quant_in = _has_quantized_tensor_input(wl_in)
-                ref_out, exp_dt = _evaluate_reference_fp32(
-                    torch, ref_fn, wl_in, cuda_sync
+                wl_ok, wl_abs, wl_rel, wl_errs = _verify_single_output_pair(
+                    torch_mod=torch,
+                    ref_fn=ref_fn,
+                    fp32_ref_fn=fp32_ref_fn,
+                    wl_in=wl_in,
+                    out_path=out_path,
+                    io_dir=io_dir,
+                    op_family=op_family,
+                    out_dtype=out_dtype,
+                    thresholds=thresholds,
+                    cuda_sync=cuda_sync,
+                    capture_unit=capture_unit,
+                    launch_table=launch_table_obj,
                 )
                 del wl_in
-                cand_out = _load_tensor_payload(
-                    torch,
-                    out_path,
-                    expected_dir=io_dir,
-                    device="cpu",
-                    allow_recipe=False,
-                )
-                ref_cpu = _detach_to_cpu(ref_out)
-                wl_ok, wl_abs, wl_rel = _compare_outputs(
-                    cand_out,
-                    ref_cpu,
-                    op_family=op_family,
-                    atol=thresholds.atol,
-                    rtol=thresholds.rtol,
-                    expected_dtypes=exp_dt,
-                    quantized_inputs=has_quant_in,
-                    scale_atol_by_rms=thresholds.scale_atol_by_rms,
-                    max_rel_l2=thresholds.max_rel_l2,
-                )
+                if wl_errs:
+                    dual_ref_errors.extend(wl_errs)
                 all_ok = all_ok and wl_ok
                 max_abs = max(max_abs, wl_abs)
                 max_rel = max(max_rel, wl_rel)
@@ -6554,6 +6947,9 @@ def _evaluate_entry_with_isolated_candidate(
                     graph_replay_checks=graph_replay_checks,
                     materialize_input=_materialize_ref,
                     graph_replay_init_refs=graph_replay_init_refs,
+                    capture_unit=capture_unit,
+                    launch_table=launch_table_obj,
+                    fp32_ref_fn=fp32_ref_fn,
                 )
                 all_ok = all_ok and graph_ok
                 max_abs = max(max_abs, g_abs)
@@ -6598,6 +6994,7 @@ def _evaluate_entry_with_isolated_candidate(
             "base_allclose_passed": base_parity_ok,
             "max_abs_error": max_abs,
             "max_relative_error": max_rel,
+            **({"dual_reference_errors": dual_ref_errors} if dual_ref_errors else {}),
         },
         "performance": perf_payload,
     }

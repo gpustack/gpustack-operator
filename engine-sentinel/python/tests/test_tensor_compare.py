@@ -726,3 +726,893 @@ def test_quantized_inputs_pytree_propagation_and_fp8_output_cosine_preserved() -
         quantized_inputs=True,
     )
     assert ok_fp8 is False
+
+
+def _parse_golden_floats(raw_vals: list[Any]) -> list[float]:
+    out: list[float] = []
+    for item in raw_vals:
+        if isinstance(item, str):
+            low = item.strip().lower()
+            if low == "nan":
+                out.append(float("nan"))
+            elif low in ("inf", "+inf"):
+                out.append(float("inf"))
+            elif low == "-inf":
+                out.append(float("-inf"))
+            else:
+                out.append(float(item))
+        else:
+            out.append(float(item))
+    return out
+
+
+def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
+    """Lock byte-identical SHA-256 and full schema alignment against parity_contracts_v1.json."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from gpustack_engine_sentinel import dtype_quant_registry as reg
+
+    tests_dir = Path(__file__).resolve().parent
+    fixture_path = tests_dir / "fixtures" / "parity_contracts_v1.json"
+    registry_path = (
+        tests_dir.parent / "gpustack_engine_sentinel" / "dtype_quant_registry.py"
+    )
+
+    assert (
+        hashlib.sha256(registry_path.read_bytes()).hexdigest()
+        == "1773fd1776a8833eabe1a5b915e6eae87d88417d7cd5b80e61ec8ef8d8259c98"
+    )
+    assert (
+        hashlib.sha256(fixture_path.read_bytes()).hexdigest()
+        == "9a258324b56c4dce006222df06a10744fd93507995e6072d5809e3938df37282"
+    )
+
+    doc = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert doc["schemaVersion"] == "forgevo-parity-golden/v1"
+
+    assert set(doc["dtypeProfiles"].keys()) == set(reg.DTYPE_PROFILE_REGISTRY.keys())
+    for name, expected_prof in doc["dtypeProfiles"].items():
+        actual_prof = reg.DTYPE_PROFILE_REGISTRY[name].to_dict()
+        for k, v in expected_prof.items():
+            assert actual_prof[k] == v, f"dtypeProfile {name}.{k}"
+
+    assert set(doc["quantFormats"].keys()) == set(reg.QUANT_FORMAT_REGISTRY.keys())
+    for name, expected_qfmt in doc["quantFormats"].items():
+        actual_qfmt = reg.QUANT_FORMAT_REGISTRY[name].to_dict()
+        for k, v in expected_qfmt.items():
+            assert actual_qfmt[k] == v, f"quantFormat {name}.{k}"
+
+    assert set(doc["precisionTiers"].keys()) == set(reg.PRECISION_TIER_REGISTRY.keys())
+    for name, expected_tier in doc["precisionTiers"].items():
+        actual_tier = reg.PRECISION_TIER_REGISTRY[name].to_dict()
+        for k, v in expected_tier.items():
+            assert actual_tier[k] == v, f"precisionTier {name}.{k}"
+
+    policy = doc["dualReferencePolicy"]
+    assert policy["sigmaConfidence"] == reg.DUAL_REFERENCE_SIGMA_CONFIDENCE
+    assert policy["minStatMargin"] == reg.DUAL_REFERENCE_MIN_STAT_MARGIN
+    assert policy["maxStatMargin"] == reg.DUAL_REFERENCE_MAX_STAT_MARGIN
+    assert policy["outUlpMultiplier"] == reg.DUAL_REFERENCE_OUT_ULP_MULTIPLIER
+
+
+def test_parity_contracts_v1_executes_all_14_golden_test_vectors() -> None:
+    """Execute every cross-repo golden testVector in parity_contracts_v1.json."""
+    import json
+    from pathlib import Path
+
+    from gpustack_engine_sentinel import dtype_quant_registry as reg
+    from gpustack_engine_sentinel.tensor_compare import compare_outputs_dual_reference
+
+    fixture_path = (
+        Path(__file__).resolve().parent / "fixtures" / "parity_contracts_v1.json"
+    )
+    doc = json.loads(fixture_path.read_text(encoding="utf-8"))
+    vectors = doc["testVectors"]
+    assert len(vectors) == 14
+
+    for vec in vectors:
+        checker = vec["checker"]
+        expected = vec.get("expected", {})
+
+        if checker == "rms_rel_l2":
+            cand_vals = _parse_golden_floats(vec["candidate"]["values"])
+            ref_vals = _parse_golden_floats(vec["reference"]["values"])
+            cand = _FakeTensor(cand_vals, (len(cand_vals),), dtype="bfloat16")
+            ref = _FakeTensor(ref_vals, (len(ref_vals),), dtype="bfloat16")
+            ok, _max_abs, _max_rel = compare_outputs(cand, ref)
+            assert ok is expected["passed"], vec["id"]
+
+        elif checker == "tier_and_rms_rel_l2":
+            tier = reg.resolve_precision_tier(
+                quant_format=vec.get("quantFormat"),
+                inputs=vec.get("inputs", ()),
+                output_dtype=vec.get("outputDtype"),
+            )
+            assert tier.tier_id == expected["precisionTier"], vec["id"]
+            if "maxRelL2" in expected:
+                assert tier.max_rel_l2 == pytest.approx(expected["maxRelL2"]), vec["id"]
+
+            cand_vals = _parse_golden_floats(vec["candidate"]["values"])
+            ref_vals = _parse_golden_floats(vec["reference"]["values"])
+            out_dt = vec.get("outputDtype") or "bfloat16"
+            cand = _FakeTensor(cand_vals, (len(cand_vals),), dtype=out_dt)
+            ref = _FakeTensor(ref_vals, (len(ref_vals),), dtype=out_dt)
+            ok, _max_abs, _max_rel = compare_outputs(cand, ref, precision_tier=tier)
+            assert ok is expected["passed"], vec["id"]
+
+        elif checker == "dual_reference":
+            tier = reg.get_precision_tier(vec["precisionTier"])
+            out_dt = vec.get("outputDtype") or "bfloat16"
+            cand_vals = _parse_golden_floats(vec["candidate"]["values"])
+            stock_vals = _parse_golden_floats(vec["stock"]["values"])
+            fp32_vals = _parse_golden_floats(vec["fp32Reference"]["values"])
+            cand = _FakeTensor(cand_vals, (len(cand_vals),), dtype=out_dt)
+            stock = _FakeTensor(stock_vals, (len(stock_vals),), dtype=out_dt)
+            fp32_ref = _FakeTensor(fp32_vals, (len(fp32_vals),), dtype="float32")
+            ok, _max_abs, _max_rel, errs = compare_outputs_dual_reference(
+                cand,
+                stock,
+                fp32_ref,
+                precision_tier=tier,
+                num_quant_blocks=int(vec["numQuantBlocks"]),
+                output_dtype=out_dt,
+            )
+            assert ok is expected["passed"], f"{vec['id']}: errs={errs}"
+            for exp_code in expected.get("errorCodes", ()):
+                mapped = exp_code.replace("EVAL_", "VERIFIER_")
+                assert any(mapped in e for e in errs), (
+                    f"{vec['id']}: expected {mapped} in {errs}"
+                )
+
+        elif checker == "e8m0_decode":
+            decoded = [reg.decode_e8m0_byte(b) for b in vec["bytes"]]
+            assert [math.isnan(v) for v in decoded] == expected["isNaN"], vec["id"]
+            assert decoded[0] == pytest.approx(expected["u0Exact"]), vec["id"]
+            assert decoded[1] == pytest.approx(expected["u127Exact"]), vec["id"]
+
+        elif checker == "quantize_scalar":
+            res = reg.quantize_scalar_to_profile(float(vec["input"]), vec["dtype"])
+            assert res == expected["value"], vec["id"]
+            assert (math.copysign(1.0, res) < 0.0) is expected["signBitNegative"], vec[
+                "id"
+            ]
+
+        elif checker == "arch_legality":
+            for chk in vec["checks"]:
+                manu = chk["manufacturer"]
+                arch = chk["arch"]
+                if "dtype" in chk:
+                    allow_sw = bool(chk.get("allowSoftwareDequant", True))
+                    if chk["legal"]:
+                        reg.validate_dtype_arch_legality(
+                            chk["dtype"],
+                            arch,
+                            manufacturer=manu,
+                            allow_software_dequant=allow_sw,
+                        )
+                    else:
+                        with pytest.raises(ValueError):
+                            reg.validate_dtype_arch_legality(
+                                chk["dtype"],
+                                arch,
+                                manufacturer=manu,
+                                allow_software_dequant=allow_sw,
+                            )
+                else:
+                    qspec = reg.require_quant_format_spec(chk["format"])
+                    assert (
+                        qspec.arch_support_predicate(
+                            manu, reg.normalize_gpu_arch(manu, arch)
+                        )
+                        is chk["legal"]
+                    ), chk
+        else:
+            raise AssertionError(f"Unhandled golden testVector checker {checker!r}")
+
+
+def test_dual_reference_and_registry_coverage_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover PyTree, NaN/Inf, cosine-only failure, precision_tier strings, and registry APIs."""
+    import sys
+
+    from gpustack_engine_sentinel import dtype_quant_registry as reg
+    from gpustack_engine_sentinel.tensor_compare import (
+        DTYPE_MIN_SUBNORMAL_ULP,
+        compare_outputs_dual_reference,
+        is_discrete_or_packed_dtype,
+    )
+
+    assert DTYPE_MIN_SUBNORMAL_ULP["float8_e4m3fn"] == pytest.approx(2.0**-9)
+    assert is_discrete_or_packed_dtype("float4_e2m1fn_x2") is True
+    assert is_discrete_or_packed_dtype("float8_e8m0fnu") is True
+    assert is_discrete_or_packed_dtype("bfloat16") is False
+
+    # String precision_tier and unknown tier error
+    ref = _FakeTensor([1.0, 1.0, 1.0, 1.0], (2, 2), dtype="bfloat16")
+    cand = _FakeTensor([1.06, 0.94, 1.06, 0.94], (2, 2), dtype="bfloat16")
+    assert compare_outputs(cand, ref, precision_tier="quant_8bit")[0] is True
+    with pytest.raises(ValueError, match="UNKNOWN_PRECISION_TIER"):
+        compare_outputs(cand, ref, precision_tier="no_such_tier")
+
+    # All-NaN / partial-NaN reference rejected in both compare_outputs and dual_reference
+    all_nan = _FakeTensor([math.nan, math.nan], (2,), dtype="bfloat16")
+    part_nan = _FakeTensor([math.nan, 1.0], (2,), dtype="bfloat16")
+    neg_inf = _FakeTensor([1.0, float("-inf")], (2,), dtype="bfloat16")
+    assert compare_outputs(all_nan, all_nan) == (False, float("inf"), float("inf"))
+    assert compare_outputs(part_nan, part_nan) == (False, float("inf"), float("inf"))
+    assert compare_outputs(neg_inf, neg_inf) == (True, 0.0, 0.0)
+
+    ok_an, _, _, errs_an = compare_outputs_dual_reference(
+        all_nan,
+        all_nan,
+        all_nan,
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=64,
+    )
+    assert ok_an is False and any(
+        "VERIFIER_PARITY_ALL_NAN_REFERENCE" in e for e in errs_an
+    )
+
+    ok_pn, _, _, errs_pn = compare_outputs_dual_reference(
+        part_nan,
+        part_nan,
+        part_nan,
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=64,
+    )
+    assert ok_pn is False and any("VERIFIER_PARITY_NAN_REFERENCE" in e for e in errs_pn)
+
+    ok_sn, _, _, errs_sn = compare_outputs_dual_reference(
+        _FakeTensor([1.0, 1.0], (2,), dtype="bfloat16"),
+        all_nan,
+        _FakeTensor([1.0, 1.0], (2,), dtype="float32"),
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=64,
+    )
+    assert ok_sn is False and any(
+        "VERIFIER_PARITY_ALL_NAN_REFERENCE" in e for e in errs_sn
+    )
+
+    ok_spn, _, _, errs_spn = compare_outputs_dual_reference(
+        _FakeTensor([1.0, 1.0], (2,), dtype="bfloat16"),
+        part_nan,
+        _FakeTensor([1.0, 1.0], (2,), dtype="float32"),
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=64,
+    )
+    assert ok_spn is False and any(
+        "VERIFIER_PARITY_NAN_REFERENCE" in e for e in errs_spn
+    )
+
+    ok_nf, _, _, errs_nf = compare_outputs_dual_reference(
+        _FakeTensor([1.0, float("inf")], (2,), dtype="bfloat16"),
+        _FakeTensor([1.0, 1.0], (2,), dtype="bfloat16"),
+        _FakeTensor([1.0, 1.0], (2,), dtype="float32"),
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=64,
+    )
+    assert ok_nf is False and any(
+        "VERIFIER_PARITY_NONFINITE_MISMATCH" in e for e in errs_nf
+    )
+
+    # Matching -inf passes dual reference
+    ok_ni, _, _, errs_ni = compare_outputs_dual_reference(
+        neg_inf,
+        neg_inf,
+        neg_inf,
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=64,
+    )
+    assert ok_ni is True and errs_ni == []
+
+    # Cosine-only degradation triggers VERIFIER_DUAL_REF_COSINE_EXCEEDED
+    fp32_c = _FakeTensor([1.0, 0.0, 0.0, 0.0], (4,), dtype="float32")
+    stock_c = _FakeTensor([1.0, 0.0, 0.0, 0.0], (4,), dtype="bfloat16")
+    # Small orthogonal tilt: rel_l2 = 0.02, stock_rel_l2 = 0.0, cand_cos ~ 0.9998 < min_cos ~ 0.99988
+    cand_tilt = _FakeTensor([1.0, 0.02, 0.0, 0.0], (4,), dtype="bfloat16")
+    ok_cos, _, _, errs_cos = compare_outputs_dual_reference(
+        cand_tilt,
+        stock_c,
+        fp32_c,
+        precision_tier="quant_4bit_nvfp4",
+        num_quant_blocks=4_194_304,
+        output_dtype="bfloat16",
+    )
+    assert ok_cos is False
+    assert any("VERIFIER_DUAL_REF_COSINE_EXCEEDED" in e for e in errs_cos)
+
+    # PyTree, empty, and discrete dual reference branches
+    empty_t = _FakeTensor([], (0,), dtype="bfloat16")
+    assert compare_outputs_dual_reference(
+        empty_t, empty_t, empty_t, precision_tier="quant_4bit_nvfp4"
+    ) == (True, 0.0, 0.0, [])
+    idx_ok = _FakeTensor([1, 2], (2,), dtype="int32")
+    idx_bad = _FakeTensor([1, 3], (2,), dtype="int32")
+    assert (
+        compare_outputs_dual_reference(
+            (neg_inf, idx_ok),
+            (neg_inf, idx_ok),
+            (neg_inf, idx_ok),
+            precision_tier="quant_4bit_nvfp4",
+        )[0]
+        is True
+    )
+    assert (
+        compare_outputs_dual_reference(
+            (neg_inf, idx_bad),
+            (neg_inf, idx_ok),
+            (neg_inf, idx_ok),
+            precision_tier="quant_4bit_nvfp4",
+        )[0]
+        is False
+    )
+    with pytest.raises(RuntimeError, match="structure mismatch"):
+        compare_outputs_dual_reference(
+            (neg_inf,),
+            (neg_inf, idx_ok),
+            (neg_inf, idx_ok),
+            precision_tier="quant_4bit_nvfp4",
+        )
+    with pytest.raises(RuntimeError, match="shape mismatch"):
+        compare_outputs_dual_reference(
+            neg_inf,
+            neg_inf,
+            _FakeTensor([1.0], (1,), dtype="float32"),
+            precision_tier="quant_4bit_nvfp4",
+        )
+
+    # Torch-like tensor path in compare_outputs_dual_reference
+    class _TorchStub:
+        def __init__(self, vals: list[float], dtype: str) -> None:
+            self._d = vals
+            self.shape = (len(vals),)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._d)
+
+        def detach(self) -> _TorchStub:
+            return self
+
+        def cpu(self) -> _TorchStub:
+            return self
+
+        def float(self) -> _TorchStub:
+            return _TorchStub(self._d, "float32")
+
+        def reshape(self, _n: int) -> _TorchStub:
+            return self
+
+        def tolist(self) -> list[float]:
+            return list(self._d)
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(Tensor=_TorchStub))
+    assert (
+        compare_outputs_dual_reference(
+            _TorchStub([1.01, 0.99], "bfloat16"),
+            _TorchStub([1.005, 0.995], "bfloat16"),
+            _TorchStub([1.0, 1.0], "float32"),
+            precision_tier="quant_4bit_nvfp4",
+            num_quant_blocks=1024,
+        )[0]
+        is True
+    )
+
+    # DtypeProfile / QuantFormatSpec helper coverage
+    fp4_prof = reg.require_dtype_profile("float4_e2m1fn_x2")
+    assert fp4_prof.unit_roundoff == pytest.approx(0.25)
+    assert fp4_prof.logical_element_bytes == pytest.approx(0.5)
+    assert reg.require_dtype_profile("float32").unit_roundoff == pytest.approx(2.0**-24)
+    assert reg.require_dtype_profile("int32").unit_roundoff == 0.0
+    assert "float4_e2m1fn_x2" in reg.roles_allowed_dtypes("weight")
+    assert reg.dtype_storage_bytes("float64") == 8
+    assert reg.dtype_storage_bytes("unknown_dt", default=7) == 7
+    assert reg.dtype_saturation_max("float8_e4m3fnuz") == 240.0
+    assert reg.dtype_saturation_max("unknown", arch="gfx942") == 240.0
+    assert reg.default_fp8_dtype_for_arch("gfx942") == "float8_e4m3fnuz"
+    assert reg.default_fp8_dtype_for_arch("gfx950") == "float8_e4m3fn"
+    assert reg.arch_supports_ocp_or_fnuz_fp8("nvidia", "sm_90a") is True
+    assert reg.is_quantized_dtype_or_format("nvfp4_w4a4") is True
+    assert reg.is_quantized_dtype_or_format("bfloat16") is False
+    assert reg.is_quantized_dtype_or_format(None) is False
+    assert reg.unpack_e2m1_byte(0x7F) == (-6.0, 6.0)
+    assert reg.unpack_e2m1_byte(0xF7) == (6.0, -6.0)
+    assert reg.quantize_scalar_to_profile(10.0, "float4_e2m1fn_x2") == 6.0
+    assert reg.quantize_scalar_to_profile(-10.0, "float4_e2m1fn_x2") == -6.0
+    assert reg.quantize_scalar_to_profile(2.5, "float4_e2m1fn_x2") == 2.0
+    assert reg.quantize_scalar_to_profile(5.0, "float4_e2m1fn_x2") == 4.0
+    assert reg.quantize_scalar_to_profile(0.25, "float4_e2m1fn_x2") == 0.0
+    assert math.isnan(reg.quantize_scalar_to_profile(float("nan"), "float8_e4m3fn"))
+    assert reg.quantize_scalar_to_profile(300.0, "float8_e4m3fnuz") == 240.0
+    assert reg.quantize_scalar_to_profile(1.25, "float32") == 1.25
+    assert reg.quantize_scalar_to_profile(1.25, "float8_e4m3fn") == 1.25
+    assert reg.quantize_scalar_to_profile(-0.0, "float8_e4m3fn") == 0.0
+    assert reg.quantize_scalar_to_profile(12.3, "int8") == 12.0
+    assert reg.canonical_dtype_name("c10::Half") == "float16"
+    assert reg.canonical_dtype_name("torch.bfloat16") == "bfloat16"
+    assert reg.canonical_dtype_name(None) == ""
+    assert reg.dtype_saturation_max("unknown") == 448.0
+    assert reg.roles_allowed_dtypes("weight", include_aliases=False)
+    assert reg.normalize_gpu_manufacturer("cuda") == "nvidia"
+    assert reg.normalize_gpu_manufacturer("rocm") == "amd"
+    assert reg.normalize_gpu_manufacturer("hygon") == "hygon"
+    assert reg.normalize_gpu_manufacturer("intel") == "intel"
+    assert reg.normalize_gpu_arch("nvidia", "compute_90a") == "sm_90a"
+    assert reg.normalize_gpu_arch("nvidia", "9.0a") == "sm_90a"
+    assert reg.normalize_gpu_arch("amd", "gfx942:sramecc+") == "gfx942"
+    assert reg.normalize_gpu_arch("nvidia", "bad arch/x") == ""
+    assert reg.pred_all_gpu("nvidia", "sm_60") is False
+    assert reg.pred_all_gpu("amd", "sm_90a") is False
+    assert reg.pred_all_gpu("nvidia", "gfx942") is False
+    assert reg.pred_all_gpu("nvidia", "unknown") is False
+    assert reg.pred_ocp_fp8_hardware_arch("amd", "gfx90a") is False
+    assert reg.pred_ocp_fp8_hardware_arch("amd", "gfx950") is True
+    assert reg.pred_ocp_fp8_hardware_arch("nvidia", "sm_89") is True
+    assert reg.pred_ocp_fp8_hardware_arch("nvidia", "unknown") is False
+    assert reg.pred_nvfp4_native_arch("amd", "gfx950") is False
+    assert reg.pred_mxfp4_native_arch("nvidia", "sm_100a") is True
+    assert reg.pred_mxfp4_native_arch("nvidia", "unknown") is False
+    assert reg.legal_dtypes_for_arch("unknown") == frozenset()
+    assert "float8_e4m3fn" in reg.legal_dtypes_for_arch("gfx950", category="all")
+    assert reg.validate_dtype_arch_legality("float8_e4m3fn", None) == "float8_e4m3fn"
+    with pytest.raises(ValueError, match="PARITY_UNSUPPORTED_DTYPE"):
+        reg.validate_dtype_arch_legality("unknown_dt", "sm_90a")
+    with pytest.raises(ValueError, match="FP8_DTYPE_REQUIRED"):
+        reg.validate_dtype_arch_legality("bfloat16", "sm_90a", require_fp8=True)
+    with pytest.raises(ValueError, match="FP8_ARCH_UNSUPPORTED"):
+        reg.validate_dtype_arch_legality(
+            "float8_e4m3fn", "bad_arch", manufacturer="cpu"
+        )
+    with pytest.raises(ValueError, match="UNKNOWN_QUANT_FORMAT"):
+        reg.require_quant_format_spec("bogus_qfmt")
+    with pytest.raises(ValueError, match="PARITY_UNSUPPORTED_DTYPE"):
+        reg.require_dtype_profile("bogus_dt")
+    with pytest.raises(ValueError, match="CAPTURE_UNIT_QUANT_ROLE_DTYPE_MISMATCH"):
+        reg.resolve_tensor_role_and_quant_spec(
+            capture_unit={
+                "quantFormat": "nvfp4_w4a4",
+                "inputs": [
+                    {"name": "weight", "dtype": "int32", "role": "weight"},
+                ],
+            }
+        )
+    with pytest.raises(ValueError, match="CAPTURE_UNIT_QUANT_ROLE_DTYPE_MISMATCH"):
+        reg.resolve_tensor_role_and_quant_spec(
+            capture_unit={
+                "inputs": [
+                    {
+                        "name": "weight",
+                        "dtype": "int32",
+                        "role": "weight",
+                        "quantFormat": "nvfp4_w4a4",
+                    },
+                ],
+            }
+        )
+    # Tier 1 capture_unit scalar quant_format + Tier 2 structural scale-pairing variants
+    _, qspec_scalar = reg.resolve_tensor_role_and_quant_spec(
+        capture_unit={
+            "localKernelKey": "vllm/0.34/nvidia/sm_100a/custom_op/1111111111111111",
+            "scalars": [{"name": "quant_format", "value": "mxfp4_w4a4"}],
+            "inputs": [{"name": "x", "dtype": "uint8"}],
+        }
+    )
+    assert qspec_scalar is not None and qspec_scalar.name == "mxfp4_w4a4"
+    roles_nv, qspec_nv = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "uint8"},
+            {"name": "w", "dtype": "uint8"},
+            {"name": "w_scale", "dtype": "float8_e4m3fn"},
+            {"name": "global_scale", "dtype": "float32"},
+            {"name": "bias", "dtype": "bfloat16"},
+            {"name": "mask", "dtype": "bool"},
+            {"name": "topk_ids", "dtype": "int32"},
+            {"name": "extra_state", "dtype": "float32"},
+        ]
+    )
+    assert qspec_nv is not None and qspec_nv.name == "nvfp4_w4a4"
+    assert roles_nv["w"] == "weight" and roles_nv["w_scale"] == "scale"
+    assert roles_nv["global_scale"] == "global_scale" and roles_nv["bias"] == "bias"
+    assert roles_nv["mask"] == "mask" and roles_nv["topk_ids"] == "routing_index"
+    assert roles_nv["extra_state"] == "state"
+    _, qspec_mx = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "bfloat16"},
+            {"name": "w", "dtype": "uint8"},
+            {"name": "w_scale", "dtype": "float8_e8m0fnu"},
+        ]
+    )
+    assert qspec_mx is not None and qspec_mx.name == "mxfp4_w4a16"
+    _, qspec_awq = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "float16"},
+            {"name": "qweight", "dtype": "int32"},
+            {"name": "scales", "dtype": "float16"},
+            {"name": "qzeros", "dtype": "int32"},
+        ]
+    )
+    assert qspec_awq is not None and qspec_awq.name == "w4a16_awq_int32"
+    _, qspec_i8 = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "int8"},
+            {"name": "w", "dtype": "int8"},
+            {"name": "w_scale", "dtype": "float32"},
+        ]
+    )
+    assert qspec_i8 is not None and qspec_i8.name == "int8_w8a8"
+    _, qspec_mxfp8 = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "float8_e4m3fn"},
+            {"name": "w", "dtype": "float8_e4m3fn"},
+            {"name": "w_scale", "dtype": "float8_e8m0fnu"},
+        ]
+    )
+    assert qspec_mxfp8 is not None and qspec_mxfp8.name == "mxfp8_e4m3"
+    _, qspec_fnuz = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "float8_e4m3fnuz"},
+            {"name": "w", "dtype": "float8_e4m3fnuz"},
+            {"name": "w_scale", "dtype": "float32"},
+        ]
+    )
+    assert qspec_fnuz is not None and qspec_fnuz.name == "fp8_fnuz_per_tensor"
+    _, qspec_e5m2 = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "x", "dtype": "float8_e5m2"},
+            {"name": "w", "dtype": "float8_e5m2"},
+            {"name": "w_scale", "dtype": "float32"},
+        ]
+    )
+    assert qspec_e5m2 is not None and qspec_e5m2.name == "fp8_e5m2_per_tensor"
+    assert (
+        reg.resolve_precision_tier(output_dtype="float8_e4m3fn").tier_id
+        == "quant_8bit_output"
+    )
+    assert (
+        reg.resolve_precision_tier(
+            output_dtype="float8_e5m2", is_output_quant_leaf=True
+        ).tier_id
+        == "quant_mid_low_bit"
+    )
+    assert (
+        reg.resolve_precision_tier(
+            input_dtypes=["float32"], output_dtype="float32"
+        ).tier_id
+        == "exact_fp32"
+    )
+    assert (
+        reg.resolve_precision_tier(input_dtypes=["float6_e3m2fn"]).tier_id
+        == "quant_mid_low_bit"
+    )
+    assert reg.resolve_precision_tier(input_dtypes=["int8"]).tier_id == "quant_8bit"
+
+
+def test_vectorized_torch_discrete_nonfinite_and_error_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise vectorized torch path branches in tensor_compare for >=95% branch coverage."""
+    import sys
+
+    from gpustack_engine_sentinel.tensor_compare import (
+        _try_vectorized_torch_compare,
+        _vector_norm_scaled,
+        is_discrete_or_packed_dtype,
+        is_low_bit_quant_float_dtype,
+        resolve_torch_dtype,
+        scaled_l2_distance_floats,
+        scaled_l2_norm_floats,
+    )
+
+    assert scaled_l2_norm_floats([0.0, 0.0]) == 0.0
+    assert scaled_l2_distance_floats([1.0, 2.0], [1.0, 2.0]) == 0.0
+    assert is_low_bit_quant_float_dtype("fp6_e3m2_custom") is True
+    assert is_discrete_or_packed_dtype("qint8") is True
+    assert (
+        is_discrete_or_packed_dtype(
+            "float32", SimpleNamespace(is_floating_point=lambda: False)
+        )
+        is True
+    )
+    assert resolve_torch_dtype(
+        SimpleNamespace(_FakeTensor=object, int32="i32", float16="f16"), "int32"
+    ) == ("int32", "i32")
+    assert resolve_torch_dtype(
+        SimpleNamespace(_FakeTensor=object, half="f16"), "float16"
+    ) == ("float16", "f16")
+    with pytest.raises(ValueError, match="does not expose required dtype"):
+        resolve_torch_dtype(SimpleNamespace(), "bfloat16")
+
+    class _FullVecTensor:
+        def __init__(self, data: list[Any], dtype: str = "bfloat16") -> None:
+            self._data = list(data)
+            self.shape = (len(self._data),)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._data)
+
+        def detach(self) -> _FullVecTensor:
+            return self
+
+        def contiguous(self) -> _FullVecTensor:
+            return self
+
+        def reshape(self, _dim: int) -> _FullVecTensor:
+            return self
+
+        def view(self, dtype: str) -> _FullVecTensor:
+            return _FullVecTensor([int(v) for v in self._data], dtype=dtype)
+
+        def to(self, dtype: str) -> _FullVecTensor:
+            if self.dtype == "float4_e2m1fn_x2" and dtype == "int64":
+                raise RuntimeError("cannot cast packed")
+            return _FullVecTensor(
+                [int(v) if "int" in dtype else float(v) for v in self._data],
+                dtype=dtype,
+            )
+
+        def float(self) -> _FullVecTensor:
+            if self.dtype == "vendor_exotic_f":
+                raise RuntimeError("no float cast")
+            return _FullVecTensor([float(v) for v in self._data], dtype="float32")
+
+        def abs(self) -> _FullVecTensor:
+            return _FullVecTensor([abs(v) for v in self._data], dtype=self.dtype)
+
+        def max(self) -> _FullVecTensor:
+            return _FullVecTensor([max(self._data)], dtype=self.dtype)
+
+        def sum(self) -> _FullVecTensor:
+            return _FullVecTensor([sum(self._data)], dtype=self.dtype)
+
+        def all(self) -> _FullVecTensor:
+            return _FullVecTensor([all(bool(v) for v in self._data)], dtype="bool")
+
+        def any(self) -> _FullVecTensor:
+            return _FullVecTensor([any(bool(v) for v in self._data)], dtype="bool")
+
+        def item(self) -> Any:
+            return self._data[0]
+
+        def clamp(self, **kwargs: float) -> _FullVecTensor:
+            lo = float(kwargs["min"])
+            return _FullVecTensor(
+                [max(float(v), lo) for v in self._data], dtype=self.dtype
+            )
+
+        def __ne__(self, other: _FullVecTensor) -> _FullVecTensor:  # type: ignore[override]
+            return _FullVecTensor(
+                [a != b for a, b in zip(self._data, other._data, strict=True)],
+                dtype="bool",
+            )
+
+        def __sub__(self, other: _FullVecTensor | float) -> _FullVecTensor:
+            if isinstance(other, _FullVecTensor):
+                return _FullVecTensor(
+                    [a - b for a, b in zip(self._data, other._data, strict=True)],
+                    dtype=self.dtype,
+                )
+            return _FullVecTensor([a - other for a in self._data], dtype=self.dtype)
+
+        def __add__(self, other: _FullVecTensor | float) -> _FullVecTensor:
+            if isinstance(other, _FullVecTensor):
+                return _FullVecTensor(
+                    [a + b for a, b in zip(self._data, other._data, strict=True)],
+                    dtype=self.dtype,
+                )
+            return _FullVecTensor([a + other for a in self._data], dtype=self.dtype)
+
+        def __radd__(self, other: float) -> _FullVecTensor:
+            return self.__add__(other)
+
+        def __mul__(self, other: _FullVecTensor | float) -> _FullVecTensor:
+            if isinstance(other, _FullVecTensor):
+                return _FullVecTensor(
+                    [a * b for a, b in zip(self._data, other._data, strict=True)],
+                    dtype=self.dtype,
+                )
+            return _FullVecTensor([a * other for a in self._data], dtype=self.dtype)
+
+        def __rmul__(self, other: float) -> _FullVecTensor:
+            return self.__mul__(other)
+
+        def __truediv__(self, other: _FullVecTensor | float) -> _FullVecTensor:
+            if isinstance(other, _FullVecTensor):
+                return _FullVecTensor(
+                    [a / b for a, b in zip(self._data, other._data, strict=True)],
+                    dtype=self.dtype,
+                )
+            return _FullVecTensor([a / other for a in self._data], dtype=self.dtype)
+
+        def __le__(self, other: _FullVecTensor | float) -> _FullVecTensor:
+            if isinstance(other, _FullVecTensor):
+                return _FullVecTensor(
+                    [a <= b for a, b in zip(self._data, other._data, strict=True)],
+                    dtype="bool",
+                )
+            return _FullVecTensor([a <= other for a in self._data], dtype="bool")
+
+        def __gt__(self, other: float) -> _FullVecTensor:
+            return _FullVecTensor([a > other for a in self._data], dtype="bool")
+
+        def __and__(self, other: _FullVecTensor) -> _FullVecTensor:
+            return _FullVecTensor(
+                [
+                    bool(a) and bool(b)
+                    for a, b in zip(self._data, other._data, strict=True)
+                ],
+                dtype="bool",
+            )
+
+        def __or__(self, other: _FullVecTensor) -> _FullVecTensor:
+            return _FullVecTensor(
+                [
+                    bool(a) or bool(b)
+                    for a, b in zip(self._data, other._data, strict=True)
+                ],
+                dtype="bool",
+            )
+
+    vec_torch = SimpleNamespace(
+        Tensor=_FullVecTensor,
+        int64="int64",
+        uint8="uint8",
+        isneginf=lambda t: _FullVecTensor(
+            [v == float("-inf") for v in t._data], dtype="bool"
+        ),
+        isfinite=lambda t: _FullVecTensor(
+            [math.isfinite(float(v)) for v in t._data], dtype="bool"
+        ),
+        zeros_like=lambda t: _FullVecTensor([0.0] * len(t._data), dtype=t.dtype),
+        where=lambda cond, a, b: _FullVecTensor(
+            [
+                av if bool(cv) else bv
+                for cv, av, bv in zip(cond._data, a._data, b._data, strict=True)
+            ],
+            dtype=a.dtype,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torch", vec_torch)
+
+    # _vector_norm_scaled fallback without linalg.vector_norm + scale <= 0
+    assert _vector_norm_scaled(vec_torch, _FullVecTensor([1.0, 1.0]), 0.0) == 0.0
+    assert _vector_norm_scaled(
+        vec_torch, _FullVecTensor([3.0, 4.0]), 1.0
+    ) == pytest.approx(5.0)
+
+    # Non-Tensor duck type returns None from _try_vectorized_torch_compare
+    assert (
+        _try_vectorized_torch_compare(
+            "bad",
+            "bad",
+            cand_dtype="bfloat16",
+            eff_atol=0.01,
+            eff_rtol=0.01,
+            min_matched_ratio=1.0,
+            min_cos=None,
+        )
+        is None
+    )
+    assert (
+        _try_vectorized_torch_compare(
+            SimpleNamespace(detach=lambda: None, reshape=lambda _: None),
+            SimpleNamespace(detach=lambda: None, reshape=lambda _: None),
+            cand_dtype="bfloat16",
+            eff_atol=0.01,
+            eff_rtol=0.01,
+            min_matched_ratio=1.0,
+            min_cos=None,
+        )
+        is None
+    )
+
+    # Empty, bool, int32, packed uint8-view, and vendor exotic uint8 fallback
+    assert compare_outputs(
+        _FullVecTensor([], "bfloat16"), _FullVecTensor([], "bfloat16")
+    ) == (True, 0.0, 0.0)
+    assert compare_outputs(
+        _FullVecTensor([True, False], "bool"), _FullVecTensor([True, False], "bool")
+    ) == (True, 0.0, 0.0)
+    assert compare_outputs(
+        _FullVecTensor([1, 2], "int32"), _FullVecTensor([1, 3], "int32")
+    ) == (False, 1.0, 1.0)
+    assert compare_outputs(
+        _FullVecTensor([1, 2], "float4_e2m1fn_x2"),
+        _FullVecTensor([1, 2], "float4_e2m1fn_x2"),
+    ) == (True, 0.0, 0.0)
+    assert compare_outputs(
+        _FullVecTensor([1, 2], "vendor_exotic_f"),
+        _FullVecTensor([1, 2], "vendor_exotic_f"),
+    ) == (True, 0.0, 0.0)
+
+    # Non-finite, zero-ref, rel_l2 fail, and min_cos fail on vectorized torch path
+    assert compare_outputs(
+        _FullVecTensor([math.nan, 1.0]), _FullVecTensor([math.nan, 1.0])
+    ) == (False, float("inf"), float("inf"))
+    assert compare_outputs(_FullVecTensor([0.0, 0.0]), _FullVecTensor([0.0, 0.0])) == (
+        True,
+        0.0,
+        0.0,
+    )
+    assert (
+        compare_outputs(_FullVecTensor([0.0, 1e-3]), _FullVecTensor([0.0, 0.0]))[0]
+        is False
+    )
+    assert (
+        compare_outputs(
+            _FullVecTensor([1.15, 0.85]),
+            _FullVecTensor([1.0, 1.0]),
+            precision_tier="quant_8bit",
+        )[0]
+        is False
+    )
+    assert (
+        compare_outputs(
+            _FullVecTensor([0.0, 0.0, 0.0, 0.0]),
+            _FullVecTensor([0.0, 0.0, 0.0, 0.0]),
+            precision_tier="quant_8bit",
+        )[0]
+        is True
+    )
+    assert (
+        compare_outputs(
+            _FullVecTensor([0.0, 1.0]),
+            _FullVecTensor([1.0, 0.0]),
+            atol=2.0,
+            rtol=2.0,
+            max_rel_l2=2.0,
+        )[0]
+        is True
+    )
+    assert _try_vectorized_torch_compare(
+        _FullVecTensor([0.0, 0.0]),
+        _FullVecTensor([0.0, 0.0]),
+        cand_dtype="bfloat16",
+        eff_atol=1.0,
+        eff_rtol=1.0,
+        min_matched_ratio=1.0,
+        min_cos=0.99,
+        max_rel_l2=None,
+    ) == (True, 0.0, 0.0)
+    # Vectorized cosine fail
+    assert (
+        _try_vectorized_torch_compare(
+            _FullVecTensor([1.0, 0.2]),
+            _FullVecTensor([1.0, 0.0]),
+            cand_dtype="bfloat16",
+            eff_atol=1.0,
+            eff_rtol=1.0,
+            min_matched_ratio=0.9,
+            min_cos=0.998,
+            max_rel_l2=0.5,
+        )[0]
+        is False
+    )
+    assert (
+        _try_vectorized_torch_compare(
+            _FullVecTensor([0.0, 0.0]),
+            _FullVecTensor([1.0, 0.0]),
+            cand_dtype="bfloat16",
+            eff_atol=2.0,
+            eff_rtol=2.0,
+            min_matched_ratio=0.9,
+            min_cos=0.998,
+            max_rel_l2=2.0,
+        )[0]
+        is False
+    )
+    # Additional tensor_compare edge guards
+    with pytest.raises(ValueError, match="max_rel_l2"):
+        compare_outputs(
+            _FakeTensor([1.0], (1,)), _FakeTensor([1.0], (1,)), max_rel_l2=True
+        )  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="not a valid tensor"):
+        validate_single_tensor_meta(None, _FakeTensor([1.0], (1,)))
+    with pytest.raises(RuntimeError, match="Unsupported output dtype"):
+        validate_single_tensor_meta(
+            _FakeTensor([1.0], (1,), dtype="complex64"),
+            _FakeTensor([1.0], (1,), dtype="complex64"),
+        )
