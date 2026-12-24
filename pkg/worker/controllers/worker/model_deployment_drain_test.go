@@ -512,6 +512,30 @@ func TestModelDeploymentDrainScript_WaitsForTheEngine(t *testing.T) {
 		assert.GreaterOrEqual(t, took, settle*time.Second, "the settle is served even then")
 		assert.Less(t, took, (settle+2)*time.Second)
 	})
+
+	t.Run("it returns on the second idle read of a body carrying none of the counted gauges", func(t *testing.T) {
+		t.Parallel()
+
+		// A render server's /metrics answers HTTP 200 with none of the in-flight series the hook
+		// counts, which is the shape a Tokenize Pod's listener serves. No counted gauge is a
+		// zero the hook may act on only because the whole body says so: the absence of every
+		// counted series on an endpoint that answered is the bounded-settle case, not a hold, and
+		// the hook must not read the missing gauges as work it keeps waiting on.
+		var reads atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reads.Add(1)
+			_, _ = fmt.Fprint(w, "# HELP python:process_virtual_memory_bytes Virtual memory size in bytes.\n"+
+				"# TYPE python:process_virtual_memory_bytes gauge\n"+
+				"python:process_virtual_memory_bytes 1.234e+08\n")
+		}))
+		defer srv.Close()
+
+		took := run(t, srv.URL+"/metrics")
+		assert.EqualValues(t, 2, reads.Load(),
+			"a body with no counted series is idle on the first read, so the hook leaves on the second")
+		assert.GreaterOrEqual(t, took, (settle+1)*time.Second, "the settle is served before the first read")
+		assert.Less(t, took, deadline*time.Second)
+	})
 }
 
 func TestModelDeploymentDrainSentinelModule_WaitsForTheEngine(t *testing.T) {

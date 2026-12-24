@@ -105,8 +105,11 @@ var modelDeploymentInFlightMetrics = map[string][]string{
 //
 // It is an exec of the image's own python3, invoking gpustack_engine_sentinel.drain when the
 // version-pinned engine sentinel package is mounted on PYTHONPATH and falling back to an inline
-// stdlib script on non-sentinel roles (such as CPU-only, Encode, or SGLang Ray). An httpGet hook
-// is not an option, because neither engine has a route that answers only once it is idle.
+// stdlib script on non-sentinel roles (such as CPU-only, Encode, Tokenize, or SGLang Ray). A
+// tokenizer's listener answers the scrape with none of the counted gauges, which the inline script
+// reads as idle, so its hook degenerates to the bounded settle rather than waiting on a series the
+// render server never publishes. An httpGet hook is not an option, because neither engine has a
+// route that answers only once it is idle.
 func modelDeploymentDrainHook(
 	engine string, port int32, scheme core.URIScheme, graceSeconds int64, useEngineSentinel bool,
 ) *core.LifecycleHandler {

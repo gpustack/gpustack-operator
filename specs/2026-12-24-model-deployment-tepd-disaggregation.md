@@ -404,7 +404,7 @@ Key conventions:
       Acceptance: `modelDeploymentTokenizerRole` selects `Tokenize` first; `Tokenize` is filtered out of `router.Input.Roles` after all role-indexed loops, omitted from `status.router.roles[]`, excluded from answering-role `ports` equality checks, and excluded from `controllable`/`unjudgeable`/`everyActivatable`/`hasUnmanagedRoles`; `llm-d-router` appends `role-kind!=tokenize` to `endpointSelectorTerms` only when `Tokenize` is declared; undivided `EndpointLabels` adds `role-kind=server` when `Tokenize` is declared and `sgl-router` skips `tokenize`; Router Deployment adds soft `Router -> Tokenize` hostname affinity (`weight: 50`) only when `Tokenize` is declared.
       Verify: `GOTOOLCHAIN=local go test ./pkg/worker/controllers/worker/ -count=1`
 
-- [ ] **T7 · Metrics subresource, group-forward probe, drain, and bounded-window retirement**
+- [x] **T7 · Metrics subresource, group-forward probe, drain, and bounded-window retirement**
       Blocked by: T2
       Owns: `pkg/worker/extensionapis/worker/model_deployment.metrics*.go`, `pkg/worker/controllers/worker/model_deployment_retirement*.go`, `pkg/worker/controllers/worker/model_deployment_drain*.go`, `pkg/worker/controllers/worker/model_deployment_group_forward_probe*.go`, `pkg/worker/controllers/worker/model_deployment_health*.go`
       Acceptance: Healthy `Tokenize` Pods with absent inference gauges are not marked partial in `/metrics`, while scrape/connection failures still mark partial (reconciled with T0 `/metrics` finding); `GroupForward` treats `Tokenize` as `NotApplicable`; `Tokenize` scale-down and retirement follow the bounded withdrawal + drain + settle window without treating absent gauges as idle.

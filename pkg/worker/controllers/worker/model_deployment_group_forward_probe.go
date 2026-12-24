@@ -348,6 +348,22 @@ func observeModelDeploymentGroupForward(
 		}
 	}
 
+	// A TOKENIZER IS ANSWERED THE SAME WAY, for the same reason read one line up. It renders
+	// prompts rather than serving tokens, so no completion request exists whose bound answer would
+	// prove anything about its forward path, at any engine or version: the render leg has no
+	// cross-member question this observation could ask. Asking anyway would spend a request against
+	// a render server that cannot answer it, and the only answer obtainable would be Unknown, which
+	// the health predicate reads as a hold on a healthy group. NotApplicable says the observation
+	// does not exist for the role, which keeps a healthy tokenizer out of the hold the way an
+	// encoder is kept out of it.
+	if workercore.ModelDeploymentRoleKindTokenize == ModelDeploymentEffectiveRoleKind(role) {
+		return modelDeploymentGroupForward{
+			State: modelDeploymentGroupForwardNotApplicable,
+			Reason: "a replica of the Tokenize role renders prompts rather than serving tokens, so its " +
+				"forward path has no cross-member request a bound answer could verify",
+		}
+	}
+
 	if !known {
 		return modelDeploymentGroupForwardUnsupportedFor(
 			"engine " + engineName + " has no group-forward observation this operator has verified",

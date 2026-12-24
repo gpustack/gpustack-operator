@@ -1647,6 +1647,111 @@ func TestModelDeploymentMetricsHandler_EncodePublishesNoTokenSeries(t *testing.T
 	}
 }
 
+// metricsTokenizerBareFixture is what a Tokenize Pod's render server serves: a scrape that
+// answers HTTP 200 and carries none of the language-model series. vllm launch render registers
+// the instrumentator's routes without the inference engine behind them, so the request queues and
+// the token accounting this snapshot reads are absent from a healthy listener, and this body says
+// exactly that rather than serving a language model with a name changed.
+const metricsTokenizerBareFixture = `# HELP python:process_virtual_memory_bytes Virtual memory size in bytes.
+# TYPE python:process_virtual_memory_bytes gauge
+python:process_virtual_memory_bytes 1.234e+08
+`
+
+// TestModelDeploymentMetricsHandler_TokenizePublishesNoTokenSeries asserts that a Tokenize Pod is
+// measured against the series a render server can actually publish, and that a scrape that fails
+// is still a failure of the whole snapshot rather than an absence the role excuses.
+//
+// A TOKENIZER RENDERS PROMPTS RATHER THAN SERVING TOKENS, so the render server behind it answers
+// /metrics with none of the language-model accounting this snapshot reads: no request queues, no
+// token windows and no prefix cache. Their absence is recorded with the role's own reason rather
+// than dropped, and none of it turns a healthy snapshot partial. A read that fails is different:
+// the listener was asked and did not answer, which is a failure whatever the role runs.
+func TestModelDeploymentMetricsHandler_TokenizePublishesNoTokenSeries(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		unreadable  bool
+		replicas    int32
+		wantPartial bool
+		wantMissing []worker.ModelDeploymentMetricMissing
+	}{
+		{
+			// THE HEALTHY SHAPE: the scrape answers and carries none of the inference gauges, so
+			// their absence carries the role's own reason and the snapshot stays whole.
+			name:     "one healthy tokenizer is not partial for the series it never publishes",
+			body:     metricsTokenizerBareFixture,
+			replicas: 1,
+			wantMissing: []worker.ModelDeploymentMetricMissing{
+				{Pod: "chat-tokenize-1", Source: "vllm:num_requests_running", Reason: modelDeploymentTokenizeNoRequestGauge},
+				{Pod: "chat-tokenize-1", Source: "vllm:num_requests_waiting", Reason: modelDeploymentTokenizeNoRequestGauge},
+			},
+		},
+		{
+			// THE QUEUES ARE STILL ASKED FOR, because a tokenizer that publishes one is reporting
+			// real in-flight render work, so it is measured on what it serves rather than excused
+			// from it.
+			name:     "a tokenizer exporting the request queues is measured on them",
+			body:     metricsEncoderFixture,
+			replicas: 1,
+		},
+		{
+			name:        "one healthy tokenizer beside an unreadable one is partial",
+			body:        metricsTokenizerBareFixture,
+			unreadable:  true,
+			replicas:    2,
+			wantPartial: true,
+			wantMissing: []worker.ModelDeploymentMetricMissing{
+				{Pod: "chat-tokenize-1", Source: "vllm:num_requests_running", Reason: modelDeploymentTokenizeNoRequestGauge},
+				{Pod: "chat-tokenize-1", Source: "vllm:num_requests_waiting", Reason: modelDeploymentTokenizeNoRequestGauge},
+				{Pod: "chat-tokenize-2", Source: "scrape", Reason: "metrics endpoint returned HTTP 500"},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			readable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer readable.Close()
+			refused := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer refused.Close()
+
+			md := metricsModelDeployment()
+			md.Spec.Roles = []workercore.ModelDeploymentRole{{
+				Name: "tokenize", Kind: workercore.ModelDeploymentRoleKindTokenize, Replicas: tc.replicas,
+			}}
+			host, port := metricsHostPort(t, readable)
+			first := metricsEnginePod(md, "chat-tokenize-1", host, port)
+			first.Labels["app.kubernetes.io/component"] = "tokenize"
+			objects := []ctrlcli.Object{md, first}
+			if tc.unreadable {
+				refusedHost, refusedPort := metricsHostPort(t, refused)
+				second := metricsEnginePod(md, "chat-tokenize-2", refusedHost, refusedPort)
+				second.Labels["app.kubernetes.io/component"] = "tokenize"
+				objects = append(objects, second)
+			}
+			cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objects...).Build()
+			h := &ModelDeploymentMetricsHandler{APIReader: cli, HTTPClient: readable.Client()}
+
+			obj, err := h.OnGet(context.Background(),
+				types.NamespacedName{Namespace: md.Namespace, Name: md.Name}, ctrlcli.GetOptions{})
+			require.NoError(t, err)
+
+			result := obj.(*worker.ModelDeploymentMetrics)
+			assert.Equal(t, tc.wantPartial, result.Partial)
+			// The order of missing[] is the order the sources were asked in, which is a map walk,
+			// so the cases assert membership rather than a sequence they cannot pin.
+			assert.ElementsMatch(t, tc.wantMissing, result.Missing)
+			assert.Empty(t, result.Latency,
+				"a tokenizer serves no tokens, so it has no latency window to report")
+			assert.Empty(t, result.CacheHits,
+				"a tokenizer holds no KV cache, so it has no cache-hit ratio to report")
+		})
+	}
+}
+
 // metricsHostPort is the address one fixture server is scraped at, for the tests that drive the
 // handler through a real listener rather than through a prepared read.
 func metricsHostPort(t *testing.T, server *httptest.Server) (host, port string) {
