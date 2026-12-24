@@ -304,3 +304,113 @@ def test_forge_baseline_rejects_pytorch_fallback_unattributed_and_handles_timeou
     )
     assert rep_to["status"] == "degraded"
     assert rep_to["entries"][0]["status"] in ("degraded", "failed")
+
+
+def test_forge_baseline_cold_l2_uses_clean_readonly_reduction_and_persisting_reset(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+
+    in_dir, key = _setup_input_dir(tmp_path)
+    out_file = tmp_path / "baseline" / "cold-l2-baselines.json"
+    scratch = (
+        str(tmp_path / "fb-cold-triton"),
+        str(tmp_path / "fb-cold-inductor"),
+        str(tmp_path / "fb-cold-cache"),
+    )
+
+    alloc_calls: list[tuple[int, int, tuple[int, ...], Any, Any]] = []
+    sum_calls: list[tuple[Any, Any]] = []
+    persisting_resets = [0]
+
+    class _FlushBuf:
+        def zero_(self) -> None:
+            raise AssertionError("dirty zero_() L2 write-flush must never be called")
+
+    def _fake_randint(
+        low: int, high: int, shape: tuple[int, ...], *, dtype: Any, device: Any
+    ) -> _FlushBuf:
+        alloc_calls.append((low, high, shape, dtype, device))
+        return _FlushBuf()
+
+    def _fake_sum(buf: Any, dtype: Any = None) -> int:
+        sum_calls.append((buf, dtype))
+        return 42
+
+    class _FakeGraph:
+        def replay(self) -> None:
+            return None
+
+    @contextlib.contextmanager
+    def _graph_ctx(_g: Any) -> Any:
+        yield
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.004
+
+    def _stock_op(x: Any) -> Any:
+        return x
+
+    _stock_op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+
+    class _FakePlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return _stock_op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    fake_torch = types.SimpleNamespace(
+        int32="int32",
+        int64="int64",
+        randint=_fake_randint,
+        sum=_fake_sum,
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+            Event=_FakeEvent,
+            CUDAGraph=_FakeGraph,
+            graph=_graph_ctx,
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: types.SimpleNamespace(
+                L2_cache_size=50 * 1024 * 1024
+            ),
+            cudart=lambda: types.SimpleNamespace(
+                cudaCtxResetPersistingL2Cache=lambda: (
+                    persisting_resets.__setitem__(0, persisting_resets[0] + 1) or 0
+                )
+            ),
+        ),
+    )
+
+    rep = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_file,
+        warmup_iters=1,
+        bench_iters=2,
+        plugin=_FakePlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep["status"] == "ok"
+    assert rep["timingMode"] == "cold_l2_graph"
+    assert rep["entries"][0]["localKernelKey"] == key
+    assert len(alloc_calls) == 1
+    low, high, shape, dt, dev = alloc_calls[0]
+    assert (low, high, dt, dev) == (0x01010101, 0x7F7F7F7F, "int32", "cuda")
+    assert shape == ((100 * 1024 * 1024) // 4,)
+    assert len(sum_calls) == 4  # 2 buckets * 2 bench_iters
+    assert all(dtype == "int64" for _, dtype in sum_calls)
+    assert persisting_resets[0] == 4

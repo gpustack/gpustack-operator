@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -320,10 +321,22 @@ def test_parent_timing_policy_cold_l2_empty_graph_and_anti_cheat_guards() -> Non
     with pytest.raises(RuntimeError, match="GRAPH_CAPTURE_FAILED"):
         fail_timer(lambda x: x, [_FakeTensor((4, 64), (64, 1), 0x1000)])
 
-    # 7. Cold-L2 flush buffer is zeroed outside timed events and mutable inputs are restored.
+    # 7. Cold-L2 flush uses clean read-only reduction + persisting-L2 reset outside timed events.
     flushes = [0]
-    flush_buf = SimpleNamespace(zero_=lambda: flushes.__setitem__(0, flushes[0] + 1))
+    persisting_resets = [0]
+    zero_writes = [0]
+
+    def _forbid_zero() -> None:
+        zero_writes[0] += 1
+        raise AssertionError("dirty zero_() L2 write-flush must not be called")
+
+    flush_buf = SimpleNamespace(zero_=_forbid_zero)
     cold_torch = SimpleNamespace(
+        int64="int64",
+        sum=lambda buf, dtype=None: (
+            flushes.__setitem__(0, flushes[0] + 1),
+            (buf, dtype),
+        )[1],
         cuda=SimpleNamespace(
             Event=lambda enable_timing=False: _FakeEvent(
                 enable_timing=enable_timing, elapsed_seq=[0.05, 0.04]
@@ -331,7 +344,12 @@ def test_parent_timing_policy_cold_l2_empty_graph_and_anti_cheat_guards() -> Non
             synchronize=lambda: None,
             CUDAGraph=_FakeGraph,
             graph=_noop_ctx,
-        )
+            cudart=lambda: SimpleNamespace(
+                cudaCtxResetPersistingL2Cache=lambda: (
+                    persisting_resets.__setitem__(0, persisting_resets[0] + 1) or 0
+                )
+            ),
+        ),
     )
     cold_timer = _make_call_timer(
         cold_torch,
@@ -345,6 +363,8 @@ def test_parent_timing_policy_cold_l2_empty_graph_and_anti_cheat_guards() -> Non
     ms_c, _ = cold_timer(lambda x: x, [_FakeTensor((4, 64), (64, 1), 0x2000)])
     assert abs(ms_c - 0.04) < 1e-9
     assert flushes[0] == 1
+    assert persisting_resets[0] == 1
+    assert zero_writes[0] == 0
 
 
 def test_storage_overlap_safe_output_poisoning_and_reference_determinism() -> None:
@@ -600,3 +620,674 @@ def test_raw_probe_metadata_and_event_summarization_are_op_agnostic() -> None:
         "topk_softmax",
     ]
     assert summary["window_elapsed_us"] == 1140.0
+
+
+def test_clean_readonly_l2_flush_allocation_and_persisting_reset_fallbacks() -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        DEFAULT_L2_FLUSH_MAX_BYTES,
+        DEFAULT_L2_FLUSH_MIN_BYTES,
+        _allocate_l2_flush_buffer,
+        _flush_l2_cache,
+        _reset_persisting_l2_cache,
+    )
+
+    # 1. Buffer allocates non-zero random int32 data sized [64 MiB, 256 MiB] (and None on CPU).
+    seen_allocs: list[tuple[int, int, tuple[int, ...], Any, Any]] = []
+
+    def _make_torch(l2_bytes: int, cudart_obj: Any = None) -> Any:
+        cuda_ns = SimpleNamespace(
+            current_device=lambda: 0,
+            get_device_properties=lambda _idx: SimpleNamespace(L2_cache_size=l2_bytes),
+        )
+        if cudart_obj is not None:
+            cuda_ns.cudart = lambda: cudart_obj
+        return SimpleNamespace(
+            int32="int32",
+            int64="int64",
+            randint=lambda lo, hi, shape, dtype=None, device=None: (
+                seen_allocs.append((lo, hi, shape, dtype, device)),
+                SimpleNamespace(shape=shape, dtype=dtype, device=device),
+            )[1],
+            sum=lambda buf, dtype=None: ("sum_sink", buf, dtype),
+            cuda=cuda_ns,
+        )
+
+    assert _allocate_l2_flush_buffer(_make_torch(32 * 1024 * 1024), "cpu") is None
+
+    buf_small = _allocate_l2_flush_buffer(_make_torch(8 * 1024 * 1024), "cuda")
+    assert buf_small is not None
+    assert seen_allocs[-1] == (
+        0x01010101,
+        0x7F7F7F7F,
+        (DEFAULT_L2_FLUSH_MIN_BYTES // 4,),
+        "int32",
+        "cuda",
+    )
+
+    buf_large = _allocate_l2_flush_buffer(_make_torch(256 * 1024 * 1024), "cuda")
+    assert buf_large is not None
+    assert seen_allocs[-1] == (
+        0x01010101,
+        0x7F7F7F7F,
+        (DEFAULT_L2_FLUSH_MAX_BYTES // 4,),
+        "int32",
+        "cuda",
+    )
+
+    # 2. _flush_l2_cache invokes cudaCtxResetPersistingL2Cache when present and uses read-only sum.
+    resets = [0]
+    cuda_torch = _make_torch(
+        50 * 1024 * 1024,
+        cudart_obj=SimpleNamespace(
+            cudaCtxResetPersistingL2Cache=lambda: (
+                resets.__setitem__(0, resets[0] + 1) or 0
+            )
+        ),
+    )
+
+    class _NoZeroBuf:
+        def zero_(self) -> None:
+            raise AssertionError("zero_() must never be called during L2 flush")
+
+    sink = _flush_l2_cache(_NoZeroBuf(), cuda_torch)
+    assert resets[0] == 1
+    assert sink[0] == "sum_sink" and sink[2] == "int64"
+
+    # 3. Gracefully skips when cudart or cudaCtxResetPersistingL2Cache is absent (ROCm/CPU) or errors.
+    rocm_torch = _make_torch(256 * 1024 * 1024, cudart_obj=None)
+    assert _reset_persisting_l2_cache(rocm_torch) is False
+    assert _flush_l2_cache(_NoZeroBuf(), rocm_torch)[0] == "sum_sink"
+
+    older_rt_torch = _make_torch(32 * 1024 * 1024, cudart_obj=SimpleNamespace())
+    assert _reset_persisting_l2_cache(older_rt_torch) is False
+
+    err_rt_torch = _make_torch(
+        32 * 1024 * 1024,
+        cudart_obj=SimpleNamespace(
+            cudaCtxResetPersistingL2Cache=lambda: (_ for _ in ()).throw(
+                RuntimeError("unsupported")
+            )
+        ),
+    )
+    assert _reset_persisting_l2_cache(err_rt_torch) is False
+    assert _flush_l2_cache(_NoZeroBuf(), err_rt_torch)[0] == "sum_sink"
+
+
+def test_guard_row_overrun_canary_float_and_int_eager_and_graph() -> None:
+    import math
+
+    from gpustack_engine_sentinel.forge_verifier import (
+        DEFAULT_GUARD_CANARY_ROWS,
+        _run_with_guard_row_canary,
+        verify_multi_buffer_cuda_graph_parity,
+    )
+
+    class _SliceableBufTensor:
+        _NEXT_PTR = 0x500000
+
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "float32",
+            backing: list[Any] | None = None,
+            offset: int = 0,
+            ptr: int | None = None,
+        ) -> None:
+            self.shape = tuple(int(d) for d in shape)
+            self.dtype = dtype
+            self.device = "cuda"
+            self._offset = offset
+            n = 1
+            for d in self.shape:
+                n *= d
+            self._backing = backing if backing is not None else [0] * n
+            if ptr is None:
+                ptr = _SliceableBufTensor._NEXT_PTR
+                _SliceableBufTensor._NEXT_PTR += 0x10000
+            self._ptr = ptr
+
+        @property
+        def _vals(self) -> list[Any]:
+            n = self.numel()
+            return self._backing[self._offset : self._offset + n]
+
+        def numel(self) -> int:
+            n = 1
+            for d in self.shape:
+                n *= d
+            return n
+
+        def element_size(self) -> int:
+            return 2 if self.dtype in ("bfloat16", "float16") else 4
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def fill_(self, val: Any) -> _SliceableBufTensor:
+            n = self.numel()
+            for i in range(self._offset, self._offset + n):
+                self._backing[i] = val
+            return self
+
+        def __getitem__(self, key: Any) -> _SliceableBufTensor:
+            if isinstance(key, slice):
+                start = 0 if key.start is None else int(key.start)
+                stop = self.shape[0] if key.stop is None else int(key.stop)
+                row_width = self.numel() // max(1, self.shape[0])
+                new_shape = (stop - start, *self.shape[1:])
+                return _SliceableBufTensor(
+                    new_shape,
+                    dtype=self.dtype,
+                    backing=self._backing,
+                    offset=self._offset + start * row_width,
+                    ptr=self._ptr + start * row_width * self.element_size(),
+                )
+            raise TypeError(f"Unsupported slice: {key!r}")
+
+        def clone(self) -> _SliceableBufTensor:
+            return _SliceableBufTensor(
+                self.shape, dtype=self.dtype, backing=list(self._vals)
+            )
+
+        def copy_(self, src: _SliceableBufTensor) -> _SliceableBufTensor:
+            vals = src._vals
+            for i, v in enumerate(vals):
+                self._backing[self._offset + i] = v
+            return self
+
+        def detach(self) -> _SliceableBufTensor:
+            return self
+
+        def cpu(self) -> _SliceableBufTensor:
+            return self
+
+    class _ReplayGraph:
+        def __init__(self) -> None:
+            self.fn: Any = None
+
+        def replay(self) -> None:
+            assert self.fn is not None
+            self.fn()
+
+    captured_graphs: list[_ReplayGraph] = []
+
+    @contextlib.contextmanager
+    def _capture_ctx(g: _ReplayGraph, pool: Any = None) -> Any:
+        del pool
+        captured_graphs.append(g)
+        yield
+
+    fake_torch = SimpleNamespace(
+        empty=lambda shape, dtype="float32", device="cuda": _SliceableBufTensor(
+            tuple(shape), dtype=dtype
+        ),
+        cuda=SimpleNamespace(
+            synchronize=lambda: None,
+            CUDAGraph=_ReplayGraph,
+            graph=_capture_ctx,
+            graph_pool_handle=lambda: "pool-0",
+        ),
+    )
+
+    # 1. Float/FP8 and int eager canary checks pass on clean writes and fail closed on overrun.
+    for dt, val_fn in (
+        ("bfloat16", lambda v: float(v) * 2.0),
+        ("float8_e4m3fn", lambda v: float(v) * 2.0),
+        ("int32", lambda v: int(v) + 7),
+    ):
+        x = _SliceableBufTensor((4, 2), dtype=dt, backing=[1, 2, 3, 4, 5, 6, 7, 8])
+        seen_out_backing_len = [0]
+
+        def _make_cand(
+            overrun: bool,
+            _val_fn: Any = val_fn,
+            _seen_len: list[int] = seen_out_backing_len,
+        ) -> Any:
+            def _cand(
+                inp: _SliceableBufTensor, *, out: _SliceableBufTensor | None = None
+            ) -> _SliceableBufTensor:
+                if out is None:
+                    res = _SliceableBufTensor(inp.shape, dtype=inp.dtype)
+                else:
+                    res = out
+                    _seen_len[0] = len(res._backing)
+                for i, v in enumerate(inp._vals):
+                    res._backing[res._offset + i] = _val_fn(v)
+                if overrun and out is not None:
+                    # Simulate unpredicated M-tail tile store writing into row M.
+                    res._backing[res._offset + inp.numel()] = _val_fn(1)
+                return res
+
+            return _cand
+
+        clean_out = _run_with_guard_row_canary(
+            fake_torch, _make_cand(False), [x], label=f"clean-{dt}"
+        )
+        assert clean_out.shape == (4, 2)
+        assert seen_out_backing_len[0] == (4 + DEFAULT_GUARD_CANARY_ROWS) * 2
+        if dt == "int32":
+            assert clean_out._vals == [8, 9, 10, 11, 12, 13, 14, 15]
+        else:
+            assert all(math.isfinite(float(v)) for v in clean_out._vals)
+
+        with pytest.raises(RuntimeError, match="GUARD_ROW_OVERRUN"):
+            _run_with_guard_row_canary(
+                fake_torch, _make_cand(True), [x], label=f"overrun-{dt}"
+            )
+
+    # 2. Graph-replay canary catches overrun during replay AND verifies re-poisoning across rounds.
+    def _make_graph_cand(overrun_on_replay: bool) -> Any:
+        def _cand(
+            inp: _SliceableBufTensor, *, out: _SliceableBufTensor | None = None
+        ) -> _SliceableBufTensor:
+            target = (
+                out
+                if out is not None
+                else _SliceableBufTensor(inp.shape, dtype=inp.dtype)
+            )
+
+            def _exec() -> None:
+                for i, v in enumerate(inp._vals):
+                    target._backing[target._offset + i] = float(v) * 2.0
+                if overrun_on_replay and out is not None:
+                    target._backing[target._offset + inp.numel() + 1] = 1.25
+
+            _exec()
+            if captured_graphs:
+                captured_graphs[-1].fn = _exec
+            return target
+
+        return _cand
+
+    def _ref(inp: _SliceableBufTensor) -> _SliceableBufTensor:
+        return _SliceableBufTensor(
+            inp.shape, dtype=inp.dtype, backing=[float(v) * 2.0 for v in inp._vals]
+        )
+
+    b0 = [_SliceableBufTensor((2, 2), dtype="float32", backing=[1.0, 2.0, 3.0, 4.0])]
+    b1 = [_SliceableBufTensor((2, 2), dtype="float32", backing=[5.0, 6.0, 7.0, 8.0])]
+    rounds = [
+        [
+            [
+                [
+                    _SliceableBufTensor(
+                        (2, 2), dtype="float32", backing=[10.0, 11.0, 12.0, 13.0]
+                    )
+                ],
+                [
+                    _SliceableBufTensor(
+                        (2, 2), dtype="float32", backing=[-4.0, -3.0, -2.0, -1.0]
+                    )
+                ],
+            ],
+            [
+                [
+                    _SliceableBufTensor(
+                        (2, 2), dtype="float32", backing=[20.0, 21.0, 22.0, 23.0]
+                    )
+                ],
+                [
+                    _SliceableBufTensor(
+                        (2, 2), dtype="float32", backing=[-8.0, -7.0, -6.0, -5.0]
+                    )
+                ],
+            ],
+        ]
+    ]
+
+    captured_graphs.clear()
+    ok_res = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=_make_graph_cand(False),
+        ref_fn=_ref,
+        torch_mod=fake_torch,
+        bucket_arg_sets=[[b0, b1]],
+        mutated_rounds=rounds,
+    )
+    assert ok_res["passed"] is True
+
+    captured_graphs.clear()
+    bad_res = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=_make_graph_cand(True),
+        ref_fn=_ref,
+        torch_mod=fake_torch,
+        bucket_arg_sets=[[b0, b1]],
+        mutated_rounds=rounds,
+    )
+    assert bad_res["passed"] is False
+    assert "GUARD_ROW_OVERRUN" in bad_res["reason"]
+
+
+def test_stale_replay_distance_check_unit_and_graph_integration() -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        _check_stale_replay_distance,
+        verify_multi_buffer_cuda_graph_parity,
+    )
+
+    class _SimpleTensor:
+        _NEXT_PTR = 0x700000
+
+        def __init__(
+            self,
+            vals: list[float | int],
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "float32",
+            ptr: int | None = None,
+        ) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.device = "cuda"
+            if ptr is None:
+                ptr = _SimpleTensor._NEXT_PTR
+                _SimpleTensor._NEXT_PTR += 0x10000
+            self._ptr = ptr
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def clone(self) -> _SimpleTensor:
+            return _SimpleTensor(list(self._vals), self.shape, dtype=self.dtype)
+
+        def copy_(self, src: _SimpleTensor) -> _SimpleTensor:
+            self._vals = list(src._vals)
+            return self
+
+        def detach(self) -> _SimpleTensor:
+            return self
+
+        def cpu(self) -> _SimpleTensor:
+            return self
+
+    # 1. Direct unit checks: fresh passes, stale fails, partial-row stale fails, identical ref skips cleanly.
+    ref_old = _SimpleTensor([1.0, 2.0, 3.0, 4.0], (2, 2))
+    ref_new = _SimpleTensor([1.5, 2.5, 3.5, 4.5], (2, 2))
+
+    ok_fresh, _ = _check_stale_replay_distance(
+        _SimpleTensor([1.49, 2.51, 3.49, 4.51], (2, 2)), ref_new, ref_old
+    )
+    assert ok_fresh is True
+
+    ok_stale, reason_stale = _check_stale_replay_distance(
+        _SimpleTensor([1.0, 2.0, 3.0, 4.0], (2, 2)), ref_new, ref_old
+    )
+    assert ok_stale is False
+    assert "STALE_REPLAY_DETECTED" in reason_stale
+
+    # Row 0 updated, row 1 still stale from ref_old -> caught by per-row stale distance check!
+    ok_partial, reason_partial = _check_stale_replay_distance(
+        _SimpleTensor([1.5, 2.5, 3.0, 4.0], (2, 2)), ref_new, ref_old
+    )
+    assert ok_partial is False
+    assert "STALE_REPLAY_DETECTED" in reason_partial
+
+    # Identical ref_new == ref_old never false-fails.
+    ok_same, _ = _check_stale_replay_distance(ref_old, ref_old, ref_old)
+    assert ok_same is True
+
+    # Discrete/int stale replay detection.
+    int_old = _SimpleTensor([1, 2, 3, 4], (2, 2), dtype="int32")
+    int_new = _SimpleTensor([5, 6, 7, 8], (2, 2), dtype="int32")
+    assert _check_stale_replay_distance(int_new, int_new, int_old)[0] is True
+    assert _check_stale_replay_distance(int_old, int_new, int_old)[0] is False
+
+    # 2. Integration with verify_multi_buffer_cuda_graph_parity:
+    # A stale replay stuck at capture-time values is rejected with STALE_REPLAY_DETECTED.
+    class _StaleGraph:
+        def replay(self) -> None:
+            # Does not re-read mutated static input -> output stays stuck at capture-time values.
+            return None
+
+    @contextlib.contextmanager
+    def _ctx(_g: _StaleGraph, pool: Any = None) -> Any:
+        del pool
+        yield
+
+    stale_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            synchronize=lambda: None,
+            CUDAGraph=_StaleGraph,
+            graph=_ctx,
+            graph_pool_handle=lambda: "pool-stale",
+        )
+    )
+
+    def _stale_cand(inp: _SimpleTensor) -> _SimpleTensor:
+        return _SimpleTensor([float(v) * 2.0 for v in inp._vals], inp.shape)
+
+    b0 = [_SimpleTensor([1.0, 2.0, 3.0, 4.0], (2, 2))]
+    b1 = [_SimpleTensor([2.0, 3.0, 4.0, 5.0], (2, 2))]
+    rounds = [
+        [
+            [
+                [_SimpleTensor([5.0, 6.0, 7.0, 8.0], (2, 2))],
+                [_SimpleTensor([-3.0, -2.0, -1.0, 0.0], (2, 2))],
+            ],
+            [
+                [_SimpleTensor([6.0, 7.0, 8.0, 9.0], (2, 2))],
+                [_SimpleTensor([-4.0, -3.0, -2.0, -1.0], (2, 2))],
+            ],
+        ]
+    ]
+    res = verify_multi_buffer_cuda_graph_parity(
+        cand_fn=_stale_cand,
+        ref_fn=_stale_cand,
+        torch_mod=stale_torch,
+        bucket_arg_sets=[[b0, b1]],
+        mutated_rounds=rounds,
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    assert res["passed"] is False
+    assert "STALE_REPLAY_DETECTED" in res["reason"]
+
+
+def test_stale_replay_bit_exact_bf16_row_quantization_and_warning_on_fault(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from gpustack_engine_sentinel.forge_verifier import _check_stale_replay_distance
+
+    class _QuantTensor:
+        def __init__(
+            self, vals: list[float], shape: tuple[int, ...], dtype: str
+        ) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+    # Bit-exact BF16 quantization of FP32 ref_new=3.8510 is 3.84375, closer to ref_old=3.8440
+    # than ref_new=3.8510, yet delta=0.0070 is well below 4 * rtol * scale -> MUST PASS.
+    ro = _QuantTensor([3.8440, 1.0000], (2, 1), dtype="float32")
+    rn = _QuantTensor([3.8510, 4.0000], (2, 1), dtype="float32")
+    cand = _QuantTensor([3.84375, 4.0000], (2, 1), dtype="bfloat16")
+    ok, reason = _check_stale_replay_distance(cand, rn, ro, atol=1e-2, rtol=1e-2)
+    assert ok is True, reason
+
+    # FP8 e4m3fn 1-ULP quantization (delta ~ 5% < 4 * 2e-2 = 8%) also passes without false positive.
+    fp8_ro = _QuantTensor([1.00, 1.00], (2, 1), dtype="float32")
+    fp8_rn = _QuantTensor([1.05, 3.00], (2, 1), dtype="float32")
+    fp8_cand = _QuantTensor([1.00, 3.00], (2, 1), dtype="float8_e4m3fn")
+    ok_fp8, reason_fp8 = _check_stale_replay_distance(
+        fp8_cand, fp8_rn, fp8_ro, atol=1e-2, rtol=1e-2
+    )
+    assert ok_fp8 is True, reason_fp8
+
+    # Uninspectable tensor logs a warning instead of failing open silently.
+    class _BrokenTensor:
+        shape = (2, 2)
+        dtype = "float32"
+
+        def tolist(self) -> list[float]:
+            raise RuntimeError("simulated copy fault")
+
+    with caplog.at_level(logging.WARNING):
+        ok_broken, _ = _check_stale_replay_distance(
+            _BrokenTensor(), _BrokenTensor(), _BrokenTensor(), label="broken-slot"
+        )
+    assert ok_broken is True
+    assert any("stale-replay check skipped" in rec.message for rec in caplog.records)
+
+
+def test_guard_row_byte_cap_nanless_fp6_fallback_and_structured_slot_key(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        MAX_GUARD_CANARY_BYTES,
+        VerificationThresholds,
+        _allocate_guard_row_backing,
+        _check_guard_row_canary,
+        _save_tensor_payload,
+        _verify_graph_gate_outputs,
+    )
+
+    allocated_shapes: list[tuple[int, ...]] = []
+
+    class _LightSliceTensor:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "bfloat16",
+            elem_size: int = 2,
+            saturate_nan: bool = False,
+            cell: list[Any] | None = None,
+        ) -> None:
+            self.shape = tuple(int(d) for d in shape)
+            self.dtype = dtype
+            self._elem_size = elem_size
+            self._saturate_nan = saturate_nan
+            self._cell = cell if cell is not None else [0.0]
+            self.device = "cuda"
+
+        def element_size(self) -> int:
+            return self._elem_size
+
+        def data_ptr(self) -> int:
+            return 0x1000
+
+        def fill_(self, val: Any) -> _LightSliceTensor:
+            if self._saturate_nan and isinstance(val, float) and val != val:
+                self._cell[0] = 6.0
+            else:
+                self._cell[0] = val
+            return self
+
+        @property
+        def _vals(self) -> list[Any]:
+            # Only allocate a compact representative slice for small test tensors.
+            n = 1
+            for d in self.shape:
+                n *= d
+            return [self._cell[0]] * min(n, 16)
+
+        def __getitem__(self, key: slice) -> _LightSliceTensor:
+            start = 0 if key.start is None else int(key.start)
+            stop = self.shape[0] if key.stop is None else int(key.stop)
+            return _LightSliceTensor(
+                (stop - start, *self.shape[1:]),
+                dtype=self.dtype,
+                elem_size=self._elem_size,
+                saturate_nan=self._saturate_nan,
+                cell=self._cell,
+            )
+
+    def _empty(
+        shape: tuple[int, ...], dtype: str = "bfloat16", device: str = "cuda"
+    ) -> Any:
+        del device
+        allocated_shapes.append(tuple(shape))
+        return _LightSliceTensor(
+            tuple(shape),
+            dtype=dtype,
+            elem_size=2 if dtype == "bfloat16" else 1,
+            saturate_nan=(dtype == "float6_e3m2fn"),
+        )
+
+    fake_torch = SimpleNamespace(empty=_empty)
+
+    # 1. 3D BF16 tensor (2, 1024, 1024): row_bytes = 2 MiB -> capped to 16 MiB // 2 MiB = 8 guard rows.
+    t_3d = _LightSliceTensor((2, 1024, 1024), dtype="bfloat16", elem_size=2)
+    alloc_3d = _allocate_guard_row_backing(fake_torch, t_3d, guard_rows=64)
+    assert alloc_3d is not None
+    backing_3d, view_3d, _ = alloc_3d
+    assert view_3d.shape == (2, 1024, 1024)
+    assert backing_3d.shape == (
+        2 + (MAX_GUARD_CANARY_BYTES // (2 * 1024 * 1024)),
+        1024,
+        1024,
+    )
+    assert allocated_shapes[-1] == (10, 1024, 1024)
+
+    # 2. Huge 3D BF16 tensor (1, 4096, 8192): row_bytes = 64 MiB > 16 MiB cap -> returns None cleanly.
+    t_huge = _LightSliceTensor((1, 4096, 8192), dtype="bfloat16", elem_size=2)
+    assert _allocate_guard_row_backing(fake_torch, t_huge, guard_rows=64) is None
+
+    # 3. NaN-less FP6 format saturating fill_(nan) falls back to finite poison (-3.5) and catches overrun.
+    t_fp6 = _LightSliceTensor(
+        (2, 2), dtype="float6_e3m2fn", elem_size=1, saturate_nan=True
+    )
+    alloc_fp6 = _allocate_guard_row_backing(fake_torch, t_fp6, guard_rows=4)
+    assert alloc_fp6 is not None
+    backing_fp6, _view_fp6, poison_fp6 = alloc_fp6
+    assert poison_fp6 == ("value", -3.5)
+    _check_guard_row_canary(backing_fp6, 2, poison_fp6, fake_torch)
+    backing_fp6._cell[0] = 1.0
+    with pytest.raises(RuntimeError, match="GUARD_ROW_OVERRUN"):
+        _check_guard_row_canary(backing_fp6, 2, poison_fp6, fake_torch)
+
+    # 4. _verify_graph_gate_outputs uses explicit structured (bk_idx, buf_idx) slot keys
+    #    independent of display label formatting.
+    class _PayloadTensor:
+        def __init__(self, vals: list[float], shape: tuple[int, ...]) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = "float32"
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+        def clone(self) -> _PayloadTensor:
+            return _PayloadTensor(list(self._vals), self.shape)
+
+        def detach(self) -> _PayloadTensor:
+            return self
+
+        def cpu(self) -> _PayloadTensor:
+            return self
+
+    stale_out_path = tmp_path / "stale_out.bin"
+    init_in = [_PayloadTensor([1.0, 2.0, 3.0, 4.0], (2, 2))]
+    mutated_in = [_PayloadTensor([10.0, 20.0, 30.0, 40.0], (2, 2))]
+    # Candidate returns stale init output instead of mutated output.
+    stale_cand = _PayloadTensor([1.0, 2.0, 3.0, 4.0], (2, 2))
+    load_torch = SimpleNamespace(
+        _FakeTensor=lambda vals, shape, dtype="float32": _PayloadTensor(vals, shape),
+        float32="float32",
+    )
+    _save_tensor_payload(load_torch, stale_cand, stale_out_path)
+    gate_ok, _, _, report = _verify_graph_gate_outputs(
+        torch_mod=load_torch,
+        ref_fn=lambda x: x,
+        io_dir=tmp_path,
+        op_family="rmsnorm",
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        cuda_sync=None,
+        graph_gate_spec={"bucket_init_paths": [["init"]]},
+        graph_zero_token_out_path=None,
+        graph_non_contig_check=None,
+        graph_replay_checks=[
+            (stale_out_path, mutated_in, "custom-display-label-no-round-token", (0, 0))
+        ],
+        graph_replay_init_refs={(0, 0): init_in},
+    )
+    assert gate_ok is False
+    assert "STALE_REPLAY_DETECTED" in report["reason"]
