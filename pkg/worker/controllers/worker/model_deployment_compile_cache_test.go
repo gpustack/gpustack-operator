@@ -957,17 +957,17 @@ func TestModelDeploymentCompileCacheEnvironmentAffectsTheCache(t *testing.T) {
 	}
 }
 
-// TestModelDeploymentCompileCacheVolumes pins the volume a managed role mounts: the host path the
-// subpath resolves to, created on demand, and mounted where the engine's cache root points.
+// TestModelDeploymentCompileCacheVolumes pins the volume a managed role mounts: the model-scoped
+// host directory, created on demand, and mounted at ModelDeploymentCompileCacheMountPath.
 func TestModelDeploymentCompileCacheVolumes(t *testing.T) {
-	subPath := "nvidia-vllm/m-0123456789abcdef0123456789abcdef/tp1-pp1-dp1-ep1-cp1_1-deadbeef"
+	modelSubPath := "nvidia-vllm/m-0123456789abcdef0123456789abcdef"
 
-	volume, mount := modelDeploymentCompileCacheVolumes(subPath)
+	volume, mount := modelDeploymentCompileCacheVolumes(modelSubPath)
 
 	assert.Equal(t, ModelDeploymentCompileCacheVolumeName, volume.Name)
 	require.NotNil(t, volume.HostPath, "the cache is a host directory, not a claim")
 	assert.Equal(t,
-		DefaultModelDeploymentCompileCacheHostDir+"/"+subPath, volume.HostPath.Path)
+		DefaultModelDeploymentCompileCacheHostDir+"/"+modelSubPath, volume.HostPath.Path)
 	require.NotNil(t, volume.HostPath.Type)
 	assert.Equal(t, core.HostPathDirectoryOrCreate, *volume.HostPath.Type,
 		"the directory is created on first write rather than demanded up front")
@@ -975,24 +975,39 @@ func TestModelDeploymentCompileCacheVolumes(t *testing.T) {
 	assert.Equal(t, ModelDeploymentCompileCacheVolumeName, mount.Name)
 	assert.Equal(t, ModelDeploymentCompileCacheMountPath, mount.MountPath)
 	assert.False(t, mount.ReadOnly, "an engine writes its compiled graphs into the cache")
-	assert.Empty(t, mount.SubPath, "the whole directory is the role's own")
+	assert.Empty(t, mount.SubPath, "the whole model directory is mounted for tiered subdirectories")
 }
 
 // TestModelDeploymentCompileCacheDefaultedEnv pins which engine is told where its cache lives, and
 // that the names are DEFAULTED: a role supplying its own keeps it, so neither name may be owned.
 func TestModelDeploymentCompileCacheDefaultedEnv(t *testing.T) {
+	layout := modelDeploymentCompileCacheLayout{
+		ModelSubPath:  "nvidia-sglang/m-0123456789abcdef0123456789abcdef",
+		JITSubDir:     "jit/11223344",
+		CompileSubDir: "tp8-pp1-dp1-ep4-cp1_1-deadbeef",
+	}
+
 	cases := []struct {
 		name    string
 		engine  string
+		layout  modelDeploymentCompileCacheLayout
 		wantEnv []core.EnvVar
 	}{
 		{
-			name:    "vLLM is told where its cache root is",
+			name:    "vLLM without host layout points at mount root",
 			engine:  workercore.ModelDeploymentEngineVLLM,
 			wantEnv: []core.EnvVar{{Name: "VLLM_CACHE_ROOT", Value: ModelDeploymentCompileCacheMountPath}},
 		},
 		{
-			name:   "SGLang spells the root and extra JIT/DeepGEMM caches its own way",
+			name:   "vLLM with host layout isolates compiled graph leaf",
+			engine: workercore.ModelDeploymentEngineVLLM,
+			layout: layout,
+			wantEnv: []core.EnvVar{
+				{Name: "VLLM_CACHE_ROOT", Value: ModelDeploymentCompileCacheMountPath + "/" + layout.CompileSubDir},
+			},
+		},
+		{
+			name:   "SGLang without host layout points root and JIT caches under mount root",
 			engine: workercore.ModelDeploymentEngineSGLang,
 			wantEnv: []core.EnvVar{
 				{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath},
@@ -1001,15 +1016,26 @@ func TestModelDeploymentCompileCacheDefaultedEnv(t *testing.T) {
 			},
 		},
 		{
+			name:   "SGLang with host layout isolates compiled graph leaf and places JIT caches under jit tier",
+			engine: workercore.ModelDeploymentEngineSGLang,
+			layout: layout,
+			wantEnv: []core.EnvVar{
+				{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath + "/" + layout.CompileSubDir},
+				{Name: "SGLANG_JIT_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath + "/" + layout.JITSubDir + "/sglang-jit"},
+				{Name: "SGLANG_DG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath + "/" + layout.JITSubDir + "/deep_gemm"},
+			},
+		},
+		{
 			name:    "an engine with no such variable gets nothing rather than a wrong one",
 			engine:  "Triton",
+			layout:  layout,
 			wantEnv: nil,
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			assert.Equal(t, c.wantEnv, modelDeploymentCompileCacheDefaultedEnv(c.engine))
+			assert.Equal(t, c.wantEnv, modelDeploymentCompileCacheDefaultedEnv(c.engine, c.layout))
 		})
 	}
 
@@ -1030,6 +1056,99 @@ func TestModelDeploymentCompileCacheDefaultedEnv(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestBuildModelDeploymentCompileCacheLayout_ThreeTierIsolation pins the isolation boundaries of
+// the three tiers: model-scoped weights survive everything for that model; JIT caches survive
+// KernelManifestDigest, parallelism, and flag edits while isolating image and TORCH_CUDA_ARCH_LIST;
+// compiled graph leaves isolate all compilation factors including KernelManifestDigest.
+func TestBuildModelDeploymentCompileCacheLayout_ThreeTierIsolation(t *testing.T) {
+	baseIn := newCompileCacheInput(func(in *ModelDeploymentCompileCacheInput) {
+		in.Deployment.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
+		in.Deployment.Spec.Engine.Image = "lmsysorg/sglang:v1.0.1"
+		in.Role.Image = ""
+		in.Role.ExtraArgs = []string{"--tp-size", "8", "--ep-size", "4", "--max-model-len", "32768"}
+	})
+	base, err := buildModelDeploymentCompileCacheLayout(baseIn)
+	require.NoError(t, err)
+	fullSubPath, err := BuildModelDeploymentCompileCacheSubPath(baseIn)
+	require.NoError(t, err)
+	assert.Equal(t, fullSubPath, base.CompileSubPath())
+	assert.True(t, strings.HasPrefix(base.JITSubDir, "jit/"), "JITSubDir must live under jit/: %s", base.JITSubDir)
+
+	cases := []struct {
+		name              string
+		mutate            func(*ModelDeploymentCompileCacheInput)
+		sameModelSubPath  bool
+		sameJITSubDir     bool
+		sameCompileSubDir bool
+	}{
+		{
+			name: "promoting KernelManifestDigest isolates only compiled graphs",
+			mutate: func(in *ModelDeploymentCompileCacheInput) {
+				in.KernelManifestDigest = "sha256:" + strings.Repeat("a", 64)
+			},
+			sameModelSubPath:  true,
+			sameJITSubDir:     true,
+			sameCompileSubDir: false,
+		},
+		{
+			name: "changing EP and flags keeps model weights and JIT caches stable",
+			mutate: func(in *ModelDeploymentCompileCacheInput) {
+				in.Role.ExtraArgs = []string{"--tp-size", "8", "--ep-size", "8", "--max-model-len", "65536"}
+			},
+			sameModelSubPath:  true,
+			sameJITSubDir:     true,
+			sameCompileSubDir: false,
+		},
+		{
+			name: "upgrading engine image keeps model weights stable while isolating JIT and compiled graphs",
+			mutate: func(in *ModelDeploymentCompileCacheInput) {
+				in.Deployment.Spec.Engine.Image = "lmsysorg/sglang:v1.1.0"
+			},
+			sameModelSubPath:  true,
+			sameJITSubDir:     false,
+			sameCompileSubDir: false,
+		},
+		{
+			name: "changing TORCH_CUDA_ARCH_LIST keeps model weights stable while isolating JIT and compiled graphs",
+			mutate: func(in *ModelDeploymentCompileCacheInput) {
+				in.Role.Env = []workercore.ModelDeploymentEnvVar{{Name: "TORCH_CUDA_ARCH_LIST", Value: "9.0a"}}
+			},
+			sameModelSubPath:  true,
+			sameJITSubDir:     false,
+			sameCompileSubDir: false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := newCompileCacheInput(func(in *ModelDeploymentCompileCacheInput) {
+				in.Deployment.Spec.Engine.Name = workercore.ModelDeploymentEngineSGLang
+				in.Deployment.Spec.Engine.Image = "lmsysorg/sglang:v1.0.1"
+				in.Role.Image = ""
+				in.Role.ExtraArgs = []string{"--tp-size", "8", "--ep-size", "4", "--max-model-len", "32768"}
+				c.mutate(in)
+			})
+			got, err := buildModelDeploymentCompileCacheLayout(in)
+			require.NoError(t, err)
+			if c.sameModelSubPath {
+				assert.Equal(t, base.ModelSubPath, got.ModelSubPath)
+			} else {
+				assert.NotEqual(t, base.ModelSubPath, got.ModelSubPath)
+			}
+			if c.sameJITSubDir {
+				assert.Equal(t, base.JITSubDir, got.JITSubDir)
+			} else {
+				assert.NotEqual(t, base.JITSubDir, got.JITSubDir)
+			}
+			if c.sameCompileSubDir {
+				assert.Equal(t, base.CompileSubDir, got.CompileSubDir)
+			} else {
+				assert.NotEqual(t, base.CompileSubDir, got.CompileSubDir)
+			}
+		})
+	}
 }
 
 // TestModelDeploymentCompileCacheSubPathIsStable checks the property the whole table rests on: the

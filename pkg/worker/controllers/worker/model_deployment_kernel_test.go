@@ -227,7 +227,7 @@ func TestModelDeploymentKernel_RenderAndZeroChurnParity(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, strconv.Itoa(modelDeploymentRenderVersion), basePod.Annotations[modelDeploymentRenderVersionAnnotation])
-	assert.Equal(t, 9, modelDeploymentRenderVersion, "modelDeploymentRenderVersion must remain 9")
+	assert.Equal(t, 10, modelDeploymentRenderVersion, "modelDeploymentRenderVersion must remain 10")
 	assert.False(t, modelDeploymentPodHasVolume(basePod, modelDeploymentKernelVolumeName))
 	_, hasKernelEnv := envValue(basePod, modelDeploymentKernelArtifactDirEnv)
 	assert.False(t, hasKernelEnv)

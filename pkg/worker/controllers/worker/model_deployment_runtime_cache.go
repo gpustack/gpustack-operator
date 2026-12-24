@@ -2,6 +2,7 @@ package worker
 
 import (
 	"path"
+	"slices"
 
 	core "k8s.io/api/core/v1"
 
@@ -115,37 +116,66 @@ const (
 
 	// modelDeploymentCCacheDirEnv is where ccache stores compiler objects during JIT builds.
 	modelDeploymentCCacheDirEnv = "CCACHE_DIR"
+
+	// modelDeploymentDefaultHuggingFaceCachePath is the default HF_HOME path inside standard
+	// root-based engine containers. When a user mounts a volume overlapping this path, defaulted
+	// HF_HUB_CACHE and HF_XET_CACHE are omitted so the user's mount is honored.
+	modelDeploymentDefaultHuggingFaceCachePath = "/root/.cache/huggingface"
 )
 
-// modelDeploymentRuntimeCache is one cache environment name and the subdirectory of the cache
-// mount it owns.
+// modelDeploymentRuntimeCacheScope selects which tier inside ModelDeploymentCompileCacheMountPath
+// a runtime cache entry lives in.
+type modelDeploymentRuntimeCacheScope uint8
+
+const (
+	// modelDeploymentRuntimeCacheScopeModel places weight and download caches directly under
+	// the model-scoped mount root (/var/lib/gpustack/cache/<subDir>), surviving parallelism,
+	// flag, image, and KernelManifestDigest changes.
+	modelDeploymentRuntimeCacheScopeModel modelDeploymentRuntimeCacheScope = iota
+
+	// modelDeploymentRuntimeCacheScopeJIT places hardware/engine kernel JIT caches under
+	// jit/<jitHash8>/<subDir> (when an accelerated host layout is active), surviving
+	// KernelManifestDigest, parallelism, and flag changes while staying isolated across image
+	// or TORCH_CUDA_ARCH_LIST upgrades.
+	modelDeploymentRuntimeCacheScopeJIT
+
+	// modelDeploymentRuntimeCacheScopeCompile places compiled-graph caches under
+	// <shape>-<hash8>/<subDir> (when an accelerated host layout is active), isolated by image,
+	// parallelism, compilation-affecting flags/env, and KernelManifestDigest.
+	modelDeploymentRuntimeCacheScopeCompile
+)
+
+// modelDeploymentRuntimeCache is one cache environment name, its subdirectory, and its tier scope.
 type modelDeploymentRuntimeCache struct {
 	// Name is the environment variable the library reads.
 	Name string
 
-	// SubDir is the directory under the cache mount the name is rendered to.
+	// SubDir is the directory under the tier's root the name is rendered to.
 	SubDir string
+
+	// Scope selects which tier inside the cache mount owns this subdirectory.
+	Scope modelDeploymentRuntimeCacheScope
 }
 
 // modelDeploymentRuntimeCaches is the table of the caches an engine opens while it starts, in
 // the order they are rendered. The order is fixed so that a rendered environment is the same
 // document every time.
 var modelDeploymentRuntimeCaches = []modelDeploymentRuntimeCache{
-	{Name: modelDeploymentHFHubCacheEnv, SubDir: "hf-hub"},
-	{Name: modelDeploymentHFXetCacheEnv, SubDir: "xet"},
-	{Name: modelDeploymentPIPCacheDirEnv, SubDir: "pip"},
-	{Name: modelDeploymentTorchHomeEnv, SubDir: "torch"},
-	{Name: modelDeploymentFlashInferWorkspaceBaseEnv, SubDir: "flashinfer"},
-	{Name: modelDeploymentTorchInductorCacheDirEnv, SubDir: "inductor"},
-	{Name: modelDeploymentTritonCacheDirEnv, SubDir: "triton"},
-	{Name: modelDeploymentDGJITCacheDirEnv, SubDir: "deep_gemm"},
-	{Name: modelDeploymentTorchExtensionsDirEnv, SubDir: "torch-extensions"},
-	{Name: modelDeploymentTVMFFICacheDirEnv, SubDir: "tvm-ffi"},
-	{Name: modelDeploymentCUDACachePathEnv, SubDir: "nv"},
-	{Name: modelDeploymentAITERJITDirEnv, SubDir: "aiter"},
-	{Name: modelDeploymentMIOpenUserDBPathEnv, SubDir: "miopen/db"},
-	{Name: modelDeploymentMIOpenCustomCacheDirEnv, SubDir: "miopen/cache"},
-	{Name: modelDeploymentCCacheDirEnv, SubDir: "ccache"},
+	{Name: modelDeploymentHFHubCacheEnv, SubDir: "hf-hub", Scope: modelDeploymentRuntimeCacheScopeModel},
+	{Name: modelDeploymentHFXetCacheEnv, SubDir: "xet", Scope: modelDeploymentRuntimeCacheScopeModel},
+	{Name: modelDeploymentPIPCacheDirEnv, SubDir: "pip", Scope: modelDeploymentRuntimeCacheScopeModel},
+	{Name: modelDeploymentTorchHomeEnv, SubDir: "torch", Scope: modelDeploymentRuntimeCacheScopeModel},
+	{Name: modelDeploymentFlashInferWorkspaceBaseEnv, SubDir: "flashinfer", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentTorchInductorCacheDirEnv, SubDir: "inductor", Scope: modelDeploymentRuntimeCacheScopeCompile},
+	{Name: modelDeploymentTritonCacheDirEnv, SubDir: "triton", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentDGJITCacheDirEnv, SubDir: "deep_gemm", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentTorchExtensionsDirEnv, SubDir: "torch-extensions", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentTVMFFICacheDirEnv, SubDir: "tvm-ffi", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentCUDACachePathEnv, SubDir: "nv", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentAITERJITDirEnv, SubDir: "aiter", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentMIOpenUserDBPathEnv, SubDir: "miopen/db", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentMIOpenCustomCacheDirEnv, SubDir: "miopen/cache", Scope: modelDeploymentRuntimeCacheScopeJIT},
+	{Name: modelDeploymentCCacheDirEnv, SubDir: "ccache", Scope: modelDeploymentRuntimeCacheScopeJIT},
 }
 
 // modelDeploymentRuntimeCacheEnvNames are the names of the table, for the registry that
@@ -168,8 +198,24 @@ var modelDeploymentRuntimeCacheEnvNames = []string{
 	modelDeploymentCCacheDirEnv,
 }
 
+// modelDeploymentIsHuggingFaceCacheEnv reports whether name is a Hugging Face cache directory
+// variable whose default takes precedence over HF_HOME and ~/.cache/huggingface.
+func modelDeploymentIsHuggingFaceCacheEnv(name string) bool {
+	return name == modelDeploymentHFHubCacheEnv || name == modelDeploymentHFXetCacheEnv
+}
+
+// modelDeploymentHuggingFaceCacheMountOverridden reports whether a role's additionalVolumes
+// mounts a path covering the default Hugging Face cache directory (/root/.cache/huggingface).
+func modelDeploymentHuggingFaceCacheMountOverridden(
+	additionalVolumes []workercore.ModelDeploymentAdditionalVolume,
+) bool {
+	return slices.ContainsFunc(additionalVolumes, func(v workercore.ModelDeploymentAdditionalVolume) bool {
+		return modelDeploymentCompileCachePathsOverlap(v.MountPath, modelDeploymentDefaultHuggingFaceCachePath)
+	})
+}
+
 // modelDeploymentRuntimeCacheDefaultedEnv returns the defaulted environment entries that point
-// an engine's startup caches at the host-backed cache mount.
+// an engine's startup caches into the mounted cache layout.
 //
 // IT IS A DEFAULT AND NOT AN OWNERSHIP. A role that sets one of these names keeps its own
 // value: the operator claims only the default, and the volume mounted at
@@ -178,18 +224,30 @@ var modelDeploymentRuntimeCacheEnvNames = []string{
 // An engine the operator does not know gets nothing rather than a wrong path. The names belong
 // to the libraries an engine may or may not carry, so a name the operator cannot vouch for
 // would be a claim about an engine it has never seen.
-func modelDeploymentRuntimeCacheDefaultedEnv(engine string) []core.EnvVar {
+func modelDeploymentRuntimeCacheDefaultedEnv(
+	engine string, layout modelDeploymentCompileCacheLayout,
+) []core.EnvVar {
 	switch engine {
 	case workercore.ModelDeploymentEngineVLLM, workercore.ModelDeploymentEngineSGLang:
 	default:
 		return nil
 	}
 
+	jitRoot := layout.jitMountPath()
+	compileRoot := layout.compileMountPath()
+
 	env := make([]core.EnvVar, 0, len(modelDeploymentRuntimeCaches))
 	for _, c := range modelDeploymentRuntimeCaches {
+		base := ModelDeploymentCompileCacheMountPath
+		switch c.Scope {
+		case modelDeploymentRuntimeCacheScopeJIT:
+			base = jitRoot
+		case modelDeploymentRuntimeCacheScopeCompile:
+			base = compileRoot
+		}
 		env = append(env, core.EnvVar{
 			Name:  c.Name,
-			Value: path.Join(ModelDeploymentCompileCacheMountPath, c.SubDir),
+			Value: path.Join(base, c.SubDir),
 		})
 	}
 

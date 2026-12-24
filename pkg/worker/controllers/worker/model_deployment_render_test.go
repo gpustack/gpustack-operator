@@ -2247,52 +2247,57 @@ func TestRenderModelDeploymentPod_CompileCacheMountsOnManagedRoles(t *testing.T)
 // not say so at all -- and the whole point of mounting the cache rather than hard-coding a path
 // into an argument is that the path stays negotiable.
 func TestRenderModelDeploymentPod_CompileCacheRootIsDefaultedNotOwned(t *testing.T) {
+	at := newRenderAcceleratorType()
 	for _, tc := range []struct {
 		name      string
 		engine    string
 		variable  string
 		userValue string
-		want      string
+		want      func(modelDeploymentCompileCacheLayout) string
 	}{
 		{
-			name:   "vllm is pointed at the mounted cache",
+			name:   "vllm is pointed at its isolated compile leaf inside the mounted cache",
 			engine: workercore.ModelDeploymentEngineVLLM, variable: "VLLM_CACHE_ROOT",
-			want: ModelDeploymentCompileCacheMountPath,
+			want: func(l modelDeploymentCompileCacheLayout) string { return l.compileMountPath() },
 		},
 		{
 			name:   "a user entry replaces the vllm default",
 			engine: workercore.ModelDeploymentEngineVLLM, variable: "VLLM_CACHE_ROOT",
-			userValue: "/mnt/scratch/vllm", want: "/mnt/scratch/vllm",
+			userValue: "/mnt/scratch/vllm",
+			want:      func(modelDeploymentCompileCacheLayout) string { return "/mnt/scratch/vllm" },
 		},
 		{
-			name:   "sglang is pointed at the mounted cache",
+			name:   "sglang is pointed at its isolated compile leaf inside the mounted cache",
 			engine: workercore.ModelDeploymentEngineSGLang, variable: "SGLANG_CACHE_DIR",
-			want: ModelDeploymentCompileCacheMountPath,
+			want: func(l modelDeploymentCompileCacheLayout) string { return l.compileMountPath() },
 		},
 		{
 			name:   "a user entry replaces the sglang default",
 			engine: workercore.ModelDeploymentEngineSGLang, variable: "SGLANG_CACHE_DIR",
-			userValue: "/mnt/scratch/sglang", want: "/mnt/scratch/sglang",
+			userValue: "/mnt/scratch/sglang",
+			want:      func(modelDeploymentCompileCacheLayout) string { return "/mnt/scratch/sglang" },
 		},
 		{
-			name:   "sglang jit cache is pointed at the mounted cache",
+			name:   "sglang jit cache is pointed at the jit tier inside the mounted cache",
 			engine: workercore.ModelDeploymentEngineSGLang, variable: "SGLANG_JIT_CACHE_DIR",
-			want: ModelDeploymentCompileCacheMountPath + "/sglang-jit",
+			want: func(l modelDeploymentCompileCacheLayout) string { return l.jitMountPath() + "/sglang-jit" },
 		},
 		{
 			name:   "a user entry replaces the sglang jit default",
 			engine: workercore.ModelDeploymentEngineSGLang, variable: "SGLANG_JIT_CACHE_DIR",
-			userValue: "/mnt/scratch/sglang-jit", want: "/mnt/scratch/sglang-jit",
+			userValue: "/mnt/scratch/sglang-jit",
+			want:      func(modelDeploymentCompileCacheLayout) string { return "/mnt/scratch/sglang-jit" },
 		},
 		{
-			name:   "sglang deep_gemm cache is pointed at the mounted cache",
+			name:   "sglang deep_gemm cache is pointed at the jit tier inside the mounted cache",
 			engine: workercore.ModelDeploymentEngineSGLang, variable: "SGLANG_DG_CACHE_DIR",
-			want: ModelDeploymentCompileCacheMountPath + "/deep_gemm",
+			want: func(l modelDeploymentCompileCacheLayout) string { return l.jitMountPath() + "/deep_gemm" },
 		},
 		{
 			name:   "a user entry replaces the sglang deep_gemm default",
 			engine: workercore.ModelDeploymentEngineSGLang, variable: "SGLANG_DG_CACHE_DIR",
-			userValue: "/mnt/scratch/deep_gemm", want: "/mnt/scratch/deep_gemm",
+			userValue: "/mnt/scratch/deep_gemm",
+			want:      func(modelDeploymentCompileCacheLayout) string { return "/mnt/scratch/deep_gemm" },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2305,11 +2310,17 @@ func TestRenderModelDeploymentPod_CompileCacheRootIsDefaultedNotOwned(t *testing
 					}
 				}
 			})
+			layout, err := buildModelDeploymentCompileCacheLayout(ModelDeploymentCompileCacheInput{
+				Deployment:      md,
+				Role:            &md.Spec.Roles[0],
+				AcceleratorType: at,
+			})
+			require.NoError(t, err)
 
-			value, found := envValue(renderOne(t, md, newRenderAcceleratorType()), tc.variable)
+			value, found := envValue(renderOne(t, md, at), tc.variable)
 
 			require.True(t, found, "the engine is told where its cache lives")
-			assert.Equal(t, tc.want, value)
+			assert.Equal(t, tc.want(layout), value)
 		})
 	}
 

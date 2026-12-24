@@ -259,8 +259,11 @@ worker restarts without an extra CRD field. Unparseable messages release the hol
   sentinel lazily loads `dispatch-manifest.json` before CUDA/HIP Graph capture without mutating
   `VLLM_PLUGINS` or `argv`. Each rank reports `loaded_kernel_keys`, `dispatch_manifest_digest`,
   and optional `kernel_load_error` (`unsupported_kernel_artifact`) on
-  `GET /gpustack/v1/runtime_config` and `GET /gpustack/v1/ready`. `ModelDeployment` folds
-  `KernelManifestDigest` into `ModelDeploymentCompileCacheInput` to isolate compile caches.
+  `/gpustack/v1/runtime_config` and `/gpustack/v1/ready`.
+- **Compile-cache isolation**: `ModelDeployment` folds `KernelManifestDigest` into
+  `ModelDeploymentCompileCacheInput` to isolate compiled-graph leaves (`VLLM_CACHE_ROOT`,
+  `SGLANG_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`) while preserving weights and JIT caches under
+  `<model-identity>`.
 
 ### Engine plugin host
 
