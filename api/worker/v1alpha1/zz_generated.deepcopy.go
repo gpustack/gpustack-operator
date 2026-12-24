@@ -3548,6 +3548,16 @@ func (in *ModelDeploymentForgerSLOGateSpec) DeepCopyInto(out *ModelDeploymentFor
 		x := (*in).DeepCopy()
 		*out = &x
 	}
+	if in.WarmupSeconds != nil {
+		in, out := &in.WarmupSeconds, &out.WarmupSeconds
+		*out = new(int32)
+		**out = **in
+	}
+	if in.MaxStabilizationWindows != nil {
+		in, out := &in.MaxStabilizationWindows, &out.MaxStabilizationWindows
+		*out = new(int32)
+		**out = **in
+	}
 	return
 }
 

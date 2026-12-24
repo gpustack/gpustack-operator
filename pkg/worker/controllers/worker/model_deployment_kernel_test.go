@@ -1938,7 +1938,9 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 		require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
 		slot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
 		require.True(t, held)
-		assert.Nil(t, slot.CanaryHold, "canary window should wait for post-ready warmup on single-replica rollout")
+		require.NotNil(t, slot.CanaryHold, "canary hold must persist during post-ready warmup")
+		require.NotNil(t, slot.CanaryHold.WarmupEndsAt)
+		assert.False(t, slot.CanaryHold.WarmupCompleted)
 
 		*clockNow = clockNow.Add(45 * time.Second)
 		_, err = mdRec.Reconcile(context.Background(), mdReq)
@@ -1948,7 +1950,10 @@ func TestModelDeploymentKernel_TwoSlotCanarySLOGateHoldPassFailAndInconclusive(t
 		slot, held = modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
 		require.True(t, held)
 		require.NotNil(t, slot.CanaryHold)
+		assert.Nil(t, slot.CanaryHold.WarmupEndsAt)
+		assert.True(t, slot.CanaryHold.WarmupCompleted)
 		require.NotNil(t, slot.CanaryHold.WindowStartedAt)
+		assert.Equal(t, clockNow.Unix(), slot.CanaryHold.WindowStartedAt.Unix())
 	})
 
 	t.Run("InconclusiveRevert reverts slot 1 without quarantining MKA after maxInconclusiveWindows", func(t *testing.T) {
@@ -2821,4 +2826,725 @@ func TestModelDeploymentKernel_CanaryColdStartOneTimeWarmupDiscardAndCoRunningSt
 		assert.Equal(t, modelDeploymentCanaryVerdictInconclusiveRevert, slot2.CanaryHold.Verdict)
 		assert.Equal(t, "CanarySLOInconclusive", slot2.CanaryHold.Reason)
 	})
+}
+
+func TestModelDeploymentKernel_RealisticPodReadyTimestampFullWindowWarmup(t *testing.T) {
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+
+	for _, replicas := range []int32{1, 2} {
+		t.Run(fmt.Sprintf("replicas=%d full 120s post-ready warmup resets cleanly at t=120s and passes", replicas), func(t *testing.T) {
+			clockNow := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+
+			mka := newNodeStoreKernelArtifact("warmup-forger-decode-gen-1", "team-a", "1", "2", func(a *workercore.ModelKernelArtifact) {
+				a.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{
+					Name: "warmup-forger",
+					UID:  "mdf-uid-warmup",
+				}
+				a.Spec.Compatibility.KernelKeys = []string{targetKey}
+			})
+			store := &workercore.NodeModelStore{
+				ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+				Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+				Status: workercore.NodeModelStoreStatus{
+					Models: []workercore.NodeModelStoreModel{{
+						Digest: mka.Status.Resolved.ManifestDigest,
+						State:  workercore.NodeModelStoreModelStateReady,
+						Source: workercore.NodeModelStoreModelSourceForge,
+					}},
+				},
+			}
+			mdf := &workercore.ModelDeploymentForger{
+				ObjectMeta: meta.ObjectMeta{
+					Namespace:  "team-a",
+					Name:       "warmup-forger",
+					UID:        "mdf-uid-warmup",
+					Generation: 1,
+					Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+				},
+				Spec: workercore.ModelDeploymentForgerSpec{
+					TargetRef: core.LocalObjectReference{Name: "qwen"},
+					Mode:      workercore.ModelDeploymentForgerModeActive,
+					Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode", MaxKernelsPerGeneration: 4, MinSpeedupRatio: "1.05"}},
+					Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+						MaxRetainedGenerations: 2,
+						FailureTimeoutSeconds:  600,
+						SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+							Enabled:                     true,
+							ObservationWindowSeconds:    120,
+							MinSamples:                  30,
+							MaxGoodputRegressionPercent: ptr.To(resource.MustParse("2")),
+							RequireKernelDispatchHits:   ptr.To(true),
+							MaxInconclusiveWindows:      3,
+						},
+					},
+				},
+				Status: workercore.ModelDeploymentForgerStatus{
+					ObservedGeneration: 1,
+					Binding:            &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-qwen-uid", TargetName: "qwen", Term: 1},
+					Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+						Name:                 "decode",
+						Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+						ActiveGeneration:     1,
+						ActiveKernelArtifact: mka.Name,
+						SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+							PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+								GoodputRequestsPerSecond:         forgerDecimalQuantity(1.0),
+								GoodputGenerationTokensPerSecond: forgerDecimalQuantity(280.0),
+								SampleCount:                      120,
+								LatencyQuantile:                  "0.95",
+							},
+						},
+					}},
+				},
+			}
+			bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+				ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1,
+			})
+			require.NoError(t, err)
+			md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+				d.Spec.Roles[0].Replicas = replicas
+				d.Annotations = map[string]string{
+					workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON),
+				}
+			})
+			cli := newForgerTestFakeClient(md, mka, mdf, store, newForgerTestNode("node-0"))
+			dispatchDigest := mka.Status.Resolved.DispatchManifestDigest
+
+			var phase atomic.Int32 // 0=t0 warmup init, 1=t60 mid-warmup, 2=t120 warmup end, 3=t245 scored pass
+			mdRec := &ModelDeploymentReconciler{
+				Client:    cli,
+				APIReader: cli,
+				Recorder:  ctrlrecord.NewFakeRecorder(64),
+				clock:     func() time.Time { return clockNow },
+				runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+					return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 1}, nil
+				},
+				KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, p *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+					if modelDeploymentPodKernelVolumeSource(p) == nil {
+						peerTPS := 280.0
+						if phase.Load() >= 2 {
+							peerTPS = 285.0
+						}
+						return &ModelDeploymentKernelRuntimeState{
+							BootID: "boot-peer-0",
+							Ready:  true,
+							GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+								BootID:                           "boot-peer-0",
+								WindowSeconds:                    120,
+								TotalCompleted:                   120,
+								NGood:                            120,
+								ArrivalRequestsPerSecond:         1.0,
+								GoodputRequestsPerSecond:         1.0,
+								GoodputGenerationTokensPerSecond: peerTPS,
+								InFlightAtWindowStart:            ptr.To[int64](3),
+								CompletedBeforeWindow:            ptr.To[int64](60),
+								PriorWindowCompleted:             ptr.To[int64](60),
+								HalfWindowTokenRampZ:             ptr.To(0.1),
+							},
+						}, nil
+					}
+					stats := runtimecontrol.KernelDispatchStats{GraphCaptures: 2}
+					switch phase.Load() {
+					case 1:
+						stats.ApplicableInvocations = 15
+						stats.GraphBoundReplays = 15
+					case 2:
+						stats.ApplicableInvocations = 40
+						stats.GraphBoundReplays = 40
+					case 3:
+						stats.ApplicableInvocations = 160
+						stats.GraphBoundReplays = 160
+					}
+					return &ModelDeploymentKernelRuntimeState{
+						BootID:                 "boot-canary",
+						Ready:                  true,
+						DispatchManifestDigest: dispatchDigest,
+						LoadedKernelKeys:       []string{targetKey},
+						WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+							WorkerBootID:           "worker-boot-canary",
+							Rank:                   0,
+							DispatchManifestDigest: dispatchDigest,
+							LoadedKernelKeys:       []string{targetKey},
+							KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: stats},
+						}},
+						GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+							BootID:                           "boot-canary",
+							WindowSeconds:                    120,
+							TotalCompleted:                   120,
+							NGood:                            120,
+							ArrivalRequestsPerSecond:         1.0,
+							GoodputRequestsPerSecond:         1.0,
+							GoodputGenerationTokensPerSecond: 292.0,
+							InFlightAtWindowStart:            ptr.To[int64](4),
+							CompletedBeforeWindow:            ptr.To[int64](40),
+							PriorWindowCompleted:             ptr.To[int64](40),
+							HalfWindowTokenRampZ:             ptr.To(0.1),
+						},
+					}, nil
+				},
+			}
+
+			mdReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(md)}
+			for range 2 {
+				_, err = mdRec.Reconcile(context.Background(), mdReq)
+				require.NoError(t, err)
+			}
+			var initialPods core.PodList
+			require.NoError(t, cli.List(context.Background(), &initialPods, ctrlcli.InNamespace(md.Namespace)))
+			require.Len(t, initialPods.Items, int(replicas))
+			for i := range initialPods.Items {
+				p := initialPods.Items[i].DeepCopy()
+				markKernelTestPodReady(t, cli, p, "node-0", "127.0.0.1")
+				p.Status.Conditions[0].LastTransitionTime = meta.NewTime(clockNow.Add(-10 * time.Minute))
+				require.NoError(t, cli.Status().Update(context.Background(), p))
+				ord, _ := modelDeploymentPodOrdinal(p)
+				require.NoError(t, cli.Create(context.Background(), admit(composeReplicaGroup(md, "decode", ord, []*core.Pod{p}))))
+			}
+
+			var liveMD workercore.ModelDeployment
+			require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+			liveMD.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			liveMD.Generation++
+			require.NoError(t, cli.Update(context.Background(), &liveMD))
+			for range 2 {
+				_, err = mdRec.Reconcile(context.Background(), mdReq)
+				require.NoError(t, err)
+			}
+
+			var pods core.PodList
+			require.NoError(t, cli.List(context.Background(), &pods, ctrlcli.InNamespace(md.Namespace)))
+			canaryOrd := int(replicas - 1)
+			var canaryPod *core.Pod
+			for i := range pods.Items {
+				if ord, _ := modelDeploymentPodOrdinal(&pods.Items[i]); ord == canaryOrd && pods.Items[i].DeletionTimestamp == nil {
+					canaryPod = pods.Items[i].DeepCopy()
+				}
+			}
+			require.NotNil(t, canaryPod)
+			markKernelTestPodReady(t, cli, canaryPod, "node-0", "127.0.0.1")
+			readyAt := clockNow
+			canaryPod.Status.Conditions = []core.PodCondition{{
+				Type:               core.PodReady,
+				Status:             core.ConditionTrue,
+				LastTransitionTime: meta.NewTime(readyAt),
+			}}
+			require.NoError(t, cli.Status().Update(context.Background(), canaryPod))
+			canaryWL := admit(composeReplicaGroup(&liveMD, "decode", canaryOrd, []*core.Pod{canaryPod}))
+			canaryWL.UID = types.UID(fmt.Sprintf("wl-warmup-%d", replicas))
+			require.NoError(t, cli.Create(context.Background(), canaryWL))
+
+			// t=0: CanaryHold persisted immediately with WarmupEndsAt = t0 + 120s and HoldDeadline = t0 + 720s.
+			_, err = mdRec.Reconcile(context.Background(), mdReq)
+			require.NoError(t, err)
+			require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+			slot0, held0 := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+			require.True(t, held0)
+			require.NotNil(t, slot0.CanaryHold)
+			require.NotNil(t, slot0.CanaryHold.WarmupEndsAt)
+			assert.Equal(t, readyAt.Add(120*time.Second).Unix(), slot0.CanaryHold.WarmupEndsAt.Unix())
+			assert.False(t, slot0.CanaryHold.WarmupCompleted)
+			require.NotNil(t, slot0.CanaryHold.HoldDeadline)
+			assert.Equal(t, readyAt.Add(720*time.Second).Unix(), slot0.CanaryHold.HoldDeadline.Unix())
+
+			// t=60s: still warming up (full 120s warmup, NOT truncated to 60s!).
+			phase.Store(1)
+			clockNow = readyAt.Add(60 * time.Second)
+			_, err = mdRec.Reconcile(context.Background(), mdReq)
+			require.NoError(t, err)
+			require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+			slotMid, heldMid := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+			require.True(t, heldMid)
+			require.NotNil(t, slotMid.CanaryHold.WarmupEndsAt)
+			assert.False(t, slotMid.CanaryHold.WarmupCompleted)
+
+			// t=120s: warmup completes -> clears WarmupEndsAt, resets WindowStartedAt + BaselineDispatch, refreshes peer baseline.
+			phase.Store(2)
+			clockNow = readyAt.Add(120 * time.Second)
+			_, err = mdRec.Reconcile(context.Background(), mdReq)
+			require.NoError(t, err)
+			require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+			slotWarm, heldWarm := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+			require.True(t, heldWarm)
+			assert.Nil(t, slotWarm.CanaryHold.WarmupEndsAt)
+			assert.True(t, slotWarm.CanaryHold.WarmupCompleted)
+			assert.Equal(t, clockNow.Unix(), slotWarm.CanaryHold.WindowStartedAt.Unix())
+			assert.Equal(t, int64(40), slotWarm.CanaryHold.BaselineDispatch[targetKey].GraphBoundReplays)
+			assert.Equal(t, int32(0), slotWarm.CanaryHold.InconclusiveWindows)
+			if replicas == 2 {
+				require.NotNil(t, slotWarm.CanaryHold.BaselineSnapshot)
+				assert.InDelta(t, 285.0, slotWarm.CanaryHold.BaselineSnapshot.GoodputGenerationTokensPerSecond, 0.01)
+			}
+
+			// t=245s (125s after warmup): scored window passes and clears slot 1!
+			phase.Store(3)
+			clockNow = readyAt.Add(245 * time.Second)
+			_, err = mdRec.Reconcile(context.Background(), mdReq)
+			require.NoError(t, err)
+			require.NoError(t, cli.Get(context.Background(), mdReq.NamespacedName, &liveMD))
+			slotDone, heldDone := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+			if replicas == 1 {
+				assert.False(t, heldDone)
+			} else {
+				require.True(t, heldDone)
+				assert.Equal(t, 0, slotDone.Ordinal)
+			}
+		})
+	}
+
+	t.Run("RuntimeFallbacks during active warmup fails immediately with KernelLoadError", func(t *testing.T) {
+		clockNow := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+		mka := newNodeStoreKernelArtifact("warmup-fb-decode-gen-1", "team-a", "3", "4", func(a *workercore.ModelKernelArtifact) {
+			a.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{Name: "warmup-fb", UID: "mdf-uid-fb"}
+			a.Spec.Compatibility.KernelKeys = []string{targetKey}
+		})
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "warmup-fb", UID: "mdf-uid-fb", Generation: 1},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					FailureTimeoutSeconds: 600,
+					SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+						Enabled:                  true,
+						ObservationWindowSeconds: 120,
+						MinSamples:               30,
+					},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-fb-uid", TargetName: "qwen", Term: 1},
+				Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+					Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting, ActiveKernelArtifact: mka.Name,
+				}},
+			},
+		}
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1})
+		require.NoError(t, err)
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-fb-uid"
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+		})
+		slot := modelDeploymentReplacementSlot{
+			Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness: true, DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+		}
+		rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+		require.NoError(t, err)
+		md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+		cli := newForgerTestFakeClient(md, mka, mdf)
+		rec := &ModelDeploymentReconciler{
+			Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(16),
+			clock: func() time.Time { return clockNow },
+		}
+		canaryPod := &core.Pod{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-fb-0"},
+			Status: core.PodStatus{
+				Conditions: []core.PodCondition{{
+					Type: core.PodReady, Status: core.ConditionTrue, LastTransitionTime: meta.NewTime(clockNow),
+				}},
+			},
+		}
+		makeState := func(fallbacks int64) *ModelDeploymentKernelRuntimeState {
+			st := &ModelDeploymentKernelRuntimeState{
+				BootID: "boot-fb", Ready: true,
+				DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+				LoadedKernelKeys:       []string{targetKey},
+				WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+					WorkerBootID: "wb-fb", Rank: 0,
+					DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+					LoadedKernelKeys:       []string{targetKey},
+					KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{
+						targetKey: {ApplicableInvocations: 10, RuntimeFallbacks: fallbacks},
+					},
+				}},
+			}
+			st.normalize()
+			return st
+		}
+
+		// t=0 initializes CanaryHold in warmup.
+		why0 := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{canaryPod}, []*core.Pod{canaryPod},
+			[]*ModelDeploymentKernelRuntimeState{makeState(0)},
+		)
+		assert.Contains(t, why0, "warming up")
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		slotAfterInit, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.NotNil(t, slotAfterInit.CanaryHold.WarmupEndsAt)
+
+		// t=30s (mid-warmup) with RuntimeFallbacks=1 -> fails IMMEDIATELY with KernelLoadError!
+		clockNow = clockNow.Add(30 * time.Second)
+		whyFail := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), &liveMD, &liveMD.Spec.Roles[0], slotAfterInit, []*core.Pod{canaryPod}, []*core.Pod{canaryPod},
+			[]*ModelDeploymentKernelRuntimeState{makeState(1)},
+		)
+		assert.Contains(t, whyFail, "KernelLoadError")
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		slotFailed, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, slotFailed.CanaryHold.Verdict)
+		assert.Equal(t, "KernelLoadError", slotFailed.CanaryHold.Reason)
+	})
+}
+
+func TestModelDeploymentKernel_ExplicitWarmupSecondsZeroAndCustom(t *testing.T) {
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+
+	setup := func(t *testing.T, warmupSec *int32, withPodReadyTS bool) (
+		ctrlcli.Client, *ModelDeploymentReconciler, *workercore.ModelDeployment, *core.Pod, *time.Time, string,
+	) {
+		t.Helper()
+		clockNow := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+		mka := newNodeStoreKernelArtifact("wcfg-decode-gen-1", "team-a", "5", "6", func(a *workercore.ModelKernelArtifact) {
+			a.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{Name: "wcfg", UID: "mdf-uid-wcfg"}
+			a.Spec.Compatibility.KernelKeys = []string{targetKey}
+		})
+		mdf := &workercore.ModelDeploymentForger{
+			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "wcfg", UID: "mdf-uid-wcfg", Generation: 1},
+			Spec: workercore.ModelDeploymentForgerSpec{
+				TargetRef: core.LocalObjectReference{Name: "qwen"},
+				Mode:      workercore.ModelDeploymentForgerModeActive,
+				Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+				Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+					FailureTimeoutSeconds: 600,
+					SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+						Enabled:                  true,
+						ObservationWindowSeconds: 60,
+						WarmupSeconds:            warmupSec,
+						MinSamples:               30,
+					},
+				},
+			},
+			Status: workercore.ModelDeploymentForgerStatus{
+				Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-wcfg-uid", TargetName: "qwen", Term: 1},
+				Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+					Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting, ActiveKernelArtifact: mka.Name,
+					SLOState: &workercore.ModelDeploymentForgerRoleSLOStatus{
+						PromotedGoodputBaseline: &workercore.ModelDeploymentForgerGoodputBaseline{
+							GoodputRequestsPerSecond:         forgerDecimalQuantity(1.0),
+							GoodputGenerationTokensPerSecond: forgerDecimalQuantity(200.0),
+							SampleCount:                      60,
+						},
+					},
+				}},
+			},
+		}
+		bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1})
+		require.NoError(t, err)
+		md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-wcfg-uid"
+			d.Spec.Roles[0].Replicas = 1
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+			d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+		})
+		slot := modelDeploymentReplacementSlot{
+			Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness: true, DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+		}
+		rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+		require.NoError(t, err)
+		md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+		pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-wcfg-0"}}
+		if withPodReadyTS {
+			pod.Status.Conditions = []core.PodCondition{{
+				Type: core.PodReady, Status: core.ConditionTrue, LastTransitionTime: meta.NewTime(clockNow),
+			}}
+		}
+		cli := newForgerTestFakeClient(md, mka, mdf)
+		rec := &ModelDeploymentReconciler{
+			Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(16),
+			clock: func() time.Time { return clockNow },
+			runtimeControlTarget: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: "127.0.0.1", Port: 8000}, nil
+			},
+			KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+				return nil, nil
+			},
+		}
+		return cli, rec, md, pod, &clockNow, mka.Status.Resolved.DispatchManifestDigest
+	}
+
+	t.Run("warmupSeconds=0 skips warmup even with fresh PodReady timestamp", func(t *testing.T) {
+		cli, rec, md, pod, clockNow, digest := setup(t, ptr.To[int32](0), true)
+		t0 := *clockNow
+		st := &ModelDeploymentKernelRuntimeState{
+			BootID: "b0", Ready: true, DispatchManifestDigest: digest, LoadedKernelKeys: []string{targetKey},
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID: "wb0", Rank: 0, DispatchManifestDigest: digest, LoadedKernelKeys: []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 10, CompiledHits: 10}},
+			}},
+			GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+				WindowSeconds: 60, TotalCompleted: 60, NGood: 60,
+				ArrivalRequestsPerSecond: 1.0, GoodputRequestsPerSecond: 1.0, GoodputGenerationTokensPerSecond: 205.0,
+				CompletedBeforeWindow: ptr.To[int64](0), PriorWindowCompleted: ptr.To[int64](0),
+			},
+		}
+		st.normalize()
+		slot, _ := modelDeploymentReplacementSlotsOf(md).slotFor("decode")
+		why := rec.evaluateReplacementSlotCanarySLOGate(context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st})
+		assert.Contains(t, why, "observing Goodput")
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		slot1, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		assert.Nil(t, slot1.CanaryHold.WarmupEndsAt)
+		assert.True(t, slot1.CanaryHold.WarmupCompleted)
+		assert.Equal(t, t0.Add(600*time.Second).Unix(), slot1.CanaryHold.HoldDeadline.Unix())
+
+		*clockNow = t0.Add(65 * time.Second)
+		st2 := *st
+		st2.WorkerRanks = []runtimecontrol.WorkerRankKernelState{{
+			WorkerBootID: "wb0", Rank: 0, DispatchManifestDigest: digest, LoadedKernelKeys: []string{targetKey},
+			KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 80, CompiledHits: 80}},
+		}}
+		st2.KernelDispatchStats = nil
+		st2.normalize()
+		whyPass := rec.evaluateReplacementSlotCanarySLOGate(context.Background(), &liveMD, &liveMD.Spec.Roles[0], slot1, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{&st2})
+		assert.Empty(t, whyPass)
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		slotPass, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, slotPass.CanaryHold.Verdict)
+		assert.Equal(t, int32(0), slotPass.CanaryHold.InconclusiveWindows)
+	})
+
+	t.Run("explicit warmupSeconds=30 honored even on synthetic pod without PodReady timestamp", func(t *testing.T) {
+		cli, rec, md, pod, clockNow, digest := setup(t, ptr.To[int32](30), false)
+		t0 := *clockNow
+		st := &ModelDeploymentKernelRuntimeState{
+			BootID: "b1", Ready: true, DispatchManifestDigest: digest, LoadedKernelKeys: []string{targetKey},
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID: "wb1", Rank: 0, DispatchManifestDigest: digest, LoadedKernelKeys: []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 5, CompiledHits: 5}},
+			}},
+		}
+		st.normalize()
+		slot, _ := modelDeploymentReplacementSlotsOf(md).slotFor("decode")
+		why0 := rec.evaluateReplacementSlotCanarySLOGate(context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st})
+		assert.Contains(t, why0, "warming up")
+
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		slot1, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.NotNil(t, slot1.CanaryHold.WarmupEndsAt)
+		assert.Equal(t, t0.Add(30*time.Second).Unix(), slot1.CanaryHold.WarmupEndsAt.Unix())
+		assert.Equal(t, t0.Add(630*time.Second).Unix(), slot1.CanaryHold.HoldDeadline.Unix())
+
+		*clockNow = t0.Add(30 * time.Second)
+		whyDone := rec.evaluateReplacementSlotCanarySLOGate(context.Background(), &liveMD, &liveMD.Spec.Roles[0], slot1, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st})
+		assert.Contains(t, whyDone, "completed cold-start warmup")
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		slot2, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		assert.Nil(t, slot2.CanaryHold.WarmupEndsAt)
+		assert.True(t, slot2.CanaryHold.WarmupCompleted)
+		assert.Equal(t, t0.Add(30*time.Second).Unix(), slot2.CanaryHold.WindowStartedAt.Unix())
+	})
+}
+
+func TestModelDeploymentKernel_MidLifeIdleUnprimedWindowMarksInconclusive(t *testing.T) {
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	clockNow := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
+
+	mka := newNodeStoreKernelArtifact("unprimed-decode-gen-1", "team-a", "7", "8", func(a *workercore.ModelKernelArtifact) {
+		a.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{Name: "unprimed", UID: "mdf-uid-unp"}
+		a.Spec.Compatibility.KernelKeys = []string{targetKey}
+	})
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "unprimed", UID: "mdf-uid-unp", Generation: 1},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "qwen"},
+			Mode:      workercore.ModelDeploymentForgerModeActive,
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+			Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+				FailureTimeoutSeconds: 600,
+				SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                  true,
+					ObservationWindowSeconds: 60,
+					MinSamples:               30,
+					MaxInconclusiveWindows:   3,
+				},
+			},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-unp-uid", TargetName: "qwen", Term: 1},
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+				Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting, ActiveKernelArtifact: mka.Name,
+			}},
+		},
+	}
+	bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1})
+	require.NoError(t, err)
+	md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+		d.UID = "md-unp-uid"
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+		d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+	})
+	startMeta := meta.NewTime(clockNow.Add(-65 * time.Second))
+	deadlineMeta := meta.NewTime(clockNow.Add(5 * time.Minute))
+	slot := modelDeploymentReplacementSlot{
+		Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+		RequireReadiness: true, DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+		CanaryHold: &modelDeploymentCanaryHold{
+			CanaryPodUIDs:          []types.UID{"pod-unp-0"},
+			ArtifactName:           mka.Name,
+			ArtifactDigest:         mka.Status.Resolved.ManifestDigest,
+			DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+			TargetKernelKeys:       []string{targetKey},
+			Role:                   "decode",
+			BindingTerm:            1,
+			InitialReplicas:        1,
+			BaselineDispatch:       map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 10, CompiledHits: 10}},
+			BaselineWorkerBoots:    map[string]string{"canary-0/rank-0": "wb-unp"},
+			WindowStartedAt:        &startMeta,
+			HoldDeadline:           &deadlineMeta,
+			WarmupCompleted:        true,
+		},
+	}
+	rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+	require.NoError(t, err)
+	md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+	cli := newForgerTestFakeClient(md, mka, mdf)
+	rec := &ModelDeploymentReconciler{
+		Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(16),
+		clock: func() time.Time { return clockNow },
+		KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+			return nil, nil
+		},
+	}
+	pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-unp-0"}}
+	st := &ModelDeploymentKernelRuntimeState{
+		BootID: "boot-unp", Ready: true,
+		DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+		LoadedKernelKeys:       []string{targetKey},
+		WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+			WorkerBootID: "wb-unp", Rank: 0,
+			DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+			LoadedKernelKeys:       []string{targetKey},
+			KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 90, CompiledHits: 90}},
+		}},
+		// Mid-life idle->active onset: CompletedBeforeWindow=500 from earlier traffic, but 0 in-flight & 0 prior window!
+		GoodputWindow: &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds:                    60,
+			TotalCompleted:                   40,
+			NGood:                            40,
+			GoodputRequestsPerSecond:         0.67,
+			GoodputGenerationTokensPerSecond: 120.0,
+			InFlightAtWindowStart:            ptr.To[int64](0),
+			CompletedBeforeWindow:            ptr.To[int64](500),
+			PriorWindowCompleted:             ptr.To[int64](0),
+		},
+	}
+	st.normalize()
+
+	why := rec.evaluateReplacementSlotCanarySLOGate(
+		context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
+	)
+	require.Contains(t, why, "canary_pipeline_unprimed")
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	slotOut, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+	assert.Empty(t, slotOut.CanaryHold.Verdict)
+	assert.Equal(t, int32(1), slotOut.CanaryHold.InconclusiveWindows)
+}
+
+func TestModelDeploymentKernel_WarmupExpiredAtHoldDeadlineRevertsImmediately(t *testing.T) {
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	t0 := time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC)
+	clockNow := t0.Add(65 * time.Second) // now >= WarmupEndsAt (t0+60s) AND now >= HoldDeadline (t0+60s)
+
+	mka := newNodeStoreKernelArtifact("wexp-decode-gen-1", "team-a", "9", "a", func(a *workercore.ModelKernelArtifact) {
+		a.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{Name: "wexp", UID: "mdf-uid-wexp"}
+		a.Spec.Compatibility.KernelKeys = []string{targetKey}
+	})
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "wexp", UID: "mdf-uid-wexp", Generation: 1},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "qwen"},
+			Mode:      workercore.ModelDeploymentForgerModeActive,
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{{Name: "decode"}},
+			Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+				FailureTimeoutSeconds: 600,
+				SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                  true,
+					ObservationWindowSeconds: 60,
+					MinSamples:               30,
+				},
+			},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			Binding: &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-wexp-uid", TargetName: "qwen", Term: 1},
+			Roles: []workercore.ModelDeploymentForgerRoleStatus{{
+				Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting, ActiveKernelArtifact: mka.Name,
+			}},
+		},
+	}
+	bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1})
+	require.NoError(t, err)
+	md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+		d.UID = "md-wexp-uid"
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+		d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+	})
+	warmupEnds := meta.NewTime(t0.Add(60 * time.Second))
+	deadlineMeta := meta.NewTime(t0.Add(60 * time.Second))
+	startMeta := meta.NewTime(t0)
+	slot := modelDeploymentReplacementSlot{
+		Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+		RequireReadiness: true, DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+		CanaryHold: &modelDeploymentCanaryHold{
+			CanaryPodUIDs:          []types.UID{"pod-wexp-0"},
+			ArtifactName:           mka.Name,
+			ArtifactDigest:         mka.Status.Resolved.ManifestDigest,
+			DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+			TargetKernelKeys:       []string{targetKey},
+			Role:                   "decode",
+			BindingTerm:            1,
+			InitialReplicas:        1,
+			BaselineDispatch:       map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 10, CompiledHits: 10}},
+			BaselineWorkerBoots:    map[string]string{"canary-0/rank-0": "wb-wexp"},
+			WarmupEndsAt:           &warmupEnds,
+			WindowStartedAt:        &startMeta,
+			HoldDeadline:           &deadlineMeta,
+		},
+	}
+	rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+	require.NoError(t, err)
+	md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+	cli := newForgerTestFakeClient(md, mka, mdf)
+	rec := &ModelDeploymentReconciler{
+		Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(16),
+		clock: func() time.Time { return clockNow },
+	}
+	pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-wexp-0"}}
+	st := &ModelDeploymentKernelRuntimeState{
+		BootID: "boot-wexp", Ready: true,
+		DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+		LoadedKernelKeys:       []string{targetKey},
+		WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+			WorkerBootID: "wb-wexp", Rank: 0,
+			DispatchManifestDigest: mka.Status.Resolved.DispatchManifestDigest,
+			LoadedKernelKeys:       []string{targetKey},
+			KernelDispatchStats:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 20, CompiledHits: 20}},
+		}},
+	}
+	st.normalize()
+
+	why := rec.evaluateReplacementSlotCanarySLOGate(
+		context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
+	)
+	require.Contains(t, why, "canary observation deadline expired before warmup completed")
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	slotOut, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+	assert.Equal(t, modelDeploymentCanaryVerdictInconclusiveRevert, slotOut.CanaryHold.Verdict)
+	assert.Equal(t, "CanarySLOInconclusive", slotOut.CanaryHold.Reason)
+	assert.False(t, slotOut.CanaryHold.WarmupCompleted)
 }

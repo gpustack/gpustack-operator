@@ -12615,3 +12615,429 @@ func TestModelDeploymentForgerReforgeTerminatesWithoutInfiniteLoop(t *testing.T)
 		assert.Equal(t, workercore.ModelDeploymentForgerReasonSLOMet, lastGen.Reason)
 	})
 }
+
+func TestReconcileRolePromoting_HonorsActiveCanaryHoldDeadlineWithoutPrematureRolloutTimeout(t *testing.T) {
+	key1 := buildTestKernelKey(t, modelkernelkey.OpFamilyRMSNorm, 4096)
+	t0 := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
+	curNow := t0
+
+	node0 := newForgerTestNode("node-0")
+	mka := newNodeStoreKernelArtifact("qwen-decode-forger-decode-gen-1", "team-a", "a", "b", func(k *workercore.ModelKernelArtifact) {
+		k.Spec.Compatibility.KernelKeys = []string{key1}
+		k.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{
+			Name: "qwen-decode-forger",
+			UID:  "mdf-uid-hold-deadline",
+		}
+	})
+	nms0 := &workercore.NodeModelStore{
+		ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+		Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+		Status: workercore.NodeModelStoreStatus{
+			Models: []workercore.NodeModelStoreModel{{
+				Digest: mka.Spec.Source.NodeStore.ManifestDigest,
+				State:  workercore.NodeModelStoreModelStateReady,
+			}},
+		},
+	}
+
+	holdDeadline := meta.NewTime(t0.Add(540 * time.Second))
+	slot := modelDeploymentReplacementSlot{
+		Role:             "decode",
+		Ordinal:          0,
+		Phase:            modelDeploymentReplacementWaitingForAdmission,
+		RequireReadiness: true,
+		CanaryHold: &modelDeploymentCanaryHold{
+			ArtifactName: mka.Name,
+			Role:         "decode",
+			HoldDeadline: &holdDeadline,
+		},
+	}
+	rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+	require.NoError(t, err)
+
+	bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{
+		ForgerName: "qwen-decode-forger",
+		ForgerUID:  "mdf-uid-hold-deadline",
+		Term:       1,
+	})
+	require.NoError(t, err)
+	decJSON, err := json.Marshal(workercore.ModelDeploymentForgerDecision{
+		DecisionID:      "dec-hold-1",
+		Term:            1,
+		KernelArtifacts: map[string]string{"decode": mka.Name},
+	})
+	require.NoError(t, err)
+
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.UID = "md-uid-hold-deadline"
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+		d.Annotations = map[string]string{
+			workercore.ModelDeploymentForgerBindingAnnotationKey:  string(bindJSON),
+			workercore.ModelDeploymentForgerDecisionAnnotationKey: string(decJSON),
+			modelDeploymentReplacementSlotsAnnotation:             string(rawSlots),
+		}
+	})
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.UID = "mdf-uid-hold-deadline"
+		f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+		f.Spec.Rollout.FailureTimeoutSeconds = 300
+		f.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+			Enabled:                  true,
+			ObservationWindowSeconds: 120,
+			MinSamples:               30,
+		}
+		f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+			TargetUID:  string(md.UID),
+			TargetName: md.Name,
+			Term:       1,
+		}
+		f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:                 "decode",
+			Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration:     1,
+			ActiveKernelArtifact: mka.Name,
+		}}
+	})
+
+	// Verify hardCap clamping for unbounded HoldDeadline values.
+	unboundedDeadline := meta.NewTime(t0.Add(24 * time.Hour))
+	mdHuge := md.DeepCopy()
+	slotHuge := slot
+	slotHuge.CanaryHold = &modelDeploymentCanaryHold{
+		ArtifactName: mka.Name,
+		Role:         "decode",
+		HoldDeadline: &unboundedDeadline,
+	}
+	rawHuge, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slotHuge})
+	require.NoError(t, err)
+	mdHuge.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawHuge)
+	clamped := effectivePromotionRolloutDeadline(mdf, mdHuge, "decode", mka.Name, 1, t0, time.Time{})
+	// base=300s + budget=(120 + (3+2+1)*120)s = 300 + 840 = 1140s.
+	assert.Equal(t, t0.Add(1140*time.Second).Unix(), clamped.Unix())
+
+	cli := newForgerTestFakeClient(node0, nms0, mka, md, mdf)
+	rec := &ModelDeploymentForgerReconciler{
+		Client:        cli,
+		APIReader:     cli,
+		Recorder:      ctrlrecord.NewFakeRecorder(32),
+		Now:           func() time.Time { return curNow },
+		OperatorImage: "gpustack/gpustack-operator:test",
+	}
+	rec.rememberPromotion(mdf.UID, "decode", forgerPromotionAttempt{
+		ArtifactName: mka.Name,
+		StartedAt:    t0,
+	})
+	mdfReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdf)}
+
+	// Verify syncTargetForgerWindow honors HoldDeadline when it exceeds now + failTTL.
+	curNow = t0.Add(100 * time.Second) // now + failTTL = t0 + 400s < HoldDeadline (t0 + 540s)
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	require.NoError(t, rec.syncTargetForgerWindow(context.Background(), mdf, &liveMD, curNow))
+	win, hasWin := readForgerWindow(&liveMD)
+	require.True(t, hasWin)
+	assert.Equal(t, holdDeadline.Unix(), win.ExpiresAt.Unix(), "forger-window ExpiresAt must extend to cover active CanaryHold.HoldDeadline")
+
+	// At t0 + 360s (> failureTimeout=300s, < HoldDeadline=540s): MUST stay Promoting!
+	curNow = t0.Add(360 * time.Second)
+	_, err = rec.Reconcile(context.Background(), mdfReq)
+	require.NoError(t, err)
+
+	var liveMDF workercore.ModelDeploymentForger
+	require.NoError(t, cli.Get(context.Background(), mdfReq.NamespacedName, &liveMDF))
+	rs := findForgerRoleStatus(&liveMDF, "decode")
+	require.NotNil(t, rs)
+	assert.Equal(t, workercore.ModelDeploymentForgerRolePhasePromoting, rs.Phase, "active CanaryHold deadline must prevent premature RolloutTimeout")
+
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	require.NotNil(t, liveMD.Spec.Roles[0].KernelArtifactRef)
+	assert.Equal(t, mka.Name, liveMD.Spec.Roles[0].KernelArtifactRef.Name)
+
+	// At t0 + 545s (>= HoldDeadline=540s): MUST trigger RolloutTimeout and roll back!
+	curNow = t0.Add(545 * time.Second)
+	_, err = rec.Reconcile(context.Background(), mdfReq)
+	require.NoError(t, err)
+
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	assert.Nil(t, liveMD.Spec.Roles[0].KernelArtifactRef, "exceeding CanaryHold deadline must trigger RolloutTimeout rollback")
+	var gotMKA workercore.ModelKernelArtifact
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(mka), &gotMKA))
+	assert.True(t, gotMKA.Status.Quarantined)
+	assert.Equal(t, workercore.ModelDeploymentForgerReasonRolloutTimeout, gotMKA.Status.QuarantineReason)
+
+	t.Run("multi-replica post-CanaryHold rollout converges without premature RolloutTimeout", func(t *testing.T) {
+		t2 := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
+		now2 := t2
+
+		nodeMulti := newForgerTestNode("node-0")
+		mkaMulti := newNodeStoreKernelArtifact("qwen-decode-forger-decode-gen-2", "team-a", "c", "d", func(k *workercore.ModelKernelArtifact) {
+			k.Spec.Compatibility.KernelKeys = []string{key1}
+			k.Spec.Source.NodeStore.ForgerRef = workercore.ModelKernelArtifactForgerReference{
+				Name: "qwen-decode-forger",
+				UID:  "mdf-uid-hold-multi",
+			}
+		})
+		nmsMulti := &workercore.NodeModelStore{
+			ObjectMeta: meta.ObjectMeta{Name: "node-0"},
+			Spec:       workercore.NodeModelStoreSpec{PeerSyncEnabled: ptr.To(true)},
+			Status: workercore.NodeModelStoreStatus{
+				Models: []workercore.NodeModelStoreModel{{
+					Digest: mkaMulti.Spec.Source.NodeStore.ManifestDigest,
+					State:  workercore.NodeModelStoreModelStateReady,
+				}},
+			},
+		}
+
+		bindMultiJSON, bErr := json.Marshal(workercore.ModelDeploymentForgerBinding{
+			ForgerName: "qwen-decode-forger",
+			ForgerUID:  "mdf-uid-hold-multi",
+			Term:       1,
+		})
+		require.NoError(t, bErr)
+		decMultiJSON, dErr := json.Marshal(workercore.ModelDeploymentForgerDecision{
+			DecisionID:      "dec-hold-multi",
+			Term:            1,
+			KernelArtifacts: map[string]string{"decode": mkaMulti.Name},
+		})
+		require.NoError(t, dErr)
+
+		mdMulti := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+			d.UID = "md-uid-hold-multi"
+			d.Spec.Roles[0].Replicas = 2
+			d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mkaMulti.Name}
+			d.Annotations = map[string]string{
+				workercore.ModelDeploymentForgerBindingAnnotationKey:  string(bindMultiJSON),
+				workercore.ModelDeploymentForgerDecisionAnnotationKey: string(decMultiJSON),
+			}
+		})
+		mdfMulti := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+			f.UID = "mdf-uid-hold-multi"
+			f.Finalizers = []string{workercore.ModelDeploymentForgerFinalizerKey}
+			f.Spec.Rollout.FailureTimeoutSeconds = 300
+			f.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+				Enabled:                  true,
+				ObservationWindowSeconds: 120,
+				MinSamples:               30,
+			}
+			f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+				TargetUID:  string(mdMulti.UID),
+				TargetName: mdMulti.Name,
+				Term:       1,
+			}
+			f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+				Name:                 "decode",
+				Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+				ActiveGeneration:     2,
+				ActiveKernelArtifact: mkaMulti.Name,
+			}}
+		})
+
+		cliMulti := newForgerTestFakeClient(nodeMulti, nmsMulti, mkaMulti, mdMulti, mdfMulti)
+		sentinel := newMockSentinelServer(t, key1)
+		sentinel.mu.Lock()
+		sentinel.DefaultDispatchDigest = mkaMulti.Spec.Source.NodeStore.DispatchManifestDigest
+		sentinel.DefaultLoadedKeys = []string{key1}
+		sentinel.DefaultLoadError = ""
+		sentinel.mu.Unlock()
+
+		mdRec := &ModelDeploymentReconciler{
+			Client:    cliMulti,
+			APIReader: cliMulti,
+			runtimeControlTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+			},
+		}
+		mdReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdMulti)}
+		_, rErr := mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, rErr)
+
+		var pods core.PodList
+		require.NoError(t, cliMulti.List(context.Background(), &pods, ctrlcli.InNamespace(mdMulti.Namespace)))
+		require.Len(t, pods.Items, 2)
+		var pod0, pod1 *core.Pod
+		for i := range pods.Items {
+			ord, ok := modelDeploymentPodOrdinal(&pods.Items[i])
+			require.True(t, ok)
+			if ord == 0 {
+				pod0 = pods.Items[i].DeepCopy()
+			} else {
+				pod1 = pods.Items[i].DeepCopy()
+			}
+		}
+		require.NotNil(t, pod0)
+		require.NotNil(t, pod1)
+
+		// Slot 1 (ordinal 0) is Ready and mounts mkaMulti; Slot 2 (ordinal 1) is NOT ready yet.
+		markServingPodReadyEligible(t, cliMulti, pod0, "node-0", sentinel.Host, sentinel.Port)
+		require.NoError(t, cliMulti.Create(context.Background(), admit(composeReplicaGroup(mdMulti, "decode", 0, []*core.Pod{pod0}))))
+
+		// First simulate Slot 1 having just written Verdict=Pass at t2 + 380s (> base failureTimeout=300s).
+		var curMD workercore.ModelDeployment
+		require.NoError(t, cliMulti.Get(context.Background(), mdReq.NamespacedName, &curMD))
+		passHoldDeadline := meta.NewTime(t2.Add(540 * time.Second))
+		slot1Pass := modelDeploymentReplacementSlot{
+			Role:             "decode",
+			Ordinal:          0,
+			Phase:            modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness: true,
+			CanaryHold: &modelDeploymentCanaryHold{
+				ArtifactName: mkaMulti.Name,
+				Role:         "decode",
+				HoldDeadline: &passHoldDeadline,
+				Verdict:      modelDeploymentCanaryVerdictPass,
+			},
+		}
+		rawPassSlots, mErr := json.Marshal(modelDeploymentReplacementSlots{"decode": slot1Pass})
+		require.NoError(t, mErr)
+		curMD.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawPassSlots)
+		require.NoError(t, cliMulti.Update(context.Background(), &curMD))
+
+		probe := &stubProbeClient{
+			runtimeConfigResp: &runtimecontrol.RuntimeConfigState{
+				DispatchManifestDigest: mkaMulti.Spec.Source.NodeStore.DispatchManifestDigest,
+				LoadedKernelKeys:       []string{key1},
+			},
+		}
+		recMulti := &ModelDeploymentForgerReconciler{
+			Client:      cliMulti,
+			APIReader:   cliMulti,
+			Recorder:    ctrlrecord.NewFakeRecorder(32),
+			Now:         func() time.Time { return now2 },
+			ProbeClient: probe,
+			ResolveSentinelTarget: func(context.Context, *workercore.ModelDeployment, *workercore.ModelDeploymentRole, *core.Pod) (runtimecontrol.Target, error) {
+				return runtimecontrol.Target{Scheme: "http", Host: sentinel.Host, Port: sentinel.Port}, nil
+			},
+		}
+		recMulti.rememberPromotion(mdfMulti.UID, "decode", forgerPromotionAttempt{
+			ArtifactName: mkaMulti.Name,
+			StartedAt:    t2,
+		})
+		mdfMultiReq := ctrl.Request{NamespacedName: ctrlcli.ObjectKeyFromObject(mdfMulti)}
+
+		// Step A: at t2 + 380s with Verdict=Pass still on Slot 1, must stay Promoting (no RolloutTimeout).
+		now2 = t2.Add(380 * time.Second)
+		_, rErr = recMulti.Reconcile(context.Background(), mdfMultiReq)
+		require.NoError(t, rErr)
+		var curMDF workercore.ModelDeploymentForger
+		require.NoError(t, cliMulti.Get(context.Background(), mdfMultiReq.NamespacedName, &curMDF))
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhasePromoting, findForgerRoleStatus(&curMDF, "decode").Phase)
+
+		// Step B: Slot 1 clears and Slot 2 (ordinal 1) opens with CanaryHold=nil at t2 + 420s (> base 300s).
+		require.NoError(t, cliMulti.Get(context.Background(), mdReq.NamespacedName, &curMD))
+		slot2Open := modelDeploymentReplacementSlot{
+			Role:             "decode",
+			Ordinal:          1,
+			Phase:            modelDeploymentReplacementWaitingForAdmission,
+			RequireReadiness: true,
+			CanaryHold:       nil,
+		}
+		rawSlot2, mErr := json.Marshal(modelDeploymentReplacementSlots{"decode": slot2Open})
+		require.NoError(t, mErr)
+		curMD.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlot2)
+		require.NoError(t, cliMulti.Update(context.Background(), &curMD))
+
+		now2 = t2.Add(420 * time.Second)
+		_, rErr = recMulti.Reconcile(context.Background(), mdfMultiReq)
+		require.NoError(t, rErr)
+		require.NoError(t, cliMulti.Get(context.Background(), mdfMultiReq.NamespacedName, &curMDF))
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhasePromoting, findForgerRoleStatus(&curMDF, "decode").Phase,
+			"Slot 2 rollout after Slot 1 CanaryHold pass must not snap back to promotedAt + failureTimeoutSeconds")
+
+		// Step C: Slot 2 finishes rollout (Pod 1 Ready + admitted, slot cleared, md status updated) at t2 + 460s -> converges to Idle/Promoted!
+		markServingPodReadyEligible(t, cliMulti, pod1, "node-0", sentinel.Host, sentinel.Port)
+		require.NoError(t, cliMulti.Create(context.Background(), admit(composeReplicaGroup(mdMulti, "decode", 1, []*core.Pod{pod1}))))
+		require.NoError(t, cliMulti.Get(context.Background(), mdReq.NamespacedName, &curMD))
+		delete(curMD.Annotations, modelDeploymentReplacementSlotsAnnotation)
+		require.NoError(t, cliMulti.Update(context.Background(), &curMD))
+		_, rErr = mdRec.Reconcile(context.Background(), mdReq)
+		require.NoError(t, rErr)
+
+		now2 = t2.Add(460 * time.Second)
+		_, rErr = recMulti.Reconcile(context.Background(), mdfMultiReq)
+		require.NoError(t, rErr)
+		require.NoError(t, cliMulti.Get(context.Background(), mdfMultiReq.NamespacedName, &curMDF))
+		rsFinal := findForgerRoleStatus(&curMDF, "decode")
+		require.NotNil(t, rsFinal)
+		assert.Equal(t, workercore.ModelDeploymentForgerRolePhaseIdle, rsFinal.Phase)
+		require.Len(t, rsFinal.Generations, 1)
+		assert.Equal(t, workercore.ModelDeploymentForgerGenerationOutcomePromoted, rsFinal.Generations[0].Outcome)
+	})
+}
+
+func TestSyncTargetForgerWindow_IgnoresStaleCanaryHoldArtifactName(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	now := t0.Add(100 * time.Second)
+	holdDeadline := meta.NewTime(t0.Add(540 * time.Second))
+
+	mdf := newTestModelDeploymentForger(func(f *workercore.ModelDeploymentForger) {
+		f.UID = "mdf-uid-stale-win"
+		f.Spec.Rollout.FailureTimeoutSeconds = 300
+		f.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+			Enabled:                  true,
+			ObservationWindowSeconds: 120,
+		}
+		f.Status.Binding = &workercore.ModelDeploymentForgerBindingStatus{
+			TargetUID:  "md-uid-stale-win",
+			TargetName: "qwen",
+			Term:       1,
+		}
+		f.Status.Roles = []workercore.ModelDeploymentForgerRoleStatus{{
+			Name:                 "decode",
+			Phase:                workercore.ModelDeploymentForgerRolePhasePromoting,
+			ActiveGeneration:     2,
+			ActiveKernelArtifact: "qwen-decode-forger-decode-gen-2",
+		}}
+	})
+
+	// Stale CanaryHold belonging to gen-1 MUST NOT extend ExpiresAt past now + failTTL (t0 + 400s).
+	staleSlot := modelDeploymentReplacementSlot{
+		Role:             "decode",
+		Ordinal:          0,
+		Phase:            modelDeploymentReplacementWaitingForAdmission,
+		RequireReadiness: true,
+		CanaryHold: &modelDeploymentCanaryHold{
+			ArtifactName: "qwen-decode-forger-decode-gen-1",
+			Role:         "decode",
+			HoldDeadline: &holdDeadline,
+		},
+	}
+	rawStale, err := json.Marshal(modelDeploymentReplacementSlots{"decode": staleSlot})
+	require.NoError(t, err)
+	md := newForgerTestDeployment(func(d *workercore.ModelDeployment) {
+		d.UID = "md-uid-stale-win"
+		d.Annotations = map[string]string{
+			modelDeploymentReplacementSlotsAnnotation: string(rawStale),
+		}
+	})
+
+	cli := newForgerTestFakeClient(md, mdf)
+	rec := &ModelDeploymentForgerReconciler{Client: cli, APIReader: cli}
+	require.NoError(t, rec.syncTargetForgerWindow(context.Background(), mdf, md, now))
+	win, hasWin := readForgerWindow(md)
+	require.True(t, hasWin)
+	assert.Equal(t, now.Add(300*time.Second).Unix(), win.ExpiresAt.Unix(),
+		"stale CanaryHold for a previous artifact must not extend forger-window ExpiresAt")
+
+	// Matching CanaryHold with Verdict=Pass MUST extend ExpiresAt up to HoldDeadline.
+	passSlot := staleSlot
+	passSlot.CanaryHold = &modelDeploymentCanaryHold{
+		ArtifactName: "qwen-decode-forger-decode-gen-2",
+		Role:         "decode",
+		HoldDeadline: &holdDeadline,
+		Verdict:      modelDeploymentCanaryVerdictPass,
+	}
+	rawPass, err := json.Marshal(modelDeploymentReplacementSlots{"decode": passSlot})
+	require.NoError(t, err)
+	var liveMD workercore.ModelDeployment
+	require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+	delete(liveMD.Annotations, workercore.ModelDeploymentForgerWindowAnnotationKey)
+	liveMD.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawPass)
+	require.NoError(t, cli.Update(context.Background(), &liveMD))
+
+	require.NoError(t, rec.syncTargetForgerWindow(context.Background(), mdf, &liveMD, now))
+	win2, hasWin2 := readForgerWindow(&liveMD)
+	require.True(t, hasWin2)
+	assert.Equal(t, holdDeadline.Unix(), win2.ExpiresAt.Unix(),
+		"matching CanaryHold with Verdict=Pass must preserve HoldDeadline extension")
+}

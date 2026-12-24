@@ -1031,6 +1031,25 @@ type ModelDeploymentForgerSLOGateSpec struct {
 	//
 	// +optional
 	MaxRegimeGoodputRegressionPercent *resource.Quantity `json:"maxRegimeGoodputRegressionPercent,omitempty" protobuf:"bytes,9,opt,name=maxRegimeGoodputRegressionPercent"` // nolint: lll
+
+	// WarmupSeconds is the post-ready warmup duration in seconds before starting the first scored
+	// canary Goodput observation window (0 to 3600). When omitted, defaults to
+	// observationWindowSeconds. Set explicitly to 0 to disable post-ready warmup.
+	//
+	// +optional
+	// +k8s:validation:minimum=0
+	// +k8s:validation:maximum=3600
+	WarmupSeconds *int32 `json:"warmupSeconds,omitempty" protobuf:"varint,10,opt,name=warmupSeconds"`
+
+	// MaxStabilizationWindows caps additional scored observation windows allowed when a non-cliff
+	// canary Goodput deficit exhibits cold prefix-cache prefill asymmetry or upward throughput
+	// ramp and converges monotonically toward baseline (0 to 16, default 2 when omitted; 0 disables
+	// multi-window stabilization).
+	//
+	// +optional
+	// +k8s:validation:minimum=0
+	// +k8s:validation:maximum=16
+	MaxStabilizationWindows *int32 `json:"maxStabilizationWindows,omitempty" protobuf:"varint,11,opt,name=maxStabilizationWindows"` // nolint: lll
 }
 
 // ModelDeploymentForgerStatus defines the observed closed-loop state of ModelDeploymentForger.

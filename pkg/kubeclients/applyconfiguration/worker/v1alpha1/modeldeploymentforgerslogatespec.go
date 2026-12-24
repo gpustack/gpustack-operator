@@ -48,6 +48,17 @@ type ModelDeploymentForgerSLOGateSpecApplyConfiguration struct {
 	// gate defaults to max(2 * maxGoodputRegressionPercent, 5) percent.
 	//
 	MaxRegimeGoodputRegressionPercent *resource.Quantity `json:"maxRegimeGoodputRegressionPercent,omitempty"`
+	// WarmupSeconds is the post-ready warmup duration in seconds before starting the first scored
+	// canary Goodput observation window (0 to 3600). When omitted, defaults to
+	// observationWindowSeconds. Set explicitly to 0 to disable post-ready warmup.
+	//
+	WarmupSeconds *int32 `json:"warmupSeconds,omitempty"`
+	// MaxStabilizationWindows caps additional scored observation windows allowed when a non-cliff
+	// canary Goodput deficit exhibits cold prefix-cache prefill asymmetry or upward throughput
+	// ramp and converges monotonically toward baseline (0 to 16, default 2 when omitted; 0 disables
+	// multi-window stabilization).
+	//
+	MaxStabilizationWindows *int32 `json:"maxStabilizationWindows,omitempty"`
 }
 
 // ModelDeploymentForgerSLOGateSpecApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerSLOGateSpec type for use with
@@ -125,5 +136,21 @@ func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithReopenWindowSec
 // If called multiple times, the MaxRegimeGoodputRegressionPercent field is set to the value of the last call.
 func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithMaxRegimeGoodputRegressionPercent(value resource.Quantity) *ModelDeploymentForgerSLOGateSpecApplyConfiguration {
 	b.MaxRegimeGoodputRegressionPercent = &value
+	return b
+}
+
+// WithWarmupSeconds sets the WarmupSeconds field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the WarmupSeconds field is set to the value of the last call.
+func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithWarmupSeconds(value int32) *ModelDeploymentForgerSLOGateSpecApplyConfiguration {
+	b.WarmupSeconds = &value
+	return b
+}
+
+// WithMaxStabilizationWindows sets the MaxStabilizationWindows field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MaxStabilizationWindows field is set to the value of the last call.
+func (b *ModelDeploymentForgerSLOGateSpecApplyConfiguration) WithMaxStabilizationWindows(value int32) *ModelDeploymentForgerSLOGateSpecApplyConfiguration {
+	b.MaxStabilizationWindows = &value
 	return b
 }

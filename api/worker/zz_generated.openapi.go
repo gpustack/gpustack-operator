@@ -13554,6 +13554,24 @@ func schema_gpustack_api_worker_v1alpha1_ModelDeploymentForgerSLOGateSpec(ref co
 							Ref:         ref(resource.Quantity{}.OpenAPIModelName()),
 						},
 					},
+					"warmupSeconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "WarmupSeconds is the post-ready warmup duration in seconds before starting the first scored canary Goodput observation window (0 to 3600). When omitted, defaults to observationWindowSeconds. Set explicitly to 0 to disable post-ready warmup.",
+							Minimum:     ptr.To[float64](0),
+							Maximum:     ptr.To[float64](3600),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"maxStabilizationWindows": {
+						SchemaProps: spec.SchemaProps{
+							Description: "MaxStabilizationWindows caps additional scored observation windows allowed when a non-cliff canary Goodput deficit exhibits cold prefix-cache prefill asymmetry or upward throughput ramp and converges monotonically toward baseline (0 to 16, default 2 when omitted; 0 disables multi-window stabilization).",
+							Minimum:     ptr.To[float64](0),
+							Maximum:     ptr.To[float64](16),
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
 				},
 			},
 		},
