@@ -349,8 +349,8 @@ def _try_vectorized_torch_compare(
 
     ref_scale = float(abs_ref.max().item()) if finite_count > 0 else 0.0
     if ref_scale > 0.0:
-        ref_norm = _vector_norm_scaled(torch_mod, r_fin, ref_scale)
-        diff_norm = _vector_norm_scaled(torch_mod, c_fin - r_fin, ref_scale)
+        ref_norm = _vector_norm_scaled(torch_mod, abs_ref, ref_scale)
+        diff_norm = _vector_norm_scaled(torch_mod, diff, ref_scale)
         rel_l2 = (diff_norm / ref_norm) if ref_norm > 0.0 else 0.0
     else:
         ref_norm = 0.0
@@ -421,6 +421,11 @@ def compare_outputs(
     floating-point tensors with per-output RMS-scaled ``atol`` and ``max_rel_l2`` degeneracy
     guard, and FP8 quantization-aware tolerances (``>= 99%`` matched elements and cosine
     similarity ``>= 0.998`` when caller keeps default tolerances).
+
+    Returns ``(all_ok, max_abs, max_rel)``. For floating-point outputs, ``max_rel`` holds
+    the maximum element-wise relative excess beyond the effective ``atol``; when the
+    tensor-level ``max_rel_l2`` guard trips, ``max_rel`` is raised to
+    ``max(max_rel, rel_l2)`` while preserving the 3-tuple return contract.
     """
     del (
         inputs

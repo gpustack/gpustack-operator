@@ -2754,7 +2754,11 @@ def _compare_outputs(
     scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
     max_rel_l2: float | None = DEFAULT_MAX_REL_L2,
 ) -> tuple[bool, float, float]:
-    """Validate shape/dtype/non-empty and compute (allclose_ok, max_abs_error, max_relative_error)."""
+    """Validate shape/dtype/non-empty and compute ``(allclose_ok, max_abs_error, max_relative_error)``.
+
+    ``max_relative_error`` tracks the maximum element-wise relative excess beyond the effective
+    ``atol`` and is raised to ``max(max_relative_error, rel_l2)`` when ``max_rel_l2`` trips.
+    """
     del op_family, inputs
     return _tensor_compare_outputs(
         cand_out,
