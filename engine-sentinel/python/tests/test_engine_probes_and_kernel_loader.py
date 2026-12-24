@@ -4385,6 +4385,10 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
             "__proto__": {"polluted": True},
             "constructor": "bad",
             "ctrl\x00key": "val\x1b[31m\n",
+            "warnings": [
+                "warn\x00with\nctrl\x7f",
+                {"code": "W\x07_1", "message": "bad\x1b\rline"},
+            ],
         }
     )
     assert rev2_sanitized["executionModeByKey"] == {
@@ -4397,6 +4401,7 @@ def test_plugin_collect_post_deploy_diagnostics_single_multi_rank_and_fail_open(
     assert rev2_sanitized["measuredHostDispatchUs"] == 64
     assert "__proto__" not in rev2_sanitized
     assert "constructor" not in rev2_sanitized
+    assert rev2_sanitized["warnings"] == ["warnwithctrl", "W_1: badline"]
 
     rev2_merged = _merge_diagnostic_dicts_across_ranks(
         [

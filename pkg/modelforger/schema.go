@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"slices"
@@ -1608,8 +1610,8 @@ func SanitizePostDeployCompileRangeEndpoints(in []int) []int {
 }
 
 // ValidateModelProfilePluginExtensions verifies that an opaque ForgeModelProfile.PluginExtensions
-// payload is a valid UTF-8 JSON object within MaxModelProfilePluginExtensionsBytes (2 KiB) and
-// contains no prototype-pollution keys or ASCII control characters.
+// payload is a single valid UTF-8 JSON object within MaxModelProfilePluginExtensionsBytes (2 KiB)
+// with no duplicate keys, prototype-pollution keys, ASCII control characters, or excessive nesting.
 func ValidateModelProfilePluginExtensions(raw json.RawMessage) error {
 	if len(raw) == 0 {
 		return nil
@@ -1627,38 +1629,91 @@ func ValidateModelProfilePluginExtensions(raw json.RawMessage) error {
 	if trimmed[0] != '{' {
 		return errors.New("must be a JSON object")
 	}
-	var decoded map[string]any
-	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+	dec := stdjson.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return fmt.Errorf("must be a valid JSON object: %w", err)
 	}
-	if decoded == nil {
+	delim, ok := tok.(stdjson.Delim)
+	if !ok || delim != '{' {
 		return errors.New("must be a JSON object")
 	}
-	return validatePluginExtensionsValue(decoded, 0)
+	if err := validatePluginExtensionsObject(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("must be a single JSON object without trailing tokens")
+	}
+	return nil
 }
 
-func validatePluginExtensionsValue(v any, depth int) error {
+func validatePluginExtensionsObject(dec *stdjson.Decoder, depth int) error {
 	if depth > maxPluginExtensionsDepth {
 		return fmt.Errorf("nesting depth exceeds max %d", maxPluginExtensionsDepth)
 	}
-	switch typed := v.(type) {
-	case map[string]any:
-		for k, elem := range typed {
-			if IsForbiddenPostDeployMapKey(k) {
-				return fmt.Errorf("contains forbidden key %q", k)
-			}
-			if err := validateNoControlCharsUTF8(k, "key"); err != nil {
-				return err
-			}
-			if err := validatePluginExtensionsValue(elem, depth+1); err != nil {
-				return err
-			}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("must be a valid JSON object: %w", err)
 		}
-	case []any:
-		for _, elem := range typed {
-			if err := validatePluginExtensionsValue(elem, depth+1); err != nil {
-				return err
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("must be a valid JSON object")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("contains duplicate key %q", key)
+		}
+		seen[key] = struct{}{}
+		if IsForbiddenPostDeployMapKey(key) {
+			return fmt.Errorf("contains forbidden key %q", key)
+		}
+		if err := validateNoControlCharsUTF8(key, "key"); err != nil {
+			return err
+		}
+		if err := validatePluginExtensionsToken(dec, depth+1); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("must be a valid JSON object: %w", err)
+	}
+	if d, ok := endTok.(stdjson.Delim); !ok || d != '}' {
+		return errors.New("must be a valid JSON object")
+	}
+	return nil
+}
+
+func validatePluginExtensionsToken(dec *stdjson.Decoder, depth int) error {
+	if depth > maxPluginExtensionsDepth {
+		return fmt.Errorf("nesting depth exceeds max %d", maxPluginExtensionsDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("must be a valid JSON object: %w", err)
+	}
+	switch typed := tok.(type) {
+	case stdjson.Delim:
+		switch typed {
+		case '{':
+			return validatePluginExtensionsObject(dec, depth)
+		case '[':
+			for dec.More() {
+				if err := validatePluginExtensionsToken(dec, depth+1); err != nil {
+					return err
+				}
 			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("must be a valid JSON object: %w", err)
+			}
+			if d, ok := endTok.(stdjson.Delim); !ok || d != ']' {
+				return errors.New("must be a valid JSON object")
+			}
+			return nil
+		default:
+			return errors.New("must be a valid JSON object")
 		}
 	case string:
 		if err := validateNoControlCharsUTF8(typed, "string value"); err != nil {

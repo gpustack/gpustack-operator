@@ -2829,7 +2829,13 @@ func appendPostDeployFeedback(
 			NonGraphPassthroughs:          modelforger.ClampPostDeployCounter(pd.NonGraphPassthroughs),
 			CompilerFusionsPreservedCount: int32(modelforger.ClampPostDeployCounter(int64(pd.CompilerFusionsPreservedCount))),
 			CompileRangeEndpoints:         sanitizeCompileRangeEndpointsInt32(pd.CompileRangeEndpoints),
-			MeasuredHostDispatchUs:        pd.MeasuredHostDispatchUs,
+		}
+		if pd.MeasuredHostDispatchUs != nil && pd.MeasuredHostDispatchUs.Sign() >= 0 {
+			v := pd.MeasuredHostDispatchUs.AsApproximateFloat64()
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				cp := pd.MeasuredHostDispatchUs.DeepCopy()
+				cleanPD.MeasuredHostDispatchUs = &cp
+			}
 		}
 		if len(pd.Warnings) > 0 {
 			seen := make(map[string]struct{}, min(len(pd.Warnings), modelforger.MaxPostDeployPluginWarnings))
