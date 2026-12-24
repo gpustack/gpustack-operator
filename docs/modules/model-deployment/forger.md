@@ -673,6 +673,82 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
   `RepromotionSucceeded` (already active), `RepromotionRejected`, `PromotionStarted`, and
   `GenerationPromoted` or `GenerationRolledBack`.
 
+### Extracting kernel source
+
+Extract verified plain-text GPU kernel source code (`.cu`, `.hip`, or `.py`) from any resolved
+forged or Hugging Face `ModelKernelArtifact` through the read-only `source` subresource without
+SSH access or node cache inspection.
+
+1. List forged artifacts in your namespace and inspect the `LocalKernelKey` entries inside an
+   artifact:
+
+   ```bash
+   kubectl -n <ns> get mkart
+   kubectl -n <ns> get mkart <artifact-name> -o jsonpath='{.spec.compatibility.kernelKeys}{"\n"}'
+   ```
+
+2. Stream all winning kernel sources in human-readable plain text (`format=text`, the default):
+
+   ```bash
+   kubectl get --raw \
+     "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<artifact-name>/source"
+   ```
+
+   Each kernel is preceded by `=== <localKernelKey> (sources/<slug>.<ext>) ===` in sorted
+   `LocalKernelKey` order.
+
+3. Filter the stream to a single kernel by URL-encoding every `/` in its `LocalKernelKey` as
+   `%2F`:
+
+   ```bash
+   KEY_ENC="vllm%2F0.19%2Fnvidia%2Fsm_90a%2Frmsnorm%2F1111111111111111"
+   kubectl get --raw \
+     "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<artifact-name>/source?format=text&kernelKey=${KEY_ENC}"
+   ```
+
+4. Download a deterministic `.tar.gz` audit archive containing only `dispatch-manifest.json`,
+   `LICENSE`, and `sources/<slug>.<ext>` (add `&kernelKey=${KEY_ENC}` to export one kernel), then
+   list or unpack it locally:
+
+   ```bash
+   kubectl get --raw \
+     "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modelkernelartifacts/<artifact-name>/source?format=tar.gz" \
+     > kernel-sources.tar.gz
+   tar -ztvf kernel-sources.tar.gz
+   mkdir -p ./forged-sources && tar -zxf kernel-sources.tar.gz -C ./forged-sources
+   ```
+
+- **Dedicated RBAC**: `get` on `modelkernelartifacts` does not grant source downloads. Grant
+  auditors explicit `get` permission on `modelkernelartifacts/source` in the tenant namespace:
+
+  ```yaml
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: Role
+  metadata:
+    name: kernel-source-auditor
+    namespace: team-a
+  rules:
+    - apiGroups:
+        - worker.gpustack.ai
+      resources:
+        - modelkernelartifacts
+        - modelkernelartifacts/source
+      verbs:
+        - get
+        - list
+  ```
+
+  Verify access with
+  `kubectl auth can-i get modelkernelartifacts/source --subresource=source -n team-a --as=system:serviceaccount:team-a:<sa>`.
+- **Post-mortem and legacy artifacts**: Quarantined artifacts (`status.quarantined: true`) stay
+  readable through `/source` for post-mortem audit. Artifacts forged before embedded `sources/`
+  existed fall back automatically to verified plain-text blobs inside the sibling
+  `ModelDeploymentForgerStateArtifact` while still held in `NodeModelStore`.
+- **No binaries exposed**: `/source` never reads or serves compiled `.cubin`/`.hsaco` binaries,
+  host `.so` libraries, `solutions/`, `traces/`, or non-winning candidates. Artifacts backed by
+  *`spec.source.image`* return HTTP `400` because kubelet mounts OCI images directly without
+  caching them in `NodeModelStore`, and unresolved artifacts return HTTP `409`.
+
 ### Re-promoting artifacts
 
 Re-promote an existing verified `ModelKernelArtifact` (for example, a `Soft`-quarantined
@@ -714,6 +790,7 @@ without re-running `ForgeSandbox` by setting *`spec.roles[].promoteArtifact`*:
 | Goal | Action | Effect |
 |---|---|---|
 | Stage rollout safety | Change *`spec.mode`* (`ObserveOnly`, `Shadow`, `Active`) | Switching to `ObserveOnly` aborts an active sandbox and skips state ingest. |
+| Extract forged source | `kubectl get --raw .../modelkernelartifacts/<name>/source` | Streams plain-text source (`format=text`) or exports a `.tar.gz` bundle (`format=tar.gz`). |
 | Re-promote verified artifact | Set *`spec.roles[].promoteArtifact`* (`name`, optional `requestID`) | Skips `ForgeSandbox`, clears `Soft` quarantine, and re-runs Canary promotion. |
 | Retry same artifact | Change *`spec.roles[].promoteArtifact.requestID`* | Starts a fresh re-promotion attempt for the same artifact name. |
 | Pause without deleting | Set *`spec.suspend`* to `true` | Releases target binding while preserving published artifacts. |

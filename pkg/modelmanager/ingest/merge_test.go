@@ -422,3 +422,134 @@ func TestMergeBaseKernelTreePreservesIRHash16AndCaptureUnits(t *testing.T) {
 	}
 	require.Equal(t, irHash, foundIR)
 }
+
+func TestCopyAndPublish_CumulativeMergePreservesSourcePathAndCollisionRelocation(t *testing.T) {
+	t.Parallel()
+
+	storeDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(storeDir, func(p string, d os.DirEntry, err error) error {
+			if err == nil {
+				if d.IsDir() {
+					_ = os.Chmod(p, 0o755)
+				} else {
+					_ = os.Chmod(p, 0o644)
+				}
+			}
+			return nil
+		})
+	})
+	st, err := store.Open(storeDir)
+	require.NoError(t, err)
+	srv := &Server{
+		NodeID: "node-a",
+		Store:  st,
+		Now:    func() time.Time { return time.Unix(1700000000, 0) },
+	}
+
+	writePlanATree := func(dir, key, slug, srcBody, cubinBody string) string {
+		binRel := "kernels/" + slug + "/kernel.cubin"
+		ltRel := "kernels/" + slug + "/launch-table.json"
+		srcRel := "sources/" + slug + ".cu"
+		ltBytes := []byte(`{"schemaVersion":"gpustack-kernel-launch/v1"}`)
+		for rel, data := range map[string][]byte{
+			binRel: []byte(cubinBody),
+			ltRel:  ltBytes,
+			srcRel: []byte(srcBody),
+		} {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			require.NoError(t, os.WriteFile(full, data, 0o644))
+		}
+		doc := map[string]any{
+			"schemaVersion": DispatchManifestV2SchemaVersion,
+			"compatibility": map[string]any{
+				"engine":        "vLLM",
+				"engineVersion": "0.34",
+				"manufacturer":  "nvidia",
+				"architecture":  "sm_89",
+			},
+			"checksums": map[string]string{
+				binRel: sha256Of([]byte(cubinBody)),
+				ltRel:  sha256Of(ltBytes),
+				srcRel: sha256Of([]byte(srcBody)),
+			},
+			"entries": []map[string]any{
+				{
+					"artifactFormat": artifactFormatDeviceAOT,
+					"localKernelKey": key,
+					"sourcePath":     srcRel,
+					"sourceSha256":   sha256Of([]byte(srcBody)),
+					"deviceArtifact": map[string]any{
+						"sourceDsl":          "cuda_cpp_ptx",
+						"deviceBinaryPath":   binRel,
+						"deviceBinarySha256": sha256Of([]byte(cubinBody)),
+						"launchTablePath":    ltRel,
+						"launchTableSha256":  sha256Of(ltBytes),
+					},
+				},
+			},
+		}
+		raw, merr := json.MarshalIndent(doc, "", "  ")
+		require.NoError(t, merr)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, dispatchManifestFileName), raw, 0o644))
+		return sha256Of(raw)
+	}
+
+	key1 := "vllm/0.34/nvidia/sm_89/rmsnorm/1111111111111111"
+	key2 := "vllm/0.34/nvidia/sm_89/activation_quant/2222222222222222"
+	key3 := "vllm/0.34/nvidia/sm_89/rope_kv_append/3333333333333333"
+
+	// Gen 1 uses slug "shared".
+	g1Dir := t.TempDir()
+	g1Digest := writePlanATree(g1Dir, key1, "shared", "__global__ void g1() {}\n", "cubin-g1")
+	var c1 atomic.Int64
+	r1, err := srv.copyAndPublish(context.Background(), g1Dir, publishPlan{
+		kind:            store.MarkerKindKernel,
+		maxTotalBytes:   MaxTotalBytes,
+		dispatchDigest:  g1Digest,
+		verifiedEntries: 1,
+	}, &c1)
+	require.NoError(t, err)
+
+	// Gen 2 reuses slug "shared" for a different key -> gen 1 sourcePath relocates to inherited/<hex8>/sources/shared.cu.
+	g2Dir := t.TempDir()
+	g2Digest := writePlanATree(g2Dir, key2, "shared", "__global__ void g2() {}\n", "cubin-g2")
+	var c2 atomic.Int64
+	r2, err := srv.copyAndPublish(context.Background(), g2Dir, publishPlan{
+		kind:               store.MarkerKindKernel,
+		maxTotalBytes:      MaxTotalBytes,
+		dispatchDigest:     g2Digest,
+		verifiedEntries:    1,
+		baseArtifactDigest: r1.ManifestDigest,
+	}, &c2)
+	require.NoError(t, err)
+
+	// Gen 3 adds key3 with slug "shared" too -> both inherited entries keep valid DispatchSourceRelPathPattern paths.
+	g3Dir := t.TempDir()
+	g3Digest := writePlanATree(g3Dir, key3, "shared", "__global__ void g3() {}\n", "cubin-g3")
+	var c3 atomic.Int64
+	r3, err := srv.copyAndPublish(context.Background(), g3Dir, publishPlan{
+		kind:               store.MarkerKindKernel,
+		maxTotalBytes:      MaxTotalBytes,
+		dispatchDigest:     g3Digest,
+		verifiedEntries:    1,
+		baseArtifactDigest: r2.ManifestDigest,
+	}, &c3)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{key1, key2, key3}, r3.KernelKeys)
+
+	mergedTree := st.PublishedTree(store.HexOf(r3.ManifestDigest))
+	raw, err := os.ReadFile(filepath.Join(mergedTree, dispatchManifestFileName))
+	require.NoError(t, err)
+	var dm dispatchManifest
+	require.NoError(t, json.Unmarshal(raw, &dm))
+	require.Len(t, dm.Entries, 3)
+	for _, e := range dm.Entries {
+		require.True(t, DispatchSourceRelPathPattern.MatchString(e.SourcePath), "unexpected sourcePath %q", e.SourcePath)
+		b, rerr := os.ReadFile(filepath.Join(mergedTree, filepath.FromSlash(e.SourcePath)))
+		require.NoError(t, rerr)
+		require.Equal(t, e.SourceSHA256, sha256Of(b))
+		require.Equal(t, e.SourceSHA256, dm.Checksums[e.SourcePath])
+	}
+}

@@ -497,3 +497,66 @@ type IngestTreeResponse struct {
 	SourceSHA256ByKey      map[string]string   `json:"sourceSha256ByKey,omitempty"`
 	Usage                  *IngestUsageSummary `json:"usage,omitempty"`
 }
+
+// KernelSourcesPath is the model-manager plugin's authenticated, read-only path serving
+// allowlisted plain-text kernel sources from verified Kernel or ForgeState trees.
+const KernelSourcesPath = "/model/v1/kernel-sources"
+
+// Modes, formats, and structured error reasons for KernelSourcesPath.
+const (
+	KernelSourceModeKernel     = "kernel"
+	KernelSourceModeForgeState = "forgeState"
+
+	KernelSourceFormatText  = "text"
+	KernelSourceFormatTarGz = "tar.gz"
+
+	KernelSourceReasonLegacySourcesMissing = "LegacySourcesMissing"
+	KernelSourceReasonKernelKeyNotFound    = "KernelKeyNotFound"
+)
+
+// KernelSourceAllowlistEntry binds one LocalKernelKey to its expected plain-text source or
+// device binary SHA-256 digest when extracting legacy sources from a ForgeState snapshot.
+type KernelSourceAllowlistEntry struct {
+	LocalKernelKey     string `json:"localKernelKey"`
+	Slug               string `json:"slug"`
+	Extension          string `json:"extension"` // ".cu", ".hip", or ".py"
+	SourceSHA256       string `json:"sourceSha256,omitempty"`
+	DeviceBinarySHA256 string `json:"deviceBinarySha256,omitempty"`
+}
+
+// KernelSourceRequest is the POST payload sent by the operator worker to KernelSourcesPath.
+type KernelSourceRequest struct {
+	Mode           string                       `json:"mode"` // "kernel" or "forgeState"
+	ManifestDigest string                       `json:"manifestDigest"`
+	Format         string                       `json:"format,omitempty"` // "text" or "tar.gz"
+	KernelKey      string                       `json:"kernelKey,omitempty"`
+	Allowlist      []KernelSourceAllowlistEntry `json:"allowlist,omitempty"`
+}
+
+// KernelSourceLegacyEntry describes one pre-Plan-A dispatch-manifest entry whose plain-text source
+// is absent from the Kernel tree and must be resolved from a sibling ForgeState snapshot.
+type KernelSourceLegacyEntry struct {
+	LocalKernelKey     string `json:"localKernelKey"`
+	Slug               string `json:"slug"`
+	Extension          string `json:"extension"`
+	ArtifactFormat     string `json:"artifactFormat,omitempty"`
+	SourceDSL          string `json:"sourceDsl,omitempty"`
+	DeviceBinarySHA256 string `json:"deviceBinarySha256,omitempty"`
+}
+
+// KernelSourceLegacyMissingResponse is returned with HTTP 404 when a pre-Plan-A Kernel tree lacks
+// embedded sources/* files. It carries only verified metadata (dispatch-manifest.json and optional
+// LICENSE) and never touches kernels/* binaries.
+type KernelSourceLegacyMissingResponse struct {
+	Reason              string                    `json:"reason"`
+	Message             string                    `json:"message,omitempty"`
+	Entries             []KernelSourceLegacyEntry `json:"entries"`
+	DispatchManifestRaw string                    `json:"dispatchManifestRaw"`
+	LicenseRaw          string                    `json:"licenseRaw,omitempty"`
+}
+
+// KernelSourceForgeStateResponse returns verified plain-text source files extracted from
+// allowlisted entries in a ForgeState campaign-snapshot.tar.zst archive, keyed by LocalKernelKey.
+type KernelSourceForgeStateResponse struct {
+	Sources map[string]string `json:"sources"`
+}

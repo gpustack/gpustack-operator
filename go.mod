@@ -40,6 +40,7 @@ require (
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/henvic/httpretty v0.1.4
 	github.com/jonboulle/clockwork v0.5.0
+	github.com/klauspost/compress v1.18.4
 	github.com/mattn/go-runewidth v0.0.23
 	github.com/patrickmn/go-cache v2.1.1-0.20191004192108-46f407853014+incompatible
 	github.com/prometheus/client_golang v1.23.2
@@ -157,7 +158,6 @@ require (
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/jmoiron/sqlx v1.4.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/klauspost/compress v1.18.4 // indirect
 	github.com/kubeflow/mpi-operator v0.8.2 // indirect
 	github.com/kubeflow/trainer/v2 v2.2.1 // indirect
 	github.com/kubeflow/training-operator v1.9.3 // indirect

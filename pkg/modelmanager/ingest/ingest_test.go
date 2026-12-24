@@ -2989,4 +2989,59 @@ func TestIngestSourceSHA256ByKeyExtractionAndReuse(t *testing.T) {
 		got := extractSourceSHA256ByKey(store.MarkerKindKernel, raw, nil)
 		require.Equal(t, map[string]string{testKernelKey: binDigest}, got)
 	})
+
+	t.Run("Plan A sourcePath validation and device_aot sourceSha256 preference", func(t *testing.T) {
+		srcDigest := "sha256:" + strings.Repeat("a", 64)
+		solDigest := "sha256:" + strings.Repeat("b", 64)
+		binDigest := "sha256:" + strings.Repeat("c", 64)
+		ltDigest := "sha256:" + strings.Repeat("d", 64)
+
+		validV2 := []byte(fmt.Sprintf(`{
+			"schemaVersion": "gpustack-forge-dispatch/v2",
+			"compatibility": {
+				"engine": "vLLM",
+				"engineVersion": "0.8",
+				"manufacturer": "nvidia",
+				"architecture": "sm_90a"
+			},
+			"checksums": {
+				"sources/rms.cu": %q,
+				"solutions/rms.json": %q,
+				"kernels/rms/kernel.cubin": %q,
+				"kernels/rms/launch-table.json": %q
+			},
+			"entries": [{
+				"localKernelKey": %q,
+				"artifactFormat": "device_aot",
+				"sourcePath": "sources/rms.cu",
+				"sourceSha256": %q,
+				"solutionPath": "solutions/rms.json",
+				"solutionSha256": %q,
+				"deviceArtifact": {
+					"sourceDsl": "cuda_cpp_ptx",
+					"deviceBinaryPath": "kernels/rms/kernel.cubin",
+					"deviceBinarySha256": %q,
+					"launchTablePath": "kernels/rms/launch-table.json",
+					"launchTableSha256": %q
+				}
+			}]
+		}`, srcDigest, solDigest, binDigest, ltDigest, testKernelKey, srcDigest, solDigest, binDigest, ltDigest))
+
+		_, err := validateDispatchManifest(validV2, 1)
+		require.NoError(t, err)
+
+		// extractSourceSHA256ByKey prefers sourceSha256 over solutionSha256 on device_aot.
+		got := extractSourceSHA256ByKey(store.MarkerKindKernel, validV2, nil)
+		require.Equal(t, map[string]string{testKernelKey: srcDigest}, got)
+
+		// Invalid sourcePath (disallowed extension) is rejected.
+		badExt := strings.ReplaceAll(string(validV2), "sources/rms.cu", "sources/rms.cubin")
+		_, err = validateDispatchManifest([]byte(badExt), 1)
+		require.Error(t, err)
+
+		// Mismatched sourceSha256 vs checksums is rejected.
+		badSHA := strings.Replace(string(validV2), `"sourceSha256": "`+srcDigest+`"`, `"sourceSha256": "`+solDigest+`"`, 1)
+		_, err = validateDispatchManifest([]byte(badSHA), 1)
+		require.Error(t, err)
+	})
 }

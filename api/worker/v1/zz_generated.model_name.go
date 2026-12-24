@@ -361,6 +361,16 @@ func (in ModelKernelArtifactList) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelKernelArtifactSourceObject) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelKernelArtifactSourceObject"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ModelKernelArtifactSourceOptions) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.ModelKernelArtifactSourceOptions"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ModelPrefetch) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.ModelPrefetch"
 }

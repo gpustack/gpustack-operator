@@ -4389,3 +4389,51 @@ def test_cuda_fp8_legality_and_arch_limits_graceful_fallback(
             f.severity == "error" and f.code == "VERIFIER_FP8_FORMAT_ARCH_MISMATCH"
             for f in findings
         ), f"{arch} failed to reject FNUZ dtype {bad_dtype}"
+
+
+def test_partial_pass_manifest_filter_drops_failed_entry_source_path() -> None:
+    """Partial-pass manifest filtering drops failed entries' sources/* while keeping passed ones."""
+    from gpustack_engine_sentinel.forge_verifier import (
+        _build_filtered_dispatch_manifest,
+    )
+
+    keep_entry = {
+        "localKernelKey": "vllm/0.19/nvidia/sm_90a/rmsnorm/1111111111111111",
+        "artifactFormat": "device_aot",
+        "sourcePath": "sources/rms_keep.cu",
+        "sourceSha256": "sha256:" + "1" * 64,
+        "deviceArtifact": {
+            "deviceBinaryPath": "kernels/rms_keep/kernel.cubin",
+            "launchTablePath": "kernels/rms_keep/launch-table.json",
+        },
+    }
+    drop_entry = {
+        "localKernelKey": "vllm/0.19/nvidia/sm_90a/activation_quant/2222222222222222",
+        "artifactFormat": "device_aot",
+        "sourcePath": "sources/act_drop.cu",
+        "sourceSha256": "sha256:" + "2" * 64,
+        "deviceArtifact": {
+            "deviceBinaryPath": "kernels/act_drop/kernel.cubin",
+            "launchTablePath": "kernels/act_drop/launch-table.json",
+        },
+    }
+    manifest = {
+        "schemaVersion": "gpustack-forge-dispatch/v2",
+        "entries": [keep_entry, drop_entry],
+        "checksums": {
+            "LICENSE": "sha256:" + "a" * 64,
+            "sources/rms_keep.cu": "sha256:" + "1" * 64,
+            "kernels/rms_keep/kernel.cubin": "sha256:" + "3" * 64,
+            "kernels/rms_keep/launch-table.json": "sha256:" + "4" * 64,
+            "sources/act_drop.cu": "sha256:" + "2" * 64,
+            "kernels/act_drop/kernel.cubin": "sha256:" + "5" * 64,
+            "kernels/act_drop/launch-table.json": "sha256:" + "6" * 64,
+        },
+    }
+
+    encoded, _ = _build_filtered_dispatch_manifest(manifest, [keep_entry], [drop_entry])
+    filtered = json.loads(encoded.decode("utf-8"))
+    assert "sources/rms_keep.cu" in filtered["checksums"]
+    assert "LICENSE" in filtered["checksums"]
+    assert "sources/act_drop.cu" not in filtered["checksums"]
+    assert "kernels/act_drop/kernel.cubin" not in filtered["checksums"]

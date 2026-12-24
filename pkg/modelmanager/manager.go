@@ -137,6 +137,13 @@ func (m *Manager) Start(ctx context.Context) error {
 		Now:         time.Now,
 	}
 	cm.GetWebhookServer().Register(modelstore.IngestTreesPath, ingestServer.Handler())
+	kernelSourcesServer := &KernelSourcesServer{
+		Store:      m.Store,
+		Admit:      ingestAdmit,
+		Ready:      m.ready.Load,
+		MaxStreams: defaultKernelSourcesMaxStreams,
+	}
+	cm.GetWebhookServer().Register(modelstore.KernelSourcesPath, kernelSourcesServer.Handler())
 
 	d := &driver.Driver{
 		Name:         modelstore.DriverName,

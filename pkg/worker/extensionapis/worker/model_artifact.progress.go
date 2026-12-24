@@ -202,8 +202,13 @@ func (h *ModelArtifactProgressHandler) readLive(
 
 // pluginPods returns the ready model-manager plugin Pod of each node, by node name.
 func (h *ModelArtifactProgressHandler) pluginPods(ctx context.Context) (map[string]*core.Pod, error) {
+	return listModelManagerPluginPods(ctx, h.APIReader)
+}
+
+// listModelManagerPluginPods returns the ready model-manager plugin Pod of each node, by node name.
+func listModelManagerPluginPods(ctx context.Context, reader ctrlcli.Reader) (map[string]*core.Pod, error) {
 	list := new(core.PodList)
-	if err := h.APIReader.List(ctx, list,
+	if err := reader.List(ctx, list,
 		ctrlcli.InNamespace(kuberess.SystemNamespaceName),
 		ctrlcli.MatchingLabels{deviceplugin.ComponentLabelKey: modelstore.PluginComponent},
 		ctrlclix.WithoutQuorum,
