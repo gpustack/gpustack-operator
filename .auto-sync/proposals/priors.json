@@ -1,22 +1,22 @@
 {
   "schema_version": 1,
-  "summary": "Digest-only InferenceX refresh captured 2026-11-22: availability and two benchmark snapshots changed SHA-256 without altering priors.yaml profiles; records.md digests, capture date and proposal versions updated",
+  "summary": "Digest-only InferenceX refresh captured 2026-12-24: availability SHA-256 and all twelve benchmark snapshot digests changed with no priors.yaml profile changes; records.md digests, capture date and proposal versions updated",
   "versions": {
-    "inferencex-repo": "0bbcce1d5b04f01e5692bd9e0b7ee2d7c375656d",
-    "inferencex-availability": "ff5fde329e1616eb88abd6494f6f7451a50337d85d5d9175bd76d3dc0525129f"
+    "inferencex-repo": "f6c3a7a6ae2584037d034b72091926a90b8ce451",
+    "inferencex-availability": "8d261cd6dcc4814ccd180d1d180f1a8be25dd4a2856a7bcb8ddcde95e89f8214"
   },
   "subscriptions": [
     {
       "id": "inferencex-repo",
       "kind": "git-commit",
       "source": "SemiAnalysisAI/InferenceX",
-      "version": "0bbcce1d5b04f01e5692bd9e0b7ee2d7c375656d"
+      "version": "f6c3a7a6ae2584037d034b72091926a90b8ce451"
     },
     {
       "id": "inferencex-availability",
       "kind": "http-json",
       "source": "https://inferencex.semianalysis.com/api/v1/availability",
-      "version": "ff5fde329e1616eb88abd6494f6f7451a50337d85d5d9175bd76d3dc0525129f"
+      "version": "8d261cd6dcc4814ccd180d1d180f1a8be25dd4a2856a7bcb8ddcde95e89f8214"
     }
   ]
 }
