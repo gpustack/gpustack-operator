@@ -1442,9 +1442,13 @@ the container memory limit but does not raise <code>requests.memory</code>.</p>
 <code>cpu_offload</code>. SGLang enables it through <code>SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1</code>.</p>
 <h3 id="compilation-cache-and-timeout">Compilation cache and timeout</h3>
 <p>Managed roles mount the <code>DirectoryOrCreate</code> <code>HostPath</code> volume <code>gpustack-compile-cache</code> at
-<code>/var/lib/gpustack/cache</code>. The operator also defaults <code>VLLM_CACHE_ROOT</code> or <code>SGLANG_CACHE_DIR</code> and
-seven startup cache paths: <code>HF_HUB_CACHE</code>, <code>HF_XET_CACHE</code>, <code>PIP_CACHE_DIR</code>, <code>TORCH_HOME</code>,
-<code>FLASHINFER_WORKSPACE_BASE</code>, <code>TORCHINDUCTOR_CACHE_DIR</code> and <code>TRITON_CACHE_DIR</code>.</p>
+<code>/var/lib/gpustack/cache</code>. The operator defaults <code>VLLM_CACHE_ROOT</code> on vLLM, or <code>SGLANG_CACHE_DIR</code>,
+<code>SGLANG_JIT_CACHE_DIR</code>, and <code>SGLANG_DG_CACHE_DIR</code> on SGLang.</p>
+<p>Shared runtime and JIT cache paths are also defaulted: <code>HF_HUB_CACHE</code>, <code>HF_XET_CACHE</code>,
+<code>PIP_CACHE_DIR</code>, <code>TORCH_HOME</code>, <code>FLASHINFER_WORKSPACE_BASE</code>, <code>TORCHINDUCTOR_CACHE_DIR</code>,
+<code>TRITON_CACHE_DIR</code>, <code>DG_JIT_CACHE_DIR</code>, <code>TORCH_EXTENSIONS_DIR</code>, <code>TVM_FFI_CACHE_DIR</code>,
+<code>CUDA_CACHE_PATH</code>, <code>AITER_JIT_DIR</code>, <code>MIOPEN_USER_DB_PATH</code>, <code>MIOPEN_CUSTOM_CACHE_DIR</code>, and
+<code>CCACHE_DIR</code>.</p>
 <p><code>HF_HOME</code> credentials stay on container storage. To override the mount, use <em><code>additionalVolumes</code></em>.
 To override a variable, set it in <em><code>roles[].env</code></em>.</p>
 <p><em><code>spec.roles[].startupTimeoutSeconds</code></em> sets <em><code>startupProbe.failureThreshold</code></em> to
