@@ -84,6 +84,8 @@ const (
 	modelDeploymentForgerDefaultInconclusiveWindows  int32 = 3
 	modelDeploymentForgerMinInconclusiveWindows      int32 = 1
 	modelDeploymentForgerMaxInconclusiveWindows      int32 = 32
+	modelDeploymentForgerMinStabilizationWindows     int32 = 0
+	modelDeploymentForgerMaxStabilizationWindows     int32 = 16
 	modelDeploymentForgerDefaultMaxReopenAttempts    int32 = 3
 	modelDeploymentForgerMinReopenAttempts           int32 = 0
 	modelDeploymentForgerMaxReopenAttempts           int32 = 32
@@ -1537,6 +1539,22 @@ func validateModelDeploymentForgerSLOGate(
 			gatePath.Child("reopenWindowSeconds"), gate.ReopenWindowSeconds,
 			fmt.Sprintf("must be between %d and %d seconds",
 				modelDeploymentForgerMinReopenWindowSeconds, modelDeploymentForgerMaxReopenWindowSeconds),
+		))
+	}
+	if gate.WarmupSeconds != nil &&
+		(*gate.WarmupSeconds < 0 || *gate.WarmupSeconds > modelDeploymentForgerMaxSLOWindowSeconds) {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("warmupSeconds"), *gate.WarmupSeconds,
+			fmt.Sprintf("must be between 0 and %d seconds", modelDeploymentForgerMaxSLOWindowSeconds),
+		))
+	}
+	if gate.MaxStabilizationWindows != nil &&
+		(*gate.MaxStabilizationWindows < modelDeploymentForgerMinStabilizationWindows ||
+			*gate.MaxStabilizationWindows > modelDeploymentForgerMaxStabilizationWindows) {
+		errs = append(errs, field.Invalid(
+			gatePath.Child("maxStabilizationWindows"), *gate.MaxStabilizationWindows,
+			fmt.Sprintf("must be between %d and %d",
+				modelDeploymentForgerMinStabilizationWindows, modelDeploymentForgerMaxStabilizationWindows),
 		))
 	}
 

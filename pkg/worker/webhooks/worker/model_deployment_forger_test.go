@@ -2477,3 +2477,79 @@ func TestModelDeploymentForgerSLOGateMaxRegimeGoodputRegressionPercent(t *testin
 		}
 	})
 }
+
+func TestModelDeploymentForgerSLOGateWarmupAndStabilizationValidation(t *testing.T) {
+	t.Parallel()
+
+	wh := newTestForgerWebhook()
+
+	t.Run("omitted stays nil after defaulting and passes", func(t *testing.T) {
+		t.Parallel()
+		obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+			m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{Enabled: true}
+		})
+		require.NoError(t, wh.Default(context.Background(), obj))
+		require.Nil(t, obj.Spec.Rollout.SLOGate.WarmupSeconds)
+		require.Nil(t, obj.Spec.Rollout.SLOGate.MaxStabilizationWindows)
+		_, err := wh.ValidateCreate(context.Background(), obj)
+		require.NoError(t, err)
+	})
+
+	t.Run("valid warmupSeconds values pass", func(t *testing.T) {
+		t.Parallel()
+		for _, val := range []int32{0, 120, 3600} {
+			obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:       true,
+					WarmupSeconds: ptr.To(val),
+				}
+			})
+			_, err := wh.ValidateCreate(context.Background(), obj)
+			require.NoError(t, err, "warmupSeconds=%d should be valid", val)
+		}
+	})
+
+	t.Run("invalid warmupSeconds values rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, val := range []int32{-1, 3601} {
+			obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:       true,
+					WarmupSeconds: ptr.To(val),
+				}
+			})
+			_, err := wh.ValidateCreate(context.Background(), obj)
+			require.Error(t, err, "warmupSeconds=%d should be rejected", val)
+			assertInvalidField(t, err, "spec.rollout.sloGate.warmupSeconds")
+		}
+	})
+
+	t.Run("valid maxStabilizationWindows values pass", func(t *testing.T) {
+		t.Parallel()
+		for _, val := range []int32{0, 2, 16} {
+			obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                 true,
+					MaxStabilizationWindows: ptr.To(val),
+				}
+			})
+			_, err := wh.ValidateCreate(context.Background(), obj)
+			require.NoError(t, err, "maxStabilizationWindows=%d should be valid", val)
+		}
+	})
+
+	t.Run("invalid maxStabilizationWindows values rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, val := range []int32{-1, 17} {
+			obj := newTestModelDeploymentForger(func(m *workercore.ModelDeploymentForger) {
+				m.Spec.Rollout.SLOGate = &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                 true,
+					MaxStabilizationWindows: ptr.To(val),
+				}
+			})
+			_, err := wh.ValidateCreate(context.Background(), obj)
+			require.Error(t, err, "maxStabilizationWindows=%d should be rejected", val)
+			assertInvalidField(t, err, "spec.rollout.sloGate.maxStabilizationWindows")
+		}
+	})
+}

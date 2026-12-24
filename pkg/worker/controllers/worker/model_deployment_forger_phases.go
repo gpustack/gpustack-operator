@@ -4145,17 +4145,55 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
-	failureTimeout := time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second
-	if now.Sub(promotedAt) >= failureTimeout {
+	rolloutDeadline := effectivePromotionRolloutDeadline(mdf, md, roleSpec.Name, mka.Name, promotedAt)
+	if !now.Before(rolloutDeadline) {
 		return r.rollbackPromotion(
 			ctx, before, mdf, md, roleSpec.Name, rs, mka,
 			workercore.ModelDeploymentForgerReasonRolloutTimeout,
-			fmt.Sprintf("canary rollout of %q did not converge within %s", mka.Name, failureTimeout),
+			fmt.Sprintf("canary rollout of %q did not converge within %s", mka.Name, rolloutDeadline.Sub(promotedAt)),
 			now,
 		)
 	}
 
 	return ctrl.Result{RequeueAfter: forgerDefaultPollInterval}, nil
+}
+
+func maxCanaryObservationBudget(gate *workercore.ModelDeploymentForgerSLOGateSpec) time.Duration {
+	warmupSec := int64(effectiveSLOGateWarmupSeconds(gate))
+	windowSec := int64(effectiveSLOGateWindowSeconds(gate))
+	maxInc := int64(effectiveSLOGateMaxInconclusiveWindows(gate))
+	maxStab := int64(effectiveSLOGateMaxStabilizationWindows(gate))
+	maxWindows := max(maxInc, 1+maxStab) + 1
+	return time.Duration(warmupSec+maxWindows*windowSec) * time.Second
+}
+
+func effectivePromotionRolloutDeadline(
+	mdf *workercore.ModelDeploymentForger,
+	md *workercore.ModelDeployment,
+	roleName, artifactName string,
+	promotedAt time.Time,
+) time.Time {
+	base := promotedAt.Add(time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second)
+	if mdf == nil || md == nil || mdf.Spec.Rollout.SLOGate == nil || !mdf.Spec.Rollout.SLOGate.Enabled {
+		return base
+	}
+	slot, held := modelDeploymentReplacementSlotsOf(md).slotFor(roleName)
+	if !held || slot.CanaryHold == nil ||
+		slot.CanaryHold.ArtifactName != artifactName ||
+		slot.CanaryHold.Verdict != "" ||
+		slot.CanaryHold.HoldDeadline == nil ||
+		slot.CanaryHold.HoldDeadline.IsZero() {
+		return base
+	}
+	hardCap := base.Add(maxCanaryObservationBudget(mdf.Spec.Rollout.SLOGate))
+	deadline := slot.CanaryHold.HoldDeadline.Time
+	if deadline.Before(base) {
+		deadline = base
+	}
+	if deadline.After(hardCap) {
+		deadline = hardCap
+	}
+	return deadline
 }
 
 func (r *ModelDeploymentForgerReconciler) resolvePromotionTracking(

@@ -1164,9 +1164,16 @@ const (
 	defaultSLOGateObservationWindowSeconds int32 = 60
 	defaultSLOGateMinSamples               int32 = 30
 	defaultSLOGateMaxInconclusiveWindows   int32 = 3
+	defaultSLOGateMaxStabilizationWindows  int32 = 2
 	defaultSLOGateMaxRegressionPercent           = 2.0
 	canaryCohortMaxArrivalDrift                  = 0.30
 	canaryCohortMaxLengthDrift                   = 0.25
+
+	canaryWarmupPositiveRampZ            = 1.0
+	canaryColdCacheMinTTFTRelativeExcess = 0.15
+	canaryColdCacheTTFTToITLRatio        = 2.0
+	canaryStabilizationMinImprovementPct = 0.50
+	canaryStabilizationHardFloorMinFrac  = 0.08
 
 	waveformReasonSystematicRegression = "WaveformSystematicRegression"
 	waveformReasonRegimeCliff          = "WaveformRegimeCliff"
@@ -1412,6 +1419,20 @@ func effectiveSLOGateMaxInconclusiveWindows(gate *workercore.ModelDeploymentForg
 	return gate.MaxInconclusiveWindows
 }
 
+func effectiveSLOGateWarmupSeconds(gate *workercore.ModelDeploymentForgerSLOGateSpec) int32 {
+	if gate != nil && gate.WarmupSeconds != nil {
+		return max(int32(0), *gate.WarmupSeconds)
+	}
+	return effectiveSLOGateWindowSeconds(gate)
+}
+
+func effectiveSLOGateMaxStabilizationWindows(gate *workercore.ModelDeploymentForgerSLOGateSpec) int32 {
+	if gate != nil && gate.MaxStabilizationWindows != nil {
+		return max(int32(0), *gate.MaxStabilizationWindows)
+	}
+	return defaultSLOGateMaxStabilizationWindows
+}
+
 func effectiveSLOGateMaxRegressionFraction(gate *workercore.ModelDeploymentForgerSLOGateSpec) float64 {
 	pct := defaultSLOGateMaxRegressionPercent
 	if gate != nil && gate.MaxGoodputRegressionPercent != nil {
@@ -1574,6 +1595,12 @@ func baselineSnapshotFromGoodputWindow(gw *runtimecontrol.GoodputWindowResponse)
 		snap.OSLP50 = ptr.To(gw.OSLQuantiles.P50)
 		snap.OSLP95 = ptr.To(gw.OSLQuantiles.P95)
 	}
+	if gw.TTFTMilliseconds > 0 {
+		snap.TTFTMilliseconds = ptr.To(gw.TTFTMilliseconds)
+	}
+	if gw.ITLMilliseconds > 0 {
+		snap.ITLMilliseconds = ptr.To(gw.ITLMilliseconds)
+	}
 	if len(gw.ConcurrencyRegimes) > 0 {
 		snap.ConcurrencyRegimes = maps.Clone(gw.ConcurrencyRegimes)
 	}
@@ -1609,6 +1636,16 @@ func baselineSnapshotFromPromotedStatus(
 		GoodputRequestsPerSecond:         max(0.0, rps),
 		GoodputGenerationTokensPerSecond: max(0.0, tps),
 		SampleCount:                      base.SampleCount,
+	}
+	if base.TTFTMilliseconds != nil {
+		if v := base.TTFTMilliseconds.AsApproximateFloat64(); !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			snap.TTFTMilliseconds = ptr.To(v)
+		}
+	}
+	if base.ITLMilliseconds != nil {
+		if v := base.ITLMilliseconds.AsApproximateFloat64(); !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			snap.ITLMilliseconds = ptr.To(v)
+		}
 	}
 	if len(base.ConcurrencyRegimes) > 0 {
 		regimes := make(map[string]runtimecontrol.ConcurrencyRegimeMetrics, len(base.ConcurrencyRegimes))
@@ -1674,6 +1711,7 @@ type canaryWaveformEvalResult struct {
 	WaveformReason           string
 	Message                  string
 	AggregateGoodputDeltaPct *float64
+	EvaluatedPrimaryDeltaPct *float64
 	RegimeDeltas             []modelforger.ForgePostDeployRegimeDelta
 }
 
@@ -1855,6 +1893,7 @@ func evaluateCanaryWaveformGate(
 		}
 		matchedPct := math.Round(primaryDelta*100.0*1e4) / 1e4
 		res.AggregateGoodputDeltaPct = &matchedPct
+		res.EvaluatedPrimaryDeltaPct = &matchedPct
 		if gateGenTPS && r.delta < -regFrac {
 			res.Failed = true
 			res.Message = fmt.Sprintf(
@@ -1866,6 +1905,8 @@ func evaluateCanaryWaveformGate(
 			return res
 		}
 		if gateRPS && r.hasRPS && r.rpsDelta < -regFrac {
+			rpsPct := math.Round(r.rpsDelta*100.0*1e4) / 1e4
+			res.EvaluatedPrimaryDeltaPct = &rpsPct
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)",
@@ -1926,6 +1967,18 @@ func evaluateCanaryWaveformGate(
 	weightedDelta := weightedNum / weightedDen
 	tauCliff := effectiveSLOGateMaxRegimeRegressionFraction(gate, regFrac)
 
+	var primaryDelta float64
+	switch {
+	case gateGenTPS && matchedBaseGenTok > 0:
+		primaryDelta = (matchedCandGenTok - matchedBaseGenTok) / matchedBaseGenTok
+	case gateRPS && matchedBaseReqs > 0:
+		primaryDelta = (matchedCandReqs - matchedBaseReqs) / matchedBaseReqs
+	default:
+		primaryDelta = weightedDelta
+	}
+	primaryPct := math.Round(primaryDelta*100.0*1e4) / 1e4
+	res.EvaluatedPrimaryDeltaPct = &primaryPct
+
 	// Rule 2a & 2b: Honor gateGenTPS (or fall back to RPS waveform when !gateGenTPS && gateRPS).
 	if gateGenTPS || gateRPS {
 		// Rule 2a: Systematic Multi-Regime No-Win Regression.
@@ -1957,6 +2010,8 @@ func evaluateCanaryWaveformGate(
 	if gateGenTPS && matchedBaseGenTok > 0 {
 		matchedGenDelta := (matchedCandGenTok - matchedBaseGenTok) / matchedBaseGenTok
 		if matchedGenDelta < -regFrac {
+			matchedGenPct := math.Round(matchedGenDelta*100.0*1e4) / 1e4
+			res.EvaluatedPrimaryDeltaPct = &matchedGenPct
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched-regime aggregate generation Goodput delta %+.2f%% fell below allowed -%.2f%% [%s]",
@@ -1968,6 +2023,8 @@ func evaluateCanaryWaveformGate(
 	if gateRPS && matchedBaseReqs > 0 {
 		matchedRPSDelta := (matchedCandReqs - matchedBaseReqs) / matchedBaseReqs
 		if matchedRPSDelta < -regFrac {
+			matchedRPSPct := math.Round(matchedRPSDelta*100.0*1e4) / 1e4
+			res.EvaluatedPrimaryDeltaPct = &matchedRPSPct
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched-regime aggregate request Goodput delta %+.2f%% fell below allowed -%.2f%% [%s]",
@@ -1978,6 +2035,156 @@ func evaluateCanaryWaveformGate(
 	}
 
 	return res
+}
+
+func canaryPrefillAsymmetrySignal(baseTTFT, candTTFT, baseITL, candITL float64) bool {
+	if baseTTFT <= 0 || candTTFT <= 0 || baseITL <= 0 || candITL <= 0 {
+		return false
+	}
+	ttftRel := (candTTFT - baseTTFT) / baseTTFT
+	itlRel := max(0.0, (candITL-baseITL)/baseITL)
+	return ttftRel >= max(canaryColdCacheMinTTFTRelativeExcess, canaryColdCacheTTFTToITLRatio*itlRel)
+}
+
+func canaryColdCacheWarmupSignal(
+	baseSnap *modelDeploymentCanaryBaselineSnapshot,
+	gw *runtimecontrol.GoodputWindowResponse,
+	minSamples int64,
+	gateRPS, gateGenTPS bool,
+) bool {
+	if gw == nil {
+		return false
+	}
+	if gateGenTPS && gw.HalfWindowTokenRampZ != nil &&
+		!math.IsNaN(*gw.HalfWindowTokenRampZ) && !math.IsInf(*gw.HalfWindowTokenRampZ, 0) &&
+		*gw.HalfWindowTokenRampZ >= canaryWarmupPositiveRampZ {
+		return true
+	}
+	if !gateGenTPS && gateRPS && gw.HalfWindowRequestRampZ != nil &&
+		!math.IsNaN(*gw.HalfWindowRequestRampZ) && !math.IsInf(*gw.HalfWindowRequestRampZ, 0) &&
+		*gw.HalfWindowRequestRampZ >= canaryWarmupPositiveRampZ {
+		return true
+	}
+	if baseSnap == nil {
+		return false
+	}
+
+	bothHaveRegimes := len(baseSnap.ConcurrencyRegimes) > 0 && len(gw.ConcurrencyRegimes) > 0
+	if bothHaveRegimes {
+		minRegimeSamples := max(waveformMinRegimeSamples, minSamples/4)
+		for _, regime := range canonicalConcurrencyRegimes {
+			baseR, okB := baseSnap.ConcurrencyRegimes[regime]
+			candR, okC := gw.ConcurrencyRegimes[regime]
+			if !okB || !okC {
+				continue
+			}
+			if baseR.SampleCount < minRegimeSamples || candR.SampleCount < minRegimeSamples {
+				continue
+			}
+			if baseR.ActiveSeconds < waveformMinRegimeActiveSeconds || candR.ActiveSeconds < waveformMinRegimeActiveSeconds {
+				continue
+			}
+			if baseR.ISLP50 > 0 && candR.ISLP50 > 0 &&
+				math.Abs(candR.ISLP50-baseR.ISLP50)/baseR.ISLP50 > canaryCohortMaxLengthDrift {
+				continue
+			}
+			if baseR.OSLP50 > 0 && candR.OSLP50 > 0 &&
+				math.Abs(candR.OSLP50-baseR.OSLP50)/baseR.OSLP50 > canaryCohortMaxLengthDrift {
+				continue
+			}
+			regressed := (gateGenTPS && baseR.GoodputGenerationTokensPerSecond > 0 &&
+				candR.GoodputGenerationTokensPerSecond < baseR.GoodputGenerationTokensPerSecond) ||
+				(gateRPS && baseR.GoodputRequestsPerSecond > 0 &&
+					candR.GoodputRequestsPerSecond < baseR.GoodputRequestsPerSecond) ||
+				(!gateGenTPS && !gateRPS && baseR.GoodputGenerationTokensPerSecond > 0 &&
+					candR.GoodputGenerationTokensPerSecond < baseR.GoodputGenerationTokensPerSecond)
+			if !regressed {
+				continue
+			}
+			if canaryPrefillAsymmetrySignal(
+				baseR.TTFTMilliseconds, candR.TTFTMilliseconds, baseR.ITLMilliseconds, candR.ITLMilliseconds,
+			) || canaryPrefillAsymmetrySignal(
+				baseR.TTFTP50Milliseconds, candR.TTFTP50Milliseconds, baseR.ITLP50Milliseconds, candR.ITLP50Milliseconds,
+			) {
+				return true
+			}
+		}
+		return false
+	}
+
+	aggRegressed := (gateGenTPS && baseSnap.GoodputGenerationTokensPerSecond > 0 &&
+		gw.GoodputGenerationTokensPerSecond < baseSnap.GoodputGenerationTokensPerSecond) ||
+		(gateRPS && baseSnap.GoodputRequestsPerSecond > 0 &&
+			gw.GoodputRequestsPerSecond < baseSnap.GoodputRequestsPerSecond) ||
+		(!gateGenTPS && !gateRPS && baseSnap.GoodputGenerationTokensPerSecond > 0 &&
+			gw.GoodputGenerationTokensPerSecond < baseSnap.GoodputGenerationTokensPerSecond)
+	if !aggRegressed || baseSnap.TTFTMilliseconds == nil || baseSnap.ITLMilliseconds == nil {
+		return false
+	}
+	return canaryPrefillAsymmetrySignal(*baseSnap.TTFTMilliseconds, gw.TTFTMilliseconds, *baseSnap.ITLMilliseconds, gw.ITLMilliseconds)
+}
+
+func resolveCanaryRegressionDeltaPct(
+	baseSnap *modelDeploymentCanaryBaselineSnapshot,
+	gw *runtimecontrol.GoodputWindowResponse,
+	waveformEval canaryWaveformEvalResult,
+	legacyDeltaPct *float64,
+) (float64, bool) {
+	if waveformEval.EvaluatedPrimaryDeltaPct != nil {
+		return *waveformEval.EvaluatedPrimaryDeltaPct, true
+	}
+	if legacyDeltaPct != nil {
+		return *legacyDeltaPct, true
+	}
+	if waveformEval.AggregateGoodputDeltaPct != nil {
+		return *waveformEval.AggregateGoodputDeltaPct, true
+	}
+	if baseSnap != nil && gw != nil {
+		if baseSnap.GoodputGenerationTokensPerSecond > 0 {
+			return ((gw.GoodputGenerationTokensPerSecond - baseSnap.GoodputGenerationTokensPerSecond) /
+				baseSnap.GoodputGenerationTokensPerSecond) * 100.0, true
+		}
+		if baseSnap.GoodputRequestsPerSecond > 0 {
+			return ((gw.GoodputRequestsPerSecond - baseSnap.GoodputRequestsPerSecond) /
+				baseSnap.GoodputRequestsPerSecond) * 100.0, true
+		}
+	}
+	return 0, false
+}
+
+func shouldDeferCanaryWarmupStabilization(
+	hold *modelDeploymentCanaryHold,
+	gate *workercore.ModelDeploymentForgerSLOGateSpec,
+	baseSnap *modelDeploymentCanaryBaselineSnapshot,
+	gw *runtimecontrol.GoodputWindowResponse,
+	waveformEval canaryWaveformEvalResult,
+	legacyDeltaPct *float64,
+	minSamples int64,
+	regFrac float64,
+	gateRPS, gateGenTPS bool,
+	expired bool,
+) (bool, float64) {
+	curDeltaPct, hasDelta := resolveCanaryRegressionDeltaPct(baseSnap, gw, waveformEval, legacyDeltaPct)
+	if !hasDelta || hold == nil || expired {
+		return false, curDeltaPct
+	}
+	if hold.StabilizationWindows >= effectiveSLOGateMaxStabilizationWindows(gate) {
+		return false, curDeltaPct
+	}
+	if waveformEval.WaveformReason == waveformReasonRegimeCliff {
+		return false, curDeltaPct
+	}
+	hardFloorPct := -max(3.0*regFrac, canaryStabilizationHardFloorMinFrac) * 100.0
+	if curDeltaPct < hardFloorPct {
+		return false, curDeltaPct
+	}
+	if hold.StabilizationWindows == 0 {
+		return canaryColdCacheWarmupSignal(baseSnap, gw, minSamples, gateRPS, gateGenTPS), curDeltaPct
+	}
+	if hold.LastStabilizationDeltaPct == nil {
+		return false, curDeltaPct
+	}
+	return (curDeltaPct - *hold.LastStabilizationDeltaPct) >= canaryStabilizationMinImprovementPct, curDeltaPct
 }
 
 func canaryCohortComparable(
@@ -2216,19 +2423,25 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	if hold == nil {
 		query := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds)
 		baseSnap := r.sampleCoRunningBaselineSnapshot(ctx, md, role, slot.Ordinal, render, query, roleMetric, windowSecInt, now)
-		// On single-replica rollouts (no co-running baseline peer), wait for a bounded post-ready
-		// warmup interval before starting the canary observation window so client reconnect backoff
-		// and cold KV prefix caches settle before comparing against the warmed historical baseline.
-		if baseSnap == nil && len(answering) > 0 {
-			warmupSec := min(windowSeconds, 60.0)
-			for _, m := range answering {
-				if podGoodputWindowWarmupRemaining(m, warmupSec, now) > 0 {
-					return "canary replacement slot 1 is warming up before Goodput observation"
-				}
-			}
-		}
 		if baseSnap == nil && rs != nil && rs.SLOState != nil {
 			baseSnap = baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+		}
+
+		effWarmupSec := effectiveSLOGateWarmupSeconds(gate)
+		warmupRem := time.Duration(0)
+		if effWarmupSec > 0 {
+			anyReadyTS := false
+			for _, m := range answering {
+				if _, ok := podReadySince(m); ok {
+					anyReadyTS = true
+					if rem := podGoodputWindowWarmupRemaining(m, float64(effWarmupSec), now); rem > warmupRem {
+						warmupRem = rem
+					}
+				}
+			}
+			if !anyReadyTS && gate != nil && gate.WarmupSeconds != nil {
+				warmupRem = time.Duration(effWarmupSec) * time.Second
+			}
 		}
 
 		canaryUIDs := make([]types.UID, 0, len(standing))
@@ -2243,7 +2456,12 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		sort.Strings(targetKeys)
 
 		nowMeta := meta.NewTime(now)
-		deadlineMeta := meta.NewTime(now.Add(time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second))
+		deadlineMeta := meta.NewTime(now.Add(time.Duration(effectiveFailureTimeoutSeconds(mdf))*time.Second + warmupRem))
+		var warmupEndsAt *meta.Time
+		if warmupRem > 0 {
+			ends := meta.NewTime(now.Add(warmupRem))
+			warmupEndsAt = &ends
+		}
 		slot.CanaryHold = &modelDeploymentCanaryHold{
 			CanaryPodUIDs:          canaryUIDs,
 			ArtifactName:           mka.Name,
@@ -2256,11 +2474,16 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			BaselineSnapshot:       baseSnap,
 			BaselineDispatch:       curDispatch,
 			BaselineWorkerBoots:    curBoots,
+			WarmupEndsAt:           warmupEndsAt,
 			WindowStartedAt:        &nowMeta,
 			HoldDeadline:           &deadlineMeta,
+			WarmupCompleted:        effWarmupSec == 0,
 		}
 		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
 			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		if warmupRem > 0 {
+			return "canary replacement slot 1 is warming up before Goodput observation"
 		}
 		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
 	}
@@ -2282,25 +2505,6 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		}
 	}
 
-	startedAt := now
-	if hold.WindowStartedAt != nil && !hold.WindowStartedAt.IsZero() {
-		startedAt = hold.WindowStartedAt.Time
-	}
-	if now.Sub(startedAt) < windowDur {
-		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
-			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
-			hold.Reason = "CanarySLOInconclusive"
-			hold.Message = "canary observation deadline expired before a comparable window settled"
-			slot.CanaryHold = hold
-			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
-				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
-			}
-			recordForgerCanarySLOVerdictMetric("inconclusive")
-			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
-		}
-		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
-	}
-
 	markInconclusive := func(detail string) string {
 		hold.InconclusiveWindows++
 		maxInc := effectiveSLOGateMaxInconclusiveWindows(gate)
@@ -2318,6 +2522,7 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
 		}
 		nowMeta := meta.NewTime(now)
+		hold.WarmupEndsAt = nil
 		hold.WindowStartedAt = &nowMeta
 		hold.InitialReplicas = role.Replicas
 		hold.BaselineSnapshot = nil
@@ -2329,6 +2534,67 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		}
 		recordForgerCanarySLOVerdictMetric("inconclusive")
 		return fmt.Sprintf("canary replacement slot 1 restarting observation after inconclusive window (%s)", detail)
+	}
+
+	if hold.WarmupEndsAt != nil && !hold.WarmupEndsAt.IsZero() {
+		if now.Before(hold.WarmupEndsAt.Time) {
+			if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
+				hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
+				hold.Reason = "CanarySLOInconclusive"
+				hold.Message = "canary observation deadline expired before warmup completed"
+				slot.CanaryHold = hold
+				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+					return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+				}
+				recordForgerCanarySLOVerdictMetric("inconclusive")
+				return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+			}
+			return "canary replacement slot 1 is warming up before Goodput observation"
+		}
+		if role.Replicas != hold.InitialReplicas {
+			hold.WarmupEndsAt = nil
+			return markInconclusive(fmt.Sprintf("role replicas shifted from %d to %d", hold.InitialReplicas, role.Replicas))
+		}
+		if workerBootsChanged(hold.BaselineWorkerBoots, curBoots) {
+			hold.WarmupEndsAt = nil
+			return markInconclusive("worker_boot_id changed during warmup")
+		}
+		nowMeta := meta.NewTime(now)
+		hold.WarmupEndsAt = nil
+		hold.WarmupCompleted = true
+		hold.WindowStartedAt = &nowMeta
+		hold.BaselineDispatch = curDispatch
+		hold.BaselineWorkerBoots = curBoots
+		peerQuery := resolveRoleGoodputWindowQuery(ctx, r.deploymentReader(), mdf, md, role.Name, windowSeconds)
+		if refreshed := r.sampleCoRunningBaselineSnapshot(
+			ctx, md, role, slot.Ordinal, render, peerQuery, roleMetric, windowSecInt, now,
+		); refreshed != nil {
+			hold.BaselineSnapshot = refreshed
+		}
+		slot.CanaryHold = hold
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		return "canary replacement slot 1 completed cold-start warmup; starting steady-state Goodput observation"
+	}
+
+	startedAt := now
+	if hold.WindowStartedAt != nil && !hold.WindowStartedAt.IsZero() {
+		startedAt = hold.WindowStartedAt.Time
+	}
+	if now.Sub(startedAt) < windowDur {
+		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
+			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
+			hold.Reason = "CanarySLOInconclusive"
+			hold.Message = "canary observation deadline expired before a comparable window settled"
+			slot.CanaryHold = hold
+			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+			}
+			recordForgerCanarySLOVerdictMetric("inconclusive")
+			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+		}
+		return "canary replacement slot 1 is observing Goodput and kernel dispatch hits"
 	}
 
 	if role.Replicas != hold.InitialReplicas {
@@ -2381,6 +2647,8 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
 		}
 		return "canary replacement slot 1 completed cold-start warmup window; starting steady-state Goodput observation"
+	} else if gw.CompletedBeforeWindow != nil && !goodputWindowPipelinePrimed(gw) && gw.TotalCompleted > 0 {
+		return markInconclusive("canary_pipeline_unprimed")
 	}
 	minSamples := int64(effectiveSLOGateMinSamples(gate))
 	if gw.TotalCompleted < minSamples {
@@ -2451,7 +2719,58 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		return markInconclusive(waveformEval.InconclusiveReason)
 	}
 
+	if query.MaxErrorRate != nil && goodputErrorRateExceeds(gw, *query.MaxErrorRate) {
+		hold.Verdict = modelDeploymentCanaryVerdictFail
+		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
+		hold.Message = fmt.Sprintf(
+			"canary error_ci_high %.4f exceeded maxErrorRate %.4f",
+			gw.ErrorCIHigh, *query.MaxErrorRate,
+		)
+		hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
+		hold.RegimeDeltas = waveformEval.RegimeDeltas
+		hold.PluginDiagnostics = pluginDiag
+		slot.CanaryHold = hold
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		recordForgerCanarySLOVerdictMetric("fail")
+		return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
+	}
+
+	deferStabilization := func(curDeltaPct float64) string {
+		hold.StabilizationWindows++
+		deltaCopy := curDeltaPct
+		hold.LastStabilizationDeltaPct = &deltaCopy
+		nowMeta := meta.NewTime(now)
+		hold.WindowStartedAt = &nowMeta
+		hold.BaselineDispatch = curDispatch
+		hold.BaselineWorkerBoots = curBoots
+		peerQuery := goodputWindowQueryFromSLO(sloCtx, windowSeconds, nil, nil)
+		if refreshed := r.sampleCoRunningBaselineSnapshot(
+			ctx, md, role, slot.Ordinal, render, peerQuery, roleMetric, windowSecInt, now,
+		); refreshed != nil {
+			hold.BaselineSnapshot = refreshed
+		}
+		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() {
+			extended := meta.NewTime(hold.HoldDeadline.Add(windowDur))
+			hold.HoldDeadline = &extended
+		}
+		slot.CanaryHold = hold
+		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
+		}
+		return fmt.Sprintf(
+			"canary replacement slot 1 stabilizing after cold-cache warmup deficit (%+.2f%%, window %d/%d)",
+			curDeltaPct, hold.StabilizationWindows, effectiveSLOGateMaxStabilizationWindows(gate),
+		)
+	}
+
 	if waveformEval.Failed {
+		if deferWindow, curDeltaPct := shouldDeferCanaryWarmupStabilization(
+			hold, gate, baseSnap, gw, waveformEval, nil, minSamples, regFrac, gateRPS, gateGenTPS, expired,
+		); deferWindow {
+			return deferStabilization(curDeltaPct)
+		}
 		hold.Verdict = modelDeploymentCanaryVerdictFail
 		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
 		hold.WaveformReason = waveformEval.WaveformReason
@@ -2474,6 +2793,13 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		if gateRPS && baseSnap.GoodputRequestsPerSecond > 0 {
 			minRps := baseSnap.GoodputRequestsPerSecond * (1.0 - regFrac)
 			if gw.GoodputRequestsPerSecond < minRps {
+				rpsDeltaPct := ((gw.GoodputRequestsPerSecond - baseSnap.GoodputRequestsPerSecond) /
+					baseSnap.GoodputRequestsPerSecond) * 100.0
+				if deferWindow, curDeltaPct := shouldDeferCanaryWarmupStabilization(
+					hold, gate, baseSnap, gw, waveformEval, &rpsDeltaPct, minSamples, regFrac, gateRPS, gateGenTPS, expired,
+				); deferWindow {
+					return deferStabilization(curDeltaPct)
+				}
 				hold.Verdict = modelDeploymentCanaryVerdictFail
 				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
 				hold.Message = fmt.Sprintf(
@@ -2494,6 +2820,13 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		if gateGenTPS && baseSnap.GoodputGenerationTokensPerSecond > 0 {
 			minTps := baseSnap.GoodputGenerationTokensPerSecond * (1.0 - regFrac)
 			if gw.GoodputGenerationTokensPerSecond < minTps {
+				tpsDeltaPct := ((gw.GoodputGenerationTokensPerSecond - baseSnap.GoodputGenerationTokensPerSecond) /
+					baseSnap.GoodputGenerationTokensPerSecond) * 100.0
+				if deferWindow, curDeltaPct := shouldDeferCanaryWarmupStabilization(
+					hold, gate, baseSnap, gw, waveformEval, &tpsDeltaPct, minSamples, regFrac, gateRPS, gateGenTPS, expired,
+				); deferWindow {
+					return deferStabilization(curDeltaPct)
+				}
 				hold.Verdict = modelDeploymentCanaryVerdictFail
 				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
 				hold.Message = fmt.Sprintf(
@@ -2511,23 +2844,6 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 				return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 			}
 		}
-	}
-	if query.MaxErrorRate != nil && goodputErrorRateExceeds(gw, *query.MaxErrorRate) {
-		hold.Verdict = modelDeploymentCanaryVerdictFail
-		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
-		hold.Message = fmt.Sprintf(
-			"canary error_ci_high %.4f exceeded maxErrorRate %.4f",
-			gw.ErrorCIHigh, *query.MaxErrorRate,
-		)
-		hold.AggregateGoodputDeltaPct = waveformEval.AggregateGoodputDeltaPct
-		hold.RegimeDeltas = waveformEval.RegimeDeltas
-		hold.PluginDiagnostics = pluginDiag
-		slot.CanaryHold = hold
-		if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
-			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
-		}
-		recordForgerCanarySLOVerdictMetric("fail")
-		return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 	}
 
 	hold.Verdict = modelDeploymentCanaryVerdictPass

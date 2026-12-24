@@ -8669,6 +8669,16 @@ func (m *ModelDeploymentForgerSLOGateSpec) MarshalToSizedBuffer(dAtA []byte) (in
 	_ = i
 	var l int
 	_ = l
+	if m.MaxStabilizationWindows != nil {
+		i = encodeVarintGenerated(dAtA, i, uint64(*m.MaxStabilizationWindows))
+		i--
+		dAtA[i] = 0x58
+	}
+	if m.WarmupSeconds != nil {
+		i = encodeVarintGenerated(dAtA, i, uint64(*m.WarmupSeconds))
+		i--
+		dAtA[i] = 0x50
+	}
 	if m.MaxRegimeGoodputRegressionPercent != nil {
 		{
 			size, err := m.MaxRegimeGoodputRegressionPercent.MarshalToSizedBuffer(dAtA[:i])
@@ -20338,6 +20348,12 @@ func (m *ModelDeploymentForgerSLOGateSpec) Size() (n int) {
 		l = m.MaxRegimeGoodputRegressionPercent.Size()
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	if m.WarmupSeconds != nil {
+		n += 1 + sovGenerated(uint64(*m.WarmupSeconds))
+	}
+	if m.MaxStabilizationWindows != nil {
+		n += 1 + sovGenerated(uint64(*m.MaxStabilizationWindows))
+	}
 	return n
 }
 
@@ -25678,6 +25694,8 @@ func (this *ModelDeploymentForgerSLOGateSpec) String() string {
 		`MaxReopenAttempts:` + valueToStringGenerated(this.MaxReopenAttempts) + `,`,
 		`ReopenWindowSeconds:` + fmt.Sprintf("%v", this.ReopenWindowSeconds) + `,`,
 		`MaxRegimeGoodputRegressionPercent:` + strings.Replace(fmt.Sprintf("%v", this.MaxRegimeGoodputRegressionPercent), "Quantity", "resource.Quantity", 1) + `,`,
+		`WarmupSeconds:` + valueToStringGenerated(this.WarmupSeconds) + `,`,
+		`MaxStabilizationWindows:` + valueToStringGenerated(this.MaxStabilizationWindows) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -54235,6 +54253,46 @@ func (m *ModelDeploymentForgerSLOGateSpec) Unmarshal(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field WarmupSeconds", wireType)
+			}
+			var v int32
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.WarmupSeconds = &v
+		case 11:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MaxStabilizationWindows", wireType)
+			}
+			var v int32
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.MaxStabilizationWindows = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])

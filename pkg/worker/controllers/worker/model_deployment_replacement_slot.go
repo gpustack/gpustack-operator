@@ -106,32 +106,37 @@ type modelDeploymentCanaryBaselineSnapshot struct {
 	ISLP95                           *float64                                           `json:"islP95,omitempty"`
 	OSLP50                           *float64                                           `json:"oslP50,omitempty"`
 	OSLP95                           *float64                                           `json:"oslP95,omitempty"`
+	TTFTMilliseconds                 *float64                                           `json:"ttftMilliseconds,omitempty"`
+	ITLMilliseconds                  *float64                                           `json:"itlMilliseconds,omitempty"`
 	ConcurrencyRegimes               map[string]runtimecontrol.ConcurrencyRegimeMetrics `json:"concurrencyRegimes,omitempty"`
 }
 
 type modelDeploymentCanaryHold struct {
-	CanaryPodUIDs            []types.UID                                   `json:"canaryPodUIDs,omitempty"`
-	ArtifactName             string                                        `json:"artifactName,omitempty"`
-	ArtifactDigest           string                                        `json:"artifactDigest,omitempty"`
-	DispatchManifestDigest   string                                        `json:"dispatchManifestDigest,omitempty"`
-	TargetKernelKeys         []string                                      `json:"targetKernelKeys,omitempty"`
-	Role                     string                                        `json:"role,omitempty"`
-	BindingTerm              int64                                         `json:"bindingTerm,omitempty"`
-	InitialReplicas          int32                                         `json:"initialReplicas,omitempty"`
-	BaselineSnapshot         *modelDeploymentCanaryBaselineSnapshot        `json:"baselineSnapshot,omitempty"`
-	BaselineDispatch         map[string]runtimecontrol.KernelDispatchStats `json:"baselineDispatch,omitempty"`
-	BaselineWorkerBoots      map[string]string                             `json:"baselineWorkerBoots,omitempty"`
-	WindowStartedAt          *meta.Time                                    `json:"windowStartedAt,omitempty"`
-	HoldDeadline             *meta.Time                                    `json:"holdDeadline,omitempty"`
-	WarmupCompleted          bool                                          `json:"warmupCompleted,omitempty"`
-	InconclusiveWindows      int32                                         `json:"inconclusiveWindows,omitempty"`
-	Verdict                  string                                        `json:"verdict,omitempty"`
-	Reason                   string                                        `json:"reason,omitempty"`
-	WaveformReason           string                                        `json:"waveformReason,omitempty"`
-	Message                  string                                        `json:"message,omitempty"`
-	AggregateGoodputDeltaPct *float64                                      `json:"aggregateGoodputDeltaPct,omitempty"`
-	RegimeDeltas             []modelforger.ForgePostDeployRegimeDelta      `json:"regimeDeltas,omitempty"`
-	PluginDiagnostics        *modelforger.ForgePostDeployPluginDiagnostics `json:"pluginDiagnostics,omitempty"`
+	CanaryPodUIDs             []types.UID                                   `json:"canaryPodUIDs,omitempty"`
+	ArtifactName              string                                        `json:"artifactName,omitempty"`
+	ArtifactDigest            string                                        `json:"artifactDigest,omitempty"`
+	DispatchManifestDigest    string                                        `json:"dispatchManifestDigest,omitempty"`
+	TargetKernelKeys          []string                                      `json:"targetKernelKeys,omitempty"`
+	Role                      string                                        `json:"role,omitempty"`
+	BindingTerm               int64                                         `json:"bindingTerm,omitempty"`
+	InitialReplicas           int32                                         `json:"initialReplicas,omitempty"`
+	BaselineSnapshot          *modelDeploymentCanaryBaselineSnapshot        `json:"baselineSnapshot,omitempty"`
+	BaselineDispatch          map[string]runtimecontrol.KernelDispatchStats `json:"baselineDispatch,omitempty"`
+	BaselineWorkerBoots       map[string]string                             `json:"baselineWorkerBoots,omitempty"`
+	WarmupEndsAt              *meta.Time                                    `json:"warmupEndsAt,omitempty"`
+	WindowStartedAt           *meta.Time                                    `json:"windowStartedAt,omitempty"`
+	HoldDeadline              *meta.Time                                    `json:"holdDeadline,omitempty"`
+	WarmupCompleted           bool                                          `json:"warmupCompleted,omitempty"`
+	InconclusiveWindows       int32                                         `json:"inconclusiveWindows,omitempty"`
+	StabilizationWindows      int32                                         `json:"stabilizationWindows,omitempty"`
+	LastStabilizationDeltaPct *float64                                      `json:"lastStabilizationDeltaPct,omitempty"`
+	Verdict                   string                                        `json:"verdict,omitempty"`
+	Reason                    string                                        `json:"reason,omitempty"`
+	WaveformReason            string                                        `json:"waveformReason,omitempty"`
+	Message                   string                                        `json:"message,omitempty"`
+	AggregateGoodputDeltaPct  *float64                                      `json:"aggregateGoodputDeltaPct,omitempty"`
+	RegimeDeltas              []modelforger.ForgePostDeployRegimeDelta      `json:"regimeDeltas,omitempty"`
+	PluginDiagnostics         *modelforger.ForgePostDeployPluginDiagnostics `json:"pluginDiagnostics,omitempty"`
 }
 
 // modelDeploymentReplacementSlots is every role's slot, keyed by role name.

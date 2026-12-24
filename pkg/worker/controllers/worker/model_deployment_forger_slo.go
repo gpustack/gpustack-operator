@@ -2344,13 +2344,31 @@ func (r *ModelDeploymentForgerReconciler) syncTargetForgerWindow(
 					ExpiresAt: meta.NewTime(now.Add(probeTTL)),
 				}
 			case workercore.ModelDeploymentForgerRolePhasePromoting:
+				expiresAt := now.Add(failTTL)
+				if mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.Enabled {
+					if slot, held := modelDeploymentReplacementSlotsOf(md).slotFor(rs.Name); held &&
+						slot.CanaryHold != nil &&
+						slot.CanaryHold.Verdict == "" &&
+						slot.CanaryHold.HoldDeadline != nil &&
+						!slot.CanaryHold.HoldDeadline.IsZero() {
+						holdEnd := slot.CanaryHold.HoldDeadline.Time
+						if holdEnd.After(expiresAt) {
+							hardCap := now.Add(failTTL + maxCanaryObservationBudget(mdf.Spec.Rollout.SLOGate))
+							if holdEnd.Before(hardCap) {
+								expiresAt = holdEnd
+							} else {
+								expiresAt = hardCap
+							}
+						}
+					}
+				}
 				desired = &workercore.ModelDeploymentForgerWindow{
 					Role:      rs.Name,
 					Phase:     string(workercore.ModelDeploymentForgerRolePhasePromoting),
 					OwnerUID:  string(mdf.UID),
 					Term:      term,
 					StartedAt: meta.NewTime(now),
-					ExpiresAt: meta.NewTime(now.Add(failTTL)),
+					ExpiresAt: meta.NewTime(expiresAt),
 				}
 			}
 			if desired != nil {

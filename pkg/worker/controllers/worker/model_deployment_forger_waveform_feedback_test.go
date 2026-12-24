@@ -240,6 +240,11 @@ func TestCanaryWaveformSLOGate(t *testing.T) {
 			},
 		}
 
+		if candGW != nil && candGW.CompletedBeforeWindow != nil && *candGW.CompletedBeforeWindow > 0 &&
+			candGW.PriorWindowCompleted == nil && candGW.InFlightAtWindowStart == nil {
+			candGW.PriorWindowCompleted = ptr.To(*candGW.CompletedBeforeWindow)
+		}
+
 		canaryPod := &core.Pod{
 			ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-canary-0"},
 		}
@@ -618,7 +623,8 @@ func TestCanaryWaveformSLOGate(t *testing.T) {
 		}
 		// GenTPS improves (+5%), while RPS systematically regresses (-3% low, -4% medium) -> RPS-only gate MUST FAIL!
 		candGW := &runtimecontrol.GoodputWindowResponse{
-			WindowSeconds: 60, TotalCompleted: 80, NGood: 80, CompletedBeforeWindow: ptr.To[int64](10),
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](10), PriorWindowCompleted: ptr.To[int64](10),
 			GoodputRequestsPerSecond: 1.93, GoodputGenerationTokensPerSecond: 420.0,
 			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
 				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 20.0, 1.94, 105.0, 0.02, 40, 10, 512, 256),
@@ -709,6 +715,392 @@ func TestCanaryWaveformSLOGate(t *testing.T) {
 			context.Background(), md, &md.Spec.Roles[0], slot, []*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
 		)
 		require.Contains(t, why, "WaveformSystematicRegression")
+	})
+}
+
+func runCanaryMultiWindowSequence(
+	t *testing.T,
+	windowSec int32,
+	maxRegPct string,
+	maxStab *int32,
+	maxErrRate *string,
+	baseGW *runtimecontrol.GoodputWindowResponse,
+	windows []*runtimecontrol.GoodputWindowResponse,
+) (whys []string, holds []*modelDeploymentCanaryHold) {
+	t.Helper()
+	const targetKey = "vllm/0.19/nvidia/sm_90a/rmsnorm/0123456789abcdef"
+	const manifestDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const dispatchDigest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+	clockNow := time.Date(2026, 12, 24, 5, 0, 0, 0, time.UTC)
+	mka := &workercore.ModelKernelArtifact{
+		ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "stab-forger-decode-gen-1"},
+		Spec: workercore.ModelKernelArtifactSpec{
+			Source: workercore.ModelKernelArtifactSource{
+				NodeStore: &workercore.ModelKernelArtifactNodeStoreSource{
+					ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+					SizeBytes: 4096, FileCount: 3, SeedNode: "node-0",
+					ForgerRef: workercore.ModelKernelArtifactForgerReference{Name: "stab-forger", UID: "mdf-uid-stab"},
+				},
+			},
+			Compatibility: workercore.ModelKernelArtifactCompatibility{
+				Engine: "vLLM", EngineVersion: "0.19", Manufacturer: "nvidia", Architecture: "sm_90a",
+				KernelKeys: []string{targetKey},
+			},
+		},
+		Status: workercore.ModelKernelArtifactStatus{
+			Resolved: &workercore.ModelKernelArtifactResolved{
+				ManifestDigest: manifestDigest, DispatchManifestDigest: dispatchDigest,
+				ResolvedTime: meta.NewTime(clockNow.Add(-5 * time.Minute)),
+			},
+		},
+	}
+	ModelKernelArtifactConditionResolved.True(mka, workercore.ModelKernelArtifactReasonResolved, "resolved")
+
+	maxRegQty := resource.MustParse(maxRegPct)
+	roleSpec := workercore.ModelDeploymentForgerRoleSpec{Name: "decode", MaxKernelsPerGeneration: 4, MinSpeedupRatio: "1.05"}
+	if maxErrRate != nil {
+		q := resource.MustParse(*maxErrRate)
+		roleSpec.SLO = &workercore.ModelDeploymentForgerRoleSLOSpec{MaxErrorRate: &q}
+	}
+	rs := workercore.ModelDeploymentForgerRoleStatus{
+		Name: "decode", Phase: workercore.ModelDeploymentForgerRolePhasePromoting,
+		ActiveGeneration: 1, ActiveKernelArtifact: mka.Name,
+	}
+	require.True(t, writeUnpromotedGoodputBaseline(&rs, nil, baseGW, clockNow.Add(-5*time.Minute), true))
+	mdf := &workercore.ModelDeploymentForger{
+		ObjectMeta: meta.ObjectMeta{
+			Namespace: "team-a", Name: "stab-forger", UID: "mdf-uid-stab", Generation: 1,
+			Finalizers: []string{workercore.ModelDeploymentForgerFinalizerKey},
+		},
+		Spec: workercore.ModelDeploymentForgerSpec{
+			TargetRef: core.LocalObjectReference{Name: "qwen"},
+			Mode:      workercore.ModelDeploymentForgerModeActive,
+			Roles:     []workercore.ModelDeploymentForgerRoleSpec{roleSpec},
+			Rollout: workercore.ModelDeploymentForgerRolloutSpec{
+				MaxRetainedGenerations: 3, FailureTimeoutSeconds: 600,
+				SLOGate: &workercore.ModelDeploymentForgerSLOGateSpec{
+					Enabled:                     true,
+					ObservationWindowSeconds:    windowSec,
+					MinSamples:                  30,
+					MaxGoodputRegressionPercent: &maxRegQty,
+					MaxInconclusiveWindows:      3,
+					MaxStabilizationWindows:     maxStab,
+				},
+			},
+		},
+		Status: workercore.ModelDeploymentForgerStatus{
+			ObservedGeneration: 1,
+			Binding:            &workercore.ModelDeploymentForgerBindingStatus{TargetUID: "md-stab-uid", TargetName: "qwen", Term: 1},
+			Roles:              []workercore.ModelDeploymentForgerRoleStatus{rs},
+		},
+	}
+	bindJSON, err := json.Marshal(workercore.ModelDeploymentForgerBinding{ForgerName: mdf.Name, ForgerUID: string(mdf.UID), Term: 1})
+	require.NoError(t, err)
+	md := newKernelTestDeployment(func(d *workercore.ModelDeployment) {
+		d.UID = "md-stab-uid"
+		d.Spec.Roles[0].Replicas = 1
+		d.Spec.Roles[0].KernelArtifactRef = &core.LocalObjectReference{Name: mka.Name}
+		d.Annotations = map[string]string{workercore.ModelDeploymentForgerBindingAnnotationKey: string(bindJSON)}
+	})
+	baseSnap := baselineSnapshotFromPromotedStatus(rs.SLOState.PromotedGoodputBaseline)
+	if baseGW != nil {
+		baseSnap.OfferedRequestsPerSecond = baseGW.ArrivalRequestsPerSecond
+		if baseGW.TTFTMilliseconds > 0 {
+			baseSnap.TTFTMilliseconds = ptr.To(baseGW.TTFTMilliseconds)
+		}
+		if baseGW.ITLMilliseconds > 0 {
+			baseSnap.ITLMilliseconds = ptr.To(baseGW.ITLMilliseconds)
+		}
+	}
+	startMeta := meta.NewTime(clockNow)
+	deadlineMeta := meta.NewTime(clockNow.Add(10 * time.Minute))
+	slot := modelDeploymentReplacementSlot{
+		Role: "decode", Ordinal: 0, Phase: modelDeploymentReplacementWaitingForAdmission,
+		RequireReadiness: true, DispatchManifestDigest: dispatchDigest,
+		CanaryHold: &modelDeploymentCanaryHold{
+			CanaryPodUIDs: []types.UID{"pod-stab-0"}, ArtifactName: mka.Name, ArtifactDigest: manifestDigest,
+			DispatchManifestDigest: dispatchDigest, TargetKernelKeys: []string{targetKey},
+			Role: "decode", BindingTerm: 1, InitialReplicas: 1,
+			BaselineSnapshot:    baseSnap,
+			BaselineDispatch:    map[string]runtimecontrol.KernelDispatchStats{targetKey: {ApplicableInvocations: 10, CompiledHits: 10}},
+			BaselineWorkerBoots: map[string]string{"canary-0/rank-0": "wb-0"},
+			WindowStartedAt:     &startMeta, HoldDeadline: &deadlineMeta, WarmupCompleted: true,
+		},
+	}
+	rawSlots, err := json.Marshal(modelDeploymentReplacementSlots{"decode": slot})
+	require.NoError(t, err)
+	md.Annotations[modelDeploymentReplacementSlotsAnnotation] = string(rawSlots)
+
+	cli := newForgerTestFakeClient(md, mka, mdf)
+	rec := &ModelDeploymentReconciler{
+		Client: cli, APIReader: cli, Recorder: ctrlrecord.NewFakeRecorder(32),
+		clock: func() time.Time { return clockNow },
+		KernelRuntimeReader: func(_ context.Context, _ *workercore.ModelDeployment, _ *workercore.ModelDeploymentRole, _ *core.Pod, _ runtimecontrol.Target) (*ModelDeploymentKernelRuntimeState, error) {
+			return nil, nil
+		},
+	}
+	pod := &core.Pod{ObjectMeta: meta.ObjectMeta{Namespace: "team-a", Name: "canary-0", UID: "pod-stab-0"}}
+
+	for idx, gw := range windows {
+		clockNow = clockNow.Add(time.Duration(windowSec+5) * time.Second)
+		var liveMD workercore.ModelDeployment
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		curSlot, held := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		require.True(t, held)
+		hits := int64(10 + (idx+1)*100)
+		st := &ModelDeploymentKernelRuntimeState{
+			BootID: "boot-stab", Ready: true, DispatchManifestDigest: dispatchDigest, LoadedKernelKeys: []string{targetKey},
+			WorkerRanks: []runtimecontrol.WorkerRankKernelState{{
+				WorkerBootID: "wb-0", Rank: 0, DispatchManifestDigest: dispatchDigest, LoadedKernelKeys: []string{targetKey},
+				KernelDispatchStats: map[string]runtimecontrol.KernelDispatchStats{
+					targetKey: {ApplicableInvocations: hits, CompiledHits: hits},
+				},
+			}},
+			GoodputWindow: gw,
+		}
+		st.normalize()
+		why := rec.evaluateReplacementSlotCanarySLOGate(
+			context.Background(), &liveMD, &liveMD.Spec.Roles[0], curSlot,
+			[]*core.Pod{pod}, []*core.Pod{pod}, []*ModelDeploymentKernelRuntimeState{st},
+		)
+		require.NoError(t, cli.Get(context.Background(), ctrlcli.ObjectKeyFromObject(md), &liveMD))
+		afterSlot, _ := modelDeploymentReplacementSlotsOf(&liveMD).slotFor("decode")
+		whys = append(whys, why)
+		holds = append(holds, afterSlot.CanaryHold)
+	}
+	return whys, holds
+}
+
+func TestCanaryWaveformSLOGate_H200PrefixCacheColdStartConvergesAndPasses(t *testing.T) {
+	t.Parallel()
+
+	t.Run("2-window 120s Case 2 R2 replay defers cold prefix cache on W1 and passes on W2", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 120, TotalCompleted: 120, NGood: 120,
+			CompletedBeforeWindow: ptr.To[int64](60), PriorWindowCompleted: ptr.To[int64](60),
+			ArrivalRequestsPerSecond: 1.0, GoodputRequestsPerSecond: 1.0, GoodputGenerationTokensPerSecond: 365.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 60, 60.0, 1.0, 250.0, 0.03, 90.0, 12.0, 2048, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 60, 60.0, 1.0, 480.0, 0.03, 140.0, 16.0, 2048, 256),
+			},
+		}
+		// W1: -3.49% Goodput with cold prefix-cache prefill asymmetry (+60% TTFT, <1% ITL) and positive ramp Z.
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 120, TotalCompleted: 120, NGood: 120,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(1.4),
+			ArrivalRequestsPerSecond: 1.0, GoodputRequestsPerSecond: 1.0, GoodputGenerationTokensPerSecond: 352.25,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 60, 60.0, 1.0, 241.3, 0.03, 145.0, 12.1, 2048, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 60, 60.0, 1.0, 463.2, 0.03, 220.0, 16.1, 2048, 256),
+			},
+		}
+		// W2: prefix cache warmed -> +1.1% Goodput -> PASS.
+		w2 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 120, TotalCompleted: 120, NGood: 120,
+			CompletedBeforeWindow: ptr.To[int64](160), PriorWindowCompleted: ptr.To[int64](120),
+			HalfWindowTokenRampZ:     ptr.To(0.1),
+			ArrivalRequestsPerSecond: 1.0, GoodputRequestsPerSecond: 1.0, GoodputGenerationTokensPerSecond: 369.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 60, 60.0, 1.0, 252.0, 0.03, 89.0, 11.9, 2048, 256),
+				"high":   makeTestRegime("high", [2]int{9, 32}, 60, 60.0, 1.0, 486.0, 0.03, 138.0, 15.8, 2048, 256),
+			},
+		}
+
+		whys, holds := runCanaryMultiWindowSequence(t, 120, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1, w2})
+		require.Contains(t, whys[0], "stabilizing")
+		assert.Empty(t, holds[0].Verdict)
+		assert.Equal(t, int32(1), holds[0].StabilizationWindows)
+		assert.Equal(t, int32(0), holds[0].InconclusiveWindows)
+		require.NotNil(t, holds[0].LastStabilizationDeltaPct)
+		assert.InDelta(t, -3.49, *holds[0].LastStabilizationDeltaPct, 0.05)
+
+		assert.Empty(t, whys[1])
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, holds[1].Verdict)
+	})
+
+	t.Run("3-window 60s monotonic convergence defers W1 and W2 then passes W3", func(t *testing.T) {
+		t.Parallel()
+		baseGW := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 300.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 300.0, 0.03, 100.0, 15.0, 2048, 256),
+			},
+		}
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 282.0, // -6%
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 282.0, 0.03, 150.0, 15.1, 2048, 256),
+			},
+		}
+		w2 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](120), PriorWindowCompleted: ptr.To[int64](80),
+			ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 290.4, // -3.2% (+2.8pp)
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 290.4, 0.03, 120.0, 15.0, 2048, 256),
+			},
+		}
+		w3 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](200), PriorWindowCompleted: ptr.To[int64](80),
+			ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 301.8, // +0.6%
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 301.8, 0.03, 99.0, 14.9, 2048, 256),
+			},
+		}
+
+		whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1, w2, w3})
+		assert.Contains(t, whys[0], "stabilizing")
+		assert.Equal(t, int32(1), holds[0].StabilizationWindows)
+		assert.Contains(t, whys[1], "stabilizing")
+		assert.Equal(t, int32(2), holds[1].StabilizationWindows)
+		assert.Empty(t, whys[2])
+		assert.Equal(t, modelDeploymentCanaryVerdictPass, holds[2].Verdict)
+	})
+}
+
+func TestCanaryWaveformSLOGate_StationaryPrefillRegressionFailsOnWindow2(t *testing.T) {
+	t.Parallel()
+
+	baseGW := &runtimecontrol.GoodputWindowResponse{
+		WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+		CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+		ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 300.0,
+		ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+			"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 300.0, 0.03, 100.0, 15.0, 2048, 256),
+		},
+	}
+	// W1: -4.0% with prefill-only TTFT jump (+35% TTFT, +1% ITL) -> defers once.
+	w1 := &runtimecontrol.GoodputWindowResponse{
+		WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+		CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+		ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 288.0,
+		ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+			"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 288.0, 0.03, 135.0, 15.15, 2048, 256),
+		},
+	}
+	// W2: stationary -3.8% (improvement +0.20pp < 0.50pp minimum) -> FAILS on W2!
+	w2 := &runtimecontrol.GoodputWindowResponse{
+		WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+		CompletedBeforeWindow: ptr.To[int64](120), PriorWindowCompleted: ptr.To[int64](80),
+		ArrivalRequestsPerSecond: 1.33, GoodputRequestsPerSecond: 1.33, GoodputGenerationTokensPerSecond: 288.6,
+		ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+			"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.33, 288.6, 0.03, 134.0, 15.15, 2048, 256),
+		},
+	}
+
+	whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1, w2})
+	assert.Contains(t, whys[0], "stabilizing")
+	assert.Equal(t, int32(1), holds[0].StabilizationWindows)
+	assert.Contains(t, whys[1], "CanarySLORegression")
+	assert.Equal(t, modelDeploymentCanaryVerdictFail, holds[1].Verdict)
+	assert.Equal(t, workercore.ModelDeploymentForgerReasonCanarySLORegression, holds[1].Reason)
+	assert.Equal(t, int32(1), holds[1].StabilizationWindows)
+}
+
+func TestCanaryWaveformSLOGate_DecodeRegressionAndRegimeCliffFailImmediatelyOnWindow1(t *testing.T) {
+	t.Parallel()
+
+	baseGW := &runtimecontrol.GoodputWindowResponse{
+		WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+		CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+		ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 300.0,
+		ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+			"low":    makeTestRegime("low", [2]int{1, 2}, 40, 30.0, 2.0, 100.0, 0.02, 50.0, 10.0, 512, 256),
+			"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 30.0, 2.0, 500.0, 0.02, 100.0, 15.0, 512, 256),
+		},
+	}
+
+	t.Run("decode ITL regression fails immediately on W1", func(t *testing.T) {
+		t.Parallel()
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(0.2),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 288.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 30.0, 2.0, 96.0, 0.02, 55.0, 11.5, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 30.0, 2.0, 480.0, 0.02, 110.0, 17.5, 512, 256),
+			},
+		}
+		whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1})
+		assert.Contains(t, whys[0], "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holds[0].Verdict)
+		assert.Equal(t, int32(0), holds[0].StabilizationWindows)
+	})
+
+	t.Run("regime cliff fails immediately on W1 even with cold-cache signal", func(t *testing.T) {
+		t.Parallel()
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(2.0),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 275.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 30.0, 2.0, 102.0, 0.02, 50.0, 10.0, 512, 256),
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 30.0, 2.0, 440.0, 0.02, 160.0, 15.0, 512, 256), // -12% cliff
+			},
+		}
+		whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1})
+		assert.Contains(t, whys[0], waveformReasonRegimeCliff)
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holds[0].Verdict)
+		assert.Equal(t, waveformReasonRegimeCliff, holds[0].WaveformReason)
+		assert.Equal(t, int32(0), holds[0].StabilizationWindows)
+	})
+
+	t.Run("hard floor breach (-9pct) and MaxErrorRate breach and maxStabilizationWindows=0 all fail immediately on W1", func(t *testing.T) {
+		t.Parallel()
+		// Hard floor breach (-9% < -8% floor) on single matched regime.
+		wHard := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(2.0),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 455.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 2.0, 455.0, 0.02, 160.0, 15.0, 512, 256), // -9%
+			},
+		}
+		whysHard, holdsHard := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{wHard})
+		assert.Contains(t, whysHard[0], "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holdsHard[0].Verdict)
+		assert.Equal(t, int32(0), holdsHard[0].StabilizationWindows)
+
+		// MaxErrorRate breach fails immediately even when cold-cache prefill asymmetry is present.
+		wErr := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 60, ErrorOrTimeoutCount: 10, ErrorRate: 0.125, ErrorCIHigh: 0.21,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(2.0),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 480.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 2.0, 480.0, 0.02, 160.0, 15.0, 512, 256), // -4%
+			},
+		}
+		whysErr, holdsErr := runCanaryMultiWindowSequence(t, 60, "2", nil, ptr.To("0.01"), baseGW, []*runtimecontrol.GoodputWindowResponse{wErr})
+		assert.Contains(t, whysErr[0], "error_ci_high")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holdsErr[0].Verdict)
+		assert.Equal(t, int32(0), holdsErr[0].StabilizationWindows)
+
+		// maxStabilizationWindows=0 disables deferral even for cold-cache -4%.
+		wCold := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(2.0),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 480.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 2.0, 480.0, 0.02, 160.0, 15.0, 512, 256),
+			},
+		}
+		whysZero, holdsZero := runCanaryMultiWindowSequence(t, 60, "2", ptr.To[int32](0), nil, baseGW, []*runtimecontrol.GoodputWindowResponse{wCold})
+		assert.Contains(t, whysZero[0], "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holdsZero[0].Verdict)
+		assert.Equal(t, int32(0), holdsZero[0].StabilizationWindows)
 	})
 }
 
