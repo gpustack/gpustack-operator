@@ -2117,13 +2117,15 @@ def _normalize_diagnostic_warnings(raw_warnings: Any) -> list[str]:
             break
         text = ""
         if isinstance(item, str):
-            text = item.strip()
+            text = _strip_diagnostic_control_chars(item).strip()
         elif isinstance(item, Mapping):
-            code = str(item.get("code") or "").strip()
-            msg = str(item.get("message") or "").strip()
+            code = _strip_diagnostic_control_chars(str(item.get("code") or "")).strip()
+            msg = _strip_diagnostic_control_chars(
+                str(item.get("message") or "")
+            ).strip()
             text = f"{code}: {msg}" if code and msg else code or msg
         elif item is not None:
-            text = str(item).strip()
+            text = _strip_diagnostic_control_chars(str(item)).strip()
         if not text:
             continue
         clipped = text[:_MAX_DIAGNOSTIC_WARNING_STR_LEN]

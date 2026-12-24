@@ -1726,6 +1726,27 @@ func TestModelProfileAndBucketBaselinesValidation(t *testing.T) {
 		{name: "rejects nested prototype key", raw: json.RawMessage(`{"nested":[{"prototype":1}]}`), wantErr: "forbidden key"},
 		{name: "rejects control char in key", raw: json.RawMessage(`{"bad\nkey":1}`), wantErr: "control character"},
 		{name: "rejects control char in string value", raw: json.RawMessage(`{"ok":"bad\u0000val"}`), wantErr: "control character"},
+		{name: "rejects duplicate key", raw: json.RawMessage(`{"x":1,"x":2}`), wantErr: "duplicate key"},
+		{
+			name:    "rejects duplicate-key shadowed __proto__",
+			raw:     json.RawMessage(`{"x":{"__proto__":{"polluted":true}},"x":1}`),
+			wantErr: "forbidden key",
+		},
+		{
+			name:    "rejects duplicate-key shadowed control char",
+			raw:     json.RawMessage(`{"x":"bad\u0000","x":"ok"}`),
+			wantErr: "control character",
+		},
+		{
+			name:    "rejects duplicate-key shadowed excessive depth",
+			raw:     json.RawMessage(`{"x":` + strings.Repeat("[", maxPluginExtensionsDepth+1) + `1` + strings.Repeat("]", maxPluginExtensionsDepth+1) + `,"x":1}`),
+			wantErr: "nesting depth",
+		},
+		{
+			name:    "rejects trailing JSON tokens after root object",
+			raw:     json.RawMessage(`{"ok":1}{"extra":2}`),
+			wantErr: "trailing tokens",
+		},
 	}
 	for _, tc := range extCases {
 		t.Run("PluginExtensions/"+tc.name, func(t *testing.T) {

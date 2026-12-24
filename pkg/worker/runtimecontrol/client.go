@@ -34,6 +34,9 @@ const (
 	PathAck = "/gpustack/v1/ack"
 	// PathPause is the engine sentinel pause inspection and control route.
 	PathPause = "/gpustack/v1/pause"
+
+	// maxCompileRangeEndpoints matches modelforger.MaxPostDeployCompileRangeEndpoints.
+	maxCompileRangeEndpoints = 32
 	// PathRuntimeConfig is the engine sentinel runtime-config inspection and apply route.
 	PathRuntimeConfig = "/gpustack/v1/runtime_config"
 	// PathProbe is the engine sentinel short-window profiler probe route.
@@ -581,12 +584,12 @@ func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
 			}
 			if count > 0 {
 				d.GraphCaptureOnlyCount = min(count, math.MaxInt32)
+				break
 			}
-			break
 		}
 	}
 
-	// NonGraphPassthroughs: flat field, or sum of nonGraphPassthroughsByKey.
+	// NonGraphPassthroughs: flat field, or saturating sum of nonGraphPassthroughsByKey.
 	if v := readInt64Ptr("non_graph_passthroughs", "nonGraphPassthroughs"); v != nil {
 		if *v > 0 {
 			d.NonGraphPassthroughs = min(*v, int64(math.MaxInt32))
@@ -595,13 +598,13 @@ func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
 		var total int64
 		for _, val := range byKey {
 			if val > 0 {
-				total += val
+				total = min(int64(math.MaxInt32), total+min(val, int64(math.MaxInt32)))
 			}
 		}
-		d.NonGraphPassthroughs = min(total, int64(math.MaxInt32))
+		d.NonGraphPassthroughs = total
 	}
 
-	// CompilerFusionsPreservedCount: flat field, or sum of compilerFusionsPreservedCountByKey.
+	// CompilerFusionsPreservedCount: flat field, or saturating sum of compilerFusionsPreservedCountByKey.
 	if v := readInt64Ptr("compiler_fusions_preserved_count", "compilerFusionsPreservedCount"); v != nil {
 		if *v > 0 {
 			d.CompilerFusionsPreservedCount = int(min(*v, int64(math.MaxInt32)))
@@ -610,10 +613,10 @@ func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
 		var total int64
 		for _, val := range byKey {
 			if val > 0 {
-				total += val
+				total = min(int64(math.MaxInt32), total+min(val, int64(math.MaxInt32)))
 			}
 		}
-		d.CompilerFusionsPreservedCount = int(min(total, int64(math.MaxInt32)))
+		d.CompilerFusionsPreservedCount = int(total)
 	}
 
 	// CompileRangeEndpoints: sorted unique positive integers from compileRangeSplitEndpoints / compileRangeEndpoints.
@@ -645,8 +648,8 @@ func (d *PluginPostDeployDiagnostics) UnmarshalJSON(data []byte) error {
 		}
 		if len(endpoints) > 0 {
 			sort.Ints(endpoints)
-			if len(endpoints) > 32 {
-				endpoints = endpoints[:32]
+			if len(endpoints) > maxCompileRangeEndpoints {
+				endpoints = endpoints[:maxCompileRangeEndpoints]
 			}
 			d.CompileRangeEndpoints = endpoints
 			break

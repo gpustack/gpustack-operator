@@ -1737,9 +1737,10 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 			AffectedKernelKeys: []string{targetKey, "has\x1b[31mansi"},
 			SourceSHA256ByKey:  map[string]string{targetKey: sourceHash, "__proto__": sourceHash, "x": "bad"},
 			PluginDiagnostics: &workercore.ModelDeploymentForgerPostDeployPluginDiagnostics{
-				DispatchMode:     "torch\x1b[0m\ncompile",
-				SlowPathTriggers: int64(math.MaxInt32) + 7,
-				Warnings:         []string{"\x1b[31mwarn\x1b[0m\t1"},
+				DispatchMode:           "torch\x1b[0m\ncompile",
+				SlowPathTriggers:       int64(math.MaxInt32) + 7,
+				Warnings:               []string{"\x1b[31mwarn\x1b[0m\t1"},
+				MeasuredHostDispatchUs: forgerDecimalQuantity(-5.0),
 			},
 		})
 		require.Len(t, rs.SLOState.LastPostDeployFeedback, 1)
@@ -1753,6 +1754,7 @@ func TestPostDeployFeedbackPersistenceRingBufferAndForgeRequestInjection(t *test
 		assert.Equal(t, "torchcompile", fb.PluginDiagnostics.DispatchMode)
 		assert.Equal(t, int64(math.MaxInt32), fb.PluginDiagnostics.SlowPathTriggers)
 		assert.Equal(t, []string{"warn 1"}, fb.PluginDiagnostics.Warnings)
+		assert.Nil(t, fb.PluginDiagnostics.MeasuredHostDispatchUs)
 
 		// Wire builder enforces 64 KiB cap by dropping oldest entries while keeping newest valid.
 		rsBig := &workercore.ModelDeploymentForgerRoleStatus{Name: "decode"}

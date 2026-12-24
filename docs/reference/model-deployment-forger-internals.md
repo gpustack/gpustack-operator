@@ -49,7 +49,7 @@ pipelines, SLO canary gating, store-local CSI isolation, pin union, conditions, 
 | Category | Members |
 |---|---|
 | Unconditional `OpFamily` | `rmsnorm`, `layernorm`, `rope_kv_append`, `activation_quant`, `moe_router_topk`, `moe_permute_unpermute`, `paged_attention`, `ragged_prefill_attention`, `mla_local`, `speculative_verify`, `sampling_logits`, `custom_elementwise_fusion`, `moe_grouped_gemm` |
-| Capture-unit `OpFamily` | `custom_op`, `fx_subgraph` (`2..5` nodes; admitted when `AllowCaptureUnits` is set and an active verified `ForgeEnginePlugin/v1` bundle is staged; fails closed otherwise) |
+| Capture-unit `OpFamily` | `custom_op`, `fx_subgraph` (`2..12` nodes; admitted when `AllowCaptureUnits` is set and an active verified `ForgeEnginePlugin/v1` bundle is staged; fails closed otherwise) |
 | Capability-gated `OpFamily` | `fp8_block_scaled_gemm` (requires explicit `OpCapabilities` advertisement via `FP8BlockScaledGEMM: true`, `AllowCaptureUnits: true`, or `OpHooks["fp8_block_scaled_gemm"]` in `serving_hooked`/`true`/`enabled`, and valid manufacturer/arch coordinates; fails closed otherwise) |
 | Precision-agnostic grouped & block-scaled GEMM | Grouped/MoE targets (`grouped`, `moe`, `expert`, `experts`, such as `vllm::cutlass_fp4_moe_mm`, `sgl_kernel::fp8_blockwise_scaled_grouped_mm`, `mxfp4_grouped_gemm`) and plugin-mode block-scaled targets (`block_scaled`, `blockwise`, `subchannel`, `deep_gemm`, `mxfp8`, `mxfp4`, `nvfp4`, `fp4` when `AllowCaptureUnits` is set) admit under `moe_grouped_gemm` / `custom_op` / `fx_subgraph` with zero dtype-specific Go `OpFamily` enums |
 | Excluded collectives | `nccl*`, `rccl*`, `hccl*`, `nvshmem*`, `rocshmem*`, `msccl*`, `c10d::`, `dist::`, `all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, `fused_all_reduce*` |
@@ -75,7 +75,7 @@ owner-referenced `ConfigMap` capped at `512 KiB`) and stages outputs in `forge-o
 | `forge-request.json` | `gpustack-forge-request/v1` | `engine`, `engineVersion`, `manufacturer`, `architecture`, `targetKernelKeys`, `baselineLatenciesUs`, optional `bucketBaselineLatenciesUs` (`key -> canonicalBucket -> us`), `perKernelTimeoutSeconds`, `minSpeedupRatio` (default `1.05`, min `1.01`), `atol` (`1e-2`), `rtol` (`1e-2`), and optional `modelProfile` (`<= 4 KiB`), `captureUnits`, `topology`, `slo`, `trafficSnapshot`, `engineImage`, `previousStateAttestation`, `cumulativeUsage`. |
 | `definitions/<op>.json` | `flashinfer-trace/v1` `Definition` | `name`, `op_type`, `local_kernel_key`, `axes` (`const`/`var`), `inputs`, `outputs`, `reference` PyTorch specification. |
 | `workloads/<op>.jsonl` | `flashinfer-trace/v1` `Workload` | `uuid`, `definition`, `local_kernel_key`, `axes` (concrete `var` values), `inputs` (synthetic descriptors; never raw prompt tokens), `observed_duration_us`, `call_count`. |
-| `capture-units/<id>.json` | `gpustack-forge-capture/v1` `CaptureUnit` | Optional live-captured `custom_op` (`targetOp`, `callSignature`) or `fx_subgraph` (`2..5` `nodes`, `eliminatedIntermediateBytes`, `irHash16`) descriptor projected within the `512 KiB` `ConfigMap` budget. |
+| `capture-units/<id>.json` | `gpustack-forge-capture/v1` `CaptureUnit` | Optional live-captured `custom_op` (`targetOp`, `callSignature`) or `fx_subgraph` (`2..12` `nodes`, `eliminatedIntermediateBytes`, `irHash16`) descriptor projected within the `512 KiB` `ConfigMap` budget. |
 | `engine-baselines.json` | `gpustack-forge-baseline/v1` | Written by pre-runner `initContainer: forge-baseline` into `/var/run/gpustack/forge/baseline/` (`16 MiB` `emptyDir`, `RO` in `forge-runner`, unmounted in `forge-verifier`) with per-bucket `cold_l2_graph` latencies and `baselineSource`. |
 
 ### Runner budget
@@ -253,7 +253,7 @@ worker restarts without an extra CRD field. Unparseable messages release the hol
 - **SGLang snapshot and FX observer**: SGLang calls `TokenizerManager.start_profile` and fetches
   rank-0 `live_modules` and `fx_graphs` via an on-demand `/dev/shm` probe sidecar (zero bloat on
   `get_internal_state`). `fx_observer.py` captures deduplicated, privacy-stripped FX graphs
-  (`<= 16` graphs, `<= 128` nodes, `<= 128 KiB`) without mutating graphs or retaining tensors.
+  (`<= 16` graphs, `<= 512` nodes, `<= 128 KiB`) without mutating graphs or retaining tensors.
 - **Startup kernel loader**: When `GPUSTACK_KERNEL_ARTIFACT_DIR=/var/lib/gpustack/kernels` is set,
   sentinel lazily loads `dispatch-manifest.json` before CUDA/HIP Graph capture without mutating
   `VLLM_PLUGINS` or `argv`. Each rank reports `loaded_kernel_keys`, `dispatch_manifest_digest`,
@@ -276,7 +276,7 @@ synthetic input generators, and engine-specific layer hooks live inside the stag
 - **Probe delegation**: `probe.py` fails closed (`503 engine_plugin_required`) without a staged
   plugin, invokes `discover_and_probe(engine_ctx, budget)` with `raw_model_metadata` and in-process
   `fx_graphs`, filters `CaptureUnit` records (`custom_op` and `fx_subgraph`) against 4-step
-  security exclusions and `2..5` node bounds, sanitizes optional `model_profile` (`<= 4 KiB`), and
+  security exclusions and `2..12` node bounds, sanitizes optional `model_profile` (`<= 4 KiB`), and
   sets `diagnostics.engine_plugin_active: true`.
 - **Verifier delegation**: `forge_verifier.py` requires a plugin and `CaptureUnit`
   (`ENGINE_PLUGIN_REQUIRED` / `CAPTURE_UNIT_MISSING`), uses ~2 KB seeded GPU recipe IPC

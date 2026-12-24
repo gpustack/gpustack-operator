@@ -1059,4 +1059,26 @@ func TestGoodputWindowAndPluginPostDeployDiagnosticsDecode(t *testing.T) {
 			require.True(t, state.Ready)
 		}
 	})
+
+	t.Run("RuntimeConfigState plugin_post_deploy_diagnostics saturates int64 sums and checks alternate executionMode spelling", func(t *testing.T) {
+		t.Parallel()
+		const payload = `{
+			"engine": "vllm",
+			"boot_id": "b-sat",
+			"ready": true,
+			"plugin_post_deploy_diagnostics": {
+				"executionModeByKey": {"k0": "graph_and_eager"},
+				"execution_mode_by_key": {"k1": "graph_capture_only"},
+				"nonGraphPassthroughsByKey": {"a": 9223372036854775807, "b": 9223372036854775807},
+				"compilerFusionsPreservedCountByKey": {"a": 9223372036854775807, "b": 9223372036854775807}
+			}
+		}`
+		var state RuntimeConfigState
+		require.NoError(t, json.Unmarshal([]byte(payload), &state))
+		require.NotNil(t, state.PluginPostDeployDiagnostics)
+		d := state.PluginPostDeployDiagnostics
+		require.Equal(t, 1, d.GraphCaptureOnlyCount)
+		require.Equal(t, int64(2147483647), d.NonGraphPassthroughs)
+		require.Equal(t, 2147483647, d.CompilerFusionsPreservedCount)
+	})
 }
