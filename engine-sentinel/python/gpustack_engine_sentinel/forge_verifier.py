@@ -92,9 +92,12 @@ from gpustack_engine_sentinel.tensor_compare import (
     DEFAULT_SCALE_ATOL_BY_RMS,
     FLOAT_DTYPE_NAMES,
     STRESS_PROFILE_NAMES,
+    dtype_min_subnormal_ulp,
     is_discrete_or_packed_dtype,
     is_low_bit_quant_float_dtype,
     resolve_verifier_device,
+    scaled_l2_distance_floats,
+    scaled_l2_norm_floats,
     validate_single_tensor_meta,
 )
 from gpustack_engine_sentinel.tensor_compare import (
@@ -151,6 +154,7 @@ MUTABLE_OP_FAMILIES: frozenset[str] = frozenset(
 DEFAULT_L2_FLUSH_MIN_BYTES = 64 * 1024 * 1024
 DEFAULT_L2_FLUSH_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_GUARD_CANARY_ROWS = 64
+MAX_GUARD_CANARY_BYTES = 16 * 1024 * 1024
 GUARD_INT_POISON_SENTINEL = -13
 GUARD_UINT_POISON_SENTINEL = 0xA5
 EMPTY_GRAPH_MIN_PLAUSIBLE_RATIO = 0.05
@@ -3209,14 +3213,56 @@ def _resolve_guard_poison_spec(dtype_name: str, tensor: Any) -> tuple[str, Any] 
     return None
 
 
+def _tensor_element_size_bytes(tensor: Any, raw_dtype: Any) -> int:
+    """Return byte width per element for guard-row byte-cap calculations."""
+    es_fn = getattr(tensor, "element_size", None)
+    if callable(es_fn):
+        with contextlib.suppress(Exception):
+            size = int(es_fn())
+            if size > 0:
+                return size
+    canon = _family_canonical_dtype_name(raw_dtype)
+    if canon in ("float64", "int64", "uint64"):
+        return 8
+    if canon in ("float32", "int32", "uint32"):
+        return 4
+    if canon in ("float16", "bfloat16", "int16", "uint16"):
+        return 2
+    if canon.startswith(("float8", "fp8", "int8", "uint8")) or canon == "bool":
+        return 1
+    return 4
+
+
+def _first_tail_float_value(tail: Any) -> float | None:
+    """Read a single scalar float element from a non-empty guard tail for poison round-trip verification."""
+    vals = getattr(tail, "_vals", None)
+    if isinstance(vals, list):
+        return float(vals[0]) if vals else None
+    try:
+        cur = tail
+        if callable(getattr(cur, "detach", None)):
+            cur = cur.detach()
+        if callable(getattr(cur, "reshape", None)):
+            cur = cur.reshape(-1)
+        elem = cur[0]
+        if callable(getattr(elem, "float", None)):
+            elem = elem.float()
+        if callable(getattr(elem, "item", None)):
+            return float(elem.item())
+        return float(elem)
+    except Exception:
+        return None
+
+
 def _allocate_guard_row_backing(
     torch_mod: Any,
     template_tensor: Any,
     *,
     guard_rows: int = DEFAULT_GUARD_CANARY_ROWS,
+    max_guard_bytes: int = MAX_GUARD_CANARY_BYTES,
 ) -> tuple[Any, Any, tuple[str, Any]] | None:
-    """Allocate a poisoned ``[M + guard_rows, ...]`` backing buffer and zero-offset ``[:M]`` view."""
-    if guard_rows <= 0:
+    """Allocate a byte-capped poisoned ``[M + eff_guard_rows, ...]`` backing buffer and zero-offset ``[:M]`` view."""
+    if guard_rows <= 0 or max_guard_bytes <= 0:
         return None
     shape = getattr(template_tensor, "shape", None)
     if shape is None:
@@ -3228,10 +3274,15 @@ def _allocate_guard_row_backing(
     poison_spec = _resolve_guard_poison_spec(str(raw_dtype or ""), template_tensor)
     if poison_spec is None:
         return None
+    elem_bytes = _tensor_element_size_bytes(template_tensor, raw_dtype)
+    row_bytes = math.prod(dims[1:]) * elem_bytes
+    eff_guard_rows = min(int(guard_rows), int(max_guard_bytes) // max(1, row_bytes))
+    if eff_guard_rows <= 0:
+        return None
     empty_fn = getattr(torch_mod, "empty", None)
     if not callable(empty_fn):
         return None
-    backing_shape = (dims[0] + int(guard_rows), *dims[1:])
+    backing_shape = (dims[0] + eff_guard_rows, *dims[1:])
     dev = getattr(template_tensor, "device", None)
     try:
         if dev is not None:
@@ -3263,14 +3314,14 @@ def _allocate_guard_row_backing(
 
     try:
         view = _slice_leading_rows(backing, 0, dims[0])
-        tail = _slice_leading_rows(backing, dims[0], int(guard_rows))
+        tail = _slice_leading_rows(backing, dims[0], eff_guard_rows)
     except Exception:
         return None
 
     if tuple(int(d) for d in getattr(view, "shape", ())) != dims:
         return None
     if tuple(int(d) for d in getattr(tail, "shape", ())) != (
-        int(guard_rows),
+        eff_guard_rows,
         *dims[1:],
     ):
         return None
@@ -3282,6 +3333,22 @@ def _allocate_guard_row_backing(
                 return None
         except Exception:
             return None
+
+    # Verify NaN round-trip on 1 tail element so NaN-less sub-8-bit float formats
+    # (e.g. unpacked FP6/FP4 that saturate fill_(nan)) fall back cleanly to finite poison.
+    if poison_spec[0] == "nan":
+        first_val = _first_tail_float_value(tail)
+        if first_val is not None and not math.isnan(first_val):
+            try:
+                fill_fn(-3.5)
+                refreshed_tail = _slice_leading_rows(backing, dims[0], eff_guard_rows)
+                v2 = _first_tail_float_value(refreshed_tail)
+                if v2 is None or not math.isfinite(v2):
+                    return None
+                poison_spec = ("value", v2)
+            except Exception:
+                return None
+
     return backing, view, poison_spec
 
 
@@ -3514,34 +3581,33 @@ def _run_with_guard_row_canary(
     return guarded_out
 
 
-def _scaled_l2_distance_floats(a_vals: list[float], b_vals: list[float]) -> float:
-    scale = 0.0
-    for av, bv in zip(a_vals, b_vals, strict=True):
-        d = abs(av - bv)
-        if d > scale:
-            scale = d
-    if scale == 0.0:
+def _stale_replay_distinct_threshold(
+    *,
+    width: int,
+    ref_norm_new: float,
+    ref_norm_old: float,
+    eff_atol: float,
+    eff_rtol: float,
+    scale_atol_by_rms: bool,
+    cand_dtype: str,
+) -> float:
+    """Triangle-inequality threshold ensuring ``ref_new`` and ``ref_old`` differ beyond quantization noise."""
+    scale = max(ref_norm_new, ref_norm_old)
+    if width <= 0:
         return 0.0
-    sq = 0.0
-    for av, bv in zip(a_vals, b_vals, strict=True):
-        sd = (av - bv) / scale
-        sq += sd * sd
-    return scale * math.sqrt(sq)
-
-
-def _scaled_l2_norm_floats(vals: list[float]) -> float:
-    scale = 0.0
-    for v in vals:
-        av = abs(v)
-        if av > scale:
-            scale = av
-    if scale == 0.0:
-        return 0.0
-    sq = 0.0
-    for v in vals:
-        sv = v / scale
-        sq += sv * sv
-    return scale * math.sqrt(sq)
+    if scale_atol_by_rms:
+        if scale <= 0.0:
+            tol_atol = 0.0
+        else:
+            rms = scale / math.sqrt(float(width))
+            scaled = eff_atol * min(1.0, rms)
+            min_ulp = dtype_min_subnormal_ulp(cand_dtype)
+            tol_atol = (
+                max(scaled, min_ulp) if (eff_atol > 0.0 and min_ulp > 0.0) else scaled
+            )
+    else:
+        tol_atol = eff_atol
+    return max(4.0 * tol_atol * math.sqrt(float(width)), 4.0 * eff_rtol * scale)
 
 
 def _check_stale_replay_distance(
@@ -3550,6 +3616,9 @@ def _check_stale_replay_distance(
     ref_old: Any,
     *,
     label: str = "",
+    atol: float = DEFAULT_ATOL,
+    rtol: float = DEFAULT_RTOL,
+    scale_atol_by_rms: bool = DEFAULT_SCALE_ATOL_BY_RMS,
 ) -> tuple[bool, str]:
     """Assert replayed output on mutated inputs is strictly closer to ``ref(X_new)`` than ``ref(X_old)``."""
     prefix = f"{label}: " if label else ""
@@ -3569,7 +3638,13 @@ def _check_stale_replay_distance(
         ):
             item_label = f"{label}[{idx}]" if label else f"out[{idx}]"
             ok, reason = _check_stale_replay_distance(
-                c_item, rn_item, ro_item, label=item_label
+                c_item,
+                rn_item,
+                ro_item,
+                label=item_label,
+                atol=atol,
+                rtol=rtol,
+                scale_atol_by_rms=scale_atol_by_rms,
             )
             if not ok:
                 return False, reason
@@ -3589,13 +3664,22 @@ def _check_stale_replay_distance(
     if not dims or any(d <= 0 for d in dims):
         return True, "ok"
 
+    cand_dtype = _family_canonical_dtype_name(
+        getattr(cand_out, "dtype", None) or getattr(ref_new, "dtype", None)
+    )
     dtype_name = _family_canonical_dtype_name(getattr(ref_new, "dtype", None))
     if is_discrete_or_packed_dtype(dtype_name, ref_new):
         try:
             c_ints = _extract_flat_values_for_guard(cand_out, as_float=False)
             rn_ints = _extract_flat_values_for_guard(ref_new, as_float=False)
             ro_ints = _extract_flat_values_for_guard(ref_old, as_float=False)
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning(
+                "stale-replay check skipped (discrete inspection failed) for %s: %s: %s",
+                label or "output",
+                type(exc).__name__,
+                exc,
+            )
             return True, "ok"
         if rn_ints == ro_ints:
             return True, "ok"
@@ -3610,6 +3694,13 @@ def _check_stale_replay_distance(
                 ),
             )
         return True, "ok"
+
+    eff_atol = float(atol)
+    eff_rtol = float(rtol)
+    caller_left_default_tol = (eff_atol >= DEFAULT_ATOL) and (eff_rtol >= DEFAULT_RTOL)
+    if is_low_bit_quant_float_dtype(cand_dtype) and caller_left_default_tol:
+        eff_atol = max(eff_atol, 2e-2)
+        eff_rtol = max(eff_rtol, 2e-2)
 
     # Fast vectorized path for real torch.Tensor instances.
     torch_mod = sys.modules.get("torch")
@@ -3628,7 +3719,19 @@ def _check_stale_replay_distance(
             c_t = cand_out.detach().cpu().float()
             rn_t = ref_new.detach().cpu().float()
             ro_t = ref_old.detach().cpu().float()
-        except Exception:
+        except Exception as exc:
+            LOGGER.warning(
+                "stale-replay check inspection failed for %s: %s: %s",
+                label or "output",
+                type(exc).__name__,
+                exc,
+            )
+            err_lower = str(exc).lower()
+            if "cuda" in err_lower or "hip" in err_lower:
+                return (
+                    False,
+                    f"STALE_REPLAY_DETECTED: {prefix}device error while inspecting replay output: {exc}",
+                )
             return True, "ok"
         fin_mask = torch_mod.isfinite(rn_t) & torch_mod.isfinite(ro_t)
         if not bool(fin_mask.any().item()):
@@ -3642,12 +3745,18 @@ def _check_stale_replay_distance(
         rn_fin = rn_t[fin_mask]
         ro_fin = ro_t[fin_mask]
         ref_delta = float(torch_mod.linalg.vector_norm(rn_fin - ro_fin).item())
-        ref_scale = max(
-            1.0,
-            float(torch_mod.linalg.vector_norm(rn_fin).item()),
-            float(torch_mod.linalg.vector_norm(ro_fin).item()),
+        ref_norm_new = float(torch_mod.linalg.vector_norm(rn_fin).item())
+        ref_norm_old = float(torch_mod.linalg.vector_norm(ro_fin).item())
+        ref_thresh = _stale_replay_distinct_threshold(
+            width=int(rn_fin.numel()),
+            ref_norm_new=ref_norm_new,
+            ref_norm_old=ref_norm_old,
+            eff_atol=eff_atol,
+            eff_rtol=eff_rtol,
+            scale_atol_by_rms=scale_atol_by_rms,
+            cand_dtype=cand_dtype,
         )
-        if ref_delta > 1e-6 * ref_scale:
+        if ref_delta > ref_thresh:
             dist_new = float(torch_mod.linalg.vector_norm(c_fin - rn_fin).item())
             dist_old = float(torch_mod.linalg.vector_norm(c_fin - ro_fin).item())
             if not (dist_new < dist_old):
@@ -3664,20 +3773,34 @@ def _check_stale_replay_distance(
             c_rows = c_t.reshape(rows, -1)
             rn_rows = rn_t.reshape(rows, -1)
             ro_rows = ro_t.reshape(rows, -1)
+            row_width = int(rn_rows.shape[1])
             rows_fin = (
                 torch_mod.isfinite(c_rows).all(dim=-1)
                 & torch_mod.isfinite(rn_rows).all(dim=-1)
                 & torch_mod.isfinite(ro_rows).all(dim=-1)
             )
             row_delta = torch_mod.linalg.vector_norm(rn_rows - ro_rows, dim=-1)
-            row_scale = torch_mod.maximum(
-                torch_mod.ones_like(row_delta),
-                torch_mod.maximum(
-                    torch_mod.linalg.vector_norm(rn_rows, dim=-1),
-                    torch_mod.linalg.vector_norm(ro_rows, dim=-1),
-                ),
+            row_norm_new = torch_mod.linalg.vector_norm(rn_rows, dim=-1)
+            row_norm_old = torch_mod.linalg.vector_norm(ro_rows, dim=-1)
+            row_scale = torch_mod.maximum(row_norm_new, row_norm_old)
+            sqrt_w = math.sqrt(float(max(1, row_width)))
+            if scale_atol_by_rms:
+                row_rms = row_scale / sqrt_w
+                row_tol_atol = eff_atol * torch_mod.clamp(row_rms, max=1.0)
+                min_ulp = dtype_min_subnormal_ulp(cand_dtype)
+                if eff_atol > 0.0 and min_ulp > 0.0:
+                    row_tol_atol = torch_mod.where(
+                        row_scale > 0.0,
+                        torch_mod.clamp(row_tol_atol, min=min_ulp),
+                        torch_mod.zeros_like(row_tol_atol),
+                    )
+            else:
+                row_tol_atol = torch_mod.full_like(row_scale, eff_atol)
+            row_thresh = torch_mod.maximum(
+                4.0 * row_tol_atol * sqrt_w,
+                4.0 * eff_rtol * row_scale,
             )
-            distinct_rows = rows_fin & (row_delta > (1e-3 * row_scale))
+            distinct_rows = rows_fin & (row_delta > row_thresh)
             if bool(distinct_rows.any().item()):
                 r_dist_new = torch_mod.linalg.vector_norm(c_rows - rn_rows, dim=-1)
                 r_dist_old = torch_mod.linalg.vector_norm(c_rows - ro_rows, dim=-1)
@@ -3698,7 +3821,13 @@ def _check_stale_replay_distance(
         c_vals = _extract_flat_values_for_guard(cand_out, as_float=True)
         rn_vals = _extract_flat_values_for_guard(ref_new, as_float=True)
         ro_vals = _extract_flat_values_for_guard(ref_old, as_float=True)
-    except Exception:
+    except Exception as exc:
+        LOGGER.warning(
+            "stale-replay check skipped (float inspection failed) for %s: %s: %s",
+            label or "output",
+            type(exc).__name__,
+            exc,
+        )
         return True, "ok"
     if not (len(c_vals) == len(rn_vals) == len(ro_vals)) or not rn_vals:
         return True, "ok"
@@ -3719,15 +3848,21 @@ def _check_stale_replay_distance(
     if not fin_rn:
         return True, "ok"
 
-    ref_delta = _scaled_l2_distance_floats(fin_rn, fin_ro)
-    ref_scale = max(
-        1.0,
-        _scaled_l2_norm_floats(fin_rn),
-        _scaled_l2_norm_floats(fin_ro),
+    ref_delta = scaled_l2_distance_floats(fin_rn, fin_ro)
+    ref_norm_new = scaled_l2_norm_floats(fin_rn)
+    ref_norm_old = scaled_l2_norm_floats(fin_ro)
+    ref_thresh = _stale_replay_distinct_threshold(
+        width=len(fin_rn),
+        ref_norm_new=ref_norm_new,
+        ref_norm_old=ref_norm_old,
+        eff_atol=eff_atol,
+        eff_rtol=eff_rtol,
+        scale_atol_by_rms=scale_atol_by_rms,
+        cand_dtype=cand_dtype,
     )
-    if ref_delta > 1e-6 * ref_scale:
-        dist_new = _scaled_l2_distance_floats(fin_c, fin_rn)
-        dist_old = _scaled_l2_distance_floats(fin_c, fin_ro)
+    if ref_delta > ref_thresh:
+        dist_new = scaled_l2_distance_floats(fin_c, fin_rn)
+        dist_old = scaled_l2_distance_floats(fin_c, fin_ro)
         if not (dist_new < dist_old):
             return (
                 False,
@@ -3755,15 +3890,19 @@ def _check_stale_replay_distance(
                     and all(math.isfinite(v) for v in rro)
                 ):
                     continue
-                r_delta = _scaled_l2_distance_floats(rrn, rro)
-                r_scale = max(
-                    1.0,
-                    _scaled_l2_norm_floats(rrn),
-                    _scaled_l2_norm_floats(rro),
+                r_delta = scaled_l2_distance_floats(rrn, rro)
+                r_thresh = _stale_replay_distinct_threshold(
+                    width=row_width,
+                    ref_norm_new=scaled_l2_norm_floats(rrn),
+                    ref_norm_old=scaled_l2_norm_floats(rro),
+                    eff_atol=eff_atol,
+                    eff_rtol=eff_rtol,
+                    scale_atol_by_rms=scale_atol_by_rms,
+                    cand_dtype=cand_dtype,
                 )
-                if r_delta > 1e-3 * r_scale and not (
-                    _scaled_l2_distance_floats(rc, rrn)
-                    < _scaled_l2_distance_floats(rc, rro)
+                if r_delta > r_thresh and not (
+                    scaled_l2_distance_floats(rc, rrn)
+                    < scaled_l2_distance_floats(rc, rro)
                 ):
                     stale_count += 1
             if stale_count > 0:
@@ -3821,7 +3960,9 @@ def _allocate_l2_flush_buffer(torch_mod: Any, device: str) -> Any | None:
     randint_fn = getattr(torch_mod, "randint", None)
     if callable(randint_fn) and dtype_i32 is not None:
         try:
-            return randint_fn(1, 255, (count,), dtype=dtype_i32, device=device)
+            return randint_fn(
+                0x01010101, 0x7F7F7F7F, (count,), dtype=dtype_i32, device=device
+            )
         except Exception:
             return None
     empty_fn = getattr(torch_mod, "empty", None)
@@ -4464,9 +4605,13 @@ def verify_multi_buffer_cuda_graph_parity(
     non_contiguous_ok = True
     if non_contiguous_inputs is not None:
         try:
-            nc_cand = cand_fn(*non_contiguous_inputs)
-            if callable(cuda_sync):
-                cuda_sync()
+            nc_cand = _run_with_guard_row_canary(
+                torch_mod,
+                cand_fn,
+                list(non_contiguous_inputs),
+                cuda_sync=cuda_sync,
+                label="graph_parity:non_contiguous",
+            )
             nc_ref, nc_exp_dt = _evaluate_reference_fp32(
                 torch_mod, ref_fn, list(non_contiguous_inputs), cuda_sync
             )
@@ -4626,6 +4771,9 @@ def verify_multi_buffer_cuda_graph_parity(
                         ref_cpu,
                         prev_ref_cpu,
                         label=f"bucket={bk_idx} buffer={buf_idx} round={r_idx}",
+                        atol=atol,
+                        rtol=rtol,
+                        scale_atol_by_rms=scale_atol_by_rms,
                     )
                     if not stale_ok:
                         return {
@@ -5358,10 +5506,16 @@ def _verify_graph_gate_outputs(
     graph_gate_spec: dict[str, Any],
     graph_zero_token_out_path: Path | None,
     graph_non_contig_check: tuple[Path, list[Any] | SeededInputRecipe] | None,
-    graph_replay_checks: list[tuple[Path, list[Any] | SeededInputRecipe, str]],
+    graph_replay_checks: Sequence[
+        tuple[Path, list[Any] | SeededInputRecipe, str]
+        | tuple[Path, list[Any] | SeededInputRecipe, str, tuple[int, int] | str]
+    ],
     materialize_input: Callable[[list[Any] | SeededInputRecipe], list[Any]]
     | None = None,
-    graph_replay_init_refs: Mapping[str, list[Any] | SeededInputRecipe] | None = None,
+    graph_replay_init_refs: Mapping[
+        tuple[int, int] | str, list[Any] | SeededInputRecipe
+    ]
+    | None = None,
 ) -> tuple[bool, float, float, dict[str, Any]]:
     """Verify device_aot multi-buffer CUDA Graph gate outputs in the trusted parent."""
     graph_ok = True
@@ -5425,17 +5579,22 @@ def _verify_graph_gate_outputs(
             graph_ok = False
             graph_reason = f"Non-contiguous strided view parity failed (max_abs={nc_abs}, max_rel={nc_rel})"
 
-    prev_ref_by_slot: dict[str, Any] = {}
+    prev_ref_by_slot: dict[tuple[int, int] | str, Any] = {}
     if graph_replay_init_refs:
-        for slot_key, init_in_ref in graph_replay_init_refs.items():
+        for init_slot_key, init_in_ref in graph_replay_init_refs.items():
             init_in = _mat(init_in_ref)
             init_ref_out, _ = _evaluate_reference_fp32(
                 torch_mod, ref_fn, init_in, cuda_sync
             )
             del init_in
-            prev_ref_by_slot[slot_key] = _detach_to_cpu(init_ref_out)
+            prev_ref_by_slot[init_slot_key] = _detach_to_cpu(init_ref_out)
 
-    for rep_out_path, rep_in_ref, label in graph_replay_checks:
+    for replay_entry in graph_replay_checks:
+        if len(replay_entry) == 4:
+            rep_out_path, rep_in_ref, label, slot_key = replay_entry
+        else:
+            rep_out_path, rep_in_ref, label = replay_entry
+            slot_key = None
         rep_in = _mat(rep_in_ref)
         ref_out, exp_dt = _evaluate_reference_fp32(torch_mod, ref_fn, rep_in, cuda_sync)
         del rep_in
@@ -5447,16 +5606,22 @@ def _verify_graph_gate_outputs(
             device="cpu",
             allow_recipe=False,
         )
-        slot_key = label.split(" round=", 1)[0]
-        prev_ref_cpu = prev_ref_by_slot.get(slot_key)
-        if prev_ref_cpu is not None:
-            stale_ok, stale_reason = _check_stale_replay_distance(
-                cand_out, ref_cpu, prev_ref_cpu, label=label
-            )
-            if not stale_ok and graph_ok:
-                graph_ok = False
-                graph_reason = stale_reason
-        prev_ref_by_slot[slot_key] = ref_cpu
+        if slot_key is not None:
+            prev_ref_cpu = prev_ref_by_slot.get(slot_key)
+            if prev_ref_cpu is not None:
+                stale_ok, stale_reason = _check_stale_replay_distance(
+                    cand_out,
+                    ref_cpu,
+                    prev_ref_cpu,
+                    label=label,
+                    atol=thresholds.atol,
+                    rtol=thresholds.rtol,
+                    scale_atol_by_rms=thresholds.scale_atol_by_rms,
+                )
+                if not stale_ok and graph_ok:
+                    graph_ok = False
+                    graph_reason = stale_reason
+            prev_ref_by_slot[slot_key] = ref_cpu
         r_ok, r_abs, r_rel = _compare_outputs(
             cand_out,
             ref_cpu,
@@ -6217,9 +6382,11 @@ def _evaluate_entry_with_isolated_candidate(
 
             graph_gate_spec: dict[str, Any] | None = None
             graph_replay_checks: list[
-                tuple[Path, list[Any] | SeededInputRecipe, str]
+                tuple[Path, list[Any] | SeededInputRecipe, str, tuple[int, int]]
             ] = []
-            graph_replay_init_refs: dict[str, list[Any] | SeededInputRecipe] = {}
+            graph_replay_init_refs: dict[
+                tuple[int, int], list[Any] | SeededInputRecipe
+            ] = {}
             graph_zero_token_out_path: Path | None = None
             graph_non_contig_check: (
                 tuple[Path, list[Any] | SeededInputRecipe] | None
@@ -6245,9 +6412,8 @@ def _evaluate_entry_with_isolated_candidate(
                             ip = in_dir / f"graph_bk{bk_idx}_buf{buf_idx}_init.bin"
                             init_ref = _prepare_ipc_input(wl_item, ip)
                             init_p.append(str(ip))
-                            graph_replay_init_refs[
-                                f"bucket={bk_idx} buffer={buf_idx}"
-                            ] = init_ref
+                            slot_key = (bk_idx, buf_idx)
+                            graph_replay_init_refs[slot_key] = init_ref
 
                             buf_rounds: list[str] = []
                             buf_outs: list[str] = []
@@ -6268,6 +6434,7 @@ def _evaluate_entry_with_isolated_candidate(
                                         op_path,
                                         r_ref,
                                         f"bucket={bk_idx} buffer={buf_idx} round={r_idx}",
+                                        slot_key,
                                     )
                                 )
                             round_p.append(buf_rounds)
@@ -7914,10 +8081,14 @@ def _execute_child_graph_gate(
                 _make_non_contiguous_view(torch_mod, t) if idx == 0 else t
                 for idx, t in enumerate(nc_cloned)
             ]
-        nc_out = cand_fn(*nc_args)
+        nc_out = _run_with_guard_row_canary(
+            torch_mod,
+            cand_fn,
+            nc_args,
+            cuda_sync=cuda_sync,
+            label="graph_gate:non_contiguous",
+        )
         del nc_args, nc_cloned
-        if callable(cuda_sync):
-            cuda_sync()
         _save_tensor_payload(
             torch_mod, _clone_output_tree(torch_mod, nc_out), Path(nc_out_path)
         )
@@ -8197,12 +8368,16 @@ def _prepare_child_rpc_session(
             Callable[[Callable[..., Any], list[Any]], tuple[float, Any]],
         ] = {}
 
-        def _get_timer(
-            req_mode: str, req_reps: int, req_mutable: bool
-        ) -> Callable[[Callable[..., Any], list[Any]], tuple[float, Any]]:
+        def _ensure_l2_flush_buf(req_mode: str) -> Any | None:
             nonlocal l2_flush_buf
             if req_mode == TIMING_MODE_COLD_L2_GRAPH and l2_flush_buf is None:
                 l2_flush_buf = _allocate_l2_flush_buffer(torch, device)
+            return l2_flush_buf
+
+        def _get_timer(
+            req_mode: str, req_reps: int, req_mutable: bool
+        ) -> Callable[[Callable[..., Any], list[Any]], tuple[float, Any]]:
+            buf = _ensure_l2_flush_buf(req_mode)
             cfg = (req_mode, req_reps, req_mutable)
             if cfg not in timers_by_cfg:
                 timers_by_cfg[cfg] = _make_call_timer(
@@ -8211,7 +8386,7 @@ def _prepare_child_rpc_session(
                     mode=req_mode,
                     graph_reps=req_reps,
                     mutable=req_mutable,
-                    l2_flush_buf=l2_flush_buf,
+                    l2_flush_buf=buf,
                     fail_closed_graph=req_mode
                     in (TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH),
                     check_empty_graph=True,
@@ -8352,6 +8527,7 @@ def _prepare_child_rpc_session(
                     cal_iters = int(cmd.get("iters", 1))
                     cal_mode = str(cmd.get("mode") or default_mode).strip().lower()
                     cal_mutable = bool(cmd.get("mutable", default_mutable))
+                    cal_flush_buf = _ensure_l2_flush_buf(cal_mode)
                     batches = precloned_by_wl.get(wl_idx) or []
                     _execute_child_calibrate_overhead(
                         torch,
@@ -8359,7 +8535,7 @@ def _prepare_child_rpc_session(
                         iters=cal_iters,
                         mode=cal_mode,
                         mutable=cal_mutable,
-                        l2_flush_buf=l2_flush_buf,
+                        l2_flush_buf=cal_flush_buf,
                         cuda_sync=cuda_sync,
                     )
                     _write_json_line(

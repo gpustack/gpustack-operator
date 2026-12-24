@@ -270,3 +270,55 @@ def test_per_output_rms_scaling_on_multi_output_pytree_and_invalid_max_rel_l2() 
         compare_outputs(high_cand, high_ref, max_rel_l2=-0.1)
     with pytest.raises(ValueError, match="max_rel_l2"):
         compare_outputs(high_cand, high_ref, max_rel_l2=float("nan"))
+
+
+def test_finite_zero_ref_mismatch_returns_finite_max_rel_and_fp8_outlier_passes() -> (
+    None
+):
+    # Finite mismatch on all-zero reference fails with FINITE max_rel (never inf).
+    z_ref = _FakeTensor([0.0, 0.0, 0.0, 0.0], (2, 2), dtype="bfloat16")
+    z_cand = _FakeTensor([1e-4, 0.0, 0.0, 0.0], (2, 2), dtype="bfloat16")
+    ok, max_abs, max_rel = compare_outputs(z_cand, z_ref, atol=1e-2, rtol=1e-2)
+    assert ok is False
+    assert max_abs == pytest.approx(1e-4)
+    assert math.isfinite(max_rel) and max_rel > 0.0
+
+    # Passing FP8 tensor with 1/200 (0.5% < 1%) zero-ref outlier returns (True, finite, finite).
+    n = 200
+    fp8_ref_vals = [0.08] * n
+    fp8_cand_vals = [0.08] * n
+    fp8_ref_vals[0] = 0.0
+    fp8_cand_vals[0] = 0.005  # > tol_atol at abs_ref == 0.0, within 1% outlier budget
+    fp8_ref = _FakeTensor(fp8_ref_vals, (n,), dtype="float8_e4m3fn")
+    fp8_cand = _FakeTensor(fp8_cand_vals, (n,), dtype="float8_e4m3fn")
+    fp8_ok, fp8_abs, fp8_rel = compare_outputs(fp8_cand, fp8_ref, atol=1e-2, rtol=1e-2)
+    assert fp8_ok is True
+    assert math.isfinite(fp8_abs) and math.isfinite(fp8_rel)
+
+
+def test_subnormal_ulp_floor_for_fp8_tiny_and_fp16_underflow() -> None:
+    # 1. float8_e4m3fn under tiny_1_16x (RMS ~ 0.04): 1 subnormal ULP (2^-9) passes.
+    ulp_fp8 = 2.0**-9
+    fp8_ref = _FakeTensor([0.04, -0.04, 0.04, -0.04], (2, 2), dtype="float8_e4m3fn")
+    fp8_cand = _FakeTensor(
+        [0.04 + ulp_fp8, -0.04 - ulp_fp8, 0.04 + ulp_fp8, -0.04],
+        (2, 2),
+        dtype="float8_e4m3fn",
+    )
+    ok_fp8, _, _ = compare_outputs(fp8_cand, fp8_ref, atol=1e-2, rtol=1e-2)
+    assert ok_fp8 is True
+
+    # 2. float16 subnormal underflow against FP32 ref (2e-8 < 2^-25): bit-exact 0.0 passes.
+    fp16_ref = _FakeTensor([2e-8, -2e-8, 1.5e-8, -1.5e-8], (2, 2), dtype="float32")
+    fp16_cand = _FakeTensor([0.0, 0.0, 0.0, 0.0], (2, 2), dtype="float16")
+    # validate_single_tensor_meta compares canonical dtype; pass matching dtype for unit test.
+    fp16_ref_same = _FakeTensor([2e-8, -2e-8, 1.5e-8, -1.5e-8], (2, 2), dtype="float16")
+    ok_u, _, _ = compare_outputs(fp16_cand, fp16_ref_same, atol=1e-2, rtol=1e-2)
+    assert ok_u is True
+    del fp16_ref
+
+    # 3. Low-RMS float16 branch (RMS = 1e-3 >> 4 * 2^-24) still rejects constant-zero output.
+    low_fp16_ref = _FakeTensor([1e-3, -1e-3, 1e-3, -1e-3], (2, 2), dtype="float16")
+    low_fp16_zero = _FakeTensor([0.0, 0.0, 0.0, 0.0], (2, 2), dtype="float16")
+    ok_low, _, _ = compare_outputs(low_fp16_zero, low_fp16_ref, atol=1e-2, rtol=1e-2)
+    assert ok_low is False

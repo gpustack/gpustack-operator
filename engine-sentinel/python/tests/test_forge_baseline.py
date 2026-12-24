@@ -409,7 +409,7 @@ def test_forge_baseline_cold_l2_uses_clean_readonly_reduction_and_persisting_res
     assert rep["entries"][0]["localKernelKey"] == key
     assert len(alloc_calls) == 1
     low, high, shape, dt, dev = alloc_calls[0]
-    assert (low, high, dt, dev) == (1, 255, "int32", "cuda")
+    assert (low, high, dt, dev) == (0x01010101, 0x7F7F7F7F, "int32", "cuda")
     assert shape == ((100 * 1024 * 1024) // 4,)
     assert len(sum_calls) == 4  # 2 buckets * 2 bench_iters
     assert all(dtype == "int64" for _, dtype in sum_calls)

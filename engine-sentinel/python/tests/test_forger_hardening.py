@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -656,8 +657,8 @@ def test_clean_readonly_l2_flush_allocation_and_persisting_reset_fallbacks() -> 
     buf_small = _allocate_l2_flush_buffer(_make_torch(8 * 1024 * 1024), "cuda")
     assert buf_small is not None
     assert seen_allocs[-1] == (
-        1,
-        255,
+        0x01010101,
+        0x7F7F7F7F,
         (DEFAULT_L2_FLUSH_MIN_BYTES // 4,),
         "int32",
         "cuda",
@@ -666,8 +667,8 @@ def test_clean_readonly_l2_flush_allocation_and_persisting_reset_fallbacks() -> 
     buf_large = _allocate_l2_flush_buffer(_make_torch(256 * 1024 * 1024), "cuda")
     assert buf_large is not None
     assert seen_allocs[-1] == (
-        1,
-        255,
+        0x01010101,
+        0x7F7F7F7F,
         (DEFAULT_L2_FLUSH_MAX_BYTES // 4,),
         "int32",
         "cuda",
@@ -1035,7 +1036,7 @@ def test_stale_replay_distance_check_unit_and_graph_integration() -> None:
     assert _check_stale_replay_distance(int_old, int_new, int_old)[0] is False
 
     # 2. Integration with verify_multi_buffer_cuda_graph_parity:
-    # Even with ultra-loose atol=10.0, rtol=10.0, a stale replay returning X_old output is rejected!
+    # A stale replay stuck at capture-time values is rejected with STALE_REPLAY_DETECTED.
     class _StaleGraph:
         def replay(self) -> None:
             # Does not re-read mutated static input -> output stays stuck at capture-time values.
@@ -1063,12 +1064,12 @@ def test_stale_replay_distance_check_unit_and_graph_integration() -> None:
     rounds = [
         [
             [
-                [_SimpleTensor([1.2, 2.2, 3.2, 4.2], (2, 2))],
-                [_SimpleTensor([1.4, 2.4, 3.4, 4.4], (2, 2))],
+                [_SimpleTensor([5.0, 6.0, 7.0, 8.0], (2, 2))],
+                [_SimpleTensor([-3.0, -2.0, -1.0, 0.0], (2, 2))],
             ],
             [
-                [_SimpleTensor([2.2, 3.2, 4.2, 5.2], (2, 2))],
-                [_SimpleTensor([2.4, 3.4, 4.4, 5.4], (2, 2))],
+                [_SimpleTensor([6.0, 7.0, 8.0, 9.0], (2, 2))],
+                [_SimpleTensor([-4.0, -3.0, -2.0, -1.0], (2, 2))],
             ],
         ]
     ]
@@ -1078,8 +1079,215 @@ def test_stale_replay_distance_check_unit_and_graph_integration() -> None:
         torch_mod=stale_torch,
         bucket_arg_sets=[[b0, b1]],
         mutated_rounds=rounds,
-        atol=10.0,
-        rtol=10.0,
+        atol=1e-2,
+        rtol=1e-2,
     )
     assert res["passed"] is False
     assert "STALE_REPLAY_DETECTED" in res["reason"]
+
+
+def test_stale_replay_bit_exact_bf16_row_quantization_and_warning_on_fault(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from gpustack_engine_sentinel.forge_verifier import _check_stale_replay_distance
+
+    class _QuantTensor:
+        def __init__(
+            self, vals: list[float], shape: tuple[int, ...], dtype: str
+        ) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = dtype
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+    # Bit-exact BF16 quantization of FP32 ref_new=3.8510 is 3.84375, closer to ref_old=3.8440
+    # than ref_new=3.8510, yet delta=0.0070 is well below 4 * rtol * scale -> MUST PASS.
+    ro = _QuantTensor([3.8440, 1.0000], (2, 1), dtype="float32")
+    rn = _QuantTensor([3.8510, 4.0000], (2, 1), dtype="float32")
+    cand = _QuantTensor([3.84375, 4.0000], (2, 1), dtype="bfloat16")
+    ok, reason = _check_stale_replay_distance(cand, rn, ro, atol=1e-2, rtol=1e-2)
+    assert ok is True, reason
+
+    # FP8 e4m3fn 1-ULP quantization (delta ~ 5% < 4 * 2e-2 = 8%) also passes without false positive.
+    fp8_ro = _QuantTensor([1.00, 1.00], (2, 1), dtype="float32")
+    fp8_rn = _QuantTensor([1.05, 3.00], (2, 1), dtype="float32")
+    fp8_cand = _QuantTensor([1.00, 3.00], (2, 1), dtype="float8_e4m3fn")
+    ok_fp8, reason_fp8 = _check_stale_replay_distance(
+        fp8_cand, fp8_rn, fp8_ro, atol=1e-2, rtol=1e-2
+    )
+    assert ok_fp8 is True, reason_fp8
+
+    # Uninspectable tensor logs a warning instead of failing open silently.
+    class _BrokenTensor:
+        shape = (2, 2)
+        dtype = "float32"
+
+        def tolist(self) -> list[float]:
+            raise RuntimeError("simulated copy fault")
+
+    with caplog.at_level(logging.WARNING):
+        ok_broken, _ = _check_stale_replay_distance(
+            _BrokenTensor(), _BrokenTensor(), _BrokenTensor(), label="broken-slot"
+        )
+    assert ok_broken is True
+    assert any("stale-replay check skipped" in rec.message for rec in caplog.records)
+
+
+def test_guard_row_byte_cap_nanless_fp6_fallback_and_structured_slot_key(
+    tmp_path: Path,
+) -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        MAX_GUARD_CANARY_BYTES,
+        VerificationThresholds,
+        _allocate_guard_row_backing,
+        _check_guard_row_canary,
+        _save_tensor_payload,
+        _verify_graph_gate_outputs,
+    )
+
+    allocated_shapes: list[tuple[int, ...]] = []
+
+    class _LightSliceTensor:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            *,
+            dtype: str = "bfloat16",
+            elem_size: int = 2,
+            saturate_nan: bool = False,
+            cell: list[Any] | None = None,
+        ) -> None:
+            self.shape = tuple(int(d) for d in shape)
+            self.dtype = dtype
+            self._elem_size = elem_size
+            self._saturate_nan = saturate_nan
+            self._cell = cell if cell is not None else [0.0]
+            self.device = "cuda"
+
+        def element_size(self) -> int:
+            return self._elem_size
+
+        def data_ptr(self) -> int:
+            return 0x1000
+
+        def fill_(self, val: Any) -> _LightSliceTensor:
+            if self._saturate_nan and isinstance(val, float) and val != val:
+                self._cell[0] = 6.0
+            else:
+                self._cell[0] = val
+            return self
+
+        @property
+        def _vals(self) -> list[Any]:
+            # Only allocate a compact representative slice for small test tensors.
+            n = 1
+            for d in self.shape:
+                n *= d
+            return [self._cell[0]] * min(n, 16)
+
+        def __getitem__(self, key: slice) -> _LightSliceTensor:
+            start = 0 if key.start is None else int(key.start)
+            stop = self.shape[0] if key.stop is None else int(key.stop)
+            return _LightSliceTensor(
+                (stop - start, *self.shape[1:]),
+                dtype=self.dtype,
+                elem_size=self._elem_size,
+                saturate_nan=self._saturate_nan,
+                cell=self._cell,
+            )
+
+    def _empty(
+        shape: tuple[int, ...], dtype: str = "bfloat16", device: str = "cuda"
+    ) -> Any:
+        del device
+        allocated_shapes.append(tuple(shape))
+        return _LightSliceTensor(
+            tuple(shape),
+            dtype=dtype,
+            elem_size=2 if dtype == "bfloat16" else 1,
+            saturate_nan=(dtype == "float6_e3m2fn"),
+        )
+
+    fake_torch = SimpleNamespace(empty=_empty)
+
+    # 1. 3D BF16 tensor (2, 1024, 1024): row_bytes = 2 MiB -> capped to 16 MiB // 2 MiB = 8 guard rows.
+    t_3d = _LightSliceTensor((2, 1024, 1024), dtype="bfloat16", elem_size=2)
+    alloc_3d = _allocate_guard_row_backing(fake_torch, t_3d, guard_rows=64)
+    assert alloc_3d is not None
+    backing_3d, view_3d, _ = alloc_3d
+    assert view_3d.shape == (2, 1024, 1024)
+    assert backing_3d.shape == (
+        2 + (MAX_GUARD_CANARY_BYTES // (2 * 1024 * 1024)),
+        1024,
+        1024,
+    )
+    assert allocated_shapes[-1] == (10, 1024, 1024)
+
+    # 2. Huge 3D BF16 tensor (1, 4096, 8192): row_bytes = 64 MiB > 16 MiB cap -> returns None cleanly.
+    t_huge = _LightSliceTensor((1, 4096, 8192), dtype="bfloat16", elem_size=2)
+    assert _allocate_guard_row_backing(fake_torch, t_huge, guard_rows=64) is None
+
+    # 3. NaN-less FP6 format saturating fill_(nan) falls back to finite poison (-3.5) and catches overrun.
+    t_fp6 = _LightSliceTensor(
+        (2, 2), dtype="float6_e3m2fn", elem_size=1, saturate_nan=True
+    )
+    alloc_fp6 = _allocate_guard_row_backing(fake_torch, t_fp6, guard_rows=4)
+    assert alloc_fp6 is not None
+    backing_fp6, _view_fp6, poison_fp6 = alloc_fp6
+    assert poison_fp6 == ("value", -3.5)
+    _check_guard_row_canary(backing_fp6, 2, poison_fp6, fake_torch)
+    backing_fp6._cell[0] = 1.0
+    with pytest.raises(RuntimeError, match="GUARD_ROW_OVERRUN"):
+        _check_guard_row_canary(backing_fp6, 2, poison_fp6, fake_torch)
+
+    # 4. _verify_graph_gate_outputs uses explicit structured (bk_idx, buf_idx) slot keys
+    #    independent of display label formatting.
+    class _PayloadTensor:
+        def __init__(self, vals: list[float], shape: tuple[int, ...]) -> None:
+            self._vals = list(vals)
+            self.shape = tuple(shape)
+            self.dtype = "float32"
+
+        def numel(self) -> int:
+            return len(self._vals)
+
+        def clone(self) -> _PayloadTensor:
+            return _PayloadTensor(list(self._vals), self.shape)
+
+        def detach(self) -> _PayloadTensor:
+            return self
+
+        def cpu(self) -> _PayloadTensor:
+            return self
+
+    stale_out_path = tmp_path / "stale_out.bin"
+    init_in = [_PayloadTensor([1.0, 2.0, 3.0, 4.0], (2, 2))]
+    mutated_in = [_PayloadTensor([10.0, 20.0, 30.0, 40.0], (2, 2))]
+    # Candidate returns stale init output instead of mutated output.
+    stale_cand = _PayloadTensor([1.0, 2.0, 3.0, 4.0], (2, 2))
+    load_torch = SimpleNamespace(
+        _FakeTensor=lambda vals, shape, dtype="float32": _PayloadTensor(vals, shape),
+        float32="float32",
+    )
+    _save_tensor_payload(load_torch, stale_cand, stale_out_path)
+    gate_ok, _, _, report = _verify_graph_gate_outputs(
+        torch_mod=load_torch,
+        ref_fn=lambda x: x,
+        io_dir=tmp_path,
+        op_family="rmsnorm",
+        thresholds=VerificationThresholds(atol=1e-2, rtol=1e-2),
+        cuda_sync=None,
+        graph_gate_spec={"bucket_init_paths": [["init"]]},
+        graph_zero_token_out_path=None,
+        graph_non_contig_check=None,
+        graph_replay_checks=[
+            (stale_out_path, mutated_in, "custom-display-label-no-round-token", (0, 0))
+        ],
+        graph_replay_init_refs={(0, 0): init_in},
+    )
+    assert gate_ok is False
+    assert "STALE_REPLAY_DETECTED" in report["reason"]

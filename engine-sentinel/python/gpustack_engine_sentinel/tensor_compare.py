@@ -62,6 +62,17 @@ DEFAULT_ATOL = 1e-2
 DEFAULT_RTOL = 1e-2
 DEFAULT_SCALE_ATOL_BY_RMS = True
 DEFAULT_MAX_REL_L2 = 0.25
+DEFAULT_REL_DENOM_FLOOR = 1e-8
+
+# Minimum positive subnormal step (1 ULP at zero) for low-precision floating-point formats.
+DTYPE_MIN_SUBNORMAL_ULP: dict[str, float] = {
+    "float8_e4m3fn": 2.0**-9,
+    "float8_e4m3fnuz": 2.0**-10,
+    "float8_e5m2": 2.0**-16,
+    "float8_e5m2fnuz": 2.0**-17,
+    "float16": 2.0**-24,
+    "bfloat16": 2.0**-133,
+}
 
 _DTYPE_ALIASES: dict[str, str] = {
     "long": "int64",
@@ -221,18 +232,66 @@ def validate_single_tensor_meta(
     return cand_shape, cand_dtype
 
 
+def dtype_min_subnormal_ulp(dtype_name: str) -> float:
+    """Return 1 subnormal ULP for low-precision float dtypes, or 0.0 for FP32/FP64/unknown."""
+    return DTYPE_MIN_SUBNORMAL_ULP.get(canonical_dtype_name(dtype_name), 0.0)
+
+
+def scaled_l2_norm_floats(vals: Sequence[float]) -> float:
+    """Compute overflow-safe L2 norm of a finite float sequence via max-magnitude scaling."""
+    scale = 0.0
+    for v in vals:
+        av = abs(v)
+        if av > scale:
+            scale = av
+    if scale == 0.0:
+        return 0.0
+    sq = 0.0
+    for v in vals:
+        sv = v / scale
+        sq += sv * sv
+    return scale * math.sqrt(sq)
+
+
+def scaled_l2_distance_floats(
+    a_vals: Sequence[float], b_vals: Sequence[float]
+) -> float:
+    """Compute overflow-safe L2 distance between two equal-length finite float sequences."""
+    scale = 0.0
+    for av, bv in zip(a_vals, b_vals, strict=True):
+        d = abs(av - bv)
+        if d > scale:
+            scale = d
+    if scale == 0.0:
+        return 0.0
+    sq = 0.0
+    for av, bv in zip(a_vals, b_vals, strict=True):
+        sd = (av - bv) / scale
+        sq += sd * sd
+    return scale * math.sqrt(sq)
+
+
 def _effective_rms_atol(
     base_atol: float,
     *,
     scale_atol_by_rms: bool,
     ref_norm: float,
     finite_count: int,
+    cand_dtype: str = "",
+    ref_scale: float | None = None,
 ) -> float:
-    """Scale ``atol`` by ``min(1.0, RMS(ref))`` so zero-ref has zero slack and low-RMS branches cannot hide under flat atol."""
+    """Scale ``atol`` by ``min(1.0, RMS(ref))`` with zero slack on zero-ref and subnormal-ULP floor on nonzero-ref."""
     if not scale_atol_by_rms or finite_count <= 0:
         return base_atol
+    eff_scale = ref_scale if ref_scale is not None else ref_norm
+    if eff_scale <= 0.0:
+        return 0.0
     ref_rms = ref_norm / math.sqrt(float(finite_count))
-    return base_atol * min(1.0, ref_rms)
+    scaled = base_atol * min(1.0, ref_rms)
+    if base_atol <= 0.0:
+        return 0.0
+    min_ulp = dtype_min_subnormal_ulp(cand_dtype)
+    return max(scaled, min_ulp) if min_ulp > 0.0 else scaled
 
 
 def _validate_max_rel_l2(max_rel_l2: float | None) -> float | None:
@@ -356,11 +415,15 @@ def _try_vectorized_torch_compare(
         ref_norm = 0.0
         rel_l2 = 0.0
 
+    ref_rms = (ref_norm / math.sqrt(float(finite_count))) if finite_count > 0 else 0.0
+    min_ulp = dtype_min_subnormal_ulp(cand_dtype)
     tol_atol = _effective_rms_atol(
         eff_atol,
         scale_atol_by_rms=scale_atol_by_rms,
         ref_norm=ref_norm,
         finite_count=finite_count,
+        cand_dtype=cand_dtype,
+        ref_scale=ref_scale,
     )
     within_tol = both_neg_inf | (diff <= (tol_atol + eff_rtol * abs_ref))
     matched = int(within_tol.sum().item())
@@ -370,13 +433,10 @@ def _try_vectorized_torch_compare(
     excess = torch_mod.where(within_tol, excess_pass, excess_fail)
     has_excess = excess > 0.0
     if bool(has_excess.any().item()):
-        if bool((has_excess & (abs_ref == 0.0)).any().item()):
-            max_rel = float("inf")
-        else:
-            rel_vals = torch_mod.where(
-                has_excess, excess / abs_ref.clamp(min=1e-30), zeros
-            )
-            max_rel = float(rel_vals.max().item())
+        denom_floor = max(ref_rms, DEFAULT_REL_DENOM_FLOOR)
+        denom = abs_ref.clamp(min=denom_floor)
+        rel_vals = torch_mod.where(has_excess, excess / denom, zeros)
+        max_rel = float(rel_vals.max().item())
     else:
         max_rel = 0.0
 
@@ -384,7 +444,8 @@ def _try_vectorized_torch_compare(
     all_ok = (
         (matched == numel) if min_matched_ratio >= 1.0 else (ratio >= min_matched_ratio)
     )
-    if max_rel_l2 is not None and ref_scale > 0.0 and rel_l2 > max_rel_l2:
+    rel_l2_active = ref_scale > 0.0 and ref_rms > (4.0 * min_ulp)
+    if max_rel_l2 is not None and rel_l2_active and rel_l2 > max_rel_l2:
         all_ok = False
         if math.isfinite(max_rel):
             max_rel = max(max_rel, rel_l2)
@@ -545,25 +606,24 @@ def compare_outputs(
 
     finite_count = len(finite_pairs)
     if ref_scale > 0.0:
-        ref_sq_sum = 0.0
-        diff_sq_sum = 0.0
-        for cv, rv in finite_pairs:
-            sr = rv / ref_scale
-            sd = (cv - rv) / ref_scale
-            ref_sq_sum += sr * sr
-            diff_sq_sum += sd * sd
-        ref_norm = ref_scale * math.sqrt(ref_sq_sum)
-        diff_norm = ref_scale * math.sqrt(diff_sq_sum)
+        fin_c = [cv for cv, _ in finite_pairs]
+        fin_r = [rv for _, rv in finite_pairs]
+        ref_norm = scaled_l2_norm_floats(fin_r)
+        diff_norm = scaled_l2_distance_floats(fin_c, fin_r)
         rel_l2 = (diff_norm / ref_norm) if ref_norm > 0.0 else 0.0
     else:
         ref_norm = 0.0
         rel_l2 = 0.0
 
+    ref_rms = (ref_norm / math.sqrt(float(finite_count))) if finite_count > 0 else 0.0
+    min_ulp = dtype_min_subnormal_ulp(cand_dtype)
     tol_atol = _effective_rms_atol(
         eff_atol,
         scale_atol_by_rms=scale_atol_by_rms,
         ref_norm=ref_norm,
         finite_count=finite_count,
+        cand_dtype=cand_dtype,
+        ref_scale=ref_scale,
     )
 
     matched = neg_inf_matches
@@ -572,6 +632,7 @@ def compare_outputs(
     dot = 0.0
     na = 0.0
     nb = 0.0
+    denom_floor = max(ref_rms, DEFAULT_REL_DENOM_FLOOR)
     for cv, rv in finite_pairs:
         diff = abs(cv - rv)
         abs_ref = abs(rv)
@@ -584,7 +645,7 @@ def compare_outputs(
         else:
             excess = diff - tol_atol
         if excess > 0.0:
-            rel = (excess / abs_ref) if abs_ref > 0.0 else float("inf")
+            rel = excess / max(abs_ref, denom_floor)
             if rel > max_rel:
                 max_rel = rel
         dot += cv * rv
@@ -597,7 +658,8 @@ def compare_outputs(
         if min_matched_ratio >= 1.0
         else (ratio >= min_matched_ratio)
     )
-    if eff_max_rel_l2 is not None and ref_scale > 0.0 and rel_l2 > eff_max_rel_l2:
+    rel_l2_active = ref_scale > 0.0 and ref_rms > (4.0 * min_ulp)
+    if eff_max_rel_l2 is not None and rel_l2_active and rel_l2 > eff_max_rel_l2:
         all_ok = False
         if math.isfinite(max_rel):
             max_rel = max(max_rel, rel_l2)
@@ -617,8 +679,10 @@ __all__ = [
     "CORE_STRESS_PROFILE_NAMES",
     "DEFAULT_ATOL",
     "DEFAULT_MAX_REL_L2",
+    "DEFAULT_REL_DENOM_FLOOR",
     "DEFAULT_RTOL",
     "DEFAULT_SCALE_ATOL_BY_RMS",
+    "DTYPE_MIN_SUBNORMAL_ULP",
     "ENV_VERIFY_REQUIRE_GPU",
     "FLOAT_DTYPE_NAMES",
     "FP8_DTYPE_NAMES",
@@ -628,8 +692,11 @@ __all__ = [
     "SUPPORTED_DTYPE_NAMES",
     "canonical_dtype_name",
     "compare_outputs",
+    "dtype_min_subnormal_ulp",
     "is_low_bit_quant_float_dtype",
     "resolve_torch_dtype",
     "resolve_verifier_device",
+    "scaled_l2_distance_floats",
+    "scaled_l2_norm_floats",
     "validate_single_tensor_meta",
 ]
