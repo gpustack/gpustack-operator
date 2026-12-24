@@ -8,33 +8,12 @@
       "description": "Standard BF16 bitwise-identical candidate and reference tensors pass N0/N1 and RMS/rel_l2 with zero error.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          0.5,
-          -1.25,
-          2.0,
-          0.75,
-          -0.5,
-          1.5,
-          3.0,
-          -2.25
-        ]
+        "values": [0.5, -1.25, 2.0, 0.75, -0.5, 1.5, 3.0, -2.25]
       },
       "reference": {
-        "values": [
-          0.5,
-          -1.25,
-          2.0,
-          0.75,
-          -0.5,
-          1.5,
-          3.0,
-          -2.25
-        ]
+        "values": [0.5, -1.25, 2.0, 0.75, -0.5, 1.5, 3.0, -2.25]
       },
       "expected": {
         "singleTensor": {
@@ -58,33 +37,12 @@
       "description": "Standard FP16 exact match passes N0/N1 and RMS/rel_l2 with zero error.",
       "checker": "both",
       "dtype": "float16",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          1.0,
-          -2.0,
-          0.25,
-          4.5,
-          -1.5,
-          0.125,
-          2.75,
-          -0.5
-        ]
+        "values": [1.0, -2.0, 0.25, 4.5, -1.5, 0.125, 2.75, -0.5]
       },
       "reference": {
-        "values": [
-          1.0,
-          -2.0,
-          0.25,
-          4.5,
-          -1.5,
-          0.125,
-          2.75,
-          -0.5
-        ]
+        "values": [1.0, -2.0, 0.25, 4.5, -1.5, 0.125, 2.75, -0.5]
       },
       "expected": {
         "singleTensor": {
@@ -108,33 +66,12 @@
       "description": "BF16 perturbation within atol=1e-2, rtol=1e-2 and rel_l2<=0.05 passes both single-tensor and RMS/rel_l2 gates.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          1.005,
-          2.01,
-          -1.505,
-          3.01,
-          0.502,
-          -2.51,
-          4.02,
-          -3.01
-        ]
+        "values": [1.005, 2.01, -1.505, 3.01, 0.502, -2.51, 4.02, -3.01]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          -1.5,
-          3.0,
-          0.5,
-          -2.5,
-          4.0,
-          -3.0
-        ]
+        "values": [1.0, 2.0, -1.5, 3.0, 0.5, -2.5, 4.0, -3.0]
       },
       "expected": {
         "singleTensor": {
@@ -156,33 +93,12 @@
       "description": "FP16 perturbation within atol=1e-2, rtol=1e-2 and rel_l2<=0.05 passes both single-tensor and RMS/rel_l2 gates.",
       "checker": "both",
       "dtype": "float16",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          1.004,
-          -2.008,
-          0.503,
-          3.01,
-          -1.004,
-          2.005,
-          -3.01,
-          4.015
-        ]
+        "values": [1.004, -2.008, 0.503, 3.01, -1.004, 2.005, -3.01, 4.015]
       },
       "reference": {
-        "values": [
-          1.0,
-          -2.0,
-          0.5,
-          3.0,
-          -1.0,
-          2.0,
-          -3.0,
-          4.0
-        ]
+        "values": [1.0, -2.0, 0.5, 3.0, -1.0, 2.0, -3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -204,33 +120,12 @@
       "description": "BF16 output exceeding atol=1e-2 + rtol*|ref| fails N1 matched_ratio while passing N0 finiteness.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          1.08,
-          2.0,
-          3.0,
-          4.0,
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.08, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0,
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -241,9 +136,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED"
-          ]
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED"]
         }
       }
     },
@@ -253,33 +146,12 @@
       "description": "FP16 output with large error fails both N1 matched_ratio and RMS/rel_l2 degeneracy.",
       "checker": "both",
       "dtype": "float16",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          1.3,
-          2.0,
-          3.0,
-          4.0,
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.3, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0,
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -290,9 +162,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED"
-          ]
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED"]
         }
       }
     },
@@ -302,24 +172,12 @@
       "description": "NaN in BF16 candidate fails N0 immediately with PARITY_UNEXPECTED_NAN and EVAL_PARITY_NONFINITE_MISMATCH.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          "NaN",
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": ["NaN", 2.0, 3.0, 4.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -330,9 +188,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_PARITY_NONFINITE_MISMATCH"
-          ]
+          "errorPrefixes": ["EVAL_PARITY_NONFINITE_MISMATCH"]
         }
       }
     },
@@ -342,24 +198,12 @@
       "description": "+Inf in FP16 candidate against finite reference fails N0 with PARITY_UNEXPECTED_INF.",
       "checker": "both",
       "dtype": "float16",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          1.0,
-          "Inf",
-          3.0,
-          4.0
-        ]
+        "values": [1.0, "Inf", 3.0, 4.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -370,9 +214,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_PARITY_NONFINITE_MISMATCH"
-          ]
+          "errorPrefixes": ["EVAL_PARITY_NONFINITE_MISMATCH"]
         }
       }
     },
@@ -382,24 +224,12 @@
       "description": "-Inf sentinel matching oracle -Inf at identical positions passes N0/N1 and RMS/rel_l2.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          1.0,
-          "-Inf",
-          3.0,
-          4.0
-        ]
+        "values": [1.0, "-Inf", 3.0, 4.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          "-Inf",
-          3.0,
-          4.0
-        ]
+        "values": [1.0, "-Inf", 3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -420,24 +250,12 @@
       "description": "All-zero BF16 candidate against non-zero reference fails N0 with PARITY_ALL_ZERO_OUTPUT and rel_l2=1.0.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          0.0,
-          0.0,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0, 0.0, 0.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0]
       },
       "expected": {
         "singleTensor": {
@@ -448,10 +266,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED",
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ],
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED", "EVAL_REL_L2_DEGENERACY_FAILED"],
           "minRelL2": 0.99
         }
       }
@@ -462,51 +277,14 @@
       "description": "Quantized float8_e4m3fn with dequant scale=0.05 passes N0/N1 (max_abs=0.0125<=0.02, cosine>=0.998).",
       "checker": "single_tensor",
       "dtype": "float8_e4m3fn",
-      "shape": [
-        4,
-        4
-      ],
+      "shape": [4, 4],
       "arch": "sm_90a",
       "candidate": {
-        "values": [
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          2.0
-        ],
+        "values": [1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 2.0],
         "scale": 0.05
       },
       "reference": {
-        "values": [
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75
-        ],
+        "values": [1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75],
         "scale": 0.05
       },
       "expected": {
@@ -525,34 +303,13 @@
       "description": "Quantized float8_e4m3fn with cosine_similarity=0.996378 < 0.998 fails PARITY_COSINE_FAILED even with relaxed matched_ratio.",
       "checker": "both",
       "dtype": "float8_e4m3fn",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "arch": "sm_90a",
       "candidate": {
-        "values": [
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          3.0
-        ]
+        "values": [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 3.0]
       },
       "reference": {
-        "values": [
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0,
-          4.0
-        ]
+        "values": [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0]
       },
       "options": {
         "minFp8MatchedRatio": 0.8
@@ -567,10 +324,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED",
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ],
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED", "EVAL_REL_L2_DEGENERACY_FAILED"],
           "minRelL2": 0.05
         }
       }
@@ -581,50 +335,13 @@
       "description": "Quantized float8_e4m3fn with 1/16 ULP step (rel_l2=0.035714 <= 0.05, cosine=0.999413) passes rel_l2 gate.",
       "checker": "rms_rel_l2",
       "dtype": "float8_e4m3fn",
-      "shape": [
-        4,
-        4
-      ],
+      "shape": [4, 4],
       "arch": "sm_90a",
       "candidate": {
-        "values": [
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          2.0
-        ]
+        "values": [1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 2.0]
       },
       "reference": {
-        "values": [
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75
-        ]
+        "values": [1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75]
       },
       "options": {
         "atolRmsFactor": 0.1,
@@ -645,50 +362,13 @@
       "description": "Quantized float8_e4m3fn with 4/16 ULP drift (rel_l2=0.071429 > 0.05) fails EVAL_REL_L2_DEGENERACY_FAILED.",
       "checker": "rms_rel_l2",
       "dtype": "float8_e4m3fn",
-      "shape": [
-        4,
-        4
-      ],
+      "shape": [4, 4],
       "arch": "sm_90a",
       "candidate": {
-        "values": [
-          2.0,
-          2.0,
-          2.0,
-          2.0,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75
-        ]
+        "values": [2.0, 2.0, 2.0, 2.0, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75]
       },
       "reference": {
-        "values": [
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75,
-          1.75
-        ]
+        "values": [1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75]
       },
       "options": {
         "atolRmsFactor": 0.1,
@@ -698,9 +378,7 @@
       "expected": {
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ],
+          "errorPrefixes": ["EVAL_REL_L2_DEGENERACY_FAILED"],
           "minRelL2": 0.05
         }
       }
@@ -711,33 +389,12 @@
       "description": "INT8 discrete exact match passes both bitwise discrete parity and RMS/rel_l2 with zero error.",
       "checker": "both",
       "dtype": "int8",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          -128,
-          -42,
-          0,
-          17,
-          64,
-          127,
-          -1,
-          88
-        ]
+        "values": [-128, -42, 0, 17, 64, 127, -1, 88]
       },
       "reference": {
-        "values": [
-          -128,
-          -42,
-          0,
-          17,
-          64,
-          127,
-          -1,
-          88
-        ]
+        "values": [-128, -42, 0, 17, 64, 127, -1, 88]
       },
       "expected": {
         "singleTensor": {
@@ -760,33 +417,12 @@
       "description": "INT8 single-element off-by-1 fails bitwise discrete single-tensor parity with PARITY_DISCRETE_MISMATCH.",
       "checker": "single_tensor",
       "dtype": "int8",
-      "shape": [
-        2,
-        4
-      ],
+      "shape": [2, 4],
       "candidate": {
-        "values": [
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          101
-        ]
+        "values": [100, 100, 100, 100, 100, 100, 100, 101]
       },
       "reference": {
-        "values": [
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100
-        ]
+        "values": [100, 100, 100, 100, 100, 100, 100, 100]
       },
       "expected": {
         "singleTensor": {
@@ -803,49 +439,12 @@
       "description": "INT8 quantized vector at rel_l2=0.03 <= 0.05 (cosine=0.999585) passes RMS/rel_l2 boundary.",
       "checker": "rms_rel_l2",
       "dtype": "int8",
-      "shape": [
-        4,
-        4
-      ],
+      "shape": [4, 4],
       "candidate": {
-        "values": [
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          112
-        ]
+        "values": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 112]
       },
       "reference": {
-        "values": [
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100
-        ]
+        "values": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]
       },
       "options": {
         "atolRmsFactor": 0.2,
@@ -866,49 +465,12 @@
       "description": "INT8 quantized vector at rel_l2=0.0525 > 0.05 fails EVAL_REL_L2_DEGENERACY_FAILED.",
       "checker": "rms_rel_l2",
       "dtype": "int8",
-      "shape": [
-        4,
-        4
-      ],
+      "shape": [4, 4],
       "candidate": {
-        "values": [
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          121
-        ]
+        "values": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 121]
       },
       "reference": {
-        "values": [
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100,
-          100
-        ]
+        "values": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]
       },
       "options": {
         "atolRmsFactor": 0.2,
@@ -918,9 +480,7 @@
       "expected": {
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ],
+          "errorPrefixes": ["EVAL_REL_L2_DEGENERACY_FAILED"],
           "minRelL2": 0.05
         }
       }
@@ -931,10 +491,7 @@
       "description": "Zero-length M=0 empty BF16 tensor passes both single-tensor and RMS/rel_l2 parity cleanly.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        0,
-        8
-      ],
+      "shape": [0, 8],
       "candidate": {
         "values": []
       },
@@ -963,18 +520,12 @@
       "description": "1-element BF16 tensor within tolerance passes both single-tensor and RMS/rel_l2.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        1
-      ],
+      "shape": [1],
       "candidate": {
-        "values": [
-          3.255
-        ]
+        "values": [3.255]
       },
       "reference": {
-        "values": [
-          3.25
-        ]
+        "values": [3.25]
       },
       "expected": {
         "singleTensor": {
@@ -996,18 +547,12 @@
       "description": "1-element FP16 tensor exceeding tolerance fails both single-tensor and RMS/rel_l2.",
       "checker": "both",
       "dtype": "float16",
-      "shape": [
-        1
-      ],
+      "shape": [1],
       "candidate": {
-        "values": [
-          3.5
-        ]
+        "values": [3.5]
       },
       "reference": {
-        "values": [
-          3.0
-        ]
+        "values": [3.0]
       },
       "expected": {
         "singleTensor": {
@@ -1018,10 +563,7 @@
         },
         "rmsRelL2": {
           "passed": false,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED",
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ]
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED", "EVAL_REL_L2_DEGENERACY_FAILED"]
         }
       }
     },
@@ -1031,33 +573,14 @@
       "description": "Non-contiguous candidate output fails requireContiguous=true with PARITY_NOT_CONTIGUOUS.",
       "checker": "single_tensor",
       "dtype": "float16",
-      "shape": [
-        2,
-        2
-      ],
+      "shape": [2, 2],
       "candidate": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ],
-        "strides": [
-          1,
-          2
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0],
+        "strides": [1, 2]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ],
-        "strides": [
-          2,
-          1
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0],
+        "strides": [2, 1]
       },
       "options": {
         "requireContiguous": true
@@ -1077,33 +600,14 @@
       "description": "Contiguous candidate output matching a non-contiguous view reference tensor passes N0/N1.",
       "checker": "single_tensor",
       "dtype": "float16",
-      "shape": [
-        2,
-        2
-      ],
+      "shape": [2, 2],
       "candidate": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ],
-        "strides": [
-          2,
-          1
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0],
+        "strides": [2, 1]
       },
       "reference": {
-        "values": [
-          1.0,
-          2.0,
-          3.0,
-          4.0
-        ],
-        "strides": [
-          1,
-          2
-        ]
+        "values": [1.0, 2.0, 3.0, 4.0],
+        "strides": [1, 2]
       },
       "options": {
         "requireContiguous": true
@@ -1124,24 +628,12 @@
       "description": "All-zero candidate against all-zero reference passes with strictly zero eff_atol and rel_l2=0.0.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          0.0,
-          0.0,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0, 0.0, 0.0]
       },
       "reference": {
-        "values": [
-          0.0,
-          0.0,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0, 0.0, 0.0]
       },
       "expected": {
         "singleTensor": {
@@ -1164,24 +656,12 @@
       "description": "Non-zero candidate against all-zero reference fails both N1 matched_ratio and zero-slack RMS/rel_l2.",
       "checker": "both",
       "dtype": "bfloat16",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          0.0,
-          0.05,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.05, 0.0, 0.0]
       },
       "reference": {
-        "values": [
-          0.0,
-          0.0,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0, 0.0, 0.0]
       },
       "expected": {
         "singleTensor": {
@@ -1193,10 +673,7 @@
         "rmsRelL2": {
           "passed": false,
           "exactEffAtol": 0.0,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED",
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ]
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED", "EVAL_REL_L2_DEGENERACY_FAILED"]
         }
       }
     },
@@ -1206,44 +683,27 @@
       "description": "All-zero reference grants strictly zero eff_atol slack under verify_rms_and_rel_l2_parity (rejecting 1e-4 drift).",
       "checker": "rms_rel_l2",
       "dtype": "float32",
-      "shape": [
-        4
-      ],
+      "shape": [4],
       "candidate": {
-        "values": [
-          0.0,
-          0.0001,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0001, 0.0, 0.0]
       },
       "reference": {
-        "values": [
-          0.0,
-          0.0,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0, 0.0, 0.0]
       },
       "expected": {
         "rmsRelL2": {
           "passed": false,
           "exactEffAtol": 0.0,
-          "errorPrefixes": [
-            "EVAL_RMS_ATOL_FAILED",
-            "EVAL_REL_L2_DEGENERACY_FAILED"
-          ]
+          "errorPrefixes": ["EVAL_RMS_ATOL_FAILED", "EVAL_REL_L2_DEGENERACY_FAILED"]
         }
       }
     }
   ],
+  "description": "Shared golden numerical parity contract fixtures pinning N0/N1 single-tensor parity (forgevo_eval.oracles.verify_single_tensor_parity) and RMS/rel_l2 degeneracy guards (forgevo_eval.eval_worker.verify_rms_and_rel_l2_parity) across BF16/FP16, quantized 8-bit (float8_e4m3fn, int8), and edge cases.",
   "dtypeProfiles": {
     "float32": {
       "name": "float32",
-      "aliases": [
-        "fp32",
-        "float"
-      ],
+      "aliases": ["fp32", "float"],
       "launchTableToken": "fp32",
       "bitWidth": 32,
       "storageBytes": 4,
@@ -1258,22 +718,11 @@
       "saturationMax": 3.4028235e+38,
       "minSubnormalUlp": 1.401298464324817e-45,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "activation",
-        "bias",
-        "global_scale",
-        "output",
-        "scale",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "bias", "global_scale", "output", "scale", "state", "weight"]
     },
     "float16": {
       "name": "float16",
-      "aliases": [
-        "fp16",
-        "half"
-      ],
+      "aliases": ["fp16", "half"],
       "launchTableToken": "fp16",
       "bitWidth": 16,
       "storageBytes": 2,
@@ -1288,20 +737,11 @@
       "saturationMax": 65504.0,
       "minSubnormalUlp": 5.960464477539063e-08,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "activation",
-        "bias",
-        "output",
-        "scale",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "bias", "output", "scale", "state", "weight"]
     },
     "bfloat16": {
       "name": "bfloat16",
-      "aliases": [
-        "bf16"
-      ],
+      "aliases": ["bf16"],
       "launchTableToken": "bf16",
       "bitWidth": 16,
       "storageBytes": 2,
@@ -1316,21 +756,11 @@
       "saturationMax": 3.3895314e+38,
       "minSubnormalUlp": 9.183549615799121e-41,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "activation",
-        "bias",
-        "output",
-        "scale",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "bias", "output", "scale", "state", "weight"]
     },
     "float8_e4m3fn": {
       "name": "float8_e4m3fn",
-      "aliases": [
-        "fp8_e4m3fn",
-        "e4m3fn"
-      ],
+      "aliases": ["fp8_e4m3fn", "e4m3fn"],
       "launchTableToken": "fp8_e4m3fn",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1345,20 +775,11 @@
       "saturationMax": 448.0,
       "minSubnormalUlp": 0.001953125,
       "archSupportPredicateId": "ocp_fp8_arch",
-      "tensorRoleConstraints": [
-        "activation",
-        "output",
-        "scale",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "output", "scale", "state", "weight"]
     },
     "float8_e4m3fnuz": {
       "name": "float8_e4m3fnuz",
-      "aliases": [
-        "fp8_e4m3fnuz",
-        "e4m3fnuz"
-      ],
+      "aliases": ["fp8_e4m3fnuz", "e4m3fnuz"],
       "launchTableToken": "fp8_e4m3fnuz",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1373,19 +794,11 @@
       "saturationMax": 240.0,
       "minSubnormalUlp": 0.0009765625,
       "archSupportPredicateId": "cdna3_fnuz_arch",
-      "tensorRoleConstraints": [
-        "activation",
-        "output",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "output", "state", "weight"]
     },
     "float8_e5m2": {
       "name": "float8_e5m2",
-      "aliases": [
-        "fp8_e5m2",
-        "e5m2"
-      ],
+      "aliases": ["fp8_e5m2", "e5m2"],
       "launchTableToken": "fp8_e5m2",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1400,19 +813,11 @@
       "saturationMax": 57344.0,
       "minSubnormalUlp": 1.52587890625e-05,
       "archSupportPredicateId": "ocp_fp8_arch",
-      "tensorRoleConstraints": [
-        "activation",
-        "output",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "output", "state", "weight"]
     },
     "float8_e5m2fnuz": {
       "name": "float8_e5m2fnuz",
-      "aliases": [
-        "fp8_e5m2fnuz",
-        "e5m2fnuz"
-      ],
+      "aliases": ["fp8_e5m2fnuz", "e5m2fnuz"],
       "launchTableToken": "fp8_e5m2fnuz",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1427,20 +832,11 @@
       "saturationMax": 57344.0,
       "minSubnormalUlp": 7.62939453125e-06,
       "archSupportPredicateId": "cdna3_fnuz_arch",
-      "tensorRoleConstraints": [
-        "activation",
-        "output",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "output", "state", "weight"]
     },
     "float8_e8m0fnu": {
       "name": "float8_e8m0fnu",
-      "aliases": [
-        "fp8_e8m0fnu",
-        "ue8m0",
-        "e8m0"
-      ],
+      "aliases": ["fp8_e8m0fnu", "ue8m0", "e8m0"],
       "launchTableToken": "ue8m0",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1455,16 +851,11 @@
       "saturationMax": 1.7014118346046923e+38,
       "minSubnormalUlp": 5.877471754111438e-39,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "scale"
-      ]
+      "tensorRoleConstraints": ["scale"]
     },
     "float6_e3m2fn": {
       "name": "float6_e3m2fn",
-      "aliases": [
-        "fp6_e3m2fn",
-        "fp6_e3m2"
-      ],
+      "aliases": ["fp6_e3m2fn", "fp6_e3m2"],
       "launchTableToken": "fp6_e3m2fn",
       "bitWidth": 6,
       "storageBytes": 1,
@@ -1472,27 +863,18 @@
       "exponentBits": 3,
       "packingFactor": 1,
       "scaleDtype": "float8_e8m0fnu",
-      "groupSize": [
-        1,
-        32
-      ],
+      "groupSize": [1, 32],
       "isSigned": true,
       "isFloating": true,
       "hasNegativeZero": true,
       "saturationMax": 28.0,
       "minSubnormalUlp": 0.0625,
       "archSupportPredicateId": "mxfp4_native_arch",
-      "tensorRoleConstraints": [
-        "activation",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "weight"]
     },
     "float6_e2m3fn": {
       "name": "float6_e2m3fn",
-      "aliases": [
-        "fp6_e2m3fn",
-        "fp6_e2m3"
-      ],
+      "aliases": ["fp6_e2m3fn", "fp6_e2m3"],
       "launchTableToken": "fp6_e2m3fn",
       "bitWidth": 6,
       "storageBytes": 1,
@@ -1500,29 +882,18 @@
       "exponentBits": 2,
       "packingFactor": 1,
       "scaleDtype": "float8_e8m0fnu",
-      "groupSize": [
-        1,
-        32
-      ],
+      "groupSize": [1, 32],
       "isSigned": true,
       "isFloating": true,
       "hasNegativeZero": true,
       "saturationMax": 7.5,
       "minSubnormalUlp": 0.125,
       "archSupportPredicateId": "mxfp4_native_arch",
-      "tensorRoleConstraints": [
-        "activation",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "weight"]
     },
     "float4_e2m1fn_x2": {
       "name": "float4_e2m1fn_x2",
-      "aliases": [
-        "fp4_e2m1_x2",
-        "fp4_e2m1_packed",
-        "fp4_e2m1",
-        "e2m1"
-      ],
+      "aliases": ["fp4_e2m1_x2", "fp4_e2m1_packed", "fp4_e2m1", "e2m1"],
       "launchTableToken": "fp4_e2m1_packed",
       "bitWidth": 4,
       "storageBytes": 1,
@@ -1537,17 +908,11 @@
       "saturationMax": 6.0,
       "minSubnormalUlp": 0.5,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "activation",
-        "output",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "output", "weight"]
     },
     "int8": {
       "name": "int8",
-      "aliases": [
-        "i8"
-      ],
+      "aliases": ["i8"],
       "launchTableToken": "int8",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1562,19 +927,11 @@
       "saturationMax": 127.0,
       "minSubnormalUlp": 1.0,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "activation",
-        "mask",
-        "output",
-        "state",
-        "weight"
-      ]
+      "tensorRoleConstraints": ["activation", "mask", "output", "state", "weight"]
     },
     "uint8": {
       "name": "uint8",
-      "aliases": [
-        "u8"
-      ],
+      "aliases": ["u8"],
       "launchTableToken": "uint8",
       "bitWidth": 8,
       "storageBytes": 1,
@@ -1589,22 +946,11 @@
       "saturationMax": 255.0,
       "minSubnormalUlp": 1.0,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "activation",
-        "mask",
-        "output",
-        "scale",
-        "state",
-        "weight",
-        "zero_point"
-      ]
+      "tensorRoleConstraints": ["activation", "mask", "output", "scale", "state", "weight", "zero_point"]
     },
     "int32": {
       "name": "int32",
-      "aliases": [
-        "int",
-        "i32"
-      ],
+      "aliases": ["int", "i32"],
       "launchTableToken": "int32",
       "bitWidth": 32,
       "storageBytes": 4,
@@ -1619,21 +965,11 @@
       "saturationMax": 2147483647.0,
       "minSubnormalUlp": 1.0,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "mask",
-        "output",
-        "routing_index",
-        "state",
-        "weight",
-        "zero_point"
-      ]
+      "tensorRoleConstraints": ["mask", "output", "routing_index", "state", "weight", "zero_point"]
     },
     "int64": {
       "name": "int64",
-      "aliases": [
-        "long",
-        "i64"
-      ],
+      "aliases": ["long", "i64"],
       "launchTableToken": "int64",
       "bitWidth": 64,
       "storageBytes": 8,
@@ -1648,18 +984,11 @@
       "saturationMax": null,
       "minSubnormalUlp": 1.0,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "mask",
-        "output",
-        "routing_index",
-        "state"
-      ]
+      "tensorRoleConstraints": ["mask", "output", "routing_index", "state"]
     },
     "bool": {
       "name": "bool",
-      "aliases": [
-        "i1"
-      ],
+      "aliases": ["i1"],
       "launchTableToken": "bool",
       "bitWidth": 1,
       "storageBytes": 1,
@@ -1674,10 +1003,7 @@
       "saturationMax": 1.0,
       "minSubnormalUlp": 1.0,
       "archSupportPredicateId": "all_gpu",
-      "tensorRoleConstraints": [
-        "mask",
-        "output"
-      ]
+      "tensorRoleConstraints": ["mask", "output"]
     }
   },
   "quantFormats": {
@@ -1701,18 +1027,10 @@
       "saturationMax": 3.4028235e+38,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "float32"
-        ],
-        "weight": [
-          "float32"
-        ],
-        "bias": [
-          "float32"
-        ],
-        "output": [
-          "float32"
-        ]
+        "activation": ["float32"],
+        "weight": ["float32"],
+        "bias": ["float32"],
+        "output": ["float32"]
       }
     },
     "unquantized_fp16": {
@@ -1735,18 +1053,10 @@
       "saturationMax": 65504.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "float16"
-        ],
-        "weight": [
-          "float16"
-        ],
-        "bias": [
-          "float16"
-        ],
-        "output": [
-          "float16"
-        ]
+        "activation": ["float16"],
+        "weight": ["float16"],
+        "bias": ["float16"],
+        "output": ["float16"]
       }
     },
     "unquantized_bf16": {
@@ -1769,18 +1079,10 @@
       "saturationMax": 3.3895314e+38,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16"
-        ],
-        "weight": [
-          "bfloat16"
-        ],
-        "bias": [
-          "bfloat16"
-        ],
-        "output": [
-          "bfloat16"
-        ]
+        "activation": ["bfloat16"],
+        "weight": ["bfloat16"],
+        "bias": ["bfloat16"],
+        "output": ["bfloat16"]
       }
     },
     "fp8_per_tensor": {
@@ -1803,23 +1105,10 @@
       "saturationMax": 448.0,
       "archSupportPredicateId": "ocp_fp8_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fn"
-        ],
-        "weight": [
-          "float8_e4m3fn"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32",
-          "float8_e4m3fn"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fn"],
+        "weight": ["float8_e4m3fn"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32", "float8_e4m3fn"]
       }
     },
     "fp8_per_channel": {
@@ -1834,10 +1123,7 @@
       "scaleDtype": "float32",
       "globalScaleDtype": null,
       "scaleLayout": "per_channel",
-      "groupSize": [
-        1,
-        -1
-      ],
+      "groupSize": [1, -1],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -1845,22 +1131,10 @@
       "saturationMax": 448.0,
       "archSupportPredicateId": "ocp_fp8_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fn"
-        ],
-        "weight": [
-          "float8_e4m3fn"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fn"],
+        "weight": ["float8_e4m3fn"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "fp8_block": {
@@ -1875,10 +1149,7 @@
       "scaleDtype": "float32",
       "globalScaleDtype": null,
       "scaleLayout": "block_2d",
-      "groupSize": [
-        128,
-        128
-      ],
+      "groupSize": [128, 128],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -1886,22 +1157,10 @@
       "saturationMax": 448.0,
       "archSupportPredicateId": "ocp_fp8_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fn"
-        ],
-        "weight": [
-          "float8_e4m3fn"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fn"],
+        "weight": ["float8_e4m3fn"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "fp8_fnuz_per_tensor": {
@@ -1924,23 +1183,10 @@
       "saturationMax": 240.0,
       "archSupportPredicateId": "cdna3_fnuz_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fnuz"
-        ],
-        "weight": [
-          "float8_e4m3fnuz"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32",
-          "float8_e4m3fnuz"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fnuz"],
+        "weight": ["float8_e4m3fnuz"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32", "float8_e4m3fnuz"]
       }
     },
     "fp8_fnuz_per_channel": {
@@ -1955,10 +1201,7 @@
       "scaleDtype": "float32",
       "globalScaleDtype": null,
       "scaleLayout": "per_channel",
-      "groupSize": [
-        1,
-        -1
-      ],
+      "groupSize": [1, -1],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -1966,22 +1209,10 @@
       "saturationMax": 240.0,
       "archSupportPredicateId": "cdna3_fnuz_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fnuz"
-        ],
-        "weight": [
-          "float8_e4m3fnuz"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fnuz"],
+        "weight": ["float8_e4m3fnuz"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "fp8_fnuz_block": {
@@ -1996,10 +1227,7 @@
       "scaleDtype": "float32",
       "globalScaleDtype": null,
       "scaleLayout": "block_2d",
-      "groupSize": [
-        128,
-        128
-      ],
+      "groupSize": [128, 128],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -2007,22 +1235,10 @@
       "saturationMax": 240.0,
       "archSupportPredicateId": "cdna3_fnuz_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fnuz"
-        ],
-        "weight": [
-          "float8_e4m3fnuz"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fnuz"],
+        "weight": ["float8_e4m3fnuz"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "fp8_e5m2_per_tensor": {
@@ -2045,23 +1261,10 @@
       "saturationMax": 57344.0,
       "archSupportPredicateId": "ocp_fp8_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e5m2"
-        ],
-        "weight": [
-          "float8_e5m2"
-        ],
-        "scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32",
-          "float8_e5m2"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e5m2"],
+        "weight": ["float8_e5m2"],
+        "scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32", "float8_e5m2"]
       }
     },
     "mxfp8_e4m3": {
@@ -2076,10 +1279,7 @@
       "scaleDtype": "float8_e8m0fnu",
       "globalScaleDtype": null,
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        32
-      ],
+      "groupSize": [1, 32],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -2087,23 +1287,10 @@
       "saturationMax": 448.0,
       "archSupportPredicateId": "mxfp4_native_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float8_e4m3fn"
-        ],
-        "weight": [
-          "float8_e4m3fn"
-        ],
-        "scale": [
-          "float8_e8m0fnu",
-          "uint8"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float8_e4m3fn"],
+        "weight": ["float8_e4m3fn"],
+        "scale": ["float8_e8m0fnu", "uint8"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "int8_w8a8": {
@@ -2118,10 +1305,7 @@
       "scaleDtype": "float32",
       "globalScaleDtype": null,
       "scaleLayout": "per_channel",
-      "groupSize": [
-        1,
-        -1
-      ],
+      "groupSize": [1, -1],
       "isSigned": true,
       "isFloating": false,
       "hasZeroPoint": false,
@@ -2129,24 +1313,10 @@
       "saturationMax": 127.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "int8"
-        ],
-        "weight": [
-          "int8"
-        ],
-        "scale": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "int8"],
+        "weight": ["int8"],
+        "scale": ["bfloat16", "float16", "float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "w4a16_awq_int32": {
@@ -2161,10 +1331,7 @@
       "scaleDtype": "float16",
       "globalScaleDtype": null,
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        128
-      ],
+      "groupSize": [1, 128],
       "isSigned": false,
       "isFloating": false,
       "hasZeroPoint": true,
@@ -2172,26 +1339,11 @@
       "saturationMax": 15.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16"
-        ],
-        "weight": [
-          "int32"
-        ],
-        "scale": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ],
-        "zero_point": [
-          "int32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16"],
+        "weight": ["int32"],
+        "scale": ["bfloat16", "float16", "float32"],
+        "zero_point": ["int32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "w4a16_gptq_int32": {
@@ -2206,10 +1358,7 @@
       "scaleDtype": "float16",
       "globalScaleDtype": null,
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        128
-      ],
+      "groupSize": [1, 128],
       "isSigned": false,
       "isFloating": false,
       "hasZeroPoint": true,
@@ -2217,26 +1366,11 @@
       "saturationMax": 15.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16"
-        ],
-        "weight": [
-          "int32"
-        ],
-        "scale": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ],
-        "zero_point": [
-          "int32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16"],
+        "weight": ["int32"],
+        "scale": ["bfloat16", "float16", "float32"],
+        "zero_point": ["int32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "w4a16_marlin_int32": {
@@ -2251,10 +1385,7 @@
       "scaleDtype": "bfloat16",
       "globalScaleDtype": null,
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        128
-      ],
+      "groupSize": [1, 128],
       "isSigned": true,
       "isFloating": false,
       "hasZeroPoint": false,
@@ -2262,23 +1393,10 @@
       "saturationMax": 7.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16"
-        ],
-        "weight": [
-          "int32"
-        ],
-        "scale": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16"],
+        "weight": ["int32"],
+        "scale": ["bfloat16", "float16", "float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "nvfp4_w4a4": {
@@ -2293,10 +1411,7 @@
       "scaleDtype": "float8_e4m3fn",
       "globalScaleDtype": "float32",
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        16
-      ],
+      "groupSize": [1, 16],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -2304,27 +1419,11 @@
       "saturationMax": 6.0,
       "archSupportPredicateId": "nvfp4_native_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float4_e2m1fn_x2",
-          "uint8"
-        ],
-        "weight": [
-          "float4_e2m1fn_x2",
-          "uint8"
-        ],
-        "scale": [
-          "float8_e4m3fn"
-        ],
-        "global_scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float4_e2m1fn_x2", "uint8"],
+        "weight": ["float4_e2m1fn_x2", "uint8"],
+        "scale": ["float8_e4m3fn"],
+        "global_scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "nvfp4_w4a16": {
@@ -2339,10 +1438,7 @@
       "scaleDtype": "float8_e4m3fn",
       "globalScaleDtype": "float32",
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        16
-      ],
+      "groupSize": [1, 16],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -2350,25 +1446,11 @@
       "saturationMax": 6.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16"
-        ],
-        "weight": [
-          "float4_e2m1fn_x2",
-          "uint8"
-        ],
-        "scale": [
-          "float8_e4m3fn"
-        ],
-        "global_scale": [
-          "float32"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16"],
+        "weight": ["float4_e2m1fn_x2", "uint8"],
+        "scale": ["float8_e4m3fn"],
+        "global_scale": ["float32"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "mxfp4_w4a4": {
@@ -2383,10 +1465,7 @@
       "scaleDtype": "float8_e8m0fnu",
       "globalScaleDtype": null,
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        32
-      ],
+      "groupSize": [1, 32],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -2394,25 +1473,10 @@
       "saturationMax": 6.0,
       "archSupportPredicateId": "mxfp4_native_arch",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16",
-          "float4_e2m1fn_x2",
-          "uint8"
-        ],
-        "weight": [
-          "float4_e2m1fn_x2",
-          "uint8"
-        ],
-        "scale": [
-          "float8_e8m0fnu",
-          "uint8"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16", "float4_e2m1fn_x2", "uint8"],
+        "weight": ["float4_e2m1fn_x2", "uint8"],
+        "scale": ["float8_e8m0fnu", "uint8"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     },
     "mxfp4_w4a16": {
@@ -2427,10 +1491,7 @@
       "scaleDtype": "float8_e8m0fnu",
       "globalScaleDtype": null,
       "scaleLayout": "group_1d",
-      "groupSize": [
-        1,
-        32
-      ],
+      "groupSize": [1, 32],
       "isSigned": true,
       "isFloating": true,
       "hasZeroPoint": false,
@@ -2438,23 +1499,10 @@
       "saturationMax": 6.0,
       "archSupportPredicateId": "all_gpu",
       "tensorRoleConstraints": {
-        "activation": [
-          "bfloat16",
-          "float16"
-        ],
-        "weight": [
-          "float4_e2m1fn_x2",
-          "uint8"
-        ],
-        "scale": [
-          "float8_e8m0fnu",
-          "uint8"
-        ],
-        "output": [
-          "bfloat16",
-          "float16",
-          "float32"
-        ]
+        "activation": ["bfloat16", "float16"],
+        "weight": ["float4_e2m1fn_x2", "uint8"],
+        "scale": ["float8_e8m0fnu", "uint8"],
+        "output": ["bfloat16", "float16", "float32"]
       }
     }
   },
@@ -2559,44 +1607,28 @@
       "id": "vec_01_all_nan_ref_rejected",
       "checker": "rms_rel_l2",
       "candidate": {
-        "values": [
-          "NaN",
-          "NaN"
-        ]
+        "values": ["NaN", "NaN"]
       },
       "reference": {
-        "values": [
-          "NaN",
-          "NaN"
-        ]
+        "values": ["NaN", "NaN"]
       },
       "expected": {
         "passed": false,
-        "errorCodes": [
-          "EVAL_PARITY_ALL_NAN_REFERENCE"
-        ]
+        "errorCodes": ["EVAL_PARITY_ALL_NAN_REFERENCE"]
       }
     },
     {
       "id": "vec_02_partial_nan_ref_rejected",
       "checker": "rms_rel_l2",
       "candidate": {
-        "values": [
-          "NaN",
-          4.0
-        ]
+        "values": ["NaN", 4.0]
       },
       "reference": {
-        "values": [
-          "NaN",
-          4.0
-        ]
+        "values": ["NaN", 4.0]
       },
       "expected": {
         "passed": false,
-        "errorCodes": [
-          "EVAL_PARITY_NAN_REFERENCE"
-        ]
+        "errorCodes": ["EVAL_PARITY_NAN_REFERENCE"]
       }
     },
     {
@@ -2611,20 +1643,12 @@
         ]
       },
       "reference": {
-        "values": [
-          0.0,
-          0.0,
-          0.0,
-          0.0
-        ]
+        "values": [0.0, 0.0, 0.0, 0.0]
       },
       "expected": {
         "passed": false,
         "exactEffAtol": 0.0,
-        "errorCodes": [
-          "EVAL_RMS_ATOL_FAILED",
-          "EVAL_REL_L2_DEGENERACY_FAILED"
-        ]
+        "errorCodes": ["EVAL_RMS_ATOL_FAILED", "EVAL_REL_L2_DEGENERACY_FAILED"]
       }
     },
     {
@@ -2644,27 +1668,15 @@
       ],
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.04,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.04, 1.0, 1.0, 1.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "precisionTier": "standard_half",
         "passed": false,
-        "errorCodes": [
-          "EVAL_RMS_ATOL_FAILED"
-        ]
+        "errorCodes": ["EVAL_RMS_ATOL_FAILED"]
       }
     },
     {
@@ -2690,20 +1702,10 @@
       ],
       "outputDtype": "float16",
       "candidate": {
-        "values": [
-          1.03,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.03, 1.0, 1.0, 1.0]
       },
       "reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "precisionTier": "quant_4bit_weight_only",
@@ -2729,20 +1731,10 @@
       ],
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.06,
-          0.94,
-          1.06,
-          0.94
-        ]
+        "values": [1.06, 0.94, 1.06, 0.94]
       },
       "reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "precisionTier": "quant_8bit",
@@ -2767,27 +1759,15 @@
       ],
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.12,
-          0.88,
-          1.12,
-          0.88
-        ]
+        "values": [1.12, 0.88, 1.12, 0.88]
       },
       "reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "precisionTier": "quant_8bit",
         "passed": false,
-        "errorCodes": [
-          "EVAL_REL_L2_DEGENERACY_FAILED"
-        ]
+        "errorCodes": ["EVAL_REL_L2_DEGENERACY_FAILED"]
       }
     },
     {
@@ -2808,20 +1788,10 @@
       ],
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.14,
-          0.86,
-          1.14,
-          0.86
-        ]
+        "values": [1.14, 0.86, 1.14, 0.86]
       },
       "reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "precisionTier": "quant_mid_low_bit",
@@ -2835,28 +1805,13 @@
       "numQuantBlocks": 1024,
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.098,
-          0.902,
-          1.098,
-          0.902
-        ]
+        "values": [1.098, 0.902, 1.098, 0.902]
       },
       "stock": {
-        "values": [
-          1.09,
-          0.91,
-          1.09,
-          0.91
-        ]
+        "values": [1.09, 0.91, 1.09, 0.91]
       },
       "fp32Reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "passed": true
@@ -2869,34 +1824,17 @@
       "numQuantBlocks": 4194304,
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.15,
-          0.85,
-          1.15,
-          0.85
-        ]
+        "values": [1.15, 0.85, 1.15, 0.85]
       },
       "stock": {
-        "values": [
-          1.05,
-          0.95,
-          1.05,
-          0.95
-        ]
+        "values": [1.05, 0.95, 1.05, 0.95]
       },
       "fp32Reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "passed": false,
-        "errorCodes": [
-          "EVAL_DUAL_REF_L2_EXCEEDED"
-        ]
+        "errorCodes": ["EVAL_DUAL_REF_L2_EXCEEDED"]
       }
     },
     {
@@ -2906,28 +1844,13 @@
       "numQuantBlocks": 4194304,
       "outputDtype": "bfloat16",
       "candidate": {
-        "values": [
-          1.012,
-          0.988,
-          1.012,
-          0.988
-        ]
+        "values": [1.012, 0.988, 1.012, 0.988]
       },
       "stock": {
-        "values": [
-          1.002,
-          0.998,
-          1.002,
-          0.998
-        ]
+        "values": [1.002, 0.998, 1.002, 0.998]
       },
       "fp32Reference": {
-        "values": [
-          1.0,
-          1.0,
-          1.0,
-          1.0
-        ]
+        "values": [1.0, 1.0, 1.0, 1.0]
       },
       "expected": {
         "passed": true
@@ -2936,19 +1859,9 @@
     {
       "id": "vec_12_mxfp4_e8m0_0xff_scale_rejected_as_nan",
       "checker": "e8m0_decode",
-      "bytes": [
-        0,
-        127,
-        254,
-        255
-      ],
+      "bytes": [0, 127, 254, 255],
       "expected": {
-        "isNaN": [
-          false,
-          false,
-          false,
-          true
-        ],
+        "isNaN": [false, false, false, true],
         "u0Exact": 5.877471754111438e-39,
         "u127Exact": 1.0
       }

@@ -1494,11 +1494,18 @@ def dtype_storage_bytes(raw_dtype: Any, default: int = 2) -> int:
 def dtype_saturation_max(raw_dtype: Any, arch: str | None = None) -> float:
     """Return finite saturation ceiling from ``DtypeProfile`` (arch-aware when omitted/generic)."""
     prof = get_dtype_profile(raw_dtype)
-    if prof is not None and prof.saturation_max is not None:
-        return float(prof.saturation_max)
+    if prof is not None:
+        if prof.saturation_max is not None:
+            return float(prof.saturation_max)
+        if not prof.is_floating:
+            return float(
+                (2 ** (prof.bit_width - 1) - 1) if prof.is_signed else (2**prof.bit_width - 1)
+            )
     if arch and is_cdna3_fnuz_arch(arch):
         return 240.0
-    return 448.0
+    if not raw_dtype or is_fp8_family_dtype(raw_dtype) or (arch and pred_all_gpu("", arch)):
+        return 448.0
+    raise ValueError(f"PARITY_UNSUPPORTED_DTYPE: no saturation ceiling for {raw_dtype!r}")
 
 
 def default_fp8_dtype_for_arch(arch: str | None) -> str:
@@ -1617,12 +1624,14 @@ def quantize_scalar_to_profile(value: float, raw_dtype: Any) -> float:
     if max_val is not None:
         if value > max_val:
             clamped = max_val
-        elif value < -max_val:
+        elif not prof.is_signed and value < 0.0:
+            clamped = 0.0
+        elif prof.is_signed and value < -max_val:
             clamped = -max_val
         else:
             clamped = float(value)
     else:
-        clamped = float(value)
+        clamped = 0.0 if (not prof.is_signed and value < 0.0) else float(value)
 
     if clamped == 0.0:
         return clamped if prof.has_negative_zero else 0.0
@@ -1650,6 +1659,19 @@ def quantize_scalar_to_profile(value: float, raw_dtype: Any) -> float:
     mant_bits = prof.mantissa_bits
     if mant_bits >= 23:
         return clamped
+    if mant_bits == 0:
+        # Pure exponent-only power-of-two lattice (e.g. float8_e8m0fnu):
+        # clamp to [min_subnormal_ulp, saturation_max] and round in log2 space
+        # so exact powers of two never collapse to 0.0.
+        if clamped < prof.min_subnormal_ulp:
+            return prof.min_subnormal_ulp
+        exp_rounded = round(math.log2(clamped))
+        res = math.ldexp(1.0, exp_rounded)
+        if max_val is not None and res > max_val:
+            return max_val
+        if res < prof.min_subnormal_ulp:
+            return prof.min_subnormal_ulp
+        return res
     m, exp = math.frexp(clamped)
     step = 2.0 ** (-mant_bits)
     q_m = round(m / step) * step
@@ -1764,6 +1786,19 @@ def resolve_tensor_role_and_quant_spec(
         elif nlow.endswith(("_scale", "_scales", "_scale_inv")) or nlow in ("scales", "scale"):
             roles[name] = "scale"
 
+    has_gemm_a_operand = any(
+        n.lower() in ("a", "a_scale", "b_scale") for n, _, _, _ in parsed_items
+    )
+    # Classify bare "b" as bias unless inputs explicitly follow (a, b) GEMM naming
+    for name, _dt, norm_role, _item_qf in parsed_items:
+        if (
+            name not in roles
+            and norm_role is None
+            and name.lower() == "b"
+            and not has_gemm_a_operand
+        ):
+            roles[name] = "bias"
+
     # Validate unit-level quantFormat against explicit weight/activation roles when both exist
     if qspec is not None:
         for name, dt, _norm_role, _item_qf in parsed_items:
@@ -1797,10 +1832,15 @@ def resolve_tensor_role_and_quant_spec(
                 dt
                 for name, dt, _, _ in parsed_items
                 if roles.get(name) == "weight"
-                or name.lower() in ("weight", "weights", "w", "w1", "w2", "b", "qweight")
+                or name.lower() in ("weight", "weights", "w", "w1", "w2", "qweight")
             ),
             "",
         )
+        if not w_dt_cand and has_gemm_a_operand:
+            w_dt_cand = next(
+                (dt for name, dt, _, _ in parsed_items if name.lower() == "b"),
+                "",
+            )
         if w_dt_cand in _FP4_STORAGE_DTYPES:
             if any(sd == "float8_e4m3fn" for sd in scale_dtypes) or has_global_scale:
                 qspec = QUANT_FORMAT_REGISTRY[
@@ -1832,7 +1872,9 @@ def resolve_tensor_role_and_quant_spec(
         nlow = name.lower()
         if nlow in ("x", "a", "input", "hidden_states", "q", "k", "v"):
             roles[name] = "activation"
-        elif nlow in ("weight", "weights", "w", "w1", "w2", "b", "qweight"):
+        elif nlow in ("weight", "weights", "w", "w1", "w2", "qweight") or (
+            nlow == "b" and has_gemm_a_operand
+        ):
             roles[name] = "weight"
         elif dt == "int64" or (dt == "int32" and qspec is None):
             roles[name] = "routing_index"

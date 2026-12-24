@@ -762,11 +762,11 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "1773fd1776a8833eabe1a5b915e6eae87d88417d7cd5b80e61ec8ef8d8259c98"
+        == "b90ff1601c71dce7252bfe64776e784498d99b564b21cdb028621041ace082a2"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
-        == "9a258324b56c4dce006222df06a10744fd93507995e6072d5809e3938df37282"
+        == "fc3d3f434b5740c29b09af1577aab34740e2d89c1ed20edb2e3079a502a3e274"
     )
 
     doc = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -1127,14 +1127,54 @@ def test_dual_reference_and_registry_coverage_edges(
     assert reg.quantize_scalar_to_profile(0.25, "float4_e2m1fn_x2") == 0.0
     assert math.isnan(reg.quantize_scalar_to_profile(float("nan"), "float8_e4m3fn"))
     assert reg.quantize_scalar_to_profile(300.0, "float8_e4m3fnuz") == 240.0
+    assert reg.quantize_scalar_to_profile(-300.0, "float8_e4m3fnuz") == -240.0
     assert reg.quantize_scalar_to_profile(1.25, "float32") == 1.25
     assert reg.quantize_scalar_to_profile(1.25, "float8_e4m3fn") == 1.25
     assert reg.quantize_scalar_to_profile(-0.0, "float8_e4m3fn") == 0.0
     assert reg.quantize_scalar_to_profile(12.3, "int8") == 12.0
+    assert reg.quantize_scalar_to_profile(-5.0, "uint8") == 0.0
+    assert reg.quantize_scalar_to_profile(-0.7, "bool") == 0.0
+    assert reg.quantize_scalar_to_profile(0.5, "float8_e8m0fnu") == 0.5
+    assert reg.quantize_scalar_to_profile(1.0, "float8_e8m0fnu") == 1.0
+    assert reg.quantize_scalar_to_profile(2.0, "float8_e8m0fnu") == 2.0
+    assert reg.quantize_scalar_to_profile(-3.0, "float8_e8m0fnu") == pytest.approx(
+        2.0**-127
+    )
+    assert reg.quantize_scalar_to_profile(1e-40, "float8_e8m0fnu") == pytest.approx(
+        2.0**-127
+    )
+    assert reg.quantize_scalar_to_profile(1e40, "float8_e8m0fnu") == 2.0**127
     assert reg.canonical_dtype_name("c10::Half") == "float16"
     assert reg.canonical_dtype_name("torch.bfloat16") == "bfloat16"
     assert reg.canonical_dtype_name(None) == ""
-    assert reg.dtype_saturation_max("unknown") == 448.0
+    assert reg.DTYPE_PROFILE_REGISTRY["int64"].saturation_max is None
+    assert reg.dtype_saturation_max("int64") == float(2**63 - 1)
+    assert reg.dtype_saturation_max("", arch="sm_90a") == 448.0
+    with pytest.raises(ValueError, match="PARITY_UNSUPPORTED_DTYPE"):
+        reg.dtype_saturation_max("unknown")
+    # Bare "b" is classified as bias (not weight) unless GEMM (a/a_scale/b_scale) naming is used
+    roles_b_bias, qspec_b_bias = reg.resolve_tensor_role_and_quant_spec(
+        capture_unit={
+            "quantFormat": "int8_w8a8",
+            "inputs": [
+                {"name": "x", "dtype": "int8"},
+                {"name": "weight", "dtype": "int8"},
+                {"name": "b", "dtype": "float16"},
+                {"name": "w_scale", "dtype": "float32"},
+            ],
+        }
+    )
+    assert qspec_b_bias is not None and qspec_b_bias.name == "int8_w8a8"
+    assert roles_b_bias["b"] == "bias"
+    roles_gemm_ab, qspec_gemm_ab = reg.resolve_tensor_role_and_quant_spec(
+        [
+            {"name": "a", "dtype": "uint8"},
+            {"name": "b", "dtype": "uint8"},
+            {"name": "b_scale", "dtype": "float8_e4m3fn"},
+        ]
+    )
+    assert roles_gemm_ab["b"] == "weight"
+    assert qspec_gemm_ab is not None and qspec_gemm_ab.name == "nvfp4_w4a4"
     assert reg.roles_allowed_dtypes("weight", include_aliases=False)
     assert reg.normalize_gpu_manufacturer("cuda") == "nvidia"
     assert reg.normalize_gpu_manufacturer("rocm") == "amd"
