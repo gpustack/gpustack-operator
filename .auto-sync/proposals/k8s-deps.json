@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "summary": "Sync Kubernetes v1.36.6/v0.36.6 lockstep modules (host-staged) and bump skopeo to 1.25.2, vals to 0.51.1, ytt to 0.56.0, kubectl to 1.36.6; helm 3.21.4, kustomize 5.8.3, controller-runtime v0.24.1 and kueue v0.18.11 unchanged.",
+  "summary": "Sync Kubernetes v1.36.8/v0.36.8 lockstep modules (host-staged) and bump vals to 0.54.0, kubectl to 1.36.8; helm held at 3.21.4 (v3.22.2 needs k8s v0.37), skopeo 1.25.2, kustomize 5.8.3, ytt 0.56.0, controller-runtime v0.24.1 and kueue v0.18.11 unchanged.",
   "versions": {
-    "kubernetes": "v1.36.6",
-    "k8s-modules": "v0.36.6",
+    "kubernetes": "v1.36.8",
+    "k8s-modules": "v0.36.8",
     "controller-runtime": "v0.24.1",
     "kueue-sdk": "v0.18.11",
     "helm-cli": "v3.21.4",
     "skopeo-cli": "1.25.2",
-    "vals-cli": "0.51.1",
+    "vals-cli": "0.54.0",
     "kustomize-cli": "5.8.3",
     "ytt-cli": "0.56.0",
-    "kubectl-cli": "1.36.6",
+    "kubectl-cli": "1.36.8",
     "helm-module": "v3.21.4"
   },
   "subscriptions": [
