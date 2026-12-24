@@ -37,7 +37,7 @@ metadata:
     kueue.x-k8s.io/pod-group-serving: "true"  # Retain quota for serving groups that exit
     kueue.x-k8s.io/podset-required-topology: <required-level>  # Present when requiredLevel set
     modeldeployment.gpustack.ai/pod-spec-hash: <digest>  # SHA-256 of explicit fields & bindings
-    modeldeployment.gpustack.ai/render-version: "9"  # Positive integer rendering baseline
+    modeldeployment.gpustack.ai/render-version: "10"  # Positive integer rendering baseline
 ```
 
 - **`role-hash` invariant**: Status joins a `Workload`'s PodSets to roles by `kueue.x-k8s.io/role-hash`.
@@ -101,32 +101,41 @@ Ownership is scoped per `(engine, key)` (`modelDeploymentOwnedKeys`):
 ### Defaulted cache and env
 
 For managed roles (*`roles[].command`* empty), the operator mounts a `DirectoryOrCreate` `HostPath`
-volume (`gpustack-compile-cache`) at `/var/lib/gpustack/cache` backed by
-`/var/lib/gpustack/cache/<manufacturer>-<engine>/<model-identity>/tp<TP>-pp<PP>-dp<DP>-ep<EP>-cp<PCP>_<DCP>-<hash8>`.
+volume (`gpustack-compile-cache`) at `/var/lib/gpustack/cache` backed by the model-scoped root
+`/var/lib/gpustack/cache/<manufacturer>-<engine>/<model-identity>` (or an `EmptyDir` for CPU-only
+roles).
 
-It defaults engine-specific roots (`VLLM_CACHE_ROOT` on `vLLM`, which covers `torch_compile_cache`
-and assets; `SGLANG_CACHE_DIR`, `SGLANG_JIT_CACHE_DIR=/var/lib/gpustack/cache/sglang-jit`, and
-`SGLANG_DG_CACHE_DIR=/var/lib/gpustack/cache/deep_gemm` on `SGLang`) plus shared runtime and JIT
-cache variables (each overridable in *`roles[].env`*; `HF_HOME` and `XDG_CACHE_HOME` stay on
-container storage to protect credentials):
+Inside that mount, defaulted paths split into three tiers so `ModelKernelArtifact` rollouts,
+parallelism edits, and flag changes keep weights and JIT kernels intact while isolating compiled
+graphs (`<jit>` is `jit/<jitHash8>` keyed by effective image and `TORCH_CUDA_ARCH_LIST`; `<leaf>`
+is `tp<TP>-pp<PP>-dp<DP>-ep<EP>-cp<PCP>_<DCP>-<hash8>`).
+
+Each variable is overridable in *`roles[].env`*. `HF_HOME` and `XDG_CACHE_HOME` stay on container
+storage to protect credentials, and defaulted `HF_HUB_CACHE`/`HF_XET_CACHE` are omitted when
+`HF_HOME` is set (user env or `Engine`-delivery `ModelArtifact`) or an *`additionalVolumes`* mount
+covers `/root/.cache/huggingface`:
 
 | Name | Points at | Holds |
 |---|---|---|
+| `VLLM_CACHE_ROOT` | `/var/lib/gpustack/cache/<leaf>` | vLLM compiled graph cache (`torch_compile_cache`, assets) |
+| `SGLANG_CACHE_DIR` | `/var/lib/gpustack/cache/<leaf>` | SGLang compiled graph cache |
+| `SGLANG_JIT_CACHE_DIR` | `/var/lib/gpustack/cache/<jit>/sglang-jit` | SGLang `sgl_kernel_jit` compiled kernels |
+| `SGLANG_DG_CACHE_DIR` | `/var/lib/gpustack/cache/<jit>/deep_gemm` | SGLang DeepGEMM kernels (shared with `DG_JIT_CACHE_DIR`) |
 | `HF_HUB_CACHE` | `/var/lib/gpustack/cache/hf-hub` | Model weights and tokenizer files from `huggingface_hub` |
 | `HF_XET_CACHE` | `/var/lib/gpustack/cache/xet` | Xet chunks read by `hf_xet` |
 | `PIP_CACHE_DIR` | `/var/lib/gpustack/cache/pip` | `pip` download and wheel cache |
 | `TORCH_HOME` | `/var/lib/gpustack/cache/torch` | PyTorch hub checkpoints and cached state |
-| `FLASHINFER_WORKSPACE_BASE` | `/var/lib/gpustack/cache/flashinfer` | FlashInfer JIT sources and kernels (appends `.cache/flashinfer`) |
-| `TORCHINDUCTOR_CACHE_DIR` | `/var/lib/gpustack/cache/inductor` | Torch Inductor compiled kernels |
-| `TRITON_CACHE_DIR` | `/var/lib/gpustack/cache/triton` | Triton compiled kernels |
-| `DG_JIT_CACHE_DIR` | `/var/lib/gpustack/cache/deep_gemm` | DeepGEMM JIT kernels (shared with `SGLANG_DG_CACHE_DIR`) |
-| `TORCH_EXTENSIONS_DIR` | `/var/lib/gpustack/cache/torch-extensions` | PyTorch C++/CUDA/HIP JIT extensions |
-| `TVM_FFI_CACHE_DIR` | `/var/lib/gpustack/cache/tvm-ffi` | TVM-FFI compiled modules (FlashInfer, SGLang, vLLM) |
-| `CUDA_CACHE_PATH` | `/var/lib/gpustack/cache/nv` | NVIDIA driver PTX-to-SASS JIT cache |
-| `AITER_JIT_DIR` | `/var/lib/gpustack/cache/aiter` | AMD ROCm AITER JIT kernels |
-| `MIOPEN_USER_DB_PATH` | `/var/lib/gpustack/cache/miopen/db` | AMD MIOpen user tuning and find databases |
-| `MIOPEN_CUSTOM_CACHE_DIR` | `/var/lib/gpustack/cache/miopen/cache` | AMD MIOpen compiled binary kernel cache |
-| `CCACHE_DIR` | `/var/lib/gpustack/cache/ccache` | `ccache` compiler objects for JIT builds |
+| `FLASHINFER_WORKSPACE_BASE` | `/var/lib/gpustack/cache/<jit>/flashinfer` | FlashInfer JIT sources and kernels (appends `.cache/flashinfer`) |
+| `TORCHINDUCTOR_CACHE_DIR` | `/var/lib/gpustack/cache/<leaf>/inductor` | Torch Inductor compiled graphs and kernels |
+| `TRITON_CACHE_DIR` | `/var/lib/gpustack/cache/<jit>/triton` | Triton compiled kernels |
+| `DG_JIT_CACHE_DIR` | `/var/lib/gpustack/cache/<jit>/deep_gemm` | DeepGEMM JIT kernels (shared with `SGLANG_DG_CACHE_DIR`) |
+| `TORCH_EXTENSIONS_DIR` | `/var/lib/gpustack/cache/<jit>/torch-extensions` | PyTorch C++/CUDA/HIP JIT extensions |
+| `TVM_FFI_CACHE_DIR` | `/var/lib/gpustack/cache/<jit>/tvm-ffi` | TVM-FFI compiled modules (FlashInfer, SGLang, vLLM) |
+| `CUDA_CACHE_PATH` | `/var/lib/gpustack/cache/<jit>/nv` | NVIDIA driver PTX-to-SASS JIT cache |
+| `AITER_JIT_DIR` | `/var/lib/gpustack/cache/<jit>/aiter` | AMD ROCm AITER JIT kernels |
+| `MIOPEN_USER_DB_PATH` | `/var/lib/gpustack/cache/<jit>/miopen/db` | AMD MIOpen user tuning and find databases |
+| `MIOPEN_CUSTOM_CACHE_DIR` | `/var/lib/gpustack/cache/<jit>/miopen/cache` | AMD MIOpen compiled binary kernel cache |
+| `CCACHE_DIR` | `/var/lib/gpustack/cache/<jit>/ccache` | `ccache` compiler objects for JIT builds |
 
 - **Compile-cache env hash**: The leaf `<hash8>` tracks `VLLM_USE_STANDALONE_COMPILE`,
   `VLLM_USE_MEGA_AOT_ARTIFACT`, `SGLANG_ENABLE_TORCH_COMPILE`, `TRITON_ATTN_NUM_STAGES`, and
@@ -149,8 +158,8 @@ Two currency annotations separate user spec edits from operator-internal renderi
 | Annotation | Scope | Trigger | Rollout behavior |
 |---|---|---|---|
 | `modeldeployment.gpustack.ai/pod-spec-hash` (`Pod`) | Explicit `ModelDeployment` fields (`model`, *`engine`* including resolved effective version, *`router`* projection, *`kvCache.poolRef`*, *`kvTransfer`*, role config) plus `bindingHash` (resolved `AcceleratorType`, `KVCachePoolBinding`, `ModelArtifact`, fabric key, `RuntimeClassName`, `kv_aware` role activation, `ordinal`/`member`) | Spec edit or bound external change | Rolls affected replicas one per role per pass |
-| `modeldeployment.gpustack.ai/render-version` (`Pod`) | Operator-synthesized flags, defaulted env, probes, `preStop` drain hook, sidecars (`routing-proxy`, `wait-for-worker`), implicit metadata, and worker `Setting` values (current baseline: `9`) | Operator upgrade with newer render baseline | Keeps compatible running replicas in place; applies to new/replaced `Pod`s |
-| `modeldeployment.gpustack.ai/min-render-version` (`ModelDeployment`) | Per-deployment render-version floor clamped to `[minSupportedRenderVersion, 9]` | Setting or raising annotation | Rolls replicas below effective floor one per role per pass |
+| `modeldeployment.gpustack.ai/render-version` (`Pod`) | Operator-synthesized flags, defaulted env, probes, `preStop` drain hook, sidecars (`routing-proxy`, `wait-for-worker`), implicit metadata, and worker `Setting` values (current baseline: `10`) | Operator upgrade with newer render baseline | Keeps compatible running replicas in place; applies to new/replaced `Pod`s |
+| `modeldeployment.gpustack.ai/min-render-version` (`ModelDeployment`) | Per-deployment render-version floor clamped to `[minSupportedRenderVersion, 10]` | Setting or raising annotation | Rolls replicas below effective floor one per role per pass |
 
 - **`renderVersion=7` currency protection**: `modelDeploymentPodMatchesCurrencyWithLegacy` accepts
   pre-upgrade `bindingHash` values for standing pre-`renderVersion=7` `Pod`s (including

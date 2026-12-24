@@ -1442,13 +1442,22 @@ the container memory limit but does not raise <code>requests.memory</code>.</p>
 <code>cpu_offload</code>. SGLang enables it through <code>SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1</code>.</p>
 <h3 id="compilation-cache-and-timeout">Compilation cache and timeout</h3>
 <p>Managed roles mount the <code>DirectoryOrCreate</code> <code>HostPath</code> volume <code>gpustack-compile-cache</code> at
-<code>/var/lib/gpustack/cache</code>. The operator defaults <code>VLLM_CACHE_ROOT</code> on vLLM, or <code>SGLANG_CACHE_DIR</code>,
-<code>SGLANG_JIT_CACHE_DIR</code>, and <code>SGLANG_DG_CACHE_DIR</code> on SGLang.</p>
-<p>Shared runtime and JIT cache paths are also defaulted: <code>HF_HUB_CACHE</code>, <code>HF_XET_CACHE</code>,
-<code>PIP_CACHE_DIR</code>, <code>TORCH_HOME</code>, <code>FLASHINFER_WORKSPACE_BASE</code>, <code>TORCHINDUCTOR_CACHE_DIR</code>,
-<code>TRITON_CACHE_DIR</code>, <code>DG_JIT_CACHE_DIR</code>, <code>TORCH_EXTENSIONS_DIR</code>, <code>TVM_FFI_CACHE_DIR</code>,
-<code>CUDA_CACHE_PATH</code>, <code>AITER_JIT_DIR</code>, <code>MIOPEN_USER_DB_PATH</code>, <code>MIOPEN_CUSTOM_CACHE_DIR</code>, and
-<code>CCACHE_DIR</code>.</p>
+<code>/var/lib/gpustack/cache</code>, backed by the model-scoped directory
+<code>/var/lib/gpustack/cache/&lt;manufacturer&gt;-&lt;engine&gt;/&lt;model-identity&gt;</code>.</p>
+<p>Inside that mount, defaulted paths are split into three tiers so kernel artifact rollouts,
+parallelism edits, and flag changes do not re-download weights or recompile JIT kernels:</p>
+<ul>
+<li><strong>Weights and downloads</strong> (<code>/var/lib/gpustack/cache/&lt;subDir&gt;</code>): <code>HF_HUB_CACHE</code>, <code>HF_XET_CACHE</code>,
+<code>PIP_CACHE_DIR</code>, and <code>TORCH_HOME</code>. <code>HF_HUB_CACHE</code> and <code>HF_XET_CACHE</code> are omitted when <code>HF_HOME</code>
+is set or a volume covers <code>/root/.cache/huggingface</code>.</li>
+<li><strong>Hardware and engine JIT</strong> (<code>/var/lib/gpustack/cache/jit/&lt;jitHash8&gt;/&lt;subDir&gt;</code>, keyed by image
+and <code>TORCH_CUDA_ARCH_LIST</code>): <code>SGLANG_JIT_CACHE_DIR</code>, <code>SGLANG_DG_CACHE_DIR</code>,
+<code>FLASHINFER_WORKSPACE_BASE</code>, <code>TRITON_CACHE_DIR</code>, <code>DG_JIT_CACHE_DIR</code>, <code>TORCH_EXTENSIONS_DIR</code>,
+<code>TVM_FFI_CACHE_DIR</code>, <code>CUDA_CACHE_PATH</code>, <code>AITER_JIT_DIR</code>, <code>MIOPEN_USER_DB_PATH</code>,
+<code>MIOPEN_CUSTOM_CACHE_DIR</code>, and <code>CCACHE_DIR</code>.</li>
+<li><strong>Compiled graphs</strong> (<code>/var/lib/gpustack/cache/&lt;shape&gt;-&lt;hash8&gt;</code>): <code>VLLM_CACHE_ROOT</code> on vLLM,
+<code>SGLANG_CACHE_DIR</code> on SGLang, and <code>TORCHINDUCTOR_CACHE_DIR</code> under <code>&lt;shape&gt;-&lt;hash8&gt;/inductor</code>.</li>
+</ul>
 <p><code>HF_HOME</code> credentials stay on container storage. To override the mount, use <em><code>additionalVolumes</code></em>.
 To override a variable, set it in <em><code>roles[].env</code></em>.</p>
 <p><em><code>spec.roles[].startupTimeoutSeconds</code></em> sets <em><code>startupProbe.failureThreshold</code></em> to
