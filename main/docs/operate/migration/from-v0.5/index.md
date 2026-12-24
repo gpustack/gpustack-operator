@@ -1,6 +1,6 @@
 # Migrating from v0.5.x
 
-Releases starting at v0.6.x ([unified-pool refactor](https://github.com/gpustack/gpustack-operator/blob/1998b3c0a2a2a57d4429cb9b9faa93e4495e644d/specs/2026-06-29-instancetype-unified-pool-refactor.md))
+Releases starting at v0.6.x ([unified-pool refactor](https://github.com/gpustack/gpustack-operator/blob/3c8ede555aa001c56e1f390fe4b62af9058981d4/specs/2026-06-29-instancetype-unified-pool-refactor.md))
 rename the scheduling objects managed by GPUStack Operator and remove the Kueue `Cohort` layer.
 Running workload `Pod`s continue uninterrupted, while an in-place `helm upgrade` leaves v0.5.x
 scheduling objects behind as orphans. Commands below use `0.6.0` as the example target version;
