@@ -23,7 +23,6 @@ autosync::bootstrap_env() {
   local saved_goroot=""
   local saved_hugo_bin_dir=""
   local saved_node_bin_dir=""
-  local saved_uv_bin_dir=""
   local saved_crane_bin_dir=""
   local saved_docker_bin_dir=""
 
@@ -63,10 +62,6 @@ autosync::bootstrap_env() {
             saved_node_bin_dir="${tc_val}"
             export AUTOSYNC_SAVED_NODE_BIN_DIR="${tc_val}"
             ;;
-          AUTOSYNC_SAVED_UV_BIN_DIR)
-            saved_uv_bin_dir="${tc_val}"
-            export AUTOSYNC_SAVED_UV_BIN_DIR="${tc_val}"
-            ;;
           AUTOSYNC_SAVED_CRANE_BIN_DIR)
             saved_crane_bin_dir="${tc_val}"
             export AUTOSYNC_SAVED_CRANE_BIN_DIR="${tc_val}"
@@ -100,49 +95,6 @@ autosync::bootstrap_env() {
     export GPUSTACK_DEPS_OFFLINE="${GPUSTACK_DEPS_OFFLINE:-true}"
     export GOPROXY="${GOPROXY:-off}"
     export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
-
-    if [[ -n "${stage_dir}" && -d "${stage_dir}/uv-cache" && -n "$(ls -A "${stage_dir}/uv-cache/" 2>/dev/null)" ]]; then
-      if [[ -z "${UV_CACHE_DIR:-}" ]]; then
-        if [[ -w "${stage_dir}/uv-cache" ]]; then
-          export UV_CACHE_DIR="${stage_dir}/uv-cache"
-        else
-          local ro_uvcache
-          ro_uvcache="$(mktemp -d "${TMPDIR:-/tmp}/autosync-uv-cache-XXXXXX")"
-          if ! cp -RLp "${stage_dir}/uv-cache/." "${ro_uvcache}/" 2>/dev/null || \
-             [[ -z "$(ls -A "${ro_uvcache}/" 2>/dev/null)" ]]; then
-            printf 'WARN: autosync: failed to copy read-only uv-cache from %s\n' "${stage_dir}/uv-cache" >&2
-          else
-            chmod -R u+w "${ro_uvcache}" 2>/dev/null || true
-            export UV_CACHE_DIR="${ro_uvcache}"
-          fi
-        fi
-      fi
-      export UV_OFFLINE="${UV_OFFLINE:-1}"
-      if [[ -z "${UV_PROJECT_ENVIRONMENT:-}" ]]; then
-        export UV_PROJECT_ENVIRONMENT="${TMPDIR:-/tmp}/autosync-uv-venv-$$"
-        export AUTOSYNC_EPHEMERAL_UV_ENV="${UV_PROJECT_ENVIRONMENT}"
-      fi
-    fi
-    if [[ -n "${stage_dir}" && -d "${stage_dir}/uv-python" ]] && compgen -G "${stage_dir}/uv-python/cpython-*" >/dev/null; then
-      if [[ -z "${UV_PYTHON_INSTALL_DIR:-}" ]]; then
-        if [[ -w "${stage_dir}/uv-python" ]]; then
-          export UV_PYTHON_INSTALL_DIR="${stage_dir}/uv-python"
-        else
-          local ro_uvpy
-          ro_uvpy="$(mktemp -d "${TMPDIR:-/tmp}/autosync-uv-python-XXXXXX")"
-          if ! cp -RPp "${stage_dir}/uv-python/." "${ro_uvpy}/" 2>/dev/null || \
-             ! compgen -G "${ro_uvpy}/cpython-*" >/dev/null; then
-            printf 'WARN: autosync: failed to copy read-only uv-python from %s\n' "${stage_dir}/uv-python" >&2
-          else
-            chmod -R u+w "${ro_uvpy}" 2>/dev/null || true
-            export UV_PYTHON_INSTALL_DIR="${ro_uvpy}"
-          fi
-        fi
-      fi
-      if [[ "${UV_OFFLINE:-}" == "1" ]]; then
-        export UV_PYTHON_PREFERENCE="${UV_PYTHON_PREFERENCE:-only-managed}"
-      fi
-    fi
 
     # Materialize pre-warmed .sbin entries as regular files (not a directory symlink)
     # when candidate_dir is a distinct writable copy; skip when candidate_dir == LOOPWRIGHT_BASE_DIR.
@@ -208,9 +160,6 @@ autosync::bootstrap_env() {
   fi
   if [[ -n "${saved_node_bin_dir}" && -d "${saved_node_bin_dir}" ]]; then
     prefix_dirs+=("${saved_node_bin_dir}")
-  fi
-  if [[ -n "${saved_uv_bin_dir}" && -d "${saved_uv_bin_dir}" ]]; then
-    prefix_dirs+=("${saved_uv_bin_dir}")
   fi
   if [[ -n "${saved_crane_bin_dir}" && -d "${saved_crane_bin_dir}" ]]; then
     prefix_dirs+=("${saved_crane_bin_dir}")
@@ -420,9 +369,6 @@ autosync::cleanup_ephemeral_git() {
   fi
   if [[ -d "${dir}/.sbin" && -f "${dir}/.sbin/.autosync-materialized" ]]; then
     rm -rf "${dir}/.sbin"
-  fi
-  if [[ -n "${AUTOSYNC_EPHEMERAL_UV_ENV:-}" && -d "${AUTOSYNC_EPHEMERAL_UV_ENV}" ]]; then
-    rm -rf "${AUTOSYNC_EPHEMERAL_UV_ENV}" 2>/dev/null || true
   fi
   if [[ -n "${AUTOSYNC_EPHEMERAL_DEPS_CACHE:-}" && -d "${AUTOSYNC_EPHEMERAL_DEPS_CACHE}" ]]; then
     rm -rf "${AUTOSYNC_EPHEMERAL_DEPS_CACHE}" 2>/dev/null || true

@@ -277,10 +277,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Setup uv
-        if: matrix.domainId == 'k8s-deps'
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-
       - name: Setup awk
         if: matrix.domainId == 'priors' || matrix.domainId == 'kv-transfer' || matrix.domainId == 'router'
         run: |
@@ -331,15 +327,6 @@ jobs:
         with:
           path: /tmp/gpustack-autosync-stage-${{ matrix.domainId }}/.shared/.sbin
           key: autosync-sbin-${{ runner.os }}-${{ runner.arch }}-${{ matrix.domainId }}-${{ hashFiles('hack/lib/*.sh') }}
-
-      - name: Cache uv runtime
-        if: matrix.domainId == 'k8s-deps'
-        uses: actions/cache@v4
-        with:
-          path: |
-            /tmp/gpustack-autosync-stage-${{ matrix.domainId }}/.shared/uv-cache
-            /tmp/gpustack-autosync-stage-${{ matrix.domainId }}/.shared/uv-python
-          key: autosync-uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('model-transfer/python/uv.lock', 'model-transfer/python/.python-version') }}
 
       - name: Run Loopwright
         id: loopwright

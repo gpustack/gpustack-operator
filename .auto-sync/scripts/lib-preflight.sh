@@ -108,7 +108,7 @@ autosync::preflight::_write_toolchain_env() {
   local tmp_tc
   tmp_tc="$(mktemp "${stage_dir}/.toolchain.env.XXXXXXXX")"
 
-  local go_bin="" go_bin_dir="" goroot_val="" hugo_bin="" hugo_bin_dir="" node_bin="" node_bin_dir="" uv_bin="" uv_bin_dir="" crane_bin="" crane_bin_dir="" docker_bin="" docker_bin_dir=""
+  local go_bin="" go_bin_dir="" goroot_val="" hugo_bin="" hugo_bin_dir="" node_bin="" node_bin_dir="" crane_bin="" crane_bin_dir="" docker_bin="" docker_bin_dir=""
   if go_bin="$(command -v go 2>/dev/null || true)" && [[ -n "${go_bin}" ]]; then
     go_bin_dir="$(cd "$(dirname "${go_bin}")" && pwd -P)"
     goroot_val="$(go env GOROOT 2>/dev/null || true)"
@@ -118,9 +118,6 @@ autosync::preflight::_write_toolchain_env() {
   fi
   if node_bin="$(command -v node 2>/dev/null || true)" && [[ -n "${node_bin}" ]]; then
     node_bin_dir="$(cd "$(dirname "${node_bin}")" && pwd -P)"
-  fi
-  if uv_bin="$(command -v uv 2>/dev/null || true)" && [[ -n "${uv_bin}" ]]; then
-    uv_bin_dir="$(cd "$(dirname "${uv_bin}")" && pwd -P)"
   fi
   if crane_bin="$(command -v crane 2>/dev/null || true)" && [[ -n "${crane_bin}" ]]; then
     crane_bin_dir="$(cd "$(dirname "${crane_bin}")" && pwd -P)"
@@ -141,9 +138,6 @@ autosync::preflight::_write_toolchain_env() {
     fi
     if [[ -n "${node_bin_dir}" && -d "${node_bin_dir}" ]]; then
       printf 'AUTOSYNC_SAVED_NODE_BIN_DIR=%s\n' "${node_bin_dir}"
-    fi
-    if [[ -n "${uv_bin_dir}" && -d "${uv_bin_dir}" ]]; then
-      printf 'AUTOSYNC_SAVED_UV_BIN_DIR=%s\n' "${uv_bin_dir}"
     fi
     if [[ -n "${crane_bin_dir}" && -d "${crane_bin_dir}" ]]; then
       printf 'AUTOSYNC_SAVED_CRANE_BIN_DIR=%s\n' "${crane_bin_dir}"
@@ -497,7 +491,7 @@ autosync::preflight::isolated_go_mod_download() {
 }
 
 # autosync::preflight::warm_caches <stage_dir> [--sbin] [--go] [--go-all] [--tools <comma-list>]
-# Populates shared /tmp/gpustack-autosync-stage/{.sbin,go-cache,go-mod,deps-cache,uv-cache,uv-python} caches,
+# Populates shared /tmp/gpustack-autosync-stage/{.sbin,go-cache,go-mod,deps-cache} caches,
 # records host toolchain paths into <stage_dir>/toolchain.env, and links caches into <stage_dir>.
 autosync::preflight::warm_caches() {
   local stage_dir="${1:?stage_dir required}"
@@ -592,7 +586,7 @@ autosync::preflight::warm_caches() {
 
   if [[ "${want_go}" == "true" ]]; then
     local cache_name
-    for cache_name in go-cache go-mod deps-cache uv-cache uv-python; do
+    for cache_name in go-cache go-mod deps-cache; do
       mkdir -p "${shared_root}/${cache_name}"
       if [[ -d "${stage_dir}/${cache_name}" && ! -L "${stage_dir}/${cache_name}" ]]; then
         if cp -Rp "${stage_dir}/${cache_name}/." "${shared_root}/${cache_name}/" 2>/dev/null; then
@@ -631,57 +625,6 @@ autosync::preflight::warm_caches() {
             ${mod_dl_args[@]+"${mod_dl_args[@]}"}
         fi
       fi
-    fi
-
-    if [[ "${want_go_all}" == "true" || "${AUTOSYNC_WARM_UV:-false}" == "true" ]] && \
-       [[ "${AUTOSYNC_SKIP_GO_MOD_DOWNLOAD:-false}" != "true" ]] && \
-       [[ "${GOPROXY:-}" != "off" ]] && \
-       command -v uv >/dev/null 2>&1 && \
-       [[ -d "${repo_root}/model-transfer/python" ]] && \
-       { [[ -z "$(ls -A "${shared_root}/uv-cache/" 2>/dev/null)" ]] || \
-         ! compgen -G "${shared_root}/uv-python/cpython-*" >/dev/null; }; then
-      local uv_tmp_root uv_tmp_cache uv_tmp_env uv_tmp_verify_env uv_tmp_py uv_tmp_home
-      uv_tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/autosync-uv-warm.XXXXXXXX")"
-      uv_tmp_cache="${uv_tmp_root}/cache"
-      uv_tmp_env="${uv_tmp_root}/venv"
-      uv_tmp_verify_env="${uv_tmp_root}/venv-verify"
-      uv_tmp_py="${uv_tmp_root}/python"
-      uv_tmp_home="${uv_tmp_root}/home"
-      mkdir -p "${uv_tmp_cache}" "${uv_tmp_py}" "${uv_tmp_home}"
-      if [[ -n "$(ls -A "${shared_root}/uv-cache/" 2>/dev/null)" ]]; then
-        cp -RLp "${shared_root}/uv-cache/." "${uv_tmp_cache}/" 2>/dev/null || true
-      fi
-      if compgen -G "${shared_root}/uv-python/cpython-*" >/dev/null; then
-        cp -RPp "${shared_root}/uv-python/." "${uv_tmp_py}/" 2>/dev/null || true
-      fi
-      if (
-        cd "${repo_root}/model-transfer/python"
-        UV_PYTHON_INSTALL_DIR="${uv_tmp_py}" uv python install >/dev/null 2>&1 && \
-        UV_CACHE_DIR="${uv_tmp_cache}" UV_PROJECT_ENVIRONMENT="${uv_tmp_env}" UV_PYTHON_INSTALL_DIR="${uv_tmp_py}" UV_PYTHON_PREFERENCE=only-managed uv sync --frozen >/dev/null 2>&1 && \
-        HOME="${uv_tmp_home}" UV_CACHE_DIR="${uv_tmp_cache}" UV_PROJECT_ENVIRONMENT="${uv_tmp_verify_env}" UV_PYTHON_INSTALL_DIR="${uv_tmp_py}" UV_PYTHON_PREFERENCE=only-managed UV_OFFLINE=1 uv run --frozen --offline ruff --version >/dev/null 2>&1
-      ); then
-        local staged_uv_cache staged_uv_py
-        staged_uv_cache="$(mktemp -d "${shared_root}/.uv-cache-stage.XXXXXXXX")"
-        staged_uv_py="$(mktemp -d "${shared_root}/.uv-python-stage.XXXXXXXX")"
-        if cp -RLp "${uv_tmp_cache}/." "${staged_uv_cache}/" 2>/dev/null && \
-           [[ -n "$(ls -A "${staged_uv_cache}/" 2>/dev/null)" ]] && \
-           cp -RPp "${uv_tmp_py}/." "${staged_uv_py}/" 2>/dev/null && \
-           compgen -G "${staged_uv_py}/cpython-*" >/dev/null; then
-          if [[ -z "$(ls -A "${shared_root}/uv-cache/" 2>/dev/null)" ]] && \
-             rmdir "${shared_root}/uv-cache" 2>/dev/null; then
-            mv "${staged_uv_cache}" "${shared_root}/uv-cache"
-          fi
-          if ! compgen -G "${shared_root}/uv-python/cpython-*" >/dev/null && \
-             [[ -z "$(ls -A "${shared_root}/uv-python/" 2>/dev/null)" ]] && \
-             rmdir "${shared_root}/uv-python" 2>/dev/null; then
-            mv "${staged_uv_py}" "${shared_root}/uv-python"
-          fi
-        else
-          printf 'WARN: autosync: failed to stage uv cache/python into %s\n' "${shared_root}" >&2
-        fi
-        rm -rf "${staged_uv_cache}" "${staged_uv_py}" 2>/dev/null || true
-      fi
-      rm -rf "${uv_tmp_root}" 2>/dev/null || true
     fi
   fi
 }

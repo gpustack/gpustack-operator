@@ -5,7 +5,7 @@
     {
       "path": ".auto-sync/checks",
       "kind": "directory",
-      "sha256": "43ee99addbb2658b688f359fc8dbdc80e278ffa0bcdc44b478b258d8e29a56cb"
+      "sha256": "17e197bc7a1ccb160c35f9c6245edd4d19eee43e8fe71174c822a34fb4c5a720"
     },
     {
       "path": ".auto-sync/instructions/k8s-deps.md",
@@ -15,7 +15,7 @@
     {
       "path": ".auto-sync/scripts/preflight-k8s-deps.sh",
       "kind": "file",
-      "sha256": "3bb589fec5c1394c7b9fcea791626145ecc188d1c75fac8022b8cb8cf3c2682c"
+      "sha256": "0172d654e19b73d73f04e54c474ab1c36b31a7ee4d3e15f20d2f660d7d37dddf"
     }
   ]
 }
