@@ -548,8 +548,9 @@ const (
 	// the two agree on where cached compilation artifacts sit.
 	DefaultModelDeploymentCompileCacheHostDir = "/var/lib/gpustack/cache"
 
-	// ModelDeploymentCompileCacheMountPath is where a role's own host cache subdirectory is
-	// mounted, which is also the value the engine's cache root variable is rendered to.
+	// ModelDeploymentCompileCacheMountPath is where a role's model-scoped host cache root is
+	// mounted. Weight/download caches live directly under this mount, hardware/engine JIT caches
+	// under jit/<jitHash8>, and compiled-graph caches under <shape>-<hash8>.
 	ModelDeploymentCompileCacheMountPath = "/var/lib/gpustack/cache"
 
 	// ModelDeploymentCompileCacheVolumeName is the name of the host-backed compilation cache

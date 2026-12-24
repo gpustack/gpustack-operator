@@ -6,7 +6,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: decode
     modeldeployment.gpustack.ai/pod-spec-hash: 8508e94f7cf36f529a14ea5585b81b09adb0792f80e0b885492251cfa9e37ddf
-    modeldeployment.gpustack.ai/render-version: "9"
+    modeldeployment.gpustack.ai/render-version: "10"
     note.gpustack.ai/role: decode
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -59,11 +59,11 @@ spec:
     - name: ASCEND_MF_TRANSFER_PROTOCOL
       value: sdma
     - name: SGLANG_CACHE_DIR
-      value: /var/lib/gpustack/cache
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-4c8a056f
     - name: SGLANG_JIT_CACHE_DIR
-      value: /var/lib/gpustack/cache/sglang-jit
+      value: /var/lib/gpustack/cache/jit/2dd1173e/sglang-jit
     - name: SGLANG_DG_CACHE_DIR
-      value: /var/lib/gpustack/cache/deep_gemm
+      value: /var/lib/gpustack/cache/jit/2dd1173e/deep_gemm
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -73,27 +73,27 @@ spec:
     - name: TORCH_HOME
       value: /var/lib/gpustack/cache/torch
     - name: FLASHINFER_WORKSPACE_BASE
-      value: /var/lib/gpustack/cache/flashinfer
+      value: /var/lib/gpustack/cache/jit/2dd1173e/flashinfer
     - name: TORCHINDUCTOR_CACHE_DIR
-      value: /var/lib/gpustack/cache/inductor
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-4c8a056f/inductor
     - name: TRITON_CACHE_DIR
-      value: /var/lib/gpustack/cache/triton
+      value: /var/lib/gpustack/cache/jit/2dd1173e/triton
     - name: DG_JIT_CACHE_DIR
-      value: /var/lib/gpustack/cache/deep_gemm
+      value: /var/lib/gpustack/cache/jit/2dd1173e/deep_gemm
     - name: TORCH_EXTENSIONS_DIR
-      value: /var/lib/gpustack/cache/torch-extensions
+      value: /var/lib/gpustack/cache/jit/2dd1173e/torch-extensions
     - name: TVM_FFI_CACHE_DIR
-      value: /var/lib/gpustack/cache/tvm-ffi
+      value: /var/lib/gpustack/cache/jit/2dd1173e/tvm-ffi
     - name: CUDA_CACHE_PATH
-      value: /var/lib/gpustack/cache/nv
+      value: /var/lib/gpustack/cache/jit/2dd1173e/nv
     - name: AITER_JIT_DIR
-      value: /var/lib/gpustack/cache/aiter
+      value: /var/lib/gpustack/cache/jit/2dd1173e/aiter
     - name: MIOPEN_USER_DB_PATH
-      value: /var/lib/gpustack/cache/miopen/db
+      value: /var/lib/gpustack/cache/jit/2dd1173e/miopen/db
     - name: MIOPEN_CUSTOM_CACHE_DIR
-      value: /var/lib/gpustack/cache/miopen/cache
+      value: /var/lib/gpustack/cache/jit/2dd1173e/miopen/cache
     - name: CCACHE_DIR
-      value: /var/lib/gpustack/cache/ccache
+      value: /var/lib/gpustack/cache/jit/2dd1173e/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     image: lmsysorg/sglang:v0.5.18
@@ -169,7 +169,7 @@ spec:
       type: Directory
     name: gpustack-ascend-driver
   - hostPath:
-      path: /var/lib/gpustack/cache/ascend-sglang/m-1a67e1afa7075ef35646bfd3ee97d8de/tp1-pp1-dp1-ep1-cp1_1-4c8a056f
+      path: /var/lib/gpustack/cache/ascend-sglang/m-1a67e1afa7075ef35646bfd3ee97d8de
       type: DirectoryOrCreate
     name: gpustack-compile-cache
   - emptyDir:
@@ -190,7 +190,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: prefill
     modeldeployment.gpustack.ai/pod-spec-hash: 79d969387f76d25d791ef7221214cb44fee53d38c2ebfe65b5f4c78bad17cc96
-    modeldeployment.gpustack.ai/render-version: "9"
+    modeldeployment.gpustack.ai/render-version: "10"
     note.gpustack.ai/role: prefill
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -244,11 +244,11 @@ spec:
     - name: ASCEND_MF_TRANSFER_PROTOCOL
       value: sdma
     - name: SGLANG_CACHE_DIR
-      value: /var/lib/gpustack/cache
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-4c8a056f
     - name: SGLANG_JIT_CACHE_DIR
-      value: /var/lib/gpustack/cache/sglang-jit
+      value: /var/lib/gpustack/cache/jit/2dd1173e/sglang-jit
     - name: SGLANG_DG_CACHE_DIR
-      value: /var/lib/gpustack/cache/deep_gemm
+      value: /var/lib/gpustack/cache/jit/2dd1173e/deep_gemm
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -258,27 +258,27 @@ spec:
     - name: TORCH_HOME
       value: /var/lib/gpustack/cache/torch
     - name: FLASHINFER_WORKSPACE_BASE
-      value: /var/lib/gpustack/cache/flashinfer
+      value: /var/lib/gpustack/cache/jit/2dd1173e/flashinfer
     - name: TORCHINDUCTOR_CACHE_DIR
-      value: /var/lib/gpustack/cache/inductor
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-4c8a056f/inductor
     - name: TRITON_CACHE_DIR
-      value: /var/lib/gpustack/cache/triton
+      value: /var/lib/gpustack/cache/jit/2dd1173e/triton
     - name: DG_JIT_CACHE_DIR
-      value: /var/lib/gpustack/cache/deep_gemm
+      value: /var/lib/gpustack/cache/jit/2dd1173e/deep_gemm
     - name: TORCH_EXTENSIONS_DIR
-      value: /var/lib/gpustack/cache/torch-extensions
+      value: /var/lib/gpustack/cache/jit/2dd1173e/torch-extensions
     - name: TVM_FFI_CACHE_DIR
-      value: /var/lib/gpustack/cache/tvm-ffi
+      value: /var/lib/gpustack/cache/jit/2dd1173e/tvm-ffi
     - name: CUDA_CACHE_PATH
-      value: /var/lib/gpustack/cache/nv
+      value: /var/lib/gpustack/cache/jit/2dd1173e/nv
     - name: AITER_JIT_DIR
-      value: /var/lib/gpustack/cache/aiter
+      value: /var/lib/gpustack/cache/jit/2dd1173e/aiter
     - name: MIOPEN_USER_DB_PATH
-      value: /var/lib/gpustack/cache/miopen/db
+      value: /var/lib/gpustack/cache/jit/2dd1173e/miopen/db
     - name: MIOPEN_CUSTOM_CACHE_DIR
-      value: /var/lib/gpustack/cache/miopen/cache
+      value: /var/lib/gpustack/cache/jit/2dd1173e/miopen/cache
     - name: CCACHE_DIR
-      value: /var/lib/gpustack/cache/ccache
+      value: /var/lib/gpustack/cache/jit/2dd1173e/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     image: lmsysorg/sglang:v0.5.18
@@ -357,7 +357,7 @@ spec:
       type: Directory
     name: gpustack-ascend-driver
   - hostPath:
-      path: /var/lib/gpustack/cache/ascend-sglang/m-1a67e1afa7075ef35646bfd3ee97d8de/tp1-pp1-dp1-ep1-cp1_1-4c8a056f
+      path: /var/lib/gpustack/cache/ascend-sglang/m-1a67e1afa7075ef35646bfd3ee97d8de
       type: DirectoryOrCreate
     name: gpustack-compile-cache
   - emptyDir:

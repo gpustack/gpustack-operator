@@ -16,8 +16,9 @@
 #                   mounting /var/lib/gpustack/cache via additionalVolumes is accepted (yielding
 #                   the default hostPath volume).
 #                2. Rendered Pod: volume gpustack-compile-cache (HostPath DirectoryOrCreate) at
-#                   /var/lib/gpustack/cache/<mfg>-vllm/m-<32hex>/tp1-pp1-dp1-ep1-cp1_1-<8hex>,
-#                   mounted at /var/lib/gpustack/cache, VLLM_CACHE_ROOT defaulted there, and
+#                   /var/lib/gpustack/cache/<mfg>-vllm/m-<32hex>, mounted at
+#                   /var/lib/gpustack/cache, VLLM_CACHE_ROOT defaulted at
+#                   /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-<8hex>, and
 #                   startupProbe scaled to failureThreshold=360, periodSeconds=10, timeoutSeconds=5.
 #                3. Startup-window hold: while main is running with Started=false,
 #                   EndpointEligibility is NOT Revoked (auto-skips on placeholder images that
@@ -269,7 +270,7 @@ else
 
     VOL_PATH="$(pod_field "$POD" '{.spec.volumes[?(@.name=="gpustack-compile-cache")].hostPath.path}')"
     VOL_TYPE="$(pod_field "$POD" '{.spec.volumes[?(@.name=="gpustack-compile-cache")].hostPath.type}')"
-    if printf '%s' "$VOL_PATH" | grep -Eq "^${CACHE_PATH}/[a-z0-9]+-vllm/m-[0-9a-f]{32}/tp1-pp1-dp1-ep1-cp1_1-[0-9a-f]{8}$" \
+    if printf '%s' "$VOL_PATH" | grep -Eq "^${CACHE_PATH}/[a-z0-9]+-vllm/m-[0-9a-f]{32}$" \
       && [ "$VOL_TYPE" = "DirectoryOrCreate" ]; then
       record PASS "Pod mounts its own cache subdirectory of host root" \
         "volume ${CACHE_VOLUME} HostPath ${VOL_TYPE} at ${VOL_PATH}"
@@ -286,8 +287,8 @@ else
     fi
 
     ENV_GOT="$(pod_field "$POD" '{.spec.containers[?(@.name=="main")].env[?(@.name=="VLLM_CACHE_ROOT")].value}')"
-    if [ "$ENV_GOT" = "$CACHE_PATH" ]; then
-      record PASS "engine cache-root variable points at mounted cache" "VLLM_CACHE_ROOT=${CACHE_PATH}"
+    if printf '%s' "$ENV_GOT" | grep -Eq "^${CACHE_PATH}/tp1-pp1-dp1-ep1-cp1_1-[0-9a-f]{8}$"; then
+      record PASS "engine cache-root variable points at mounted cache" "VLLM_CACHE_ROOT=${ENV_GOT}"
     else
       record FAIL "engine cache-root variable points at mounted cache" "got '${ENV_GOT:-<absent>}'"
     fi

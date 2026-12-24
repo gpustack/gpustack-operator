@@ -6,7 +6,7 @@ metadata:
     kueue.x-k8s.io/pod-group-total-count: "1"
     kueue.x-k8s.io/role-hash: main
     modeldeployment.gpustack.ai/pod-spec-hash: ded99792718a02ddd4bf675feb19618d21be734f41918222521e30f9998398ad
-    modeldeployment.gpustack.ai/render-version: "9"
+    modeldeployment.gpustack.ai/render-version: "10"
     note.gpustack.ai/role: main
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -48,7 +48,7 @@ spec:
     - "8000"
     env:
     - name: VLLM_CACHE_ROOT
-      value: /var/lib/gpustack/cache
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-415ae14e
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -58,27 +58,27 @@ spec:
     - name: TORCH_HOME
       value: /var/lib/gpustack/cache/torch
     - name: FLASHINFER_WORKSPACE_BASE
-      value: /var/lib/gpustack/cache/flashinfer
+      value: /var/lib/gpustack/cache/jit/03da054f/flashinfer
     - name: TORCHINDUCTOR_CACHE_DIR
-      value: /var/lib/gpustack/cache/inductor
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-415ae14e/inductor
     - name: TRITON_CACHE_DIR
-      value: /var/lib/gpustack/cache/triton
+      value: /var/lib/gpustack/cache/jit/03da054f/triton
     - name: DG_JIT_CACHE_DIR
-      value: /var/lib/gpustack/cache/deep_gemm
+      value: /var/lib/gpustack/cache/jit/03da054f/deep_gemm
     - name: TORCH_EXTENSIONS_DIR
-      value: /var/lib/gpustack/cache/torch-extensions
+      value: /var/lib/gpustack/cache/jit/03da054f/torch-extensions
     - name: TVM_FFI_CACHE_DIR
-      value: /var/lib/gpustack/cache/tvm-ffi
+      value: /var/lib/gpustack/cache/jit/03da054f/tvm-ffi
     - name: CUDA_CACHE_PATH
-      value: /var/lib/gpustack/cache/nv
+      value: /var/lib/gpustack/cache/jit/03da054f/nv
     - name: AITER_JIT_DIR
-      value: /var/lib/gpustack/cache/aiter
+      value: /var/lib/gpustack/cache/jit/03da054f/aiter
     - name: MIOPEN_USER_DB_PATH
-      value: /var/lib/gpustack/cache/miopen/db
+      value: /var/lib/gpustack/cache/jit/03da054f/miopen/db
     - name: MIOPEN_CUSTOM_CACHE_DIR
-      value: /var/lib/gpustack/cache/miopen/cache
+      value: /var/lib/gpustack/cache/jit/03da054f/miopen/cache
     - name: CCACHE_DIR
-      value: /var/lib/gpustack/cache/ccache
+      value: /var/lib/gpustack/cache/jit/03da054f/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE
@@ -151,7 +151,7 @@ spec:
   terminationGracePeriodSeconds: 30
   volumes:
   - hostPath:
-      path: /var/lib/gpustack/cache/ascend-vllm/m-1a67e1afa7075ef35646bfd3ee97d8de/tp1-pp1-dp1-ep1-cp1_1-415ae14e
+      path: /var/lib/gpustack/cache/ascend-vllm/m-1a67e1afa7075ef35646bfd3ee97d8de
       type: DirectoryOrCreate
     name: gpustack-compile-cache
   - emptyDir:

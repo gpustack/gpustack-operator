@@ -7,7 +7,7 @@ metadata:
     kueue.x-k8s.io/role-hash: main
     kvcache.gpustack.ai/client-config: '{"metadata_server":"P2PHANDSHAKE","master_server_address":"shared-kv-master.gpustack-system.svc:50051","protocol":"tcp","device_name":"","mode":"standalone-store","global_segment_size":0,"local_buffer_size":134217728,"tenant_id":"chat"}'
     modeldeployment.gpustack.ai/pod-spec-hash: c0e840a561810a4d682f052afdb4a7033d1d71eee9b0afad8b2679327f51e31f
-    modeldeployment.gpustack.ai/render-version: "9"
+    modeldeployment.gpustack.ai/render-version: "10"
     note.gpustack.ai/role: main
     prometheus.io/path: /metrics
     prometheus.io/port: "8000"
@@ -65,7 +65,7 @@ spec:
     - name: MC_TCP_ADMISSION_TIMEOUT_MS
       value: "60000"
     - name: VLLM_CACHE_ROOT
-      value: /var/lib/gpustack/cache
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-f7c2ae1c
     - name: HF_HUB_CACHE
       value: /var/lib/gpustack/cache/hf-hub
     - name: HF_XET_CACHE
@@ -75,27 +75,27 @@ spec:
     - name: TORCH_HOME
       value: /var/lib/gpustack/cache/torch
     - name: FLASHINFER_WORKSPACE_BASE
-      value: /var/lib/gpustack/cache/flashinfer
+      value: /var/lib/gpustack/cache/jit/0d129873/flashinfer
     - name: TORCHINDUCTOR_CACHE_DIR
-      value: /var/lib/gpustack/cache/inductor
+      value: /var/lib/gpustack/cache/tp1-pp1-dp1-ep1-cp1_1-f7c2ae1c/inductor
     - name: TRITON_CACHE_DIR
-      value: /var/lib/gpustack/cache/triton
+      value: /var/lib/gpustack/cache/jit/0d129873/triton
     - name: DG_JIT_CACHE_DIR
-      value: /var/lib/gpustack/cache/deep_gemm
+      value: /var/lib/gpustack/cache/jit/0d129873/deep_gemm
     - name: TORCH_EXTENSIONS_DIR
-      value: /var/lib/gpustack/cache/torch-extensions
+      value: /var/lib/gpustack/cache/jit/0d129873/torch-extensions
     - name: TVM_FFI_CACHE_DIR
-      value: /var/lib/gpustack/cache/tvm-ffi
+      value: /var/lib/gpustack/cache/jit/0d129873/tvm-ffi
     - name: CUDA_CACHE_PATH
-      value: /var/lib/gpustack/cache/nv
+      value: /var/lib/gpustack/cache/jit/0d129873/nv
     - name: AITER_JIT_DIR
-      value: /var/lib/gpustack/cache/aiter
+      value: /var/lib/gpustack/cache/jit/0d129873/aiter
     - name: MIOPEN_USER_DB_PATH
-      value: /var/lib/gpustack/cache/miopen/db
+      value: /var/lib/gpustack/cache/jit/0d129873/miopen/db
     - name: MIOPEN_CUSTOM_CACHE_DIR
-      value: /var/lib/gpustack/cache/miopen/cache
+      value: /var/lib/gpustack/cache/jit/0d129873/miopen/cache
     - name: CCACHE_DIR
-      value: /var/lib/gpustack/cache/ccache
+      value: /var/lib/gpustack/cache/jit/0d129873/ccache
     - name: PYTHONPATH
       value: /var/lib/gpustack/operator/lib/engine-sentinel
     - name: GPUSTACK_ENGINE_SENTINEL_ENABLE
@@ -177,7 +177,7 @@ spec:
         path: mooncake.json
     name: gpustack-kvcache-config
   - hostPath:
-      path: /var/lib/gpustack/cache/nvidia-vllm/m-1a67e1afa7075ef35646bfd3ee97d8de/tp1-pp1-dp1-ep1-cp1_1-f7c2ae1c
+      path: /var/lib/gpustack/cache/nvidia-vllm/m-1a67e1afa7075ef35646bfd3ee97d8de
       type: DirectoryOrCreate
     name: gpustack-compile-cache
   - emptyDir:

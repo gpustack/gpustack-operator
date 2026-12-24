@@ -71,18 +71,20 @@ conditions and existing workloads. Ownership is scoped per `(engine, key)` and a
 | Engine | Owned | All | Multi-member replica (`size > 1`) | `GPUSTACK_REPLICA_LEADER_ADDRESS`, `GPUSTACK_REPLICA_SIZE`, `GPUSTACK_MEMBER_INDEX` | Reserved on all engines at every *`size`*. |
 | Engine | Defaulted | All | Managed serving | `--served-model-name=<spec.model.name>` | User *`extraArgs`* may repeat it only with value equal to *`spec.model.name`*. |
 | Engine | Defaulted | All | Managed serving (no sidecar) | `--host 0.0.0.0`, `--port <service-port>` | User `--host` or `--port` takes precedence. |
-| Engine | Defaulted | All | Managed role | `/var/lib/gpustack/cache` (`HostPath` for accelerated roles, `EmptyDir` for CPU-only) | Explicit user mount covering `/var/lib/gpustack/cache` takes precedence. |
-| Engine | Defaulted | All | Managed role | `VLLM_CACHE_ROOT` (vLLM) or `SGLANG_CACHE_DIR`, `SGLANG_JIT_CACHE_DIR`, `SGLANG_DG_CACHE_DIR` (SGLang) under `/var/lib/gpustack/cache` | User *`roles[].env`* wins. |
-| Engine | Defaulted | All | Managed role | `HF_HUB_CACHE`, `HF_XET_CACHE`, `PIP_CACHE_DIR`, `TORCH_HOME`, `FLASHINFER_WORKSPACE_BASE`, `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `DG_JIT_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, `TVM_FFI_CACHE_DIR`, `CUDA_CACHE_PATH`, `AITER_JIT_DIR`, `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR`, `CCACHE_DIR` | User *`roles[].env`* wins; `HF_HOME` and `XDG_CACHE_HOME` stay on container storage. |
+| Engine | Defaulted | All | Managed role | `/var/lib/gpustack/cache` (`HostPath` at `<mfg>-<engine>/<model-identity>` for accelerated roles, `EmptyDir` for CPU-only) | Explicit user mount covering `/var/lib/gpustack/cache` takes precedence. |
+| Engine | Defaulted | All | Managed role | `VLLM_CACHE_ROOT` (vLLM) or `SGLANG_CACHE_DIR` (SGLang) at `/var/lib/gpustack/cache/<shape>-<hash8>`; `SGLANG_JIT_CACHE_DIR`, `SGLANG_DG_CACHE_DIR` under `/var/lib/gpustack/cache/jit/<jitHash8>` | User *`roles[].env`* wins. |
+| Engine | Defaulted | All | Managed role | Model-scoped `HF_HUB_CACHE`, `HF_XET_CACHE`, `PIP_CACHE_DIR`, `TORCH_HOME`; JIT-scoped `FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR`, `DG_JIT_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, `TVM_FFI_CACHE_DIR`, `CUDA_CACHE_PATH`, `AITER_JIT_DIR`, `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR`, `CCACHE_DIR`; compile-scoped `TORCHINDUCTOR_CACHE_DIR` | User *`roles[].env`* wins; `HF_HOME` and `XDG_CACHE_HOME` stay on container storage; defaulted `HF_HUB_CACHE`/`HF_XET_CACHE` yield to `HF_HOME` or `/root/.cache/huggingface` mounts. |
 
 - **Parallelism parsing**: The operator reads TP, PP, DP, EP, and CP flags from *`roles[].extraArgs`*
   (or *`roles[].command`*) plus literal `VLLM_DP_SIZE` in *`env`*. On SGLang, prefer `--attn-dp-size`
   (or `--attention-data-parallel-size`) over legacy `--enable-dp-attention`; both are parsed.
-- **Compile-cache hash keys**: Tracked environment keys are `VLLM_USE_STANDALONE_COMPILE`,
-  `VLLM_USE_MEGA_AOT_ARTIFACT`, `SGLANG_ENABLE_TORCH_COMPILE`, `TRITON_ATTN_NUM_STAGES`, and
-  `TORCH_CUDA_ARCH_LIST`, plus resolved `KernelManifestDigest` when
-  *`spec.roles[*].kernelArtifactRef`* is set. Retired vLLM `< 0.30` variables (`VLLM_USE_V1`,
-  `VLLM_ATTENTION_BACKEND`, `VLLM_FLASH_ATTN_VERSION`) are no longer hashed.
+- **Compile-cache hash keys**: The compiled-graph leaf `<hash8>` tracks
+  `VLLM_USE_STANDALONE_COMPILE`, `VLLM_USE_MEGA_AOT_ARTIFACT`, `SGLANG_ENABLE_TORCH_COMPILE`,
+  `TRITON_ATTN_NUM_STAGES`, `TORCH_CUDA_ARCH_LIST`, and resolved `KernelManifestDigest`. Retired
+  vLLM `< 0.30` keys (`VLLM_USE_V1`, `VLLM_ATTENTION_BACKEND`, `VLLM_FLASH_ATTN_VERSION`) are
+  ignored.
+- **JIT and weight tiers**: `jit/<jitHash8>` tracks only effective image and
+  `TORCH_CUDA_ARCH_LIST`, while model weights stay at the `<model-identity>` mount root.
 
 ## Shared cache parameters
 

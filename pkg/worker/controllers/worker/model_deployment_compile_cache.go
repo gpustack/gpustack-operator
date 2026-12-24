@@ -67,20 +67,72 @@ type ModelDeploymentCompileCacheInput struct {
 	KernelManifestDigest string
 }
 
+// modelDeploymentCompileCacheLayout decomposes a managed role's cache paths under
+// DefaultModelDeploymentCompileCacheHostDir into three isolation scopes sharing one host mount:
+//
+//   - ModelSubPath: "<manufacturer>-<engine>/<model-identity>" -- the HostPath mounted at
+//     ModelDeploymentCompileCacheMountPath. Weight and download caches (HF_HUB_CACHE,
+//     HF_XET_CACHE, PIP_CACHE_DIR, TORCH_HOME) live directly under this root so they survive
+//     parallelism, flag, image, and KernelManifestDigest changes while pruning cleanly with
+//     the model.
+//   - JITSubDir: "jit/<jitHash8>" -- relative subdirectory under the mount for hardware/engine
+//     kernel JIT caches (sglang-jit, deep_gemm, flashinfer, triton, torch-extensions, tvm-ffi,
+//     nv, aiter, miopen, ccache). Keyed only by effective image and TORCH_CUDA_ARCH_LIST so JIT
+//     caches survive KernelManifestDigest promotions/rollbacks, TP/EP edits, and flag changes
+//     while staying isolated across engine image or CUDA/ROCm ABI upgrades.
+//   - CompileSubDir: "tp<TP>-pp<PP>-dp<DP>-ep<EP>-cp<PCP>_<DCP>-<hash8>" -- relative subdirectory
+//     under the mount for compiled graph caches (VLLM_CACHE_ROOT, SGLANG_CACHE_DIR,
+//     TORCHINDUCTOR_CACHE_DIR). Isolated by image, parallelism, compilation-affecting flags/env,
+//     and KernelManifestDigest so stale compiled graphs never shadow newly promoted kernels.
+type modelDeploymentCompileCacheLayout struct {
+	ModelSubPath  string
+	JITSubDir     string
+	CompileSubDir string
+}
+
+// CompileSubPath returns the full relative path under DefaultModelDeploymentCompileCacheHostDir
+// for the role's compiled graph cache: "<ModelSubPath>/<CompileSubDir>".
+func (l modelDeploymentCompileCacheLayout) CompileSubPath() string {
+	if l.ModelSubPath == "" || l.CompileSubDir == "" {
+		return ""
+	}
+
+	return path.Join(l.ModelSubPath, l.CompileSubDir)
+}
+
+func (l modelDeploymentCompileCacheLayout) compileMountPath() string {
+	if l.CompileSubDir == "" {
+		return ModelDeploymentCompileCacheMountPath
+	}
+
+	return path.Join(ModelDeploymentCompileCacheMountPath, l.CompileSubDir)
+}
+
+func (l modelDeploymentCompileCacheLayout) jitMountPath() string {
+	if l.JITSubDir == "" {
+		return ModelDeploymentCompileCacheMountPath
+	}
+
+	return path.Join(ModelDeploymentCompileCacheMountPath, l.JITSubDir)
+}
+
 // BuildModelDeploymentCompileCacheSubPath returns the relative subdirectory path
-// under DefaultModelDeploymentCompileCacheHostDir for a ModelDeployment role:
+// under DefaultModelDeploymentCompileCacheHostDir for a ModelDeployment role's compiled graph
+// cache:
 //
 //	<manufacturer>-<engine>/<model-identity>/tp<TP>-pp<PP>-dp<DP>-ep<EP>-cp<PCP>_<DCP>-<hash8>
 //
-// The segments isolate what cannot share a compilation artifact: the hardware that ran the
+// The segments isolate what cannot share a compiled graph artifact: the hardware that ran the
 // compiler, the engine that drove it, the weights it compiled for, the parallel shape the kernels
-// were generated for, and finally a digest of everything else that reaches the generated code.
+// were generated for, and finally a digest of everything else that reaches the generated code
+// (including KernelManifestDigest when a kernel artifact is mounted).
 //
-// The two middle levels are the prunable ones. Removing a model or a parallel shape removes every
-// directory that belongs to it, and removing one leaf removes exactly the artifacts a flag change
-// invalidated, which is the only granularity an engine's cache loader tolerates: vLLM's
-// standalone compile adaptor reads files a manifest script names and does not survive one being
-// missing underneath it.
+// The two middle levels are the prunable ones. Removing <model-identity> removes weights, JIT
+// caches, and every compiled graph directory that belongs to it; removing one <shape>-<hash8>
+// leaf removes exactly the compiled graph artifacts a flag or kernel-artifact change invalidated
+// without touching weights or JIT kernels, which is the only granularity an engine's cache loader
+// tolerates: vLLM's standalone compile adaptor reads files a manifest script names and does not
+// survive one being missing underneath it.
 //
 // NOTE: This mapping is coupled to how vLLM (VLLM_CACHE_ROOT, including vllm-ascend)
 // and SGLang (SGLANG_CACHE_DIR) organize their compiled graph and kernel caches.
@@ -88,38 +140,57 @@ type ModelDeploymentCompileCacheInput struct {
 // layout, environment variable names, or compilation-affecting CLI flags, update
 // the mapping and flag table in this function accordingly.
 func BuildModelDeploymentCompileCacheSubPath(in ModelDeploymentCompileCacheInput) (string, error) {
+	layout, err := buildModelDeploymentCompileCacheLayout(in)
+	if err != nil {
+		return "", err
+	}
+
+	return layout.CompileSubPath(), nil
+}
+
+// buildModelDeploymentCompileCacheLayout computes the three-tier cache layout (model root,
+// image/arch-keyed JIT subdirectory, and compiled-graph leaf subdirectory) for a role.
+func buildModelDeploymentCompileCacheLayout(
+	in ModelDeploymentCompileCacheInput,
+) (modelDeploymentCompileCacheLayout, error) {
 	if in.Deployment == nil {
-		return "", errors.New("the compilation cache path needs the deployment")
+		return modelDeploymentCompileCacheLayout{}, errors.New("the compilation cache path needs the deployment")
 	}
 	if in.Role == nil {
-		return "", errors.New("the compilation cache path needs the role")
+		return modelDeploymentCompileCacheLayout{}, errors.New("the compilation cache path needs the role")
 	}
 	if in.AcceleratorType == nil {
-		return "", nil
+		return modelDeploymentCompileCacheLayout{}, nil
 	}
 
 	manufacturer, err := modelDeploymentCompileCacheManufacturer(in.AcceleratorType)
 	if err != nil {
-		return "", err
+		return modelDeploymentCompileCacheLayout{}, err
 	}
 	engine, ok := ModelDeploymentEngineUpstreamName(in.Deployment.Spec.Engine.Name)
 	if !ok {
-		return "", fmt.Errorf("unsupported engine %q", in.Deployment.Spec.Engine.Name)
+		return modelDeploymentCompileCacheLayout{}, fmt.Errorf("unsupported engine %q", in.Deployment.Spec.Engine.Name)
 	}
 	identity, err := modelDeploymentCompileCacheModelIdentity(in)
 	if err != nil {
-		return "", err
+		return modelDeploymentCompileCacheLayout{}, err
 	}
 
 	declared, err := ParseModelDeploymentDeclaredParallelism(
 		in.Deployment.Spec.Engine.Name, ModelDeploymentRoleArgs(in.Role), in.Role.Env,
 	)
 	if err != nil {
-		return "", fmt.Errorf("the compilation cache path cannot read the parallel degrees: %w", err)
+		return modelDeploymentCompileCacheLayout{}, fmt.Errorf(
+			"the compilation cache path cannot read the parallel degrees: %w", err,
+		)
 	}
 	digest, err := modelDeploymentCompileCacheHash(in, declared)
 	if err != nil {
-		return "", err
+		return modelDeploymentCompileCacheLayout{}, err
+	}
+	jitDigest, err := modelDeploymentJITCacheHash(in)
+	if err != nil {
+		return modelDeploymentCompileCacheLayout{}, err
 	}
 
 	shape := fmt.Sprintf("tp%d-pp%d-dp%d-ep%d-cp%d_%d",
@@ -131,8 +202,11 @@ func BuildModelDeploymentCompileCacheSubPath(in ModelDeploymentCompileCacheInput
 		modelDeploymentCompileCacheDegree(declared.DecodeContextParallel),
 	)
 
-	return fmt.Sprintf("%s-%s/%s/%s-%s", manufacturer, engine, identity, shape,
-		digest[:modelDeploymentCompileCacheHashDigits]), nil
+	return modelDeploymentCompileCacheLayout{
+		ModelSubPath:  fmt.Sprintf("%s-%s/%s", manufacturer, engine, identity),
+		JITSubDir:     path.Join("jit", jitDigest[:modelDeploymentCompileCacheHashDigits]),
+		CompileSubDir: fmt.Sprintf("%s-%s", shape, digest[:modelDeploymentCompileCacheHashDigits]),
+	}, nil
 }
 
 // modelDeploymentCompileCacheManufacturer is the vendor whose compiler wrote the artifacts a
@@ -351,6 +425,35 @@ type modelDeploymentCompileCacheParallelism struct {
 	DWDP      int      `json:"dwdp"`
 	NodeCount int      `json:"nodeCount"`
 	Modes     []string `json:"modes"`
+}
+
+// modelDeploymentJITCacheHashSubject is what the JIT subdirectory digest is taken over.
+// Hardware/engine JIT caches (sglang-jit, deep_gemm, triton, flashinfer, torch-extensions,
+// tvm-ffi, nv, aiter, miopen, ccache) are content-addressed by kernel source and target arch,
+// orthogonal to KernelManifestDigest, parallelism, and serving/graph flags, while still needing
+// isolation across engine image (PyTorch/CUDA/ROCm ABI) or TORCH_CUDA_ARCH_LIST changes.
+type modelDeploymentJITCacheHashSubject struct {
+	Image             string `json:"image"`
+	TorchCUDAArchList string `json:"torchCUDAArchList,omitempty"`
+}
+
+func modelDeploymentJITCacheHash(in ModelDeploymentCompileCacheInput) (string, error) {
+	image := strings.TrimSpace(in.Role.Image)
+	if image == "" {
+		image = strings.TrimSpace(in.Deployment.Spec.Engine.Image)
+	}
+	torchCUDAArchList, _ := modelDeploymentEnvValue(in.Role.Env, "TORCH_CUDA_ARCH_LIST")
+	subject := modelDeploymentJITCacheHashSubject{
+		Image:             image,
+		TorchCUDAArchList: torchCUDAArchList,
+	}
+
+	canonical, err := json.Marshal(subject)
+	if err != nil {
+		return "", fmt.Errorf("the JIT cache path cannot encode its factors: %w", err)
+	}
+
+	return stringx.SumBytesBySHA256(canonical), nil
 }
 
 // modelDeploymentCompileCacheHash is the hexadecimal digest of everything about a role that can
@@ -697,12 +800,12 @@ func modelDeploymentCompileCacheEnv(env []workercore.ModelDeploymentEnvVar) []st
 }
 
 // modelDeploymentCompileCacheVolumes returns the HostPath (DirectoryOrCreate) volume
-// and container VolumeMount for a managed role's compilation cache.
-func modelDeploymentCompileCacheVolumes(subPath string) (core.Volume, core.VolumeMount) {
+// and container VolumeMount for a managed role's model-scoped cache root.
+func modelDeploymentCompileCacheVolumes(modelSubPath string) (core.Volume, core.VolumeMount) {
 	return core.Volume{
 		Name: ModelDeploymentCompileCacheVolumeName,
 		VolumeSource: core.VolumeSource{HostPath: &core.HostPathVolumeSource{
-			Path: path.Join(DefaultModelDeploymentCompileCacheHostDir, subPath),
+			Path: path.Join(DefaultModelDeploymentCompileCacheHostDir, modelSubPath),
 			Type: ptr.To(core.HostPathDirectoryOrCreate),
 		}},
 	}, core.VolumeMount{
@@ -739,30 +842,33 @@ func modelDeploymentCompileCachePathsOverlap(a, b string) bool {
 }
 
 // modelDeploymentCompileCacheDefaultedEnv returns the defaulted engine-specific environment
-// variables pointing the engine's compilation and JIT caches to ModelDeploymentCompileCacheMountPath.
+// variables pointing the engine's compiled-graph and JIT caches into the mounted cache layout.
 //
-// For vLLM, VLLM_CACHE_ROOT alone covers vLLM's own cache tree (including torch_compile_cache
-// and assets); the operator does not set compilation_config.cache_dir because vLLM partitions
-// that tree by rank and DP rank itself.
+// For vLLM, VLLM_CACHE_ROOT covers vLLM's own compiled-graph cache tree (including
+// torch_compile_cache and assets) under the role's isolated compile leaf; the operator does not
+// set compilation_config.cache_dir because vLLM partitions that tree by rank and DP rank itself.
 //
-// For SGLang, SGLANG_CACHE_DIR covers its general cache root, while SGLANG_JIT_CACHE_DIR
-// redirects sgl_kernel_jit kernels (SGLang's cache.py defaults to ~/.cache/sglang/jit and
-// ignores SGLANG_CACHE_DIR) and SGLANG_DG_CACHE_DIR redirects DeepGEMM (SGLang's
-// deep_gemm_wrapper overwrites DG_JIT_CACHE_DIR from SGLANG_DG_CACHE_DIR, so both share the
-// deep_gemm subdirectory).
+// For SGLang, SGLANG_CACHE_DIR points at the isolated compile leaf, while SGLANG_JIT_CACHE_DIR
+// (sgl_kernel_jit) and SGLANG_DG_CACHE_DIR (DeepGEMM, shared with DG_JIT_CACHE_DIR) point into
+// the image/arch-scoped JIT tier so KernelManifestDigest, parallelism, and flag changes do not
+// discard compiled JIT kernels.
 //
 // An engine with no known cache variables gets nothing rather than a wrong one.
-func modelDeploymentCompileCacheDefaultedEnv(engine string) []core.EnvVar {
+func modelDeploymentCompileCacheDefaultedEnv(
+	engine string, layout modelDeploymentCompileCacheLayout,
+) []core.EnvVar {
+	compileRoot := layout.compileMountPath()
+	jitRoot := layout.jitMountPath()
 	switch engine {
 	case workercore.ModelDeploymentEngineVLLM:
 		return []core.EnvVar{
-			{Name: "VLLM_CACHE_ROOT", Value: ModelDeploymentCompileCacheMountPath},
+			{Name: "VLLM_CACHE_ROOT", Value: compileRoot},
 		}
 	case workercore.ModelDeploymentEngineSGLang:
 		return []core.EnvVar{
-			{Name: "SGLANG_CACHE_DIR", Value: ModelDeploymentCompileCacheMountPath},
-			{Name: "SGLANG_JIT_CACHE_DIR", Value: path.Join(ModelDeploymentCompileCacheMountPath, "sglang-jit")},
-			{Name: "SGLANG_DG_CACHE_DIR", Value: path.Join(ModelDeploymentCompileCacheMountPath, "deep_gemm")},
+			{Name: "SGLANG_CACHE_DIR", Value: compileRoot},
+			{Name: "SGLANG_JIT_CACHE_DIR", Value: path.Join(jitRoot, "sglang-jit")},
+			{Name: "SGLANG_DG_CACHE_DIR", Value: path.Join(jitRoot, "deep_gemm")},
 		}
 	}
 

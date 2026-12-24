@@ -1038,7 +1038,7 @@ func modelDeploymentScalerRenderedOperatorEnv(
 	if err != nil {
 		return nil, err
 	}
-	env := mergeModelDeploymentEnv(engine, role, connector, nil, false)
+	env := mergeModelDeploymentEnv(engine, role, connector, nil, false, modelDeploymentCompileCacheLayout{})
 	names := make([]string, 0, len(env))
 	for _, entry := range env {
 		if modelDeploymentUserSetsEnv(role.Env, entry.Name) {
@@ -1082,34 +1082,32 @@ func modelDeploymentScalerAccountForInjectedEnv(names []string) error {
 // THE CACHE DIRECTORIES SAY WHERE THE ENGINE KEEPS WHAT IT COMPILED, and the
 // credentials and the endpoints say WHERE THE WEIGHTS COME FROM, and neither
 // says how the engine serves.
-var modelDeploymentScalerCapacityNeutralEnvNames = []string{
-	"HF_HUB_CACHE", "HF_XET_CACHE", "PIP_CACHE_DIR", "TORCH_HOME",
-	"FLASHINFER_WORKSPACE_BASE", "TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR",
-	"DG_JIT_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "TVM_FFI_CACHE_DIR",
-	"CUDA_CACHE_PATH", "AITER_JIT_DIR", "MIOPEN_USER_DB_PATH",
-	"MIOPEN_CUSTOM_CACHE_DIR", "CCACHE_DIR",
-	"VLLM_CACHE_ROOT", "SGLANG_CACHE_DIR", "SGLANG_JIT_CACHE_DIR", "SGLANG_DG_CACHE_DIR",
-	"MC_TE_METRIC", "MC_FORCE_TCP", "MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER",
-	"MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER", "MC_TCP_LANES_PER_PEER",
-	"MC_TCP_ADMISSION_TIMEOUT_MS",
-	// Transfer-backend transport and port variables do not affect serving capacity.
-	inject.VLLMNIXLSideChannelHostEnv,
-	inject.VLLMNIXLSideChannelPortEnv,
-	"VLLM_MOONCAKE_BOOTSTRAP_PORT",
-	"VLLM_EC_SIDE_CHANNEL_HOST",
-	"VLLM_EC_SIDE_CHANNEL_PORT",
-	"VLLM_USE_V2_MODEL_RUNNER",
-	inject.VLLMKVEventsUseIntBlockHashesEnv,
-	inject.SGLangDisaggregationNIXLBackendEnv,
-	inject.AscendAutoConnectEnv,
-	inject.AscendLocalCommResEnv,
-	inject.AscendGlobalResourceConfigEnv,
-	inject.HCCLIntraRoCEEnableEnv,
-	inject.AscendMFTransferProtocolEnv,
-	"HF_TOKEN", "HF_ENDPOINT", "HF_HOME",
-	"MODELSCOPE_API_TOKEN", "MODELSCOPE_DOMAIN", "MODELSCOPE_CACHE",
-	"VLLM_USE_MODELSCOPE", "SGLANG_USE_MODELSCOPE",
-}
+var modelDeploymentScalerCapacityNeutralEnvNames = slices.Concat(
+	modelDeploymentRuntimeCacheEnvNames,
+	[]string{
+		"VLLM_CACHE_ROOT", "SGLANG_CACHE_DIR", "SGLANG_JIT_CACHE_DIR", "SGLANG_DG_CACHE_DIR",
+		"MC_TE_METRIC", "MC_FORCE_TCP", "MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER",
+		"MC_TCP_MAX_PENDING_ADMISSIONS_PER_PEER", "MC_TCP_LANES_PER_PEER",
+		"MC_TCP_ADMISSION_TIMEOUT_MS",
+		// Transfer-backend transport and port variables do not affect serving capacity.
+		inject.VLLMNIXLSideChannelHostEnv,
+		inject.VLLMNIXLSideChannelPortEnv,
+		"VLLM_MOONCAKE_BOOTSTRAP_PORT",
+		"VLLM_EC_SIDE_CHANNEL_HOST",
+		"VLLM_EC_SIDE_CHANNEL_PORT",
+		"VLLM_USE_V2_MODEL_RUNNER",
+		inject.VLLMKVEventsUseIntBlockHashesEnv,
+		inject.SGLangDisaggregationNIXLBackendEnv,
+		inject.AscendAutoConnectEnv,
+		inject.AscendLocalCommResEnv,
+		inject.AscendGlobalResourceConfigEnv,
+		inject.HCCLIntraRoCEEnableEnv,
+		inject.AscendMFTransferProtocolEnv,
+		"HF_TOKEN", "HF_ENDPOINT", "HF_HOME",
+		"MODELSCOPE_API_TOKEN", "MODELSCOPE_DOMAIN", "MODELSCOPE_CACHE",
+		"VLLM_USE_MODELSCOPE", "SGLANG_USE_MODELSCOPE",
+	},
+)
 
 // modelDeploymentScalerRedactPriorRefusal removes the environment values from
 // a refusal.

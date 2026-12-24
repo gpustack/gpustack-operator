@@ -108,7 +108,7 @@ const (
 
 	// modelDeploymentRenderVersion is the current operator Pod rendering baseline. Bump this
 	// constant whenever a change modifies the rendered Pod output of any ModelDeployment shape.
-	modelDeploymentRenderVersion = 9
+	modelDeploymentRenderVersion = 10
 	// modelDeploymentMinSupportedRenderVersion is the lowest render version that remains compatible
 	// with the current controller without replacing running Pods.
 	modelDeploymentMinSupportedRenderVersion = 1
@@ -613,27 +613,30 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 		vols = append(vols, kernelVols...)
 		mounts = append(mounts, kernelMounts...)
 	}
-	// compileCacheSubPath is the role's compilation identity, hoisted so the ModelExpress
-	// delivery can read the same digest a mount was skipped for.
-	var compileCacheSubPath string
+	// cacheLayout and compileCacheSubPath hold the role's three-tier cache layout and full
+	// compilation identity, hoisted so env rendering and ModelExpress delivery read the same
+	// computed identity.
+	var (
+		cacheLayout         modelDeploymentCompileCacheLayout
+		compileCacheSubPath string
+	)
 	if !takeOver {
 		vols = append(vols, in.Connector.Volumes...)
 		mounts = append(mounts, in.Connector.VolumeMounts...)
-		// THE COMPILATION CACHE IS MOUNTED AT ONE PATH FOR EVERY MANAGED ROLE UNLESS THE ROLE'S
-		// OWN VOLUMES ALREADY COVER IT, and each role's own subdirectory of it is what the default
-		// volume carries. The path is therefore a constant to the engine -- which is what lets one
-		// cache-root variable be set without knowing which weights, parallel shape or flag set
-		// this particular role compiled for -- while the host side is computed per role, so two
-		// roles that would otherwise overwrite each other's generated kernels cannot. When the
-		// role mounts its own volume at, inside or around that path, the operator yields the
-		// host-backed volume just as /dev/shm yields below, leaving the user's volume to back the
-		// cache root. When the default host volume is used, a path that cannot be built is the
-		// loud direction rather than an omitted cache: a role silently sharing a root with a role
-		// it has nothing in common with is the collision this separation exists to prevent, so the
-		// render refuses instead.
+		// THE CACHE ROOT IS MOUNTED AT ONE PATH FOR EVERY MANAGED ROLE UNLESS THE ROLE'S OWN
+		// VOLUMES ALREADY COVER IT, backed by the model-scoped host directory
+		// (<manufacturer>-<engine>/<model-identity>). Inside that mount, defaulted environment
+		// variables split storage into three tiers: model-scoped weight/download caches at the
+		// root, image/arch-keyed JIT caches under jit/<jitHash8>, and compiled-graph caches
+		// under <shape>-<hash8>. When the role mounts its own volume at, inside or around that
+		// path, the operator yields the host-backed volume just as /dev/shm yields below,
+		// leaving the user's volume to back the cache root. When the default host volume is used,
+		// a path that cannot be built is the loud direction rather than an omitted cache: a role
+		// silently sharing a root with a role it has nothing in common with is the collision this
+		// separation exists to prevent, so the render refuses instead.
 		if !modelDeploymentCompileCacheMountOverridden(mounts) {
 			if in.AcceleratorType != nil {
-				compileCacheSubPath, err = BuildModelDeploymentCompileCacheSubPath(
+				cacheLayout, err = buildModelDeploymentCompileCacheLayout(
 					ModelDeploymentCompileCacheInput{
 						Deployment:           md,
 						Role:                 role,
@@ -647,8 +650,9 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 						"role %q cannot place its compilation cache: %w", role.Name, err,
 					)
 				}
-				if compileCacheSubPath != "" {
-					cacheVolume, cacheMount := modelDeploymentCompileCacheVolumes(compileCacheSubPath)
+				compileCacheSubPath = cacheLayout.CompileSubPath()
+				if cacheLayout.ModelSubPath != "" {
+					cacheVolume, cacheMount := modelDeploymentCompileCacheVolumes(cacheLayout.ModelSubPath)
 					vols = append(vols, cacheVolume)
 					mounts = append(mounts, cacheMount)
 				}
@@ -742,7 +746,7 @@ func renderModelDeploymentPodTemplate(ctx context.Context, in ModelDeploymentRen
 		Command:         command,
 		Resources:       resources,
 		Ports:           ports,
-		Env:             mergeModelDeploymentEnv(md.Spec.Engine.Name, role, in.Connector, artifact, takeOver),
+		Env:             mergeModelDeploymentEnv(md.Spec.Engine.Name, role, in.Connector, artifact, takeOver, cacheLayout),
 		VolumeMounts:    mounts,
 		StartupProbe:    startupProbe,
 		ReadinessProbe:  readinessProbe,
@@ -1885,7 +1889,8 @@ func modelDeploymentProbesEncoderStage(
 // the file they point at, so setting them would describe a configuration nothing reads.
 func mergeModelDeploymentEnv(
 	engine string, role *workercore.ModelDeploymentRole,
-	connector ModelDeploymentConnectorRender, artifact *ModelDeploymentArtifactRender, takeOver bool,
+	connector ModelDeploymentConnectorRender, artifact *ModelDeploymentArtifactRender,
+	takeOver bool, cacheLayout modelDeploymentCompileCacheLayout,
 ) []core.EnvVar {
 	if takeOver {
 		return mergeModelDeploymentUserEnv(nil, engine, role.Env, false)
@@ -1905,10 +1910,21 @@ func mergeModelDeploymentEnv(
 	// one more: each of them defaults to the container's writable layer, which the pod's
 	// ephemeral-storage limit measures, so a cache that grows there evicts the pod filling it
 	// while the same bytes on the mounted cache do not count against the limit at all.
+	//
+	// HF_HUB_CACHE and HF_XET_CACHE take precedence over HF_HOME and ~/.cache/huggingface in
+	// huggingface_hub and hf_xet. Omit those defaults whenever HF_HOME is already set (by the
+	// user or by an Engine-delivery ModelArtifact) or a user volume covers /root/.cache/huggingface
+	// so the operator never silently diverts weights away from the configured Hugging Face cache.
+	omitDefaultedHFCache := modelDeploymentUserSetsEnv(role.Env, modelDeploymentHFHomeEnv) ||
+		slices.ContainsFunc(artifactEnv, func(e core.EnvVar) bool {
+			return e.Name == modelDeploymentHFHomeEnv
+		}) ||
+		modelDeploymentHuggingFaceCacheMountOverridden(role.AdditionalVolumes)
+
 	defaulted := slices.Concat(
 		connector.DefaultedEnv, artifactDefaulted,
-		modelDeploymentCompileCacheDefaultedEnv(engine),
-		modelDeploymentRuntimeCacheDefaultedEnv(engine),
+		modelDeploymentCompileCacheDefaultedEnv(engine, cacheLayout),
+		modelDeploymentRuntimeCacheDefaultedEnv(engine, cacheLayout),
 	)
 
 	env := make([]core.EnvVar, 0,
@@ -1917,6 +1933,9 @@ func mergeModelDeploymentEnv(
 	env = append(env, artifactEnv...)
 	for _, e := range defaulted {
 		if modelDeploymentUserSetsEnv(role.Env, e.Name) {
+			continue
+		}
+		if omitDefaultedHFCache && modelDeploymentIsHuggingFaceCacheEnv(e.Name) {
 			continue
 		}
 		env = append(env, e)

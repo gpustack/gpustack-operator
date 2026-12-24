@@ -198,14 +198,22 @@ If a non-privileged role enables Engram host-memory offload, the operator grants
 ### Compilation cache and timeout
 
 Managed roles mount the `DirectoryOrCreate` `HostPath` volume `gpustack-compile-cache` at
-`/var/lib/gpustack/cache`. The operator defaults `VLLM_CACHE_ROOT` on vLLM, or `SGLANG_CACHE_DIR`,
-`SGLANG_JIT_CACHE_DIR`, and `SGLANG_DG_CACHE_DIR` on SGLang.
+`/var/lib/gpustack/cache`, backed by the model-scoped directory
+`/var/lib/gpustack/cache/<manufacturer>-<engine>/<model-identity>`.
 
-Shared runtime and JIT cache paths are also defaulted: `HF_HUB_CACHE`, `HF_XET_CACHE`,
-`PIP_CACHE_DIR`, `TORCH_HOME`, `FLASHINFER_WORKSPACE_BASE`, `TORCHINDUCTOR_CACHE_DIR`,
-`TRITON_CACHE_DIR`, `DG_JIT_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, `TVM_FFI_CACHE_DIR`,
-`CUDA_CACHE_PATH`, `AITER_JIT_DIR`, `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR`, and
-`CCACHE_DIR`.
+Inside that mount, defaulted paths are split into three tiers so kernel artifact rollouts,
+parallelism edits, and flag changes do not re-download weights or recompile JIT kernels:
+
+- **Weights and downloads** (`/var/lib/gpustack/cache/<subDir>`): `HF_HUB_CACHE`, `HF_XET_CACHE`,
+  `PIP_CACHE_DIR`, and `TORCH_HOME`. `HF_HUB_CACHE` and `HF_XET_CACHE` are omitted when `HF_HOME`
+  is set or a volume covers `/root/.cache/huggingface`.
+- **Hardware and engine JIT** (`/var/lib/gpustack/cache/jit/<jitHash8>/<subDir>`, keyed by image
+  and `TORCH_CUDA_ARCH_LIST`): `SGLANG_JIT_CACHE_DIR`, `SGLANG_DG_CACHE_DIR`,
+  `FLASHINFER_WORKSPACE_BASE`, `TRITON_CACHE_DIR`, `DG_JIT_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`,
+  `TVM_FFI_CACHE_DIR`, `CUDA_CACHE_PATH`, `AITER_JIT_DIR`, `MIOPEN_USER_DB_PATH`,
+  `MIOPEN_CUSTOM_CACHE_DIR`, and `CCACHE_DIR`.
+- **Compiled graphs** (`/var/lib/gpustack/cache/<shape>-<hash8>`): `VLLM_CACHE_ROOT` on vLLM,
+  `SGLANG_CACHE_DIR` on SGLang, and `TORCHINDUCTOR_CACHE_DIR` under `<shape>-<hash8>/inductor`.
 
 `HF_HOME` credentials stay on container storage. To override the mount, use *`additionalVolumes`*.
 To override a variable, set it in *`roles[].env`*.
