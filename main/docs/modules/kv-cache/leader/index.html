@@ -1310,7 +1310,7 @@ operator namespace. Scale an elected leader with a <code>replicas</code> patch:<
 <p><strong>Image requirement:</strong> Upstream <code>kvcacheai/mooncake</code> images compile leadership backends <strong>off</strong>
 (leaders stay in <code>UNAVAILABLE_IN_CURRENT_MODE</code> and members crash with <code>Invalid HA backend entry</code>).
 Use <code>gpustack/mirrored-mooncake</code> (<code>&gt;= 0.3.12</code>, built from
-<a href="https://github.com/gpustack/gpustack-operator/blob/82e803d56a17bfa82c2fdd7d8f1ca65bf4dab129/pack/mirrored-mooncake/Dockerfile"><code>pack/mirrored-mooncake</code></a>
+<a href="https://github.com/gpustack/gpustack-operator/blob/79c7319cf2e7dbc6d7f82654f0575b49709e8c9f/pack/mirrored-mooncake/Dockerfile"><code>pack/mirrored-mooncake</code></a>
 ) for <em><code>spec.image</code></em> and every
 <em><code>members[].image</code></em> (<code>0.3.11</code> exits on rendered <code>-pod_name</code> and <code>-pod_namespace</code> flags).</p>
 <p>All official <code>mirrored-mooncake</code> variants (<code>-cpu</code>, <code>cuda</code>, <code>cann</code>, <code>rocm</code>, including built-in <code>EFA</code>
