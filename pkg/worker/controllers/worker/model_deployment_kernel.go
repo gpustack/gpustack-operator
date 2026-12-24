@@ -1172,8 +1172,11 @@ const (
 	canaryWarmupPositiveRampZ            = 1.0
 	canaryColdCacheMinTTFTRelativeExcess = 0.15
 	canaryColdCacheTTFTToITLRatio        = 2.0
+	canaryDecodeITLRegressionMinFrac     = 0.05
 	canaryStabilizationMinImprovementPct = 0.50
 	canaryStabilizationHardFloorMinFrac  = 0.08
+	canaryMetricAxisGenTPS               = "gen_tps"
+	canaryMetricAxisRPS                  = "rps"
 
 	waveformReasonSystematicRegression = "WaveformSystematicRegression"
 	waveformReasonRegimeCliff          = "WaveformRegimeCliff"
@@ -1708,10 +1711,12 @@ type canaryWaveformEvalResult struct {
 	Inconclusive             bool
 	InconclusiveReason       string
 	Failed                   bool
+	RegimeCliffBreached      bool
 	WaveformReason           string
 	Message                  string
 	AggregateGoodputDeltaPct *float64
 	EvaluatedPrimaryDeltaPct *float64
+	EvaluatedPrimaryAxis     string
 	RegimeDeltas             []modelforger.ForgePostDeployRegimeDelta
 }
 
@@ -1888,13 +1893,17 @@ func evaluateCanaryWaveformGate(
 			return res
 		}
 		primaryDelta := r.delta
+		primaryAxis := canaryMetricAxisGenTPS
 		if !gateGenTPS && gateRPS && r.hasRPS {
 			primaryDelta = r.rpsDelta
+			primaryAxis = canaryMetricAxisRPS
 		}
 		matchedPct := math.Round(primaryDelta*100.0*1e4) / 1e4
 		res.AggregateGoodputDeltaPct = &matchedPct
 		res.EvaluatedPrimaryDeltaPct = &matchedPct
+		res.EvaluatedPrimaryAxis = primaryAxis
 		if gateGenTPS && r.delta < -regFrac {
+			res.EvaluatedPrimaryAxis = canaryMetricAxisGenTPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched regime %q goodput_generation_tokens_per_second %.4f regressed %+.2f%% "+
@@ -1907,6 +1916,7 @@ func evaluateCanaryWaveformGate(
 		if gateRPS && r.hasRPS && r.rpsDelta < -regFrac {
 			rpsPct := math.Round(r.rpsDelta*100.0*1e4) / 1e4
 			res.EvaluatedPrimaryDeltaPct = &rpsPct
+			res.EvaluatedPrimaryAxis = canaryMetricAxisRPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched regime %q goodput_requests_per_second %.4f regressed %+.2f%% below baseline %.4f (maxRegression %.2f%%)",
@@ -1968,19 +1978,42 @@ func evaluateCanaryWaveformGate(
 	tauCliff := effectiveSLOGateMaxRegimeRegressionFraction(gate, regFrac)
 
 	var primaryDelta float64
+	var primaryAxis string
 	switch {
 	case gateGenTPS && matchedBaseGenTok > 0:
 		primaryDelta = (matchedCandGenTok - matchedBaseGenTok) / matchedBaseGenTok
+		primaryAxis = canaryMetricAxisGenTPS
 	case gateRPS && matchedBaseReqs > 0:
 		primaryDelta = (matchedCandReqs - matchedBaseReqs) / matchedBaseReqs
+		primaryAxis = canaryMetricAxisRPS
 	default:
 		primaryDelta = weightedDelta
+		if useRPSWaveform {
+			primaryAxis = canaryMetricAxisRPS
+		} else {
+			primaryAxis = canaryMetricAxisGenTPS
+		}
 	}
 	primaryPct := math.Round(primaryDelta*100.0*1e4) / 1e4
 	res.EvaluatedPrimaryDeltaPct = &primaryPct
+	res.EvaluatedPrimaryAxis = primaryAxis
 
-	// Rule 2a & 2b: Honor gateGenTPS (or fall back to RPS waveform when !gateGenTPS && gateRPS).
+	// Rule 2b & 2a: Honor gateGenTPS (or fall back to RPS waveform when !gateGenTPS && gateRPS).
+	// Evaluate Rule 2b (Single-Regime Cliff) before Rule 2a (Systematic Regression) so a severe
+	// single-regime cliff cannot be shadowed by systematic regression and false-deferred.
 	if gateGenTPS || gateRPS {
+		// Rule 2b: Single-Regime Cliff.
+		if minDelta < -tauCliff {
+			res.RegimeCliffBreached = true
+			res.Failed = true
+			res.WaveformReason = waveformReasonRegimeCliff
+			res.Message = fmt.Sprintf(
+				"%s: regime %q Goodput delta %+.2f%% breached single-regime cliff -%.2f%% [%s]",
+				waveformReasonRegimeCliff, worstRegime, minDelta*100.0, tauCliff*100.0, strings.Join(summaryParts, ", "),
+			)
+			return res
+		}
+
 		// Rule 2a: Systematic Multi-Regime No-Win Regression.
 		sysThreshold := min(regFrac, maxEta)
 		if improvedCount == 0 && regressedCount >= 2 && weightedDelta < -sysThreshold {
@@ -1993,17 +2026,6 @@ func evaluateCanaryWaveformGate(
 			)
 			return res
 		}
-
-		// Rule 2b: Single-Regime Cliff.
-		if minDelta < -tauCliff {
-			res.Failed = true
-			res.WaveformReason = waveformReasonRegimeCliff
-			res.Message = fmt.Sprintf(
-				"%s: regime %q Goodput delta %+.2f%% breached single-regime cliff -%.2f%% [%s]",
-				waveformReasonRegimeCliff, worstRegime, minDelta*100.0, tauCliff*100.0, strings.Join(summaryParts, ", "),
-			)
-			return res
-		}
 	}
 
 	// Rule 2c: Matched-Regime Aggregate Breach (mix-adjusted across R_comp).
@@ -2012,6 +2034,7 @@ func evaluateCanaryWaveformGate(
 		if matchedGenDelta < -regFrac {
 			matchedGenPct := math.Round(matchedGenDelta*100.0*1e4) / 1e4
 			res.EvaluatedPrimaryDeltaPct = &matchedGenPct
+			res.EvaluatedPrimaryAxis = canaryMetricAxisGenTPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched-regime aggregate generation Goodput delta %+.2f%% fell below allowed -%.2f%% [%s]",
@@ -2025,6 +2048,7 @@ func evaluateCanaryWaveformGate(
 		if matchedRPSDelta < -regFrac {
 			matchedRPSPct := math.Round(matchedRPSDelta*100.0*1e4) / 1e4
 			res.EvaluatedPrimaryDeltaPct = &matchedRPSPct
+			res.EvaluatedPrimaryAxis = canaryMetricAxisRPS
 			res.Failed = true
 			res.Message = fmt.Sprintf(
 				"canary matched-regime aggregate request Goodput delta %+.2f%% fell below allowed -%.2f%% [%s]",
@@ -2046,32 +2070,50 @@ func canaryPrefillAsymmetrySignal(baseTTFT, candTTFT, baseITL, candITL float64) 
 	return ttftRel >= max(canaryColdCacheMinTTFTRelativeExcess, canaryColdCacheTTFTToITLRatio*itlRel)
 }
 
+func canaryDecodeITLRegressionSignal(baseTTFT, candTTFT, baseITL, candITL float64) bool {
+	if baseITL <= 0 || candITL <= 0 {
+		return false
+	}
+	itlRel := (candITL - baseITL) / baseITL
+	if itlRel < canaryDecodeITLRegressionMinFrac {
+		return false
+	}
+	return !canaryPrefillAsymmetrySignal(baseTTFT, candTTFT, baseITL, candITL)
+}
+
 func canaryColdCacheWarmupSignal(
 	baseSnap *modelDeploymentCanaryBaselineSnapshot,
 	gw *runtimecontrol.GoodputWindowResponse,
 	minSamples int64,
+	regFrac float64,
 	gateRPS, gateGenTPS bool,
+	failedAxis string,
 ) bool {
 	if gw == nil {
 		return false
 	}
-	if gateGenTPS && gw.HalfWindowTokenRampZ != nil &&
+	rampZPositive := false
+	checkTokenRamp := failedAxis == canaryMetricAxisGenTPS || (failedAxis == "" && gateGenTPS)
+	checkRequestRamp := failedAxis == canaryMetricAxisRPS || (failedAxis == "" && !gateGenTPS && gateRPS)
+	if checkTokenRamp && gw.HalfWindowTokenRampZ != nil &&
 		!math.IsNaN(*gw.HalfWindowTokenRampZ) && !math.IsInf(*gw.HalfWindowTokenRampZ, 0) &&
 		*gw.HalfWindowTokenRampZ >= canaryWarmupPositiveRampZ {
-		return true
+		rampZPositive = true
 	}
-	if !gateGenTPS && gateRPS && gw.HalfWindowRequestRampZ != nil &&
+	if checkRequestRamp && gw.HalfWindowRequestRampZ != nil &&
 		!math.IsNaN(*gw.HalfWindowRequestRampZ) && !math.IsInf(*gw.HalfWindowRequestRampZ, 0) &&
 		*gw.HalfWindowRequestRampZ >= canaryWarmupPositiveRampZ {
-		return true
+		rampZPositive = true
 	}
 	if baseSnap == nil {
-		return false
+		return rampZPositive
 	}
 
 	bothHaveRegimes := len(baseSnap.ConcurrencyRegimes) > 0 && len(gw.ConcurrencyRegimes) > 0
 	if bothHaveRegimes {
 		minRegimeSamples := max(waveformMinRegimeSamples, minSamples/4)
+		hasPrefillAsymmetry := false
+		hasUnexplainedDecodeITLRegression := false
 		for _, regime := range canonicalConcurrencyRegimes {
 			baseR, okB := baseSnap.ConcurrencyRegimes[regime]
 			candR, okC := gw.ConcurrencyRegimes[regime]
@@ -2092,36 +2134,113 @@ func canaryColdCacheWarmupSignal(
 				math.Abs(candR.OSLP50-baseR.OSLP50)/baseR.OSLP50 > canaryCohortMaxLengthDrift {
 				continue
 			}
-			regressed := (gateGenTPS && baseR.GoodputGenerationTokensPerSecond > 0 &&
-				candR.GoodputGenerationTokensPerSecond < baseR.GoodputGenerationTokensPerSecond) ||
-				(gateRPS && baseR.GoodputRequestsPerSecond > 0 &&
-					candR.GoodputRequestsPerSecond < baseR.GoodputRequestsPerSecond) ||
-				(!gateGenTPS && !gateRPS && baseR.GoodputGenerationTokensPerSecond > 0 &&
-					candR.GoodputGenerationTokensPerSecond < baseR.GoodputGenerationTokensPerSecond)
+			cvBase := 0.0
+			if !math.IsNaN(baseR.RequestTokPerSecCV) && !math.IsInf(baseR.RequestTokPerSecCV, 0) && baseR.RequestTokPerSecCV > 0 {
+				cvBase = baseR.RequestTokPerSecCV
+			}
+			cvCand := 0.0
+			if !math.IsNaN(candR.RequestTokPerSecCV) && !math.IsInf(candR.RequestTokPerSecCV, 0) && candR.RequestTokPerSecCV > 0 {
+				cvCand = candR.RequestTokPerSecCV
+			}
+			se := math.Sqrt((cvBase*cvBase)/float64(baseR.SampleCount) + (cvCand*cvCand)/float64(candR.SampleCount))
+			eta := max(waveformMinNoiseFloor, waveformOneSidedZ90*se)
+			tol := min(regFrac, eta)
+
+			regressed := false
+			switch failedAxis {
+			case canaryMetricAxisRPS:
+				if baseR.GoodputRequestsPerSecond > 0 {
+					rpsDelta := (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) / baseR.GoodputRequestsPerSecond
+					regressed = rpsDelta < -tol
+				}
+			case canaryMetricAxisGenTPS:
+				if baseR.GoodputGenerationTokensPerSecond > 0 {
+					genDelta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) / baseR.GoodputGenerationTokensPerSecond
+					regressed = genDelta < -tol
+				}
+			default:
+				if gateGenTPS && baseR.GoodputGenerationTokensPerSecond > 0 {
+					genDelta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) / baseR.GoodputGenerationTokensPerSecond
+					if genDelta < -tol {
+						regressed = true
+					}
+				}
+				if gateRPS && baseR.GoodputRequestsPerSecond > 0 {
+					rpsDelta := (candR.GoodputRequestsPerSecond - baseR.GoodputRequestsPerSecond) / baseR.GoodputRequestsPerSecond
+					if rpsDelta < -tol {
+						regressed = true
+					}
+				}
+				if !gateGenTPS && !gateRPS && baseR.GoodputGenerationTokensPerSecond > 0 {
+					genDelta := (candR.GoodputGenerationTokensPerSecond - baseR.GoodputGenerationTokensPerSecond) / baseR.GoodputGenerationTokensPerSecond
+					if genDelta < -tol {
+						regressed = true
+					}
+				}
+			}
 			if !regressed {
 				continue
 			}
-			if canaryPrefillAsymmetrySignal(
+
+			prefillAsym := canaryPrefillAsymmetrySignal(
 				baseR.TTFTMilliseconds, candR.TTFTMilliseconds, baseR.ITLMilliseconds, candR.ITLMilliseconds,
 			) || canaryPrefillAsymmetrySignal(
 				baseR.TTFTP50Milliseconds, candR.TTFTP50Milliseconds, baseR.ITLP50Milliseconds, candR.ITLP50Milliseconds,
+			)
+			if prefillAsym {
+				hasPrefillAsymmetry = true
+				continue
+			}
+			if canaryDecodeITLRegressionSignal(
+				baseR.TTFTMilliseconds, candR.TTFTMilliseconds, baseR.ITLMilliseconds, candR.ITLMilliseconds,
+			) || canaryDecodeITLRegressionSignal(
+				baseR.TTFTP50Milliseconds, candR.TTFTP50Milliseconds, baseR.ITLP50Milliseconds, candR.ITLP50Milliseconds,
 			) {
-				return true
+				hasUnexplainedDecodeITLRegression = true
 			}
 		}
-		return false
+		if hasUnexplainedDecodeITLRegression {
+			return false
+		}
+		if rampZPositive {
+			return true
+		}
+		return hasPrefillAsymmetry
 	}
 
-	aggRegressed := (gateGenTPS && baseSnap.GoodputGenerationTokensPerSecond > 0 &&
-		gw.GoodputGenerationTokensPerSecond < baseSnap.GoodputGenerationTokensPerSecond) ||
-		(gateRPS && baseSnap.GoodputRequestsPerSecond > 0 &&
-			gw.GoodputRequestsPerSecond < baseSnap.GoodputRequestsPerSecond) ||
-		(!gateGenTPS && !gateRPS && baseSnap.GoodputGenerationTokensPerSecond > 0 &&
-			gw.GoodputGenerationTokensPerSecond < baseSnap.GoodputGenerationTokensPerSecond)
-	if !aggRegressed || baseSnap.TTFTMilliseconds == nil || baseSnap.ITLMilliseconds == nil {
-		return false
+	aggRegressed := false
+	switch failedAxis {
+	case canaryMetricAxisRPS:
+		if baseSnap.GoodputRequestsPerSecond > 0 {
+			aggRegressed = (gw.GoodputRequestsPerSecond-baseSnap.GoodputRequestsPerSecond)/baseSnap.GoodputRequestsPerSecond < -regFrac
+		}
+	case canaryMetricAxisGenTPS:
+		if baseSnap.GoodputGenerationTokensPerSecond > 0 {
+			aggRegressed = (gw.GoodputGenerationTokensPerSecond-baseSnap.GoodputGenerationTokensPerSecond)/baseSnap.GoodputGenerationTokensPerSecond < -regFrac
+		}
+	default:
+		if gateGenTPS && baseSnap.GoodputGenerationTokensPerSecond > 0 {
+			aggRegressed = (gw.GoodputGenerationTokensPerSecond-baseSnap.GoodputGenerationTokensPerSecond)/baseSnap.GoodputGenerationTokensPerSecond < -regFrac
+		}
+		if !aggRegressed && gateRPS && baseSnap.GoodputRequestsPerSecond > 0 {
+			aggRegressed = (gw.GoodputRequestsPerSecond-baseSnap.GoodputRequestsPerSecond)/baseSnap.GoodputRequestsPerSecond < -regFrac
+		}
+		if !aggRegressed && !gateGenTPS && !gateRPS && baseSnap.GoodputGenerationTokensPerSecond > 0 {
+			aggRegressed = (gw.GoodputGenerationTokensPerSecond-baseSnap.GoodputGenerationTokensPerSecond)/baseSnap.GoodputGenerationTokensPerSecond < -regFrac
+		}
 	}
-	return canaryPrefillAsymmetrySignal(*baseSnap.TTFTMilliseconds, gw.TTFTMilliseconds, *baseSnap.ITLMilliseconds, gw.ITLMilliseconds)
+	if !aggRegressed {
+		return rampZPositive
+	}
+	if baseSnap.TTFTMilliseconds != nil && baseSnap.ITLMilliseconds != nil {
+		if canaryPrefillAsymmetrySignal(*baseSnap.TTFTMilliseconds, gw.TTFTMilliseconds, *baseSnap.ITLMilliseconds, gw.ITLMilliseconds) {
+			return true
+		}
+		if canaryDecodeITLRegressionSignal(*baseSnap.TTFTMilliseconds, gw.TTFTMilliseconds, *baseSnap.ITLMilliseconds, gw.ITLMilliseconds) {
+			return false
+		}
+	}
+	return rampZPositive
 }
 
 func resolveCanaryRegressionDeltaPct(
@@ -2129,27 +2248,32 @@ func resolveCanaryRegressionDeltaPct(
 	gw *runtimecontrol.GoodputWindowResponse,
 	waveformEval canaryWaveformEvalResult,
 	legacyDeltaPct *float64,
-) (float64, bool) {
+	legacyAxis string,
+) (float64, string, bool) {
 	if waveformEval.EvaluatedPrimaryDeltaPct != nil {
-		return *waveformEval.EvaluatedPrimaryDeltaPct, true
+		return *waveformEval.EvaluatedPrimaryDeltaPct, waveformEval.EvaluatedPrimaryAxis, true
 	}
 	if legacyDeltaPct != nil {
-		return *legacyDeltaPct, true
+		return *legacyDeltaPct, legacyAxis, true
 	}
 	if waveformEval.AggregateGoodputDeltaPct != nil {
-		return *waveformEval.AggregateGoodputDeltaPct, true
+		axis := canaryMetricAxisGenTPS
+		if baseSnap != nil && baseSnap.GoodputGenerationTokensPerSecond <= 0 && baseSnap.GoodputRequestsPerSecond > 0 {
+			axis = canaryMetricAxisRPS
+		}
+		return *waveformEval.AggregateGoodputDeltaPct, axis, true
 	}
 	if baseSnap != nil && gw != nil {
 		if baseSnap.GoodputGenerationTokensPerSecond > 0 {
 			return ((gw.GoodputGenerationTokensPerSecond - baseSnap.GoodputGenerationTokensPerSecond) /
-				baseSnap.GoodputGenerationTokensPerSecond) * 100.0, true
+				baseSnap.GoodputGenerationTokensPerSecond) * 100.0, canaryMetricAxisGenTPS, true
 		}
 		if baseSnap.GoodputRequestsPerSecond > 0 {
 			return ((gw.GoodputRequestsPerSecond - baseSnap.GoodputRequestsPerSecond) /
-				baseSnap.GoodputRequestsPerSecond) * 100.0, true
+				baseSnap.GoodputRequestsPerSecond) * 100.0, canaryMetricAxisRPS, true
 		}
 	}
-	return 0, false
+	return 0, "", false
 }
 
 func shouldDeferCanaryWarmupStabilization(
@@ -2159,32 +2283,36 @@ func shouldDeferCanaryWarmupStabilization(
 	gw *runtimecontrol.GoodputWindowResponse,
 	waveformEval canaryWaveformEvalResult,
 	legacyDeltaPct *float64,
+	legacyAxis string,
 	minSamples int64,
 	regFrac float64,
 	gateRPS, gateGenTPS bool,
 	expired bool,
-) (bool, float64) {
-	curDeltaPct, hasDelta := resolveCanaryRegressionDeltaPct(baseSnap, gw, waveformEval, legacyDeltaPct)
+) (bool, float64, string) {
+	curDeltaPct, curAxis, hasDelta := resolveCanaryRegressionDeltaPct(baseSnap, gw, waveformEval, legacyDeltaPct, legacyAxis)
 	if !hasDelta || hold == nil || expired {
-		return false, curDeltaPct
+		return false, curDeltaPct, curAxis
 	}
 	if hold.StabilizationWindows >= effectiveSLOGateMaxStabilizationWindows(gate) {
-		return false, curDeltaPct
+		return false, curDeltaPct, curAxis
 	}
-	if waveformEval.WaveformReason == waveformReasonRegimeCliff {
-		return false, curDeltaPct
+	if waveformEval.RegimeCliffBreached || waveformEval.WaveformReason == waveformReasonRegimeCliff {
+		return false, curDeltaPct, curAxis
 	}
 	hardFloorPct := -max(3.0*regFrac, canaryStabilizationHardFloorMinFrac) * 100.0
 	if curDeltaPct < hardFloorPct {
-		return false, curDeltaPct
+		return false, curDeltaPct, curAxis
 	}
 	if hold.StabilizationWindows == 0 {
-		return canaryColdCacheWarmupSignal(baseSnap, gw, minSamples, gateRPS, gateGenTPS), curDeltaPct
+		return canaryColdCacheWarmupSignal(baseSnap, gw, minSamples, regFrac, gateRPS, gateGenTPS, curAxis), curDeltaPct, curAxis
 	}
 	if hold.LastStabilizationDeltaPct == nil {
-		return false, curDeltaPct
+		return false, curDeltaPct, curAxis
 	}
-	return (curDeltaPct - *hold.LastStabilizationDeltaPct) >= canaryStabilizationMinImprovementPct, curDeltaPct
+	if hold.LastStabilizationAxis != "" && curAxis != "" && hold.LastStabilizationAxis != curAxis {
+		return false, curDeltaPct, curAxis
+	}
+	return (curDeltaPct - *hold.LastStabilizationDeltaPct) >= canaryStabilizationMinImprovementPct, curDeltaPct, curAxis
 }
 
 func canaryCohortComparable(
@@ -2537,18 +2665,18 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	}
 
 	if hold.WarmupEndsAt != nil && !hold.WarmupEndsAt.IsZero() {
-		if now.Before(hold.WarmupEndsAt.Time) {
-			if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
-				hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
-				hold.Reason = "CanarySLOInconclusive"
-				hold.Message = "canary observation deadline expired before warmup completed"
-				slot.CanaryHold = hold
-				if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
-					return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
-				}
-				recordForgerCanarySLOVerdictMetric("inconclusive")
-				return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+		if hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time) {
+			hold.Verdict = modelDeploymentCanaryVerdictInconclusiveRevert
+			hold.Reason = "CanarySLOInconclusive"
+			hold.Message = "canary observation deadline expired before warmup completed"
+			slot.CanaryHold = hold
+			if err := r.advanceReplacementSlot(ctx, md, slot); err != nil {
+				return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
 			}
+			recordForgerCanarySLOVerdictMetric("inconclusive")
+			return fmt.Sprintf("canary SLO gate reverted after inconclusive observation: %s", hold.Message)
+		}
+		if now.Before(hold.WarmupEndsAt.Time) {
 			return "canary replacement slot 1 is warming up before Goodput observation"
 		}
 		if role.Replicas != hold.InitialReplicas {
@@ -2631,6 +2759,9 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		return markInconclusive(gw.InconclusiveReason)
 	}
 	expired := hold.HoldDeadline != nil && !hold.HoldDeadline.IsZero() && !now.Before(hold.HoldDeadline.Time)
+	explicitWarmupDisabledInitialWindow := gate != nil && gate.WarmupSeconds != nil && *gate.WarmupSeconds == 0 &&
+		hold.InconclusiveWindows == 0 && hold.StabilizationWindows == 0 &&
+		gw.CompletedBeforeWindow != nil && *gw.CompletedBeforeWindow == 0
 	if !expired && !hold.WarmupCompleted &&
 		gw.CompletedBeforeWindow != nil && *gw.CompletedBeforeWindow == 0 &&
 		gw.TotalCompleted > 0 {
@@ -2647,7 +2778,8 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			return fmt.Sprintf("persist canary hold on %s: %v", replacementDescription(slot), err)
 		}
 		return "canary replacement slot 1 completed cold-start warmup window; starting steady-state Goodput observation"
-	} else if gw.CompletedBeforeWindow != nil && !goodputWindowPipelinePrimed(gw) && gw.TotalCompleted > 0 {
+	} else if gw.CompletedBeforeWindow != nil && !goodputWindowPipelinePrimed(gw) && gw.TotalCompleted > 0 &&
+		(*gw.CompletedBeforeWindow > 0 || !explicitWarmupDisabledInitialWindow) {
 		return markInconclusive("canary_pipeline_unprimed")
 	}
 	minSamples := int64(effectiveSLOGateMinSamples(gate))
@@ -2737,10 +2869,11 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 		return fmt.Sprintf("canary SLO gate failed (%s): %s", hold.Reason, hold.Message)
 	}
 
-	deferStabilization := func(curDeltaPct float64) string {
+	deferStabilization := func(curDeltaPct float64, curAxis string) string {
 		hold.StabilizationWindows++
 		deltaCopy := curDeltaPct
 		hold.LastStabilizationDeltaPct = &deltaCopy
+		hold.LastStabilizationAxis = curAxis
 		nowMeta := meta.NewTime(now)
 		hold.WindowStartedAt = &nowMeta
 		hold.BaselineDispatch = curDispatch
@@ -2766,10 +2899,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 	}
 
 	if waveformEval.Failed {
-		if deferWindow, curDeltaPct := shouldDeferCanaryWarmupStabilization(
-			hold, gate, baseSnap, gw, waveformEval, nil, minSamples, regFrac, gateRPS, gateGenTPS, expired,
+		if deferWindow, curDeltaPct, curAxis := shouldDeferCanaryWarmupStabilization(
+			hold, gate, baseSnap, gw, waveformEval, nil, "", minSamples, regFrac, gateRPS, gateGenTPS, expired,
 		); deferWindow {
-			return deferStabilization(curDeltaPct)
+			return deferStabilization(curDeltaPct, curAxis)
 		}
 		hold.Verdict = modelDeploymentCanaryVerdictFail
 		hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
@@ -2795,10 +2928,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			if gw.GoodputRequestsPerSecond < minRps {
 				rpsDeltaPct := ((gw.GoodputRequestsPerSecond - baseSnap.GoodputRequestsPerSecond) /
 					baseSnap.GoodputRequestsPerSecond) * 100.0
-				if deferWindow, curDeltaPct := shouldDeferCanaryWarmupStabilization(
-					hold, gate, baseSnap, gw, waveformEval, &rpsDeltaPct, minSamples, regFrac, gateRPS, gateGenTPS, expired,
+				if deferWindow, curDeltaPct, curAxis := shouldDeferCanaryWarmupStabilization(
+					hold, gate, baseSnap, gw, waveformEval, &rpsDeltaPct, canaryMetricAxisRPS, minSamples, regFrac, gateRPS, gateGenTPS, expired,
 				); deferWindow {
-					return deferStabilization(curDeltaPct)
+					return deferStabilization(curDeltaPct, curAxis)
 				}
 				hold.Verdict = modelDeploymentCanaryVerdictFail
 				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression
@@ -2822,10 +2955,10 @@ func (r *ModelDeploymentReconciler) evaluateReplacementSlotCanarySLOGate(
 			if gw.GoodputGenerationTokensPerSecond < minTps {
 				tpsDeltaPct := ((gw.GoodputGenerationTokensPerSecond - baseSnap.GoodputGenerationTokensPerSecond) /
 					baseSnap.GoodputGenerationTokensPerSecond) * 100.0
-				if deferWindow, curDeltaPct := shouldDeferCanaryWarmupStabilization(
-					hold, gate, baseSnap, gw, waveformEval, &tpsDeltaPct, minSamples, regFrac, gateRPS, gateGenTPS, expired,
+				if deferWindow, curDeltaPct, curAxis := shouldDeferCanaryWarmupStabilization(
+					hold, gate, baseSnap, gw, waveformEval, &tpsDeltaPct, canaryMetricAxisGenTPS, minSamples, regFrac, gateRPS, gateGenTPS, expired,
 				); deferWindow {
-					return deferStabilization(curDeltaPct)
+					return deferStabilization(curDeltaPct, curAxis)
 				}
 				hold.Verdict = modelDeploymentCanaryVerdictFail
 				hold.Reason = workercore.ModelDeploymentForgerReasonCanarySLORegression

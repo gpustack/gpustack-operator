@@ -81,8 +81,9 @@ type forgerProbeAttempt struct {
 }
 
 type forgerPromotionAttempt struct {
-	ArtifactName string
-	StartedAt    time.Time
+	ArtifactName   string
+	StartedAt      time.Time
+	CanaryPassedAt time.Time
 }
 
 type forgerRepromoteWait struct {
@@ -888,6 +889,26 @@ func (r *ModelDeploymentForgerReconciler) loadPromotion(forgerUID types.UID, rol
 	defer r.mu.Unlock()
 	v, ok := r.promotions[forgerRoleStateKey(forgerUID, roleName)]
 	return v, ok
+}
+
+func (r *ModelDeploymentForgerReconciler) recordPromotionCanaryPassed(
+	forgerUID types.UID, roleName, artifactName string, passedAt time.Time,
+) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.promotions == nil {
+		return passedAt
+	}
+	key := forgerRoleStateKey(forgerUID, roleName)
+	attempt, ok := r.promotions[key]
+	if !ok || attempt.ArtifactName != artifactName {
+		return passedAt
+	}
+	if attempt.CanaryPassedAt.IsZero() {
+		attempt.CanaryPassedAt = passedAt
+		r.promotions[key] = attempt
+	}
+	return attempt.CanaryPassedAt
 }
 
 func (r *ModelDeploymentForgerReconciler) forgetPromotion(forgerUID types.UID, roleName string) {

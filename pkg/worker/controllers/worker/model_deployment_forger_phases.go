@@ -4053,7 +4053,7 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		}
 	}
 
-	converged, loadErrReason, loadErrMsg, dispatchByFormat, checkErr := r.evaluateRoleRolloutConvergence(ctx, md, mdRole, mka)
+	converged, hasPostCanaryReadyPod, loadErrReason, loadErrMsg, dispatchByFormat, checkErr := r.evaluateRoleRolloutConvergence(ctx, md, mdRole, mka)
 	if checkErr != nil {
 		return ctrl.Result{}, checkErr
 	}
@@ -4145,7 +4145,16 @@ func (r *ModelDeploymentForgerReconciler) reconcilePromotingRole(
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
-	rolloutDeadline := effectivePromotionRolloutDeadline(mdf, md, roleSpec.Name, mka.Name, promotedAt)
+	var canaryPassedAt time.Time
+	if tracked, ok := r.loadPromotion(mdf.UID, roleSpec.Name); ok && tracked.ArtifactName == mka.Name {
+		canaryPassedAt = tracked.CanaryPassedAt
+	}
+	if hasPostCanaryReadyPod && canaryPassedAt.IsZero() {
+		canaryPassedAt = r.recordPromotionCanaryPassed(mdf.UID, roleSpec.Name, mka.Name, now)
+	}
+	rolloutDeadline := effectivePromotionRolloutDeadline(
+		mdf, md, roleSpec.Name, mka.Name, mdRole.Replicas, promotedAt, canaryPassedAt,
+	)
 	if !now.Before(rolloutDeadline) {
 		return r.rollbackPromotion(
 			ctx, before, mdf, md, roleSpec.Name, rs, mka,
@@ -4163,7 +4172,7 @@ func maxCanaryObservationBudget(gate *workercore.ModelDeploymentForgerSLOGateSpe
 	windowSec := int64(effectiveSLOGateWindowSeconds(gate))
 	maxInc := int64(effectiveSLOGateMaxInconclusiveWindows(gate))
 	maxStab := int64(effectiveSLOGateMaxStabilizationWindows(gate))
-	maxWindows := max(maxInc, 1+maxStab) + 1
+	maxWindows := maxInc + maxStab + 1
 	return time.Duration(warmupSec+maxWindows*windowSec) * time.Second
 }
 
@@ -4171,29 +4180,80 @@ func effectivePromotionRolloutDeadline(
 	mdf *workercore.ModelDeploymentForger,
 	md *workercore.ModelDeployment,
 	roleName, artifactName string,
-	promotedAt time.Time,
+	desiredReplicas int32,
+	promotedAt, canaryPassedAt time.Time,
 ) time.Time {
-	base := promotedAt.Add(time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second)
+	failDur := time.Duration(effectiveFailureTimeoutSeconds(mdf)) * time.Second
+	base := promotedAt.Add(failDur)
 	if mdf == nil || md == nil || mdf.Spec.Rollout.SLOGate == nil || !mdf.Spec.Rollout.SLOGate.Enabled {
 		return base
 	}
+	obsBudget := maxCanaryObservationBudget(mdf.Spec.Rollout.SLOGate)
+	activeHardCap := base.Add(obsBudget)
+	extraReplicas := max(int32(0), desiredReplicas-1)
+	postCanaryHardCap := activeHardCap.Add(time.Duration(extraReplicas) * failDur)
+
+	deadline := base
 	slot, held := modelDeploymentReplacementSlotsOf(md).slotFor(roleName)
-	if !held || slot.CanaryHold == nil ||
-		slot.CanaryHold.ArtifactName != artifactName ||
-		slot.CanaryHold.Verdict != "" ||
-		slot.CanaryHold.HoldDeadline == nil ||
-		slot.CanaryHold.HoldDeadline.IsZero() {
-		return base
+	if held && slot.CanaryHold != nil &&
+		slot.CanaryHold.ArtifactName == artifactName &&
+		(slot.CanaryHold.Verdict == "" || slot.CanaryHold.Verdict == modelDeploymentCanaryVerdictPass) &&
+		slot.CanaryHold.HoldDeadline != nil &&
+		!slot.CanaryHold.HoldDeadline.IsZero() {
+		holdEnd := slot.CanaryHold.HoldDeadline.Time
+		capLimit := activeHardCap
+		if slot.CanaryHold.Verdict == modelDeploymentCanaryVerdictPass {
+			capLimit = postCanaryHardCap
+		}
+		if holdEnd.After(capLimit) {
+			holdEnd = capLimit
+		}
+		if holdEnd.After(deadline) {
+			deadline = holdEnd
+		}
 	}
-	hardCap := base.Add(maxCanaryObservationBudget(mdf.Spec.Rollout.SLOGate))
-	deadline := slot.CanaryHold.HoldDeadline.Time
-	if deadline.Before(base) {
-		deadline = base
-	}
-	if deadline.After(hardCap) {
-		deadline = hardCap
+
+	activePendingHold := held && slot.CanaryHold != nil &&
+		slot.CanaryHold.ArtifactName == artifactName &&
+		slot.CanaryHold.Verdict == ""
+	if !activePendingHold && !canaryPassedAt.IsZero() {
+		postDeadline := canaryPassedAt.Add(failDur)
+		if postDeadline.After(postCanaryHardCap) {
+			postDeadline = postCanaryHardCap
+		}
+		if postDeadline.After(deadline) {
+			deadline = postDeadline
+		}
 	}
 	return deadline
+}
+
+func roleHasPostCanaryReadyPod(
+	md *workercore.ModelDeployment,
+	roleName, artifactName string,
+	liveRolePods []core.Pod,
+	rkRender *ModelDeploymentKernelRender,
+) bool {
+	if md == nil || rkRender == nil {
+		return false
+	}
+	slot, slotHeld := modelDeploymentReplacementSlotsOf(md).slotFor(roleName)
+	if slotHeld && slot.CanaryHold != nil && slot.CanaryHold.ArtifactName == artifactName {
+		return slot.CanaryHold.Verdict == modelDeploymentCanaryVerdictPass
+	}
+	for i := range liveRolePods {
+		p := &liveRolePods[i]
+		if !podIsReady(p) || !podMountsKernelRender(p, rkRender) {
+			continue
+		}
+		if !slotHeld {
+			return true
+		}
+		if ord, ok := modelDeploymentPodOrdinal(p); ok && ord != slot.Ordinal {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ModelDeploymentForgerReconciler) resolvePromotionTracking(
@@ -4235,15 +4295,20 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 	md *workercore.ModelDeployment,
 	mdRole *workercore.ModelDeploymentRole,
 	mka *workercore.ModelKernelArtifact,
-) (converged bool, fatalReason, fatalMessage string, dispatchByFormat []workercore.ModelDeploymentForgerArtifactFormatDispatch, err error) {
+) (
+	converged, hasPostCanaryReadyPod bool,
+	fatalReason, fatalMessage string,
+	dispatchByFormat []workercore.ModelDeploymentForgerArtifactFormatDispatch,
+	err error,
+) {
 	rkRender := buildModelDeploymentKernelRenderWithContext(ctx, mka, kernelArtifactDeliveryKind(mka))
 	if rkRender == nil {
-		return false, "", "", nil, nil
+		return false, false, "", "", nil, nil
 	}
 
 	allPods, err := r.listDeploymentPods(ctx, md)
 	if err != nil {
-		return false, "", "", nil, err
+		return false, false, "", "", nil, err
 	}
 
 	var liveRolePods []core.Pod
@@ -4269,6 +4334,8 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 		}
 	}
 
+	hasPostCanaryReadyPod = roleHasPostCanaryReadyPod(md, mdRole.Name, mka.Name, liveRolePods, rkRender)
+
 	wantDispatchDigest := rkRender.DispatchManifestDigest
 	if wantDispatchDigest == "" && mka.Spec.Source.NodeStore != nil {
 		wantDispatchDigest = mka.Spec.Source.NodeStore.DispatchManifestDigest
@@ -4292,13 +4359,13 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 		if rcErr == nil && rcState != nil {
 			loadErr, _, _ := summarizeRuntimeConfigKernelState(rcState)
 			if loadErr != "" {
-				return false, classifyKernelLoadErrorReason(loadErr),
+				return false, hasPostCanaryReadyPod, classifyKernelLoadErrorReason(loadErr),
 					fmt.Sprintf("Pod %s reported kernel_load_error %q for %s", p.Name, loadErr, mka.Name), nil, nil
 			}
 		} else {
 			readyState, rErr := r.probeClient().GetReady(ctx, target)
 			if rErr == nil && readyState != nil && readyState.KernelLoadError != "" {
-				return false, classifyKernelLoadErrorReason(readyState.KernelLoadError),
+				return false, hasPostCanaryReadyPod, classifyKernelLoadErrorReason(readyState.KernelLoadError),
 					fmt.Sprintf("Pod %s readiness reported kernel_load_error %q for %s",
 						p.Name, readyState.KernelLoadError, mka.Name), nil, nil
 			}
@@ -4308,84 +4375,84 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 	for i := range candidatePods {
 		p := &candidatePods[i]
 		if crashDetail, crashed := canaryPodMainContainerCrash(p); crashed {
-			return false, workercore.ModelDeploymentForgerReasonCanaryPodCrash,
+			return false, hasPostCanaryReadyPod, workercore.ModelDeploymentForgerReasonCanaryPodCrash,
 				fmt.Sprintf("Pod %s crashed while mounting %s: %s", p.Name, mka.Name, crashDetail), nil, nil
 		}
 	}
 
 	if !roleObservedKernelArtifactMatches(md, mdRole.Name, mka.Name) {
-		return false, "", "", nil, nil
+		return false, hasPostCanaryReadyPod, "", "", nil, nil
 	}
 
 	if _, slotHeld := modelDeploymentReplacementSlotsOf(md).slotFor(mdRole.Name); slotHeld {
-		return false, "", "", nil, nil
+		return false, hasPostCanaryReadyPod, "", "", nil, nil
 	}
 
 	if mdRole.Replicas > 0 && len(liveRolePods) == 0 {
-		return false, "", "", nil, nil
+		return false, hasPostCanaryReadyPod, "", "", nil, nil
 	}
 	if mdRole.Replicas == 0 && len(liveRolePods) == 0 {
-		return true, "", "", nil, nil
+		return true, hasPostCanaryReadyPod, "", "", nil, nil
 	}
 
 	views := modelDeploymentGroupPodsByReplica(liveRolePods)
 	if len(views) != int(mdRole.Replicas) {
-		return false, "", "", nil, nil
+		return false, hasPostCanaryReadyPod, "", "", nil, nil
 	}
 
 	desiredByOrdinal, err := r.renderDesiredRolePodsForCurrency(ctx, md, mdRole.Name, allPods, maxOrdinal+1)
 	if err != nil {
-		return false, "", "", nil, nil //nolint:nilerr // wait for transient render dependencies (e.g. AcceleratorType) to settle.
+		return false, hasPostCanaryReadyPod, "", "", nil, nil //nolint:nilerr // wait for transient render dependencies (e.g. AcceleratorType) to settle.
 	}
 	minRenderVer := modelDeploymentEffectiveMinRenderVersion(md)
 	var aggregatedByFormat map[string]workercore.ModelDeploymentForgerArtifactFormatDispatch
 
 	for _, view := range views {
 		if !view.Seated {
-			return false, "", "", nil, nil
+			return false, hasPostCanaryReadyPod, "", "", nil, nil
 		}
 		shape := modelDeploymentDeployedReplicaShape(view)
 		if !shape.modelDeploymentReplicaIsWhole() {
-			return false, "", "", nil, nil
+			return false, hasPostCanaryReadyPod, "", "", nil, nil
 		}
 		desiredMembers := desiredByOrdinal[view.Ordinal]
 		for _, member := range view.Members {
 			if !podIsReady(member) || !podMountsKernelRender(member, rkRender) {
-				return false, "", "", nil, nil
+				return false, hasPostCanaryReadyPod, "", "", nil, nil
 			}
 			seat, seatState := modelDeploymentMemberSeat(member)
 			if seatState == modelDeploymentSeatInvalid {
-				return false, "", "", nil, nil
+				return false, hasPostCanaryReadyPod, "", "", nil, nil
 			}
 			if seat < 0 || seat >= len(desiredMembers) {
-				return false, "", "", nil, nil
+				return false, hasPostCanaryReadyPod, "", "", nil, nil
 			}
 			if !modelDeploymentControllerPodMatchesCurrency(
 				md, mdRole, view.Ordinal, seat, member, desiredMembers[seat], minRenderVer,
 			) {
-				return false, "", "", nil, nil
+				return false, hasPostCanaryReadyPod, "", "", nil, nil
 			}
 		}
 
 		for _, answering := range answeringMembersOfStanding(md, mdRole, view.Members) {
 			target, tErr := r.resolveSentinelTarget(ctx, md, mdRole, answering)
 			if tErr != nil {
-				return false, "", "", nil, nil //nolint:nilerr // answering pod has no reachable sentinel endpoint yet.
+				return false, hasPostCanaryReadyPod, "", "", nil, nil //nolint:nilerr // answering pod has no reachable sentinel endpoint yet.
 			}
 			rcState, rcErr := r.probeClient().GetRuntimeConfig(ctx, target)
 			if rcErr != nil || rcState == nil {
-				return false, "", "", nil, nil //nolint:nilerr // wait until sentinel runtime_config confirms loaded kernels.
+				return false, hasPostCanaryReadyPod, "", "", nil, nil //nolint:nilerr // wait until sentinel runtime_config confirms loaded kernels.
 			}
 			loadErr, dispDigest, loadedKeys := summarizeRuntimeConfigKernelState(rcState)
 			if loadErr != "" {
-				return false, classifyKernelLoadErrorReason(loadErr),
+				return false, hasPostCanaryReadyPod, classifyKernelLoadErrorReason(loadErr),
 					fmt.Sprintf("Pod %s reported kernel_load_error %q for %s", answering.Name, loadErr, mka.Name), nil, nil
 			}
 			if wantDispatchDigest != "" && dispDigest != wantDispatchDigest {
-				return false, "", "", nil, nil
+				return false, hasPostCanaryReadyPod, "", "", nil, nil
 			}
 			if len(loadedKeys) == 0 {
-				return false, "", "", nil, nil
+				return false, hasPostCanaryReadyPod, "", "", nil, nil
 			}
 			if podFmtStats := extractArtifactFormatDispatchTelemetry(rcState); len(podFmtStats) > 0 {
 				if aggregatedByFormat == nil {
@@ -4404,7 +4471,7 @@ func (r *ModelDeploymentForgerReconciler) evaluateRoleRolloutConvergence(
 		}
 	}
 
-	return true, "", "", sortedArtifactFormatDispatchList(aggregatedByFormat), nil
+	return true, hasPostCanaryReadyPod, "", "", sortedArtifactFormatDispatchList(aggregatedByFormat), nil
 }
 
 func (r *ModelDeploymentForgerReconciler) readRoleRuntimeEnvironmentForLaunch(

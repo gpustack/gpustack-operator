@@ -2346,9 +2346,12 @@ func (r *ModelDeploymentForgerReconciler) syncTargetForgerWindow(
 			case workercore.ModelDeploymentForgerRolePhasePromoting:
 				expiresAt := now.Add(failTTL)
 				if mdf.Spec.Rollout.SLOGate != nil && mdf.Spec.Rollout.SLOGate.Enabled {
+					activeArtifact := strings.TrimSpace(rs.ActiveKernelArtifact)
 					if slot, held := modelDeploymentReplacementSlotsOf(md).slotFor(rs.Name); held &&
 						slot.CanaryHold != nil &&
-						slot.CanaryHold.Verdict == "" &&
+						activeArtifact != "" &&
+						slot.CanaryHold.ArtifactName == activeArtifact &&
+						(slot.CanaryHold.Verdict == "" || slot.CanaryHold.Verdict == modelDeploymentCanaryVerdictPass) &&
 						slot.CanaryHold.HoldDeadline != nil &&
 						!slot.CanaryHold.HoldDeadline.IsZero() {
 						holdEnd := slot.CanaryHold.HoldDeadline.Time

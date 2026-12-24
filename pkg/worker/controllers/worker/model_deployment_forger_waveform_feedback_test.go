@@ -1055,6 +1055,87 @@ func TestCanaryWaveformSLOGate_DecodeRegressionAndRegimeCliffFailImmediatelyOnWi
 		assert.Equal(t, int32(0), holds[0].StabilizationWindows)
 	})
 
+	t.Run("regime cliff with both regimes negative (low=-2pct, medium=-12pct) is not shadowed by systematic regression", func(t *testing.T) {
+		t.Parallel()
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(2.0),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 269.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 30.0, 2.0, 98.0, 0.02, 80.0, 10.0, 512, 256),      // -2%
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 30.0, 2.0, 440.0, 0.02, 160.0, 15.0, 512, 256), // -12% cliff
+			},
+		}
+		whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1})
+		assert.Contains(t, whys[0], waveformReasonRegimeCliff)
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holds[0].Verdict)
+		assert.Equal(t, waveformReasonRegimeCliff, holds[0].WaveformReason)
+		assert.Equal(t, int32(0), holds[0].StabilizationWindows)
+	})
+
+	t.Run("decode ITL regression vetoes positive rampZ and minority noise-dip prefill asymmetry on W1", func(t *testing.T) {
+		t.Parallel()
+		// low has a tiny -0.1% noise dip with cold-cache TTFT asymmetry, while medium has a -4.8% pure decode ITL (+16.7%) regression
+		// AND noisy HalfWindowTokenRampZ=2.0. Neither rampZ nor the minority noise dip may defer W1.
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(2.0),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 288.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"low":    makeTestRegime("low", [2]int{1, 2}, 40, 30.0, 2.0, 99.9, 0.02, 80.0, 10.0, 512, 256),      // -0.1% noise dip
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 40, 30.0, 2.0, 476.0, 0.02, 103.0, 17.5, 512, 256), // -4.8% decode ITL +16.7%
+			},
+		}
+		whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseGW, []*runtimecontrol.GoodputWindowResponse{w1})
+		assert.Contains(t, whys[0], "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holds[0].Verdict)
+		assert.Equal(t, int32(0), holds[0].StabilizationWindows)
+	})
+
+	t.Run("dual-axis RPS failure honors HalfWindowRequestRampZ on W1 and rejects cross-axis delta comparison on W2", func(t *testing.T) {
+		t.Parallel()
+		baseNonStream := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 300.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 2.0, 300.0, 0.02, 0.0, 0.0, 512, 256),
+			},
+		}
+		// W1: GenTPS passes (300.0 == baseline), RPS fails (-4.0%), HalfWindowTokenRampZ=0.1 but HalfWindowRequestRampZ=1.8 -> defer W1 on RPS axis.
+		w1 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](40), PriorWindowCompleted: ptr.To[int64](40),
+			HalfWindowTokenRampZ:     ptr.To(0.1),
+			HalfWindowRequestRampZ:   ptr.To(1.8),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 1.92, GoodputGenerationTokensPerSecond: 300.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 1.92, 300.0, 0.02, 0.0, 0.0, 512, 256),
+			},
+		}
+		// W2: RPS recovers (+0.0%), but GenTPS now regresses (-3.0%). Even though -3.0% - (-4.0%) = +1.0pp >= +0.50pp,
+		// the failing metric axis switched from rps to gen_tps, so W2 must NOT defer!
+		w2 := &runtimecontrol.GoodputWindowResponse{
+			WindowSeconds: 60, TotalCompleted: 80, NGood: 80,
+			CompletedBeforeWindow: ptr.To[int64](120), PriorWindowCompleted: ptr.To[int64](80),
+			HalfWindowTokenRampZ:     ptr.To(0.1),
+			HalfWindowRequestRampZ:   ptr.To(0.1),
+			ArrivalRequestsPerSecond: 2.0, GoodputRequestsPerSecond: 2.0, GoodputGenerationTokensPerSecond: 291.0,
+			ConcurrencyRegimes: map[string]runtimecontrol.ConcurrencyRegimeMetrics{
+				"medium": makeTestRegime("medium", [2]int{3, 8}, 80, 60.0, 2.0, 291.0, 0.02, 0.0, 0.0, 512, 256),
+			},
+		}
+		whys, holds := runCanaryMultiWindowSequence(t, 60, "2", nil, nil, baseNonStream, []*runtimecontrol.GoodputWindowResponse{w1, w2})
+		require.Contains(t, whys[0], "stabilizing")
+		assert.Equal(t, int32(1), holds[0].StabilizationWindows)
+		assert.Equal(t, canaryMetricAxisRPS, holds[0].LastStabilizationAxis)
+		assert.Contains(t, whys[1], "CanarySLORegression")
+		assert.Equal(t, modelDeploymentCanaryVerdictFail, holds[1].Verdict)
+		assert.Equal(t, int32(1), holds[1].StabilizationWindows)
+	})
+
 	t.Run("hard floor breach (-9pct) and MaxErrorRate breach and maxStabilizationWindows=0 all fail immediately on W1", func(t *testing.T) {
 		t.Parallel()
 		// Hard floor breach (-9% < -8% floor) on single matched regime.

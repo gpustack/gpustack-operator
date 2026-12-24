@@ -130,6 +130,7 @@ type modelDeploymentCanaryHold struct {
 	InconclusiveWindows       int32                                         `json:"inconclusiveWindows,omitempty"`
 	StabilizationWindows      int32                                         `json:"stabilizationWindows,omitempty"`
 	LastStabilizationDeltaPct *float64                                      `json:"lastStabilizationDeltaPct,omitempty"`
+	LastStabilizationAxis     string                                        `json:"lastStabilizationAxis,omitempty"`
 	Verdict                   string                                        `json:"verdict,omitempty"`
 	Reason                    string                                        `json:"reason,omitempty"`
 	WaveformReason            string                                        `json:"waveformReason,omitempty"`
