@@ -762,7 +762,7 @@ def test_parity_contracts_v1_sha256_and_declarative_registries() -> None:
 
     assert (
         hashlib.sha256(registry_path.read_bytes()).hexdigest()
-        == "a59523ea82c4fe5182a3add6bb2133b99ca733bbcadb97ec252cac120555f740"
+        == "9a1528d9c86e53cd99ab5624389fbfb8bbd624e71c034c010c1e02b5dd28e711"
     )
     assert (
         hashlib.sha256(fixture_path.read_bytes()).hexdigest()
@@ -1657,3 +1657,84 @@ def test_vectorized_torch_discrete_nonfinite_and_error_branches(
             _FakeTensor([1.0], (1,), dtype="complex64"),
             _FakeTensor([1.0], (1,), dtype="complex64"),
         )
+
+
+def test_probe_validate_capture_unit_accepts_legacy_moe_and_rope_roles() -> None:
+    """Real MoE and RoPE CaptureUnits emitted by forgevo-plugin must pass probe validation."""
+    from gpustack_engine_sentinel.dtype_quant_registry import normalize_tensor_role
+    from gpustack_engine_sentinel.probe import validate_capture_unit
+
+    mfb_cu = {
+        "schemaVersion": "gpustack-forge-capture/v1",
+        "captureId": "op_moe_fused_block_289038ca99cf978b",
+        "kind": "custom_op",
+        "targetOp": "vllm::fused_moe",
+        "localKernelKey": "vllm/0.36/nvidia/sm_80/moe_fused_block/289038ca99cf978b",
+        "opFamily": "moe_fused_block",
+        "inputs": [
+            {
+                "name": "hidden_states",
+                "dtype": "bfloat16",
+                "shape": ["num_tokens", 2048],
+            },
+            {
+                "name": "w1",
+                "dtype": "bfloat16",
+                "shape": [64, 1536, 2048],
+                "role": "weight",
+            },
+            {
+                "name": "w2",
+                "dtype": "bfloat16",
+                "shape": [64, 2048, 768],
+                "role": "weight",
+            },
+            {
+                "name": "topk_weights",
+                "dtype": "float32",
+                "shape": ["num_tokens", 8],
+                "role": "topk_weights",
+            },
+            {
+                "name": "topk_ids",
+                "dtype": "int32",
+                "shape": ["num_tokens", 8],
+                "role": "routing",
+            },
+            {
+                "name": "expert_map",
+                "dtype": "int32",
+                "shape": [128],
+                "role": "expert_map",
+            },
+        ],
+        "outputs": [
+            {"name": "out", "dtype": "bfloat16", "shape": ["num_tokens", 2048]}
+        ],
+    }
+    validated = validate_capture_unit(mfb_cu)
+    assert validated["localKernelKey"] == mfb_cu["localKernelKey"]
+
+    for alias in (
+        "routing",
+        "expert_map",
+        "group_offsets",
+        "sorted_token_ids",
+        "routing_block_ids",
+        "num_tokens_post_padded",
+        "positions",
+        "topk_weights",
+        "cos_sin_cache",
+        "residual",
+        "tensor",
+    ):
+        assert normalize_tensor_role(alias) is not None
+
+    bad_cu = dict(mfb_cu)
+    bad_cu["inputs"] = [
+        {"name": "x", "dtype": "bfloat16", "shape": [4, 2048], "role": "bogus_role"}
+    ]
+    with pytest.raises(
+        ValueError, match="Unsupported CaptureUnit inputs\\[0\\]\\.role"
+    ):
+        validate_capture_unit(bad_cu)
