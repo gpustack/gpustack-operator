@@ -376,7 +376,7 @@ Key conventions:
 
 **Phase 2. Admission, router, rendering, artifacts, metrics/retirement, and scaler (parallel after T2).**
 
-- [ ] **T3 · Webhook admission rules (topology, CPU-only, version-line alignment, pause, exemptions)**
+- [x] **T3 · Webhook admission rules (topology, CPU-only, version-line alignment, pause, exemptions)**
       Blocked by: T2
       Owns: `pkg/worker/webhooks/worker/model_deployment*.go`
       Gate: review
