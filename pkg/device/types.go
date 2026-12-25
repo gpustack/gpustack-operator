@@ -93,7 +93,7 @@ type (
 		// ID is the universally unique identifier for this device.
 		ID string `json:"id" yaml:"id"`
 		// Index is the physical accelerator ordinal reported during device detection.
-		Index uint32 `json:"index,omitempty" yaml:"index,omitempty"`
+		Index uint32 `json:"index" yaml:"index"`
 		// Model is the device model or group name reported during device detection.
 		Model string `json:"model,omitempty" yaml:"model,omitempty"`
 		// Memory is the memory size of the device in MiB.
@@ -103,6 +103,8 @@ type (
 		// MemoryUtilization is the percentage of memory being used by the device, in the range of [0, 100].
 		MemoryUtilization uint32 `json:"memoryUtilization" yaml:"memoryUtilization"`
 		// CoresUtilization is the percentage of cores being used by the device, in the range of [0, 100].
+		// When MigEnabled is true, card-level CoresUtilization is unmeasured (left at 0) and must be
+		// ignored by consumers; live partition utilization is carried on Partitions[*].CoresUtilization.
 		CoresUtilization uint32 `json:"coresUtilization" yaml:"coresUtilization"`
 		// Temperature is the temperature of the device in Celsius.
 		Temperature uint32 `json:"temperature" yaml:"temperature"`
