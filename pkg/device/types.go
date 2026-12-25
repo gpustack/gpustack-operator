@@ -64,11 +64,38 @@ type (
 
 // Structures for device metrics.
 type (
+	// AcceleratorPartitionMetrics represents live telemetry for one hardware partition
+	// (such as an NVIDIA or T-Head MIG instance) on a physical accelerator.
+	AcceleratorPartitionMetrics struct {
+		// ID is the universally unique identifier for this partition.
+		ID string `json:"id" yaml:"id"`
+		// GPUInstanceID is the hardware GPU instance identifier on the parent accelerator.
+		GPUInstanceID uint32 `json:"gpuInstanceID" yaml:"gpuInstanceID"`
+		// Memory is the memory size of the partition in MiB.
+		Memory uint64 `json:"memory" yaml:"memory"`
+		// MemoryUsage is the memory used by the partition in MiB.
+		MemoryUsage uint64 `json:"memoryUsage" yaml:"memoryUsage"`
+		// MemoryUtilization is the percentage of memory being used by the partition, in the range of [0, 100].
+		MemoryUtilization uint32 `json:"memoryUtilization" yaml:"memoryUtilization"`
+		// CoresUtilization is the percentage of cores being used by the partition, in the range of [0, 100].
+		// Nil means unmeasured or unsupported rather than measured idle.
+		CoresUtilization *uint32 `json:"coresUtilization,omitempty" yaml:"coresUtilization,omitempty"`
+		// Temperature is the temperature of the parent accelerator in Celsius.
+		Temperature uint32 `json:"temperature" yaml:"temperature"`
+		// PowerUsage is the power used by the parent accelerator in Watts.
+		PowerUsage uint32 `json:"powerUsage" yaml:"powerUsage"`
+		// Unhealthy indicates whether the parent accelerator is unhealthy.
+		Unhealthy bool `json:"unhealthy" yaml:"unhealthy"`
+	}
 	// AcceleratorMetrics represents the metrics of the accelerator device,
 	// including its memory usage, core usage, temperature, and power consumption.
 	AcceleratorMetrics struct {
 		// ID is the universally unique identifier for this device.
 		ID string `json:"id" yaml:"id"`
+		// Index is the physical accelerator ordinal reported during device detection.
+		Index uint32 `json:"index,omitempty" yaml:"index,omitempty"`
+		// Model is the device model or group name reported during device detection.
+		Model string `json:"model,omitempty" yaml:"model,omitempty"`
 		// Memory is the memory size of the device in MiB.
 		Memory uint64 `json:"memory" yaml:"memory"`
 		// MemoryUsage is the memory used by the device in MiB.
@@ -83,6 +110,10 @@ type (
 		PowerUsage uint32 `json:"powerUsage" yaml:"powerUsage"`
 		// Unhealthy indicates whether the device is healthy or not.
 		Unhealthy bool `json:"unhealthy" yaml:"unhealthy"`
+		// MigEnabled indicates whether the physical accelerator is in MIG or hardware-partitioned mode.
+		MigEnabled bool `json:"migEnabled,omitempty" yaml:"migEnabled,omitempty"`
+		// Partitions holds live hardware partition telemetry for this physical accelerator.
+		Partitions []AcceleratorPartitionMetrics `json:"partitions,omitempty" yaml:"partitions,omitempty"`
 	}
 	// MetricsGroup represents a group of device metrics.
 	MetricsGroup struct {
