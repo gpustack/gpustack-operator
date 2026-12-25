@@ -1,6 +1,6 @@
 # Spec: Single-Node Accelerator Topology, Linux RDMA Link-Health Telemetry, Opt-In Controls, and RDMA Dashboard
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -384,7 +384,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: `deviceManager.metrics.{accelerator,interface}.enabled` and `deviceManager.topology.enabled` default to `true`, emit exact `--no-*` args in both hardware and mock DaemonSet branches when `false`, and pass `make generate chart`; `files/dashboards/rdma-observability.json` (`GPUStack RDMA Networking`, UID `gpustack-rdma-observability`, `schemaVersion: 39`, `uid: prometheus`) renders into `-dashboards-rdma` mounted at `/etc/dashboards/rdma`, uses `topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info)` on `group_left` joins, and passes updated `ci/test-standalone-monitoring.sh` (parsing RDMA metric descriptors) and `make lint chart`.
       Verify: `bash deploy/gpustack-operator/chart/ci/test-standalone-monitoring.sh && make lint chart`
 
-- [ ] **T9 · Documentation, Prometheus alerting rules, shared index, and final lint gate**
+- [x] **T9 · Documentation, Prometheus alerting rules, shared index, and final lint gate**
       Blocked by: T7, T8
       Owns: `docs/operate/observability.md`, `docs/reference/rdma-network-topology.md`, `docs/modules/rdma/operations.md`, `docs/reference/ascend-a5-matrix.md`, `docs/README.md`, `specs/2026-12-25-single-node-topology-and-rdma-link-health.md`
       Acceptance: Docs cover the 3 opt-out controls, `devices/<node>/topology`, `device-manager topology` CLI, 15 `gpustack_rdma_*` metric families, 4th `rdma` Grafana dashboard, copy-ready Prometheus alerting rules (`GPUStackNodeRDMALinkFlapping`, `GPUStackNodeRDMAUncorrectableFEC` with `topk(...)` RHS), and Ascend A5 UB affinity/counter boundaries; this spec is indexed in `docs/README.md`; all lint and package test gates pass cleanly.

@@ -11,6 +11,7 @@ rules.
 - [Selection policy](#selection-policy)
 - [Enabling NUMA alignment](#enabling-numa-alignment)
 - [Verification](#verification)
+- [Single-node topology](#single-node-topology)
 - [EFA engine images](#efa-engine-images)
 - [Troubleshooting](#troubleshooting)
 
@@ -349,6 +350,33 @@ wrong interface otherwise, and the failure looks like a fabric fault. Repeat the
 times: a path that passes some connections and fails others is a fabric problem to take to the
 network team, not a label to work around.
 
+## Single-node topology
+
+Inspect normalized single-node accelerator interconnects, physical *RDMA* ports, and GPU/NPU-to-RDMA
+locality on demand without bloating `Devices` objects in etcd:
+
+```bash
+kubectl get --raw /apis/worker.gpustack.ai/v1/devices/<node>/topology | jq
+```
+
+The `devices/<node>/topology` subresource proxies ready `device-manager` `Pod`s on `<node>` and
+merges per-manufacturer distance/tier/label matrices (`self`, `fast`, `switch`, `host`,
+`cross_cpu`, `unknown`), `crossCpuPairs`, `degradedPairs`, deduplicated physical `rdmaPorts`, and
+`(adapter, port)`-keyed `rdmaAffinities`.
+
+Run the one-shot CLI directly on a host to inspect the same topology alongside live *RDMA* port
+counters:
+
+```bash
+gpustack-operator device-manager topology --output yaml
+gpustack-operator device-manager topology --output json
+```
+
+Set `--no-topology` (`deviceManager.topology.enabled=false`) to disable topology and affinity
+probing. See [Observability](../../operate/observability.md) for `gpustack_rdma_*` Prometheus
+metrics, opt-out flags (`--no-accelerator-metrics`, `--no-interface-metrics`, `--no-topology`),
+the *RDMA* Grafana dashboard, and copy-ready Prometheus alerting rules.
+
 ## EFA engine images
 
 Official GPUStack runner images carry standard Mooncake wheels without EFA support (while the
@@ -420,6 +448,6 @@ allocatable counts remain `0` on EFA-only hosts.
 
 ---
 
-**See also** — [Accelerator Requests](../devices/requests.md) (`Pod` request rules and co-location conditions) · [RDMA Networking Walkthrough](../../walkthroughs/rdma/network-endpoints.md) (end-to-end endpoint verification) · [Preflight Checks](../devices/preflight.md) (bare-host RDMA link and kubelet topology checks)
+**See also** — [Accelerator Requests](../devices/requests.md) (`Pod` request rules and co-location conditions) · [RDMA Networking Walkthrough](../../walkthroughs/rdma/network-endpoints.md) (end-to-end endpoint verification) · [Preflight Checks](../devices/preflight.md) (bare-host RDMA link and kubelet topology checks) · [Observability](../../operate/observability.md) (RDMA metrics, opt-out flags, Grafana dashboard, and alerts)
 
 **Next** → [Preflight Checks](../devices/preflight.md) — validate node hardware, slicing, and RDMA links before workloads arrive.

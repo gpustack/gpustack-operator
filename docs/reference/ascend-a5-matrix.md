@@ -7,6 +7,7 @@ Ascend Atlas A5 (`AcceleratorType` *`status.detail.family`* `"950"`, `Ascend950P
 ## Contents
 
 - [Host prerequisites](#host-prerequisites)
+- [UB topology and RDMA](#ub-topology-and-rdma)
 - [Conditional host mounts](#conditional-host-mounts)
 - [ModelDeployment matrix](#modeldeployment-matrix)
 - [KVCacheBackend matrix](#kvcachebackend-matrix)
@@ -66,6 +67,30 @@ Components inspect `/etc/hixlep` through read-only `/host` (or via `device-manag
 `ModelDeployment` `Pod`s) and fall back to CANN 9.3 auto-generation when absent. When `/etc/hixlep`
 exists as a real non-symlink directory without the expected regular non-symlink endpoint file,
 startup fails closed (`SourceUnavailableError` or wrapper exit `1`).
+
+## UB topology and RDMA
+
+Ascend A5 separates two distinct *UB* planes across single-node topology, *RDMA* port discovery, and
+telemetry ownership:
+
+| Plane | Linux surface | Topology & Affinity | Counter scope |
+|---|---|---|---|
+| On-die scale-up *UB* / *URMA* | `/dev/ummu`, `/dev/uburma`, `topology.fabric` (`kind: ub`) | Pairwise `UB` (`fast`) between NPUs sharing a valid `ub` fabric domain | Not modeled as Linux *RDMA* ports |
+| *UB*-bus Host *RoCE* DPU | `/sys/bus/ub/devices`, `/sys/class/infiniband/hrn5_*` | NPU-to-NIC affinity via DCMI V2 `dcmiv2_get_topo_info_by_device_id_and_nic_name` (`TOPO_TYPE_UB = 8` → `UB`/`fast`; `9`/`10`/error → `UNK`) | Standard sysfs `hw_counters`/`counters` and host-netns `ethtool` on `gpustack_rdma_*` |
+
+- **DCMI V1 vs V2 enum gate**: `TOPO_TYPE_UB` (`8`) applies strictly under DCMI V2
+  (`in.dcmi.APIVersion() == dcmi.APIVersionV2`); under DCMI V1, `8` is `TOPO_TYPE_BUTT` and maps to
+  `UNK` before sysfs PCIe fallback.
+- **`ub-host-device-cni` netdev fallback**: When `ub-host-device-cni` moves an `ens*` interface into
+  a `Pod` netns, `device/net` disappears while `ports/<P>/gid_attrs/ndevs/*` keeps the interface name.
+  The *RDMA* reader preserves `netdev` metadata via `gid_attrs/ndevs/*` (skipping empty/`EINVAL`
+  slots), while host-netns `ifindex` checks silently skip container-moved netdevs for `ethtool` and
+  netdev stats without failing sysfs reads.
+- **Proprietary counter boundary**: `gpustack-operator` uses read-only sysfs and Generic Netlink
+  with zero CLI subprocesses. Proprietary HiNIC5 counters (`hinicadm5 counter`) and verbs object
+  counts (`rdma resource show`) belong to MindCluster `dpu-exporter`; disable
+  `deviceManager.metrics.interface.enabled` (`--no-interface-metrics`) when delegating *RDMA*
+  telemetry externally.
 
 ## Conditional host mounts
 
@@ -287,4 +312,4 @@ modelTransfer:
 
 ---
 
-**See also** — [Vendor Prerequisites](../getting-started/vendor-prerequisites.md#ascend) (Ascend host setup) · [Preflight Checks](../modules/devices/preflight.md#ascend-a5-host-checks) (A5 preflight checks) · [Prefill and Decode](../modules/model-deployment/prefill-decode.md#ascend-a5-topologies) (`ModelDeployment` A5 topologies) · [KV Cache Backend](../modules/kv-cache/backend.md#ascend) (`CANN` cache members) · [Remote Weight Delivery](../modules/model-delivery/remote.md#ascend) (Ascend remote transfer) · [Parameters](model-deployment-parameters.md#transfer-parameters) (synthesized transfer keys)
+**See also** — [Vendor Prerequisites](../getting-started/vendor-prerequisites.md#ascend) (Ascend host setup) · [Preflight Checks](../modules/devices/preflight.md#ascend-a5-host-checks) (A5 preflight checks) · [Network Topology](rdma-network-topology.md#single-node-accelerator-topology) (single-node topology and 13 RDMA counters) · [Prefill and Decode](../modules/model-deployment/prefill-decode.md#ascend-a5-topologies) (`ModelDeployment` A5 topologies) · [KV Cache Backend](../modules/kv-cache/backend.md#ascend) (`CANN` cache members) · [Remote Weight Delivery](../modules/model-delivery/remote.md#ascend) (Ascend remote transfer) · [Parameters](model-deployment-parameters.md#transfer-parameters) (synthesized transfer keys)

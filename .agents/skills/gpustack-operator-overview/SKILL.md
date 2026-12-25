@@ -63,9 +63,9 @@ page is the `gpustack-operator-docs` skill. Every page is listed in
 
 ### Grafana dashboard inventory
 
-Three independent per-module Grafana dashboards ship under
+Four independent per-module Grafana dashboards ship under
 `deploy/gpustack-operator/chart/files/dashboards/` and are provisioned by separate `ConfigMap`s into
-`/etc/dashboards/{forger,devices,instances}` (`foldersFromFilesStructure: true`, datasource
+`/etc/dashboards/{forger,devices,instances,rdma}` (`foldersFromFilesStructure: true`, datasource
 `uid: prometheus`; see [observability.md](../../../docs/operate/observability.md) and
 [monitoring templates](../../../deploy/gpustack-operator/chart/templates/monitoring/)):
 
@@ -74,6 +74,7 @@ Three independent per-module Grafana dashboards ship under
 | `forger` | [Model Deployment](../../../docs/README.md#model-deployment) | `gpustack-forger-live-observability` | `<grafana-fullname>-dashboards-forger` | [forger-live-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json) |
 | `devices` | [Heterogeneous Devices](../../../docs/README.md#heterogeneous-devices) | `gpustack-devices-observability` | `<grafana-fullname>-dashboards-devices` | [devices-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) |
 | `instances` | [GPU Instances](../../../docs/README.md#gpu-instances) | `gpustack-instances-observability` | `<grafana-fullname>-dashboards-instances` | [instances-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) |
+| `rdma` | [RDMA Networking](../../../docs/README.md#rdma-networking) | `gpustack-rdma-observability` | `<grafana-fullname>-dashboards-rdma` | [rdma-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json) |
 
 ## Contributor invariants
 
