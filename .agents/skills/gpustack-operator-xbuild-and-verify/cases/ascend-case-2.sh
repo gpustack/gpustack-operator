@@ -13,8 +13,9 @@
 #      libvruntime.so (libdcmi must be loaded or the weak dcmi_* symbols segfault —
 #      see references/ascend-ld-preload-and-libdcmi.md)
 #   4. docker run (ascend runtime, ASCEND_VISIBLE_DEVICES, ENPU_DSMI_HOOK=1) the staged
-#      enpu-monitor; ENPU_DSMI_HOOK=1 matches the product default the Ascend allocator
-#      injects into every sliced container
+#      enpu-monitor --diagnose; ENPU_DSMI_HOOK=1 matches the product default the Ascend
+#      allocator injects into every sliced container, and --diagnose keeps ENPU_LOG_LEVEL
+#      active (since ubs-virt 6815d64e, plain enpu-monitor silences init/config logs)
 #   5. assert: all 6 config fields loaded, "Successfully to initialize", and the
 #      enpu-monitor Aicore/Memory quota lines match the config
 #
@@ -61,7 +62,7 @@ log="$(docker run --rm --runtime=ascend -e ASCEND_VISIBLE_DEVICES="${NPU}" -e EN
   -v "${cfg}:/etc/enpu/vcann-rt/npu_info.config:ro" \
   -v "${pre}:/etc/ld.so.preload:ro" \
   -v /dev/shm:/dev/shm \
-  "${IMG}" /opt/enpu/vcann-rt/tools/enpu-monitor 2>&1)"
+  "${IMG}" /opt/enpu/vcann-rt/tools/enpu-monitor --diagnose 2>&1)"
 
 n="$(echo "${log}" | grep -c 'Success to load config')"
 [ "${n}" -ge 6 ] && row PASS "config fields loaded" "${n}/6" || { row FAIL "config fields loaded" "${n}/6"; fails=$((fails+1)); }
