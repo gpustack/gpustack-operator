@@ -23,12 +23,12 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | Query `ModelArtifact` and `NodeModelStore` public APIs | [Model Artifact API](model-delivery-artifact-api.md) | [Model Artifact](../modules/model-delivery/artifact.md) |
 | Inspect `NodeModelStore` fields, CSI mounts and eviction | [Node Model Store](model-delivery-node-store.md) | [Model Store Operations](../modules/model-delivery/operations.md) |
 | Check source RAM math, reader protocol and ModelExpress env | [Remote Weight Delivery Internals](model-delivery-remote-internals.md) | [Remote Weight Delivery](../modules/model-delivery/remote.md) |
-| Inspect owned keys, render versions and refusal catalog | [Model Deployment Internals](model-deployment-internals.md) | [Configuration](../modules/model-deployment/configuration.md) |
-| Check synthesized engine, router and transfer parameters | [Parameters](model-deployment-parameters.md) | [Configuration](../modules/model-deployment/configuration.md) |
-| Query `ModelDeployment` metrics subresource and series | [Model Deployment Metrics](model-deployment-metrics.md) | [Model Deployment Scaling](../modules/model-deployment/scaling.md) |
-| Look up `ModelDeployment` status fields and conditions | [Model Deployment Status](model-deployment-status.md) | [Model Deployment Routing](../modules/model-deployment/routing.md), [Online Runtime Control](../modules/model-deployment/runtime-control.md) |
-| Check replica PreStop drain and retirement budgets | [Model Deployment Shutdown](model-deployment-shutdown.md) | [Configuration](../modules/model-deployment/configuration.md), [Model Deployment Scaling](../modules/model-deployment/scaling.md) |
-| Check capacity-prior math, normalization and status schemas | [Scaling Internals](model-deployment-scaling-internals.md) | [Model Deployment Scaling](../modules/model-deployment/scaling.md) |
+| Inspect owned keys, render versions and refusal catalog | [Model Deployment Internals](model-deployment-internals.md) | [Configuration](../modules/model-deployment/configuration.md), [Disaggregated Tokenization](../modules/model-deployment/disaggregated-tokenization.md) |
+| Check synthesized engine, router and transfer parameters | [Parameters](model-deployment-parameters.md) | [Configuration](../modules/model-deployment/configuration.md), [Disaggregated Tokenization](../modules/model-deployment/disaggregated-tokenization.md) |
+| Query `ModelDeployment` metrics subresource and series | [Model Deployment Metrics](model-deployment-metrics.md) | [Model Deployment Scaling](../modules/model-deployment/scaling.md), [Disaggregated Tokenization](../modules/model-deployment/disaggregated-tokenization.md) |
+| Look up `ModelDeployment` status fields and conditions | [Model Deployment Status](model-deployment-status.md) | [Model Deployment Routing](../modules/model-deployment/routing.md), [Online Runtime Control](../modules/model-deployment/runtime-control.md), [Disaggregated Tokenization](../modules/model-deployment/disaggregated-tokenization.md) |
+| Check replica PreStop drain and retirement budgets | [Model Deployment Shutdown](model-deployment-shutdown.md) | [Configuration](../modules/model-deployment/configuration.md), [Model Deployment Scaling](../modules/model-deployment/scaling.md), [Disaggregated Tokenization](../modules/model-deployment/disaggregated-tokenization.md) |
+| Check capacity-prior math, normalization and status schemas | [Scaling Internals](model-deployment-scaling-internals.md) | [Model Deployment Scaling](../modules/model-deployment/scaling.md), [Disaggregated Tokenization](../modules/model-deployment/disaggregated-tokenization.md) |
 | Compare scaler algorithms on deterministic synthetic load | [Model Deployment Scaling Simulation](model-deployment-scaling-simulation.md) | [Model Deployment Scaling Benchmark](../modules/model-deployment/scaling-benchmark.md) |
 | Inspect `LocalKernelKey`, `ForgeSandbox`, FlashInfer, `/ingest/v1/trees`, SLO gate, and metrics | [Model Deployment Forger Internals](model-deployment-forger-internals.md) | [Model Deployment Forger](../modules/model-deployment/forger.md) |
 | Query `Instance` utilization subresource and node gauges | [Instance Metrics Reference](instances-metrics.md) | [GPU Instance Operations](../modules/instances/operations.md) |
@@ -60,7 +60,9 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | `MX_SERVER_ADDRESS`, `MX_ARTIFACT_TRANSFER`, `MX_LOAD_PLUGIN`, `RdmaStrategy`, `GpustackLoadStrategy` | ModelExpress | [Remote Weight Delivery Internals](model-delivery-remote-internals.md#modelexpress-internals) |
 | `modeldeployment.gpustack.ai/pod-spec-hash`, `render-version`, `min-render-version`, `ASCEND_BASE_PORT` | Internals | [Model Deployment Internals](model-deployment-internals.md#pod-labels-and-annotations) |
 | `modelDeploymentOwnedKeys`, `extraArgs`, `roles[].command` | Rendering | [Parameters](model-deployment-parameters.md#override-tiers) |
-| `modeldeployments/<name>/metrics` | Subresource | [Model Deployment Metrics](model-deployment-metrics.md#subresource) |
+| `Tokenize`, `role-kind: tokenize`, `vllm launch render` | Tokenization | [Model Deployment Internals](model-deployment-internals.md#pod-labels-and-annotations), [Parameters](model-deployment-parameters.md#serving-and-parallelism) |
+| `token-producer`, `forward-prompt-token-ids`, `--forward-prompt-token-ids`, `delivery=metadata` | Tokenization | [Parameters](model-deployment-parameters.md#router-parameters), [Parameters](model-deployment-parameters.md#weight-delivery-parameters) |
+| `modeldeployments/<name>/metrics`, `modelDeploymentTokenizeNoRequestGauge` | Subresource | [Model Deployment Metrics](model-deployment-metrics.md#subresource), [Model Deployment Metrics](model-deployment-metrics.md#missing-and-partial-samples) |
 | `status.phase`, `status.roleSummary`, `status.retirement`, `status.roles[].groups` | Status field | [Model Deployment Status](model-deployment-status.md#status) |
 | `DomainRegistered`, `BindingNotFound`, `BindingNotReady` | Condition | [Model Deployment Status](model-deployment-status.md#domainregistered) |
 | `QuotaReserved`, `PodGroupIncomplete`, `PreemptedInPart`, `Parked` | Condition | [Model Deployment Status](model-deployment-status.md#quotareserved) |
@@ -78,7 +80,9 @@ tables, raw captures and deterministic simulations; public guides own operator p
 | `knowledgePacks`, `snapshot-manifest.json`, `forger-state-attestation`, `registryExports`, `sloGate`, `sloFingerprint`, `/gpustack/v1/goodput_window`, `GoodputObserver`, `forger-window`, `usage-summary.json` | Forger | [Model Deployment Forger Internals](model-deployment-forger-internals.md#sandbox-pod-contract) |
 | `gpustack-engine-sentinel`, `/gpustack/v1/ready`, `gpustack_engine_sentinel.drain` | Runtime | [Model Deployment Shutdown](model-deployment-shutdown.md#drain-window), [Online Runtime Control](../modules/model-deployment/runtime-control.md) |
 | `Withdrawing`, `Draining`, `Settling`, `Aborted` | Lifecycle | [Model Deployment Shutdown](model-deployment-shutdown.md#retirement-protocol) |
+| `modelDeploymentRetirementUnqueuedWithdrawn`, `Unqueued roles` | Lifecycle | [Model Deployment Shutdown](model-deployment-shutdown.md#unqueued-roles) |
 | `ModelDeploymentScalerCapacityPriorCatalog`, `compatibilityFingerprint`, `resolvedCapacityPriors` | Scaling | [Scaling Internals](model-deployment-scaling-internals.md#capacity-prior-catalog) |
+| `Tokenize role exclusion` | Scaling | [Scaling Internals](model-deployment-scaling-internals.md#tokenize-role-exclusion) |
 | `Proportional`, `TokenThroughput`, `Predictive` | Simulation | [Model Deployment Scaling Simulation](model-deployment-scaling-simulation.md#fixture-and-provenance) |
 | `instances/<name>/metrics`, `gpustack_instance_*` | Subresource | [Instance Metrics Reference](instances-metrics.md#subresource) |
 

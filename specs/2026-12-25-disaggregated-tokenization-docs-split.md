@@ -1,6 +1,6 @@
 # Spec: Disaggregated Tokenization Documentation and Benchmark Split
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -439,7 +439,7 @@ Key conventions:
 
 **Phase 3. Navigation, index, hub registration, and full site verification.**
 
-- [ ] **T5 · Register pages across site navigation, indexes, page-map, and verify full site build**
+- [x] **T5 · Register pages across site navigation, indexes, page-map, and verify full site build**
       Blocked by: T3, T4
       Owns: `site/data/navigation.yaml`, `docs/README.md`, `docs/modules/model-deployment/_index.md`, `docs/reference/README.md`, `.agents/skills/gpustack-operator-docs/references/page-map.md`
       Acceptance: Registers `disaggregated-tokenization` (`Disaggregated Tokenization`) and child `disaggregated-tokenization-benchmark` (`Benchmark`) immediately after `encode-prefill-decode-benchmark` in `site/data/navigation.yaml` (`order`, `children`, `labels`). Adds both pages in exact navigation order with exact H1 parity to `docs/README.md` (`## Module map` and `## All pages`) and indexes this spec in `Model Deployment` `Specs`. Adds `Disaggregated Tokenization` and `Disaggregated Tokenization Benchmark` to `docs/modules/model-deployment/_index.md`. Updates `docs/reference/README.md` task routing and exact aliases pointing to `disaggregated-tokenization.md` and updated reference sections. Updates `page-map.md` with `Owns` / `Never` entries for both new pages and updated boundaries for `encode-prefill-decode.md`, `encode-prefill-decode-benchmark.md`, and `prefill-decode.md`. Full automated gates and production-baseURL Hugo build pass with verified sidebar hierarchy, breadcrumbs, H1 alignment, `/llms.txt`, and `/reference/*.md` exports.
