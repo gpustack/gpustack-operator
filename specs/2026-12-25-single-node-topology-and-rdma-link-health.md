@@ -336,7 +336,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: `pkg/device` defines `TopologyTier`, `DistanceToTopologyTier`, `DeviceTopologyMatrix`, `NormalizedTopology`, `NormalizeTopology`, optional `AcceleratorTopologyDetector`, `NormalizePCIBDF`, symlink-confined `GetPCIDeviceDistance` / `ComputeGPUNICDistances` (`SELF`/`PIX`/`PXB`/`PHB`/`NODE`/`SYS`/`UNK` without modifying `BusDistance`), `RDMAPortInfo`, `RDMAPortCounters`, and the 13 canonical counter names; table-driven unit tests cover pair-bridged hosts, 0-active-lane NVSwitch degradation, partial-lane degradation, unpopulated `0` off-diagonal normalization, BDF validation, sysfs symlink confinement, and `numa_node = -1`.
       Verify: `CGO_ENABLED=1 go test -race -count=1 ./pkg/device/...`
 
-- [ ] **T2 · Linux RDMA physical port/13-counter reader and Generic Netlink `ethtool`**
+- [x] **T2 · Linux RDMA physical port/13-counter reader and Generic Netlink `ethtool`**
       Blocked by: T1
       Owns: `pkg/devicemanager/detector/rdma_health.go`, `pkg/devicemanager/detector/rdma_health_linux.go`, `pkg/devicemanager/detector/rdma_health_other.go`, `pkg/devicemanager/detector/rdma_health_test.go`, `pkg/devicemanager/detector/ethtool_netlink.go`, `pkg/devicemanager/detector/ethtool_netlink_linux.go`, `pkg/devicemanager/detector/ethtool_netlink_other.go`, `pkg/devicemanager/detector/ethtool_netlink_test.go`
       Gate: review
