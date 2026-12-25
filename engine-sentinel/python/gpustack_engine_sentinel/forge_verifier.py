@@ -5371,7 +5371,7 @@ def _run_isolated_candidate_subprocess(
     graph_reps: int = 1,
     is_mutable: bool = False,
     cuda_sync: Callable[[], Any] | None = None,
-    pre_ref_wakeup: Callable[[], Any] | None = None,
+    pre_ref_wakeup: Callable[[float], Any] | None = None,
     timeout_seconds: float = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
     destination_passing_style: bool = False,
     op_family: str = "",
@@ -5548,7 +5548,7 @@ def _run_isolated_candidate_subprocess(
                 )
                 if attempt == 0:
                     if callable(pre_ref_wakeup):
-                        pre_ref_wakeup()
+                        pre_ref_wakeup(deadline)
                     wl_ref = [
                         float(run_ref_bench_iter(b_iter))
                         for b_iter in range(bench_iters)
@@ -7074,7 +7074,9 @@ def _evaluate_entry_with_isolated_candidate(
                 graph_reps=parent_graph_reps,
                 is_mutable=is_mutable,
                 cuda_sync=cuda_sync,
-                pre_ref_wakeup=lambda: run_gpu_clock_wakeup(torch, device=device),
+                pre_ref_wakeup=lambda deadline: run_gpu_clock_wakeup(
+                    torch, device=device, deadline_monotonic=deadline
+                ),
                 destination_passing_style=destination_passing_style,
                 op_family=op_family,
                 out_dtype=out_dtype,

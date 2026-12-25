@@ -4619,12 +4619,12 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
         "outputs": [{"name": "y", "shape": ["num_tokens", 2], "dtype": "float32"}],
     }
 
-    wakeup_calls = [0]
+    wakeup_deadlines: list[float | None] = []
     monkeypatch.setattr(
         fv,
         "run_gpu_clock_wakeup",
-        lambda _t, *, device, **_kw: (
-            wakeup_calls.__setitem__(0, wakeup_calls[0] + 1)
+        lambda _t, *, device, deadline_monotonic=None, **_kw: (
+            wakeup_deadlines.append(deadline_monotonic)
             or {"ran": False, "iterations": 0, "elapsed_ms": 0.0}
         ),
     )
@@ -4632,7 +4632,7 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
     def _fake_subproc(**kwargs: Any) -> tuple[list[list[float]], list[list[float]]]:
         pre_wakeup = kwargs.get("pre_ref_wakeup")
         assert callable(pre_wakeup)
-        pre_wakeup()
+        pre_wakeup(1234.5)
         return [[0.00812], [0.01312]], [[0.00795], [0.01335]]
 
     monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fake_subproc)
@@ -4650,7 +4650,7 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
         capture_unit=cu,
         engine_plugin=stub_plugin,  # type: ignore[arg-type]
     )
-    assert wakeup_calls[0] == 1
+    assert wakeup_deadlines == [1234.5]
     assert eval_res["performance"]["bucket_medians"] == [
         {"bucket": "num_tokens=1", "ref_us": 8.12, "cand_us": 7.95},
         {"bucket": "num_tokens=128", "ref_us": 13.12, "cand_us": 13.35},
@@ -4712,6 +4712,7 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
             lambda _b: (sub_events.append("ref_bench"), 0.01)[1],
         )
 
+    sub_deadlines: list[float] = []
     ref_s, cand_s = fv._run_isolated_candidate_subprocess(
         lib_path=lib_path,
         entrypoint="run",
@@ -4722,7 +4723,11 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
         prepare_warmup_step=_prep_warm,
         prepare_bench_attempt=_prep_bench,
         prepare_post_bench_verify=lambda _wl: (sample_in, sample_out),
-        pre_ref_wakeup=lambda: sub_events.append("pre_ref_wakeup"),
+        pre_ref_wakeup=lambda dl: (
+            sub_events.append("pre_ref_wakeup"),
+            sub_deadlines.append(dl),
+        ),
+        timeout_seconds=15.0,
         op_family="rmsnorm",
         out_dtype="float32",
         ordered_input_names=["x"],
@@ -4730,3 +4735,4 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
     assert len(ref_s) == 1 and len(cand_s) == 1
     assert "pre_ref_wakeup" in sub_events
     assert sub_events.index("pre_ref_wakeup") < sub_events.index("ref_bench")
+    assert len(sub_deadlines) == 1 and sub_deadlines[0] > 0.0
