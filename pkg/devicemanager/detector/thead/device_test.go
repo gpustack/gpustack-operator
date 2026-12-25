@@ -1,11 +1,13 @@
 package thead
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -25,10 +27,34 @@ const hgmlFixtureSource = `
 
 static int init_calls = 0;
 static int is_initialized = 0;
+static unsigned long next_gpm_sample = 100;
 
 static const char *fixture_env(const char *name) {
     const char *value = getenv(name);
     return value == NULL ? "" : value;
+}
+
+static void log_event(const char *event) {
+    const char *path = fixture_env("GPUSTACK_TEST_HGML_LOG");
+    if (path[0] == '\0')
+        return;
+    FILE *f = fopen(path, "a");
+    if (f == NULL)
+        return;
+    fprintf(f, "%s\n", event);
+    fclose(f);
+}
+
+static int is_mig_handle(hgmlDevice_t device) {
+    return (uintptr_t)device.handle >= 0x10000U;
+}
+
+static unsigned int mig_parent_index(hgmlDevice_t device) {
+    return (unsigned int)(((uintptr_t)device.handle - 0x10000U) / 16U);
+}
+
+static unsigned int mig_slot_index(hgmlDevice_t device) {
+    return (unsigned int)(((uintptr_t)device.handle - 0x10000U) % 16U);
 }
 
 static unsigned int device_index(hgmlDevice_t device) {
@@ -81,6 +107,13 @@ hgmlReturn_t hgmlDeviceGetHandleByIndex_v2(unsigned int index, hgmlDevice_t *dev
 }
 
 hgmlReturn_t hgmlDeviceGetUUID(hgmlDevice_t device, char *uuid, unsigned int length) {
+    if (is_mig_handle(device)) {
+        const char *prefix = fixture_env("GPUSTACK_TEST_HGML_MIG_UUID_PREFIX");
+        if (prefix[0] == '\0')
+            prefix = "MIG";
+        snprintf(uuid, length, "%s-%u-%u", prefix, mig_parent_index(device), mig_slot_index(device));
+        return HGML_SUCCESS;
+    }
     unsigned int idx = device_index(device);
     hgmlReturn_t ret = maybe_fail_device("uuid", idx);
     if (ret != HGML_SUCCESS)
@@ -117,6 +150,13 @@ hgmlReturn_t hgmlDeviceGetMinorNumber(hgmlDevice_t device, unsigned int *minorNu
 }
 
 hgmlReturn_t hgmlDeviceGetMemoryInfo_v2(hgmlDevice_t device, hgmlMemory_v2_t *memory) {
+    if (is_mig_handle(device)) {
+        unsigned int slot = mig_slot_index(device);
+        memory->total = 16384ULL << 20;
+        memory->used = (unsigned long long)(slot + 1U) * (1024ULL << 20);
+        memory->free = memory->total - memory->used;
+        return HGML_SUCCESS;
+    }
     unsigned int idx = device_index(device);
     hgmlReturn_t ret = maybe_fail_device("memory", idx);
     if (ret != HGML_SUCCESS)
@@ -128,6 +168,13 @@ hgmlReturn_t hgmlDeviceGetMemoryInfo_v2(hgmlDevice_t device, hgmlMemory_v2_t *me
 }
 
 hgmlReturn_t hgmlDeviceGetMemoryInfo(hgmlDevice_t device, hgmlMemory_t *memory) {
+    if (is_mig_handle(device)) {
+        unsigned int slot = mig_slot_index(device);
+        memory->total = 16384ULL << 20;
+        memory->used = (unsigned long long)(slot + 1U) * (1024ULL << 20);
+        memory->free = memory->total - memory->used;
+        return HGML_SUCCESS;
+    }
     unsigned int idx = device_index(device);
     hgmlReturn_t ret = maybe_fail_device("memory", idx);
     if (ret != HGML_SUCCESS)
@@ -137,6 +184,134 @@ hgmlReturn_t hgmlDeviceGetMemoryInfo(hgmlDevice_t device, hgmlMemory_t *memory) 
     memory->used = 0;
     return HGML_SUCCESS;
 }
+
+hgmlReturn_t hgmlDeviceGetUtilizationRates(hgmlDevice_t device, hgmlUtilization_t *utilization) {
+    unsigned int idx = device_index(device);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "util_rates:%u", idx);
+    log_event(buf);
+    const char *gpu_env = fixture_env("GPUSTACK_TEST_HGML_GPU_UTIL");
+    utilization->gpu = gpu_env[0] == '\0' ? 0U : (unsigned int)strtoul(gpu_env, NULL, 10);
+    utilization->memory = 0U;
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlDeviceGetTemperature(hgmlDevice_t device, hgmlTemperatureSensors_t sensorType,
+                                      unsigned int *temp) {
+    (void)device;
+    (void)sensorType;
+    *temp = 55U;
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlDeviceGetPowerUsage(hgmlDevice_t device, unsigned int *power) {
+    (void)device;
+    *power = 150000U;
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlDeviceGetMaxMigDeviceCount(hgmlDevice_t device, unsigned int *count) {
+    (void)device;
+    const char *cnt_env = fixture_env("GPUSTACK_TEST_HGML_MIG_COUNT");
+    *count = cnt_env[0] == '\0' ? 0U : (unsigned int)strtoul(cnt_env, NULL, 10);
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlDeviceGetMigDeviceHandleByIndex(hgmlDevice_t device, unsigned int index,
+                                                 hgmlDevice_t *migDevice) {
+    const char *cnt_env = fixture_env("GPUSTACK_TEST_HGML_MIG_COUNT");
+    unsigned int max_cnt = cnt_env[0] == '\0' ? 0U : (unsigned int)strtoul(cnt_env, NULL, 10);
+    if (index >= max_cnt)
+        return HGML_ERROR_NOT_FOUND;
+    unsigned int parent = device_index(device);
+    migDevice->handle = (struct hgmlDevice_st *)(uintptr_t)(0x10000U + parent * 16U + index);
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlDeviceGetGpuInstanceId(hgmlDevice_t device, unsigned int *id) {
+    if (!is_mig_handle(device))
+        return HGML_ERROR_INVALID_ARGUMENT;
+    const char *gi_err = fixture_env("GPUSTACK_TEST_HGML_MIG_GI_ERR");
+    if (gi_err[0] != '\0')
+        return (hgmlReturn_t)atoi(gi_err);
+    if (strcmp(fixture_env("GPUSTACK_TEST_HGML_SHARED_GI"), "true") == 0) {
+        *id = 1U;
+        return HGML_SUCCESS;
+    }
+    *id = mig_slot_index(device) + 1U;
+    return HGML_SUCCESS;
+}
+
+#ifndef OMIT_GPM_SYMBOLS
+hgmlReturn_t hgmlGpmQueryDeviceSupport(hgmlDevice_t device, hgmlGpmSupport_t *gpmSupport) {
+    unsigned int idx = device_index(device);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "gpm_support:%u", idx);
+    log_event(buf);
+    if (gpmSupport == NULL || gpmSupport->version != HGML_GPM_SUPPORT_VERSION)
+        return HGML_ERROR_ARGUMENT_VERSION_MISMATCH;
+    const char *mode = fixture_env("GPUSTACK_TEST_HGML_GPM_SUPPORT");
+    if (strcmp(mode, "unsupported") == 0)
+        return HGML_ERROR_NOT_SUPPORTED;
+    if (strcmp(mode, "zero") == 0) {
+        gpmSupport->isSupportedDevice = 0U;
+        return HGML_SUCCESS;
+    }
+    if (strcmp(mode, "no_permission") == 0)
+        return HGML_ERROR_NO_PERMISSION;
+    if (strcmp(mode, "driver_err") == 0)
+        return HGML_ERROR_UNKNOWN;
+    gpmSupport->isSupportedDevice = 1U;
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlGpmSampleAlloc(hgmlGpmSample_t *gpmSample) {
+    gpmSample->handle = (struct hgmlGpmSample_st *)(uintptr_t)(++next_gpm_sample);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "gpm_sample_alloc:%lu", (unsigned long)(uintptr_t)gpmSample->handle);
+    log_event(buf);
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlGpmSampleFree(hgmlGpmSample_t gpmSample) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "gpm_sample_free:%lu", (unsigned long)(uintptr_t)gpmSample.handle);
+    log_event(buf);
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlGpmSampleGet(hgmlDevice_t device, hgmlGpmSample_t gpmSample) {
+    (void)gpmSample;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "gpm_sample_get:%u", device_index(device));
+    log_event(buf);
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlGpmMigSampleGet(hgmlDevice_t device, unsigned int gpuInstanceId,
+                                 hgmlGpmSample_t gpmSample) {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "gpm_mig_sample_get:%u:%u:%lu",
+             device_index(device), gpuInstanceId, (unsigned long)(uintptr_t)gpmSample.handle);
+    log_event(buf);
+    return HGML_SUCCESS;
+}
+
+hgmlReturn_t hgmlGpmMetricsGet(hgmlGpmMetricsGet_t *metricsGet) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "gpm_metrics_get:%u", metricsGet ? metricsGet->numMetrics : 0U);
+    log_event(buf);
+    if (metricsGet == NULL || metricsGet->version != HGML_GPM_METRICS_GET_VERSION)
+        return HGML_ERROR_ARGUMENT_VERSION_MISMATCH;
+    const char *val_env = fixture_env("GPUSTACK_TEST_HGML_GPM_SM_UTIL");
+    double val = val_env[0] == '\0' ? 73.6 : strtod(val_env, NULL);
+    for (unsigned int i = 0; i < metricsGet->numMetrics; i++) {
+        metricsGet->metrics[i].hgmlReturn = HGML_SUCCESS;
+        metricsGet->metrics[i].value = val;
+    }
+    return HGML_SUCCESS;
+}
+#endif
 
 hgmlReturn_t hgmlDeviceGetMigMode(hgmlDevice_t device, unsigned int *currentMode,
                                   unsigned int *pendingMode) {
@@ -213,19 +388,20 @@ hgmlReturn_t hgmlDeviceGetGpuInstancePossiblePlacements_v2(hgmlDevice_t device,
 }
 `
 
-func compileHGMLFixture(t *testing.T) string {
+func compileHGMLFixture(t *testing.T, extraFlags ...string) string {
 	t.Helper()
 
 	dir := t.TempDir()
 	src := filepath.Join(dir, "fixture_hgml.c")
 	require.NoError(t, os.WriteFile(src, []byte(hgmlFixtureSource), 0o600))
 
-	flags := make([]string, 0, 6)
+	flags := make([]string, 0, 6+len(extraFlags))
 	if runtime.GOOS == "darwin" {
 		flags = append(flags, "-dynamiclib")
 	} else {
 		flags = append(flags, "-shared", "-fPIC")
 	}
+	flags = append(flags, extraFlags...)
 	flags = append(flags, "-I../../../../binding/hgml", src, "-o", filepath.Join(dir, "libhgml.so"))
 	output, err := exec.Command("cc", flags...).CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -959,6 +1135,348 @@ func TestMigCardFaultIsolation(t *testing.T) {
 				"LD_LIBRARY_PATH="+dir,
 				"DYLD_LIBRARY_PATH="+dir,
 			)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+		})
+	}
+}
+
+func countFixtureEvents(t *testing.T, logPath, prefix string) int {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	require.NoError(t, err)
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line != "" && strings.HasPrefix(line, prefix) {
+			count++
+		}
+	}
+	return count
+}
+
+// TestWholeCardAndMigGpmMonitor exercises the full fake HGML shared-library path for whole-card
+// utilization parity, MIG skip and partition GPM collection, tick-cache reuse in
+// MonitorAcceleratorPartitions, cached MigEnabled preservation, failed-pass cache clearing,
+// unsupported HGML driver graceful degradation, and Close() sample release.
+func TestWholeCardAndMigGpmMonitor(t *testing.T) {
+	if scenario := os.Getenv("GPUSTACK_TEST_HGML_GPM_SCENARIO"); scenario != "" {
+		logPath := os.Getenv("GPUSTACK_TEST_HGML_LOG")
+		det := New(device.DetectorOptions{})
+		partDet, ok := det.(device.AcceleratorPartitionDetector)
+		require.True(t, ok)
+		closer, ok := det.(io.Closer)
+		require.True(t, ok)
+
+		switch scenario {
+		case "whole_card_non_mig", "whole_card_mig_mode_not_supported":
+			metrics, err := det.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+
+			acc := metrics[0].Accelerators[0]
+			assert.Equal(t, "PPU-0", acc.ID)
+			assert.Equal(t, uint32(68), acc.CoresUtilization)
+			assert.False(t, acc.MigEnabled)
+			assert.Empty(t, acc.Partitions)
+
+			assert.Equal(t, 1, countFixtureEvents(t, logPath, "util_rates:"))
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "gpm_support:"))
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "gpm_sample_alloc:"))
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "gpm_sample_get:"))
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "gpm_mig_sample_get:"))
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "gpm_metrics_get:"))
+			require.NoError(t, closer.Close())
+
+		case "mig_enabled_single_pass_and_close":
+			metrics, err := det.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+
+			acc := metrics[0].Accelerators[0]
+			assert.Equal(t, "PPU-0", acc.ID)
+			assert.Equal(t, uint32(0), acc.CoresUtilization)
+			assert.True(t, acc.MigEnabled)
+			assert.Equal(t, uint32(55), acc.Temperature)
+			assert.Equal(t, uint32(150), acc.PowerUsage)
+			require.Len(t, acc.Partitions, 2)
+
+			assert.Equal(t, "MIG-0-0", acc.Partitions[0].ID)
+			assert.Equal(t, uint32(1), acc.Partitions[0].GPUInstanceID)
+			assert.Equal(t, uint64(16384), acc.Partitions[0].Memory)
+			assert.Equal(t, uint64(1024), acc.Partitions[0].MemoryUsage)
+			require.NotNil(t, acc.Partitions[0].CoresUtilization)
+			assert.Equal(t, uint32(74), *acc.Partitions[0].CoresUtilization)
+			assert.Equal(t, uint32(55), acc.Partitions[0].Temperature)
+			assert.Equal(t, uint32(150), acc.Partitions[0].PowerUsage)
+			assert.False(t, acc.Partitions[0].Unhealthy)
+
+			assert.Equal(t, "MIG-0-1", acc.Partitions[1].ID)
+			assert.Equal(t, uint32(2), acc.Partitions[1].GPUInstanceID)
+			require.NotNil(t, acc.Partitions[1].CoresUtilization)
+			assert.Equal(t, uint32(74), *acc.Partitions[1].CoresUtilization)
+
+			// Whole-card utilization and whole-card GPM must never be called on a MIG card.
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "util_rates:"))
+			assert.Equal(t, 0, countFixtureEvents(t, logPath, "gpm_sample_get:"))
+
+			supportBefore := countFixtureEvents(t, logPath, "gpm_support:")
+			migSampleBefore := countFixtureEvents(t, logPath, "gpm_mig_sample_get:")
+			metricsBefore := countFixtureEvents(t, logPath, "gpm_metrics_get:")
+			assert.Equal(t, 1, supportBefore)
+			assert.Equal(t, 4, migSampleBefore)
+			assert.Equal(t, 2, metricsBefore)
+
+			// MonitorAcceleratorPartitions immediately reuses tick cache with zero extra GPM calls.
+			reqs := []device.AcceleratorPartitionRequest{
+				{DeviceID: "PPU-0", ID: "MIG-0-0", Profile: "4g32gb"},
+				{DeviceID: "PPU-0", ID: "MIG-0-1", Profile: "4g32gb"},
+			}
+			partGrp, err := partDet.MonitorAcceleratorPartitions(true, reqs)
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 2)
+			for i, wantID := range []string{"MIG-0-0", "MIG-0-1"} {
+				assert.Equal(t, wantID, partGrp.Partitions[i].ID)
+				assert.Equal(t, device.AcceleratorProcessReasonNone, partGrp.Partitions[i].MemoryReason)
+				assert.Equal(t, device.AcceleratorProcessReasonNone, partGrp.Partitions[i].CoresReason)
+				require.NotNil(t, partGrp.Partitions[i].CoresPercent)
+				assert.Equal(t, uint32(74), *partGrp.Partitions[i].CoresPercent)
+			}
+			assert.Equal(t, supportBefore, countFixtureEvents(t, logPath, "gpm_support:"))
+			assert.Equal(t, migSampleBefore, countFixtureEvents(t, logPath, "gpm_mig_sample_get:"))
+			assert.Equal(t, metricsBefore, countFixtureEvents(t, logPath, "gpm_metrics_get:"))
+
+			// Close releases all retained GPM samples.
+			require.NoError(t, closer.Close())
+			allocs := countFixtureEvents(t, logPath, "gpm_sample_alloc:")
+			frees := countFixtureEvents(t, logPath, "gpm_sample_free:")
+			assert.Greater(t, allocs, 0)
+			assert.Equal(t, allocs, frees)
+
+		case "mig_restore_cached_preserves_mig_enabled":
+			// Seed monitor cache via DetectAccelerator first (before live MonitorAccelerator on card 1).
+			groups, err := det.DetectAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, groups, 1)
+			require.Len(t, groups[0].Accelerators, 2)
+
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_STAGE", "handle")
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_INDEX", "1")
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_ERR", strconv.Itoa(int(hgml.ERROR_GPU_IS_LOST)))
+
+			metrics, err := det.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 2)
+
+			assert.Equal(t, "PPU-0", metrics[0].Accelerators[0].ID)
+			assert.True(t, metrics[0].Accelerators[0].MigEnabled)
+			assert.False(t, metrics[0].Accelerators[0].Unhealthy)
+
+			assert.Equal(t, "PPU-1", metrics[0].Accelerators[1].ID)
+			assert.True(t, metrics[0].Accelerators[1].MigEnabled, "restored cached MIG card must preserve MigEnabled=true")
+			assert.True(t, metrics[0].Accelerators[1].Unhealthy)
+
+			require.NoError(t, closer.Close())
+			assert.Equal(t,
+				countFixtureEvents(t, logPath, "gpm_sample_alloc:"),
+				countFixtureEvents(t, logPath, "gpm_sample_free:"),
+			)
+
+		case "failed_monitor_does_not_serve_stale_gpm":
+			// Pass 1 succeeds and populates tick cache with 81.
+			metrics, err := det.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics[0].Accelerators[0].Partitions, 1)
+			require.NotNil(t, metrics[0].Accelerators[0].Partitions[0].CoresUtilization)
+			assert.Equal(t, uint32(81), *metrics[0].Accelerators[0].Partitions[0].CoresUtilization)
+
+			// Pass 2 fails MonitorAccelerator: must clear tick cache and free retained GPM samples.
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_STAGE", "handle")
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_INDEX", "all")
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_ERR", strconv.Itoa(int(hgml.ERROR_GPU_IS_LOST)))
+			_, err = det.MonitorAccelerator(true)
+			require.Error(t, err)
+			assert.Equal(t,
+				countFixtureEvents(t, logPath, "gpm_sample_alloc:"),
+				countFixtureEvents(t, logPath, "gpm_sample_free:"),
+				"failed MonitorAccelerator must release retained GPM samples",
+			)
+
+			// Calling MonitorAcceleratorPartitions while hardware is still failing must NOT serve stale 81.
+			reqs := []device.AcceleratorPartitionRequest{
+				{DeviceID: "PPU-0", ID: "MIG-0-0", Profile: "4g32gb"},
+			}
+			partGrp, err := partDet.MonitorAcceleratorPartitions(true, reqs)
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 1)
+			assert.Nil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonDriverError, partGrp.Partitions[0].CoresReason)
+
+			// Once hardware recovers with a new value (33), standalone fallback reads fresh 33 (never stale 81).
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_STAGE", "")
+			t.Setenv("GPUSTACK_TEST_HGML_FAIL_INDEX", "")
+			t.Setenv("GPUSTACK_TEST_HGML_GPM_SM_UTIL", "33")
+			partGrp, err = partDet.MonitorAcceleratorPartitions(true, reqs)
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 1)
+			require.NotNil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, uint32(33), *partGrp.Partitions[0].CoresPercent)
+
+			require.NoError(t, closer.Close())
+			assert.Equal(t,
+				countFixtureEvents(t, logPath, "gpm_sample_alloc:"),
+				countFixtureEvents(t, logPath, "gpm_sample_free:"),
+			)
+
+		case "unsupported_hgml_driver_graceful_degradation":
+			metrics, err := det.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+			acc := metrics[0].Accelerators[0]
+			assert.True(t, acc.MigEnabled)
+			assert.Equal(t, uint32(0), acc.CoresUtilization)
+			require.Len(t, acc.Partitions, 1)
+			assert.Equal(t, "MIG-0-0", acc.Partitions[0].ID)
+			assert.Nil(t, acc.Partitions[0].CoresUtilization)
+
+			partGrp, err := partDet.MonitorAcceleratorPartitions(true, []device.AcceleratorPartitionRequest{
+				{DeviceID: "PPU-0", ID: "MIG-0-0", Profile: "4g32gb"},
+			})
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 1)
+			assert.Equal(t, device.AcceleratorProcessReasonNone, partGrp.Partitions[0].MemoryReason)
+			assert.Nil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonUnsupported, partGrp.Partitions[0].CoresReason)
+			require.NoError(t, closer.Close())
+
+		case "mig_gi_id_failure_skips_partition_metrics":
+			metrics, err := det.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+			acc := metrics[0].Accelerators[0]
+			assert.True(t, acc.MigEnabled)
+			assert.Empty(t, acc.Partitions, "partition with failed GetGpuInstanceId must not emit fabricated gpu_instance_id=0")
+
+			partGrp, err := partDet.MonitorAcceleratorPartitions(true, []device.AcceleratorPartitionRequest{
+				{DeviceID: "PPU-0", ID: "MIG-0-0", Profile: "4g32gb"},
+			})
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 1)
+			assert.Nil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonPermission, partGrp.Partitions[0].CoresReason)
+			require.NoError(t, closer.Close())
+
+		default:
+			t.Fatalf("unknown scenario %q", scenario)
+		}
+		return
+	}
+
+	fullDir := compileHGMLFixture(t)
+	noGpmDir := compileHGMLFixture(t, "-DOMIT_GPM_SYMBOLS")
+
+	testCases := []struct {
+		name     string
+		dir      string
+		scenario string
+		extraEnv []string
+	}{
+		{
+			name:     "whole-card non-MIG uses GetUtilizationRates with zero GPM calls",
+			dir:      fullDir,
+			scenario: "whole_card_non_mig",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=1",
+				"GPUSTACK_TEST_HGML_MIG_MODE=disabled",
+				"GPUSTACK_TEST_HGML_GPU_UTIL=68",
+			},
+		},
+		{
+			name:     "non-MIG PPU returning NOT_SUPPORTED on GetMigMode uses GetUtilizationRates with zero GPM calls",
+			dir:      fullDir,
+			scenario: "whole_card_mig_mode_not_supported",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=1",
+				"GPUSTACK_TEST_HGML_FAIL_STAGE=mig_mode",
+				"GPUSTACK_TEST_HGML_FAIL_INDEX=0",
+				"GPUSTACK_TEST_HGML_FAIL_ERR=" + strconv.Itoa(int(hgml.ERROR_NOT_SUPPORTED)),
+				"GPUSTACK_TEST_HGML_GPU_UTIL=68",
+			},
+		},
+		{
+			name:     "MIG card single-pass GPM reused in MonitorAcceleratorPartitions and released on Close",
+			dir:      fullDir,
+			scenario: "mig_enabled_single_pass_and_close",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=1",
+				"GPUSTACK_TEST_HGML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_HGML_MIG_COUNT=2",
+				"GPUSTACK_TEST_HGML_GPM_SM_UTIL=73.6",
+			},
+		},
+		{
+			name:     "restoreCachedMonitored preserves MigEnabled on dropped MIG card",
+			dir:      fullDir,
+			scenario: "mig_restore_cached_preserves_mig_enabled",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=2",
+				"GPUSTACK_TEST_HGML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_HGML_MIG_COUNT=1",
+			},
+		},
+		{
+			name:     "failed MonitorAccelerator clears tick cache and releases GPM samples",
+			dir:      fullDir,
+			scenario: "failed_monitor_does_not_serve_stale_gpm",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=1",
+				"GPUSTACK_TEST_HGML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_HGML_MIG_COUNT=1",
+				"GPUSTACK_TEST_HGML_GPM_SM_UTIL=81",
+			},
+		},
+		{
+			name:     "older HGML driver without GPM symbols degrades gracefully",
+			dir:      noGpmDir,
+			scenario: "unsupported_hgml_driver_graceful_degradation",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=1",
+				"GPUSTACK_TEST_HGML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_HGML_MIG_COUNT=1",
+			},
+		},
+		{
+			name:     "MIG partition with failed GetGpuInstanceId is omitted from AcceleratorMetrics.Partitions",
+			dir:      fullDir,
+			scenario: "mig_gi_id_failure_skips_partition_metrics",
+			extraEnv: []string{
+				"GPUSTACK_TEST_HGML_COUNT=1",
+				"GPUSTACK_TEST_HGML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_HGML_MIG_COUNT=1",
+				"GPUSTACK_TEST_HGML_MIG_GI_ERR=" + strconv.Itoa(int(hgml.ERROR_NO_PERMISSION)),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "hgml_events.log")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestWholeCardAndMigGpmMonitor$", "-test.count=1")
+			cmd.Dir = tc.dir
+			cmd.Env = append(os.Environ(),
+				"GPUSTACK_TEST_HGML_GPM_SCENARIO="+tc.scenario,
+				"GPUSTACK_TEST_HGML_LOG="+logPath,
+				"LD_LIBRARY_PATH="+tc.dir,
+				"DYLD_LIBRARY_PATH="+tc.dir,
+			)
+			cmd.Env = append(cmd.Env, tc.extraEnv...)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
 		})

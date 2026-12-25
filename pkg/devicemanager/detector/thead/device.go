@@ -2,6 +2,7 @@ package thead
 
 import (
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,9 +34,12 @@ type cachedAccelerator struct {
 }
 
 type cachedMetrics struct {
-	id     string
-	memory uint64
+	id         string
+	memory     uint64
+	migEnabled bool
 }
+
+var _ io.Closer = (*thead)(nil)
 
 type thead struct {
 	reportCardFault device.CardFaultReporter
@@ -47,18 +51,34 @@ type thead struct {
 	cacheMu         sync.Mutex
 	cachedDetected  map[int]cachedAccelerator
 	cachedMonitored map[int]cachedMetrics
+
+	migGpm       *migGpmSampler[hgml.Device, hgml.GpmSample]
+	migTickMu    sync.Mutex
+	migTickCache migGpmTickCache
 }
 
 // New creates a new thead device interface and initializes the HGML library.
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
+	lib := hgml.New(binding.WithLogger(logger))
 	return &thead{
 		reportCardFault: opts.ReportCardFault,
-		hgml:            hgml.New(binding.WithLogger(logger)),
+		hgml:            lib,
 		logger:          logger,
 		cachedDetected:  make(map[int]cachedAccelerator),
 		cachedMonitored: make(map[int]cachedMetrics),
+		migGpm:          newMigGpmSampler[hgml.Device, hgml.GpmSample](hgmlGpmBackend{lib: lib}, logger),
 	}
+}
+
+// Close releases retained MIG GPM sample handles and clears the per-tick cache.
+// Safe to call multiple times or before HGML initialization.
+func (in *thead) Close() error {
+	in.clearMigGpmTickCache()
+	if in.migGpm == nil {
+		return nil
+	}
+	return in.migGpm.Close()
 }
 
 // The three methods below implement device.Detector, in its declaration order.
@@ -187,7 +207,10 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 			memoryUnhealthy = isDeviceUnhealthy(dev)
 		}
 
-		var status device.AcceleratorStatus
+		var (
+			status     device.AcceleratorStatus
+			migEnabled bool
+		)
 		{
 			status.Unhealthy = memoryUnhealthy
 
@@ -204,6 +227,7 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 				continue
 			}
 			if migRet.IsSuccess() && migCurrent == hgml.DEVICE_MIG_ENABLE {
+				migEnabled = true
 				profiles, profileRet := detectMigProfiles(dev, logger)
 				if !profileRet.IsSuccess() {
 					if err := handleCardQueryError(logger, i, "detect device MIG profiles", profileRet, &lastUnqueryableErr); err != nil {
@@ -283,8 +307,9 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 		grpList[grpIndex].Accelerators = append(grpList[grpIndex].Accelerators, accel)
 		liveSlots[i] = struct{}{}
 		nextMonitored[i] = cachedMetrics{
-			id:     uuid,
-			memory: memory,
+			id:         uuid,
+			memory:     memory,
+			migEnabled: migEnabled,
 		}
 		queriedCount++
 	}
@@ -314,6 +339,8 @@ func (in *thead) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList, 
 }
 
 func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList, err error) {
+	in.clearMigGpmTickCache()
+
 	defer loggerx.RecoverWithStackScanner(func(s loggerx.Scanner, e error) {
 		in.logger.Error(e, "failed to monitor thead devices")
 		for s.Scan() {
@@ -321,6 +348,14 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 		}
 		err = e
 	})
+
+	succeeded := false
+	defer func() {
+		if !succeeded || err != nil {
+			in.clearMigGpmTickCache()
+			in.migGpm.Reset()
+		}
+	}()
 
 	pciDevs := binding.GetPCIDevices([]string{_PciVendor}, nil)
 	if !noPciCheck && len(pciDevs) == 0 {
@@ -351,6 +386,13 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 		return nil, nil
 	}
 
+	type monitoredMigCard struct {
+		accelIndex int
+		parentUUID string
+		card       migGpmCard[hgml.Device]
+		giFailures map[migGpmPartitionKey]migGpmReading
+	}
+
 	metricsGrp := device.MetricsGroup{
 		Manufacturer: Manufacturer,
 		Timestamp:    time.Now(),
@@ -358,6 +400,7 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 	}
 	nextMonitored := make(map[int]cachedMetrics, cnt)
 	unqueryableSlots := make(map[int]struct{})
+	var migEntries []monitoredMigCard
 	queriedCount := 0
 	var lastUnqueryableErr error
 	for i := 0; i < cnt; i++ {
@@ -409,28 +452,23 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 			memoryUnhealthy = isDeviceUnhealthy(dev)
 		}
 
+		migCurrent, _, migRet := dev.GetMigMode()
+		if !migRet.IsSuccess() && !isMigModeAbsent(migRet) {
+			if err := handleCardQueryError(logger, i, "get device MIG mode", migRet, &lastUnqueryableErr); err != nil {
+				return nil, err
+			}
+			in.restoreCachedMonitored(i, unqueryableSlots, &metricsGrp.Accelerators)
+			continue
+		}
+		migEnabled := migRet.IsSuccess() && migCurrent == hgml.DEVICE_MIG_ENABLE
+
 		var (
 			coresUtilization uint32
 			temperature      uint32
 			powerUsage       uint32
+			partitions       []device.AcceleratorPartitionMetrics
 		)
 		{
-			gpmSupportHandler := dev.GpmQueryDeviceSupportV()
-			gpmSupport, ret := gpmSupportHandler.V1()
-			if ret.IsSuccess() && gpmSupport.IsSupportedDevice != 0 {
-				gpmMetricsHandler := dev.GpmMetricsGetV()
-				gpmMetrics, ret := gpmMetricsHandler.V1(100*time.Millisecond, hgml.GPM_METRIC_SM_UTIL)
-				if !ret.IsSuccess() {
-					logger.V(4).Error(ret, "failed to get device cores utilization with GPM, fallback")
-					coresUtilization = coresUtilizationOf(logger, dev)
-				} else {
-					coresUtilization = uint32(gpmMetrics[0].Value)
-				}
-			} else {
-				logger.Info("cannot get device cores utilization with GPM, fallback")
-				coresUtilization = coresUtilizationOf(logger, dev)
-			}
-
 			temperature, ret = dev.GetTemperature()
 			if !ret.IsSuccess() {
 				logger.V(3).Error(ret, "failed to get device temperature")
@@ -441,6 +479,31 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 				logger.V(3).Error(ret, "failed to get device power usage")
 			} else {
 				powerUsage /= 1_000 // Convert from milliwatt to watt.
+			}
+
+			if migEnabled {
+				// On MIG-enabled cards, skip whole-card utilization and whole-card GPM;
+				// collect live MIG partitions for the single batched GPM pass below.
+				coresUtilization = 0
+				var (
+					targets    []migGpmTarget
+					giFailures map[migGpmPartitionKey]migGpmReading
+				)
+				partitions, targets, giFailures = enumerateLiveMigPartitions(
+					dev, uuid, temperature, powerUsage, memoryUnhealthy, logger,
+				)
+				migEntries = append(migEntries, monitoredMigCard{
+					accelIndex: len(metricsGrp.Accelerators),
+					parentUUID: uuid,
+					card: migGpmCard[hgml.Device]{
+						parentUUID: uuid,
+						dev:        dev,
+						targets:    targets,
+					},
+					giFailures: giFailures,
+				})
+			} else {
+				coresUtilization = coresUtilizationOf(logger, dev)
 			}
 		}
 
@@ -455,11 +518,14 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 				Temperature:       temperature,
 				PowerUsage:        powerUsage,
 				Unhealthy:         memoryUnhealthy,
+				MigEnabled:        migEnabled,
+				Partitions:        partitions,
 			},
 		)
 		nextMonitored[i] = cachedMetrics{
-			id:     uuid,
-			memory: memory,
+			id:         uuid,
+			memory:     memory,
+			migEnabled: migEnabled,
 		}
 		queriedCount++
 	}
@@ -472,9 +538,167 @@ func (in *thead) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList,
 		return nil, nil
 	}
 
+	// Run one batched rolling GPM pass across all MIG-enabled cards (also pruning any
+	// retained samples for cards that left MIG mode when migEntries is empty).
+	gpmCards := make([]migGpmCard[hgml.Device], 0, len(migEntries))
+	for i := range migEntries {
+		gpmCards = append(gpmCards, migEntries[i].card)
+	}
+	gpmResult := in.migGpm.Sample(gpmCards)
+	for i := range migEntries {
+		entry := &migEntries[i]
+		if gpmResult.cardReasons[entry.parentUUID] == device.AcceleratorProcessReasonNone {
+			for k, failure := range entry.giFailures {
+				if _, exists := gpmResult.partitions[k]; !exists {
+					gpmResult.partitions[k] = failure
+				}
+			}
+		}
+		acc := &metricsGrp.Accelerators[entry.accelIndex]
+		for j := range acc.Partitions {
+			key := migGpmPartitionKey{parentUUID: entry.parentUUID, migUUID: acc.Partitions[j].ID}
+			if reading, ok := gpmResult.partitions[key]; ok && reading.coresPercent != nil {
+				v := *reading.coresPercent
+				acc.Partitions[j].CoresUtilization = &v
+			}
+		}
+	}
+	in.setMigGpmTickCache(gpmResult)
+
 	in.commitMonitoredCache(nextMonitored, unqueryableSlots)
+	succeeded = true
 
 	return device.MetricsGroupList{metricsGrp}, nil
+}
+
+// enumerateLiveMigPartitions walks the live MIG device handles on one MIG-enabled physical card,
+// building partition metrics and GPM targets while inheriting parent temperature, power, and health.
+func enumerateLiveMigPartitions(
+	dev hgml.Device,
+	parentUUID string,
+	temperature, powerUsage uint32,
+	unhealthy bool,
+	logger klog.Logger,
+) ([]device.AcceleratorPartitionMetrics, []migGpmTarget, map[migGpmPartitionKey]migGpmReading) {
+	maxCount, ret := dev.GetMaxMigDeviceCount()
+	if !ret.IsSuccess() {
+		logger.V(3).Error(ret, "failed to get max MIG device count", "device", parentUUID)
+		return nil, nil, nil
+	}
+	if maxCount <= 0 {
+		return nil, nil, nil
+	}
+
+	type liveMigEntry struct {
+		uuid   string
+		handle hgml.MigDevice
+	}
+	var ordered []liveMigEntry
+	seen := make(map[string]int, maxCount)
+	ambiguous := make(map[string]struct{})
+	for j := 0; j < maxCount; j++ {
+		mig, ret := dev.GetMigDeviceHandleByIndex(j)
+		if !ret.IsSuccess() || mig == nil {
+			continue
+		}
+		migUUID, ret := mig.GetUUID()
+		if !ret.IsSuccess() || migUUID == "" {
+			continue
+		}
+		if _, dup := ambiguous[migUUID]; dup {
+			continue
+		}
+		if idx, dup := seen[migUUID]; dup {
+			ordered[idx] = liveMigEntry{}
+			delete(seen, migUUID)
+			ambiguous[migUUID] = struct{}{}
+			continue
+		}
+		seen[migUUID] = len(ordered)
+		ordered = append(ordered, liveMigEntry{uuid: migUUID, handle: mig})
+	}
+
+	var (
+		partitions []device.AcceleratorPartitionMetrics
+		targets    []migGpmTarget
+		giFailures map[migGpmPartitionKey]migGpmReading
+	)
+	for _, entry := range ordered {
+		if entry.uuid == "" || entry.handle == nil {
+			continue
+		}
+
+		var (
+			partMem      uint64
+			partMemUsage uint64
+			partMemUtil  uint32
+		)
+		memHandler := entry.handle.GetMemoryInfoV()
+		memInfo, memReason := readPartitionMemory(memHandler.V2, memHandler.V1)
+		if memReason == device.AcceleratorProcessReasonNone {
+			partMem = device.ConvertBytesToMiB(memInfo.Total)
+			partMemUsage = device.ConvertBytesToMiB(memInfo.Used)
+			partMemUtil = device.CalculateUtilization(partMemUsage, partMem)
+		} else {
+			logger.V(3).Info("failed to read MIG partition memory",
+				"device", parentUUID, "partition", entry.uuid, "reason", memReason)
+		}
+
+		giID, giRet := entry.handle.GetGpuInstanceId()
+		if giRet.IsSuccess() {
+			targets = append(targets, migGpmTarget{
+				migUUID:       entry.uuid,
+				gpuInstanceID: giID,
+			})
+		} else {
+			logger.V(3).Error(giRet, "failed to get MIG GPU instance ID",
+				"device", parentUUID, "partition", entry.uuid)
+			if giFailures == nil {
+				giFailures = make(map[migGpmPartitionKey]migGpmReading)
+			}
+			giFailures[migGpmPartitionKey{parentUUID: parentUUID, migUUID: entry.uuid}] = migGpmReading{
+				reason: partitionQueryReason(giRet),
+			}
+		}
+
+		if memReason == device.AcceleratorProcessReasonNone && giRet.IsSuccess() {
+			partitions = append(partitions, device.AcceleratorPartitionMetrics{
+				ID:                entry.uuid,
+				GPUInstanceID:     giID,
+				Memory:            partMem,
+				MemoryUsage:       partMemUsage,
+				MemoryUtilization: partMemUtil,
+				Temperature:       temperature,
+				PowerUsage:        powerUsage,
+				Unhealthy:         unhealthy,
+			})
+		}
+	}
+
+	return partitions, targets, giFailures
+}
+
+func (in *thead) clearMigGpmTickCache() {
+	in.migTickMu.Lock()
+	in.migTickCache = migGpmTickCache{}
+	in.migTickMu.Unlock()
+}
+
+func (in *thead) setMigGpmTickCache(res migGpmPassResult) {
+	in.migTickMu.Lock()
+	in.migTickCache = migGpmTickCache{
+		valid:       true,
+		cardReasons: res.cardReasons,
+		partitions:  res.partitions,
+	}
+	in.migTickMu.Unlock()
+}
+
+func (in *thead) getMigGpmTickCache() migGpmTickCache {
+	in.migTickMu.Lock()
+	cache := in.migTickCache
+	in.migTickMu.Unlock()
+	return cache
 }
 
 func cloneGroupMetadata(grp device.DevicesGroup) device.DevicesGroup {
@@ -550,9 +774,10 @@ func (in *thead) restoreCachedMonitored(
 		return
 	}
 	*accels = append(*accels, device.AcceleratorMetrics{
-		ID:        cached.id,
-		Memory:    cached.memory,
-		Unhealthy: true,
+		ID:         cached.id,
+		Memory:     cached.memory,
+		Unhealthy:  true,
+		MigEnabled: cached.migEnabled,
 	})
 }
 

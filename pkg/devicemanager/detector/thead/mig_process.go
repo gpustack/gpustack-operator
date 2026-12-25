@@ -6,6 +6,8 @@ package thead
 import (
 	"time"
 
+	klog "k8s.io/klog/v2"
+
 	"gpustack.ai/gpustack/binding"
 	"gpustack.ai/gpustack/binding/hgml"
 	"gpustack.ai/gpustack/pkg/device"
@@ -18,23 +20,12 @@ var _ device.AcceleratorPartitionDetector = (*thead)(nil)
 
 // MonitorAcceleratorPartitions implements device.AcceleratorPartitionDetector: it reports what one
 // hardware partition of a PPU holds, so an Instance granted a partition reads that partition's own
-// capacity and usage rather than the parent card's.
+// capacity, memory usage, and GPM compute utilization rather than the parent card's.
 //
-// A PARTITION IS ADDRESSED BY THE IDENTIFIER THE ALLOCATION RECORDED, and by nothing else, as on the
-// other partitioning manufacturer. The alternative — translating the recorded profile name into a
-// driver profile id, enumerating that profile's instances and matching the recorded placement —
-// costs a walk of a profile catalog, and this library enumerates 85 ids where NVML enumerates 17.
-// The allocator already reads the identifier when it creates or adopts the partition, so that walk
-// would spend hundreds of driver calls per card per monitor period to recover what was in hand.
-//
-// The consequence, stated rather than hidden: a partition allocated by an older Device Manager,
-// whose annotation carries no identifier, is answered as an absence with a reason until its Pod is
-// allocated again. An absence is the honest answer there — the parent card's figures are every
-// tenant's, and reporting them as this Instance's would be worse than reporting nothing.
-//
-// Compute utilization is never reported, as on the other partitioning manufacturer: no per-partition
-// compute query is wired, so every answer carries the unsupported reason for it — an absence with a
-// named cause rather than a zero nobody measured.
+// Each partition is addressed by the identifier recorded by the allocation. Compute utilization
+// reuses the current monitor tick's batched GPM pass when available, falling back to one batched
+// rolling GPM pass across requested cards only when called outside a monitor tick or for partitions
+// created after MonitorAccelerator ran.
 func (in *thead) MonitorAcceleratorPartitions(
 	noPciCheck bool, requests []device.AcceleratorPartitionRequest,
 ) (_ device.AcceleratorPartitionsGroup, err error) {
@@ -56,8 +47,6 @@ func (in *thead) MonitorAcceleratorPartitions(
 
 	pciDevs := binding.GetPCIDevices([]string{_PciVendor}, nil)
 	if !noPciCheck && len(pciDevs) == 0 {
-		// An allocation names a partition on a card no THead PCI device answers for. Every request
-		// is still answered — an answer carrying a reason is what keeps its absence explicable.
 		in.logger.Info("no thead pci devices found for allocated partitions",
 			"partitions", len(requests))
 		grp.Partitions = unreadAcceleratorPartitions(
@@ -78,8 +67,28 @@ func (in *thead) MonitorAcceleratorPartitions(
 		return grp, nil
 	}
 
+	tickCache := in.getMigGpmTickCache()
 	byCard := partitionRequestsByCard(requests)
-	grp.Partitions = make([]device.AcceleratorPartition, 0, len(requests))
+
+	type collectedPartition struct {
+		memInfo   hgml.Memory_v2
+		memReason device.AcceleratorProcessReason
+		reading   migGpmReading
+		hasCores  bool
+	}
+	type collectedCard struct {
+		uuid       string
+		logger     klog.Logger
+		requests   []device.AcceleratorPartitionRequest
+		migEnabled bool
+		migReason  device.AcceleratorProcessReason
+		walkReason device.AcceleratorProcessReason
+		partitions map[string]collectedPartition
+	}
+
+	cards := make([]collectedCard, 0, len(byCard))
+	var fallbackCards []migGpmCard[hgml.Device]
+
 	for i := 0; i < cnt; i++ {
 		logger := in.logger.WithValues("index", i)
 
@@ -102,10 +111,152 @@ func (in *thead) MonitorAcceleratorPartitions(
 		}
 		delete(byCard, uuid)
 
-		partitions := resolvePartitions(cardRequests, in.migPartitionSource(dev))
+		card := collectedCard{
+			uuid:     uuid,
+			logger:   logger,
+			requests: cardRequests,
+		}
+
+		current, _, migRet := dev.GetMigMode()
+		switch {
+		case !migRet.IsSuccess():
+			card.migReason = partitionQueryReason(migRet)
+		case current != hgml.DEVICE_MIG_ENABLE:
+			card.migReason = device.AcceleratorProcessReasonUnsupported
+		default:
+			card.migEnabled = true
+			card.migReason = device.AcceleratorProcessReasonNone
+		}
+
+		if !card.migEnabled {
+			cards = append(cards, card)
+			continue
+		}
+
+		hasAddressable := false
+		for _, req := range cardRequests {
+			if req.ID != "" {
+				hasAddressable = true
+				break
+			}
+		}
+		if !hasAddressable {
+			cards = append(cards, card)
+			continue
+		}
+
+		handles, handleReason := migDeviceHandles(dev)
+		card.walkReason = handleReason
+		if handleReason != device.AcceleratorProcessReasonNone {
+			cards = append(cards, card)
+			continue
+		}
+
+		card.partitions = make(map[string]collectedPartition, len(cardRequests))
+		var fallbackTargets []migGpmTarget
+		for _, req := range cardRequests {
+			if req.ID == "" {
+				continue
+			}
+			if _, alreadyRead := card.partitions[req.ID]; alreadyRead {
+				continue
+			}
+			mig, found := handles[req.ID]
+			if !found {
+				continue
+			}
+
+			memHandler := mig.GetMemoryInfoV()
+			memInfo, memReason := readPartitionMemory(memHandler.V2, memHandler.V1)
+			entry := collectedPartition{
+				memInfo:   memInfo,
+				memReason: memReason,
+			}
+
+			// Reuse the current tick's GPM result when available to avoid a second GPM pass.
+			partKey := migGpmPartitionKey{parentUUID: uuid, migUUID: req.ID}
+			if tickCache.valid {
+				if reading, ok := tickCache.partitions[partKey]; ok {
+					entry.reading = reading
+					entry.hasCores = true
+				} else if cardReason, ok := tickCache.cardReasons[uuid]; ok && cardReason != device.AcceleratorProcessReasonNone {
+					entry.reading = migGpmReading{reason: cardReason}
+					entry.hasCores = true
+				}
+			}
+
+			if !entry.hasCores {
+				giID, giRet := mig.GetGpuInstanceId()
+				if giRet.IsSuccess() {
+					fallbackTargets = append(fallbackTargets, migGpmTarget{
+						migUUID:       req.ID,
+						gpuInstanceID: giID,
+					})
+				} else {
+					entry.reading = migGpmReading{reason: partitionQueryReason(giRet)}
+					entry.hasCores = true
+				}
+			}
+
+			card.partitions[req.ID] = entry
+		}
+
+		if len(fallbackTargets) > 0 {
+			fallbackCards = append(fallbackCards, migGpmCard[hgml.Device]{
+				parentUUID: uuid,
+				dev:        dev,
+				targets:    fallbackTargets,
+			})
+		}
+		cards = append(cards, card)
+	}
+
+	// Run at most one batched standalone GPM pass for any uncached partitions across all cards.
+	var fallbackResult migGpmPassResult
+	if len(fallbackCards) > 0 {
+		fallbackResult = in.migGpm.SampleWithoutPruning(fallbackCards)
+	}
+
+	grp.Partitions = make([]device.AcceleratorPartition, 0, len(requests))
+	for i := range cards {
+		card := &cards[i]
+		src := migPartitionSource{
+			migEnabled: func() (bool, device.AcceleratorProcessReason) {
+				return card.migEnabled, card.migReason
+			},
+			partitionByID: func(id string) (migPartition, device.AcceleratorProcessReason, bool) {
+				if card.walkReason != device.AcceleratorProcessReasonNone {
+					return migPartition{}, card.walkReason, false
+				}
+				entry, ok := card.partitions[id]
+				if !ok {
+					return migPartition{}, device.AcceleratorProcessReasonNone, false
+				}
+				reading := entry.reading
+				if !entry.hasCores {
+					key := migGpmPartitionKey{parentUUID: card.uuid, migUUID: id}
+					if r, exists := fallbackResult.partitions[key]; exists {
+						reading = r
+					} else if cardReason, exists := fallbackResult.cardReasons[card.uuid]; exists && cardReason != device.AcceleratorProcessReasonNone {
+						reading = migGpmReading{reason: cardReason}
+					} else {
+						reading = migGpmReading{reason: device.AcceleratorProcessReasonDriverError}
+					}
+				}
+				return migPartition{
+					id:           id,
+					totalBytes:   entry.memInfo.Total,
+					usedBytes:    entry.memInfo.Used,
+					coresPercent: reading.coresPercent,
+					coresReason:  reading.reason,
+				}, entry.memReason, true
+			},
+		}
+
+		partitions := resolvePartitions(card.requests, src)
 		for j := range partitions {
 			if partitions[j].MemoryReason != device.AcceleratorProcessReasonNone {
-				logger.V(3).Info("no partition memory", "device", uuid,
+				card.logger.V(3).Info("no partition memory", "device", card.uuid,
 					"profile", partitions[j].Profile, "reason", partitions[j].MemoryReason)
 			}
 		}
@@ -123,20 +274,18 @@ func (in *thead) MonitorAcceleratorPartitions(
 	return grp, nil
 }
 
-// migPartition is what one partition's own MIG device handle reports about itself: the identity a
-// consumer reports it under, and the memory pair measured on that handle.
+// migPartition is what one partition reports about itself: its identifier, memory figures,
+// and GPM compute utilization reading.
 type migPartition struct {
-	id         string
-	totalBytes uint64
-	usedBytes  uint64
+	id           string
+	totalBytes   uint64
+	usedBytes    uint64
+	coresPercent *uint32
+	coresReason  device.AcceleratorProcessReason
 }
 
-// migPartitionSource is the driver-facing half of the resolution. Each read is a closure so the
-// matching itself stays hardware-free and unit-testable, as this package's MIG profile derivation
-// already is.
-//
-// Every closure reports a reason beside its answer rather than an error, because that reason is
-// published as the label explaining the absence it causes.
+// migPartitionSource is the driver-facing half of partition resolution. Each read is a closure so
+// matching stays hardware-free and unit-testable.
 type migPartitionSource struct {
 	// migEnabled reports whether the card is partitioned at all.
 	migEnabled func() (bool, device.AcceleratorProcessReason)
@@ -146,11 +295,6 @@ type migPartitionSource struct {
 }
 
 // resolvePartitions answers every request from one card, in the order they were asked.
-//
-// The identity and both memory figures come from ONE read on the partition's own handle, so a
-// partition is either reported whole — named, sized and measured — or reported as an absence with a
-// reason. There is nothing here to resolve independently: everything a partition says about itself
-// comes off the same handle, and half an answer would name a grant nobody can size.
 func resolvePartitions(
 	requests []device.AcceleratorPartitionRequest, src migPartitionSource,
 ) []device.AcceleratorPartition {
@@ -161,90 +305,56 @@ func resolvePartitions(
 	partitions := make([]device.AcceleratorPartition, 0, len(requests))
 	for _, req := range requests {
 		partition := device.AcceleratorPartition{
-			DeviceID:    req.DeviceID,
-			Profile:     req.Profile,
-			Placements:  req.Placements,
-			CoresReason: device.AcceleratorProcessReasonUnsupported,
+			DeviceID:   req.DeviceID,
+			Profile:    req.Profile,
+			Placements: req.Placements,
 		}
 
 		if req.ID == "" {
-			// Nothing to address. Transient rather than unsupported: this node's driver serves the
-			// query perfectly well, it is the record that predates the field, and the next
-			// allocation of this Pod carries one.
 			partition.MemoryReason = device.AcceleratorProcessReasonDriverError
+			partition.CoresReason = device.AcceleratorProcessReasonDriverError
 			partitions = append(partitions, partition)
 			continue
 		}
 
-		read, reason, found := src.partitionByID(req.ID)
-		if !found && reason == device.AcceleratorProcessReasonNone {
-			// The card carries no partition under that identifier: one destroyed under a live
-			// allocation, or an allocation recorded against a partition the card no longer has.
-			// Absent — a sibling partition's figure would charge one tenant's memory to another.
-			reason = device.AcceleratorProcessReasonDriverError
+		read, memReason, found := src.partitionByID(req.ID)
+		if !found {
+			if memReason == device.AcceleratorProcessReasonNone {
+				memReason = device.AcceleratorProcessReasonDriverError
+			}
+			partition.MemoryReason = memReason
+			partition.CoresReason = memReason
+			partitions = append(partitions, partition)
+			continue
 		}
-		if found && reason == device.AcceleratorProcessReasonNone {
+
+		if memReason == device.AcceleratorProcessReasonNone {
+			total := read.totalBytes
+			used := read.usedBytes
 			partition.ID = read.id
-			partition.MemoryTotalBytes = &read.totalBytes
-			partition.MemoryUsedBytes = &read.usedBytes
+			partition.MemoryTotalBytes = &total
+			partition.MemoryUsedBytes = &used
 		}
-		partition.MemoryReason = reason
+		partition.MemoryReason = memReason
+
+		if read.coresPercent != nil {
+			if partition.ID == "" {
+				partition.ID = read.id
+			}
+			cores := *read.coresPercent
+			partition.CoresPercent = &cores
+			partition.CoresReason = device.AcceleratorProcessReasonNone
+		} else {
+			coresReason := read.coresReason
+			if coresReason == device.AcceleratorProcessReasonNone {
+				coresReason = device.AcceleratorProcessReasonDriverError
+			}
+			partition.CoresReason = coresReason
+		}
+
 		partitions = append(partitions, partition)
 	}
 	return partitions
-}
-
-// migPartitionSource binds the resolution's two reads to one card's HGML handle.
-//
-// The MIG device handles are walked at most once per card per pass, on the first read that needs
-// them: the walk costs a call per partition slot, and a card whose requests all named nothing never
-// pays for it.
-func (in *thead) migPartitionSource(dev hgml.Device) migPartitionSource {
-	var (
-		handles      map[string]hgml.MigDevice
-		handleReason device.AcceleratorProcessReason
-		walked       bool
-	)
-
-	return migPartitionSource{
-		migEnabled: func() (bool, device.AcceleratorProcessReason) {
-			current, _, ret := dev.GetMigMode()
-			if !ret.IsSuccess() {
-				return false, partitionQueryReason(ret)
-			}
-			// A card whose MIG mode is off holds no partition to read, and it will not start holding
-			// one without a mode change: unsupported is what this node can answer, not a failure.
-			if current != hgml.DEVICE_MIG_ENABLE {
-				return false, device.AcceleratorProcessReasonUnsupported
-			}
-			return true, device.AcceleratorProcessReasonNone
-		},
-
-		partitionByID: func(id string) (migPartition, device.AcceleratorProcessReason, bool) {
-			if !walked {
-				handles, handleReason = migDeviceHandles(dev)
-				walked = true
-			}
-			if handleReason != device.AcceleratorProcessReasonNone {
-				return migPartition{}, handleReason, false
-			}
-			mig, ok := handles[id]
-			if !ok {
-				return migPartition{}, device.AcceleratorProcessReasonNone, false
-			}
-
-			memHandler := mig.GetMemoryInfoV()
-			memInfo, reason := readPartitionMemory(memHandler.V2, memHandler.V1)
-			if reason != device.AcceleratorProcessReasonNone {
-				return migPartition{}, reason, true
-			}
-			return migPartition{
-				id:         id,
-				totalBytes: memInfo.Total,
-				usedBytes:  memInfo.Used,
-			}, device.AcceleratorProcessReasonNone, true
-		},
-	}
 }
 
 // readPartitionMemory reads partition memory with V2 and falls back to V1 while preserving V2
@@ -265,11 +375,7 @@ func readPartitionMemory(
 }
 
 // migDeviceHandles maps each of a card's live partition identifiers to the MIG device handle that
-// addresses it, which is the handle a partition's own memory is read on.
-//
-// A handle whose identifier cannot be read is skipped rather than failing the card: another
-// partition's figure is still worth reading, and the partition this one belonged to reports an
-// absence with a reason of its own.
+// addresses it.
 func migDeviceHandles(dev hgml.Device) (map[string]hgml.MigDevice, device.AcceleratorProcessReason) {
 	count, ret := dev.GetMaxMigDeviceCount()
 	if !ret.IsSuccess() {
@@ -277,10 +383,6 @@ func migDeviceHandles(dev hgml.Device) (map[string]hgml.MigDevice, device.Accele
 	}
 
 	handles := make(map[string]hgml.MigDevice, count)
-	// One partition cannot answer to two handles, so an identifier claimed twice is addressable by
-	// neither — and it stays unaddressable however many more handles claim it. Dropping the map
-	// entry alone would let a third claimant re-register the very identifier the second one
-	// disqualified.
 	ambiguous := make(map[string]struct{})
 	for i := 0; i < count; i++ {
 		mig, ret := dev.GetMigDeviceHandleByIndex(i)
@@ -295,8 +397,6 @@ func migDeviceHandles(dev hgml.Device) (map[string]hgml.MigDevice, device.Accele
 			continue
 		}
 		if _, dup := handles[uuid]; dup {
-			// Refusing to address the partition by either handle is what keeps a figure from being
-			// read off the wrong one.
 			delete(handles, uuid)
 			ambiguous[uuid] = struct{}{}
 			continue
@@ -306,8 +406,7 @@ func migDeviceHandles(dev hgml.Device) (map[string]hgml.MigDevice, device.Accele
 	return handles, device.AcceleratorProcessReasonNone
 }
 
-// partitionRequestsByCard groups the requests by the parent accelerator each one names, so a card is
-// enumerated once however many partitions of it the node holds.
+// partitionRequestsByCard groups the requests by the parent accelerator each one names.
 func partitionRequestsByCard(
 	requests []device.AcceleratorPartitionRequest,
 ) map[string][]device.AcceleratorPartitionRequest {
@@ -318,12 +417,8 @@ func partitionRequestsByCard(
 	return byCard
 }
 
-// unreadAcceleratorPartitions answers every request with no figure and the given reason, for the
-// paths that never reach a partition's handle at all.
-//
-// The reason a caller passes here is transient rather than unsupported wherever nothing disproves
-// that the driver serves the query: a capability probe must not conclude "this node cannot do it"
-// from a card it merely could not reach.
+// unreadAcceleratorPartitions answers every request with no figure and the given reason for both
+// memory and compute, for paths that never reach a partition's handle at all.
 func unreadAcceleratorPartitions(
 	requests []device.AcceleratorPartitionRequest, reason device.AcceleratorProcessReason,
 ) []device.AcceleratorPartition {
@@ -334,15 +429,13 @@ func unreadAcceleratorPartitions(
 			Profile:      req.Profile,
 			Placements:   req.Placements,
 			MemoryReason: reason,
-			CoresReason:  device.AcceleratorProcessReasonUnsupported,
+			CoresReason:  reason,
 		})
 	}
 	return unread
 }
 
-// partitionQueryReason classifies what a partition read answered. It draws the same line the
-// per-process classification does — a refusal that will not clear apart from one that may — because
-// both are published as the label explaining an absent figure.
+// partitionQueryReason classifies what a partition read answered.
 func partitionQueryReason(ret hgml.Return) device.AcceleratorProcessReason {
 	switch {
 	case ret.IsSuccess():
