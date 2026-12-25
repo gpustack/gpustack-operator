@@ -26,8 +26,14 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.AcceleratorTypeList{}.OpenAPIModelName():                                     schema_gpustack_api_worker_v1_AcceleratorTypeList(ref),
 		v1.Devices{}.OpenAPIModelName():                                                 schema_gpustack_api_worker_v1_Devices(ref),
 		v1.DevicesList{}.OpenAPIModelName():                                             schema_gpustack_api_worker_v1_DevicesList(ref),
+		v1.DevicesManufacturerRDMAAffinity{}.OpenAPIModelName():                         schema_gpustack_api_worker_v1_DevicesManufacturerRDMAAffinity(ref),
+		v1.DevicesManufacturerTopology{}.OpenAPIModelName():                             schema_gpustack_api_worker_v1_DevicesManufacturerTopology(ref),
+		v1.DevicesRDMAAffinity{}.OpenAPIModelName():                                     schema_gpustack_api_worker_v1_DevicesRDMAAffinity(ref),
+		v1.DevicesRDMAPortInfo{}.OpenAPIModelName():                                     schema_gpustack_api_worker_v1_DevicesRDMAPortInfo(ref),
 		v1.DevicesRDMASelectionPolicy{}.OpenAPIModelName():                              schema_gpustack_api_worker_v1_DevicesRDMASelectionPolicy(ref),
 		v1.DevicesRDMASelectionPolicyList{}.OpenAPIModelName():                          schema_gpustack_api_worker_v1_DevicesRDMASelectionPolicyList(ref),
+		v1.DevicesTopology{}.OpenAPIModelName():                                         schema_gpustack_api_worker_v1_DevicesTopology(ref),
+		v1.DevicesTopologyDevice{}.OpenAPIModelName():                                   schema_gpustack_api_worker_v1_DevicesTopologyDevice(ref),
 		v1.Instance{}.OpenAPIModelName():                                                schema_gpustack_api_worker_v1_Instance(ref),
 		v1.InstanceAcceleratorMetrics{}.OpenAPIModelName():                              schema_gpustack_api_worker_v1_InstanceAcceleratorMetrics(ref),
 		v1.InstanceEvents{}.OpenAPIModelName():                                          schema_gpustack_api_worker_v1_InstanceEvents(ref),
@@ -105,8 +111,11 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.NodeModelStore{}.OpenAPIModelName():                                          schema_gpustack_api_worker_v1_NodeModelStore(ref),
 		v1.NodeModelStoreList{}.OpenAPIModelName():                                      schema_gpustack_api_worker_v1_NodeModelStoreList(ref),
 		v1.S3InstancePersistentVolumeSource{}.OpenAPIModelName():                        schema_gpustack_api_worker_v1_S3InstancePersistentVolumeSource(ref),
+		v1.TopologyDevicePair{}.OpenAPIModelName():                                      schema_gpustack_api_worker_v1_TopologyDevicePair(ref),
+		v1.TopologyDistanceRow{}.OpenAPIModelName():                                     schema_gpustack_api_worker_v1_TopologyDistanceRow(ref),
 		v1.TopologySource{}.OpenAPIModelName():                                          schema_gpustack_api_worker_v1_TopologySource(ref),
 		v1.TopologySourceList{}.OpenAPIModelName():                                      schema_gpustack_api_worker_v1_TopologySourceList(ref),
+		v1.TopologyStringRow{}.OpenAPIModelName():                                       schema_gpustack_api_worker_v1_TopologyStringRow(ref),
 		v1alpha1.Accelerator{}.OpenAPIModelName():                                       schema_gpustack_api_worker_v1alpha1_Accelerator(ref),
 		v1alpha1.AcceleratorAllocation{}.OpenAPIModelName():                             schema_gpustack_api_worker_v1alpha1_AcceleratorAllocation(ref),
 		v1alpha1.AcceleratorLogicalSliced{}.OpenAPIModelName():                          schema_gpustack_api_worker_v1alpha1_AcceleratorLogicalSliced(ref),
@@ -889,6 +898,370 @@ func schema_gpustack_api_worker_v1_DevicesList(ref common.ReferenceCallback) com
 	}
 }
 
+func schema_gpustack_api_worker_v1_DevicesManufacturerRDMAAffinity(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DevicesManufacturerRDMAAffinity groups accelerator-to-RDMA-port locality entries for one accelerator manufacturer.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"manufacturer": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Manufacturer is the normalized manufacturer name.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"entries": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Entries lists the accelerator-to-RDMA-port locality records for this manufacturer, sorted by device position, adapter, and port.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.DevicesRDMAAffinity{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"manufacturer"},
+			},
+		},
+		Dependencies: []string{
+			v1.DevicesRDMAAffinity{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_DevicesManufacturerTopology(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DevicesManufacturerTopology holds the normalized single-node interconnect topology for one accelerator manufacturer. All matrix coordinates and pair indices use 0-based positions into Devices.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"manufacturer": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Manufacturer is the normalized manufacturer name.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"devices": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Devices lists the accelerators participating in this topology matrix.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.DevicesTopologyDevice{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"distances": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Distances is the symmetric pairwise topology distance code matrix.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.TopologyDistanceRow{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"tiers": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Tiers is the symmetric pairwise coarse topology tier matrix (self, fast, switch, host, cross_cpu, unknown).",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.TopologyStringRow{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"labels": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Labels is the symmetric pairwise display label matrix (such as SELF, NV12, HCCS, UB, XGMI, PIX, PXB, PHB, NODE, SYS, or UNK).",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.TopologyStringRow{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"crossCpuPairs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "CrossCPUPairs lists unique device pairs whose effective distance crosses NUMA or socket boundaries (NODE or SYS).",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.TopologyDevicePair{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"degradedPairs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "DegradedPairs lists unique device pairs affected by degraded or inactive high-speed interconnect lanes.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.TopologyDevicePair{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"manufacturer"},
+			},
+		},
+		Dependencies: []string{
+			v1.DevicesTopologyDevice{}.OpenAPIModelName(), v1.TopologyDevicePair{}.OpenAPIModelName(), v1.TopologyDistanceRow{}.OpenAPIModelName(), v1.TopologyStringRow{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_DevicesRDMAAffinity(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DevicesRDMAAffinity records the locality between one normalized accelerator and one physical RDMA port, keyed by stable adapter and port identity.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"devicePosition": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DevicePosition is the 0-based position of the accelerator in its manufacturer topology's devices list.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"deviceIndex": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DeviceIndex is the vendor-reported index of the accelerator.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"adapter": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Adapter is the Linux RDMA adapter name.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the 1-based physical port number on the RDMA adapter.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"distance": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Distance is the numeric topology distance code between the accelerator and the RDMA port.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"tier": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Tier is the coarse topology tier for this accelerator-to-port pair.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"label": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Label is the display label for this accelerator-to-port pair (such as UB, PIX, PXB, PHB, NODE, SYS, or UNK).",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"devicePosition", "deviceIndex", "adapter", "port", "distance", "tier", "label"},
+			},
+		},
+	}
+}
+
+func schema_gpustack_api_worker_v1_DevicesRDMAPortInfo(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DevicesRDMAPortInfo describes one physical RDMA port detected on the node.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"adapter": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Adapter is the Linux RDMA adapter name (such as mlx5_0 or hrn5_0).",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the 1-based physical port number on the adapter.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"bus": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Bus is the underlying hardware bus type (pci, ub, or unknown).",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"allocationUnit": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AllocationUnit is the scheduler allocation unit identifying the physical adapter or port group.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"linkLayer": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LinkLayer is the RDMA port link layer (such as InfiniBand or Ethernet).",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"state": {
+						SchemaProps: spec.SchemaProps{
+							Description: "State is the canonical operational port state name (UNKNOWN, DOWN, INIT, ARMED, ACTIVE, or ACTIVE_DEFER).",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"stateCode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StateCode is the numeric operational port state code in the range 0 to 5.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"physState": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PhysState is the physical layer port state string reported by sysfs.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"rateGbps": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RateGbps is the negotiated link rate in gigabits per second, when known.",
+							Type:        []string{"number"},
+							Format:      "double",
+						},
+					},
+					"netdev": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Netdev is the associated Linux network interface name, when present.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"pciBdf": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PCIBDF is the canonical lowercase PCI bus-device-function identifier when the RDMA adapter is PCIe-attached.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"numaNode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NUMANode is the NUMA node identifier of the RDMA adapter, when known.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"supportedCounters": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "SupportedCounters lists the canonical RDMA health counter names supported by this port.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"adapter", "port", "stateCode"},
+			},
+		},
+	}
+}
+
 func schema_gpustack_api_worker_v1_DevicesRDMASelectionPolicy(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -981,6 +1354,187 @@ func schema_gpustack_api_worker_v1_DevicesRDMASelectionPolicyList(ref common.Ref
 		},
 		Dependencies: []string{
 			v1.DevicesRDMASelectionPolicy{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_DevicesTopology(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DevicesTopology is the read-only subresource of Devices that reports a node's normalized accelerator interconnect topologies, physical RDMA ports, and per-manufacturer accelerator-to-RDMA-port affinities.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"timestamp": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Timestamp records the latest snapshot timestamp across the contributing device managers on the node, or the response generation time when no device manager snapshot contributed.",
+							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
+						},
+					},
+					"topologies": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Topologies lists the normalized single-node accelerator interconnect topologies, sorted by manufacturer.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.DevicesManufacturerTopology{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"rdmaPorts": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RDMAPorts lists the physical RDMA ports detected on the node, deduplicated and sorted by adapter and port number.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.DevicesRDMAPortInfo{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"rdmaAffinities": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RDMAAffinities lists per-manufacturer accelerator-to-RDMA-port locality entries, sorted by manufacturer.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v1.DevicesManufacturerRDMAAffinity{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"timestamp"},
+			},
+		},
+		Dependencies: []string{
+			v1.DevicesManufacturerRDMAAffinity{}.OpenAPIModelName(), v1.DevicesManufacturerTopology{}.OpenAPIModelName(), v1.DevicesRDMAPortInfo{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName(), metav1.Time{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_DevicesTopologyDevice(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DevicesTopologyDevice describes one accelerator's identity, affinity, and high-speed interconnect link health within a manufacturer topology.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"index": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Index is the vendor-reported device index on the node.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"bdf": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BDF is the canonical lowercase PCI bus-device-function identifier when the accelerator is PCIe-attached.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"uuid": {
+						SchemaProps: spec.SchemaProps{
+							Description: "UUID is the unique hardware identifier of the accelerator or partition.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"parentUuid": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ParentUUID is the parent accelerator's unique identifier when this entry represents a hardware partition.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the product model name of the accelerator.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"cpuAffinity": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CPUAffinity is the CPU core list affine to the accelerator.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"numaAffinity": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NUMAAffinity is the NUMA node identifier affine to the accelerator.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"linksCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LinksCount is the total number of high-speed interconnect lanes reported for the accelerator. Absent when lane inspection is unsupported.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"linksActiveCount": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LinksActiveCount is the number of active high-speed interconnect lanes reported for the accelerator. Absent when lane inspection is unsupported.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"degraded": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Degraded indicates that at least one expected high-speed interconnect lane on this accelerator is inactive or degraded.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"index"},
+			},
+		},
 	}
 }
 
@@ -5513,6 +6067,68 @@ func schema_gpustack_api_worker_v1_S3InstancePersistentVolumeSource(ref common.R
 	}
 }
 
+func schema_gpustack_api_worker_v1_TopologyDevicePair(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "TopologyDevicePair identifies a pair of accelerators by their 0-based positions in the manufacturer topology's devices list.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"left": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Left is the lower 0-based position in the devices list.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"right": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Right is the higher 0-based position in the devices list.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+				Required: []string{"left", "right"},
+			},
+		},
+	}
+}
+
+func schema_gpustack_api_worker_v1_TopologyDistanceRow(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "TopologyDistanceRow holds one row of pairwise interconnect distance codes.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"values": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Values holds the numeric topology distance codes for a row, aligned with the manufacturer topology's devices list.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"integer"},
+										Format: "int32",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func schema_gpustack_api_worker_v1_TopologySource(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -5606,6 +6222,38 @@ func schema_gpustack_api_worker_v1_TopologySourceList(ref common.ReferenceCallba
 		},
 		Dependencies: []string{
 			v1.TopologySource{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_gpustack_api_worker_v1_TopologyStringRow(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "TopologyStringRow holds one row of pairwise interconnect tier or display labels.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"values": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Values holds the string entries for a row, aligned with the manufacturer topology's devices list.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 }
 

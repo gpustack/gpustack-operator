@@ -277,6 +277,28 @@ func (l Device) GetLinkType(device2 Device) (uint64, LinkType, Return) {
 	return linkHops, linkType, ret
 }
 
+// GetXgmiInfo retrieves XGMI hive and lane information for the specified GPU device.
+func (l Device) GetXgmiInfo() (XgmiInfo, Return) {
+	if l.so.Lookup("amdsmi_get_xgmi_info") != nil {
+		return XgmiInfo{}, STATUS_FUNCTION_NOT_FOUND
+	}
+
+	var info XgmiInfo
+	ret := amdsmiGetXgmiInfo(l.handle, &info)
+	return info, ret
+}
+
+// GetXgmiLinkStatus retrieves per-link XGMI operational status for the specified GPU device.
+func (l Device) GetXgmiLinkStatus() (XgmiLinkStatus, Return) {
+	if l.so.Lookup("amdsmi_get_gpu_xgmi_link_status") != nil {
+		return XgmiLinkStatus{}, STATUS_FUNCTION_NOT_FOUND
+	}
+
+	var status XgmiLinkStatus
+	ret := amdsmiGetGpuXgmiLinkStatus(l.handle, &status)
+	return status, ret
+}
+
 // maxProcessRows caps how many rows a per-process read will allocate for. The capacity a caller
 // passes came from the library's own count, and a library whose ABI does not match the header it was
 // generated against — or one that is simply broken — can report a count that has nothing to do with

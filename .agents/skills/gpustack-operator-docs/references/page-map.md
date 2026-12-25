@@ -116,7 +116,7 @@ boundary.
 
 ## `docs/operate/observability.md`
 
-**Owns** — the per-module Grafana dashboard inventory (`forger`, `devices`, `instances`), standalone
+**Owns** — the per-module Grafana dashboard inventory (`forger`, `devices`, `instances`, `rdma`), standalone
 Prometheus and Grafana enablement, `port-forward` access, `anonymousAuth` toggle, automatic
 `NetworkPolicy` admission, and external Prometheus/Grafana scraping and dashboard import.
 

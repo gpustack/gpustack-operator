@@ -60,6 +60,9 @@ func (c *Config) wireMockStores() error {
 	c.AllocatorConfig.MockDevicesFile = cmp.Or(c.AllocatorConfig.MockDevicesFile, mockFile)
 	c.AllocatorConfig.MockSpecStore = specStore
 	c.AllocatorConfig.MockPartitionStore = partStore
+	if c.ExporterConfig != nil {
+		c.ExporterConfig.MockMode = true
+	}
 	return nil
 }
 
@@ -96,7 +99,13 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 		return nil, err
 	}
 
+	if c.ExporterConfig == nil {
+		c.ExporterConfig = &exporter.Config{}
+	}
 	c.ExporterConfig.MonitorPeriod = c.DetectorConfig.MonitorPeriod
+	c.ExporterConfig.NoAcceleratorMetrics = c.ExporterConfig.NoAcceleratorMetrics || c.DetectorConfig.NoAcceleratorMetrics
+	c.ExporterConfig.NoInterfaceMetrics = c.ExporterConfig.NoInterfaceMetrics || c.DetectorConfig.NoInterfaceMetrics
+	c.ExporterConfig.MockMode = c.ExporterConfig.MockMode || c.DetectorConfig.MockSpecStore != nil
 	exp, err := c.ExporterConfig.Apply(ctx)
 	if err != nil {
 		return nil, err

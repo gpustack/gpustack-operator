@@ -155,6 +155,110 @@ func (l Device) GetDeviceTopology(device2 Device) (GpuTopologyLevel, Return) {
 	return topology, ret
 }
 
+const maxMetaXLinks uint32 = 64
+
+// GetMetaXLinkInfo retrieves the MetaXLink speed and lane width arrays for the device.
+func (l Device) GetMetaXLinkInfo() (MetaXLinkInfo, Return) {
+	if l.so.Lookup("mxSmlGetMetaXLinkInfo") != nil {
+		return MetaXLinkInfo{}, FunctionNotFound
+	}
+
+	var info MetaXLinkInfo
+	ret := mxSmlGetMetaXLinkInfo(l.index, &info)
+	return info, ret
+}
+
+// GetMetaXLinkInfoV2 retrieves per-link MetaXLink speed and lane width entries for the device.
+func (l Device) GetMetaXLinkInfoV2() ([]SingleMxlkInfo, Return) {
+	if l.so.Lookup("mxSmlGetMetaXLinkInfo_v2") != nil {
+		return nil, FunctionNotFound
+	}
+
+	size := uint32(METAX_LINK_NUM)
+	infos := make([]SingleMxlkInfo, size)
+	ret := mxSmlGetMetaXLinkInfo_v2(l.index, &size, &infos[0])
+	if ret == InsufficientSize && size > 0 && size <= maxMetaXLinks {
+		infos = make([]SingleMxlkInfo, size)
+		ret = mxSmlGetMetaXLinkInfo_v2(l.index, &size, &infos[0])
+	}
+	if !ret.IsSuccess() {
+		return nil, ret
+	}
+	if int(size) > len(infos) {
+		size = uint32(len(infos))
+	}
+	return infos[:size], ret
+}
+
+// GetMetaXLinkPortState retrieves the state of each MetaXLink port on the device.
+func (l Device) GetMetaXLinkPortState() ([]MxlkPortState, Return) {
+	if l.so.Lookup("mxSmlGetMetaXLinkPortState") != nil {
+		return nil, FunctionNotFound
+	}
+
+	size := uint32(METAX_LINK_NUM)
+	states := make([]MxlkPortState, size)
+	ret := mxSmlGetMetaXLinkPortState(l.index, &states[0], &size)
+	if ret == InsufficientSize && size > 0 && size <= maxMetaXLinks {
+		states = make([]MxlkPortState, size)
+		ret = mxSmlGetMetaXLinkPortState(l.index, &states[0], &size)
+	}
+	if !ret.IsSuccess() {
+		return nil, ret
+	}
+	if int(size) > len(states) {
+		size = uint32(len(states))
+	}
+	return states[:size], ret
+}
+
+// GetMetaXLinkState retrieves the overall MetaXLink state code and description for the device.
+func (l Device) GetMetaXLinkState() (MetaXLinkState, string, Return) {
+	if l.so.Lookup("mxSmlGetMetaXLinkState") != nil {
+		return 0, "", FunctionNotFound
+	}
+
+	var code MetaXLinkState
+	buf := make([]byte, 64)
+	size := uint32(len(buf))
+	ret := mxSmlGetMetaXLinkState(l.index, &code, &buf[0], &size)
+	if ret == InsufficientSize && size > 0 && size <= 1024 {
+		buf = make([]byte, size)
+		ret = mxSmlGetMetaXLinkState(l.index, &code, &buf[0], &size)
+	}
+	if !ret.IsSuccess() {
+		return code, "", ret
+	}
+	return code, string(buf[:clen(buf)]), ret
+}
+
+// GetBusId returns the NUL-bounded PCI BDF string of the remote MetaXLink peer.
+func (r MetaXLinkRemoteInfo) GetBusId() string {
+	return binding.GoStringN(r.BdfId[:])
+}
+
+// GetMetaXLinkRemoteInfo retrieves the remote device info for the given MetaXLink port index.
+func (l Device) GetMetaXLinkRemoteInfo(linkID uint32) (MetaXLinkRemoteInfo, Return) {
+	if l.so.Lookup("mxSmlGetMetaXLinkRemoteInfo") != nil {
+		return MetaXLinkRemoteInfo{}, FunctionNotFound
+	}
+
+	var remote MetaXLinkRemoteInfo
+	ret := mxSmlGetMetaXLinkRemoteInfo(l.index, linkID, &remote)
+	return remote, ret
+}
+
+// GetMetaXLinkTopo retrieves the MetaXLink topology coordinates for the device.
+func (l Device) GetMetaXLinkTopo() (MetaXLinkTopo, Return) {
+	if l.so.Lookup("mxSmlGetMetaXLinkTopo") != nil {
+		return MetaXLinkTopo{}, FunctionNotFound
+	}
+
+	var topo MetaXLinkTopo
+	ret := mxSmlGetMetaXLinkTopo(l.index, &topo)
+	return topo, ret
+}
+
 // maxProcessQueryAttempts bounds a count-then-fill read. The number of processes can grow between
 // the count and the fill, so a fill that comes back full is retried at a larger size. The bound is
 // what makes the retry terminate, and exhausting it reports the insufficiency instead of the buffer

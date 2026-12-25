@@ -25,6 +25,7 @@ func NewCommand() *cobra.Command {
 	c.AddCommand(newServeCommand())
 	c.AddCommand(newDetectCommand())
 	c.AddCommand(newMonitorCommand())
+	c.AddCommand(newTopologyCommand())
 	c.AddCommand(newPreflightCommand())
 
 	return c
@@ -140,4 +141,8 @@ func newPreflightCommand() *cobra.Command {
 
 func newMonitorCommand() *cobra.Command {
 	return detector.NewMonitorCommand()
+}
+
+func newTopologyCommand() *cobra.Command {
+	return detector.NewTopologyCommand()
 }

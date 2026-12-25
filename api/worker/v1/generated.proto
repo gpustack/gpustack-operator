@@ -72,6 +72,137 @@ message DevicesList {
   repeated Devices items = 2;
 }
 
+// DevicesManufacturerRDMAAffinity groups accelerator-to-RDMA-port locality
+// entries for one accelerator manufacturer.
+message DevicesManufacturerRDMAAffinity {
+  // Manufacturer is the normalized manufacturer name.
+  optional string manufacturer = 1;
+
+  // Entries lists the accelerator-to-RDMA-port locality records for this
+  // manufacturer, sorted by device position, adapter, and port.
+  //
+  // +listType=atomic
+  repeated DevicesRDMAAffinity entries = 2;
+}
+
+// DevicesManufacturerTopology holds the normalized single-node interconnect
+// topology for one accelerator manufacturer. All matrix coordinates and pair
+// indices use 0-based positions into Devices.
+message DevicesManufacturerTopology {
+  // Manufacturer is the normalized manufacturer name.
+  optional string manufacturer = 1;
+
+  // Devices lists the accelerators participating in this topology matrix.
+  //
+  // +listType=atomic
+  repeated DevicesTopologyDevice devices = 2;
+
+  // Distances is the symmetric pairwise topology distance code matrix.
+  //
+  // +listType=atomic
+  repeated TopologyDistanceRow distances = 3;
+
+  // Tiers is the symmetric pairwise coarse topology tier matrix
+  // (self, fast, switch, host, cross_cpu, unknown).
+  //
+  // +listType=atomic
+  repeated TopologyStringRow tiers = 4;
+
+  // Labels is the symmetric pairwise display label matrix (such as SELF,
+  // NV12, HCCS, UB, XGMI, PIX, PXB, PHB, NODE, SYS, or UNK).
+  //
+  // +listType=atomic
+  repeated TopologyStringRow labels = 5;
+
+  // CrossCPUPairs lists unique device pairs whose effective distance crosses
+  // NUMA or socket boundaries (NODE or SYS).
+  //
+  // +listType=atomic
+  repeated TopologyDevicePair crossCpuPairs = 6;
+
+  // DegradedPairs lists unique device pairs affected by degraded or inactive
+  // high-speed interconnect lanes.
+  //
+  // +listType=atomic
+  repeated TopologyDevicePair degradedPairs = 7;
+}
+
+// DevicesRDMAAffinity records the locality between one normalized accelerator
+// and one physical RDMA port, keyed by stable adapter and port identity.
+message DevicesRDMAAffinity {
+  // DevicePosition is the 0-based position of the accelerator in its
+  // manufacturer topology's devices list.
+  optional int32 devicePosition = 1;
+
+  // DeviceIndex is the vendor-reported index of the accelerator.
+  optional uint32 deviceIndex = 2;
+
+  // Adapter is the Linux RDMA adapter name.
+  optional string adapter = 3;
+
+  // Port is the 1-based physical port number on the RDMA adapter.
+  optional uint32 port = 4;
+
+  // Distance is the numeric topology distance code between the accelerator
+  // and the RDMA port.
+  optional int32 distance = 5;
+
+  // Tier is the coarse topology tier for this accelerator-to-port pair.
+  optional string tier = 6;
+
+  // Label is the display label for this accelerator-to-port pair (such as
+  // UB, PIX, PXB, PHB, NODE, SYS, or UNK).
+  optional string label = 7;
+}
+
+// DevicesRDMAPortInfo describes one physical RDMA port detected on the node.
+message DevicesRDMAPortInfo {
+  // Adapter is the Linux RDMA adapter name (such as mlx5_0 or hrn5_0).
+  optional string adapter = 1;
+
+  // Port is the 1-based physical port number on the adapter.
+  optional uint32 port = 2;
+
+  // Bus is the underlying hardware bus type (pci, ub, or unknown).
+  optional string bus = 3;
+
+  // AllocationUnit is the scheduler allocation unit identifying the physical
+  // adapter or port group.
+  optional string allocationUnit = 4;
+
+  // LinkLayer is the RDMA port link layer (such as InfiniBand or Ethernet).
+  optional string linkLayer = 5;
+
+  // State is the canonical operational port state name (UNKNOWN, DOWN, INIT,
+  // ARMED, ACTIVE, or ACTIVE_DEFER).
+  optional string state = 6;
+
+  // StateCode is the numeric operational port state code in the range 0 to 5.
+  optional uint32 stateCode = 7;
+
+  // PhysState is the physical layer port state string reported by sysfs.
+  optional string physState = 8;
+
+  // RateGbps is the negotiated link rate in gigabits per second, when known.
+  optional double rateGbps = 9;
+
+  // Netdev is the associated Linux network interface name, when present.
+  optional string netdev = 10;
+
+  // PCIBDF is the canonical lowercase PCI bus-device-function identifier when
+  // the RDMA adapter is PCIe-attached.
+  optional string pciBdf = 11;
+
+  // NUMANode is the NUMA node identifier of the RDMA adapter, when known.
+  optional int32 numaNode = 12;
+
+  // SupportedCounters lists the canonical RDMA health counter names supported
+  // by this port.
+  //
+  // +listType=atomic
+  repeated string supportedCounters = 13;
+}
+
 // DevicesRDMASelectionPolicy restricts which RDMA HCAs are allocation candidates on the
 // Nodes it selects.
 //
@@ -98,6 +229,77 @@ message DevicesRDMASelectionPolicyList {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta metadata = 1;
 
   repeated DevicesRDMASelectionPolicy items = 2;
+}
+
+// DevicesTopology is the read-only subresource of Devices that reports a node's
+// normalized accelerator interconnect topologies, physical RDMA ports, and
+// per-manufacturer accelerator-to-RDMA-port affinities.
+//
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+message DevicesTopology {
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta metadata = 1;
+
+  // Timestamp records the latest snapshot timestamp across the contributing
+  // device managers on the node, or the response generation time when no
+  // device manager snapshot contributed.
+  optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time timestamp = 2;
+
+  // Topologies lists the normalized single-node accelerator interconnect
+  // topologies, sorted by manufacturer.
+  //
+  // +listType=atomic
+  repeated DevicesManufacturerTopology topologies = 3;
+
+  // RDMAPorts lists the physical RDMA ports detected on the node,
+  // deduplicated and sorted by adapter and port number.
+  //
+  // +listType=atomic
+  repeated DevicesRDMAPortInfo rdmaPorts = 4;
+
+  // RDMAAffinities lists per-manufacturer accelerator-to-RDMA-port locality
+  // entries, sorted by manufacturer.
+  //
+  // +listType=atomic
+  repeated DevicesManufacturerRDMAAffinity rdmaAffinities = 5;
+}
+
+// DevicesTopologyDevice describes one accelerator's identity, affinity, and
+// high-speed interconnect link health within a manufacturer topology.
+message DevicesTopologyDevice {
+  // Index is the vendor-reported device index on the node.
+  optional uint32 index = 1;
+
+  // BDF is the canonical lowercase PCI bus-device-function identifier when
+  // the accelerator is PCIe-attached.
+  optional string bdf = 2;
+
+  // UUID is the unique hardware identifier of the accelerator or partition.
+  optional string uuid = 3;
+
+  // ParentUUID is the parent accelerator's unique identifier when this entry
+  // represents a hardware partition.
+  optional string parentUuid = 4;
+
+  // Name is the product model name of the accelerator.
+  optional string name = 5;
+
+  // CPUAffinity is the CPU core list affine to the accelerator.
+  optional string cpuAffinity = 6;
+
+  // NUMAAffinity is the NUMA node identifier affine to the accelerator.
+  optional string numaAffinity = 7;
+
+  // LinksCount is the total number of high-speed interconnect lanes reported
+  // for the accelerator. Absent when lane inspection is unsupported.
+  optional uint32 linksCount = 8;
+
+  // LinksActiveCount is the number of active high-speed interconnect lanes
+  // reported for the accelerator. Absent when lane inspection is unsupported.
+  optional uint32 linksActiveCount = 9;
+
+  // Degraded indicates that at least one expected high-speed interconnect
+  // lane on this accelerator is inactive or degraded.
+  optional bool degraded = 10;
 }
 
 // Instance is the schema for worker.gpustack.ai.
@@ -1744,6 +1946,25 @@ message S3InstancePersistentVolumeSource {
   repeated string mountOptions = 9;
 }
 
+// TopologyDevicePair identifies a pair of accelerators by their 0-based
+// positions in the manufacturer topology's devices list.
+message TopologyDevicePair {
+  // Left is the lower 0-based position in the devices list.
+  optional int32 left = 1;
+
+  // Right is the higher 0-based position in the devices list.
+  optional int32 right = 2;
+}
+
+// TopologyDistanceRow holds one row of pairwise interconnect distance codes.
+message TopologyDistanceRow {
+  // Values holds the numeric topology distance codes for a row, aligned with
+  // the manufacturer topology's devices list.
+  //
+  // +listType=atomic
+  repeated int32 values = 1;
+}
+
 // TopologySource selects the topology inventory used to form Kueue placement hierarchies.
 //
 // Configuration changes proxy to the v1alpha1 resource. Controller-owned status is read-only
@@ -1770,5 +1991,14 @@ message TopologySourceList {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta metadata = 1;
 
   repeated TopologySource items = 2;
+}
+
+// TopologyStringRow holds one row of pairwise interconnect tier or display labels.
+message TopologyStringRow {
+  // Values holds the string entries for a row, aligned with the manufacturer
+  // topology's devices list.
+  //
+  // +listType=atomic
+  repeated string values = 1;
 }
 

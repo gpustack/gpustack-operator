@@ -4,6 +4,7 @@
 package dcmi
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -149,6 +150,128 @@ func TestDecodeAffinityCPUInfo(t *testing.T) {
 	}
 }
 
+func TestTopoTypeV2Constants(t *testing.T) {
+	assert.EqualValues(t, 8, TOPO_TYPE_BUTT, "V1 TOPO_TYPE_BUTT remains 8")
+	assert.EqualValues(t, 8, TOPO_TYPE_UB, "V2 TOPO_TYPE_UB reuses value 8")
+	assert.EqualValues(t, 9, TOPO_TYPE_BUTT_V2, "V2 TOPO_TYPE_BUTT_V2 shifts to 9")
+	assert.EqualValues(t, 10, TOPO_TYPE_MAX, "V2 TOPO_TYPE_MAX shifts to 10")
+}
+
+func TestDevice_GetTopoInfoByNicName(t *testing.T) {
+	t.Run("uninitialized library returns function not found", func(t *testing.T) {
+		got, ret := (Device{cardId: 0, deviceId: 0}).GetTopoInfoByNicName("hrn5_0")
+		assert.Equal(t, int32(0), got)
+		assert.Equal(t, Return(ERROR_FUNCTION_NOT_FOUND), ret)
+	})
+
+	testCases := []struct {
+		name       string
+		device     Device
+		nicName    string
+		ver        APIVersion
+		callRet    int32
+		callTopo   int32
+		wantCalled bool
+		wantDevID  int32
+		wantNicLen int32
+		wantTopo   int32
+		wantRet    Return
+	}{
+		{
+			name:    "unknown API version rejected as function not found",
+			device:  Device{cardId: 0, deviceId: 0},
+			nicName: "hrn5_0",
+			ver:     APIVersionUnknown,
+			wantRet: ERROR_FUNCTION_NOT_FOUND,
+		},
+		{
+			name:    "V1 API version rejected as function not found",
+			device:  Device{cardId: 0, deviceId: 0},
+			nicName: "hrn5_0",
+			ver:     APIVersionV1,
+			wantRet: ERROR_FUNCTION_NOT_FOUND,
+		},
+		{
+			name:    "V2 rejects non-zero device index",
+			device:  Device{cardId: 3, deviceId: 1},
+			nicName: "hrn5_0",
+			ver:     APIVersionV2,
+			wantRet: ERROR_INVALID_DEVICE_ID,
+		},
+		{
+			name:    "V2 rejects empty NIC name",
+			device:  Device{cardId: 3, deviceId: 0},
+			nicName: "",
+			ver:     APIVersionV2,
+			wantRet: ERROR_INVALID_PARAMETER,
+		},
+		{
+			name:    "V2 rejects overly long NIC name",
+			device:  Device{cardId: 3, deviceId: 0},
+			nicName: strings.Repeat("a", MAX_LENGTH+1),
+			ver:     APIVersionV2,
+			wantRet: ERROR_INVALID_PARAMETER,
+		},
+		{
+			name:    "V2 rejects NUL-containing NIC name",
+			device:  Device{cardId: 3, deviceId: 0},
+			nicName: "hrn5\x00_0",
+			ver:     APIVersionV2,
+			wantRet: ERROR_INVALID_PARAMETER,
+		},
+		{
+			name:       "V2 propagates missing symbol cleanly",
+			device:     Device{cardId: 2, deviceId: 0},
+			nicName:    "hrn5_0",
+			ver:        APIVersionV2,
+			callRet:    ERROR_FUNCTION_NOT_FOUND,
+			callTopo:   TOPO_TYPE_UB,
+			wantCalled: true,
+			wantDevID:  2,
+			wantNicLen: 6,
+			wantTopo:   0,
+			wantRet:    ERROR_FUNCTION_NOT_FOUND,
+		},
+		{
+			name:       "V2 returns UB topology type on success",
+			device:     Device{cardId: 5, deviceId: 0},
+			nicName:    "hrn5_1",
+			ver:        APIVersionV2,
+			callRet:    SUCCESS,
+			callTopo:   TOPO_TYPE_UB,
+			wantCalled: true,
+			wantDevID:  5,
+			wantNicLen: 6,
+			wantTopo:   TOPO_TYPE_UB,
+			wantRet:    SUCCESS,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			var gotDevID, gotNicLen int32
+			var gotNicName string
+			got, ret := tc.device.getTopoInfoByNicName(tc.nicName, tc.ver, func(devID int32, name string, nameLen int32, topoType *int32) int32 {
+				called = true
+				gotDevID = devID
+				gotNicName = name
+				gotNicLen = nameLen
+				*topoType = tc.callTopo
+				return tc.callRet
+			})
+			assert.Equal(t, tc.wantCalled, called)
+			if tc.wantCalled {
+				assert.Equal(t, tc.wantDevID, gotDevID)
+				assert.Equal(t, tc.nicName, gotNicName)
+				assert.Equal(t, tc.wantNicLen, gotNicLen)
+			}
+			assert.Equal(t, tc.wantTopo, got)
+			assert.Equal(t, tc.wantRet, ret)
+		})
+	}
+}
+
 // Every exported signature of this package, pinned at compile time.
 //
 // `go build ./...` already catches a changed signature that some package in this repo calls. This
@@ -179,6 +302,7 @@ var (
 	_ func(Device, DeviceType) (EccInfo, Return)                  = Device.GetEccInfo
 	_ func(Device) (string, Return)                               = Device.GetAffinityCPUInfo
 	_ func(Device, Device) (int32, Return)                        = Device.GetTopoInfo
+	_ func(Device, string) (int32, Return)                        = Device.GetTopoInfoByNicName
 	_ func(Device) (SpodInfo, Return)                             = Device.GetSuperPodInfo
 	_ func(Device) (uint32, Return)                               = Device.GetMainboardId
 	_ func(Device) (uint32, Return)                               = Device.GetUrmaDeviceCount

@@ -16,6 +16,7 @@ between them.
 - [model-transfer](#model-transfer)
 - [device-manager detect](#device-manager-detect)
 - [device-manager monitor](#device-manager-monitor)
+- [device-manager topology](#device-manager-topology)
 - [device-manager preflight](#device-manager-preflight)
 
 ## Summary
@@ -29,6 +30,7 @@ between them.
 | `model-transfer` | `mx` | service | a vendor source `DaemonSet` on eligible nodes |
 | `device-manager detect` | `dm detect` | one-shot | a person, on a node |
 | `device-manager monitor` | `dm monitor` | one-shot | a person, on a node |
+| `device-manager topology` | `dm topology` | one-shot | a person, on a node |
 | `device-manager preflight` | `dm preflight` | one-shot | a person, on a node |
 
 ## One-shot command selection
@@ -39,6 +41,7 @@ The one-shot commands answer different questions; only `preflight` changes node 
 |---|---|---|
 | What accelerators are here, in full? | `detect` | nothing — a pure read |
 | What are they doing right now? | `monitor` | nothing — a pure read |
+| How are accelerators and RDMA ports connected? | `topology` | nothing — a pure read |
 | Can they actually be sliced, and managed while sliced? | `preflight` | starts containers, stages libraries, asks a driver mode on |
 
 `detect` and `monitor` are reads no flag can turn into an action. `preflight` is the one that acts:
@@ -134,6 +137,9 @@ subset of the allocation modes its hardware would otherwise offer.
 | `--no-shared` | `false` | do not create shared devices |
 | `--no-pci-check` | `false` | skip the PCI check the detect pass makes |
 | `--no-fast-failed` | `false` | publish a first pass that found nothing rather than holding it back and detecting again. Only applies when `--manufacturer` names exactly one |
+| `--no-accelerator-metrics` | `false` | disable periodic accelerator monitoring, kubelet `Instance` polling, and `gpustack_accelerator_*`/`gpustack_instance_*` Prometheus metrics |
+| `--no-interface-metrics` | `false` | disable periodic physical RDMA port counter collection and `gpustack_rdma_*` Prometheus metrics |
+| `--no-topology` | `false` | disable single-node accelerator interconnect topology and GPU/NPU-to-RDMA affinity probing |
 | `--monitor-period` | `15s` | how often utilization is sampled; only the latest sample is kept |
 | `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing; see [Local Cluster Setup](../contribute/local-cluster-setup.md#mock-device-manager) |
 | `--kube-socket` | `/var/lib/kubelet/device-plugins/kubelet.sock` | the kubelet socket to register on |
@@ -288,6 +294,29 @@ docker run --rm --privileged -v /dev:/dev -v /sys:/sys \
 
 The same figures reach a cluster through the `Instance` metrics surfaces; see [Instance
 Metrics](instances-metrics.md).
+
+## device-manager topology
+
+Runs one single-node topology pass and prints normalized accelerator interconnect matrices, physical
+RDMA port metadata and counters, and per-manufacturer accelerator-to-RDMA-port affinities. It is a
+pure read that invokes no vendor or host CLI binaries.
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--manufacturer` | all manufacturers | which manufacturers to probe |
+| `--output`, `-o` | `yaml` | output format: `yaml` or `json` |
+| `--no-pci-check` | `false` | skip the PCI check |
+| `--no-fast-failed` | `false` | publish an empty pass instead of holding it back |
+| `--no-interface-metrics` | `false` | omit RDMA port counters and Generic Netlink `ethtool` reads while keeping port metadata |
+| `--no-topology` | `false` | skip topology and RDMA reads and emit an empty report |
+| `--mock-devices-file` | `$GPUSTACK_MOCK_DEVICES_FILE` | path to a YAML or JSON mock hardware specification for CPU-only testing |
+
+```bash
+gpustack-operator device-manager topology --output json
+```
+
+Cluster-wide callers can read the same merged node topology on demand via
+`GET /apis/worker.gpustack.ai/v1/devices/<node>/topology`.
 
 ## device-manager preflight
 

@@ -77,4 +77,19 @@ metadata:
 data:
   instances-observability.json: |-
 {{ .Files.Get "files/dashboards/instances-observability.json" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-rdma
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  rdma-observability.json: |-
+{{ .Files.Get "files/dashboards/rdma-observability.json" | indent 4 }}
 {{- end }}

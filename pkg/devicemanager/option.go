@@ -125,9 +125,12 @@ func (o *Options) Complete(ctx context.Context) (*Config, error) {
 		ManagerConfig:   mgrConfig,
 		DetectorConfig:  detConfig,
 		AllocatorConfig: alcConfig,
-		// The exporter has no flags of its own: it samples on the detector's period, which
-		// Config.Apply hands it.
-		ExporterConfig: &exporter.Config{},
+		// The exporter shares the detector's period and telemetry opt-out controls.
+		ExporterConfig: &exporter.Config{
+			MonitorPeriod:        detConfig.MonitorPeriod,
+			NoAcceleratorMetrics: detConfig.NoAcceleratorMetrics,
+			NoInterfaceMetrics:   detConfig.NoInterfaceMetrics,
+		},
 	}
 	if err := cfg.wireMockStores(); err != nil {
 		return nil, err

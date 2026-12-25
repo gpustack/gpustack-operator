@@ -1,0 +1,1667 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Physical InfiniBand, RoCEv2, and UB Host RoCE RDMA port state, link stability, FEC/PCS health, congestion, and throughput observability scraped from Device Manager.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "Active Ports",
+      "description": "Physical RDMA ports currently in ACTIVE (4) state matching the selected filters.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-blue",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(gpustack_rdma_port_state{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} == 4)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Down / Degraded Ports",
+      "description": "Physical RDMA ports currently not in ACTIVE (4) state.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(gpustack_rdma_port_state{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} != 4)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "type": "stat",
+      "title": "Windowed Link Flaps",
+      "description": "Total physical link-down transitions across selected RDMA ports over the rate interval.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(gpustack_rdma_link_down_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "type": "stat",
+      "title": "Uncorrectable FEC Blocks",
+      "description": "Total uncorrectable FEC block events across selected RDMA ports over the rate interval.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(gpustack_rdma_fec_uncorrectable_blocks_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]))",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 201,
+      "type": "table",
+      "title": "RDMA Port Summary",
+      "description": "Per-port physical RDMA status, metadata, windowed link/FEC/PCS error counts, and RX/TX throughput.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": true,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Node"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_port_state{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+          "format": "table",
+          "instant": true,
+          "refId": "State"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (increase(gpustack_rdma_link_down_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]) * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+          "format": "table",
+          "instant": true,
+          "refId": "LinkDown"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (increase(gpustack_rdma_pcs_symbol_errors_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]) * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+          "format": "table",
+          "instant": true,
+          "refId": "PCSErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (increase(gpustack_rdma_fec_uncorrectable_blocks_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]) * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+          "format": "table",
+          "instant": true,
+          "refId": "FECUncorr"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (rate(gpustack_rdma_rx_bytes_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]) * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+          "format": "table",
+          "instant": true,
+          "refId": "RxRate"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (rate(gpustack_rdma_tx_bytes_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval]) * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+          "format": "table",
+          "instant": true,
+          "refId": "TxRate"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "node": 0,
+              "adapter": 1,
+              "port": 2,
+              "link_layer": 3,
+              "netdev": 4,
+              "pci_bdf": 5,
+              "rate_gbps": 6,
+              "Value #State": 7,
+              "Value #LinkDown": 8,
+              "Value #PCSErrors": 9,
+              "Value #FECUncorr": 10,
+              "Value #RxRate": 11,
+              "Value #TxRate": 12
+            },
+            "renameByName": {
+              "node": "Node",
+              "adapter": "Adapter",
+              "port": "Port",
+              "link_layer": "Link Layer",
+              "netdev": "Netdev",
+              "pci_bdf": "PCI BDF",
+              "rate_gbps": "Rate (Gbps)",
+              "Value #State": "State",
+              "Value #LinkDown": "Link Drops",
+              "Value #PCSErrors": "PCS Errors",
+              "Value #FECUncorr": "Uncorrectable FEC",
+              "Value #RxRate": "RX Throughput",
+              "Value #TxRate": "TX Throughput"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Port"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Rate (Gbps)"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "State"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "color": "text",
+                        "index": 0,
+                        "text": "UNKNOWN"
+                      },
+                      "1": {
+                        "color": "red",
+                        "index": 1,
+                        "text": "DOWN"
+                      },
+                      "2": {
+                        "color": "orange",
+                        "index": 2,
+                        "text": "INIT"
+                      },
+                      "3": {
+                        "color": "yellow",
+                        "index": 3,
+                        "text": "ARMED"
+                      },
+                      "4": {
+                        "color": "green",
+                        "index": 4,
+                        "text": "ACTIVE"
+                      },
+                      "5": {
+                        "color": "blue",
+                        "index": 5,
+                        "text": "ACTIVE_DEFER"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "mode": "basic",
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Link Drops"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "PCS Errors"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Uncorrectable FEC"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "none"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 130
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "RX Throughput"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Bps"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 125
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "TX Throughput"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "Bps"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 125
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 301,
+      "type": "timeseries",
+      "title": "Port State",
+      "description": "RDMA port operational state over time (0=UNKNOWN, 1=DOWN, 2=INIT, 3=ARMED, 4=ACTIVE, 5=ACTIVE_DEFER).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "max": 5,
+          "decimals": 0,
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "color": "text",
+                  "index": 0,
+                  "text": "UNKNOWN"
+                },
+                "1": {
+                  "color": "red",
+                  "index": 1,
+                  "text": "DOWN"
+                },
+                "2": {
+                  "color": "orange",
+                  "index": 2,
+                  "text": "INIT"
+                },
+                "3": {
+                  "color": "yellow",
+                  "index": 3,
+                  "text": "ARMED"
+                },
+                "4": {
+                  "color": "green",
+                  "index": 4,
+                  "text": "ACTIVE"
+                },
+                "5": {
+                  "color": "blue",
+                  "index": 5,
+                  "text": "ACTIVE_DEFER"
+                }
+              }
+            }
+          ],
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "asc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_rdma_port_state{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}",
+          "legendFormat": "{{node}} {{adapter}}:{{port}} ({{link_layer}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 302,
+      "type": "timeseries",
+      "title": "Link-Down Events (Windowed)",
+      "description": "Windowed increase of physical link-down transitions per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_link_down_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}} ({{link_layer}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 303,
+      "type": "timeseries",
+      "title": "PCS Symbol Errors (Windowed)",
+      "description": "Windowed increase of PCS/PHY symbol errors per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_pcs_symbol_errors_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}} ({{link_layer}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 304,
+      "type": "timeseries",
+      "title": "FEC Corrected Bits (Windowed)",
+      "description": "Windowed increase of FEC corrected bits per RDMA port (kept distinct from corrected blocks).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_fec_corrected_bits_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 305,
+      "type": "timeseries",
+      "title": "FEC Corrected Blocks (Windowed)",
+      "description": "Windowed increase of FEC corrected blocks per RDMA port (kept distinct from corrected bits).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_fec_corrected_blocks_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 306,
+      "type": "timeseries",
+      "title": "FEC Uncorrectable Blocks (Windowed)",
+      "description": "Windowed increase of uncorrectable FEC blocks per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 19
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_fec_uncorrectable_blocks_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 401,
+      "type": "timeseries",
+      "title": "RDMA Port Errors & Drops (Windowed)",
+      "description": "Receive errors, transmit discards, excessive buffer overrun errors, and out-of-buffer events per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_port_rcv_errors_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "rcv_errors {{node}} {{adapter}}:{{port}}",
+          "refId": "RcvErrors"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_port_xmit_discards_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "xmit_discards {{node}} {{adapter}}:{{port}}",
+          "refId": "XmitDiscards"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_excessive_buffer_overrun_errors_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "buffer_overrun {{node}} {{adapter}}:{{port}}",
+          "refId": "ExcessiveOverrun"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_out_of_buffer_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "out_of_buffer {{node}} {{adapter}}:{{port}}",
+          "refId": "OutOfBuffer"
+        }
+      ]
+    },
+    {
+      "id": 402,
+      "type": "timeseries",
+      "title": "RoCE Congestion Notification Packets (Windowed)",
+      "description": "RoCE notification point CNPs sent (np_cnp_sent) and reaction point CNPs handled (rp_cnp_handled) per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_np_cnp_sent_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "np_cnp_sent {{node}} {{adapter}}:{{port}}",
+          "refId": "NPSent"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "increase(gpustack_rdma_rp_cnp_handled_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "rp_cnp_handled {{node}} {{adapter}}:{{port}}",
+          "refId": "RPHandled"
+        }
+      ]
+    },
+    {
+      "id": 501,
+      "type": "timeseries",
+      "title": "RX Bandwidth",
+      "description": "Receive byte throughput per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "rate(gpustack_rdma_rx_bytes_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}} ({{link_layer}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 502,
+      "type": "timeseries",
+      "title": "TX Bandwidth",
+      "description": "Transmit byte throughput per RDMA port.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "rate(gpustack_rdma_tx_bytes_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}[$__rate_interval])",
+          "legendFormat": "{{node}} {{adapter}}:{{port}} ({{link_layer}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 600,
+      "type": "row",
+      "title": "Diagnostics",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 40
+      },
+      "panels": [
+        {
+          "id": 601,
+          "type": "table",
+          "title": "RDMA Port Inventory",
+          "description": "Physical RDMA port metadata inventory reported by gpustack_rdma_port_info.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 41
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true,
+            "sortBy": [
+              {
+                "desc": false,
+                "displayName": "Node"
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "A"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "Value": true
+                },
+                "indexByName": {
+                  "node": 0,
+                  "adapter": 1,
+                  "port": 2,
+                  "link_layer": 3,
+                  "netdev": 4,
+                  "pci_bdf": 5,
+                  "rate_gbps": 6
+                },
+                "renameByName": {
+                  "node": "Node",
+                  "adapter": "Adapter",
+                  "port": "Port",
+                  "link_layer": "Link Layer",
+                  "netdev": "Netdev",
+                  "pci_bdf": "PCI BDF",
+                  "rate_gbps": "Rate (Gbps)"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "noValue": "-"
+            },
+            "overrides": []
+          }
+        },
+        {
+          "id": 602,
+          "type": "table",
+          "title": "Raw Cumulative Counters",
+          "description": "Raw cumulative hardware and netdev counters joined to deduplicated port metadata.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 48
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true,
+            "sortBy": [
+              {
+                "desc": false,
+                "displayName": "Node"
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_link_down_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "LinkDown"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_pcs_symbol_errors_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "PCSErrors"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_fec_corrected_bits_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "FECCorrBits"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_fec_corrected_blocks_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "FECCorrBlocks"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_fec_uncorrectable_blocks_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "FECUncorrBlocks"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_rx_bytes_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "RxBytes"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, adapter, port, link_layer, netdev, pci_bdf, rate_gbps) (gpustack_rdma_tx_bytes_total{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"} * on (node, adapter, port, link_layer) group_left(netdev, pci_bdf, rate_gbps) topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\",link_layer=~\"$link_layer\"}))",
+              "format": "table",
+              "instant": true,
+              "refId": "TxBytes"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "merge",
+              "options": {}
+            },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true
+                },
+                "indexByName": {
+                  "node": 0,
+                  "adapter": 1,
+                  "port": 2,
+                  "link_layer": 3,
+                  "netdev": 4,
+                  "pci_bdf": 5,
+                  "rate_gbps": 6,
+                  "Value #LinkDown": 7,
+                  "Value #PCSErrors": 8,
+                  "Value #FECCorrBits": 9,
+                  "Value #FECCorrBlocks": 10,
+                  "Value #FECUncorrBlocks": 11,
+                  "Value #RxBytes": 12,
+                  "Value #TxBytes": 13
+                },
+                "renameByName": {
+                  "node": "Node",
+                  "adapter": "Adapter",
+                  "port": "Port",
+                  "link_layer": "Link Layer",
+                  "netdev": "Netdev",
+                  "pci_bdf": "PCI BDF",
+                  "rate_gbps": "Rate (Gbps)",
+                  "Value #LinkDown": "Link Drops",
+                  "Value #PCSErrors": "PCS Errors",
+                  "Value #FECCorrBits": "FEC Corr Bits",
+                  "Value #FECCorrBlocks": "FEC Corr Blocks",
+                  "Value #FECUncorrBlocks": "FEC Uncorr Blocks",
+                  "Value #RxBytes": "RX Bytes",
+                  "Value #TxBytes": "TX Bytes"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "decimals": 0,
+              "noValue": "-"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "RX Bytes"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "TX Bytes"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": [
+    "gpustack",
+    "rdma",
+    "networking"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_rdma_port_info, node)",
+        "includeAll": true,
+        "label": "Node",
+        "multi": true,
+        "name": "node",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_rdma_port_info, node)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_rdma_port_info{node=~\"$node\"}, adapter)",
+        "includeAll": true,
+        "label": "Adapter",
+        "multi": true,
+        "name": "adapter",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_rdma_port_info{node=~\"$node\"}, adapter)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\"}, link_layer)",
+        "includeAll": true,
+        "label": "Link Layer",
+        "multi": true,
+        "name": "link_layer",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_rdma_port_info{node=~\"$node\",adapter=~\"$adapter\"}, link_layer)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GPUStack RDMA Networking",
+  "uid": "gpustack-rdma-observability",
+  "version": 1
+}

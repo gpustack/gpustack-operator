@@ -91,6 +91,31 @@ func (info PciInfo) GetBusId() string {
 	return fmt.Sprintf("%04x:%02x:%02x.0", info.Domain, info.Bus, info.Device)
 }
 
+// GetCanonicalBusId returns the PCI bus ID string, preferring BusId over BusIdLegacy,
+// and falling back to Domain/Bus/Device when both are empty.
+func (info PciInfo) GetCanonicalBusId() string {
+	if busID := strings.TrimSpace(binding.GoStringN(info.BusId[:])); busID != "" {
+		return busID
+	}
+	if busID := strings.TrimSpace(binding.GoStringN(info.BusIdLegacy[:])); busID != "" {
+		return busID
+	}
+	if info.Domain != 0 || info.Bus != 0 || info.Device != 0 {
+		return info.GetBusId()
+	}
+	return ""
+}
+
+func (l PciInfoHandler) V3() (PciInfo, Return) {
+	if l.so.Lookup("hgmlDeviceGetPciInfo_v3") != nil {
+		return PciInfo{}, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var pciInfo PciInfo
+	ret := hgmlDeviceGetPciInfo_v3(l.handle, &pciInfo)
+	return pciInfo, ret
+}
+
 func (l PciInfoHandler) V2() (PciInfo, Return) {
 	if l.so.Lookup("hgmlDeviceGetPciInfo_v2") != nil {
 		return PciInfo{}, ERROR_FUNCTION_NOT_FOUND
@@ -311,6 +336,49 @@ func (l Device) GetIcnLinkState(link int) (EnableState, Return) {
 	var isActive EnableState
 	ret := hgmlDeviceGetIcnLinkState(l.handle, uint32(link), &isActive)
 	return isActive, ret
+}
+
+// GetIcnLinkRemoteDeviceType retrieves the device type connected to the specified ICNLink lane.
+func (l Device) GetIcnLinkRemoteDeviceType(link int) (IntIcnLinkDeviceType, Return) {
+	if l.so.Lookup("hgmlDeviceGetIcnLinkRemoteDeviceType") != nil {
+		return ICNLINK_DEVICE_TYPE_UNKNOWN, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var devType IntIcnLinkDeviceType
+	ret := hgmlDeviceGetIcnLinkRemoteDeviceType(l.handle, uint32(link), &devType)
+	return devType, ret
+}
+
+// GetIcnLinkRemotePciInfo retrieves the PCI information of the remote device connected to the
+// specified ICNLink lane, preferring hgmlDeviceGetIcnLinkRemotePciInfo_v2 when available.
+func (l Device) GetIcnLinkRemotePciInfo(link int) (PciInfo, Return) {
+	if l.so.Lookup("hgmlDeviceGetIcnLinkRemotePciInfo_v2") == nil {
+		var pciInfo PciInfo
+		ret := hgmlDeviceGetIcnLinkRemotePciInfo_v2(l.handle, uint32(link), &pciInfo)
+		if ret.IsSuccess() || l.so.Lookup("hgmlDeviceGetIcnLinkRemotePciInfo") != nil {
+			return pciInfo, ret
+		}
+		if ret != ERROR_FUNCTION_NOT_FOUND && ret != ERROR_NOT_SUPPORTED && ret != ERROR_ARGUMENT_VERSION_MISMATCH {
+			return pciInfo, ret
+		}
+	}
+	if l.so.Lookup("hgmlDeviceGetIcnLinkRemotePciInfo") == nil {
+		var pciInfo PciInfo
+		ret := hgmlDeviceGetIcnLinkRemotePciInfo(l.handle, uint32(link), &pciInfo)
+		return pciInfo, ret
+	}
+	return PciInfo{}, ERROR_FUNCTION_NOT_FOUND
+}
+
+// GetP2PStatus retrieves the peer-to-peer capability status between this device and device2.
+func (l Device) GetP2PStatus(device2 Device, p2pIndex GpuP2PCapsIndex) (GpuP2PStatus, Return) {
+	if l.so.Lookup("hgmlDeviceGetP2PStatus") != nil {
+		return P2P_STATUS_UNKNOWN, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var status GpuP2PStatus
+	ret := hgmlDeviceGetP2PStatus(l.handle, device2.handle, p2pIndex, &status)
+	return status, ret
 }
 
 // GetMigMode retrieves the current and pending MIG mode of the device,

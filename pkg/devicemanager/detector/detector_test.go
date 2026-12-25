@@ -2632,3 +2632,361 @@ func TestDetectorStartClosesDetectorsOnCancel(t *testing.T) {
 	assert.Equal(t, int64(1), c1.closeCalls.Load(), "alpha detector must be closed on shutdown")
 	assert.Equal(t, int64(1), c2.closeCalls.Load(), "beta detector must be closed on shutdown")
 }
+
+type telemetrySpyDetector struct {
+	*scriptedDetector
+
+	processCalls   atomic.Int64
+	partitionCalls atomic.Int64
+	topologyCalls  atomic.Int64
+	affinityCalls  atomic.Int64
+}
+
+func (s *telemetrySpyDetector) MonitorAcceleratorProcesses(
+	_ bool, _ sets.Set[string],
+) (device.AcceleratorProcessesGroup, error) {
+	s.processCalls.Add(1)
+	return device.AcceleratorProcessesGroup{Manufacturer: s.name}, nil
+}
+
+func (s *telemetrySpyDetector) MonitorAcceleratorPartitions(
+	_ bool, _ []device.AcceleratorPartitionRequest,
+) (device.AcceleratorPartitionsGroup, error) {
+	s.partitionCalls.Add(1)
+	return device.AcceleratorPartitionsGroup{Manufacturer: s.name}, nil
+}
+
+func (s *telemetrySpyDetector) DetectAcceleratorTopology(_ bool) (device.DeviceTopologyMatrix, error) {
+	s.topologyCalls.Add(1)
+	return device.DeviceTopologyMatrix{
+		Manufacturer: s.name,
+		Devices:      []device.DeviceTopologyEntry{{Index: 0, UUID: "dev-0"}},
+		Distances:    [][]device.TopologyDistance{{device.TopologyDistanceSelf}},
+	}, nil
+}
+
+func (s *telemetrySpyDetector) DetectAcceleratorRDMAAffinities(
+	_ bool, _ []device.NormalizedTopologyDevice, _ []device.RDMAPortInfo,
+) ([]device.AcceleratorRDMAAffinity, error) {
+	s.affinityCalls.Add(1)
+	return nil, nil
+}
+
+func TestOptOutFlagsParsingAndWiring(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		wantAccel bool
+		wantIface bool
+		wantTopo  bool
+	}{
+		{
+			name: "all telemetry and topology flags default to enabled",
+			args: nil,
+		},
+		{
+			name:      "no-accelerator-metrics disables only accelerator metrics",
+			args:      []string{"--no-accelerator-metrics"},
+			wantAccel: true,
+		},
+		{
+			name:      "no-interface-metrics disables only interface metrics",
+			args:      []string{"--no-interface-metrics"},
+			wantIface: true,
+		},
+		{
+			name:     "no-topology disables only topology",
+			args:     []string{"--no-topology"},
+			wantTopo: true,
+		},
+		{
+			name:      "all three opt-out flags can be combined",
+			args:      []string{"--no-accelerator-metrics", "--no-interface-metrics", "--no-topology"},
+			wantAccel: true,
+			wantIface: true,
+			wantTopo:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := NewOptions()
+			fs := pflag.NewFlagSet("opt-out-test", pflag.ContinueOnError)
+			opts.AddFlags(fs)
+			require.NoError(t, fs.Parse(tc.args))
+			require.NoError(t, opts.Validate(context.Background()))
+
+			cfg, err := opts.Complete(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAccel, cfg.NoAcceleratorMetrics)
+			assert.Equal(t, tc.wantIface, cfg.NoInterfaceMetrics)
+			assert.Equal(t, tc.wantTopo, cfg.NoTopology)
+
+			det, err := cfg.Apply(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAccel, det.NoAcceleratorMetrics())
+			assert.Equal(t, tc.wantIface, det.NoInterfaceMetrics())
+			assert.Equal(t, tc.wantTopo, det.NoTopology())
+		})
+	}
+}
+
+func TestDetectorStart_NoAcceleratorMetrics(t *testing.T) {
+	const nodeName = "node-no-accel-metrics"
+	nodeFixture := func() *core.Node {
+		return &core.Node{
+			ObjectMeta: meta.ObjectMeta{
+				Name: nodeName,
+				UID:  types.UID("uid-" + nodeName),
+				Labels: map[string]string{
+					core.LabelOSStable:   "linux",
+					core.LabelArchStable: "amd64",
+				},
+			},
+		}
+	}
+
+	t.Run("skips all monitor passes without round-0 detect storm when report succeeds", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		_ = configureFakeLoopbackClient(t, nodeFixture())
+
+		spy := &telemetrySpyDetector{
+			scriptedDetector: newScriptedDetector(
+				"nvidia",
+				[]scriptedPass{{groups: groupsFixture("nvidia", "gpu-0")}},
+				nil,
+			),
+		}
+		var rdmaReads atomic.Int64
+		rdmaTick := make(chan struct{}, 64)
+
+		d := &Detector{
+			manufacturers:        sets.New("nvidia"),
+			noFastFailed:         true,
+			noAcceleratorMetrics: true,
+			noTopology:           true,
+			detectors:            []device.Detector{spy},
+			monitorPeriod:        5 * time.Millisecond,
+			rdmaInterfaceReader: func() ([]device.RDMADevice, error) {
+				rdmaReads.Add(1)
+				announce(rdmaTick)
+				return []device.RDMADevice{{Name: "mlx5_0"}}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = d.Start(ctx)
+		}()
+		t.Cleanup(func() { cancel(); <-done })
+
+		awaitPasses(t, spy.detected, 1, "detect")
+		// Wait for several inner monitor ticks (1 outer + 4 inner RDMA reads).
+		awaitPasses(t, rdmaTick, 5, "rdma monitor")
+		cancel()
+		<-done
+
+		assert.Equal(t, int64(1), spy.detectCalls.Load(),
+			"healthy node under --no-accelerator-metrics must not storm DetectAccelerator on round 0")
+		assert.Zero(t, spy.monitorCalls.Load(), "MonitorAccelerator must not be called")
+		assert.Zero(t, spy.processCalls.Load(), "MonitorAcceleratorProcesses must not be called")
+		assert.Zero(t, spy.partitionCalls.Load(), "MonitorAcceleratorPartitions must not be called")
+		assert.Nil(t, d.MonitorSnapshot(), "MonitorSnapshot must remain nil")
+	})
+
+	t.Run("retries immediately when reportDevices fails", func(t *testing.T) {
+		// Unset KUBERNETES_NODE_NAME so reportDevices fails cleanly on every pass.
+		t.Setenv("KUBERNETES_NODE_NAME", "")
+
+		spy := &telemetrySpyDetector{
+			scriptedDetector: newScriptedDetector(
+				"nvidia",
+				[]scriptedPass{{groups: groupsFixture("nvidia", "gpu-0")}},
+				nil,
+			),
+		}
+
+		d := &Detector{
+			manufacturers:        sets.New("nvidia"),
+			noFastFailed:         true,
+			noAcceleratorMetrics: true,
+			noTopology:           true,
+			detectors:            []device.Detector{spy},
+			monitorPeriod:        5 * time.Millisecond,
+			rdmaInterfaceReader: func() ([]device.RDMADevice, error) {
+				return []device.RDMADevice{{Name: "mlx5_0"}}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = d.Start(ctx)
+		}()
+		t.Cleanup(func() { cancel(); <-done })
+
+		awaitPasses(t, spy.detected, 3, "reportFailed retry detect")
+		cancel()
+		<-done
+
+		assert.GreaterOrEqual(t, spy.detectCalls.Load(), int64(3))
+		assert.Zero(t, spy.monitorCalls.Load())
+		assert.Zero(t, spy.processCalls.Load())
+		assert.Zero(t, spy.partitionCalls.Load())
+	})
+
+	t.Run("RDMA change still triggers re-detect under --no-accelerator-metrics", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		_ = configureFakeLoopbackClient(t, nodeFixture())
+
+		spy := &telemetrySpyDetector{
+			scriptedDetector: newScriptedDetector(
+				"nvidia",
+				[]scriptedPass{{groups: groupsFixture("nvidia", "gpu-0")}},
+				nil,
+			),
+		}
+
+		var rdmaReads atomic.Int64
+		d := &Detector{
+			manufacturers:        sets.New("nvidia"),
+			noFastFailed:         true,
+			noAcceleratorMetrics: true,
+			noTopology:           true,
+			detectors:            []device.Detector{spy},
+			monitorPeriod:        5 * time.Millisecond,
+			rdmaInterfaceReader: func() ([]device.RDMADevice, error) {
+				if rdmaReads.Add(1) <= 2 {
+					return []device.RDMADevice{{Name: "mlx5_0"}}, nil
+				}
+				return []device.RDMADevice{{Name: "mlx5_0"}, {Name: "mlx5_1"}}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = d.Start(ctx)
+		}()
+		t.Cleanup(func() { cancel(); <-done })
+
+		awaitPasses(t, spy.detected, 2, "rdma change re-detect")
+		cancel()
+		<-done
+
+		assert.GreaterOrEqual(t, spy.detectCalls.Load(), int64(2))
+		assert.Zero(t, spy.monitorCalls.Load())
+	})
+
+	t.Run("detectEveryNMonitorRounds floor still triggers re-detect under --no-accelerator-metrics", func(t *testing.T) {
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		_ = configureFakeLoopbackClient(t, nodeFixture())
+
+		spy := &telemetrySpyDetector{
+			scriptedDetector: newScriptedDetector(
+				"nvidia",
+				[]scriptedPass{{groups: groupsFixture("nvidia", "gpu-0")}},
+				nil,
+			),
+		}
+
+		var rdmaReads atomic.Int64
+		d := &Detector{
+			manufacturers:        sets.New("nvidia"),
+			noFastFailed:         true,
+			noAcceleratorMetrics: true,
+			noTopology:           true,
+			detectors:            []device.Detector{spy},
+			monitorPeriod:        time.Millisecond,
+			rdmaInterfaceReader: func() ([]device.RDMADevice, error) {
+				rdmaReads.Add(1)
+				return []device.RDMADevice{{Name: "mlx5_0"}}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = d.Start(ctx)
+		}()
+		t.Cleanup(func() { cancel(); <-done })
+
+		awaitPasses(t, spy.detected, 2, "floor re-detect")
+		cancel()
+		<-done
+
+		assert.GreaterOrEqual(t, spy.detectCalls.Load(), int64(2))
+		assert.GreaterOrEqual(t, rdmaReads.Load(), int64(detectEveryNMonitorRounds+1))
+		assert.Zero(t, spy.monitorCalls.Load())
+	})
+}
+
+func TestDetectorStart_NoTopologySkipsVendorQueries(t *testing.T) {
+	const nodeName = "node-no-topology"
+	node := &core.Node{
+		ObjectMeta: meta.ObjectMeta{
+			Name: nodeName,
+			UID:  types.UID("uid-" + nodeName),
+			Labels: map[string]string{
+				core.LabelOSStable:   "linux",
+				core.LabelArchStable: "amd64",
+			},
+		},
+	}
+	t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+	_ = configureFakeLoopbackClient(t, node)
+
+	spy := &telemetrySpyDetector{
+		scriptedDetector: newScriptedDetector(
+			"ascend",
+			[]scriptedPass{{groups: groupsFixture("ascend", "npu-0")}},
+			nil,
+		),
+	}
+	var rdmaPortInfoCalls atomic.Int64
+
+	d := &Detector{
+		manufacturers: sets.New("ascend"),
+		noFastFailed:  true,
+		noTopology:    true,
+		detectors:     []device.Detector{spy},
+		monitorPeriod: 5 * time.Millisecond,
+		rdmaInterfaceReader: func() ([]device.RDMADevice, error) {
+			return nil, nil
+		},
+		rdmaPortInfoReader: func() ([]device.RDMAPortInfo, error) {
+			rdmaPortInfoCalls.Add(1)
+			return nil, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = d.Start(ctx)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+
+	awaitPasses(t, spy.monitored, 2, "monitor")
+	cancel()
+	<-done
+
+	assert.Zero(t, spy.topologyCalls.Load(), "DetectAcceleratorTopology must not be called when --no-topology is set")
+	assert.Zero(t, spy.affinityCalls.Load(), "DetectAcceleratorRDMAAffinities must not be called when --no-topology is set")
+	assert.Zero(t, rdmaPortInfoCalls.Load(), "rdmaPortInfoReader must not be called when --no-topology is set")
+	assert.Nil(t, d.TopologySnapshot(), "TopologySnapshot must remain nil when --no-topology is set")
+
+	direct := d.DetectTopology(context.Background())
+	require.NotNil(t, direct)
+	assert.Empty(t, direct.Topologies)
+	assert.Empty(t, direct.RDMAPorts)
+	assert.Empty(t, direct.RDMAAffinities)
+	assert.Zero(t, spy.topologyCalls.Load())
+	assert.Zero(t, spy.affinityCalls.Load())
+}

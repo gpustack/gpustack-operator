@@ -2,6 +2,7 @@ package mtml
 
 import (
 	"fmt"
+	"strings"
 
 	"gpustack.ai/gpustack/binding"
 )
@@ -57,6 +58,9 @@ type Device struct {
 
 // Free releases the device handle and any resources it holds.
 func (l Device) Free() Return {
+	if l.so == nil || l.handle == nil {
+		return SUCCESS
+	}
 	if l.so.Lookup("mtmlLibraryFreeDevice") != nil {
 		return ERROR_FUNCTION_NOT_FOUND
 	}
@@ -88,6 +92,17 @@ func (l Device) GetUUID() (string, Return) {
 
 func (info PciInfo) GetBusId() string {
 	return fmt.Sprintf("%04x:%02x:%02x.0", info.Segment, info.Bus, info.Device)
+}
+
+// GetCanonicalBusId returns the PCI bus ID string, preferring the Sbdf field over Segment/Bus/Device.
+func (info PciInfo) GetCanonicalBusId() string {
+	if sbdf := strings.TrimSpace(binding.GoStringN(info.Sbdf[:])); sbdf != "" {
+		return sbdf
+	}
+	if info.Segment != 0 || info.Bus != 0 || info.Device != 0 {
+		return info.GetBusId()
+	}
+	return ""
 }
 
 // GetPciInfo retrieves the PCI information for the device, including segment, bus, device, and function numbers.
@@ -147,6 +162,35 @@ func (l Device) GetMtLinkState(linkId uint32) (MtLinkState, Return) {
 	var state MtLinkState
 	ret := mtmlDeviceGetMtLinkState(l.handle, linkId, &state)
 	return state, ret
+}
+
+// GetMtLinkRemoteDevice retrieves a handle to the remote device connected to the specified MTLink
+// lane. Callers must release the returned Device handle with Free when ret.IsSuccess() is true.
+func (l Device) GetMtLinkRemoteDevice(linkId uint32) (Device, Return) {
+	if l.so.Lookup("mtmlDeviceGetMtLinkRemoteDevice") != nil {
+		return Device{}, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var remote *mtmlDevice
+	ret := mtmlDeviceGetMtLinkRemoteDevice(l.handle, linkId, &remote)
+	if !ret.IsSuccess() {
+		return Device{}, ret
+	}
+	if remote == nil {
+		return Device{}, ERROR_NOT_FOUND
+	}
+	return Device{handle: remote, so: l.so}, ret
+}
+
+// CountMtLinkLayouts retrieves the number of MTLink layouts connecting this device to device2.
+func (l Device) CountMtLinkLayouts(device2 Device) (uint32, Return) {
+	if l.so.Lookup("mtmlDeviceCountMtLinkLayouts") != nil {
+		return 0, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var linkCount uint32
+	ret := mtmlDeviceCountMtLinkLayouts(l.handle, device2.handle, &linkCount)
+	return linkCount, ret
 }
 
 // CountGpuCores retrieves the number of GPU cores in the device,

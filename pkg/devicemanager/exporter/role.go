@@ -12,13 +12,19 @@ import (
 	"gpustack.ai/gpustack/pkg/utils/osx"
 )
 
-// exporting reports whether this device manager is the one publishing the node's per-Instance
-// figures.
+// exporting reports whether this device manager is the one publishing node-scoped figures
+// (per-Instance pod usage and physical RDMA port health).
+func (p *Poller) exporting(ctx context.Context) (bool, error) {
+	return isNodeExporter(ctx, p.reader, p.nodeName)
+}
+
+// isNodeExporter reports whether this device manager pod is elected to publish node-scoped
+// metrics on nodeName.
 //
-// A node carrying two vendors runs two device managers, and both see all of its Instances:
-// without a rule they would publish the same series from two scrape targets. Deduplicating at
-// query time with max by(...) does not work either — the two sample independently, so max is
-// biased upward rather than choosing between identical copies.
+// A node carrying two vendors runs two device managers, and both see all of its Instances and
+// physical RDMA ports: without a rule they would publish the same series from two scrape targets.
+// Deduplicating at query time with max by(...) does not work either — the two sample
+// independently, so max is biased upward rather than choosing between identical copies.
 //
 // The rule is that the manufacturer sorting first among the Ready device manager pods of this
 // node exports. It is a total order that needs no shared state and no lease: each pod already
@@ -29,7 +35,10 @@ import (
 //
 // Accelerator figures are not subject to this: device IDs are disjoint across manufacturers, so
 // every device manager publishes its own without ever colliding.
-func (p *Poller) exporting(ctx context.Context) (bool, error) {
+func isNodeExporter(ctx context.Context, reader ctrlcli.Reader, nodeName string) (bool, error) {
+	if reader == nil {
+		return false, fmt.Errorf("pod reader is not configured")
+	}
 	podName := osx.Getenv("KUBERNETES_POD_NAME")
 	if podName == "" {
 		return false, fmt.Errorf("environment variable KUBERNETES_POD_NAME is not set")
@@ -43,15 +52,15 @@ func (p *Poller) exporting(ctx context.Context) (bool, error) {
 	}
 
 	podList := &core.PodList{}
-	err := p.reader.List(ctx, podList,
+	err := reader.List(ctx, podList,
 		ctrlcli.InNamespace(podNamespace),
 		ctrlcli.MatchingLabels{deviceplugin.ComponentLabelKey: deviceplugin.DeviceManagerComponent},
 		ctrlcli.MatchingFieldsSelector{
-			Selector: fields.OneTermEqualSelector(deviceplugin.IndexingPodsByNodeName, p.nodeName),
+			Selector: fields.OneTermEqualSelector(deviceplugin.IndexingPodsByNodeName, nodeName),
 		},
 	)
 	if err != nil {
-		return false, fmt.Errorf("failed to list device manager pods on node %s: %w", p.nodeName, err)
+		return false, fmt.Errorf("failed to list device manager pods on node %s: %w", nodeName, err)
 	}
 
 	// Read this pod's own manufacturer off its label rather than off its --manufacturer flag:
