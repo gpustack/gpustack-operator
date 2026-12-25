@@ -24,27 +24,35 @@ type Options struct {
 	FlagOptions
 
 	// Control.
-	NoPCICheck      bool
-	Manufacturers   []string
-	NoFastFailed    bool
-	MonitorPeriod   time.Duration
-	MockDevicesFile string
+	NoPCICheck           bool
+	Manufacturers        []string
+	NoFastFailed         bool
+	NoAcceleratorMetrics bool
+	NoInterfaceMetrics   bool
+	NoTopology           bool
+	MonitorPeriod        time.Duration
+	MockDevicesFile      string
 }
 
 func NewOptions() *Options {
 	return &Options{
 		// Control.
-		NoPCICheck:      false,
-		Manufacturers:   nodefeature.GetKnownAcceleratableManufacturers(),
-		NoFastFailed:    false,
-		MonitorPeriod:   15 * time.Second,
-		MockDevicesFile: osx.Getenv(MockDevicesFileEnv),
+		NoPCICheck:           false,
+		Manufacturers:        nodefeature.GetKnownAcceleratableManufacturers(),
+		NoFastFailed:         false,
+		NoAcceleratorMetrics: false,
+		NoInterfaceMetrics:   false,
+		NoTopology:           false,
+		MonitorPeriod:        15 * time.Second,
+		MockDevicesFile:      osx.Getenv(MockDevicesFileEnv),
 	}
 }
 
 type (
 	FlagOptions struct {
-		noMonitorOptions bool
+		noMonitorOptions        bool
+		noTelemetryOptions      bool
+		noAcceleratorMetricsOpt bool
 	}
 
 	FlagOption func(opts *FlagOptions)
@@ -53,6 +61,18 @@ type (
 func WithoutMonitorOptions() FlagOption {
 	return func(opts *FlagOptions) {
 		opts.noMonitorOptions = true
+	}
+}
+
+func WithoutTelemetryOptions() FlagOption {
+	return func(opts *FlagOptions) {
+		opts.noTelemetryOptions = true
+	}
+}
+
+func WithoutAcceleratorMetricsOption() FlagOption {
+	return func(opts *FlagOptions) {
+		opts.noAcceleratorMetricsOpt = true
 	}
 }
 
@@ -70,6 +90,16 @@ func (o *Options) AddFlags(fs *pflag.FlagSet, opts ...FlagOption) {
 		"publish and report a first detect pass that found nothing, "+
 			"instead of holding it back and detecting again; "+
 			"only applies when --manufacturer names exactly one manufacturer.")
+	if !o.noTelemetryOptions {
+		if !o.noAcceleratorMetricsOpt {
+			fs.BoolVar(&o.NoAcceleratorMetrics, "no-accelerator-metrics", o.NoAcceleratorMetrics,
+				"disable periodic accelerator monitoring and accelerator/instance metrics collection.")
+		}
+		fs.BoolVar(&o.NoInterfaceMetrics, "no-interface-metrics", o.NoInterfaceMetrics,
+			"disable periodic network interface and RDMA link-health metrics collection.")
+		fs.BoolVar(&o.NoTopology, "no-topology", o.NoTopology,
+			"disable single-node accelerator interconnect topology and RDMA affinity probing.")
+	}
 	fs.StringVar(&o.MockDevicesFile, "mock-devices-file", o.MockDevicesFile,
 		"path to a YAML or JSON mock devices specification file for CPU-only testing "+
 			"(defaults to "+MockDevicesFileEnv+").")
@@ -104,10 +134,13 @@ func (o *Options) Validate(_ context.Context) error {
 
 func (o *Options) Complete(_ context.Context) (*Config, error) {
 	cfg := &Config{
-		NoPCICheck:    o.NoPCICheck,
-		Manufacturers: sets.New(o.Manufacturers...),
-		NoFastFailed:  o.NoFastFailed,
-		MonitorPeriod: o.MonitorPeriod,
+		NoPCICheck:           o.NoPCICheck,
+		Manufacturers:        sets.New(o.Manufacturers...),
+		NoFastFailed:         o.NoFastFailed,
+		NoAcceleratorMetrics: o.NoAcceleratorMetrics,
+		NoInterfaceMetrics:   o.NoInterfaceMetrics,
+		NoTopology:           o.NoTopology,
+		MonitorPeriod:        o.MonitorPeriod,
 	}
 	if o.MockDevicesFile != "" {
 		specStore, err := mockspec.NewStore(o.MockDevicesFile, mockspec.WithLogger(logger.WithName("mockspec")))
@@ -156,7 +189,7 @@ func NewDetectCommand() *cobra.Command {
 		},
 	}
 
-	o.AddFlags(c.Flags(), WithoutMonitorOptions())
+	o.AddFlags(c.Flags(), WithoutMonitorOptions(), WithoutTelemetryOptions())
 
 	return c
 }
@@ -197,7 +230,7 @@ func NewMonitorCommand() *cobra.Command {
 		},
 	}
 
-	o.AddFlags(c.Flags(), WithoutMonitorOptions())
+	o.AddFlags(c.Flags(), WithoutMonitorOptions(), WithoutTelemetryOptions())
 
 	return c
 }

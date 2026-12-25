@@ -43,13 +43,36 @@ func (m *Manager) Prepare(ctx context.Context) error {
 		return err
 	}
 
-	// Publish this node's Instance figures on the /metrics the shared manager already serves:
+	// Publish enabled metrics collectors on the /metrics the shared manager already serves:
 	// no second route, no second port, no Prometheus of our own.
-	err = ctrlmetrics.Registry.Register(
-		exporter.NewCollector(m.Exporter, m.Detector.MonitorSnapshot),
-	)
-	if err != nil {
-		return fmt.Errorf("register instance metrics collector: %w", err)
+	return m.registerCollectors(ctrlmetrics.Registry)
+}
+
+func (m *Manager) noAcceleratorMetrics() bool {
+	return (m.Detector != nil && m.Detector.NoAcceleratorMetrics()) ||
+		(m.Exporter != nil && m.Exporter.NoAcceleratorMetrics())
+}
+
+func (m *Manager) noInterfaceMetrics() bool {
+	return (m.Detector != nil && m.Detector.NoInterfaceMetrics()) ||
+		(m.Exporter != nil && m.Exporter.NoInterfaceMetrics())
+}
+
+func (m *Manager) registerCollectors(reg prometheus.Registerer) error {
+	if !m.noAcceleratorMetrics() {
+		var monitorSnapshot func() *detector.MonitorSnapshot
+		if m.Detector != nil {
+			monitorSnapshot = m.Detector.MonitorSnapshot
+		}
+		if err := reg.Register(exporter.NewCollector(m.Exporter, monitorSnapshot)); err != nil {
+			return fmt.Errorf("register instance metrics collector: %w", err)
+		}
+	}
+
+	if !m.noInterfaceMetrics() {
+		if err := reg.Register(exporter.NewRDMACollector(m.Exporter)); err != nil {
+			return fmt.Errorf("register rdma metrics collector: %w", err)
+		}
 	}
 
 	return nil
@@ -59,8 +82,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	cm := m.Manager.CtrlManager
 	ms := cm.GetWebhookServer()
 
-	// Register the accelerator monitor snapshot readout.
+	// Register the accelerator monitor and single-node topology snapshot readouts.
 	ms.Register(MonitorSnapshotPath, newMonitorSnapshotHandler(m.Detector.MonitorSnapshot))
+	ms.Register(TopologySnapshotPath, newTopologySnapshotHandler(m.Detector.TopologySnapshot))
 
 	// The RDMA selection observer and devices reconciler read this process's verbs observation
 	// through the detector, which no controller setup can reach, so the sources and the
@@ -96,17 +120,19 @@ func (m *Manager) Start(ctx context.Context) error {
 		klog.Info("starting allocator")
 		return m.Allocator.Start(ctx)
 	})
-	gp.Go(func(ctx context.Context) error {
-		// NB(thxCode): the poller lists Pods through the field index the controllers register,
-		// and through the informer cache, so it must not run before either exists.
-		klog.Info("waiting for manager ready")
-		err := m.Manager.WaitForReady(ctx)
-		if err != nil {
-			return fmt.Errorf("wait for manager ready: %w", err)
-		}
-		klog.Info("starting instance metrics exporter")
-		return m.Exporter.Start(ctx)
-	})
+	if m.Exporter != nil && (!m.noAcceleratorMetrics() || !m.noInterfaceMetrics()) {
+		gp.Go(func(ctx context.Context) error {
+			// NB(thxCode): the poller lists Pods through the field index the controllers register,
+			// and through the informer cache, so it must not run before either exists.
+			klog.Info("waiting for manager ready")
+			err := m.Manager.WaitForReady(ctx)
+			if err != nil {
+				return fmt.Errorf("wait for manager ready: %w", err)
+			}
+			klog.Info("starting metrics exporter")
+			return m.Exporter.Start(ctx)
+		})
+	}
 	gp.Go(func(ctx context.Context) error {
 		klog.Info("starting controller manager")
 		return m.Manager.Start(ctx)

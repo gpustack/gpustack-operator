@@ -23,6 +23,8 @@ import (
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/device"
+	"gpustack.ai/gpustack/pkg/devicemanager/detector"
 	"gpustack.ai/gpustack/pkg/deviceplugin"
 	"gpustack.ai/gpustack/pkg/kubemetrics"
 	"gpustack.ai/gpustack/pkg/system"
@@ -88,24 +90,30 @@ type Round struct {
 	Snapshot *Snapshot
 }
 
-// Poller samples this node's Instances on a period and keeps only the latest round, so that a
-// scrape reads memory and nothing else.
+// Poller samples this node's Instances and physical RDMA ports on a period and keeps only the
+// latest snapshots, so that a scrape reads memory and nothing else.
 type Poller struct {
-	reader   ctrlcli.Reader
-	nodeName string
-	period   time.Duration
+	reader               ctrlcli.Reader
+	nodeName             string
+	period               time.Duration
+	noAcceleratorMetrics bool
+	noInterfaceMetrics   bool
+	rdmaReader           RDMAPortHealthReader
 
-	round datax.Snapshot[Round]
+	round        datax.Snapshot[Round]
+	rdmaSnapshot datax.Snapshot[device.RDMAPortHealthSnapshot]
 
 	// lastFailure and lastRoleFailure carry the previous round's failure and the previous failed
 	// election, so a repeat of either is logged quietly. A poller whose source is down would
 	// otherwise repeat one line every period for the life of the process. Only the poll loop
 	// touches them, so they need no synchronization.
-	lastFailure     string
-	lastRoleFailure string
+	lastFailure         string
+	lastRoleFailure     string
+	lastRDMAFailure     string
+	lastRDMARoleFailure string
 }
 
-// New returns a poller for this node's Instances.
+// New returns a poller for this node's Instances and physical RDMA port health.
 func New(c *Config) (*Poller, error) {
 	if c.MonitorPeriod <= 0 {
 		// waitx polls on the period, so a zero one would spin instead of sampling.
@@ -122,11 +130,46 @@ func New(c *Config) (*Poller, error) {
 		reader = system.LoopbackCtrlClient.Get()
 	}
 
+	rdmaReader := c.RDMAReader
+	if rdmaReader == nil {
+		if c.MockMode {
+			rdmaReader = func() (device.RDMAPortHealthSnapshot, error) {
+				return device.RDMAPortHealthSnapshot{}, nil
+			}
+		} else {
+			rdmaReader = detector.DetectRDMAPortHealth
+		}
+	}
+
 	return &Poller{
-		reader:   reader,
-		nodeName: osx.Getenv("KUBERNETES_NODE_NAME"),
-		period:   c.MonitorPeriod,
+		reader:               reader,
+		nodeName:             osx.Getenv("KUBERNETES_NODE_NAME"),
+		period:               c.MonitorPeriod,
+		noAcceleratorMetrics: c.NoAcceleratorMetrics,
+		noInterfaceMetrics:   c.NoInterfaceMetrics,
+		rdmaReader:           rdmaReader,
 	}, nil
+}
+
+// NoAcceleratorMetrics reports whether periodic kubelet Instance polling is disabled.
+func (p *Poller) NoAcceleratorMetrics() bool {
+	return p.noAcceleratorMetrics
+}
+
+// NoInterfaceMetrics reports whether periodic RDMA port health polling is disabled.
+func (p *Poller) NoInterfaceMetrics() bool {
+	return p.noInterfaceMetrics
+}
+
+// NodeName returns the Kubernetes node name this poller labels metrics with.
+func (p *Poller) NodeName() string {
+	return p.nodeName
+}
+
+// RDMASnapshot returns the latest physical RDMA port health snapshot stored by the poller,
+// or nil before the first elected poll, when non-elected, or when interface metrics are disabled.
+func (p *Poller) RDMASnapshot() *device.RDMAPortHealthSnapshot {
+	return p.rdmaSnapshot.Load()
 }
 
 // LastRound returns the latest completed round, or nil before the first one.
@@ -148,15 +191,23 @@ func (p *Poller) snapshot() *Snapshot {
 // fails the process: these metrics are not a critical path, and a device manager that exits
 // because a kubelet was briefly unreachable would take the node's device plugin with it.
 func (p *Poller) Start(ctx context.Context) error {
+	if p.noAcceleratorMetrics && p.noInterfaceMetrics {
+		return nil
+	}
 	if p.nodeName == "" {
 		// The DaemonSet sets this from spec.nodeName, so an empty value is a broken
-		// deployment. Report it and serve no Instance gauges rather than take the process down.
-		logger.Error(nil, "not polling instance metrics, KUBERNETES_NODE_NAME is not set")
+		// deployment. Report it and serve no Instance or RDMA gauges rather than take the process down.
+		logger.Error(nil, "not polling metrics, KUBERNETES_NODE_NAME is not set")
 		return nil
 	}
 
 	return waitx.RepeatUntilContextCancel(ctx, p.period, true, func(ctx context.Context) error {
-		p.poll(ctx)
+		if !p.noAcceleratorMetrics {
+			p.poll(ctx)
+		}
+		if !p.noInterfaceMetrics {
+			p.pollRDMA(ctx)
+		}
 		return nil
 	})
 }

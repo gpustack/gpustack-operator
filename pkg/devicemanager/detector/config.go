@@ -16,6 +16,9 @@ type Config struct {
 	NoPCICheck              bool
 	Manufacturers           sets.Set[string]
 	NoFastFailed            bool
+	NoAcceleratorMetrics    bool
+	NoInterfaceMetrics      bool
+	NoTopology              bool
 	MonitorPeriod           time.Duration
 	DetectedManufacturersCh chan<- sets.Set[string]
 	MockDevicesFile         string

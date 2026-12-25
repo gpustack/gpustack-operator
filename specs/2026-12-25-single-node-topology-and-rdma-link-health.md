@@ -363,7 +363,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: Thin exported `Device` topology helpers are added in `binding/{mxsml,cndev,ixml}`; MetaX, Cambricon, Iluvatar, Intel, Denglin, and Mock implement `device.AcceleratorTopologyDetector` using vendor queries where exposed and `pkg/device` sysfs PCIe distance fallback elsewhere; Mock produces deterministic multi-device topology for CPU-only CI.
       Verify: `CGO_ENABLED=1 go test -race -count=1 ./binding/mxsml/... ./binding/cndev/... ./binding/ixml/... ./pkg/devicemanager/detector/metax/... ./pkg/devicemanager/detector/cambricon/... ./pkg/devicemanager/detector/iluvatar/... ./pkg/devicemanager/detector/intel/... ./pkg/devicemanager/detector/denglin/... ./pkg/devicemanager/detector/mock/...`
 
-- [ ] **T6 · `device-manager` opt-out controls, RDMA Prometheus exporter, `/topology/snapshot`, and CLI**
+- [x] **T6 · `device-manager` opt-out controls, RDMA Prometheus exporter, `/topology/snapshot`, and CLI**
       Blocked by: T2, T3, T4, T5
       Owns: `pkg/devicemanager/option.go`, `pkg/devicemanager/config.go`, `pkg/devicemanager/manager.go`, `pkg/devicemanager/snapshot.go`, `pkg/devicemanager/topology_snapshot.go`, `pkg/devicemanager/topology_snapshot_test.go`, `pkg/devicemanager/cmd.go`, `pkg/devicemanager/detector/option.go`, `pkg/devicemanager/detector/config.go`, `pkg/devicemanager/detector/detector.go`, `pkg/devicemanager/detector/detector_test.go`, `pkg/devicemanager/detector/topology_snapshot.go`, `pkg/devicemanager/detector/topology_snapshot_test.go`, `pkg/devicemanager/exporter/**`
       Gate: review

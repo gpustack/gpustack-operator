@@ -49,9 +49,13 @@ type Detector struct {
 	noPCICheck              bool
 	manufacturers           sets.Set[string]
 	noFastFailed            bool
+	noAcceleratorMetrics    bool
+	noInterfaceMetrics      bool
+	noTopology              bool
 	detectors               []device.Detector
 	monitorPeriod           time.Duration
 	monitorSnapshot         datax.Snapshot[MonitorSnapshot]
+	topologySnapshot        datax.Snapshot[TopologySnapshot]
 	detectedManufacturersCh chan<- sets.Set[string]
 	mockSpecStore           *mockspec.Store
 	mockNodeName            string
@@ -84,6 +88,12 @@ type Detector struct {
 	rdmaInterfaceSnapshot datax.Snapshot[device.RDMASnapshot]
 	// rdmaInterfaceReader overrides the sysfs reader for detector tests.
 	rdmaInterfaceReader func() ([]device.RDMADevice, error)
+	// rdmaPortInfoReader overrides physical RDMA port discovery for topology tests.
+	rdmaPortInfoReader func() ([]device.RDMAPortInfo, error)
+	// rdmaPortHealthReader overrides physical RDMA port health reads for CLI/topology tests.
+	rdmaPortHealthReader func() (device.RDMAPortHealthSnapshot, error)
+	// pciGPUNICDistances overrides sysfs PCIe GPU-to-NIC distance lookups for topology tests.
+	pciGPUNICDistances func(gpuBDFs, nicBDFs []string) [][]device.TopologyDistance
 	// reportedRDMAInterfacesRevision and reportedRDMAInterfacesComplete are the baseline the
 	// detect loop last reported through OnRDMAInterfacesChanged, so a change the monitor loop
 	// refreshed into the snapshot without reporting still differs from it on the next detect
@@ -182,6 +192,9 @@ func New(c *Config) (*Detector, error) {
 		noPCICheck:              noPCICheck,
 		manufacturers:           manufacturers,
 		noFastFailed:            c.NoFastFailed,
+		noAcceleratorMetrics:    c.NoAcceleratorMetrics,
+		noInterfaceMetrics:      c.NoInterfaceMetrics,
+		noTopology:              c.NoTopology,
 		detectors:               detectors,
 		monitorPeriod:           c.MonitorPeriod,
 		detectedManufacturersCh: c.DetectedManufacturersCh,
@@ -381,6 +394,27 @@ func (d *Detector) MonitorSnapshot() *MonitorSnapshot {
 	return d.monitorSnapshot.Load()
 }
 
+// TopologySnapshot returns the latest single-node topology snapshot stored on an outer detect
+// pass, or nil before the first pass or when topology detection is disabled.
+func (d *Detector) TopologySnapshot() *TopologySnapshot {
+	return d.topologySnapshot.Load()
+}
+
+// NoAcceleratorMetrics reports whether periodic accelerator monitoring and metrics are disabled.
+func (d *Detector) NoAcceleratorMetrics() bool {
+	return d.noAcceleratorMetrics
+}
+
+// NoInterfaceMetrics reports whether periodic interface and RDMA metrics are disabled.
+func (d *Detector) NoInterfaceMetrics() bool {
+	return d.noInterfaceMetrics
+}
+
+// NoTopology reports whether single-node topology detection is disabled.
+func (d *Detector) NoTopology() bool {
+	return d.noTopology
+}
+
 // _DeviceKey represents the comparable unique identifier of a device.
 //
 // This is used to compare the devices detected in different loops,
@@ -538,9 +572,16 @@ func (d *Detector) Start(ctx context.Context) error {
 			}
 		}
 
+		// Refresh single-node topology snapshot on outer detect passes only.
+		if !d.noTopology {
+			d.refreshTopologySnapshot(ctx)
+		}
+
 		// Report devices.
 		logger.V(2).Info("reporting")
-		if err := d.reportDevices(ctx, devicesGrpList); err != nil {
+		err := d.reportDevices(ctx, devicesGrpList)
+		reportFailed := err != nil
+		if reportFailed {
 			logger.Error(err, "reporting")
 			deviceKeys.Clear() // Clear device keys to trigger re-detection in the next loop.
 		}
@@ -555,58 +596,74 @@ func (d *Detector) Start(ctx context.Context) error {
 			logger.V(3).Info("monitoring")
 			rdmaChanged := d.MonitorRDMAInterfaces(ctx)
 
-			metricsGrpList, unmeasuredByMonitor := d.MonitorAccelerator(ctx)
-			if len(metricsGrpList) != 0 {
-				// The per-process pass runs beside the card pass and is stamped with the same
-				// store time. It is a second enumeration of the same devices, so the card and
-				// process readings are milliseconds apart rather than interleaved — which costs
-				// a consumer nothing, since neither figure is derived from the other, and buys
-				// that the raw rows cannot reach the snapshot by construction.
-				d.monitorSnapshot.Store(&MonitorSnapshot{
-					Timestamp: time.Now(),
-					// Round up: truncating a sub-second remainder would understate the period
-					// and make consumers drop healthy samples as stale.
-					PeriodSeconds: int64((d.monitorPeriod + time.Second - 1) / time.Second),
-					Groups:        metricsGrpList,
-					Slices:        d.collectSlices(ctx, metricsGrpList),
-				})
-			}
+			if d.noAcceleratorMetrics {
+				// Skip MonitorAccelerator, collectSlices, and curDeviceKeys comparison when
+				// accelerator metrics are opted out. Break out immediately on an unmeasured
+				// detect pass or a failed reportDevices so retries happen on the next tick
+				// without triggering a detect storm when healthy.
+				if unmeasuredByDetect.Len() != 0 {
+					logger.Info("a detect pass could not measure, going to detect again",
+						"manufacturers", unmeasuredByDetect.UnsortedList())
+					return waitx.ErrStopRetrying
+				}
+				if reportFailed {
+					logger.Info("device reporting failed, going to detect again")
+					return waitx.ErrStopRetrying
+				}
+			} else {
+				metricsGrpList, unmeasuredByMonitor := d.MonitorAccelerator(ctx)
+				if len(metricsGrpList) != 0 {
+					// The per-process pass runs beside the card pass and is stamped with the same
+					// store time. It is a second enumeration of the same devices, so the card and
+					// process readings are milliseconds apart rather than interleaved — which costs
+					// a consumer nothing, since neither figure is derived from the other, and buys
+					// that the raw rows cannot reach the snapshot by construction.
+					d.monitorSnapshot.Store(&MonitorSnapshot{
+						Timestamp: time.Now(),
+						// Round up: truncating a sub-second remainder would understate the period
+						// and make consumers drop healthy samples as stale.
+						PeriodSeconds: int64((d.monitorPeriod + time.Second - 1) / time.Second),
+						Groups:        metricsGrpList,
+						Slices:        d.collectSlices(ctx, metricsGrpList),
+					})
+				}
 
-			// Get current devices ID from the monitor result.
-			curDeviceKeys := sets.New[_DeviceKey]()
-			if len(metricsGrpList) != 0 {
-				for i := range metricsGrpList {
-					for j := range metricsGrpList[i].Accelerators {
-						curDeviceKeys.Insert(_DeviceKey{
-							metricsGrpList[i].Manufacturer,
-							metricsGrpList[i].Accelerators[j].ID,
-							metricsGrpList[i].Accelerators[j].Unhealthy,
-						})
+				// Get current devices ID from the monitor result.
+				curDeviceKeys := sets.New[_DeviceKey]()
+				if len(metricsGrpList) != 0 {
+					for i := range metricsGrpList {
+						for j := range metricsGrpList[i].Accelerators {
+							curDeviceKeys.Insert(_DeviceKey{
+								metricsGrpList[i].Manufacturer,
+								metricsGrpList[i].Accelerators[j].ID,
+								metricsGrpList[i].Accelerators[j].Unhealthy,
+							})
+						}
 					}
 				}
-			}
 
-			// What this round reported for a manufacturer whose detect pass failed — the accelerators
-			// it last detected, or nothing when it has never detected any — stands in for an answer
-			// rather than being one, so ask again instead of settling on it. Monitoring on it would
-			// log the failure once and then look healthy for as long as it lasts.
-			if unmeasuredByDetect.Len() != 0 {
-				logger.Info("a detect pass could not measure, going to detect again",
-					"manufacturers", unmeasuredByDetect.UnsortedList())
-				return waitx.ErrStopRetrying
-			}
+				// What this round reported for a manufacturer whose detect pass failed — the accelerators
+				// it last detected, or nothing when it has never detected any — stands in for an answer
+				// rather than being one, so ask again instead of settling on it. Monitoring on it would
+				// log the failure once and then look healthy for as long as it lasts.
+				if unmeasuredByDetect.Len() != 0 {
+					logger.Info("a detect pass could not measure, going to detect again",
+						"manufacturers", unmeasuredByDetect.UnsortedList())
+					return waitx.ErrStopRetrying
+				}
 
-			// Compare the current devices with the previous devices,
-			// if they are the same, continue to monitor,
-			// otherwise, detect again.
-			//
-			// A manufacturer this pass could not measure is left out of the comparison entirely: it
-			// has no devices here, and reading that as devices that went away would take the loop
-			// round again on no evidence. A manufacturer that answered and reported nothing is a
-			// device set that DID shrink, and still takes it round.
-			if !measuredDeviceKeys(deviceKeys, unmeasuredByMonitor).Equal(curDeviceKeys) {
-				logger.Info("changed, going to detect again")
-				return waitx.ErrStopRetrying
+				// Compare the current devices with the previous devices,
+				// if they are the same, continue to monitor,
+				// otherwise, detect again.
+				//
+				// A manufacturer this pass could not measure is left out of the comparison entirely: it
+				// has no devices here, and reading that as devices that went away would take the loop
+				// round again on no evidence. A manufacturer that answered and reported nothing is a
+				// device set that DID shrink, and still takes it round.
+				if !measuredDeviceKeys(deviceKeys, unmeasuredByMonitor).Equal(curDeviceKeys) {
+					logger.Info("changed, going to detect again")
+					return waitx.ErrStopRetrying
+				}
 			}
 
 			// The interface record is compared here too, on the MONITOR cadence, because
