@@ -1453,6 +1453,162 @@ else
   fail "router Stage B staging module behavioral self-test"
 fi
 
+echo "== slicing partial-clone read-only archive behavioral self-test =="
+if python3 - "${ROOT_DIR}" <<'PY'
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+root = sys.argv[1]
+validate_script = os.path.join(root, ".auto-sync/checks/validate_slicing.sh")
+tmp = tempfile.mkdtemp(prefix="autosync-slicing-partial-")
+
+
+def run(cmd, cwd=None, env=None, check=True):
+    return subprocess.run(cmd, cwd=cwd, env=env, text=True, capture_output=True, check=check)
+
+
+def make_writable_tree(path):
+    for cur, dirs, files in os.walk(path):
+        os.chmod(cur, os.stat(cur).st_mode | stat.S_IWUSR)
+        for name in files:
+            p = os.path.join(cur, name)
+            if not os.path.islink(p):
+                os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR)
+
+
+try:
+    git_env = dict(os.environ)
+    git_env.update({
+        "GIT_AUTHOR_NAME": "selftest",
+        "GIT_AUTHOR_EMAIL": "selftest@example.com",
+        "GIT_COMMITTER_NAME": "selftest",
+        "GIT_COMMITTER_EMAIL": "selftest@example.com",
+    })
+
+    # 1. Build a bare upstream ubs-virt repo supporting partial clone (--filter=blob:none).
+    origin_bare = os.path.join(tmp, "ubs-origin.git")
+    run(["git", "init", "--bare", origin_bare], env=git_env)
+    run(["git", "-C", origin_bare, "config", "uploadpack.allowFilter", "true"], env=git_env)
+
+    seed = os.path.join(tmp, "ubs-seed")
+    run(["git", "clone", origin_bare, seed], env=git_env)
+    os.makedirs(os.path.join(seed, "ubs-virt-enpu/vcann-rt"), exist_ok=True)
+    with open(os.path.join(seed, "ubs-virt-enpu/README.md"), "w", encoding="utf-8") as f:
+        f.write("readme v1\n")
+    with open(os.path.join(seed, "ubs-virt-enpu/vcann-rt/hello.txt"), "w", encoding="utf-8") as f:
+        f.write("line1\nline2\n")
+    run(["git", "-C", seed, "add", "."], env=git_env)
+    run(["git", "-C", seed, "commit", "-m", "pinned"], env=git_env)
+    pinned_ubs = run(["git", "-C", seed, "rev-parse", "HEAD"], env=git_env).stdout.strip()
+
+    # Second commit touches an unrelated sibling file outside vcann-rt (like README.md).
+    with open(os.path.join(seed, "ubs-virt-enpu/README.md"), "w", encoding="utf-8") as f:
+        f.write("readme v2\n")
+    run(["git", "-C", seed, "add", "."], env=git_env)
+    run(["git", "-C", seed, "commit", "-m", "update readme"], env=git_env)
+    head_ubs = run(["git", "-C", seed, "rev-parse", "HEAD"], env=git_env).stdout.strip()
+    run(["git", "-C", seed, "push", "origin", "HEAD:master"], env=git_env)
+
+    # 2. Stage a partial clone checked out at head_ubs and hydrate only vcann-rt at pinned_ubs.
+    stage_dir = os.path.join(tmp, "stage")
+    ubs_stage = os.path.join(stage_dir, "ubs-virt")
+    os.makedirs(stage_dir, exist_ok=True)
+    run(
+        [
+            "git", "-c", "protocol.file.allow=always", "-c", "core.autocrlf=false",
+            "clone", "--filter=blob:none", "--no-single-branch", f"file://{origin_bare}", ubs_stage,
+        ],
+        env=git_env,
+    )
+    run(["git", "-C", ubs_stage, "checkout", "-f", "-q", head_ubs], env=git_env)
+    run(["git", "-C", ubs_stage, "archive", f"{pinned_ubs}:ubs-virt-enpu/vcann-rt"], env=git_env)
+
+    # Confirm the fixture reproduces the promisor bug with root-tree archive under GIT_NO_LAZY_FETCH=1.
+    no_lazy_env = dict(git_env, GIT_NO_LAZY_FETCH="1")
+    old_arc = run(
+        ["git", "-C", ubs_stage, "archive", pinned_ubs, "ubs-virt-enpu/vcann-rt"],
+        env=no_lazy_env,
+        check=False,
+    )
+    assert old_arc.returncode != 0, "expected root-tree archive to require missing README.md promisor blob"
+
+    # Make staged .git read-only (matching Loopwright's read-only stage bind mount).
+    for cur, dirs, files in os.walk(os.path.join(ubs_stage, ".git")):
+        for name in files:
+            p = os.path.join(cur, name)
+            if not os.path.islink(p):
+                os.chmod(p, os.stat(p).st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+        os.chmod(cur, os.stat(cur).st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+
+    # 3. Build minimal baseline + candidate trees and run validate_slicing.sh offline.
+    hami_sha = "5e4d6a6e7620743b7033a191506a5448d3d1e176"
+    dockerfile_text = (
+        "FROM scratch\n"
+        f"ARG LIB_HAMI_CORE_COMMIT={hami_sha}\n"
+        f"ARG LIB_UBS_VIRT_ENPU_COMMIT={pinned_ubs}\n"
+    )
+    patch_text = (
+        "--- a/hello.txt\n"
+        "+++ b/hello.txt\n"
+        "@@ -1,2 +1,2 @@\n"
+        " line1\n"
+        "-line2\n"
+        "+line2-patched\n"
+    )
+    for tree_name in ("baseline", "candidate"):
+        troot = os.path.join(stage_dir, "baseline") if tree_name == "baseline" else os.path.join(tmp, "candidate")
+        os.makedirs(os.path.join(troot, "pack/gpustack-operator/external/nvidia"), exist_ok=True)
+        os.makedirs(os.path.join(troot, "pack/gpustack-operator/external/ascend/vcann-rt"), exist_ok=True)
+        with open(os.path.join(troot, "pack/gpustack-operator/Dockerfile"), "w", encoding="utf-8") as f:
+            f.write(dockerfile_text)
+        with open(os.path.join(troot, "pack/gpustack-operator/external/nvidia/build-libvgpu.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        with open(os.path.join(troot, "pack/gpustack-operator/external/ascend/build-libvnpu.sh"), "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        with open(os.path.join(troot, "pack/gpustack-operator/external/ascend/vcann-rt/0001-test.patch"), "w", encoding="utf-8") as f:
+            f.write(patch_text)
+
+    cand = os.path.join(tmp, "candidate")
+    os.makedirs(os.path.join(cand, ".auto-sync/proposals"), exist_ok=True)
+    os.makedirs(os.path.join(cand, "hack/check"), exist_ok=True)
+    with open(os.path.join(cand, ".auto-sync/proposals/slicing.json"), "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "schema_version": 1,
+                "summary": "selftest",
+                "subscriptions": [],
+                "versions": {"hami-core": hami_sha, "ubs-virt": pinned_ubs},
+            },
+            f,
+        )
+    shutil.copy2(os.path.join(root, "hack/check/symbols.sh"), os.path.join(cand, "hack/check/symbols.sh"))
+
+    val_env = dict(no_lazy_env)
+    val_env.pop("LOOPWRIGHT_BASE_DIR", None)
+    val_env.update({
+        "LOOPWRIGHT_CANDIDATE_DIR": cand,
+        "AUTOSYNC_CANDIDATE_ROOT": cand,
+        "AUTOSYNC_STAGE_DIR": stage_dir,
+        "AUTOSYNC_SLICING_FORCE_XBUILD": "none",
+    })
+    res = run(["bash", validate_script], cwd=cand, env=val_env, check=False)
+    assert res.returncode == 0, f"validate_slicing.sh failed on read-only partial clone:\n{res.stdout}\n{res.stderr}"
+    print("PASS  validate_slicing handles read-only partial ubs-virt clone with GIT_NO_LAZY_FETCH=1")
+finally:
+    make_writable_tree(tmp)
+    shutil.rmtree(tmp, ignore_errors=True)
+PY
+then
+  pass "slicing partial-clone read-only archive behavioral self-test"
+else
+  fail "slicing partial-clone read-only archive behavioral self-test"
+fi
+
 
 echo
 echo "Summary: ${PASSES} passed, ${FAILS} failed"
