@@ -240,7 +240,8 @@ message DevicesTopology {
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta metadata = 1;
 
   // Timestamp records the latest snapshot timestamp across the contributing
-  // device managers on the node.
+  // device managers on the node, or the response generation time when no
+  // device manager snapshot contributed.
   optional .k8s.io.apimachinery.pkg.apis.meta.v1.Time timestamp = 2;
 
   // Topologies lists the normalized single-node accelerator interconnect

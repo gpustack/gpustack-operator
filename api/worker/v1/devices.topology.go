@@ -18,7 +18,8 @@ type DevicesTopology struct {
 	meta.ObjectMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 
 	// Timestamp records the latest snapshot timestamp across the contributing
-	// device managers on the node.
+	// device managers on the node, or the response generation time when no
+	// device manager snapshot contributed.
 	Timestamp meta.Time `json:"timestamp" protobuf:"bytes,2,opt,name=timestamp"`
 
 	// Topologies lists the normalized single-node accelerator interconnect

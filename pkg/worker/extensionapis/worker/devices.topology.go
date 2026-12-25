@@ -636,9 +636,6 @@ func rdmaPortInfoRichness(p *worker.DevicesRDMAPortInfo) int {
 	if p.State != "" {
 		score++
 	}
-	if p.StateCode != 0 {
-		score++
-	}
 	if p.PhysState != "" {
 		score++
 	}

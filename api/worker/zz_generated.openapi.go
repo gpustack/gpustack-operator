@@ -1386,7 +1386,7 @@ func schema_gpustack_api_worker_v1_DevicesTopology(ref common.ReferenceCallback)
 					},
 					"timestamp": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Timestamp records the latest snapshot timestamp across the contributing device managers on the node.",
+							Description: "Timestamp records the latest snapshot timestamp across the contributing device managers on the node, or the response generation time when no device manager snapshot contributed.",
 							Ref:         ref(metav1.Time{}.OpenAPIModelName()),
 						},
 					},
