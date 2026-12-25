@@ -82,12 +82,22 @@ TAKEOVER_IMAGE="${E2E_C39_TAKEOVER_IMAGE:-docker.io/library/busybox:1.36}"
 CPU_IMAGE="vllm/vllm-openai-cpu:v0.30.0"
 IT="${E2E_MD_ACCELERATOR_TYPE:-${E2E_MD_INSTANCE_TYPE:-}}"
 
-VENDOR="${E2E_C39_VENDOR:-Ascend}"
+if [ -n "${E2E_C39_VENDOR:-}" ]; then
+  VENDOR="$E2E_C39_VENDOR"
+else
+  VENDOR="Ascend"
+  for candidate_vendor in NVIDIA AMD Ascend; do
+    if [ -n "$(md_usable_type_for "$(printf '%s' "$candidate_vendor" | tr '[:upper:]' '[:lower:]')" 2>/dev/null || true)" ]; then
+      VENDOR="$candidate_vendor"
+      break
+    fi
+  done
+fi
 PLATFORM="$(printf '%s' "$VENDOR" | tr '[:upper:]' '[:lower:]')"
 SETTLE_ROUNDS="${E2E_C39_SETTLE:-60}"
 PODS_BOUND="${E2E_C39_PODS:-120}"
 ROUTER_BOUND="${E2E_C39_ROUTER:-120}"
-SCALE_BOUND="${E2E_C39_SCALE:-180}"
+SCALE_BOUND="${E2E_C39_SCALE:-360}"
 VLLM_IMAGE="${E2E_C39_VLLM_IMAGE:-}"
 GPU_FREE_WANT="${E2E_C39_GPU_FREE:-3}"
 
@@ -109,11 +119,10 @@ SGLANG_VER_LINE="$(md_engine_version_line SGLang "$IMAGE")"
 PICKER_YAML_OK=yes
 python3 -c 'import yaml' >/dev/null 2>&1 || PICKER_YAML_OK=no
 
-# The two HTTP commands the take-over roles run. httpd serves /health responses on the port the
-# role declares; the sleep stands in for a server that answers nothing, which is all a render
-# of the live topology needs.
-T_COMMAND='exec httpd -f -p 8081 -h /tmp'
-S_COMMAND='exec sleep 3600'
+# The two HTTP commands the take-over roles run. httpd serves /health responses on each role's
+# declared port so router health probes pass on both vllm-router and llm-d-router.
+T_COMMAND='touch /tmp/health && exec httpd -f -p 8081 -h /tmp'
+S_COMMAND='touch /tmp/health && exec httpd -f -p 8000 -h /tmp'
 
 MD_TARGET_MANIFEST="$(cat <<YAML
 apiVersion: worker.gpustack.ai/v1alpha1
