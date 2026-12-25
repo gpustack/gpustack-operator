@@ -238,6 +238,71 @@ func (l Device) GetNumaNodeId() (NUMANodeId, Return) {
 	return numaNodeId, ret
 }
 
+// GetTopologyRelationship returns the PCIe/board topology relationship between this device and device2.
+func (l Device) GetTopologyRelationship(device2 Device) (uint32, Return) {
+	if l.so.Lookup("cndevTopologyGetRelationship") != nil {
+		return 0, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var rel TopologyRelationship
+	rel.Version = VERSION_6
+	ret := cndevTopologyGetRelationship(&rel, l.handle, device2.handle)
+	return rel.Relation, ret
+}
+
+// GetMLULinkPortNumber returns the number of MLU-Link ports on the device.
+func (l Device) GetMLULinkPortNumber() (int32, Return) {
+	if l.so.Lookup("cndevGetMLULinkPortNumber") != nil {
+		return 0, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	return cndevGetMLULinkPortNumber(l.handle), SUCCESS
+}
+
+// GetMLULinkStatusV2 returns the MAC, SerDes, and presence status of an MLU-Link port.
+func (l Device) GetMLULinkStatusV2(link int32) (MLULinkStatusV2, Return) {
+	if l.so.Lookup("cndevGetMLULinkStatusV2") != nil {
+		return MLULinkStatusV2{}, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var status MLULinkStatusV2
+	ret := cndevGetMLULinkStatusV2(&status, l.handle, link)
+	return status, ret
+}
+
+// GetMLULinkState returns the inbound and outbound link state flags of an MLU-Link port.
+func (l Device) GetMLULinkState(link int32) (int32, int32, Return) {
+	if l.so.Lookup("cndevGetMLULinkState") != nil {
+		return 0, 0, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var ibState, obState int32
+	ret := cndevGetMLULinkState(&ibState, &obState, l.handle, link)
+	return ibState, obState, ret
+}
+
+// GetUUID returns the NUL-bounded remote device UUID string from MLULinkRemoteInfo.
+func (info MLULinkRemoteInfo) GetUUID() string {
+	return binding.GoStringN(info.Uuid[:])
+}
+
+// GetPortName returns the NUL-bounded remote port name string from MLULinkRemoteInfo.
+func (info MLULinkRemoteInfo) GetPortName() string {
+	return binding.GoStringN(info.Port_name[:])
+}
+
+// GetMLULinkRemoteInfo returns the remote endpoint metadata of an MLU-Link port.
+func (l Device) GetMLULinkRemoteInfo(link int32) (MLULinkRemoteInfo, Return) {
+	if l.so.Lookup("cndevGetMLULinkRemoteInfo") != nil {
+		return MLULinkRemoteInfo{}, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var remote MLULinkRemoteInfo
+	remote.Version = VERSION_6
+	ret := cndevGetMLULinkRemoteInfo(&remote, l.handle, link)
+	return remote, ret
+}
+
 func (l Device) GetPowerInfo() (DevicePowerInfo, Return) {
 	if l.so.Lookup("cndevGetDevicePowerInfo") != nil {
 		return DevicePowerInfo{}, ERROR_FUNCTION_NOT_FOUND

@@ -213,6 +213,17 @@ func (l Device) GetTopologyCommonAncestor(device2 Device) (GpuTopologyLevel, Ret
 	return pathInfo, ret
 }
 
+// OnSameBoard reports whether this device and device2 sit on the same physical board.
+func (l Device) OnSameBoard(device2 Device) (bool, Return) {
+	if l.so.Lookup("nvmlDeviceOnSameBoard") != nil {
+		return false, ERROR_FUNCTION_NOT_FOUND
+	}
+
+	var onSame int32
+	ret := nvmlDeviceOnSameBoard(l.handle, device2.handle, &onSame)
+	return onSame != 0, ret
+}
+
 // maxProcessQueryAttempts bounds a count-then-fill read. The row count a driver reports can grow
 // between the probe and the fill as processes come and go, so a fill that comes back short is
 // retried at the size the driver then asks for. The bound is what makes the retry terminate, and
