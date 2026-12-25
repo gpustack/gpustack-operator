@@ -185,6 +185,30 @@ func comparePCIDevicePathInfo(a, b *pciDevicePathInfo) TopologyDistance {
 	return TopologyDistanceSys
 }
 
+// MapPCIeHopsToDistance maps a driver-reported PCIe hop count and optional NUMA
+// node affinities to a TopologyDistance when sysfs PCI bridge walking is unavailable.
+func MapPCIeHopsToDistance(hops uint64, numaA, numaB string) TopologyDistance {
+	if numaA != "" && numaB != "" && numaA != numaB {
+		return TopologyDistanceSys
+	}
+	switch hops {
+	case 1:
+		return TopologyDistancePIX
+	case 2:
+		return TopologyDistancePXB
+	case 3:
+		return TopologyDistancePHB
+	default:
+		if hops > 3 {
+			if numaA != "" && numaB != "" && numaA == numaB {
+				return TopologyDistanceNode
+			}
+			return TopologyDistanceSys
+		}
+		return TopologyDistanceUnknown
+	}
+}
+
 func isWithinSysfsRoot(realRoot, candidate string) bool {
 	return candidate == realRoot || strings.HasPrefix(candidate, realRoot+string(os.PathSeparator))
 }

@@ -187,3 +187,28 @@ func TestGetPCIDeviceDistanceDefault(t *testing.T) {
 		t.Errorf("ComputeGPUNICDistances got %v, want [[SELF UNK]]", matrix)
 	}
 }
+
+func TestMapPCIeHopsToDistance(t *testing.T) {
+	cases := []struct {
+		name         string
+		hops         uint64
+		numaA, numaB string
+		want         TopologyDistance
+	}{
+		{name: "cross NUMA always SYS", hops: 1, numaA: "0", numaB: "1", want: TopologyDistanceSys},
+		{name: "1 hop same NUMA is PIX", hops: 1, numaA: "0", numaB: "0", want: TopologyDistancePIX},
+		{name: "2 hops same NUMA is PXB", hops: 2, numaA: "0", numaB: "0", want: TopologyDistancePXB},
+		{name: "3 hops same NUMA is PHB", hops: 3, numaA: "0", numaB: "0", want: TopologyDistancePHB},
+		{name: "more than 3 hops same NUMA is NODE", hops: 4, numaA: "0", numaB: "0", want: TopologyDistanceNode},
+		{name: "more than 3 hops unknown NUMA is SYS", hops: 4, numaA: "", numaB: "", want: TopologyDistanceSys},
+		{name: "zero hops is UNK", hops: 0, numaA: "0", numaB: "0", want: TopologyDistanceUnknown},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MapPCIeHopsToDistance(tc.hops, tc.numaA, tc.numaB); got != tc.want {
+				t.Errorf("MapPCIeHopsToDistance(%d, %q, %q) = %v, want %v", tc.hops, tc.numaA, tc.numaB, got, tc.want)
+			}
+		})
+	}
+}
