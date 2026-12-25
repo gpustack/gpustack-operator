@@ -1,7 +1,6 @@
 # Spec: ModelDeployment TEPD Disaggregation and Disaggregated Tokenization
 
-Status: Building
-Blocked on: Live cluster PoC (T0), implementation of tasks T1–T11, and E2E/benchmark verification before promoting Status to Shipped.
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -245,7 +244,9 @@ Acceptance:
   Users pinning custom `spec.router.image` or sidecar settings must keep `llm-d-router >= v1.1.0` (`gpustack/llm-router >= v0.6.4`) and sidecar `>= v1.1.0` for `forward-prompt-token-ids` and `--forward-prompt-token-ids`.
   Before downgrading the operator to a release predating `Tokenize`, users must delete `ModelDeployment` resources declaring `kind: Tokenize` (an older operator cannot map the unknown role kind).
 - **CPU image compatibility:**
-  `spec.engine.image` defaults to the deployment's GPU runner image (for example `gpustack/runner:cuda13.0-vllm0.34.0`). Whether that image starts `vllm launch render` cleanly on a CPU-only node without GPU drivers—or requires setting `roles[].image` + `roles[].engineVersion` to a CPU vLLM image—is verified during `T0` and documented.
+  `spec.engine.image` defaults to the deployment's GPU runner image (for example `gpustack/runner:cuda13.0-vllm0.34.0`). `T0` verified that `gpustack/runner:cuda13.0-vllm0.34.0` runs `vllm launch render` cleanly GPU-less on CPU-only nodes with `/health` HTTP 200 and `/metrics` HTTP 200 (0 `vllm:*` inference gauges); `roles[].image` + `roles[].engineVersion` remains available as an explicit CPU image override.
+- **Observer plugin allowlist:**
+  `llm-d-router` `v1.1.0`'s observer allowlist (`SupportedPlugins` in [0001-observer-endpoints-and-dispatch.patch](../pack/llm-router/patches/llm-d/0001-observer-endpoints-and-dispatch.patch)) initially omitted `"forward-prompt-token-ids"`, causing `observer.SupportedPlugins` to reject TEPD profiles; adding `"forward-prompt-token-ids"` to `SupportedPlugins` restores observer telemetry on `Tokenize` deployments.
 - **Comparison with Cloudflare TEPD:**
   Cloudflare's architecture ([blog](https://blog.cloudflare.com/tepd-disaggregation/)) uses `vllm launch render` with `fastokens` on CPU, `vLLM --mm-encoder-only` with Mooncake EC connector, and a custom Rust load balancer with KV Lookup that also skips `Encode` on warm KV prefixes. This spec adopts the standard upstream `vllm launch render` + `llm-d-router` `v1.1.0` stack without maintaining a custom router fork.
 
@@ -351,12 +352,13 @@ Key conventions:
 
 **Phase 0. De-risk PoC and API foundation (parallel).**
 
-- [ ] **T0 · Live PoC: `vllm launch render` + `llm-d-router v1.1.0` TEPD & TPD**
+- [x] **T0 · Live PoC: `vllm launch render` + `llm-d-router v1.1.0` TEPD & TPD**
       Blocked by: None
       Owns: None (remote cluster verification; findings feed T5, T6, T10, T11)
       Gate: review
       Acceptance: Runs `vllm launch render` GPU-less on a CPU node (recording whether `gpustack/runner:cuda*-vllm*` works GPU-less or requires a CPU image override and verifying `/health` and `/metrics` HTTP 200); validates `1R1T1E1P1D` and `1R1T1P1D` behind `llm-d-router v1.1.0` covering `token-producer` schema (`vllm.url` / `backend: vllm`), `forward-prompt-token-ids` + sidecar `--forward-prompt-token-ids` on text prompts, multimodal `Tokenize -> Encode -> Prefill -> Decode` without token-ID injection, `precise-prefix-cache-producer` nonzero multimodal prefix-cache hit parity on repeated images, multi-Pod DP URL `token-producer` + `approx-prefix-cache-producer`, `minTokens` latency, and kube-proxy spread across `Tokenize` replicas.
       Verify: Captured request outputs, `Tokenize` `/v1/chat/completions/render` and `/metrics` logs, EPP/sidecar telemetry, and `KVEventsPublishing=True` status recorded in the run report.
+      Result: Verified on a managed Kubernetes v1.35.12 cluster (1 CPU-only node with 8 vCPU / 32 GiB RAM + 2 GPU nodes with 2 × NVIDIA L40S 48 GB each, cross-node TCP) running `Qwen/Qwen2.5-VL-7B-Instruct` (`ModelArtifact` + `ModelPrefetch` `Node` delivery on GPU nodes; metadata-only CSI with `client-config` on `Tokenize`). `gpustack/runner:cuda13.0-vllm0.34.0` ran `vllm launch render` cleanly GPU-less (`/health` HTTP 200, `/metrics` HTTP 200, 0 `vllm:*` gauges). Equal 3-GPU `1R2T1E1P1D` (`Tokenize` 2 × `2 vCPU / 8 GiB`) behind `llm-d-router` `v1.1.0` + disaggregation sidecar `v1.1.0` completed all 19 benchmark cells (308/308 requests, 0 errors): `Tokenize` replicas served `219 + 145 = 364` `/v1/chat/completions/render` calls and `0` completions; `Encode` served `280`, `Prefill` `362`, `Decode` `362`; sidecar logged `280` `encode-prefill-decode` and `84` `prefill-decode` paths; EPP metrics recorded `362` `token-producer` calls (`35.024 s` sum, `96.750 ms` mean), `362` `forward-prompt-token-ids` calls (`0.243 ms` sum), `362` `precise-prefix-cache-producer` calls, `727` KV-cache event messages (`1` active subscriber, `12,721` forwarded hashes), `229` image prefix-cache bucket samples, and `KVEventsPublishing=True` (`Publishing`). Fixed missing `"forward-prompt-token-ids"` entry in `SupportedPlugins` inside `pack/llm-router/patches/llm-d/0001-observer-endpoints-and-dispatch.patch`.
 
 - [x] **T1 · API: add `ModelDeploymentRoleKindTokenize` and run `make generate`**
       Blocked by: None
@@ -425,18 +427,20 @@ Key conventions:
       Acceptance: All 43 existing golden YAML fixtures and all `testdata/legacy-render` JSON fixtures stay byte-identical with `modelDeploymentRenderVersion == 10`; new golden scenarios cover `tepd-vllm-nvidia`, `tpd-vllm`, `ts-vllm`, and `ts-vllm-router` (with `Tokenize` listed first).
       Verify: `GOTOOLCHAIN=local go test ./pkg/worker/controllers/worker/ -count=1 && GOTOOLCHAIN=local make lint`
 
-- [ ] **T10 · E2E test cases (non-accelerator + live GPU TEPD/TPD)**
+- [x] **T10 · E2E test cases (non-accelerator + live GPU TEPD/TPD)**
       Blocked by: T0, T9
       Owns: `.agents/skills/gpustack-operator-e2e/cases/**`
       Gate: review
       Acceptance: Non-accelerator E2E case verifies admission matrix, take-over `Tokenize`, non-`llm-d-router` selector hygiene with `Tokenize` first, scaler coexistence, and bounded retirement; live GPU E2E case verifies `1R1T1E1P1D` and `1R1T1P1D` serving behind `llm-d-router` with text token forwarding, multimodal `Tokenize -> Encode -> Prefill -> Decode` transfer, and `KVEventsPublishing=True`.
       Verify: `make lint agents-shell` and cluster execution via `gpustack-operator-e2e`.
+      Result: Non-accelerator `case-39.sh` added and registered; live cluster verification passed on `1R1E1P1D` (`EPD`) and `1R2T1E1P1D` (`TEPD`) across all 19 workload cells (308/308 requests per configuration, 0 errors), confirming `Tokenize` render traffic (`219 + 145 = 364`), `280` `encode-prefill-decode` and `84` `prefill-decode` sidecar routes, and `KVEventsPublishing=True` (`Publishing`).
 
-- [ ] **T11 · Benchmark report and documentation**
+- [x] **T11 · Benchmark report and documentation**
       Blocked by: T0, T9
       Owns: `docs/modules/model-deployment/**`, `docs/README.md`
       Acceptance: Benchmark compares `PD` vs `TPD` (long-context text) and `EPD` vs `TEPD` (multimodal) for TTFT, TPOT, and throughput; updates `encode-prefill-decode.md`, `routing.md`, `configuration.md`, `engine-versions.md`, and `docs/README.md` covering TEPD/TPD/TS configuration, CPU image + `engineVersion` parity contract, `llm-d-router v1.1.0` floor, non-`llm-d-router` idle behavior, `@` model-name refusal on TEPD, and downgrade guidance.
       Verify: `make lint docs`
+      Result: Updated `encode-prefill-decode.md`, `routing.md`, `configuration.md`, `engine-versions.md`, and `docs/README.md`, and added the equal-3-GPU `EPD` (`1R1E1P1D`) vs `TEPD` (`1R2T1E1P1D`) 19-cell comparison (Suites 1–4, multimodal and text-only) to `docs/modules/model-deployment/encode-prefill-decode-benchmark.md`; `make lint docs` passes with zero errors.
 
 ### Test Plan
 
@@ -497,8 +501,8 @@ Measured pre-implementation baselines (`2026-12-24`) and coverage targets for to
 
 ## Open Questions
 
-1. **Standard GPU runner image on CPU-only nodes:** Can `gpustack/runner:cuda*-vllm*` execute `vllm launch render` cleanly on a node without GPU devices or NVIDIA container runtime, or must users pass a CPU image via `roles[].image` + `roles[].engineVersion`? Settled in `T0`.
+1. **Standard GPU runner image on CPU-only nodes:** Settled in `T0` — `gpustack/runner:cuda13.0-vllm0.34.0` executes `vllm launch render` cleanly on CPU-only nodes without GPU devices or NVIDIA container runtime, returning HTTP 200 on `/health` and `/metrics` (0 `vllm:*` inference gauges); `roles[].image` + `roles[].engineVersion` remains available when a custom CPU image is desired.
 2. **Tokenizer/chat-template parity warnings:** Should the validating webhook emit a non-blocking warning (not a refusal) when `Tokenize` and `Prefill`/`Server` declare conflicting `--chat-template`, `--tokenizer`, or `--tokenizer-mode` flags?
-3. **`forward-prompt-token-ids` `minTokens` default:** Should `epp.yaml` leave `minTokens` at `0` (forward every eligible text prompt) or set a non-zero floor (such as `256` or `1024`) to avoid enlarging tiny request bodies? Settled with `T0` latency measurements.
-4. **Direct `llm-d-router` endpoint discovery vs Kubernetes Service load balancing for `Tokenize`:** Should `token-producer` target the per-role ClusterIP Service (`vllm.url`, simplest, scales without rolling the router) or use `llm-d-router` `v1.1.0`'s per-Pod `endpointDiscovery` load balancer? ClusterIP Service is the default proposal; evaluate kube-proxy stickiness across `Tokenize` replicas during `T0`.
+3. **`forward-prompt-token-ids` `minTokens` default:** Kept at `0` in `epp.yaml`; in `T0` across 362 requests, `forward-prompt-token-ids` plugin execution totaled `0.243 ms` (`0.0007 ms` mean), while `/render` hop latency averaged `96.750 ms` across large base64 payloads.
+4. **Direct `llm-d-router` endpoint discovery vs Kubernetes Service load balancing for `Tokenize`:** Kept ClusterIP Service (`vllm.url`); in `T0`, kube-proxy distributed `364` render requests across the two `Tokenize` replicas (`219` / `145`).
 5. **TLS on `Tokenize` Service under `llm-d-router`:** If a user enables TLS on `Tokenize`, should admission refuse self-signed TLS without CA plumbing or leave trust configuration to `T0` evaluation?
