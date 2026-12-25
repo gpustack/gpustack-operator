@@ -134,9 +134,10 @@ role behind `llm-d-router`.** The router counts prompt tokens via `POST /v1/chat
 which vLLM exposes only under `--enable-scale-out` (floor: vLLM `0.30.0`, vLLM-Ascend
 `0.30.0rc1`). Admission does not check for the flag, and the operator does not inject it.
 
-When a *Tokenize* role is declared beside *Prefill* and *Decode* (*tokenize/prefill/decode (TPD)*)
-or beside *Server*, the CPU *Tokenize* `Pod`s serve `/v1/*/render` unconditionally, so GPU roles
-need **no** `--enable-scale-out` ([Disaggregated Tokenization](disaggregated-tokenization.md)).
+When a *Tokenize* role is declared beside any serving shape (*Server*, *Prefill* and *Decode*, or
+*Encode*, *Prefill* and *Decode*), the CPU *Tokenize* `Pod`s serve `/v1/*/render` unconditionally,
+so GPU roles need **no** `--enable-scale-out`
+([Disaggregated Tokenization](disaggregated-tokenization.md)).
 
 | Declared roles | Token counting | Flag needed | Rendered flag |
 |---|---|---|---|

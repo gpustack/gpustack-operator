@@ -179,7 +179,7 @@ A *Tokenize* role may declare its own TCP port; it is exempt from the shared ser
 check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
 role, *Tokenize* included. Its per-role `Service` is `<deployment>-<role>`, and its readiness,
 KV-event discovery and bounded retirement windows behave as on *Encode*
-([Disaggregated Tokenization](disaggregated-tokenization.md)).
+([Status and scaling](disaggregated-tokenization.md#status-and-scaling)).
 
 ## Default routing policies
 
