@@ -5,11 +5,13 @@ package nvidia
 
 import (
 	"encoding/binary"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -1150,6 +1152,290 @@ func TestMigCardFaultIsolation(t *testing.T) {
 				"LD_LIBRARY_PATH="+dir,
 				"DYLD_LIBRARY_PATH="+dir,
 			)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+		})
+	}
+}
+
+func countCallLogLines(t *testing.T, logPath, prefix string) int {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	require.NoError(t, err)
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line != "" && strings.HasPrefix(line, prefix) {
+			count++
+		}
+	}
+	return count
+}
+
+// TestDetectorCloseBeforeInit verifies Close implements io.Closer and is safe before init or repeated.
+func TestDetectorCloseBeforeInit(t *testing.T) {
+	d := New(device.DetectorOptions{})
+	closer, ok := d.(io.Closer)
+	require.True(t, ok, "nvidia detector must implement io.Closer")
+	require.NoError(t, closer.Close())
+	require.NoError(t, closer.Close())
+}
+
+// TestMonitorWholeGPUAndMIGUtilizationParity drives MonitorAccelerator, MonitorAcceleratorPartitions,
+// and Close against the simulated NVML shared library in subprocesses.
+func TestMonitorWholeGPUAndMIGUtilizationParity(t *testing.T) {
+	if scenario := os.Getenv("GPUSTACK_TEST_NVML_UTIL_SCENARIO"); scenario != "" {
+		logPath := os.Getenv("GPUSTACK_TEST_NVML_CALL_LOG")
+		d := New(device.DetectorOptions{})
+		closer, ok := d.(io.Closer)
+		require.True(t, ok)
+		partitioner, ok := d.(device.AcceleratorPartitionDetector)
+		require.True(t, ok)
+
+		switch scenario {
+		case "whole_gpu_disabled", "whole_gpu_mig_not_supported":
+			metrics, err := d.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+
+			acc := metrics[0].Accelerators[0]
+			assert.False(t, acc.MigEnabled)
+			assert.Equal(t, uint32(73), acc.CoresUtilization)
+			assert.Empty(t, acc.Partitions)
+
+			assert.Equal(t, 1, countCallLogLines(t, logPath, "util_rates:"))
+			assert.Equal(t, 0, countCallLogLines(t, logPath, "gpm_"))
+			require.NoError(t, closer.Close())
+
+		case "mig_monitor_and_restore_cache":
+			// Pass 1: 2 MIG-enabled cards, 2 live MIGs each.
+			metrics, err := d.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 2)
+
+			assert.Equal(t, 0, countCallLogLines(t, logPath, "util_rates:"),
+				"MIG-enabled cards must skip GetUtilizationRates")
+			assert.Equal(t, 0, countCallLogLines(t, logPath, "gpm_sample_get:"),
+				"MIG-enabled cards must skip whole-card GpmSampleGet")
+			assert.Equal(t, 0, countCallLogLines(t, logPath, "gpm_mig_sample_get_invalid_mig_handle"))
+
+			for i := 0; i < 2; i++ {
+				acc := metrics[0].Accelerators[i]
+				assert.Equal(t, "GPU-"+strconv.Itoa(i), acc.ID)
+				assert.True(t, acc.MigEnabled)
+				assert.Equal(t, uint32(0), acc.CoresUtilization)
+				assert.Equal(t, uint32(62), acc.Temperature)
+				assert.Equal(t, uint32(250), acc.PowerUsage)
+				require.Len(t, acc.Partitions, 2)
+
+				assert.Equal(t, "MIG-GPU-"+strconv.Itoa(i)+"-0", acc.Partitions[0].ID)
+				assert.Equal(t, uint32(1), acc.Partitions[0].GPUInstanceID)
+				assert.Equal(t, uint64(10240), acc.Partitions[0].Memory)
+				assert.Equal(t, uint64(2048), acc.Partitions[0].MemoryUsage)
+				assert.Equal(t, uint32(20), acc.Partitions[0].MemoryUtilization)
+				require.NotNil(t, acc.Partitions[0].CoresUtilization)
+				assert.Equal(t, uint32(43), *acc.Partitions[0].CoresUtilization)
+				assert.Equal(t, uint32(62), acc.Partitions[0].Temperature)
+				assert.Equal(t, uint32(250), acc.Partitions[0].PowerUsage)
+				assert.False(t, acc.Partitions[0].Unhealthy)
+
+				assert.Equal(t, "MIG-GPU-"+strconv.Itoa(i)+"-1", acc.Partitions[1].ID)
+				assert.Equal(t, uint32(2), acc.Partitions[1].GPUInstanceID)
+				require.NotNil(t, acc.Partitions[1].CoresUtilization)
+				assert.Equal(t, uint32(53), *acc.Partitions[1].CoresUtilization)
+			}
+
+			// Pass 2: card 1 becomes unqueryable; restoreCachedMonitored must preserve MigEnabled=true.
+			t.Setenv("GPUSTACK_TEST_NVML_FAIL_STAGE", "handle")
+			t.Setenv("GPUSTACK_TEST_NVML_FAIL_INDEX", "1")
+			t.Setenv("GPUSTACK_TEST_NVML_FAIL_ERR", strconv.Itoa(int(nvml.ERROR_GPU_IS_LOST)))
+
+			metrics, err = d.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 2)
+			assert.Equal(t, "GPU-0", metrics[0].Accelerators[0].ID)
+			assert.True(t, metrics[0].Accelerators[0].MigEnabled)
+			assert.False(t, metrics[0].Accelerators[0].Unhealthy)
+			assert.Equal(t, "GPU-1", metrics[0].Accelerators[1].ID)
+			assert.True(t, metrics[0].Accelerators[1].MigEnabled, "restoreCachedMonitored must preserve MigEnabled=true")
+			assert.True(t, metrics[0].Accelerators[1].Unhealthy)
+
+			require.NoError(t, closer.Close())
+			assert.Equal(t,
+				countCallLogLines(t, logPath, "gpm_sample_alloc:"),
+				countCallLogLines(t, logPath, "gpm_sample_free:"),
+				"Close must release all retained GPM samples")
+
+		case "tick_reuse_and_stale_clear":
+			// MonitorAccelerator populates MIG GPM and tick cache.
+			metrics, err := d.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+			require.Len(t, metrics[0].Accelerators[0].Partitions, 2)
+
+			supportBefore := countCallLogLines(t, logPath, "gpm_support:")
+			migSampleBefore := countCallLogLines(t, logPath, "gpm_mig_sample_get:")
+			metricsGetBefore := countCallLogLines(t, logPath, "gpm_metrics_get:")
+
+			reqs := []device.AcceleratorPartitionRequest{
+				{DeviceID: "GPU-0", ID: "MIG-GPU-0-0", Profile: "1g.10gb", Placements: placement(0, 1)},
+				{DeviceID: "GPU-0", ID: "MIG-GPU-0-1", Profile: "1g.10gb", Placements: placement(1, 1)},
+			}
+			partGrp, err := partitioner.MonitorAcceleratorPartitions(true, reqs)
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 2)
+
+			// Zero additional GPM calls during MonitorAcceleratorPartitions.
+			assert.Equal(t, supportBefore, countCallLogLines(t, logPath, "gpm_support:"))
+			assert.Equal(t, migSampleBefore, countCallLogLines(t, logPath, "gpm_mig_sample_get:"))
+			assert.Equal(t, metricsGetBefore, countCallLogLines(t, logPath, "gpm_metrics_get:"))
+
+			require.NotNil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, uint32(43), *partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonNone, partGrp.Partitions[0].CoresReason)
+			require.NotNil(t, partGrp.Partitions[1].CoresPercent)
+			assert.Equal(t, uint32(53), *partGrp.Partitions[1].CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonNone, partGrp.Partitions[1].CoresReason)
+
+			// Next MonitorAccelerator fails: tick cache must be cleared and retained samples reset.
+			t.Setenv("GPUSTACK_TEST_NVML_COUNT_ERR", strconv.Itoa(int(nvml.ERROR_NO_PERMISSION)))
+			failedMetrics, err := d.MonitorAccelerator(true)
+			require.Error(t, err)
+			assert.Nil(t, failedMetrics)
+			assert.Equal(t,
+				countCallLogLines(t, logPath, "gpm_sample_alloc:"),
+				countCallLogLines(t, logPath, "gpm_sample_free:"),
+				"failed MonitorAccelerator must reset and free retained GPM samples")
+
+			// Recover count and change GPM reading to verify MonitorAcceleratorPartitions does NOT
+			// serve the stale 43/53 reading from the previous tick.
+			t.Setenv("GPUSTACK_TEST_NVML_COUNT_ERR", "")
+			t.Setenv("GPUSTACK_TEST_NVML_GPM_SM_UTIL", "81.0")
+			partGrp, err = partitioner.MonitorAcceleratorPartitions(true, reqs)
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 2)
+			require.NotNil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, uint32(81), *partGrp.Partitions[0].CoresPercent)
+			require.NotNil(t, partGrp.Partitions[1].CoresPercent)
+			assert.Equal(t, uint32(91), *partGrp.Partitions[1].CoresPercent)
+
+			require.NoError(t, closer.Close())
+			assert.Equal(t,
+				countCallLogLines(t, logPath, "gpm_sample_alloc:"),
+				countCallLogLines(t, logPath, "gpm_sample_free:"),
+				"Close must free all GPM samples")
+
+		case "mig_gpm_unsupported_tick_reuse":
+			metrics, err := d.MonitorAccelerator(true)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			require.Len(t, metrics[0].Accelerators, 1)
+			require.Len(t, metrics[0].Accelerators[0].Partitions, 1)
+			assert.Nil(t, metrics[0].Accelerators[0].Partitions[0].CoresUtilization)
+			assert.Equal(t, 1, countCallLogLines(t, logPath, "gpm_support:"))
+			assert.Equal(t, 0, countCallLogLines(t, logPath, "gpm_sample_alloc:"))
+
+			reqs := []device.AcceleratorPartitionRequest{
+				{DeviceID: "GPU-0", ID: "MIG-GPU-0-0", Profile: "1g.10gb", Placements: placement(0, 1)},
+			}
+			partGrp, err := partitioner.MonitorAcceleratorPartitions(true, reqs)
+			require.NoError(t, err)
+			require.Len(t, partGrp.Partitions, 1)
+			assert.Nil(t, partGrp.Partitions[0].CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonUnsupported, partGrp.Partitions[0].CoresReason)
+			assert.Equal(t, 1, countCallLogLines(t, logPath, "gpm_support:"),
+				"MonitorAcceleratorPartitions must reuse unsupported card refusal without re-probing")
+
+			require.NoError(t, closer.Close())
+
+		default:
+			t.Fatalf("unknown scenario %q", scenario)
+		}
+		return
+	}
+
+	dir := compileNVMLFixture(t)
+
+	cases := []struct {
+		name     string
+		scenario string
+		extraEnv []string
+	}{
+		{
+			name:     "non-MIG whole card reads GetUtilizationRates with zero GPM calls",
+			scenario: "whole_gpu_disabled",
+			extraEnv: []string{
+				"GPUSTACK_TEST_NVML_COUNT=1",
+				"GPUSTACK_TEST_NVML_MIG_MODE=disabled",
+				"GPUSTACK_TEST_NVML_GPU_UTIL=73",
+			},
+		},
+		{
+			name:     "non-MIG GPU returning NOT_SUPPORTED on GetMigMode reads GetUtilizationRates with zero GPM calls",
+			scenario: "whole_gpu_mig_not_supported",
+			extraEnv: []string{
+				"GPUSTACK_TEST_NVML_COUNT=1",
+				"GPUSTACK_TEST_NVML_MIG_MODE=not_supported",
+				"GPUSTACK_TEST_NVML_GPU_UTIL=73",
+			},
+		},
+		{
+			name:     "MIG card skips whole-card util, populates partitions via GPM, and preserves MigEnabled on cache restore",
+			scenario: "mig_monitor_and_restore_cache",
+			extraEnv: []string{
+				"GPUSTACK_TEST_NVML_COUNT=2",
+				"GPUSTACK_TEST_NVML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_NVML_MIG_COUNT=2",
+				"GPUSTACK_TEST_NVML_MIG_TOTAL_MIB=10240",
+				"GPUSTACK_TEST_NVML_MIG_USED_MIB=2048",
+				"GPUSTACK_TEST_NVML_TEMP=62",
+				"GPUSTACK_TEST_NVML_POWER_MW=250000",
+				"GPUSTACK_TEST_NVML_GPM_SM_UTIL=42.5",
+				"GPUSTACK_TEST_NVML_GPM_PER_GI_STEP=true",
+			},
+		},
+		{
+			name:     "MonitorAccelerator then MonitorAcceleratorPartitions reuses tick cache and clears stale on error",
+			scenario: "tick_reuse_and_stale_clear",
+			extraEnv: []string{
+				"GPUSTACK_TEST_NVML_COUNT=1",
+				"GPUSTACK_TEST_NVML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_NVML_MIG_COUNT=2",
+				"GPUSTACK_TEST_NVML_GPM_SM_UTIL=42.5",
+				"GPUSTACK_TEST_NVML_GPM_PER_GI_STEP=true",
+			},
+		},
+		{
+			name:     "GPM unsupported refusal reused in MonitorAcceleratorPartitions without second probe",
+			scenario: "mig_gpm_unsupported_tick_reuse",
+			extraEnv: []string{
+				"GPUSTACK_TEST_NVML_COUNT=1",
+				"GPUSTACK_TEST_NVML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_NVML_MIG_COUNT=1",
+				"GPUSTACK_TEST_NVML_GPM_SUPPORT=unsupported",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "nvml_calls.log")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMonitorWholeGPUAndMIGUtilizationParity$", "-test.count=1")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GPUSTACK_TEST_NVML_UTIL_SCENARIO="+tc.scenario,
+				"GPUSTACK_TEST_NVML_CALL_LOG="+logPath,
+				"GPUSTACK_TEST_NVML_TOTAL_MIB=81920",
+				"LD_LIBRARY_PATH="+dir,
+				"DYLD_LIBRARY_PATH="+dir,
+			)
+			cmd.Env = append(cmd.Env, tc.extraEnv...)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
 		})

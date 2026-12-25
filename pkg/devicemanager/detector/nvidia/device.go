@@ -3,6 +3,7 @@ package nvidia
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,9 +45,12 @@ type cachedAccelerator struct {
 }
 
 type cachedMetrics struct {
-	id     string
-	memory uint64
+	id         string
+	memory     uint64
+	migEnabled bool
 }
+
+var _ io.Closer = (*nvidia)(nil)
 
 type nvidia struct {
 	reportCardFault device.CardFaultReporter
@@ -54,6 +58,10 @@ type nvidia struct {
 	initialized     bool
 	nvml            *nvml.NVML
 	logger          klog.Logger
+	migGpm          *migGpmSampler[nvml.Device, nvml.GpmSample]
+
+	migTickMu    sync.Mutex
+	migTickCache migGpmTickCache
 
 	// fabricsMu guards fabrics. Nothing calls the detect pass concurrently today -- the preflight
 	// subcommand builds its own detector in its own process, and the daemon's loop runs one pass at
@@ -73,14 +81,43 @@ type nvidia struct {
 // New creates a new nvidia device interface and initializes the NVML library.
 func New(opts device.DetectorOptions) device.Detector {
 	logger := opts.Logger.WithName(Manufacturer)
+	lib := nvml.New(binding.WithLogger(logger))
 	return &nvidia{
 		reportCardFault: opts.ReportCardFault,
-		nvml:            nvml.New(binding.WithLogger(logger)),
+		nvml:            lib,
 		logger:          logger,
+		migGpm:          newNVMLMigGpmSampler(lib, logger),
 		fabrics:         make(map[string]fabricInfo),
 		cachedDetected:  make(map[int]cachedAccelerator),
 		cachedMonitored: make(map[int]cachedMetrics),
 	}
+}
+
+// Close releases all retained NVML GPM sample handles. It is safe to call multiple times or before init.
+func (in *nvidia) Close() error {
+	in.clearMigGpmTickCache()
+	if in.migGpm != nil {
+		in.migGpm.Close()
+	}
+	return nil
+}
+
+func (in *nvidia) clearMigGpmTickCache() {
+	in.migTickMu.Lock()
+	defer in.migTickMu.Unlock()
+	in.migTickCache = migGpmTickCache{}
+}
+
+func (in *nvidia) storeMigGpmTickCache(res migGpmPassResult) {
+	in.migTickMu.Lock()
+	defer in.migTickMu.Unlock()
+	in.migTickCache = cloneMigGpmTickCache(res)
+}
+
+func (in *nvidia) snapshotMigGpmTickCache() migGpmTickCache {
+	in.migTickMu.Lock()
+	defer in.migTickMu.Unlock()
+	return in.migTickCache
 }
 
 // The three methods below implement device.Detector, in its declaration order.
@@ -235,7 +272,10 @@ func (in *nvidia) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 			memoryUnhealthy = isDeviceUnhealthy(dev)
 		}
 
-		var status device.AcceleratorStatus
+		var (
+			status     device.AcceleratorStatus
+			migEnabled bool
+		)
 		{
 			status.Unhealthy = memoryUnhealthy
 
@@ -252,7 +292,8 @@ func (in *nvidia) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 				in.restoreCachedDetected(i, uuid, lastUnqueryableErr, unqueryableSlots, &grpList)
 				continue
 			}
-			if migRet.IsSuccess() && migCurrent == nvml.DEVICE_MIG_ENABLE {
+			migEnabled = migRet.IsSuccess() && migCurrent == nvml.DEVICE_MIG_ENABLE
+			if migEnabled {
 				profiles, profileRet := detectMigProfiles(dev)
 				if !profileRet.IsSuccess() {
 					if err := handleCardQueryError(logger, i, "detect device MIG profiles", profileRet, &lastUnqueryableErr); err != nil {
@@ -328,8 +369,9 @@ func (in *nvidia) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 			accel: *accel.DeepCopy(),
 		}
 		nextMonitored[i] = cachedMetrics{
-			id:     uuid,
-			memory: memory,
+			id:         uuid,
+			memory:     memory,
+			migEnabled: migEnabled,
 		}
 		queriedCount++
 	}
@@ -349,6 +391,13 @@ func (in *nvidia) DetectAccelerator(noPciCheck bool) (_ device.DevicesGroupList,
 }
 
 func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList, err error) {
+	in.clearMigGpmTickCache()
+	defer func() {
+		if err != nil {
+			in.clearMigGpmTickCache()
+			in.migGpm.Reset()
+		}
+	}()
 	defer loggerx.RecoverWithStackScanner(func(s loggerx.Scanner, e error) {
 		in.logger.Error(e, "failed to monitor nvidia devices")
 		for s.Scan() {
@@ -359,11 +408,13 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 
 	pciDevs := binding.GetPCIDevices([]string{_PciVendor}, nil)
 	if !noPciCheck && len(pciDevs) == 0 {
+		in.migGpm.Reset()
 		in.logger.Info("no nvidia pci devices found")
 		return nil, nil
 	}
 
 	if ret := in.ensureInit(); !ret.IsSuccess() {
+		in.migGpm.Reset()
 		if err := classifyInitOrCountError("initialize NVML library", ret, noPciCheck, len(pciDevs)); err != nil {
 			return nil, err
 		}
@@ -373,6 +424,7 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 
 	cnt, ret := in.nvml.DeviceGetCount()
 	if !ret.IsSuccess() {
+		in.migGpm.Reset()
 		if err := classifyInitOrCountError("get nvidia device count", ret, noPciCheck, len(pciDevs)); err != nil {
 			in.logger.Error(ret, "failed to get nvidia device count")
 			return nil, err
@@ -382,6 +434,7 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 	}
 	if cnt == 0 {
 		in.clearCache()
+		in.migGpm.Reset()
 		in.logger.Info("no nvidia devices found")
 		return nil, nil
 	}
@@ -393,6 +446,7 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 	}
 	nextMonitored := make(map[int]cachedMetrics, cnt)
 	unqueryableSlots := make(map[int]struct{})
+	migCards := make([]migGpmCard[nvml.Device], 0)
 	queriedCount := 0
 	var lastUnqueryableErr error
 	for i := 0; i < cnt; i++ {
@@ -444,28 +498,23 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 			memoryUnhealthy = isDeviceUnhealthy(dev)
 		}
 
+		migCurrent, _, migRet := dev.GetMigMode()
+		if !migRet.IsSuccess() && !isMigModeAbsent(migRet) {
+			if err := handleCardQueryError(logger, i, "get device MIG mode", migRet, &lastUnqueryableErr); err != nil {
+				return nil, err
+			}
+			in.restoreCachedMonitored(i, unqueryableSlots, &metricsGrp.Accelerators)
+			continue
+		}
+		migEnabled := migRet.IsSuccess() && migCurrent == nvml.DEVICE_MIG_ENABLE
+
 		var (
 			coresUtilization uint32
 			temperature      uint32
 			powerUsage       uint32
+			partitions       []device.AcceleratorPartitionMetrics
 		)
 		{
-			gpmSupportHandler := dev.GpmQueryDeviceSupportV()
-			gpmSupport, ret := gpmSupportHandler.V1()
-			if ret.IsSuccess() && gpmSupport.IsSupportedDevice != 0 {
-				gpmMetricsHandler := dev.GpmMetricsGetV()
-				gpmMetrics, ret := gpmMetricsHandler.V1(100*time.Millisecond, nvml.GPM_METRIC_SM_UTIL)
-				if !ret.IsSuccess() {
-					logger.V(4).Error(ret, "failed to get device cores utilization with GPM, fallback")
-					coresUtilization = coresUtilizationOf(logger, dev)
-				} else {
-					coresUtilization = uint32(gpmMetrics[0].Value)
-				}
-			} else {
-				logger.Info("cannot get device cores utilization with GPM, fallback")
-				coresUtilization = coresUtilizationOf(logger, dev)
-			}
-
 			temperature, ret = dev.GetTemperature()
 			if !ret.IsSuccess() {
 				logger.V(3).Error(ret, "failed to get device temperature")
@@ -476,6 +525,18 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 				logger.V(3).Error(ret, "failed to get device power usage")
 			} else {
 				powerUsage /= 1_000 // Convert from milliwatt to watt.
+			}
+
+			if migEnabled {
+				var targets []migGpmTarget
+				partitions, targets = enumerateMigPartitions(logger, dev, temperature, powerUsage, memoryUnhealthy)
+				migCards = append(migCards, migGpmCard[nvml.Device]{
+					parentUUID: uuid,
+					dev:        dev,
+					targets:    targets,
+				})
+			} else {
+				coresUtilization = coresUtilizationOf(logger, dev)
 			}
 		}
 
@@ -490,16 +551,20 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 				Temperature:       temperature,
 				PowerUsage:        powerUsage,
 				Unhealthy:         memoryUnhealthy,
+				MigEnabled:        migEnabled,
+				Partitions:        partitions,
 			},
 		)
 		nextMonitored[i] = cachedMetrics{
-			id:     uuid,
-			memory: memory,
+			id:         uuid,
+			memory:     memory,
+			migEnabled: migEnabled,
 		}
 		queriedCount++
 	}
 
 	if queriedCount == 0 {
+		in.migGpm.Reset()
 		if lastUnqueryableErr != nil {
 			return nil, lastUnqueryableErr
 		}
@@ -507,9 +572,128 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 		return nil, nil
 	}
 
+	gpmResult := in.migGpm.Sample(migCards)
+	for i := range metricsGrp.Accelerators {
+		acc := &metricsGrp.Accelerators[i]
+		if !acc.MigEnabled || len(acc.Partitions) == 0 {
+			continue
+		}
+		for j := range acc.Partitions {
+			part := &acc.Partitions[j]
+			key := migGpmCacheKey{
+				parentUUID:    acc.ID,
+				migUUID:       part.ID,
+				gpuInstanceID: part.GPUInstanceID,
+			}
+			if m, ok := gpmResult.partitions[key]; ok && m.coresPercent != nil {
+				v := *m.coresPercent
+				part.CoresUtilization = &v
+			}
+		}
+	}
+	in.storeMigGpmTickCache(gpmResult)
+
 	in.commitMonitoredCache(nextMonitored, unqueryableSlots)
 
 	return device.MetricsGroupList{metricsGrp}, nil
+}
+
+// enumerateMigPartitions walks all live MIG instances on dev, collecting memory metrics and
+// GPM targets while inheriting parent card temperature, power, and health state.
+func enumerateMigPartitions(
+	logger klog.Logger,
+	dev nvml.Device,
+	temperature uint32,
+	powerUsage uint32,
+	unhealthy bool,
+) ([]device.AcceleratorPartitionMetrics, []migGpmTarget) {
+	count, ret := dev.GetMaxMigDeviceCount()
+	if !ret.IsSuccess() || count <= 0 {
+		if !ret.IsSuccess() {
+			logger.V(3).Error(ret, "failed to get max MIG device count")
+		}
+		return nil, nil
+	}
+
+	type liveMigHandle struct {
+		uuid string
+		mig  nvml.MigDevice
+	}
+	ordered := make([]liveMigHandle, 0, count)
+	seen := make(map[string]int, count)
+	ambiguous := make(map[string]struct{})
+	for j := 0; j < count; j++ {
+		mig, ret := dev.GetMigDeviceHandleByIndex(j)
+		if !ret.IsSuccess() || mig == nil {
+			continue
+		}
+		migUUID, ret := mig.GetUUID()
+		if !ret.IsSuccess() || migUUID == "" {
+			continue
+		}
+		if _, dup := ambiguous[migUUID]; dup {
+			continue
+		}
+		if idx, exists := seen[migUUID]; exists {
+			ordered[idx] = liveMigHandle{}
+			delete(seen, migUUID)
+			ambiguous[migUUID] = struct{}{}
+			continue
+		}
+		seen[migUUID] = len(ordered)
+		ordered = append(ordered, liveMigHandle{uuid: migUUID, mig: mig})
+	}
+
+	partitions := make([]device.AcceleratorPartitionMetrics, 0, len(ordered))
+	targets := make([]migGpmTarget, 0, len(ordered))
+	for _, entry := range ordered {
+		if entry.uuid == "" || entry.mig == nil {
+			continue
+		}
+		migUUID := entry.uuid
+		mig := entry.mig
+
+		giID, ret := mig.GetGpuInstanceId()
+		if !ret.IsSuccess() {
+			logger.V(3).Error(ret, "failed to get MIG GPU instance id", "mig", migUUID)
+			continue
+		}
+
+		memHandler := mig.GetMemoryInfoV()
+		memInfo, ret := memHandler.V2()
+		if !ret.IsSuccess() {
+			var v1Ret nvml.Return
+			memInfo, v1Ret = memHandler.V1()
+			ret = selectVersionedReturn(ret, v1Ret)
+			if !ret.IsSuccess() {
+				logger.V(3).Error(ret, "failed to get MIG memory info", "mig", migUUID)
+				continue
+			}
+		}
+
+		partMem := device.ConvertBytesToMiB(memInfo.Total)
+		partMemUsage := device.ConvertBytesToMiB(memInfo.Used)
+		partMemUtil := device.CalculateUtilization(partMemUsage, partMem)
+
+		partitions = append(partitions, device.AcceleratorPartitionMetrics{
+			ID:                migUUID,
+			GPUInstanceID:     giID,
+			Memory:            partMem,
+			MemoryUsage:       partMemUsage,
+			MemoryUtilization: partMemUtil,
+			Temperature:       temperature,
+			PowerUsage:        powerUsage,
+			Unhealthy:         unhealthy,
+		})
+		targets = append(targets, migGpmTarget{
+			migUUID:       migUUID,
+			gpuInstanceID: giID,
+		})
+	}
+	if len(partitions) == 0 {
+		return nil, nil
+	}
+	return partitions, targets
 }
 
 func cloneGroupMetadata(grp device.DevicesGroup) device.DevicesGroup {
@@ -566,9 +750,10 @@ func (in *nvidia) restoreCachedMonitored(
 		return
 	}
 	*accels = append(*accels, device.AcceleratorMetrics{
-		ID:        cached.id,
-		Memory:    cached.memory,
-		Unhealthy: true,
+		ID:         cached.id,
+		Memory:     cached.memory,
+		Unhealthy:  true,
+		MigEnabled: cached.migEnabled,
 	})
 }
 
