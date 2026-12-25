@@ -1074,7 +1074,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1102,6 +1107,16 @@
         
         
           <a title="High Availability Operations" href="/gpustack-operator/main/docs/operate/high-availability/" >High Availability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Observability" href="/gpustack-operator/main/docs/operate/observability/" >Observability</a>
           
           
         
@@ -1958,10 +1973,13 @@ recent trends even without Prometheus.</li>
 <code>gpustack_forger_*</code> gauges on <code>/metrics</code> using <code>forger_namespace</code> (<code>honor_labels: false</code> safe).
 Provision <code>deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json</code>
 (datasource <code>uid: prometheus</code>, dashboard <code>uid: gpustack-forger-live-observability</code>,
-<code>/etc/dashboards/forger/</code>).</li>
+<code>/etc/dashboards/forger/</code>); see <a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+.</li>
 <li><strong>Standalone monitoring (dev/test only)</strong>: Disabled by default so production clusters keep
 their own monitoring stack; enable with <code>--set observability.standaloneMonitoring.enabled=true</code>
-to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.</li>
+to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded (see
+<a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+).</li>
 <li><strong>Lifecycle Events</strong>: <code>kubectl describe mdf &lt;name&gt;</code> records <code>ProbeCompleted</code>, <code>SandboxCreated</code>,
 <code>ForgeStatePublished</code>, <code>KernelArtifactCreated</code>, <code>QuarantineCleared</code>, <code>RepromotionStarted</code>,
 <code>RepromotionSucceeded</code> (already active), <code>RepromotionRejected</code>, <code>PromotionStarted</code>, and
@@ -2365,7 +2383,8 @@ require Kubernetes <code>1.35+</code> and containerd <code>2.1+</code>.</li>
  (role fields, rollout behavior, and admission rules)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/scaling/">Model Deployment Scaling</a>
  (<code>ModelDeploymentScaler</code> coexistence)</li><li><a href="/gpustack-operator/main/docs/modules/model-deployment/runtime-control/">Online Runtime Control</a>
  (live parameter tuning and role pause)</li><li><a href="/gpustack-operator/main/docs/modules/model-delivery/operations/">Model Store Operations</a>
- (<code>NodeModelStore</code> cache and watermark collection)</li></ul>
+ (<code>NodeModelStore</code> cache and watermark collection)</li><li><a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+ (Grafana dashboards and Prometheus setup)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
         <div><a href="/gpustack-operator/main/docs/modules/model-deployment/runtime-control/">Online Runtime Control</a>

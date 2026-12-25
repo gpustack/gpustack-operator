@@ -2,7 +2,7 @@
 
 > GPUStack Operator discovers accelerators, organizes capacity into pools, and schedules Kubernetes workloads for interactive use and model serving.
 
-Documentation version: main. Source revision: 650c03c5b7e6194ed9e773d281b937740255ef51.
+Documentation version: main. Source revision: 950a1bf3ed67959a8a7de0afe4b3d698ff25beb4.
 These pages come from the repository's docs/ sources. For version-specific behavior, use the
 documentation and code for your release. This index routes questions; follow its links for evidence.
 
@@ -92,6 +92,7 @@ documentation and code for your release. This index routes questions; follow its
 
 - [Installation Modes](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/installation-modes/index.md): Choose Helm chart mode or image mode
 - [High Availability Operations](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/high-availability/index.md): Configure control-plane replicas and failover
+- [Observability](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/observability/index.md): Deploy standalone monitoring, scrape metrics, and import Grafana dashboards
 - [Migrating from v0.5.x](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/migration/from-v0.5/index.md): Upgrade across the queue refactor
 - [Migrating to Bundled Subcharts](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/migration/bundled-subcharts/index.md): Transfer ownership to bundled subcharts
 - [Upgrading to an Enforced Binding Dtype](https://docs.gpustack.ai/gpustack-operator/main/docs/operate/migration/enforced-binding-dtype/index.md): Verify binding dtypes before upgrading
@@ -128,7 +129,7 @@ documentation and code for your release. This index routes questions; follow its
 
 ## Optional
 
-- [Repository navigation](https://github.com/gpustack/gpustack-operator/blob/650c03c5b7e6194ed9e773d281b937740255ef51/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
-- [Development](https://github.com/gpustack/gpustack-operator/blob/650c03c5b7e6194ed9e773d281b937740255ef51/docs/contribute/development.md): Build, generate, test, and lint the repository
-- [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/650c03c5b7e6194ed9e773d281b937740255ef51/docs/contribute/local-cluster-setup.md): Provision a local kind cluster and CPU-only mock devices for tests
-- [Internals](https://github.com/gpustack/gpustack-operator/blob/650c03c5b7e6194ed9e773d281b937740255ef51/docs/contribute/internals.md): Review startup order, bindings, and naming limits
+- [Repository navigation](https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/docs/README.md): Module relationships, design records, code entry points and applicable skills for contributors.
+- [Development](https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/docs/contribute/development.md): Build, generate, test, and lint the repository
+- [Local Cluster Setup](https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/docs/contribute/local-cluster-setup.md): Provision a local kind cluster and CPU-only mock devices for tests
+- [Internals](https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/docs/contribute/internals.md): Review startup order, bindings, and naming limits

@@ -1074,7 +1074,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1102,6 +1107,16 @@
         
         
           <a title="High Availability Operations" href="/gpustack-operator/main/docs/operate/high-availability/" aria-current="page">High Availability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Observability" href="/gpustack-operator/main/docs/operate/observability/" >Observability</a>
           
           
         
@@ -1236,7 +1251,7 @@ component&rsquo;s <em><code>tolerations</code></em>.</p>
 <p>If you are upgrading from an older release where Kueue controller manager, NFD master, and NFD GC
 tolerated all taints, add explicit <em><code>tolerations</code></em> first and run <code>helm upgrade</code> with
 <code>--reset-then-reuse-values</code> rather than <code>--reuse-values</code>; see
-<a href="https://github.com/gpustack/gpustack-operator/blob/650c03c5b7e6194ed9e773d281b937740255ef51/deploy/gpustack-operator/chart/README.md#upgrading-the-chart">Upgrading the Chart</a>
+<a href="https://github.com/gpustack/gpustack-operator/blob/950a1bf3ed67959a8a7de0afe4b3d698ff25beb4/deploy/gpustack-operator/chart/README.md#upgrading-the-chart">Upgrading the Chart</a>
 .</p>
 <h2 id="configuration">Configuration</h2>
 <p>Save these values as <code>ha.yaml</code> and apply them with <code>helm upgrade</code> (chart mode is required because

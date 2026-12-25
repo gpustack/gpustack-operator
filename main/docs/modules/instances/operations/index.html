@@ -1074,7 +1074,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1102,6 +1107,16 @@
         
         
           <a title="High Availability Operations" href="/gpustack-operator/main/docs/operate/high-availability/" >High Availability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Observability" href="/gpustack-operator/main/docs/operate/observability/" >Observability</a>
           
           
         
@@ -1378,7 +1393,10 @@ return while <code>accelerators</code> or unmeasured <code>used</code> fields ar
 </ul>
 <p>Each Device Manager also exposes <code>gpustack_instance_*</code> Prometheus gauges on HTTPS port <code>32443</code>
 (<code>/metrics</code>), omitting unmeasured <code>used</code> series. On multi-tenant clusters, restrict port <code>32443</code>
-with <code>deviceManager.networkPolicy.enabled: true</code> and <code>deviceManager.networkPolicy.scrapers</code>.</p>
+with <code>deviceManager.networkPolicy.enabled: true</code> and <code>deviceManager.networkPolicy.scrapers</code>. See
+<a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+ for the <code>GPUStack GPU Instances</code> Grafana dashboard
+and Prometheus integration.</p>
 <h2 id="log-and-event-subresources">Log and event subresources</h2>
 <p>Stream <code>main</code> container logs or list Kubernetes <code>Event</code>s for the current backing <code>Pod</code> through the
 <code>log</code> and <code>events</code> subresources:</p>
@@ -1447,7 +1465,8 @@ with <code>deviceManager.networkPolicy.enabled: true</code> and <code>deviceMana
       <h2>See also</h2>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/instances/">GPU Instances</a>
  (pool selection and instance resource defaults)</li><li><a href="/gpustack-operator/main/docs/modules/instances/configuration/">GPU Instance Configuration</a>
- (SSH access, volumes, and custom <code>InstanceType</code>s)</li><li><a href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/#troubleshooting">Heterogeneous Devices Walkthrough</a>
+ (SSH access, volumes, and custom <code>InstanceType</code>s)</li><li><a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+ (<code>GPUStack GPU Instances</code> dashboard and Prometheus setup)</li><li><a href="/gpustack-operator/main/docs/walkthroughs/devices/scheduling/#troubleshooting">Heterogeneous Devices Walkthrough</a>
  (queue and device scheduling diagnosis)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>

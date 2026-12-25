@@ -664,10 +664,11 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/modeldeploymentfo
   `gpustack_forger_*` gauges on `/metrics` using `forger_namespace` (`honor_labels: false` safe).
   Provision `deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json`
   (datasource `uid: prometheus`, dashboard `uid: gpustack-forger-live-observability`,
-  `/etc/dashboards/forger/`).
+  `/etc/dashboards/forger/`); see [Observability](/gpustack-operator/main/docs/operate/observability/index.md).
 - **Standalone monitoring (dev/test only)**: Disabled by default so production clusters keep
   their own monitoring stack; enable with `--set observability.standaloneMonitoring.enabled=true`
-  to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded.
+  to deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger dashboard preloaded (see
+  [Observability](/gpustack-operator/main/docs/operate/observability/index.md)).
 - **Lifecycle Events**: `kubectl describe mdf <name>` records `ProbeCompleted`, `SandboxCreated`,
   `ForgeStatePublished`, `KernelArtifactCreated`, `QuarantineCleared`, `RepromotionStarted`,
   `RepromotionSucceeded` (already active), `RepromotionRejected`, `PromotionStarted`, and
@@ -882,6 +883,6 @@ Separate transient holds (self-healing) from persistent holds (require a spec ed
 
 ---
 
-**See also** — [Model Deployment Configuration](/gpustack-operator/main/docs/modules/model-deployment/configuration/index.md) (role fields, rollout behavior, and admission rules) · [Model Deployment Scaling](/gpustack-operator/main/docs/modules/model-deployment/scaling/index.md) (`ModelDeploymentScaler` coexistence) · [Online Runtime Control](/gpustack-operator/main/docs/modules/model-deployment/runtime-control/index.md) (live parameter tuning and role pause) · [Model Store Operations](/gpustack-operator/main/docs/modules/model-delivery/operations/index.md) (`NodeModelStore` cache and watermark collection)
+**See also** — [Model Deployment Configuration](/gpustack-operator/main/docs/modules/model-deployment/configuration/index.md) (role fields, rollout behavior, and admission rules) · [Model Deployment Scaling](/gpustack-operator/main/docs/modules/model-deployment/scaling/index.md) (`ModelDeploymentScaler` coexistence) · [Online Runtime Control](/gpustack-operator/main/docs/modules/model-deployment/runtime-control/index.md) (live parameter tuning and role pause) · [Model Store Operations](/gpustack-operator/main/docs/modules/model-delivery/operations/index.md) (`NodeModelStore` cache and watermark collection) · [Observability](/gpustack-operator/main/docs/operate/observability/index.md) (Grafana dashboards and Prometheus setup)
 
 **Next** → [Online Runtime Control](/gpustack-operator/main/docs/modules/model-deployment/runtime-control/index.md) — tune serving parameters and pause roles live.

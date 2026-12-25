@@ -1074,7 +1074,12 @@
   
   
 
+  
+  
 
+
+
+  
 
   
 
@@ -1102,6 +1107,16 @@
         
         
           <a title="High Availability Operations" href="/gpustack-operator/main/docs/operate/high-availability/" >High Availability</a>
+          
+          
+        
+      
+    
+      
+      
+        
+        
+          <a title="Observability" href="/gpustack-operator/main/docs/operate/observability/" >Observability</a>
           
           
         
@@ -1331,7 +1346,10 @@ at creation; see <a href="/gpustack-operator/main/docs/modules/kv-cache/">KV Cac
  combines these capabilities with engine,
 router, and scaling policies. <a href="/gpustack-operator/main/docs/modules/instances/">GPU Instances</a>
  run interactive
-containers on the same accelerator pools.</p>
+containers on the same accelerator pools. Per-node <code>device-manager</code> <code>DaemonSet</code>s and the <code>worker</code>
+control plane expose HTTPS <code>/metrics</code> endpoints with per-module Grafana dashboards; see
+<a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+.</p>
 <h2 id="device-scheduling">Device scheduling</h2>
 <p>Device scheduling runs in four stages:</p>
 <ol>
@@ -1431,6 +1449,8 @@ Kubernetes extended resource key a container requests is a <em>resource</em>.</p
 : attach workloads to shared prefix caches.</li>
 <li><a href="/gpustack-operator/main/docs/operate/installation-modes/">Installation Modes</a>
 : compare chart mode, image mode, and settings precedence.</li>
+<li><a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+: deploy standalone Prometheus and Grafana or scrape metrics from an external stack.</li>
 </ul>
 <nav class="reading-footer" aria-label="Further reading">
     <section>

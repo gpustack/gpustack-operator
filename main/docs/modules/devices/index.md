@@ -55,7 +55,9 @@ Submit queued workloads following the
 
 Inspect pool capacity and `Workload` reservations in
 [Pool troubleshooting](/gpustack-operator/main/docs/modules/devices/requests/index.md#pool-troubleshooting). For hardware partitions, follow the
-[NVIDIA](/gpustack-operator/main/docs/modules/devices/nvidia-mig/index.md), [Hygon](/gpustack-operator/main/docs/modules/devices/hygon-mig/index.md), or [T-Head](/gpustack-operator/main/docs/modules/devices/thead-mig/index.md) MIG runbooks.
+[NVIDIA](/gpustack-operator/main/docs/modules/devices/nvidia-mig/index.md), [Hygon](/gpustack-operator/main/docs/modules/devices/hygon-mig/index.md), or [T-Head](/gpustack-operator/main/docs/modules/devices/thead-mig/index.md) MIG runbooks. For
+fleet-wide and per-device telemetry across physical accelerators and live MIG partitions, use the
+`GPUStack Heterogeneous Devices` dashboard in [Observability](/gpustack-operator/main/docs/operate/observability/index.md).
 
 ## Troubleshooting
 
@@ -66,6 +68,6 @@ partition recovery.
 
 ---
 
-**See also** — [GPU Instances](/gpustack-operator/main/docs/modules/instances/index.md) (interactive accelerator workspaces) · [Architecture](/gpustack-operator/main/docs/getting-started/architecture/index.md) (end-to-end scheduling chain)
+**See also** — [GPU Instances](/gpustack-operator/main/docs/modules/instances/index.md) (interactive accelerator workspaces) · [Observability](/gpustack-operator/main/docs/operate/observability/index.md) (`GPUStack Heterogeneous Devices` dashboard and Prometheus metrics) · [Architecture](/gpustack-operator/main/docs/getting-started/architecture/index.md) (end-to-end scheduling chain)
 
 **Next** → [Accelerator Requests](/gpustack-operator/main/docs/modules/devices/requests/index.md) — select resource keys and verify admission rules.
