@@ -370,7 +370,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: `--no-accelerator-metrics`, `--no-interface-metrics`, and `--no-topology` default to `false`; `--no-accelerator-metrics` skips `MonitorAccelerator`, `collectSlices`, `curDeviceKeys` diff (preserving `reportFailed` immediate retry and `detectEveryNMonitorRounds` floor), kubelet polling, and `instanceCollector` registration (zero `gpustack_instance_*`/`gpustack_accelerator_*` leakage); `--no-interface-metrics` skips RDMA counter sampling and `rdmaCollector` registration while keeping RDMA allocation active; decoupled `role.go` election runs after `Manager.WaitForReady(ctx)` and non-elected Pods skip RDMA sampling; elected Pod exports all 15 `gpustack_rdma_*` metric families from memory only; mock mode isolates RDMA counter reads from host `/sys`; outer detect pass refreshes cached per-manufacturer topology and `(adapter, port)`-keyed RDMA affinities served on HTTPS `/topology/snapshot` (`--no-topology` skips queries and returns empty `200`); `gpustack-operator device-manager topology` prints YAML/JSON output.
       Verify: `CGO_ENABLED=1 go test -race -count=1 ./pkg/devicemanager/...`
 
-- [ ] **T7 · `worker.gpustack.ai/v1` `devices/<node>/topology` subresource and API codegen**
+- [x] **T7 · `worker.gpustack.ai/v1` `devices/<node>/topology` subresource and API codegen**
       Blocked by: T6
       Owns: `api/worker/v1/devices.topology.go`, `api/worker/v1/zz_generated.*.go`, `api/worker/v1/generated.pb.go`, `api/worker/v1/generated.proto`, `pkg/kubeclients/**`, `pkg/worker/extensionapis/worker/devices.go`, `pkg/worker/extensionapis/worker/devices.topology.go`, `pkg/worker/extensionapis/worker/devices.topology_test.go`
       Gate: review

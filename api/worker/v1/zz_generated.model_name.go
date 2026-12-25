@@ -26,6 +26,26 @@ func (in DevicesList) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DevicesManufacturerRDMAAffinity) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.DevicesManufacturerRDMAAffinity"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DevicesManufacturerTopology) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.DevicesManufacturerTopology"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DevicesRDMAAffinity) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.DevicesRDMAAffinity"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DevicesRDMAPortInfo) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.DevicesRDMAPortInfo"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in DevicesRDMASelectionPolicy) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.DevicesRDMASelectionPolicy"
 }
@@ -33,6 +53,16 @@ func (in DevicesRDMASelectionPolicy) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in DevicesRDMASelectionPolicyList) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.DevicesRDMASelectionPolicyList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DevicesTopology) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.DevicesTopology"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DevicesTopologyDevice) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.DevicesTopologyDevice"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -421,6 +451,16 @@ func (in S3InstancePersistentVolumeSource) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in TopologyDevicePair) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.TopologyDevicePair"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in TopologyDistanceRow) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.TopologyDistanceRow"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in TopologySource) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.TopologySource"
 }
@@ -428,4 +468,9 @@ func (in TopologySource) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in TopologySourceList) OpenAPIModelName() string {
 	return "ai.gpustack.worker.v1.TopologySourceList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in TopologyStringRow) OpenAPIModelName() string {
+	return "ai.gpustack.worker.v1.TopologyStringRow"
 }

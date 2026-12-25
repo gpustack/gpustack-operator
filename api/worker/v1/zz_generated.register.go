@@ -72,6 +72,7 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&DevicesList{},
 		&DevicesRDMASelectionPolicy{},
 		&DevicesRDMASelectionPolicyList{},
+		&DevicesTopology{},
 		&Instance{},
 		&InstanceEvents{},
 		&InstanceImagePullSecret{},

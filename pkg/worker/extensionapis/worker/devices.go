@@ -55,6 +55,11 @@ func (h *DevicesHandler) SetupHandler(
 		*worker.Devices, *worker.DevicesList, *workercore.Devices, *workercore.DevicesList,
 	](tc, h, opts.Manager.GetClient().(ctrlcli.WithWatch), opts.Manager.GetAPIReader())
 
+	// Create subresource handlers.
+	srs = map[string]rest.Storage{
+		"topology": newDevicesTopologyHandler(h.ObjectInfo, opts),
+	}
+
 	return gvr, srs, err
 }
 
