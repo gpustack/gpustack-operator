@@ -528,6 +528,8 @@ func (in *nvidia) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupList
 			}
 
 			if migEnabled {
+				// On MIG-enabled cards, leave whole-card CoresUtilization at 0 (unmeasured)
+				// and collect live MIG partitions for the single batched GPM pass below.
 				var targets []migGpmTarget
 				partitions, targets = enumerateMigPartitions(logger, dev, temperature, powerUsage, memoryUnhealthy)
 				migCards = append(migCards, migGpmCard[nvml.Device]{
@@ -610,7 +612,7 @@ func enumerateMigPartitions(
 	count, ret := dev.GetMaxMigDeviceCount()
 	if !ret.IsSuccess() || count <= 0 {
 		if !ret.IsSuccess() {
-			logger.V(3).Error(ret, "failed to get max MIG device count")
+			logger.Error(ret, "failed to get max MIG device count")
 		}
 		return nil, nil
 	}
@@ -741,6 +743,9 @@ func (in *nvidia) restoreCachedDetected(
 	(*grpList)[grpIndex].Accelerators = append((*grpList)[grpIndex].Accelerators, accel)
 }
 
+// restoreCachedMonitored keeps an unqueryable slot visible with static identity/capacity
+// and Unhealthy=true. Live telemetry — including MIG Partitions — is intentionally omitted
+// so stale readings from prior ticks are never reported while the card is unreadable.
 func (in *nvidia) restoreCachedMonitored(
 	slot int, unqueryableSlots map[int]struct{}, accels *[]device.AcceleratorMetrics,
 ) {

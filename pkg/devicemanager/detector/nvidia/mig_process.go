@@ -270,7 +270,8 @@ func resolvePartitions(
 		if !found && reason == device.AcceleratorProcessReasonNone {
 			reason = device.AcceleratorProcessReasonDriverError
 		}
-		if found && reason == device.AcceleratorProcessReasonNone {
+		switch {
+		case found && reason == device.AcceleratorProcessReasonNone:
 			partition.ID = read.id
 			partition.MemoryTotalBytes = &read.totalBytes
 			partition.MemoryUsedBytes = &read.usedBytes
@@ -284,7 +285,7 @@ func resolvePartitions(
 			default:
 				partition.CoresReason = device.AcceleratorProcessReasonDriverError
 			}
-		} else if found && read.id != "" {
+		case found && read.id != "":
 			partition.ID = read.id
 			switch {
 			case read.coresPercent != nil:
@@ -296,7 +297,7 @@ func resolvePartitions(
 			default:
 				partition.CoresReason = reason
 			}
-		} else {
+		default:
 			partition.CoresReason = reason
 		}
 		partition.MemoryReason = reason
