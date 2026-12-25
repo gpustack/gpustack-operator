@@ -49,6 +49,8 @@ that sample pass, degrading gracefully when the host NVML or HGML driver lacks G
 
 ### Node metric families
 
+<!-- Keep synchronized with pkg/devicemanager/exporter/collector.go and the node accelerator table in instances-metrics.md. -->
+
 Each Device Manager exposes node-level physical accelerator and live partition gauges on `/metrics`
 (HTTPS port `32443` by default):
 

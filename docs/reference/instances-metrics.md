@@ -392,6 +392,8 @@ giving it `Instance` labels would publish that one answer twice.
 
 ### Node accelerator families
 
+<!-- Keep synchronized with pkg/devicemanager/exporter/collector.go and the node metric families table in docs/operate/observability.md. -->
+
 Every Device Manager also publishes node-level gauges for physical accelerators and live NVIDIA or
 T-Head MIG partitions independently of whether any `Instance` runs on the `Node`:
 
