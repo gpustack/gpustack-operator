@@ -1,0 +1,2545 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Fleet-wide and single-device observability for heterogeneous physical accelerators and live MIG partitions scraped from Device Manager.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "Devices",
+      "description": "Total physical accelerators matching the selected node, manufacturer, model, and device filters.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-blue",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Unhealthy",
+      "description": "Physical accelerators currently reporting unhealthy status.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 3,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "type": "stat",
+      "title": "Partitioned",
+      "description": "Live hardware partitions (partitioned mode) across filtered accelerators.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 6,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-blue",
+                "value": null
+              },
+              {
+                "color": "purple",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(gpustack_accelerator_partition_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 108,
+      "type": "stat",
+      "title": "Sliced",
+      "description": "Active logical slices (sliced mode) across filtered accelerators.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 2,
+        "x": 9,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "super-light-blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(gpustack_instance_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1)) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "type": "stat",
+      "title": "Avg Compute",
+      "description": "Mean whole-card compute utilization across non-MIG physical accelerators (MIG-enabled cards are omitted from this series).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 11,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 30
+              },
+              {
+                "color": "orange",
+                "value": 85
+              },
+              {
+                "color": "red",
+                "value": 95
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg(gpustack_accelerator_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 105,
+      "type": "stat",
+      "title": "VRAM Used / Total",
+      "description": "Aggregate accelerator VRAM currently used vs total physical capacity across selected cards.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 14,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Used"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(gpustack_accelerator_memory_used_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "instant": true,
+          "legendFormat": "Used",
+          "refId": "Used"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "instant": true,
+          "legendFormat": "Total",
+          "refId": "Total"
+        }
+      ]
+    },
+    {
+      "id": 106,
+      "type": "stat",
+      "title": "Power",
+      "description": "Combined instantaneous power draw across selected physical accelerators.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 18,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(gpustack_accelerator_power_usage_watts{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 107,
+      "type": "stat",
+      "title": "Peak Temp",
+      "description": "Highest temperature reported by any selected physical accelerator.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 21,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "decimals": 0,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 75
+              },
+              {
+                "color": "red",
+                "value": 85
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max(gpustack_accelerator_temperature_celsius{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 201,
+      "type": "table",
+      "title": "Physical Devices",
+      "description": "Every physical accelerator reported by Device Manager. Click a Device ID to focus all telemetry charts below on that card.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": true,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Node"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "MemTotal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_memory_used_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "MemUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_memory_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "MemUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "CoresUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_temperature_celsius{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Temp"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_power_usage_watts{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Power"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Unhealthy"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count by (node, manufacturer, id) (gpustack_instance_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"}) * on (node, manufacturer, id) group_right() (0 * max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "Slices"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "node": 0,
+              "manufacturer": 1,
+              "model": 2,
+              "index": 3,
+              "id": 4,
+              "mig_enabled": 5,
+              "Value #Slices": 6,
+              "Value #CoresUtil": 7,
+              "Value #MemUsed": 8,
+              "Value #MemTotal": 9,
+              "Value #MemUtil": 10,
+              "Value #Temp": 11,
+              "Value #Power": 12,
+              "Value #Unhealthy": 13
+            },
+            "renameByName": {
+              "node": "Node",
+              "manufacturer": "Vendor",
+              "model": "Model",
+              "index": "Idx",
+              "id": "Device ID",
+              "mig_enabled": "Partitioned",
+              "Value #Slices": "Sliced",
+              "Value #CoresUtil": "Cores %",
+              "Value #MemUsed": "VRAM Used",
+              "Value #MemTotal": "VRAM Total",
+              "Value #MemUtil": "VRAM %",
+              "Value #Temp": "Temp",
+              "Value #Power": "Power",
+              "Value #Unhealthy": "Health"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Device ID"
+            },
+            "properties": [
+              {
+                "id": "custom.minWidth",
+                "value": 200
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Focus on ${__value.raw}",
+                    "url": "/d/gpustack-devices-observability?var-node=${__data.fields.Node}&var-device=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Idx"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 65
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Partitioned"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "false": {
+                        "color": "text",
+                        "index": 0,
+                        "text": "No"
+                      },
+                      "true": {
+                        "color": "purple",
+                        "index": 1,
+                        "text": "Yes"
+                      }
+                    },
+                    "type": "value"
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cores %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM Used"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM Total"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Temp"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "celsius"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 75
+                    },
+                    {
+                      "color": "red",
+                      "value": 85
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Power"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "watt"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Health"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "HEALTHY"
+                      },
+                      "1": {
+                        "color": "red",
+                        "index": 1,
+                        "text": "UNHEALTHY"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "mode": "basic",
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Sliced"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 202,
+      "type": "table",
+      "title": "Partitioned",
+      "description": "Live hardware partitions (for example NVIDIA or T-Head MIG instances) reported via gpustack_accelerator_partition_*.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": true,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Node"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "MemTotal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_memory_used_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "MemUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_memory_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "MemUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "CoresUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, parent_id, id, gpu_instance_id) (gpustack_accelerator_partition_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Unhealthy"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "node": 0,
+              "manufacturer": 1,
+              "model": 2,
+              "index": 3,
+              "parent_id": 4,
+              "id": 5,
+              "gpu_instance_id": 6,
+              "Value #CoresUtil": 7,
+              "Value #MemUsed": 8,
+              "Value #MemTotal": 9,
+              "Value #MemUtil": 10,
+              "Value #Unhealthy": 11
+            },
+            "renameByName": {
+              "node": "Node",
+              "manufacturer": "Vendor",
+              "model": "Model",
+              "index": "Card",
+              "parent_id": "Parent ID",
+              "id": "Partition ID",
+              "gpu_instance_id": "GI",
+              "Value #CoresUtil": "Cores %",
+              "Value #MemUsed": "VRAM Used",
+              "Value #MemTotal": "VRAM Total",
+              "Value #MemUtil": "VRAM %",
+              "Value #Unhealthy": "Health"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Parent ID"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Focus on parent ${__value.raw}",
+                    "url": "/d/gpustack-devices-observability?var-node=${__data.fields.Node}&var-device=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Card"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 90
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GI"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 70
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cores %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM Used"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM Total"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Health"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "HEALTHY"
+                      },
+                      "1": {
+                        "color": "red",
+                        "index": 1,
+                        "text": "UNHEALTHY"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "mode": "basic",
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 203,
+      "type": "table",
+      "title": "Sliced",
+      "description": "Active logical slices (mode=\"Sliced\") mapped to their host physical accelerators.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 18
+      },
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "countRows": false,
+          "fields": "",
+          "reducer": [
+            "sum"
+          ],
+          "show": false
+        },
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Card"
+          }
+        ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Card"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 55
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Device ID"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 170
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Focus on ${__value.raw}",
+                    "url": "/d/gpustack-devices-observability?var-node=${__data.fields.Node}&var-device=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Instance"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 140
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open Instance ${__value.raw}",
+                    "url": "/d/gpustack-instances-observability?var-namespace=${__data.fields.Namespace}&var-instance_name=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cores %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "noValue",
+                "value": "-"
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "yellow",
+                      "value": 80
+                    },
+                    {
+                      "color": "red",
+                      "value": 100.01
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM Used"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM Cap"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 80
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Health"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "0": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "HEALTHY"
+                      },
+                      "1": {
+                        "color": "red",
+                        "index": 1,
+                        "text": "UNHEALTHY"
+                      }
+                    },
+                    "type": "value"
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "mode": "basic",
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Node"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 165
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Vendor"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Model"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 135
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Namespace"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 105
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, namespace, instance_name) (gpustack_instance_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1))",
+          "format": "table",
+          "instant": true,
+          "refId": "Unhealthy"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, namespace, instance_name) (gpustack_instance_accelerator_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1))",
+          "format": "table",
+          "instant": true,
+          "refId": "CoresUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, namespace, instance_name) (gpustack_instance_accelerator_memory_used_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1))",
+          "format": "table",
+          "instant": true,
+          "refId": "MemUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, namespace, instance_name) (gpustack_instance_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1))",
+          "format": "table",
+          "instant": true,
+          "refId": "MemTotal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (node, manufacturer, model, index, id, namespace, instance_name) (gpustack_instance_accelerator_memory_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1))",
+          "format": "table",
+          "instant": true,
+          "refId": "MemUtil"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "node": 0,
+              "manufacturer": 1,
+              "model": 2,
+              "index": 3,
+              "id": 4,
+              "namespace": 5,
+              "instance_name": 6,
+              "Value #CoresUtil": 7,
+              "Value #MemUsed": 8,
+              "Value #MemTotal": 9,
+              "Value #MemUtil": 10,
+              "Value #Unhealthy": 11
+            },
+            "renameByName": {
+              "node": "Node",
+              "manufacturer": "Vendor",
+              "model": "Model",
+              "index": "Card",
+              "id": "Device ID",
+              "namespace": "Namespace",
+              "instance_name": "Instance",
+              "Value #CoresUtil": "Cores %",
+              "Value #MemUsed": "VRAM Used",
+              "Value #MemTotal": "VRAM Cap",
+              "Value #MemUtil": "VRAM %",
+              "Value #Unhealthy": "Health"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 300,
+      "type": "row",
+      "title": "Focused Telemetry ($node / $device)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 24
+      },
+      "panels": []
+    },
+    {
+      "id": 301,
+      "type": "timeseries",
+      "title": "Whole-Card Compute (%)",
+      "description": "Compute utilization of non-MIG physical accelerators (GetUtilizationRates duty cycle).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 25
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}",
+          "legendFormat": "{{node}} #{{index}} {{model}} ({{id}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 302,
+      "type": "timeseries",
+      "title": "Partitioned Compute (%)",
+      "description": "Live hardware partition compute utilization (%) measured via rolling GPM SM_UTIL.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 25
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_partition_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"}",
+          "legendFormat": "{{node}} #{{index}} GI={{gpu_instance_id}} ({{id}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 307,
+      "type": "timeseries",
+      "title": "Sliced Compute (%)",
+      "description": "Per-slice compute utilization (% of slice quota; >100% indicates overcommit).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 25
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true,
+            "axisSoftMax": 100
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_accelerator_cores_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\",mode=\"Sliced\"} * on (node, manufacturer, id) group_left(model) (0 * gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} + 1)",
+          "legendFormat": "{{namespace}}/{{instance_name}} #{{index}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 303,
+      "type": "timeseries",
+      "title": "VRAM Usage (MiB)",
+      "description": "Accelerator VRAM usage for whole cards and live MIG partitions.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_memory_used_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}",
+          "legendFormat": "card {{node}} #{{index}} ({{id}})",
+          "refId": "Card"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_partition_memory_used_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"}",
+          "legendFormat": "mig {{node}} #{{index}} GI={{gpu_instance_id}} ({{id}})",
+          "refId": "MIG"
+        }
+      ]
+    },
+    {
+      "id": 304,
+      "type": "timeseries",
+      "title": "VRAM Utilization (%)",
+      "description": "Accelerator VRAM utilization percentage for whole cards and live MIG partitions.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 33
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_memory_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}",
+          "legendFormat": "card {{node}} #{{index}} ({{id}})",
+          "refId": "Card"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_partition_memory_utilization_percent{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",parent_id=~\"$device\"}",
+          "legendFormat": "mig {{node}} #{{index}} GI={{gpu_instance_id}} ({{id}})",
+          "refId": "MIG"
+        }
+      ]
+    },
+    {
+      "id": 305,
+      "type": "timeseries",
+      "title": "Temperature (°C)",
+      "description": "Physical accelerator temperature over time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 41
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_temperature_celsius{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}",
+          "legendFormat": "{{node}} #{{index}} {{model}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 306,
+      "type": "timeseries",
+      "title": "Power (W)",
+      "description": "Physical accelerator power draw over time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 41
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_accelerator_power_usage_watts{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"}",
+          "legendFormat": "{{node}} #{{index}} {{model}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Diagnostics",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 48
+      },
+      "panels": [
+        {
+          "id": 401,
+          "type": "timeseries",
+          "title": "Snapshot Collector Health",
+          "description": "Monitor snapshot freshness per scraped Device Manager endpoint (1 = fresh, 0 = stale or missing).",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 49
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "min": 0,
+              "max": 1,
+              "decimals": 0,
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "FAIL"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "OK"
+                    }
+                  }
+                }
+              ],
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 15,
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 2,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "asc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "gpustack_instance_metrics_collector_success{source=\"snapshot\"}",
+              "legendFormat": "{{instance}} ({{source}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 402,
+          "type": "table",
+          "title": "Per-Process Capability Refusals",
+          "description": "Accelerators where per-process memory or compute queries were refused or unsupported.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 49
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, manufacturer, id, entry_point, reason) (gpustack_accelerator_process_capability{node=~\"$node\",manufacturer=~\"$manufacturer\",id=~\"$device\"} == 0)",
+              "format": "table",
+              "instant": true,
+              "refId": "A"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "Value": true
+                },
+                "indexByName": {
+                  "node": 0,
+                  "manufacturer": 1,
+                  "id": 2,
+                  "entry_point": 3,
+                  "reason": 4
+                },
+                "renameByName": {
+                  "node": "Node",
+                  "manufacturer": "Manufacturer",
+                  "id": "Device ID",
+                  "entry_point": "Entry Point",
+                  "reason": "Reason"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "noValue": "None"
+            },
+            "overrides": []
+          }
+        },
+        {
+          "id": 403,
+          "type": "table",
+          "title": "Unhealthy Accelerators",
+          "description": "Physical accelerators currently flagged unhealthy by Device Manager.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 55
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, manufacturer, model, index, id, mig_enabled) (gpustack_accelerator_unhealthy{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\",id=~\"$device\"} == 1)",
+              "format": "table",
+              "instant": true,
+              "refId": "A"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true
+                },
+                "indexByName": {
+                  "node": 0,
+                  "manufacturer": 1,
+                  "model": 2,
+                  "index": 3,
+                  "id": 4,
+                  "mig_enabled": 5,
+                  "Value": 6
+                },
+                "renameByName": {
+                  "node": "Node",
+                  "manufacturer": "Manufacturer",
+                  "model": "Model",
+                  "index": "Index",
+                  "id": "Device ID",
+                  "mig_enabled": "MIG",
+                  "Value": "Status"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              },
+              "noValue": "None"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Status"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "1": {
+                            "color": "red",
+                            "index": 0,
+                            "text": "UNHEALTHY"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "mode": "basic",
+                      "type": "color-background"
+                    }
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 110
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": [
+    "gpustack",
+    "devices",
+    "accelerators"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_accelerator_memory_total_mib, node)",
+        "includeAll": true,
+        "label": "Node",
+        "multi": true,
+        "name": "node",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_accelerator_memory_total_mib, node)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_accelerator_memory_total_mib{node=~\"$node\"}, manufacturer)",
+        "includeAll": true,
+        "label": "Manufacturer",
+        "multi": true,
+        "name": "manufacturer",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_accelerator_memory_total_mib{node=~\"$node\"}, manufacturer)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\"}, model)",
+        "includeAll": true,
+        "label": "Model",
+        "multi": true,
+        "name": "model",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\"}, model)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\"}, id)",
+        "includeAll": true,
+        "label": "Device",
+        "multi": false,
+        "name": "device",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_accelerator_memory_total_mib{node=~\"$node\",manufacturer=~\"$manufacturer\",model=~\"$model\"}, id)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GPUStack Heterogeneous Devices",
+  "uid": "gpustack-devices-observability",
+  "version": 1
+}

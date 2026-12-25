@@ -2192,7 +2192,7 @@
           "properties": {
             "enabled": {
               "default": false,
-              "description": "Deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger live observability\ndashboard preloaded. Keep false in production clusters that already provide monitoring.",
+              "description": "Deploy standalone Prometheus 3.5.1 (scraping both worker and device-manager HTTPS\n/metrics endpoints, and automatically admitted by device-manager NetworkPolicy when\ndeviceManager.networkPolicy.enabled is true) and Grafana 12.2.4 with per-module dashboards\npreloaded under /etc/dashboards/{forger,devices,instances}. Keep false in production clusters\nthat already provide monitoring.",
               "title": "enabled",
               "type": "boolean"
             },
@@ -2291,7 +2291,7 @@
               "properties": {
                 "caConfigMapName": {
                   "default": "",
-                  "description": "Optional ConfigMap name containing a worker CA bundle at key ca.crt when\ninsecureSkipVerify is false.",
+                  "description": "Optional ConfigMap name containing a worker CA bundle at key ca.crt when\ninsecureSkipVerify is false (scoped to the worker scrape job).",
                   "title": "caConfigMapName",
                   "type": "string"
                 },
@@ -2327,7 +2327,7 @@
                 },
                 "insecureSkipVerify": {
                   "default": true,
-                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates. When false, caConfigMapName must be set.",
+                  "description": "Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in\nstandalone dev/test clusters with self-signed certificates. When false, caConfigMapName must\nbe set for the worker job; the device-manager job always uses insecure_skip_verify: true\nbecause device-manager serves ephemeral self-signed certificates.",
                   "title": "insecureSkipVerify",
                   "type": "boolean"
                 },
@@ -2387,7 +2387,7 @@
                 },
                 "scrapeInterval": {
                   "default": "15s",
-                  "description": "Scrape interval for the worker HTTPS /metrics endpoint.",
+                  "description": "Scrape interval for the worker and device-manager HTTPS /metrics endpoints.",
                   "title": "scrapeInterval",
                   "type": "string"
                 }
