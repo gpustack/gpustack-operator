@@ -4576,3 +4576,157 @@ def test_verifier_disambiguates_routing_indices_w4a16_nvfp4_and_dual_reference(
         float("inf"),
         float("inf"),
     )
+
+
+def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpy
+    from types import SimpleNamespace
+
+    from gpustack_engine_sentinel import forge_verifier as fv
+    from gpustack_engine_sentinel.forge_verifier import (
+        VerificationThresholds,
+        _evaluate_candidate_verdict,
+        _evaluate_entry_with_isolated_candidate,
+    )
+
+    fake_torch_dir = _write_fake_torch_module(tmp_path / "fake_torch_wakeup")
+    ns_ft = runpy.run_path(str(fake_torch_dir / "torch.py"))
+    fake_torch_mod = SimpleNamespace(**ns_ft)
+
+    # 1. _evaluate_entry_with_isolated_candidate wires pre_ref_wakeup and emits per-bucket medians.
+    lib_path = tmp_path / "cand.py"
+    lib_path.write_text("def run(x):\n    return x\n", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_mod)
+    monkeypatch.setattr(fv, "resolve_verifier_device", lambda _t: "cpu")
+
+    out_t = ns_ft["_FakeTensor"]([1.0, 2.0], (1, 2), "float32")
+    ref_fn = lambda x: out_t  # noqa: E731
+    ref_fn.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+    stub_plugin = SimpleNamespace(
+        build_stock_callable=lambda _cu: ref_fn,
+        generate_inputs=lambda *_a, **_kw: [out_t],
+    )
+    cu = {
+        "schemaVersion": "gpustack-forge-capture/v1",
+        "captureId": "cap_act",
+        "kind": "custom_op",
+        "localKernelKey": "sglang/0.5/nvidia/sm_90/activation_quant/0cfdb3b4c062b67b",
+        "targetOp": "torch.ops.sgl_kernel.silu_and_mul",
+        "axes": {"num_tokens": {"kind": "var", "min": 1, "max": 256}},
+        "inputs": [{"name": "x", "shape": ["num_tokens", 2], "dtype": "float32"}],
+        "outputs": [{"name": "y", "shape": ["num_tokens", 2], "dtype": "float32"}],
+    }
+
+    wakeup_calls = [0]
+    monkeypatch.setattr(
+        fv,
+        "run_gpu_clock_wakeup",
+        lambda _t, *, device, **_kw: (
+            wakeup_calls.__setitem__(0, wakeup_calls[0] + 1)
+            or {"ran": False, "iterations": 0, "elapsed_ms": 0.0}
+        ),
+    )
+
+    def _fake_subproc(**kwargs: Any) -> tuple[list[list[float]], list[list[float]]]:
+        pre_wakeup = kwargs.get("pre_ref_wakeup")
+        assert callable(pre_wakeup)
+        pre_wakeup()
+        return [[0.00812], [0.01312]], [[0.00795], [0.01335]]
+
+    monkeypatch.setattr(fv, "_run_isolated_candidate_subprocess", _fake_subproc)
+    monkeypatch.setattr(fv, "_load_tensor_payload", lambda _t, _p, **_kw: out_t)
+
+    eval_res = _evaluate_entry_with_isolated_candidate(
+        lib_path=lib_path,
+        entrypoint="run",
+        op_family="activation_quant",
+        definition={"axes": cu["axes"]},
+        workloads=[{"axes": {"num_tokens": 1}}, {"axes": {"num_tokens": 128}}],
+        thresholds=VerificationThresholds(min_speedup_ratio=1.05),
+        warmup_iters=1,
+        bench_iters=1,
+        capture_unit=cu,
+        engine_plugin=stub_plugin,  # type: ignore[arg-type]
+    )
+    assert wakeup_calls[0] == 1
+    assert eval_res["performance"]["bucket_medians"] == [
+        {"bucket": "num_tokens=1", "ref_us": 8.12, "cand_us": 7.95},
+        {"bucket": "num_tokens=128", "ref_us": 13.12, "cand_us": 13.35},
+    ]
+
+    ok, reason = _evaluate_candidate_verdict(
+        eval_res, VerificationThresholds(min_speedup_ratio=1.05)
+    )
+    assert ok is False
+    assert "below minSpeedupRatio 1.05" in reason
+    assert "num_tokens=1:ref_us=8.120/cand_us=7.950" in reason
+    assert "num_tokens=128:ref_us=13.120/cand_us=13.350" in reason
+    assert "\n" not in reason and "\r" not in reason
+
+    # 2. Many-bucket failure remains compact and single-line.
+    many_buckets = [
+        {"bucket": f"num_tokens={2**i}", "ref_us": 10.0 + i, "cand_us": 10.5 + i}
+        for i in range(10)
+    ]
+    ok_many, reason_many = _evaluate_candidate_verdict(
+        {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": {"speedup_factor": 0.99, "bucket_medians": many_buckets},
+        },
+        VerificationThresholds(min_speedup_ratio=1.05),
+    )
+    assert ok_many is False
+    assert "+2 more" in reason_many
+    assert "num_tokens=1:ref_us=10.000/cand_us=10.500" in reason_many
+    assert "num_tokens=128:ref_us=17.000/cand_us=17.500" in reason_many
+    assert "num_tokens=256" not in reason_many
+
+    # 3. _run_isolated_candidate_subprocess runs pre_ref_wakeup immediately before run_ref_bench_iter.
+    monkeypatch.undo()
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join(
+            p for p in [str(fake_torch_dir), str(REPO_PYTHON_ROOT), existing_pp] if p
+        ),
+    )
+    sub_events: list[str] = []
+    wl_dir = tmp_path / "ipc"
+    wl_dir.mkdir()
+    sample_in = wl_dir / "in.bin"
+    sample_out = wl_dir / "out.bin"
+    fv._save_tensor_payload(fake_torch_mod, [out_t], sample_in)
+
+    def _prep_warm(_wl_idx: int, _w_iter: int) -> tuple[Path, Any]:
+        return sample_in, lambda: sub_events.append("ref_warm")
+
+    def _prep_bench(
+        _wl_idx: int, _attempt: int, _cap: int
+    ) -> tuple[list[Path], Path, Any]:
+        return (
+            [sample_in],
+            sample_out,
+            lambda _b: (sub_events.append("ref_bench"), 0.01)[1],
+        )
+
+    ref_s, cand_s = fv._run_isolated_candidate_subprocess(
+        lib_path=lib_path,
+        entrypoint="run",
+        num_workloads=1,
+        child_cwd=tmp_path,
+        warmup_iters=1,
+        bench_iters=1,
+        prepare_warmup_step=_prep_warm,
+        prepare_bench_attempt=_prep_bench,
+        prepare_post_bench_verify=lambda _wl: (sample_in, sample_out),
+        pre_ref_wakeup=lambda: sub_events.append("pre_ref_wakeup"),
+        op_family="rmsnorm",
+        out_dtype="float32",
+        ordered_input_names=["x"],
+    )
+    assert len(ref_s) == 1 and len(cand_s) == 1
+    assert "pre_ref_wakeup" in sub_events
+    assert sub_events.index("pre_ref_wakeup") < sub_events.index("ref_bench")

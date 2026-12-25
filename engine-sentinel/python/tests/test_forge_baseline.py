@@ -414,3 +414,175 @@ def test_forge_baseline_cold_l2_uses_clean_readonly_reduction_and_persisting_res
     assert len(sum_calls) == 4  # 2 buckets * 2 bench_iters
     assert all(dtype == "int64" for _, dtype in sum_calls)
     assert persisting_resets[0] == 4
+
+
+def test_forge_baseline_default_iters_and_gpu_clock_wakeup_ordering(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    assert fb.DEFAULT_BASELINE_WARMUP_ITERS == 10
+    assert fb.DEFAULT_BASELINE_BENCH_ITERS == 30
+
+    in_dir, _key = _setup_input_dir(tmp_path)
+    out_file = tmp_path / "baseline" / "wakeup-baselines.json"
+    scratch = (
+        str(tmp_path / "fb-wake-triton"),
+        str(tmp_path / "fb-wake-inductor"),
+        str(tmp_path / "fb-wake-cache"),
+    )
+
+    events: list[str] = []
+
+    def _stock_op(x: Any) -> Any:
+        events.append("ref_fn")
+        return x
+
+    _stock_op.__gpustack_baseline_source__ = "engine_native"  # type: ignore[attr-defined]
+
+    class _FakePlugin:
+        def build_stock_callable(self, _cu: dict[str, Any]) -> Any:
+            return _stock_op
+
+        def generate_inputs(
+            self, _cu: dict[str, Any], axes: dict[str, Any], **_kw: Any
+        ) -> list[Any]:
+            return [[axes.get("num_tokens", 1)]]
+
+    class _FakeEvent:
+        def __init__(self, enable_timing: bool = False) -> None:
+            del enable_timing
+
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: Any) -> float:
+            return 0.01
+
+    matmul_calls = [0]
+    sync_calls = [0]
+    perf_ticks = iter([0.0, 0.02, 0.06, 0.06, 0.0, 0.03, 0.06, 0.06])
+
+    def _fake_ones(
+        shape: tuple[int, ...], *, device: str, dtype: Any = None
+    ) -> tuple[tuple[int, ...], str, Any]:
+        return (shape, device, dtype)
+
+    def _fake_matmul(a: Any, b: Any) -> tuple[Any, Any]:
+        events.append("wakeup_matmul")
+        matmul_calls[0] += 1
+        return (a, b)
+
+    def _fake_sync() -> None:
+        sync_calls[0] += 1
+
+    fake_cuda_torch = types.SimpleNamespace(
+        float16="float16",
+        ones=_fake_ones,
+        matmul=_fake_matmul,
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=_fake_sync,
+            Event=_FakeEvent,
+        ),
+    )
+
+    monkeypatch.setattr(fb.fv.time, "perf_counter", lambda: next(perf_ticks, 1.0))
+    rep = fb.run_forge_baseline(
+        input_dir=in_dir,
+        output_path=out_file,
+        timeout_seconds=30.0,
+        warmup_iters=1,
+        bench_iters=1,
+        plugin=_FakePlugin(),  # type: ignore[arg-type]
+        torch_mod=fake_cuda_torch,
+        scratch_dirs=scratch,
+    )
+    assert rep["status"] == "ok"
+    assert matmul_calls[0] >= 2
+    assert sync_calls[0] >= 2
+    # Wakeup must run before the first ref_fn invocation.
+    assert events[0] == "wakeup_matmul"
+    assert events.index("wakeup_matmul") < events.index("ref_fn")
+
+    # CLI main() forwards default 10/30 iters and respects --warmup-iters / --bench-iters / --timeout-seconds.
+    captured_calls: list[dict[str, Any]] = []
+
+    def _spy_run(**kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(kwargs)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(fb, "run_forge_baseline", _spy_run)
+    assert fb.main(["--input-dir", str(in_dir), "--output-path", str(out_file)]) == 0
+    assert captured_calls[-1]["warmup_iters"] == 10
+    assert captured_calls[-1]["bench_iters"] == 30
+    assert captured_calls[-1]["timeout_seconds"] is None
+
+    assert (
+        fb.main(
+            [
+                "--input-dir",
+                str(in_dir),
+                "--output-path",
+                str(out_file),
+                "--warmup-iters",
+                "4",
+                "--bench-iters",
+                "12",
+                "--timeout-seconds",
+                "15.5",
+            ]
+        )
+        == 0
+    )
+    assert captured_calls[-1]["warmup_iters"] == 4
+    assert captured_calls[-1]["bench_iters"] == 12
+    assert captured_calls[-1]["timeout_seconds"] == 15.5
+
+
+def test_run_gpu_clock_wakeup_noop_and_deadline_bounds(monkeypatch: Any) -> None:
+    # 1. CPU device is a strict no-op.
+    called = [0]
+    cuda_mock = types.SimpleNamespace(
+        float16="float16",
+        ones=lambda *a, **kw: called.__setitem__(0, called[0] + 1),
+        matmul=lambda a, b: called.__setitem__(0, called[0] + 1),
+        cuda=types.SimpleNamespace(is_available=lambda: True, synchronize=lambda: None),
+    )
+    assert fb.fv.run_gpu_clock_wakeup(cuda_mock, device="cpu")["ran"] is False
+    assert called[0] == 0
+
+    # 2. Synthetic _FakeTensor torch module is a strict no-op even if device="cuda".
+    fake_tensor_torch = types.SimpleNamespace(
+        _FakeTensor=object,
+        float16="float16",
+        ones=lambda *a, **kw: called.__setitem__(0, called[0] + 1),
+        matmul=lambda a, b: called.__setitem__(0, called[0] + 1),
+        cuda=types.SimpleNamespace(is_available=lambda: True, synchronize=lambda: None),
+    )
+    assert fb.fv.run_gpu_clock_wakeup(fake_tensor_torch, device="cuda")["ran"] is False
+    assert called[0] == 0
+
+    # 3. Expired deadline_monotonic skips wakeup without running matmul.
+    monkeypatch.setattr(fb.fv.time, "monotonic", lambda: 100.0)
+    assert (
+        fb.fv.run_gpu_clock_wakeup(cuda_mock, device="cuda", deadline_monotonic=99.0)[
+            "ran"
+        ]
+        is False
+    )
+    assert called[0] == 0
+
+    # 4. Remaining budget caps wakeup duration cleanly via clock_fn.
+    clock_ticks = iter([0.0, 0.01, 0.02, 0.03, 0.05])
+    res = fb.fv.run_gpu_clock_wakeup(
+        cuda_mock,
+        device="cuda",
+        target_duration_ms=50.0,
+        deadline_monotonic=100.1,  # 0.1s remaining -> 25% cap = 25ms
+        clock_fn=lambda: next(clock_ticks, 0.1),
+    )
+    assert res["ran"] is True
+    assert res["iterations"] == 3  # 0.0 -> 0.01 -> 0.02 -> 0.03 >= 0.025s
+    assert res["elapsed_ms"] <= 50.0
