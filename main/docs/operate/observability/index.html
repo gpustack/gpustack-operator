@@ -1266,13 +1266,20 @@
         
   <h1 id="observability">Observability</h1>
 <p>GPUStack Operator exposes Prometheus metrics from the <code>worker</code> control plane and per-node Device
-Managers, and ships three per-module Grafana dashboards. Enable the standalone monitoring stack for
-development or integrate an external Prometheus and Grafana stack in production.</p>
+Managers, and ships four per-module Grafana dashboards. Enable the standalone monitoring stack for
+development, integrate an external Prometheus and Grafana stack in production, or disable
+telemetry collectors independently when external exporters run on your cluster.</p>
 <h2 id="contents">Contents</h2>
 <ul>
 <li><a href="#grafana-dashboards">Grafana dashboards</a>
 </li>
+<li><a href="#telemetry-and-topology-controls">Telemetry and topology controls</a>
+</li>
 <li><a href="#accelerator-metric-semantics">Accelerator metric semantics</a>
+</li>
+<li><a href="#rdma-port-metrics">RDMA port metrics</a>
+</li>
+<li><a href="#prometheus-alerting-rules">Prometheus alerting rules</a>
 </li>
 <li><a href="#standalone-monitoring-stack">Standalone monitoring stack</a>
 </li>
@@ -1280,9 +1287,9 @@ development or integrate an external Prometheus and Grafana stack in production.
 </li>
 </ul>
 <h2 id="grafana-dashboards">Grafana dashboards</h2>
-<p>The Helm chart ships three independent dashboard JSON files under
-<code>deploy/gpustack-operator/chart/files/dashboards/</code> and provisions them through three separate
-<code>ConfigMap</code>s into <code>/etc/dashboards/{forger,devices,instances}</code> (<code>foldersFromFilesStructure: true</code>,
+<p>The Helm chart ships four independent dashboard JSON files under
+<code>deploy/gpustack-operator/chart/files/dashboards/</code> and provisions them through four separate
+<code>ConfigMap</code>s into <code>/etc/dashboards/{forger,devices,instances,rdma}</code> (<code>foldersFromFilesStructure: true</code>,
 Prometheus datasource <code>uid: prometheus</code>).</p>
 <table>
 	<thead>
@@ -1303,7 +1310,7 @@ Prometheus datasource <code>uid: prometheus</code>).</p>
 					<td><code>gpustack-forger-live-observability</code></td>
 					<td><code>forger</code></td>
 					<td><code>-dashboards-forger</code></td>
-					<td><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
 </td>
 					<td>Live <code>ForgeSandbox</code> build jobs, queue and phase latency, kernel cache hit/miss rates, and Forger controller diagnostics from <code>gpustack-operator-worker</code> <code>/metrics</code>.</td>
 			</tr>
@@ -1313,7 +1320,7 @@ Prometheus datasource <code>uid: prometheus</code>).</p>
 					<td><code>gpustack-devices-observability</code></td>
 					<td><code>devices</code></td>
 					<td><code>-dashboards-devices</code></td>
-					<td><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
 </td>
 					<td>Fleet-to-single-device visibility across physical accelerators (<code>gpustack_accelerator_*</code>), hardware partitions (<code>Partitioned</code>, <code>gpustack_accelerator_partition_*</code>), logical slices (<code>Sliced</code>), and collapsible collector, capability, and health diagnostics for <code>ModelDeployment</code>, <code>Instance</code>, and idle <code>Node</code>s.</td>
 			</tr>
@@ -1323,14 +1330,67 @@ Prometheus datasource <code>uid: prometheus</code>).</p>
 					<td><code>gpustack-instances-observability</code></td>
 					<td><code>instances</code></td>
 					<td><code>-dashboards-instances</code></td>
-					<td><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
 </td>
 					<td>Per-<code>Instance</code> fleet overview and single-<code>Instance</code> drilldown across CPU, host RAM, ephemeral storage, and accelerator usage (<code>gpustack_instance_*</code>) for <code>Exclusive</code>, <code>Shared</code>, <code>Sliced</code> (including <code>&gt; 100%</code> over-cap alerts), and <code>Partitioned</code> modes, plus collapsible exporter and capability diagnostics.</td>
+			</tr>
+			<tr>
+					<td>RDMA Networking</td>
+					<td><code>GPUStack RDMA Networking</code></td>
+					<td><code>gpustack-rdma-observability</code></td>
+					<td><code>rdma</code></td>
+					<td><code>-dashboards-rdma</code></td>
+					<td><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json">rdma-observability.json</a>
+</td>
+					<td>Per-port Linux <em>RDMA</em> operational state, windowed link drops, <em>PCS</em> symbol errors, distinct <em>FEC</em> corrected bits/blocks and uncorrectable blocks, <em>RoCE</em> congestion, and RX/TX throughput (<code>gpustack_rdma_*</code>).</td>
 			</tr>
 	</tbody>
 </table>
 <p>Each dashboard <code>ConfigMap</code> uses the prefix <code>&lt;grafana-fullname&gt;</code> (for example,
 <code>gpustack-operator-grafana-dashboards-forger</code>).</p>
+<h2 id="telemetry-and-topology-controls">Telemetry and topology controls</h2>
+<p>Three independent controls default to enabled so clusters running external exporters (such as DCGM
+Exporter or vendor <em>RDMA</em> exporters) or pure device-plugin allocation can opt out without affecting
+scheduling or allocation:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Helm value</th>
+					<th>Default</th>
+					<th><code>device-manager serve</code> flag</th>
+					<th>Default</th>
+					<th>Disables</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>deviceManager.metrics.accelerator.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--no-accelerator-metrics</code></td>
+					<td><code>false</code></td>
+					<td>Periodic <code>MonitorAccelerator</code>, slice collection, kubelet <code>Instance</code> polling, and <code>gpustack_accelerator_*</code> / <code>gpustack_instance_*</code> metrics</td>
+			</tr>
+			<tr>
+					<td><code>deviceManager.metrics.interface.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--no-interface-metrics</code></td>
+					<td><code>false</code></td>
+					<td>Periodic <em>RDMA</em> counter reads (sysfs and Generic Netlink <code>ethtool</code>) and all <code>gpustack_rdma_*</code> metrics</td>
+			</tr>
+			<tr>
+					<td><code>deviceManager.topology.enabled</code></td>
+					<td><code>true</code></td>
+					<td><code>--no-topology</code></td>
+					<td><code>false</code></td>
+					<td>Single-node accelerator interconnect topology and GPU/NPU-to-RDMA affinity probing (<code>devices/&lt;node&gt;/topology</code> returns empty lists)</td>
+			</tr>
+	</tbody>
+</table>
+<p>Across all three opt-outs, <code>DetectAccelerator</code>, <code>Allocator</code> device plugins, <code>feature.gpustack.ai/rdma.capable</code>
+link gating, <code>DevicesRDMASelectionPolicy</code>, and <code>device.gpustack.ai/rdma*</code> allocation stay active.
+Opting out via <code>--no-accelerator-metrics</code> omits <code>gpustack_instance_metrics_collector_*</code> gauges
+completely and shifts hot-unplug/unhealthy re-detection from the 15s monitor tick to the periodic
+detect floor.</p>
 <h2 id="accelerator-metric-semantics">Accelerator metric semantics</h2>
 <h3 id="whole-card-utilization">Whole-card utilization</h3>
 <p>Whole-card compute utilization on NVIDIA, T-Head, and Iluvatar reads <code>GetUtilizationRates().gpu</code>
@@ -1373,12 +1433,168 @@ that sample pass, degrading gracefully when the host NVML or HGML driver lacks G
 			</tr>
 	</tbody>
 </table>
+<h2 id="rdma-port-metrics">RDMA port metrics</h2>
+<p>Device Manager exports 15 <code>gpustack_rdma_*</code> Prometheus metric families on <code>/metrics</code> (HTTPS port
+<code>32443</code> by default) from an atomic in-memory snapshot with zero scrape-time I/O. On multi-vendor
+<code>Node</code>s, the Ready <code>device-manager</code> <code>Pod</code> whose <code>gpustack.ai/manufacturer</code> label sorts first acts
+as the single node exporter so each physical port is emitted once.</p>
+<h3 id="port-info-and-state">Port info and state</h3>
+<table>
+	<thead>
+			<tr>
+					<th>Metric</th>
+					<th>Type</th>
+					<th>Labels</th>
+					<th>Semantics</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>gpustack_rdma_port_info</code></td>
+					<td>Gauge (<code>1</code>)</td>
+					<td><code>node</code>, <code>adapter</code>, <code>port</code>, <code>link_layer</code>, <code>netdev</code>, <code>pci_bdf</code>, <code>rate_gbps</code></td>
+					<td>Physical PCIe and <em>UB</em> Host <em>RoCE</em> port metadata</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_port_state</code></td>
+					<td>Gauge (<code>0..5</code>)</td>
+					<td><code>node</code>, <code>adapter</code>, <code>port</code>, <code>link_layer</code></td>
+					<td><code>0=UNKNOWN</code>, <code>1=DOWN</code>, <code>2=INIT</code>, <code>3=ARMED</code>, <code>4=ACTIVE</code>, <code>5=ACTIVE_DEFER</code></td>
+			</tr>
+	</tbody>
+</table>
+<p>Mutable attributes (<code>netdev</code>, <code>pci_bdf</code>, <code>rate_gbps</code>) stay isolated on <code>gpustack_rdma_port_info</code> so
+link-rate changes or interface moves never split counter series.</p>
+<h3 id="cumulative-port-counters">Cumulative port counters</h3>
+<p>All 13 cumulative <code>gpustack_rdma_&lt;counter&gt;_total</code> counters share the immutable 4-label key (<code>node</code>,
+<code>adapter</code>, <code>port</code>, <code>link_layer</code>). Unsupported, unreadable, or <code>UINT64_MAX</code> counters are omitted
+rather than emitted as <code>0</code>, and <em>forward error correction (FEC)</em> bit and block counters stay separate:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Metric</th>
+					<th>Source priority</th>
+					<th>Unit / Scope</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>gpustack_rdma_link_down_total</code></td>
+					<td><code>hw_counters/link_downed</code>, Ethernet <code>carrier_down_count</code>, <code>counters/link_downed</code></td>
+					<td>Link-down transitions</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_pcs_symbol_errors_total</code></td>
+					<td>Generic Netlink <code>ethtool</code> <code>ETH_PHY</code>, <code>hw_counters</code>, <code>counters/symbol_error</code></td>
+					<td>Physical-layer symbol errors</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_fec_corrected_bits_total</code></td>
+					<td>Generic Netlink <code>ethtool</code> <code>CORR_BITS</code>, <code>hw_counters</code></td>
+					<td>Corrected <em>FEC</em> bits</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_fec_corrected_blocks_total</code></td>
+					<td>Generic Netlink <code>ethtool</code> <code>CORRECTED</code>, <code>hw_counters</code></td>
+					<td>Corrected <em>FEC</em> blocks</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_fec_uncorrectable_blocks_total</code></td>
+					<td>Generic Netlink <code>ethtool</code> <code>UNCORR</code>, <code>hw_counters</code></td>
+					<td>Uncorrectable <em>FEC</em> blocks</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_port_rcv_errors_total</code></td>
+					<td><code>hw_counters/port_rcv_errors</code>, <code>counters/port_rcv_errors</code></td>
+					<td>Port receive errors</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_port_xmit_discards_total</code></td>
+					<td><code>hw_counters/port_xmit_discards</code>, <code>counters/port_xmit_discards</code></td>
+					<td>Port transmit discards</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_excessive_buffer_overrun_errors_total</code></td>
+					<td><code>hw_counters/excessive_buffer_overrun_errors</code>, <code>counters/...</code></td>
+					<td>Buffer overrun errors</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_np_cnp_sent_total</code></td>
+					<td><code>hw_counters/np_cnp_sent</code></td>
+					<td><em>RoCE</em> notification CNPs sent</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_rp_cnp_handled_total</code></td>
+					<td><code>hw_counters/rp_cnp_handled</code></td>
+					<td><em>RoCE</em> reaction CNPs handled</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_out_of_buffer_total</code></td>
+					<td><code>hw_counters/out_of_buffer</code></td>
+					<td>Out-of-buffer drops</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_rx_bytes_total</code></td>
+					<td><code>port_rcv_data</code> (<code>× 4</code> bytes), Ethernet <code>statistics/rx_bytes</code></td>
+					<td>Received bytes</td>
+			</tr>
+			<tr>
+					<td><code>gpustack_rdma_tx_bytes_total</code></td>
+					<td><code>port_xmit_data</code> (<code>× 4</code> bytes), Ethernet <code>statistics/tx_bytes</code></td>
+					<td>Transmitted bytes</td>
+			</tr>
+	</tbody>
+</table>
+<h2 id="prometheus-alerting-rules">Prometheus alerting rules</h2>
+<p>Join counter alerts with <code>topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info)</code>
+on <code>(node, adapter, port, link_layer)</code> using <code>group_left(netdev, pci_bdf, rate_gbps)</code>. Deduplicating
+the right-hand side prevents many-to-many join errors during 1-period multi-vendor exporter handovers:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>yaml</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-yaml" data-lang="yaml"><span class="line"><span class="cl"><span class="nt">apiVersion</span><span class="p">:</span><span class="w"> </span><span class="l">monitoring.coreos.com/v1</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">kind</span><span class="p">:</span><span class="w"> </span><span class="l">PrometheusRule</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">metadata</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack-rdma-alerts</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">namespace</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack-system</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="nt">spec</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">  </span><span class="nt">groups</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">    </span>- <span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l">gpustack.rdma</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">      </span><span class="nt">rules</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">alert</span><span class="p">:</span><span class="w"> </span><span class="l">GPUStackNodeRDMALinkFlapping</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">expr</span><span class="p">:</span><span class="w"> </span><span class="p">|</span><span class="sd">
+</span></span></span><span class="line"><span class="cl"><span class="sd">            (
+</span></span></span><span class="line"><span class="cl"><span class="sd">              increase(gpustack_rdma_link_down_total[15m]) &gt;= 2
+</span></span></span><span class="line"><span class="cl"><span class="sd">            )
+</span></span></span><span class="line"><span class="cl"><span class="sd">            * on (node, adapter, port, link_layer)
+</span></span></span><span class="line"><span class="cl"><span class="sd">              group_left(netdev, pci_bdf, rate_gbps)
+</span></span></span><span class="line"><span class="cl"><span class="sd">              topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info)</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">for</span><span class="p">:</span><span class="w"> </span><span class="l">2m</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">labels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">severity</span><span class="p">:</span><span class="w"> </span><span class="l">warning</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">annotations</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">summary</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;RDMA port {{ $labels.adapter }}:{{ $labels.port }} on {{ $labels.node }} is flapping&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;Physical RDMA link {{ $labels.adapter }} port {{ $labels.port }} ({{ $labels.netdev }}, PCI {{ $labels.pci_bdf }}, {{ $labels.rate_gbps }} Gbps) recorded {{ $value | printf \&#34;%.0f\&#34; }} link-down transitions in 15m.&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">        </span>- <span class="nt">alert</span><span class="p">:</span><span class="w"> </span><span class="l">GPUStackNodeRDMAUncorrectableFEC</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">expr</span><span class="p">:</span><span class="w"> </span><span class="p">|</span><span class="sd">
+</span></span></span><span class="line"><span class="cl"><span class="sd">            (
+</span></span></span><span class="line"><span class="cl"><span class="sd">              increase(gpustack_rdma_fec_uncorrectable_blocks_total[5m]) &gt; 0
+</span></span></span><span class="line"><span class="cl"><span class="sd">            )
+</span></span></span><span class="line"><span class="cl"><span class="sd">            * on (node, adapter, port, link_layer)
+</span></span></span><span class="line"><span class="cl"><span class="sd">              group_left(netdev, pci_bdf, rate_gbps)
+</span></span></span><span class="line"><span class="cl"><span class="sd">              topk by (node, adapter, port, link_layer) (1, gpustack_rdma_port_info)</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">for</span><span class="p">:</span><span class="w"> </span><span class="l">2m</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">labels</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">severity</span><span class="p">:</span><span class="w"> </span><span class="l">critical</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">          </span><span class="nt">annotations</span><span class="p">:</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">summary</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;RDMA port {{ $labels.adapter }}:{{ $labels.port }} on {{ $labels.node }} has uncorrectable FEC blocks&#34;</span><span class="w">
+</span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">description</span><span class="p">:</span><span class="w"> </span><span class="s2">&#34;Physical RDMA link {{ $labels.adapter }} port {{ $labels.port }} ({{ $labels.netdev }}, PCI {{ $labels.pci_bdf }}, {{ $labels.rate_gbps }} Gbps) recorded {{ $value | printf \&#34;%.0f\&#34; }} uncorrectable FEC blocks in 5m.&#34;</span></span></span></code></pre></div>
+</div>
 <h2 id="standalone-monitoring-stack">Standalone monitoring stack</h2>
 <p>Standalone monitoring is disabled by default (<code>observability.standaloneMonitoring.enabled=false</code>) so
 production clusters keep their own Prometheus and Grafana stack without port or lifecycle
 conflicts.</p>
 <h3 id="enabling-standalone-monitoring">Enabling standalone monitoring</h3>
-<p>Enable Prometheus <code>3.5.1</code> and Grafana <code>12.2.4</code> with the three per-module dashboards preloaded:</p>
+<p>Enable Prometheus <code>3.5.1</code> and Grafana <code>12.2.4</code> with the four per-module dashboards preloaded:</p>
 <div class="code-block">
   <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
   <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">helm upgrade gpustack-operator deploy/gpustack-operator/chart <span class="se">\
@@ -1478,14 +1694,16 @@ Prometheus scraper <code>Pod</code>s through <code>deviceManager.networkPolicy.s
 </span></span></span><span class="line"><span class="cl"><span class="w">            </span><span class="nt">kubernetes.io/metadata.name</span><span class="p">:</span><span class="w"> </span><span class="l">monitoring</span></span></span></code></pre></div>
 </div>
 <h3 id="dashboard-json-import">Dashboard JSON import</h3>
-<p>Import the three JSON files from <code>deploy/gpustack-operator/chart/files/dashboards/</code> into your
+<p>Import the four JSON files from <code>deploy/gpustack-operator/chart/files/dashboards/</code> into your
 external Grafana instance and configure a Prometheus datasource with <code>uid: prometheus</code>:</p>
 <ul>
-<li><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json">forger-live-observability.json</a>
 </li>
-<li><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/devices-observability.json">devices-observability.json</a>
 </li>
-<li><a href="https://github.com/gpustack/gpustack-operator/blob/40be23c521cdf18e59a76252e6b645bb0d1d8f45/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/instances-observability.json">instances-observability.json</a>
+</li>
+<li><a href="https://github.com/gpustack/gpustack-operator/blob/d6a1fa14740d8dd77e9232f131c330ee9895f4af/deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json">rdma-observability.json</a>
 </li>
 </ul>
 <nav class="reading-footer" aria-label="Further reading">
@@ -1511,6 +1729,7 @@ external Grafana instance and configure a Prometheus datasource with <code>uid: 
   <ul>
     <li><a href="#contents">Contents</a></li>
     <li><a href="#grafana-dashboards">Grafana dashboards</a></li>
+    <li><a href="#telemetry-and-topology-controls">Telemetry and topology controls</a></li>
     <li><a href="#accelerator-metric-semantics">Accelerator metric semantics</a>
       <ul>
         <li><a href="#whole-card-utilization">Whole-card utilization</a></li>
@@ -1518,6 +1737,13 @@ external Grafana instance and configure a Prometheus datasource with <code>uid: 
         <li><a href="#node-metric-families">Node metric families</a></li>
       </ul>
     </li>
+    <li><a href="#rdma-port-metrics">RDMA port metrics</a>
+      <ul>
+        <li><a href="#port-info-and-state">Port info and state</a></li>
+        <li><a href="#cumulative-port-counters">Cumulative port counters</a></li>
+      </ul>
+    </li>
+    <li><a href="#prometheus-alerting-rules">Prometheus alerting rules</a></li>
     <li><a href="#standalone-monitoring-stack">Standalone monitoring stack</a>
       <ul>
         <li><a href="#enabling-standalone-monitoring">Enabling standalone monitoring</a></li>

@@ -12,6 +12,9 @@ checks *remote direct memory access (RDMA)* links before publishing the labels a
 - [RDMA resource keys](#rdma-resource-keys)
 - [Allocation response](#allocation-response)
 - [Scale-up fabric](#scale-up-fabric)
+- [Single-node accelerator topology](#single-node-accelerator-topology)
+- [RDMA port counters](#rdma-port-counters)
+- [Topology subresource and CLI](#topology-subresource-and-cli)
 - [Inspecting the record](#inspecting-the-record)
 
 ## Interface inventory
@@ -467,6 +470,92 @@ per-pass answer would claim the GPU is in the NPU's super pod, and the two passe
 other's key forever. A pass that cannot read the node's other manufacturers withholds nothing and
 leaves the labels as published.
 
+## Single-node accelerator topology
+
+Single-node topology reports pairwise accelerator interconnects and GPU/NPU-to-RDMA affinities across
+all 11 supported manufacturers plus `mock` via the optional `device.AcceleratorTopologyDetector`
+interface, refreshed only on outer detect passes off the 15s monitor loop.
+
+### Tiers and normalization
+
+`NormalizeTopology` turns raw per-vendor `DeviceTopologyMatrix` answers into symmetric 0-based
+matrices (`distances`, `tiers`, `labels`), `crossCpuPairs` (`NODE` or `SYS`), and `degradedPairs`
+(degraded endpoints on `LINK`, or 0-active-lane total link loss forcing PCIe/cross-CPU fallback):
+
+| Distance | Code | Tier | Display labels |
+|---|---|---|---|
+| `TopologyDistanceSelf` | `0` | `self` | `SELF` |
+| `TopologyDistanceLink` | `5` | `fast` | `NV<n>` / `NVLink`, `HCCS`, `UB`, `SIO`, `XGMI`, `MetaXLink`, `MTLink`, `ICNLink`, `MLULink` |
+| `TopologyDistancePIX` | `10` | `switch` | `PIX` |
+| `TopologyDistancePXB` | `20` | `switch` | `PXB` |
+| `TopologyDistancePHB` | `30` | `host` | `PHB` |
+| `TopologyDistanceNode` | `40` | `cross_cpu` | `NODE` |
+| `TopologyDistanceSys` | `50` | `cross_cpu` | `SYS` |
+| `TopologyDistanceUnknown` | `100` | `unknown` | `UNK` |
+
+Unpopulated off-diagonal `0` entries normalize to `UNK` unless the pair shares a physical card
+(`bdf` or `parentUuid`). Per-lane query failures isolate individual lanes and omit `linksCount` /
+`linksActiveCount` (`nil`) when zero lanes can be queried rather than falsely flagging degradation.
+
+### PCIe and Ascend UB
+
+`device.BusDistance` and `feature.gpustack.ai/rdma.distance` keep `pciRootId` / `pciSwitches`
+compatibility (where `PHB` is not separated from `NODE`). Single-node topology and GPU/NPU-to-RDMA
+affinity instead walk `/sys/bus/pci/devices/<bdf>` inside a symlink-confined `sysfsRoot` (64 KiB
+read cap, no CLI subprocesses) up to the `pciDDDD:BB` root complex and `numa_node`, distinguishing
+`PIX`, `PXB`, `PHB`, `NODE`, `SYS`, and `UNK`.
+
+On Ascend V2 (`950`), `DetectAcceleratorTopology` derives pairwise `UB` (`fast`) links between NPUs
+sharing a valid `ub` scale-up fabric domain, while `DetectAcceleratorRDMAAffinities` resolves
+UB-bus `hrn5_*` ports via DCMI V2 `dcmiv2_get_topo_info_by_device_id_and_nic_name` (`TOPO_TYPE_UB =
+8` → `UB`/`fast`, `9`/`10`/error → `UNK`; see [Ascend A5 Matrix](ascend-a5-matrix.md#ub-topology-and-rdma)).
+
+## RDMA port counters
+
+Read-only *RDMA* health collection discovers physical `pci` (normalized `pciBdf`) and `ub`
+(`hrn5_*`, `allocationUnit` set) ports across all operational states `0..5` (`UNKNOWN`, `DOWN`,
+`INIT`, `ARMED`, `ACTIVE`, `ACTIVE_DEFER`), excluding software adapters (`rxe`, `siw`), parentless
+virtual devices, and *SR-IOV* VFs (`physfn`).
+
+### Netdev resolution and counters
+
+Netdev resolution prefers a physical PF under `device/net` (`dev_port == port-1`, single-netdev
+single-port fallback, or `phys_port_name`) so VLAN or bond subinterfaces never shadow PF stats, and
+falls back to `ports/<P>/gid_attrs/ndevs/*` (skipping empty or `EINVAL` slots) when `device/net`
+disappears after `ub-host-device-cni` moves an interface into a `Pod` netns.
+
+All 13 canonical counters (`link_down`, `pcs_symbol_errors`, `fec_corrected_bits`,
+`fec_corrected_blocks`, `fec_uncorrectable_blocks`, `port_rcv_errors`, `port_xmit_discards`,
+`excessive_buffer_overrun_errors`, `np_cnp_sent`, `rp_cnp_handled`, `out_of_buffer`, `rx_bytes`,
+`tx_bytes`) prioritize 64-bit `hw_counters` and Generic Netlink `ethtool` over legacy `counters/`.
+
+InfiniBand 4-byte word counters scale by `4` (vs `1` for Ethernet `statistics/{rx,tx}_bytes`).
+Missing, `EOPNOTSUPP`, and `UINT64_MAX` readings stay `nil`, and all three *FEC* counters stay
+separate.
+
+### Host-netns ethtool isolation
+
+`device-manager` keeps `hostNetwork: false` on multi-vendor nodes. When `/proc/thread-self/ns/net`
+differs from `/proc/1/ns/net` (`os.SameFile`), the pure-Go Generic Netlink `ethtool` client batches
+one `runtime.LockOSThread()` `setns(/proc/1/ns/net)` per poll round with 2s `SO_RCVTIMEO` /
+`SO_SNDTIMEO`, verifies each netdev's `ifindex` against sysfs (skipping container-moved netdevs),
+and lets the OS thread terminate without unlocking if restoring the original netns fails.
+
+## Topology subresource and CLI
+
+To avoid etcd write amplification and `Devices` CRD bloat, `Devices` (`v1alpha1` and `v1`) stays
+unchanged. `api/worker/v1` defines a non-CRD `DevicesTopology` object served read-only on cluster
+path `/apis/worker.gpustack.ai/v1/devices/<node>/topology`:
+
+- Verifies the target `Devices` object exists (`404` otherwise), deduplicates Ready non-terminating
+  `device-manager` `Pod`s per `gpustack.ai/manufacturer` (including `mock`), fetches HTTPS
+  `/topology/snapshot` (`:32443`), returns `503` if Ready `Pod`s exist and all fail, and merges
+  sorted per-manufacturer topologies, deduplicated `rdmaPorts`, and `(adapter, port)`-keyed
+  `rdmaAffinities`.
+- Host CLI `gpustack-operator device-manager topology --output yaml|json` runs one pass including
+  live `rdmaCounters`. Opt-out flags `--no-accelerator-metrics`, `--no-interface-metrics`, and
+  `--no-topology` default to `false` (details in [Observability](../docs/operate/observability/index.md)).
+
 ## Inspecting the record
 
 ```bash
@@ -498,6 +587,10 @@ kubectl get node <node> -o json |
 
 # which nodes a selector on the gate would pick
 kubectl get nodes -l feature.gpustack.ai/rdma.capable=true
+
+# single-node accelerator topology, RDMA ports, and GPU/NPU-to-RDMA affinities
+kubectl get --raw /apis/worker.gpustack.ai/v1/devices/<node>/topology | jq
+gpustack-operator device-manager topology --output json
 ```
 
 A node whose link is broken carries the state in `Devices` and **not** the label, which is the pair
@@ -507,7 +600,9 @@ to check when a selector on the gate stops picking a node that still has the har
 
 **See also** — [Device Discovery](devices-discovery.md) (the accelerator side of the same ledger) ·
 [Scheduling Chain](devices-scheduling.md) (how a node label reaches a flavor selector) ·
+[Ascend A5 Matrix](ascend-a5-matrix.md#ub-topology-and-rdma) (Ascend A5 on-die UB vs Host RoCE DPU boundaries) ·
 [Accelerator Requests](../docs/modules/devices/requests/index.md) (the request rules the *RDMA* keys obey) ·
 [RDMA Operations](../docs/modules/rdma/operations/index.md) (how many endpoints a workload asks for, and the kubelet
 policy that aligns them with its accelerators) ·
+[Observability](../docs/operate/observability/index.md) (RDMA metrics, opt-out flags, Grafana dashboard, and alerting rules) ·
 [Preflight Checks](../docs/modules/devices/preflight/index.md) (the same link check, before anything is installed)

@@ -1280,6 +1280,8 @@ rules.</p>
 </li>
 <li><a href="#verification">Verification</a>
 </li>
+<li><a href="#single-node-topology">Single-node topology</a>
+</li>
 <li><a href="#efa-engine-images">EFA engine images</a>
 </li>
 <li><a href="#troubleshooting">Troubleshooting</a>
@@ -1633,6 +1635,29 @@ traffic between them, from a <code>Pod</code> that holds the <em>RDMA</em> devic
 wrong interface otherwise, and the failure looks like a fabric fault. Repeat the client several
 times: a path that passes some connections and fails others is a fabric problem to take to the
 network team, not a label to work around.</p>
+<h2 id="single-node-topology">Single-node topology</h2>
+<p>Inspect normalized single-node accelerator interconnects, physical <em>RDMA</em> ports, and GPU/NPU-to-RDMA
+locality on demand without bloating <code>Devices</code> objects in etcd:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">kubectl get --raw /apis/worker.gpustack.ai/v1/devices/&lt;node&gt;/topology <span class="p">|</span> jq</span></span></code></pre></div>
+</div>
+<p>The <code>devices/&lt;node&gt;/topology</code> subresource proxies ready <code>device-manager</code> <code>Pod</code>s on <code>&lt;node&gt;</code> and
+merges per-manufacturer distance/tier/label matrices (<code>self</code>, <code>fast</code>, <code>switch</code>, <code>host</code>,
+<code>cross_cpu</code>, <code>unknown</code>), <code>crossCpuPairs</code>, <code>degradedPairs</code>, deduplicated physical <code>rdmaPorts</code>, and
+<code>(adapter, port)</code>-keyed <code>rdmaAffinities</code>.</p>
+<p>Run the one-shot CLI directly on a host to inspect the same topology alongside live <em>RDMA</em> port
+counters:</p>
+<div class="code-block">
+  <div class="code-toolbar"><span>bash</span><button class="copy-code" type="button" aria-label="Copy code">Copy</button></div>
+  <div class="highlight"><pre tabindex="0" class="chroma"><code class="language-bash" data-lang="bash"><span class="line"><span class="cl">gpustack-operator device-manager topology --output yaml
+</span></span><span class="line"><span class="cl">gpustack-operator device-manager topology --output json</span></span></code></pre></div>
+</div>
+<p>Set <code>--no-topology</code> (<code>deviceManager.topology.enabled=false</code>) to disable topology and affinity
+probing. See <a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+ for <code>gpustack_rdma_*</code> Prometheus
+metrics, opt-out flags (<code>--no-accelerator-metrics</code>, <code>--no-interface-metrics</code>, <code>--no-topology</code>),
+the <em>RDMA</em> Grafana dashboard, and copy-ready Prometheus alerting rules.</p>
 <h2 id="efa-engine-images">EFA engine images</h2>
 <p>Official GPUStack runner images carry standard Mooncake wheels without EFA support (while the
 <code>-cpu</code> <a href="/gpustack-operator/main/docs/modules/kv-cache/backend/#backend-images">KV cache backend image</a>
@@ -1736,7 +1761,8 @@ allocatable counts remain <code>0</code> on EFA-only hosts.</p>
       <ul class="related-pages"><li><a href="/gpustack-operator/main/docs/modules/devices/requests/">Accelerator Requests</a>
  (<code>Pod</code> request rules and co-location conditions)</li><li><a href="/gpustack-operator/main/docs/walkthroughs/rdma/network-endpoints/">RDMA Networking Walkthrough</a>
  (end-to-end endpoint verification)</li><li><a href="/gpustack-operator/main/docs/modules/devices/preflight/">Preflight Checks</a>
- (bare-host RDMA link and kubelet topology checks)</li></ul>
+ (bare-host RDMA link and kubelet topology checks)</li><li><a href="/gpustack-operator/main/docs/operate/observability/">Observability</a>
+ (RDMA metrics, opt-out flags, Grafana dashboard, and alerts)</li></ul>
     </section><section class="next-page">
         <h2>Next</h2>
         <div><a href="/gpustack-operator/main/docs/modules/devices/preflight/">Preflight Checks</a>
@@ -1775,6 +1801,7 @@ allocatable counts remain <code>0</code> on EFA-only hosts.</p>
         <li><a href="#fabric-check-between-nodes">Fabric check between nodes</a></li>
       </ul>
     </li>
+    <li><a href="#single-node-topology">Single-node topology</a></li>
     <li><a href="#efa-engine-images">EFA engine images</a>
       <ul>
         <li><a href="#image-build">Image build</a></li>
