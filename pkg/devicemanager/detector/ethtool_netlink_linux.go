@@ -141,18 +141,22 @@ func lookupLinuxIfindex(netdev string) (int, error) {
 func queryLinuxEthtoolSocket(targets []ethtoolQueryTarget) map[string]ethtoolLinkStats {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_GENERIC)
 	if err != nil {
+		logger.V(2).Info("Skipping Generic Netlink ethtool query: failed to open socket", "err", err)
 		return nil
 	}
 	defer func() { _ = unix.Close(fd) }()
 
 	tv := unix.Timeval{Sec: ethtoolSocketTimeoutSec}
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		logger.V(2).Info("Skipping Generic Netlink ethtool query: failed to set SO_RCVTIMEO", "err", err)
 		return nil
 	}
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv); err != nil {
+		logger.V(2).Info("Skipping Generic Netlink ethtool query: failed to set SO_SNDTIMEO", "err", err)
 		return nil
 	}
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		logger.V(2).Info("Skipping Generic Netlink ethtool query: failed to bind socket", "err", err)
 		return nil
 	}
 
@@ -160,10 +164,12 @@ func queryLinuxEthtoolSocket(targets []ethtoolQueryTarget) map[string]ethtoolLin
 	familyReq := buildGenlGetFamilyRequest(seq, ethtoolGenlName)
 	familyResp, err := linuxNetlinkRoundTrip(fd, familyReq, seq)
 	if err != nil {
+		logger.V(2).Info("Skipping Generic Netlink ethtool query: family lookup round-trip failed", "err", err)
 		return nil
 	}
 	familyID, err := parseGenlFamilyID(familyResp, seq)
 	if err != nil || familyID == 0 {
+		logger.V(2).Info("Skipping Generic Netlink ethtool query: ethtool family unavailable", "err", err, "familyID", familyID)
 		return nil
 	}
 
@@ -173,14 +179,18 @@ func queryLinuxEthtoolSocket(targets []ethtoolQueryTarget) map[string]ethtoolLin
 
 		seq++
 		fecReq := buildEthtoolFECGetRequest(familyID, seq, target.netdev, uint32(target.ifindex))
-		if fecResp, rerr := linuxNetlinkRoundTrip(fd, fecReq, seq); rerr == nil {
-			_ = parseEthtoolFECReply(fecResp, seq, &stats)
+		if fecResp, rerr := linuxNetlinkRoundTrip(fd, fecReq, seq); rerr != nil {
+			logger.V(2).Info("Generic Netlink ethtool FEC round-trip failed", "netdev", target.netdev, "err", rerr)
+		} else if perr := parseEthtoolFECReply(fecResp, seq, &stats); perr != nil {
+			logger.V(2).Info("Generic Netlink ethtool FEC reply parse failed", "netdev", target.netdev, "err", perr)
 		}
 
 		seq++
 		statsReq := buildEthtoolStatsGetRequest(familyID, seq, target.netdev, uint32(target.ifindex))
-		if statsResp, rerr := linuxNetlinkRoundTrip(fd, statsReq, seq); rerr == nil {
-			_ = parseEthtoolStatsReply(statsResp, seq, &stats)
+		if statsResp, rerr := linuxNetlinkRoundTrip(fd, statsReq, seq); rerr != nil {
+			logger.V(2).Info("Generic Netlink ethtool ETH_PHY stats round-trip failed", "netdev", target.netdev, "err", rerr)
+		} else if perr := parseEthtoolStatsReply(statsResp, seq, &stats); perr != nil {
+			logger.V(2).Info("Generic Netlink ethtool ETH_PHY stats reply parse failed", "netdev", target.netdev, "err", perr)
 		}
 
 		if stats.hasAny() {
