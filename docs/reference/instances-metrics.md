@@ -177,9 +177,9 @@ depend on the vendor API and the available hardware validation.
 
 | Manufacturer | *`memoryUsedMiB`* | *`coresUtilizationPercent`* | On hardware |
 |---|---|---|---|
-| NVIDIA | Yes | Yes | Yes logical · Yes MIG partition |
+| NVIDIA | Yes | Yes logical · Driver-dependent MIG partition | Yes logical · Yes MIG partition |
 | AMD | Yes | Driver-dependent | Yes |
-| T-Head | Yes | Yes logical · — MIG partition | Yes logical · — MIG partition |
+| T-Head | Yes | Yes logical · Driver-dependent MIG partition | Yes logical · — MIG partition |
 | Ascend | Yes | — | Yes |
 | Hygon | Yes | Driver-dependent logical · Yes MIG partition | Yes logical · Yes MIG partition |
 | Cambricon | Yes | Yes | — |
@@ -213,11 +213,23 @@ depend on the vendor API and the available hardware validation.
   merely held its allocation, 44 once that same process ran a kernel, and board power moved from
   93 W to 223 W with it. Read it as a measurement of the right quantity rather than as the
   kernel's own number.
-- **Hygon is the one vendor that measures a partition's compute**, and it does so on the partition's
-  own handle rather than by attributing the card's processes: an instance running a kernel read 85%
-  while its idle siblings on the same card read 0. That is why its *`coresUtilizationPercent`* is a
-  plain `Yes` under partitioning while the logical column beside it stays hardware-dependent; the two
-  come from different entry points, and the partition's does not go through `cu_occupancy`.
+- **NVIDIA and T-Head measure MIG partition compute via GPM `SM_UTIL`.** Both backends run a
+  single batched, rolling-sample GPM pass per monitor tick and reuse it across node-level
+  `gpustack_accelerator_partition_cores_utilization_percent`, per-`Instance`
+  `gpustack_instance_accelerator_cores_utilization_percent`, and `instances/<name>/metrics`. Where
+  the host NVML or HGML driver lacks GPM support or denies permission, partition compute degrades
+  gracefully to `unsupported` or `permission` while partition memory continues reporting.
+- **Whole-card compute skips GPM.** On NVIDIA, T-Head, and Iluvatar, physical cards read
+  `GetUtilizationRates().gpu` directly with zero GPM sleep. On MIG-enabled NVIDIA and T-Head cards,
+  whole-card compute is skipped (`migEnabled: true`, `coresUtilization: 0` in the monitor snapshot)
+  and `gpustack_accelerator_cores_utilization_percent` is omitted from Prometheus so fleet averages
+  never include synthetic zeros.
+- **Hygon also measures a partition's compute**, and it does so on the partition's
+  own handle rather than through GPM or card-wide process attribution: an instance running a kernel
+  read 85% while its idle siblings on the same card read 0. That is why its
+  *`coresUtilizationPercent`* stays `Yes` under partitioning while its logical column remains
+  hardware-dependent; the two come from different entry points, and the partition's does not go
+  through `cu_occupancy`.
 - On MetaX, memory was cross-checked against the vendor's own tool. A MACA sample process
   holding an allocation on a C600-A read *`memoryUsedMiB`* 16 here, the same figure the vendor's
   `mx-smi --show-process` reported for that PID. Compute has no second source to check against:
@@ -377,6 +389,32 @@ giving it `Instance` labels would publish that one answer twice.
 > **Why** an absent measurement publishes no sample at all rather than a zero — a Prometheus gauge
 > cannot say "unknown", and a zero would read as idle. `rate()` and `avg_over_time()` over a series
 > that disappears are honest about the gap; over a fabricated zero they are not.
+
+### Node accelerator families
+
+Every Device Manager also publishes node-level gauges for physical accelerators and live NVIDIA or
+T-Head MIG partitions independently of whether any `Instance` runs on the `Node`:
+
+| Family | Labels | Unit / Meaning | Omission rule |
+|---|---|---|---|
+| `gpustack_accelerator_memory_total_mib` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | MiB | Always published per card |
+| `gpustack_accelerator_memory_used_mib` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | MiB | Always published per card |
+| `gpustack_accelerator_memory_utilization_percent` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | 0–100 | Always published per card |
+| `gpustack_accelerator_cores_utilization_percent` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | 0–100 | Omitted when `mig_enabled="true"` |
+| `gpustack_accelerator_temperature_celsius` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | °C | Always published per card |
+| `gpustack_accelerator_power_usage_watts` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | W | Always published per card |
+| `gpustack_accelerator_unhealthy` | `node`, `manufacturer`, `id`, `index`, `model`, `mig_enabled` | 0 or 1 | Always published per card |
+| `gpustack_accelerator_partition_memory_total_mib` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | MiB | Always published per live partition |
+| `gpustack_accelerator_partition_memory_used_mib` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | MiB | Always published per live partition |
+| `gpustack_accelerator_partition_memory_utilization_percent` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | 0–100 | Always published per live partition |
+| `gpustack_accelerator_partition_cores_utilization_percent` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | 0–100 | Omitted when unmeasured (e.g., GPM unsupported) |
+| `gpustack_accelerator_partition_temperature_celsius` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | °C | Parent card temperature |
+| `gpustack_accelerator_partition_power_usage_watts` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | W | Parent card power draw |
+| `gpustack_accelerator_partition_unhealthy` | `node`, `manufacturer`, `parent_id`, `index`, `id`, `gpu_instance_id`, `model` | 0 or 1 | Parent card health |
+
+See [Observability](../operate/observability.md) for the standalone Prometheus/Grafana stack,
+external scrape jobs, and the `GPUStack Heterogeneous Devices` and `GPUStack GPU Instances`
+dashboards.
 
 The `Instance` is labeled `instance_name`, **not `instance`**: Prometheus attaches its own
 `instance` target label, and under the default `honor_labels: false` a colliding exposed label is
@@ -541,6 +579,6 @@ it is accepted and never enforced, so the port stays open.
 
 ---
 
-**See also** — [Architecture](../getting-started/architecture.md) · [Device
+**See also** — [Observability](../operate/observability.md) (dashboards, standalone stack, and external scraping) · [Architecture](../getting-started/architecture.md) · [Device
 Discovery](devices-discovery.md) for how the Device Manager samples accelerators ·
 [Internals](../contribute/internals.md) for the Device Manager's subcommands and flags.

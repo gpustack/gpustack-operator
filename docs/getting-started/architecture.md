@@ -82,7 +82,9 @@ at creation; see [KV Cache](../modules/kv-cache/_index.md).
 
 [Model Deployment](../modules/model-deployment/_index.md) combines these capabilities with engine,
 router, and scaling policies. [GPU Instances](../modules/instances/_index.md) run interactive
-containers on the same accelerator pools.
+containers on the same accelerator pools. Per-node `device-manager` `DaemonSet`s and the `worker`
+control plane expose HTTPS `/metrics` endpoints with per-module Grafana dashboards; see
+[Observability](../operate/observability.md).
 
 ## Device scheduling
 
@@ -137,6 +139,7 @@ Kubernetes extended resource key a container requests is a *resource*.
 - [Model Delivery](../modules/model-delivery/_index.md): resolve, prefetch, and mount model weights.
 - [KV Cache](../modules/kv-cache/_index.md): attach workloads to shared prefix caches.
 - [Installation Modes](../operate/installation-modes.md): compare chart mode, image mode, and settings precedence.
+- [Observability](../operate/observability.md): deploy standalone Prometheus and Grafana or scrape metrics from an external stack.
 
 ---
 

@@ -114,6 +114,15 @@ boundary.
 **Never** — subchart vendoring mechanics (`docs/contribute/development.md`) or replica counts
 (`docs/operate/high-availability.md`).
 
+## `docs/operate/observability.md`
+
+**Owns** — the per-module Grafana dashboard inventory (`forger`, `devices`, `instances`), standalone
+Prometheus and Grafana enablement, `port-forward` access, `anonymousAuth` toggle, automatic
+`NetworkPolicy` admission, and external Prometheus/Grafana scraping and dashboard import.
+
+**Never** — exhaustive Prometheus exporter gauge catalogs (`docs/reference/instances-metrics.md`
+owns those off the public site) or Forger internals (`docs/reference/model-deployment-forger-internals.md`).
+
 ## `docs/contribute/internals.md`
 
 **Owns** — the contributor invariants: worker startup order, the two ensurers, the applications lock,

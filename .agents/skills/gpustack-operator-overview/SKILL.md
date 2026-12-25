@@ -61,6 +61,20 @@ build, lint, test and codegen commands are in
 page is the `gpustack-operator-docs` skill. Every page is listed in
 [docs/README.md](../../../docs/README.md).
 
+### Grafana dashboard inventory
+
+Three independent per-module Grafana dashboards ship under
+`deploy/gpustack-operator/chart/files/dashboards/` and are provisioned by separate `ConfigMap`s into
+`/etc/dashboards/{forger,devices,instances}` (`foldersFromFilesStructure: true`, datasource
+`uid: prometheus`; see [observability.md](../../../docs/operate/observability.md) and
+[monitoring templates](../../../deploy/gpustack-operator/chart/templates/monitoring/)):
+
+| Folder | Owning module | Dashboard UID | ConfigMap | Source JSON |
+|---|---|---|---|---|
+| `forger` | [Model Deployment](../../../docs/README.md#model-deployment) | `gpustack-forger-live-observability` | `<grafana-fullname>-dashboards-forger` | [forger-live-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/forger-live-observability.json) |
+| `devices` | [Heterogeneous Devices](../../../docs/README.md#heterogeneous-devices) | `gpustack-devices-observability` | `<grafana-fullname>-dashboards-devices` | [devices-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/devices-observability.json) |
+| `instances` | [GPU Instances](../../../docs/README.md#gpu-instances) | `gpustack-instances-observability` | `<grafana-fullname>-dashboards-instances` | [instances-observability.json](../../../deploy/gpustack-operator/chart/files/dashboards/instances-observability.json) |
+
 ## Contributor invariants
 
 - Manufacturers: nvidia, amd, ascend, cambricon, hygon, iluvatar, metax, mthreads, thead.

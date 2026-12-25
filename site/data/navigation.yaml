@@ -80,6 +80,7 @@ order:
   /docs/operate/:
     - installation-modes
     - high-availability
+    - observability
     - migration
   /docs/operate/migration/:
     - from-v0.5
@@ -150,6 +151,7 @@ labels:
   /docs/modules/instances/operations/: Operations
   /docs/operate/installation-modes/: Installation Modes
   /docs/operate/high-availability/: High Availability
+  /docs/operate/observability/: Observability
   /docs/operate/migration/: Upgrades
   /docs/operate/migration/from-v0.5/: From v0.5.x
   /docs/operate/migration/bundled-subcharts/: Bundled Subcharts

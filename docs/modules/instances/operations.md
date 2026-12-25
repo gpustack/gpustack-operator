@@ -173,7 +173,9 @@ sample:
 
 Each Device Manager also exposes `gpustack_instance_*` Prometheus gauges on HTTPS port `32443`
 (`/metrics`), omitting unmeasured `used` series. On multi-tenant clusters, restrict port `32443`
-with `deviceManager.networkPolicy.enabled: true` and `deviceManager.networkPolicy.scrapers`.
+with `deviceManager.networkPolicy.enabled: true` and `deviceManager.networkPolicy.scrapers`. See
+[Observability](../../operate/observability.md) for the `GPUStack GPU Instances` Grafana dashboard
+and Prometheus integration.
 
 ## Log and event subresources
 
@@ -210,6 +212,6 @@ kubectl get --raw "/apis/worker.gpustack.ai/v1/namespaces/<ns>/instances/<name>/
 
 ---
 
-**See also** — [GPU Instances](_index.md) (pool selection and instance resource defaults) · [GPU Instance Configuration](configuration.md) (SSH access, volumes, and custom `InstanceType`s) · [Heterogeneous Devices Walkthrough](../../walkthroughs/devices/scheduling.md#troubleshooting) (queue and device scheduling diagnosis)
+**See also** — [GPU Instances](_index.md) (pool selection and instance resource defaults) · [GPU Instance Configuration](configuration.md) (SSH access, volumes, and custom `InstanceType`s) · [Observability](../../operate/observability.md) (`GPUStack GPU Instances` dashboard and Prometheus setup) · [Heterogeneous Devices Walkthrough](../../walkthroughs/devices/scheduling.md#troubleshooting) (queue and device scheduling diagnosis)
 
 **Next** → [Heterogeneous Devices Walkthrough](../../walkthroughs/devices/scheduling.md) — trace a scheduled `Instance` end to end.

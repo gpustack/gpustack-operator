@@ -55,7 +55,9 @@ Submit queued workloads following the
 
 Inspect pool capacity and `Workload` reservations in
 [Pool troubleshooting](requests.md#pool-troubleshooting). For hardware partitions, follow the
-[NVIDIA](nvidia-mig.md), [Hygon](hygon-mig.md), or [T-Head](thead-mig.md) MIG runbooks.
+[NVIDIA](nvidia-mig.md), [Hygon](hygon-mig.md), or [T-Head](thead-mig.md) MIG runbooks. For
+fleet-wide and per-device telemetry across physical accelerators and live MIG partitions, use the
+`GPUStack Heterogeneous Devices` dashboard in [Observability](../../operate/observability.md).
 
 ## Troubleshooting
 
@@ -66,6 +68,6 @@ partition recovery.
 
 ---
 
-**See also** — [GPU Instances](../instances/_index.md) (interactive accelerator workspaces) · [Architecture](../../getting-started/architecture.md) (end-to-end scheduling chain)
+**See also** — [GPU Instances](../instances/_index.md) (interactive accelerator workspaces) · [Observability](../../operate/observability.md) (`GPUStack Heterogeneous Devices` dashboard and Prometheus metrics) · [Architecture](../../getting-started/architecture.md) (end-to-end scheduling chain)
 
 **Next** → [Accelerator Requests](requests.md) — select resource keys and verify admission rules.
