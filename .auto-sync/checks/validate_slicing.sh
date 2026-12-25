@@ -153,13 +153,17 @@ if [[ -n "${AUTOSYNC_STAGE_DIR:-}" ]]; then
   fi
   tmp_vcann_root="$(mktemp -d "${TMPDIR:-/tmp}/autosync-vcann-check.XXXXXXXX")"
   _CLEANUP_DIRS+=("${tmp_vcann_root}")
-
-  git -C "${ubs_stage_repo}" archive "${cand_ubs_commit}" ubs-virt-enpu/vcann-rt | tar -x -C "${tmp_vcann_root}"
   vcann_copy="${tmp_vcann_root}/ubs-virt-enpu/vcann-rt"
-  if [[ ! -d "${vcann_copy}" ]]; then
+  mkdir -p "${vcann_copy}"
+
+  if [[ "$(git -C "${ubs_stage_repo}" cat-file -t "${cand_ubs_commit}:ubs-virt-enpu/vcann-rt" 2>/dev/null || true)" != "tree" ]]; then
     printf 'FAIL: ubs-virt-enpu/vcann-rt missing in ubs-virt at %s\n' "${cand_ubs_commit}" >&2
     exit 1
   fi
+  # Archive the vcann-rt subtree directly rather than `<commit> <pathspec>`: on a
+  # read-only --filter=blob:none clone, root-tree archive triggers promisor lazy
+  # fetches for unrelated parent blobs (e.g. ubs-virt-enpu/README.md) and fails.
+  git -C "${ubs_stage_repo}" archive "${cand_ubs_commit}:ubs-virt-enpu/vcann-rt" | tar -x -C "${vcann_copy}"
 
   for pf in "${patch_files[@]}"; do
     if ! (cd "${vcann_copy}" && patch -p1 --dry-run --batch --forward < "${pf}"); then

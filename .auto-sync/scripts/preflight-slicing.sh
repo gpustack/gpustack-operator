@@ -148,6 +148,15 @@ else
   ubs_pin_reachable="false"
 fi
 
+# Hydrate ubs-virt-enpu/vcann-rt subtree blobs for both pinned_ubs and head_ubs
+# while online and writable so read-only validate_slicing.sh git archive never
+# triggers promisor lazy fetches inside the sandbox.
+for ubs_ref in "${pinned_ubs}" "${head_ubs}"; do
+  if [[ "$(git -C "${ubs_dir}" cat-file -t "${ubs_ref}:ubs-virt-enpu/vcann-rt" 2>/dev/null || true)" == "tree" ]]; then
+    git -C "${ubs_dir}" archive "${ubs_ref}:ubs-virt-enpu/vcann-rt" >/dev/null
+  fi
+done
+
 # Dry-run Ascend vcann-rt patches against a throwaway copy at target HEAD (CRLF-exact).
 tmp_patch_root="$(mktemp -d "${TMPDIR:-/tmp}/autosync-slicing-patch.XXXXXXXX")"
 _PREFLIGHT_TMP_DIRS+=("${tmp_patch_root}")
@@ -164,9 +173,10 @@ if (( ${#patch_files[@]} == 0 )); then
   patch_clean="false"
   patch_errors="no *.patch files found under pack/gpustack-operator/external/ascend/vcann-rt"
 else
-  if git -C "${ubs_dir}" archive "${head_ubs}" ubs-virt-enpu/vcann-rt | tar -x -C "${tmp_patch_root}" && \
-     [[ -d "${tmp_patch_root}/ubs-virt-enpu/vcann-rt" ]]; then
-    vcann_copy="${tmp_patch_root}/ubs-virt-enpu/vcann-rt"
+  vcann_copy="${tmp_patch_root}/ubs-virt-enpu/vcann-rt"
+  mkdir -p "${vcann_copy}"
+  if [[ "$(git -C "${ubs_dir}" cat-file -t "${head_ubs}:ubs-virt-enpu/vcann-rt" 2>/dev/null || true)" == "tree" ]] && \
+     git -C "${ubs_dir}" archive "${head_ubs}:ubs-virt-enpu/vcann-rt" | tar -x -C "${vcann_copy}"; then
     for pf in "${patch_files[@]}"; do
       patch_out=""
       if ! patch_out="$(cd "${vcann_copy}" && patch -p1 --dry-run --batch --forward < "${pf}" 2>&1)"; then
@@ -363,16 +373,15 @@ PY
 
   if [[ "${ubs_stage_ctx}" == "true" ]]; then
     ubs_extract="${tmp_stage_bundle}/ubs-extract"
-    mkdir -p "${ubs_extract}"
-    ubs_archive_paths=(ubs-virt-enpu/vcann-rt)
-    if git -C "${ubs_dir}" cat-file -e "${head_ubs}:ubs-virt-enpu/common" 2>/dev/null; then
-      ubs_archive_paths+=(ubs-virt-enpu/common)
-    fi
-    if git -C "${ubs_dir}" archive "${head_ubs}" "${ubs_archive_paths[@]}" | tar -x -C "${ubs_extract}" && \
-       [[ -d "${ubs_extract}/ubs-virt-enpu/vcann-rt" ]]; then
+    mkdir -p "${ubs_extract}/ubs-virt-enpu/vcann-rt"
+    if [[ "$(git -C "${ubs_dir}" cat-file -t "${head_ubs}:ubs-virt-enpu/vcann-rt" 2>/dev/null || true)" == "tree" ]] && \
+       git -C "${ubs_dir}" archive "${head_ubs}:ubs-virt-enpu/vcann-rt" | tar -x -C "${ubs_extract}/ubs-virt-enpu/vcann-rt"; then
       bundle_specs+=("${ubs_extract}/ubs-virt-enpu/vcann-rt::ubs-virt/ubs-virt-enpu/vcann-rt")
-      if [[ -d "${ubs_extract}/ubs-virt-enpu/common" ]]; then
-        bundle_specs+=("${ubs_extract}/ubs-virt-enpu/common::ubs-virt/ubs-virt-enpu/common")
+      if [[ "$(git -C "${ubs_dir}" cat-file -t "${head_ubs}:ubs-virt-enpu/common" 2>/dev/null || true)" == "tree" ]]; then
+        mkdir -p "${ubs_extract}/ubs-virt-enpu/common"
+        if git -C "${ubs_dir}" archive "${head_ubs}:ubs-virt-enpu/common" | tar -x -C "${ubs_extract}/ubs-virt-enpu/common"; then
+          bundle_specs+=("${ubs_extract}/ubs-virt-enpu/common::ubs-virt/ubs-virt-enpu/common")
+        fi
       fi
     fi
   fi
