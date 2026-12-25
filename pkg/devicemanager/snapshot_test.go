@@ -63,10 +63,10 @@ func TestMonitorSnapshotHandler(t *testing.T) {
 			want:   http.StatusOK,
 			wantRaw: `{"timestamp":"2026-08-07T01:02:03Z","periodSeconds":15,"groups":[` +
 				`{"manufacturer":"nvidia","timestamp":"2026-08-07T01:02:02Z","accelerators":[` +
-				`{"id":"gpu-1","memory":0,"memoryUsage":1024,"memoryUtilization":0,"coresUtilization":0,"temperature":0,"powerUsage":0,"unhealthy":false},` +
-				`{"id":"gpu-0","memory":0,"memoryUsage":2048,"memoryUtilization":0,"coresUtilization":0,"temperature":0,"powerUsage":0,"unhealthy":false}]},` +
+				`{"id":"gpu-1","index":0,"memory":0,"memoryUsage":1024,"memoryUtilization":0,"coresUtilization":0,"temperature":0,"powerUsage":0,"unhealthy":false},` +
+				`{"id":"gpu-0","index":0,"memory":0,"memoryUsage":2048,"memoryUtilization":0,"coresUtilization":0,"temperature":0,"powerUsage":0,"unhealthy":false}]},` +
 				`{"manufacturer":"amd","timestamp":"2026-08-07T01:02:02Z","accelerators":[` +
-				`{"id":"gpu-2","memory":0,"memoryUsage":512,"memoryUtilization":0,"coresUtilization":0,"temperature":0,"powerUsage":0,"unhealthy":false}]}]}
+				`{"id":"gpu-2","index":0,"memory":0,"memoryUsage":512,"memoryUtilization":0,"coresUtilization":0,"temperature":0,"powerUsage":0,"unhealthy":false}]}]}
 `,
 		},
 	}
@@ -207,7 +207,8 @@ func TestMonitorSnapshotCompatibilityAndPartitions(t *testing.T) {
 		accs := groups[0].(map[string]any)["accelerators"].([]any)
 		acc0 := accs[0].(map[string]any)
 		acc1 := accs[1].(map[string]any)
-		assert.NotContains(t, acc0, "index", "zero index should be omitted")
+		assert.Contains(t, acc0, "index", "zero index must be emitted")
+		assert.Equal(t, float64(0), acc0["index"])
 		assert.Equal(t, true, acc0["migEnabled"])
 		assert.Equal(t, float64(2), acc1["index"])
 		assert.NotContains(t, acc1, "migEnabled")
