@@ -52,50 +52,51 @@ done
 
 # Upstream securec.cmake (since ubs-virt 3df4f28) searches default system paths for
 # libboundscheck.so, which Ubuntu CANN build and workload images do not ship. Resolve
-# CANN's own securec.h and libc_sec.so and pass them to CMake directly so the built
-# artifacts keep NEEDED libc_sec.so and load inside every CANN workload container.
+# CANN's own securec.h and libc_sec.so as a matched pair from a single prefix so the
+# built artifacts keep NEEDED libc_sec.so and avoid picking device/devlib/stub copies.
 c_sec_include=""
-for dir in \
-    "${ASCEND_HOME_PATH}/include" \
-    "${ASCEND_HOME_PATH}/runtime/include" \
-    "/usr/include"; do
-    if [ -f "${dir}/securec.h" ]; then
-        c_sec_include="${dir}"
-        break
-    fi
-done
-if [ -z "${c_sec_include}" ] && [ -d "${ASCEND_HOME_PATH}" ]; then
-    found_hdr="$(find -L "${ASCEND_HOME_PATH}" -maxdepth 4 -name 'securec.h' -print -quit 2>/dev/null || true)"
-    [ -n "${found_hdr}" ] && c_sec_include="$(dirname "${found_hdr}")"
-fi
-if [ -z "${c_sec_include}" ]; then
-    echo "[ERROR] securec.h not found under ${ASCEND_HOME_PATH} or /usr/include." >&2
-    exit 1
-fi
-
 c_sec_library=""
-for lib in \
-    "${ASCEND_HOME_PATH}/lib64/libc_sec.so" \
-    "${ASCEND_HOME_PATH}/runtime/lib64/libc_sec.so" \
-    "/usr/lib64/libc_sec.so" \
-    /usr/lib/*/libc_sec.so; do
-    if [ -f "${lib}" ]; then
-        c_sec_library="${lib}"
-        break
-    fi
+for prefix in \
+    "${ASCEND_HOME_PATH}" \
+    "${ASCEND_HOME_PATH}/runtime" \
+    "/usr"; do
+    [ -f "${prefix}/include/securec.h" ] || continue
+    for lib in \
+        "${prefix}/lib64/libc_sec.so" \
+        "${prefix}"/lib/*/libc_sec.so; do
+        if [ -f "${lib}" ]; then
+            c_sec_include="${prefix}/include"
+            c_sec_library="${lib}"
+            break 2
+        fi
+    done
 done
 if [ -z "${c_sec_library}" ] && [ -d "${ASCEND_HOME_PATH}" ]; then
-    c_sec_library="$(find -L "${ASCEND_HOME_PATH}" -maxdepth 4 -name 'libc_sec.so' -print -quit 2>/dev/null || true)"
+    # Fallback for alternative CANN layouts: locate host libc_sec.so (excluding
+    # device/devlib/stub trees) and require its sibling ../include/securec.h.
+    while IFS= read -r lib; do
+        prefix="$(dirname "$(dirname "${lib}")")"
+        if [ -f "${prefix}/include/securec.h" ]; then
+            c_sec_include="${prefix}/include"
+            c_sec_library="${lib}"
+            break
+        fi
+    done < <(find -L "${ASCEND_HOME_PATH}" -maxdepth 4 \
+        -name 'libc_sec.so' \
+        ! -path '*/devlib/*' ! -path '*/device/*' ! -path '*/stub*' \
+        -print 2>/dev/null | sort)
 fi
-if [ -z "${c_sec_library}" ]; then
-    echo "[ERROR] libc_sec.so not found under ${ASCEND_HOME_PATH} or /usr/lib." >&2
+if [ -z "${c_sec_include}" ] || [ -z "${c_sec_library}" ]; then
+    echo "[ERROR] matched securec.h and libc_sec.so pair not found under ${ASCEND_HOME_PATH} or /usr (include + lib64/lib/*)." >&2
     exit 1
 fi
 
 # Upstream vcann-rt (since ubs-virt 3df4f28) dropped -ldcmi and CANN toolkit link
 # dependencies and loads libdcmi.so via dlopen at runtime (../common/src/enpu_dcmi.c).
 # Invoke cmake directly rather than make_build.sh so the C_SEC_BOUNDSCHECK_* cache
-# variables bind libc_sec.so instead of searching for libboundscheck.so.
+# variables bind libc_sec.so instead of searching for libboundscheck.so. At commit
+# 6815d64e, upstream make_build.sh runs bare `cmake ..` + `make -j $(nproc)` with no
+# extra flags; CMakeLists.txt sets -O2 and hardening options via SECURE_COMPILE_OPTIONS.
 export LDFLAGS="-Wl,--allow-shlib-undefined ${LDFLAGS:-}"
 
 mkdir -p "${work}/build"
