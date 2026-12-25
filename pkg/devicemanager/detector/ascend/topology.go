@@ -277,42 +277,53 @@ func resolveAscendRDMAAffinities(
 
 	const ambiguousNodeIdx = -1
 
+	recordUnique := func(m map[string]int, key string, idx int) {
+		if _, exists := m[key]; exists {
+			m[key] = ambiguousNodeIdx
+			return
+		}
+		m[key] = idx
+	}
+	recordUniqueU32 := func(m map[uint32]int, key uint32, idx int) {
+		if _, exists := m[key]; exists {
+			m[key] = ambiguousNodeIdx
+			return
+		}
+		m[key] = idx
+	}
+
 	byUUID := make(map[string]int, len(nodes))
 	byBDF := make(map[string]int, len(nodes))
 	byPhyID := make(map[uint32]int, len(nodes))
 	byDevID := make(map[uint32]int, len(nodes))
 	for idx, node := range nodes {
 		if uuid := strings.TrimSpace(node.entry.UUID); uuid != "" {
-			byUUID[uuid] = idx
+			recordUnique(byUUID, uuid, idx)
 		}
 		if bdf, ok := device.NormalizePCIBDF(node.entry.BDF); ok {
-			if _, exists := byBDF[bdf]; exists {
-				byBDF[bdf] = ambiguousNodeIdx
-			} else {
-				byBDF[bdf] = idx
-			}
+			recordUnique(byBDF, bdf, idx)
 		}
-		byPhyID[node.entry.Index] = idx
+		recordUniqueU32(byPhyID, node.entry.Index, idx)
 		if node.devID >= 0 {
-			byDevID[uint32(node.devID)] = idx
+			recordUniqueU32(byDevID, uint32(node.devID), idx)
 		}
 	}
 
 	matchNode := func(dev device.NormalizedTopologyDevice) int {
 		if uuid := strings.TrimSpace(dev.UUID); uuid != "" {
-			if idx, ok := byUUID[uuid]; ok {
+			if idx, ok := byUUID[uuid]; ok && idx >= 0 {
 				return idx
 			}
-		}
-		if idx, ok := byPhyID[dev.Index]; ok {
-			return idx
 		}
 		if bdf, ok := device.NormalizePCIBDF(dev.BDF); ok {
 			if idx, found := byBDF[bdf]; found && idx >= 0 {
 				return idx
 			}
 		}
-		if idx, ok := byDevID[dev.Index]; ok {
+		if idx, ok := byPhyID[dev.Index]; ok && idx >= 0 {
+			return idx
+		}
+		if idx, ok := byDevID[dev.Index]; ok && idx >= 0 {
 			return idx
 		}
 		return -1

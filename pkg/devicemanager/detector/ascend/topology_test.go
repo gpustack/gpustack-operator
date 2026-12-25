@@ -338,4 +338,31 @@ func TestResolveAscendRDMAAffinities(t *testing.T) {
 		assert.Equal(t, "PIX", got[1].Label)
 		assert.Equal(t, "UNK", got[2].Label)
 	})
+
+	t.Run("ambiguous phyID or UUID falls back to unique BDF without cross-wiring", func(t *testing.T) {
+		collidingNodes := []ascendTopologyNode{
+			{entry: device.DeviceTopologyEntry{Index: 0, UUID: "DUP", BDF: "0000:01:00.0"}, devID: 0},
+			{entry: device.DeviceTopologyEntry{Index: 0, UUID: "DUP", BDF: "0000:02:00.0"}, devID: 0},
+		}
+		collidingDevices := []device.NormalizedTopologyDevice{
+			{Index: 0, UUID: "DUP", BDF: "0000:01:00.0"},
+			{Index: 0, UUID: "DUP", BDF: "0000:02:00.0"},
+			{Index: 0, UUID: "DUP", BDF: "0000:03:00.0"},
+		}
+		ubPorts := []device.RDMAPortInfo{
+			{Adapter: "hrn5_0", Port: 1, Bus: device.RDMABusUB},
+		}
+
+		got := resolveAscendRDMAAffinities(dcmi.APIVersionV2, collidingDevices, ubPorts, collidingNodes, func(nodeIdx int, _ string) (int32, dcmi.Return) {
+			if nodeIdx == 0 {
+				return dcmi.TOPO_TYPE_UB, dcmi.SUCCESS
+			}
+			return dcmi.TOPO_TYPE_PIX, dcmi.SUCCESS
+		})
+
+		require.Len(t, got, 3)
+		assert.Equal(t, "UB", got[0].Label)
+		assert.Equal(t, "PIX", got[1].Label)
+		assert.Equal(t, "UNK", got[2].Label)
+	})
 }

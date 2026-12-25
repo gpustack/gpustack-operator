@@ -325,7 +325,7 @@ func resolveAMDSMIDistance(
 		}
 	}
 	if ret.IsSuccess() && linkType == amdsmi.LINK_TYPE_PCIE {
-		return mapPCIeHops(hops, numaA, numaB)
+		return device.MapPCIeHopsToDistance(hops, numaA, numaB)
 	}
 	return device.TopologyDistanceUnknown
 }
@@ -346,29 +346,7 @@ func resolveRSMIDistance(
 		}
 	}
 	if ret.IsSuccess() && linkType == rsmi.IOLINK_TYPE_PCIEXPRESS {
-		return mapPCIeHops(hops, numaA, numaB)
+		return device.MapPCIeHopsToDistance(hops, numaA, numaB)
 	}
 	return device.TopologyDistanceUnknown
-}
-
-func mapPCIeHops(hops uint64, numaA, numaB string) device.TopologyDistance {
-	if numaA != "" && numaB != "" && numaA != numaB {
-		return device.TopologyDistanceSys
-	}
-	switch hops {
-	case 1:
-		return device.TopologyDistancePIX
-	case 2:
-		return device.TopologyDistancePXB
-	case 3:
-		return device.TopologyDistancePHB
-	default:
-		if hops > 3 {
-			if numaA != "" && numaB != "" && numaA == numaB {
-				return device.TopologyDistanceNode
-			}
-			return device.TopologyDistanceSys
-		}
-		return device.TopologyDistanceUnknown
-	}
 }
