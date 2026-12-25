@@ -377,7 +377,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: Non-CRD `DevicesTopology` uses protobuf-safe wrapper structs (`TopologyDistanceRow`, `TopologyStringRow`, `TopologyDevicePair`) and fixed-width ints; `make generate` succeeds cleanly with zero diff on `api/worker/v1alpha1/devices.go` and `api/worker/v1/devices.go`; cluster-scoped `GET /apis/worker.gpustack.ai/v1/devices/<node>/topology` returns `404` for unknown node, deduplicates Ready non-terminating Pods per `gpustack.ai/manufacturer` (including `mock`), bounds timeout and body bytes, returns `503` when Ready Pods exist but every fetch fails, and merges sorted per-manufacturer topologies + `(adapter, port)`-keyed RDMA affinities with one deduplicated `rdmaPorts` list.
       Verify: `CGO_ENABLED=1 go test -race -count=1 ./api/worker/v1/... ./pkg/worker/extensionapis/worker/...`
 
-- [ ] **T8 · Helm opt-out values, 4th RDMA Grafana dashboard, and chart tests**
+- [x] **T8 · Helm opt-out values, 4th RDMA Grafana dashboard, and chart tests**
       Blocked by: T6
       Owns: `deploy/gpustack-operator/chart/values.yaml`, `deploy/gpustack-operator/chart/values.schema.json`, `deploy/gpustack-operator/chart/README.md`, `deploy/gpustack-operator/chart/templates/device-manager/daemonset.yaml`, `deploy/gpustack-operator/chart/templates/monitoring/grafana-configmap.yaml`, `deploy/gpustack-operator/chart/templates/monitoring/grafana-deployment.yaml`, `deploy/gpustack-operator/chart/files/dashboards/rdma-observability.json`, `deploy/gpustack-operator/chart/ci/test-standalone-monitoring.sh`
       Gate: review

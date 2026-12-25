@@ -576,6 +576,39 @@
           "title": "image",
           "type": "object"
         },
+        "metrics": {
+          "properties": {
+            "accelerator": {
+              "properties": {
+                "enabled": {
+                  "default": true,
+                  "description": "Enable periodic accelerator telemetry monitoring and Prometheus accelerator/instance metrics.",
+                  "title": "enabled",
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "title": "accelerator",
+              "type": "object"
+            },
+            "interface": {
+              "properties": {
+                "enabled": {
+                  "default": true,
+                  "description": "Enable periodic physical RDMA port health/counter telemetry and Prometheus RDMA metrics.",
+                  "title": "enabled",
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "title": "interface",
+              "type": "object"
+            }
+          },
+          "required": [],
+          "title": "metrics",
+          "type": "object"
+        },
         "mock": {
           "properties": {
             "configMapKey": {
@@ -722,6 +755,19 @@
           },
           "title": "tolerations",
           "type": "array"
+        },
+        "topology": {
+          "properties": {
+            "enabled": {
+              "default": true,
+              "description": "Enable single-node accelerator interconnect topology and GPU/NPU-to-RDMA affinity detection.",
+              "title": "enabled",
+              "type": "boolean"
+            }
+          },
+          "required": [],
+          "title": "topology",
+          "type": "object"
         }
       },
       "required": [],
@@ -2192,7 +2238,7 @@
           "properties": {
             "enabled": {
               "default": false,
-              "description": "Deploy standalone Prometheus 3.5.1 (scraping both worker and device-manager HTTPS\n/metrics endpoints, and automatically admitted by device-manager NetworkPolicy when\ndeviceManager.networkPolicy.enabled is true) and Grafana 12.2.4 with per-module dashboards\npreloaded under /etc/dashboards/{forger,devices,instances}. Keep false in production clusters\nthat already provide monitoring.",
+              "description": "Deploy standalone Prometheus 3.5.1 (scraping both worker and device-manager HTTPS\n/metrics endpoints, and automatically admitted by device-manager NetworkPolicy when\ndeviceManager.networkPolicy.enabled is true) and Grafana 12.2.4 with per-module dashboards\npreloaded under /etc/dashboards/{forger,devices,instances,rdma}. Keep false in production clusters\nthat already provide monitoring.",
               "title": "enabled",
               "type": "boolean"
             },

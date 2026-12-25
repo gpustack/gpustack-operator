@@ -93,6 +93,9 @@ spec:
             - name: dashboards-instances
               mountPath: /etc/dashboards/instances
               readOnly: true
+            - name: dashboards-rdma
+              mountPath: /etc/dashboards/rdma
+              readOnly: true
             - name: data
               mountPath: /var/lib/grafana
             - name: tmp
@@ -110,6 +113,9 @@ spec:
         - name: dashboards-instances
           configMap:
             name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-instances
+        - name: dashboards-rdma
+          configMap:
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-rdma
         - name: data
           emptyDir: {}
         - name: tmp

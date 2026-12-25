@@ -72,6 +72,15 @@ spec:
             {{- if $mockManufacturers }}
             - --manufacturer={{ join "," $mockManufacturers }}
             {{- end }}
+            {{- if eq $root.Values.deviceManager.metrics.accelerator.enabled false }}
+            - --no-accelerator-metrics
+            {{- end }}
+            {{- if eq $root.Values.deviceManager.metrics.interface.enabled false }}
+            - --no-interface-metrics
+            {{- end }}
+            {{- if eq $root.Values.deviceManager.topology.enabled false }}
+            - --no-topology
+            {{- end }}
             {{- with $root.Values.deviceManager.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -276,6 +285,15 @@ spec:
             - -v=2
             - --secure-port={{ $securePort }}
             - --manufacturer={{ $manu }}
+            {{- if eq $root.Values.deviceManager.metrics.accelerator.enabled false }}
+            - --no-accelerator-metrics
+            {{- end }}
+            {{- if eq $root.Values.deviceManager.metrics.interface.enabled false }}
+            - --no-interface-metrics
+            {{- end }}
+            {{- if eq $root.Values.deviceManager.topology.enabled false }}
+            - --no-topology
+            {{- end }}
             {{- with $root.Values.deviceManager.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
