@@ -863,6 +863,21 @@ func dcmiv2GetPortPktStatsInfo(DevId int32, UbPortInfo *UbPortInfo, PortPktStats
 	return __v
 }
 
+// dcmiv2GetTopoInfoByDeviceIdAndNicName function as declared in dcmi/dcmi_wrapper.h:60
+func dcmiv2GetTopoInfoByDeviceIdAndNicName(DevId int32, NicName string, NicNameLen int32, TopoType *int32) int32 {
+	cDevId, cDevIdAllocMap := (C.int)(DevId), cgoAllocsUnknown
+	cNicName, cNicNameAllocMap := unpackPCharString(NicName)
+	cNicNameLen, cNicNameLenAllocMap := (C.int)(NicNameLen), cgoAllocsUnknown
+	cTopoType, cTopoTypeAllocMap := (*C.int)(unsafe.Pointer(TopoType)), cgoAllocsUnknown
+	__ret := C.w_dcmiv2_get_topo_info_by_device_id_and_nic_name(cDevId, cNicName, cNicNameLen, cTopoType)
+	runtime.KeepAlive(cTopoTypeAllocMap)
+	runtime.KeepAlive(cNicNameLenAllocMap)
+	runtime.KeepAlive(cNicNameAllocMap)
+	runtime.KeepAlive(cDevIdAllocMap)
+	__v := (int32)(__ret)
+	return __v
+}
+
 // dcmiv2GetUbPingMeshInfo function as declared in dcmi/dcmi_wrapper.h:60
 func dcmiv2GetUbPingMeshInfo(DevId int32, TaskId int32, UbPingMeshReply *UbPingMeshInfo, MeshReplySize int32, Count *int32) int32 {
 	cDevId, cDevIdAllocMap := (C.int)(DevId), cgoAllocsUnknown

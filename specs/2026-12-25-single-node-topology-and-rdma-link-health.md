@@ -350,7 +350,7 @@ Each task is a vertical tracer bullet with disjoint `Owns:` globs so parallel wa
       Acceptance: Thin exported `Device` methods in `binding/{nvml,mtml,hgml}` use lazy symbol lookup; NVIDIA, MThreads, and T-Head implement `device.AcceleratorTopologyDetector` with real per-lane remote-endpoint matching, NVSwitch/P2P/layout fallback, PCIe common-ancestor fallback, per-lane error isolation, and `nil` link counts on total lane-query failure; unit tests verify pair-bridged, NVSwitch 0-active, partial-lane degraded, and symbol-missing cases.
       Verify: `CGO_ENABLED=1 go test -race -count=1 ./binding/nvml/... ./binding/mtml/... ./binding/hgml/... ./pkg/devicemanager/detector/nvidia/... ./pkg/devicemanager/detector/mthreads/... ./pkg/devicemanager/detector/thead/...`
 
-- [ ] **T4 · Ascend DCMI V2 UB NIC affinity and topology for Ascend, AMD, and Hygon**
+- [x] **T4 · Ascend DCMI V2 UB NIC affinity and topology for Ascend, AMD, and Hygon**
       Blocked by: T1
       Owns: `gen/binding/dcmi/**`, `binding/dcmi/**`, `binding/amdsmi/library_device.go`, `binding/rsmi/library_device.go`, `pkg/devicemanager/detector/ascend/topology.go`, `pkg/devicemanager/detector/ascend/topology_test.go`, `pkg/devicemanager/detector/amd/topology.go`, `pkg/devicemanager/detector/amd/topology_test.go`, `pkg/devicemanager/detector/hygon/topology.go`, `pkg/devicemanager/detector/hygon/topology_test.go`
       Gate: review

@@ -231,6 +231,17 @@ func (l Device) GetLinkType(device2 Device) (uint64, IoLinkType, Return) {
 	return linkHops, linkType, ret
 }
 
+// GetXgmiHiveId retrieves the XGMI hive identifier for the device.
+func (l Device) GetXgmiHiveId() (uint64, Return) {
+	if l.so.Lookup("rsmi_dev_xgmi_hive_id_get") != nil {
+		return 0, STATUS_FUNCTION_NOT_FOUND
+	}
+
+	var hiveID uint64
+	ret := rsmiDevXgmiHiveIdGet(l.index, &hiveID)
+	return hiveID, ret
+}
+
 // maxProcessQueryAttempts bounds a count-then-fill read. The row count the library reports can grow
 // between the probe and the fill as processes come and go, so a fill that comes back short is
 // retried at the size the library then asks for. The bound is what makes the retry terminate, and

@@ -565,6 +565,40 @@ func (l Device) GetTopoInfo(device2 Device) (int32, Return) {
 	return topoInfo, ret
 }
 
+// GetTopoInfoByNicName retrieves the DCMI V2 topology type between this device and the named
+// Host RoCE network adapter (such as "hrn5_0").
+//
+// This query is V2-only: non-V2 drivers return ERROR_FUNCTION_NOT_FOUND without invoking C.
+// Empty or NUL-containing NIC names are rejected with ERROR_INVALID_PARAMETER. If the loaded V2
+// library does not export dcmiv2_get_topo_info_by_device_id_and_nic_name, the C wrapper returns
+// ERROR_FUNCTION_NOT_FOUND cleanly.
+func (l Device) GetTopoInfoByNicName(nicName string) (int32, Return) {
+	return l.getTopoInfoByNicName(nicName, apiVersion(), dcmiv2GetTopoInfoByDeviceIdAndNicName)
+}
+
+func (l Device) getTopoInfoByNicName(
+	nicName string,
+	ver APIVersion,
+	call func(devId int32, nicName string, nicNameLen int32, topoType *int32) int32,
+) (int32, Return) {
+	if ver != APIVersionV2 {
+		return 0, ERROR_FUNCTION_NOT_FOUND
+	}
+	devId, ret := l.devID()
+	if !ret.IsSuccess() {
+		return 0, ret
+	}
+	if nicName == "" || len(nicName) > MAX_LENGTH || strings.ContainsRune(nicName, 0) {
+		return 0, ERROR_INVALID_PARAMETER
+	}
+	var topoType int32
+	ret = Return(call(devId, nicName, int32(len(nicName)), &topoType))
+	if !ret.IsSuccess() {
+		return 0, ret
+	}
+	return topoType, SUCCESS
+}
+
 // GetSuperPodInfo retrieves the device's placement in its super pod: which pod and server it sits
 // in, and that pod's product type.
 //

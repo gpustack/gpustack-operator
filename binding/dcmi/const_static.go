@@ -36,3 +36,13 @@ const (
 	MAIN_CMD_CHIP_INF          = 12
 	CINF_SUB_CMD_GET_SPOD_INFO = 1
 )
+
+// DCMI V2 extends the V1 topology enum by assigning value 8 to Unified Bus (UB) links, shifting
+// the sentinel and upper-bound markers up by one relative to V1 (where const.go defines
+// TOPO_TYPE_BUTT = 8 and TOPO_TYOE_MAX = 9). Callers must only interpret value 8 as TOPO_TYPE_UB
+// when APIVersion() == APIVersionV2.
+const (
+	TOPO_TYPE_UB      = 8
+	TOPO_TYPE_BUTT_V2 = 9
+	TOPO_TYPE_MAX     = 10
+)
