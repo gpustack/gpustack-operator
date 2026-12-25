@@ -179,7 +179,7 @@ A *Tokenize* role may declare its own TCP port; it is exempt from the shared ser
 check the other routed roles follow. Managed routers still require plaintext HTTP on every routed
 role, *Tokenize* included. Its per-role `Service` is `<deployment>-<role>`, and its readiness,
 KV-event discovery and bounded retirement windows behave as on *Encode*
-([Tokenize role](encode-prefill-decode.md#tokenize-role)).
+([Disaggregated Tokenization](disaggregated-tokenization.md)).
 
 ## Default routing policies
 
@@ -336,6 +336,7 @@ kubectl -n <namespace> get modeldeployment <name> -o json \
 
 **See also** — [Prefill and Decode](prefill-decode.md) (*`spec.router`* pairing and refused flags) ·
 [Encode, Prefill and Decode](encode-prefill-decode.md) (*EPD* disaggregation and connectors) ·
+[Disaggregated Tokenization](disaggregated-tokenization.md) (CPU-only *Tokenize* role configuration and operations) ·
 [Model Deployment Configuration](configuration.md) (readiness probes and rollout behavior) ·
 [Online Runtime Control](runtime-control.md) (router hash decoupling and role pause)
 

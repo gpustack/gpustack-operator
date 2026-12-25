@@ -431,7 +431,7 @@ Key conventions:
 
 **Phase 2. Restore pure EPD docs and deduplicate sibling public pages.**
 
-- [ ] **T4 · Restore pure EPD pages and deduplicate sibling `model-deployment` guides**
+- [x] **T4 · Restore pure EPD pages and deduplicate sibling `model-deployment` guides**
       Blocked by: T1, T2
       Owns: `docs/modules/model-deployment/encode-prefill-decode.md`, `docs/modules/model-deployment/encode-prefill-decode-benchmark.md`, `docs/modules/model-deployment/prefill-decode.md`, `docs/modules/model-deployment/configuration.md`, `docs/modules/model-deployment/routing.md`, `docs/modules/model-deployment/engine-versions.md`
       Acceptance: Removes `## Tokenize role` and *Tokenize* placement rows from `encode-prefill-decode.md` (keeping one concise pointer to `disaggregated-tokenization.md` and `**Next**` → `disaggregated-tokenization.md`). Removes `## TEPD disaggregation comparison` and *TEPD* mentions from `encode-prefill-decode-benchmark.md` (restoring pure H100 *EPD* TCP + RDMA benchmark and adding `disaggregated-tokenization-benchmark.md` to `**See also**`). Updates `prefill-decode.md` (`### Router token counting` and `**See also**`) with the *TPD* / *Tokenize* `--enable-scale-out` exemption and link to `disaggregated-tokenization.md`. Condenses `configuration.md` `### Tokenize role` to a short summary + link matching `### Prefill and decode`. Repoints `routing.md` and `engine-versions.md` *Tokenize* links from `encode-prefill-decode.md#tokenize-role` to `disaggregated-tokenization.md`. Preserves `encode-prefill-decode.md` and `encode-prefill-decode-benchmark.md` filenames and H1 titles.
