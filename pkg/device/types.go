@@ -389,6 +389,27 @@ type (
 			noPciCheck bool, deviceIDs sets.Set[string],
 		) (AcceleratorProcessesGroup, error)
 	}
+
+	// AcceleratorTopologyDetector is an optional companion to Detector implemented by
+	// manufacturers that expose intra-node accelerator interconnect topology.
+	AcceleratorTopologyDetector interface {
+		// DetectAcceleratorTopology queries pairwise intra-node interconnect topology for
+		// this manufacturer's accelerators. If noPciCheck is true, PCI checks are skipped.
+		DetectAcceleratorTopology(noPciCheck bool) (DeviceTopologyMatrix, error)
+	}
+
+	// AcceleratorRDMAAffinityDetector is an optional companion to Detector implemented by
+	// manufacturers that expose vendor-native accelerator-to-RDMA-port affinity (such as Ascend
+	// DCMI V2 UB Host RoCE affinity) beyond sysfs PCIe topology.
+	AcceleratorRDMAAffinityDetector interface {
+		// DetectAcceleratorRDMAAffinities returns sparse vendor-resolved affinity overrides keyed
+		// by (DevicePosition, Adapter, Port) for the normalized devices and discovered RDMA ports.
+		// Callers overlay returned entries onto sysfs PCIe distances and retain the PCIe fallback
+		// for any omitted (device, port) pair.
+		DetectAcceleratorRDMAAffinities(
+			noPciCheck bool, devices []NormalizedTopologyDevice, ports []RDMAPortInfo,
+		) ([]AcceleratorRDMAAffinity, error)
+	}
 )
 
 type (
