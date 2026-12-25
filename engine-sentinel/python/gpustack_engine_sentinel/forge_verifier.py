@@ -165,6 +165,10 @@ ALLOWED_TIMING_MODES: frozenset[str] = frozenset(
     {TIMING_MODE_COLD_L2_GRAPH, TIMING_MODE_GRAPH, TIMING_MODE_EAGER}
 )
 DEFAULT_GRAPH_REPS = 50
+DEFAULT_GPU_CLOCK_WAKEUP_MS = 50.0
+DEFAULT_GPU_CLOCK_WAKEUP_DIM = 1024
+DEFAULT_GPU_CLOCK_WAKEUP_MAX_ITERS = 5000
+MAX_DIAGNOSTIC_BUCKETS = 8
 MUTABLE_OP_FAMILIES: frozenset[str] = frozenset(
     {"fused_add_rmsnorm", "rope_kv_append", "linear_attention_recurrent"}
 )
@@ -4228,6 +4232,99 @@ def _select_parent_timing_policy(
     return TIMING_MODE_GRAPH, DEFAULT_GRAPH_REPS, is_mutable
 
 
+def run_gpu_clock_wakeup(
+    torch_mod: Any,
+    *,
+    device: str,
+    target_duration_ms: float = DEFAULT_GPU_CLOCK_WAKEUP_MS,
+    deadline_monotonic: float | None = None,
+    max_iterations: int = DEFAULT_GPU_CLOCK_WAKEUP_MAX_ITERS,
+    clock_fn: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Run a brief bounded compute loop on CUDA/ROCm so clocks reach steady-state boost.
+
+    Returns a no-op result immediately on CPU or synthetic/mock torch objects.
+    """
+    noop: dict[str, Any] = {"ran": False, "iterations": 0, "elapsed_ms": 0.0}
+    if device != "cuda" or torch_mod is None or hasattr(torch_mod, "_FakeTensor"):
+        return noop
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    is_avail = getattr(cuda_mod, "is_available", None)
+    if cuda_mod is None or not callable(is_avail) or not bool(is_avail()):
+        return noop
+
+    dur_ms = float(target_duration_ms)
+    if not math.isfinite(dur_ms) or dur_ms <= 0.0:
+        return noop
+
+    matmul_fn = getattr(torch_mod, "matmul", None)
+    if not callable(matmul_fn):
+        matmul_fn = getattr(torch_mod, "mm", None)
+    tensor_factory = getattr(torch_mod, "ones", None)
+    if not callable(tensor_factory):
+        tensor_factory = getattr(torch_mod, "randn", None)
+    if not callable(tensor_factory):
+        tensor_factory = getattr(torch_mod, "empty", None)
+    if not callable(matmul_fn) or not callable(tensor_factory):
+        return noop
+
+    target_s = dur_ms / 1000.0
+    if deadline_monotonic is not None:
+        remaining_s = float(deadline_monotonic) - time.monotonic()
+        if remaining_s <= 0.0:
+            return noop
+        # Cap wakeup at 25% of remaining budget so --timeout-seconds is respected.
+        target_s = min(target_s, remaining_s * 0.25)
+        if target_s <= 0.0:
+            return noop
+
+    dtype = (
+        getattr(torch_mod, "float16", None)
+        or getattr(torch_mod, "bfloat16", None)
+        or getattr(torch_mod, "float32", None)
+    )
+    sync_fn = getattr(cuda_mod, "synchronize", None)
+    eff_clock = clock_fn or time.perf_counter
+    a: Any = None
+    b: Any = None
+    out: Any = None
+    iters = 0
+    try:
+        shape = (DEFAULT_GPU_CLOCK_WAKEUP_DIM, DEFAULT_GPU_CLOCK_WAKEUP_DIM)
+        kwargs: dict[str, Any] = {"device": device}
+        if dtype is not None:
+            kwargs["dtype"] = dtype
+        a = tensor_factory(shape, **kwargs)
+        b = tensor_factory(shape, **kwargs)
+        if callable(sync_fn):
+            sync_fn()
+        t_start = float(eff_clock())
+        iter_cap = max(1, int(max_iterations))
+        while iters < iter_cap:
+            out = matmul_fn(a, b)
+            iters += 1
+            if callable(sync_fn):
+                sync_fn()
+            if (float(eff_clock()) - t_start) >= target_s:
+                break
+            if (
+                deadline_monotonic is not None
+                and time.monotonic() >= deadline_monotonic
+            ):
+                break
+        elapsed_ms = max(0.0, (float(eff_clock()) - t_start) * 1000.0)
+        return {
+            "ran": True,
+            "iterations": iters,
+            "elapsed_ms": round(elapsed_ms, 4),
+        }
+    except Exception as exc:
+        LOGGER.debug("GPU clock wakeup skipped: %s", exc)
+        return noop
+    finally:
+        del out, a, b
+
+
 def _make_call_timer(
     torch_mod: Any,
     device: str,
@@ -5274,6 +5371,7 @@ def _run_isolated_candidate_subprocess(
     graph_reps: int = 1,
     is_mutable: bool = False,
     cuda_sync: Callable[[], Any] | None = None,
+    pre_ref_wakeup: Callable[[float], Any] | None = None,
     timeout_seconds: float = DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
     destination_passing_style: bool = False,
     op_family: str = "",
@@ -5449,6 +5547,8 @@ def _run_isolated_candidate_subprocess(
                     prepare_bench_attempt(wl_idx, attempt, capture_iter)
                 )
                 if attempt == 0:
+                    if callable(pre_ref_wakeup):
+                        pre_ref_wakeup(deadline)
                     wl_ref = [
                         float(run_ref_bench_iter(b_iter))
                         for b_iter in range(bench_iters)
@@ -6410,6 +6510,67 @@ def _verify_single_output_pair(
     return wl_ok, wl_abs, wl_rel, []
 
 
+def _build_performance_payload(
+    *,
+    ref_samples_by_wl: Sequence[Sequence[float]],
+    cand_samples_by_wl: Sequence[Sequence[float]],
+    effective_workloads: Sequence[Mapping[str, Any]],
+    baseline_source: str,
+    baseline_detail: str,
+    telemetry_out: Mapping[str, Any],
+    timing_mode: str,
+    device: str,
+) -> dict[str, Any]:
+    """Assemble aggregate performance metrics and per-bucket median latencies."""
+    ref_medians = [float(statistics.median(s)) for s in ref_samples_by_wl]
+    cand_medians = [float(statistics.median(s)) for s in cand_samples_by_wl]
+    n_wl = max(1, len(cand_medians))
+    avg_ref_ms = sum(ref_medians) / n_wl
+    avg_cand_ms = sum(cand_medians) / n_wl
+    speedup = (avg_ref_ms / avg_cand_ms) if avg_cand_ms > 0.0 else 0.0
+
+    bucket_medians: list[dict[str, Any]] = []
+    for wl_idx, (ref_ms, cand_ms) in enumerate(
+        zip(ref_medians, cand_medians, strict=False)
+    ):
+        wl_spec = (
+            effective_workloads[wl_idx] if wl_idx < len(effective_workloads) else {}
+        )
+        bucket_label = _format_bucket_label(
+            wl_spec.get("axes") if isinstance(wl_spec, Mapping) else None,
+            wl_idx,
+        )
+        bucket_medians.append(
+            {
+                "bucket": bucket_label,
+                "ref_us": round(ref_ms * 1000.0, 3),
+                "cand_us": round(cand_ms * 1000.0, 3),
+            }
+        )
+
+    perf_payload: dict[str, Any] = {
+        "speedup_factor": speedup,
+        "latency_ms": avg_cand_ms,
+        "reference_latency_ms": avg_ref_ms,
+        "engine_baseline_source": baseline_source,
+        "measurement_mode": str(telemetry_out.get("measurement_mode") or timing_mode),
+    }
+    if bucket_medians:
+        perf_payload["bucket_medians"] = bucket_medians
+    if baseline_detail:
+        perf_payload["engine_baseline_detail"] = baseline_detail
+    raw_host_samples = telemetry_out.get("host_enqueue_ms")
+    if (
+        device == "cuda"
+        and isinstance(raw_host_samples, list)
+        and raw_host_samples
+        and avg_cand_ms > 0.0
+    ):
+        med_host_ms = float(statistics.median(raw_host_samples))
+        perf_payload["host_bound_ratio"] = med_host_ms / max(avg_cand_ms, 1e-9)
+    return perf_payload
+
+
 def _evaluate_entry_with_isolated_candidate(
     *,
     lib_path: Path,
@@ -6913,6 +7074,9 @@ def _evaluate_entry_with_isolated_candidate(
                 graph_reps=parent_graph_reps,
                 is_mutable=is_mutable,
                 cuda_sync=cuda_sync,
+                pre_ref_wakeup=lambda deadline: run_gpu_clock_wakeup(
+                    torch, device=device, deadline_monotonic=deadline
+                ),
                 destination_passing_style=destination_passing_style,
                 op_family=op_family,
                 out_dtype=out_dtype,
@@ -6961,31 +7125,16 @@ def _evaluate_entry_with_isolated_candidate(
     if not (math.isfinite(max_abs) and math.isfinite(max_rel)):
         raise RuntimeError("Candidate output contains non-finite values (NaN or Inf)")
 
-    ref_medians = [float(statistics.median(s)) for s in ref_samples_by_wl]
-    cand_medians = [float(statistics.median(s)) for s in cand_samples_by_wl]
-    n_wl = max(1, len(cand_medians))
-    avg_ref_ms = sum(ref_medians) / n_wl
-    avg_cand_ms = sum(cand_medians) / n_wl
-    speedup = (avg_ref_ms / avg_cand_ms) if avg_cand_ms > 0.0 else 0.0
-
-    perf_payload: dict[str, Any] = {
-        "speedup_factor": speedup,
-        "latency_ms": avg_cand_ms,
-        "reference_latency_ms": avg_ref_ms,
-        "engine_baseline_source": baseline_source,
-        "measurement_mode": str(telemetry_out.get("measurement_mode") or timing_mode),
-    }
-    if baseline_detail:
-        perf_payload["engine_baseline_detail"] = baseline_detail
-    raw_host_samples = telemetry_out.get("host_enqueue_ms")
-    if (
-        device == "cuda"
-        and isinstance(raw_host_samples, list)
-        and raw_host_samples
-        and avg_cand_ms > 0.0
-    ):
-        med_host_ms = float(statistics.median(raw_host_samples))
-        perf_payload["host_bound_ratio"] = med_host_ms / max(avg_cand_ms, 1e-9)
+    perf_payload = _build_performance_payload(
+        ref_samples_by_wl=ref_samples_by_wl,
+        cand_samples_by_wl=cand_samples_by_wl,
+        effective_workloads=effective_workloads,
+        baseline_source=baseline_source,
+        baseline_detail=baseline_detail,
+        telemetry_out=telemetry_out,
+        timing_mode=timing_mode,
+        device=device,
+    )
 
     result_payload: dict[str, Any] = {
         "status": "PASSED",
@@ -7214,6 +7363,47 @@ def _parse_eval_numeric_field(
     return True, float(raw)
 
 
+def _format_bucket_label(axes: Mapping[str, Any] | None, wl_idx: int) -> str:
+    """Format workload axes into a compact single-line bucket identifier."""
+    if isinstance(axes, Mapping) and axes:
+        parts: list[str] = []
+        for k in sorted(axes):
+            name = str(k).strip().replace("\n", " ").replace("\r", " ")
+            val = axes[k]
+            if not name or isinstance(val, bool) or val is None:
+                continue
+            if isinstance(val, (int, float, str)):
+                clean_val = str(val).replace("\n", " ").replace("\r", " ")
+                parts.append(f"{name}={clean_val}")
+        if parts:
+            return ",".join(parts)
+    return f"wl[{wl_idx}]"
+
+
+def _format_bucket_medians_diagnostic(performance: Mapping[str, Any]) -> str:
+    """Format compact per-bucket ref_us/cand_us median summaries for failure diagnostics."""
+    raw_buckets = performance.get("bucket_medians")
+    if not isinstance(raw_buckets, list) or not raw_buckets:
+        return ""
+    parts: list[str] = []
+    for item in raw_buckets[:MAX_DIAGNOSTIC_BUCKETS]:
+        if not isinstance(item, Mapping):
+            continue
+        label = str(item.get("bucket") or "?").replace("\n", " ").replace("\r", " ")
+        ok_ref, ref_us = _parse_eval_numeric_field(dict(item), "ref_us")
+        ok_cand, cand_us = _parse_eval_numeric_field(dict(item), "cand_us")
+        if not (
+            ok_ref and ok_cand and math.isfinite(ref_us) and math.isfinite(cand_us)
+        ):
+            continue
+        parts.append(f"{label}:ref_us={ref_us:.3f}/cand_us={cand_us:.3f}")
+    if not parts:
+        return ""
+    extra = len(raw_buckets) - MAX_DIAGNOSTIC_BUCKETS
+    suffix = f", +{extra} more" if extra > 0 else ""
+    return f" (buckets: {', '.join(parts)}{suffix})"
+
+
 def _evaluate_candidate_verdict(
     evaluation: dict[str, Any],
     thresholds: VerificationThresholds,
@@ -7299,9 +7489,10 @@ def _evaluate_candidate_verdict(
         return False, "invalid speedup_factor"
 
     if not math.isfinite(speedup) or speedup < thresholds.min_speedup_ratio:
+        bucket_detail = _format_bucket_medians_diagnostic(performance)
         return (
             False,
-            f"speedup_factor {speedup} below minSpeedupRatio {thresholds.min_speedup_ratio}",
+            f"speedup_factor {speedup} below minSpeedupRatio {thresholds.min_speedup_ratio}{bucket_detail}",
         )
 
     for latency_field in (

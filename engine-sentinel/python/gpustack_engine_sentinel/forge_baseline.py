@@ -33,8 +33,8 @@ from gpustack_engine_sentinel.protocol import (
 )
 from gpustack_engine_sentinel.tensor_compare import resolve_verifier_device
 
-DEFAULT_BASELINE_WARMUP_ITERS = 3
-DEFAULT_BASELINE_BENCH_ITERS = 10
+DEFAULT_BASELINE_WARMUP_ITERS = 10
+DEFAULT_BASELINE_BENCH_ITERS = 30
 MIN_BASELINE_TIMEOUT_SECONDS = 5.0
 MAX_BASELINE_TIMEOUT_SECONDS = 300.0
 BASELINE_SCRATCH_DIRS: tuple[str, ...] = (
@@ -261,6 +261,11 @@ def _measure_single_key(
                 seed=1337 + idx,
             )
             args = fv._normalize_plugin_generated_inputs(raw_inputs, capture_unit)
+            fv.run_gpu_clock_wakeup(
+                torch_mod,
+                device=device,
+                deadline_monotonic=deadline_monotonic,
+            )
             timed_out = False
             for _ in range(max(1, warmup_iters)):
                 if time.monotonic() >= deadline_monotonic:
