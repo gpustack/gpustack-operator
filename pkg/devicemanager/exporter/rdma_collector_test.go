@@ -535,4 +535,63 @@ func TestPoller_RDMAElectionAndOptOutMatrix(t *testing.T) {
 		assert.Empty(t, p.RDMASnapshot().Counters)
 		assert.Equal(t, 0, testutil.CollectAndCount(NewRDMACollector(p)))
 	})
+
+	t.Run("shares one election list per tick across accelerator and RDMA polls", func(t *testing.T) {
+		const nodeName = "node-rdma-single-election"
+		t.Setenv("KUBERNETES_NODE_NAME", nodeName)
+		t.Setenv("KUBERNETES_POD_NAME", testSelfPodName)
+		t.Setenv("KUBERNETES_POD_NAMESPACE", "gpustack-system")
+
+		selfPod := deviceManagerPodFixture(nodeName, testSelfPodName, "nvidia")
+		baseCli := ctrlfake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithIndex(&core.Pod{}, deviceplugin.IndexingPodsByNodeName, func(obj ctrlcli.Object) []string {
+				return []string{obj.(*core.Pod).Spec.NodeName}
+			}).
+			WithObjects(selfPod).
+			Build()
+
+		var dmLists atomic.Int64
+		countingReader := &countingElectionReader{
+			Reader: baseCli,
+			onDMList: func() {
+				dmLists.Add(1)
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var rdmaCalls atomic.Int64
+		p, err := New(&Config{
+			ClientReader:  countingReader,
+			MonitorPeriod: time.Hour,
+			RDMAReader: func() (device.RDMAPortHealthSnapshot, error) {
+				rdmaCalls.Add(1)
+				cancel()
+				return device.RDMAPortHealthSnapshot{}, nil
+			},
+		})
+		require.NoError(t, err)
+
+		assert.ErrorIs(t, p.Start(ctx), context.Canceled)
+		assert.Equal(t, int64(1), rdmaCalls.Load())
+		assert.Equal(t, int64(1), dmLists.Load(), "one Start tick must run the node-exporter election list only once")
+	})
+}
+
+type countingElectionReader struct {
+	ctrlcli.Reader
+	onDMList func()
+}
+
+func (r *countingElectionReader) List(ctx context.Context, list ctrlcli.ObjectList, opts ...ctrlcli.ListOption) error {
+	var cfg ctrlcli.ListOptions
+	for _, opt := range opts {
+		opt.ApplyToList(&cfg)
+	}
+	if cfg.Namespace == "gpustack-system" && r.onDMList != nil {
+		r.onDMList()
+	}
+	return r.Reader.List(ctx, list, opts...)
 }

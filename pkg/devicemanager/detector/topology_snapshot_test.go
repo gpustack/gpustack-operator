@@ -2,6 +2,7 @@ package detector
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -520,6 +521,36 @@ func TestDetectTopologyReport_InterfaceMetricsOptOut(t *testing.T) {
 		assert.Equal(t, int64(1), healthCalls.Load())
 		require.Len(t, snap.RDMAPorts, 1)
 		assert.Equal(t, []string{device.RDMACounterRxBytes}, snap.RDMAPorts[0].SupportedCounters)
+	})
+
+	t.Run("refresh preserves last known RDMA ports on transient read error", func(t *testing.T) {
+		var failRead atomic.Bool
+		d := &Detector{
+			detectors: []device.Detector{topoDet},
+			rdmaPortInfoReader: func() ([]device.RDMAPortInfo, error) {
+				if failRead.Load() {
+					return nil, errors.New("transient sysfs error")
+				}
+				return healthSnap.Ports, nil
+			},
+			pciGPUNICDistances: func(_, _ []string) [][]device.TopologyDistance {
+				return [][]device.TopologyDistance{{device.TopologyDistancePIX}}
+			},
+		}
+
+		d.refreshTopologySnapshot(context.Background())
+		first := d.TopologySnapshot()
+		require.NotNil(t, first)
+		require.Len(t, first.RDMAPorts, 1)
+		require.Len(t, first.RDMAAffinities["nvidia"], 1)
+
+		failRead.Store(true)
+		d.refreshTopologySnapshot(context.Background())
+		second := d.TopologySnapshot()
+		require.NotNil(t, second)
+		require.Len(t, second.RDMAPorts, 1)
+		assert.Equal(t, "mlx5_0", second.RDMAPorts[0].Adapter)
+		require.Len(t, second.RDMAAffinities["nvidia"], 1)
 	})
 
 	t.Run("subcommand flag gating excludes irrelevant opt-out flags", func(t *testing.T) {

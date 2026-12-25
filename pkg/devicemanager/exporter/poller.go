@@ -202,14 +202,21 @@ func (p *Poller) Start(ctx context.Context) error {
 	}
 
 	return waitx.RepeatUntilContextCancel(ctx, p.period, true, func(ctx context.Context) error {
+		elected, roleErr := p.exporting(ctx)
+		election := &electionResult{elected: elected, err: roleErr}
 		if !p.noAcceleratorMetrics {
-			p.poll(ctx)
+			p.pollWithElection(ctx, election)
 		}
 		if !p.noInterfaceMetrics {
-			p.pollRDMA(ctx)
+			p.pollRDMAWithElection(ctx, election)
 		}
 		return nil
 	})
+}
+
+type electionResult struct {
+	elected bool
+	err     error
 }
 
 var logger = klog.Background().WithName("instance-metrics-exporter")
@@ -217,9 +224,13 @@ var logger = klog.Background().WithName("instance-metrics-exporter")
 // poll runs one round: read this node's Instance pods from the informer, ask the kubelet what
 // it measured for them, and store the result.
 func (p *Poller) poll(ctx context.Context) {
+	p.pollWithElection(ctx, nil)
+}
+
+func (p *Poller) pollWithElection(ctx context.Context, election *electionResult) {
 	started := time.Now()
 
-	snapshot, err := p.measure(ctx)
+	snapshot, err := p.measure(ctx, election)
 	if err != nil {
 		// Keep nothing: a scrape reporting the figures of several periods ago as current is
 		// worse than reporting none beside a failure gauge.
@@ -238,7 +249,7 @@ func (p *Poller) poll(ctx context.Context) {
 }
 
 // measure runs the reads of one round.
-func (p *Poller) measure(ctx context.Context) (*Snapshot, error) {
+func (p *Poller) measure(ctx context.Context, election *electionResult) (*Snapshot, error) {
 	pods, err := p.instancePods(ctx)
 	if err != nil {
 		return nil, err
@@ -247,7 +258,12 @@ func (p *Poller) measure(ctx context.Context) (*Snapshot, error) {
 	// A failed election costs the pod-level families and nothing else: accelerator figures are
 	// not subject to the rule, since device IDs are disjoint across manufacturers. Failing the
 	// round over it would drop figures the election has no say in.
-	exporting, err := p.exporting(ctx)
+	var exporting bool
+	if election != nil {
+		exporting, err = election.elected, election.err
+	} else {
+		exporting, err = p.exporting(ctx)
+	}
 	if err != nil {
 		p.logRoleFailure(err)
 		exporting = false

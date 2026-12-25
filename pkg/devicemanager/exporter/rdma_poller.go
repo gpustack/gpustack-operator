@@ -5,6 +5,10 @@ import "context"
 // pollRDMA runs one RDMA link-health sampling round using the shared Ready-Pod election.
 // Non-elected Pods clear any prior snapshot and skip sysfs, netdev, and Generic Netlink reads.
 func (p *Poller) pollRDMA(ctx context.Context) {
+	p.pollRDMAWithElection(ctx, nil)
+}
+
+func (p *Poller) pollRDMAWithElection(ctx context.Context, election *electionResult) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -13,7 +17,15 @@ func (p *Poller) pollRDMA(ctx context.Context) {
 		return
 	}
 
-	elected, err := isNodeExporter(ctx, p.reader, p.nodeName)
+	var (
+		elected bool
+		err     error
+	)
+	if election != nil {
+		elected, err = election.elected, election.err
+	} else {
+		elected, err = p.exporting(ctx)
+	}
 	if err != nil {
 		p.logRDMARoleFailure(err)
 		p.rdmaSnapshot.Store(nil)

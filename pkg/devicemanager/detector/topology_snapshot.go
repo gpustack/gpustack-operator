@@ -36,6 +36,7 @@ type TopologySnapshot struct {
 
 // TopologyReport is the one-shot CLI document encoded by `device-manager topology`.
 type TopologyReport struct {
+	// Timestamp records when the one-shot topology report pass completed.
 	Timestamp      time.Time                                   `json:"timestamp" yaml:"timestamp"`
 	Topologies     []device.NormalizedTopology                 `json:"topologies" yaml:"topologies"`
 	RDMAPorts      []device.RDMAPortInfo                       `json:"rdmaPorts" yaml:"rdmaPorts"`
@@ -173,8 +174,13 @@ func (d *Detector) DetectTopology(ctx context.Context) *TopologySnapshot {
 
 	ports, err := d.readRDMAPortInfo()
 	if err != nil {
-		logger.V(2).Error(err, "detect physical RDMA port info for topology")
-		ports = []device.RDMAPortInfo{}
+		if prev := d.topologySnapshot.Load(); prev != nil && len(prev.RDMAPorts) > 0 {
+			logger.Error(err, "detect physical RDMA port info for topology, preserving last known ports")
+			ports = slices.Clone(prev.RDMAPorts)
+		} else {
+			logger.Error(err, "detect physical RDMA port info for topology")
+			ports = []device.RDMAPortInfo{}
+		}
 	}
 	return d.detectTopologyWithPorts(ctx, ports)
 }
@@ -328,6 +334,10 @@ func (d *Detector) computeRDMAAffinities(
 				}
 				existing, exists := affMap[key]
 				if !exists {
+					logger.V(2).Info("dropping vendor RDMA affinity override for unknown port",
+						"manufacturer", topo.Manufacturer,
+						"adapter", key.adapter,
+						"port", key.port)
 					continue
 				}
 				if ov.Distance == device.TopologyDistanceUnknown &&
@@ -442,12 +452,8 @@ func (d *Detector) DetectTopologyReport(ctx context.Context) TopologyReport {
 		topoSnap = d.DetectTopology(ctx)
 	}
 
-	ts := topoSnap.Timestamp
-	if ts.IsZero() {
-		ts = healthSnap.Timestamp
-	}
 	report := TopologyReport{
-		Timestamp:      ts,
+		Timestamp:      topoSnap.Timestamp,
 		Topologies:     topoSnap.Topologies,
 		RDMAPorts:      topoSnap.RDMAPorts,
 		RDMAAffinities: topoSnap.RDMAAffinities,
