@@ -46,4 +46,26 @@ data:
               - __meta_kubernetes_endpoint_port_name
             action: keep
             regex: https
+      {{- if .Values.deviceManager.enabled }}
+      - job_name: gpustack-operator-device-manager
+        scheme: https
+        metrics_path: /metrics
+        honor_labels: false
+        tls_config:
+          insecure_skip_verify: true
+        kubernetes_sd_configs:
+          - role: endpoints
+            namespaces:
+              names:
+                - {{ include "gpustack-operator.namespace" . }}
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_service_name
+            action: keep
+            regex: {{ include "gpustack-operator.deviceManager.fullname" . }}
+          - source_labels:
+              - __meta_kubernetes_endpoint_port_name
+            action: keep
+            regex: https
+      {{- end }}
 {{- end }}

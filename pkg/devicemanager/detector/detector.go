@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -56,8 +57,9 @@ type Detector struct {
 	mockNodeName            string
 
 	// lastDetected is the newest groups each manufacturer's detect pass reported, kept so a pass that
-	// FAILS can report what was last detected instead of nothing. Only the detect loop reads or
-	// writes it, so it carries no lock of its own.
+	// FAILS can report what was last detected instead of nothing, and read by MonitorAccelerator to
+	// enrich physical accelerator Index and Model metadata. Only the detect loop and its monitor
+	// closure touch it sequentially on Start's single goroutine, so it carries no lock of its own.
 	lastDetected map[string]device.DevicesGroupList
 
 	// reportedInterfaces is what the last successful report enumerated, so the monitor loop can
@@ -255,6 +257,9 @@ func (d *Detector) DetectAccelerator(
 // Those are named rather than reported as they were last measured: a sample is only worth what its
 // timestamp claims, so a manufacturer that could not be measured is absent from the result. Naming it
 // is what keeps its absence from reading as a device set that shrank.
+//
+// This pass reads lastDetected to enrich Index and Model metadata on the same single loop goroutine
+// as DetectAccelerator, so it is not safe to call concurrently with Start or DetectAccelerator.
 func (d *Detector) MonitorAccelerator(
 	_ context.Context,
 ) (grpListMerged device.MetricsGroupList, unmeasured sets.Set[string]) {
@@ -274,11 +279,100 @@ func (d *Detector) MonitorAccelerator(
 			continue
 		}
 
+		d.enrichAcceleratorMetrics(manufacturer, grpList)
 		grpListMerged = append(grpListMerged, grpList...)
 		logger.Info("monitored accelerators")
 	}
 
 	return grpListMerged, unmeasured
+}
+
+// Close releases resources held by any registered vendor detector that implements io.Closer.
+// Every closer is invoked even if an earlier one returns an error.
+func (d *Detector) Close() error {
+	if d == nil {
+		return nil
+	}
+
+	var errs []error
+	for i := range d.detectors {
+		closer, ok := d.detectors[i].(io.Closer)
+		if !ok {
+			continue
+		}
+		if err := closer.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type _AcceleratorMetadata struct {
+	Index uint32
+	Model string
+}
+
+// enrichAcceleratorMetrics populates Index and empty Model fields on monitored metrics
+// from the latest detected device groups for the matching manufacturer and accelerator ID.
+func (d *Detector) enrichAcceleratorMetrics(manufacturer string, grpList device.MetricsGroupList) {
+	if len(d.lastDetected) == 0 {
+		return
+	}
+
+	metaByKey := make(map[_DeviceGroupKey]_AcceleratorMetadata)
+	addDetected := func(mfr string, groups device.DevicesGroupList) {
+		for i := range groups {
+			groupMfr := groups[i].Manufacturer
+			if groupMfr == "" {
+				groupMfr = mfr
+			}
+			model := groups[i].Name
+			for j := range groups[i].Accelerators {
+				acc := &groups[i].Accelerators[j]
+				if acc.ID == "" {
+					continue
+				}
+				metaByKey[_DeviceGroupKey{Manufacturer: groupMfr, ID: acc.ID}] = _AcceleratorMetadata{
+					Index: acc.Index,
+					Model: model,
+				}
+			}
+		}
+	}
+
+	if detected := d.lastDetected[manufacturer]; len(detected) != 0 {
+		addDetected(manufacturer, detected)
+	}
+	for i := range grpList {
+		mfr := grpList[i].Manufacturer
+		if mfr == "" || mfr == manufacturer {
+			continue
+		}
+		if detected := d.lastDetected[mfr]; len(detected) != 0 {
+			addDetected(mfr, detected)
+		}
+	}
+	if len(metaByKey) == 0 {
+		return
+	}
+
+	for i := range grpList {
+		mfr := grpList[i].Manufacturer
+		if mfr == "" {
+			mfr = manufacturer
+		}
+		for j := range grpList[i].Accelerators {
+			am := &grpList[i].Accelerators[j]
+			meta, ok := metaByKey[_DeviceGroupKey{Manufacturer: mfr, ID: am.ID}]
+			if !ok {
+				continue
+			}
+			am.Index = meta.Index
+			if am.Model == "" {
+				am.Model = meta.Model
+			}
+		}
+	}
 }
 
 // MonitorSnapshot returns the latest accelerator metrics sample stored by the monitor loop,
@@ -381,6 +475,12 @@ func (d *Detector) MonitorRDMAInterfaces(ctx context.Context) bool {
 
 // Start starts the detector to detect and monitor the devices periodically until the context is canceled.
 func (d *Detector) Start(ctx context.Context) error {
+	defer func() {
+		if err := d.Close(); err != nil {
+			logger.Error(err, "close detector")
+		}
+	}()
+
 	holdUntilFirstDetected := !d.noFastFailed && d.manufacturers.Len() == 1
 
 	return waitx.RepeatUntilContextCancel(ctx, d.monitorPeriod, true, func(ctx context.Context) error {

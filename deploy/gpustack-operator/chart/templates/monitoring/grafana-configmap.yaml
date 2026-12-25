@@ -36,7 +36,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-forger
   namespace: {{ include "gpustack-operator.namespace" . }}
   labels:
     {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
@@ -47,4 +47,34 @@ metadata:
 data:
   forger-live-observability.json: |-
 {{ .Files.Get "files/dashboards/forger-live-observability.json" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-devices
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  devices-observability.json: |-
+{{ .Files.Get "files/dashboards/devices-observability.json" | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-instances
+  namespace: {{ include "gpustack-operator.namespace" . }}
+  labels:
+    {{- include "gpustack-operator.grafana.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  instances-observability.json: |-
+{{ .Files.Get "files/dashboards/instances-observability.json" | indent 4 }}
 {{- end }}

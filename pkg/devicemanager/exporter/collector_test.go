@@ -938,3 +938,511 @@ func gatherAcceleratorSamples(t *testing.T, collector prometheus.Collector) acce
 	}
 	return got
 }
+
+var _NodeAcceleratorFamilies = []string{
+	"gpustack_accelerator_memory_total_mib",
+	"gpustack_accelerator_memory_used_mib",
+	"gpustack_accelerator_memory_utilization_percent",
+	"gpustack_accelerator_cores_utilization_percent",
+	"gpustack_accelerator_temperature_celsius",
+	"gpustack_accelerator_power_usage_watts",
+	"gpustack_accelerator_unhealthy",
+}
+
+var _NodeAcceleratorPartitionFamilies = []string{
+	"gpustack_accelerator_partition_memory_total_mib",
+	"gpustack_accelerator_partition_memory_used_mib",
+	"gpustack_accelerator_partition_memory_utilization_percent",
+	"gpustack_accelerator_partition_cores_utilization_percent",
+	"gpustack_accelerator_partition_temperature_celsius",
+	"gpustack_accelerator_partition_power_usage_watts",
+	"gpustack_accelerator_partition_unhealthy",
+}
+
+func nodeMonitorSnapshotFixture(age time.Duration, accelerators ...device.AcceleratorMetrics) *detector.MonitorSnapshot {
+	return &detector.MonitorSnapshot{
+		Timestamp: time.Now().Add(-age),
+		Groups: device.MetricsGroupList{{
+			Manufacturer: "nvidia",
+			Timestamp:    time.Now().Add(-age),
+			Accelerators: accelerators,
+		}},
+	}
+}
+
+func TestCollector_NodeAccelerators(t *testing.T) {
+	allNodeFamilies := append(append([]string{}, _NodeAcceleratorFamilies...), _NodeAcceleratorPartitionFamilies...)
+
+	testCases := []struct {
+		name           string
+		buildCollector func() prometheus.Collector
+		families       []string
+		wantExposition string
+		wantAbsent     []string
+	}{
+		{
+			name: "whole-card non-MIG accelerator emits all 7 physical card metrics",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:                "gpu-uuid-1",
+					Index:             3,
+					Model:             "NVIDIA-H100",
+					Memory:            81920,
+					MemoryUsage:       1024,
+					MemoryUtilization: 12,
+					CoresUtilization:  34,
+					Temperature:       42,
+					PowerUsage:        120,
+					Unhealthy:         false,
+					MigEnabled:        false,
+				})
+				return collectorFixture(measuredRound(), monitor)
+			},
+			families:   _NodeAcceleratorFamilies,
+			wantAbsent: _NodeAcceleratorPartitionFamilies,
+			wantExposition: `
+# HELP gpustack_accelerator_cores_utilization_percent The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.
+# TYPE gpustack_accelerator_cores_utilization_percent gauge
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 34
+# HELP gpustack_accelerator_memory_total_mib The total memory of the physical accelerator in MiB.
+# TYPE gpustack_accelerator_memory_total_mib gauge
+gpustack_accelerator_memory_total_mib{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 81920
+# HELP gpustack_accelerator_memory_used_mib The memory currently used on the physical accelerator in MiB.
+# TYPE gpustack_accelerator_memory_used_mib gauge
+gpustack_accelerator_memory_used_mib{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 1024
+# HELP gpustack_accelerator_memory_utilization_percent The memory utilization of the physical accelerator, in percent.
+# TYPE gpustack_accelerator_memory_utilization_percent gauge
+gpustack_accelerator_memory_utilization_percent{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 12
+# HELP gpustack_accelerator_power_usage_watts The power usage of the physical accelerator in Watts.
+# TYPE gpustack_accelerator_power_usage_watts gauge
+gpustack_accelerator_power_usage_watts{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 120
+# HELP gpustack_accelerator_temperature_celsius The temperature of the physical accelerator in Celsius.
+# TYPE gpustack_accelerator_temperature_celsius gauge
+gpustack_accelerator_temperature_celsius{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 42
+# HELP gpustack_accelerator_unhealthy Whether the physical accelerator is unhealthy.
+# TYPE gpustack_accelerator_unhealthy gauge
+gpustack_accelerator_unhealthy{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 0
+`,
+		},
+		{
+			name: "MIG-enabled physical card emits 6 metrics and omits cores utilization",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:                "gpu-uuid-1",
+					Index:             1,
+					Model:             "NVIDIA-H100",
+					Memory:            81920,
+					MemoryUsage:       16384,
+					MemoryUtilization: 20,
+					CoresUtilization:  0,
+					Temperature:       45,
+					PowerUsage:        150,
+					Unhealthy:         true,
+					MigEnabled:        true,
+				})
+				return collectorFixture(nil, monitor)
+			},
+			families: []string{
+				"gpustack_accelerator_memory_total_mib",
+				"gpustack_accelerator_memory_used_mib",
+				"gpustack_accelerator_memory_utilization_percent",
+				"gpustack_accelerator_temperature_celsius",
+				"gpustack_accelerator_power_usage_watts",
+				"gpustack_accelerator_unhealthy",
+			},
+			wantAbsent: append([]string{"gpustack_accelerator_cores_utilization_percent"}, _NodeAcceleratorPartitionFamilies...),
+			wantExposition: `
+# HELP gpustack_accelerator_memory_total_mib The total memory of the physical accelerator in MiB.
+# TYPE gpustack_accelerator_memory_total_mib gauge
+gpustack_accelerator_memory_total_mib{id="gpu-uuid-1",index="1",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 81920
+# HELP gpustack_accelerator_memory_used_mib The memory currently used on the physical accelerator in MiB.
+# TYPE gpustack_accelerator_memory_used_mib gauge
+gpustack_accelerator_memory_used_mib{id="gpu-uuid-1",index="1",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 16384
+# HELP gpustack_accelerator_memory_utilization_percent The memory utilization of the physical accelerator, in percent.
+# TYPE gpustack_accelerator_memory_utilization_percent gauge
+gpustack_accelerator_memory_utilization_percent{id="gpu-uuid-1",index="1",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 20
+# HELP gpustack_accelerator_power_usage_watts The power usage of the physical accelerator in Watts.
+# TYPE gpustack_accelerator_power_usage_watts gauge
+gpustack_accelerator_power_usage_watts{id="gpu-uuid-1",index="1",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 150
+# HELP gpustack_accelerator_temperature_celsius The temperature of the physical accelerator in Celsius.
+# TYPE gpustack_accelerator_temperature_celsius gauge
+gpustack_accelerator_temperature_celsius{id="gpu-uuid-1",index="1",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 45
+# HELP gpustack_accelerator_unhealthy Whether the physical accelerator is unhealthy.
+# TYPE gpustack_accelerator_unhealthy gauge
+gpustack_accelerator_unhealthy{id="gpu-uuid-1",index="1",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 1
+`,
+		},
+		{
+			name: "live MIG partitions emit cores utilization when non-nil including zero and omit when nil",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:         "gpu-uuid-1",
+					Index:      2,
+					Model:      "NVIDIA-H100",
+					Memory:     81920,
+					MigEnabled: true,
+					Partitions: []device.AcceleratorPartitionMetrics{
+						{
+							ID:                "MIG-1",
+							GPUInstanceID:     1,
+							Memory:            10240,
+							MemoryUsage:       2048,
+							MemoryUtilization: 20,
+							CoresUtilization:  ptr.To[uint32](0),
+							Temperature:       50,
+							PowerUsage:        180,
+							Unhealthy:         false,
+						},
+						{
+							ID:                "MIG-2",
+							GPUInstanceID:     2,
+							Memory:            20480,
+							MemoryUsage:       4096,
+							MemoryUtilization: 20,
+							CoresUtilization:  nil,
+							Temperature:       51,
+							PowerUsage:        185,
+							Unhealthy:         true,
+						},
+					},
+				})
+				return collectorFixture(nil, monitor)
+			},
+			families:   _NodeAcceleratorPartitionFamilies,
+			wantAbsent: []string{"gpustack_accelerator_cores_utilization_percent"},
+			wantExposition: `
+# HELP gpustack_accelerator_partition_cores_utilization_percent The compute utilization of the hardware partition, in percent; omitted when unmeasured.
+# TYPE gpustack_accelerator_partition_cores_utilization_percent gauge
+gpustack_accelerator_partition_cores_utilization_percent{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 0
+# HELP gpustack_accelerator_partition_memory_total_mib The total memory of the hardware partition in MiB.
+# TYPE gpustack_accelerator_partition_memory_total_mib gauge
+gpustack_accelerator_partition_memory_total_mib{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 10240
+gpustack_accelerator_partition_memory_total_mib{gpu_instance_id="2",id="MIG-2",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 20480
+# HELP gpustack_accelerator_partition_memory_used_mib The memory currently used on the hardware partition in MiB.
+# TYPE gpustack_accelerator_partition_memory_used_mib gauge
+gpustack_accelerator_partition_memory_used_mib{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 2048
+gpustack_accelerator_partition_memory_used_mib{gpu_instance_id="2",id="MIG-2",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 4096
+# HELP gpustack_accelerator_partition_memory_utilization_percent The memory utilization of the hardware partition, in percent.
+# TYPE gpustack_accelerator_partition_memory_utilization_percent gauge
+gpustack_accelerator_partition_memory_utilization_percent{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 20
+gpustack_accelerator_partition_memory_utilization_percent{gpu_instance_id="2",id="MIG-2",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 20
+# HELP gpustack_accelerator_partition_power_usage_watts The power usage of the parent accelerator in Watts.
+# TYPE gpustack_accelerator_partition_power_usage_watts gauge
+gpustack_accelerator_partition_power_usage_watts{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 180
+gpustack_accelerator_partition_power_usage_watts{gpu_instance_id="2",id="MIG-2",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 185
+# HELP gpustack_accelerator_partition_temperature_celsius The temperature of the parent accelerator in Celsius.
+# TYPE gpustack_accelerator_partition_temperature_celsius gauge
+gpustack_accelerator_partition_temperature_celsius{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 50
+gpustack_accelerator_partition_temperature_celsius{gpu_instance_id="2",id="MIG-2",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 51
+# HELP gpustack_accelerator_partition_unhealthy Whether the parent accelerator is unhealthy.
+# TYPE gpustack_accelerator_partition_unhealthy gauge
+gpustack_accelerator_partition_unhealthy{gpu_instance_id="1",id="MIG-1",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 0
+gpustack_accelerator_partition_unhealthy{gpu_instance_id="2",id="MIG-2",index="2",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 1
+`,
+		},
+		{
+			name: "emits physical and partition metrics with zero instances",
+			buildCollector: func() prometheus.Collector {
+				r := measuredRound()
+				r.Snapshot.Instances = nil
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:         "gpu-uuid-1",
+					Index:      0,
+					Model:      "NVIDIA-H100",
+					Memory:     81920,
+					MigEnabled: true,
+					Partitions: []device.AcceleratorPartitionMetrics{{
+						ID:               "MIG-1",
+						GPUInstanceID:    1,
+						Memory:           10240,
+						CoresUtilization: ptr.To[uint32](55),
+					}},
+				})
+				return collectorFixture(r, monitor)
+			},
+			families: []string{
+				"gpustack_accelerator_memory_total_mib",
+				"gpustack_accelerator_partition_cores_utilization_percent",
+			},
+			wantExposition: `
+# HELP gpustack_accelerator_memory_total_mib The total memory of the physical accelerator in MiB.
+# TYPE gpustack_accelerator_memory_total_mib gauge
+gpustack_accelerator_memory_total_mib{id="gpu-uuid-1",index="0",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 81920
+# HELP gpustack_accelerator_partition_cores_utilization_percent The compute utilization of the hardware partition, in percent; omitted when unmeasured.
+# TYPE gpustack_accelerator_partition_cores_utilization_percent gauge
+gpustack_accelerator_partition_cores_utilization_percent{gpu_instance_id="1",id="MIG-1",index="0",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 55
+`,
+		},
+		{
+			name: "emits physical and partition metrics when round is nil",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:               "gpu-uuid-1",
+					Index:            0,
+					Model:            "NVIDIA-A100",
+					Memory:           40960,
+					CoresUtilization: 67,
+				})
+				return collectorFixture(nil, monitor)
+			},
+			families: []string{"gpustack_accelerator_cores_utilization_percent"},
+			wantExposition: `
+# HELP gpustack_accelerator_cores_utilization_percent The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.
+# TYPE gpustack_accelerator_cores_utilization_percent gauge
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-1",index="0",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-A100",node="node-1"} 67
+`,
+		},
+		{
+			name: "emits physical and partition metrics when kubelet poller round failed",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:               "gpu-uuid-1",
+					Index:            0,
+					Model:            "NVIDIA-A100",
+					Memory:           40960,
+					CoresUtilization: 78,
+				})
+				return collectorFixture(&Round{Duration: time.Second}, monitor)
+			},
+			families: []string{"gpustack_accelerator_cores_utilization_percent"},
+			wantExposition: `
+# HELP gpustack_accelerator_cores_utilization_percent The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.
+# TYPE gpustack_accelerator_cores_utilization_percent gauge
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-1",index="0",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-A100",node="node-1"} 78
+`,
+		},
+		{
+			name: "guards nil poller safely and still emits node accelerator metrics",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:               "gpu-uuid-1",
+					Index:            0,
+					Model:            "NVIDIA-A100",
+					Memory:           40960,
+					CoresUtilization: 44,
+					Partitions: []device.AcceleratorPartitionMetrics{{
+						ID:               "MIG-1",
+						GPUInstanceID:    1,
+						Memory:           10240,
+						CoresUtilization: ptr.To[uint32](12),
+					}},
+				})
+				monitor.Slices = sliceSectionFixture(nil, []detector.SliceDeviceDiagnostics{measuredDevice("gpu-uuid-1")})
+				return NewCollector(nil, func() *detector.MonitorSnapshot { return monitor })
+			},
+			families: []string{
+				"gpustack_accelerator_cores_utilization_percent",
+				"gpustack_accelerator_partition_cores_utilization_percent",
+				_CapabilityFamily,
+			},
+			wantExposition: `
+# HELP gpustack_accelerator_cores_utilization_percent The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.
+# TYPE gpustack_accelerator_cores_utilization_percent gauge
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-1",index="0",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-A100",node=""} 44
+# HELP gpustack_accelerator_partition_cores_utilization_percent The compute utilization of the hardware partition, in percent; omitted when unmeasured.
+# TYPE gpustack_accelerator_partition_cores_utilization_percent gauge
+gpustack_accelerator_partition_cores_utilization_percent{gpu_instance_id="1",id="MIG-1",index="0",manufacturer="nvidia",model="NVIDIA-A100",node="",parent_id="gpu-uuid-1"} 12
+# HELP gpustack_accelerator_process_capability Whether the accelerator's per-process query answered on this node's driver, per entry point, carrying the reason it did not.
+# TYPE gpustack_accelerator_process_capability gauge
+gpustack_accelerator_process_capability{entry_point="cores",id="gpu-uuid-1",manufacturer="nvidia",node="",reason=""} 1
+gpustack_accelerator_process_capability{entry_point="memory",id="gpu-uuid-1",manufacturer="nvidia",node="",reason=""} 1
+`,
+		},
+		{
+			name: "guards empty nodeName safely and still emits node accelerator metrics",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(0, device.AcceleratorMetrics{
+					ID:               "gpu-uuid-1",
+					Index:            0,
+					Model:            "NVIDIA-A100",
+					Memory:           40960,
+					CoresUtilization: 44,
+				})
+				return NewCollector(&Poller{}, func() *detector.MonitorSnapshot { return monitor })
+			},
+			families: []string{"gpustack_accelerator_cores_utilization_percent"},
+			wantExposition: `
+# HELP gpustack_accelerator_cores_utilization_percent The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.
+# TYPE gpustack_accelerator_cores_utilization_percent gauge
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-1",index="0",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-A100",node=""} 44
+`,
+		},
+		{
+			name: "stale MonitorSnapshot omits physical card and partition metrics",
+			buildCollector: func() prometheus.Collector {
+				monitor := nodeMonitorSnapshotFixture(time.Minute, device.AcceleratorMetrics{
+					ID:               "gpu-uuid-1",
+					Index:            0,
+					Model:            "NVIDIA-H100",
+					Memory:           81920,
+					CoresUtilization: 50,
+					Partitions: []device.AcceleratorPartitionMetrics{{
+						ID:               "MIG-1",
+						GPUInstanceID:    1,
+						Memory:           10240,
+						CoresUtilization: ptr.To[uint32](25),
+					}},
+				})
+				return collectorFixture(measuredRound(), monitor)
+			},
+			families:   []string{"gpustack_instance_metrics_collector_success"},
+			wantAbsent: allNodeFamilies,
+			wantExposition: `
+# HELP gpustack_instance_metrics_collector_success Whether the last sampling round of this source succeeded.
+# TYPE gpustack_instance_metrics_collector_success gauge
+gpustack_instance_metrics_collector_success{source="kubelet"} 1
+gpustack_instance_metrics_collector_success{source="snapshot"} 0
+`,
+		},
+		{
+			name: "nil MonitorSnapshot omits physical card and partition metrics",
+			buildCollector: func() prometheus.Collector {
+				return collectorFixture(measuredRound(), nil)
+			},
+			families:   []string{"gpustack_instance_metrics_collector_success"},
+			wantAbsent: allNodeFamilies,
+			wantExposition: `
+# HELP gpustack_instance_metrics_collector_success Whether the last sampling round of this source succeeded.
+# TYPE gpustack_instance_metrics_collector_success gauge
+gpustack_instance_metrics_collector_success{source="kubelet"} 1
+gpustack_instance_metrics_collector_success{source="snapshot"} 0
+`,
+		},
+		{
+			name: "deduplicates cards and partitions and skips empty IDs",
+			buildCollector: func() prometheus.Collector {
+				monitor := &detector.MonitorSnapshot{
+					Timestamp: time.Now(),
+					Groups: device.MetricsGroupList{
+						{
+							Manufacturer: "nvidia",
+							Timestamp:    time.Now(),
+							Accelerators: []device.AcceleratorMetrics{
+								{
+									ID:     "",
+									Index:  9,
+									Model:  "IGNORED",
+									Memory: 12345,
+									Partitions: []device.AcceleratorPartitionMetrics{{
+										ID:            "MIG-orphan",
+										GPUInstanceID: 9,
+										Memory:        1234,
+									}},
+								},
+								{
+									ID:         "gpu-uuid-1",
+									Index:      0,
+									Model:      "NVIDIA-H100",
+									Memory:     81920,
+									MigEnabled: true,
+									Partitions: []device.AcceleratorPartitionMetrics{
+										{ID: "", GPUInstanceID: 0, Memory: 999},
+										{ID: "MIG-1", GPUInstanceID: 1, Memory: 10240},
+										{ID: "MIG-1", GPUInstanceID: 1, Memory: 99999},
+									},
+								},
+								{
+									ID:     "gpu-uuid-1",
+									Index:  0,
+									Model:  "NVIDIA-H100",
+									Memory: 99999,
+								},
+							},
+						},
+						{
+							Manufacturer: "amd",
+							Timestamp:    time.Now(),
+							Accelerators: []device.AcceleratorMetrics{
+								{
+									ID:     "gpu-uuid-1",
+									Index:  0,
+									Model:  "AMD-MI300X",
+									Memory: 196608,
+								},
+							},
+						},
+					},
+				}
+				return collectorFixture(nil, monitor)
+			},
+			families: []string{
+				"gpustack_accelerator_memory_total_mib",
+				"gpustack_accelerator_partition_memory_total_mib",
+			},
+			wantExposition: `
+# HELP gpustack_accelerator_memory_total_mib The total memory of the physical accelerator in MiB.
+# TYPE gpustack_accelerator_memory_total_mib gauge
+gpustack_accelerator_memory_total_mib{id="gpu-uuid-1",index="0",manufacturer="amd",mig_enabled="false",model="AMD-MI300X",node="node-1"} 196608
+gpustack_accelerator_memory_total_mib{id="gpu-uuid-1",index="0",manufacturer="nvidia",mig_enabled="true",model="NVIDIA-H100",node="node-1"} 81920
+# HELP gpustack_accelerator_partition_memory_total_mib The total memory of the hardware partition in MiB.
+# TYPE gpustack_accelerator_partition_memory_total_mib gauge
+gpustack_accelerator_partition_memory_total_mib{gpu_instance_id="1",id="MIG-1",index="0",manufacturer="nvidia",model="NVIDIA-H100",node="node-1",parent_id="gpu-uuid-1"} 10240
+`,
+		},
+		{
+			name: "existing instance, capability, and collector metrics remain unchanged alongside node families",
+			buildCollector: func() prometheus.Collector {
+				monitor := withSlices(sliceSectionFixture(
+					[]detector.SliceUsage{sliceUsageFixture(ptr.To[uint64](6144), ptr.To[uint32](18))},
+					[]detector.SliceDeviceDiagnostics{measuredDevice("gpu-uuid-1")},
+				))
+				monitor.Groups[0].Accelerators[0].Index = 3
+				monitor.Groups[0].Accelerators[0].Model = "NVIDIA-H100"
+				return collectorFixture(slicedRound(), monitor)
+			},
+			families: []string{
+				"gpustack_instance_cpu_used_millicores",
+				"gpustack_instance_accelerator_memory_used_mib",
+				_CapabilityFamily,
+				"gpustack_instance_metrics_collector_success",
+				"gpustack_accelerator_cores_utilization_percent",
+			},
+			wantExposition: `
+# HELP gpustack_accelerator_cores_utilization_percent The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.
+# TYPE gpustack_accelerator_cores_utilization_percent gauge
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-1",index="3",manufacturer="nvidia",mig_enabled="false",model="NVIDIA-H100",node="node-1"} 34
+gpustack_accelerator_cores_utilization_percent{id="gpu-uuid-someone-else",index="0",manufacturer="nvidia",mig_enabled="false",model="",node="node-1"} 0
+# HELP gpustack_accelerator_process_capability Whether the accelerator's per-process query answered on this node's driver, per entry point, carrying the reason it did not.
+# TYPE gpustack_accelerator_process_capability gauge
+gpustack_accelerator_process_capability{entry_point="cores",id="gpu-uuid-1",manufacturer="nvidia",node="node-1",reason=""} 1
+gpustack_accelerator_process_capability{entry_point="memory",id="gpu-uuid-1",manufacturer="nvidia",node="node-1",reason=""} 1
+# HELP gpustack_instance_accelerator_memory_used_mib The memory the Instance was measured holding of that grant in MiB.
+# TYPE gpustack_instance_accelerator_memory_used_mib gauge
+gpustack_instance_accelerator_memory_used_mib{id="gpu-uuid-1",index="3",instance_name="inst",instance_uid="instance-uid-1",manufacturer="nvidia",mode="Sliced",namespace="tenant",node="node-1"} 6144
+# HELP gpustack_instance_cpu_used_millicores The CPU usage of the Instance in milli-cores.
+# TYPE gpustack_instance_cpu_used_millicores gauge
+gpustack_instance_cpu_used_millicores{instance_name="inst",instance_uid="instance-uid-1",namespace="tenant",node="node-1"} 500
+# HELP gpustack_instance_metrics_collector_success Whether the last sampling round of this source succeeded.
+# TYPE gpustack_instance_metrics_collector_success gauge
+gpustack_instance_metrics_collector_success{source="kubelet"} 1
+gpustack_instance_metrics_collector_success{source="snapshot"} 1
+`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.buildCollector()
+
+			registry := prometheus.NewPedanticRegistry()
+			require.NoError(t, registry.Register(c))
+
+			problems, err := testutil.CollectAndLint(c)
+			require.NoError(t, err)
+			assert.Empty(t, problems, "the exposition must lint clean")
+
+			require.NoError(t,
+				testutil.GatherAndCompare(registry, strings.NewReader(tc.wantExposition), tc.families...))
+
+			gathered, err := registry.Gather()
+			require.NoError(t, err)
+			present := make(map[string]int, len(gathered))
+			for _, mf := range gathered {
+				present[mf.GetName()] = len(mf.GetMetric())
+			}
+			for _, absent := range tc.wantAbsent {
+				assert.Zero(t, present[absent], "%s must not be published", absent)
+			}
+		})
+	}
+}

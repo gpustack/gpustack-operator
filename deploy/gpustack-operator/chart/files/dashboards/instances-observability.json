@@ -1,0 +1,1845 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Fleet-wide and single-Instance observability for GPU Instances across Exclusive, Shared, Sliced, and Partitioned allocations.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 101,
+      "type": "stat",
+      "title": "Instances",
+      "description": "Running GPU Instances matching the selected namespace, node, mode, and instance filters.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "dark-blue",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(count by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "type": "stat",
+      "title": "Grants by Mode",
+      "description": "Count of accelerator grants held by selected Instances, broken down by allocation mode.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count by (mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "instant": true,
+          "legendFormat": "{{mode}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "type": "stat",
+      "title": "Avg Compute",
+      "description": "Mean compute utilization across allocated Instance accelerators.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 30
+              },
+              {
+                "color": "orange",
+                "value": 85
+              },
+              {
+                "color": "red",
+                "value": 100
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg(gpustack_instance_accelerator_cores_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 104,
+      "type": "stat",
+      "title": "VRAM Used",
+      "description": "Total accelerator memory currently held by selected Instances.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "decimals": 1,
+          "noValue": "-",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(gpustack_instance_accelerator_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 105,
+      "type": "stat",
+      "title": "Unhealthy",
+      "description": "Allocated Instance accelerators whose underlying physical card is reporting unhealthy.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 16,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 106,
+      "type": "stat",
+      "title": "Over-Cap Slices",
+      "description": "Sliced Instance allocations currently exceeding 100% of their granted compute allowance.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "0",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "count(gpustack_instance_accelerator_cores_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=\"Sliced\",mode=~\"$mode\",instance_name=~\"$instance_name\"} > 100) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 201,
+      "type": "table",
+      "title": "GPU Instances",
+      "description": "Per-Instance resource and accelerator summary. Click an Instance name to focus all charts below.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "options": {
+        "cellHeight": "sm",
+        "enablePagination": true,
+        "showHeader": true,
+        "sortBy": [
+          {
+            "desc": false,
+            "displayName": "Namespace"
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "AccelMemTotal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "AccelMemUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_memory_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "AccelMemUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "avg by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_cores_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "AccelCoresUtil"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "format": "table",
+          "instant": true,
+          "refId": "Unhealthy"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node) (gpustack_instance_cpu_used_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"}) * on (namespace, instance_name, node) group_right() (0 * count by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "CPUUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node) (gpustack_instance_cpu_total_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"}) * on (namespace, instance_name, node) group_right() (0 * count by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "CPUTotal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node) (gpustack_instance_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"}) * on (namespace, instance_name, node) group_right() (0 * count by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "RAMUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node) (gpustack_instance_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"}) * on (namespace, instance_name, node) group_right() (0 * count by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "RAMTotal"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node) (gpustack_instance_storage_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"}) * on (namespace, instance_name, node) group_right() (0 * count by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "StorageUsed"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "max by (namespace, instance_name, node) (gpustack_instance_storage_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"}) * on (namespace, instance_name, node) group_right() (0 * count by (namespace, instance_name, node, mode) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}) + 1)",
+          "format": "table",
+          "instant": true,
+          "refId": "StorageTotal"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "namespace": 0,
+              "instance_name": 1,
+              "node": 2,
+              "mode": 3,
+              "Value #CPUUsed": 4,
+              "Value #CPUTotal": 5,
+              "Value #RAMUsed": 6,
+              "Value #RAMTotal": 7,
+              "Value #StorageUsed": 8,
+              "Value #StorageTotal": 9,
+              "Value #AccelMemUsed": 10,
+              "Value #AccelMemTotal": 11,
+              "Value #AccelMemUtil": 12,
+              "Value #AccelCoresUtil": 13,
+              "Value #Unhealthy": 14
+            },
+            "renameByName": {
+              "namespace": "Namespace",
+              "instance_name": "Instance",
+              "node": "Node",
+              "mode": "Mode",
+              "Value #CPUUsed": "CPU Used",
+              "Value #CPUTotal": "CPU Cap",
+              "Value #RAMUsed": "RAM Used",
+              "Value #RAMTotal": "RAM Cap",
+              "Value #StorageUsed": "Disk Used",
+              "Value #StorageTotal": "Disk Cap",
+              "Value #AccelMemUsed": "VRAM Used",
+              "Value #AccelMemTotal": "VRAM Cap",
+              "Value #AccelMemUtil": "VRAM %",
+              "Value #AccelCoresUtil": "Cores %",
+              "Value #Unhealthy": "Health"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "noValue": "-"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Instance"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 140
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Focus on ${__value.raw}",
+                    "url": "/d/gpustack-instances-observability?var-namespace=${__data.fields.Namespace}&var-instance_name=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Mode"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Exclusive": {
+                        "color": "blue",
+                        "index": 0
+                      },
+                      "Shared": {
+                        "color": "purple",
+                        "index": 1
+                      },
+                      "Sliced": {
+                        "color": "orange",
+                        "index": 2
+                      },
+                      "Partitioned": {
+                        "color": "green",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 95
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^CPU (Used|Cap)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: m"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 85
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(RAM|Disk|VRAM) (Used|Cap)$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "mbytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.width",
+                "value": 92
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "VRAM %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.width",
+                "value": 78
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cores %"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "text",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 100.1
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 78
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Health"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "color": "green",
+                        "index": 0,
+                        "text": "HEALTHY"
+                      },
+                      "1": {
+                        "color": "red",
+                        "index": 1,
+                        "text": "UNHEALTHY"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "mode": "basic",
+                  "type": "color-background"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Namespace"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 98
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Node"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 150
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 300,
+      "type": "row",
+      "title": "Focused Telemetry ($namespace / $instance_name)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "panels": []
+    },
+    {
+      "id": 301,
+      "type": "timeseries",
+      "title": "Accelerator Compute (%)",
+      "description": "Compute utilization of each allocated accelerator grant across Exclusive, Shared, Sliced, and Partitioned modes (may exceed 100% on uncapped Sliced grants).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 100
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true,
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_accelerator_cores_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
+          "legendFormat": "{{namespace}}/{{instance_name}} [{{mode}}] #{{index}} ({{id}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 302,
+      "type": "timeseries",
+      "title": "Accelerator VRAM (%)",
+      "description": "Used memory over granted memory per Instance accelerator.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "custom": {
+            "axisSoftMax": 100,
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_accelerator_memory_utilization_percent{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
+          "legendFormat": "{{namespace}}/{{instance_name}} [{{mode}}] #{{index}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 303,
+      "type": "timeseries",
+      "title": "Accelerator VRAM (MiB)",
+      "description": "Solid lines show measured accelerator memory used; dashed lines show granted memory quota.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "Granted"
+            },
+            "properties": [
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    6,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_accelerator_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
+          "legendFormat": "used {{namespace}}/{{instance_name}} #{{index}}",
+          "refId": "Used"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_accelerator_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
+          "legendFormat": "grant {{namespace}}/{{instance_name}} #{{index}}",
+          "refId": "Granted"
+        }
+      ]
+    },
+    {
+      "id": 304,
+      "type": "timeseries",
+      "title": "CPU Usage (millicores)",
+      "description": "Pod CPU usage against declared CPU limit.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: m",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "Limit"
+            },
+            "properties": [
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    6,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_cpu_used_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "legendFormat": "used {{namespace}}/{{instance_name}}",
+          "refId": "Used"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_cpu_total_millicores{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "legendFormat": "limit {{namespace}}/{{instance_name}}",
+          "refId": "Limit"
+        }
+      ]
+    },
+    {
+      "id": 305,
+      "type": "timeseries",
+      "title": "Host RAM (MiB)",
+      "description": "Pod working set memory usage against declared memory limit.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "Limit"
+            },
+            "properties": [
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    6,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_memory_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "legendFormat": "used {{namespace}}/{{instance_name}}",
+          "refId": "Used"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_memory_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "legendFormat": "limit {{namespace}}/{{instance_name}}",
+          "refId": "Limit"
+        }
+      ]
+    },
+    {
+      "id": 306,
+      "type": "timeseries",
+      "title": "Storage (MiB)",
+      "description": "Pod ephemeral storage usage against declared ephemeral storage limit.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 30
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "mbytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "gradientMode": "opacity",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "Limit"
+            },
+            "properties": [
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "dash": [
+                    6,
+                    6
+                  ],
+                  "fill": "dash"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_storage_used_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "legendFormat": "used {{namespace}}/{{instance_name}}",
+          "refId": "Used"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "gpustack_instance_storage_total_mib{namespace=~\"$namespace\",node=~\"$node\",instance_name=~\"$instance_name\"} and on (namespace, instance_name, node) max by (namespace, instance_name, node) (gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"})",
+          "legendFormat": "limit {{namespace}}/{{instance_name}}",
+          "refId": "Limit"
+        }
+      ]
+    },
+    {
+      "id": 400,
+      "type": "row",
+      "title": "Diagnostics",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 37
+      },
+      "panels": [
+        {
+          "id": 401,
+          "type": "timeseries",
+          "title": "Collector Health",
+          "description": "Last sampling round status per Device Manager source (kubelet and snapshot).",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 38
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "min": 0,
+              "max": 1,
+              "decimals": 0,
+              "mappings": [
+                {
+                  "type": "value",
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "FAIL"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "OK"
+                    }
+                  }
+                }
+              ],
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 15,
+                "lineInterpolation": "stepAfter",
+                "lineWidth": 2,
+                "showPoints": "never"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "asc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "gpustack_instance_metrics_collector_success",
+              "legendFormat": "{{instance}} ({{source}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 402,
+          "type": "timeseries",
+          "title": "Collector Duration (s)",
+          "description": "Sampling round duration for Device Manager kubelet poller.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 38
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "gpustack_instance_metrics_collector_duration_seconds",
+              "legendFormat": "{{instance}} ({{source}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 403,
+          "type": "table",
+          "title": "Process Capability",
+          "description": "Per-node driver capability for per-process memory and compute telemetry.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 24,
+            "x": 0,
+            "y": 44
+          },
+          "options": {
+            "cellHeight": "sm",
+            "enablePagination": true,
+            "showHeader": true
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "max by (node, manufacturer, id, entry_point, reason) (gpustack_accelerator_process_capability{node=~\"$node\"})",
+              "format": "table",
+              "instant": true,
+              "refId": "A"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true
+                },
+                "indexByName": {
+                  "node": 0,
+                  "manufacturer": 1,
+                  "id": 2,
+                  "entry_point": 3,
+                  "reason": 4,
+                  "Value": 5
+                },
+                "renameByName": {
+                  "node": "Node",
+                  "manufacturer": "Manufacturer",
+                  "id": "Device ID",
+                  "entry_point": "Entry Point",
+                  "reason": "Reason",
+                  "Value": "Status"
+                }
+              }
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                },
+                "inspect": false
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "Status"
+                },
+                "properties": [
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "0": {
+                            "color": "red",
+                            "index": 0,
+                            "text": "UNAVAILABLE"
+                          },
+                          "1": {
+                            "color": "green",
+                            "index": 1,
+                            "text": "OK"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "mode": "basic",
+                      "type": "color-background"
+                    }
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 120
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": 404,
+          "type": "timeseries",
+          "title": "Accelerator Temp (°C)",
+          "description": "Whole-card temperature of accelerators allocated to selected Instances (parent-card debug context).",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 0,
+            "y": 50
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "celsius",
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "gpustack_instance_accelerator_temperature_celsius{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
+              "legendFormat": "{{namespace}}/{{instance_name}} #{{index}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "id": 405,
+          "type": "timeseries",
+          "title": "Accelerator Power (W)",
+          "description": "Whole-card power draw of accelerators allocated to selected Instances (parent-card debug context).",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "gridPos": {
+            "h": 6,
+            "w": 12,
+            "x": 12,
+            "y": 50
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "watt",
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              },
+              "expr": "gpustack_instance_accelerator_power_usage_watts{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\",instance_name=~\"$instance_name\"}",
+              "legendFormat": "{{namespace}}/{{instance_name}} #{{index}}",
+              "refId": "A"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": [
+    "gpustack",
+    "instances",
+    "accelerators"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_instance_accelerator_unhealthy, namespace)",
+        "includeAll": true,
+        "label": "Namespace",
+        "multi": true,
+        "name": "namespace",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_instance_accelerator_unhealthy, namespace)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\"}, node)",
+        "includeAll": true,
+        "label": "Node",
+        "multi": true,
+        "name": "node",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\"}, node)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\"}, mode)",
+        "includeAll": true,
+        "label": "Mode",
+        "multi": true,
+        "name": "mode",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\"}, mode)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "definition": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\"}, instance_name)",
+        "includeAll": true,
+        "label": "Instance",
+        "multi": false,
+        "name": "instance_name",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(gpustack_instance_accelerator_unhealthy{namespace=~\"$namespace\",node=~\"$node\",mode=~\"$mode\"}, instance_name)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "GPUStack GPU Instances",
+  "uid": "gpustack-instances-observability",
+  "version": 1
+}

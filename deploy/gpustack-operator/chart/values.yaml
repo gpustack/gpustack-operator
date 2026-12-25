@@ -1469,8 +1469,11 @@ topograph:
 # using their own monitoring stack without port or lifecycle conflicts.
 observability:
   standaloneMonitoring:
-    # -- Deploy standalone Prometheus 3.5.1 and Grafana 12.2.4 with the Forger live observability
-    # dashboard preloaded. Keep false in production clusters that already provide monitoring.
+    # -- Deploy standalone Prometheus 3.5.1 (scraping both worker and device-manager HTTPS
+    # /metrics endpoints, and automatically admitted by device-manager NetworkPolicy when
+    # deviceManager.networkPolicy.enabled is true) and Grafana 12.2.4 with per-module dashboards
+    # preloaded under /etc/dashboards/{forger,devices,instances}. Keep false in production clusters
+    # that already provide monitoring.
     enabled: false
     prometheus:
       image:
@@ -1483,15 +1486,17 @@ observability:
         # @schema
         # -- Image pull policy for standalone Prometheus.
         pullPolicy: IfNotPresent
-      # -- Scrape interval for the worker HTTPS /metrics endpoint.
+      # -- Scrape interval for the worker and device-manager HTTPS /metrics endpoints.
       scrapeInterval: 15s
       # -- TSDB retention duration for standalone Prometheus (emptyDir storage).
       retention: 24h
       # -- Skip TLS certificate verification when scraping the worker HTTPS :443 endpoint in
-      # standalone dev/test clusters with self-signed certificates. When false, caConfigMapName must be set.
+      # standalone dev/test clusters with self-signed certificates. When false, caConfigMapName must
+      # be set for the worker job; the device-manager job always uses insecure_skip_verify: true
+      # because device-manager serves ephemeral self-signed certificates.
       insecureSkipVerify: true
       # -- Optional ConfigMap name containing a worker CA bundle at key ca.crt when
-      # insecureSkipVerify is false.
+      # insecureSkipVerify is false (scoped to the worker scrape job).
       caConfigMapName: ""
       # -- Service port exposed by standalone Prometheus.
       port: 9090

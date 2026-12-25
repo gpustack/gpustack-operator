@@ -1,6 +1,10 @@
 package nvidia
 
 import (
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -34,8 +38,14 @@ func addressed(id, profile string, start, length int32) device.AcceleratorPartit
 }
 
 // read is one partition's answer about itself, as its own MIG device handle reports it.
-func read(id string, totalBytes, usedBytes uint64) migPartition {
-	return migPartition{id: id, totalBytes: totalBytes, usedBytes: usedBytes}
+func read(id string, totalBytes, usedBytes uint64, cores *uint32, coresReason device.AcceleratorProcessReason) migPartition {
+	return migPartition{
+		id:           id,
+		totalBytes:   totalBytes,
+		usedBytes:    usedBytes,
+		coresPercent: cores,
+		coresReason:  coresReason,
+	}
 }
 
 // addressableSource is a partitioned card that answers for the partitions it carries and for no
@@ -60,9 +70,11 @@ func addressableSource(carried map[string]migPartition) migPartitionSource {
 func TestResolvePartitions(t *testing.T) {
 	// Two 1g partitions of one card and one 3g, as the driver names them.
 	carried := map[string]migPartition{
-		"MIG-aaa": read("MIG-aaa", 10<<30, 0),
-		"MIG-bbb": read("MIG-bbb", 10<<30, 6<<30),
-		"MIG-ccc": read("MIG-ccc", 40<<30, 2<<30),
+		"MIG-aaa": read("MIG-aaa", 10<<30, 0, ptr.To[uint32](0), device.AcceleratorProcessReasonNone),
+		"MIG-bbb": read("MIG-bbb", 10<<30, 6<<30, ptr.To[uint32](64), device.AcceleratorProcessReasonNone),
+		"MIG-ccc": read("MIG-ccc", 40<<30, 2<<30, nil, device.AcceleratorProcessReasonUnsupported),
+		"MIG-ddd": read("MIG-ddd", 10<<30, 1<<30, nil, device.AcceleratorProcessReasonPermission),
+		"MIG-eee": read("MIG-eee", 10<<30, 1<<30, nil, device.AcceleratorProcessReasonDriverError),
 	}
 
 	cases := []struct {
@@ -72,34 +84,37 @@ func TestResolvePartitions(t *testing.T) {
 		want     []device.AcceleratorPartition
 	}{
 		{
-			name:     "a busy partition names and sizes itself off its own handle",
+			name:     "a busy partition names and sizes itself with GPM compute utilization",
 			requests: []device.AcceleratorPartitionRequest{addressed("MIG-bbb", "1g.10gb", 1, 1)},
 			source:   func() migPartitionSource { return addressableSource(carried) },
 			want: []device.AcceleratorPartition{{
-				DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(1, 1),
-				// Its own, not a sibling partition's and not the card's sum.
+				DeviceID:         "GPU-0",
+				Profile:          "1g.10gb",
+				Placements:       placement(1, 1),
 				ID:               "MIG-bbb",
 				MemoryTotalBytes: ptr.To[uint64](10 << 30),
 				MemoryUsedBytes:  ptr.To[uint64](6 << 30),
-				CoresReason:      device.AcceleratorProcessReasonUnsupported,
+				CoresPercent:     ptr.To[uint32](64),
+				CoresReason:      device.AcceleratorProcessReasonNone,
 			}},
 		},
 		{
-			// The whole point of addressing rather than looking up by process: nothing runs here, and
-			// the partition is still nameable, so its figure is a measured zero rather than an absence.
-			name:     "an idle partition reports zero, not absent",
+			name:     "an idle partition reports zero memory and zero compute, not absent",
 			requests: []device.AcceleratorPartitionRequest{addressed("MIG-aaa", "1g.10gb", 0, 1)},
 			source:   func() migPartitionSource { return addressableSource(carried) },
 			want: []device.AcceleratorPartition{{
-				DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(0, 1),
+				DeviceID:         "GPU-0",
+				Profile:          "1g.10gb",
+				Placements:       placement(0, 1),
 				ID:               "MIG-aaa",
 				MemoryTotalBytes: ptr.To[uint64](10 << 30),
 				MemoryUsedBytes:  ptr.To[uint64](0),
-				CoresReason:      device.AcceleratorProcessReasonUnsupported,
+				CoresPercent:     ptr.To[uint32](0),
+				CoresReason:      device.AcceleratorProcessReasonNone,
 			}},
 		},
 		{
-			name: "two partitions of one card are each read on their own handle",
+			name: "two partitions of one card preserve per-partition GPM measurements and reasons",
 			requests: []device.AcceleratorPartitionRequest{
 				addressed("MIG-bbb", "1g.10gb", 1, 1),
 				addressed("MIG-ccc", "3g.40gb", 4, 4),
@@ -107,14 +122,19 @@ func TestResolvePartitions(t *testing.T) {
 			source: func() migPartitionSource { return addressableSource(carried) },
 			want: []device.AcceleratorPartition{
 				{
-					DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(1, 1),
+					DeviceID:         "GPU-0",
+					Profile:          "1g.10gb",
+					Placements:       placement(1, 1),
 					ID:               "MIG-bbb",
 					MemoryTotalBytes: ptr.To[uint64](10 << 30),
 					MemoryUsedBytes:  ptr.To[uint64](6 << 30),
-					CoresReason:      device.AcceleratorProcessReasonUnsupported,
+					CoresPercent:     ptr.To[uint32](64),
+					CoresReason:      device.AcceleratorProcessReasonNone,
 				},
 				{
-					DeviceID: "GPU-0", Profile: "3g.40gb", Placements: placement(4, 4),
+					DeviceID:         "GPU-0",
+					Profile:          "3g.40gb",
+					Placements:       placement(4, 4),
 					ID:               "MIG-ccc",
 					MemoryTotalBytes: ptr.To[uint64](40 << 30),
 					MemoryUsedBytes:  ptr.To[uint64](2 << 30),
@@ -123,23 +143,55 @@ func TestResolvePartitions(t *testing.T) {
 			},
 		},
 		{
-			name:     "an allocation that recorded no identifier is answered as an absence",
-			requests: []device.AcceleratorPartitionRequest{request("1g.10gb", 0, 1)},
+			name:     "GPM permission refusal reports permission CoresReason",
+			requests: []device.AcceleratorPartitionRequest{addressed("MIG-ddd", "1g.10gb", 0, 1)},
 			source:   func() migPartitionSource { return addressableSource(carried) },
 			want: []device.AcceleratorPartition{{
-				DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(0, 1),
-				MemoryReason: device.AcceleratorProcessReasonDriverError,
-				CoresReason:  device.AcceleratorProcessReasonUnsupported,
+				DeviceID:         "GPU-0",
+				Profile:          "1g.10gb",
+				Placements:       placement(0, 1),
+				ID:               "MIG-ddd",
+				MemoryTotalBytes: ptr.To[uint64](10 << 30),
+				MemoryUsedBytes:  ptr.To[uint64](1 << 30),
+				CoresReason:      device.AcceleratorProcessReasonPermission,
 			}},
 		},
 		{
-			name:     "an identifier the card no longer carries is an absence, never a sibling's figure",
+			name:     "transient GPM failure reports transient driver error CoresReason",
+			requests: []device.AcceleratorPartitionRequest{addressed("MIG-eee", "1g.10gb", 0, 1)},
+			source:   func() migPartitionSource { return addressableSource(carried) },
+			want: []device.AcceleratorPartition{{
+				DeviceID:         "GPU-0",
+				Profile:          "1g.10gb",
+				Placements:       placement(0, 1),
+				ID:               "MIG-eee",
+				MemoryTotalBytes: ptr.To[uint64](10 << 30),
+				MemoryUsedBytes:  ptr.To[uint64](1 << 30),
+				CoresReason:      device.AcceleratorProcessReasonDriverError,
+			}},
+		},
+		{
+			name:     "an allocation that recorded no identifier reports transient driver error for memory and cores",
+			requests: []device.AcceleratorPartitionRequest{request("1g.10gb", 0, 1)},
+			source:   func() migPartitionSource { return addressableSource(carried) },
+			want: []device.AcceleratorPartition{{
+				DeviceID:     "GPU-0",
+				Profile:      "1g.10gb",
+				Placements:   placement(0, 1),
+				MemoryReason: device.AcceleratorProcessReasonDriverError,
+				CoresReason:  device.AcceleratorProcessReasonDriverError,
+			}},
+		},
+		{
+			name:     "an identifier the card no longer carries reports transient driver error for memory and cores",
 			requests: []device.AcceleratorPartitionRequest{addressed("MIG-zzz", "1g.10gb", 0, 1)},
 			source:   func() migPartitionSource { return addressableSource(carried) },
 			want: []device.AcceleratorPartition{{
-				DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(0, 1),
+				DeviceID:     "GPU-0",
+				Profile:      "1g.10gb",
+				Placements:   placement(0, 1),
 				MemoryReason: device.AcceleratorProcessReasonDriverError,
-				CoresReason:  device.AcceleratorProcessReasonUnsupported,
+				CoresReason:  device.AcceleratorProcessReasonDriverError,
 			}},
 		},
 		{
@@ -153,13 +205,15 @@ func TestResolvePartitions(t *testing.T) {
 				return src
 			},
 			want: []device.AcceleratorPartition{{
-				DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(0, 1),
+				DeviceID:     "GPU-0",
+				Profile:      "1g.10gb",
+				Placements:   placement(0, 1),
 				MemoryReason: device.AcceleratorProcessReasonUnsupported,
 				CoresReason:  device.AcceleratorProcessReasonUnsupported,
 			}},
 		},
 		{
-			name:     "a card whose partitions could not be listed reports why",
+			name:     "a card whose partitions could not be listed reports permission for both memory and cores",
 			requests: []device.AcceleratorPartitionRequest{addressed("MIG-aaa", "1g.10gb", 0, 1)},
 			source: func() migPartitionSource {
 				src := addressableSource(carried)
@@ -169,9 +223,11 @@ func TestResolvePartitions(t *testing.T) {
 				return src
 			},
 			want: []device.AcceleratorPartition{{
-				DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(0, 1),
+				DeviceID:     "GPU-0",
+				Profile:      "1g.10gb",
+				Placements:   placement(0, 1),
 				MemoryReason: device.AcceleratorProcessReasonPermission,
-				CoresReason:  device.AcceleratorProcessReasonUnsupported,
+				CoresReason:  device.AcceleratorProcessReasonPermission,
 			}},
 		},
 	}
@@ -188,9 +244,9 @@ func TestResolvePartitions(t *testing.T) {
 // recorded profile name back into a profile id.
 func TestResolvePartitionsReadsEachPartitionOnce(t *testing.T) {
 	carried := map[string]migPartition{
-		"MIG-aaa": read("MIG-aaa", 10<<30, 1<<30),
-		"MIG-bbb": read("MIG-bbb", 10<<30, 2<<30),
-		"MIG-ccc": read("MIG-ccc", 10<<30, 3<<30),
+		"MIG-aaa": read("MIG-aaa", 10<<30, 1<<30, ptr.To[uint32](10), device.AcceleratorProcessReasonNone),
+		"MIG-bbb": read("MIG-bbb", 10<<30, 2<<30, ptr.To[uint32](20), device.AcceleratorProcessReasonNone),
+		"MIG-ccc": read("MIG-ccc", 10<<30, 3<<30, ptr.To[uint32](30), device.AcceleratorProcessReasonNone),
 	}
 	src := addressableSource(carried)
 	reads := 0
@@ -212,15 +268,12 @@ func TestResolvePartitionsReadsEachPartitionOnce(t *testing.T) {
 		require.NotNil(t, got[i].MemoryUsedBytes)
 		assert.Equal(t, want, *got[i].MemoryUsedBytes, "each partition reads its own handle")
 	}
-	// Sibling partitions of one card differ only by their own identifiers, which is what keeps two
-	// of them from collapsing into one entry on the surfaces that report them.
 	assert.Equal(t, []string{"MIG-aaa", "MIG-bbb", "MIG-ccc"},
 		[]string{got[0].ID, got[1].ID, got[2].ID})
 }
 
 // TestDetectorServesPartitions pins that the detector this package constructs is the one the device
-// manager's partition pass will use — the pass reaches it by a type assertion, so a drifted
-// signature would silently disable partition reporting rather than fail to build.
+// manager's partition pass will use.
 func TestDetectorServesPartitions(t *testing.T) {
 	assert.Implements(t, (*device.AcceleratorPartitionDetector)(nil), New(device.DetectorOptions{}))
 }
@@ -255,26 +308,38 @@ func TestMonitorAcceleratorPartitionsUnread(t *testing.T) {
 			assert.Empty(t, grp.Partitions[i].ID)
 			assert.Nil(t, grp.Partitions[i].MemoryTotalBytes)
 			assert.Nil(t, grp.Partitions[i].MemoryUsedBytes)
-			// Transient, not unsupported: nothing here disproves that the driver serves the query.
 			assert.Equal(t, device.AcceleratorProcessReasonDriverError, grp.Partitions[i].MemoryReason)
-			assert.Equal(t, device.AcceleratorProcessReasonUnsupported, grp.Partitions[i].CoresReason)
+			assert.Equal(t, device.AcceleratorProcessReasonDriverError, grp.Partitions[i].CoresReason)
 		}
 	})
 }
 
-// TestUnreadAcceleratorPartitions pins the shape of an answer nothing could be read into, since it is
-// what a consumer's absent-versus-zero decision rests on for the paths that never reach a driver.
+// TestUnreadAcceleratorPartitions pins the shape of an answer nothing could be read into.
 func TestUnreadAcceleratorPartitions(t *testing.T) {
-	got := unreadAcceleratorPartitions(
-		[]device.AcceleratorPartitionRequest{request("1g.10gb", 0, 1)},
-		device.AcceleratorProcessReasonPermission,
-	)
+	cases := []struct {
+		name   string
+		reason device.AcceleratorProcessReason
+	}{
+		{name: "permission", reason: device.AcceleratorProcessReasonPermission},
+		{name: "driver error", reason: device.AcceleratorProcessReasonDriverError},
+		{name: "unsupported", reason: device.AcceleratorProcessReasonUnsupported},
+	}
 
-	assert.Equal(t, []device.AcceleratorPartition{{
-		DeviceID: "GPU-0", Profile: "1g.10gb", Placements: placement(0, 1),
-		MemoryReason: device.AcceleratorProcessReasonPermission,
-		CoresReason:  device.AcceleratorProcessReasonUnsupported,
-	}}, got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := unreadAcceleratorPartitions(
+				[]device.AcceleratorPartitionRequest{request("1g.10gb", 0, 1)},
+				tc.reason,
+			)
+			assert.Equal(t, []device.AcceleratorPartition{{
+				DeviceID:     "GPU-0",
+				Profile:      "1g.10gb",
+				Placements:   placement(0, 1),
+				MemoryReason: tc.reason,
+				CoresReason:  tc.reason,
+			}}, got)
+		})
+	}
 }
 
 func TestReadPartitionMemory(t *testing.T) {
@@ -333,6 +398,102 @@ func TestReadPartitionMemory(t *testing.T) {
 			)
 			assert.Equal(t, c.wantReason, reason)
 			assert.Equal(t, c.wantMem, mem)
+		})
+	}
+}
+
+// TestMonitorAcceleratorPartitionsStandaloneGPM verifies standalone MonitorAcceleratorPartitions
+// falls back to the batched GPM sampler and classifies refusal reasons accurately.
+func TestMonitorAcceleratorPartitionsStandaloneGPM(t *testing.T) {
+	if scenario := os.Getenv("GPUSTACK_TEST_NVML_STANDALONE_PART"); scenario != "" {
+		logPath := os.Getenv("GPUSTACK_TEST_NVML_CALL_LOG")
+		d := New(device.DetectorOptions{})
+		closer, ok := d.(io.Closer)
+		require.True(t, ok)
+		partitioner, ok := d.(device.AcceleratorPartitionDetector)
+		require.True(t, ok)
+
+		reqs := []device.AcceleratorPartitionRequest{
+			{DeviceID: "GPU-0", ID: "MIG-GPU-0-0", Profile: "1g.10gb", Placements: placement(0, 1)},
+			{DeviceID: "GPU-1", ID: "MIG-GPU-1-0", Profile: "1g.10gb", Placements: placement(0, 1)},
+			{DeviceID: "GPU-0", ID: "MIG-missing", Profile: "1g.10gb", Placements: placement(2, 1)},
+		}
+		grp, err := partitioner.MonitorAcceleratorPartitions(true, reqs)
+		require.NoError(t, err)
+		require.Len(t, grp.Partitions, 3)
+
+		byID := make(map[string]device.AcceleratorPartition, len(grp.Partitions))
+		for _, p := range grp.Partitions {
+			key := p.DeviceID + "/" + p.ID
+			if p.ID == "" {
+				key = p.DeviceID + "/missing"
+			}
+			byID[key] = p
+		}
+
+		switch scenario {
+		case "supported":
+			p0 := byID["GPU-0/MIG-GPU-0-0"]
+			require.NotNil(t, p0.CoresPercent)
+			assert.Equal(t, uint32(57), *p0.CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonNone, p0.CoresReason)
+
+			p1 := byID["GPU-1/MIG-GPU-1-0"]
+			require.NotNil(t, p1.CoresPercent)
+			assert.Equal(t, uint32(57), *p1.CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonNone, p1.CoresReason)
+
+			pMiss := byID["GPU-0/missing"]
+			assert.Nil(t, pMiss.CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonDriverError, pMiss.MemoryReason)
+			assert.Equal(t, device.AcceleratorProcessReasonDriverError, pMiss.CoresReason)
+
+		case "no_permission":
+			p0 := byID["GPU-0/MIG-GPU-0-0"]
+			assert.Nil(t, p0.CoresPercent)
+			assert.Equal(t, device.AcceleratorProcessReasonPermission, p0.CoresReason)
+			assert.Equal(t, device.AcceleratorProcessReasonNone, p0.MemoryReason)
+
+		default:
+			t.Fatalf("unknown scenario %q", scenario)
+		}
+
+		require.NoError(t, closer.Close())
+		assert.Equal(t,
+			countCallLogLines(t, logPath, "gpm_sample_alloc:"),
+			countCallLogLines(t, logPath, "gpm_sample_free:"),
+			"Close must free all GPM samples")
+		return
+	}
+
+	dir := compileNVMLFixture(t)
+	cases := []struct {
+		name       string
+		scenario   string
+		gpmSupport string
+	}{
+		{name: "standalone batched GPM succeeds across 2 cards", scenario: "supported", gpmSupport: "1"},
+		{name: "standalone GPM no permission reports permission reason", scenario: "no_permission", gpmSupport: "no_permission"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "nvml_part_calls.log")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMonitorAcceleratorPartitionsStandaloneGPM$", "-test.count=1")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GPUSTACK_TEST_NVML_STANDALONE_PART="+tc.scenario,
+				"GPUSTACK_TEST_NVML_CALL_LOG="+logPath,
+				"GPUSTACK_TEST_NVML_COUNT=2",
+				"GPUSTACK_TEST_NVML_MIG_MODE=enabled",
+				"GPUSTACK_TEST_NVML_MIG_COUNT=1",
+				"GPUSTACK_TEST_NVML_GPM_SUPPORT="+tc.gpmSupport,
+				"GPUSTACK_TEST_NVML_GPM_SM_UTIL=57.2",
+				"LD_LIBRARY_PATH="+dir,
+				"DYLD_LIBRARY_PATH="+dir,
+			)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
 		})
 	}
 }

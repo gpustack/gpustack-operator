@@ -141,6 +141,11 @@ func NewDetectCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("apply config: %w", err)
 			}
+			defer func() {
+				if err := d.Close(); err != nil {
+					logger.Error(err, "close detector")
+				}
+			}()
 
 			enc := yaml.NewEncoder(c.OutOrStdout())
 			enc.SetIndent(4)
@@ -177,6 +182,11 @@ func NewMonitorCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("apply config: %w", err)
 			}
+			defer func() {
+				if err := d.Close(); err != nil {
+					logger.Error(err, "close detector")
+				}
+			}()
 
 			enc := yaml.NewEncoder(c.OutOrStdout())
 			enc.SetIndent(4)

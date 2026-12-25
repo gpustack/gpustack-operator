@@ -2226,3 +2226,409 @@ func TestGetAllowedManufacturers_IncludesIntelOnLinux(t *testing.T) {
 	assert.True(t, allowed.Has(nodefeature.ManufacturerIntel), "intel detector must be registered on linux")
 	assert.Equal(t, known, allowed, "all known acceleratable manufacturers must have linux detectors")
 }
+
+type metricsStubDetector struct {
+	name    string
+	detect  device.DevicesGroupList
+	monitor device.MetricsGroupList
+}
+
+func (s *metricsStubDetector) Name() string {
+	return s.name
+}
+
+func (s *metricsStubDetector) DetectAccelerator(bool) (device.DevicesGroupList, error) {
+	return s.detect, nil
+}
+
+func (s *metricsStubDetector) MonitorAccelerator(bool) (device.MetricsGroupList, error) {
+	out := make(device.MetricsGroupList, len(s.monitor))
+	for i := range s.monitor {
+		out[i] = s.monitor[i]
+		out[i].Accelerators = append([]device.AcceleratorMetrics(nil), s.monitor[i].Accelerators...)
+	}
+	return out, nil
+}
+
+type closingDetector struct {
+	*scriptedDetector
+	closeErr   error
+	closeCalls atomic.Int64
+}
+
+func (c *closingDetector) Close() error {
+	c.closeCalls.Add(1)
+	return c.closeErr
+}
+
+func TestMonitorAcceleratorEnrichesMetadata(t *testing.T) {
+	coresUtil := uint32(64)
+	migParts := []device.AcceleratorPartitionMetrics{
+		{
+			ID:                "MIG-0",
+			GPUInstanceID:     1,
+			Memory:            10240,
+			MemoryUsage:       2048,
+			MemoryUtilization: 20,
+			CoresUtilization:  &coresUtil,
+		},
+	}
+
+	cases := []struct {
+		name      string
+		runDetect bool
+		detectors []device.Detector
+		want      device.MetricsGroupList
+	}{
+		{
+			name:      "enriches index and model across multiple vendors and groups while preserving vendor fields",
+			runDetect: true,
+			detectors: []device.Detector{
+				&metricsStubDetector{
+					name: "nvidia",
+					detect: device.DevicesGroupList{
+						{
+							ID:           "h100",
+							Manufacturer: "nvidia",
+							Name:         "NVIDIA H100 80GB HBM3",
+							Accelerators: []device.Accelerator{
+								{ID: "gpu-0", Index: 0},
+								{ID: "gpu-1", Index: 1},
+							},
+						},
+						{
+							ID:           "l40s",
+							Manufacturer: "nvidia",
+							Name:         "NVIDIA L40S",
+							Accelerators: []device.Accelerator{
+								{ID: "gpu-2", Index: 2},
+							},
+						},
+					},
+					monitor: device.MetricsGroupList{
+						{
+							Manufacturer: "nvidia",
+							Accelerators: []device.AcceleratorMetrics{
+								{
+									ID:         "gpu-0",
+									MigEnabled: true,
+									Partitions: migParts,
+								},
+								{
+									ID:    "gpu-1",
+									Model: "Custom Vendor Model",
+								},
+								{
+									ID:               "gpu-2",
+									CoresUtilization: 55,
+								},
+								{
+									ID: "gpu-unknown",
+								},
+							},
+						},
+					},
+				},
+				&metricsStubDetector{
+					name: "amd",
+					detect: device.DevicesGroupList{
+						{
+							ID:           "mi300x",
+							Manufacturer: "amd",
+							Name:         "AMD Instinct MI300X",
+							Accelerators: []device.Accelerator{
+								{ID: "gpu-0", Index: 0},
+								{ID: "amd-3", Index: 3},
+							},
+						},
+					},
+					monitor: device.MetricsGroupList{
+						{
+							Manufacturer: "amd",
+							Accelerators: []device.AcceleratorMetrics{
+								{ID: "gpu-0"},
+								{ID: "amd-3"},
+							},
+						},
+					},
+				},
+			},
+			want: device.MetricsGroupList{
+				{
+					Manufacturer: "nvidia",
+					Accelerators: []device.AcceleratorMetrics{
+						{
+							ID:         "gpu-0",
+							Index:      0,
+							Model:      "NVIDIA H100 80GB HBM3",
+							MigEnabled: true,
+							Partitions: migParts,
+						},
+						{
+							ID:    "gpu-1",
+							Index: 1,
+							Model: "Custom Vendor Model",
+						},
+						{
+							ID:               "gpu-2",
+							Index:            2,
+							Model:            "NVIDIA L40S",
+							CoresUtilization: 55,
+						},
+						{
+							ID: "gpu-unknown",
+						},
+					},
+				},
+				{
+					Manufacturer: "amd",
+					Accelerators: []device.AcceleratorMetrics{
+						{
+							ID:    "gpu-0",
+							Index: 0,
+							Model: "AMD Instinct MI300X",
+						},
+						{
+							ID:    "amd-3",
+							Index: 3,
+							Model: "AMD Instinct MI300X",
+						},
+					},
+				},
+			},
+		},
+		{
+			name:      "enriches mock multi-vendor groups and empty manufacturer fallback",
+			runDetect: true,
+			detectors: []device.Detector{
+				&metricsStubDetector{
+					name: "mock",
+					detect: device.DevicesGroupList{
+						{
+							ID:           "h100",
+							Manufacturer: "nvidia",
+							Name:         "NVIDIA H100 80GB HBM3",
+							Accelerators: []device.Accelerator{
+								{ID: "mock-nv-0", Index: 0},
+							},
+						},
+						{
+							ID:           "mi300x",
+							Manufacturer: "amd",
+							Name:         "AMD Instinct MI300X",
+							Accelerators: []device.Accelerator{
+								{ID: "mock-amd-1", Index: 1},
+							},
+						},
+						{
+							ID:           "fallback",
+							Manufacturer: "",
+							Name:         "Mock Fallback Model",
+							Accelerators: []device.Accelerator{
+								{ID: "mock-fb-2", Index: 2},
+							},
+						},
+					},
+					monitor: device.MetricsGroupList{
+						{
+							Manufacturer: "nvidia",
+							Accelerators: []device.AcceleratorMetrics{
+								{ID: "mock-nv-0"},
+							},
+						},
+						{
+							Manufacturer: "amd",
+							Accelerators: []device.AcceleratorMetrics{
+								{ID: "mock-amd-1"},
+							},
+						},
+						{
+							Manufacturer: "",
+							Accelerators: []device.AcceleratorMetrics{
+								{ID: "mock-fb-2"},
+							},
+						},
+					},
+				},
+			},
+			want: device.MetricsGroupList{
+				{
+					Manufacturer: "nvidia",
+					Accelerators: []device.AcceleratorMetrics{
+						{
+							ID:    "mock-nv-0",
+							Index: 0,
+							Model: "NVIDIA H100 80GB HBM3",
+						},
+					},
+				},
+				{
+					Manufacturer: "amd",
+					Accelerators: []device.AcceleratorMetrics{
+						{
+							ID:    "mock-amd-1",
+							Index: 1,
+							Model: "AMD Instinct MI300X",
+						},
+					},
+				},
+				{
+					Manufacturer: "",
+					Accelerators: []device.AcceleratorMetrics{
+						{
+							ID:    "mock-fb-2",
+							Index: 2,
+							Model: "Mock Fallback Model",
+						},
+					},
+				},
+			},
+		},
+		{
+			name:      "monitor before detect leaves metrics untouched",
+			runDetect: false,
+			detectors: []device.Detector{
+				&metricsStubDetector{
+					name: "nvidia",
+					monitor: device.MetricsGroupList{
+						{
+							Manufacturer: "nvidia",
+							Accelerators: []device.AcceleratorMetrics{
+								{
+									ID:         "gpu-0",
+									MigEnabled: true,
+									Partitions: migParts,
+								},
+							},
+						},
+					},
+				},
+			},
+			want: device.MetricsGroupList{
+				{
+					Manufacturer: "nvidia",
+					Accelerators: []device.AcceleratorMetrics{
+						{
+							ID:         "gpu-0",
+							MigEnabled: true,
+							Partitions: migParts,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Detector{detectors: tc.detectors}
+			if tc.runDetect {
+				_, unmeasured := d.DetectAccelerator(context.Background())
+				require.Empty(t, unmeasured)
+			}
+
+			got, unmeasured := d.MonitorAccelerator(context.Background())
+			require.Empty(t, unmeasured)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestDetectorClose(t *testing.T) {
+	errFirst := errors.New("first close failed")
+	errSecond := errors.New("second close failed")
+
+	cases := []struct {
+		name         string
+		build        func() (*Detector, []*closingDetector)
+		wantErrs     []error
+		wantNoErr    bool
+		wantAllCalls int64
+	}{
+		{
+			name: "closes all io.Closer detectors and ignores non-closers",
+			build: func() (*Detector, []*closingDetector) {
+				c1 := &closingDetector{scriptedDetector: newScriptedDetector("nvidia", nil, nil)}
+				c2 := &closingDetector{scriptedDetector: newScriptedDetector("thead", nil, nil)}
+				plain := newScriptedDetector("amd", nil, nil)
+				return &Detector{detectors: []device.Detector{c1, plain, c2}}, []*closingDetector{c1, c2}
+			},
+			wantNoErr:    true,
+			wantAllCalls: 1,
+		},
+		{
+			name: "continues closing remaining detectors when an earlier closer errors",
+			build: func() (*Detector, []*closingDetector) {
+				c1 := &closingDetector{scriptedDetector: newScriptedDetector("nvidia", nil, nil), closeErr: errFirst}
+				plain := newScriptedDetector("amd", nil, nil)
+				c2 := &closingDetector{scriptedDetector: newScriptedDetector("thead", nil, nil), closeErr: errSecond}
+				c3 := &closingDetector{scriptedDetector: newScriptedDetector("iluvatar", nil, nil)}
+				return &Detector{detectors: []device.Detector{c1, plain, c2, c3}}, []*closingDetector{c1, c2, c3}
+			},
+			wantErrs:     []error{errFirst, errSecond},
+			wantAllCalls: 1,
+		},
+		{
+			name: "no closers returns nil",
+			build: func() (*Detector, []*closingDetector) {
+				plain := newScriptedDetector("amd", nil, nil)
+				return &Detector{detectors: []device.Detector{plain}}, nil
+			},
+			wantNoErr:    true,
+			wantAllCalls: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, closers := tc.build()
+			err := d.Close()
+			if tc.wantNoErr {
+				assert.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				for _, wantErr := range tc.wantErrs {
+					assert.ErrorIs(t, err, wantErr)
+				}
+			}
+			for _, c := range closers {
+				assert.Equal(t, tc.wantAllCalls, c.closeCalls.Load(), "closer %s must be invoked", c.Name())
+			}
+		})
+	}
+}
+
+func TestDetectorStartClosesDetectorsOnCancel(t *testing.T) {
+	c1 := &closingDetector{
+		scriptedDetector: newScriptedDetector("alpha", []scriptedPass{{groups: groupsFixture("alpha", "dev-0")}}, nil),
+	}
+	c2 := &closingDetector{
+		scriptedDetector: newScriptedDetector("beta", []scriptedPass{{groups: groupsFixture("beta", "dev-0")}}, nil),
+	}
+	d := &Detector{
+		manufacturers: sets.New("alpha", "beta"),
+		noFastFailed:  true,
+		detectors:     []device.Detector{c1, c2},
+		monitorPeriod: 10 * time.Millisecond,
+	}
+
+	t.Setenv("KUBERNETES_NODE_NAME", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = d.Start(ctx)
+	}()
+
+	awaitPasses(t, c1.detected, 1, "detect")
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(detectorTimeout):
+		t.Fatal("Detector.Start did not return after context cancellation")
+	}
+
+	assert.Equal(t, int64(1), c1.closeCalls.Load(), "alpha detector must be closed on shutdown")
+	assert.Equal(t, int64(1), c2.closeCalls.Load(), "beta detector must be closed on shutdown")
+}

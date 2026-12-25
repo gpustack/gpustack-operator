@@ -84,8 +84,14 @@ spec:
               mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml
               subPath: dashboards-provider.yaml
               readOnly: true
-            - name: dashboards
+            - name: dashboards-forger
               mountPath: /etc/dashboards/forger
+              readOnly: true
+            - name: dashboards-devices
+              mountPath: /etc/dashboards/devices
+              readOnly: true
+            - name: dashboards-instances
+              mountPath: /etc/dashboards/instances
               readOnly: true
             - name: data
               mountPath: /var/lib/grafana
@@ -95,9 +101,15 @@ spec:
         - name: provisioning
           configMap:
             name: {{ include "gpustack-operator.grafana.fullname" . }}-provisioning
-        - name: dashboards
+        - name: dashboards-forger
           configMap:
-            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-forger
+        - name: dashboards-devices
+          configMap:
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-devices
+        - name: dashboards-instances
+          configMap:
+            name: {{ include "gpustack-operator.grafana.fullname" . }}-dashboards-instances
         - name: data
           emptyDir: {}
         - name: tmp

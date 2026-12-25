@@ -30,6 +30,16 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $securePort }}
+    {{- if .Values.observability.standaloneMonitoring.enabled }}
+    # Standalone Prometheus scrapes /metrics when enabled.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gpustack-operator.prometheus.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $securePort }}
+    {{- end }}
     {{- with .Values.deviceManager.networkPolicy.scrapers }}
     # Whoever scrapes /metrics.
     - from:

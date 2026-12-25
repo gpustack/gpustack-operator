@@ -1,6 +1,8 @@
 package exporter
 
 import (
+	"strconv"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	worker "gpustack.ai/gpustack/api/worker/v1"
@@ -28,6 +30,14 @@ const (
 // send a reader aggregating by instance_name to an empty result and to the conclusion that the
 // capability is unreported rather than that it was never per-Instance.
 const _CapabilityNamespace = "gpustack_"
+
+const (
+	// _NodeAcceleratorNamespace prefixes the node-level physical accelerator gauge families.
+	_NodeAcceleratorNamespace = "gpustack_accelerator_"
+
+	// _NodeAcceleratorPartitionNamespace prefixes the node-level live MIG partition gauge families.
+	_NodeAcceleratorPartitionNamespace = "gpustack_accelerator_partition_"
+)
 
 // The collector's own gauges name the source they report on: the node kubelet answers for the
 // pod-level figures, the device manager's monitor loop for the accelerator ones.
@@ -67,6 +77,11 @@ func NewCollector(poller *Poller, monitorSnapshot func() *detector.MonitorSnapsh
 	// Instance nor an allocation: two Instances sharing a card have one answer between them, and
 	// giving it Instance labels would publish that one answer twice.
 	capabilityLabels := []string{"node", "manufacturer", "id", "entry_point", "reason"}
+
+	nodeAcceleratorLabels := []string{"node", "manufacturer", "id", "index", "model", "mig_enabled"}
+	nodeAcceleratorPartitionLabels := []string{
+		"node", "manufacturer", "parent_id", "index", "id", "gpu_instance_id", "model",
+	}
 
 	return &instanceCollector{
 		poller:          poller,
@@ -149,6 +164,78 @@ func NewCollector(poller *Poller, monitorSnapshot func() *detector.MonitorSnapsh
 			capabilityLabels, nil,
 		),
 
+		nodeAcceleratorMemoryTotal: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"memory_total_mib",
+			"The total memory of the physical accelerator in MiB.",
+			nodeAcceleratorLabels, nil,
+		),
+		nodeAcceleratorMemoryUsed: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"memory_used_mib",
+			"The memory currently used on the physical accelerator in MiB.",
+			nodeAcceleratorLabels, nil,
+		),
+		nodeAcceleratorMemoryUtilization: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"memory_utilization_percent",
+			"The memory utilization of the physical accelerator, in percent.",
+			nodeAcceleratorLabels, nil,
+		),
+		nodeAcceleratorCoresUtilization: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"cores_utilization_percent",
+			"The compute utilization of the physical accelerator, in percent; omitted when MIG is enabled.",
+			nodeAcceleratorLabels, nil,
+		),
+		nodeAcceleratorTemperature: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"temperature_celsius",
+			"The temperature of the physical accelerator in Celsius.",
+			nodeAcceleratorLabels, nil,
+		),
+		nodeAcceleratorPowerUsage: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"power_usage_watts",
+			"The power usage of the physical accelerator in Watts.",
+			nodeAcceleratorLabels, nil,
+		),
+		nodeAcceleratorUnhealthy: prometheus.NewDesc(
+			_NodeAcceleratorNamespace+"unhealthy",
+			"Whether the physical accelerator is unhealthy.",
+			nodeAcceleratorLabels, nil,
+		),
+
+		nodeAcceleratorPartitionMemoryTotal: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"memory_total_mib",
+			"The total memory of the hardware partition in MiB.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+		nodeAcceleratorPartitionMemoryUsed: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"memory_used_mib",
+			"The memory currently used on the hardware partition in MiB.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+		nodeAcceleratorPartitionMemoryUtilization: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"memory_utilization_percent",
+			"The memory utilization of the hardware partition, in percent.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+		nodeAcceleratorPartitionCoresUtilization: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"cores_utilization_percent",
+			"The compute utilization of the hardware partition, in percent; omitted when unmeasured.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+		nodeAcceleratorPartitionTemperature: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"temperature_celsius",
+			"The temperature of the parent accelerator in Celsius.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+		nodeAcceleratorPartitionPowerUsage: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"power_usage_watts",
+			"The power usage of the parent accelerator in Watts.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+		nodeAcceleratorPartitionUnhealthy: prometheus.NewDesc(
+			_NodeAcceleratorPartitionNamespace+"unhealthy",
+			"Whether the parent accelerator is unhealthy.",
+			nodeAcceleratorPartitionLabels, nil,
+		),
+
 		success: prometheus.NewDesc(
 			_CollectorNamespace+"success",
 			"Whether the last sampling round of this source succeeded.",
@@ -183,6 +270,22 @@ type instanceCollector struct {
 
 	processCapability *prometheus.Desc
 
+	nodeAcceleratorMemoryTotal       *prometheus.Desc
+	nodeAcceleratorMemoryUsed        *prometheus.Desc
+	nodeAcceleratorMemoryUtilization *prometheus.Desc
+	nodeAcceleratorCoresUtilization  *prometheus.Desc
+	nodeAcceleratorTemperature       *prometheus.Desc
+	nodeAcceleratorPowerUsage        *prometheus.Desc
+	nodeAcceleratorUnhealthy         *prometheus.Desc
+
+	nodeAcceleratorPartitionMemoryTotal       *prometheus.Desc
+	nodeAcceleratorPartitionMemoryUsed        *prometheus.Desc
+	nodeAcceleratorPartitionMemoryUtilization *prometheus.Desc
+	nodeAcceleratorPartitionCoresUtilization  *prometheus.Desc
+	nodeAcceleratorPartitionTemperature       *prometheus.Desc
+	nodeAcceleratorPartitionPowerUsage        *prometheus.Desc
+	nodeAcceleratorPartitionUnhealthy         *prometheus.Desc
+
 	success  *prometheus.Desc
 	duration *prometheus.Desc
 }
@@ -202,6 +305,20 @@ func (c *instanceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.acceleratorPowerUsage
 	ch <- c.acceleratorUnhealthy
 	ch <- c.processCapability
+	ch <- c.nodeAcceleratorMemoryTotal
+	ch <- c.nodeAcceleratorMemoryUsed
+	ch <- c.nodeAcceleratorMemoryUtilization
+	ch <- c.nodeAcceleratorCoresUtilization
+	ch <- c.nodeAcceleratorTemperature
+	ch <- c.nodeAcceleratorPowerUsage
+	ch <- c.nodeAcceleratorUnhealthy
+	ch <- c.nodeAcceleratorPartitionMemoryTotal
+	ch <- c.nodeAcceleratorPartitionMemoryUsed
+	ch <- c.nodeAcceleratorPartitionMemoryUtilization
+	ch <- c.nodeAcceleratorPartitionCoresUtilization
+	ch <- c.nodeAcceleratorPartitionTemperature
+	ch <- c.nodeAcceleratorPartitionPowerUsage
+	ch <- c.nodeAcceleratorPartitionUnhealthy
 	ch <- c.success
 	ch <- c.duration
 }
@@ -212,17 +329,27 @@ func (c *instanceCollector) Collect(ch chan<- prometheus.Metric) {
 	// accelerator ones on its own. The monitor snapshot is read here rather than folded into a
 	// round so the accelerator figures are as fresh as the monitor made them, not as the last
 	// poll; reading it is a load of a pointer this process already holds.
-	monitor := c.monitorSnapshot()
+	var monitor *detector.MonitorSnapshot
+	if c.monitorSnapshot != nil {
+		monitor = c.monitorSnapshot()
+	}
 	monitorFresh := detector.MonitorSnapshotFresh(monitor)
 	ch <- gauge(c.success, boolValue(monitorFresh), _SourceSnapshot)
 
-	round := c.poller.LastRound()
+	var (
+		nodeName string
+		round    *Round
+	)
+	if c.poller != nil {
+		nodeName = c.poller.nodeName
+		round = c.poller.LastRound()
+	}
 
-	// The probe answers for this node's driver and cards rather than for an Instance, so it is
-	// published once per device here rather than once per Instance below — where a card two
-	// Instances share would yield the same label set twice, which fails a whole scrape.
+	// Node-level accelerator families and the driver capability probe depend only on the monitor
+	// snapshot, so both still publish when no Instances run or the kubelet poller has no round.
 	if monitorFresh {
-		c.collectProcessCapability(ch, monitor.Slices, carvedAcceleratorsOfRound(round))
+		c.collectNodeAccelerators(ch, nodeName, monitor)
+		c.collectProcessCapability(ch, nodeName, monitor.Slices, carvedAcceleratorsOfRound(round))
 	}
 
 	if round == nil {
@@ -251,10 +378,93 @@ func (c *instanceCollector) Collect(ch chan<- prometheus.Metric) {
 		// IDs are disjoint across manufacturers, so each answers for its own cards and they
 		// never collide.
 		if round.Snapshot.Exporting {
-			c.collectInstance(ch, inst)
+			c.collectInstance(ch, nodeName, inst)
 		}
 		if monitorFresh {
-			c.collectAccelerators(ch, inst, monitor)
+			c.collectAccelerators(ch, nodeName, inst, monitor)
+		}
+	}
+}
+
+type nodeAcceleratorKey struct {
+	manufacturer string
+	id           string
+}
+
+type nodePartitionKey struct {
+	manufacturer string
+	parentID     string
+	id           string
+}
+
+func (c *instanceCollector) collectNodeAccelerators(
+	ch chan<- prometheus.Metric,
+	nodeName string,
+	monitor *detector.MonitorSnapshot,
+) {
+	seenCards := make(map[nodeAcceleratorKey]struct{})
+	seenPartitions := make(map[nodePartitionKey]struct{})
+
+	for i := range monitor.Groups {
+		grp := &monitor.Groups[i]
+		for j := range grp.Accelerators {
+			acc := &grp.Accelerators[j]
+			if acc.ID == "" {
+				continue
+			}
+			cardKey := nodeAcceleratorKey{manufacturer: grp.Manufacturer, id: acc.ID}
+			if _, dup := seenCards[cardKey]; dup {
+				continue
+			}
+			seenCards[cardKey] = struct{}{}
+
+			indexStr := strconvx.Itoa(acc.Index)
+			cardLabels := []string{
+				nodeName, grp.Manufacturer, acc.ID, indexStr, acc.Model, strconv.FormatBool(acc.MigEnabled),
+			}
+
+			ch <- gauge(c.nodeAcceleratorMemoryTotal, float64(acc.Memory), cardLabels...)
+			ch <- gauge(c.nodeAcceleratorMemoryUsed, float64(acc.MemoryUsage), cardLabels...)
+			ch <- gauge(c.nodeAcceleratorMemoryUtilization, float64(acc.MemoryUtilization), cardLabels...)
+			// Omit compute utilization on MIG-enabled physical cards rather than reporting zero or
+			// aggregating partition values into the physical card series.
+			if !acc.MigEnabled {
+				ch <- gauge(c.nodeAcceleratorCoresUtilization, float64(acc.CoresUtilization), cardLabels...)
+			}
+			ch <- gauge(c.nodeAcceleratorTemperature, float64(acc.Temperature), cardLabels...)
+			ch <- gauge(c.nodeAcceleratorPowerUsage, float64(acc.PowerUsage), cardLabels...)
+			ch <- gauge(c.nodeAcceleratorUnhealthy, boolValue(acc.Unhealthy), cardLabels...)
+
+			for k := range acc.Partitions {
+				part := &acc.Partitions[k]
+				if part.ID == "" {
+					continue
+				}
+				partKey := nodePartitionKey{
+					manufacturer: grp.Manufacturer,
+					parentID:     acc.ID,
+					id:           part.ID,
+				}
+				if _, dup := seenPartitions[partKey]; dup {
+					continue
+				}
+				seenPartitions[partKey] = struct{}{}
+
+				partLabels := []string{
+					nodeName, grp.Manufacturer, acc.ID, indexStr,
+					part.ID, strconvx.Itoa(part.GPUInstanceID), acc.Model,
+				}
+
+				ch <- gauge(c.nodeAcceleratorPartitionMemoryTotal, float64(part.Memory), partLabels...)
+				ch <- gauge(c.nodeAcceleratorPartitionMemoryUsed, float64(part.MemoryUsage), partLabels...)
+				ch <- gauge(c.nodeAcceleratorPartitionMemoryUtilization, float64(part.MemoryUtilization), partLabels...)
+				if part.CoresUtilization != nil {
+					ch <- gauge(c.nodeAcceleratorPartitionCoresUtilization, float64(*part.CoresUtilization), partLabels...)
+				}
+				ch <- gauge(c.nodeAcceleratorPartitionTemperature, float64(part.Temperature), partLabels...)
+				ch <- gauge(c.nodeAcceleratorPartitionPowerUsage, float64(part.PowerUsage), partLabels...)
+				ch <- gauge(c.nodeAcceleratorPartitionUnhealthy, boolValue(part.Unhealthy), partLabels...)
+			}
 		}
 	}
 }
@@ -268,6 +478,7 @@ func (c *instanceCollector) Collect(ch chan<- prometheus.Metric) {
 // would read as idle or as entitled to nothing.
 func (c *instanceCollector) collectAccelerators(
 	ch chan<- prometheus.Metric,
+	nodeName string,
 	inst *InstanceSample,
 	monitor *detector.MonitorSnapshot,
 ) {
@@ -284,7 +495,7 @@ func (c *instanceCollector) collectAccelerators(
 		for _, am := range inst.Grants.Resolve(
 			monitor.Slices, allocated[i].Manufacturer, &allocated[i].Metrics,
 		) {
-			c.publishAccelerator(ch, inst, allocated[i].Index, allocated[i].Manufacturer, am)
+			c.publishAccelerator(ch, nodeName, inst, allocated[i].Index, allocated[i].Manufacturer, am)
 		}
 	}
 }
@@ -293,13 +504,14 @@ func (c *instanceCollector) collectAccelerators(
 // absent figure means nothing could state it, and a gauge of zero would say it measured idle.
 func (c *instanceCollector) publishAccelerator(
 	ch chan<- prometheus.Metric,
+	nodeName string,
 	inst *InstanceSample,
 	index uint32,
 	manufacturer string,
 	am worker.InstanceAcceleratorMetrics,
 ) {
 	labels := []string{
-		inst.Namespace, inst.Name, string(inst.UID), c.poller.nodeName,
+		inst.Namespace, inst.Name, string(inst.UID), nodeName,
 		am.ID, strconvx.Itoa(index), manufacturer, am.Mode,
 	}
 
@@ -376,6 +588,7 @@ func carvedAcceleratorsOfRound(round *Round) []capabilityDevice {
 
 func (c *instanceCollector) collectProcessCapability(
 	ch chan<- prometheus.Metric,
+	nodeName string,
 	section *detector.MonitorSliceSection,
 	carved []capabilityDevice,
 ) {
@@ -392,7 +605,7 @@ func (c *instanceCollector) collectProcessCapability(
 		for _, dev := range carved {
 			for _, entryPoint := range []string{_EntryPointMemory, _EntryPointCores} {
 				ch <- gauge(c.processCapability, 0,
-					c.poller.nodeName, dev.manufacturer, dev.id, entryPoint,
+					nodeName, dev.manufacturer, dev.id, entryPoint,
 					string(detector.SliceReasonVersionSkew))
 			}
 		}
@@ -419,13 +632,13 @@ func (c *instanceCollector) collectProcessCapability(
 			// unreachable must not read as a verdict about the hardware.
 			ch <- gauge(c.processCapability,
 				boolValue(reason == device.AcceleratorProcessReasonNone),
-				c.poller.nodeName, diag.Manufacturer, diag.DeviceID, entryPoint, string(reason))
+				nodeName, diag.Manufacturer, diag.DeviceID, entryPoint, string(reason))
 		}
 	}
 }
 
-func (c *instanceCollector) collectInstance(ch chan<- prometheus.Metric, inst *InstanceSample) {
-	labels := []string{inst.Namespace, inst.Name, string(inst.UID), c.poller.nodeName}
+func (c *instanceCollector) collectInstance(ch chan<- prometheus.Metric, nodeName string, inst *InstanceSample) {
+	labels := []string{inst.Namespace, inst.Name, string(inst.UID), nodeName}
 
 	// A total is always populated; a used figure is a measurement, and an absent one is left
 	// unpublished rather than reported as zero, which would read as idle.
