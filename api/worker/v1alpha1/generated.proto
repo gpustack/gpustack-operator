@@ -3856,6 +3856,18 @@ message ModelDeploymentForgerConcurrencyRegimeBaseline {
   //
   // +optional
   optional .k8s.io.apimachinery.pkg.api.resource.Quantity oslP50 = 16;
+
+  // MeanConcurrency is the mean experienced concurrency within this regime during the
+  // observation window, used to normalize intra-bucket throughput comparisons.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity meanConcurrency = 17;
+
+  // MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second
+  // per user) observed in this regime.
+  //
+  // +optional
+  optional .k8s.io.apimachinery.pkg.api.resource.Quantity meanRequestTokPerSec = 18;
 }
 
 // ModelDeploymentForgerDecision is the JSON payload stored in the forger-decision annotation on a

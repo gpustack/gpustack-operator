@@ -9476,6 +9476,34 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							Type:        "integer",
 																							Format:      "int32",
 																						},
+																						"meanConcurrency": {
+																							Description: "MeanConcurrency is the mean experienced concurrency within this regime during the\nobservation window, used to normalize intra-bucket throughput comparisons.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"meanRequestTokPerSec": {
+																							Description: "MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second\nper user) observed in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
 																						"minConcurrency": {
 																							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",
 																							Type:        "integer",
@@ -9797,6 +9825,34 @@ func crd_gpustack_api_worker_v1alpha1_ModelDeploymentForger() *v1.CustomResource
 																							Description: "MaxConcurrency is the inclusive upper concurrency bound of this regime (0 denotes unbounded).",
 																							Type:        "integer",
 																							Format:      "int32",
+																						},
+																						"meanConcurrency": {
+																							Description: "MeanConcurrency is the mean experienced concurrency within this regime during the\nobservation window, used to normalize intra-bucket throughput comparisons.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
+																						},
+																						"meanRequestTokPerSec": {
+																							Description: "MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second\nper user) observed in this regime.",
+																							Pattern:     `^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$`,
+																							AnyOf: []v1.JSONSchemaProps{
+																								{
+																									Type: "integer",
+																								},
+																								{
+																									Type: "string",
+																								},
+																							},
+																							Nullable:     true,
+																							XIntOrString: true,
 																						},
 																						"minConcurrency": {
 																							Description: "MinConcurrency is the inclusive lower concurrency bound of this regime.",

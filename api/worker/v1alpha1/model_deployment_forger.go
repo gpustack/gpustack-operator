@@ -1748,6 +1748,18 @@ type ModelDeploymentForgerConcurrencyRegimeBaseline struct {
 	//
 	// +optional
 	OSLP50 *resource.Quantity `json:"oslP50,omitempty" protobuf:"bytes,16,opt,name=oslP50"`
+
+	// MeanConcurrency is the mean experienced concurrency within this regime during the
+	// observation window, used to normalize intra-bucket throughput comparisons.
+	//
+	// +optional
+	MeanConcurrency *resource.Quantity `json:"meanConcurrency,omitempty" protobuf:"bytes,17,opt,name=meanConcurrency"`
+
+	// MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second
+	// per user) observed in this regime.
+	//
+	// +optional
+	MeanRequestTokPerSec *resource.Quantity `json:"meanRequestTokPerSec,omitempty" protobuf:"bytes,18,opt,name=meanRequestTokPerSec"` // nolint: lll
 }
 
 // ModelDeploymentForgerRolePhase names the closed-loop phase of one targeted role.

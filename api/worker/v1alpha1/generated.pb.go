@@ -7055,6 +7055,34 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) MarshalToSizedBuffer(dA
 	_ = i
 	var l int
 	_ = l
+	if m.MeanRequestTokPerSec != nil {
+		{
+			size, err := m.MeanRequestTokPerSec.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x92
+	}
+	if m.MeanConcurrency != nil {
+		{
+			size, err := m.MeanConcurrency.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintGenerated(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x1
+		i--
+		dAtA[i] = 0x8a
+	}
 	if m.OSLP50 != nil {
 		{
 			size, err := m.OSLP50.MarshalToSizedBuffer(dAtA[:i])
@@ -19813,6 +19841,14 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) Size() (n int) {
 		l = m.OSLP50.Size()
 		n += 2 + l + sovGenerated(uint64(l))
 	}
+	if m.MeanConcurrency != nil {
+		l = m.MeanConcurrency.Size()
+		n += 2 + l + sovGenerated(uint64(l))
+	}
+	if m.MeanRequestTokPerSec != nil {
+		l = m.MeanRequestTokPerSec.Size()
+		n += 2 + l + sovGenerated(uint64(l))
+	}
 	return n
 }
 
@@ -25346,6 +25382,8 @@ func (this *ModelDeploymentForgerConcurrencyRegimeBaseline) String() string {
 		`ErrorRate:` + strings.Replace(fmt.Sprintf("%v", this.ErrorRate), "Quantity", "resource.Quantity", 1) + `,`,
 		`ISLP50:` + strings.Replace(fmt.Sprintf("%v", this.ISLP50), "Quantity", "resource.Quantity", 1) + `,`,
 		`OSLP50:` + strings.Replace(fmt.Sprintf("%v", this.OSLP50), "Quantity", "resource.Quantity", 1) + `,`,
+		`MeanConcurrency:` + strings.Replace(fmt.Sprintf("%v", this.MeanConcurrency), "Quantity", "resource.Quantity", 1) + `,`,
+		`MeanRequestTokPerSec:` + strings.Replace(fmt.Sprintf("%v", this.MeanRequestTokPerSec), "Quantity", "resource.Quantity", 1) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -49041,6 +49079,78 @@ func (m *ModelDeploymentForgerConcurrencyRegimeBaseline) Unmarshal(dAtA []byte) 
 				m.OSLP50 = &resource.Quantity{}
 			}
 			if err := m.OSLP50.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 17:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MeanConcurrency", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.MeanConcurrency == nil {
+				m.MeanConcurrency = &resource.Quantity{}
+			}
+			if err := m.MeanConcurrency.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
+		case 18:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field MeanRequestTokPerSec", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.MeanRequestTokPerSec == nil {
+				m.MeanRequestTokPerSec = &resource.Quantity{}
+			}
+			if err := m.MeanRequestTokPerSec.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
 			iNdEx = postIndex

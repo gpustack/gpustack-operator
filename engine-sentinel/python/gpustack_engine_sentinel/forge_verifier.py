@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import platform
+import random
 import re
 import secrets
 import select
@@ -6510,6 +6511,63 @@ def _verify_single_output_pair(
     return wl_ok, wl_abs, wl_rel, []
 
 
+def _compute_bucket_bootstrap_stats(
+    ref_samples: Sequence[float],
+    cand_samples: Sequence[float],
+    ref_median: float,
+    cand_median: float,
+    *,
+    max_jitter_cap: float = 0.015,
+    n_bootstrap: int = 400,
+) -> tuple[float, float, float] | None:
+    """Compute deterministic (speedup_median, speedup_ci_high, delta_floor) for multi-sample buckets."""
+    if len(ref_samples) < 2 or len(cand_samples) < 2:
+        return None
+    clean_ref = [float(x) for x in ref_samples if math.isfinite(x) and x > 0.0]
+    clean_cand = [float(x) for x in cand_samples if math.isfinite(x) and x > 0.0]
+    if (
+        len(clean_ref) < 2
+        or len(clean_cand) < 2
+        or cand_median <= 0.0
+        or ref_median <= 0.0
+    ):
+        return None
+
+    speedup_median = ref_median / cand_median
+    abs_devs = [abs(x - ref_median) for x in clean_ref]
+    ref_mad = float(statistics.median(abs_devs))
+    rel_jitter = (1.4826 * ref_mad) / ref_median
+    delta_floor = min(max_jitter_cap, max(0.0, rel_jitter))
+
+    rng = random.Random(0)
+    n_ref = len(clean_ref)
+    n_cand = len(clean_cand)
+    paired = n_ref == n_cand
+    ratios: list[float] = []
+    for _ in range(n_bootstrap):
+        if paired:
+            idxs = [rng.randrange(n_ref) for _ in range(n_ref)]
+            r_med = float(statistics.median(clean_ref[i] for i in idxs))
+            c_med = float(statistics.median(clean_cand[i] for i in idxs))
+        else:
+            r_med = float(
+                statistics.median(clean_ref[rng.randrange(n_ref)] for _ in range(n_ref))
+            )
+            c_med = float(
+                statistics.median(
+                    clean_cand[rng.randrange(n_cand)] for _ in range(n_cand)
+                )
+            )
+        if c_med > 0.0:
+            ratios.append(r_med / c_med)
+    if not ratios:
+        return None
+    ratios.sort()
+    hi_idx = min(len(ratios) - 1, int(0.975 * (len(ratios) - 1)))
+    speedup_ci_high = ratios[hi_idx]
+    return speedup_median, speedup_ci_high, delta_floor
+
+
 def _build_performance_payload(
     *,
     ref_samples_by_wl: Sequence[Sequence[float]],
@@ -6540,13 +6598,26 @@ def _build_performance_payload(
             wl_spec.get("axes") if isinstance(wl_spec, Mapping) else None,
             wl_idx,
         )
-        bucket_medians.append(
-            {
-                "bucket": bucket_label,
-                "ref_us": round(ref_ms * 1000.0, 3),
-                "cand_us": round(cand_ms * 1000.0, 3),
-            }
+        bucket_entry: dict[str, Any] = {
+            "bucket": bucket_label,
+            "ref_us": round(ref_ms * 1000.0, 3),
+            "cand_us": round(cand_ms * 1000.0, 3),
+        }
+        ref_s = ref_samples_by_wl[wl_idx] if wl_idx < len(ref_samples_by_wl) else ()
+        cand_s = cand_samples_by_wl[wl_idx] if wl_idx < len(cand_samples_by_wl) else ()
+        boot_stats = _compute_bucket_bootstrap_stats(
+            ref_s,
+            cand_s,
+            ref_ms,
+            cand_ms,
+            max_jitter_cap=MAX_PER_BUCKET_JITTER_CAP,
         )
+        if boot_stats is not None:
+            sp_med, sp_ci_hi, df = boot_stats
+            bucket_entry["speedup_median"] = sp_med
+            bucket_entry["speedup_ci_high"] = sp_ci_hi
+            bucket_entry["delta_floor"] = df
+        bucket_medians.append(bucket_entry)
 
     perf_payload: dict[str, Any] = {
         "speedup_factor": speedup,
@@ -7404,6 +7475,147 @@ def _format_bucket_medians_diagnostic(performance: Mapping[str, Any]) -> str:
     return f" (buckets: {', '.join(parts)}{suffix})"
 
 
+MAX_PER_BUCKET_JITTER_CAP = 0.015
+
+
+def _parse_optional_numeric_field(
+    mapping: Mapping[str, Any], *keys: str
+) -> tuple[bool, float | None]:
+    """Read the first present non-None numeric field from keys; returns (ok, value)."""
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            ok, val = _parse_eval_numeric_field(dict(mapping), key)
+            if not ok or not math.isfinite(val):
+                return False, None
+            return True, val
+    return True, None
+
+
+def _check_per_bucket_non_regression(
+    performance: Mapping[str, Any],
+    *,
+    max_jitter_cap: float = MAX_PER_BUCKET_JITTER_CAP,
+) -> tuple[bool, str]:
+    """Enforce jitter-safe Gate C per-bucket non-regression across covered bucket_medians."""
+    raw_buckets = performance.get("bucket_medians")
+    if not isinstance(raw_buckets, list) or not raw_buckets:
+        return True, "ok"
+
+    ok_top_df, top_delta_floor = _parse_optional_numeric_field(
+        performance, "delta_floor", "deltaFloor"
+    )
+    if not ok_top_df:
+        return False, "EVAL_BUCKET_REGRESSION: invalid delta_floor"
+
+    regressions: list[str] = []
+    for idx, item in enumerate(raw_buckets):
+        if not isinstance(item, Mapping):
+            continue
+        if (
+            item.get("uncovered_passthrough") is True
+            or item.get("uncoveredPassthrough") is True
+        ):
+            continue
+
+        label = (
+            str(item.get("bucket") or f"wl[{idx}]")
+            .replace("\n", " ")
+            .replace("\r", " ")
+        )
+        ok_ref, ref_us = _parse_optional_numeric_field(item, "ref_us")
+        ok_cand, cand_us = _parse_optional_numeric_field(item, "cand_us")
+        if not ok_ref or not ok_cand:
+            return (
+                False,
+                f"EVAL_BUCKET_REGRESSION: malformed latency telemetry in bucket {label}",
+            )
+
+        ok_sp, explicit_sp = _parse_optional_numeric_field(
+            item, "speedup_median", "speedup", "engine_native_speedup"
+        )
+        if not ok_sp or (explicit_sp is not None and explicit_sp < 0.0):
+            return (
+                False,
+                f"EVAL_BUCKET_REGRESSION: invalid speedup in bucket {label}",
+            )
+
+        if (ref_us is None) != (cand_us is None):
+            if explicit_sp is None:
+                return (
+                    False,
+                    f"EVAL_BUCKET_REGRESSION: asymmetric latency telemetry in bucket {label}",
+                )
+            if (ref_us is not None and ref_us < 0.0) or (
+                cand_us is not None and cand_us <= 0.0
+            ):
+                return (
+                    False,
+                    f"EVAL_BUCKET_REGRESSION: invalid latency in bucket {label}",
+                )
+            speedup_median = explicit_sp
+        elif ref_us is not None and cand_us is not None:
+            if ref_us < 0.0 or cand_us <= 0.0:
+                return (
+                    False,
+                    f"EVAL_BUCKET_REGRESSION: invalid latency in bucket {label}",
+                )
+            speedup_median = (
+                explicit_sp if explicit_sp is not None else (ref_us / cand_us)
+            )
+        elif explicit_sp is not None:
+            speedup_median = explicit_sp
+        else:
+            continue
+
+        ok_ci, ci_high = _parse_optional_numeric_field(
+            item, "speedup_ci_high", "speedupCiHigh", "ci_high"
+        )
+        if not ok_ci:
+            return (
+                False,
+                f"EVAL_BUCKET_REGRESSION: invalid speedup_ci_high in bucket {label}",
+            )
+
+        ok_df, bucket_df = _parse_optional_numeric_field(
+            item, "delta_floor", "deltaFloor"
+        )
+        if not ok_df:
+            return (
+                False,
+                f"EVAL_BUCKET_REGRESSION: invalid delta_floor in bucket {label}",
+            )
+        raw_df = bucket_df if bucket_df is not None else top_delta_floor
+
+        if ci_high is not None:
+            eff_df = min(max_jitter_cap, max(0.0, raw_df or 0.0))
+            min_median = 1.0 - eff_df
+            if ci_high < 1.0 or speedup_median < min_median:
+                regressions.append(
+                    f"{label}:speedup={speedup_median:.3f}x"
+                    f"(ci_high={ci_high:.3f},floor={min_median:.3f}x)"
+                )
+        else:
+            if raw_df is not None:
+                eff_df = min(max_jitter_cap, max(0.0, raw_df))
+                min_speedup = 1.0 / (1.0 + eff_df)
+            else:
+                min_speedup = 1.0
+            if speedup_median < min_speedup:
+                regressions.append(
+                    f"{label}:speedup={speedup_median:.3f}x(floor={min_speedup:.3f}x)"
+                )
+
+    if regressions:
+        shown = regressions[:MAX_DIAGNOSTIC_BUCKETS]
+        extra = len(regressions) - MAX_DIAGNOSTIC_BUCKETS
+        suffix = f", +{extra} more" if extra > 0 else ""
+        return (
+            False,
+            f"EVAL_BUCKET_REGRESSION: per-bucket non-regression failed ({', '.join(shown)}{suffix})",
+        )
+    return True, "ok"
+
+
 def _evaluate_candidate_verdict(
     evaluation: dict[str, Any],
     thresholds: VerificationThresholds,
@@ -7525,6 +7737,11 @@ def _evaluate_candidate_verdict(
                     f"{thresholds.min_speedup_ratio}"
                 ),
             )
+
+    if thresholds.min_speedup_ratio >= 1.0:
+        ok_buckets, bucket_reason = _check_per_bucket_non_regression(performance)
+        if not ok_buckets:
+            return False, bucket_reason
 
     raw_eb_source = performance.get("engine_baseline_source")
     if raw_eb_source is None or raw_eb_source == "":

@@ -62,6 +62,14 @@ type ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration struct {
 	// OSLP50 is the median output generation token length in this regime.
 	//
 	OSLP50 *resource.Quantity `json:"oslP50,omitempty"`
+	// MeanConcurrency is the mean experienced concurrency within this regime during the
+	// observation window, used to normalize intra-bucket throughput comparisons.
+	//
+	MeanConcurrency *resource.Quantity `json:"meanConcurrency,omitempty"`
+	// MeanRequestTokPerSec is the mean per-request generation token throughput (tokens per second
+	// per user) observed in this regime.
+	//
+	MeanRequestTokPerSec *resource.Quantity `json:"meanRequestTokPerSec,omitempty"`
 }
 
 // ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration constructs a declarative configuration of the ModelDeploymentForgerConcurrencyRegimeBaseline type for use with
@@ -195,5 +203,21 @@ func (b *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration) WithI
 // If called multiple times, the OSLP50 field is set to the value of the last call.
 func (b *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration) WithOSLP50(value resource.Quantity) *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration {
 	b.OSLP50 = &value
+	return b
+}
+
+// WithMeanConcurrency sets the MeanConcurrency field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MeanConcurrency field is set to the value of the last call.
+func (b *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration) WithMeanConcurrency(value resource.Quantity) *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration {
+	b.MeanConcurrency = &value
+	return b
+}
+
+// WithMeanRequestTokPerSec sets the MeanRequestTokPerSec field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MeanRequestTokPerSec field is set to the value of the last call.
+func (b *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration) WithMeanRequestTokPerSec(value resource.Quantity) *ModelDeploymentForgerConcurrencyRegimeBaselineApplyConfiguration {
+	b.MeanRequestTokPerSec = &value
 	return b
 }

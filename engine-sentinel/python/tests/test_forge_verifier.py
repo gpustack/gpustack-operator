@@ -4736,3 +4736,297 @@ def test_forge_verifier_pre_ref_wakeup_wiring_and_bucket_speedup_diagnostics(
     assert "pre_ref_wakeup" in sub_events
     assert sub_events.index("pre_ref_wakeup") < sub_events.index("ref_bench")
     assert len(sub_deadlines) == 1 and sub_deadlines[0] > 0.0
+
+
+def test_evaluate_candidate_verdict_per_bucket_gate_c_non_regression() -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        VerificationThresholds,
+        _evaluate_candidate_verdict,
+    )
+
+    th = VerificationThresholds(min_speedup_ratio=1.05, atol=1e-2, rtol=1e-2)
+
+    def _make_eval(
+        speedup_factor: float, buckets: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        return {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": {
+                "speedup_factor": speedup_factor,
+                "bucket_medians": buckets,
+            },
+        }
+
+    # 1. Multi-bucket bundle: t=1 is 1.43x, t=4 is 0.90x (aggregate 1.165x >= 1.05x) -> REJECTED with EVAL_BUCKET_REGRESSION.
+    ok_reg, reason_reg = _evaluate_candidate_verdict(
+        _make_eval(
+            1.165,
+            [
+                {"bucket": "num_tokens=1", "ref_us": 143.0, "cand_us": 100.0},
+                {"bucket": "num_tokens=4", "ref_us": 90.0, "cand_us": 100.0},
+            ],
+        ),
+        th,
+    )
+    assert ok_reg is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_reg
+    assert "num_tokens=4" in reason_reg
+
+    # 2. Jitter CI boundary: 0.991x with ci_high=1.007, delta_floor=0.015 -> PASSES.
+    ok_ci_pass, reason_ci_pass = _evaluate_candidate_verdict(
+        _make_eval(
+            1.15,
+            [
+                {
+                    "bucket": "num_tokens=1",
+                    "ref_us": 135.0,
+                    "cand_us": 100.0,
+                    "speedup_ci_high": 1.38,
+                    "delta_floor": 0.015,
+                },
+                {
+                    "bucket": "num_tokens=4",
+                    "ref_us": 99.1,
+                    "cand_us": 100.0,
+                    "speedup_ci_high": 1.007,
+                    "delta_floor": 0.015,
+                },
+            ],
+        ),
+        th,
+    )
+    assert ok_ci_pass is True, reason_ci_pass
+
+    # 3. Jitter CI boundary: 0.991x with ci_high=0.996 < 1.00, delta_floor=0.015 -> FAILS with EVAL_BUCKET_REGRESSION.
+    ok_ci_fail, reason_ci_fail = _evaluate_candidate_verdict(
+        _make_eval(
+            1.15,
+            [
+                {
+                    "bucket": "num_tokens=1",
+                    "ref_us": 135.0,
+                    "cand_us": 100.0,
+                    "speedup_ci_high": 1.38,
+                    "delta_floor": 0.015,
+                },
+                {
+                    "bucket": "num_tokens=4",
+                    "ref_us": 99.1,
+                    "cand_us": 100.0,
+                    "speedup_ci_high": 0.996,
+                    "delta_floor": 0.015,
+                },
+            ],
+        ),
+        th,
+    )
+    assert ok_ci_fail is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_ci_fail
+    assert "num_tokens=4" in reason_ci_fail
+
+    # 4. Wide CI with delta_floor=0.05 still caps point-median floor at 1.5% (0.985x): 0.980x FAILS.
+    ok_cap_fail, reason_cap_fail = _evaluate_candidate_verdict(
+        _make_eval(
+            1.15,
+            [
+                {"bucket": "num_tokens=1", "ref_us": 135.0, "cand_us": 100.0},
+                {
+                    "bucket": "num_tokens=4",
+                    "ref_us": 98.0,
+                    "cand_us": 100.0,
+                    "speedup_ci_high": 1.012,
+                    "delta_floor": 0.05,
+                },
+            ],
+        ),
+        th,
+    )
+    assert ok_cap_fail is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_cap_fail
+
+    # 5. Without speedup_ci_high: delta_floor=0.02 caps at 1/(1+0.015)=0.9852x (0.9901x PASSES; 0.980x FAILS; absent delta_floor requires >= 1.00).
+    ok_no_ci_pass, reason_no_ci_pass = _evaluate_candidate_verdict(
+        _make_eval(
+            1.15,
+            [
+                {"bucket": "num_tokens=1", "ref_us": 135.0, "cand_us": 100.0},
+                {
+                    "bucket": "num_tokens=4",
+                    "ref_us": 99.01,
+                    "cand_us": 100.0,
+                    "delta_floor": 0.02,
+                },
+            ],
+        ),
+        th,
+    )
+    assert ok_no_ci_pass is True, reason_no_ci_pass
+
+    ok_no_ci_cap_fail, reason_no_ci_cap_fail = _evaluate_candidate_verdict(
+        _make_eval(
+            1.15,
+            [
+                {"bucket": "num_tokens=1", "ref_us": 135.0, "cand_us": 100.0},
+                {
+                    "bucket": "num_tokens=4",
+                    "ref_us": 98.0,
+                    "cand_us": 100.0,
+                    "delta_floor": 0.05,
+                },
+            ],
+        ),
+        th,
+    )
+    assert ok_no_ci_cap_fail is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_no_ci_cap_fail
+
+    ok_no_floor_fail, reason_no_floor_fail = _evaluate_candidate_verdict(
+        _make_eval(
+            1.15,
+            [
+                {"bucket": "num_tokens=1", "ref_us": 135.0, "cand_us": 100.0},
+                {"bucket": "num_tokens=4", "ref_us": 99.5, "cand_us": 100.0},
+            ],
+        ),
+        th,
+    )
+    assert ok_no_floor_fail is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_no_floor_fail
+
+    # 6. Uncovered passthrough bucket does not fail Gate C.
+    ok_uncovered, reason_uncovered = _evaluate_candidate_verdict(
+        _make_eval(
+            1.20,
+            [
+                {"bucket": "num_tokens=1", "ref_us": 143.0, "cand_us": 100.0},
+                {
+                    "bucket": "num_tokens=16",
+                    "ref_us": 90.0,
+                    "cand_us": 100.0,
+                    "uncovered_passthrough": True,
+                },
+            ],
+        ),
+        th,
+    )
+    assert ok_uncovered is True, reason_uncovered
+
+    # 7. Malformed, non-finite, boolean, or asymmetric ref_us/cand_us MUST fail closed.
+    malformed_cases: list[dict[str, Any]] = [
+        {"bucket": "num_tokens=4", "ref_us": 100.0, "cand_us": float("nan")},
+        {"bucket": "num_tokens=4", "ref_us": float("inf"), "cand_us": 100.0},
+        {"bucket": "num_tokens=4", "ref_us": 100.0, "cand_us": "not_a_number"},
+        {"bucket": "num_tokens=4", "ref_us": True, "cand_us": 100.0},
+        {"bucket": "num_tokens=4", "ref_us": 100.0},
+    ]
+    for bad_bucket in malformed_cases:
+        ok_bad, reason_bad = _evaluate_candidate_verdict(
+            _make_eval(
+                1.20,
+                [
+                    {"bucket": "num_tokens=1", "ref_us": 143.0, "cand_us": 100.0},
+                    bad_bucket,
+                ],
+            ),
+            th,
+        )
+        assert ok_bad is False, f"expected fail-closed for {bad_bucket!r}"
+        assert "EVAL_BUCKET_REGRESSION" in reason_bad
+
+
+def test_build_performance_payload_multi_sample_gate_c_end_to_end() -> None:
+    from gpustack_engine_sentinel.forge_verifier import (
+        BASELINE_SOURCE_ENGINE_NATIVE,
+        VerificationThresholds,
+        _build_performance_payload,
+        _evaluate_candidate_verdict,
+    )
+
+    th = VerificationThresholds(min_speedup_ratio=1.05, atol=1e-2, rtol=1e-2)
+    workloads = [{"axes": {"num_tokens": 1}}, {"axes": {"num_tokens": 4}}]
+
+    # 1. Multi-sample neutral ~0.992x within within-run clock jitter passes Gate C end-to-end.
+    ref_neutral = [
+        [0.140, 0.141, 0.139, 0.142, 0.138, 0.140, 0.141, 0.139],
+        [0.100, 0.101, 0.099, 0.102, 0.098, 0.100, 0.101, 0.099],
+    ]
+    cand_neutral = [
+        [0.100, 0.100, 0.100, 0.100, 0.100, 0.100, 0.100, 0.100],
+        [0.1008, 0.1012, 0.1005, 0.1015, 0.0998, 0.1008, 0.1010, 0.1006],
+    ]
+    perf_neutral = _build_performance_payload(
+        ref_samples_by_wl=ref_neutral,
+        cand_samples_by_wl=cand_neutral,
+        effective_workloads=workloads,
+        baseline_source=BASELINE_SOURCE_ENGINE_NATIVE,
+        baseline_detail="",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cpu",
+    )
+    b_t4 = perf_neutral["bucket_medians"][1]
+    assert "speedup_ci_high" in b_t4
+    assert "delta_floor" in b_t4
+    assert "speedup_median" in b_t4
+    assert b_t4["speedup_median"] == pytest.approx(0.100 / 0.1008, rel=1e-6)
+    assert b_t4["speedup_ci_high"] >= 1.0
+    assert 0.0 < b_t4["delta_floor"] <= 0.015
+
+    ok_pass, reason_pass = _evaluate_candidate_verdict(
+        {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": perf_neutral,
+        },
+        th,
+    )
+    assert ok_pass is True, reason_pass
+
+    # 2. Multi-sample genuine 0.90x regression at t=4 (masked by 1.43x at t=1) fails with EVAL_BUCKET_REGRESSION.
+    ref_reg = [
+        [0.143, 0.144, 0.142, 0.143, 0.143, 0.144, 0.142, 0.143],
+        [0.090, 0.091, 0.089, 0.090, 0.090, 0.091, 0.089, 0.090],
+    ]
+    cand_reg = [
+        [0.100, 0.100, 0.100, 0.100, 0.100, 0.100, 0.100, 0.100],
+        [0.100, 0.101, 0.099, 0.100, 0.100, 0.101, 0.099, 0.100],
+    ]
+    perf_reg = _build_performance_payload(
+        ref_samples_by_wl=ref_reg,
+        cand_samples_by_wl=cand_reg,
+        effective_workloads=workloads,
+        baseline_source=BASELINE_SOURCE_ENGINE_NATIVE,
+        baseline_detail="",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cpu",
+    )
+    assert perf_reg["speedup_factor"] >= 1.05
+    assert perf_reg["bucket_medians"][1]["speedup_ci_high"] < 1.0
+    ok_fail, reason_fail = _evaluate_candidate_verdict(
+        {
+            "status": "PASSED",
+            "correctness": {"max_abs_error": 0.0, "max_relative_error": 0.0},
+            "performance": perf_reg,
+        },
+        th,
+    )
+    assert ok_fail is False
+    assert "EVAL_BUCKET_REGRESSION" in reason_fail
+    assert "num_tokens=4" in reason_fail
+
+    # 3. Single-sample payload preserves exact minimal schema (no extra keys).
+    perf_single = _build_performance_payload(
+        ref_samples_by_wl=[[0.00812]],
+        cand_samples_by_wl=[[0.00795]],
+        effective_workloads=[{"axes": {"num_tokens": 1}}],
+        baseline_source=BASELINE_SOURCE_ENGINE_NATIVE,
+        baseline_detail="",
+        telemetry_out={},
+        timing_mode="cuda_events",
+        device="cpu",
+    )
+    assert perf_single["bucket_medians"] == [
+        {"bucket": "num_tokens=1", "ref_us": 8.12, "cand_us": 7.95}
+    ]
