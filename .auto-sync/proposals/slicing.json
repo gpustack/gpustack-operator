@@ -2,7 +2,7 @@
   "schema_version": 1,
   "summary": "Pinned accelerator logical-slicing commits for HAMi-core and ubs-virt vcann-rt.",
   "versions": {
-    "hami-core": "4314e0a7750eb53dbe865c86abe88b59143390cc",
+    "hami-core": "5e4d6a6e7620743b7033a191506a5448d3d1e176",
     "ubs-virt": "8d66c6a63f6319d7581638d8dadb39c59faa749e"
   },
   "subscriptions": [
@@ -10,7 +10,7 @@
       "id": "hami-core",
       "source": "Project-HAMi/HAMi-core",
       "dockerfile_arg": "LIB_HAMI_CORE_COMMIT",
-      "commit": "4314e0a7750eb53dbe865c86abe88b59143390cc",
+      "commit": "5e4d6a6e7620743b7033a191506a5448d3d1e176",
       "watched_paths": [
         "src",
         "include",
