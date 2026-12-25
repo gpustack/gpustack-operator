@@ -249,7 +249,7 @@ func modelDeploymentVLLMMultiPodDP(role *workercore.ModelDeploymentRole) bool {
 //   - EPD deployments without a Tokenize role, because llm-d-router@v1.0.0 requires a bare
 //     built-in token-producer for MultiModalFeatures and rejects pairing it with
 //     precise-prefix-cache-producer; declaring a Tokenize role behind llm-d-router >= v1.1.0
-//     (bundled in default gpustack/llm-router >= v0.6.4) supplies an external render endpoint
+//     (bundled in default gpustack/llm-router >= v0.6.5) supplies an external render endpoint
 //     whose MultiModalFeatures work with precise-prefix-cache-producer;
 //   - Any managed non-Decode/non-Encode/non-Tokenize multi-Pod data-parallel role, where
 //     llm-d-router's single RankIndex=0 ZMQ subscriber cannot address member k >= 1 publisher sockets.

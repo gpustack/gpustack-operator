@@ -343,7 +343,7 @@ spec:
         - modeldeployment.gpustack.ai/member-index=0
         command:
         - sgl-model-gateway
-        image: gpustack/llm-router:v0.6.4
+        image: gpustack/llm-router:v0.6.5
         imagePullPolicy: IfNotPresent
         name: router
         ports:

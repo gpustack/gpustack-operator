@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "stage": "aligned",
-  "summary": "Promoted gpustack/llm-router:v0.6.4 as the default router image alongside llm-d-router v1.1.0, vllm-router v0.1.18.1, frozen sglang-gateway gateway-v0.3.1, sgl-router router-v0.1.0+51c77c8, and gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0 as the default routing sidecar image.",
+  "summary": "Promoted gpustack/llm-router:v0.6.5 as the default router image alongside llm-d-router v1.1.0 (with forward-prompt-token-ids observer allowlist), vllm-router v0.1.18.1, frozen sglang-gateway gateway-v0.3.1, sgl-router router-v0.1.0+51c77c8, and gpustack/mirrored-llm-d-router-disagg-sidecar:v1.1.0 as the default routing sidecar image.",
   "versions": {
     "llm-d-router": "v1.1.0",
     "vllm-router": "v0.1.18.1",
