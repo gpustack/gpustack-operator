@@ -533,7 +533,7 @@ function check_dm_optout_flags() {
   local dm_extra_sets=("$@")
 
   local dm_default
-  dm_default="$(render "${dm_extra_sets[@]}" --show-only templates/device-manager/daemonset.yaml)"
+  dm_default="$(render ${dm_extra_sets[@]+"${dm_extra_sets[@]}"} --show-only templates/device-manager/daemonset.yaml)"
   for forbidden_flag in "--no-accelerator-metrics" "--no-interface-metrics" "--no-topology"; do
     if grep -Fq -- "${forbidden_flag}" <<<"${dm_default}"; then
       echo "default ${dm_mode} device-manager unexpectedly emitted ${forbidden_flag}" >&2
@@ -548,7 +548,7 @@ function check_dm_optout_flags() {
     "deviceManager.topology.enabled=false:--no-topology"; do
     val_path="${pair%%:*}"
     expected_flag="${pair#*:}"
-    dm_toggled="$(render "${dm_extra_sets[@]}" \
+    dm_toggled="$(render ${dm_extra_sets[@]+"${dm_extra_sets[@]}"} \
       --set "${val_path}" \
       --set "deviceManager.extraArgs[0]=--custom-tail-arg" \
       --show-only templates/device-manager/daemonset.yaml)"
