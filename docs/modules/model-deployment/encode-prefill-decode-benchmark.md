@@ -470,10 +470,13 @@ and `229` image prefix-cache bucket samples.
 
 ## Limitations
 
-- One pass per configuration, with 8–24 requests per stream or cell, limits tail-percentile support.
-- Unequal GPU budgets (1, 2 and 3 GPUs) prevent equal-cost throughput or per-GPU efficiency claims.
-- All roles shared one GPU node; cross-node placement and bandwidth were not measured.
-- Neither the TCP baseline nor the InfiniBand follow-up measures cross-`Pod` NVLink.
+- On the initial H100 suites, one pass per configuration (8–24 requests per stream or cell) limits
+  tail-percentile support, unequal GPU budgets (1, 2 and 3 GPUs) prevent equal-cost efficiency
+  claims, and all roles shared one GPU node so cross-node placement and bandwidth were not
+  measured.
+- On the *TEPD* comparison, both arms used equal 3-GPU budgets across two GPU `Node`s over TCP,
+  and the `8k` `c=4` *TEPD* cell was re-run cold after a client stream drop.
+- Neither the TCP baselines nor the InfiniBand follow-up measures cross-`Pod` NVLink.
 - Configurations ran sequentially with warmed weights; cache state and run order were not isolated.
 - Encoder-cache, prefix-cache and compute-isolation effects were not measured separately.
 - Early stopping varied output-token totals; output throughput uses actual generated tokens.

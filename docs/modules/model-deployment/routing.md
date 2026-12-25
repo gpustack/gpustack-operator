@@ -158,7 +158,8 @@ requires processed features beside forwarded IDs.
   producer wired.
 - *Tokenize* stays out of *`status.router.roles[]`*, the router-candidate label, and the
   `<deployment>` front `Service`; *`status.endpoint`* never targets it.
-- Pinning custom images needs llm-d-router `v1.1.0`: keep `gpustack/llm-router >= v0.6.4` and the
+- Pinning custom images needs an `llm-d-router` `v1.1.0` build carrying the
+  `forward-prompt-token-ids` observer allowlist patch (`gpustack/llm-router > v0.6.4`) and the
   decode sidecar `>= v1.1.0` ([Router image floors](engine-versions.md#router-image-floors)).
 
 ### Idle under other routers

@@ -718,7 +718,8 @@ if [ "$LIVE_PODS" = yes ]; then
   HYGIENE_BAD=""
   for md in "$MD_TS_VLLM" "$MD_TS_LLMD"; do
     if ! t_role_pods_json "$md" tokenize | jq -e '
-        ([.items[].metadata.labels["kueue.x-k8s.io/queue-name"]] | all(. == null))
+        (.items | length) >= 1
+        and ([.items[].metadata.labels["kueue.x-k8s.io/queue-name"]] | all(. == null))
         and ([.items[] | .metadata.labels | keys[]
           | select(test("router-candidate$"))] | length == 0)' >/dev/null 2>&1; then
       HYGIENE_BAD="${HYGIENE_BAD} ${md}"
@@ -735,7 +736,8 @@ if [ "$LIVE_PODS" = yes ]; then
   # The soft preference toward the router Pod: weight 50 on the node hostname, naming the
   # deployment's router labels.
   if t_role_pods_json "$MD_TS_VLLM" tokenize | jq -e --arg md "$MD_TS_VLLM" '
-      ([.items[]
+      (.items | length) >= 1
+      and ([.items[]
         | (.spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution // [])
         | map(select(
             .weight == 50
