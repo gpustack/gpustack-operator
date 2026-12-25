@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -175,6 +176,62 @@ nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t device, nvmlMemory_t *memory) 
     memory->total = 32768ULL << 20;
     memory->free = memory->total;
     memory->used = 0;
+    return NVML_SUCCESS;
+}
+
+static void record_call(const char *name) {
+    const char *path = fixture_env("GPUSTACK_TEST_IXML_CALL_LOG");
+    if (path[0] == '\0')
+        return;
+    FILE *fp = fopen(path, "a");
+    if (fp == NULL)
+        return;
+    fprintf(fp, "%s\n", name);
+    fclose(fp);
+}
+
+nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t device, nvmlUtilization_t *utilization) {
+    (void)device;
+    record_call("get_utilization_rates");
+    const char *err_env = fixture_env("GPUSTACK_TEST_IXML_UTIL_ERR");
+    if (err_env[0] != '\0')
+        return (nvmlReturn_t)atoi(err_env);
+    const char *gpu_env = fixture_env("GPUSTACK_TEST_IXML_UTIL_GPU");
+    utilization->gpu = gpu_env[0] == '\0' ? 0U : (unsigned int)strtoul(gpu_env, NULL, 10);
+    utilization->memory = 0;
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlGpmQueryDeviceSupport(nvmlDevice_t device, nvmlGpmSupport_t *gpmSupport) {
+    (void)device;
+    record_call("gpm_query_device_support");
+    gpmSupport->isSupportedDevice = 1;
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlGpmSampleAlloc(nvmlGpmSample_t *gpmSample) {
+    record_call("gpm_sample_alloc");
+    gpmSample->handle = (struct nvmlGpmSample_st *)(uintptr_t)1U;
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlGpmSampleFree(nvmlGpmSample_t gpmSample) {
+    (void)gpmSample;
+    record_call("gpm_sample_free");
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlGpmSampleGet(nvmlDevice_t device, nvmlGpmSample_t gpmSample) {
+    (void)device;
+    (void)gpmSample;
+    record_call("gpm_sample_get");
+    return NVML_SUCCESS;
+}
+
+nvmlReturn_t nvmlGpmMetricsGet(nvmlGpmMetricsGet_t *metricsGet) {
+    record_call("gpm_metrics_get");
+    metricsGet->metrics[0].nvmlReturn = NVML_SUCCESS;
+    metricsGet->metrics[0].value = 88.0;
     return NVML_SUCCESS;
 }
 `
@@ -591,6 +648,84 @@ func TestHandleCardQueryError(t *testing.T) {
 				require.Error(t, lastErr)
 				assert.ErrorIs(t, lastErr, tc.ret)
 			}
+		})
+	}
+}
+
+func TestMonitorAcceleratorUtilizationRates(t *testing.T) {
+	if os.Getenv("GPUSTACK_TEST_IXML_UTIL_SUBPROCESS") == "true" {
+		wantUtil, err := strconv.ParseUint(os.Getenv("GPUSTACK_TEST_IXML_WANT_UTIL"), 10, 32)
+		require.NoError(t, err)
+
+		d := New(device.DetectorOptions{})
+		metrics, err := d.MonitorAccelerator(true)
+		require.NoError(t, err)
+		require.Len(t, metrics, 1)
+		require.Len(t, metrics[0].Accelerators, 1)
+		assert.Equal(t, "IX-GPU-0", metrics[0].Accelerators[0].ID)
+		assert.False(t, metrics[0].Accelerators[0].Unhealthy)
+		assert.Equal(t, uint32(wantUtil), metrics[0].Accelerators[0].CoresUtilization)
+
+		rawLog, err := os.ReadFile(os.Getenv("GPUSTACK_TEST_IXML_CALL_LOG"))
+		require.NoError(t, err)
+		counts := make(map[string]int)
+		for _, line := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+			if line != "" {
+				counts[line]++
+			}
+		}
+		assert.Equal(t, 1, counts["get_utilization_rates"])
+		assert.Zero(t, counts["gpm_query_device_support"])
+		assert.Zero(t, counts["gpm_sample_alloc"])
+		assert.Zero(t, counts["gpm_sample_free"])
+		assert.Zero(t, counts["gpm_sample_get"])
+		assert.Zero(t, counts["gpm_metrics_get"])
+		return
+	}
+
+	dir := compileIXMLFixture(t)
+
+	cases := []struct {
+		name     string
+		utilGPU  string
+		utilErr  string
+		wantUtil uint32
+	}{
+		{
+			name:     "normal whole-card monitoring reads GetUtilizationRates without GPM",
+			utilGPU:  "73",
+			wantUtil: 73,
+		},
+		{
+			name:     "ERROR_NOT_SUPPORTED returns 0 without failing the card",
+			utilErr:  strconv.Itoa(int(ixml.ERROR_NOT_SUPPORTED)),
+			wantUtil: 0,
+		},
+		{
+			name:     "generic driver error returns 0 without failing the card",
+			utilErr:  strconv.Itoa(int(ixml.ERROR_UNKNOWN)),
+			wantUtil: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			callLog := filepath.Join(t.TempDir(), "calls.log")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestMonitorAcceleratorUtilizationRates$", "-test.count=1")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"COREX_HOME="+dir,
+				"LD_LIBRARY_PATH="+filepath.Join(dir, "lib64"),
+				"DYLD_LIBRARY_PATH="+filepath.Join(dir, "lib64"),
+				"GPUSTACK_TEST_IXML_UTIL_SUBPROCESS=true",
+				"GPUSTACK_TEST_IXML_COUNT=1",
+				"GPUSTACK_TEST_IXML_CALL_LOG="+callLog,
+				"GPUSTACK_TEST_IXML_UTIL_GPU="+tc.utilGPU,
+				"GPUSTACK_TEST_IXML_UTIL_ERR="+tc.utilErr,
+				"GPUSTACK_TEST_IXML_WANT_UTIL="+strconv.FormatUint(uint64(tc.wantUtil), 10),
+			)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
 		})
 	}
 }

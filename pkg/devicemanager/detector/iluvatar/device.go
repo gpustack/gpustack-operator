@@ -366,31 +366,7 @@ func (in *iluvatar) MonitorAccelerator(noPciCheck bool) (_ device.MetricsGroupLi
 			powerUsage       uint32
 		)
 		{
-			gpmSupportHandler := dev.GpmQueryDeviceSupportV()
-			gpmSupport, ret := gpmSupportHandler.V1()
-			if ret.IsSuccess() && gpmSupport.IsSupportedDevice != 0 {
-				gpmMetricsHandler := dev.GpmMetricsGetV()
-				gpmMetrics, ret := gpmMetricsHandler.V1(100*time.Millisecond, ixml.GPM_METRIC_SM_UTIL)
-				if !ret.IsSuccess() {
-					logger.V(4).Error(ret, "failed to get device cores utilization with GPM, fallback")
-					utilInfo, ret := dev.GetUtilizationRates()
-					if !ret.IsSuccess() {
-						logger.V(3).Error(ret, "failed to get device cores utilization")
-					} else {
-						coresUtilization = utilInfo.Gpu
-					}
-				} else {
-					coresUtilization = uint32(gpmMetrics[0].Value)
-				}
-			} else {
-				logger.Info("cannot get device cores utilization with GPM, fallback")
-				utilInfo, ret := dev.GetUtilizationRates()
-				if !ret.IsSuccess() {
-					logger.V(3).Error(ret, "failed to get device cores utilization")
-				} else {
-					coresUtilization = utilInfo.Gpu
-				}
-			}
+			coresUtilization = coresUtilizationOf(logger, dev)
 
 			temperature, ret = dev.GetTemperature()
 			if !ret.IsSuccess() {
@@ -571,6 +547,20 @@ func isDeviceUnhealthy(dev ixml.Device) bool {
 // unhealthy. A query the driver could not answer is not a fault, so it reads healthy.
 func evaluateDeviceUnhealthy(health uint64, ret ixml.Return) bool {
 	return ret.IsSuccess() && health != ixml.HealthOK
+}
+
+// coresUtilizationOf reads an accelerator's whole-device cores utilization.
+func coresUtilizationOf(logger klog.Logger, dev ixml.Device) uint32 {
+	utilInfo, ret := dev.GetUtilizationRates()
+	switch {
+	case ret.IsSuccess():
+		return utilInfo.Gpu
+	case ret == ixml.ERROR_NOT_SUPPORTED:
+		logger.Info("device-level cores utilization is unsupported")
+	default:
+		logger.Error(ret, "failed to get device cores utilization")
+	}
+	return 0
 }
 
 func (in *iluvatar) init() {
